@@ -73,7 +73,6 @@ describe("idx_requests_account_valuation", () => {
 			2,
 		);
 		expect(plan.join(" | ")).not.toContain("SCAN requests");
-		// An empty table has no span.
 		expect(
 			db.query<{ span: number | null }, []>(REQUEST_ROW_SPAN_SQL).get()?.span ??
 				0,

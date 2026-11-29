@@ -174,7 +174,6 @@ export function addPerformanceIndexes(db: Database): void {
 		"Added index: idx_requests_analytics_covering (covering index for analytics aggregate queries)",
 	);
 
-	// 11. Covering index for usage-window valuation; built here only on a small table.
 	const valuation = ensureAccountValuationIndex(
 		db,
 		STARTUP_INDEX_BUILD_MAX_ROWS,
