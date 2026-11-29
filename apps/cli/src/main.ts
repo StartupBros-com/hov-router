@@ -160,6 +160,7 @@ ${getManagedRoutingHelpText()}
 
   --scan-external-codex Scan configured Codex rollout/cloud sources once (--json supported)
   --analyze            Analyze database performance
+  --build-indexes      Build the request indexes startup skips on a large database
   --repair-db          Check and repair database integrity
   --doctor             Run database integrity check and storage diagnostics
   --doctor-full        Run exhaustive integrity check (slower)
@@ -249,6 +250,7 @@ interface ParsedArgs {
 	setPriority: [string, number] | null;
 	reauthenticate: string | null;
 	analyze: boolean;
+	buildIndexes: boolean;
 	scanExternalCodex: boolean;
 	repairDb: boolean;
 	doctor: boolean;
@@ -605,6 +607,7 @@ function parseArgs(args: string[]): ParsedArgs {
 		setPriority: null,
 		reauthenticate: null,
 		analyze: false,
+		buildIndexes: false,
 		scanExternalCodex: false,
 		repairDb: false,
 		doctor: false,
@@ -822,6 +825,9 @@ function parseArgs(args: string[]): ParsedArgs {
 				break;
 			case "--analyze":
 				parsed.analyze = true;
+				break;
+			case "--build-indexes":
+				parsed.buildIndexes = true;
 				break;
 			case "--repair-db":
 				parsed.repairDb = true;
@@ -1436,6 +1442,7 @@ async function main() {
 	const {
 		addAccount,
 		analyzePerformance,
+		buildIndexes,
 		clearRequestHistory,
 		compactDatabase,
 		deleteApiKey,
@@ -1892,6 +1899,18 @@ async function main() {
 	if (parsed.analyze) {
 		await analyzePerformance(dbOps);
 		await exitGracefully(0);
+	}
+
+	if (parsed.buildIndexes) {
+		try {
+			buildIndexes(dbOps);
+			await exitGracefully(0);
+		} catch (error: unknown) {
+			const errorMessage =
+				error instanceof Error ? error.message : String(error);
+			console.error(`❌ Failed to build indexes: ${errorMessage}`);
+			await exitGracefully(1);
+		}
 	}
 
 	if (parsed.repairDb) {

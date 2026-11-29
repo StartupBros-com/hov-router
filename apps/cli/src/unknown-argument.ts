@@ -34,6 +34,7 @@ export const KNOWN_FLAGS = [
 	"--set-priority",
 	"--scan-external-codex",
 	"--analyze",
+	"--build-indexes",
 	"--repair-db",
 	"--doctor",
 	"--doctor-full",
