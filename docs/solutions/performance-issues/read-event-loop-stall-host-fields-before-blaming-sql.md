@@ -84,7 +84,7 @@ The first count's overlap can no longer be computed.
 Even the SQL-class stalls were mostly not slow queries. From 2026-11-04 06:35Z to 11-10 01:00Z, 38 stalls of 1 s or more were SQL-class. The test, fixed before counting, was "blocked" (on CPU under 50% of the SQL time) against "ran" (50% or more):
 - **Blocked:** 38 of 38. The on-CPU share was at most 35%, median 1%.
 - **Host:** 32 of the 38 coincided with a whole-host stall. Only 5 of the 38 had 50 or more major faults.
-- **The other 6:** all had io `some` at 25-67% of the tick. Four were on point lookups or small tables (`accounts` twice, `api_keys`, `quality_route_sessions`). Two were `usage_windows` queries, whose cost when nothing is blocking was not measured here, so those two may not be bystanders. #959 item 2 and PR #1073 (a covering index for usage-window valuation) address that cost.
+- **The other 6:** all had io `some` at 25-67% of the tick. Four were on point lookups or small tables (`accounts` twice, `api_keys`, `quality_route_sessions`). Two were `usage_windows` queries, whose cost when nothing is blocking has not been measured, so those two may not be bystanders.
 
 Read top-down, these lines send an engineer to tune indexes on a lookup that already uses its primary key. Read from the tail, most of them point at memory and disk pressure on a shared host.
 
