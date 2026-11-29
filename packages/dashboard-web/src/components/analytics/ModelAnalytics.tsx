@@ -48,17 +48,14 @@ export function ModelAnalytics({
 		"speed-cost" | "performance" | "efficiency"
 	>("speed-cost");
 
-	// Prepare data for the comparison chart
 	const comparisonData = modelPerformance.map((perf) => {
 		const costData = costByModel.find((c) => c.model === perf.model);
 		const totalCost = costData?.costUsd || 0;
 		const totalRequests = costData?.requests || 1;
 		const totalTokens = costData?.totalTokens || 0;
 
-		// Calculate cost per 1k tokens
 		let costPer1kTokens: number;
 		if (totalTokens > 0) {
-			// Use actual token count for accurate calculation
 			costPer1kTokens = (totalCost / totalTokens) * 1000;
 		} else {
 			// Fallback: estimate based on average cost per request

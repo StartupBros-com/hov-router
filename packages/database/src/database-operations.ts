@@ -245,7 +245,6 @@ function validateSqliteConfig(config: DatabaseConfig): void {
  */
 export function connectionPragmas(config: DatabaseConfig): WorkerPragma[] {
 	const pragmas: WorkerPragma[] = [];
-	// Set busy timeout for lock handling
 	if (config.busyTimeoutMs !== undefined)
 		pragmas.push({ sql: `PRAGMA busy_timeout = ${config.busyTimeoutMs}` });
 	if (config.cacheSize !== undefined)
@@ -538,7 +537,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			...dbConfig,
 		};
 
-		// Default retry configuration for database operations
 		this.retryConfig = {
 			attempts: 3,
 			delayMs: 100,
@@ -588,7 +586,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 				}
 			).auto_vacuum;
 
-			// Apply SQLite configuration
 			configureSqlite(this.sqliteDb, this.dbConfig);
 
 			ensureSchema(this.sqliteDb);
@@ -632,7 +629,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			this.adapter.setOffThreadReader(this.interactiveReader, "interactive");
 		}
 
-		// Initialize repositories
 		this.accounts = new AccountRepository(this.adapter);
 		this.requests = new RequestRepository(this.adapter);
 		this.routingAttempts = new RoutingAttemptRepository(this.adapter);
@@ -722,7 +718,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	setRuntimeConfig(runtime: RuntimeConfig): void {
 		this.runtime = runtime;
 
-		// Update retry config from runtime config if available
 		if (runtime.database?.retry) {
 			this.retryConfig = {
 				...this.retryConfig,
@@ -970,9 +965,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			});
 	}
 
-	/**
-	 * Get storage metrics for database health monitoring
-	 */
 	async getStorageMetrics(): Promise<{
 		dbBytes: number;
 		walBytes: number;

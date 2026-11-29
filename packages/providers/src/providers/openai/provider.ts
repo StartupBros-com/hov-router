@@ -146,7 +146,6 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			newHeaders.set("Authorization", `Bearer ${_accessToken}`);
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		// Remove Anthropic-specific headers

@@ -217,7 +217,6 @@ export class StatsRepository {
 			]),
 		);
 
-		// Combine the data
 		return accountStats.map((acc) => ({
 			name: acc.name,
 			requestCount: Number(acc.requestCount),
@@ -294,9 +293,6 @@ export class StatsRepository {
 		}));
 	}
 
-	/**
-	 * Get count of active accounts
-	 */
 	async getActiveAccountCount(): Promise<number> {
 		const result = await this.adapter.getMain<{ count: unknown }>(
 			"SELECT COUNT(*) as count FROM accounts WHERE request_count > 0",
@@ -515,7 +511,6 @@ export class StatsRepository {
 			]),
 		);
 
-		// Combine the data
 		return rawStats.map((key) => ({
 			id: key.id,
 			name: key.name,

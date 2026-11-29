@@ -48,7 +48,6 @@ describe("forwardToClient usage-collector protocol", () => {
 			}),
 		};
 
-		// Spy on getUsageCollector to return our mock
 		const spy = spyOn(
 			usageCollectorModule,
 			"getUsageCollector",

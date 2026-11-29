@@ -170,14 +170,12 @@ export class BunSqlAdapter {
 		if (!reader) return this.getMain<R>(sql, params);
 		return this.withBusyRetry(() => reader.get<R>(sql, params));
 	}
-	/** The underlying bun:sqlite Database */
 	private readonly sqliteDb: Database;
 
 	constructor(sqliteDb: Database) {
 		this.sqliteDb = sqliteDb;
 	}
 
-	/** Return the underlying bun:sqlite Database. */
 	getSQLiteDb(): Database {
 		return this.sqliteDb;
 	}
@@ -332,9 +330,6 @@ export class BunSqlAdapter {
 		return;
 	}
 
-	/**
-	 * Close the database connection.
-	 */
 	async close(): Promise<void> {
 		// PRAGMA wal_checkpoint is best-effort cleanup. It can fail with
 		// SQLITE_IOERR_VNODE (errno 6922) when the underlying file or its

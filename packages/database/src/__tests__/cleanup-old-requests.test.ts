@@ -91,10 +91,6 @@ async function runCleanup(
 	};
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 describe("cleanupOldRequests", () => {
 	let db: Database;
 
@@ -290,7 +286,6 @@ describe("cleanupOldRequests", () => {
 			const old = Date.now() - 95 * 24 * 60 * 60 * 1000;
 			insertRequest(db, "ordered-req", old, true);
 
-			// Track payload presence before the call
 			const payloadBefore = db
 				.query(
 					"SELECT COUNT(*) as n FROM request_payloads WHERE id = 'ordered-req'",

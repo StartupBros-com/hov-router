@@ -15,19 +15,16 @@ export async function generateApiKey(
 	name: string,
 	role: ApiKeyRole = "api-only",
 ): Promise<ApiKeyGenerationResult> {
-	// Validate name
 	if (!name || name.trim().length === 0) {
 		throw new Error("API key name cannot be empty");
 	}
 
 	const trimmedName = name.trim();
 
-	// Validate name length
 	if (trimmedName.length > 100) {
 		throw new Error("API key name cannot exceed 100 characters");
 	}
 
-	// Check if name already exists
 	if (await dbOps.apiKeyNameExists(trimmedName)) {
 		throw new Error(`API key with name '${trimmedName}' already exists`);
 	}
@@ -41,13 +38,11 @@ export async function generateApiKey(
 		);
 	}
 
-	// Generate API key
 	const crypto = new NodeCryptoUtils();
 	const apiKey = await crypto.generateApiKey();
 	const hashedKey = await crypto.hashApiKey(apiKey);
 	const prefixLast8 = apiKey.slice(-8);
 
-	// Create database record
 	const id = globalThis.crypto.randomUUID();
 	const now = Date.now();
 

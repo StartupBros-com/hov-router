@@ -87,7 +87,6 @@ export async function repairDatabase(
 			);
 			console.log("");
 
-			// Fix NULL values
 			console.log("Fixing NULL values...\n");
 			const changesCount = await adapter.runWithChanges(`
 				UPDATE accounts
@@ -216,7 +215,6 @@ export async function handleRepairCommand(
 	const result = await repairDatabase(dbOps);
 	printRepairSummary(result);
 
-	// Exit with appropriate code
 	if (result.errors.length > 0) {
 		process.exit(1);
 	}

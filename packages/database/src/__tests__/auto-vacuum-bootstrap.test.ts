@@ -160,7 +160,6 @@ describe("DatabaseOperations.bootstrapAutoVacuum", () => {
 		const dbOps = new DatabaseOperations(dbPath);
 		try {
 			const result = dbOps.bootstrapAutoVacuum();
-			// Did NOT migrate, did NOT touch the mode.
 			expect(result.migrated).toBe(false);
 			expect(result.modeBefore).toBe(1);
 			expect(result.modeAfter).toBe(1);

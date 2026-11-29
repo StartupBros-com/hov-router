@@ -21,10 +21,6 @@ const CLI_PATH = join(process.cwd(), "apps/cli/src/main.ts");
 // files accumulate across repeated suite invocations under $TMPDIR.
 const createdDbPaths = new Set<string>();
 
-/**
- * Helper function to run CLI command and get output
- * Available to all test suites
- */
 function runCLI(
 	args: string[],
 	env: Record<string, string | undefined> = {},
@@ -236,23 +232,17 @@ async function startRoutingServer(): Promise<{
 	};
 }
 
-/**
- * Integration tests for the CLI
- * Tests the compiled binary to ensure all CLI commands work correctly
- */
 describe("CLI Integration Tests", () => {
 	let tempDir: string;
 	let tempSslKeyPath: string;
 	let tempSslCertPath: string;
 
 	beforeEach(() => {
-		// Create temp directory for SSL cert tests
 		tempDir = join(tmpdir(), `hov-router-test-${Date.now()}`);
 		mkdirSync(tempDir, { recursive: true });
 		tempSslKeyPath = join(tempDir, "test.key");
 		tempSslCertPath = join(tempDir, "test.crt");
 
-		// Create dummy SSL files
 		writeFileSync(
 			tempSslKeyPath,
 			"-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
@@ -264,7 +254,6 @@ describe("CLI Integration Tests", () => {
 	});
 
 	afterEach(() => {
-		// Cleanup temp files
 		try {
 			rmSync(tempDir, { recursive: true, force: true });
 		} catch (_e) {
@@ -924,9 +913,6 @@ afterEach(() => {
 	createdDbPaths.clear();
 });
 
-/**
- * Unit tests for argument parsing logic
- */
 describe("CLI Argument Parsing Logic", () => {
 	// We'll test the parsing logic by simulating what parseArgs does
 
@@ -980,9 +966,6 @@ describe("CLI Argument Parsing Logic", () => {
 	});
 });
 
-/**
- * Security tests
- */
 describe("CLI Security Tests", () => {
 	it("should not expose sensitive data in help text", async () => {
 		const result = await runCLI(["--help"]);

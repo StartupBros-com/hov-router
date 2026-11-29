@@ -138,7 +138,6 @@ function safeAccountCreateLog(data: object): Record<string, unknown> {
 	};
 }
 
-// Re-export types directly
 export type {
 	Agent,
 	AgentWorkspace,
@@ -148,7 +147,6 @@ export type {
 	RoutingAttemptSummaryWindow,
 } from "@hov-router/types";
 
-// Agent response interface
 export interface AgentsResponse {
 	agents: Agent[];
 	globalAgents: Agent[];
@@ -320,7 +318,6 @@ class API extends HttpClient {
 
 		if (apiKey) {
 			this.logger.debug("Including API key in request to:", url);
-			// Merge API key into headers
 			const headers = {
 				...((options.headers as Record<string, string>) || {}),
 				"x-api-key": apiKey,
@@ -333,7 +330,6 @@ class API extends HttpClient {
 		try {
 			return await super.request<T>(url, options);
 		} catch (error) {
-			// If we get a 401, dispatch a custom event to trigger auth dialog
 			if (error instanceof HttpError && error.status === 401) {
 				this.logger.warn("401 Unauthorized - dispatching auth required event");
 				window.dispatchEvent(new CustomEvent("auth-required"));
@@ -1133,7 +1129,6 @@ class API extends HttpClient {
 				},
 			);
 
-			// Log additional context for 401 errors
 			if (error instanceof HttpError && error.status === 401) {
 				this.logger.error(`Authentication failed for analytics request`, {
 					url,
@@ -2066,7 +2061,6 @@ class API extends HttpClient {
 		}
 	}
 
-	// Helper method for token health API calls to reduce code duplication
 	private async tokenHealthRequest<T>(
 		url: string,
 		_description: string,

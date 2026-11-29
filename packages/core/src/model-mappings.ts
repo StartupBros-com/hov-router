@@ -229,9 +229,6 @@ export function parseModelMappings(
 	}
 }
 
-/**
- * Normalise a model mapping value to an array.
- */
 function toArray(value: string | string[]): string[] {
 	return Array.isArray(value) ? value : [value];
 }
@@ -285,7 +282,6 @@ function mergeAccountModelMappings(
 	account: Account,
 	mappings: Record<string, string | string[]>,
 ): Record<string, string | string[]> {
-	// Check for account-specific mappings in model_mappings field
 	const accountMappings = parseModelMappings(account.model_mappings);
 	if (accountMappings) {
 		Object.assign(mappings, accountMappings);
@@ -322,7 +318,6 @@ export function getConfiguredModelMapping(
  */
 function hasAccountModelMappings(account: Account): boolean {
 	if (account.model_mappings) return true;
-	// Check env override
 	if (
 		typeof process !== "undefined" &&
 		process.env?.OPENAI_COMPATIBLE_MODEL_MAPPINGS
@@ -415,7 +410,6 @@ export function getEndpointUrl(
 	const customEndpointData = parseCustomEndpointData(account.custom_endpoint);
 
 	if (customEndpointData?.endpoint) {
-		// Use the parsed endpoint from JSON
 		return customEndpointData.endpoint;
 	}
 
@@ -423,7 +417,6 @@ export function getEndpointUrl(
 		account.custom_endpoint &&
 		!account.custom_endpoint.trim().startsWith("{")
 	) {
-		// Plain string URL
 		return account.custom_endpoint.trim();
 	}
 

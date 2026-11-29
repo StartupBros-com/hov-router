@@ -1,6 +1,3 @@
-/**
- * Input validation and sanitization utilities
- */
 import { ValidationError } from "./errors";
 
 /**
@@ -49,7 +46,6 @@ export function validateString(
 		transform?: (value: string) => string;
 	} = {},
 ): string | undefined {
-	// Handle undefined/null
 	if (value === undefined || value === null) {
 		if (options.required) {
 			throw new ValidationError(`${field} is required`, field);
@@ -57,15 +53,12 @@ export function validateString(
 		return undefined;
 	}
 
-	// Ensure it's a string
 	if (typeof value !== "string") {
 		throw new ValidationError(`${field} must be a string`, field, value);
 	}
 
-	// Apply transformation if provided
 	const sanitized = options.transform ? options.transform(value) : value;
 
-	// Validate length
 	if (options.minLength !== undefined && sanitized.length < options.minLength) {
 		throw new ValidationError(
 			`${field} must be at least ${options.minLength} characters long`,
@@ -82,7 +75,6 @@ export function validateString(
 		);
 	}
 
-	// Validate pattern
 	if (options.pattern && !options.pattern.test(sanitized)) {
 		const errorMessage = options.patternErrorMessage
 			? `${field} ${options.patternErrorMessage}`
@@ -90,7 +82,6 @@ export function validateString(
 		throw new ValidationError(errorMessage, field, value);
 	}
 
-	// Validate allowed values
 	if (options.allowedValues && !options.allowedValues.includes(sanitized)) {
 		throw new ValidationError(
 			`${field} must be one of: ${options.allowedValues.join(", ")}`,
@@ -116,7 +107,6 @@ export function validateNumber(
 		allowedValues?: readonly number[];
 	} = {},
 ): number | undefined {
-	// Handle undefined/null
 	if (value === undefined || value === null) {
 		if (options.required) {
 			throw new ValidationError(`${field} is required`, field);
@@ -124,7 +114,6 @@ export function validateNumber(
 		return undefined;
 	}
 
-	// Convert string to number if needed
 	let num: number;
 	if (typeof value === "string") {
 		num = Number(value);
@@ -141,12 +130,10 @@ export function validateNumber(
 		throw new ValidationError(`${field} must be a number`, field, value);
 	}
 
-	// Validate integer
 	if (options.integer && !Number.isInteger(num)) {
 		throw new ValidationError(`${field} must be an integer`, field, value);
 	}
 
-	// Validate range
 	if (options.min !== undefined && num < options.min) {
 		throw new ValidationError(
 			`${field} must be at least ${options.min}`,
@@ -163,7 +150,6 @@ export function validateNumber(
 		);
 	}
 
-	// Validate allowed values
 	if (options.allowedValues && !options.allowedValues.includes(num)) {
 		throw new ValidationError(
 			`${field} must be one of: ${options.allowedValues.join(", ")}`,
@@ -183,7 +169,6 @@ export function validateBoolean(
 	field: string,
 	options: { required?: boolean } = {},
 ): boolean | undefined {
-	// Handle undefined/null
 	if (value === undefined || value === null) {
 		if (options.required) {
 			throw new ValidationError(`${field} is required`, field);
@@ -191,12 +176,10 @@ export function validateBoolean(
 		return undefined;
 	}
 
-	// Handle boolean
 	if (typeof value === "boolean") {
 		return value;
 	}
 
-	// Handle string booleans
 	if (typeof value === "string") {
 		const lower = value.toLowerCase();
 		if (lower === "true" || lower === "1" || lower === "yes") {
@@ -207,7 +190,6 @@ export function validateBoolean(
 		}
 	}
 
-	// Handle numbers
 	if (typeof value === "number") {
 		return value !== 0;
 	}
@@ -250,7 +232,6 @@ export const patterns = {
 	accountName: /^[a-zA-Z0-9\s\-_.]+$/,
 	// Path pattern for API endpoints
 	apiPath: /^\/v1\/[a-zA-Z0-9\-_/]*$/,
-	// URL pattern
 	url: /^https?:\/\/.+$/i,
 };
 
@@ -271,7 +252,6 @@ export function validateEndpointUrl(url: unknown, field = "endpoint"): string {
 	try {
 		const parsed = new URL(urlStr);
 
-		// Validate protocol
 		if (!["http:", "https:"].includes(parsed.protocol)) {
 			throw new ValidationError(
 				`${field} protocol must be http or https`,
@@ -280,7 +260,6 @@ export function validateEndpointUrl(url: unknown, field = "endpoint"): string {
 			);
 		}
 
-		// Validate hostname exists
 		if (!parsed.hostname) {
 			throw new ValidationError(
 				`${field} must have a valid hostname`,
@@ -434,5 +413,5 @@ export function validatePriority(
 			max: 100,
 			integer: true,
 		}) ?? 0
-	); // Default to 0 if undefined
+	);
 }

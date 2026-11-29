@@ -183,7 +183,6 @@ export function addPerformanceIndexes(db: Database): void {
 export function analyzeIndexUsage(db: Database): void {
 	log.info("\nAnalyzing index usage...");
 
-	// Get all indexes
 	const indexes = db
 		.prepare(
 			`SELECT name, tbl_name, sql 

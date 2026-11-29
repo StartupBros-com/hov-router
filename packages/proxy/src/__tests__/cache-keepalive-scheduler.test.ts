@@ -314,7 +314,6 @@ describe("CacheKeepaliveScheduler", () => {
 
 			fireTtlChange(0);
 
-			// The original interval should have been unregistered.
 			expect(mockUnregister).toHaveBeenCalledTimes(1);
 			// No new interval should have been registered.
 			expect(mockRegisterHeartbeat).toHaveBeenCalledTimes(1);
@@ -351,7 +350,6 @@ describe("CacheKeepaliveScheduler", () => {
 
 			fireTtlChange(5); // same value
 
-			// Nothing should have changed.
 			expect(mockUnregister).not.toHaveBeenCalled();
 			expect(mockRegisterHeartbeat).toHaveBeenCalledTimes(1);
 
@@ -606,7 +604,6 @@ describe("CacheKeepaliveScheduler", () => {
 
 			seedCacheEntry("acc-rate-limited");
 
-			// Should resolve without throwing.
 			await expect(capturedCallback?.()).resolves.toBeUndefined();
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -642,7 +639,6 @@ describe("CacheKeepaliveScheduler", () => {
 			});
 			globalThis.fetch = fetchMock;
 
-			// Set SSL env vars.
 			process.env.SSL_KEY_PATH = "/etc/ssl/key.pem";
 			process.env.SSL_CERT_PATH = "/etc/ssl/cert.pem";
 

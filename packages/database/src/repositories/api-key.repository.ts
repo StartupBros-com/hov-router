@@ -31,9 +31,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return rows.map(toApiKey);
 	}
 
-	/**
-	 * Find API key by ID
-	 */
 	async findById(id: string): Promise<ApiKey | null> {
 		const row = await this.getMain<ApiKeyRow>(
 			`
@@ -49,9 +46,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? toApiKey(row) : null;
 	}
 
-	/**
-	 * Find API key by name
-	 */
 	async findByName(name: string): Promise<ApiKey | null> {
 		const row = await this.getMain<ApiKeyRow>(
 			`
@@ -67,9 +61,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? toApiKey(row) : null;
 	}
 
-	/**
-	 * Check if an API key name already exists
-	 */
 	async nameExists(name: string): Promise<boolean> {
 		const row = await this.getMain<{ count: number }>(
 			`
@@ -83,9 +74,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? row.count > 0 : false;
 	}
 
-	/**
-	 * Create a new API key
-	 */
 	async create(apiKey: Omit<ApiKeyRow, "usage_count">): Promise<void> {
 		await this.run(
 			`
@@ -169,9 +157,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return changes > 0;
 	}
 
-	/**
-	 * Update the role of an API key
-	 */
 	async updateRole(id: string, role: "admin" | "api-only"): Promise<boolean> {
 		const changes = await this.runWithChanges(
 			`
@@ -185,9 +170,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return changes > 0;
 	}
 
-	/**
-	 * Count the number of active API keys
-	 */
 	async countActive(): Promise<number> {
 		const row = await this.getMain<{ count: number }>(`
 			SELECT COUNT(*) as count
