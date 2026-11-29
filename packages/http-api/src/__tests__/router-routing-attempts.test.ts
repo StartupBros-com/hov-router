@@ -17,6 +17,7 @@ mock.module("@hov-router/database", () => ({
 		result: "ok",
 	})),
 	analyzeIndexUsage: mock(async () => []),
+	buildDeferredIndexes: mock(() => ({ outcome: "present", buildMs: 0 })),
 }));
 const { APIRouter } = await import("../router");
 

@@ -1,6 +1,6 @@
 import { TIME_CONSTANTS } from "@hov-router/core";
 import type { DatabaseOperations } from "@hov-router/database";
-import { analyzeIndexUsage } from "@hov-router/database";
+import { analyzeIndexUsage, buildDeferredIndexes } from "@hov-router/database";
 
 /**
  * Analyze query performance and index usage
@@ -101,4 +101,24 @@ export async function analyzePerformance(
 	}
 
 	console.log("\nAnalysis complete");
+}
+
+/**
+ * Build the indexes startup leaves for a large requests table. The build holds
+ * the database write lock, so the server's writes wait until it ends; killing
+ * this process rolls it back.
+ */
+export function buildIndexes(dbOps: DatabaseOperations): void {
+	const db = dbOps.getAdapter().getSQLiteDb();
+	console.log(
+		`Building idx_requests_account_valuation in ${dbOps.getResolvedDbPath() ?? "the configured database"} if it is missing. The build holds the database write lock; stopping this process rolls it back.`,
+	);
+	const result = buildDeferredIndexes(db);
+	if (result.outcome === "present") {
+		console.log("idx_requests_account_valuation is already built.");
+		return;
+	}
+	console.log(
+		`Built idx_requests_account_valuation; held the write lock ${(result.buildMs / 1000).toFixed(1)}s.`,
+	);
 }

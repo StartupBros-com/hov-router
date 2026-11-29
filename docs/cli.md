@@ -98,6 +98,7 @@ Options:
   --resume <name>      Resume an account
   --set-priority <name> <priority> Set account priority (0-100)
   --analyze            Analyze database performance
+  --build-indexes      Build the request indexes startup skips on a large database
   --repair-db          Check and repair database integrity
   --reset-stats        Reset usage statistics
   --clear-history      Clear request history
@@ -414,6 +415,26 @@ bun run cli --analyze
 - Database performance metrics
 - Index usage statistics
 - Query optimization suggestions
+
+#### `--build-indexes`
+
+Build `idx_requests_account_valuation`, which startup skips once `requests` spans more than 100,000 rows ([why](database.md#requests-table)). Until it exists, usage-window valuation, including the public value feed, reads every request row in each open window.
+
+**Syntax:**
+```bash
+timeout -s KILL <seconds> hov-router --build-indexes
+```
+
+**Effects:**
+- Reads the whole `requests` table and holds the database write lock until the index is built. A running server keeps answering requests and reading, but its writes queue on its writer thread until the build ends, and a request that waits on a write, such as saving a refreshed OAuth token, waits with them. A server running with `HOV_ROUTER_DB_WRITER_WORKER=0` writes on its main thread, where each write blocks request handling for up to its busy timeout, so stop that server before building.
+- Prints how long it held the lock, or that the index already exists.
+- Stopping the process, even with `SIGKILL`, rolls the build back and leaves the database as it was, so `timeout` caps the lock, though a write queued behind a stopped build can still wait a few seconds more. Run it again to retry.
+
+**Choosing the cap:** while the lock is held, a running server keeps its writes in memory and drops what arrives past either of two limits:
+- 2,000 metadata writes, at about 4–6 per proxied request.
+- With payload capture on (the default; `STORE_PAYLOADS=false` turns it off), 1,000 captured payloads totalling 100 MiB.
+
+Pick a cap shorter than the time the tighter limit lasts at the current traffic. At 4 requests per second, the metadata limit lasts about 80 s, but 100 MiB of payloads lasts about 25 s if each request captures 1 MiB. When the build cannot finish inside that time, stop the server and run it without `timeout`.
 
 #### `--repair-db`
 

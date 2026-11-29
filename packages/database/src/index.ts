@@ -42,7 +42,11 @@ export {
 	initPayloadEncryption,
 	isEncryptionEnabled,
 } from "./payload-encryption";
-export { analyzeIndexUsage } from "./performance-indexes";
+export {
+	analyzeIndexUsage,
+	buildDeferredIndexes,
+	type DeferredIndexBuild,
+} from "./performance-indexes";
 export {
 	assertNotPostgresUrl,
 	PostgresUrlRefusedError,
