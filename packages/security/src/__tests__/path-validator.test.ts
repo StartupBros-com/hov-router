@@ -155,7 +155,7 @@ describe("Path Validator - Core Security Tests", () => {
 			// Use absolute path that won't exist but tests the logic
 			const result = validatePath("/home/user-attacker/attack.txt", {
 				description: "directory prefix attack",
-				additionalAllowedPaths: ["/home/user"], // Allow /home/user
+				additionalAllowedPaths: ["/home/user"],
 			});
 
 			expect(result.isValid).toBe(false);

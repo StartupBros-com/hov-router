@@ -518,7 +518,7 @@ describe("multi-instance-guard (SQLite)", () => {
 			process.env.HOV_ROUTER_MULTI_INSTANCE = "WARN";
 			expect(readMultiInstanceMode()).toBe("warn");
 			process.env.HOV_ROUTER_MULTI_INSTANCE = "unknown";
-			expect(readMultiInstanceMode()).toBe("warn"); // unknown -> warn
+			expect(readMultiInstanceMode()).toBe("warn");
 		} finally {
 			if (prev === undefined) {
 				delete process.env.HOV_ROUTER_MULTI_INSTANCE;

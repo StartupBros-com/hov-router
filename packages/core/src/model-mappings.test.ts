@@ -462,15 +462,15 @@ describe("Model Mapping", () => {
 		const haikuMapped = mapModelName(haikuRequest, mockAccount);
 		const opusMapped = mapModelName(opusRequest, mockAccount);
 
-		expect(sonnetMapped).toBe("z-ai/glm-4.5-air:free"); // matches "sonnet"
-		expect(haikuMapped).toBe("z-ai/glm-4.5-air:free"); // matches "haiku"
-		expect(opusMapped).toBe("z-ai/glm-4.5-air:free"); // matches "opus"
+		expect(sonnetMapped).toBe("z-ai/glm-4.5-air:free");
+		expect(haikuMapped).toBe("z-ai/glm-4.5-air:free");
+		expect(opusMapped).toBe("z-ai/glm-4.5-air:free");
 
 		const futureSonnet = mapModelName(
 			"claude-sonnet-5-0-20251201",
 			mockAccount,
 		);
-		expect(futureSonnet).toBe("z-ai/glm-4.5-air:free"); // still matches "sonnet"
+		expect(futureSonnet).toBe("z-ai/glm-4.5-air:free");
 	});
 
 	test("mapModelName passes through original model when no mappings configured", () => {

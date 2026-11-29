@@ -28,9 +28,9 @@ describe("Levenshtein Distance Utility", () => {
 	});
 
 	it("should handle case-sensitive comparisons", () => {
-		expect(levenshteinDistance("Hello", "hello")).toBe(1); // Different case
-		expect(levenshteinDistance("TEST", "test")).toBe(4); // All different case
-		expect(levenshteinDistance("Test", "test")).toBe(1); // First character different case
+		expect(levenshteinDistance("Hello", "hello")).toBe(1);
+		expect(levenshteinDistance("TEST", "test")).toBe(4);
+		expect(levenshteinDistance("Test", "test")).toBe(1);
 	});
 
 	it("should work with special characters and numbers", () => {

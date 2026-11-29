@@ -35,7 +35,7 @@ export interface AccountCreated {
 	id: string;
 	name: string;
 	provider: "anthropic" | "claude-console-api";
-	authType: "oauth" | "api_key"; // Track authentication type
+	authType: "oauth" | "api_key";
 }
 
 /**
