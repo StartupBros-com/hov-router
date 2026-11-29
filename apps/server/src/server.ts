@@ -2642,7 +2642,7 @@ export default async function startServer(options?: {
 	});
 	// Main server
 	// Build server configuration with optional TLS and hostname binding
-	const hostname = process.env.HOV_ROUTER_HOST || "0.0.0.0"; // Allow binding configuration
+	const hostname = process.env.HOV_ROUTER_HOST || "0.0.0.0";
 	try {
 		const serverConfig = {
 			port: runtime.port,

@@ -904,7 +904,7 @@ describe("Database Migrations - Tier Column Removal", () => {
 		expect(columnNames).toContain("name");
 		expect(columnNames).toContain("provider");
 		expect(columnNames).toContain("priority");
-		expect(columnNames).not.toContain("account_tier"); // Should not exist initially
+		expect(columnNames).not.toContain("account_tier");
 	});
 
 	it("should remove account_tier column from accounts table if it exists", () => {
@@ -1368,7 +1368,7 @@ describe("Database Migrations - Tier Column Removal", () => {
 				access_token: string | null;
 			};
 
-			expect(account.api_key).toBe("sk-duplicate-key"); // Should remain
+			expect(account.api_key).toBe("sk-duplicate-key");
 			expect(account.refresh_token).toBeNull(); // Should be cleared to null
 			expect(account.access_token).toBeNull(); // Should be cleared to null
 		});
@@ -1449,8 +1449,8 @@ describe("Database Migrations - Tier Column Removal", () => {
 			};
 
 			expect(account.api_key).toBeNull(); // Should not have api_key
-			expect(account.refresh_token).toBe("sk-ant-api03-12345"); // Should keep refresh_token
-			expect(account.access_token).toBe("sk-ant-api03-67890"); // Should keep access_token
+			expect(account.refresh_token).toBe("sk-ant-api03-12345");
+			expect(account.access_token).toBe("sk-ant-api03-67890");
 		});
 
 		it("should handle expired OAuth tokens correctly", () => {
