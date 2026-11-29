@@ -16,14 +16,11 @@ describe("Levenshtein Distance Utility", () => {
 	});
 
 	it("should calculate distance for simple edits", () => {
-		// Single character substitution
 		expect(levenshteinDistance("kitten", "sitting")).toBe(3);
 
-		// Single character difference
 		expect(levenshteinDistance("cat", "bat")).toBe(1);
 		expect(levenshteinDistance("hello", "hallo")).toBe(1);
 
-		// Single character insertion/deletion
 		expect(levenshteinDistance("cat", "cats")).toBe(1);
 		expect(levenshteinDistance("cats", "cat")).toBe(1);
 		expect(levenshteinDistance("cat", "at")).toBe(1);
@@ -70,7 +67,6 @@ describe("Levenshtein Distance Utility", () => {
 
 describe("Levenshtein Distance in CLI Context", () => {
 	it("should work for CLI mode suggestions", () => {
-		// Test typical CLI command scenarios
 		expect(levenshteinDistance("claude-oauth", "claude-oaut")).toBe(1); // Simple typo
 		expect(levenshteinDistance("console", "consle")).toBe(1); // Missing character
 		expect(levenshteinDistance("zai", "z.ai")).toBe(1); // Extra character
@@ -87,14 +83,12 @@ describe("Levenshtein Distance in CLI Context", () => {
 			"openai-compatible",
 		];
 
-		// Test cases that should be within the 2-character threshold
 		expect(
 			levenshteinDistance("claude-oauth", "claude-oaut"),
 		).toBeLessThanOrEqual(2);
 		expect(levenshteinDistance("console", "consle")).toBeLessThanOrEqual(2);
 		expect(levenshteinDistance("zai", "azi")).toBeLessThanOrEqual(2);
 
-		// Test cases that should be outside the threshold
 		expect(levenshteinDistance("claude-oauth", "xyz")).toBeGreaterThan(2);
 	});
 });

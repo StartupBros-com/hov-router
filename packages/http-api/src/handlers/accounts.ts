@@ -526,9 +526,6 @@ function extraUsageFields(
 	};
 }
 
-/**
- * Create an accounts list handler
- */
 export function createAccountsListHandler(
 	dbOps: DatabaseOperations,
 	config: Config,
@@ -846,7 +843,6 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "nanogpt" && usageData) {
-					// NanoGPT usage data - type guard to check it's NanoGPTUsageData
 					const isNanoGPTData =
 						"active" in usageData &&
 						"daily" in usageData &&
@@ -868,7 +864,6 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "zai" && usageData) {
-					// Zai usage data - type guard to check it's ZaiUsageData
 					const isZaiData =
 						"time_limit" in usageData || "tokens_limit" in usageData;
 					if (isZaiData) {
@@ -888,7 +883,6 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "kilo" && usageData) {
-					// Kilo usage data - type guard to check it's KiloUsageData
 					const isKiloData = "remainingUsd" in usageData;
 					if (isKiloData) {
 						try {
@@ -907,7 +901,6 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "alibaba-coding-plan" && usageData) {
-					// Alibaba Coding Plan usage data - type guard to check it's AlibabaCodingPlanUsageData
 					const isAlibabaData =
 						"five_hour" in usageData && "weekly" in usageData;
 					if (isAlibabaData) {
@@ -1148,9 +1141,6 @@ export function createAccountsListHandler(
 	};
 }
 
-/**
- * Create an account priority update handler
- */
 export function createAccountPriorityUpdateHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
@@ -1164,7 +1154,6 @@ export function createAccountPriorityUpdateHandler(dbOps: DatabaseOperations) {
 			}
 			const priority = validatePriority(body.priority, "priority");
 
-			// Check if account exists
 			const db = dbOps.getAdapter();
 			const account = await db.getMain<{ id: string }>(
 				"SELECT id FROM accounts WHERE id = ?",
@@ -1257,7 +1246,6 @@ export function createAccountAddHandler(
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1272,7 +1260,6 @@ export function createAccountAddHandler(
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate tokens
 			const accessToken = validateString(body.accessToken, "accessToken", {
 				required: true,
 				minLength: 1,
@@ -1289,13 +1276,11 @@ export function createAccountAddHandler(
 				);
 			}
 
-			// Validate provider
 			const provider =
 				validateString(body.provider, "provider", {
 					allowedValues: ["anthropic"] as const,
 				}) || "anthropic";
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -1408,7 +1393,6 @@ export function createAccountRemoveHandler(dbOps: DatabaseOperations) {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate confirmation string
 			const confirm = validateString(body.confirm, "confirm", {
 				required: true,
 			});
@@ -1485,9 +1469,6 @@ export function createAccountRemoveHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account pause handler
- */
 export function createAccountPauseHandler(dbOps: DatabaseOperations) {
 	return async (_req: Request, accountId: string): Promise<Response> => {
 		try {
@@ -1520,9 +1501,6 @@ export function createAccountPauseHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account resume handler
- */
 export function createAccountResumeHandler(dbOps: DatabaseOperations) {
 	return async (_req: Request, accountId: string): Promise<Response> => {
 		try {
@@ -1563,16 +1541,12 @@ export function createAccountResumeHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account rename handler
- */
 export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate new name
 			const newName = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1653,16 +1627,12 @@ export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create a z.ai account add handler
- */
 export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1677,7 +1647,6 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -1687,7 +1656,6 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -1695,7 +1663,6 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 					integer: true,
 				}) || 0;
 
-			// Validate custom endpoint
 			const customEndpoint = validateString(
 				body.customEndpoint || null,
 				"customEndpoint",
@@ -1768,7 +1735,6 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added z.ai account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -1838,16 +1804,12 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an OpenAI-compatible account add handler
- */
 export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1862,7 +1824,6 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -1895,7 +1856,6 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Endpoint URL is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -1964,7 +1924,6 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added OpenAI-compatible account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -2034,16 +1993,12 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create a Minimax account add handler
- */
 export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2058,7 +2013,6 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate project ID
 			const projectId = validateString(body.projectId, "projectId", {
 				required: true,
 				minLength: 1,
@@ -2069,7 +2023,6 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Project ID is required"));
 			}
 
-			// Validate region
 			const region = validateString(body.region, "region", {
 				required: true,
 				minLength: 1,
@@ -2080,7 +2033,6 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Region is required"));
 			}
 
-			// Validate priority
 			const priority = validatePriority(body.priority);
 
 			// Store project ID and region in custom_endpoint as JSON
@@ -2127,7 +2079,6 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Vertex AI account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -2195,7 +2146,6 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2210,7 +2160,6 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -2220,7 +2169,6 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -2267,7 +2215,6 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Minimax account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -2457,15 +2404,11 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create a NanoGPT account add handler
- */
 export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2478,7 +2421,6 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 			if (!name) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -2486,7 +2428,6 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 			if (!apiKey) {
 				return errorResponse(BadRequest("API key is required"));
 			}
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -2572,7 +2513,6 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 			log.info(
 				`Successfully added NanoGPT account: ${name} (Priority ${priority})`,
 			);
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -2640,9 +2580,6 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an Anthropic-compatible account add handler
- */
 export function createAnthropicCompatibleAccountAddHandler(
 	dbOps: DatabaseOperations,
 ) {
@@ -2651,7 +2588,6 @@ export function createAnthropicCompatibleAccountAddHandler(
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2666,7 +2602,6 @@ export function createAnthropicCompatibleAccountAddHandler(
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -2676,7 +2611,6 @@ export function createAnthropicCompatibleAccountAddHandler(
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -2754,7 +2688,6 @@ export function createAnthropicCompatibleAccountAddHandler(
 				`Successfully added Anthropic-compatible account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -2834,7 +2767,6 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2849,7 +2781,6 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -2859,7 +2790,6 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -2941,7 +2871,6 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Meta account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -3011,9 +2940,6 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an Ollama account add handler
- */
 export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
@@ -3326,16 +3252,12 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account auto-fallback toggle handler
- */
 export function createAccountAutoFallbackHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate enabled parameter
 			const enabled = validateNumber(body.enabled, "enabled", {
 				required: true,
 				allowedValues: [0, 1] as const,
@@ -3363,7 +3285,6 @@ export function createAccountAutoFallbackHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			// Update auto-fallback setting
 			await dbOps.setAutoFallbackEnabled(accountId, enabled === 1);
 
 			const action = enabled === 1 ? "enabled" : "disabled";
@@ -3444,9 +3365,6 @@ export function createAccountCodexCreditDrainHandler(
 	};
 }
 
-/**
- * Create an account auto-pause-on-overage toggle handler
- */
 export function createAccountAutoPauseOnOverageHandler(
 	dbOps: DatabaseOperations,
 	deps: {
@@ -3464,7 +3382,6 @@ export function createAccountAutoPauseOnOverageHandler(
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate enabled parameter
 			const enabled = validateNumber(body.enabled, "enabled", {
 				required: true,
 				allowedValues: [0, 1] as const,
@@ -3546,7 +3463,6 @@ export function createAccountPeakHoursPauseHandler(dbOps: DatabaseOperations) {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate enabled parameter
 			const enabled = validateNumber(body.enabled, "enabled", {
 				required: true,
 				allowedValues: [0, 1] as const,
@@ -3574,7 +3490,6 @@ export function createAccountPeakHoursPauseHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			// Update peak-hours-pause setting
 			await dbOps.setPeakHoursPauseEnabled(accountId, enabled === 1);
 
 			// Immediate resume when disabling — don't make users wait for scheduler
@@ -3603,9 +3518,6 @@ export function createAccountPeakHoursPauseHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account billing type handler
- */
 export function createAccountBillingTypeHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
@@ -3668,9 +3580,6 @@ export function createAccountBillingTypeHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account custom endpoint update handler
- */
 export function createAccountCustomEndpointUpdateHandler(
 	dbOps: DatabaseOperations,
 ) {
@@ -3679,7 +3588,6 @@ export function createAccountCustomEndpointUpdateHandler(
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate custom endpoint
 			const customEndpoint = validateString(
 				body.customEndpoint,
 				"customEndpoint",
@@ -3745,9 +3653,6 @@ export function createAccountCustomEndpointUpdateHandler(
 	};
 }
 
-/**
- * Create an account model mappings update handler
- */
 export function createAccountModelMappingsUpdateHandler(
 	dbOps: DatabaseOperations,
 ) {
@@ -3924,7 +3829,6 @@ export function createAccountReloadHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			// Clear refresh cache for this account
 			clearAccountRefreshCache(accountId);
 
 			// Clear usage cache for this account to prevent memory leaks
@@ -4019,16 +3923,12 @@ export function createAwsProfilesListHandler() {
 	};
 }
 
-/**
- * Create a Bedrock account add handler
- */
 export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -4043,7 +3943,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate profile
 			const profile = validateString(body.profile, "profile", {
 				required: true,
 				minLength: 1,
@@ -4054,7 +3953,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("AWS profile is required"));
 			}
 
-			// Validate region
 			const region = validateString(body.region, "region", {
 				required: true,
 				minLength: 1,
@@ -4065,7 +3963,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Region is required"));
 			}
 
-			// Validate priority
 			const priority = validatePriority(body.priority);
 
 			// Validate cross_region_mode
@@ -4098,7 +3995,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				modelMappings = JSON.stringify({ custom: customModel });
 			}
 
-			// Check if AWS profile exists
 			if (!checkAwsProfileExists(profile)) {
 				return errorResponse(
 					BadRequest(
@@ -4150,7 +4046,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Bedrock account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
 			const account = await db.getMain<{
 				id: string;
 				name: string;
@@ -4208,16 +4103,12 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create a Kilo Gateway account add handler
- */
 export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -4232,7 +4123,6 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -4242,7 +4132,6 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -4369,9 +4258,6 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an Alibaba Coding Plan account add handler
- */
 export function createAlibabaCodingPlanAccountAddHandler(
 	dbOps: DatabaseOperations,
 ) {
@@ -4527,16 +4413,12 @@ export function createAlibabaCodingPlanAccountAddHandler(
 	};
 }
 
-/**
- * Create an OpenRouter account add handler
- */
 export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -4551,7 +4433,6 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -4561,7 +4442,6 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,

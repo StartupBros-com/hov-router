@@ -436,7 +436,6 @@ interface Logger {
 	debug(message: string, data?: unknown): void;
 }
 
-// Interface for NanoGPT API response
 interface NanoGPTModelPricing {
 	prompt: number; // input cost per million tokens
 	completion: number; // output cost per million tokens
@@ -460,10 +459,8 @@ const MODELS_DEV_FETCH_TIMEOUT_MS = 10_000;
 /** Quiet time after a catalogue load or first-sight attempt before another. */
 const FIRST_SIGHT_REFRESH_FLOOR_MS = 5 * 60 * 1000;
 
-// Cache constants for NanoGPT pricing
-export const NANOGPT_CACHE_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
+export const NANOGPT_CACHE_DURATION_MS = 24 * 60 * 60 * 1000;
 
-// In-memory cache for nanogpt pricing
 let nanogptPricingCache: ApiResponse | null = null;
 let nanogptPricingLastFetch = 0;
 // Promise to prevent multiple concurrent fetches
@@ -617,14 +614,12 @@ class PriceCatalogue {
 		// before any reseller duplicate.
 		const preferredProviders = ["zai", "anthropic", "openai"];
 
-		// First, add preferred providers from remote data
 		for (const providerName of preferredProviders) {
 			if (remote[providerName]) {
 				merged[providerName] = remote[providerName];
 			}
 		}
 
-		// Then add remaining providers from remote data, filtering out problematic ones
 		for (const [providerName, providerData] of Object.entries(remote)) {
 			if (
 				!merged[providerName] &&
@@ -634,7 +629,6 @@ class PriceCatalogue {
 			}
 		}
 
-		// For each provider in bundled pricing, ensure it exists in merged data
 		for (const [providerName, providerData] of Object.entries(bundled)) {
 			if (!merged[providerName]) {
 				this.logger?.warn(
@@ -642,12 +636,10 @@ class PriceCatalogue {
 				);
 				merged[providerName] = providerData;
 			} else if (providerData.models) {
-				// Merge models from bundled into remote data
 				if (!merged[providerName].models) {
 					merged[providerName].models = {};
 				}
 
-				// Add any missing models from bundled data
 				let addedModels = 0;
 				for (const [modelId, modelData] of Object.entries(
 					providerData.models,
@@ -669,9 +661,6 @@ class PriceCatalogue {
 		return merged;
 	}
 
-	/**
-	 * Merge nanogpt pricing data into the main pricing data
-	 */
 	private mergeNanoGPTPricing(
 		data: ApiResponse | null,
 		nanogptPricing: ApiResponse | null,
@@ -679,7 +668,6 @@ class PriceCatalogue {
 		if (!nanogptPricing?.nanogpt?.models) {
 			// Return a deep copy to avoid potential mutation of original data
 			if (!data) {
-				// If data is null, return the bundled pricing as fallback
 				return structuredClone
 					? structuredClone(BUNDLED_PRICING)
 					: JSON.parse(JSON.stringify(BUNDLED_PRICING));
@@ -826,7 +814,6 @@ class PriceCatalogue {
 	}
 
 	async getPricing(): Promise<ApiResponse> {
-		// Return cached data if available
 		if (
 			this.priceData &&
 			Date.now() - this.lastFetch < this.getCacheDurationMs()
@@ -839,7 +826,6 @@ class PriceCatalogue {
 		let data = await this.fetchRemote();
 		let source: PricingCatalogLoadSource = "remote";
 
-		// If remote fetch failed (offline or error), fall back to disk cache
 		if (!data) {
 			data = await this.loadFromCache();
 			source = "disk";
@@ -861,7 +847,6 @@ class PriceCatalogue {
 	): Promise<ApiResponse> {
 		let data: ApiResponse;
 		if (loaded) {
-			// Merge loaded data with bundled pricing to ensure we have all models
 			data = this.mergePricingData(loaded, BUNDLED_PRICING);
 		} else {
 			// Fall back to bundled pricing - create a deep copy to avoid mutation
@@ -870,7 +855,6 @@ class PriceCatalogue {
 				: JSON.parse(JSON.stringify(BUNDLED_PRICING));
 		}
 
-		// Merge nanogpt pricing once
 		const nanogptPricing = await getCachedNanoGPTPricing(this.logger || null);
 		const finalData = this.mergeNanoGPTPricing(data, nanogptPricing);
 
@@ -1018,7 +1002,6 @@ export async function fetchNanoGPTPricingData(
 		}
 		const data: NanoGPTApiResponse = await response.json();
 
-		// Convert NanoGPT pricing format to our internal format
 		const nanogptModels: Record<string, ModelDef> = {};
 
 		for (const model of data.data) {
@@ -1044,7 +1027,6 @@ export async function fetchNanoGPTPricingData(
 		);
 		return nanogptPricing;
 	} catch (error) {
-		// Check if the error was due to timeout
 		if ((error as Error).name === "AbortError") {
 			logger?.warn("NanoGPT pricing fetch timed out after 10 seconds");
 		} else {
@@ -1062,9 +1044,8 @@ export async function fetchNanoGPTPricingData(
 export async function getCachedNanoGPTPricing(
 	logger: Logger | null = null,
 ): Promise<ApiResponse | null> {
-	const cacheDurationMs = NANOGPT_CACHE_DURATION_MS; // 24 hours in milliseconds
+	const cacheDurationMs = NANOGPT_CACHE_DURATION_MS;
 
-	// Check if we have cached data and it's still fresh
 	if (
 		nanogptPricingCache &&
 		Date.now() - nanogptPricingLastFetch < cacheDurationMs
@@ -1073,7 +1054,6 @@ export async function getCachedNanoGPTPricing(
 		return nanogptPricingCache;
 	}
 
-	// If there's already a fetch in progress, return the same promise
 	if (nanogptPricingFetchPromise) {
 		logger?.debug("Waiting for ongoing NanoGPT pricing fetch to complete");
 		return nanogptPricingFetchPromise;
@@ -1088,7 +1068,6 @@ export async function getCachedNanoGPTPricing(
 				nanogptPricingLastFetch = Date.now();
 				logger?.debug("Successfully updated NanoGPT pricing cache");
 			} else if (nanogptPricingCache) {
-				// If fetch failed but we have cached data, use the old cached data
 				logger?.warn(
 					"Failed to fetch fresh NanoGPT pricing data, using stale cache",
 				);
@@ -1108,7 +1087,6 @@ export async function getCachedNanoGPTPricing(
 	return fetchPromise;
 }
 
-// Variable to store the refresh interval timer
 let nanogptRefreshInterval: NodeJS.Timeout | null = null;
 
 /**
@@ -1119,19 +1097,16 @@ export async function initializeNanoGPTPricingRefresh(
 	logger: Logger | null = null,
 ): Promise<void> {
 	if (nanogptRefreshInterval) {
-		// Already initialized
 		return;
 	}
 
 	logger?.debug("Initializing NanoGPT pricing refresh mechanism");
 
-	// Fetch initial pricing data
 	await getCachedNanoGPTPricing(logger);
 
 	// Schedule the refresh to happen just before cache expires to avoid stale data windows
 	// We'll use a timeout that recalculates the delay each time based on the actual cache last fetch time
 	const scheduleNextRefresh = () => {
-		// Calculate how long until the cache expires
 		const timeUntilExpiration =
 			nanogptPricingLastFetch + NANOGPT_CACHE_DURATION_MS - Date.now();
 
@@ -1140,12 +1115,10 @@ export async function initializeNanoGPTPricingRefresh(
 		nanogptRefreshInterval = setTimeout(async () => {
 			logger?.debug("Running scheduled NanoGPT pricing refresh");
 			await getCachedNanoGPTPricing(logger);
-			// Schedule the next refresh after this one completes
 			scheduleNextRefresh();
 		}, delay);
 	};
 
-	// Schedule the first refresh
 	scheduleNextRefresh();
 
 	logger?.debug(
@@ -1153,12 +1126,8 @@ export async function initializeNanoGPTPricingRefresh(
 	);
 }
 
-/**
- * Stop the nanogpt pricing refresh mechanism
- */
 export function stopNanoGPTPricingRefresh(): void {
 	if (nanogptRefreshInterval) {
-		// Clear the setTimeout that's used for refresh scheduling
 		clearTimeout(nanogptRefreshInterval);
 		nanogptRefreshInterval = null;
 	}
@@ -1203,9 +1172,6 @@ export async function initializeNanoGPTPricingIfAccountsExist(
 	}
 }
 
-/**
- * Set the logger for pricing warnings
- */
 export function setPricingLogger(logger: Logger): void {
 	PriceCatalogue.get().setLogger(logger);
 }
@@ -1347,7 +1313,6 @@ async function findModel(modelId: string): Promise<ModelDef | null> {
 	const catalogue = PriceCatalogue.get();
 	const pricing = await catalogue.getPricing();
 
-	// Search all providers for the model
 	for (const provider of Object.values(pricing)) {
 		if (provider.models?.[modelId]) {
 			return provider.models[modelId];
@@ -1452,7 +1417,6 @@ async function getCostRate(
 		throw new Error(`Model ${modelId} has no ${kind} cost`);
 	}
 
-	// Convert from per-million to per-token
 	return costPerMillion / 1_000_000;
 }
 

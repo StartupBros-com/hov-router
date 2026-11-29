@@ -256,7 +256,6 @@ describe("SseFrameBuffer resource policies", () => {
 		const capBytes = 40;
 		const buf = makeBuffer({ maxFrameBytes: 1024, maxBufferBytes: capBytes });
 
-		// Fill the tail to exactly the cap with single-byte ASCII characters.
 		const filled = buf.push(encoder.encode("x".repeat(capBytes)));
 		expect(filled).toEqual([]);
 

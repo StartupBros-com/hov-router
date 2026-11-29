@@ -14,10 +14,8 @@ export async function analyzePerformance(
 
 	console.log("\n=== Database Performance Analysis ===\n");
 
-	// Basic index usage analysis
 	analyzeIndexUsage(db);
 
-	// Show detailed query performance for common patterns
 	console.log("\n=== Query Performance Metrics ===\n");
 
 	const performanceQueries = [
@@ -68,10 +66,8 @@ export async function analyzePerformance(
 		}
 	}
 
-	// Check if statistics need updating
 	console.log("=== Index Optimization Status ===\n");
 
-	// Get last ANALYZE time
 	const lastAnalyze = db
 		.prepare(`
 		SELECT * FROM sqlite_stat1 LIMIT 1
@@ -86,7 +82,6 @@ export async function analyzePerformance(
 		console.log("Index statistics are available");
 	}
 
-	// Show index coverage
 	const indexedColumns = db
 		.prepare(`
 		SELECT

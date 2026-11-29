@@ -183,13 +183,11 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 			);
 			await registry.registerWorkspace(tmpDir);
 
-			// Sanity: the agent was actually loaded.
 			const agents = await registry.getAgents();
 			const loaded = agents.find((a) => a.id.endsWith(":agent-empty-body"));
 			expect(loaded).toBeDefined();
 			expect(loaded?.systemPrompt).toBe("");
 
-			// It must not match any prompt, including an empty one.
 			expect(await registry.findAgentByPrompt("")).toBeUndefined();
 			expect(
 				await registry.findAgentByPrompt("Some arbitrary system prompt text"),

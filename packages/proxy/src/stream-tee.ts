@@ -68,7 +68,6 @@ export function teeStream(
 					}
 				}
 
-				// Notify chunk handler
 				runCollectorCallback(() => onChunk?.(value));
 			} catch (error) {
 				if (terminalState !== "active") return;

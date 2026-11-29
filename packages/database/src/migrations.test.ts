@@ -878,7 +878,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 	let db: Database;
 
 	beforeEach(() => {
-		// Create an in-memory database for testing
 		db = new Database(":memory:");
 	});
 
@@ -901,7 +900,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 			.all() as Array<{ name: string }>;
 		const columnNames = accountsColumns.map((col) => col.name);
 
-		// Verify that essential columns still exist after migration
 		expect(columnNames).toContain("id");
 		expect(columnNames).toContain("name");
 		expect(columnNames).toContain("provider");
@@ -930,7 +928,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert test data with tier
 		db.prepare(`
       INSERT INTO accounts (id, name, provider, refresh_token, created_at, account_tier)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -939,7 +936,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		// Run migrations (should remove the tier column)
 		runMigrations(db);
 
-		// Check that the tier column was removed
 		const accountsColumns = db
 			.prepare("PRAGMA table_info(accounts)")
 			.all() as Array<{ name: string }>;
@@ -973,7 +969,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert test data with tier
 		db.prepare(`
       INSERT INTO oauth_sessions (id, account_name, verifier, mode, created_at, expires_at, tier)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -990,7 +985,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		// Run migrations (should remove the tier column)
 		runMigrations(db);
 
-		// Check that the tier column was removed
 		const oauthColumns = db
 			.prepare("PRAGMA table_info(oauth_sessions)")
 			.all() as Array<{ name: string }>;
@@ -1050,7 +1044,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert multiple test records
 		const stmt = db.prepare(`
       INSERT INTO accounts (id, name, provider, refresh_token, created_at, last_used, priority, account_tier)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1060,7 +1053,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		stmt.run("id2", "account2", "anthropic", "", 1001, 2001, 10, "pro");
 		stmt.run("id3", "account3", "zai", "", 1002, 2002, 20, "enterprise");
 
-		// Run migrations
 		runMigrations(db);
 
 		// Verify all accounts are preserved with correct data
@@ -1220,7 +1212,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 
 	describe("API Key Storage Migration", () => {
 		it("should migrate API keys from refresh_token to api_key field for API-key providers", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data with API keys stored in refresh_token field (old pattern)
@@ -1263,7 +1254,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				40,
 			);
 
-			// Debug: Check initial state
 			const initialZaiAccount = db
 				.prepare(
 					"SELECT id, name, provider, api_key, refresh_token FROM accounts WHERE id = ?",
@@ -1277,10 +1267,8 @@ describe("Database Migrations - Tier Column Removal", () => {
 			};
 			console.log("Initial zai account:", initialZaiAccount);
 
-			// Run migrations
 			runMigrations(db);
 
-			// Debug: Check final state
 			const finalZaiAccount = db
 				.prepare(
 					"SELECT id, name, provider, api_key, refresh_token FROM accounts WHERE id = ?",
@@ -1347,7 +1335,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should clean up duplicate API key storage", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data with duplicate API key storage
@@ -1365,7 +1352,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that duplicates were cleaned up
@@ -1388,7 +1374,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should detect and migrate console accounts with enhanced logic", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data for console account detection
@@ -1406,7 +1391,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that console account was detected and migrated
@@ -1429,7 +1413,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should not migrate OAuth accounts that match console detection patterns", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			const futureTime = Date.now() + 24 * 60 * 60 * 1000; // 24 hours from now
@@ -1449,7 +1432,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that OAuth account was NOT migrated (should keep refresh_token)
@@ -1472,7 +1454,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should handle expired OAuth tokens correctly", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			const now = Date.now();
@@ -1493,7 +1474,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that expired OAuth account was migrated to console
@@ -1516,7 +1496,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should not affect OAuth accounts with valid characteristics", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert valid OAuth account
@@ -1534,7 +1513,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that valid OAuth account was NOT migrated
@@ -1557,7 +1535,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should preserve OAuth accounts with claude-oauth provider", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert valid OAuth account with claude-oauth provider
@@ -1575,7 +1552,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that claude-oauth account was NOT migrated

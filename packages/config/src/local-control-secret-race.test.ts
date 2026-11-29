@@ -80,8 +80,6 @@ describe("Config#getLocalControlSecret race condition (#379)", () => {
 		// path, no disk re-read needed).
 		expect(config.getLocalControlSecret()).toBe(secret);
 
-		// A brand-new Config instance pointed at the same file also resolves
-		// to the same persisted value.
 		const reloaded = new Config(configPath);
 		expect(reloaded.getLocalControlSecret()).toBe(secret);
 	});

@@ -152,7 +152,6 @@ export abstract class BaseAnthropicCompatibleProvider extends BaseProvider {
 			}
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		// Remove compression headers to avoid decompression issues

@@ -132,7 +132,6 @@ export function formatPredictionAnnotation(
 	if (prediction.state === "stable") {
 		return `${window}: stable — no exhaustion predicted${atReset}`;
 	}
-	// Only "rising" remains.
 	if (prediction.lowConfidence) {
 		return `${window}: rising — low confidence (need >5 min of data)`;
 	}

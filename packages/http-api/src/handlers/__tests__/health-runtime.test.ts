@@ -1156,7 +1156,6 @@ describe("cache isolation between detail and non-detail", () => {
 
 		const handler = createHealthHandler(db, config);
 
-		// First request without detail
 		const normalResp = await handler(new URL("http://localhost/health"));
 		const normalBody = (await normalResp.json()) as Record<string, unknown>;
 		expect(normalBody).not.toHaveProperty("accounts_detail");

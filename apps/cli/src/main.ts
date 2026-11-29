@@ -287,9 +287,6 @@ interface ParsedArgs {
 // its process.exit() severs active streams mid-response.
 let serverOwnsShutdown = false;
 
-/**
- * Helper function to start server with unified environment variable handling
- */
 async function startServerWithConfig(args: ParsedArgs, config: Config) {
 	const { default: startServer, exitOnFailedStart } = await import(
 		"@hov-router/server"
@@ -302,7 +299,6 @@ async function startServerWithConfig(args: ParsedArgs, config: Config) {
 	const sslKeyPath = args.sslKey || process.env.SSL_KEY_PATH;
 	const sslCertPath = args.sslCert || process.env.SSL_CERT_PATH;
 
-	// Update URL display based on whether SSL is enabled
 	const protocol = sslKeyPath && sslCertPath ? "https" : "http";
 	console.log(`Server will be available at ${protocol}://localhost:${port}`);
 	console.log(
@@ -320,9 +316,6 @@ async function startServerWithConfig(args: ParsedArgs, config: Config) {
 	}).catch(exitOnFailedStart);
 }
 
-/**
- * Helper function to exit gracefully with proper cleanup
- */
 async function exitGracefully(code: 0 | 1 | 2 = 0): Promise<never> {
 	try {
 		await shutdown();
@@ -339,9 +332,6 @@ function fastExit(code: 0 | 1 | 2 = 0): never {
 	process.exit(code);
 }
 
-/**
- * Helper function to suggest similar mode values for common typos
- */
 function getModeSuggestions(
 	input: string,
 	validModes: readonly string[],
@@ -349,20 +339,17 @@ function getModeSuggestions(
 	const suggestions: string[] = [];
 
 	for (const mode of validModes) {
-		// Check for exact case-insensitive match
 		if (mode.toLowerCase() === input.toLowerCase()) {
-			continue; // Skip if it's the same (case-insensitive)
+			continue;
 		}
 
-		// Check for simple typos using edit distance
 		const distance = levenshteinDistance(input, mode);
 		if (distance <= 2) {
-			// Allow up to 2 character differences
 			suggestions.push(mode);
 		}
 	}
 
-	return suggestions.slice(0, 3); // Return up to 3 suggestions
+	return suggestions.slice(0, 3);
 }
 
 /**
@@ -1944,7 +1931,6 @@ async function main() {
 }
 
 export function startCli() {
-	// Run main and handle errors
 	main().catch(async (error) => {
 		console.error("Error:", error.message);
 		await exitGracefully(1);

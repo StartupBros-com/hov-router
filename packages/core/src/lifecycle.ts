@@ -22,7 +22,6 @@ class LifecycleManager {
 		this.isShuttingDown = true;
 		const errors: Error[] = [];
 
-		// Dispose in reverse order of registration
 		const disposableArray = Array.from(this.disposables).reverse();
 
 		for (const disposable of disposableArray) {
@@ -46,7 +45,6 @@ class LifecycleManager {
 	}
 }
 
-// Global lifecycle manager instance
 const lifecycleManager = new LifecycleManager();
 
 export function registerDisposable(disposable: Disposable): void {

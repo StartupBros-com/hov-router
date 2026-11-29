@@ -67,7 +67,6 @@ function parseErrorsHours(url: URL): number {
 	return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 8760) : 24;
 }
 
-/** Create a stats handler. */
 export function createStatsHandler(dbOps: DatabaseOperations) {
 	return async (url: URL): Promise<Response> => {
 		// Parse optional ?since=<days> query parameter (default: 30, max: 365).
@@ -103,7 +102,6 @@ export function createRecentErrorsHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/** Create a stats reset handler. */
 export function createStatsResetHandler(dbOps: DatabaseOperations) {
 	return async (): Promise<Response> => {
 		await dbOps.resetStatistics();

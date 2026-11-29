@@ -635,7 +635,6 @@ export function bootstrapMinimaxUsagePolling(
 // Helper function to resolve dashboard assets with fallback
 function resolveDashboardAsset(assetPath: string): string | null {
 	try {
-		// Try resolving as a package first
 		return Bun.resolveSync(
 			`@hov-router/dashboard-web/dist${assetPath}`,
 			dirname(import.meta.path),
@@ -653,13 +652,11 @@ function resolveDashboardAsset(assetPath: string): string | null {
 	}
 }
 
-// Helper function to serve dashboard files with proper headers
 function serveDashboardFile(
 	assetPath: string,
 	contentType?: string,
 	cacheControl?: string,
 ): Response {
-	// Security headers for dashboard files
 	const securityHeaders: Record<string, string> = {
 		"X-Content-Type-Options": "nosniff",
 		"X-Frame-Options": "DENY",
@@ -667,7 +664,6 @@ function serveDashboardFile(
 		"Referrer-Policy": "strict-origin-when-cross-origin",
 	};
 
-	// Add Content Security Policy for HTML files
 	const isHtml = assetPath.endsWith(".html") || contentType === "text/html";
 	if (isHtml) {
 		// Strict CSP for React apps: only bundled scripts and styles from same origin
@@ -3752,7 +3748,6 @@ process.on("SIGTERM", () => {
 	handleGracefulShutdown("SIGTERM");
 });
 
-// Run server if this is the main entry point
 if (import.meta.main) {
 	refuseRetiredNames();
 	// Parse command line arguments

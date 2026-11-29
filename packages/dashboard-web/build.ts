@@ -43,7 +43,6 @@ const result = await Bun.build({
 	},
 });
 
-// Generate manifest.json with asset mappings
 const manifest: Record<string, string> = {};
 for (const output of result.outputs) {
 	const relativePath = path.relative(outdir, output.path);
@@ -65,7 +64,6 @@ result.outputs.forEach((output) => {
 	console.log(`   - ${path.relative(process.cwd(), output.path)}`);
 });
 
-// Generate embedded assets TypeScript file
 console.log(`\n📦 Generating embedded assets...`);
 const { embedAssets } = await import("./embed.ts");
 const embeddedCode = await embedAssets();
