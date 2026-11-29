@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
+import { renameExdev } from "./fixtures/rename-exdev";
 
 // Rehearses scripts/hov-router-cutover.sh on a disposable host shaped like a
 // 7.x one: the old unit with quoted, multi-assignment and single-quoted
@@ -69,6 +70,10 @@ set -u
 [[ "\${1:-}" == "-n" ]] && shift
 printf '%s\\n' "$*" >>"$STUB_STATE/sudo.log"
 if [[ -n "\${STUB_FAIL_WORKER_PREFLIGHT:-}" && "$1" == true && "\${HOV_ROUTER_CUTOVER_LOCK_INHERITED:-}" == 1 ]]; then exit 1; fi
+if [[ -n "\${STUB_UNSUPPORTED_ROOT_MV:-}" && "$1" == mv && " $* " == *" --no-copy "* ]]; then
+ echo "root mv: unrecognized option '--no-copy'" >&2
+ exit 1
+fi
 if [[ -n "\${STUB_FAIL_SUDO:-}" && "$*" == *"$STUB_FAIL_SUDO"* ]]; then
 	echo "stub sudo: injected failure" >&2
 	exit 1
@@ -407,6 +412,100 @@ function log(host: Host, name: string): string[] {
 	return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n") : [];
 }
 
+describe("rename-only storage moves", () => {
+	for (const scope of ["user", "root"] as const) {
+		for (const mode of ["check", "apply", "revert"] as const) {
+			test(`${mode} refuses an unsupported ${scope} mv before stopping a service`, () => {
+				const host = createHost();
+				if (mode === "revert") expect(run(host, ["--apply", "--foreground", "--no-prebuild"]).exitCode).toBe(0);
+				const before = tree(host);
+				const beforeUnits = units(host);
+				const stops = log(host, "systemctl.log").filter(line => line.startsWith("stop "));
+				if (scope === "user") {
+					const realMv = Bun.which("mv");
+					expect(realMv).not.toBeNull();
+					write(join(host.root, "stubs/mv"), `#!/usr/bin/env bash\nfor arg in "$@"; do\n if [[ "$arg" == --no-copy ]]; then echo "mv: unrecognized option '--no-copy'" >&2; exit 1; fi\ndone\nexec ${shellQuote(realMv!)} "$@"\n`, 0o755);
+				}
+				const check = run(host, mode === "apply" ? ["--apply", "--foreground", "--no-prebuild"] : [`--${mode}`], scope === "root" ? { STUB_UNSUPPORTED_ROOT_MV: "1" } : {});
+				expect(check.exitCode).toBe(1);
+				expect(check.stderr + check.stdout).toContain("--no-copy");
+				expect(tree(host)).toEqual(before);
+				expect(units(host)).toEqual(beforeUnits);
+				expect(log(host, "systemctl.log").filter(line => line.startsWith("stop "))).toEqual(stops);
+				if (mode === "apply") expect(result(host)).toStartWith("failed: preflight");
+				if (mode === "revert") expect(result(host)).toStartWith("revert-failed:");
+			});
+		}
+	}
+
+	for (const path of ["config", "environment", "workspace", "db", "db-wal", "json", "handoff", "env-backup", "env-rewrite"] as const) {
+		test(`apply refuses synthetic EXDEV for ${path} without copying storage`, () => {
+			const host = createHost();
+			const before = tree(host);
+			const source = path === "config" ? join(host.home, ".config/better-ccflare")
+				: path === "environment" ? join(host.etc, "better-ccflare")
+				: path === "workspace" ? join(host.home, ".better-ccflare")
+				: path === "env-backup" ? join(host.etc, "hov-router/secrets.env.cutover-backup-tmp")
+				: path === "env-rewrite" ? join(host.etc, "hov-router/secrets.env.cutover-tmp")
+				: join(host.home, ".config/hov-router", path === "handoff" ? "handoff" : `better-ccflare.${path}`);
+			const fault = renameExdev(host.root, source);
+			const apply = run(host, ["--apply", "--foreground", "--no-prebuild"], fault);
+			expect(apply.exitCode).not.toBe(0);
+			expect(readFileSync(fault.TEST_RENAME_EXDEV_LOG!, "utf8")).toContain("EXDEV");
+			const step = path.startsWith("env-") ? `renaming the keys in ${host.etc}/hov-router` : "moving the storage";
+			expect(result(host)).toStartWith(`reverted: the cutover failed while ${step}`);
+			expect(tree(host)).toEqual(before);
+			expect(existsSync(join(host.home, ".config/hov-router"))).toBe(false);
+			expect(existsSync(join(host.etc, "hov-router"))).toBe(false);
+			expect(existsSync(join(host.home, ".hov-router"))).toBe(false);
+			expect(units(host).oldActive).toBe(true);
+			expect(log(host, "deploy.log")).toEqual([]);
+		});
+	}
+
+	for (const path of ["config", "environment", "workspace", "db", "db-wal", "json", "handoff", "saved-handoff", "recreated-config", "environment-backup"] as const) {
+		test(`revert refuses synthetic EXDEV for ${path} and keeps the old unit stopped`, () => {
+			const host = createHost();
+			const applied = run(host, ["--apply", "--foreground", "--no-prebuild"]);
+			expect(applied.stderr).toBe("");
+			expect(applied.exitCode).toBe(0);
+			const config = join(host.home, ".config/hov-router");
+			const oldConfig = join(host.home, ".config/better-ccflare");
+			if (path === "recreated-config") write(join(oldConfig, "stray.txt"), "preserve recreated data\n");
+			const source = path === "config" ? config
+				: path === "environment" ? join(host.etc, "hov-router")
+				: path === "workspace" ? join(host.home, ".hov-router")
+				: path === "recreated-config" ? oldConfig
+				: path === "environment-backup" ? join(host.etc, "hov-router/secrets.env.pre-8.0.0")
+				: join(config, path === "handoff" ? "handoff" : path === "saved-handoff" ? "handoff.pre-8.0.0" : `hov-router.${path}`);
+			const inode = lstatSync(source).ino;
+			const fileBytes = lstatSync(source).isFile() ? readFileSync(source) : null;
+			const currentEnv = readFileSync(join(host.etc, "hov-router/secrets.env"));
+			const fault = renameExdev(host.root, source);
+			const revert = run(host, ["--revert"], fault);
+			expect(revert.exitCode).toBe(1);
+			expect(readFileSync(fault.TEST_RENAME_EXDEV_LOG!, "utf8")).toContain("EXDEV");
+			expect(result(host)).toStartWith("revert-failed:");
+			expect(lstatSync(source).ino).toBe(inode);
+			if (fileBytes) expect(readFileSync(source)).toEqual(fileBytes);
+			const destination = path === "config" ? oldConfig
+				: path === "environment" ? join(host.etc, "better-ccflare")
+				: path === "workspace" ? join(host.home, ".better-ccflare")
+				: path === "saved-handoff" ? join(config, "handoff")
+				: path === "handoff" || path === "recreated-config" || path === "environment-backup" ? null : join(config, `better-ccflare.${path}`);
+			if (destination) expect(existsSync(destination)).toBe(false);
+			if (path === "environment-backup") expect(readFileSync(join(host.etc, "hov-router/secrets.env"))).toEqual(currentEnv);
+			if (path === "handoff") expect(readdirSync(config).filter(name => name.startsWith("handoff.8.0.0-reverted-"))).toEqual([]);
+			if (path === "recreated-config") {
+				expect(readFileSync(join(oldConfig, "stray.txt"), "utf8")).toBe("preserve recreated data\n");
+				expect(readdirSync(join(host.home, ".config")).filter(name => name.includes(".recreated-"))).toEqual([]);
+			}
+			expect(log(host, "systemctl.log")).not.toContain("start ccflare-stack.service");
+			expect(units(host).oldActive).toBe(false);
+		});
+	}
+});
+
 test("concurrent apply cannot rotate a building worker's state", async () => {
 	const host = createHost();
 	expect(run(host, ["--apply"], { STUB_PAUSE_BUILD: "1" }).exitCode).toBe(0);
@@ -556,7 +655,7 @@ describe("cutover --check", () => {
 		expect(tree(host)).toEqual(before);
 		expect(existsSync(host.state)).toBe(false);
 		expect(log(host, "systemctl.log").filter((line) => !/^(show|is-active) /.test(line))).toEqual([]);
-		expect(log(host, "sudo.log").filter((line) => !/^(true|cat |grep )/.test(line))).toEqual([]);
+		expect(log(host, "sudo.log").filter((line) => !/^(true|cat |grep |mv --no-copy --version$)/.test(line))).toEqual([]);
 	});
 
 	test("refuses a line that would still name ccflare, naming the file, line and directive only", () => {
