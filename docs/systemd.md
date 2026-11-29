@@ -163,11 +163,11 @@ exec bun run hov-router --smol --serve
 
 ### Memory
 
-Limits and protection do different jobs. A limit (`MemoryMax`, `MemoryHigh`) bounds the router. Protection (`MemoryLow`) keeps the kernel from reclaiming the router's memory while something else on the host fills RAM. The live managed `hov-router.service` deployment sets no limit; since 2026-11-09 it sets protection, as described below.
+Limits and protection do different jobs. A limit (`MemoryMax`, `MemoryHigh`) bounds the router. Protection (`MemoryLow`) keeps the kernel from reclaiming the router's memory while something else on the host fills RAM. The live managed `hov-router.service` deployment sets no limit; since 2026-11-09 it sets protection, as described below: `MemoryLow=3G` on the service and `4G` on `system.slice`, carried across the 8.0.0 host move.
 
 #### Limits
 
-Measure before you set one. systemd logs a unit's peak when it stops (`journalctl -u hov-router | grep 'memory peak'`), and `memory.peak` in the unit's cgroup holds the peak since it started. Both include page cache. The managed deployment's unit peaked between 2.2 and 4.7 GB a run from 2026-11-04 to 2026-11-09, so no fixed number fits every deployment:
+Measure before you set one. systemd logs a unit's peak when it stops (`journalctl -u hov-router | grep 'memory peak'`), and `memory.peak` in the unit's cgroup holds the peak since it started. Both include page cache. The managed deployment's unit peaked between 2.2 and 4.87 GB a run from 2026-11-04 to 2026-11-29 (4.87 GB on the old unit, 4.67 GB on the new), so no fixed number fits every deployment:
 
 ```ini
 MemoryMax=<peak plus headroom>   # hard limit: the OOM killer ends the process above it
@@ -188,6 +188,8 @@ sudo systemctl set-property hov-router.service MemoryLow=3G
 Both are needed because the kernel caps a cgroup's protection at what its ancestors allow ([cgroup v2, `memory.low`](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)), and `system.slice` has none by default. On its own, the service's `MemoryLow` protects nothing. Set the service's value to about its working set under normal load. Set the slice's value to at least the sum of the `MemoryLow` values of the services in it. Unless cgroup2 is mounted with `memory_recursiveprot` (check `/proc/mounts`), a service in the slice without its own `MemoryLow` gets none of the slice's protection.
 
 `set-property` applies at once, with no restart, and writes a drop-in under `/etc/systemd/system.control/` that persists across reboots. To confirm it took, read `memory.low` in `/sys/fs/cgroup/system.slice/` and in the service's directory under it. The `low` line in the service's `memory.events` counts reclaims that reached protected memory anyway. A rising count means the protection was overrun, and the value is too small or the host has run out of unprotected memory.
+
+Production data from 2026-11-26 to 11-29 showed stalls continuing while the protection was never overrun: `low`, `high`, `max` and `oom` stayed at 0 in the unit's `memory.events`. The stalls are host-wide disk stalls during memory pressure, not reclaim of the router's memory. Treat `MemoryLow` as insurance against reclaim, not as a stall fix.
 
 The trade-off is deliberate. Under pressure, the other workloads are swapped or OOM-killed sooner. Protection does not bound them, and it cannot help when the whole host stalls on swap I/O. On a host shared with coding agents, builds or batch jobs, bound those too and run an OOM daemon such as earlyoom or systemd-oomd.
 

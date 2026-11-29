@@ -255,7 +255,7 @@ Key migrations include:
 #### BunSqlAdapter
 Thin wrapper around `bun:sqlite` that provides an async interface:
 - `queryOffThread<R>(sql, params, lane)` and `getOffThread<R>(sql, params, lane)`: SELECT on a reader thread, returning every row or one row (or `null`). `lane` is `"interactive"` for a read a page or request waits on and `"bulk"` for scans and background work. There is no default.
-- `queryMain<R>(sql, params)` and `getMain<R>(sql, params)`: SELECT on the main connection, whose thread also relays every live stream. `packages/database/src/__tests__/main-thread-reads.test.ts` fails on a call that `main-thread-reads.json` does not list (#1042).
+- `queryMain<R>(sql, params)` and `getMain<R>(sql, params)`: SELECT on the main connection, whose thread also relays every live stream. The reads left here are small lookups kept on the main connection on purpose; moving them off the thread was evaluated and declined (#1042). Aggregates and scans use `queryOffThread` with a lane.
 - `run(sql, params)`: INSERT/UPDATE/DELETE with no return value
 - `runWithChanges(sql, params)`: INSERT/UPDATE/DELETE returning the affected-row count
 - `runReturningOne<R>(sql, params)`: one DML statement with a `RETURNING` clause
