@@ -86,3 +86,19 @@ export function createTailscaleDashboardVerifier(
 		}
 	};
 }
+
+/**
+ * The HTTPS origin the guard serves the dashboard on over Tailscale, or null.
+ * The guard owns these settings and refuses to start on a partial set; this
+ * repeats its origin check, so a value the guard would refuse reads as unset.
+ * /health reports it keyless so the localhost dashboard can link there.
+ */
+export function tailscaleDashboardOrigin(
+	env: Record<string, string | undefined> = process.env,
+): string | null {
+	const origin = env.HOV_ROUTER_TAILSCALE_ORIGIN;
+	if (!origin || !env.HOV_ROUTER_TAILSCALE_SOCKET) return null;
+	if (!URL.canParse(origin)) return null;
+	const url = new URL(origin);
+	return url.protocol === "https:" && url.origin === origin ? origin : null;
+}

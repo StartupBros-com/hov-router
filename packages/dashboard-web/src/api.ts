@@ -41,6 +41,7 @@ import type {
 import { API_LIMITS, API_TIMEOUT } from "./constants";
 import { type HealthVerdict, parseHealthVerdict } from "./lib/health-verdict";
 import { type RedeemResetAnswer, sendRedeemReset } from "./lib/redeem-reset";
+import { parseTailscaleDashboardOrigin } from "./lib/tailscale-link";
 
 // Re-export types with dashboard-specific aliases for backward compatibility
 export type Account = AccountResponse;
@@ -369,6 +370,19 @@ class API extends HttpClient {
 				signal: AbortSignal.timeout(API_TIMEOUT),
 			});
 			return parseHealthVerdict(await response.json());
+		} catch {
+			return null;
+		}
+	}
+
+	/** The origin the dashboard is served on over Tailscale, or null. Keyless, like getHealth. */
+	async getTailscaleDashboardOrigin(): Promise<string | null> {
+		try {
+			const response = await fetch("/health", {
+				headers: { Accept: "application/json" },
+				signal: AbortSignal.timeout(API_TIMEOUT),
+			});
+			return parseTailscaleDashboardOrigin(await response.json());
 		} catch {
 			return null;
 		}
