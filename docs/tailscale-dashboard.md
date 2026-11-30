@@ -120,6 +120,15 @@ browser, even for GET diagnostics. Mutations require the configured origin.
 These checks prevent another site from using the browser's Tailscale access. The
 normal dashboard already sends the required same-origin headers automatically.
 
+A dashboard opened through the ordinary guard port, such as
+`http://localhost:8788`, still asks for a key. Its key dialog also shows an
+**Open on Tailscale** link to the same page on the configured origin, which
+`/health` reports as `tailscaleDashboardOrigin`. When the guard refuses a
+request on the private URL with `403 guard_dashboard_forbidden`, for example
+for a login missing from `HOV_ROUTER_TAILSCALE_USERS` or a tagged device with
+no user login, the dialog says Tailscale did not accept the login and still
+accepts a key.
+
 An explicitly supplied invalid browser key is still rejected rather than
 silently promoted. After the dashboard clears it, reload to use automatic
 Tailscale authentication. No old storage-name migration is needed.
