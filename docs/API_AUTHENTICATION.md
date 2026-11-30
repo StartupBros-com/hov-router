@@ -48,6 +48,51 @@ curl -X POST http://localhost:8080/v1/messages \
   }'
 ```
 
+### 3. Connect Claude Code
+
+`--setup-claude-code` creates a key and writes it into Claude Code's user
+settings, so the key never has to be copied by hand:
+
+```bash
+# On the machine that runs the router. --base-url is the address Claude Code
+# should use: the router's port (8080 by default), or the guard's port on a
+# managed install.
+hov-router --setup-claude-code laptop --base-url http://localhost:8080
+
+# From another device on the tailnet, when the router has
+# Tailscale dashboard access set up (docs/tailscale-dashboard.md):
+hov-router --setup-claude-code laptop --enroll https://router.example.ts.net
+```
+
+It writes `ANTHROPIC_BASE_URL` and an `x-api-key` line in
+`ANTHROPIC_CUSTOM_HEADERS` into `$CLAUDE_CONFIG_DIR/settings.json`, or
+`~/.claude/settings.json` (`--claude-settings <path>` picks another file). The
+router reads `x-api-key` before `Authorization`, so Claude Code keeps its
+subscription login. The command also:
+
+- keeps every other setting and every other header line, and replaces only an
+  existing `x-api-key` line;
+- removes `ANTHROPIC_AUTH_TOKEN`, which Claude Code treats as an auth source,
+  turning off subscription login features;
+- writes the file owner-only (mode 0600) in one atomic step, and never prints
+  the key;
+- refuses, changing nothing, when the file is a symbolic link, is not a JSON
+  object, or sets `apiKeyHelper` or `env.ANTHROPIC_API_KEY`;
+- refuses a key name that is already in use. To replace a key, delete the old
+  one first.
+
+The key is API-only unless you pass `--admin`. As with `--generate-api-key`,
+the router's first key is an admin key, and creating it makes the router ask
+every client for a key. If the settings file cannot be written, the new key is
+deleted again.
+
+`--enroll` needs no key. It sends the request to the router's Tailscale address
+with this device's Tailscale login, which must be on the router's
+`HOV_ROUTER_TAILSCALE_USERS` list. Claude Code then uses that address too,
+unless `--base-url` names another.
+
+Start a new Claude Code session afterwards.
+
 ## 🔐 Authentication Features
 
 ### **Secure Key Generation**
@@ -410,6 +455,8 @@ hov-router --list-api-keys
 hov-router --disable-api-key <name>
 hov-router --enable-api-key <name>
 hov-router --delete-api-key <name>
+hov-router --setup-claude-code <name> --base-url <url> [--admin] [--claude-settings <path>]
+hov-router --setup-claude-code <name> --enroll <https-url> [--base-url <url>] [--admin] [--claude-settings <path>]
 ```
 
 ## 🚀 Advanced Usage

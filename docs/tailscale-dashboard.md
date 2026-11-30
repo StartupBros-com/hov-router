@@ -14,7 +14,10 @@ trust Tailscale identity headers, forwarded addresses, or a localhost peer.
 
 - AI clients still send their existing Router API keys. Dashboard identity never
   authorizes inference, including an unmatched API route that falls through to
-  the proxy.
+  the proxy. It can create a key, though: from another device whose login is
+  allowed, `hov-router --setup-claude-code <name> --enroll <origin>` creates an
+  API-only key through the private URL and writes it into that device's Claude
+  Code settings ([Connect Claude Code](API_AUTHENTICATION.md#3-connect-claude-code)).
 - Explicit API-key or Bearer credentials keep their existing role and validity
   checks. An API-only key is not upgraded to admin by Tailscale identity.
 - The ordinary guard listener, direct backend listener, and public routes retain

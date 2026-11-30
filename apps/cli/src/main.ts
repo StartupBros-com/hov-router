@@ -191,6 +191,14 @@ API Key Management:
   --disable-api-key <name>   Disable an API key
   --enable-api-key <name>    Enable a disabled API key
   --delete-api-key <name>    Delete an API key permanently
+  --setup-claude-code <name> Create a key and write it into Claude Code's settings
+    --base-url <url>         The router address Claude Code should use (required
+                             unless --enroll is given)
+    --enroll <https-url>     Create the key on the router at this Tailscale
+                             address, signing in with this device's login
+    --claude-settings <path> Settings file to write (default:
+                             $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)
+    --admin                  Grant admin privileges (dashboard access)
 
 Debugging:
   --show-config              Show all configuration variables with their sources
@@ -212,6 +220,8 @@ Examples:
   ${COMMAND_NAME} --generate-api-key "Admin Key" --admin  # Generate admin key
   ${COMMAND_NAME} --list-api-keys               # List all API keys
   ${COMMAND_NAME} --disable-api-key "My App"    # Disable an API key
+  ${COMMAND_NAME} --setup-claude-code laptop --base-url http://localhost:8080  # Connect Claude Code on this machine
+  ${COMMAND_NAME} --setup-claude-code laptop --enroll https://router.example.ts.net  # Connect from another tailnet device
 `;
 }
 
@@ -270,6 +280,10 @@ interface ParsedArgs {
 	disableApiKey: string | null;
 	enableApiKey: string | null;
 	deleteApiKey: string | null;
+	setupClaudeCode: string | null;
+	enroll: string | null;
+	baseUrl: string | null;
+	claudeSettings: string | null;
 	forceResetRateLimit: string | null;
 	showConfig: boolean;
 	admin: boolean;
@@ -627,6 +641,10 @@ function parseArgs(args: string[]): ParsedArgs {
 		disableApiKey: null,
 		enableApiKey: null,
 		deleteApiKey: null,
+		setupClaudeCode: null,
+		enroll: null,
+		baseUrl: null,
+		claudeSettings: null,
 		forceResetRateLimit: null,
 		showConfig: false,
 		admin: false,
@@ -952,6 +970,34 @@ function parseArgs(args: string[]): ParsedArgs {
 				}
 				parsed.deleteApiKey = args[++i];
 				break;
+			case "--setup-claude-code":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --setup-claude-code requires a key name");
+					fastExit(1);
+				}
+				parsed.setupClaudeCode = args[++i];
+				break;
+			case "--enroll":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --enroll requires the router's Tailscale address");
+					fastExit(1);
+				}
+				parsed.enroll = args[++i];
+				break;
+			case "--base-url":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --base-url requires the router's address");
+					fastExit(1);
+				}
+				parsed.baseUrl = args[++i];
+				break;
+			case "--claude-settings":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --claude-settings requires a file path");
+					fastExit(1);
+				}
+				parsed.claudeSettings = args[++i];
+				break;
 			case "--reauthenticate":
 				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
 					console.error("❌ --reauthenticate requires an account name");
@@ -1212,6 +1258,72 @@ export async function convertFamilyPolicyAliasesViaLocalControl(options: {
 	).data as FamilyAliasPolicyApplyResult;
 }
 
+/**
+ * Validates --setup-claude-code before the CLI opens the database. With
+ * --enroll it runs the whole command here and exits: it talks only to the
+ * user's own router over Tailscale, so it needs no database and must not go
+ * through the outbound proxy. Otherwise returns what the local setup needs.
+ */
+async function prepareClaudeCodeSetup(parsed: ParsedArgs): Promise<{
+	name: string;
+	admin: boolean;
+	baseUrl: string;
+	settingsPath: string;
+} | null> {
+	if (!parsed.setupClaudeCode) {
+		if (parsed.enroll || parsed.baseUrl || parsed.claudeSettings) {
+			console.error(
+				"❌ --enroll, --base-url and --claude-settings go with --setup-claude-code",
+			);
+			fastExit(1);
+		}
+		return null;
+	}
+	const {
+		defaultClaudeSettingsPath,
+		enrollClaudeCode,
+		formatClaudeCodeSetupResult,
+		parseRouterBaseUrl,
+	} = await import("@hov-router/cli-commands");
+	const { resolve } = await import("node:path");
+	const settingsPath = parsed.claudeSettings
+		? resolve(parsed.claudeSettings)
+		: defaultClaudeSettingsPath();
+	try {
+		const baseUrl = parsed.baseUrl
+			? parseRouterBaseUrl(parsed.baseUrl)
+			: undefined;
+		if (parsed.enroll) {
+			const result = await enrollClaudeCode({
+				routerUrl: parsed.enroll,
+				name: parsed.setupClaudeCode,
+				admin: parsed.admin,
+				baseUrl,
+				settingsPath,
+			});
+			console.log(formatClaudeCodeSetupResult(result));
+			fastExit(0);
+		}
+		if (!baseUrl) {
+			console.error(
+				"❌ --setup-claude-code needs --base-url: the address Claude Code should use for this router, such as http://localhost:8080 (on a managed install, the guard's port)",
+			);
+			fastExit(1);
+		}
+		return {
+			name: parsed.setupClaudeCode,
+			admin: parsed.admin,
+			baseUrl,
+			settingsPath,
+		};
+	} catch (error) {
+		console.error(
+			`❌ Failed to set up Claude Code: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		fastExit(1);
+	}
+}
+
 async function main() {
 	const args = process.argv.slice(2);
 	// Used by Docker release verification; emit no decoration or fallback value
@@ -1438,6 +1550,8 @@ async function main() {
 			fastExit(2);
 		}
 	}
+
+	const claudeCodeSetup = await prepareClaudeCodeSetup(parsed);
 
 	const {
 		addAccount,
@@ -1817,6 +1931,22 @@ async function main() {
 			await exitGracefully(1);
 		}
 		await exitGracefully(0);
+	}
+
+	if (claudeCodeSetup) {
+		const { formatClaudeCodeSetupResult, setupClaudeCodeLocal } = await import(
+			"@hov-router/cli-commands"
+		);
+		try {
+			const result = await setupClaudeCodeLocal(dbOps, claudeCodeSetup);
+			console.log(formatClaudeCodeSetupResult(result));
+			await exitGracefully(0);
+		} catch (error: unknown) {
+			const errorMessage =
+				error instanceof Error ? error.message : String(error);
+			console.error(`❌ Failed to set up Claude Code: ${errorMessage}`);
+			await exitGracefully(1);
+		}
 	}
 
 	// API Key management commands
