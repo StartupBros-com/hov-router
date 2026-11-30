@@ -72,6 +72,50 @@ describe("health runtime payload", () => {
 		expect(body.accounts).toBe(2);
 	});
 
+	it("reports the Tailscale dashboard origin, even in a 503", async () => {
+		const db = {
+			getAllAccounts: async () => [],
+		} as unknown as import("@hov-router/database").DatabaseOperations;
+		const config = {
+			getStrategy: () => "session",
+			getHealthDetailEnabled: () => false,
+		} as unknown as import("@hov-router/config").Config;
+		const saved = {
+			origin: process.env.HOV_ROUTER_TAILSCALE_ORIGIN,
+			socket: process.env.HOV_ROUTER_TAILSCALE_SOCKET,
+		};
+		const restore = (name: string, value: string | undefined) => {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		};
+		try {
+			process.env.HOV_ROUTER_TAILSCALE_ORIGIN = "https://router.example.ts.net";
+			process.env.HOV_ROUTER_TAILSCALE_SOCKET = "/run/router/dashboard.sock";
+			const set = await createHealthHandler(
+				db,
+				config,
+			)(new URL("http://localhost/health"));
+			expect(set.status).toBe(503);
+			expect(
+				((await set.json()) as Record<string, unknown>)
+					.tailscaleDashboardOrigin,
+			).toBe("https://router.example.ts.net");
+
+			delete process.env.HOV_ROUTER_TAILSCALE_ORIGIN;
+			const unset = await createHealthHandler(
+				db,
+				config,
+			)(new URL("http://localhost/health"));
+			expect(
+				((await unset.json()) as Record<string, unknown>)
+					.tailscaleDashboardOrigin,
+			).toBeNull();
+		} finally {
+			restore("HOV_ROUTER_TAILSCALE_ORIGIN", saved.origin);
+			restore("HOV_ROUTER_TAILSCALE_SOCKET", saved.socket);
+		}
+	});
+
 	it("includes runtime health when callbacks are provided", async () => {
 		const db = {
 			getAllAccounts: async () => [

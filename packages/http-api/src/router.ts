@@ -1,6 +1,7 @@
 import { validateNumber } from "@hov-router/core";
 import {
 	BadRequest,
+	Forbidden,
 	NotFound,
 	ServiceUnavailable,
 	Unauthorized,
@@ -334,7 +335,6 @@ export class APIRouter {
 
 		// API Key handlers
 		const apiKeysListHandler = createApiKeysListHandler(dbOps);
-		const apiKeysGenerateHandler = createApiKeysGenerateHandler(dbOps);
 		const apiKeysStatsHandler = createApiKeysStatsHandler(dbOps);
 
 		// Register routes
@@ -595,9 +595,6 @@ export class APIRouter {
 
 		// API Key routes
 		this.handlers.set("GET:/api/api-keys", () => apiKeysListHandler());
-		this.handlers.set("POST:/api/api-keys", (req) =>
-			apiKeysGenerateHandler(req),
-		);
 		this.handlers.set("GET:/api/api-keys/stats", () => apiKeysStatsHandler());
 
 		// Combo routes
@@ -705,15 +702,31 @@ export class APIRouter {
 		// Every authenticated principal goes through the same role check.
 		if (authResult.role) {
 			const authzResult = await this.authService.authorizeEndpoint(
-				{ role: authResult.role },
+				{
+					role: authResult.role,
+					dashboardIdentity: authResult.dashboardIdentity,
+				},
 				path,
 				method,
 			);
 			if (!authzResult.authorized) {
+				const reason = authzResult.reason || "Authorization failed";
 				return errorResponse(
-					Unauthorized(authzResult.reason || "Authorization failed"),
+					authzResult.status === 403 ? Forbidden(reason) : Unauthorized(reason),
 				);
 			}
+		}
+
+		// A caller signed in by a Tailscale login, with no key, has limits on
+		// key changes (#1084). The key routes below take it from here.
+		const keyCaller = { byLogin: authResult.dashboardIdentity !== undefined };
+
+		if (method === "POST" && path === "/api/api-keys") {
+			const generateHandler = createApiKeysGenerateHandler(this.context.dbOps);
+			return await this.wrapHandler((req) => generateHandler(req, keyCaller))(
+				req,
+				url,
+			);
 		}
 
 		// Stream token minting (#379, #479): needs the authenticated caller's
@@ -1012,7 +1025,7 @@ export class APIRouter {
 					this.context.dbOps,
 				);
 				return await this.wrapHandler((req) =>
-					updateRoleHandler(req, keyIdOrName, authResult.apiKeyId),
+					updateRoleHandler(req, keyIdOrName, authResult.apiKeyId, keyCaller),
 				)(req, url);
 			}
 
@@ -1020,26 +1033,24 @@ export class APIRouter {
 			if (path.endsWith("/disable") && method === "POST") {
 				const disableHandler = createApiKeyDisableHandler(this.context.dbOps);
 				return await this.wrapHandler((req) =>
-					disableHandler(req, keyIdOrName),
+					disableHandler(req, keyIdOrName, keyCaller),
 				)(req, url);
 			}
 
 			// API key enable
 			if (path.endsWith("/enable") && method === "POST") {
 				const enableHandler = createApiKeyEnableHandler(this.context.dbOps);
-				return await this.wrapHandler((req) => enableHandler(req, keyIdOrName))(
-					req,
-					url,
-				);
+				return await this.wrapHandler((req) =>
+					enableHandler(req, keyIdOrName, keyCaller),
+				)(req, url);
 			}
 
 			// API key delete
 			if (parts.length === 4 && method === "DELETE") {
 				const deleteHandler = createApiKeyDeleteHandler(this.context.dbOps);
-				return await this.wrapHandler((req) => deleteHandler(req, keyIdOrName))(
-					req,
-					url,
-				);
+				return await this.wrapHandler((req) =>
+					deleteHandler(req, keyIdOrName, keyCaller),
+				)(req, url);
 			}
 		}
 

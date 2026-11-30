@@ -436,6 +436,8 @@ timeout -s KILL <seconds> hov-router --build-indexes
 
 Pick a cap shorter than the time the tighter limit lasts at the current traffic. At 4 requests per second, the metadata limit lasts about 80 s, but 100 MiB of payloads lasts about 25 s if each request captures 1 MiB. When the build cannot finish inside that time, stop the server and run it without `timeout`.
 
+How long the build takes depends on the disk as much as on the table. On a table of about 1.1 million rows, a test build on a copy estimated about 48 s while another workload saturated the host's disk, and the real build on a calm disk held the lock for 1.9 s. Before a capped run, read the database file twice in a row and time the second read: if it is nearly as slow as the first, the file is not staying in the OS cache and the build will run long ([measuring on a shared disk](solutions/workflow-issues/judge-a-read-path-change-by-pages-fetched-not-wall-time-on-a-shared-disk.md)).
+
 #### `--repair-db`
 
 Check and repair database integrity issues.

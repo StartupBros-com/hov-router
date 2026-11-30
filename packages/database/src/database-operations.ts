@@ -2777,6 +2777,22 @@ OAuth tokens will need to be re-authenticated.
 		);
 	}
 
+	async disableApiKeyKeepingOneActive(id: string): Promise<boolean> {
+		return withDatabaseRetry(
+			() => this.apiKeys.disableKeepingOneActive(id),
+			this.retryConfig,
+			"disableApiKeyKeepingOneActive",
+		);
+	}
+
+	async deleteApiKeyKeepingOneActive(id: string): Promise<boolean> {
+		return withDatabaseRetry(
+			() => this.apiKeys.deleteKeepingOneActive(id),
+			this.retryConfig,
+			"deleteApiKeyKeepingOneActive",
+		);
+	}
+
 	async enableApiKey(id: string): Promise<boolean> {
 		return withDatabaseRetry(
 			() => this.apiKeys.enable(id),
