@@ -8,12 +8,36 @@ import {
 } from "@hov-router/types";
 
 /**
+ * Who asked for a key change. `byLogin` is a dashboard caller signed in by a
+ * Tailscale login, with no key. A login is dashboard admin, but it cannot
+ * leave itself admin access that outlives its place on the allowed list, or
+ * turn authentication off. The CLI on the router's host and admin keys pass
+ * nothing and keep every capability.
+ */
+export interface ApiKeyCaller {
+	byLogin?: boolean;
+}
+
+/** A refusal the HTTP API answers with 403: allowed in, but not to do this. */
+export class ApiKeyActionForbidden extends Error {
+	readonly statusCode = 403;
+}
+
+const CREATE_ADMIN_ON_HOST =
+	"Create it on the router's host: hov-router --generate-api-key <name> --admin";
+
+function refuseLogin(message: string): never {
+	throw new ApiKeyActionForbidden(message);
+}
+
+/**
  * Generate a new API key
  */
 export async function generateApiKey(
 	dbOps: DatabaseOperations,
 	name: string,
 	role: ApiKeyRole = "api-only",
+	caller: ApiKeyCaller = {},
 ): Promise<ApiKeyGenerationResult> {
 	if (!name || name.trim().length === 0) {
 		throw new Error("API key name cannot be empty");
@@ -23,6 +47,19 @@ export async function generateApiKey(
 
 	if (trimmedName.length > 100) {
 		throw new Error("API key name cannot exceed 100 characters");
+	}
+
+	if (caller.byLogin) {
+		if (role === "admin") {
+			refuseLogin(
+				`A Tailscale login cannot create an admin key. ${CREATE_ADMIN_ON_HOST}`,
+			);
+		}
+		if ((await dbOps.countActiveApiKeys()) === 0) {
+			refuseLogin(
+				`This router has no active key yet, and its first key must be an admin key, which a Tailscale login cannot create. ${CREATE_ADMIN_ON_HOST}`,
+			);
+		}
 	}
 
 	if (await dbOps.apiKeyNameExists(trimmedName)) {
@@ -82,6 +119,7 @@ export async function listApiKeys(
 export async function disableApiKey(
 	dbOps: DatabaseOperations,
 	name: string,
+	caller: ApiKeyCaller = {},
 ): Promise<boolean> {
 	const apiKey = await dbOps.getApiKeyByName(name);
 	if (!apiKey) {
@@ -118,12 +156,21 @@ export async function disableApiKey(
 		}
 	}
 
-	const success = await dbOps.disableApiKey(apiKey.id);
+	const success = caller.byLogin
+		? await dbOps.disableApiKeyKeepingOneActive(apiKey.id)
+		: await dbOps.disableApiKey(apiKey.id);
 	if (!success) {
+		if (caller.byLogin && (await dbOps.getApiKeyByName(name))?.isActive) {
+			refuseLogin(lastActiveKeyRefusal("disable"));
+		}
 		throw new Error(`Failed to disable API key '${name}'`);
 	}
 
 	return true;
+}
+
+function lastActiveKeyRefusal(action: "disable" | "delete"): string {
+	return `A Tailscale login cannot ${action} the router's last active key: with no active key, the router stops asking clients for one. Create another key first.`;
 }
 
 /**
@@ -132,6 +179,7 @@ export async function disableApiKey(
 export async function enableApiKey(
 	dbOps: DatabaseOperations,
 	name: string,
+	caller: ApiKeyCaller = {},
 ): Promise<boolean> {
 	const apiKey = await dbOps.getApiKeyByName(name);
 	if (!apiKey) {
@@ -140,6 +188,12 @@ export async function enableApiKey(
 
 	if (apiKey.isActive) {
 		throw new Error(`API key '${name}' is already active`);
+	}
+
+	if (caller.byLogin && apiKey.role === "admin") {
+		refuseLogin(
+			`A Tailscale login cannot re-enable an admin key. Use an admin key, or on the router's host run: hov-router --enable-api-key <name>`,
+		);
 	}
 
 	const success = await dbOps.enableApiKey(apiKey.id);
@@ -156,6 +210,7 @@ export async function enableApiKey(
 export async function deleteApiKey(
 	dbOps: DatabaseOperations,
 	name: string,
+	caller: ApiKeyCaller = {},
 ): Promise<boolean> {
 	const apiKey = await dbOps.getApiKeyByName(name);
 	if (!apiKey) {
@@ -188,8 +243,13 @@ export async function deleteApiKey(
 		}
 	}
 
-	const success = await dbOps.deleteApiKey(apiKey.id);
+	const success = caller.byLogin
+		? await dbOps.deleteApiKeyKeepingOneActive(apiKey.id)
+		: await dbOps.deleteApiKey(apiKey.id);
 	if (!success) {
+		if (caller.byLogin && (await dbOps.getApiKeyByName(name))?.isActive) {
+			refuseLogin(lastActiveKeyRefusal("delete"));
+		}
 		throw new Error(`Failed to delete API key '${name}'`);
 	}
 
@@ -204,7 +264,14 @@ export async function updateApiKeyRole(
 	id: string,
 	role: ApiKeyRole,
 	currentApiKeyId?: string,
+	caller: ApiKeyCaller = {},
 ): Promise<boolean> {
+	if (caller.byLogin && role === "admin") {
+		refuseLogin(
+			`A Tailscale login cannot make a key an admin key. Use an admin key, or create a new admin key on the router's host: hov-router --generate-api-key <name> --admin`,
+		);
+	}
+
 	const apiKey = await dbOps.getApiKey(id);
 	if (!apiKey) {
 		throw new Error("API key not found");

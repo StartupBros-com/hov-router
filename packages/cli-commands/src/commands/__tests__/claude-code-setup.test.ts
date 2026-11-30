@@ -459,7 +459,6 @@ describe("enrollClaudeCode", () => {
 				{
 					routerUrl: ORIGIN,
 					name: "laptop",
-					admin: false,
 					settingsPath,
 					env: { https_proxy: "http://127.0.0.1:3128" },
 				},
@@ -507,7 +506,6 @@ describe("enrollClaudeCode", () => {
 			{
 				routerUrl: `${ORIGIN}/`,
 				name: " laptop ",
-				admin: false,
 				settingsPath,
 				env: {},
 			},
@@ -541,20 +539,19 @@ describe("enrollClaudeCode", () => {
 		});
 	});
 
-	it("asks for an admin key only with admin, and honours a separate base URL", async () => {
+	it("asks for an API-only key, and honours a separate base URL", async () => {
 		const { calls, impl } = fakeFetch([created()]);
 		await enrollClaudeCode(
 			{
 				routerUrl: ORIGIN,
 				name: "laptop",
-				admin: true,
 				baseUrl: "http://router.lan:8788",
 				settingsPath,
 				env: {},
 			},
 			impl,
 		);
-		expect(JSON.parse(calls[0].init.body as string).role).toBe("admin");
+		expect(JSON.parse(calls[0].init.body as string).role).toBe("api-only");
 		expect(envOf().ANTHROPIC_BASE_URL).toBe("http://router.lan:8788");
 	});
 
@@ -565,7 +562,6 @@ describe("enrollClaudeCode", () => {
 				{
 					routerUrl: "http://router.example.ts.net",
 					name: "laptop",
-					admin: false,
 					settingsPath,
 					env: {},
 				},
@@ -593,7 +589,6 @@ describe("enrollClaudeCode", () => {
 				{
 					routerUrl: ORIGIN,
 					name: "laptop",
-					admin: false,
 					settingsPath,
 					env: {},
 				},
@@ -615,7 +610,6 @@ describe("enrollClaudeCode", () => {
 				{
 					routerUrl: ORIGIN,
 					name: "laptop",
-					admin: false,
 					settingsPath,
 					env: {},
 				},
@@ -634,7 +628,6 @@ describe("enrollClaudeCode", () => {
 			{
 				routerUrl: ORIGIN,
 				name: "laptop",
-				admin: false,
 				settingsPath,
 				env: {},
 			},
@@ -658,7 +651,6 @@ describe("enrollClaudeCode", () => {
 				{
 					routerUrl: ORIGIN,
 					name: "laptop",
-					admin: false,
 					settingsPath,
 					env: {},
 				},
@@ -688,7 +680,6 @@ describe("enrollClaudeCode", () => {
 				{
 					routerUrl: ORIGIN,
 					name: "laptop",
-					admin: false,
 					settingsPath,
 					env: {},
 				},

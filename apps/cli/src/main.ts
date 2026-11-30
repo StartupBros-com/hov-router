@@ -194,11 +194,12 @@ API Key Management:
   --setup-claude-code <name> Create a key and write it into Claude Code's settings
     --base-url <url>         The router address Claude Code should use (required
                              unless --enroll is given)
-    --enroll <https-url>     Create the key on the router at this Tailscale
-                             address, signing in with this device's login
+    --enroll <https-url>     Create an API-only key on the router at this
+                             Tailscale address, signing in with this device's login
     --claude-settings <path> Settings file to write (default:
                              $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)
-    --admin                  Grant admin privileges (dashboard access)
+    --admin                  Grant admin privileges (dashboard access); not
+                             with --enroll
 
 Debugging:
   --show-config              Show all configuration variables with their sources
@@ -1294,10 +1295,15 @@ async function prepareClaudeCodeSetup(parsed: ParsedArgs): Promise<{
 			? parseRouterBaseUrl(parsed.baseUrl)
 			: undefined;
 		if (parsed.enroll) {
+			if (parsed.admin) {
+				console.error(
+					"❌ --admin does not go with --enroll: a Tailscale login can create only API-only keys. Create admin keys on the router's host with --generate-api-key <name> --admin",
+				);
+				fastExit(1);
+			}
 			const result = await enrollClaudeCode({
 				routerUrl: parsed.enroll,
 				name: parsed.setupClaudeCode,
-				admin: parsed.admin,
 				baseUrl,
 				settingsPath,
 			});

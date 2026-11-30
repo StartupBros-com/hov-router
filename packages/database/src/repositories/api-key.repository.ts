@@ -127,6 +127,24 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	}
 
 	/**
+	 * Disable the key unless no other key is active. The check and the write
+	 * are one statement, so two of these at once cannot both pass.
+	 */
+	async disableKeepingOneActive(id: string): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`
+			UPDATE api_keys
+			SET is_active = 0
+			WHERE id = ?
+				AND EXISTS (SELECT 1 FROM api_keys WHERE is_active = 1 AND id <> ?)
+		`,
+			[id, id],
+		);
+
+		return changes > 0;
+	}
+
+	/**
 	 * Enable (reactivate) a disabled API key
 	 */
 	async enable(id: string): Promise<boolean> {
@@ -152,6 +170,26 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 			WHERE id = ?
 		`,
 			[id],
+		);
+
+		return changes > 0;
+	}
+
+	/**
+	 * Delete the key unless it is active and no other key is. The check and
+	 * the write are one statement, as in disableKeepingOneActive.
+	 */
+	async deleteKeepingOneActive(id: string): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`
+			DELETE FROM api_keys
+			WHERE id = ?
+				AND (
+					is_active = 0
+					OR EXISTS (SELECT 1 FROM api_keys WHERE is_active = 1 AND id <> ?)
+				)
+		`,
+			[id, id],
 		);
 
 		return changes > 0;
