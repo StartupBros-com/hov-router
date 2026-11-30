@@ -150,13 +150,29 @@ function headerName(line: string): string {
 	return line.split(":", 1)[0].trim().toLowerCase();
 }
 
-function writeAtomically(path: string, text: string): void {
+/**
+ * Replaces the file only once every byte of the new text is in a temporary
+ * file beside it: writeSync may write fewer bytes than it was given.
+ */
+export function writeFileAtomically(
+	path: string,
+	text: string,
+	write: typeof writeSync = writeSync,
+): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	const bytes = Buffer.from(text, "utf8");
 	const fd = openSync(tmp, "wx", 0o600);
 	try {
 		try {
-			writeSync(fd, text);
+			let offset = 0;
+			while (offset < bytes.length) {
+				const written = write(fd, bytes, offset, bytes.length - offset);
+				if (!(written > 0)) {
+					throw new Error(`Writing ${tmp} stopped after ${offset} bytes`);
+				}
+				offset += written;
+			}
 			fsyncSync(fd);
 		} finally {
 			closeSync(fd);
@@ -198,14 +214,22 @@ function carriesRouterKey(
  * Every other setting and header line is kept. Claude Code sessions rewrite
  * this file while they run, so the write is read back and retried once.
  */
-export const writeClaudeCodeRouterSettings: SettingsWriter = ({
-	settingsPath,
-	baseUrl,
-	apiKey,
-}) => {
+export const writeClaudeCodeRouterSettings = (
+	{ settingsPath, baseUrl, apiKey }: Parameters<SettingsWriter>[0],
+	writeFile: (path: string, text: string) => void = writeFileAtomically,
+): ReturnType<SettingsWriter> => {
+	const rewritten = `Another program kept rewriting ${settingsPath} while the key was being written. Close running Claude Code sessions and run this again.`;
 	let removedAuthToken = false;
 	for (let attempt = 0; attempt < 2; attempt++) {
-		const data = readClaudeSettings(settingsPath);
+		let data: Record<string, unknown>;
+		try {
+			data = readClaudeSettings(settingsPath);
+		} catch (error) {
+			// After this command's own write, a refusal can only come from another
+			// program's rewrite, so its "nothing was changed" would be untrue.
+			if (attempt === 0) throw error;
+			throw new ClaudeCodeSetupError(rewritten, { cause: error });
+		}
 		const env = { ...((data.env as Record<string, unknown>) ?? {}) };
 		if (env.ANTHROPIC_AUTH_TOKEN !== undefined) removedAuthToken = true;
 		delete env.ANTHROPIC_AUTH_TOKEN;
@@ -216,17 +240,12 @@ export const writeClaudeCodeRouterSettings: SettingsWriter = ({
 		env.ANTHROPIC_CUSTOM_HEADERS = [...kept, `${KEY_HEADER}: ${apiKey}`].join(
 			"\n",
 		);
-		writeAtomically(
-			settingsPath,
-			`${JSON.stringify({ ...data, env }, null, 2)}\n`,
-		);
+		writeFile(settingsPath, `${JSON.stringify({ ...data, env }, null, 2)}\n`);
 		if (carriesRouterKey(settingsPath, baseUrl, apiKey)) {
 			return { removedAuthToken };
 		}
 	}
-	throw new ClaudeCodeSetupError(
-		`Another program kept rewriting ${settingsPath} while the key was being written. Close running Claude Code sessions and run this again.`,
-	);
+	throw new ClaudeCodeSetupError(rewritten);
 };
 
 /**
@@ -279,6 +298,33 @@ function refusalText(body: unknown): string | null {
 	return null;
 }
 
+/**
+ * The proxy variable Bun's fetch would send this https request through, or
+ * null. Bun reads https_proxy or HTTPS_PROXY, skipping a host that no_proxy
+ * names (NO_PROXY when no_proxy is unset), and keeps what it read on first use.
+ * Only the bypass forms measured on Bun 1.4.2 count: "*", the host, or a
+ * parent domain with or without a leading dot. Any other entry is a refusal,
+ * never a proxied request.
+ */
+export function enrollProxy(
+	hostname: string,
+	env: Record<string, string | undefined>,
+): string | null {
+	const name = ["https_proxy", "HTTPS_PROXY"].find((key) => env[key]?.trim());
+	if (!name) return null;
+	const bypassed = (env.no_proxy ?? env.NO_PROXY ?? "")
+		.split(",")
+		.map((entry) => entry.trim().toLowerCase())
+		.some(
+			(entry) =>
+				entry === "*" ||
+				entry === hostname ||
+				(entry.replace(/^\./, "") !== "" &&
+					hostname.endsWith(`.${entry.replace(/^\./, "")}`)),
+		);
+	return bypassed ? null : name;
+}
+
 function enrollRefusal(origin: string, status: number, body: unknown): string {
 	const error = isObject(body) ? body.error : undefined;
 	if (
@@ -309,6 +355,7 @@ export async function enrollClaudeCode(
 		admin: boolean;
 		baseUrl?: string;
 		settingsPath: string;
+		env?: Record<string, string | undefined>;
 	},
 	fetchImpl: typeof fetch = fetch,
 	write: SettingsWriter = writeClaudeCodeRouterSettings,
@@ -318,6 +365,13 @@ export async function enrollClaudeCode(
 	const name = options.name.trim();
 	if (!name || name.length > 100) {
 		throw new ClaudeCodeSetupError("The key name must be 1 to 100 characters");
+	}
+	const { hostname } = new URL(origin);
+	const proxy = enrollProxy(hostname, options.env ?? process.env);
+	if (proxy) {
+		throw new ClaudeCodeSetupError(
+			`${proxy} is set, so this request would go through that proxy instead of straight to ${origin}, and the router could not see this device's Tailscale login. Nothing was sent. Run the command again with no_proxy=${hostname} and NO_PROXY=${hostname} set.`,
+		);
 	}
 	checkClaudeSettings(options.settingsPath);
 

@@ -81,15 +81,21 @@ subscription login. The command also:
 - refuses a key name that is already in use. To replace a key, delete the old
   one first.
 
-The key is API-only unless you pass `--admin`. As with `--generate-api-key`,
-the router's first key is an admin key, and creating it makes the router ask
-every client for a key. If the settings file cannot be written, the new key is
-deleted again.
+The key is API-only unless you pass `--admin`. With `--base-url`, as with
+`--generate-api-key`, the router's first key is an admin key, and creating it
+makes the router ask every client for a key. `--enroll` makes no such
+exception: on a router with no keys yet, it is refused unless you pass
+`--admin`. If the settings file cannot be written, the new key is deleted
+again.
 
 `--enroll` needs no key. It sends the request to the router's Tailscale address
 with this device's Tailscale login, which must be on the router's
 `HOV_ROUTER_TAILSCALE_USERS` list. Claude Code then uses that address too,
-unless `--base-url` names another.
+unless `--base-url` names another. When `HTTPS_PROXY` or `https_proxy` is set
+and `no_proxy` (or `NO_PROXY`, if `no_proxy` is unset) does not name the
+router's host, `--enroll` refuses before sending anything, since the request
+would reach the router through the proxy instead of with this device's login.
+Run it again with `no_proxy` and `NO_PROXY` set to the router's host.
 
 Start a new Claude Code session afterwards.
 

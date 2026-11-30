@@ -9,6 +9,7 @@ import {
 	statSync,
 	symlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,10 +21,12 @@ import {
 	ClaudeCodeSetupError,
 	defaultClaudeSettingsPath,
 	enrollClaudeCode,
+	enrollProxy,
 	formatClaudeCodeSetupResult,
 	parseRouterBaseUrl,
 	setupClaudeCodeLocal,
 	writeClaudeCodeRouterSettings,
+	writeFileAtomically,
 } from "../claude-code-setup";
 
 const KEY = "btr-0123456789abcdef0123456789abcdef";
@@ -88,7 +91,86 @@ describe("parseRouterBaseUrl", () => {
 	});
 });
 
+describe("writeFileAtomically", () => {
+	const original = `${JSON.stringify({ theme: "dark", env: { KEEP: "1" } }, null, 2)}\n`;
+	const text = `${JSON.stringify({ env: { NEW: "é".repeat(40) } }, null, 2)}\n`;
+
+	beforeEach(() => {
+		mkdirSync(join(dir, ".claude"));
+		writeFileSync(settingsPath, original);
+	});
+
+	it("keeps writing after a short write until every byte is in the file", () => {
+		const calls: number[] = [];
+		const shortWrite = ((
+			fd: number,
+			buffer: Uint8Array,
+			offset: number,
+			length: number,
+		) => {
+			const n = Math.min(length, 7);
+			calls.push(n);
+			return writeSync(fd, buffer, offset, n);
+		}) as typeof writeSync;
+		writeFileAtomically(settingsPath, text, shortWrite);
+		expect(readFileSync(settingsPath, "utf8")).toBe(text);
+		expect(calls.length).toBeGreaterThan(1);
+		expect(readdirSync(join(dir, ".claude"))).toEqual(["settings.json"]);
+	});
+
+	it("keeps the original file when a write makes no progress", () => {
+		const stalled = (() => 0) as unknown as typeof writeSync;
+		expect(() => writeFileAtomically(settingsPath, text, stalled)).toThrow();
+		expect(readFileSync(settingsPath, "utf8")).toBe(original);
+		expect(readdirSync(join(dir, ".claude"))).toEqual(["settings.json"]);
+	});
+
+	it("keeps the original file when a write fails part way", () => {
+		let written = 0;
+		const failing = ((
+			fd: number,
+			buffer: Uint8Array,
+			offset: number,
+			length: number,
+		) => {
+			if (written > 0)
+				throw Object.assign(new Error("EFBIG"), { code: "EFBIG" });
+			written = writeSync(fd, buffer, offset, Math.min(length, 16));
+			return written;
+		}) as typeof writeSync;
+		expect(() => writeFileAtomically(settingsPath, text, failing)).toThrow(
+			"EFBIG",
+		);
+		expect(readFileSync(settingsPath, "utf8")).toBe(original);
+		expect(readdirSync(join(dir, ".claude"))).toEqual(["settings.json"]);
+	});
+});
+
 describe("writeClaudeCodeRouterSettings", () => {
+	it("blames another program, not 'nothing was changed', when the file goes bad after its own write", () => {
+		mkdirSync(join(dir, ".claude"));
+		writeFileSync(settingsPath, '{ "theme": "dark" }\n');
+		const writes: string[] = [];
+		let error: unknown;
+		try {
+			writeClaudeCodeRouterSettings(
+				{ settingsPath, baseUrl: BASE_URL, apiKey: KEY },
+				(path, text) => {
+					writes.push(text);
+					writeFileSync(path, text);
+					writeFileSync(path, "{ half written");
+				},
+			);
+		} catch (caught) {
+			error = caught;
+		}
+		expect(error).toBeInstanceOf(ClaudeCodeSetupError);
+		expect((error as Error).message).toMatch(/Another program kept rewriting/);
+		expect((error as Error).message).not.toMatch(/nothing was changed/);
+		expect(writes).toHaveLength(1);
+		expect(writes[0]).toContain(`x-api-key: ${KEY}`);
+	});
+
 	it("creates the settings file, owner-only, with the base URL and key header", () => {
 		const result = writeClaudeCodeRouterSettings({
 			settingsPath,
@@ -290,7 +372,106 @@ describe("setupClaudeCodeLocal", () => {
 	});
 });
 
+describe("enrollProxy", () => {
+	const host = "router.example.ts.net";
+	const proxy = "http://127.0.0.1:3128";
+
+	it("is null without a proxy for https, which Bun takes only from https_proxy or HTTPS_PROXY", () => {
+		expect(enrollProxy(host, {})).toBeNull();
+		expect(enrollProxy(host, { HTTPS_PROXY: "" })).toBeNull();
+		expect(enrollProxy(host, { HTTP_PROXY: proxy })).toBeNull();
+		expect(enrollProxy(host, { http_proxy: proxy })).toBeNull();
+		expect(enrollProxy(host, { ALL_PROXY: proxy })).toBeNull();
+	});
+
+	it("names the proxy variable when no_proxy does not cover the host", () => {
+		expect(enrollProxy(host, { HTTPS_PROXY: proxy })).toBe("HTTPS_PROXY");
+		expect(enrollProxy(host, { https_proxy: proxy })).toBe("https_proxy");
+		expect(enrollProxy(host, { HTTPS_PROXY: "", https_proxy: proxy })).toBe(
+			"https_proxy",
+		);
+		expect(
+			enrollProxy(host, { HTTPS_PROXY: proxy, NO_PROXY: "other.test" }),
+		).toBe("HTTPS_PROXY");
+	});
+
+	it("counts the bypass forms Bun 1.4.2 honours", () => {
+		for (const list of [
+			host,
+			"ROUTER.EXAMPLE.TS.NET",
+			"example.ts.net",
+			".example.ts.net",
+			"*",
+			"other.test, router.example.ts.net",
+		]) {
+			expect(enrollProxy(host, { HTTPS_PROXY: proxy, NO_PROXY: list })).toBe(
+				null,
+			);
+		}
+	});
+
+	it("refuses every other entry rather than guess that Bun would skip the proxy", () => {
+		for (const list of [
+			`${host}:443`,
+			"*.example.ts.net",
+			"other.test router.example.ts.net",
+			".router.example.ts.net",
+			"ample.ts.net",
+			"100.64.0.0/10",
+			".",
+		]) {
+			expect(enrollProxy(host, { HTTPS_PROXY: proxy, NO_PROXY: list })).toBe(
+				"HTTPS_PROXY",
+			);
+		}
+	});
+
+	it("reads lowercase no_proxy before NO_PROXY, as Bun does, even when it is empty", () => {
+		expect(
+			enrollProxy(host, {
+				HTTPS_PROXY: proxy,
+				no_proxy: host,
+				NO_PROXY: "other.test",
+			}),
+		).toBeNull();
+		expect(
+			enrollProxy(host, {
+				HTTPS_PROXY: proxy,
+				no_proxy: "other.test",
+				NO_PROXY: host,
+			}),
+		).toBe("HTTPS_PROXY");
+		expect(
+			enrollProxy(host, { HTTPS_PROXY: proxy, no_proxy: "", NO_PROXY: host }),
+		).toBe("HTTPS_PROXY");
+	});
+});
+
 describe("enrollClaudeCode", () => {
+	it("refuses before sending anything when the request would go through a proxy", async () => {
+		const calls: string[] = [];
+		const impl = (async (url: string | URL | Request) => {
+			calls.push(String(url));
+			throw new Error("unexpected request");
+		}) as typeof fetch;
+		await expect(
+			enrollClaudeCode(
+				{
+					routerUrl: ORIGIN,
+					name: "laptop",
+					admin: false,
+					settingsPath,
+					env: { https_proxy: "http://127.0.0.1:3128" },
+				},
+				impl,
+			),
+		).rejects.toThrow(
+			/https_proxy is set.*Nothing was sent.*no_proxy=router\.example\.ts\.net and NO_PROXY=router\.example\.ts\.net/,
+		);
+		expect(calls).toEqual([]);
+		expect(existsSync(settingsPath)).toBe(false);
+	});
+
 	type Call = { url: string; init: RequestInit };
 
 	function fakeFetch(responses: Response[]) {
@@ -323,7 +504,13 @@ describe("enrollClaudeCode", () => {
 	it("asks the router through its Tailscale origin with no credential and writes the key", async () => {
 		const { calls, impl } = fakeFetch([created()]);
 		const result = await enrollClaudeCode(
-			{ routerUrl: `${ORIGIN}/`, name: " laptop ", admin: false, settingsPath },
+			{
+				routerUrl: `${ORIGIN}/`,
+				name: " laptop ",
+				admin: false,
+				settingsPath,
+				env: {},
+			},
 			impl,
 		);
 		expect(calls).toHaveLength(1);
@@ -363,6 +550,7 @@ describe("enrollClaudeCode", () => {
 				admin: true,
 				baseUrl: "http://router.lan:8788",
 				settingsPath,
+				env: {},
 			},
 			impl,
 		);
@@ -379,6 +567,7 @@ describe("enrollClaudeCode", () => {
 					name: "laptop",
 					admin: false,
 					settingsPath,
+					env: {},
 				},
 				impl,
 			),
@@ -401,7 +590,13 @@ describe("enrollClaudeCode", () => {
 		]);
 		await expect(
 			enrollClaudeCode(
-				{ routerUrl: ORIGIN, name: "laptop", admin: false, settingsPath },
+				{
+					routerUrl: ORIGIN,
+					name: "laptop",
+					admin: false,
+					settingsPath,
+					env: {},
+				},
 				impl,
 			),
 		).rejects.toThrow(/allowed list/);
@@ -417,7 +612,13 @@ describe("enrollClaudeCode", () => {
 		]);
 		await expect(
 			enrollClaudeCode(
-				{ routerUrl: ORIGIN, name: "laptop", admin: false, settingsPath },
+				{
+					routerUrl: ORIGIN,
+					name: "laptop",
+					admin: false,
+					settingsPath,
+					env: {},
+				},
 				impl,
 			),
 		).rejects.toThrow(/HTTP 500.*already exists/);
@@ -430,7 +631,13 @@ describe("enrollClaudeCode", () => {
 			throw new Error("connection reset");
 		}) as typeof fetch;
 		const attempt = enrollClaudeCode(
-			{ routerUrl: ORIGIN, name: "laptop", admin: false, settingsPath },
+			{
+				routerUrl: ORIGIN,
+				name: "laptop",
+				admin: false,
+				settingsPath,
+				env: {},
+			},
 			impl,
 		);
 		await expect(attempt).rejects.toThrow(ClaudeCodeSetupError);
@@ -448,7 +655,13 @@ describe("enrollClaudeCode", () => {
 		]);
 		await expect(
 			enrollClaudeCode(
-				{ routerUrl: ORIGIN, name: "laptop", admin: false, settingsPath },
+				{
+					routerUrl: ORIGIN,
+					name: "laptop",
+					admin: false,
+					settingsPath,
+					env: {},
+				},
 				impl,
 				() => {
 					throw new Error("disk full");
@@ -472,7 +685,13 @@ describe("enrollClaudeCode", () => {
 		]);
 		await expect(
 			enrollClaudeCode(
-				{ routerUrl: ORIGIN, name: "laptop", admin: false, settingsPath },
+				{
+					routerUrl: ORIGIN,
+					name: "laptop",
+					admin: false,
+					settingsPath,
+					env: {},
+				},
 				impl,
 			),
 		).rejects.toThrow(ClaudeCodeSetupError);
