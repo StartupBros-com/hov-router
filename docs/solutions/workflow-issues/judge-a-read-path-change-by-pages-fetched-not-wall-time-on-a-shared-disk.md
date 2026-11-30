@@ -60,14 +60,20 @@ The comment on `STARTUP_INDEX_BUILD_MAX_ROWS` in `packages/database/src/performa
 
 Before a capped run, check the re-read time and that the writer queue is empty (`runtime.asyncWriter.metadataQueuedJobs` in `/health`). Don't plan around the co-tenant finishing: a three-hour wait for its load to end timed out, and the load stopped later on its own.
 
-**6. Don't credit a fix with an improvement the disk explains.**
-- **The confound:** between 22:58Z and 06:23Z overnight, before the index and under saturation, the public value feed logged 40 builds of 60 s or more: 15 landed slowly and 25 were rejected. For 23 minutes after the build, on a calm disk, it logged none, which looked like the index had fixed the feed. It was the disk: the last overnight one landed at 06:23:50Z, half an hour before the index existed. At 07:17:33Z, as IO pressure rose again and a deploy handed off, a build took 60.8 s with the index in place.
-- **What that build waited on:**
-  - None of its valuation statements logged as slow, so none reached the 250 ms slow-SQL threshold.
+**6. Judge a fix's effect on the feed under the same host state, in both directions.** A quiet log on a calm disk doesn't show that a fix worked, and one slow build under load doesn't show that it failed.
+- **The quiet log:** between 22:58Z and 06:23Z overnight, before the index and under saturation, the public value feed logged 40 builds of 60 s or more. The longest took 627 s, 25 were rejected, and clients got 33 503s. The slow builds stopped at 06:23:50Z, half an hour before the index existed, as the disk calmed. So the quiet log after the build said nothing about the index.
+- **The single slow build:** at 07:17:33Z, as IO pressure rose again and a deploy handed off, a build took 60.8 s with the index in place. On its own, that looked like the index hadn't helped the feed.
+- **The comparison that says something:** use reads the change can't affect as the control for host state.
+  - Load came back mainly in two stretches, about 07:16–07:56Z and 14:18–15:08Z.
+  - The alert predictor's `usage_snapshots` read, the session-totals read and the cache-health scan were as slow as overnight or slower. Since the index, 25 of them took 30 s or more, the longest 118 s. Overnight it was 11, the longest 103 s.
+  - Yet the feed logged only 4 builds of 60 s or more (60.8–76.1 s, none rejected) and 1 client 503.
+  - Sampled PSI was lower than overnight: 43–56% at 07:27–07:43Z. The host states are comparable but not matched, so the index probably helped the feed, by an amount this data can't measure (#959, 2026-11-30 comments).
+- **When the remaining slow builds landed:**
   - The feed's closed-window list (`listWindows` in `usage-windows.repository.ts`) runs on the interactive reader lane, and its valuation runs on the bulk lane. A lane runs one read at a time, and a queued read waits up to 120 s before it fails as busy.
-  - A 62.5 s `getSessionStats` read (`stats.repository.ts`) held the interactive lane from 1.8 s before the build started until 94 ms before it landed, so the build could not finish sooner.
-  - The build also landed in the same second that a backend-only deploy began its handoff, so this one build can't say whether the disk, the deploy or both made that read slow.
-  - It shows that the index alone does not keep every build under 60 s. It does not show how often a slow one happens under load. `getSessionStats` is one of the scans #959 item 3 covers.
+  - Each of the 4 builds landed within 0.4 s of a long read finishing on one of those lanes. The 07:17:33Z build, for example, landed 94 ms after a 62.5 s `getSessionStats` read (`stats.repository.ts`) on the interactive lane. The other three landed just after the alert predictor read, the cache-health scan or external-usage reads finished on the bulk lane.
+  - None of their valuation statements logged as slow.
+  - Builds of this length don't reach clients. By the comment on `SLOW_BUILD_MS`, a gap opens only when two consecutive builds plus the 45 s wait pass `MAX_AGE_MS` (240 s).
+- **Long reads with no slow build:** some reads of 60 s or more left no slow build. A hold pushes a build past 60 s only when it starts close to that build. Also, a new process serves the feed cold until its first request, because nothing warms it at startup.
 - **What the log can't show:** a typical build. `runBuild` in `packages/http-api/src/handlers/public-subscription-value.ts` logs at warn level only when a build takes `SLOW_BUILD_MS` (60 s) or longer, and production's app log keeps warnings only.
 - **Measure a typical build from the feed itself:** each body's `generatedAt` is the time its build started (`generatedAt: at` in `refresh`), and the timer re-arms when a build lands (`armAhead(entry, landedAt)`). It fires `CACHE_MS - REBUILD_LEAD_MS`, or 45 s, later, unless the body expires sooner: `expiresAt` is the earlier of `generatedAt` plus `MAX_AGE_MS` (240 s) and an open window's reset. So, away from a window reset and for builds under about three minutes, the gap between consecutive `generatedAt` values, minus 45 s, is the earlier build's duration.
 
@@ -75,7 +81,7 @@ Before a capped run, check the re-read time and that the writer queue is empty (
 
 On this host, a wall-time number measures the co-tenant as much as the code. The router read under 1% of the host disk's bytes over the 44 hours that #1074 records, so its own SQL is a small part of what the disk is doing.
 
-A comparison taken across host states would have credited the index with a win of roughly 750 times, and a quiet log on a calm disk would have credited it with fixing the feed. The fair comparison on a warm cache was about four times (72 ms to 17 ms). Pages fetched fell 61 times (53,687 to 881), and that is the number that predicts behaviour once the cache goes cold.
+A comparison taken across host states would have credited the index with a win of roughly 750 times. A quiet log on a calm disk would have credited it with fixing the feed, and one slow build under load would have denied it any effect there. The fair comparison on a warm cache was about four times (72 ms to 17 ms). Pages fetched fell 61 times (53,687 to 881), and that is the number that predicts behaviour once the cache goes cold.
 
 A wrong number written into an issue or a doc then becomes the justification for the next decision. That is the failure class of [verify-fix-ancestry-before-citing-a-measured-rate.md](verify-fix-ancestry-before-citing-a-measured-rate.md), along a second dimension: the host state the number was taken under, alongside the build.
 
@@ -95,7 +101,9 @@ A wrong number written into an issue or a doc then becomes the justification for
 | `--build-indexes` write lock | about 48 s (fit-test estimate) | | 1.9 s |
 | Feed builds of 60 s or more in the app log | 40 overnight (25 rejected), the last at 06:23:50Z | none from 06:23:50Z to the build | none in the 23 minutes before pressure returned |
 
-The results of the before and after replays were byte-identical (109 lines). #959's 2026-11-30 comment has the full run.
+With the index and under load again (the two stretches in guidance 6), the feed logged 4 builds of 60 s or more (longest 76 s, none rejected) and 1 client 503.
+
+The results of the before and after replays were byte-identical (109 lines). #959's 2026-11-30 comments have the full run and the comparison under load.
 
 ## Related
 
