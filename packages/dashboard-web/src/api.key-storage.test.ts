@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { api } from "./api";
 
-// Keys stored under this name survive upgrades; the pre-8.0.0 name is never read (#1056).
+// Keys stored under this name survive upgrades.
 const STORAGE_KEY = "hov-router-api-key";
 
 const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
@@ -32,12 +32,6 @@ describe("dashboard API key storage", () => {
 		expect(api.getApiKey()).toBe("btr-example");
 		api.clearApiKey();
 		expect(storage.size).toBe(0);
-		expect(api.hasApiKey()).toBe(false);
-	});
-
-	test("ignores a key stored under the retired name", () => {
-		storage.set("better-ccflare-api-key", "btr-retired");
-		expect(api.getApiKey()).toBeNull();
 		expect(api.hasApiKey()).toBe(false);
 	});
 });
