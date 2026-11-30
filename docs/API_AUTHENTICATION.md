@@ -81,12 +81,13 @@ subscription login. The command also:
 - refuses a key name that is already in use. To replace a key, delete the old
   one first.
 
-The key is API-only unless you pass `--admin`. With `--base-url`, as with
-`--generate-api-key`, the router's first key is an admin key, and creating it
-makes the router ask every client for a key. `--enroll` makes no such
-exception: on a router with no keys yet, it is refused unless you pass
-`--admin`. If the settings file cannot be written, the new key is deleted
-again.
+With `--base-url`, the key is API-only unless you pass `--admin`, and, as with
+`--generate-api-key`, the router's first key is an admin key; creating it makes
+the router ask every client for a key. `--enroll` always creates an API-only
+key and does not take `--admin`, since a Tailscale login cannot create admin
+keys. On a router with no keys yet it is refused: create the first key on the
+router's host with `hov-router --generate-api-key <name> --admin`. If the
+settings file cannot be written, the new key is deleted again.
 
 `--enroll` needs no key. It sends the request to the router's Tailscale address
 with this device's Tailscale login, which must be on the router's
@@ -430,8 +431,10 @@ Each exemption covers that method and path only. Every other request needs
 an authenticated principal, including every other method on these paths, the rest
 of `/api/oauth/*` and all of `/api/api-keys/*`. Normally that means an API key;
 opted-in [Tailscale dashboard access](tailscale-dashboard.md) supplies a verified
-admin identity for dashboard routes instead. It is authentication, not a public
-path exemption, and never authorizes inference. None of these exemptions reaches
+admin identity for dashboard routes instead, with
+[a few limits](tailscale-dashboard.md#what-a-login-can-and-cannot-do) on admin
+keys and heap snapshots. It is authentication, not a public path exemption, and
+never authorizes inference. None of these exemptions reaches
 a provider.
 
 Two kinds of request from the router's own machine pass on a secret instead of
@@ -462,7 +465,7 @@ hov-router --disable-api-key <name>
 hov-router --enable-api-key <name>
 hov-router --delete-api-key <name>
 hov-router --setup-claude-code <name> --base-url <url> [--admin] [--claude-settings <path>]
-hov-router --setup-claude-code <name> --enroll <https-url> [--base-url <url>] [--admin] [--claude-settings <path>]
+hov-router --setup-claude-code <name> --enroll <https-url> [--base-url <url>] [--claude-settings <path>]
 ```
 
 ## 🚀 Advanced Usage

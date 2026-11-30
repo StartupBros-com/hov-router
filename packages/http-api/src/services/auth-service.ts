@@ -284,10 +284,23 @@ export class AuthService {
 	 * Authorize endpoint access based on API key role
 	 */
 	async authorizeEndpoint(
-		apiKey: Pick<ApiKey, "role">,
+		apiKey: Pick<ApiKey, "role"> & { dashboardIdentity?: DashboardIdentity },
 		path: string,
 		_method: string,
-	): Promise<{ authorized: boolean; reason?: string }> {
+	): Promise<{ authorized: boolean; reason?: string; status?: 403 }> {
+		// A heap snapshot holds every secret in the router's memory and stalls
+		// it while it is taken, so a Tailscale login, which is admin for the
+		// dashboard, cannot take one (#1084). Matched on the path, whatever the
+		// method.
+		if (apiKey.dashboardIdentity && path.startsWith("/api/debug/snapshot")) {
+			return {
+				authorized: false,
+				status: 403,
+				reason:
+					"A Tailscale login cannot take a heap snapshot. Use an admin key.",
+			};
+		}
+
 		// Admin keys have full access
 		if (apiKey.role === "admin") {
 			return { authorized: true };

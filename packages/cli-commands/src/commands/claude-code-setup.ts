@@ -346,13 +346,13 @@ function enrollRefusal(origin: string, status: number, body: unknown): string {
  * the device's Tailscale login instead of a key: the guard's private ingress
  * accepts a request with no credential and a matching Origin from an allowed
  * login. Then writes the key into Claude Code's settings, deleting it on the
- * router again if the write fails.
+ * router again if the write fails. The key is API-only: a login cannot create
+ * an admin key (#1084).
  */
 export async function enrollClaudeCode(
 	options: {
 		routerUrl: string;
 		name: string;
-		admin: boolean;
 		baseUrl?: string;
 		settingsPath: string;
 		env?: Record<string, string | undefined>;
@@ -418,7 +418,7 @@ export async function enrollClaudeCode(
 	// by name could remove an older key that refused it, so only say so.
 	const response = await request("/api/api-keys", {
 		method: "POST",
-		body: JSON.stringify({ name, role: options.admin ? "admin" : "api-only" }),
+		body: JSON.stringify({ name, role: "api-only" }),
 	}).catch((error: unknown) => {
 		throw new ClaudeCodeSetupError(
 			`${error instanceof Error ? error.message : String(error)}. If the router created key '${name}' anyway, delete it on the dashboard's API Keys page before running this again.`,
