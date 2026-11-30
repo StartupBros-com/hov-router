@@ -101,7 +101,6 @@ const toggle = (
 const remove = (caller: { login: true } | { key: string }, name: string) =>
 	send(`/api/api-keys/${encodeURIComponent(name)}`, "DELETE", caller);
 
-/** A key made on the router's host, as `hov-router --generate-api-key` does. */
 async function hostKey(name: string, role: ApiKeyRole, active = true) {
 	const key = await generateApiKey(dbOps, name, role);
 	if (!active) await dbOps.disableApiKey(key.id);

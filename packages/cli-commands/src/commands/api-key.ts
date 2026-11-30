@@ -18,7 +18,7 @@ export interface ApiKeyCaller {
 	byLogin?: boolean;
 }
 
-/** A refusal the HTTP API answers with 403: allowed in, but not to do this. */
+/** The HTTP API's errorResponse sends `statusCode` as the response status. */
 export class ApiKeyActionForbidden extends Error {
 	readonly statusCode = 403;
 }
