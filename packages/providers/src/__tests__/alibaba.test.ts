@@ -26,7 +26,6 @@ describe("OpenAICompatibleProvider Alibaba Features", () => {
 			// Build URL to set endpoint
 			const _url = provider.buildUrl("/v1/messages", "", mockAccount);
 
-			// Simulate request body
 			const anthropicBody = {
 				model: "qwen3.5-plus",
 				system: "You are a helpful assistant",
@@ -39,7 +38,6 @@ describe("OpenAICompatibleProvider Alibaba Features", () => {
 			// Trigger beforeConvert to set model
 			provider.beforeConvert(anthropicBody, mockAccount);
 
-			// Create OpenAI request
 			const openaiBody: OpenAIRequest = {
 				model: "qwen3.5-plus",
 				messages: [
@@ -57,7 +55,6 @@ describe("OpenAICompatibleProvider Alibaba Features", () => {
 				"qwen3.5-plus",
 			);
 
-			// Verify system message has cache_control
 			const systemMsg = openaiBody.messages[0];
 			expect(systemMsg.role).toBe("system");
 			if (Array.isArray(systemMsg.content)) {
@@ -67,7 +64,6 @@ describe("OpenAICompatibleProvider Alibaba Features", () => {
 				});
 			}
 
-			// Verify last message has cache_control
 			const lastMsg = openaiBody.messages[openaiBody.messages.length - 1];
 			if (Array.isArray(lastMsg.content)) {
 				expect(lastMsg.content[0]).toHaveProperty("cache_control");
@@ -97,7 +93,6 @@ describe("OpenAICompatibleProvider Alibaba Features", () => {
 
 			provider.afterConvert(openaiBody, getEndpointUrl(mockAccount), "glm-5.1");
 
-			// Verify NO cache_control was injected
 			const systemMsg = openaiBody.messages[0];
 			if (typeof systemMsg.content === "string") {
 				expect(systemMsg.content).toBe("You are a helpful assistant");
@@ -107,7 +102,6 @@ describe("OpenAICompatibleProvider Alibaba Features", () => {
 		});
 
 		it("should NOT inject cache_control for non-DashScope endpoints", async () => {
-			// Use a regular OpenAI endpoint
 			mockAccount.custom_endpoint = "https://api.openai.com";
 			const _url = provider.buildUrl("/v1/messages", "", mockAccount);
 
@@ -168,7 +162,6 @@ describe("OpenAICompatibleProvider Alibaba Features", () => {
 				"qwen3.5-plus",
 			);
 
-			// enable_thinking should be injected for Qwen reasoning models
 			expect(
 				(openaiBody as OpenAIRequest & { enable_thinking?: boolean })
 					.enable_thinking,

@@ -1618,7 +1618,6 @@ function filterThinkingBlocks(
 		const body = bodyContext.getParsedJson();
 		if (!body) return null;
 
-		// Only process if there are messages
 		if (!body.messages || !Array.isArray(body.messages)) {
 			return requestBodyBuffer;
 		}
@@ -1634,17 +1633,14 @@ function filterThinkingBlocks(
 				},
 				index: number,
 			) => {
-				// Only process assistant messages with array content
 				if (msg.role !== "assistant" || !Array.isArray(msg.content)) {
 					return { msg, isEmpty: false, hadThinking: false, index };
 				}
 
-				// Check if this message has thinking blocks
 				const hadThinkingBlock = msg.content.some(
 					(block: { type: string }) => block.type === "thinking",
 				);
 
-				// Filter out thinking blocks
 				const filteredContent = msg.content.filter(
 					(block: { type: string; [key: string]: unknown }) => {
 						if (block.type === "thinking") {
@@ -1655,7 +1651,6 @@ function filterThinkingBlocks(
 					},
 				);
 
-				// Check if message is now effectively empty
 				const isEmpty =
 					filteredContent.length === 0 ||
 					(filteredContent.length === 1 &&
@@ -1674,7 +1669,6 @@ function filterThinkingBlocks(
 			},
 		);
 
-		// Just filter out thinking blocks and keep all messages
 		const filteredMessages = processedMessages
 			.filter(
 				(item: {
@@ -1686,7 +1680,6 @@ function filterThinkingBlocks(
 					hadThinking: boolean;
 					index: number;
 				}) => {
-					// Remove empty messages
 					if (item.isEmpty) return false;
 					return true;
 				},
@@ -1827,11 +1820,9 @@ async function isInvalidThinkingSignatureError(
 	// Check for Claude's thinking-related errors
 	if (json?.error?.message && typeof json.error.message === "string") {
 		const message = json.error.message;
-		// Check for invalid signature error
 		if (message.includes("Invalid `signature` in `thinking` block")) {
 			return true;
 		}
-		// Check for final message must start with thinking block error
 		if (
 			message.includes(
 				"final `assistant` message must start with a thinking block",

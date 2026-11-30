@@ -104,7 +104,6 @@ export function RequestsTab() {
 		refetch: loadRequests,
 	} = useRequests(API_LIMITS.requestsDetail);
 
-	// Enable real-time updates
 	useRequestStream(API_LIMITS.requestsDetail);
 
 	const { data: accounts } = useAccounts();
@@ -165,7 +164,6 @@ export function RequestsTab() {
 		return Array.from(new Set([...fromConfig, ...fromRequests])).sort();
 	}, [accounts, data]);
 
-	// Extract unique status codes for filter - memoized
 	const uniqueStatusCodes = useMemo(() => {
 		if (!data) return [];
 		return Array.from(
@@ -208,26 +206,22 @@ export function RequestsTab() {
 		return Array.from(new Set([...fromConfig, ...fromRequests])).sort();
 	}, [configuredApiKeys, data]);
 
-	// Filter requests based on selected filters - memoized to avoid recalculation on every render
 	const filteredRequests = useMemo(() => {
 		if (!data) return [];
 		const dateBounds = requestDateBounds(dateFrom, dateTo);
 		return data.requests.filter((request) => {
-			// Account filter
 			if (accountFilter !== "all") {
 				const requestAccount =
 					request.meta.accountName || request.meta.accountId;
 				if (requestAccount !== accountFilter) return false;
 			}
 
-			// Agent filter
 			if (agentFilter !== "all") {
 				const summary = data.summaries.get(request.id);
 				const requestAgent = summary?.agentUsed || request.meta.agentUsed;
 				if (requestAgent !== agentFilter) return false;
 			}
 
-			// API key filter
 			if (apiKeyFilter !== "all") {
 				const summary = data.summaries.get(request.id);
 				const requestApiKey = summary?.apiKeyName;
@@ -238,7 +232,6 @@ export function RequestsTab() {
 				}
 			}
 
-			// Status code filter
 			if (statusCodeFilters.size > 0 && request.response?.status) {
 				if (!statusCodeFilters.has(request.response.status.toString())) {
 					return false;

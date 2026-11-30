@@ -412,10 +412,8 @@ export async function canUseInferenceProfile(
 			return true;
 		}
 
-		// Extract model short name for matching
 		const shortName = extractModelShortName(modelId);
 
-		// Find matching profile
 		const profile = profiles.find((p) => p.modelId === shortName);
 
 		if (!profile) {

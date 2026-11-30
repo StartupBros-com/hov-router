@@ -647,16 +647,20 @@ export class RequestRepository extends BaseRepository<RequestData> {
 		const promptTokens =
 			"(COALESCE(input_tokens, 0) + COALESCE(cache_read_input_tokens, 0) + COALESCE(cache_creation_input_tokens, 0))";
 		const overThreshold = `${promptTokens} > ${LONG_CONTEXT_PROMPT_TOKENS}`;
+		// Both statements below read only columns idx_requests_account_valuation
+		// stores, so with it they never read a table row (#959). Startup leaves
+		// that index for `--build-indexes` on a large table; without it they
+		// search idx_requests_account_timestamp.
+		//
 		// Same rows as `billing_type = 'plan'`, but wrapped so no index can
-		// serve it, which keeps both statements below on
-		// idx_requests_account_timestamp. Unwrapped, the planner rates the
-		// billing_type and account indexes the same, with no statistics and with
-		// production's: PRAGMA optimize samples ~400 rows per index
-		// (analysis_limit, incremental-vacuum-worker.ts) and records 401 rows
-		// per value for both. It took the billing_type index, walked every
-		// account's plan rows in the window and read each one's table page:
-		// 3.9 GiB per public-value refresh in production on 2026-11-04, against
-		// 510 MiB on the account index (#710).
+		// seek on it. Unwrapped, the planner rated a billing_type index and the
+		// account index the same, with no statistics and with production's:
+		// PRAGMA optimize samples ~400 rows per index (analysis_limit,
+		// incremental-vacuum-worker.ts) and records 401 rows per value for
+		// both. It took the billing_type index, walked every account's plan
+		// rows in the window and read each one's table page: 3.9 GiB per
+		// public-value refresh in production on 2026-11-04, against 510 MiB on
+		// the account index (#710).
 		const planBilled = "COALESCE(billing_type, '') = 'plan'";
 		const rows = await this.queryOffThread<TokenAggregateRow>(
 			`
@@ -688,28 +692,31 @@ export class RequestRepository extends BaseRepository<RequestData> {
 		// as JSON. Each entry joins its own model's line and adds no request
 		// count. An entry with no model joins the '' line, as an executor row
 		// with no model does, so window value reports it unpriced rather than
-		// dropping it.
+		// dropping it. The valuation index holds rowid but not id, so this
+		// reads rowid and looks up ids only for malformed rows; rowid order
+		// keeps the line order the same whichever index serves it.
 		const advisorRows = await this.queryOffThread<{
-			id: string;
+			row_id: number;
 			advisor_usage: string;
 		}>(
 			`
-			SELECT id, advisor_usage
+			SELECT rowid AS row_id, advisor_usage
 			FROM requests
 			WHERE account_used = ?
 			  AND path = '/v1/messages'
 			  AND ${planBilled}
 			  AND timestamp >= ? AND timestamp < ?
 			  AND advisor_usage IS NOT NULL
+			ORDER BY rowid
 		`,
 			[accountId, fromMs, toMs],
 			"bulk",
 		);
 		const aggregates: LedgerAggregate[] = this.mapTokenAggregateRows(rows);
-		const malformedAdvisorIds: string[] = [];
+		const malformedRowIds: number[] = [];
 		for (const row of advisorRows) {
 			const { entries, malformed } = parseAdvisorUsage(row.advisor_usage);
-			if (malformed) malformedAdvisorIds.push(row.id);
+			if (malformed) malformedRowIds.push(row.row_id);
 			for (const usage of entries) {
 				const advisorModel = usage.model ?? "";
 				let target = aggregates.find((entry) => entry.model === advisorModel);
@@ -749,13 +756,19 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				}
 			}
 		}
-		if (malformedAdvisorIds.length > 0) {
+		if (malformedRowIds.length > 0) {
 			// Only save() writes advisor_usage, so these rows were altered
 			// elsewhere; whatever could not be read is missing from window value.
+			const sample = malformedRowIds.slice(0, 10);
+			const ids = await this.queryOffThread<{ id: string }>(
+				`SELECT id FROM requests WHERE rowid IN (${sample.map(() => "?").join(", ")}) ORDER BY rowid`,
+				sample,
+				"bulk",
+			);
 			log.warn("Skipped malformed advisor_usage in window aggregate", {
 				accountId,
-				count: malformedAdvisorIds.length,
-				requestIds: malformedAdvisorIds.slice(0, 10),
+				count: malformedRowIds.length,
+				requestIds: ids.map((row) => row.id),
 			});
 		}
 		return aggregates;

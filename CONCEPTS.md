@@ -777,7 +777,7 @@ so a slow read never blocks the thread serving proxy traffic. There are two: the
 takes the heavy analytics and statistics scans and background reads, and the interactive lane
 takes the small reads a page waits on before it can render. Every off-thread read names its
 lane; there is no default. A read that stays on the main connection is marked as a main-thread
-read, and a test lists every such read, so a new one cannot land unnoticed.
+read.
 
 A lane runs one read at a time while the rest wait their turn, which is why the interactive
 lane exists: on a shared lane a page read waits behind whatever scan is running. A read that

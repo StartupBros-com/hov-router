@@ -10,7 +10,6 @@ import {
 	createTokenHealthHandler,
 } from "../token-health";
 
-// Mock database operations for testing
 const mockAccounts = [
 	{
 		id: "1",
@@ -285,12 +284,10 @@ describe("Token Health HTTP API Integration", () => {
 		it("should provide consistent health report structure", () => {
 			const healthReport = checkAllAccountsHealth(mockAccounts);
 
-			// Check top-level structure
 			expect(healthReport).toHaveProperty("accounts");
 			expect(healthReport).toHaveProperty("summary");
 			expect(healthReport).toHaveProperty("timestamp");
 
-			// Check summary structure
 			expect(healthReport.summary).toHaveProperty("total");
 			expect(healthReport.summary).toHaveProperty("healthy");
 			expect(healthReport.summary).toHaveProperty("warning");

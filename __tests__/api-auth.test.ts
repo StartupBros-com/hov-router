@@ -706,7 +706,7 @@ describe("API Authentication", () => {
 			// Try to change the only active admin key to api-only (should fail)
 			// This should fail because it's now both the first key AND the last active admin
 			await expect(updateApiKeyRole(dbOps, adminKey.id, "api-only"))
-				.rejects.toThrow("first API key");  // It will fail on the first key check
+				.rejects.toThrow("first API key");
 		});
 
 		test("should prevent changing the first API key to api-only", async () => {

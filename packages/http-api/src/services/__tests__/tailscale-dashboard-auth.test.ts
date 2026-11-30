@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { TAILSCALE_DASHBOARD_HEADER } from "@hov-router/http-common";
-import { createTailscaleDashboardVerifier } from "../tailscale-dashboard-auth";
+import {
+	createTailscaleDashboardVerifier,
+	tailscaleDashboardOrigin,
+} from "../tailscale-dashboard-auth";
 
 const secret = Buffer.alloc(32, 7);
 const now = 1_800_000_000_000;
@@ -191,5 +194,40 @@ describe("guard-signed Tailscale dashboard identity", () => {
 		const fixed = createTailscaleDashboardVerifier(mutable, () => now);
 		mutable.fill(0);
 		expect(fixed(req())).not.toBeNull();
+	});
+});
+
+describe("tailscaleDashboardOrigin", () => {
+	const socket = "/run/router/dashboard.sock";
+
+	test("returns the origin when the guard's Tailscale ingress is configured", () => {
+		expect(
+			tailscaleDashboardOrigin({
+				HOV_ROUTER_TAILSCALE_ORIGIN: origin,
+				HOV_ROUTER_TAILSCALE_SOCKET: socket,
+			}),
+		).toBe(origin);
+	});
+
+	test("reads as unset without the socket, or for an origin the guard refuses", () => {
+		expect(tailscaleDashboardOrigin({})).toBeNull();
+		expect(
+			tailscaleDashboardOrigin({ HOV_ROUTER_TAILSCALE_ORIGIN: origin }),
+		).toBeNull();
+		for (const value of [
+			"http://router.example.ts.net",
+			`${origin}/`,
+			`${origin}/accounts`,
+			`${origin}?x=1`,
+			"javascript:alert(1)",
+			"router.example.ts.net",
+			"",
+		])
+			expect(
+				tailscaleDashboardOrigin({
+					HOV_ROUTER_TAILSCALE_ORIGIN: value,
+					HOV_ROUTER_TAILSCALE_SOCKET: socket,
+				}),
+			).toBeNull();
 	});
 });

@@ -48,7 +48,7 @@ The rename changes no database schema and no saved data, and the default port st
 
 **Upgrade a host that `scripts/deploy-hov-router.sh` manages.** From 8.0.0 the deploy script refuses a host that still runs `ccflare-stack.service`, and `--check` names the reason. Move such a host once, as the service's user, from a checkout whose `origin/main` is 8.0.0 or later:
 
-1. `scripts/hov-router-cutover.sh --check` changes nothing. It prints each variable it would rename, the directories it would move, the systemd files it would write and the live build. It stops on anything it cannot move safely: a line outside a comment that would still name ccflare (it names the file, line and directive, never a value), a database or config path set elsewhere, an `EnvironmentFile` outside `/etc/better-ccflare` that sets an old variable, a `.env` the router reads at startup that sets one, or a new path that already exists.
+1. `scripts/hov-router-cutover.sh --check` changes nothing. It requires both the service user's `mv` and `sudo`'s `mv` to support GNU `--no-copy`; apply and revert check this before stopping either service. Storage moves and rollback set-asides are rename-only: a failed rename never falls back to copying and removing the source. It prints each variable it would rename, the directories it would move, the systemd files it would write and the live build. It stops on anything it cannot move safely: a line outside a comment that would still name ccflare (it names the file, line and directive, never a value), a database or config path set elsewhere, an `EnvironmentFile` outside `/etc/better-ccflare` that sets an old variable, a `.env` the router reads at startup that sets one, or a new path that already exists.
 2. `scripts/hov-router-cutover.sh --apply` checks the host, starts a background worker, and prints the log and result paths. The worker repeats the checks and builds `origin/main` while the old unit still serves. It stops `ccflare-stack.service` and moves `~/.config/better-ccflare`, `/etc/better-ccflare` and `~/.better-ccflare` to their new names, renaming the `better-ccflare.*` files. It renames the variables in the environment files the unit loads, keeping each original as `*.pre-8.0.0`. It writes `hov-router.service` and its drop-ins from the old ones with the variables and paths renamed, disables the old unit, and runs the deploy, a full restart. The router is down from the stop until that deploy starts it, which comes after the deploy's own build.
 3. Read the first line of the result file. `ok` names the build `/health` reports after the deploy verified it. `failed` means preflight or prebuild failed before the worker stopped the old unit; read the log and retry without reverting. `reverted` means a step failed and the old unit serves the old build again; the log names the step. `revert-failed` means the log needs reading before `scripts/hov-router-cutover.sh --revert`, which can safely be run again.
 
@@ -58,7 +58,9 @@ The rename changes no database schema and no saved data, and the default port st
 
 1. Stop every router process, including a service and any server started in a terminal. On Linux, `pgrep -af 'better-ccflare|hov-router'` should then print nothing.
 2. Back up the config directory with your usual procedure.
-3. Move the directories and rename their files. These Bash recipes require GNU coreutils 9.5 or later (`mv --update=none-fail`); on macOS install GNU coreutils and replace `mv` with `gmv`. Stop all writers first and keep the directories private throughout. Check every destination, including dangling symlinks, before the first move. Each move also refuses a collision rather than silently skipping an existing database. If a move fails, inspect the remaining paths before retrying; nothing is automatically deleted:
+3. Move the directories and rename their files. These Bash recipes require GNU coreutils 9.5 or later (`mv --update=none-fail --no-copy`); on macOS install GNU coreutils and replace `mv` with `gmv`.
+
+   Keep both flags: `--update=none-fail` refuses collisions, while `--no-copy` forbids copying and removing the source when a rename fails. That includes different filesystems and an `EXDEV` refusal from OverlayFS even for sibling directories. Stop all writers first and keep the directories private throughout. Check every destination, including dangling symlinks, before the first move. A failure can leave earlier renames completed; inspect the remaining paths before retrying or reverting, rather than copying or merging directories:
 
    ```bash
    (
@@ -78,14 +80,14 @@ The rename changes no database schema and no saved data, and the default port st
          test ! -L "$dest"
        fi
      done
-     mv -T --update=none-fail "$source" "$target"
+     mv -T --update=none-fail --no-copy "$source" "$target"
      for f in "$target"/better-ccflare.*; do
        if [ -e "$f" ] || [ -L "$f" ]; then
-         mv -T --update=none-fail "$f" "$target/hov-router.${f##*/better-ccflare.}"
+         mv -T --update=none-fail --no-copy "$f" "$target/hov-router.${f##*/better-ccflare.}"
        fi
      done
      if [ -e "$HOME/.better-ccflare" ] || [ -L "$HOME/.better-ccflare" ]; then
-       mv -T --update=none-fail "$HOME/.better-ccflare" "$HOME/.hov-router"
+       mv -T --update=none-fail --no-copy "$HOME/.better-ccflare" "$HOME/.hov-router"
      fi
    )
    ```
@@ -121,14 +123,14 @@ The rename changes no database schema and no saved data, and the default port st
       test ! -L "$dest"
     fi
   done
-  mv -T --update=none-fail "$source" "$target"
+  mv -T --update=none-fail --no-copy "$source" "$target"
   for f in "$target"/hov-router.*; do
     if [ -e "$f" ] || [ -L "$f" ]; then
-      mv -T --update=none-fail "$f" "$target/better-ccflare.${f##*/hov-router.}"
+      mv -T --update=none-fail --no-copy "$f" "$target/better-ccflare.${f##*/hov-router.}"
     fi
   done
   if [ -e "$HOME/.hov-router" ] || [ -L "$HOME/.hov-router" ]; then
-    mv -T --update=none-fail "$HOME/.hov-router" "$HOME/.better-ccflare"
+    mv -T --update=none-fail --no-copy "$HOME/.hov-router" "$HOME/.better-ccflare"
   fi
 )
 ```

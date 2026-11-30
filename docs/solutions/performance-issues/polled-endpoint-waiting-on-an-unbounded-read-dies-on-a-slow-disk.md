@@ -67,7 +67,7 @@ The page's deadline is set by the client, not by how long the read takes. A requ
 ## Related Issues
 
 - #1013: the Accounts page timeout.
-- #1042: making main-thread reads opt-in. Since #1044, each one is a `queryMain` or `getMain` call listed in `packages/database/src/__tests__/main-thread-reads.json`, and every off-thread read names its lane. #1046 moved the startup scans to the bulk reader. As of 2026-11-25 the issue stays open until production shows that move working.
+- #1042: making main-thread reads opt-in. #1044 named the main-thread reads and #1046 moved the startup scans to the bulk reader. Moving the remaining per-request reads off the thread was decided against: production showed the router's stalls are host-wide disk stalls during memory pressure, and those reads were mostly victims of them. The list test that #1044 added was removed.
 - #1019: the bounded wait and last good result for session totals.
 - #709: the Accounts page waited behind the single reader, which led to the interactive lane.
 - #711: the Overview page polled every 30 s on a load that could take 116 s, the same pattern on another endpoint.

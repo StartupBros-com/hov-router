@@ -214,7 +214,6 @@ export class AnthropicProvider extends BaseProvider {
 		account: Account,
 		clientId: string,
 	): Promise<TokenRefreshResult> {
-		// Debug: Log account classification
 		log.debug(`Account classification for ${account.name}:`, {
 			hasApiKey: !!account.api_key,
 			hasAccessToken: !!account.access_token,
@@ -446,19 +445,16 @@ export class AnthropicProvider extends BaseProvider {
 			// This is needed when clients (like Claude Code with API key auth) don't include it
 			const betaHeader = newHeaders.get("anthropic-beta");
 			if (betaHeader) {
-				// Header exists, check if oauth value is already present
 				if (!betaHeader.includes("oauth-2025-04-20")) {
 					newHeaders.set("anthropic-beta", `${betaHeader},oauth-2025-04-20`);
 				}
 			} else {
-				// Header doesn't exist, create it
 				newHeaders.set("anthropic-beta", "oauth-2025-04-20");
 			}
 		} else if (apiKey) {
 			newHeaders.set("x-api-key", apiKey);
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		return newHeaders;

@@ -4,7 +4,6 @@ import type { DatabaseOperations } from "@hov-router/database";
 import { DatabaseFactory } from "@hov-router/database";
 import { createKiloAccountAddHandler } from "../accounts";
 
-// Test database path
 const TEST_DB_PATH = `${process.env.TMPDIR || "/tmp"}/test-kilo-handler.db`;
 
 describe("Kilo Gateway Handler", () => {
@@ -21,11 +20,9 @@ describe("Kilo Gateway Handler", () => {
 			console.warn("Failed to clean up existing test database:", error);
 		}
 
-		// Initialize test database
 		DatabaseFactory.initialize(TEST_DB_PATH);
 		dbOps = DatabaseFactory.getInstance();
 
-		// Create handler
 		handler = createKiloAccountAddHandler(dbOps);
 	});
 

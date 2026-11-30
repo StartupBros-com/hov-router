@@ -1,4 +1,3 @@
-// packages/http-api/src/handlers/usage-windows.ts
 import {
 	BadRequest,
 	errorResponse,

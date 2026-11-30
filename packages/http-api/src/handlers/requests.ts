@@ -37,9 +37,6 @@ function truncateBase64(body: unknown): {
 	}
 }
 
-/**
- * Create a requests summary handler (existing functionality)
- */
 export function createRequestsSummaryHandler(db: BunSqlAdapter) {
 	return async (limit: number = 50): Promise<Response> => {
 		// On the interactive reader: under disk pressure this page read took up to

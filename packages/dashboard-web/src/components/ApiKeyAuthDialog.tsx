@@ -17,12 +17,28 @@ interface ApiKeyAuthDialogProps {
 	isOpen: boolean;
 	onAuthenticate: (apiKey: string) => Promise<boolean>;
 	error?: string | null;
+	/** The same page on the router's Tailscale origin, where an allowed login needs no key. */
+	tailscaleLink?: string | null;
+}
+
+export function TailscaleDashboardLink({ href }: { href: string }) {
+	return (
+		<div className="space-y-3 rounded-md border border-border bg-muted/40 p-3">
+			<p className="text-sm">
+				On a device signed in to Tailscale, the dashboard opens without a key.
+			</p>
+			<Button asChild size="touch" className="w-full">
+				<a href={href}>Open on Tailscale</a>
+			</Button>
+		</div>
+	);
 }
 
 export function ApiKeyAuthDialog({
 	isOpen,
 	onAuthenticate,
 	error: externalError,
+	tailscaleLink,
 }: ApiKeyAuthDialogProps) {
 	const [apiKey, setApiKey] = useState("");
 	const [isLoading, setIsLoading] = useState(false);
@@ -80,6 +96,8 @@ export function ApiKeyAuthDialog({
 								</div>
 							</div>
 						)}
+
+						{tailscaleLink && <TailscaleDashboardLink href={tailscaleLink} />}
 
 						<div className="space-y-2">
 							<Label htmlFor="api-key">API Key</Label>

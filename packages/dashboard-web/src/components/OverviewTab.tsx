@@ -32,7 +32,6 @@ import { RoutePageHeader } from "./page-shell";
 import { ErrorState, LoadingState } from "./ui/state";
 
 export const OverviewTab = React.memo(() => {
-	// Fetch all data using React Query hooks
 	const { formatError } = useApiError();
 	const [timeRange, setTimeRange] = useState("24h");
 	const {
@@ -76,13 +75,12 @@ export const OverviewTab = React.memo(() => {
 	// Memoize percentage change calculation (must be at top level)
 	const pctChange = useCallback(
 		(current: number, previous: number): number | null => {
-			if (previous === 0) return null; // avoid division by zero
+			if (previous === 0) return null;
 			return ((current - previous) / previous) * 100;
 		},
 		[],
 	);
 
-	// Memoize trend period description
 	const getTrendPeriod = useCallback((range: string): string => {
 		switch (range) {
 			case "1h":
@@ -102,7 +100,6 @@ export const OverviewTab = React.memo(() => {
 
 	const loading = analyticsLoading;
 
-	// Transform time series data
 	const timeSeriesData = useMemo(() => {
 		if (!analytics) return [];
 		return analytics.timeSeries.map((point) => ({
@@ -117,7 +114,6 @@ export const OverviewTab = React.memo(() => {
 		}));
 	}, [analytics]);
 
-	// Memoize percentage changes calculation
 	const trends = useMemo(() => {
 		if (timeSeriesData.length < 2) {
 			return {
@@ -137,7 +133,6 @@ export const OverviewTab = React.memo(() => {
 		const lastBucket = timeSeriesData[timeSeriesData.length - 1];
 		const prevBucket = timeSeriesData[timeSeriesData.length - 2];
 
-		// Calculate deltas
 		const deltaRequests = pctChange(lastBucket.requests, prevBucket.requests);
 		const deltaSuccessRate = pctChange(
 			lastBucket.successRate,
@@ -156,7 +151,6 @@ export const OverviewTab = React.memo(() => {
 			prevBucket.tokensPerSecond,
 		);
 
-		// Helper to determine trend
 		const getTrend = (
 			delta: number | null,
 			invert = false,
@@ -182,14 +176,12 @@ export const OverviewTab = React.memo(() => {
 
 	const trendPeriod = getTrendPeriod(timeRange);
 
-	// Use analytics data for model distribution
 	const modelData =
 		analytics?.modelDistribution?.map((model) => ({
 			name: model.model || "Unknown",
 			value: model.count,
 		})) || [];
 
-	// Use analytics data for account health
 	const accountHealthData = analytics?.accountPerformance || [];
 
 	const accountModelUsageData = analytics?.accountModelUsage || [];

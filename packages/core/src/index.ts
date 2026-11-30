@@ -1,5 +1,3 @@
-// Re-export only used items from each module
-
 export * from "./bounded-request-body";
 export {
 	autoLineNameForModel,

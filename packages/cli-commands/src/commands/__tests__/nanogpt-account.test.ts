@@ -4,14 +4,12 @@ import type { DatabaseOperations } from "@hov-router/database";
 import { DatabaseFactory } from "@hov-router/database";
 import { createNanoGPTAccount } from "../account";
 
-// Test database path
 const TEST_DB_PATH = `${process.env.TMPDIR || "/tmp"}/test-nanogpt-cli.db`;
 
 describe("CLI NanoGPT Account Creation", () => {
 	let dbOps: DatabaseOperations;
 
 	beforeAll(async () => {
-		// Clean up any existing test database
 		try {
 			if (existsSync(TEST_DB_PATH)) {
 				unlinkSync(TEST_DB_PATH);
@@ -20,14 +18,12 @@ describe("CLI NanoGPT Account Creation", () => {
 			console.warn("Failed to clean up existing test database:", error);
 		}
 
-		// Initialize test database
 		DatabaseFactory.initialize(TEST_DB_PATH);
 		dbOps = DatabaseFactory.getInstance();
 	});
 
 	afterAll(async () => {
 		await DatabaseFactory.reset();
-		// Clean up test database
 		try {
 			if (existsSync(TEST_DB_PATH)) {
 				unlinkSync(TEST_DB_PATH);
@@ -46,7 +42,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				5,
 			);
 
-			// Verify account was created
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<
@@ -82,7 +77,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				"https://custom.nanogpt.example.com/api",
 			);
 
-			// Verify account was created
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<{ custom_endpoint: string }, [string]>(
@@ -112,7 +106,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				modelMappings,
 			);
 
-			// Verify account was created
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<{ model_mappings: string }, [string]>(
@@ -139,7 +132,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				modelMappings,
 			);
 
-			// Verify account was created
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<
@@ -168,7 +160,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				{},
 			);
 
-			// Verify account was created with null model mappings
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<{ model_mappings: string | null }, [string]>(
@@ -190,7 +181,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				null,
 			);
 
-			// Verify account was created with null model mappings
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<{ model_mappings: string | null }, [string]>(
@@ -210,7 +200,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				0,
 			);
 
-			// Verify account was created
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<{ priority: number }, [string]>(
@@ -230,7 +219,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				100,
 			);
 
-			// Verify account was created
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<{ priority: number }, [string]>(
@@ -250,7 +238,6 @@ describe("CLI NanoGPT Account Creation", () => {
 				5,
 			);
 
-			// Verify API key is stored in api_key field
 			const db = dbOps.getAdapter().getSQLiteDb();
 			const account = db
 				.query<{ api_key: string }, [string]>(

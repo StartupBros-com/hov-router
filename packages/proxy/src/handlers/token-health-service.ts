@@ -83,10 +83,8 @@ export function createTokenHealthService(): TokenHealthService {
 			`Starting token health checks (interval: ${REFRESH_TOKEN_HEALTH_CHECK_INTERVAL_MS / 1000 / 60 / 60} hours)`,
 		);
 
-		// Perform initial health check
 		performHealthCheck(getAccounts);
 
-		// Schedule periodic health checks
 		healthCheckInterval = setInterval(() => {
 			performHealthCheck(getAccounts);
 		}, REFRESH_TOKEN_HEALTH_CHECK_INTERVAL_MS);

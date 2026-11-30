@@ -61,10 +61,8 @@ export function errorResponse(error: unknown): Response {
 				const redact = (obj: unknown): unknown => {
 					if (!obj || typeof obj !== "object") return obj;
 					if (Array.isArray(obj)) {
-						// Handle arrays
 						return obj.map((item) => redact(item));
 					} else {
-						// Handle objects
 						const clone = { ...(obj as Record<string, unknown>) };
 						for (const key of Object.keys(clone)) {
 							// Redact fields named 'value', 'apiKey', or other known sensitive keys

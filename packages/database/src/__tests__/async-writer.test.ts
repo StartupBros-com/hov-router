@@ -82,7 +82,6 @@ describe("AsyncDbWriter", () => {
 		const gate = makeGate();
 		releaseGate = gate.release;
 
-		// First job blocks the drain.
 		writer.enqueue(async () => {
 			await gate.wait();
 		});
@@ -123,7 +122,6 @@ describe("AsyncDbWriter", () => {
 			if (ok) acceptedBytes += TEN_MB;
 		}
 
-		// First 10 accepted, 11th rejected.
 		expect(results.slice(0, 10).every((r) => r === true)).toBe(true);
 		expect(results[10]).toBe(false);
 

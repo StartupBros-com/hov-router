@@ -66,7 +66,6 @@ export function LogsTab() {
 		api
 			.streamLogs((log: LogEntry) => {
 				setLogs((prev) => [...(prev ?? []).slice(-999), log]); // Keep last 1000 logs
-				// Auto-scroll to bottom when new log arrives
 				if (autoScroll && logsEndRef.current) {
 					// Clear any pending scroll timeout to prevent accumulation
 					if (scrollTimeoutRef.current) {
@@ -122,7 +121,6 @@ export function LogsTab() {
 			eventSourceRef.current.close();
 			eventSourceRef.current = null;
 		}
-		// Clear any pending scroll timeout
 		if (scrollTimeoutRef.current) {
 			clearTimeout(scrollTimeoutRef.current);
 			scrollTimeoutRef.current = null;
@@ -143,9 +141,7 @@ export function LogsTab() {
 	useEffect(() => {
 		if (history) {
 			setLogs(history);
-			// Auto-scroll to bottom after loading history
 			if (autoScroll && logsEndRef.current) {
-				// Clear any pending scroll timeout
 				if (scrollTimeoutRef.current) {
 					clearTimeout(scrollTimeoutRef.current);
 				}

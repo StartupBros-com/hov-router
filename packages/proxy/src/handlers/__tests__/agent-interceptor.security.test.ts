@@ -28,7 +28,6 @@ describe("Agent Interceptor - Directory Traversal Security", () => {
 	let tmpWorkspacesDir: string;
 	let tmpWorkspacesFile: string;
 
-	// Helper function to create a mock request body with a system prompt
 	function createMockRequestBody(systemPrompt: string) {
 		return {
 			model: "claude-3-5-sonnet-20241022",
@@ -43,7 +42,6 @@ describe("Agent Interceptor - Directory Traversal Security", () => {
 		};
 	}
 
-	// Helper to convert object to ArrayBuffer
 	function toArrayBuffer(obj: Record<string, unknown>): ArrayBuffer {
 		const jsonStr = JSON.stringify(obj);
 		const encoder = new TextEncoder();
@@ -111,12 +109,10 @@ describe("Agent Interceptor - Directory Traversal Security", () => {
 			// This should not throw and should handle the malicious path safely
 			const result = await interceptAndModifyRequest(buffer, dbOps);
 			expect(result).toBeDefined();
-			// Verify no agent was detected from the malicious path
 			expect(result.agentUsed).toBeNull();
 			// No agent was attributed from the malicious/traversal content, so the
 			// source label must be "none" -- never a secret-derived value.
 			expect(result.agentAttributionSource).toBe("none");
-			// The original request should be returned unmodified
 			expect(result.modifiedBody).toBe(buffer);
 		});
 
@@ -328,7 +324,6 @@ Check /home/tom/git_repos/hov-router/.claude/agents for custom agents.
 
 			const result = await interceptAndModifyRequest(buffer, dbOps);
 			expect(result).toBeDefined();
-			// Normal paths should work fine
 		});
 	});
 

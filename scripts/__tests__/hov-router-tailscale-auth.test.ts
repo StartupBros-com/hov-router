@@ -251,6 +251,29 @@ test("only private keyless dashboard requests carry an accepted proof", async ()
 	expect(
 		(await send(socket, path, { ...identity, origin }, "POST")).status,
 	).toBe(200);
+	// The requests `--setup-claude-code --enroll` sends: the key, then its rollback.
+	for (const [method, route] of [
+		["POST", "/api/api-keys"],
+		["DELETE", "/api/api-keys/laptop"],
+	] as const) {
+		const enroll = await send(
+			socket,
+			route,
+			{
+				...identity,
+				origin,
+				accept: "application/json",
+				"content-type": "application/json",
+			},
+			method,
+		);
+		expect(enroll.status).toBe(200);
+		expect(JSON.parse(enroll.body)).toMatchObject({
+			signed: true,
+			identity: true,
+			role: "admin",
+		});
+	}
 	for (const headers of [
 		{ "x-api-key": key },
 		{ authorization: `Bearer ${key}` },

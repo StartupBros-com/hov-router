@@ -110,9 +110,6 @@ export function OAuthTokenStatusView({
 	);
 }
 
-/**
- * Wrapped OAuthTokenStatus with error boundary protection
- */
 export function OAuthTokenStatusWithBoundary(props: OAuthTokenStatusProps) {
 	return (
 		<APIErrorBoundary>
