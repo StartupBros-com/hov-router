@@ -19,6 +19,7 @@ import type {
 	RoutingHealth,
 	UpstreamTransportHealth,
 } from "@hov-router/types";
+import { tailscaleDashboardOrigin } from "../services/tailscale-dashboard-auth";
 import type {
 	FullDiskStatus,
 	HealthResponse,
@@ -270,6 +271,7 @@ export function createHealthHandler(
 			version: getVersionSync(),
 			git_sha: getGitSha(),
 			pool,
+			tailscaleDashboardOrigin: tailscaleDashboardOrigin(),
 		};
 		const handoff = getHandoff?.();
 		if (handoff) response.handoff = handoff;

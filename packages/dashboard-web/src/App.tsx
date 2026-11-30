@@ -38,6 +38,7 @@ import {
 	STARTUP_SLOW_NOTICE_MS,
 	startupRetryDelayMs,
 } from "./lib/startup-check";
+import { tailscaleDashboardLink } from "./lib/tailscale-link";
 import "./index.css";
 
 // The floating Debug panel captures console output for devices without
@@ -122,6 +123,7 @@ export function App() {
 	const isCheckingAuth = startup.phase !== "done";
 	const [authError, setAuthError] = useState<string | null>(null);
 	const [authRequired, setAuthRequired] = useState(false);
+	const [tailscaleOrigin, setTailscaleOrigin] = useState<string | null>(null);
 
 	// Use refs to store state setters so they can be accessed in QueryClient callbacks
 	const showAuthDialogRef = useRef(setShowAuthDialog);
@@ -249,6 +251,17 @@ export function App() {
 			window.removeEventListener("auth-required", handleAuthRequired);
 	}, []);
 
+	useEffect(() => {
+		if (!showAuthDialog) return;
+		let cancelled = false;
+		void api.getTailscaleDashboardOrigin().then((origin) => {
+			if (!cancelled) setTailscaleOrigin(origin);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [showAuthDialog]);
+
 	const handleAuthenticate = async (apiKey: string): Promise<boolean> => {
 		setAuthError(null);
 
@@ -351,6 +364,11 @@ export function App() {
 					isOpen={showAuthDialog}
 					onAuthenticate={handleAuthenticate}
 					error={authError}
+					tailscaleLink={tailscaleDashboardLink(
+						tailscaleOrigin,
+						window.location.origin,
+						location.pathname,
+					)}
 				/>
 			</ThemeProvider>
 		</QueryClientProvider>
