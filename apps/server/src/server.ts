@@ -44,7 +44,6 @@ import {
 import {
 	AlertService,
 	APIRouter,
-	AuthService,
 	CodexResetCreditObserver,
 	classifyAuthPath,
 	createServerDeviceSetupCoordinator,
@@ -2083,13 +2082,6 @@ export default async function startServer(options?: {
 		},
 	);
 
-	// Initialize AuthService for proxy authentication
-	const authService = new AuthService(
-		dbOps,
-		internalProbeSecret,
-		localControlSecret,
-	);
-
 	// Run startup maintenance once (cleanup only) - fire and forget
 	runStartupMaintenance(config, dbOps).catch((err) => {
 		log.error("Startup maintenance failed:", err);
@@ -2712,51 +2704,9 @@ export default async function startServer(options?: {
 					// that opened an API route must not carry a keyless request to a
 					// provider when that route did not match.
 					try {
-						const authResult = await authService.authenticateProxyRequest(
-							req,
-							url.pathname,
-							req.method,
-						);
-						if (!authResult.isAuthenticated) {
-							return new Response(
-								JSON.stringify({
-									type: "error",
-									error: {
-										type: "authentication_error",
-										message: authResult.error || "Authentication failed",
-									},
-								}),
-								{
-									status: 401,
-									headers: { "Content-Type": "application/json" },
-								},
-							);
-						}
-
-						// Authorization check - verify API key has permission for this endpoint
-						if (authResult.apiKey) {
-							const authzResult = await authService.authorizeEndpoint(
-								authResult.apiKey,
-								url.pathname,
-								req.method,
-							);
-
-							if (!authzResult.authorized) {
-								return new Response(
-									JSON.stringify({
-										type: "error",
-										error: {
-											type: "authorization_error",
-											message: authzResult.reason || "Access denied",
-										},
-									}),
-									{
-										status: 403,
-										headers: { "Content-Type": "application/json" },
-									},
-								);
-							}
-						}
+						const proxyAuth = await apiRouter.authorizeProxyRequest(url, req);
+						if (!proxyAuth.allowed) return proxyAuth.response;
+						const authResult = proxyAuth.auth;
 
 						try {
 							// Codex CLI first tries WebSocket transport for /v1/responses.
@@ -2963,7 +2913,8 @@ Available endpoints:
 		warnIfOpenBind({
 			hostname,
 			port: serverInstance?.port ?? runtime.port,
-			isAuthenticationEnabled: () => authService.isAuthenticationEnabled(),
+			isAuthenticationEnabled: () =>
+				apiRouter.authService.isAuthenticationEnabled(),
 			warn: (message) => log.warn(message),
 		}),
 	);
