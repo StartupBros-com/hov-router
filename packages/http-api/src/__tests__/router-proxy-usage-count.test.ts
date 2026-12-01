@@ -152,16 +152,20 @@ describe("one request moves usage_count by one", () => {
 });
 
 describe("sharing the router's AuthService with the proxy fallback", () => {
-	it("still refuses a keyless Tailscale identity on a path no route answers", async () => {
+	it("answers a path no route matches itself, and the proxy pass still refuses the identity", async () => {
 		const router = newRouter();
-		const result = await dispatch(router, signed("/api/no-such-route"));
+		const req = signed("/api/no-such-route");
+		const url = new URL(req.url);
 
-		// The router accepts the identity, finds no route and returns null; the
-		// proxy pass then reuses that result and must still refuse it.
-		expect(result.routed).toBeNull();
-		expect(result.proxy?.allowed).toBe(false);
-		if (result.proxy?.allowed === false) {
-			expect(result.proxy.response.status).toBe(401);
+		// #1054: the router owns /api, so it answers 404 and the request never
+		// reaches the proxy pass. Called directly, that pass must still refuse a
+		// keyless Tailscale identity.
+		const routed = await router.handleRequest(url, req);
+		expect(routed?.status).toBe(404);
+		const proxy = await router.authorizeProxyRequest(url, req);
+		expect(proxy.allowed).toBe(false);
+		if (proxy.allowed === false) {
+			expect(proxy.response.status).toBe(401);
 		}
 	});
 

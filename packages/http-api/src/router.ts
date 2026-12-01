@@ -1,4 +1,4 @@
-import { validateNumber } from "@hov-router/core";
+import { resolveBuildProvenance, validateNumber } from "@hov-router/core";
 import {
 	BadRequest,
 	Forbidden,
@@ -11,6 +11,12 @@ import {
 	getCachePacingStats,
 	readCachePacingMs,
 } from "@hov-router/proxy";
+import {
+	apiMethodNotAllowedResponse,
+	apiNotFoundResponse,
+	dynamicRouteMethods,
+	isApiNamespace,
+} from "./api-namespace";
 import { createAccountPublicValueHandler } from "./handlers/account-public-value";
 import {
 	createAccountAddHandler,
@@ -554,6 +560,34 @@ export class APIRouter {
 		this.handlers.set("GET:/api/usage-windows", (_req, url) =>
 			usageWindowsHandler(url.searchParams),
 		);
+		// Claude Code's non-critical telemetry beacon, answered for every method
+		// the proxy branch it replaces accepted (any).
+		for (const method of [
+			"GET",
+			"POST",
+			"PUT",
+			"PATCH",
+			"DELETE",
+			"HEAD",
+			"OPTIONS",
+		]) {
+			this.handlers.set(`${method}:/api/event_logging/batch`, () =>
+				jsonResponse({ success: true }),
+			);
+		}
+		// Resolver-only provenance: no installation inference, no remote lookup.
+		this.handlers.set("GET:/api/system/package-manager", () => {
+			const provenance = resolveBuildProvenance();
+			return jsonResponse({
+				provenance: {
+					identity: provenance.identity,
+					producer: provenance.producer,
+					artifactMode: provenance.artifactMode,
+					proven: provenance.proven,
+					reason: provenance.reason,
+				},
+			});
+		});
 		this.handlers.set("GET:/api/public/subscription-value", () =>
 			publicSubscriptionValueHandler(),
 		);
@@ -1288,8 +1322,26 @@ export class APIRouter {
 			}
 		}
 
-		// No matching route
+		// The /api namespace is terminal: an unmatched path, or a wrong method on
+		// a live route, is answered here and never reaches the inference proxy
+		// (#1054). Everything else is the proxy's.
+		if (isApiNamespace(path)) {
+			const allow = this.allowedMethods(path);
+			return allow.length > 0
+				? apiMethodNotAllowedResponse(allow)
+				: apiNotFoundResponse();
+		}
 		return null;
+	}
+
+	/** Methods that answer `path`, from the exact-match map and the dynamic routes. */
+	private allowedMethods(path: string): string[] {
+		const methods = new Set(dynamicRouteMethods(path));
+		for (const key of this.handlers.keys()) {
+			const split = key.indexOf(":");
+			if (key.slice(split + 1) === path) methods.add(key.slice(0, split));
+		}
+		return [...methods].sort();
 	}
 
 	/**

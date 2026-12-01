@@ -44,11 +44,13 @@ import {
 import {
 	AlertService,
 	APIRouter,
+	apiNotFoundResponse,
 	CodexResetCreditObserver,
 	classifyAuthPath,
 	createServerDeviceSetupCoordinator,
 	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
+	isApiNamespace,
 	memberNoticeStartupWarning,
 	runMemberNoticePass,
 	startMemberNoticeScheduler,
@@ -2696,6 +2698,13 @@ export default async function startServer(options?: {
 					const apiResponse = await apiRouter.handleRequest(url, req);
 					if (apiResponse) {
 						return apiResponse;
+					}
+
+					// The /api namespace belongs to the router, which answers every
+					// /api path itself; this backstop keeps one it ever returns null for
+					// from reaching a provider account (#1054).
+					if (isApiNamespace(url.pathname)) {
+						return apiNotFoundResponse();
 					}
 
 					// All other paths go to proxy

@@ -1,5 +1,15 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
-import { handleProxy } from "../proxy";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { APIContext } from "../types";
+
+// Set isolation before importing modules that can initialize database singletons.
+const scratch = mkdtempSync(join(tmpdir(), "hov-router-package-manager-"));
+process.env.HOV_ROUTER_DB_PATH = join(scratch, "test.db");
+process.env.HOV_ROUTER_CONFIG_PATH = join(scratch, "config.json");
+process.env.DATABASE_URL = "";
+const { APIRouter } = await import("../router");
 
 const ENV_KEYS = [
 	"HOV_ROUTER_DISTRIBUTION",
@@ -24,13 +34,24 @@ function restoreEnv(): void {
 	}
 }
 
+// No active keys: authentication is open, so the request reaches the route.
+const context = {
+	dbOps: {
+		getAdapter: () => ({}),
+		countActiveApiKeys: async () => 0,
+		getActiveApiKeys: async () => [],
+	},
+	config: {},
+} as unknown as APIContext;
+
 async function checkPackageManager(): Promise<Response> {
-	const request = new Request("http://proxy.local/api/system/package-manager");
-	return handleProxy(
-		request,
-		new URL(request.url),
-		{} as Parameters<typeof handleProxy>[2],
+	const url = new URL("http://router.local/api/system/package-manager");
+	const response = await new APIRouter(context).handleRequest(
+		url,
+		new Request(url),
 	);
+	if (!response) throw new Error("the router did not answer the route");
+	return response;
 }
 
 afterEach(() => {
@@ -39,7 +60,7 @@ afterEach(() => {
 });
 
 describe("/api/system/package-manager", () => {
-	it("remains an unauthenticated resolver-only compatibility route", async () => {
+	it("remains a resolver-only compatibility route, served by the router", async () => {
 		for (const [name, evidence, expected] of [
 			[
 				"valid managed evidence",
