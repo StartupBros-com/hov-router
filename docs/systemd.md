@@ -273,6 +273,9 @@ and is bounded to 1--120 seconds. It limits how long a stubborn child can delay
 the next restart or circuit decision. This budget applies only to failure
 cleanup; an intentional TERM/INT keeps the full `GUARD_SHUTDOWN_GRACE_MS` plus
 its cushion (605 seconds with the defaults) so in-flight requests can drain.
+A full-restart deploy shortens that drain from outside by cutting the old guard
+`HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default) after it stops listening; see
+[full-restart deploys](deployment.md#full-restart-deploys).
 The runner logs both budgets at startup and when the guard starts. Operators
 may override the failure budget in the service environment, but should keep it
 below the systemd `StartLimitIntervalSec` window.

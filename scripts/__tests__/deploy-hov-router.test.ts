@@ -2149,6 +2149,327 @@ describe("process start identity", () => {
 		);
 		expect(bad.exitCode).not.toBe(0);
 	});
+
+	test("reads a live process's start ticks and none for a zombie", () => {
+		const procRoot = join(tempDir(), "proc");
+		const stat = (pid: string, state: string) => {
+			mkdirSync(join(procRoot, pid), { recursive: true });
+			// Field 22 is the start time; the comm may hold spaces and parentheses.
+			const fields = [state, ...Array.from({ length: 18 }, () => "0"), "98765"];
+			writeFileSync(
+				join(procRoot, pid, "stat"),
+				`${pid} (node (guard) x) ${fields.join(" ")} 0 0\n`,
+			);
+		};
+		stat("41", "S");
+		stat("42", "Z");
+		const read = (pid: string) =>
+			bash(
+				[
+					`source ${shellQuote(helperScriptForShell)}`,
+					`process_start_ticks ${pid} ${shellQuote(shellPath(procRoot))}`,
+				].join("\n"),
+			);
+		const live = read("41");
+		expect(live.exitCode).toBe(0);
+		expect(live.stdout.toString()).toBe("98765\n");
+		expect(read("42").exitCode).not.toBe(0);
+		expect(read("43").exitCode).not.toBe(0);
+	});
+});
+
+// restart_with_stop_grace against a real guard-shaped process. The restart
+// command stands in for `systemctl restart`: it sends the guard TERM and waits
+// for it to exit, for at most 4 s, like a unit stop. A guard that ignores TERM
+// therefore holds the "restart" until the grace cuts it (#1101).
+describe("restart_with_stop_grace", () => {
+	function writeFixtures(dir: string) {
+		const guard = join(dir, "guard.mjs");
+		const otherScript = join(dir, "other.mjs");
+		const restart = join(dir, "fake-restart.sh");
+		// A guard-shaped process: it listens on a real port and holds one open
+		// stream. On TERM, "stubborn" stops listening and drains forever,
+		// "cooperative" stops listening and exits after exitDelayMs, and "deaf"
+		// never starts its shutdown at all.
+		writeFileSync(
+			guard,
+			`import { writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
+const [mode, exitDelayMs, readyFile] = process.argv.slice(2);
+const held = [];
+const server = createServer((socket) => {
+  socket.on("error", () => {});
+  held.push(socket);
+  writeFileSync(readyFile, String(server.address().port));
+});
+server.listen(0, "127.0.0.1", () => {
+  const client = connect(server.address().port, "127.0.0.1");
+  client.on("error", () => {});
+  held.push(client);
+});
+process.on("SIGTERM", () => {
+  if (mode === "deaf") return;
+  server.close();
+  if (mode === "stubborn") return;
+  setTimeout(() => process.exit(0), Number(exitDelayMs));
+});
+setInterval(() => {}, 1_000);
+`,
+		);
+		writeFileSync(otherScript, "");
+		// Stands in for \`systemctl restart\`: it asks the guard to stop, then
+		// waits for it to exit, as a unit stop does.
+		writeFileSync(
+			restart,
+			`#!/usr/bin/env bash
+[[ -z "\${BREAK_SS_FILE:-}" ]] || : >"$BREAK_SS_FILE"
+kill -TERM "$GUARD_PID"
+for _ in $(seq 1 "\${RESTART_WAIT_POLLS:-80}"); do
+  state="$(awk '{ sub(/.*\\) /, ""); print $1 }' "/proc/$GUARD_PID/stat" 2>/dev/null || true)"
+  if [[ -z "$state" || "$state" == "Z" ]]; then
+    echo "restart: stopped"
+    exit "\${RESTART_EXIT:-0}"
+  fi
+  sleep 0.05
+done
+echo "restart: the guard outlived the stop timeout"
+exit 1
+`,
+		);
+		chmodSync(restart, 0o755);
+		return { guard, otherScript, restart };
+	}
+
+	function run(options: {
+		mode: "stubborn" | "cooperative" | "deaf";
+		exitDelayMs?: number;
+		graceMs: number;
+		identityScript?: "guard" | "other";
+		port?: "guard" | "closed";
+		restartExit?: number;
+		restartWaitPolls?: number;
+		breakSsOnRestart?: boolean;
+		bystander?: boolean;
+	}) {
+		if (!Bun.which("ss")) throw new Error("ss (iproute2) not found on PATH");
+		const dir = tempDir();
+		const { guard, otherScript, restart } = writeFixtures(dir);
+		const ready = shellQuote(shellPath(join(dir, "ready")));
+		const bystanderReady = shellQuote(shellPath(join(dir, "bystander-ready")));
+		const nodeBin = Bun.which("node");
+		if (!nodeBin) throw new Error("Node executable not found on PATH");
+		const node = shellQuote(nodeBin);
+		const guardScript = shellQuote(shellPath(guard));
+		const identity = shellQuote(
+			shellPath(options.identityScript === "other" ? otherScript : guard),
+		);
+		const waitFor = (file: string) =>
+			`for _ in $(seq 1 100); do [[ -s ${file} ]] && break; sleep 0.05; done`;
+		const started = Date.now();
+		const result = bash(
+			[
+				`source ${shellQuote(helperScriptForShell)}`,
+				...(options.bystander
+					? [
+							`${node} ${guardScript} deaf 0 ${bystanderReady} &`,
+							"BYSTANDER_PID=$!",
+							waitFor(bystanderReady),
+						]
+					: []),
+				`${node} ${guardScript} ${options.mode} ${options.exitDelayMs ?? 0} ${ready} &`,
+				"export GUARD_PID=$!",
+				waitFor(ready),
+				`GUARD_PORT="$(cat ${ready})"`,
+				`PORT_ARG=${options.port === "closed" ? "1" : '"$GUARD_PORT"'}`,
+				`export RESTART_EXIT=${options.restartExit ?? 0}`,
+				`export RESTART_WAIT_POLLS=${options.restartWaitPolls ?? 80}`,
+				...(options.breakSsOnRestart
+					? [
+							`export BREAK_SS_FILE=${shellQuote(shellPath(join(dir, "ss-broken")))}`,
+							// Checked after the real ss runs: an answer it gave once the
+							// restart began must never get through.
+							'ss() { local out; out="$(command ss "$@")" || return 1; [[ ! -e "$BREAK_SS_FILE" ]] || return 1; printf "%s\\n" "$out"; }',
+						]
+					: []),
+				// The deploy calls this as a bare statement under these options,
+				// so a nonzero status inside must not kill it here either.
+				"(",
+				"  set -Eeuo pipefail",
+				`  restart_with_stop_grace "$GUARD_PID" ${identity} "$PORT_ARG" ${options.graceMs} /proc ${shellQuote(shellPath(restart))}`,
+				")",
+				'echo "restart_status=$?"',
+				'if kill -0 "$GUARD_PID" 2>/dev/null; then echo "guard_alive_after_restart=1"; kill -KILL "$GUARD_PID"; fi',
+				'wait "$GUARD_PID"',
+				'echo "guard_status=$?"',
+				...(options.bystander
+					? [
+							'if kill -0 "$BYSTANDER_PID" 2>/dev/null; then echo "bystander_alive=1"; fi',
+							'kill -KILL "$BYSTANDER_PID"; wait "$BYSTANDER_PID" 2>/dev/null',
+						]
+					: []),
+			].join("\n"),
+		);
+		return {
+			stdout: result.stdout.toString(),
+			stderr: result.stderr.toString(),
+			elapsedMs: Date.now() - started,
+		};
+	}
+
+	test("cuts a guard still draining when the grace ends, and only that one", () => {
+		const { stdout, stderr, elapsedMs } = run({
+			mode: "stubborn",
+			graceMs: 300,
+			bystander: true,
+		});
+		// Here the guard is this shell's own job, so bash reports it "Killed" on
+		// stderr; in production it is the runner's child. Nothing else may be.
+		expect(stderr).not.toContain("WARNING");
+		expect(stderr).not.toContain("requires");
+		expect(stdout).toContain("gets 300ms to drain once it stops listening");
+		expect(stdout).toContain("stopped listening and is draining");
+		expect(
+			stdout.match(/still draining 300ms after it stopped listening; cutting it/g),
+		).toHaveLength(1);
+		expect(stdout).toContain("cutting it with 1 connection(s) open");
+		expect(stdout).toContain("restart: stopped");
+		expect(stdout).toContain("restart_status=0");
+		expect(stdout).not.toContain("guard_alive_after_restart");
+		expect(stdout).toContain("guard_status=137");
+		expect(stdout).toContain("bystander_alive=1");
+		expect(elapsedMs).toBeLessThan(4_000);
+	});
+
+	test("leaves a guard that drains within the grace alone", () => {
+		const { stdout } = run({
+			mode: "cooperative",
+			exitDelayMs: 100,
+			graceMs: 2_000,
+		});
+		expect(stdout).toContain("stopped listening and is draining");
+		expect(stdout).not.toContain("cutting it");
+		expect(stdout).toContain("restart: stopped");
+		expect(stdout).toContain("restart_status=0");
+		expect(stdout).toContain("guard_status=0");
+	});
+
+	test("never signals a process whose identity does not match", () => {
+		const { stdout } = run({
+			mode: "cooperative",
+			exitDelayMs: 800,
+			graceMs: 100,
+			identityScript: "other",
+		});
+		expect(stdout).toContain("No verified, listening guard to time");
+		expect(stdout).not.toContain("cutting it");
+		expect(stdout).toContain("restart_status=0");
+		expect(stdout).toContain("guard_status=0");
+	});
+
+	test("starts the clock only once the guard stops listening, so even no grace waits for that", () => {
+		const { stdout } = run({
+			mode: "deaf",
+			graceMs: 0,
+			restartWaitPolls: 20,
+		});
+		expect(stdout).toContain("gets 0ms to drain once it stops listening");
+		expect(stdout).not.toContain("stopped listening and is draining");
+		expect(stdout).not.toContain("cutting it");
+		expect(stdout).toContain("restart: the guard outlived the stop timeout");
+		expect(stdout).toContain("restart_status=1");
+		expect(stdout).toContain("guard_alive_after_restart=1");
+	});
+
+	test("keeps the full grace for a guard whose port is not listening", () => {
+		const { stdout } = run({
+			mode: "cooperative",
+			exitDelayMs: 50,
+			graceMs: 0,
+			port: "closed",
+		});
+		expect(stdout).toContain("No verified, listening guard to time");
+		expect(stdout).not.toContain("cutting it");
+		expect(stdout).toContain("restart_status=0");
+		expect(stdout).toContain("guard_status=0");
+	});
+
+	test("keeps the full grace when the port can no longer be checked", () => {
+		const { stdout, stderr } = run({
+			mode: "stubborn",
+			graceMs: 0,
+			restartWaitPolls: 20,
+			breakSsOnRestart: true,
+		});
+		expect(stdout).toContain("gets 0ms to drain once it stops listening");
+		expect(stderr).toContain("can no longer be checked; the old guard keeps its full drain");
+		expect(stdout).not.toContain("cutting it");
+		expect(stdout).toContain("restart_status=1");
+		expect(stdout).toContain("guard_alive_after_restart=1");
+	});
+
+	test("returns the restart command's own status on both paths", () => {
+		const timed = run({
+			mode: "cooperative",
+			exitDelayMs: 50,
+			graceMs: 2_000,
+			restartExit: 5,
+		});
+		expect(timed.stdout).toContain("gets 2000ms to drain");
+		expect(timed.stdout).toContain("restart_status=5");
+		const untimed = run({
+			mode: "cooperative",
+			exitDelayMs: 50,
+			graceMs: 2_000,
+			identityScript: "other",
+			restartExit: 5,
+		});
+		expect(untimed.stdout).toContain("No verified, listening guard to time");
+		expect(untimed.stdout).toContain("restart_status=5");
+	});
+
+	test("refuses a grace that is not whole milliseconds", () => {
+		const result = bash(
+			[
+				`source ${shellQuote(helperScriptForShell)}`,
+				"restart_with_stop_grace 1 /nonexistent 8788 30s /proc true",
+			].join("\n"),
+		);
+		expect(result.exitCode).toBe(2);
+		expect(result.stderr.toString()).toContain("whole milliseconds");
+	});
+});
+
+
+describe("deploy stop grace wiring", () => {
+	test("both full restarts go through the stop grace, and the grace is validated first", () => {
+		const source = readFileSync(deployScript, "utf8");
+		const restarts = source.match(
+			/restart_with_deploy_stop_grace sudo systemctl restart hov-router\.service/g,
+		);
+		expect(restarts).toHaveLength(2);
+		expect(source).not.toMatch(/\n\s*sudo systemctl restart hov-router\.service/);
+		const validation = source.indexOf(
+			'DEPLOY_STOP_GRACE_SECS="${HOV_ROUTER_DEPLOY_STOP_GRACE_SECS:-300}"',
+		);
+		const bootstrap = source.indexOf("# 0) Bootstrap");
+		expect(validation).toBeGreaterThan(0);
+		expect(validation).toBeLessThan(bootstrap);
+	});
+
+	test("refuses a stop grace outside 0 to 3600 seconds before doing anything", () => {
+		for (const value of ["-1", "3601", "30s", "99999", "1e3"]) {
+			const result = Bun.spawnSync(["bash", deployScript, "--check"], {
+				cwd: repoRoot,
+				env: { ...process.env, HOV_ROUTER_DEPLOY_STOP_GRACE_SECS: value },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(result.exitCode).toBe(2);
+			expect(result.stderr.toString()).toContain(
+				"HOV_ROUTER_DEPLOY_STOP_GRACE_SECS must be whole seconds from 0 to 3600",
+			);
+		}
+	});
 });
 
 describe("guard_prune_candidates", () => {
@@ -2594,6 +2915,135 @@ process.on("SIGTERM", () => {
 				runner.kill("SIGKILL");
 			}
 			if (process.platform !== "win32" && runner.pid) {
+				try {
+					process.kill(-runner.pid, "SIGKILL");
+				} catch {
+					// The process group is already gone after a successful cleanup.
+				}
+			}
+		}
+	}, 20_000);
+
+	// A full-restart deploy cuts a guard that is still draining when its stop
+	// grace ends (restart_with_stop_grace, #1101). The runner that sees that
+	// must go on as after a natural drain: stop the backend at once, without
+	// waiting out the rest of the guard's grace.
+	test("finishes the stop promptly when the draining guard is killed from outside", async () => {
+		if (process.platform === "win32") return;
+		const dir = tempDir();
+		const fixture = join(dir, "stubborn-guard.mjs");
+		const eventsFile = join(dir, "events.log");
+		const nodeBin = Bun.which("node");
+		if (!nodeBin) throw new Error("Node executable not found on PATH");
+		writeFileSync(
+			fixture,
+			`#!${nodeBin}
+import { appendFileSync } from "node:fs";
+import http from "node:http";
+
+const role = process.argv.includes("--serve") ? "upstream" : "guard";
+const port = Number(role === "guard" ? process.env.GUARD_PORT : process.env.PORT);
+const record = (event) =>
+  appendFileSync(process.env.FIXTURE_EVENTS, [role, event, Date.now(), process.pid].join(":") + "\\n");
+const server = http.createServer((_req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end('{"status":"ok"}');
+});
+server.listen(port, "127.0.0.1", () => record("start"));
+process.on("SIGTERM", () => {
+  record("term");
+  if (role === "upstream") server.close(() => process.exit(0));
+});
+`,
+		);
+		chmodSync(fixture, 0o755);
+
+		const runner = spawn("bash", [runnerScript], {
+			cwd: repoRoot,
+			detached: true,
+			env: bashChildEnv({
+				HOME: dir,
+				USER: "hov-router-test",
+				HOV_ROUTER_BIN: fixture,
+				GUARD_SCRIPT: fixture,
+				NODE_BIN: nodeBin,
+				HOV_ROUTER_UPSTREAM_PORT: String(await allocatePort()),
+				GUARD_PORT: String(await allocatePort()),
+				AI_GATEWAY_TUNNEL_ENABLED: "0",
+				AI_GATEWAY_TUNNEL_REQUIRED: "0",
+				GUARD_TOTAL_DEADLINE_MS: "240",
+				GUARD_RETRY_ATTEMPT_HEADROOM_MS: "40",
+				GUARD_MAX_RECOVERY_SLEEP_MS: "120",
+				GUARD_SHUTDOWN_GRACE_MS: "8000",
+				GUARD_SHUTDOWN_CUSHION_MS: "120",
+				FIXTURE_EVENTS: eventsFile,
+			}),
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		runner.stdout.on("data", (chunk) => {
+			stdout += chunk.toString();
+		});
+		runner.stderr.on("data", (chunk) => {
+			stderr += chunk.toString();
+		});
+		const events = () =>
+			(existsSync(eventsFile) ? readFileSync(eventsFile, "utf8") : "")
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => {
+					const [role, event, at, pid] = line.split(":");
+					return { role, event, at: Number(at), pid: Number(pid) };
+				});
+
+		try {
+			await waitFor(
+				() => stdout.includes("hov-router stack ready"),
+				5_000,
+				() => `runner did not become ready:\n${stdout}\n${stderr}`,
+			);
+			const exit = new Promise<{ code: number | null; at: number }>(
+				(resolve) => {
+					runner.once("exit", (code) => resolve({ code, at: Date.now() }));
+				},
+			);
+			runner.kill("SIGTERM");
+			await waitFor(
+				() =>
+					events().some((e) => e.role === "guard" && e.event === "term"),
+				5_000,
+				() => `guard never saw TERM:\n${stdout}\n${stderr}`,
+			);
+			const guard = events().find(
+				(e) => e.role === "guard" && e.event === "start",
+			);
+			if (!guard) throw new Error("guard start was not recorded");
+			const killedAt = Date.now();
+			process.kill(guard.pid, "SIGKILL");
+
+			const result = await Promise.race([
+				exit,
+				Bun.sleep(6_000).then(() => {
+					throw new Error(`runner did not terminate:\n${stdout}\n${stderr}`);
+				}),
+			]);
+			expect(result.code).toBe(143);
+			const upstreamTerm = events().find(
+				(e) => e.role === "upstream" && e.event === "term",
+			);
+			expect(upstreamTerm).toBeDefined();
+			// The upstream stop follows the kill within the runner's poll, not
+			// after the guard's 8 s grace.
+			expect((upstreamTerm?.at ?? Infinity) - killedAt).toBeLessThan(1_500);
+			expect(result.at - killedAt).toBeLessThan(3_000);
+			expect(stdout).not.toContain("did not stop after 8120ms");
+		} finally {
+			if (runner.exitCode === null && runner.signalCode === null) {
+				runner.kill("SIGKILL");
+			}
+			if (runner.pid) {
 				try {
 					process.kill(-runner.pid, "SIGKILL");
 				} catch {
@@ -3171,6 +3621,7 @@ describe("deploy --no-prune", () => {
 		expect(helpText).toContain("--check");
 		// The help range ends at the header's last line, not inside the code.
 		expect(helpText).toContain("REQUIRES");
+		expect(helpText).toContain("keeps the old guard's whole drain.");
 		expect(helpText).not.toContain("set -Eeuo pipefail");
 		const unknown = bash("bash scripts/deploy-hov-router.sh --no-prune --unknown");
 		expect(unknown.exitCode).toBe(2);
