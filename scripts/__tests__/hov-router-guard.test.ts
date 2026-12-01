@@ -13,7 +13,12 @@ import {
 	deflateRawSync,
 	brotliCompressSync,
 } from "node:zlib";
-import { GUARD_CORRELATION_SECRET_HEADER } from "../../packages/http-common/src/headers";
+import {
+	GUARD_CORRELATION_SECRET_HEADER,
+	GUARD_FORWARDED_HOST_HEADER as BACKEND_FORWARDED_HOST_HEADER,
+} from "../../packages/http-common/src/headers";
+import { AuthService } from "../../packages/http-api/src/services/auth-service";
+import { createForwardedHostReader } from "../../packages/http-api/src/services/tailscale-dashboard-auth";
 import { createGuardCorrelationVerifier } from "../../packages/proxy/src/handlers/guard-correlation-auth";
 import { GUARD_REQUEST_ID_HEADER } from "../../packages/proxy/src/handlers/internal-transport-headers";
 import { createRequestMetadata } from "../../packages/proxy/src/handlers/request-handler";
@@ -41,6 +46,7 @@ import {
 	MAX_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
 	MIN_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
 	UNIFIED_OVERAGE_IN_USE_HEADER,
+	GUARD_FORWARDED_HOST_HEADER,
 	ANONYMOUS_QUEUE_KEY,
 	createGuard,
 	createGuardAbortOwner,
@@ -932,6 +938,97 @@ describe("source-controlled guard", () => {
 		expect(response.headers.get(GUARD_REQUEST_ID_HEADER)).toBeNull();
 	});
 
+	test("names the same forwarded-host header the backend reads", () => {
+		expect(GUARD_FORWARDED_HOST_HEADER).toBe(BACKEND_FORWARDED_HOST_HEADER);
+	});
+
+	test("sends the browser's Host on a signed hop, replacing a client copy (#1099)", async () => {
+		let forwarded: Headers | null = null;
+		const { baseUrl } = await startGuard("http://127.0.0.1:8789", {
+			guardCorrelationSecret: GUARD_CORRELATION_SECRET_ENCODED,
+			fetchImpl: async (_url: URL, init: RequestInit) => {
+				forwarded = new Headers(init.headers);
+				return new Response("ok", { status: 200 });
+			},
+		});
+
+		const response = await fetch(`${baseUrl}/api/api-keys`, {
+			method: "POST",
+			headers: {
+				origin: baseUrl,
+				[GUARD_FORWARDED_HOST_HEADER]: "rebind.example:8788",
+			},
+			body: "{}",
+		});
+		expect(await response.text()).toBe("ok");
+		if (!forwarded) throw new Error("guard did not forward the request");
+		const headers: Headers = forwarded;
+		expect(headers.get(GUARD_FORWARDED_HOST_HEADER)).toBe(new URL(baseUrl).host);
+
+		// The backend's own check, fed the request the guard sent: a keyless
+		// router accepts the first-key POST from the page the browser opened at
+		// the guard's address, and nothing else.
+		const keyless = new AuthService(
+			{
+				countActiveApiKeys: async () => 0,
+				getActiveApiKeys: async () => [],
+				getApiKey: async () => undefined,
+				updateApiKeyUsage: async () => {},
+			} as never,
+			undefined,
+			undefined,
+			undefined,
+			createForwardedHostReader(
+				createGuardCorrelationVerifier(GUARD_CORRELATION_SECRET),
+			),
+		);
+		const asBackendSees = (origin: string) => {
+			const copy = new Headers(headers);
+			copy.set("origin", origin);
+			return new Request("http://127.0.0.1:8789/api/api-keys", {
+				method: "POST",
+				headers: copy,
+				body: "{}",
+			});
+		};
+		for (const [origin, accepted] of [
+			[baseUrl, true],
+			["http://127.0.0.1:8789", false],
+			["http://rebind.example:8788", false],
+		] as const) {
+			const result = await keyless.authenticateRequest(
+				asBackendSees(origin),
+				"/api/api-keys",
+				"POST",
+			);
+			expect({ origin, accepted: result.isAuthenticated }).toEqual({
+				origin,
+				accepted,
+			});
+		}
+	});
+
+	test("sends no forwarded host when the guard has no credential to sign with", async () => {
+		let forwardedHost: string | null = "not-observed";
+		const { baseUrl } = await startGuard("http://127.0.0.1:8789", {
+			env: {},
+			fetchImpl: async (_url: URL, init: RequestInit) => {
+				forwardedHost = new Headers(init.headers).get(
+					GUARD_FORWARDED_HOST_HEADER,
+				);
+				return new Response("ok", { status: 200 });
+			},
+		});
+
+		const response = await fetch(`${baseUrl}/api/api-keys`, {
+			method: "POST",
+			headers: { [GUARD_FORWARDED_HOST_HEADER]: "192.168.1.10:8788" },
+			body: "{}",
+		});
+		expect(await response.text()).toBe("ok");
+		expect(forwardedHost).toBeNull();
+	});
+
 	test("signs one logical UUID with increasing ordinals across trusted 503 recovery", async () => {
 		const envelopes: string[] = [];
 		let fetchCalls = 0;
@@ -1095,6 +1192,7 @@ describe("source-controlled guard", () => {
 						[GUARD_CORRELATION_SECRET_HEADER]: "must-never-be-http",
 						"x-hov-router-request-id":
 							"derived-correlation-must-not-reach-client",
+						[GUARD_FORWARDED_HOST_HEADER]: "must-not-reach-client",
 					},
 				});
 			},
@@ -1112,6 +1210,7 @@ describe("source-controlled guard", () => {
 		expect(response.headers.get(GUARD_REQUEST_ID_HEADER)).toBeNull();
 		expect(response.headers.get(GUARD_CORRELATION_SECRET_HEADER)).toBeNull();
 		expect(response.headers.get("x-hov-router-request-id")).toBeNull();
+		expect(response.headers.get(GUARD_FORWARDED_HOST_HEADER)).toBeNull();
 		expect(fetchCalls).toBe(1);
 	});
 
