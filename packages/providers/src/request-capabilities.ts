@@ -1,6 +1,7 @@
 import { getConfiguredModelMapping, getModelFamily } from "@hov-router/core";
 import {
 	isGpt56SolModel,
+	REASONING_EFFORT_VALUES,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 } from "@hov-router/openai-formats";
@@ -258,15 +259,8 @@ export function captureCodexModelContextSnapshot(
 }
 
 export interface CodexModelReasoningMetadata {
-	supportedEfforts: readonly (
-		| "minimal"
-		| "low"
-		| "medium"
-		| "high"
-		| "xhigh"
-		| "max"
-	)[];
-	defaultEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	supportedEfforts: readonly ReasoningEffort[];
+	defaultEffort?: ReasoningEffort;
 }
 const codexReasoningByAccount = new Map<
 	string,
@@ -320,14 +314,9 @@ export function setCodexAccountModelContextMetadata(
 ): void {
 	const entries = new Map<string, ModelContextMetadata | null>();
 	const reasoning = new Map<string, CodexModelReasoningMetadata>();
-	const validEfforts = new Set([
-		"minimal",
-		"low",
-		"medium",
-		"high",
-		"xhigh",
-		"max",
-	]);
+	// The router's one effort vocabulary. A model listing a value outside it
+	// keeps no catalog reasoning metadata and falls back to the static policy.
+	const validEfforts: ReadonlySet<string> = new Set(REASONING_EFFORT_VALUES);
 	const window = (n: number | null): n is number =>
 		typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 	for (const model of models.slice(0, 1000)) {
@@ -335,7 +324,7 @@ export function setCodexAccountModelContextMetadata(
 		if (
 			Array.isArray(supported) &&
 			supported.length > 0 &&
-			supported.length <= 6 &&
+			supported.length <= REASONING_EFFORT_VALUES.length &&
 			supported.every((effort) => validEfforts.has(effort))
 		) {
 			const levels = [

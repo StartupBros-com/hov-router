@@ -1505,6 +1505,84 @@ describe("CodexProvider request conversion", () => {
 		}
 	});
 
+	it("sends ultra where the account's catalog advertises it and clamps it where it does not", async () => {
+		const account = {
+			id: "reasoning-ultra",
+			model_mappings: null,
+		} as NonNullable<Parameters<CodexProvider["transformRequestBody"]>[1]>;
+		const noContext = {
+			contextWindow: 272_000,
+			maxContextWindow: 4_000_000,
+			effectiveContextPercent: 95,
+		};
+		setCodexAccountModelContextMetadata(account.id, [
+			{
+				id: "gpt-7-nova",
+				...noContext,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra"],
+				defaultReasoningEffort: "medium",
+			},
+			{
+				id: "gpt-7-lumen",
+				...noContext,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+				defaultReasoningEffort: "medium",
+			},
+		]);
+		try {
+			const provider = new CodexProvider();
+			const sent = async (physicalModel: string, effort: string) => {
+				const request = new Request("https://example.com/v1/messages", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-hov-router-final-model": physicalModel,
+					},
+					body: JSON.stringify({
+						model: physicalModel,
+						max_tokens: 100,
+						reasoning: { effort },
+						messages: [{ role: "user", content: "Hello" }],
+					}),
+				});
+				const body = await provider.transformRequestBody(request, account);
+				return (await body.clone().json()).reasoning;
+			};
+			expect(await sent("gpt-7-nova", "ultra")).toEqual({ effort: "ultra" });
+			// The catalog list, not a pass-through, decides: nova lists no max.
+			expect(await sent("gpt-7-nova", "max")).toEqual({ effort: "xhigh" });
+			expect(await sent("gpt-7-lumen", "ultra")).toEqual({ effort: "xhigh" });
+
+			// A /v1/responses request reaches the provider with its reasoning in
+			// the adapter's Codex passthrough rather than on the message body.
+			const responses = new Request("https://example.com/v1/messages", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-hov-router-final-model": "gpt-7-nova",
+				},
+				body: JSON.stringify({
+					model: "gpt-7-nova",
+					max_tokens: 100,
+					messages: [{ role: "user", content: "Hello" }],
+					__hov_router_codex_passthrough: {
+						model: "gpt-7-nova",
+						reasoning: { effort: "ultra" },
+					},
+				}),
+			});
+			const responsesBody = await provider.transformRequestBody(
+				responses,
+				account,
+			);
+			expect((await responsesBody.clone().json()).reasoning).toEqual({
+				effort: "ultra",
+			});
+		} finally {
+			clearCodexAccountModelContextMetadata(account.id);
+		}
+	});
+
 	it("rejects conflicting official and legacy Anthropic effort fields", async () => {
 		const provider = new CodexProvider();
 		const request = new Request("https://example.com/v1/messages", {

@@ -45,6 +45,10 @@ const PROFILE_KEYS = new Set([
 	"webSearchHelper",
 ]);
 
+// Not the full request vocabulary: a profile default is written into requests
+// for whatever account the profile routes to, and only the Codex adapter clamps
+// effort. `ultra` is a Codex level that an Anthropic login would get verbatim
+// and reject, so a profile cannot default to it; a client may still send it.
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ModelRouteEffort = (typeof EFFORTS)[number];
