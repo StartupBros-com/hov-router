@@ -3,6 +3,7 @@ import {
 	isRouteOnlyClaudeModelId,
 	resolveRouteProfileModelAlias,
 } from "@hov-router/core";
+import { REASONING_EFFORT_VALUES } from "@hov-router/openai-formats";
 import { getSupportedLines } from "@hov-router/providers";
 import type {
 	QualityApprovedLine,
@@ -45,7 +46,7 @@ const PROFILE_KEYS = new Set([
 	"webSearchHelper",
 ]);
 
-const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORTS = REASONING_EFFORT_VALUES;
 
 export type ModelRouteEffort = (typeof EFFORTS)[number];
 

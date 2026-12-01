@@ -891,14 +891,32 @@ describe("captureCodexModelReasoningSnapshot / setCodexAccountModelContextMetada
 		});
 	});
 
-	it("drops a supportedReasoningEfforts array longer than 6 entries, leaving siblings intact", () => {
+	it("keeps a catalog list that advertises ultra", () => {
+		const accountId = freshAccountId();
+		setCodexAccountModelContextMetadata(accountId, [
+			{
+				id: "gpt-6-astra",
+				...noContext,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra"],
+				defaultReasoningEffort: "ultra",
+			},
+		]);
+		expect(
+			captureCodexModelReasoningSnapshot(accountId)?.get("gpt-6-astra"),
+		).toEqual({
+			supportedEfforts: ["low", "medium", "high", "xhigh", "ultra"],
+			defaultEffort: "ultra",
+		});
+	});
+
+	it("drops a supportedReasoningEfforts array longer than the effort vocabulary, leaving siblings intact", () => {
 		const accountId = freshAccountId();
 		setCodexAccountModelContextMetadata(accountId, [
 			{
 				id: "model-too-long",
 				...noContext,
-				// All 6 valid efforts plus one duplicate: distinct-value count stays
-				// within range, but the raw array length (7) exceeds the bound.
+				// All 7 valid efforts plus one duplicate: distinct-value count stays
+				// within range, but the raw array length (8) exceeds the bound.
 				supportedReasoningEfforts: [
 					"minimal",
 					"low",
@@ -906,6 +924,7 @@ describe("captureCodexModelReasoningSnapshot / setCodexAccountModelContextMetada
 					"high",
 					"xhigh",
 					"max",
+					"ultra",
 					"low",
 				],
 			},
