@@ -94,6 +94,12 @@ export const GUARD_REQUEST_ID_HEADER = "x-hov-router-guard-request-id";
 export const GUARD_CORRELATION_SECRET_HEADER =
 	"x-hov-router-guard-correlation-secret";
 const PROXY_REQUEST_ID_HEADER = "x-hov-router-request-id";
+// The Host the browser sent to this listener. The guard forwards under the
+// backend's own address, so without this the backend cannot compare a plain
+// HTTP dashboard's Origin with the address the browser used (#1099). It rides
+// only on a signed hop: the backend reads it only when the correlation
+// envelope verifies, and a client's copy is always discarded here.
+export const GUARD_FORWARDED_HOST_HEADER = "x-hov-router-forwarded-host";
 // Claude Code (2.1.289) latches "Fable requires usage credits" for the whole
 // process when one Fable response carries this header as "true", then holds
 // the next Fable turn on a consent prompt that expires in background sessions
@@ -453,8 +459,13 @@ function requestHeaders(req, bodyLength, guardCorrelationEnvelope) {
 	headers.delete(GUARD_CORRELATION_SECRET_HEADER);
 	headers.delete(MANAGED_TIMING_HEADER);
 	headers.delete(CLIENT_TIMEOUT_HEADER);
+	headers.delete(GUARD_FORWARDED_HOST_HEADER);
 	if (guardCorrelationEnvelope) {
 		headers.set(GUARD_REQUEST_ID_HEADER, guardCorrelationEnvelope);
+		const host = req.headers.host;
+		if (typeof host === "string" && host !== "") {
+			headers.set(GUARD_FORWARDED_HOST_HEADER, host);
+		}
 	}
 	if (bodyLength > 0) headers.set("content-length", String(bodyLength));
 	return headers;
@@ -471,6 +482,7 @@ function responseHeaders(fetchHeaders, bodyLength = null) {
 			lower === MANAGED_TIMING_HEADER ||
 			lower === CLIENT_TIMEOUT_HEADER ||
 			lower === PROXY_REQUEST_ID_HEADER ||
+			lower === GUARD_FORWARDED_HOST_HEADER ||
 			lower === UNIFIED_OVERAGE_IN_USE_HEADER
 		) {
 			return;
