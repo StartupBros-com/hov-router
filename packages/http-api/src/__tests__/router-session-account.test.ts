@@ -168,11 +168,11 @@ describe("APIRouter — GET /api/sessions/:sessionId/account (#318)", () => {
 		expect(body.data.account?.profileModelId).toBeUndefined();
 	});
 
-	it("does not match a POST to the same path (405, Allow: GET)", async () => {
+	it("does not match a POST to the same path (local 404)", async () => {
 		const url = new URL("http://localhost/api/sessions/session-abc/account");
 		const req = new Request(url, { method: "POST" });
 		const res = await router.handleRequest(url, req);
-		expect(res?.status).toBe(405);
-		expect(res?.headers.get("Allow")).toBe("GET");
+		expect(res?.status).toBe(404);
+		expect(await res?.json()).toEqual({ error: "Not found" });
 	});
 });

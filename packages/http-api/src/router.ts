@@ -14,7 +14,6 @@ import {
 import {
 	apiMethodNotAllowedResponse,
 	apiNotFoundResponse,
-	dynamicRouteMethods,
 	isApiNamespace,
 } from "./api-namespace";
 import { createAccountPublicValueHandler } from "./handlers/account-public-value";
@@ -1324,7 +1323,10 @@ export class APIRouter {
 
 		// The /api namespace is terminal: an unmatched path, or a wrong method on
 		// a live route, is answered here and never reaches the inference proxy
-		// (#1054). Everything else is the proxy's.
+		// (#1054). Everything else is the proxy's. A wrong method on an
+		// exact-match route gets 405 with Allow; the parameterised routes above
+		// dispatch in code, so a wrong method there is a plain 404 rather than an
+		// Allow list kept by hand beside them.
 		if (isApiNamespace(path)) {
 			const allow = this.allowedMethods(path);
 			return allow.length > 0
@@ -1334,9 +1336,8 @@ export class APIRouter {
 		return null;
 	}
 
-	/** Methods that answer `path`, from the exact-match map and the dynamic routes. */
 	private allowedMethods(path: string): string[] {
-		const methods = new Set(dynamicRouteMethods(path));
+		const methods = new Set<string>();
 		for (const key of this.handlers.keys()) {
 			const split = key.indexOf(":");
 			if (key.slice(split + 1) === path) methods.add(key.slice(0, split));

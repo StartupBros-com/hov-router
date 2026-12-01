@@ -36,10 +36,18 @@ describe("the /api namespace is terminal (#1054)", () => {
 		}
 	});
 
-	it("answers a wrong method on a dynamic route with 405 and Allow", async () => {
-		const response = await call("/api/accounts/x/public-value", "PUT");
-		expect(response?.status).toBe(405);
-		expect(response?.headers.get("Allow")).toBe("POST");
+	it("answers a wrong method on a parameterised route with a local 404", async () => {
+		// The #1054 case: PUT on a POST-only account route used to reach the proxy.
+		for (const [path, method] of [
+			["/api/accounts/x/public-value", "PUT"],
+			["/api/combos/c1", "POST"],
+		]) {
+			const response = await call(path, method);
+			expect(response?.status, `${method} ${path}`).toBe(404);
+			expect(await response?.json(), `${method} ${path}`).toEqual({
+				error: "Not found",
+			});
+		}
 	});
 
 	it("answers a wrong method on an exact route with 405 and Allow", async () => {
@@ -48,10 +56,13 @@ describe("the /api namespace is terminal (#1054)", () => {
 		expect(response?.headers.get("Allow")).toBe("GET");
 	});
 
-	it("lists every method a dynamic path answers", async () => {
-		const response = await call("/api/combos/c1", "POST");
-		expect(response?.status).toBe(405);
-		expect(response?.headers.get("Allow")).toBe("DELETE, GET, PUT");
+	it("lists every method an exact route answers, and answers a trailing slash or query locally", async () => {
+		const both = await call("/api/event_logging/batch?x=1", "PROPFIND");
+		expect(both?.status).toBe(405);
+		expect(both?.headers.get("Allow")).toBe(
+			"DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT",
+		);
+		expect((await call("/api/stats/", "GET"))?.status).toBe(404);
 	});
 
 	it("keeps the removed-endpoint 410 ahead of 404", async () => {
