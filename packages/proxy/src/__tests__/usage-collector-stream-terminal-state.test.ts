@@ -83,7 +83,6 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 			isStream: true,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,

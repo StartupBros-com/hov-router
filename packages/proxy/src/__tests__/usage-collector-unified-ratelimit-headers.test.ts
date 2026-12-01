@@ -56,7 +56,6 @@ async function capture(
 			isStream: options.stream === true,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,

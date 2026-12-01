@@ -61,7 +61,6 @@ it("persists server-owned accounting even when a successful completion has no us
 			isStream: false,
 			providerName: "codex",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: "Cache A",
 			agentUsed: null,
 			originalModel: null,
