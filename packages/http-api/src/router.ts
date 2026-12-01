@@ -163,7 +163,10 @@ import {
 	findRemovedEndpoint,
 	removedEndpointResponse,
 } from "./removed-endpoints";
-import { AuthService } from "./services/auth-service";
+import {
+	type AuthenticationResult,
+	AuthService,
+} from "./services/auth-service";
 import type { DeviceSetupCoordinator } from "./services/device-setup-jobs";
 import type { DashboardIdentityVerifier } from "./services/tailscale-dashboard-auth";
 import type { APIContext } from "./types";
@@ -183,7 +186,10 @@ export class APIRouter {
 		string,
 		(req: Request, url: URL) => Response | Promise<Response>
 	>;
-	private authService: AuthService;
+	/** The process's one AuthService: the proxy fallback goes through
+	 * authorizeProxyRequest on it too. Its per-Request memo is per instance,
+	 * so a second instance counted every proxied request twice (#1075). */
+	readonly authService: AuthService;
 	private qwenStatusHandler: (sessionId: string) => Response;
 	private codexStatusHandler: (sessionId: string) => Response;
 	private deviceSetupCoordinator?: DeviceSetupCoordinator;
@@ -1285,4 +1291,65 @@ export class APIRouter {
 		// No matching route
 		return null;
 	}
+
+	/**
+	 * Authenticate and authorize a request no route answered, before server.ts
+	 * proxies it. The Request was already authenticated by handleRequest on
+	 * this same AuthService, so the memo answers and the key is counted once.
+	 * authenticateProxyRequest, not authenticateRequest: an exemption that
+	 * opened an API route must not carry a keyless request to a provider when
+	 * that route did not match.
+	 */
+	async authorizeProxyRequest(
+		url: URL,
+		req: Request,
+	): Promise<
+		| { allowed: true; auth: AuthenticationResult }
+		| { allowed: false; response: Response }
+	> {
+		const auth = await this.authService.authenticateProxyRequest(
+			req,
+			url.pathname,
+			req.method,
+		);
+		if (!auth.isAuthenticated) {
+			return {
+				allowed: false,
+				response: proxyAuthError(
+					401,
+					"authentication_error",
+					auth.error || "Authentication failed",
+				),
+			};
+		}
+		if (auth.apiKey) {
+			const authz = await this.authService.authorizeEndpoint(
+				auth.apiKey,
+				url.pathname,
+				req.method,
+			);
+			if (!authz.authorized) {
+				return {
+					allowed: false,
+					response: proxyAuthError(
+						403,
+						"authorization_error",
+						authz.reason || "Access denied",
+					),
+				};
+			}
+		}
+		return { allowed: true, auth };
+	}
+}
+
+/** The Anthropic-shaped error body clients of the proxied paths expect. */
+function proxyAuthError(status: 401 | 403, type: string, message: string) {
+	return new Response(
+		JSON.stringify({ type: "error", error: { type, message } }),
+		{
+			status,
+			headers: { "Content-Type": "application/json" },
+		},
+	);
 }
