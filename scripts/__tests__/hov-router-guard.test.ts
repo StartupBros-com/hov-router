@@ -41,9 +41,12 @@ import {
 	MAX_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
 	MIN_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
 	UNIFIED_OVERAGE_IN_USE_HEADER,
+	ANONYMOUS_QUEUE_KEY,
 	createGuard,
 	createGuardAbortOwner,
+	deriveQueueKey,
 	drainRequest,
+	pickFairWaiter,
 	planRecoveryAction,
 } from "../hov-router-guard.mjs";
 
@@ -3674,6 +3677,56 @@ describe("source-controlled guard", () => {
 		expect(health.counters.aborted).toBe(1);
 	});
 
+	test("a client that leaves while queued is not logged as a drain timeout", async () => {
+		// Production evidence: 98.6% of guard_request_drain_timeout events were
+		// queue waiters whose client had cancelled within a second. The drain
+		// attached its listeners after the socket was already gone, so its timer
+		// always expired. A destroyed request has nothing to drain.
+		const upstreamBase = await listen(
+			http.createServer((req, res) => {
+				if (req.headers["x-request-id"] === "A") {
+					res.writeHead(200, { "content-type": "text/plain" });
+					res.write("A-");
+					setTimeout(() => res.end("ok"), 1_500);
+					return;
+				}
+				res.end("unexpected");
+			}),
+		);
+		const { baseUrl, waitForEvent } = await startProductionNodeGuard(
+			upstreamBase,
+			{ GUARD_REQUEST_DRAIN_TIMEOUT_MS: "1000" },
+		);
+		const aResponse = fetch(`${baseUrl}/v1/messages`, {
+			method: "POST",
+			headers: { "x-request-id": "A" },
+			body: "A",
+		});
+		await waitForHealth(baseUrl, (health) => health.active === 1);
+		const url = new URL(baseUrl);
+		const bSocket = await openRawRequest(
+			baseUrl,
+			"POST /v1/messages HTTP/1.1\r\n" +
+				`Host: ${url.host}\r\n` +
+				"Content-Length: 1\r\n" +
+				"X-Request-Id: B\r\n\r\n" +
+				"B",
+		);
+		await waitForHealth(baseUrl, (health) => health.queued === 1);
+		bSocket.destroy();
+		await waitForEvent("client_aborted");
+		expect(await (await aResponse).text()).toBe("A-ok");
+		await Bun.sleep(1_200);
+		const health = await waitForHealth(
+			baseUrl,
+			(health) => health.active === 0 && health.queued === 0,
+		);
+		expect(health.counters.requestDrainTimeouts).toBe(0);
+		await expect(
+			waitForEvent("guard_request_drain_timeout", 50),
+		).rejects.toThrow("timed out");
+	});
+
 	test("production transport waits for permitted delayed headers without an implicit fetch cutoff", async () => {
 		let attempts = 0;
 		const upstreamBase = await listen(
@@ -4963,5 +5016,269 @@ describe("source-controlled guard", () => {
 		expect(await queued.text()).toBe("upstream-2");
 		expect(attempts).toBe(2);
 		await waitFor(() => guard.state.active === 0 && guard.state.queued === 0);
+	});
+});
+
+describe("guard fair share across clients", () => {
+	const SALT = Buffer.alloc(32, 7);
+
+	test("derives a salted key from the Claude Code session, then the credential", () => {
+		const session = deriveQueueKey(
+			{ "x-claude-code-session-id": "s-1", "x-api-key": "k-1" },
+			SALT,
+		);
+		expect(session).toMatch(/^session:[A-Za-z0-9_-]{16}$/);
+		expect(session).not.toContain("s-1");
+		expect(deriveQueueKey({ "x-claude-code-session-id": " s-1 " }, SALT)).toBe(
+			session,
+		);
+		expect(
+			deriveQueueKey({ "x-claude-code-session-id": "s-2" }, SALT),
+		).not.toBe(session);
+		expect(
+			deriveQueueKey({ "x-claude-code-session-id": "s-1" }, Buffer.alloc(32, 8)),
+		).not.toBe(session);
+
+		const credential = deriveQueueKey({ "x-api-key": "k-1" }, SALT);
+		expect(credential).toMatch(/^credential:/);
+		expect(deriveQueueKey({ authorization: "Bearer k-1" }, SALT)).toMatch(
+			/^credential:/,
+		);
+		// The kind is part of the digest: a session id equal to a credential
+		// value never lands on that credential's digest.
+		expect(
+			deriveQueueKey({ "x-claude-code-session-id": "k-1" }, SALT).slice(8),
+		).not.toBe(credential.slice(11));
+
+		expect(deriveQueueKey({}, SALT)).toBe(ANONYMOUS_QUEUE_KEY);
+		expect(deriveQueueKey({ "x-claude-code-session-id": "  " }, SALT)).toBe(
+			ANONYMOUS_QUEUE_KEY,
+		);
+		// Only a string header value is trusted as a key.
+		expect(
+			deriveQueueKey({ "x-claude-code-session-id": ["a", "b"] }, SALT),
+		).toBe(ANONYMOUS_QUEUE_KEY);
+	});
+
+	test("picks the waiter whose key holds the fewest slots, FIFO among ties", () => {
+		const waiters = [
+			{ key: "a", settled: false },
+			{ key: "a", settled: false },
+			{ key: "b", settled: false },
+			{ key: "c", settled: false },
+		];
+		expect(pickFairWaiter(waiters, new Map())).toBe(0);
+		expect(pickFairWaiter(waiters, new Map([["a", 3]]))).toBe(2);
+		expect(
+			pickFairWaiter(
+				waiters,
+				new Map([
+					["a", 3],
+					["b", 1],
+				]),
+			),
+		).toBe(3);
+		expect(
+			pickFairWaiter(
+				waiters,
+				new Map([
+					["a", 2],
+					["b", 2],
+					["c", 2],
+				]),
+			),
+		).toBe(0);
+		expect(
+			pickFairWaiter(
+				waiters,
+				new Map([["a", 3]]),
+				(entry: { key: string }) => entry.key !== "b",
+			),
+		).toBe(3);
+		waiters[2].settled = true;
+		expect(pickFairWaiter(waiters, new Map([["a", 3]]))).toBe(3);
+		expect(pickFairWaiter([], new Map())).toBe(-1);
+	});
+
+	function holdingUpstream() {
+		const order: string[] = [];
+		const held: Array<() => void> = [];
+		const server = http.createServer((req, res) => {
+			const label = String(req.headers["x-request-id"]);
+			req.resume();
+			order.push(label);
+			held.push(() => res.end(`ok-${label}`));
+		});
+		return { order, held, server };
+	}
+
+	function post(
+		baseUrl: string,
+		session: string,
+		label: string,
+		signal?: AbortSignal,
+	) {
+		return fetch(`${baseUrl}/v1/messages`, {
+			method: "POST",
+			headers: {
+				"x-claude-code-session-id": session,
+				"x-request-id": label,
+			},
+			body: label,
+			signal,
+		});
+	}
+
+	test("a freed permit goes to the client holding the fewest, not the oldest waiter", async () => {
+		const upstream = holdingUpstream();
+		const upstreamBase = await listen(upstream.server);
+		const events: Array<Record<string, unknown>> = [];
+		const { baseUrl, guard } = await startGuard(upstreamBase, {
+			maxActive: 2,
+			maxQueue: 10,
+			totalDeadlineMs: 10_000,
+			logger: (line: string) => events.push(JSON.parse(line)),
+		});
+
+		const responses = [
+			post(baseUrl, "batch", "A1"),
+			post(baseUrl, "batch", "A2"),
+		];
+		await waitFor(() => upstream.order.length === 2);
+		responses.push(post(baseUrl, "batch", "A3"));
+		await waitFor(() => guard.state.queued === 1);
+		responses.push(post(baseUrl, "batch", "A4"));
+		await waitFor(() => guard.state.queued === 2);
+		responses.push(post(baseUrl, "interactive", "B1"));
+		await waitFor(() => guard.state.queued === 3);
+
+		// Plain FIFO would hand this slot to A3, the oldest waiter.
+		upstream.held.shift()?.();
+		await waitFor(() => upstream.order.length === 3);
+		expect(upstream.order[2]).toBe("B1");
+		expect(guard.state.fairShare.permitHolders).toBe(2);
+
+		while (upstream.order.length < 5 || upstream.held.length > 0) {
+			if (upstream.held.length > 0) upstream.held.shift()?.();
+			else await Bun.sleep(5);
+		}
+		const bodies = await Promise.all(
+			responses.map(async (response) => (await response).text()),
+		);
+		expect(bodies.sort()).toEqual([
+			"ok-A1",
+			"ok-A2",
+			"ok-A3",
+			"ok-A4",
+			"ok-B1",
+		]);
+		// One client keeps arrival order among its own requests.
+		expect(upstream.order.filter((label) => label.startsWith("A"))).toEqual([
+			"A1",
+			"A2",
+			"A3",
+			"A4",
+		]);
+		await waitFor(() => guard.state.active === 0 && guard.state.queued === 0);
+		expect(guard.state.fairShare).toEqual({
+			permitHolders: 0,
+			bodyReaderHolders: 0,
+		});
+		const completions = events.filter(
+			(event) => event.event === "proxy_response",
+		);
+		expect(completions).toHaveLength(5);
+		for (const event of completions)
+			expect(String(event.queueKey)).toMatch(/^session:[A-Za-z0-9_-]{16}$/);
+		expect(new Set(completions.map((event) => event.queueKey)).size).toBe(2);
+	});
+
+	test("a waiter that aborts leaves no slot counted against its client", async () => {
+		const upstream = holdingUpstream();
+		const upstreamBase = await listen(upstream.server);
+		const { baseUrl, guard } = await startGuard(upstreamBase, {
+			maxActive: 1,
+			maxQueue: 10,
+			totalDeadlineMs: 10_000,
+		});
+		const first = post(baseUrl, "batch", "A1");
+		await waitFor(() => upstream.order.length === 1);
+		const controller = new AbortController();
+		const aborted = post(baseUrl, "other", "X", controller.signal).catch(
+			(error: Error) => error,
+		);
+		await waitFor(() => guard.state.queued === 1);
+		controller.abort();
+		await waitFor(() => guard.state.queued === 0);
+		expect(await aborted).toBeInstanceOf(Error);
+		upstream.held.shift()?.();
+		expect(await (await first).text()).toBe("ok-A1");
+		await waitFor(() => guard.state.active === 0);
+		expect(guard.state.fairShare.permitHolders).toBe(0);
+
+		const next = post(baseUrl, "other", "B1");
+		await waitFor(() => upstream.order.length === 2);
+		upstream.held.shift()?.();
+		expect(await (await next).text()).toBe("ok-B1");
+		await waitFor(() => guard.state.active === 0);
+		expect(guard.state.fairShare.permitHolders).toBe(0);
+	});
+
+	test("body readers are shared fairly when the reader pool is full", async () => {
+		const upstreamBase = await listen(
+			http.createServer((req, res) => {
+				req.resume();
+				req.on("end", () => res.end(`ok-${req.headers["x-request-id"]}`));
+			}),
+		);
+		const { baseUrl, guard } = await startGuard(upstreamBase, {
+			maxActive: 8,
+			maxBodyReaders: 2,
+			maxQueue: 10,
+			maxRequestBodyBytes: 2_048,
+			maxBufferedRequestBodyBytes: 64 * 1_024,
+			totalDeadlineMs: 10_000,
+		});
+		const guardUrl = new URL(baseUrl);
+		const open = (session: string, label: string) =>
+			openRawRequest(
+				baseUrl,
+				"POST /v1/messages HTTP/1.1\r\n" +
+					`Host: ${guardUrl.host}\r\n` +
+					`X-Claude-Code-Session-Id: ${session}\r\n` +
+					`X-Request-Id: ${label}\r\n` +
+					"Content-Length: 4\r\nConnection: close\r\n\r\n" +
+					"xx",
+			);
+		const a1 = await open("batch", "A1");
+		const a2 = await open("batch", "A2");
+		await waitFor(() => guard.state.bodyReaders.active === 2);
+		const a3 = await open("batch", "A3");
+		await waitFor(() => guard.state.bodyReaders.queued === 1);
+		const b1 = await open("interactive", "B1");
+		await waitFor(() => guard.state.bodyReaders.queued === 2);
+
+		const a1Done = readRawResponsesUntil(a1, "ok-A1");
+		a1.write("xx");
+		await a1Done;
+		// The freed reader goes to B1 (its client holds none), not to A3. Under
+		// plain FIFO A3 would take it and B1 would get no reply until A2 or A3
+		// finished, which neither does before B1's reply is awaited here.
+		await waitFor(() => guard.state.bodyReaders.queued === 1);
+		const b1Done = readRawResponsesUntil(b1, "ok-B1");
+		b1.write("xx");
+		expect(await b1Done).toContain("HTTP/1.1 200");
+
+		const a2Done = readRawResponsesUntil(a2, "ok-A2");
+		a2.write("xx");
+		await a2Done;
+		const a3Done = readRawResponsesUntil(a3, "ok-A3");
+		a3.write("xx");
+		expect(await a3Done).toContain("HTTP/1.1 200");
+		await waitFor(
+			() =>
+				guard.state.bodyReaders.active === 0 &&
+				guard.state.fairShare.bodyReaderHolders === 0,
+		);
 	});
 });
