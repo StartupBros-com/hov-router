@@ -437,6 +437,11 @@ keys and heap snapshots. It is authentication, not a public path exemption, and
 never authorizes inference. None of these exemptions reaches
 a provider.
 
+A request that a browser marks as coming from another site is never let through
+by the router having no keys or by the first-key exemption; it needs an API key
+or the Tailscale identity above. A heap snapshot (`GET /api/debug/snapshot`)
+needs an admin API key, including on a router that has no keys yet.
+
 Two kinds of request from the router's own machine pass on a secret instead of
 a key:
 - The cache keepalive, which the server sends to itself on `/v1` and `/messages`
