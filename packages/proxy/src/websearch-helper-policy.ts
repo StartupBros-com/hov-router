@@ -120,7 +120,7 @@ function isTextContent(content: unknown): boolean {
 	);
 }
 
-/** Stricter than helper lineage classification: no history, citations or partial scans. */
+/** Stricter than helper lineage classification: no history or citations. */
 export function isFreshWebSearchHelper(body: unknown): boolean {
 	if (
 		!isRecord(body) ||
