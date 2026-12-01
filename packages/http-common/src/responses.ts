@@ -17,6 +17,12 @@ export function jsonResponse(
 	});
 }
 
+const SENSITIVE_TEXT = /(apiKey|token|password)(\s*[:=]\s*)([^,\s]+)/gi;
+
+function redactSensitiveText(text: string): string {
+	return text.replace(SENSITIVE_TEXT, "$1$2[REDACTED]");
+}
+
 /**
  * Create an error response from any error type
  */
@@ -52,10 +58,20 @@ export function errorResponse(error: unknown): Response {
 	// In browser context, we can't log to files
 	// Server-side code should handle logging before calling errorResponse
 	if (typeof console !== "undefined" && console.error) {
+		// An Error's name and message are not own enumerable keys, so the object
+		// branch below would log a plain Error as empty and hide its cause.
+		const cause =
+			error instanceof Error
+				? ` ${redactSensitiveText(`${error.name}: ${error.message}`)}`
+				: "";
 		// Handle empty objects separately to avoid logging "{}"
 		if (error && typeof error === "object") {
 			if (Object.keys(error).length === 0) {
-				console.error("Unhandled error: [Empty error object]");
+				console.error(
+					cause
+						? `Unhandled error:${cause}`
+						: "Unhandled error: [Empty error object]",
+				);
 			} else {
 				// Redact sensitive user input from errors before logging
 				const redact = (obj: unknown): unknown => {
@@ -89,16 +105,13 @@ export function errorResponse(error: unknown): Response {
 					"context" in error && typeof error.context === "object"
 						? { ...error, context: redact(error.context) }
 						: redact(error);
-				console.error("Unhandled error:", safeError);
+				console.error(`Unhandled error:${cause}`, safeError);
 			}
 		} else {
 			// If not an object, avoid logging the raw error which may contain sensitive input.
 			let safeError: string;
 			if (typeof error === "string") {
-				// Redact sensitive string patterns
-				const sensitivePattern =
-					/(apiKey|token|password)(\s*[:=]\s*)([^,\s]+)/gi;
-				safeError = error.replace(sensitivePattern, "$1$2[REDACTED]");
+				safeError = redactSensitiveText(error);
 			} else {
 				// For number, boolean, symbol, etc. just log type info.
 				safeError = `[Non-object error of type ${typeof error}]`;
