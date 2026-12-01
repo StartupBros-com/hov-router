@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	CODEX_LOGICAL_MODEL_FAMILY_HEADER,
 	GUARD_CORRELATION_SECRET_HEADER,
+	GUARD_FORWARDED_HOST_HEADER,
 	GUARD_REQUEST_ID_HEADER,
 	sanitizeProxyHeaders,
 	sanitizeRequestHeaders,
@@ -11,6 +12,27 @@ import {
 	TAILSCALE_DASHBOARD_HEADER,
 	withSanitizedProxyHeaders,
 } from "../headers";
+
+describe("the guard's forwarded host stays inside the router", () => {
+	const values = {
+		[GUARD_FORWARDED_HOST_HEADER]: "192.168.1.10:8788",
+		"content-type": "application/json",
+	};
+
+	test("is not sent to a provider, persisted or returned", () => {
+		const outbound = new Headers(values);
+		stripClientForwardingHeaders(outbound);
+		for (const headers of [
+			outbound,
+			sanitizeRequestHeaders(new Headers(values)),
+			sanitizeProxyHeaders(new Headers(values)),
+		]) {
+			expect(Object.fromEntries(headers)).toEqual({
+				"content-type": "application/json",
+			});
+		}
+	});
+});
 
 describe("Tailscale identity privacy", () => {
 	const values = {
