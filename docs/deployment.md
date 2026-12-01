@@ -748,7 +748,7 @@ There is no error. Each instance sees the same database and the same set of acco
 ### What to do instead
 
 - **Run one instance per database.** This is the standard, supported, and only safe configuration.
-- **For zero-downtime deploys, use a cold handoff (rolling restart), not blue/green.** Because the rule above forbids two live instances against one database, true blue/green — run both and cut over — is not achievable here. The supported pattern is: stop instance A, wait for it to exit, then start instance B. There is a brief unavailability window while instance B starts and becomes ready (typically a few seconds for process startup). Eliminating that window entirely would require either a second database or an external coordination layer (leader election or advisory lock) — the project provides neither. The managed stack's [backend-only deployment](#retained-ingress-backend-transactions) shortens the window without breaking this rule. Its quiesced old process stays connected to the database only to finish requests it had already accepted. It holds no listener, runs no schedulers and refreshes no tokens, while exactly one process admits new work.
+- **For zero-downtime deploys, use a cold handoff (rolling restart), not blue/green.** Because the rule above forbids two live instances against one database, true blue/green — run both and cut over — is not achievable here. The supported pattern is: stop instance A, wait for it to exit, then start instance B. New connections are refused from the moment A starts draining until B listens: A's drain, which lasts as long as its slowest open stream up to its shutdown grace, plus a few seconds of startup. The managed deploy bounds that drain ([full-restart deploys](#full-restart-deploys)). Eliminating that window entirely would require either a second database or an external coordination layer (leader election or advisory lock) — the project provides neither. The managed stack's [backend-only deployment](#retained-ingress-backend-transactions) shortens the window without breaking this rule. Its quiesced old process stays connected to the database only to finish requests it had already accepted. It holds no listener, runs no schedulers and refreshes no tokens, while exactly one process admits new work.
 - **For horizontal scaling, scale the accounts, not the instances — and only with one database per instance.** Each instance must own its own database holding its own disjoint account subset, and the client (or upstream load balancer) routes to the instance owning the account it needs. This partitioning is an operator-maintained convention: the product does not enforce it. If two instances share one database, every instance loads the full account set and selects server-side, so the partition is imaginary and all seven divergence categories above remain reachable.
 
 ## Security Considerations
@@ -1097,6 +1097,30 @@ hov-router --list  # Will query the remote server
 ```
 
 For support and updates, check the project repository and documentation.
+
+### Full-restart deploys
+
+A deploy that changes the runner, guard, recovery policy, timing or transaction module, the schema or the systemd pin restarts the whole unit. `systemctl restart` stops the unit before it starts it, and the stopping guard closes its listener and then waits for its open streams. Every new connection is refused until the old guard has exited and the new one listens.
+
+Left alone, the guard waits up to `GUARD_SHUTDOWN_GRACE_MS` (600 s), so one long stream keeps the listener closed for 10 minutes. Claude Code retries a refused connection for about 9 minutes and then ends the turn: a 10-minute refusal on 2026-12-01 ended 7 turns. So `scripts/deploy-hov-router.sh` gives the running guard `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default, 0 to 3600) from the moment its port stops listening, and then sends SIGKILL to that one process:
+- It reads the guard's PID, script and port from its health just before the restart, and signals only a process whose PID, start time and script still match. A guard it cannot verify, or whose port is not listening or cannot be checked, keeps the full grace.
+- The clock starts when the port stops listening, which is when refusals begin and only after the runner has asked the guard to stop, so even a grace of 0 never cuts a guard that is still serving.
+- It logs the number of connections still open on the port before the cut.
+- The runner sees its guard exit, stops the backend (allowed up to 80 s by default) and the tunnel, and the new stack starts.
+
+New connections are then refused for the grace plus that stop and startup. After the guard's forced close on 2026-12-01 the stack took a request again about 2 s later. Streams still open at the cut end mid-response, and Claude Code ends those turns ("Connection lost mid-response"); a request that has received no response yet is retried. The default trades the two losses. Over 48 hours of production request history, at moments with 15 or more streams in flight (21 on average), a stop would have cut:
+
+| Grace | Streams cut, mean | 90th percentile | Moments with none cut |
+|---|---|---|---|
+| 60 s | 4.95 | 9 | 2% |
+| 120 s | 2.28 | 5 | 17% |
+| 180 s | 1.16 | 3 | 42% |
+| 300 s | 0.35 | 1 | 73% |
+| 420 s | 0.13 | 1 | 89% |
+
+300 s keeps the refusal, measured that way, about 4 minutes inside Claude Code's retry budget, leaving room for a slow start and for clients that retry for less time, while cutting no stream at most busy moments. Set `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS=600` for a deploy that should keep the full drain.
+
+Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the runner's memory recycles keep the full grace. Removing the refusal entirely needs the new guard to take over the old one's listening socket ([#1101](https://github.com/StartupBros-com/hov-router/issues/1101)).
 
 ### Retained-ingress backend transactions
 

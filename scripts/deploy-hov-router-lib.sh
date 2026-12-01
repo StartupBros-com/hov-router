@@ -1623,6 +1623,145 @@ verify_process_start_identity() {
 	return 1
 }
 
+# Milliseconds since the epoch from bash's own clock (see epoch_ms in
+# run-hov-router.sh for why not `date +%s%3N`).
+deploy_epoch_ms() {
+	local us="${EPOCHREALTIME//[![:digit:]]/}"
+	printf '%s\n' "$((us / 1000))"
+}
+
+# The start time of a live process, in clock ticks since boot (field 22 of
+# /proc/<pid>/stat), so a reused PID never passes for the process it named.
+# A zombie or dead process has none: it has already stopped serving.
+process_start_ticks() {
+	if [[ "$#" -lt 1 || "$#" -gt 2 ]]; then
+		echo "process_start_ticks requires: pid [proc-root]" >&2
+		return 2
+	fi
+	local line rest
+	[[ "$1" =~ ^[0-9]+$ ]] || return 1
+	IFS= read -r line 2>/dev/null <"${2:-/proc}/$1/stat" || return 1
+	rest="${line##*) }"
+	# shellcheck disable=SC2086 # stat fields after the comm are space-separated words
+	set -- $rest
+	[[ "${1:-}" != "Z" && "${1:-}" != "X" ]] || return 1
+	[[ "${20:-}" =~ ^[0-9]+$ ]] || return 1
+	printf '%s\n' "${20}"
+}
+
+# Established TCP connections on a local port, or "an unknown number of".
+count_established_connections() {
+	local port="$1" lines
+	if [[ "$port" =~ ^[0-9]+$ ]] && lines="$(ss -Htn state established "( sport = :$port )" 2>/dev/null)"; then
+		if [[ -z "$lines" ]]; then
+			printf '0\n'
+		else
+			printf '%s\n' "$lines" | wc -l | tr -d ' '
+		fi
+	else
+		printf 'an unknown number of\n'
+	fi
+}
+
+# Whether anything listens on a local TCP port: 0 when something does, 1 when
+# nothing does, 2 when that is unknown (not a port number, or no working ss).
+# Not listening is a normal answer, so call this only where a nonzero status
+# cannot trip errexit.
+tcp_port_listening() {
+	local port="$1" lines
+	[[ "$port" =~ ^[0-9]+$ ]] || return 2
+	lines="$(ss -Hltn "( sport = :$port )" 2>/dev/null)" || return 2
+	[[ -n "$lines" ]]
+}
+
+# Run a full-restart command, giving the guard that is running now at most
+# grace_ms to drain once it stops listening, then cutting it (#1101).
+#
+# `systemctl restart` stops the unit before it starts it. The guard's terminal
+# shutdown closes its listener first, then waits up to GUARD_SHUTDOWN_GRACE_MS
+# (600 s) for open streams, and every new connection is refused until the
+# slowest stream ends. Claude Code retries a refused connection for about 9
+# minutes and then ends the turn; the 600 s drain on 2026-12-01 ended 7 turns
+# that way. A stream cut mid-response also ends its turn ("Connection lost
+# mid-response"), so the grace is as long as the retry budget allows with room
+# to spare, not as short as possible.
+#
+# The clock starts when the guard's port stops listening, which is when the
+# refusals start and is after the runner has asked the guard to stop, so even
+# a zero grace never kills a guard the runner still expects to be serving.
+# Once grace_ms has passed, the guard is SIGKILLed if its PID, start time and
+# script still match. Only that one process is signalled, after the
+# connections still open on its port are counted and logged. The runner sees
+# its guard exit and goes on to stop the backend and tunnel with their own
+# budgets. Host stops, operator restarts and memory recycles keep the full
+# grace: only a deploy that runs through here cuts.
+#
+# A guard that cannot be verified (no health, a legacy layout, a mismatched
+# identity, or a port that is not listening or cannot be checked) is never
+# signalled, and the restart keeps the full grace; so does a guard whose port
+# can no longer be checked once the restart has begun.
+# Returns the restart command's exit status.
+restart_with_stop_grace() {
+	if [[ "$#" -lt 6 ]]; then
+		echo "restart_with_stop_grace requires: guard-pid guard-script guard-port grace-ms proc-root command..." >&2
+		return 2
+	fi
+	local guard_pid="$1" guard_script="$2" guard_port="$3" grace_ms="$4" proc_root="$5"
+	shift 5
+	if [[ ! "$grace_ms" =~ ^[0-9]+$ ]]; then
+		echo "restart_with_stop_grace: grace must be whole milliseconds, not '$grace_ms'" >&2
+		return 2
+	fi
+	local guard_start=""
+	if verify_process_start_identity "$guard_pid" "$guard_script" "$proc_root" 2>/dev/null \
+		&& tcp_port_listening "$guard_port"; then
+		guard_start="$(process_start_ticks "$guard_pid" "$proc_root")" || guard_start=""
+	fi
+	if [[ -z "$guard_start" ]]; then
+		echo "==> No verified, listening guard to time; this restart keeps the guard's full shutdown grace."
+		"$@"
+		return
+	fi
+
+	echo "==> The old guard (pid $guard_pid) gets ${grace_ms}ms to drain once it stops listening on port $guard_port, then it is cut."
+	local restart_pid restart_status=0 drain_started_ms="" listening open
+	# A subshell this user owns, not the command itself: `kill -0` cannot
+	# probe a root-owned sudo. The trailing exit keeps bash from exec'ing the
+	# command in place of the subshell.
+	(
+		"$@" </dev/null
+		exit "$?"
+	) &
+	restart_pid=$!
+	while kill -0 "$restart_pid" 2>/dev/null; do
+		[[ "$(process_start_ticks "$guard_pid" "$proc_root" 2>/dev/null)" == "$guard_start" ]] || break
+		if [[ -z "$drain_started_ms" ]]; then
+			listening=0
+			tcp_port_listening "$guard_port" || listening=$?
+			if ((listening == 1)); then
+				drain_started_ms="$(deploy_epoch_ms)"
+				echo "==> The old guard (pid $guard_pid) stopped listening and is draining."
+			elif ((listening == 2)); then
+				echo "WARNING: port $guard_port can no longer be checked; the old guard keeps its full drain." >&2
+				break
+			fi
+		fi
+		if [[ -n "$drain_started_ms" ]] && (($(deploy_epoch_ms) - drain_started_ms >= grace_ms)); then
+			if verify_process_start_identity "$guard_pid" "$guard_script" "$proc_root" 2>/dev/null \
+				&& [[ "$(process_start_ticks "$guard_pid" "$proc_root" 2>/dev/null)" == "$guard_start" ]]; then
+				open="$(count_established_connections "$guard_port")"
+				echo "==> The old guard (pid $guard_pid) was still draining ${grace_ms}ms after it stopped listening; cutting it with $open connection(s) open."
+				kill -KILL "$guard_pid" 2>/dev/null \
+					|| echo "WARNING: could not signal the old guard (pid $guard_pid); its drain keeps the full grace." >&2
+			fi
+			break
+		fi
+		sleep 0.2
+	done
+	wait "$restart_pid" || restart_status=$?
+	return "$restart_status"
+}
+
 artifact_module_set_matches() {
  [[ "$#" -ge 2 && -d "$1" && ! -L "$1" ]] || return 1
  local dir="$1" entry count
