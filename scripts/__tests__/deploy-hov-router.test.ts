@@ -2341,10 +2341,15 @@ exit 1
 	});
 
 	test("leaves a guard that drains within the grace alone", () => {
+		// The helper polls every 0.2 s and stops once the guard exits, so the guard
+		// must stay alive with its port closed for several polls before the drain
+		// can be seen. With 100 ms the restart sometimes finished first (CI,
+		// 2026-12-01). It still has to exit well inside the grace and the fake
+		// restart's 4 s stop timeout.
 		const { stdout } = run({
 			mode: "cooperative",
-			exitDelayMs: 100,
-			graceMs: 2_000,
+			exitDelayMs: 1_500,
+			graceMs: 3_000,
 		});
 		expect(stdout).toContain("stopped listening and is draining");
 		expect(stdout).not.toContain("cutting it");
