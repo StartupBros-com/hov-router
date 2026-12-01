@@ -865,7 +865,9 @@ Both the upstream-permit queue (`GUARD_MAX_ACTIVE`) and the body-reader queue sh
 
 The policy never leaves a slot idle while anyone waits. A busy batch session still gets every slot no other client is waiting for, but it can no longer make an interactive session wait behind its whole backlog. The client header is self-reported, so this shares capacity between well-behaved clients and is not an abuse control.
 
-`proxy_response` events carry `queueKey`, a per-process salted hash with its kind (`session:…`, `credential:…` or `anonymous`), and `queueKeyHeld`, the number of permits that client already held when this one was granted. Use them to group queue waits by client. `/_guard/health` does not expose them.
+`proxy_response` events carry `queueKey`, a per-process salted hash with its kind (`session:…`, `credential:…` or `anonymous`), and `queueKeyHeld`, the number of permits that client already held when this one was granted. Abort and deadline events (`client_aborted`, `guard_abort_unknown`, `guard_deadline_exceeded` and the other abort outcomes) carry `queueKey` too. Use them to group queue waits and abandonment by client. `/_guard/health` does not expose them.
+
+A limited request passes the permit queue twice: it takes a permit for admission and hands it back before its body is read, then queues again for the permit it holds upstream. `queuedMs` records only that second pass, so it understates the wait, often by half under load. To measure the whole wait from accept to dispatch, use `responseHeadersMs − firstBodyByteMs` on the same `proxy_response` event: the first is measured from accept and the second from dispatch.
 
 A body-reader pick that does not fit the byte budget still blocks later, smaller uploads until enough aggregate budget is released. This preserves fairness rather than bypassing the queue. Queue-full, shutdown, and abort decisions therefore happen before an unadmitted request can consume an aggregate body buffer. Other paths still receive the wire-size bound but do not consume a limited-path admission slot.
 

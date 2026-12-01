@@ -3139,7 +3139,9 @@ export function createGuard(options = {}) {
 		if (context.abortCause == null || context.abortCause === "provider_failure")
 			return false;
 		if (!context.claimAbortHandling()) return true;
-		const ownerFields = context.abortFields();
+		// The queue key lets abandonment and deadline outcomes be grouped per
+		// client, as the countermetric for fair share (#1095).
+		const ownerFields = { ...context.abortFields(), queueKey: context.queueKey };
 		if (context.abortCause === "maintenance") {
 			log("guard_recycle_request_terminated", {
 				id: context.id,

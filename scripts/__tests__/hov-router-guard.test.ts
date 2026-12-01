@@ -3714,7 +3714,10 @@ describe("source-controlled guard", () => {
 		);
 		await waitForHealth(baseUrl, (health) => health.queued === 1);
 		bSocket.destroy();
-		await waitForEvent("client_aborted");
+		const aborted = await waitForEvent("client_aborted");
+		// Abandonment is grouped per client after deploy (#1095 countermetric).
+		expect(aborted.attempt).toBe(0);
+		expect(aborted.queueKey).toBe(ANONYMOUS_QUEUE_KEY);
 		expect(await (await aResponse).text()).toBe("A-ok");
 		await Bun.sleep(1_200);
 		const health = await waitForHealth(
