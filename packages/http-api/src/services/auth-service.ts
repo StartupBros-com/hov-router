@@ -12,6 +12,7 @@ import type {
 	DashboardIdentity,
 	DashboardIdentityVerifier,
 } from "./tailscale-dashboard-auth";
+import { isCrossSiteBrowserRequest } from "./tailscale-dashboard-auth";
 
 const log = new Logger("AuthService");
 
@@ -631,6 +632,34 @@ export class AuthService {
 		path: string,
 		method: string,
 	): Promise<AuthenticationResult> {
+		const result = await this.authenticateRequestUnrestricted(
+			req,
+			path,
+			method,
+		);
+		// A heap snapshot holds every secret in memory and stalls the router, so
+		// it takes an explicit admin API key even when the router has none yet
+		// or the caller is otherwise let through. A Tailscale login is refused
+		// by authorizeEndpoint with its own message.
+		if (
+			result.isAuthenticated &&
+			!result.apiKey &&
+			!result.dashboardIdentity &&
+			path.startsWith("/api/debug/snapshot")
+		) {
+			return {
+				isAuthenticated: false,
+				error: "A heap snapshot requires an admin API key",
+			};
+		}
+		return result;
+	}
+
+	private async authenticateRequestUnrestricted(
+		req: Request,
+		path: string,
+		method: string,
+	): Promise<AuthenticationResult> {
 		const audience =
 			method === "GET"
 				? path === "/api/logs/stream"
@@ -660,8 +689,17 @@ export class AuthService {
 			}
 		}
 
-		// If path is exempt, allow without authentication
-		const exemption = await this.exemptionFor(path, method, req.headers);
+		// A browser can send a request to a router on localhost or the LAN from
+		// any web page. Such a request is never let through by an exemption that
+		// stands in for a key (the first-key exemption, the local-control and
+		// probe markers) or by the router having no keys; only a key, the
+		// Tailscale identity above, or a static public route admits it.
+		const crossSite = isCrossSiteBrowserRequest(req);
+		const exemption = crossSite
+			? this.isStaticPathExempt(path, method)
+				? "api-route"
+				: null
+			: await this.exemptionFor(path, method, req.headers);
 		if (exemption) {
 			return {
 				isAuthenticated: true,
@@ -671,6 +709,12 @@ export class AuthService {
 
 		// If authentication is not enabled (no API keys), allow
 		if (!(await this.isAuthenticationEnabled())) {
+			if (crossSite) {
+				return {
+					isAuthenticated: false,
+					error: "Cross-site browser requests are not accepted",
+				};
+			}
 			return {
 				isAuthenticated: true,
 			};
