@@ -13,6 +13,7 @@ import {
 	getModelShortName,
 	getStrictClaudeModelFamily,
 	hasForcedToolChoice,
+	isAnthropicSubscriptionLogin,
 	isFamilyAliasModel,
 	isFirstPartyAnthropicAccount,
 	isValidClaudeModel,
@@ -1081,6 +1082,42 @@ describe("Vercel AI Gateway catch-all recipe (U4)", () => {
 		expect(getEndpointUrl(vercelAccount)).toBe(
 			"https://ai-gateway.vercel.sh/v1",
 		);
+	});
+});
+
+describe("isAnthropicSubscriptionLogin", () => {
+	const login = (
+		provider: string,
+		refresh_token: string | null,
+		api_key: string | null,
+	) =>
+		isAnthropicSubscriptionLogin({
+			provider,
+			refresh_token,
+			api_key,
+		} as Account);
+
+	test("an OAuth login with a refresh token", () => {
+		expect(login("anthropic", "rt", null)).toBe(true);
+	});
+	test("an OAuth row whose refresh token was cleared fails closed as a login", () => {
+		expect(login("anthropic", null, null)).toBe(true);
+		expect(login("anthropic", "", null)).toBe(true);
+		expect(login("anthropic", null, "   ")).toBe(true);
+	});
+	test("any stored refresh token wins over a stored API key", () => {
+		expect(login("anthropic", "rt", "sk-x")).toBe(true);
+		// The previous rule excluded every non-null refresh token, empty or not;
+		// this predicate only ever widens what it excludes.
+		expect(login("anthropic", "", "sk-x")).toBe(true);
+	});
+	test("a pure API-key (console) account is not a login", () => {
+		expect(login("anthropic", null, "sk-x")).toBe(false);
+	});
+	test("other providers are never Anthropic logins", () => {
+		expect(login("codex", "rt", null)).toBe(false);
+		expect(login("anthropic-compatible", null, null)).toBe(false);
+		expect(login("claude-console-api", null, null)).toBe(false);
 	});
 });
 

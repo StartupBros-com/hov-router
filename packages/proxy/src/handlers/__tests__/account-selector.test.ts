@@ -1865,6 +1865,31 @@ describe("selectAccountsForRequest — server-derived route profile", () => {
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
+	it("fails a client pin to an Anthropic login with no stored credential closed", async () => {
+		const cleared = makeAccount({
+			id: "claude-cleared",
+			provider: "anthropic",
+			refresh_token: null,
+			access_token: null,
+			api_key: null,
+		});
+		const ctx = makeCtx({ accounts: [cleared] });
+		const meta = makeRequestMeta({
+			headers: new Headers({
+				"x-hov-router-account-id": cleared.id,
+				"x-hov-router-exclude-providers": "anthropic-oauth",
+			}),
+		});
+
+		await expect(
+			selectAccountsForRequest(meta, ctx, "claude-opus-5"),
+		).rejects.toMatchObject({
+			accountId: cleared.id,
+			reason: "provider_excluded",
+		});
+		expect(ctx.strategy.select).not.toHaveBeenCalled();
+	});
+
 	it("still honors a client pin to an account the exclusion does not cover", async () => {
 		const apiKeyAccount = makeAccount({
 			id: "claude-console",

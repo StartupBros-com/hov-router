@@ -93,6 +93,7 @@ export {
 	getModelList,
 	getModelMappings,
 	getStrictClaudeModelFamily,
+	isAnthropicSubscriptionLogin,
 	isFamilyAliasModel,
 	isFirstPartyAnthropicAccount,
 	isValidClaudeModel,
