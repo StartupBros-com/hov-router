@@ -102,3 +102,22 @@ export function tailscaleDashboardOrigin(
 	const url = new URL(origin);
 	return url.protocol === "https:" && url.origin === origin ? origin : null;
 }
+
+/**
+ * True when a browser marks the request as coming from another site: a
+ * Sec-Fetch-Site other than same-origin/none (the rule the guard's
+ * allowedLogin and the verifier above apply), or, without fetch metadata, an
+ * Origin that is not this request's own host. A CLI or script sends neither
+ * header and is never cross-site.
+ */
+export function isCrossSiteBrowserRequest(req: Request): boolean {
+	const site = req.headers.get("sec-fetch-site");
+	if (site !== null) return !["same-origin", "none"].includes(site);
+	const origin = req.headers.get("origin");
+	if (origin === null) return false;
+	if (!URL.canParse(origin)) return true;
+	const host = new URL(origin).host;
+	const own = req.headers.get("host");
+	if (own !== null && own === host) return false;
+	return !URL.canParse(req.url) || new URL(req.url).host !== host;
+}
