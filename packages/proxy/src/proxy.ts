@@ -2407,7 +2407,6 @@ async function handleProxyCoreImpl(
 				isStream: false,
 				providerName: ctx.provider.name,
 				accountBillingType: null,
-				accountAutoPauseOnOverageEnabled: 0,
 				accountName: null,
 				agentUsed: agentUsed || null,
 				clientSessionId: requestMeta.clientSessionId ?? null,

@@ -101,7 +101,6 @@ describe("UsageCollector - advisor owner-key learning", () => {
 			isStream,
 			providerName,
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,
