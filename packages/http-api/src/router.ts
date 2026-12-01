@@ -173,13 +173,18 @@ import {
 	AuthService,
 } from "./services/auth-service";
 import type { DeviceSetupCoordinator } from "./services/device-setup-jobs";
-import type { DashboardIdentityVerifier } from "./services/tailscale-dashboard-auth";
+import type {
+	DashboardIdentityVerifier,
+	ForwardedHostReader,
+} from "./services/tailscale-dashboard-auth";
 import type { APIContext } from "./types";
 import { errorResponse, jsonResponse } from "./utils/http-error";
 
 export interface APIRouterOptions {
 	deviceSetupCoordinator?: DeviceSetupCoordinator;
 	dashboardIdentityVerifier?: DashboardIdentityVerifier;
+	/** The Host a browser sent to the guard, read off a verified guard hop. */
+	forwardedHost?: ForwardedHostReader;
 }
 
 /**
@@ -208,6 +213,7 @@ export class APIRouter {
 			context.internalProbeSecret,
 			context.localControlSecret,
 			options.dashboardIdentityVerifier,
+			options.forwardedHost,
 		);
 		this.qwenStatusHandler = createQwenDeviceFlowStatusHandler();
 		this.codexStatusHandler = createCodexDeviceFlowStatusHandler();

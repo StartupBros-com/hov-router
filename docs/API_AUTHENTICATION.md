@@ -439,7 +439,14 @@ a provider.
 
 A request that a browser marks as coming from another site is never let through
 by the router having no keys or by the first-key exemption; it needs an API key
-or the Tailscale identity above. A heap snapshot (`GET /api/debug/snapshot`)
+or the Tailscale identity above. Browsers send `Sec-Fetch-Site` only over HTTPS
+and to localhost. Over plain HTTP the router compares the page's `Origin` with
+the address the request was sent to, and a match counts only when that address
+is an IP address or `localhost`. A page reached by a DNS name over plain HTTP
+counts as another site, because any web page can point a DNS name at the router
+(DNS rebinding). On a router with no keys, open the dashboard at its IP address,
+at `localhost`, or over HTTPS, or create the first key on the host with
+`hov-router --generate-api-key`. A heap snapshot (`GET /api/debug/snapshot`)
 needs an admin API key, including on a router that has no keys yet.
 
 Two kinds of request from the router's own machine pass on a secret instead of

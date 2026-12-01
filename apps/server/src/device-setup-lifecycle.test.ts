@@ -42,6 +42,7 @@ mock.module("@hov-router/http-api", () => ({
 	UsageWindowLedger: MockUsageWindowLedger,
 	apiNotFoundResponse: () => new Response(null, { status: 404 }),
 	classifyAuthPath: () => null,
+	createForwardedHostReader: () => () => null,
 	createTailscaleDashboardVerifier: () => () => null,
 	isApiNamespace: () => false,
 	memberNoticeStartupWarning: () => null,

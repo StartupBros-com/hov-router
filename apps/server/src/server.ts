@@ -47,6 +47,7 @@ import {
 	apiNotFoundResponse,
 	CodexResetCreditObserver,
 	classifyAuthPath,
+	createForwardedHostReader,
 	createServerDeviceSetupCoordinator,
 	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
@@ -2080,6 +2081,9 @@ export default async function startServer(options?: {
 			deviceSetupCoordinator,
 			dashboardIdentityVerifier: createTailscaleDashboardVerifier(
 				readGuardCorrelationSecret(),
+			),
+			forwardedHost: createForwardedHostReader(
+				createGuardCorrelationVerifier(readGuardCorrelationSecret()),
 			),
 		},
 	);

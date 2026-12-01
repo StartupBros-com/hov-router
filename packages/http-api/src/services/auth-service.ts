@@ -11,6 +11,7 @@ import { extractApiKey } from "./extract-api-key";
 import type {
 	DashboardIdentity,
 	DashboardIdentityVerifier,
+	ForwardedHostReader,
 } from "./tailscale-dashboard-auth";
 import { isCrossSiteBrowserRequest } from "./tailscale-dashboard-auth";
 
@@ -150,6 +151,7 @@ export class AuthService {
 		internalProbeSecret?: string,
 		localControlSecret?: string,
 		private dashboardIdentityVerifier?: DashboardIdentityVerifier,
+		private forwardedHost?: ForwardedHostReader,
 	) {
 		this.dbOps = dbOps;
 		this.crypto = new NodeCryptoUtils();
@@ -694,7 +696,10 @@ export class AuthService {
 		// stands in for a key (the first-key exemption, the local-control and
 		// probe markers) or by the router having no keys; only a key, the
 		// Tailscale identity above, or a static public route admits it.
-		const crossSite = isCrossSiteBrowserRequest(req);
+		const crossSite = isCrossSiteBrowserRequest(
+			req,
+			this.forwardedHost?.(req) ?? null,
+		);
 		const exemption = crossSite
 			? this.isStaticPathExempt(path, method)
 				? "api-route"
@@ -712,7 +717,8 @@ export class AuthService {
 			if (crossSite) {
 				return {
 					isAuthenticated: false,
-					error: "Cross-site browser requests are not accepted",
+					error:
+						"Cross-site browser requests are not accepted. Over plain HTTP, open the dashboard at the router's IP address or localhost, or create the first key on the host with hov-router --generate-api-key",
 				};
 			}
 			return {
