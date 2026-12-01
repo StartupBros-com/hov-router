@@ -1,5 +1,10 @@
 // Export router - the main public API
 
+export {
+	apiMethodNotAllowedResponse,
+	apiNotFoundResponse,
+	isApiNamespace,
+} from "./api-namespace";
 // Export handlers
 export * from "./handlers/storage";
 export { APIRouter, type APIRouterOptions } from "./router";

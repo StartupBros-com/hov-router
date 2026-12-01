@@ -9,7 +9,6 @@ import {
 	PAUSE_REASON_NEEDS_REAUTH,
 	RequestBodyTooLargeError,
 	requestEvents,
-	resolveBuildProvenance,
 	runForceAccountModelExempt,
 	ServiceUnavailableError,
 } from "@hov-router/core";
@@ -911,29 +910,6 @@ async function handleProxyCoreImpl(
 	if (!trustedInternalKeepalive) {
 		req.headers.delete("x-hov-router-keepalive");
 		req.headers.delete(CACHE_REPLAY_MODEL_HEADER);
-	}
-
-	// 0. Silently ignore Claude Code internal endpoints (non-critical, not supported by all providers)
-	if (url.pathname === "/api/event_logging/batch") {
-		return new Response(JSON.stringify({ success: true }), {
-			status: 200,
-			headers: { "Content-Type": "application/json" },
-		});
-	}
-
-	// This compatibility endpoint bypasses APIRouter. It is intentionally a
-	// resolver-only subset: no installation inference and no remote lookup.
-	if (url.pathname === "/api/system/package-manager") {
-		const provenance = resolveBuildProvenance();
-		return Response.json({
-			provenance: {
-				identity: provenance.identity,
-				producer: provenance.producer,
-				artifactMode: provenance.artifactMode,
-				proven: provenance.proven,
-				reason: provenance.reason,
-			},
-		});
 	}
 
 	// The Codex CLI fetches its own model catalog from its provider, naming

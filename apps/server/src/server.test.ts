@@ -1152,6 +1152,33 @@ describe("proxy fallback authentication", () => {
 		);
 	});
 
+	// The /api namespace belongs to the router (#1054): when it returns null for
+	// an /api path, server.ts answers 404 itself instead of proxying it to a
+	// provider account. The router uses the same isApiNamespace helper.
+	it("refuses to proxy an /api path, between the router and the proxy door", () => {
+		const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+		const apiRoutesAt = src.indexOf(
+			"const apiResponse = await apiRouter.handleRequest(url, req);",
+		);
+		expect(apiRoutesAt).toBeGreaterThanOrEqual(0);
+		const doorAt = src.indexOf(
+			"await apiRouter.authorizeProxyRequest(url, req);",
+			apiRoutesAt,
+		);
+		const guardAt = src.indexOf(
+			"if (isApiNamespace(url.pathname))",
+			apiRoutesAt,
+		);
+		expect(guardAt).toBeGreaterThan(apiRoutesAt);
+		expect(guardAt).toBeLessThan(doorAt);
+		const refusalAt = src.indexOf("return apiNotFoundResponse();", guardAt);
+		expect(refusalAt).toBeGreaterThan(guardAt);
+		expect(refusalAt).toBeLessThan(doorAt);
+		for (const entry of ["handleResponsesRequest(", "handleProxy("]) {
+			expect(src.indexOf(entry)).toBeGreaterThan(refusalAt);
+		}
+	});
+
 	// The per-Request memo lives on one AuthService. A second instance in the
 	// server authenticated every proxied request again and counted it twice
 	// in the key's usage_count (#1075); router-proxy-usage-count.test.ts
