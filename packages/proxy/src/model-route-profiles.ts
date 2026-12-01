@@ -3,7 +3,6 @@ import {
 	isRouteOnlyClaudeModelId,
 	resolveRouteProfileModelAlias,
 } from "@hov-router/core";
-import { REASONING_EFFORT_VALUES } from "@hov-router/openai-formats";
 import { getSupportedLines } from "@hov-router/providers";
 import type {
 	QualityApprovedLine,
@@ -46,7 +45,11 @@ const PROFILE_KEYS = new Set([
 	"webSearchHelper",
 ]);
 
-const EFFORTS = REASONING_EFFORT_VALUES;
+// Not the full request vocabulary: a profile default is written into requests
+// for whatever account the profile routes to, and only the Codex adapter clamps
+// effort. `ultra` is a Codex level that an Anthropic login would get verbatim
+// and reject, so a profile cannot default to it; a client may still send it.
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ModelRouteEffort = (typeof EFFORTS)[number];
 

@@ -390,7 +390,6 @@ describe("parseModelRouteProfiles", () => {
 			"high",
 			"xhigh",
 			"max",
-			"ultra",
 		] as const) {
 			const parsed = parseModelRouteProfiles(
 				JSON.stringify([
@@ -437,7 +436,7 @@ describe("parseModelRouteProfiles", () => {
 					displayName: "Route",
 					accountId: "account",
 					logicalModel: "claude-opus-5",
-					defaultEffort: "hyper",
+					defaultEffort: "ultra",
 				},
 			]),
 			JSON.stringify([
