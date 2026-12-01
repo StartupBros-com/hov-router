@@ -9,6 +9,7 @@ import {
 	getModelFamily,
 	getModelList,
 	isAccountAvailable,
+	isAnthropicSubscriptionLogin,
 	isFirstPartyAnthropicAccount,
 	isOfficialXaiEndpoint,
 	PAUSE_REASON_NEEDS_REAUTH,
@@ -2384,9 +2385,7 @@ function isProviderExcludedForRequest(
 		if (excluded === NATIVE_ANTHROPIC_ONLY_EXCLUSION) {
 			if (!isFirstPartyAnthropicAccount(account)) return true;
 		} else if (excluded === "anthropic-oauth") {
-			if (account.provider === "anthropic" && account.refresh_token != null) {
-				return true;
-			}
+			if (isAnthropicSubscriptionLogin(account)) return true;
 		} else if (account.provider === excluded) {
 			return true;
 		}

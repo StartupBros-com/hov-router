@@ -1806,7 +1806,12 @@ describe("native quota wait execution", () => {
 	it.each([
 		"quota",
 		"cooldown",
-	])("preserves authorized %s recovery when the other native OAuth account is provider-excluded", async (hold) => {
+	])("offers no %s recovery onto a login that only lacks a refresh token when anthropic-oauth is excluded", async (hold) => {
+		// An Anthropic account holding only an access token is still a Claude
+		// subscription login. Before the exclusion was based on credential shape,
+		// it passed the anthropic-oauth filter and its quota or cooldown hold was
+		// offered to Responses clients as a retry-later route onto that login.
+		// Every native account here is a login, so none is eligible.
 		const { accounts, ctx, restore } = nativePool();
 		accounts[0].refresh_token = null as never;
 		putUsage(accounts[0], 20, hold === "quota" ? 100 : 20);
@@ -1824,8 +1829,9 @@ describe("native quota wait execution", () => {
 			const request = makeProxyRequest("claude-fable-5");
 			request.headers.set("x-hov-router-exclude-providers", "anthropic-oauth");
 			const response = await handleProxy(request, new URL(request.url), ctx);
-			expect(response.status).toBe(hold === "quota" ? 429 : 529);
+			expect(response.status).toBe(503);
 			expect(transport).not.toHaveBeenCalled();
+			expect(response.headers.get("retry-after")).toBeNull();
 			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			restore();

@@ -1,4 +1,7 @@
-import { isFirstPartyAnthropicAccount } from "@hov-router/core";
+import {
+	isAnthropicSubscriptionLogin,
+	isFirstPartyAnthropicAccount,
+} from "@hov-router/core";
 import type {
 	Account,
 	RateLimitReason,
@@ -986,9 +989,7 @@ export function filterRequestCompatibleAccounts(
 	return candidates.filter((account) =>
 		excluded.every((provider) => {
 			if (provider === "anthropic-oauth") {
-				return !(
-					account.provider === "anthropic" && account.refresh_token != null
-				);
+				return !isAnthropicSubscriptionLogin(account);
 			}
 			return account.provider !== provider;
 		}),

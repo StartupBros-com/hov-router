@@ -425,6 +425,24 @@ export function getEndpointUrl(
 }
 
 /**
+ * True for an `anthropic` account that is (or may be) a Claude subscription
+ * login: anything that is not a pure API-key (console) account. This is what
+ * the `anthropic-oauth` provider exclusion covers. It is decided from the
+ * credential shape the account was stored with, failing closed: an account with
+ * any stored refresh token (even an empty one), or with no API key at all,
+ * counts as a login, so an OAuth row whose refresh token was cleared can never
+ * slip into excluded traffic. Only an account holding an API key and no refresh
+ * token is treated as an API-key account.
+ */
+export function isAnthropicSubscriptionLogin(
+	account: Pick<Account, "provider" | "refresh_token" | "api_key">,
+): boolean {
+	if (account.provider !== "anthropic") return false;
+	if (account.refresh_token != null) return true;
+	return !account.api_key?.trim();
+}
+
+/**
  * True only for an Anthropic account whose resolved endpoint is the
  * first-party API (https://api.anthropic.com, no port or credentials).
  * OAuth and API-key accounts both qualify. Fails closed on unparsable URLs.

@@ -1258,6 +1258,40 @@ describe("request-compatible terminal inventory", () => {
 			),
 		).toEqual(["anthropic-key", "codex"]);
 	});
+
+	it("treats an Anthropic login with no refresh token and no API key as a login", () => {
+		// An OAuth row whose refresh token was cleared (or never stored) is
+		// still a subscription login, not an API-key account.
+		const accounts = [
+			makeAccount({
+				id: "anthropic-cleared",
+				provider: "anthropic",
+				refresh_token: null as never,
+				api_key: null,
+			}),
+			makeAccount({
+				id: "anthropic-empty-key",
+				provider: "anthropic",
+				refresh_token: null as never,
+				api_key: "  ",
+			}),
+			makeAccount({
+				id: "anthropic-key",
+				provider: "anthropic",
+				refresh_token: null as never,
+				api_key: "key",
+			}),
+		];
+		const headers = new Headers({
+			"x-hov-router-exclude-providers": "anthropic-oauth",
+		});
+
+		expect(
+			filterRequestCompatibleAccounts(accounts, headers).map(
+				(account) => account.id,
+			),
+		).toEqual(["anthropic-key"]);
+	});
 });
 
 describe("terminal account refresh merge", () => {

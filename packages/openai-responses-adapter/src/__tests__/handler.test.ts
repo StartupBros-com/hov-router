@@ -20,6 +20,47 @@ const ANTHROPIC_MESSAGE_BODY = JSON.stringify({
 });
 
 describe("handleResponsesRequest", () => {
+	// Responses-API clients (Codex CLI and other OpenAI SDK harnesses) are not
+	// Claude Code, so their traffic must never reach a Claude subscription login.
+	// The account selector enforces this only because the adapter stamps the
+	// exclusion on every forwarded request; this pins that stamp.
+	it.each([
+		["/v1/responses", "gpt-6-astra", null],
+		["/v1/responses", "claude-sonnet-5-5", null],
+		["/v1/responses/compact", "gpt-6-astra", null],
+		["/v1/responses/compact", "claude-opus-5-5", null],
+		["/v1/responses", "gpt-6-astra", "codex"],
+		["/v1/responses", "claude-sonnet-5-5", ""],
+	])("excludes Anthropic logins on %s for %s (client sent %p)", async (path, model, clientValue) => {
+		const header = "x-hov-router-exclude-providers";
+		let forwardedHeaders: Headers | undefined;
+		const mockHandleProxy: HandleProxyFn = async (request) => {
+			forwardedHeaders = request.headers;
+			return new Response(ANTHROPIC_MESSAGE_BODY, {
+				headers: { "content-type": "application/json" },
+			});
+		};
+		const headers: Record<string, string> = {
+			"content-type": "application/json",
+		};
+		if (clientValue !== null) headers[header] = clientValue;
+		const request = new Request(`http://localhost${path}`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ model, input: "hello" }),
+		});
+
+		const response = await handleResponsesRequest(
+			request,
+			new URL(request.url),
+			mockHandleProxy,
+			{},
+		);
+
+		expect(response.status).toBe(200);
+		expect(forwardedHeaders?.get(header)).toBe("anthropic-oauth");
+	});
+
 	it.each([
 		"process-secret",
 		"",
