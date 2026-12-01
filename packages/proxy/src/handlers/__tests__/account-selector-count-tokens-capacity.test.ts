@@ -103,6 +103,24 @@ async function spendWindows(accountId: string) {
 	});
 }
 
+const ANTHROPIC_MODEL = "claude-sonnet-4-5";
+
+/** A spent session window in the Anthropic usage shape, seeded without a poll. */
+function spendAnthropicSession(accountId: string) {
+	touched.add(accountId);
+	usageCache.set(accountId, {
+		spend: { enabled: false },
+		limits: [
+			{
+				kind: "session",
+				percent: 100,
+				resets_at: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+				is_active: true,
+			},
+		],
+	} as never);
+}
+
 afterEach(() => {
 	for (const id of touched) {
 		usageCache.stopPolling(id);
@@ -168,5 +186,49 @@ describe("count_tokens and spent capacity", () => {
 				MODEL,
 			),
 		).rejects.toMatchObject({ reason: "paused" });
+	});
+
+	it("a spent Anthropic login keeps the capacity gate for count_tokens, since its count goes upstream", async () => {
+		const account = makeAccount({
+			id: "anthropic-count-1",
+			name: "anthropic",
+			provider: "anthropic",
+		});
+		spendAnthropicSession(account.id);
+		const forced = selectAccountsForRequest(
+			makeMeta("/v1/messages/count_tokens", account.id),
+			makeCtx([account]),
+			ANTHROPIC_MODEL,
+		);
+		await expect(forced).rejects.toBeInstanceOf(ForceRouteUnavailableError);
+		await expect(forced).rejects.toMatchObject({
+			accountId: account.id,
+			reason: "account_capacity_exhausted",
+		});
+		const ranked = await selectAccountsForRequest(
+			makeMeta("/v1/messages/count_tokens"),
+			makeCtx([account]),
+			ANTHROPIC_MODEL,
+		);
+		expect(ranked).toEqual([]);
+	});
+
+	it("an account whose provider does not resolve keeps the capacity gate for count_tokens", async () => {
+		const account = makeAccount({
+			id: "unresolved-count-1",
+			name: "unresolved",
+			provider: "unregistered-test-provider" as Account["provider"],
+		});
+		spendAnthropicSession(account.id);
+		const forced = selectAccountsForRequest(
+			makeMeta("/v1/messages/count_tokens", account.id),
+			makeCtx([account]),
+			MODEL,
+		);
+		await expect(forced).rejects.toBeInstanceOf(ForceRouteUnavailableError);
+		await expect(forced).rejects.toMatchObject({
+			accountId: account.id,
+			reason: "account_capacity_exhausted",
+		});
 	});
 });
