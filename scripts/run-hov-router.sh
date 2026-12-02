@@ -125,6 +125,7 @@ retiring_generation=""
 reaper_pid=""
 transaction_enabled=0
 if [[ "${HOV_ROUTER_SCHEMA_DIGEST:-}" =~ ^[0-9a-f]{64}$ && -n "${HOV_ROUTER_PIN_PATH:-}" && -f "$TRANSACTION_MODULE" ]]; then transaction_enabled=1; fi
+if ((transaction_enabled)); then export HOV_ROUTER_TRANSACTION_DIR="$TRANSACTION_DIR"; fi
 if ((transaction_enabled)); then "$NODE_BIN" "$TRANSACTION_MODULE" recover "$TRANSACTION_DIR" >/dev/null || { printf "unfinished backend transaction requires operator recovery\n" >&2; exit 70; }; fi
 control_dir=""
 control_pid=""
@@ -337,7 +338,7 @@ start_deployment_listener() {
 const fs=require("node:fs"),crypto=require("node:crypto"),path=require("node:path");const e=process.env;const hash=p=>crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");const r={generation:Number(e.HOV_ROUTER_ACTIVE_GENERATION),oldPid:Number(e.HOV_ROUTER_ACTIVE_PID),oldStartTime:e.HOV_ROUTER_ACTIVE_START,binary:fs.realpathSync(e.HOV_ROUTER_ACTIVE_BIN),binaryHash:hash(e.HOV_ROUTER_ACTIVE_BIN),backendSourceSha:e.HOV_ROUTER_SOURCE_SHA,schemaDigest:e.HOV_ROUTER_SCHEMA_DIGEST,ingress:{runner:hash(e.HOV_ROUTER_ACTIVE_RUNNER),guard:hash(e.HOV_ROUTER_ACTIVE_GUARD),policy:hash(path.join(path.dirname(e.HOV_ROUTER_ACTIVE_GUARD),"hov-router-guard-policy.mjs")),timing:hash(path.join(path.dirname(e.HOV_ROUTER_ACTIVE_GUARD),"hov-router-managed-timing.mjs")),transaction:hash(path.join(path.dirname(e.HOV_ROUTER_ACTIVE_RUNNER),"hov-router-deployment-transaction.mjs"))},pinPath:e.HOV_ROUTER_PIN_PATH,pinHash:hash(e.HOV_ROUTER_PIN_PATH),controlDir:e.HOV_ROUTER_ACTIVE_CONTROL,...(e.HOV_ROUTER_RETIRING_PID?{retiring:{pid:Number(e.HOV_ROUTER_RETIRING_PID),startTime:e.HOV_ROUTER_RETIRING_START}}:{})};process.stdout.write(JSON.stringify(r));
 NODE
  )"
- HOV_ROUTER_DEPLOYMENT_RUNTIME="$runtime" "$NODE_BIN" "$TRANSACTION_MODULE" serve "$TRANSACTION_DIR" &
+ GUARD_CONTROL_SECRET="$guard_control_secret" HOV_ROUTER_DEPLOYMENT_RUNTIME="$runtime" "$NODE_BIN" "$TRANSACTION_MODULE" serve "$TRANSACTION_DIR" &
  deployment_pid=$!
 }
 # How long a helper (the deploy listener, the retiring backend's reaper, a
@@ -1154,6 +1155,16 @@ start_recorded_upstream() {
 
 run_stack_once() {
 	local control_base
+	if ((transaction_enabled)) && [[ -z "$guard_pid" ]]; then
+		local recovery worker_identity
+		recovery="$("$NODE_BIN" "$TRANSACTION_MODULE" recover "$TRANSACTION_DIR")" || { log "cold startup held by transaction reconciliation"; fatal_startup=1; return 1; }
+		worker_identity="$("$NODE_BIN" -e 'const r=JSON.parse(process.argv[1]);if(r.worker)process.stdout.write(r.worker.path+"\n"+r.worker.sourceSha)' "$recovery")" || return 1
+		if [[ -n "$worker_identity" ]]; then
+			HOV_ROUTER_WORKER_PATH="${worker_identity%%$'\n'*}"
+			HOV_ROUTER_WORKER_SOURCE_SHA="${worker_identity#*$'\n'}"
+			export HOV_ROUTER_WORKER_PATH HOV_ROUTER_WORKER_SOURCE_SHA
+		fi
+	fi
 	fatal_startup=0
 	child_exit_name=""
 	child_exit_status=1
@@ -1472,6 +1483,11 @@ while :; do
 			stop_child "backend deployment listener" "$deployment_pid" 5000
 			wait "${deployment_pid:-0}" 2>/dev/null || true
 			deployment_pid=""
+			if [[ -f "$TRANSACTION_DIR/intent.json" && "$(deployment_field manifest.kind 2>/dev/null || true)" == "worker" ]]; then
+				if ! GUARD_CONTROL_SECRET="$guard_control_secret" "$NODE_BIN" "$TRANSACTION_MODULE" worker-reconcile "$TRANSACTION_DIR"; then
+					log "RSS recycle held by unresolved worker transaction"; wait_for_operator; exit 70
+				fi
+			fi
 			if [[ -f "$TRANSACTION_DIR/intent.json" && "$(deployment_field phase)" == "prepared" ]]; then
 				if [[ "$(deployment_field manifest.expectedGeneration)" == "$upstream_generation" ]] && begin_backend_deployment; then
 					log "prepared deployment superseded RSS recycle after listener retirement"

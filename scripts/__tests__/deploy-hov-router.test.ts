@@ -47,6 +47,21 @@ function bash(script: string) {
 		stderr: "pipe",
 	});
 }
+test("immutable guard packaging names the full executable dependency closure", () => {
+	const source = readFileSync(deployScript, "utf8");
+	for (const name of [
+		"admission",
+		"config",
+		"identity",
+		"lifecycle",
+		"runtime",
+		"owner",
+		"worker",
+	]) {
+		expect(source).toContain(`hov-router-guard-${name}.mjs`);
+	}
+	expect(source).toContain("hov-router-deployment-transaction.mjs");
+});
 
 function bashAt(cwd: string, script: string) {
 	return Bun.spawnSync(["bash", "-c", script], {
@@ -131,7 +146,10 @@ function createDisposableDeployRepo(options: { cliVersion?: string } = {}): {
 }
 
 function headOf(checkout: string, rev = "HEAD"): string {
-	return capturedOutput(gitAt(checkout, "rev-parse", rev).stdout, "stdout").trim();
+	return capturedOutput(
+		gitAt(checkout, "rev-parse", rev).stdout,
+		"stdout",
+	).trim();
 }
 
 // Commit a new file on the fixture checkout's main and push it, so origin/main
@@ -140,9 +158,7 @@ function advanceOriginMain(checkout: string, name: string): string {
 	writeFileSync(join(checkout, name), `${name}\n`);
 	expectCommandOk(gitAt(checkout, "add", name));
 	expectCommandOk(gitAt(checkout, "commit", "-m", `advance ${name}`));
-	expectCommandOk(
-		gitAt(checkout, "push", "origin", "HEAD:refs/heads/main"),
-	);
+	expectCommandOk(gitAt(checkout, "push", "origin", "HEAD:refs/heads/main"));
 	return headOf(checkout);
 }
 
@@ -551,6 +567,9 @@ describe("render_systemd_pin", () => {
 				"Environment=HOV_ROUTER_BIN=/new/bin",
 				"Environment=GUARD_ACCEPTED_CAP_MS=1470000",
 				"Environment=HOV_ROUTER_MANAGED_TIMING=1",
+				"Environment=HOV_ROUTER_GUARD_MANAGED_WORKERS=1",
+				`Environment=HOV_ROUTER_WORKER_PATH=${dir}/hov-router-guard-worker.mjs`,
+				"Environment=HOV_ROUTER_WORKER_SOURCE_SHA=abc123",
 				"Environment=HOV_ROUTER_DISTRIBUTION=v1:startupbros-managed-source",
 				"Environment=HOV_ROUTER_PRODUCER=startupbros",
 				"Environment=HOV_ROUTER_ARTIFACT_MODE=managed-source",
@@ -1006,9 +1025,9 @@ describe("render_systemd_pin", () => {
 
 		expect(result.exitCode).toBe(0);
 		const rendered = readFileSync(output, "utf8");
-		expect(
-			rendered.startsWith("# BEGIN hov-router managed deployment\n"),
-		).toBe(true);
+		expect(rendered.startsWith("# BEGIN hov-router managed deployment\n")).toBe(
+			true,
+		);
 		expect(rendered).not.toContain("deployment note");
 		expect(rendered).not.toContain("another comment");
 		expect(rendered).toContain("Environment=GUARD_TOTAL_DEADLINE_MS=600000");
@@ -1907,7 +1926,11 @@ describe("validate_deploy_health", () => {
 describe("validate_bun_runtime_version", () => {
 	// Stands in for a `bun build --compile` binary: only BUN_BE_BUN=1 makes it
 	// answer as the bun CLI it embeds.
-	function fakeBunExecutable(dir: string, name: string, output: string): string {
+	function fakeBunExecutable(
+		dir: string,
+		name: string,
+		output: string,
+	): string {
 		const path = join(dir, name);
 		writeFileSync(
 			path,
@@ -1941,7 +1964,10 @@ describe("validate_bun_runtime_version", () => {
 		).toBe(0);
 
 		// The runtime every binary embedded while bun.lock held bun@1.3.11 (#491).
-		const stale = check(fakeBunExecutable(dir, "stale", "1.3.11\n"), versionFile);
+		const stale = check(
+			fakeBunExecutable(dir, "stale", "1.3.11\n"),
+			versionFile,
+		);
 		expect(stale.exitCode).toBe(1);
 		const staleError = capturedOutput(stale.stderr, "stderr");
 		expect(staleError).toContain("built binary");
@@ -1997,9 +2023,14 @@ describe("validate_bun_runtime_version", () => {
 		expect(unknownError).toContain(hint);
 
 		// PATH cannot change the runtime a built binary embeds.
-		const built = check(fakeBunExecutable(dir, "built", "1.4.4\n"), versionFile);
+		const built = check(
+			fakeBunExecutable(dir, "built", "1.4.4\n"),
+			versionFile,
+		);
 		expect(built.exitCode).toBe(1);
-		expect(capturedOutput(built.stderr, "stderr")).not.toContain("first on PATH");
+		expect(capturedOutput(built.stderr, "stderr")).not.toContain(
+			"first on PATH",
+		);
 	});
 
 	test("refuses a .bun-version that is not one exact version", () => {
@@ -2329,7 +2360,9 @@ exit 1
 		expect(stdout).toContain("gets 300ms to drain once it stops listening");
 		expect(stdout).toContain("stopped listening and is draining");
 		expect(
-			stdout.match(/still draining 300ms after it stopped listening; cutting it/g),
+			stdout.match(
+				/still draining 300ms after it stopped listening; cutting it/g,
+			),
 		).toHaveLength(1);
 		expect(stdout).toContain("cutting it with 1 connection(s) open");
 		expect(stdout).toContain("restart: stopped");
@@ -2406,7 +2439,9 @@ exit 1
 			breakSsOnRestart: true,
 		});
 		expect(stdout).toContain("gets 0ms to drain once it stops listening");
-		expect(stderr).toContain("can no longer be checked; the old guard keeps its full drain");
+		expect(stderr).toContain(
+			"can no longer be checked; the old guard keeps its full drain",
+		);
 		expect(stdout).not.toContain("cutting it");
 		expect(stdout).toContain("restart_status=1");
 		expect(stdout).toContain("guard_alive_after_restart=1");
@@ -2444,7 +2479,6 @@ exit 1
 	});
 });
 
-
 describe("deploy stop grace wiring", () => {
 	test("both full restarts go through the stop grace, and the grace is validated first", () => {
 		const source = readFileSync(deployScript, "utf8");
@@ -2452,7 +2486,9 @@ describe("deploy stop grace wiring", () => {
 			/restart_with_deploy_stop_grace sudo systemctl restart hov-router\.service/g,
 		);
 		expect(restarts).toHaveLength(2);
-		expect(source).not.toMatch(/\n\s*sudo systemctl restart hov-router\.service/);
+		expect(source).not.toMatch(
+			/\n\s*sudo systemctl restart hov-router\.service/,
+		);
 		const validation = source.indexOf(
 			'DEPLOY_STOP_GRACE_SECS="${HOV_ROUTER_DEPLOY_STOP_GRACE_SECS:-300}"',
 		);
@@ -2911,8 +2947,7 @@ process.on("SIGTERM", () => {
 					.split("\n")
 					.some(
 						(line) =>
-							line.includes("hov-router upstream") &&
-							line.includes("SIGKILL"),
+							line.includes("hov-router upstream") && line.includes("SIGKILL"),
 					),
 			).toBe(false);
 		} finally {
@@ -3016,8 +3051,7 @@ process.on("SIGTERM", () => {
 			);
 			runner.kill("SIGTERM");
 			await waitFor(
-				() =>
-					events().some((e) => e.role === "guard" && e.event === "term"),
+				() => events().some((e) => e.role === "guard" && e.event === "term"),
 				5_000,
 				() => `guard never saw TERM:\n${stdout}\n${stderr}`,
 			);
@@ -3188,12 +3222,18 @@ function createHandoffFixture() {
 	mkdirSync(join(source, "scripts"), { recursive: true });
 	mkdirSync(join(source, "packages", "database", "src"), { recursive: true });
 	const files = {} as Record<HandoffKey, string>;
-	for (const [key, path] of Object.entries(handoffInputs) as [HandoffKey, string][]) {
+	for (const [key, path] of Object.entries(handoffInputs) as [
+		HandoffKey,
+		string,
+	][]) {
 		files[key] = join(source, path);
 		writeFileSync(files[key], `// ${key} fixture\n`);
 	}
 	const migrations = Buffer.from("export const schema = 1;\n");
-	writeFileSync(join(source, "packages/database/src/migrations.ts"), migrations);
+	writeFileSync(
+		join(source, "packages/database/src/migrations.ts"),
+		migrations,
+	);
 	const schema = createHash("sha256")
 		.update(`packages/database/src/migrations.ts\0${migrations.length}\0`)
 		.update(migrations)
@@ -3210,7 +3250,10 @@ function createHandoffFixture() {
 	const base = {
 		schemaDigest: schema,
 		ingress: Object.fromEntries(
-			(Object.keys(handoffInputs) as HandoffKey[]).map((key) => [key, sha256File(files[key])]),
+			(Object.keys(handoffInputs) as HandoffKey[]).map((key) => [
+				key,
+				sha256File(files[key]),
+			]),
 		) as Record<HandoffKey, string>,
 		pinPath: pin,
 		pinHash: sha256File(pin),
@@ -3219,9 +3262,23 @@ function createHandoffFixture() {
 		generation: 3,
 	};
 	const writeRuntime = (value: unknown) =>
-		writeFileSync(runtime, typeof value === "string" ? value : JSON.stringify(value));
+		writeFileSync(
+			runtime,
+			typeof value === "string" ? value : JSON.stringify(value),
+		);
 	writeRuntime(base);
-	return { root, source, files, schema, handoffDir, controlDir, pin, runtime, base, writeRuntime };
+	return {
+		root,
+		source,
+		files,
+		schema,
+		handoffDir,
+		controlDir,
+		pin,
+		runtime,
+		base,
+		writeRuntime,
+	};
 }
 type HandoffFixture = ReturnType<typeof createHandoffFixture>;
 
@@ -3240,7 +3297,9 @@ function recordingSudo(): { dir: string; calls: () => string[] } {
 	return {
 		dir,
 		calls: () =>
-			existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [],
+			existsSync(log)
+				? readFileSync(log, "utf8").split("\n").filter(Boolean)
+				: [],
 	};
 }
 
@@ -3266,11 +3325,18 @@ function runEligibility(fixture: HandoffFixture, mode: "user" | "sudo") {
 		].join("\n"),
 	);
 	expectCommandOk(result);
-	const [status, ...reason] = capturedOutput(result.stdout, "stdout").split("\n");
-	return { status: Number(status), reason: reason.join("\n"), sudo: sudo.calls() };
+	const [status, ...reason] = capturedOutput(result.stdout, "stdout").split(
+		"\n",
+	);
+	return {
+		status: Number(status),
+		reason: reason.join("\n"),
+		sudo: sudo.calls(),
+	};
 }
 
-const runningAsRoot = typeof process.getuid === "function" && process.getuid() === 0;
+const runningAsRoot =
+	typeof process.getuid === "function" && process.getuid() === 0;
 
 describe("backend_handoff_eligible", () => {
 	const cases: {
@@ -3282,12 +3348,18 @@ describe("backend_handoff_eligible", () => {
 		// Decided by the shell pre-checks, before any (elevated) node runs.
 		precheck?: boolean;
 	}[] = [
-		{ name: "the running generation matches the target", mutate: () => {}, status: 0, reason: () => "" },
+		{
+			name: "the running generation matches the target",
+			mutate: () => {},
+			status: 0,
+			reason: () => "",
+		},
 		{
 			name: "no runtime.json",
 			mutate: (f) => rmSync(f.runtime),
 			status: 1,
-			reason: (f) => `no ${f.runtime}, so no running backend-handoff runtime is recorded`,
+			reason: (f) =>
+				`no ${f.runtime}, so no running backend-handoff runtime is recorded`,
 			precheck: true,
 		},
 		{
@@ -3298,13 +3370,16 @@ describe("backend_handoff_eligible", () => {
 		},
 		{
 			name: "a different schema digest",
-			mutate: (f) => f.writeRuntime({ ...f.base, schemaDigest: "e".repeat(64) }),
+			mutate: (f) =>
+				f.writeRuntime({ ...f.base, schemaDigest: "e".repeat(64) }),
 			status: 1,
-			reason: (f) => `schema digest changed (running eeeeeeeeeeee, target ${f.schema.slice(0, 12)})`,
+			reason: (f) =>
+				`schema digest changed (running eeeeeeeeeeee, target ${f.schema.slice(0, 12)})`,
 		},
 		...(Object.keys(handoffInputs) as HandoffKey[]).map((key) => ({
 			name: `different ${key} bytes`,
-			mutate: (f: HandoffFixture) => writeFileSync(f.files[key], `// changed ${key}\n`),
+			mutate: (f: HandoffFixture) =>
+				writeFileSync(f.files[key], `// changed ${key}\n`),
 			status: 1 as const,
 			reason: () => `${key} bytes differ from the running ingress`,
 		})),
@@ -3395,38 +3470,44 @@ describe("backend_handoff_eligible", () => {
 	];
 
 	for (const { name, mutate, status, reason, skip, precheck } of cases) {
-		test.skipIf(skip === true)(`${name}: returns ${status} in both modes`, () => {
-			const fixture = createHandoffFixture();
-			mutate(fixture);
-			// sudo mode runs the comparison as root and user mode never elevates.
-			const elevated = [
-				"node",
-				"-",
-				fixture.runtime,
-				fixture.files.runner,
-				fixture.files.guard,
-				fixture.files.policy,
-				fixture.files.timing,
-				fixture.files.transaction,
-				fixture.schema,
-			].join(" ");
-			try {
-				for (const mode of ["user", "sudo"] as const) {
-					expect({ mode, ...runEligibility(fixture, mode) }).toEqual({
-						mode,
-						status,
-						reason: reason(fixture),
-						sudo: mode === "sudo" && precheck !== true ? [elevated] : [],
-					});
+		test.skipIf(skip === true)(
+			`${name}: returns ${status} in both modes`,
+			() => {
+				const fixture = createHandoffFixture();
+				mutate(fixture);
+				// sudo mode runs the comparison as root and user mode never elevates.
+				const elevated = [
+					"node",
+					"-",
+					fixture.runtime,
+					fixture.files.runner,
+					fixture.files.guard,
+					fixture.files.policy,
+					fixture.files.timing,
+					fixture.files.transaction,
+					fixture.schema,
+				].join(" ");
+				try {
+					for (const mode of ["user", "sudo"] as const) {
+						expect({ mode, ...runEligibility(fixture, mode) }).toEqual({
+							mode,
+							status,
+							reason: reason(fixture),
+							sudo: mode === "sudo" && precheck !== true ? [elevated] : [],
+						});
+					}
+				} finally {
+					// Restore permissions so afterEach can remove the fixture.
+					chmodSync(fixture.handoffDir, 0o755);
+					if (
+						existsSync(fixture.runtime) &&
+						statSync(fixture.runtime).isFile()
+					) {
+						chmodSync(fixture.runtime, 0o644);
+					}
 				}
-			} finally {
-				// Restore permissions so afterEach can remove the fixture.
-				chmodSync(fixture.handoffDir, 0o755);
-				if (existsSync(fixture.runtime) && statSync(fixture.runtime).isFile()) {
-					chmodSync(fixture.runtime, 0o644);
-				}
-			}
-		});
+			},
+		);
 	}
 
 	test("rejects a call without the privilege mode", () => {
@@ -3460,6 +3541,18 @@ describe("deploy --check report", () => {
 		);
 		const source = readFileSync(deployScript, "utf8");
 		const start = source.indexOf("report_deploy_plan() {");
+		copyFileSync(
+			join(repoRoot, "scripts/hov-router-deployment-transaction.mjs"),
+			fixture.files.transaction,
+		);
+		if (statSync(fixture.runtime).isFile())
+			fixture.writeRuntime({
+				...fixture.base,
+				oldPid: process.pid,
+				oldStartTime: readFileSync(`/proc/${process.pid}/stat`, "utf8")
+					.split(") ")[1]
+					.split(" ")[19],
+			});
 		const end = source.indexOf("rollback_on_failure() {");
 		expect(start).toBeGreaterThan(0);
 		expect(end).toBeGreaterThan(start);
@@ -3486,22 +3579,32 @@ describe("deploy --check report", () => {
 		return capturedOutput(result.stdout, "stdout");
 	}
 
-	test("reports the target, the live build and a backend-only handoff", () => {
+	test("reports the target, live build and managed bootstrap requirement", () => {
 		const output = runReport(createHandoffFixture(), { git_sha: "e784510d" });
 
-		expect(output).toContain("target:  aaaaaaaaaaaa (refs/remotes/origin/main, v1.2.3)");
+		expect(output).toContain(
+			"target:  aaaaaaaaaaaa (refs/remotes/origin/main, v1.2.3)",
+		);
 		expect(output).toContain("live:    e784510d\n");
-		expect(output).toContain("restart: backend-only (the running guard and runner stay up)");
+		expect(output).toContain(
+			"restart: full restart: managed worker bootstrap required",
+		);
 	});
 
 	test("says when the live build is already the target", () => {
 		const output = runReport(createHandoffFixture(), { git_sha: "aaaaaaaa" });
 
-		expect(output).toContain("live:    aaaaaaaa (already the target; a deploy would rebuild and re-verify it)");
+		expect(output).toContain(
+			"live:    aaaaaaaa (already the target; a deploy would rebuild and re-verify it)",
+		);
 	});
 
 	test("reports the live build as unavailable without a valid git_sha", () => {
-		for (const health of [{ status: "ok" }, { git_sha: "not-a-sha" }, "not json"]) {
+		for (const health of [
+			{ status: "ok" },
+			{ git_sha: "not-a-sha" },
+			"not json",
+		]) {
 			expect(runReport(createHandoffFixture(), health)).toContain(
 				"live:    unavailable (file://",
 			);
@@ -3513,7 +3616,7 @@ describe("deploy --check report", () => {
 		writeFileSync(fixture.files.guard, "// newer guard\n");
 
 		expect(runReport(fixture, { git_sha: "e784510d" })).toContain(
-			"restart: full restart: guard bytes differ from the running ingress",
+			"restart: full restart: managed worker bootstrap required",
 		);
 	});
 
@@ -3528,7 +3631,7 @@ describe("deploy --check report", () => {
 		rmSync(runtimeIsDirectory.runtime);
 		mkdirSync(runtimeIsDirectory.runtime);
 		expect(runReport(runtimeIsDirectory, {})).toContain(
-			`restart: unknown: ${runtimeIsDirectory.runtime} is not a regular file`,
+			"restart: unknown: deployment identity unavailable:",
 		);
 	});
 
@@ -3537,18 +3640,24 @@ describe("deploy --check report", () => {
 		const legacyUnitFile = join(fixture.root, "ccflare-stack.service");
 		// The handoff fixture writes its own pin at the root; this host's is not there yet.
 		mkdirSync(join(fixture.root, "hov-router.service.d"));
-		const pin = join(fixture.root, "hov-router.service.d", "50-pinned-build.conf");
+		const pin = join(
+			fixture.root,
+			"hov-router.service.d",
+			"50-pinned-build.conf",
+		);
 		writeFileSync(legacyUnitFile, "[Service]\n");
 		const host = { legacyUnitFile, pin };
 
-		expect(runReport(fixture, { git_sha: "e784510d" }, undefined, host)).toContain(
+		expect(
+			runReport(fixture, { git_sha: "e784510d" }, undefined, host),
+		).toContain(
 			`host:    a deploy refuses: ccflare-stack.service is installed and ${pin} does not exist yet; move this host once with scripts/hov-router-cutover.sh`,
 		);
 		// After the cutover the old unit stays for its revert, beside the new pin.
 		writeFileSync(pin, "# BEGIN hov-router managed deployment\n");
-		expect(runReport(fixture, { git_sha: "e784510d" }, undefined, host)).not.toContain(
-			"host:",
-		);
+		expect(
+			runReport(fixture, { git_sha: "e784510d" }, undefined, host),
+		).not.toContain("host:");
 	});
 });
 
@@ -3628,9 +3737,13 @@ describe("deploy --no-prune", () => {
 		expect(helpText).toContain("REQUIRES");
 		expect(helpText).toContain("keeps the old guard's whole drain.");
 		expect(helpText).not.toContain("set -Eeuo pipefail");
-		const unknown = bash("bash scripts/deploy-hov-router.sh --no-prune --unknown");
+		const unknown = bash(
+			"bash scripts/deploy-hov-router.sh --no-prune --unknown",
+		);
 		expect(unknown.exitCode).toBe(2);
-		expect(capturedOutput(unknown.stderr, "stderr")).toContain("Unknown arg: --unknown");
+		expect(capturedOutput(unknown.stderr, "stderr")).toContain(
+			"Unknown arg: --unknown",
+		);
 	});
 
 	test("combines with --check and still passes through every source gate", () => {
@@ -3685,10 +3798,24 @@ describe("deploy --no-prune", () => {
 			paths.forEach((path, category) => {
 				if (category === 1 || category === 2) {
 					mkdirSync(path, { recursive: true });
-					const modules = category === 1
-						? ["hov-router-guard.mjs", "hov-router-guard-policy.mjs", "hov-router-managed-timing.mjs"]
-						: ["run-hov-router.sh", "hov-router-deployment-transaction.mjs"];
-					for (const module of oldLayout ? modules.slice(0, -1) : modules) writeFileSync(join(path, module), "fixture\n");
+					const modules =
+						category === 1
+							? [
+									"hov-router-guard.mjs",
+									"hov-router-guard-policy.mjs",
+									"hov-router-managed-timing.mjs",
+									"hov-router-guard-admission.mjs",
+									"hov-router-guard-config.mjs",
+									"hov-router-guard-identity.mjs",
+									"hov-router-guard-lifecycle.mjs",
+									"hov-router-guard-runtime.mjs",
+									"hov-router-guard-owner.mjs",
+									"hov-router-guard-worker.mjs",
+									"hov-router-deployment-transaction.mjs",
+								]
+							: ["run-hov-router.sh", "hov-router-deployment-transaction.mjs"];
+					for (const module of oldLayout ? modules.slice(0, -1) : modules)
+						writeFileSync(join(path, module), "fixture\n");
 				} else writeFileSync(path, "fixture\n");
 				utimesSync(path, 1000 + i, 1000 + i);
 				categories[category]?.push(path);
@@ -3697,36 +3824,52 @@ describe("deploy --no-prune", () => {
 		const pin = join(pins, "50-pinned-build.conf");
 		writeFileSync(pin, "[Service]\n");
 		const source = readFileSync(deployScript, "utf8");
-		const parser = source.slice(source.indexOf("CHECK_ONLY=0"), source.indexOf("# 0) Bootstrap"));
-		const cleanup = source.slice(source.indexOf("# 8) Prune old artifacts"), source.indexOf("# Summary"));
-		const health = source.slice(source.indexOf('echo "==> Waiting for health'), source.indexOf("# 7) Verify exact binary"));
-		const result = bash([
-			"set -Eeuo pipefail",
-			`source ${shellQuote(helperScriptForShell)}`,
-			`set -- ${flags}`,
-			parser,
-			`DEST=${shellQuote(dest)}`,
-			`PIN=${shellQuote(pin)}`,
-			'GUARDS_ROOT="$DEST/guards"; RUNNERS_ROOT="$DEST/runners"',
-			// Protect an old artifact outside the retention window as the real
-			// deploy does; the other old artifacts must still prune by default.
-			`DEST_BIN="$DEST/hov-router-v1.0.0-0"; GUARD_DIR="$GUARDS_ROOT/${"0".repeat(40)}"; RUNNER_DIR="$RUNNERS_ROOT/${"0".repeat(40)}"`,
-			"KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5; KEEP_BACKUPS=3",
-			'sudo() { "$@"; }',
-			"HEALTH_URL=fixture; GUARD_HEALTH_URL=fixture; HEALTH_WAIT_SECS=0",
-			`poll_stack_health() { ${healthy ? "return 0" : "return 1"}; }`,
-			health,
-			cleanup,
-			// The real script continues with a successful summary after cleanup.
-			":",
-		].join("\n"));
+		const parser = source.slice(
+			source.indexOf("CHECK_ONLY=0"),
+			source.indexOf("# 0) Bootstrap"),
+		);
+		const cleanup = source.slice(
+			source.indexOf("# 8) Prune old artifacts"),
+			source.indexOf("# Summary"),
+		);
+		const health = source.slice(
+			source.indexOf('echo "==> Waiting for health'),
+			source.indexOf("# 7) Verify exact binary"),
+		);
+		const result = bash(
+			[
+				"set -Eeuo pipefail",
+				`source ${shellQuote(helperScriptForShell)}`,
+				`set -- ${flags}`,
+				parser,
+				`DEST=${shellQuote(dest)}`,
+				`PIN=${shellQuote(pin)}`,
+				'GUARDS_ROOT="$DEST/guards"; RUNNERS_ROOT="$DEST/runners"',
+				// Protect an old artifact outside the retention window as the real
+				// deploy does; the other old artifacts must still prune by default.
+				`DEST_BIN="$DEST/hov-router-v1.0.0-0"; GUARD_DIR="$GUARDS_ROOT/${"0".repeat(40)}"; RUNNER_DIR="$RUNNERS_ROOT/${"0".repeat(40)}"`,
+				"KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5; KEEP_BACKUPS=3",
+				'sudo() { "$@"; }',
+				source.slice(
+					source.indexOf("GUARD_MODULES=("),
+					source.indexOf("\n)", source.indexOf("GUARD_MODULES=(")) + 2,
+				),
+				"HEALTH_URL=fixture; GUARD_HEALTH_URL=fixture; HEALTH_WAIT_SECS=0",
+				`poll_stack_health() { ${healthy ? "return 0" : "return 1"}; }`,
+				health,
+				cleanup,
+				// The real script continues with a successful summary after cleanup.
+				":",
+			].join("\n"),
+		);
 		return { result, categories };
 	}
 
 	test("preserves every binary, guard, runner, ordinary backup and recovery backup", () => {
 		const { result, categories } = runCleanup("--no-prune");
 		expectCommandOk(result);
-		for (const paths of categories) expect(paths.filter(existsSync)).toEqual(paths);
+		for (const paths of categories)
+			expect(paths.filter(existsSync)).toEqual(paths);
 		expect(capturedOutput(result.stdout, "stdout")).toContain("preserving all");
 		expect(capturedOutput(result.stdout, "stdout")).not.toContain("removed ");
 	});
@@ -3738,23 +3881,34 @@ describe("deploy --no-prune", () => {
 			expect(existsSync(paths[1] as string)).toBe(false);
 			expect(existsSync(paths[7] as string)).toBe(true);
 		}
-		for (const paths of categories.slice(0, 3)) expect(existsSync(paths[0] as string)).toBe(true);
+		for (const paths of categories.slice(0, 3))
+			expect(existsSync(paths[0] as string)).toBe(true);
 	});
 
 	test("skips old-layout guard and runner directories as non-standard", () => {
 		const { result, categories } = runCleanup("", true, true);
 		expectCommandOk(result);
-		for (const paths of categories.slice(1, 3)) expect(paths.filter(existsSync)).toEqual(paths);
-		expect(capturedOutput(result.stderr, "stderr")).toContain("skipped non-standard guard directory");
-		expect(capturedOutput(result.stderr, "stderr")).toContain("skipped non-standard runner directory");
+		for (const paths of categories.slice(1, 3))
+			expect(paths.filter(existsSync)).toEqual(paths);
+		expect(capturedOutput(result.stderr, "stderr")).toContain(
+			"skipped non-standard guard directory",
+		);
+		expect(capturedOutput(result.stderr, "stderr")).toContain(
+			"skipped non-standard runner directory",
+		);
 	});
 
 	test("does not bypass failed health or reach cleanup after failure", () => {
 		const { result, categories } = runCleanup("--no-prune", false);
 		expect(result.exitCode).toBe(1);
-		expect(capturedOutput(result.stderr, "stderr")).toContain("did not both respond");
-		expect(capturedOutput(result.stdout, "stdout")).not.toContain("preserving all");
-		for (const paths of categories) expect(paths.filter(existsSync)).toEqual(paths);
+		expect(capturedOutput(result.stderr, "stderr")).toContain(
+			"did not both respond",
+		);
+		expect(capturedOutput(result.stdout, "stdout")).not.toContain(
+			"preserving all",
+		);
+		for (const paths of categories)
+			expect(paths.filter(existsSync)).toEqual(paths);
 	});
 });
 
@@ -3777,12 +3931,18 @@ describe("deploy source gate in disposable repositories", () => {
 		expectCommandOk(result);
 		const output = capturedOutput(result.stdout, "stdout");
 		const short = tip.slice(0, 12);
-		expect(output).toContain(`==> Target: refs/remotes/origin/main at ${short}.`);
+		expect(output).toContain(
+			`==> Target: refs/remotes/origin/main at ${short}.`,
+		);
 		expect(output).toContain(
 			`OK: ${short} is a detached snapshot of refs/remotes/origin/main.`,
 		);
-		expect(output).toContain("OK: package version 1.0.0 (no merged v* tags to compare).");
-		expect(output).toContain(`target:  ${short} (refs/remotes/origin/main, v1.0.0)`);
+		expect(output).toContain(
+			"OK: package version 1.0.0 (no merged v* tags to compare).",
+		);
+		expect(output).toContain(
+			`target:  ${short} (refs/remotes/origin/main, v1.0.0)`,
+		);
 		expect(output).toMatch(/^live: {4}\S/m);
 		// The fixture has no migrations file, so the verdict is deterministic.
 		expect(output).toContain(
@@ -3844,7 +4004,17 @@ describe("deploy source gate in disposable repositories", () => {
 
 		function addWorktree(checkout: string, ...args: string[]): string {
 			const path = join(realpathSync(tempDir()), "source");
-			expectCommandOk(gitAt(checkout, "worktree", "add", "--quiet", ...args.slice(0, -1), path, ...args.slice(-1)));
+			expectCommandOk(
+				gitAt(
+					checkout,
+					"worktree",
+					"add",
+					"--quiet",
+					...args.slice(0, -1),
+					path,
+					...args.slice(-1),
+				),
+			);
 			return path;
 		}
 
@@ -3922,7 +4092,11 @@ describe("deploy source gate in disposable repositories", () => {
 			cwd: checkout,
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: { ...process.env, PATH: `${shim}:${process.env.PATH}`, TMPDIR: scratch },
+			env: {
+				...process.env,
+				PATH: `${shim}:${process.env.PATH}`,
+				TMPDIR: scratch,
+			},
 		});
 		let output = "";
 		child.stdout?.on("data", (chunk) => {
@@ -3932,11 +4106,13 @@ describe("deploy source gate in disposable repositories", () => {
 			output += chunk;
 		});
 		const exited = new Promise<{ code: number | null; signal: string | null }>(
-			(resolve) => child.on("exit", (code, signal) => resolve({ code, signal })),
+			(resolve) =>
+				child.on("exit", (code, signal) => resolve({ code, signal })),
 		);
 		try {
 			for (let waited = 0; !existsSync(marker); waited += 50) {
-				if (waited > 10_000) throw new Error(`deploy never reached node:\n${output}`);
+				if (waited > 10_000)
+					throw new Error(`deploy never reached node:\n${output}`);
 				await Bun.sleep(50);
 			}
 			expect(readdirSync(scratch)).toHaveLength(1);
@@ -3958,7 +4134,9 @@ describe("deploy source gate in disposable repositories", () => {
 		"a Ctrl-C mid-deploy exits 130 and removes the bootstrap snapshot",
 		async () => {
 			// A terminal Ctrl-C signals the whole foreground process group.
-			expect(await interruptMidDeploy((pid) => process.kill(-pid, "SIGINT"))).toEqual({
+			expect(
+				await interruptMidDeploy((pid) => process.kill(-pid, "SIGINT")),
+			).toEqual({
 				code: 130,
 				signal: null,
 			});
@@ -3969,7 +4147,9 @@ describe("deploy source gate in disposable repositories", () => {
 	test.skipIf(process.platform === "win32")(
 		"a TERM sent only to the invoked process reaches the deploy and removes the bootstrap snapshot",
 		async () => {
-			expect(await interruptMidDeploy((pid) => process.kill(pid, "SIGTERM"))).toEqual({
+			expect(
+				await interruptMidDeploy((pid) => process.kill(pid, "SIGTERM")),
+			).toEqual({
 				code: 143,
 				signal: null,
 			});
@@ -3980,7 +4160,9 @@ describe("deploy source gate in disposable repositories", () => {
 	test.skipIf(process.platform === "win32")(
 		"a TERM to the whole process group (delivered and forwarded) exits 143 and removes the bootstrap snapshot",
 		async () => {
-			expect(await interruptMidDeploy((pid) => process.kill(-pid, "SIGTERM"))).toEqual({
+			expect(
+				await interruptMidDeploy((pid) => process.kill(-pid, "SIGTERM")),
+			).toEqual({
 				code: 143,
 				signal: null,
 			});
@@ -4084,28 +4266,26 @@ describe("deployment flow safety contracts", () => {
 
 	test("the restart decision has one implementation, shared by the deploy and --check", () => {
 		const source = readFileSync(deployScript, "utf8");
-		const calls = [
-			...source.matchAll(/backend_handoff_eligible (\S+) "\$HANDOFF_DIR\/runtime\.json"/g),
-		].map((match) => match[1]);
-		expect(calls.sort()).toEqual(["sudo", "user"]);
+		expect(
+			source.match(/classify "\$HANDOFF_DIR\/runtime\.json"/g),
+		).toHaveLength(2);
 		// --check evaluates as the invoking user; the deploy reads the root-owned
 		// handoff state through sudo.
 		const report = source.slice(
 			source.indexOf("report_deploy_plan() {"),
 			source.indexOf("rollback_on_failure() {"),
 		);
-		expect(report).toContain('backend_handoff_eligible user "$HANDOFF_DIR/runtime.json"');
+		expect(report).toContain('classify "$HANDOFF_DIR/runtime.json"');
 		expect(report).not.toContain("sudo");
 		expect(source).toContain(
-			'HANDOFF_REASON="$(\n\tbackend_handoff_eligible sudo "$HANDOFF_DIR/runtime.json"',
+			'HANDOFF_REASON="$(sudo node "$SOURCE_TRANSACTION" classify "$HANDOFF_DIR/runtime.json"',
 		);
 		// The runtime.json comparison and the schema formula live only in the
 		// library (the script still writes and health-checks schemaDigest).
 		expect(source).not.toContain("r.schemaDigest");
 		expect(source).not.toContain("packages/database/src/migrations.ts");
 		expect(source.match(/deploy_schema_digest "\$/g)).toHaveLength(2);
-		// The deploy treats an unknown verdict (2) as a full restart, like 1.
-		expect(source).toContain("if ((HANDOFF_STATUS != 0)); then");
+		expect(source).toContain('if ((HANDOFF_STATUS == 2)); then echo "HOLD:');
 	});
 
 	test("step 0 only snapshots and re-executes origin/main's copy of the script", () => {

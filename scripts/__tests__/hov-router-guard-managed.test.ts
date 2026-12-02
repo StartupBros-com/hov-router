@@ -1,16 +1,24 @@
 import { expect, test } from "bun:test";
 import http from "node:http";
 import net from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fork } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { createManagedGuard } from "../hov-router-guard-owner.mjs";
 import { createGuard } from "../hov-router-guard.mjs";
 import { resolveAdmissionLimits } from "../hov-router-guard-config.mjs";
+import {
+	WORKER_MODULES,
+	workerArtifact,
+	fileHash,
+	commitWorkerTransaction,
+} from "../hov-router-deployment-transaction.mjs";
+const createHashForTest = (value) =>
+	createHash("sha256").update(value).digest("hex");
 
 test("managed and standalone admission configuration preserve defaults, coercion and ceilings", async () => {
 	for (const input of [
@@ -78,6 +86,169 @@ test("worker startup does not put unrelated environment data in bounded control 
 		expect(guard.state.workers).toHaveLength(1);
 	} finally {
 		await guard.shutdown("test");
+	}
+}, 15000);
+
+test("installed managed owner refuses a worker prepare without a durable manifest", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "hov-worker-durable-"));
+	for (const name of [
+		...WORKER_MODULES,
+		"hov-router-guard-owner.mjs",
+		"hov-router-deployment-transaction.mjs",
+	]) {
+		await copyFile(join(import.meta.dir, "..", name), join(dir, name));
+		await chmod(join(dir, name), 0o444);
+	}
+	const { createManagedGuard: createInstalledGuard } = await import(
+		`${dir}/hov-router-guard-owner.mjs`
+	);
+	const guard = createInstalledGuard({
+		env: {
+			HOV_ROUTER_WORKER_PATH: join(dir, "hov-router-guard-worker.mjs"),
+			HOV_ROUTER_WORKER_SOURCE_SHA: "a".repeat(40),
+		},
+		transactionDir: dir,
+		listenPort: 0,
+		shutdownGraceMs: 100,
+		logger() {},
+	});
+	try {
+		await guard.listen();
+		const selected = guard.state.selected;
+		expect(await guard.prepareWorker()).toEqual({
+			ok: false,
+			reason: "GUARD_WORKER_MANIFEST_REQUIRED",
+		});
+		expect(guard.state.selected).toBe(selected);
+		expect(guard.state.workers).toHaveLength(1);
+	} finally {
+		await guard.shutdown("test");
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
+
+test("durable promotion gates real sockets on pin and receipt, then restarts committed B", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "hov-worker-commit-"));
+	for (const name of [
+		...WORKER_MODULES,
+		"hov-router-guard-owner.mjs",
+		"hov-router-deployment-transaction.mjs",
+	]) {
+		await copyFile(join(import.meta.dir, "..", name), join(dir, name));
+		await chmod(join(dir, name), 0o444);
+	}
+	const pin = join(dir, "pin");
+	const fatalErrors: (Error & { code?: string })[] = [];
+	writeFileSync(pin, "previous");
+	const upstream = http.createServer((_req, res) => res.end("fresh"));
+	await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+	const path = join(dir, "hov-router-guard-worker.mjs");
+	const { createManagedGuard: createInstalledGuard } = await import(
+		`${dir}/hov-router-guard-owner.mjs`
+	);
+	const guard = createInstalledGuard({
+		env: {
+			HOV_ROUTER_WORKER_PATH: path,
+			HOV_ROUTER_WORKER_SOURCE_SHA: "a".repeat(40),
+			HOV_ROUTER_PIN_PATH: pin,
+			HOV_ROUTER_MANAGED_CANDIDATE_NONCE: "c".repeat(32),
+			HOV_ROUTER_SOURCE_SHA: "a".repeat(40),
+		},
+		transactionDir: dir,
+		listenPort: 0,
+		upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+		shutdownGraceMs: 100,
+		onFatal: (error) => fatalErrors.push(error),
+		logger() {},
+	});
+	try {
+		const address = await guard.listen();
+		const base = `http://127.0.0.1:${address.port}`;
+		const a = guard.state.selected;
+		const health = await (await fetch(`${base}/_guard/health`)).json();
+		const owner = health.managedWorkers.owner;
+		writeFileSync(join(dir, "runtime.json"), "{}");
+		const manifest = {
+			kind: "worker",
+			transactionId: "af4c1b62-5a6c-4c2f-8d3a-2f5e7c8d9a01",
+			candidateNonce: "b".repeat(32),
+			previousPinHash: fileHash(pin),
+			candidatePinHash: createHashForTest("candidate"),
+			worker: workerArtifact(path, "b".repeat(40)),
+			owner: owner.process,
+			binding: owner.binding,
+			configHash: owner.configHash,
+			protocol: owner.protocol,
+		};
+		const prepared = await guard.prepareWorker({}, manifest);
+		expect(prepared.ok).toBe(true);
+		expect(guard.selectWorker(prepared.id).ok).toBe(false);
+		writeFileSync(pin, "candidate");
+		expect(guard.selectWorker(prepared.id).ok).toBe(false);
+		commitWorkerTransaction(dir, manifest.transactionId);
+		expect(guard.selectWorker(prepared.id).ok).toBe(true);
+		expect(await (await fetch(`${base}/fresh`)).text()).toBe("fresh");
+		await guard.verifyWorker(prepared.id);
+		expect((await guard.releaseRetiring(a)).ok).toBe(true);
+		await until(() => guard.state.workers.length === 1);
+		const pid = guard.state.workers[0].pid;
+		process.kill(pid, "SIGKILL");
+		await until(
+			() =>
+				guard.state.workers.length === 1 &&
+				guard.state.workers[0].pid !== pid &&
+				guard.state.selected,
+		);
+		expect(await (await fetch(`${base}/fresh-after-restart`)).text()).toBe(
+			"fresh",
+		);
+		const restarted = await (await fetch(`${base}/_guard/health`)).json();
+		expect(restarted.managedWorkers.selected.sourceId).toBe("b".repeat(40));
+
+		// A later failed upgrade replaces the receipt but must not make the
+		// successfully restored B depend on its now-superseded receipt.
+		const restoredId = guard.state.selected;
+		const nextManifest = {
+			...manifest,
+			transactionId: "af4c1b62-5a6c-4c2f-8d3a-2f5e7c8d9a02",
+			previousPinHash: fileHash(pin),
+			candidatePinHash: createHashForTest("next-candidate"),
+			worker: workerArtifact(path, "d".repeat(40)),
+		};
+		const next = await guard.prepareWorker({}, nextManifest);
+		expect(next.ok).toBe(true);
+		writeFileSync(pin, "next-candidate");
+		commitWorkerTransaction(dir, nextManifest.transactionId);
+		expect(guard.selectWorker(next.id).ok).toBe(true);
+		await guard.verifyWorker(next.id);
+		writeFileSync(pin, "candidate");
+		expect((await guard.rollbackWorker(restoredId)).ok).toBe(true);
+		await until(() => guard.state.workers.length === 1);
+		const restoredPid = guard.state.workers[0].pid;
+		process.kill(restoredPid, "SIGKILL");
+		await until(
+			() =>
+				guard.state.workers.length === 1 &&
+				guard.state.workers[0].pid !== restoredPid &&
+				guard.state.selected,
+		);
+		expect(
+			await (await fetch(`${base}/fresh-after-rollback-restart`)).text(),
+		).toBe("fresh");
+		const afterRollback = await (await fetch(`${base}/_guard/health`)).json();
+		expect(afterRollback.managedWorkers.owner.process).toEqual(owner.process);
+		expect(afterRollback.managedWorkers.selected.sourceId).toBe("b".repeat(40));
+		expect(fatalErrors).toHaveLength(0);
+		writeFileSync(pin, "external-pin");
+		process.kill(afterRollback.managedWorkers.selected.pid, "SIGKILL");
+		await until(() => fatalErrors.length > 0);
+		expect(fatalErrors[0].code).toBe("GUARD_WORKER_ROLLBACK_PROOF");
+		expect(guard.state.selected).toBeUndefined();
+		expect(guard.state.workers).toHaveLength(0);
+	} finally {
+		await guard.shutdown("test");
+		await new Promise((resolve) => upstream.close(resolve));
+		await rm(dir, { recursive: true, force: true });
 	}
 }, 15000);
 

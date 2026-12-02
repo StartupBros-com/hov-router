@@ -1,7 +1,7 @@
 import { fork } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, lstatSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createAdmissionOwner } from "./hov-router-guard-admission.mjs";
@@ -15,11 +15,46 @@ import {
 	configuredNumber,
 	resolveAdmissionLimits,
 } from "./hov-router-guard-config.mjs";
+import {
+	durableWrite,
+	fileHash,
+	prepareWorkerTransaction,
+	processExists,
+	verifyWorkerClosure,
+	verifyWorkerDecision,
+	workerArtifact,
+	recordWorkerPhase,
+	verifyRetainedWorkerPin,
+	ownerClosure,
+} from "./hov-router-deployment-transaction.mjs";
 
 // Stable owner imports no versioned request handlers. Worker artifacts may live
 // in another immutable directory; their own relative imports stay with them.
 export function createManagedGuard(options = {}) {
 	const env = options.env || process.env;
+	const transactionDir =
+		options.transactionDir || env.HOV_ROUTER_TRANSACTION_DIR;
+	const processProof = (pid) => ({
+		pid,
+		startTime: readFileSync(`/proc/${pid}/stat`, "utf8")
+			.split(") ")[1]
+			.split(" ")[19],
+	});
+	const bindingIdentity = () => ({
+		generation: backend.generation,
+		nonce: backend.candidateNonce,
+		sourceSha: backend.backendSourceSha,
+		secretHash: createHash("sha256").update(secret).digest("hex"),
+	});
+	const configHash = createHash("sha256")
+		.update(
+			JSON.stringify({
+				...env,
+				GUARD_CONTROL_SECRET: undefined,
+				HOV_ROUTER_GUARD_CORRELATION_SECRET: undefined,
+			}),
+		)
+		.digest("hex");
 	const number = (key, name, fallback) =>
 		configuredNumber(options[key] ?? env[name], fallback);
 	const limits = resolveAdmissionLimits(options, env);
@@ -53,6 +88,21 @@ export function createManagedGuard(options = {}) {
 		pid: process.pid,
 		sourceId,
 		artifact: fileIdentity(fileURLToPath(import.meta.url)),
+		runner: {
+			...processProof(process.ppid),
+			artifact: (() => {
+				const args = readFileSync(
+					`/proc/${process.ppid}/cmdline`,
+					"utf8",
+				).split("\0");
+				const path = args.find((value) => value.endsWith("/run-hov-router.sh"));
+				return path ? fileIdentity(path) : null;
+			})(),
+		},
+		executable: processExecutableIdentity(process.pid, "/proc"),
+		...(transactionDir
+			? { closure: ownerClosure(fileURLToPath(import.meta.url)) }
+			: {}),
 	};
 	const upstreamBase =
 		options.upstreamBase ?? env.HOV_ROUTER_UPSTREAM ?? "http://127.0.0.1:8789";
@@ -95,15 +145,35 @@ export function createManagedGuard(options = {}) {
 				await broadcastBinding();
 			},
 			controlCommand: async (command) => {
+				if (command.command === "worker-status")
+					return { ok: true, identity: snapshot().identity };
+				if (command.command === "worker-cancel") {
+					const path = join(transactionDir, "intent.json");
+					const intent = JSON.parse(readFileSync(path, "utf8"));
+					if (
+						intent.manifest.transactionId !== command.transactionId ||
+						!["prepared", "worker_ready"].includes(intent.phase) ||
+						fileHash(intent.previous.pinPath) !==
+							intent.manifest.previousPinHash
+					)
+						return { ok: false, reason: "unsafe_worker_cancel" };
+					await reap(candidate);
+					candidate = null;
+					durableWrite(path, { ...intent, phase: "rolled_back" });
+					return { ok: true };
+				}
 				if (
 					candidate &&
 					["begin", "fence", "attach", "prepare"].includes(command.command)
 				)
 					return { ok: false, reason: "worker_prepare_in_progress" };
 				if (command.command === "worker-prepare")
-					return prepareWorker(command.artifact);
+					return prepareWorker(command.artifact, command.manifest);
 				if (command.command === "worker-select")
 					return selectWorker(command.id);
+				if (command.command === "worker-verify") {
+					return verifyWorker(command.id);
+				}
 				if (command.command === "worker-rollback")
 					return rollbackWorker(command.id);
 				if (command.command === "worker-release")
@@ -156,21 +226,39 @@ export function createManagedGuard(options = {}) {
 			peakRecoveryWaits: admission.scheduler.state.peakRecoveryWaits,
 		},
 		identity: {
-			owner: ownerIdentity,
+			owner: {
+				...ownerIdentity,
+				process: processProof(process.pid),
+				binding: bindingIdentity(),
+				configHash,
+				protocol: CHANNEL,
+			},
+			candidate: candidate?.child
+				? { id: candidate.id, pid: candidate.child.pid }
+				: null,
 			selected: selected
 				? {
 						id: selected.id,
 						pid: selected.child.pid,
 						artifact: fileIdentity(selected.path),
-						sourceId: selected.artifact.sourceId || sourceId,
+						sourceId:
+							selected.artifact.sourceSha ||
+							selected.artifact.sourceId ||
+							sourceId,
+						process: processProof(selected.child.pid),
+						bundle: selected.artifact,
 					}
 				: null,
 			retiring: retiring
 				? {
 						id: retiring.id,
 						pid: retiring.child.pid,
+						process: retiring.exited ? null : processProof(retiring.child.pid),
 						artifact: fileIdentity(retiring.path),
-						sourceId: retiring.artifact.sourceId || sourceId,
+						sourceId:
+							retiring.artifact.sourceSha ||
+							retiring.artifact.sourceId ||
+							sourceId,
 					}
 				: null,
 			backend: {
@@ -388,9 +476,16 @@ export function createManagedGuard(options = {}) {
 		const id = String(++serial);
 		const path =
 			artifact.path ||
+			env.HOV_ROUTER_WORKER_PATH ||
 			options.workerPath ||
 			fileURLToPath(new URL("./hov-router-guard-worker.mjs", import.meta.url));
 		const identity = fileIdentity(path);
+		if (transactionDir && !artifact.closure)
+			artifact = workerArtifact(
+				path,
+				env.HOV_ROUTER_WORKER_SOURCE_SHA || sourceId,
+			);
+		if (artifact.closure) verifyWorkerClosure(artifact.closure);
 		if (artifact.sha256 && artifact.sha256 !== identity?.sha256)
 			throw failure("GUARD_WORKER_ARTIFACT");
 		const child = fork(path, [], {
@@ -426,10 +521,51 @@ export function createManagedGuard(options = {}) {
 				if (selected === worker && !stopping) {
 					selected = null;
 					Promise.resolve()
-						.then(() => startWorker(worker.artifact))
+						.then(() => {
+							if (transactionDir && worker.transactionId) {
+								const intent = JSON.parse(
+									readFileSync(join(transactionDir, "intent.json"), "utf8"),
+								);
+								// A completed rollback restores the previous artifact, not the
+								// candidate named by the newer commit receipt.
+								if (
+									intent.manifest.kind === "worker" &&
+									intent.phase === "rolled_back"
+								) {
+									const previous = intent.previous.worker;
+									if (
+										fileHash(intent.previous.pinPath) !==
+											intent.manifest.previousPinHash ||
+										previous.path !== worker.path ||
+										previous.sourceSha !== worker.artifact.sourceSha ||
+										JSON.stringify(previous.closure) !==
+											JSON.stringify(worker.artifact.closure)
+									)
+										throw failure("GUARD_WORKER_ROLLBACK_PROOF");
+									verifyWorkerClosure(previous.closure);
+								} else if (intent.manifest.kind === "worker")
+									verifyWorkerDecision(
+										transactionDir,
+										worker.transactionId,
+										intent.manifest.binding,
+									);
+								else
+									verifyRetainedWorkerPin(
+										env.HOV_ROUTER_PIN_PATH,
+										worker.artifact,
+									);
+							}
+							if (transactionDir) verifyWorkerClosure(worker.artifact.closure);
+							return startWorker(worker.artifact);
+						})
 						.then((next) => {
-							if (!stopping) selected = next;
-							else reap(next);
+							next.transactionId = worker.transactionId;
+							if (!stopping) {
+								selected = next;
+								return next.peer.request("identity", {
+									identity: snapshot().identity,
+								});
+							} else reap(next);
 						})
 						.catch((error) => {
 							log("guard_worker_restart_failed", { error: error.message });
@@ -453,8 +589,12 @@ export function createManagedGuard(options = {}) {
 			upstreamBase,
 			guardCorrelationSecret: secret,
 			guardPid: process.pid,
+			guardPath: env.GUARD_SCRIPT,
+			policyPath: env.GUARD_SCRIPT
+				? join(dirname(env.GUARD_SCRIPT), "hov-router-guard-policy.mjs")
+				: undefined,
 			runnerPid: process.ppid,
-			sourceId: artifact.sourceId || sourceId,
+			sourceId,
 		};
 		delete workerOptions.controlSocketPath;
 		delete workerOptions.controlSecret;
@@ -480,18 +620,22 @@ export function createManagedGuard(options = {}) {
 			if (
 				worker.ready.id !== id ||
 				worker.ready.pid !== child.pid ||
-				worker.ready.binding.generation !== backend.generation
+				worker.ready.binding.generation !== backend.generation ||
+				worker.ready.binding.candidateNonce !== backend.candidateNonce ||
+				worker.ready.binding.backendSourceSha !== backend.backendSourceSha ||
+				worker.ready.binding.secret !== secret
 			)
 				throw failure("GUARD_WORKER_READINESS");
 			if (fileIdentity(path)?.sha256 !== identity?.sha256)
 				throw failure("GUARD_WORKER_ARTIFACT");
+			if (artifact.closure) verifyWorkerClosure(artifact.closure);
 			return worker;
 		} catch (error) {
 			await reap(worker);
 			throw error;
 		}
 	}
-	async function prepareWorker(artifact = {}) {
+	async function prepareWorker(artifact = {}, manifest) {
 		if (
 			stopping ||
 			!selected ||
@@ -503,9 +647,58 @@ export function createManagedGuard(options = {}) {
 			return { ok: false, reason: "transition_in_progress" };
 		candidate = { preparing: true };
 		try {
+			if (transactionDir) {
+				if (!manifest) throw failure("GUARD_WORKER_MANIFEST_REQUIRED");
+				const previous = {
+					...JSON.parse(
+						readFileSync(join(transactionDir, "runtime.json"), "utf8"),
+					),
+					owner: processProof(process.pid),
+					worker: {
+						...selected.artifact,
+						path: selected.path,
+						...processProof(selected.child.pid),
+					},
+					binding: bindingIdentity(),
+					protocol: CHANNEL,
+					configHash,
+					pinPath: env.HOV_ROUTER_PIN_PATH,
+					pinHash: fileHash(env.HOV_ROUTER_PIN_PATH),
+				};
+				prepareWorkerTransaction(transactionDir, manifest, previous);
+				artifact = manifest.worker;
+			}
 			candidate = await startWorker(artifact);
-			return { ok: true, id: candidate.id, identity: candidate.ready };
+			if (transactionDir) {
+				const path = join(transactionDir, "intent.json");
+				const intent = JSON.parse(readFileSync(path, "utf8"));
+				if (intent.manifest.transactionId !== manifest.transactionId)
+					throw failure("GUARD_WORKER_TRANSACTION_CHANGED");
+				candidate.transactionId = manifest.transactionId;
+				durableWrite(path, {
+					...intent,
+					phase: "worker_ready",
+					worker: {
+						...candidate.artifact,
+						id: candidate.id,
+						path: candidate.path,
+						...processProof(candidate.child.pid),
+					},
+				});
+			}
+			return {
+				ok: true,
+				id: candidate.id,
+				identity: transactionDir
+					? {
+							pid: candidate.child.pid,
+							generation: backend.generation,
+							transactionId: candidate.transactionId,
+						}
+					: candidate.ready,
+			};
 		} catch (error) {
+			if (candidate?.child) await reap(candidate);
 			candidate = null;
 			return { ok: false, reason: error.code || error.message };
 		}
@@ -520,6 +713,26 @@ export function createManagedGuard(options = {}) {
 			backend.lifecycleSnapshot().retiring
 		)
 			return { ok: false, reason: "invalid_selection" };
+		if (transactionDir) {
+			try {
+				const intent = verifyWorkerDecision(
+					transactionDir,
+					candidate.transactionId,
+					bindingIdentity(),
+				);
+				if (
+					!processExists(intent.worker.pid, intent.worker.startTime) ||
+					intent.worker.pid !== candidate.child.pid
+				)
+					throw failure("GUARD_WORKER_PROCESS_CHANGED");
+				durableWrite(join(transactionDir, "intent.json"), {
+					...intent,
+					phase: "worker_selected",
+				});
+			} catch (error) {
+				return { ok: false, reason: error.message };
+			}
+		}
 		retiring = selected;
 		selected = candidate;
 		candidate = null;
@@ -541,6 +754,19 @@ export function createManagedGuard(options = {}) {
 			backend.lifecycle !== "serving"
 		)
 			return { ok: false, reason: "invalid_rollback" };
+		if (transactionDir) {
+			const intent = JSON.parse(
+				readFileSync(join(transactionDir, "intent.json"), "utf8"),
+			);
+			if (intent.previous.worker.pid !== retiring.child.pid)
+				return { ok: false, reason: "original_worker_changed" };
+			recordWorkerPhase(
+				transactionDir,
+				selected.transactionId,
+				intent.phase,
+				"rolled_back",
+			);
+		}
 		const old = retiring;
 		await old.peer.request("retiring", { value: false });
 		if (old.exited || backend.lifecycle !== "serving")
@@ -548,10 +774,33 @@ export function createManagedGuard(options = {}) {
 		retiring = selected;
 		selected = old;
 		await retiring.peer.request("retiring", { value: true });
+		for (const worker of workers.values())
+			await worker.peer.request("identity", { identity: snapshot().identity });
+		if (transactionDir) await releaseRetiring(retiring.id);
 		return { ok: true, id };
 	}
 	async function releaseRetiring(id) {
 		if (retiring?.id !== id) return { ok: false, reason: "invalid_retiring" };
+		if (transactionDir) {
+			const intent = JSON.parse(
+				readFileSync(join(transactionDir, "intent.json"), "utf8"),
+			);
+			if (intent.phase !== "rolled_back")
+				recordWorkerPhase(
+					transactionDir,
+					selected.transactionId,
+					"worker_verified",
+					"attached",
+				);
+			else if (
+				fileHash(intent.previous.pinPath) !== intent.manifest.previousPinHash ||
+				!processExists(
+					intent.previous.worker.pid,
+					intent.previous.worker.startTime,
+				)
+			)
+				throw new Error("rollback release proof unavailable");
+		}
 		const worker = retiring;
 		// This ACK follows every context registration emitted for requests parsed
 		// before retirement, including requests still waiting on owner admission.
@@ -575,6 +824,19 @@ export function createManagedGuard(options = {}) {
 			if (retiring === worker) retiring = null;
 		});
 		maybeStop();
+		return { ok: true, id };
+	}
+	async function verifyWorker(id) {
+		if (!selected || selected.id !== id || selected.exited)
+			return { ok: false, reason: "selected_worker_unavailable" };
+		await selected.peer.request("stats");
+		if (transactionDir)
+			recordWorkerPhase(
+				transactionDir,
+				selected.transactionId,
+				"worker_selected",
+				"worker_verified",
+			);
 		return { ok: true, id };
 	}
 	const transfer = (origin) => (socket) => {
@@ -611,7 +873,55 @@ export function createManagedGuard(options = {}) {
 	);
 	async function listen() {
 		try {
+			let coldRecovery;
+			if (transactionDir) {
+				try {
+					const intent = JSON.parse(
+						readFileSync(join(transactionDir, "intent.json"), "utf8"),
+					);
+					if (intent.manifest.kind === "worker") {
+						const hash = fileHash(intent.previous.pinPath);
+						if (
+							hash === intent.manifest.previousPinHash &&
+							["prepared", "worker_ready", "rolled_back"].includes(intent.phase)
+						)
+							coldRecovery = { action: "start_previous" };
+						else {
+							verifyWorkerDecision(
+								transactionDir,
+								intent.manifest.transactionId,
+								intent.manifest.binding,
+							);
+							coldRecovery = { action: "start_candidate" };
+						}
+					}
+				} catch (error) {
+					if (error.code !== "ENOENT") throw error;
+				}
+			}
 			selected = await startWorker();
+			if (transactionDir) {
+				try {
+					const intent = JSON.parse(
+						readFileSync(join(transactionDir, "intent.json"), "utf8"),
+					);
+					if (intent.manifest.kind === "worker") {
+						if (coldRecovery?.action === "start_candidate") {
+							selected.transactionId = intent.manifest.transactionId;
+							durableWrite(join(transactionDir, "intent.json"), {
+								...intent,
+								phase: "attached",
+							});
+						} else if (coldRecovery?.action === "start_previous")
+							durableWrite(join(transactionDir, "intent.json"), {
+								...intent,
+								phase: "rolled_back",
+							});
+					}
+				} catch (error) {
+					if (error.code !== "ENOENT") throw error;
+				}
+			}
 			await selected.peer.request("identity", {
 				identity: snapshot().identity,
 			});
@@ -688,6 +998,7 @@ export function createManagedGuard(options = {}) {
 		server,
 		prepareWorker,
 		selectWorker,
+		verifyWorker,
 		rollbackWorker,
 		releaseRetiring,
 		recycle: {
