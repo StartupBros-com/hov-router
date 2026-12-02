@@ -257,7 +257,7 @@ describe("AlertService pricing catalogue watch", () => {
 		},
 		openai: {
 			models: {
-				// Synthetic: in the gpt-astra line, which supports only gpt-6-astra.
+				// Synthetic future Astra release: recognized version, no list-price era.
 				"gpt-9-astra": {
 					id: "gpt-9-astra",
 					name: "GPT-9 Astra",
