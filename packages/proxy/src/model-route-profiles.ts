@@ -1,9 +1,9 @@
 import {
+	CODEX_MODEL_LINES,
 	getModelFamily,
 	isRouteOnlyClaudeModelId,
 	resolveRouteProfileModelAlias,
 } from "@hov-router/core";
-import { getSupportedLines } from "@hov-router/providers";
 import type {
 	QualityApprovedLine,
 	RoutePhysicalModelPolicy,
@@ -565,7 +565,7 @@ export function parseModelRouteProfiles(
 		}
 		let line: QualityApprovedLine | undefined;
 		if (physicalModelPolicy === "line") {
-			const lines = getSupportedLines(CATALOG_ROLE_PROVIDER);
+			const lines = CODEX_MODEL_LINES;
 			line = lines.find((supported) => supported === candidate.line);
 			if (!line) {
 				throw configError(

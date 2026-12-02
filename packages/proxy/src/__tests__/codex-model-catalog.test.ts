@@ -22,6 +22,7 @@ import {
 	ensureCodexModelDefaults,
 	evaluateCodexCatalogStaleness,
 	evaluateCodexClientIdentityRecord,
+	getCodexCatalogLineTarget,
 	getCodexModels,
 	getKnownCodexModels,
 	initCodexModelCatalogRefresh,
@@ -256,6 +257,45 @@ afterEach(() => {
 	// test file that runs in the same bun process, e.g. provider.test.ts.
 	clearCodexModelCacheForTests();
 	clearDerivedProviderModelDefaults();
+});
+
+describe("catalog-driven line targets", () => {
+	it("uses visible own-catalog versions, not priority or cross-family upgrades", async () => {
+		const account = makeAccount();
+		expect(getCodexCatalogLineTarget(account.id, "gpt-astra")).toBeNull();
+		globalThis.fetch = (async () =>
+			Response.json({
+				models: [
+					{ slug: "gpt-6-astra", priority: 0, upgrade: { model: "gpt-8-sol" } },
+					{ slug: "gpt-9-astra", visibility: "hide", priority: 1 },
+					{ slug: "gpt-6.2-astra", visibility: "list", priority: 10 },
+					{ slug: "gpt-7-preview-astra", priority: 2 },
+					{ slug: "gpt-8-sol", priority: 3 },
+				],
+			})) as typeof fetch;
+		await getCodexModels(account.id, makeCtx(account));
+		expect(getCodexCatalogLineTarget(account.id, "gpt-astra")).toBe(
+			"gpt-6.2-astra",
+		);
+		expect(getCodexCatalogLineTarget(account.id, "gpt-sol")).toBe("gpt-8-sol");
+	});
+
+	it("retains last-good own targets without lending them to another account", async () => {
+		const account = makeAccount();
+		globalThis.fetch = (async () =>
+			Response.json({ models: [{ slug: "gpt-7.2-sol" }] })) as typeof fetch;
+		await getCodexModels(account.id, makeCtx(account));
+		globalThis.fetch = (async () =>
+			new Response("unavailable", { status: 503 })) as typeof fetch;
+		await getCodexModels(account.id, makeCtx(account));
+		expect(getCodexCatalogLineTarget(account.id, "gpt-sol")).toBe(
+			"gpt-7.2-sol",
+		);
+		const borrower = makeAccount({ id: "acc-line-borrower" });
+		const listing = await getCodexModels(borrower.id, makeCtx(borrower));
+		expect(listing?.borrowedFrom).toBe(account.id);
+		expect(getCodexCatalogLineTarget(borrower.id, "gpt-sol")).toBeNull();
+	});
 });
 
 describe("codexClientCatalogResponse", () => {
