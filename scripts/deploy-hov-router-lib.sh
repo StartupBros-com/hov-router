@@ -265,6 +265,7 @@ const deployOwned = new Set([
   "HOV_ROUTER_GIT_SHA",
   "HOV_ROUTER_GIT_REF",
   "HOV_ROUTER_SOURCE_SHA", "HOV_ROUTER_SCHEMA_DIGEST", "HOV_ROUTER_PIN_PATH", "HOV_ROUTER_MANAGED_TIMING", "GUARD_ACCEPTED_CAP_MS",
+  "HOV_ROUTER_GUARD_MANAGED_WORKERS", "HOV_ROUTER_WORKER_PATH", "HOV_ROUTER_WORKER_SOURCE_SHA",
   "HOV_ROUTER_SOURCE_REF",
   "HOV_ROUTER_UPDATE_CHANNEL",
   "HOV_ROUTER_VERSION",
@@ -518,6 +519,9 @@ render_systemd_pin() {
 		fi
 		printf 'Environment=%s\n' "GUARD_ACCEPTED_CAP_MS=$accepted_cap_ms"
 		printf '%s\n' "Environment=HOV_ROUTER_MANAGED_TIMING=1"
+		printf '%s\n' "Environment=HOV_ROUTER_GUARD_MANAGED_WORKERS=1"
+		printf 'Environment=%s\n' "HOV_ROUTER_WORKER_PATH=$(dirname "$guard_script")/hov-router-guard-worker.mjs"
+		printf 'Environment=%s\n' "HOV_ROUTER_WORKER_SOURCE_SHA=$source_id"
 		# A production source deployment is an exact, non-actionable identity.
 		# Keep redundant fields adjacent so stale or conflicting pins fail closed.
 		printf '%s\n' "Environment=HOV_ROUTER_DISTRIBUTION=v1:startupbros-managed-source"

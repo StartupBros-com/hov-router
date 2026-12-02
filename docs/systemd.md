@@ -60,6 +60,18 @@ WantedBy=multi-user.target
 
 ## Managed Request-Body Policies
 
+The standalone unit above runs the binary directly. The managed production tree is:
+
+```text
+systemd → shell runner → stable Node ingress owner → selected worker
+                      │                         └→ retiring worker during overlap
+                      └→ Bun backend (one admitting database/routing owner)
+```
+
+The owner holds listeners, authenticated control and shared admission limits. Workers parse HTTP and deliver responses. Worker replacement retains the backend; backend replacement retains the owner and selected worker. Terminal shutdown closes ingress and stops the whole worker family and backend. Keep existing kill/shutdown semantics: full restart still interrupts fresh-request availability.
+
+The deploy-owned pin enables `HOV_ROUTER_GUARD_MANAGED_WORKERS=1` and records `HOV_ROUTER_WORKER_PATH` and `HOV_ROUTER_WORKER_SOURCE_SHA` separately from owner/backend identity. These are managed artifact selections, not new operator settings. The runner reconciles pin and receipt before owner relaunch. First installation requires an approved full restart. Owner/scheduler, runner, schema, listener, shared protocol/timing and environment changes remain full restart, as do mixed or unknown runtime changes. Worker deployment retains the runner's environment; external drop-ins/environment files are not verified by source classification. See [classification and recovery](deployment.md#compatible-worker-classification-and-recovery).
+
 The production `hov-router.service` deployment renders its build pin at `/etc/systemd/system/hov-router.service.d/50-pinned-build.conf`. It pins the Node front guard and Bun proxy separately:
 
 ```ini
@@ -372,7 +384,7 @@ Anthropic degraded mode is restart-scoped and `off` by default. Read [Configurat
 
 ### Topology gate
 
-`enforce` is supported only when all affected traffic reaches one HoV Router server process and therefore one in-memory coordinator. The standard `hov-router.service` runner starts one guard and one upstream server, which satisfies the process boundary only if no other stack, worker, pod, or replica also receives the traffic.
+`enforce` is supported only when all affected traffic reaches one HoV Router server process and therefore one in-memory coordinator. The standard `hov-router.service` runner starts one ingress owner with serving workers and one admitting upstream server, which satisfies the process boundary only if no other backend stack, pod, or replica also receives the traffic.
 
 Before enforcement:
 
@@ -495,7 +507,7 @@ Verify a new boot ID with `mode: "off"` and `diagnosticsEnabled: false`. The res
 
 ### Full-stack guard correlation
 
-Each full-stack runner invocation internally generates one ephemeral guard-correlation credential and gives it directly to both child processes. It is not operator configuration: do not add it to `.env`, a unit drop-in, command-line arguments, or logs. A full-stack restart rotates it.
+Each full-stack runner invocation internally generates one ephemeral guard-correlation credential and passes it through managed child environments/private IPC. It is not operator configuration: do not add it to `.env`, a unit drop-in, command-line arguments, or logs. A full-stack restart rotates it.
 
 If one child is replaced independently or the two children otherwise disagree, correlation authentication fails closed to local, unjoined attempt accounting. That mismatch does not grant routing authority and must not change provider selection, response bodies, 529 passthrough, or guard retry policy. Restart the full stack to restore joined guard-attempt diagnostics.
 

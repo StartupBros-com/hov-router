@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // One cold backend transaction. Ingress stays in its original process.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
 	closeSync,
 	chownSync,
@@ -38,6 +39,68 @@ export function fileHash(path) {
 	} finally {
 		closeSync(fd);
 	}
+}
+export function verifyWorkerClosure(closure) {
+	if (
+		!closure ||
+		typeof closure !== "object" ||
+		Array.isArray(closure) ||
+		!Object.keys(closure).length
+	)
+		throw new Error("worker artifact closure missing");
+	for (const [path, hash] of Object.entries(closure)) {
+		if (
+			!/^[0-9a-f]{64}$/.test(hash) ||
+			realpathSync(path) !== path ||
+			!statSync(path).isFile() ||
+			(statSync(path).mode & 0o222) !== 0 ||
+			fileHash(path) !== hash
+		)
+			throw new Error("worker artifact closure changed");
+	}
+	return true;
+}
+export const WORKER_MODULES = [
+	"hov-router-guard-worker.mjs",
+	"hov-router-guard.mjs",
+	"hov-router-guard-policy.mjs",
+	"hov-router-managed-timing.mjs",
+	"hov-router-guard-admission.mjs",
+	"hov-router-guard-config.mjs",
+	"hov-router-guard-identity.mjs",
+	"hov-router-guard-lifecycle.mjs",
+	"hov-router-guard-runtime.mjs",
+];
+export const OWNER_MODULES = [
+	"hov-router-guard-owner.mjs",
+	"hov-router-guard-admission.mjs",
+	"hov-router-guard-config.mjs",
+	"hov-router-guard-identity.mjs",
+	"hov-router-guard-lifecycle.mjs",
+	"hov-router-guard-runtime.mjs",
+	"hov-router-managed-timing.mjs",
+	"hov-router-deployment-transaction.mjs",
+];
+export function ownerClosure(path) {
+	const closure = Object.fromEntries(
+		OWNER_MODULES.map((name) => {
+			const module = join(dirname(path), name);
+			return [module, fileHash(module)];
+		}),
+	);
+	verifyWorkerClosure(closure);
+	return closure;
+}
+export function workerArtifact(path, sourceSha) {
+	const closure = Object.fromEntries(
+		WORKER_MODULES.map((name) => {
+			const module = join(dirname(path), name);
+			return [module, fileHash(module)];
+		}),
+	);
+	const artifact = { path, sourceSha, closure };
+	verifyWorkerArtifact(artifact);
+	return artifact;
 }
 // Only ENOENT proves absence. Permission, malformed or I/O failures are
 // ownership ambiguity and must never authorize a second database owner.
@@ -187,13 +250,410 @@ function retiringIdentity(r) {
 		throw new Error("ambiguous retiring backend identity");
 	return x;
 }
-function readIntent(dir) {
+export function readIntent(dir) {
 	return JSON.parse(readFileSync(join(dir, "intent.json"), "utf8"));
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function verifyWorkerArtifact(worker) {
+	verifyWorkerClosure(worker?.closure);
+	if (!worker.closure[worker.path] || !/^[0-9a-f]{40}$/.test(worker.sourceSha))
+		throw new Error("worker entrypoint or source missing");
+	if (worker.path.endsWith("/hov-router-guard-worker.mjs")) {
+		for (const name of WORKER_MODULES)
+			if (!worker.closure[join(dirname(worker.path), name)])
+				throw new Error("worker loaded dependency missing from closure");
+	}
+}
+export function prepareWorkerTransaction(dir, manifest, previous) {
+	verifyWorkerArtifact(manifest.worker);
+	verifyWorkerArtifact(previous.worker);
+	if (
+		!Number.isSafeInteger(previous.binding?.generation) ||
+		previous.binding.generation < 1 ||
+		!/^[0-9a-f]{32}$/.test(previous.binding.nonce) ||
+		!/^[0-9a-f]{40}$/.test(previous.binding.sourceSha) ||
+		!/^[0-9a-f]{64}$/.test(previous.binding.secretHash) ||
+		!/^[0-9a-f]{64}$/.test(previous.configHash) ||
+		typeof previous.protocol !== "string"
+	)
+		throw new Error("worker backend or configuration identity unavailable");
+	if (
+		manifest.kind !== "worker" ||
+		!/^[0-9a-f-]{36}$/.test(manifest.transactionId) ||
+		!/^[0-9a-f]{32}$/.test(manifest.candidateNonce) ||
+		!/^[0-9a-f]{64}$/.test(manifest.candidatePinHash) ||
+		manifest.previousPinHash !== previous.pinHash ||
+		fileHash(previous.pinPath) !== previous.pinHash ||
+		!same(manifest.owner, previous.owner) ||
+		!same(manifest.binding, previous.binding) ||
+		manifest.protocol !== previous.protocol ||
+		manifest.configHash !== previous.configHash ||
+		!processExists(previous.owner.pid, previous.owner.startTime) ||
+		!processExists(previous.worker.pid, previous.worker.startTime)
+	)
+		throw new Error("worker transaction identity mismatch");
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	try {
+		const old = readIntent(dir);
+		if (!["attached", "rolled_back"].includes(old.phase))
+			throw new Error("existing transaction requires recovery");
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	const intent = { version: 1, phase: "prepared", manifest, previous };
+	durableWrite(join(dir, "intent.json"), intent);
+	return intent;
+}
+export function commitWorkerTransaction(dir, transactionId) {
+	const intent = readIntent(dir);
+	if (
+		intent.manifest.kind !== "worker" ||
+		intent.manifest.transactionId !== transactionId ||
+		intent.phase !== "worker_ready" ||
+		fileHash(intent.previous.pinPath) !== intent.manifest.candidatePinHash ||
+		!processExists(
+			intent.previous.owner.pid,
+			intent.previous.owner.startTime,
+		) ||
+		!processExists(intent.worker.pid, intent.worker.startTime)
+	)
+		throw new Error("worker readiness or pin mismatch");
+	verifyWorkerArtifact(intent.manifest.worker);
+	for (const path of [
+		intent.previous.pinPath,
+		dirname(intent.previous.pinPath),
+	]) {
+		const fd = openSync(path, "r");
+		try {
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	}
+	if (
+		!same(intent.worker.closure, intent.manifest.worker.closure) ||
+		intent.worker.path !== intent.manifest.worker.path
+	)
+		throw new Error("ready worker artifact mismatch");
+	durableWrite(join(dir, "commit.json"), {
+		kind: "worker",
+		transactionId,
+		pinHash: intent.manifest.candidatePinHash,
+		manifest: intent.manifest,
+		worker: intent.worker,
+	});
+	return intent;
+}
+export function verifyWorkerDecision(dir, transactionId, binding) {
+	const intent = readIntent(dir);
+	const receipt = JSON.parse(readFileSync(join(dir, "commit.json"), "utf8"));
+	if (
+		intent.manifest.kind !== "worker" ||
+		receipt.kind !== "worker" ||
+		intent.manifest.transactionId !== transactionId ||
+		receipt.transactionId !== transactionId ||
+		!same(receipt.manifest, intent.manifest) ||
+		!same(receipt.worker, intent.worker) ||
+		!same(binding, intent.manifest.binding) ||
+		receipt.pinHash !== intent.manifest.candidatePinHash ||
+		fileHash(intent.previous.pinPath) !== receipt.pinHash
+	)
+		throw new Error("worker durable decision mismatch");
+	verifyWorkerArtifact(intent.manifest.worker);
+	return intent;
+}
+export function verifyRetainedWorkerPin(pinPath, artifact) {
+	verifyWorkerArtifact(artifact);
+	const pin = readFileSync(pinPath, "utf8");
+	for (const [key, value] of [
+		["HOV_ROUTER_WORKER_PATH", artifact.path],
+		["HOV_ROUTER_WORKER_SOURCE_SHA", artifact.sourceSha],
+	]) {
+		const lines = pin
+			.split("\n")
+			.filter((line) => line.startsWith(`Environment=${key}=`));
+		if (lines.length !== 1 || lines[0] !== `Environment=${key}=${value}`)
+			throw new Error("retained worker pin mismatch");
+	}
+	return true;
+}
+export function recordWorkerPhase(
+	dir,
+	transactionId,
+	expected,
+	phase,
+	evidence = {},
+) {
+	const intent = readIntent(dir);
+	const transitions = {
+		worker_selected: ["worker_verified", "rolled_back"],
+		worker_verified: ["attached", "rolled_back"],
+	};
+	if (
+		intent.manifest.kind !== "worker" ||
+		intent.manifest.transactionId !== transactionId ||
+		intent.phase !== expected ||
+		!transitions[expected]?.includes(phase)
+	)
+		throw new Error("stale worker transaction phase");
+	if (phase === "rolled_back") {
+		verifyWorkerArtifact(intent.previous.worker);
+		if (
+			fileHash(intent.previous.pinPath) !== intent.manifest.previousPinHash ||
+			!processExists(
+				intent.previous.worker.pid,
+				intent.previous.worker.startTime,
+			)
+		)
+			throw new Error("original worker or rollback pin unavailable");
+	} else verifyWorkerDecision(dir, transactionId, intent.manifest.binding);
+	const out = { ...intent, ...evidence, phase };
+	durableWrite(join(dir, "intent.json"), out);
+	return out;
+}
+export function recoverWorkerTransaction(
+	dir,
+	configured,
+	exists = processExists,
+) {
+	const intent = readIntent(dir);
+	if (intent.manifest.kind !== "worker")
+		throw new Error("not a worker transaction");
+	if (
+		configured &&
+		!matchesStartup(
+			configured,
+			intent.previous.binary,
+			intent.previous.binaryHash,
+			intent.previous.backendSourceSha,
+			intent.previous.schemaDigest,
+		)
+	)
+		throw new Error("retained backend startup mismatch");
+	for (const proof of [
+		intent.previous.owner,
+		intent.previous.worker,
+		intent.worker,
+	].filter(Boolean))
+		if (exists(proof.pid, proof.startTime))
+			throw new Error("unreaped ingress family");
+	const hash = fileHash(intent.previous.pinPath);
+	if (
+		hash === intent.manifest.previousPinHash &&
+		["prepared", "worker_ready", "rolled_back"].includes(intent.phase)
+	) {
+		verifyWorkerArtifact(intent.previous.worker);
+		return { action: "start_previous", worker: intent.previous.worker };
+	}
+	verifyWorkerDecision(
+		dir,
+		intent.manifest.transactionId,
+		intent.manifest.binding,
+	);
+	if (configured)
+		verifyRetainedWorkerPin(intent.previous.pinPath, intent.manifest.worker);
+	return { action: "start_candidate", worker: intent.manifest.worker };
+}
+export async function workerControl(runtime, command) {
+	const secret = process.env.GUARD_CONTROL_SECRET;
+	if (!secret) throw new Error("guard control credential unavailable");
+	return await new Promise((resolve, reject) => {
+		const socket = net.createConnection(
+			join(runtime.controlDir, "control.sock"),
+		);
+		let data = "";
+		socket.setTimeout(60_000, () =>
+			socket.destroy(new Error("worker control timeout")),
+		);
+		socket.on("error", reject);
+		socket.on("connect", () =>
+			socket.write(JSON.stringify({ ...command, secret }) + "\n"),
+		);
+		socket.on("data", (chunk) => {
+			data += chunk;
+			if (data.length > 16384)
+				socket.destroy(new Error("worker reply too large"));
+		});
+		socket.on("end", () => {
+			try {
+				const result = JSON.parse(data);
+				if (!result.ok)
+					throw new Error(result.reason || "worker control refused");
+				resolve(result);
+			} catch (error) {
+				reject(error);
+			}
+		});
+	});
+}
+const WORKER_ONLY_PATHS = new Set([
+	"scripts/hov-router-guard.mjs",
+	"scripts/hov-router-guard-worker.mjs",
+	"scripts/hov-router-guard-policy.mjs",
+]);
+function isBackendInput(path) {
+	return (
+		/^(apps\/|packages\/)/.test(path) ||
+		/^(bun\.lockb?|package\.json|tsconfig[^/]*\.json|\.bun-version)$/.test(path)
+	);
+}
+// Conservative source-input proof. Binary bytes contain source provenance and
+// therefore cannot distinguish a worker-only change from backend behavior.
+export function classifyDeployment({
+	ownership,
+	changedPaths,
+	compatibleWorker,
+	backendEligible,
+}) {
+	if (ownership !== true)
+		return { kind: "hold", reason: "live ownership or pin proof unavailable" };
+	if (!Array.isArray(changedPaths))
+		return { kind: "full", reason: "executable inputs unavailable" };
+	let worker = false,
+		backend = false;
+	for (const path of changedPaths) {
+		if (
+			/^(docs\/|\.claude\/deliverables\/)/.test(path) ||
+			/(^|\/)__tests__\//.test(path) ||
+			/(^|\/)(README\.md|CHANGELOG\.md)$/.test(path)
+		)
+			continue;
+		if (WORKER_ONLY_PATHS.has(path)) {
+			worker = true;
+			continue;
+		}
+		if (isBackendInput(path)) {
+			backend = true;
+			continue;
+		}
+		return { kind: "full", reason: `runtime input changed: ${path}` };
+	}
+	if (worker && backend)
+		return { kind: "full", reason: "mixed backend and worker inputs" };
+	if (worker)
+		return compatibleWorker === true
+			? { kind: "worker", reason: "compatible worker inputs only" }
+			: { kind: "full", reason: "worker protocol compatibility unavailable" };
+	if (backend)
+		return backendEligible === true
+			? { kind: "backend", reason: "backend executable inputs only" }
+			: { kind: "full", reason: "backend handoff ineligible" };
+	return { kind: "none", reason: "all executable inputs unchanged" };
+}
+export function classifyInstalledDeployment(
+	runtimePath,
+	repo,
+	targetSha,
+	schemaDigest,
+	liveRuntime,
+) {
+	try {
+		const runtime =
+			liveRuntime ?? JSON.parse(readFileSync(runtimePath, "utf8"));
+		if (
+			fileHash(runtime.pinPath) !== runtime.pinHash ||
+			!processExists(runtime.oldPid, runtime.oldStartTime)
+		)
+			return {
+				kind: "hold",
+				reason: "live backend or actual pin differs from recorded ownership",
+			};
+		const owner = runtime.managedWorkers?.owner;
+		if (owner && !processExists(owner.process.pid, owner.process.startTime))
+			return { kind: "hold", reason: "recorded ingress owner unavailable" };
+		if (runtime.schemaDigest !== schemaDigest)
+			return { kind: "full", reason: "schema digest changed" };
+		if (!owner)
+			return { kind: "full", reason: "managed worker bootstrap required" };
+		verifyWorkerClosure(owner.closure);
+		if (
+			!owner.runner?.artifact ||
+			!processExists(owner.runner.pid, owner.runner.startTime) ||
+			fileHash(owner.runner.artifact.path) !== owner.runner.artifact.sha256 ||
+			owner.runner.artifact.sha256 !== runtime.ingress.runner ||
+			!owner.executable ||
+			fileHash(`/proc/${owner.process.pid}/exe`) !== owner.executable.sha256
+		)
+			return {
+				kind: "hold",
+				reason: "runner or owner executable proof unavailable",
+			};
+		if (fileHash(runtime.binary) !== runtime.binaryHash)
+			return { kind: "hold", reason: "retained backend artifact changed" };
+		const selected = runtime.managedWorkers.selected;
+		if (
+			!selected ||
+			!processExists(selected.process.pid, selected.process.startTime)
+		)
+			return { kind: "hold", reason: "selected worker ownership unavailable" };
+		verifyWorkerArtifact(selected.bundle);
+		const verifySource = (source, closure) => {
+			if (!/^[0-9a-f]{40}$/.test(source))
+				throw new Error("artifact source unavailable");
+			for (const [path, hash] of Object.entries(closure)) {
+				const name = path.slice(path.lastIndexOf("/") + 1);
+				const bytes = execFileSync(
+					"git",
+					["show", `${source}:scripts/${name}`],
+					{ cwd: repo },
+				);
+				if (createHash("sha256").update(bytes).digest("hex") !== hash)
+					throw new Error(`loaded artifact differs from source: ${name}`);
+			}
+		};
+		verifySource(owner.sourceId, owner.closure);
+		verifySource(selected.sourceId, selected.bundle.closure);
+		if (runtime.managedWorkers.retiring) {
+			const retiring = runtime.managedWorkers.retiring;
+			// A reaped retirement record may lag the owner's event loop. It
+			// cannot justify a promotion; the owner remains the final arbiter.
+			if (!Number.isSafeInteger(retiring.pid))
+				return {
+					kind: "hold",
+					reason: "retiring worker ownership unavailable",
+				};
+		}
+		const paths = (source) => {
+			if (!/^[0-9a-f]{40}$/.test(source))
+				throw new Error("source proof unavailable");
+			return execFileSync(
+				"git",
+				["diff", "--name-only", source, targetSha, "--"],
+				{ cwd: repo, encoding: "utf8" },
+			)
+				.trim()
+				.split("\n")
+				.filter(Boolean);
+		};
+		const changed = [
+			...new Set([
+				...paths(runtime.backendSourceSha).filter(isBackendInput),
+				...paths(selected.sourceId).filter((path) =>
+					WORKER_ONLY_PATHS.has(path),
+				),
+				...paths(owner.sourceId).filter(
+					(path) => !WORKER_ONLY_PATHS.has(path) && !isBackendInput(path),
+				),
+			]),
+		];
+		return classifyDeployment({
+			ownership: true,
+			changedPaths: changed,
+			compatibleWorker: owner.protocol === "hov-router-serving-v1",
+			backendEligible: true,
+		});
+	} catch (error) {
+		return {
+			kind: "hold",
+			reason: `deployment identity unavailable: ${error.message}`,
+		};
+	}
 }
 function validManifest(m, r) {
 	const digest = (x) => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
 	return (
 		m &&
+		(m.kind === undefined || m.kind === "backend") &&
 		/^[0-9a-f-]{36}$/.test(m.transactionId) &&
 		/^[0-9a-f]{40}$/.test(m.candidateSourceSha) &&
 		/^[0-9a-f]{32}$/.test(m.candidateNonce) &&
@@ -281,6 +741,11 @@ export function advanceTransaction(
 	listening = portListening,
 ) {
 	const transaction = readIntent(dir);
+	if (
+		transaction.manifest.kind !== undefined &&
+		transaction.manifest.kind !== "backend"
+	)
+		throw new Error("backend phase requested for a different transaction kind");
 	if (transaction.phase !== expected || !next[expected]?.includes(phase))
 		throw new Error("stale transaction phase");
 	const retiring = retiringIdentity(transaction.previous);
@@ -372,6 +837,47 @@ export function prepareBootstrap(dir, receipt) {
 		throw new Error("unfinished transaction cannot bootstrap");
 	durableWrite(join(dir, "bootstrap.json"), { version: 1, ...receipt });
 }
+export function workerBootstrapSupersedes(
+	dir,
+	configured,
+	exists = processExists,
+) {
+	const intent = readIntent(dir);
+	if (
+		intent.manifest.kind !== "worker" ||
+		!["attached", "rolled_back"].includes(intent.phase) ||
+		!configured ||
+		!existsSync(join(dir, "bootstrap.json"))
+	)
+		return false;
+	const receipt = JSON.parse(readFileSync(join(dir, "bootstrap.json"), "utf8"));
+	if (
+		fileHash(configured.pinPath) !== receipt.pinHash ||
+		!matchesStartup(
+			configured,
+			receipt.binary,
+			receipt.binaryHash,
+			receipt.sourceSha,
+			receipt.schemaDigest,
+		)
+	)
+		return false;
+	for (const proof of [
+		{ pid: intent.previous.oldPid, startTime: intent.previous.oldStartTime },
+		intent.previous.owner,
+		intent.previous.worker,
+		intent.worker,
+		retiringIdentity(intent.previous),
+	].filter(Boolean)) {
+		if (
+			!Number.isSafeInteger(proof.pid) ||
+			typeof proof.startTime !== "string" ||
+			exists(proof.pid, proof.startTime)
+		)
+			throw new Error("unreaped or ambiguous previous family");
+	}
+	return true;
+}
 /**
  * Record who owns the database: "spawning" before a backend is started,
  * "running" with its identity once it is. Returns how the record was written.
@@ -445,11 +951,48 @@ export function recoverTransaction(dir, exists = processExists, configured) {
 		const bootstrapPath = join(dir, "bootstrap.json");
 		const intentPath = join(dir, "intent.json");
 		const transaction = existsSync(intentPath) ? readIntent(dir) : null;
+		if (transaction?.manifest.kind === "worker") {
+			if (workerBootstrapSupersedes(dir, configured, exists))
+				return { action: "start_bootstrap" };
+			if (
+				exists(transaction.previous.oldPid, transaction.previous.oldStartTime)
+			)
+				return { action: "hold", reason: "unreaped_backend" };
+			if (!transaction.previous.binding || !transaction.manifest.worker)
+				return { action: "hold", reason: "transaction_kind_unavailable" };
+			return recoverWorkerTransaction(dir, configured, exists);
+		}
+		if (
+			transaction &&
+			transaction.manifest.kind !== undefined &&
+			transaction.manifest.kind !== "backend"
+		)
+			return { action: "hold", reason: "transaction_kind_unavailable" };
 		const retiring = transaction && retiringIdentity(transaction.previous);
+		const ingress = transaction?.previous.managedWorkers;
+		if (ingress) {
+			for (const proof of [
+				ingress.owner?.process,
+				ingress.selected?.process,
+				ingress.retiring?.process,
+			].filter(Boolean))
+				if (exists(proof.pid, proof.startTime))
+					return { action: "hold", reason: "unreaped_ingress_family" };
+		}
+		const retainedWorker =
+			transaction?.previous.managedWorkers?.selected?.bundle;
+		const startupResult = (action) => {
+			if (!retainedWorker) return { action };
+			verifyRetainedWorkerPin(transaction.previous.pinPath, retainedWorker);
+			return { action, worker: retainedWorker };
+		};
 		if (
 			transaction &&
 			((retiring && exists(retiring.pid, retiring.startTime)) ||
-				exists(transaction.previous.oldPid, transaction.previous.oldStartTime) ||
+				exists(
+					transaction.previous.oldPid,
+					transaction.previous.oldStartTime,
+				) ||
 				(transaction.candidatePid &&
 					exists(transaction.candidatePid, transaction.candidateStartTime)))
 		)
@@ -483,7 +1026,7 @@ export function recoverTransaction(dir, exists = processExists, configured) {
 				transaction.previous.schemaDigest,
 			)
 		)
-			return { action: "start_previous" };
+			return startupResult("start_previous");
 		if (
 			["committed", "attached"].includes(transaction.phase) &&
 			hash === transaction.manifest.candidatePinHash &&
@@ -495,7 +1038,7 @@ export function recoverTransaction(dir, exists = processExists, configured) {
 				transaction.manifest.schemaDigest,
 			)
 		)
-			return { action: "start_candidate" };
+			return startupResult("start_candidate");
 		return { action: "hold", reason: "transaction_ambiguous" };
 	} catch {
 		return { action: "hold", reason: "identity_unavailable" };
@@ -533,7 +1076,9 @@ async function client(dir, command) {
 		socket.on("error", (error) => finish(error));
 		socket.on("close", () =>
 			finish(
-				new Error(reply ? "handoff not confirmed" : "transaction reply missing"),
+				new Error(
+					reply ? "handoff not confirmed" : "transaction reply missing",
+				),
 			),
 		);
 		socket.on("connect", () =>
@@ -555,6 +1100,8 @@ async function client(dir, command) {
 						? finish(null, message)
 						: finish(new Error("handoff not confirmed"));
 				reply = message;
+				if (command.command?.startsWith("worker-"))
+					return finish(null, message);
 				if (!message.ok) return finish(null, message);
 				socket.write(
 					JSON.stringify({ ack: command.manifest?.transactionId }) + "\n",
@@ -649,6 +1196,10 @@ export async function recordWhenThereIsSpace(
 async function serve(dir, runtime) {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	chmodSync(dir, 0o700);
+	if (process.env.HOV_ROUTER_GUARD_MANAGED_WORKERS === "1")
+		runtime.managedWorkers = (
+			await workerControl(runtime, { command: "worker-status" })
+		).identity;
 	const credential = randomBytes(32).toString("base64url");
 	writeCredential(join(runtime.controlDir, "deploy-credential"), credential);
 	const socketPath = join(runtime.controlDir, "deploy.sock");
@@ -717,7 +1268,7 @@ async function serve(dir, runtime) {
 				}
 			}
 		});
-		socket.on("data", (chunk) => {
+		socket.on("data", async (chunk) => {
 			if (stage !== "command" && stage !== "awaiting_ack") return;
 			input += chunk;
 			if (input.length > 8192) {
@@ -749,6 +1300,41 @@ async function serve(dir, runtime) {
 					b = Buffer.from(credential);
 				if (a.length !== b.length || !timingSafeEqual(a, b))
 					throw new Error("unauthorized");
+				if (command.command.startsWith("worker-")) {
+					stage = "worker";
+					bound(CLIENT_IDLE_TIMEOUT_MS);
+					const result = await workerControl(runtime, command);
+					const identity = (
+						await workerControl(runtime, { command: "worker-status" })
+					).identity;
+					if (
+						[
+							"worker-status",
+							"worker-select",
+							"worker-rollback",
+							"worker-release",
+						].includes(command.command)
+					) {
+						runtime = {
+							...runtime,
+							...(command.command === "worker-status"
+								? {}
+								: { pinHash: fileHash(runtime.pinPath) }),
+							managedWorkers: identity,
+						};
+						await recordWhenThereIsSpace(join(dir, "runtime.json"), {
+							...runtime,
+							deploymentPid: process.pid,
+						});
+					}
+					socket.end(
+						JSON.stringify(
+							command.command === "worker-status" ? { ok: true } : result,
+						) + "\n",
+					);
+					bound(COMMAND_TIMEOUT_MS);
+					return;
+				}
 				if (command.command !== "prepare" || pending)
 					throw new Error("invalid control phase");
 				const replaced = existsSync(join(dir, "intent.json"))
@@ -790,7 +1376,51 @@ if (
 			);
 	};
 	try {
-		if (command === "serve") {
+		if (command === "classify") {
+			const recorded = JSON.parse(readFileSync(dir, "utf8"));
+			let liveRuntime;
+			let healthIdentity;
+			const readHealthIdentity = async () => {
+				if (!args[3]) throw new Error("fresh ingress health proof unavailable");
+				const response = await fetch(args[3], {
+					signal: AbortSignal.timeout(5000),
+				});
+				if (!response.ok) throw new Error("ingress health unavailable");
+				const health = await response.json();
+				if (
+					!health.managedWorkers?.selected ||
+					!same(health.managedWorkers.owner, recorded.managedWorkers.owner) ||
+					health.runtime?.process?.upstreamPid !== recorded.oldPid ||
+					!processExists(recorded.oldPid, recorded.oldStartTime)
+				)
+					throw new Error(
+						"fresh ingress ownership differs from runtime record",
+					);
+				return health.managedWorkers;
+			};
+			if (recorded.managedWorkers) {
+				healthIdentity = await readHealthIdentity();
+				liveRuntime = { ...recorded, managedWorkers: healthIdentity };
+			}
+			const result = classifyInstalledDeployment(
+				dir,
+				args[0],
+				args[1],
+				args[2],
+				liveRuntime,
+			);
+			if (
+				healthIdentity &&
+				(!same(healthIdentity, await readHealthIdentity()) ||
+					!same(recorded, JSON.parse(readFileSync(dir, "utf8"))) ||
+					fileHash(recorded.pinPath) !== recorded.pinHash)
+			)
+				throw new Error("ingress ownership changed during classification");
+			console.log(result.reason);
+			process.exitCode = { backend: 0, full: 1, hold: 2, worker: 3, none: 4 }[
+				result.kind
+			];
+		} else if (command === "serve") {
 			// The runner passes what to serve in the environment. A file is
 			// still read when one is named.
 			const input = args[0]
@@ -808,6 +1438,53 @@ if (
 			);
 			console.log(JSON.stringify(result));
 			if (!result.ok) process.exitCode = 1;
+		} else if (command === "worker-commit") {
+			commitWorkerTransaction(dir, args[0]);
+		} else if (command === "worker-reconcile") {
+			const intent = readIntent(dir);
+			if (intent.manifest.kind !== "worker")
+				throw new Error("not a worker transaction");
+			const runtime = JSON.parse(
+				readFileSync(join(dir, "runtime.json"), "utf8"),
+			);
+			const status = await workerControl(runtime, { command: "worker-status" });
+			if (
+				fileHash(intent.previous.pinPath) === intent.manifest.previousPinHash &&
+				["prepared", "worker_ready", "rolled_back"].includes(intent.phase)
+			) {
+				if (intent.phase !== "rolled_back")
+					await workerControl(runtime, {
+						command: "worker-cancel",
+						transactionId: intent.manifest.transactionId,
+					});
+			} else {
+				verifyWorkerDecision(
+					dir,
+					intent.manifest.transactionId,
+					intent.phase === "attached"
+						? intent.manifest.binding
+						: status.identity.owner.binding,
+				);
+				if (intent.phase === "worker_ready")
+					await workerControl(runtime, {
+						command: "worker-select",
+						id: status.identity.candidate?.id,
+					});
+				const selected = (
+					await workerControl(runtime, { command: "worker-status" })
+				).identity;
+				if (intent.phase !== "attached") {
+					if (intent.phase !== "worker_verified")
+						await workerControl(runtime, {
+							command: "worker-verify",
+							id: selected.selected.id,
+						});
+					await workerControl(runtime, {
+						command: "worker-release",
+						id: selected.retiring.id,
+					});
+				}
+			}
 		} else if (command === "owner-spawning")
 			noteInPlace(recordBackendOwner(dir, "spawning"));
 		else if (command === "owner-started")
@@ -837,9 +1514,13 @@ if (
 		} else throw new Error("unknown transaction command");
 	} catch (error) {
 		console.error(`backend transaction held: ${error.message}`);
+		if (command === "classify")
+			console.log(`deployment identity unavailable: ${error.message}`);
 		process.exitCode =
-			ownership.includes(command) && outOfSpace(error)
-				? OUT_OF_SPACE_EXIT_STATUS
-				: 70;
+			command === "classify"
+				? 2
+				: ownership.includes(command) && outOfSpace(error)
+					? OUT_OF_SPACE_EXIT_STATUS
+					: 70;
 	}
 }

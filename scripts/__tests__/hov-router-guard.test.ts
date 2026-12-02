@@ -2857,6 +2857,41 @@ describe("source-controlled guard", () => {
 		expect(peakActive).toBe(1);
 	});
 
+	test("retains body reservation through final slow response delivery", async () => {
+		let finish: (() => void) | undefined;
+		const upstreamBase = await listen(
+			http.createServer((req, res) => {
+				req.resume();
+				res.writeHead(200);
+				res.write("prefix");
+				finish = () => res.end("suffix");
+			}),
+		);
+		const { baseUrl, guard } = await startGuard(upstreamBase, {
+			maxActive: 2,
+			maxBodyReaders: 1,
+			maxQueue: 4,
+			totalDeadlineMs: 5_000,
+		});
+		try {
+			const response = await fetch(`${baseUrl}/v1/messages`, {
+				method: "POST",
+				body: "abc",
+			});
+			expect(guard.state.bodyReaders.active).toBe(1);
+			// The existing buffer policy reserves two copies of the three-byte body.
+			expect(guard.state.bodyReaders.reservedBytes).toBe(6);
+			await Bun.sleep(40);
+			expect(guard.state.bodyReaders.reservedBytes).toBe(6);
+			finish?.();
+			expect(await response.text()).toBe("prefixsuffix");
+			await waitFor(() => guard.state.bodyReaders.active === 0);
+			expect(guard.state.bodyReaders.reservedBytes).toBe(0);
+		} finally {
+			finish?.();
+		}
+	});
+
 	test("enforces FIFO aggregate reservations before body listeners", async () => {
 		const upstreamBase = await listen(
 			http.createServer((_req, res) => res.end("upstream-ok")),
@@ -5242,57 +5277,109 @@ describe("guard fair share across clients", () => {
 			logger: (line: string) => events.push(JSON.parse(line)),
 		});
 
-		const responses = [
-			post(baseUrl, "batch", "A1"),
-			post(baseUrl, "batch", "A2"),
-		];
-		await waitFor(() => upstream.order.length === 2);
-		responses.push(post(baseUrl, "batch", "A3"));
-		await waitFor(() => guard.state.queued === 1);
-		responses.push(post(baseUrl, "batch", "A4"));
-		await waitFor(() => guard.state.queued === 2);
-		responses.push(post(baseUrl, "interactive", "B1"));
-		await waitFor(() => guard.state.queued === 3);
+		const controller = new AbortController();
+		const responses: Promise<Response>[] = [];
+		const settled: Promise<unknown>[] = [];
+		const track = (response: Promise<Response>) => {
+			responses.push(response);
+			settled.push(response.catch(() => {}));
+		};
+		const paused = (session: string, label: string) => {
+			let finish!: () => void;
+			track(
+				fetch(`${baseUrl}/v1/messages`, {
+					method: "POST",
+					headers: {
+						"x-claude-code-session-id": session,
+						"x-request-id": label,
+					},
+					signal: controller.signal,
+					body: new ReadableStream({
+						start(stream) {
+							stream.enqueue(new TextEncoder().encode(label.slice(0, 1)));
+							finish = () => {
+								stream.enqueue(new TextEncoder().encode(label.slice(1)));
+								stream.close();
+							};
+						},
+					}),
+				}),
+			);
+			return finish;
+		};
+		try {
+			// Observe each initial pass at body reading while physical slots are free.
+			const finishA3 = paused("batch", "A3");
+			await waitFor(
+				() => guard.state.bodyReaders.active === 1 && guard.state.active === 0,
+			);
+			expect(upstream.order).toEqual([]);
+			const finishA4 = paused("batch", "A4");
+			await waitFor(
+				() => guard.state.bodyReaders.active === 2 && guard.state.active === 0,
+			);
+			expect(upstream.order).toEqual([]);
+			const finishB1 = paused("interactive", "B1");
+			await waitFor(
+				() => guard.state.bodyReaders.active === 3 && guard.state.active === 0,
+			);
+			expect(upstream.order).toEqual([]);
+			track(post(baseUrl, "batch", "A1", controller.signal));
+			await waitFor(() => upstream.order.length === 1);
+			track(post(baseUrl, "batch", "A2", controller.signal));
+			await waitFor(() => upstream.order.length === 2);
+			// Ending bodies at full active capacity queues the physical passes.
+			finishA3();
+			await waitFor(() => guard.state.queued === 1);
+			finishA4();
+			await waitFor(() => guard.state.queued === 2);
+			finishB1();
+			await waitFor(() => guard.state.queued === 3);
 
-		// Plain FIFO would hand this slot to A3, the oldest waiter.
-		upstream.held.shift()?.();
-		await waitFor(() => upstream.order.length === 3);
-		expect(upstream.order[2]).toBe("B1");
-		expect(guard.state.fairShare.permitHolders).toBe(2);
+			// Plain FIFO would hand this slot to A3, the oldest waiter.
+			upstream.held.shift()?.();
+			await waitFor(() => upstream.order.length === 3);
+			expect(upstream.order[2]).toBe("B1");
+			expect(guard.state.fairShare.permitHolders).toBe(2);
 
-		while (upstream.order.length < 5 || upstream.held.length > 0) {
-			if (upstream.held.length > 0) upstream.held.shift()?.();
-			else await Bun.sleep(5);
+			while (upstream.order.length < 5 || upstream.held.length > 0) {
+				if (upstream.held.length > 0) upstream.held.shift()?.();
+				else await Bun.sleep(5);
+			}
+			const bodies = await Promise.all(
+				responses.map(async (response) => (await response).text()),
+			);
+			expect(bodies.sort()).toEqual([
+				"ok-A1",
+				"ok-A2",
+				"ok-A3",
+				"ok-A4",
+				"ok-B1",
+			]);
+			// One client keeps arrival order among its own requests.
+			expect(upstream.order.filter((label) => label.startsWith("A"))).toEqual([
+				"A1",
+				"A2",
+				"A3",
+				"A4",
+			]);
+			await waitFor(() => guard.state.active === 0 && guard.state.queued === 0);
+			expect(guard.state.fairShare).toEqual({
+				permitHolders: 0,
+				bodyReaderHolders: 0,
+			});
+			const completions = events.filter(
+				(event) => event.event === "proxy_response",
+			);
+			expect(completions).toHaveLength(5);
+			for (const event of completions)
+				expect(String(event.queueKey)).toMatch(/^session:[A-Za-z0-9_-]{16}$/);
+			expect(new Set(completions.map((event) => event.queueKey)).size).toBe(2);
+		} finally {
+			controller.abort();
+			for (const release of upstream.held.splice(0)) release();
+			await Promise.all(settled);
 		}
-		const bodies = await Promise.all(
-			responses.map(async (response) => (await response).text()),
-		);
-		expect(bodies.sort()).toEqual([
-			"ok-A1",
-			"ok-A2",
-			"ok-A3",
-			"ok-A4",
-			"ok-B1",
-		]);
-		// One client keeps arrival order among its own requests.
-		expect(upstream.order.filter((label) => label.startsWith("A"))).toEqual([
-			"A1",
-			"A2",
-			"A3",
-			"A4",
-		]);
-		await waitFor(() => guard.state.active === 0 && guard.state.queued === 0);
-		expect(guard.state.fairShare).toEqual({
-			permitHolders: 0,
-			bodyReaderHolders: 0,
-		});
-		const completions = events.filter(
-			(event) => event.event === "proxy_response",
-		);
-		expect(completions).toHaveLength(5);
-		for (const event of completions)
-			expect(String(event.queueKey)).toMatch(/^session:[A-Za-z0-9_-]{16}$/);
-		expect(new Set(completions.map((event) => event.queueKey)).size).toBe(2);
 	});
 
 	test("a waiter that aborts leaves no slot counted against its client", async () => {
