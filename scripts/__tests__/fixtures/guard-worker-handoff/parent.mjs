@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { evaluate } from "./evaluate.mjs";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const scenario = process.argv[2],
 	workers = [],
@@ -89,38 +90,28 @@ async function listener(origin, path) {
 	return path ? { path } : { host: "127.0.0.1", port: s.address().port };
 }
 async function connect(address) {
+	const at = Date.now();
 	const socket = net.connect(address);
 	clients.add(socket);
 	socket.on("error", () => {});
 	socket.on("close", () => clients.delete(socket));
 	await once(socket, "connect");
+	const accept = Date.now();
 	let data = "";
 	socket.on("data", (c) => {
 		data += c;
 	});
-	return { socket, data: () => data };
+	return { socket, at, accept, data: () => data };
 }
-async function request(address, path = "/", body = "") {
+async function request(address, path = "/", body = "", measurement = {}) {
 	const c = await connect(address);
+	Object.assign(measurement, { at: c.at, accept: c.accept });
 	c.socket.write(
 		`POST ${path} HTTP/1.1\r\nHost: original.example\r\nx-hov-router-private: forged\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
 	);
 	await until(() => c.socket.destroyed);
 	assert.match(c.data(), /200 OK/);
 	return JSON.parse(c.data().split("\r\n\r\n")[1]);
-}
-function evaluate(trace, stream) {
-	assert(trace.length >= 2, "inconclusive trace");
-	for (let i = 1; i < trace.length; i++)
-		assert(trace[i].at - trace[i - 1].at <= 10000, "inconclusive sampling gap");
-	const ok = trace.filter((p) => p.accepted);
-	assert(ok.length >= 2, "refusal bound");
-	for (let i = 1; i < ok.length; i++)
-		assert(ok[i].at - ok[i - 1].at <= 10000, "refusal bound");
-	assert(
-		stream.bResponse < stream.end && stream.afterB > stream.bResponse,
-		"response overlap",
-	);
 }
 try {
 	await worker("A");
@@ -214,6 +205,23 @@ try {
 		metrics.requests = requests;
 	} else if (scenario === "availability-negative-controls") {
 		const overlap = { bResponse: 1, end: 3, afterB: 2 };
+		const dense = Array.from({ length: 52 }, (_, i) => ({
+			at: i * 200,
+			accepted: i === 0 || i === 51,
+			...(i === 0 ? { accept: 0 } : i === 51 ? { accept: 10401 } : {}),
+		}));
+		assert.throws(() => evaluate(dense, overlap), /refusal bound/);
+		// Dense successful attempt starts cannot conceal delayed connect callbacks.
+		const delayedConnects = Array.from({ length: 6 }, (_, i) => ({
+			at: i * 200,
+			accepted: true,
+			accept: i === 0 ? 0 : 11000 + i,
+		}));
+		assert.throws(() => evaluate(delayedConnects, overlap), /refusal bound/);
+		evaluate(
+			delayedConnects.map((p) => ({ ...p, accept: p.at + 1 })),
+			overlap,
+		);
 		assert.throws(
 			() =>
 				evaluate(
@@ -233,16 +241,17 @@ try {
 		assert.equal(historical[1].at - historical[0].at, 602_000);
 		assert.throws(() => evaluate(historical, overlap), /sampling gap/);
 
-		await request(tcp, "/before-close");
-		const lastSuccess = Date.now();
+		const first = {};
+		await request(tcp, "/before-close", "", first);
 		await new Promise((r) => listeners[0].close(r));
 		const start = Date.now(),
-			trace = [{ at: lastSuccess, accepted: true }];
+			trace = [{ ...first, accepted: true }];
 		while (Date.now() - start < 10400) {
 			await new Promise((resolve, reject) => {
+				const at = Date.now();
 				const s = net.connect(tcp);
 				s.once("error", () => {
-					trace.push({ at: Date.now(), accepted: false });
+					trace.push({ at, accepted: false });
 					resolve();
 				});
 				s.once("connect", () => {
@@ -253,8 +262,9 @@ try {
 			await sleep(200);
 		}
 		await new Promise((r) => listeners[0].listen(tcp.port, "127.0.0.1", r));
-		await request(tcp);
-		trace.push({ at: Date.now(), accepted: true });
+		const last = {};
+		await request(tcp, "/", "", last);
+		trace.push({ ...last, accepted: true });
 		assert.throws(() => evaluate(trace, overlap), /refusal bound/);
 		metrics.refused = trace.length - 2;
 		metrics.closedMs = Date.now() - start;
@@ -281,8 +291,8 @@ try {
 			() =>
 				evaluate(
 					[
-						{ at: accepted, accepted: true },
-						{ at: end, accepted: true },
+						{ at: c.at, accept: c.accept, accepted: true },
+						{ at: c.at, accept: c.accept, accepted: true },
 					],
 					{ bResponse: Date.now(), end, afterB: end },
 				),
@@ -312,10 +322,12 @@ try {
 		const probes = (async () => {
 			while (probing) {
 				const at = Date.now();
+				const measurement = {};
 				try {
-					const r = await request(tcp, "/probe");
+					const r = await request(tcp, "/probe", "", measurement);
 					trace.push({
 						at,
+						...measurement,
 						accepted: true,
 						response: Date.now(),
 						worker: r.name,

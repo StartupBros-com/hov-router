@@ -252,15 +252,15 @@ export async function startRunner(
 import { openSync, closeSync, unlinkSync, existsSync, appendFileSync } from "node:fs";
 import { createManagedIngress } from ${JSON.stringify(join(repoRoot, "apps/server/src/managed-ingress.ts"))};
 const capture=process.env.CAPTURE_DIR, lock=capture+"/db.owner", owner=openSync(lock,"wx"), db=new Database(capture+"/fixture.db");
-db.exec("CREATE TABLE IF NOT EXISTS calls(generation INTEGER,path TEXT)");
+db.exec("CREATE TABLE IF NOT EXISTS calls(generation INTEGER,path TEXT,arrived INTEGER)");
 const generation=Number(process.env.HOV_ROUTER_MANAGED_GENERATION);
 const ingress=createManagedIngress({enabled:true,secret:Buffer.from(process.env.HOV_ROUTER_GUARD_CORRELATION_SECRET,"base64url"),generation,ingressNonce:process.env.HOV_ROUTER_MANAGED_INGRESS_NONCE,candidateNonce:process.env.HOV_ROUTER_MANAGED_CANDIDATE_NONCE,sourceSha:process.env.HOV_ROUTER_SOURCE_SHA});
 let quiesced=false;
 const server=Bun.serve({hostname:"127.0.0.1",port:Number(process.argv[process.argv.indexOf("--port")+1]),fetch:r=>ingress(r,async req=>{
 const path=new URL(req.url).pathname;
 if(path==="/health")return Response.json({status:"ok",git_sha:process.env.HOV_ROUTER_SOURCE_SHA,handoff:{protocol:"quiesce-v1",pid:process.pid}});
-db.query("INSERT INTO calls VALUES(?,?)").run(generation,path);
-if(path==="/held")return new Response(new ReadableStream({start(c){c.enqueue(new TextEncoder().encode("first\\n"));const timer=setInterval(()=>{if(existsSync(capture+"/release-stream")){clearInterval(timer);c.enqueue(new TextEncoder().encode("last\\n"));c.close();}},10);}}));
+db.query("INSERT INTO calls VALUES(?,?,?)").run(generation,path,Date.now());
+if(path==="/held" || path.startsWith("/held/"))return new Response(new ReadableStream({start(c){const started=Date.now();c.enqueue(new TextEncoder().encode("first\\n"));const timer=setInterval(()=>{if(process.env.FIXTURE_LONG_STREAM === "1")c.enqueue(new TextEncoder().encode("data: heartbeat\\n\\n"));if(existsSync(capture+"/release-stream") || (process.env.FIXTURE_LONG_STREAM === "1" && Date.now()-started>=61000)){clearInterval(timer);c.enqueue(new TextEncoder().encode("last\\n"));c.close();}},process.env.FIXTURE_LONG_STREAM === "1" ? 100 : 10);}}));
 return Response.json({status:"ok",generation,pid:process.pid});})});
 process.on("SIGUSR2",()=>{if(quiesced)return;quiesced=true;setInterval(()=>{},1000);closeSync(owner);unlinkSync(lock);server.stop(false);appendFileSync(capture+"/lifecycle.log","quiesce "+process.pid+"\\n");});
 process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(owner);unlinkSync(lock);}process.exit(0);});`,
