@@ -713,7 +713,9 @@ shipped.
 
 ### Approved line
 
-An approved line is a named model line and the exact model identities the router supports on it (`SUPPORTED_IDENTITIES` in `packages/providers/src/auto-model-capabilities.ts`). Catalog position never adds a model to a line. A Codex route profile can follow a line (`gpt-astra` or `gpt-sol`): each account serves the newest supported model of that line in its own catalog, wherever the provider ranks it. The Claude lines were read only by the Auto quality lane, removed in #816. The catalogue-gap alert keeps that lane's id, `auto_line`, which stored alerts carry; it fires when a newly released model's name places it in a line a route profile can pin and the line does not support it.
+An approved line is a model family a route profile can follow without pinning an exact release. For Astra and Sol, the router selects the newest canonical numeric version in the selected account’s own visible catalog. Catalog rank cannot switch the route to a different family, and recognizing a version does not grant the account access to it.
+
+Older records use “approved” for the retired Auto lane’s lists of exact model IDs, including Claude models. Stored alerts retain the `auto_line` label; new alerts with that label flag unfamiliar Codex family version formats, not missing release approvals.
 
 ## Ingress policy
 
