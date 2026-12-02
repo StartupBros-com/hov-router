@@ -15,6 +15,83 @@ const options = {
 	maxRecoveryWaits: 1,
 };
 
+test("one cleanup retires late cancelled grants and every phase of the same logical request", async () => {
+	const limits = { ...options, settlementTimeoutMs: 2000 };
+	const owner = createAdmissionOwner(limits);
+	const events: any[] = [];
+	const child = fork(
+		new URL("./fixtures/guard-admission-worker.mjs", import.meta.url),
+		["cleanup", JSON.stringify(limits)],
+		{
+			execPath: resolveNodeExecutable(),
+			stdio: ["ignore", "ignore", "pipe", "ipc"],
+		},
+	);
+	owner.attach(child, "cleanup");
+	child.stderr.on("data", (chunk: Buffer) => process.stderr.write(chunk));
+	child.on("message", (message: any) => events.push(message));
+	const send = (command: string, id: string, extra = {}) =>
+		child.send({ command, id, ...extra });
+	try {
+		await until(() => events.some((e) => e.event === "ready"));
+		for (let i = 0; i < 20; i++) {
+			const id = `cancel${i}`;
+			send("delay-grant", id);
+			await until(
+				() => events.filter((e) => e.event === "delaying").length === i + 1,
+			);
+			send("acquire", id);
+			await until(
+				() => events.filter((e) => e.event === "grant-held").length === i + 1,
+			);
+			send("cancel", id);
+			await until(() => events.some((e) => e.id === id && e.event === "error"));
+			send("close", id); // Exactly one disposal, before the crossing grant settles.
+			expect(owner.scheduler.state.active).toBe(1);
+			send("flush-grant", id);
+			await until(() => owner.scheduler.state.active === 0);
+			await until(() => owner.recordCount === 0);
+		}
+		const deadlineAt = Date.now() + 5000;
+		const acquire = async (resource: string, count: number) => {
+			send("acquire", "same", {
+				resource,
+				bytes: resource === "body" ? 6 : 0,
+				deadlineAt,
+				key: "one-session",
+			});
+			await until(
+				() =>
+					events.filter(
+						(e) =>
+							e.id === "same" && e.resource === resource && e.event === "grant",
+					).length === count,
+			);
+		};
+		await acquire("body", 1);
+		await acquire("active", 1);
+		send("release", "same", { resource: "active" });
+		await until(() => owner.scheduler.state.active === 0);
+		expect(owner.scheduler.state.reservedBodyReaderBytes).toBe(6);
+		await acquire("recovery", 1);
+		expect(owner.scheduler.state.reservedBodyReaderBytes).toBe(6);
+		send("release", "same", { resource: "recovery" });
+		await acquire("active", 2);
+		expect(owner.scheduler.state.reservedBodyReaderBytes).toBe(6);
+		send("close", "same");
+		send("release", "same", { resource: "active" });
+		send("release", "same", { resource: "body" });
+		await until(() => owner.recordCount === 0);
+		expect(owner.scheduler.state.reservedBodyReaderBytes).toBe(0);
+		expect(owner.scheduler.state.active).toBe(0);
+		expect(owner.scheduler.state.activeRecoveryWaits).toBe(0);
+	} finally {
+		const exited = new Promise((resolve) => child.once("exit", resolve));
+		child.kill("SIGKILL");
+		await exited;
+	}
+}, 15000);
+
 test("local preserves fair ties, existing waiters, byte head blocking and idempotent release", async () => {
 	const scheduler = createLocalAdmission({
 		...options,
@@ -323,7 +400,12 @@ test("negative control: independent worker counters violate the declared global 
 
 test("owner deadline fences an unsettled physical grant without TTL refund", async () => {
 	const limits = { ...options, settlementTimeoutMs: 30 };
-	const owner = createAdmissionOwner(limits),
+	const fenced: any[] = [];
+	const owner = createAdmissionOwner({
+			...limits,
+			onFence: (child: any, generation: string) =>
+				fenced.push({ child, generation }),
+		}),
 		events: any[] = [];
 	const child = fork(
 		new URL("./fixtures/guard-admission-worker.mjs", import.meta.url),
@@ -345,6 +427,7 @@ test("owner deadline fences an unsettled physical grant without TTL refund", asy
 		});
 		await until(() => events.some((entry) => entry.event === "grant"));
 		await until(() => worker.fenced);
+		expect(fenced).toEqual([{ child, generation: "timeout" }]);
 		expect(owner.scheduler.state.active).toBe(1);
 		expect(child.exitCode).toBeNull();
 	} finally {

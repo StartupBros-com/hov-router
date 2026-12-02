@@ -64,7 +64,9 @@ export function createAdmissionOwner(options) {
 		);
 	};
 	function fence(worker) {
+		if (worker.fenced) return;
 		worker.fenced = true;
+		options.onFence?.(worker.child, worker.generation);
 		// Cancellation removes queued work, but never refunds a granted lease.
 		for (const record of records.values())
 			if (record.worker === worker)
@@ -161,6 +163,7 @@ export function createAdmissionOwner(options) {
 				record.status !== "pending"
 			) {
 				clearTimeout(record.timer);
+				clearTimeout(record.settlementTimer);
 				records.delete(key);
 			}
 			return;
@@ -336,6 +339,17 @@ export function createAdmissionClient({
 			if (error) fence();
 		});
 	};
+	function retireClosed(request) {
+		if (!request.closing || request.pending || request.held) return;
+		if (!fenced)
+			send({
+				type: "close",
+				id: request.wireId,
+				seq: request.seq,
+				resource: request.resource,
+			});
+		requests.delete(`${request.id}/${request.resource}`);
+	}
 	function fence() {
 		if (fenced) return;
 		if (transport.connected)
@@ -376,6 +390,7 @@ export function createAdmissionClient({
 						resource: msg.resource,
 					});
 				if (pending) finish(request, pending);
+				retireClosed(request);
 				return;
 			}
 			finish(request, pending);
@@ -396,11 +411,13 @@ export function createAdmissionClient({
 							seq: msg.seq,
 							resource: msg.resource,
 						});
+					retireClosed(request);
 				},
 			});
 		} else if (msg.type === "error" && pending) {
 			finish(request, pending);
 			pending.reject(protocolError(msg.code));
+			retireClosed(request);
 		}
 	});
 	function finish(request, pending) {
@@ -513,19 +530,11 @@ export function createAdmissionClient({
 			const phases = [...requests.entries()].filter(
 				([, request]) => request.id === id,
 			);
-			if (phases.some(([, request]) => request.held || request.pending))
-				return false;
-			for (const [key, request] of phases) {
-				if (!fenced)
-					send({
-						type: "close",
-						id: request.wireId,
-						seq: request.seq,
-						resource: request.resource,
-					});
-				requests.delete(key);
+			for (const [, request] of phases) {
+				request.closing = true;
+				retireClosed(request);
 			}
-			return true;
+			return !phases.some(([, request]) => request.held || request.pending);
 		},
 		get recordCount() {
 			return requests.size;
@@ -915,4 +924,3 @@ export function createLocalAdmission({
 		counters,
 	};
 }
-

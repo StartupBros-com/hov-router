@@ -55,8 +55,13 @@ process.on("message", async (message) => {
 									metadata,
 								)
 							: await client.acquire(message.id, controller.signal, metadata);
-			if (lease) leases.set(message.id, lease);
-			process.send({ event: lease ? "grant" : "full", id: message.id });
+			if (lease)
+				leases.set(`${message.id}/${message.resource ?? "active"}`, lease);
+			process.send({
+				event: lease ? "grant" : "full",
+				id: message.id,
+				resource: message.resource ?? "active",
+			});
 		} catch (error) {
 			if (process.connected)
 				process.send({ event: "error", id: message.id, code: error.code });
@@ -74,9 +79,12 @@ process.on("message", async (message) => {
 	} else if (message?.command === "raw") {
 		process.send(message.message);
 	} else if (message?.command === "release") {
-		leases.get(message.id)?.release();
-		leases.get(message.id)?.release();
-		leases.delete(message.id);
+		const key = message.resource
+			? `${message.id}/${message.resource}`
+			: [...leases.keys()].find((key) => key.startsWith(`${message.id}/`));
+		leases.get(key)?.release();
+		leases.get(key)?.release();
+		leases.delete(key);
 		process.send({ event: "released", id: message.id });
 	} else if (message?.command === "cancel")
 		controllers.get(message.id)?.abort();
