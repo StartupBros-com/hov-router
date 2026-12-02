@@ -260,8 +260,6 @@ rollback_on_failure() {
 		PIN_ROLLBACK_ARMED=0
 	fi
 	if [[ "$status" -ne 0 && "$WORKER_PREPARED" == "1" && -n "$PIN_BACKUP" ]]; then
-		# Never use the terminal restart rollback for a retained-backend worker
-		# transaction. Restore only the exact pin written by this transaction.
 		if ! sudo node --input-type=module - "$WORKER_TRANSACTION_MODULE" "$HANDOFF_DIR" "$PIN_BACKUP" <<'NODE'
 import fs from "node:fs";import {pathToFileURL} from "node:url";const [p,d,backup]=process.argv.slice(2),{fileHash}=await import(pathToFileURL(p)),t=JSON.parse(fs.readFileSync(d+"/intent.json"));if(fileHash(backup)!==t.manifest.previousPinHash)throw Error("rollback backup changed");const current=fileHash(t.previous.pinPath);if(current!==t.manifest.candidatePinHash&&current!==t.manifest.previousPinHash)throw Error("external pin change; rollback held");if(current===t.manifest.candidatePinHash){const staged=t.previous.pinPath+".worker-rollback-"+process.pid;fs.copyFileSync(backup,staged);const fd=fs.openSync(staged,"r");fs.fsyncSync(fd);fs.closeSync(fd);fs.renameSync(staged,t.previous.pinPath);const dir=fs.openSync(new URL(".","file://"+t.previous.pinPath),"r");fs.fsyncSync(dir);fs.closeSync(dir);}
 NODE
@@ -633,8 +631,6 @@ else
 	GUARD_STAGE_DIR=""
 	echo "==> Installed immutable guard pair $GUARD_DIR"
 fi
-# The entrypoint's extracted imports are executable artifacts too. Verify every
-# loaded relative dependency on reuse; never repair an existing immutable set.
 for guard_module in "${GUARD_MODULES[@]}"; do
 	if [[ -f "$GUARD_DIR/$guard_module" ]]; then
 		cmp -s "$BUILD_SOURCE_ROOT/scripts/$guard_module" "$GUARD_DIR/$guard_module" || { echo "ERROR: immutable guard dependency differs: $guard_module" >&2; exit 1; }

@@ -250,7 +250,7 @@ function retiringIdentity(r) {
 		throw new Error("ambiguous retiring backend identity");
 	return x;
 }
-function readIntent(dir) {
+export function readIntent(dir) {
 	return JSON.parse(readFileSync(join(dir, "intent.json"), "utf8"));
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -486,6 +486,17 @@ export async function workerControl(runtime, command) {
 		});
 	});
 }
+const WORKER_ONLY_PATHS = new Set([
+	"scripts/hov-router-guard.mjs",
+	"scripts/hov-router-guard-worker.mjs",
+	"scripts/hov-router-guard-policy.mjs",
+]);
+function isBackendInput(path) {
+	return (
+		/^(apps\/|packages\/)/.test(path) ||
+		/^(bun\.lockb?|package\.json|tsconfig[^/]*\.json|\.bun-version)$/.test(path)
+	);
+}
 // Conservative source-input proof. Binary bytes contain source provenance and
 // therefore cannot distinguish a worker-only change from backend behavior.
 export function classifyDeployment({
@@ -500,11 +511,6 @@ export function classifyDeployment({
 		return { kind: "full", reason: "executable inputs unavailable" };
 	let worker = false,
 		backend = false;
-	const workerOnly = new Set([
-		"scripts/hov-router-guard.mjs",
-		"scripts/hov-router-guard-worker.mjs",
-		"scripts/hov-router-guard-policy.mjs",
-	]);
 	for (const path of changedPaths) {
 		if (
 			/^(docs\/|\.claude\/deliverables\/)/.test(path) ||
@@ -512,16 +518,11 @@ export function classifyDeployment({
 			/(^|\/)(README\.md|CHANGELOG\.md)$/.test(path)
 		)
 			continue;
-		if (workerOnly.has(path)) {
+		if (WORKER_ONLY_PATHS.has(path)) {
 			worker = true;
 			continue;
 		}
-		if (
-			/^(apps\/|packages\/)/.test(path) ||
-			/^(bun\.lockb?|package\.json|tsconfig[^/]*\.json|\.bun-version)$/.test(
-				path,
-			)
-		) {
+		if (isBackendInput(path)) {
 			backend = true;
 			continue;
 		}
@@ -622,28 +623,14 @@ export function classifyInstalledDeployment(
 				.split("\n")
 				.filter(Boolean);
 		};
-		const workerOnly = new Set([
-			"scripts/hov-router-guard.mjs",
-			"scripts/hov-router-guard-worker.mjs",
-			"scripts/hov-router-guard-policy.mjs",
-		]);
 		const changed = [
 			...new Set([
-				...paths(runtime.backendSourceSha).filter(
-					(path) =>
-						/^(apps\/|packages\/)/.test(path) ||
-						/^(bun\.lockb?|package\.json|tsconfig[^/]*\.json|\.bun-version)$/.test(
-							path,
-						),
+				...paths(runtime.backendSourceSha).filter(isBackendInput),
+				...paths(selected.sourceId).filter((path) =>
+					WORKER_ONLY_PATHS.has(path),
 				),
-				...paths(selected.sourceId).filter((path) => workerOnly.has(path)),
 				...paths(owner.sourceId).filter(
-					(path) =>
-						!workerOnly.has(path) &&
-						!/^(apps\/|packages\/)/.test(path) &&
-						!/^(bun\.lockb?|package\.json|tsconfig[^/]*\.json|\.bun-version)$/.test(
-							path,
-						),
+					(path) => !WORKER_ONLY_PATHS.has(path) && !isBackendInput(path),
 				),
 			]),
 		];
@@ -1270,8 +1257,6 @@ async function serve(dir, runtime) {
 					throw new Error("unauthorized");
 				if (command.command.startsWith("worker-")) {
 					stage = "worker";
-					// Receiving a command is bounded separately from authenticated
-					// worker readiness and durable writes, which use the client budget.
 					bound(CLIENT_IDLE_TIMEOUT_MS);
 					const result = await workerControl(runtime, command);
 					const identity = (

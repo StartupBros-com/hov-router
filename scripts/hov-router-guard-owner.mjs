@@ -20,6 +20,7 @@ import {
 	fileHash,
 	prepareWorkerTransaction,
 	processExists,
+	readIntent,
 	verifyWorkerClosure,
 	verifyWorkerDecision,
 	workerArtifact,
@@ -149,7 +150,7 @@ export function createManagedGuard(options = {}) {
 					return { ok: true, identity: snapshot().identity };
 				if (command.command === "worker-cancel") {
 					const path = join(transactionDir, "intent.json");
-					const intent = JSON.parse(readFileSync(path, "utf8"));
+					const intent = readIntent(transactionDir);
 					if (
 						intent.manifest.transactionId !== command.transactionId ||
 						!["prepared", "worker_ready"].includes(intent.phase) ||
@@ -523,11 +524,7 @@ export function createManagedGuard(options = {}) {
 					Promise.resolve()
 						.then(() => {
 							if (transactionDir && worker.transactionId) {
-								const intent = JSON.parse(
-									readFileSync(join(transactionDir, "intent.json"), "utf8"),
-								);
-								// A completed rollback restores the previous artifact, not the
-								// candidate named by the newer commit receipt.
+								const intent = readIntent(transactionDir);
 								if (
 									intent.manifest.kind === "worker" &&
 									intent.phase === "rolled_back"
@@ -671,7 +668,7 @@ export function createManagedGuard(options = {}) {
 			candidate = await startWorker(artifact);
 			if (transactionDir) {
 				const path = join(transactionDir, "intent.json");
-				const intent = JSON.parse(readFileSync(path, "utf8"));
+				const intent = readIntent(transactionDir);
 				if (intent.manifest.transactionId !== manifest.transactionId)
 					throw failure("GUARD_WORKER_TRANSACTION_CHANGED");
 				candidate.transactionId = manifest.transactionId;
@@ -755,9 +752,7 @@ export function createManagedGuard(options = {}) {
 		)
 			return { ok: false, reason: "invalid_rollback" };
 		if (transactionDir) {
-			const intent = JSON.parse(
-				readFileSync(join(transactionDir, "intent.json"), "utf8"),
-			);
+			const intent = readIntent(transactionDir);
 			if (intent.previous.worker.pid !== retiring.child.pid)
 				return { ok: false, reason: "original_worker_changed" };
 			recordWorkerPhase(
@@ -782,9 +777,7 @@ export function createManagedGuard(options = {}) {
 	async function releaseRetiring(id) {
 		if (retiring?.id !== id) return { ok: false, reason: "invalid_retiring" };
 		if (transactionDir) {
-			const intent = JSON.parse(
-				readFileSync(join(transactionDir, "intent.json"), "utf8"),
-			);
+			const intent = readIntent(transactionDir);
 			if (intent.phase !== "rolled_back")
 				recordWorkerPhase(
 					transactionDir,
@@ -876,9 +869,7 @@ export function createManagedGuard(options = {}) {
 			let coldRecovery;
 			if (transactionDir) {
 				try {
-					const intent = JSON.parse(
-						readFileSync(join(transactionDir, "intent.json"), "utf8"),
-					);
+					const intent = readIntent(transactionDir);
 					if (intent.manifest.kind === "worker") {
 						const hash = fileHash(intent.previous.pinPath);
 						if (
@@ -902,9 +893,7 @@ export function createManagedGuard(options = {}) {
 			selected = await startWorker();
 			if (transactionDir) {
 				try {
-					const intent = JSON.parse(
-						readFileSync(join(transactionDir, "intent.json"), "utf8"),
-					);
+					const intent = readIntent(transactionDir);
 					if (intent.manifest.kind === "worker") {
 						if (coldRecovery?.action === "start_candidate") {
 							selected.transactionId = intent.manifest.transactionId;
