@@ -23,6 +23,11 @@ import {
 	recordBackendOwner,
 	recordReapedBackendOwner,
 	portListening,
+	verifyWorkerClosure,
+	prepareWorkerTransaction,
+	commitWorkerTransaction,
+	verifyWorkerDecision,
+	classifyDeployment,
 } from "../hov-router-deployment-transaction.mjs";
 import net from "node:net";
 import { resolveNodeExecutable } from "./node-runtime";
@@ -75,6 +80,233 @@ function started(f: ReturnType<typeof fixture>) {
 		candidateStartTime: "2",
 	});
 }
+test("classification holds ambiguous ownership and distinguishes every executable input", () => {
+	const input = {
+		ownership: true,
+		compatibleWorker: true,
+		backendEligible: true,
+	};
+	const classify = (changedPaths, extra = {}) =>
+		classifyDeployment({ ...input, changedPaths, ...extra }).kind;
+	expect(classify([], { ownership: false })).toBe("hold");
+	expect(classify(["docs/deployment.md"])).toBe("none");
+	for (const path of [
+		"scripts/hov-router-guard.mjs",
+		"scripts/hov-router-guard-worker.mjs",
+		"scripts/hov-router-guard-policy.mjs",
+	]) {
+		expect(classify([path])).toBe("worker");
+		expect(classify([path], { compatibleWorker: false })).toBe("full");
+	}
+	for (const path of [
+		"apps/cli/src/main.ts",
+		"packages/types/src/index.ts",
+		"packages/dashboard-web/src/index.ts",
+		"bun.lock",
+		"package.json",
+		".bun-version",
+	])
+		expect(classify([path])).toBe("backend");
+	for (const path of [
+		"scripts/hov-router-guard-owner.mjs",
+		"scripts/hov-router-guard-admission.mjs",
+		"scripts/hov-router-guard-runtime.mjs",
+		"scripts/hov-router-guard-config.mjs",
+		"scripts/hov-router-guard-identity.mjs",
+		"scripts/hov-router-guard-lifecycle.mjs",
+		"scripts/hov-router-managed-timing.mjs",
+		"scripts/run-hov-router.sh",
+		"scripts/hov-router-deployment-transaction.mjs",
+		"unknown-build-input",
+	])
+		expect(classify([path])).toBe("full");
+	expect(
+		classify(["scripts/hov-router-guard.mjs", "packages/core/src/version.ts"]),
+	).toBe("full");
+});
+test("worker closure verifies every immutable loaded module, not just its entrypoint", () => {
+	const f = fixture();
+	try {
+		const closure = { [f.runtime.binary]: f.runtime.binaryHash };
+		expect(verifyWorkerClosure(closure)).toBe(true);
+		writeFileSync(join(f.dir, "mutable.mjs"), "export default 1");
+		expect(() =>
+			verifyWorkerClosure({
+				...closure,
+				[join(f.dir, "mutable.mjs")]: fileHash(join(f.dir, "mutable.mjs")),
+			}),
+		).toThrow();
+		expect(() =>
+			verifyWorkerClosure({ [f.runtime.binary]: "0".repeat(64) }),
+		).toThrow();
+		expect(() => verifyWorkerClosure({})).toThrow();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+test("worker selection requires readiness, matching actual pin and durable transaction receipt", () => {
+	const f = fixture();
+	try {
+		const worker = {
+			path: f.runtime.binary,
+			sourceSha: "1".repeat(40),
+			closure: { [f.runtime.binary]: f.runtime.binaryHash },
+		};
+		const binding = {
+			generation: 3,
+			nonce: "2".repeat(32),
+			sourceSha: "a".repeat(40),
+			secretHash: "3".repeat(64),
+		};
+		const processProof = {
+			pid: process.pid,
+			startTime: readFileSync(`/proc/${process.pid}/stat`, "utf8")
+				.split(") ")[1]
+				.split(" ")[19],
+		};
+		const runtime = {
+			...f.runtime,
+			owner: processProof,
+			worker: { ...worker, ...processProof },
+			binding,
+			protocol: "v1",
+			configHash: "4".repeat(64),
+		};
+		const manifest = {
+			...f.manifest,
+			kind: "worker",
+			candidatePinHash: fileHash(f.pin),
+			worker,
+			binding,
+			owner: processProof,
+			protocol: "v1",
+			configHash: runtime.configHash,
+		};
+		prepareWorkerTransaction(f.dir, manifest, runtime);
+		expect(() =>
+			verifyWorkerDecision(f.dir, manifest.transactionId, binding),
+		).toThrow();
+		expect(() =>
+			commitWorkerTransaction(f.dir, manifest.transactionId),
+		).toThrow();
+		const path = join(f.dir, "intent.json");
+		const intent = JSON.parse(readFileSync(path, "utf8"));
+		durableWrite(path, {
+			...intent,
+			phase: "worker_ready",
+			worker: { ...worker, ...processProof },
+		});
+		commitWorkerTransaction(f.dir, manifest.transactionId);
+		expect(
+			verifyWorkerDecision(f.dir, manifest.transactionId, binding).manifest
+				.worker,
+		).toEqual(worker);
+		expect(() =>
+			verifyWorkerDecision(f.dir, manifest.transactionId, {
+				...binding,
+				nonce: "5".repeat(32),
+			}),
+		).toThrow();
+		// A later full deployment changes the backend, after this completed
+		// worker transaction's entire process family has been reaped.
+		const completed = JSON.parse(readFileSync(path, "utf8"));
+		durableWrite(path, { ...completed, phase: "attached" });
+		const nextBinary = join(f.dir, "next-backend");
+		writeFileSync(nextBinary, "next-backend", { mode: 0o555 });
+		const receipt = {
+			binary: nextBinary,
+			binaryHash: fileHash(nextBinary),
+			sourceSha: "6".repeat(40),
+			schemaDigest: f.runtime.schemaDigest,
+			pinHash: fileHash(f.pin),
+		};
+		prepareBootstrap(f.dir, receipt);
+		const configured = { ...receipt, pinPath: f.pin };
+		expect(recoverTransaction(f.dir, () => false, configured)).toEqual({
+			action: "start_bootstrap",
+		});
+		expect(recoverTransaction(f.dir, () => true, configured).action).toBe(
+			"hold",
+		);
+		expect(
+			recoverTransaction(f.dir, (pid) => pid === process.pid, configured)
+				.action,
+		).toBe("hold");
+		expect(
+			recoverTransaction(
+				f.dir,
+				() => {
+					throw new Error("identity unavailable");
+				},
+				configured,
+			).action,
+		).toBe("hold");
+		expect(
+			recoverTransaction(f.dir, () => false, {
+				...configured,
+				sourceSha: "7".repeat(40),
+			}).action,
+		).toBe("hold");
+		durableWrite(path, { ...completed, phase: "worker_ready" });
+		expect(recoverTransaction(f.dir, () => false, configured).action).toBe(
+			"hold",
+		);
+		durableWrite(path, { ...completed, phase: "rolled_back" });
+		expect(recoverTransaction(f.dir, () => false, configured)).toEqual({
+			action: "start_bootstrap",
+		});
+		writeFileSync(f.pin, "external-pin");
+		expect(recoverTransaction(f.dir, () => false, configured).action).toBe(
+			"hold",
+		);
+		expect(() =>
+			verifyWorkerDecision(f.dir, manifest.transactionId, binding),
+		).toThrow();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+test("unknown transaction kinds cannot enter the backend state machine", () => {
+	const f = fixture();
+	try {
+		expect(() =>
+			prepareTransaction(f.dir, { ...f.manifest, kind: "worker" }, f.runtime),
+		).toThrow();
+		expect(() =>
+			prepareTransaction(f.dir, { ...f.manifest, kind: "unknown" }, f.runtime),
+		).toThrow();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+test("backend phase advancement refuses a worker intent, including a watchdog collision", () => {
+	const f = fixture();
+	try {
+		prepareTransaction(f.dir, f.manifest, f.runtime);
+		const path = join(f.dir, "intent.json");
+		const intent = JSON.parse(readFileSync(path, "utf8"));
+		intent.manifest.kind = "worker";
+		durableWrite(path, intent);
+		expect(() => advanceTransaction(f.dir, "prepared", "draining")).toThrow();
+		expect(() => advanceTransaction(f.dir, "prepared", "quiescing")).toThrow();
+		expect(readFileSync(path, "utf8")).toBe(JSON.stringify(intent));
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+test("cold recovery holds an unrecognized worker intent rather than booting the backend", () => {
+	const f = fixture();
+	try {
+		prepareTransaction(f.dir, f.manifest, f.runtime);
+		const path = join(f.dir, "intent.json");
+		const intent = JSON.parse(readFileSync(path, "utf8"));
+		intent.manifest.kind = "worker";
+		durableWrite(path, intent);
+		expect(recoverTransaction(f.dir, () => false).action).toBe("hold");
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
 test("durable preparation verifies immutable manifest and CAS phase", () => {
 	const f = fixture();
 	try {
@@ -330,48 +562,45 @@ test.each([
 	["committed", "previous", AMBIGUOUS],
 	["committed", "candidate", { action: "start_candidate" }],
 	["attached", "candidate", { action: "start_candidate" }],
-] as const)(
-	"a record closed for a backend that was never started recovers like a stopped backend's: phase %s, %s pin",
-	(phase, pin, expected) => {
-		const f = fixture();
-		try {
-			const candidatePin = join(f.dir, "candidate-pin");
-			writeFileSync(candidatePin, "new-pin");
-			if (phase) {
-				prepareTransaction(
-					f.dir,
-					{ ...f.manifest, candidatePinHash: fileHash(candidatePin) },
-					f.runtime,
-				);
-				const path = join(f.dir, "intent.json");
-				durableWrite(path, {
-					...JSON.parse(readFileSync(path, "utf8")),
-					phase,
-					candidatePid: 999998,
-					candidateStartTime: "2",
-				});
-			}
-			if (pin === "candidate") writeFileSync(f.pin, "new-pin");
-
-			// Processes are looked up for real: none of the fixture's exist.
-			recordBackendOwner(f.dir, "running", 999997, "3");
-			const afterStoppedBackend = recoverTransaction(f.dir);
-			expect(afterStoppedBackend).toEqual(expected);
-
-			// This process stands in for the runner, and it is still running.
-			recordReapedBackendOwner(f.dir, process.pid);
-			expect(recoverTransaction(f.dir)).toEqual(afterStoppedBackend);
-
-			recordBackendOwner(f.dir, "spawning");
-			expect(recoverTransaction(f.dir)).toEqual({
-				action: "hold",
-				reason: "unreaped_or_ambiguous_owner",
+] as const)("a record closed for a backend that was never started recovers like a stopped backend's: phase %s, %s pin", (phase, pin, expected) => {
+	const f = fixture();
+	try {
+		const candidatePin = join(f.dir, "candidate-pin");
+		writeFileSync(candidatePin, "new-pin");
+		if (phase) {
+			prepareTransaction(
+				f.dir,
+				{ ...f.manifest, candidatePinHash: fileHash(candidatePin) },
+				f.runtime,
+			);
+			const path = join(f.dir, "intent.json");
+			durableWrite(path, {
+				...JSON.parse(readFileSync(path, "utf8")),
+				phase,
+				candidatePid: 999998,
+				candidateStartTime: "2",
 			});
-		} finally {
-			rmSync(f.dir, { recursive: true, force: true });
 		}
-	},
-);
+		if (pin === "candidate") writeFileSync(f.pin, "new-pin");
+
+		// Processes are looked up for real: none of the fixture's exist.
+		recordBackendOwner(f.dir, "running", 999997, "3");
+		const afterStoppedBackend = recoverTransaction(f.dir);
+		expect(afterStoppedBackend).toEqual(expected);
+
+		// This process stands in for the runner, and it is still running.
+		recordReapedBackendOwner(f.dir, process.pid);
+		expect(recoverTransaction(f.dir)).toEqual(afterStoppedBackend);
+
+		recordBackendOwner(f.dir, "spawning");
+		expect(recoverTransaction(f.dir)).toEqual({
+			action: "hold",
+			reason: "unreaped_or_ambiguous_owner",
+		});
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
 
 test("official inline Node bootstrap import does not execute CLI entrypoint", () => {
 	const module = new URL(
@@ -448,8 +677,7 @@ test("listener probe sees any LISTEN socket on the port; only ENOENT proves a ta
 			procNet({
 				"/proc/net/tcp": tcpHeader,
 				"/proc/net/tcp6":
-					tcpHeader +
-					tcpLine("00000000000000000000000001000000:2255", "0A"),
+					tcpHeader + tcpLine("00000000000000000000000001000000:2255", "0A"),
 			}),
 		),
 	).toBe(true);
@@ -494,7 +722,9 @@ test("overlap handoff: the old backend may live on, but only after its port is f
 	const f = fixture();
 	try {
 		prepareTransaction(f.dir, f.manifest, f.runtime);
-		expect(() => advanceTransaction(f.dir, "prepared", "old_quiesced")).toThrow();
+		expect(() =>
+			advanceTransaction(f.dir, "prepared", "old_quiesced"),
+		).toThrow();
 		advanceTransaction(f.dir, "prepared", "quiescing");
 		// A candidate must not start before the port is proven free.
 		expect(() =>
@@ -573,35 +803,35 @@ test("quiesce fallback reaps the old backend before the candidate may start", ()
 		rmSync(f.dir, { recursive: true, force: true });
 	}
 });
-test.each(["quiescing", "old_quiesced"])(
-	"interrupted %s holds recovery whether or not the old backend survived",
-	(phase) => {
-		const f = fixture();
-		try {
-			prepareTransaction(f.dir, f.manifest, f.runtime);
-			advanceTransaction(f.dir, "prepared", "quiescing");
-			if (phase === "old_quiesced")
-				advanceTransaction(
-					f.dir,
-					"quiescing",
-					"old_quiesced",
-					{ backendPort: 8789 },
-					() => true,
-					() => false,
-				);
-			expect(recoverTransaction(f.dir, () => true)).toEqual({
-				action: "hold",
-				reason: "unreaped_backend",
-			});
-			expect(recoverTransaction(f.dir, () => false)).toEqual({
-				action: "hold",
-				reason: "transaction_ambiguous",
-			});
-		} finally {
-			rmSync(f.dir, { recursive: true, force: true });
-		}
-	},
-);
+test.each([
+	"quiescing",
+	"old_quiesced",
+])("interrupted %s holds recovery whether or not the old backend survived", (phase) => {
+	const f = fixture();
+	try {
+		prepareTransaction(f.dir, f.manifest, f.runtime);
+		advanceTransaction(f.dir, "prepared", "quiescing");
+		if (phase === "old_quiesced")
+			advanceTransaction(
+				f.dir,
+				"quiescing",
+				"old_quiesced",
+				{ backendPort: 8789 },
+				() => true,
+				() => false,
+			);
+		expect(recoverTransaction(f.dir, () => true)).toEqual({
+			action: "hold",
+			reason: "unreaped_backend",
+		});
+		expect(recoverTransaction(f.dir, () => false)).toEqual({
+			action: "hold",
+			reason: "transaction_ambiguous",
+		});
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
 test("a backend still retiring from the previous handoff blocks the next handoff and recovery", () => {
 	const f = fixture();
 	const retiring = { pid: 999997, startTime: "3" };
@@ -713,7 +943,10 @@ function runClient(handoff: string, command: string) {
 		},
 	);
 }
-async function startListener(prior?: object) {
+async function startListener(
+	prior?: object,
+	extraEnv: Record<string, string> = {},
+) {
 	const f = fixture();
 	const control = mkdtempSync(join(tmpdir(), "hov-router-control-"));
 	const handoff = join(f.dir, "handoff");
@@ -722,6 +955,7 @@ async function startListener(prior?: object) {
 	const input = join(f.dir, "runtime-input.json");
 	writeFileSync(input, JSON.stringify({ ...f.runtime, controlDir: control }));
 	const child = spawn(node(), [transactionModule, "serve", handoff, input], {
+		env: { ...process.env, ...extraEnv },
 		stdio: ["ignore", "ignore", "pipe"],
 	});
 	let stderr = "";
@@ -798,6 +1032,72 @@ async function exitWithin(exited: Promise<number | null>, ms: number) {
 		Bun.sleep(ms).then(() => "running" as const),
 	]);
 }
+
+test("authenticated worker processing outlives the command-receive deadline", async () => {
+	const secret = "fixture-control-secret";
+	const listener = await startListener(undefined, {
+		GUARD_CONTROL_SECRET: secret,
+		HOV_ROUTER_GUARD_MANAGED_WORKERS: "0",
+	});
+	const sockets = new Set<net.Socket>();
+	// A controlled owner response isolates the deploy listener's timer. This
+	// is not worker readiness or deployment proof; those use the real owner.
+	const owner = net.createServer((socket) => {
+		sockets.add(socket);
+		let input = "";
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		socket.on("error", () => {});
+		socket.on("close", () => {
+			clearTimeout(timer);
+			sockets.delete(socket);
+		});
+		socket.on("data", (chunk) => {
+			input += chunk;
+			if (!input.includes("\n")) return;
+			const command = JSON.parse(input);
+			expect(command.secret).toBe(secret);
+			if (command.command === "worker-verify") {
+				timer = setTimeout(() => {
+					socket.end(JSON.stringify({ ok: true, phase: "verified" }));
+				}, 2200);
+			} else {
+				expect(command.command).toBe("worker-status");
+				socket.end(JSON.stringify({ ok: true, identity: {} }));
+			}
+		});
+	});
+	try {
+		await new Promise<void>((resolve) =>
+			owner.listen(join(listener.control, "control.sock"), resolve),
+		);
+		writeFileSync(
+			listener.command,
+			JSON.stringify({ command: "worker-verify", id: "fixture" }),
+		);
+		const reply = await runClient(listener.handoff, listener.command);
+		expect(reply.stderr).toBe("");
+		expect(reply.code).toBe(0);
+		expect(JSON.parse(reply.stdout)).toEqual({ ok: true, phase: "verified" });
+	} finally {
+		listener.cleanup();
+		for (const socket of sockets) socket.destroy();
+		await new Promise<void>((resolve) => owner.close(() => resolve()));
+	}
+}, 10000);
+
+test("incomplete commands still expire at the receive deadline", async () => {
+	const listener = await startListener();
+	const client = connect(listener.control);
+	try {
+		await client.connected;
+		client.socket.write('{"command":');
+		expect(await client.nextLine()).toBeUndefined();
+		expect(client.isClosed()).toBe(true);
+	} finally {
+		client.socket.destroy();
+		listener.cleanup();
+	}
+});
 
 test("an unacknowledged prepare rewinds to the intent it replaced", () => {
 	const f = fixture();
@@ -972,7 +1272,10 @@ async function fakeListener(
 	const dir = mkdtempSync(join(tmpdir(), "hov-router-client-"));
 	const control = join(dir, "control");
 	mkdirSync(control);
-	writeFileSync(join(dir, "runtime.json"), JSON.stringify({ controlDir: control }));
+	writeFileSync(
+		join(dir, "runtime.json"),
+		JSON.stringify({ controlDir: control }),
+	);
 	writeFileSync(join(control, "deploy-credential"), "fixture-secret");
 	const transactionId = "af4c1b62-5a6c-4c2f-8d3a-2f5e7c8d9a01";
 	const command = join(dir, "command.json");
@@ -986,7 +1289,11 @@ async function fakeListener(
 		socket.on("error", () => {});
 		socket.on("data", (c) => {
 			buffer += c;
-			for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+			for (
+				let end = buffer.indexOf("\n");
+				end >= 0;
+				end = buffer.indexOf("\n")
+			) {
 				const line = buffer.slice(0, end);
 				buffer = buffer.slice(end + 1);
 				if (seen++ === 0) onCommand(socket);
@@ -1013,7 +1320,8 @@ test("the client waits out a prepare slower than the old 3 s timeout", async () 
 	const fake = await fakeListener(
 		(socket) =>
 			setTimeout(
-				() => socket.write(JSON.stringify({ ok: true, phase: "prepared" }) + "\n"),
+				() =>
+					socket.write(JSON.stringify({ ok: true, phase: "prepared" }) + "\n"),
 				3500,
 			),
 		(socket, message) => {

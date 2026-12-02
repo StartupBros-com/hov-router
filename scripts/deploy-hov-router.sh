@@ -98,6 +98,8 @@ PIN_STAGED=""
 PIN_ROLLBACK_ARMED=0
 SERVICE_RESTART_ATTEMPTED=0
 BACKEND_DEPLOYMENT=0
+WORKER_DEPLOYMENT=0
+WORKER_PREPARED=0
 HANDOFF_DIR="$DEST/handoff"
 GUARD_STAGE_DIR=""
 RUNNER_STAGE_DIR=""
@@ -155,14 +157,21 @@ restart_with_deploy_stop_grace() {
 		node -e '
 			let h = {};
 			try { h = JSON.parse(process.argv[1]); } catch {}
-			const pid = h?.runtime?.process?.guardPid;
-			const script = h?.runtime?.artifacts?.guard?.path;
+			const managed = h?.managedWorkers !== undefined;
+			const owner = h?.managedWorkers?.owner;
+			const pid = managed ? owner?.process?.pid : h?.runtime?.process?.guardPid;
+			const script = managed ? owner?.artifact?.path : h?.runtime?.artifacts?.guard?.path;
 			const port = h?.listenPort;
+			const start = owner?.process?.startTime;
 			console.log(Number.isSafeInteger(pid) ? pid : "");
 			console.log(typeof script === "string" ? script : "");
 			console.log(Number.isSafeInteger(port) ? port : "");
+			console.log(managed ? (typeof start === "string" && /^\d+$/.test(start) ? start : "invalid") : "");
 		' "$health"
 	)
+	if [[ -n "${guard_fields[3]-}" && "$(process_start_ticks "${guard_fields[0]-}" /proc 2>/dev/null)" != "${guard_fields[3]}" ]]; then
+		guard_fields[0]=""
+	fi
 	restart_with_stop_grace "${guard_fields[0]-}" "${guard_fields[1]-}" "${guard_fields[2]-}" "$DEPLOY_STOP_GRACE_MS" /proc "$@"
 }
 
@@ -198,18 +207,13 @@ report_deploy_plan() {
 		echo "restart: unknown: could not compute the target's schema digest"
 		return 0
 	fi
-	verdict="$(
-		backend_handoff_eligible user "$HANDOFF_DIR/runtime.json" \
-			"$REPO_ROOT/scripts/run-hov-router.sh" \
-			"$REPO_ROOT/scripts/hov-router-guard.mjs" \
-			"$REPO_ROOT/scripts/hov-router-guard-policy.mjs" \
-			"$REPO_ROOT/scripts/hov-router-managed-timing.mjs" \
-			"$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" \
-			"$schema"
-	)" || verdict_status=$?
+	verdict="$(node "$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$schema" "$GUARD_HEALTH_URL")" || verdict_status=$?
+	if [[ ! -f "$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" ]]; then verdict_status=2; verdict="deployment classifier unavailable"; fi
 	case "$verdict_status" in
 		0) echo "restart: backend-only (the running guard and runner stay up)" ;;
 		1) echo "restart: full restart: $verdict" ;;
+		3) echo "restart: compatible worker transaction: $verdict" ;;
+		4) echo "restart: no runtime change: $verdict" ;;
 		*) echo "restart: unknown: $verdict" ;;
 	esac
 }
@@ -250,10 +254,7 @@ rollback_on_failure() {
 
 	[[ -n "$PIN_RENDERED" && -f "$PIN_RENDERED" ]] && rm -f "$PIN_RENDERED"
 	if [[ -n "$GUARD_STAGE_DIR" && -d "$GUARD_STAGE_DIR" ]]; then
-		rm -f \
-			"$GUARD_STAGE_DIR/hov-router-guard.mjs" \
-			"$GUARD_STAGE_DIR/hov-router-guard-policy.mjs" \
-			"$GUARD_STAGE_DIR/hov-router-managed-timing.mjs"
+		for guard_module in "${GUARD_MODULES[@]}"; do rm -f "$GUARD_STAGE_DIR/$guard_module"; done
 		rmdir "$GUARD_STAGE_DIR" 2>/dev/null
 	fi
 	if [[ -n "$RUNNER_STAGE_DIR" && -d "$RUNNER_STAGE_DIR" ]]; then
@@ -263,6 +264,21 @@ rollback_on_failure() {
 
 	if [[ "$status" -ne 0 && "$BACKEND_DEPLOYMENT" == "1" ]]; then
 		echo "HARD FAILURE: backend deployment failed; the runner owns any handoff already started. Check the transactionId and phase in $HANDOFF_DIR/intent.json and the health git_sha before recovery: rolled_back means the runner restored the previous build, held means the guard stays fenced for operator recovery, and a phase before committed rolls back once the runner's commit wait expires." >&2
+		PIN_ROLLBACK_ARMED=0
+	fi
+	if [[ "$status" -ne 0 && "$WORKER_PREPARED" == "1" && -n "$PIN_BACKUP" ]]; then
+		if ! sudo node --input-type=module - "$WORKER_TRANSACTION_MODULE" "$HANDOFF_DIR" "$PIN_BACKUP" <<'NODE'
+import fs from "node:fs";import {pathToFileURL} from "node:url";const [p,d,backup]=process.argv.slice(2),{fileHash}=await import(pathToFileURL(p)),t=JSON.parse(fs.readFileSync(d+"/intent.json"));if(fileHash(backup)!==t.manifest.previousPinHash)throw Error("rollback backup changed");const current=fileHash(t.previous.pinPath);if(current!==t.manifest.candidatePinHash&&current!==t.manifest.previousPinHash)throw Error("external pin change; rollback held");if(current===t.manifest.candidatePinHash){const staged=t.previous.pinPath+".worker-rollback-"+process.pid;fs.copyFileSync(backup,staged);const fd=fs.openSync(staged,"r");fs.fsyncSync(fd);fs.closeSync(fd);fs.renameSync(staged,t.previous.pinPath);const dir=fs.openSync(new URL(".","file://"+t.previous.pinPath),"r");fs.fsyncSync(dir);fs.closeSync(dir);}
+NODE
+		then echo "HARD FAILURE: exact worker pin rollback unavailable; holding" >&2; exit 70; fi
+		local worker_rollback_command
+		worker_rollback_command="$(mktemp)"
+		node - "$HANDOFF_DIR/intent.json" "$HANDOFF_DIR/runtime.json" "$worker_rollback_command" <<'NODE'
+const fs=require("node:fs"),t=JSON.parse(fs.readFileSync(process.argv[2])),r=JSON.parse(fs.readFileSync(process.argv[3]));fs.writeFileSync(process.argv[4],JSON.stringify(["prepared","worker_ready"].includes(t.phase)?{command:"worker-cancel",transactionId:t.manifest.transactionId}:{command:"worker-rollback",id:r.managedWorkers.retiring?.id}));
+NODE
+		if ! sudo node "$WORKER_TRANSACTION_MODULE" client "$HANDOFF_DIR" "$worker_rollback_command"; then rm -f "$worker_rollback_command"; echo "HARD FAILURE: original worker rollback unavailable; holding" >&2; exit 70; fi
+		rm -f "$worker_rollback_command"
+		sudo systemctl daemon-reload || exit 70
 		PIN_ROLLBACK_ARMED=0
 	fi
 	if [[ "$status" -ne 0 && "$PIN_ROLLBACK_ARMED" == "1" ]]; then
@@ -541,6 +557,12 @@ SOURCE_GUARD_POLICY="$BUILD_SOURCE_ROOT/scripts/hov-router-guard-policy.mjs"
 SOURCE_GUARD_TIMING="$BUILD_SOURCE_ROOT/scripts/hov-router-managed-timing.mjs"
 SOURCE_RUNNER="$BUILD_SOURCE_ROOT/scripts/run-hov-router.sh"
 SOURCE_TRANSACTION="$BUILD_SOURCE_ROOT/scripts/hov-router-deployment-transaction.mjs"
+GUARD_MODULES=(
+	hov-router-guard.mjs hov-router-guard-policy.mjs hov-router-managed-timing.mjs
+	hov-router-guard-admission.mjs hov-router-guard-config.mjs hov-router-guard-identity.mjs
+	hov-router-guard-lifecycle.mjs hov-router-guard-runtime.mjs hov-router-guard-owner.mjs
+	hov-router-guard-worker.mjs hov-router-deployment-transaction.mjs
+)
 
 echo "==> Building hov-router v${VERSION} (${SHORT}) from verified source snapshot…"
 # The same toolchain gate CI applies after setup-bun.
@@ -590,7 +612,9 @@ if [[ ! -f "$SOURCE_GUARD" || ! -f "$SOURCE_GUARD_POLICY" || ! -f "$SOURCE_RUNNE
 fi
 
 mkdir -p "$GUARDS_ROOT"
+GUARD_SET_EXISTED=0
 if [[ -d "$GUARD_DIR" ]]; then
+	GUARD_SET_EXISTED=1
 	if ! cmp -s "$SOURCE_GUARD" "$GUARD_SCRIPT" \
 		|| ! cmp -s "$SOURCE_GUARD_POLICY" "$GUARD_POLICY" \
 		|| ! cmp -s "$SOURCE_GUARD_TIMING" "$GUARD_TIMING"; then
@@ -604,12 +628,25 @@ else
 	cp "$SOURCE_GUARD" "$GUARD_STAGE_DIR/hov-router-guard.mjs"
 	cp "$SOURCE_GUARD_POLICY" "$GUARD_STAGE_DIR/hov-router-guard-policy.mjs"
 	cp "$SOURCE_GUARD_TIMING" "$GUARD_STAGE_DIR/hov-router-managed-timing.mjs"
+	for guard_module in "${GUARD_MODULES[@]}"; do
+		cp "$BUILD_SOURCE_ROOT/scripts/$guard_module" "$GUARD_STAGE_DIR/$guard_module"
+		chmod 0444 "$GUARD_STAGE_DIR/$guard_module"
+	done
 	chmod 0555 "$GUARD_STAGE_DIR/hov-router-guard.mjs"
 	chmod 0444 "$GUARD_STAGE_DIR/hov-router-guard-policy.mjs" "$GUARD_STAGE_DIR/hov-router-managed-timing.mjs"
 	mv "$GUARD_STAGE_DIR" "$GUARD_DIR"
 	GUARD_STAGE_DIR=""
 	echo "==> Installed immutable guard pair $GUARD_DIR"
 fi
+for guard_module in "${GUARD_MODULES[@]}"; do
+	if [[ -f "$GUARD_DIR/$guard_module" ]]; then
+		cmp -s "$BUILD_SOURCE_ROOT/scripts/$guard_module" "$GUARD_DIR/$guard_module" || { echo "ERROR: immutable guard dependency differs: $guard_module" >&2; exit 1; }
+	else
+		if ((GUARD_SET_EXISTED)); then echo "ERROR: immutable guard dependency missing: $guard_module" >&2; exit 1; fi
+		cp "$BUILD_SOURCE_ROOT/scripts/$guard_module" "$GUARD_DIR/$guard_module"
+		chmod 0444 "$GUARD_DIR/$guard_module"
+	fi
+done
 
 mkdir -p "$RUNNERS_ROOT"
 if [[ -d "$RUNNER_DIR" ]]; then
@@ -664,10 +701,25 @@ sudo cp --preserve=all "$PIN" "$PIN_BACKUP"
 # compare-and-swap installation below requires to remain current.
 SCHEMA_DIGEST="$(deploy_schema_digest "$BUILD_SOURCE_ROOT")"
 HANDOFF_STATUS=0
-HANDOFF_REASON="$(
-	backend_handoff_eligible sudo "$HANDOFF_DIR/runtime.json" "$RUNNER_SCRIPT" "$GUARD_SCRIPT" "$GUARD_POLICY" "$GUARD_TIMING" "$SOURCE_TRANSACTION" "$SCHEMA_DIGEST"
-)" || HANDOFF_STATUS=$?
-if ((HANDOFF_STATUS != 0)); then
+HANDOFF_REASON="$(sudo node "$SOURCE_TRANSACTION" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL")" || HANDOFF_STATUS=$?
+if ((HANDOFF_STATUS == 2)); then echo "HOLD: $HANDOFF_REASON; no process stop authorized" >&2; exit 70; fi
+if ((HANDOFF_STATUS == 4)); then echo "==> No runtime change: $HANDOFF_REASON"; exit 0; fi
+if ((HANDOFF_STATUS == 3)); then WORKER_DEPLOYMENT=1; fi
+if ((WORKER_DEPLOYMENT)); then
+	WORKER_PATH="$GUARD_DIR/hov-router-guard-worker.mjs"
+	WORKER_TRANSACTION_MODULE="$GUARD_DIR/hov-router-deployment-transaction.mjs"
+	WORKER_SOURCE_SHA="$HEAD_SHA"
+	readarray -t retained_paths < <(sudo node - "$HANDOFF_DIR/runtime.json" <<'NODE'
+const fs=require("node:fs"),r=JSON.parse(fs.readFileSync(process.argv[2])),p=fs.readFileSync(r.pinPath,"utf8");const get=k=>{const m=p.match(new RegExp("^Environment="+k+"=(.+)$","m"));if(!m)throw Error("missing pin field "+k);return m[1];};for(const x of [r.binary,r.backendSourceSha,get("GUARD_SCRIPT"),get("GUARD_SOURCE_ID"),p.match(/^ExecStart=(.+run-hov-router\.sh)$/m)[1]])console.log(x);
+NODE
+)
+	DEST_BIN="${retained_paths[0]}"; BACKEND_SOURCE_SHA="${retained_paths[1]}"
+	GUARD_SCRIPT="${retained_paths[2]}"; GUARD_SOURCE_ID="${retained_paths[3]}"; RUNNER_SCRIPT="${retained_paths[4]}"
+	GUARD_POLICY="$(dirname "$GUARD_SCRIPT")/hov-router-guard-policy.mjs"
+	GUARD_SHA256="$(sha256_file "$GUARD_SCRIPT")"; POLICY_SHA256="$(sha256_file "$GUARD_POLICY")"; RUNNER_SHA256="$(sha256_file "$RUNNER_SCRIPT")"
+	DEST_BIN_SHA256="$(sha256_file "$DEST_BIN")"
+	echo "==> Compatible worker transaction: retaining exact backend $BACKEND_SOURCE_SHA"
+elif ((HANDOFF_STATUS != 0)); then
 	echo "==> Full restart required: $HANDOFF_REASON"
 else
 	BACKEND_DEPLOYMENT=1
@@ -676,8 +728,11 @@ const h=JSON.parse(process.argv[2]);for(const v of [h.runtime.artifacts.runner.p
 NODE
 )
 	RUNNER_SCRIPT="${retained_paths[0]}"; GUARD_SCRIPT="${retained_paths[1]}"; GUARD_POLICY="${retained_paths[2]}"; GUARD_SOURCE_ID="${retained_paths[3]}"
+	WORKER_PATH="$(sudo node -e 'const r=JSON.parse(require("node:fs").readFileSync(process.argv[1]));process.stdout.write(r.managedWorkers.selected.bundle.path)' "$HANDOFF_DIR/runtime.json")"
+	WORKER_SOURCE_SHA="$(sudo node -e 'const r=JSON.parse(require("node:fs").readFileSync(process.argv[1]));process.stdout.write(r.managedWorkers.selected.sourceId)' "$HANDOFF_DIR/runtime.json")"
 	echo "==> Backend-only transaction: retaining existing ingress and runner artifacts."
 fi
+BACKEND_SOURCE_SHA="${BACKEND_SOURCE_SHA:-$HEAD_SHA}"
 PIN_RENDERED="$(mktemp)"
 render_systemd_pin \
 	"$PIN_BACKUP" \
@@ -688,8 +743,13 @@ render_systemd_pin \
 	"$GUARD_SOURCE_ID" \
 	"$GUARD_POLICY_ID" \
 	"$GUARD_POLICY" \
-	"$HEAD_SHA" \
+	"$BACKEND_SOURCE_SHA" \
 	"$SCHEMA_DIGEST"
+if ((WORKER_DEPLOYMENT || BACKEND_DEPLOYMENT)); then
+	node - "$PIN_RENDERED" "$WORKER_PATH" "$WORKER_SOURCE_SHA" <<'NODE'
+const fs=require("node:fs"),[p,worker,source]=process.argv.slice(2);let t=fs.readFileSync(p,"utf8");t=t.replace(/^Environment=HOV_ROUTER_WORKER_PATH=.*$/m,"Environment=HOV_ROUTER_WORKER_PATH="+worker).replace(/^Environment=HOV_ROUTER_WORKER_SOURCE_SHA=.*$/m,"Environment=HOV_ROUTER_WORKER_SOURCE_SHA="+source);fs.writeFileSync(p,t);
+NODE
+fi
 
 if ! CONFIGURED_DEPLOYMENT_TIMING="$(
 	validate_deployment_timing "$PIN_RENDERED"
@@ -712,7 +772,15 @@ if ((BACKEND_DEPLOYMENT)); then
 	request_backend_handoff "$HANDOFF_DIR" "$(dirname "$RUNNER_SCRIPT")/hov-router-deployment-transaction.mjs" "$DEST_BIN" "$HEAD_SHA" "$PIN_RENDERED" "$SCHEMA_DIGEST"
 	await_backend_handoff_phase "$HANDOFF_DIR" candidate_verified 800 || { echo "ERROR: candidate verification failed or timed out" >&2; exit 70; }
 fi
-if ((!BACKEND_DEPLOYMENT)); then
+if ((WORKER_DEPLOYMENT)); then
+	WORKER_COMMAND="$(mktemp)"
+	node --input-type=module - "$SOURCE_TRANSACTION" "$HANDOFF_DIR/runtime.json" "$WORKER_PATH" "$HEAD_SHA" "$PIN_RENDERED" "$WORKER_COMMAND" <<'NODE'
+import fs from "node:fs";import {pathToFileURL} from "node:url";import {randomUUID,randomBytes} from "node:crypto";const [modulePath,runtimePath,path,source,pin,out]=process.argv.slice(2),{workerArtifact,fileHash}=await import(pathToFileURL(modulePath)),r=JSON.parse(fs.readFileSync(runtimePath)),owner=r.managedWorkers.owner;fs.writeFileSync(out,JSON.stringify({command:"worker-prepare",manifest:{kind:"worker",transactionId:randomUUID(),candidateNonce:randomBytes(16).toString("hex"),previousPinHash:r.pinHash,candidatePinHash:fileHash(pin),worker:workerArtifact(path,source),owner:owner.process,binding:owner.binding,protocol:owner.protocol,configHash:owner.configHash}}));
+NODE
+	WORKER_PREPARED=1
+	sudo node "$SOURCE_TRANSACTION" client "$HANDOFF_DIR" "$WORKER_COMMAND"
+	rm -f "$WORKER_COMMAND"
+elif ((!BACKEND_DEPLOYMENT)); then
  sudo node --input-type=module - "$SOURCE_TRANSACTION" "$HANDOFF_DIR" "$DEST_BIN" "$HEAD_SHA" "$SCHEMA_DIGEST" "$(sha256_file "$PIN_RENDERED")" <<'NODE'
 const {pathToFileURL}=await import("node:url");const [modulePath,dir,binary,sourceSha,schemaDigest,pinHash]=process.argv.slice(2);const {prepareBootstrap,fileHash}=await import(pathToFileURL(modulePath));prepareBootstrap(dir,{binary,binaryHash:fileHash(binary),sourceSha,schemaDigest,pinHash});
 NODE
@@ -732,9 +800,9 @@ for expected_line in \
 	"Environment=HOV_ROUTER_DISTRIBUTION=v1:startupbros-managed-source" \
 	"Environment=HOV_ROUTER_PRODUCER=startupbros" \
 	"Environment=HOV_ROUTER_ARTIFACT_MODE=managed-source" \
-	"Environment=HOV_ROUTER_GIT_SHA=${HEAD_SHA}" \
+	"Environment=HOV_ROUTER_GIT_SHA=${BACKEND_SOURCE_SHA}" \
 	"Environment=HOV_ROUTER_GIT_REF=refs/heads/main" \
-	"Environment=HOV_ROUTER_SOURCE_SHA=${HEAD_SHA}" \
+	"Environment=HOV_ROUTER_SOURCE_SHA=${BACKEND_SOURCE_SHA}" \
 	"Environment=HOV_ROUTER_SOURCE_REF=refs/heads/main" \
 	"Environment=GUARD_SCRIPT=${GUARD_SCRIPT}" \
 	"Environment=GUARD_SOURCE_ID=${GUARD_SOURCE_ID}" \
@@ -793,7 +861,17 @@ CONFIGURED_BODY_ADMISSION_BUDGET_BYTES="$(deployment_timing_value "$EFFECTIVE_DE
 CONFIGURED_BODY_ADMISSION_QUEUE_LIMIT="$(deployment_timing_value "$EFFECTIVE_DEPLOYMENT_TIMING" body_admission_queue_limit)"
 CONFIGURED_STOP_TIMEOUT_MS="$(deployment_timing_value "$EFFECTIVE_DEPLOYMENT_TIMING" stop_timeout_ms)"
 
-if ((BACKEND_DEPLOYMENT)); then
+if ((WORKER_DEPLOYMENT)); then
+	sudo node --input-type=module - "$SOURCE_TRANSACTION" "$HANDOFF_DIR" <<'NODE'
+import fs from "node:fs";import {pathToFileURL} from "node:url";const [p,d]=process.argv.slice(2),{commitWorkerTransaction}=await import(pathToFileURL(p));const t=JSON.parse(fs.readFileSync(d+"/intent.json"));commitWorkerTransaction(d,t.manifest.transactionId);
+NODE
+	WORKER_COMMAND="$(mktemp)"
+	node - "$HANDOFF_DIR/intent.json" "$WORKER_COMMAND" <<'NODE'
+const fs=require("node:fs"),t=JSON.parse(fs.readFileSync(process.argv[2]));fs.writeFileSync(process.argv[3],JSON.stringify({command:"worker-select",id:t.worker.id}));
+NODE
+	sudo node "$SOURCE_TRANSACTION" client "$HANDOFF_DIR" "$WORKER_COMMAND"
+	rm -f "$WORKER_COMMAND"
+elif ((BACKEND_DEPLOYMENT)); then
 	commit_backend_handoff "$HANDOFF_DIR" "$(dirname "$RUNNER_SCRIPT")/hov-router-deployment-transaction.mjs"
 	await_backend_handoff_phase "$HANDOFF_DIR" attached 60 || { echo "ERROR: committed candidate did not attach" >&2; exit 70; }
 else
@@ -823,7 +901,7 @@ fi
 
 EXPECTED_IDENTITY_JSON="$(
 	node - \
-		"$SHORT" \
+		"${BACKEND_SOURCE_SHA:0:12}" \
 		"$GUARD_SOURCE_ID" \
 		"$GUARD_POLICY_ID" \
 		"$MAIN_PID" \
@@ -901,10 +979,23 @@ if ! validate_deploy_health \
 	exit 1
 fi
 EXPECTED_ACCEPTED_CAP="$(systemd_environment_text_value "$(sudo systemctl show hov-router.service --property=Environment --value)" GUARD_ACCEPTED_CAP_MS)"
-node - "$PROXY_HEALTH_JSON" "$GUARD_HEALTH_JSON" "$HEAD_SHA" "$GUARD_SOURCE_ID" "$SCHEMA_DIGEST" "$EXPECTED_ACCEPTED_CAP" "$(readlink -f "$(dirname "$GUARD_SCRIPT")/hov-router-managed-timing.mjs")" "$(sha256_file "$SOURCE_GUARD_TIMING")" "$(readlink -f "$(dirname "$RUNNER_SCRIPT")/hov-router-deployment-transaction.mjs")" "$(sha256_file "$SOURCE_TRANSACTION")" <<'NODE'
-const [proxyJson,guardJson,backendSource,ingressSource,schema,cap,timingPath,timingHash,transactionPath,transactionHash]=process.argv.slice(2);const proxy=JSON.parse(proxyJson),guard=JSON.parse(guardJson);const timing=guard.runtime.artifacts.timing,transaction=guard.runtime.artifacts.transaction;if(guard.sourceId!==ingressSource || guard.backendSourceSha!==backendSource || guard.acceptedCapMs!==Number(cap) || guard.timingContract!=="v1" || proxy.managedIngress?.schemaDigest!==schema || proxy.managedIngress?.timingContract!=="v1" || !Number.isSafeInteger(proxy.managedIngress?.generation) || timing?.path!==timingPath || timing?.sha256!==timingHash || transaction?.path!==transactionPath || transaction?.sha256!==transactionHash)process.exit(1);
+TIMING_RUNTIME_SCRIPT="${WORKER_PATH:-$GUARD_SCRIPT}"
+node - "$PROXY_HEALTH_JSON" "$GUARD_HEALTH_JSON" "$BACKEND_SOURCE_SHA" "$GUARD_SOURCE_ID" "$SCHEMA_DIGEST" "$EXPECTED_ACCEPTED_CAP" "$(readlink -f "$(dirname "$TIMING_RUNTIME_SCRIPT")/hov-router-managed-timing.mjs")" "$(sha256_file "$SOURCE_GUARD_TIMING")" "$(readlink -f "$(dirname "$RUNNER_SCRIPT")/hov-router-deployment-transaction.mjs")" "$(sha256_file "$SOURCE_TRANSACTION")" <<'NODE'
+const [proxyJson,guardJson,backendSource,ingressSource,schema,cap,timingPath,timingHash,transactionPath,transactionHash]=process.argv.slice(2);const proxy=JSON.parse(proxyJson),guard=JSON.parse(guardJson);const timing=guard.runtime.artifacts.timing,transaction=guard.runtime.artifacts.transaction;const checks={ingressSource:guard.sourceId===ingressSource,backendSource:guard.backendSourceSha===backendSource,acceptedCap:guard.acceptedCapMs===Number(cap),guardTiming:guard.timingContract==="v1",schema:proxy.managedIngress?.schemaDigest===schema,backendTiming:proxy.managedIngress?.timingContract==="v1",generation:Number.isSafeInteger(proxy.managedIngress?.generation),timingPath:timing?.path===timingPath,timingHash:timing?.sha256===timingHash,transactionPath:transaction?.path===transactionPath,transactionHash:transaction?.sha256===transactionHash};const failed=Object.keys(checks).filter(key=>!checks[key]);if(failed.length){console.error("deployment identity verification failed: "+failed.join(", "));process.exit(1);}
 NODE
 echo "==> Verified backend and ingress sources, timing/transaction artifacts, schema, process identity and effective guard limits."
+if ((WORKER_DEPLOYMENT)); then
+	WORKER_COMMAND="$(mktemp)"
+	node - "$HANDOFF_DIR/intent.json" "$WORKER_COMMAND" <<'NODE'
+const fs=require("node:fs"),t=JSON.parse(fs.readFileSync(process.argv[2]));fs.writeFileSync(process.argv[3],JSON.stringify({command:"worker-verify",id:t.worker.id}));
+NODE
+	sudo node "$SOURCE_TRANSACTION" client "$HANDOFF_DIR" "$WORKER_COMMAND"
+	node - "$HANDOFF_DIR/runtime.json" "$WORKER_COMMAND" <<'NODE'
+const fs=require("node:fs"),r=JSON.parse(fs.readFileSync(process.argv[2]));fs.writeFileSync(process.argv[3],JSON.stringify({command:"worker-release",id:r.managedWorkers.retiring.id}));
+NODE
+	sudo node "$SOURCE_TRANSACTION" client "$HANDOFF_DIR" "$WORKER_COMMAND"
+	rm -f "$WORKER_COMMAND"
+fi
 
 # ---------------------------------------------------------------------------
 # 8) Prune old artifacts. Conservative: never touch the binary we just
@@ -931,6 +1022,9 @@ for reference_pin in "${PIN_REFERENCE_FILES[@]:-}"; do
 	while IFS= read -r referenced_guard; do
 		[[ -n "$referenced_guard" ]] && PROTECTED_GUARD_DIRS+=("$(dirname "$referenced_guard")")
 	done < <(sed -n 's/^Environment=GUARD_SCRIPT=//p' "$reference_pin")
+	while IFS= read -r referenced_worker; do
+		[[ -n "$referenced_worker" ]] && PROTECTED_GUARD_DIRS+=("$(dirname "$referenced_worker")")
+	done < <(sed -n 's/^Environment=HOV_ROUTER_WORKER_PATH=//p' "$reference_pin")
 	while IFS= read -r referenced_runner; do
 		[[ -n "$referenced_runner" ]] && PROTECTED_RUNNER_DIRS+=("$(dirname "$referenced_runner")")
 	done < <(sed -n 's/^ExecStart=\([^[:space:]].*run-hov-router\.sh\)$/\1/p' "$reference_pin")
@@ -957,15 +1051,12 @@ mapfile -t OLD_GUARD_DIRS < <(
 for guard_dir in "${OLD_GUARD_DIRS[@]:-}"; do
 	[[ -n "$guard_dir" ]] || continue
 	if [[ "$guard_dir" != "$GUARDS_ROOT/"* ]] || ! {
-		artifact_module_set_matches "$guard_dir" hov-router-guard.mjs hov-router-guard-policy.mjs hov-router-managed-timing.mjs
+		artifact_module_set_matches "$guard_dir" "${GUARD_MODULES[@]}"
 	}; then
 		echo "    skipped non-standard guard directory $guard_dir" >&2
 		continue
 	fi
-	rm -f \
-		"$guard_dir/hov-router-guard.mjs" \
-		"$guard_dir/hov-router-guard-policy.mjs" \
-		"$guard_dir/hov-router-managed-timing.mjs"
+	for guard_module in "${GUARD_MODULES[@]}"; do rm -f "$guard_dir/$guard_module"; done
 	rmdir "$guard_dir"
 	echo "    removed $guard_dir"
 done

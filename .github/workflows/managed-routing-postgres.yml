@@ -40,11 +40,13 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build CLI generated modules
-        run: bun run build:cli
-
       - name: Build dashboard generated modules
         run: bun run build:dashboard
+
+      # Match the normal build order on a fresh checkout. The isolated real-Router
+      # suite rebuilds the CLI at HEAD and consumes these dashboard assets.
+      - name: Build CLI generated modules
+        run: bun run build:cli
 
       - name: Run focused managed-routing database tests
         run: >-
