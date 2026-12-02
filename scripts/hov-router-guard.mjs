@@ -2156,6 +2156,9 @@ export function createGuard(options = {}) {
 			acceptedAt,
 			timing,
 			deadlineAt,
+			workDeadlineAt:
+				acceptedAt + timing.effectiveCapMs - timing.cleanupReserveMs,
+			cleanupDeadlineAt: acceptedAt + timing.effectiveCapMs,
 			signal: combined.signal,
 			get abortCause() {
 				return abortOwner.cause;

@@ -3568,6 +3568,7 @@ describe("deploy --check report", () => {
 				`REPO_ROOT=${shellQuote(fixture.source)}`,
 				`HANDOFF_DIR=${shellQuote(fixture.handoffDir)}`,
 				`HEALTH_URL=${shellQuote(`file://${healthFile}`)}`,
+				`GUARD_HEALTH_URL=${shellQuote(`file://${healthFile}`)}`,
 				`LEGACY_UNIT_FILE=${shellQuote(host.legacyUnitFile ?? join(fixture.root, "absent", "ccflare-stack.service"))}`,
 				`PIN=${shellQuote(host.pin ?? join(fixture.root, "absent", "50-pinned-build.conf"))}`,
 				"report_deploy_plan",

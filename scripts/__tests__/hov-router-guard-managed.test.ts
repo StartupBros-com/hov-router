@@ -4,7 +4,8 @@ import net from "node:net";
 import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
+import { resolveNodeExecutable } from "./node-runtime";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createHash, createHmac } from "node:crypto";
@@ -19,6 +20,276 @@ import {
 } from "../hov-router-deployment-transaction.mjs";
 const createHashForTest = (value) =>
 	createHash("sha256").update(value).digest("hex");
+
+test("classifier fresh proof rejects identity mismatches and classification races", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "hov-classifier-races-"));
+	const guard = createManagedGuard({
+		env: { GUARD_UPSTREAM_PID: String(process.pid) },
+		listenPort: 0,
+		shutdownGraceMs: 100,
+		logger() {},
+	});
+	let server;
+	try {
+		const address = await guard.listen();
+		const health = await (
+			await fetch(`http://127.0.0.1:${address.port}/_guard/health`)
+		).json();
+		const pin = join(dir, "pin"),
+			runtimePath = join(dir, "runtime.json");
+		const proof = health.managedWorkers.owner.process;
+		let variant = "",
+			calls = 0,
+			runtime;
+		server = http.createServer((_req, res) => {
+			calls++;
+			const snapshot = structuredClone(health);
+			if (variant === "owner mismatch")
+				snapshot.managedWorkers.owner.sourceId = "stale";
+			if (variant === "backend mismatch")
+				snapshot.runtime.process.upstreamPid = 1;
+			if (variant === "missing selected")
+				snapshot.managedWorkers.selected = null;
+			if (calls === 2) {
+				if (variant === "worker race") snapshot.managedWorkers.selected.pid++;
+				if (variant === "runtime race")
+					writeFileSync(
+						runtimePath,
+						JSON.stringify({ ...runtime, schemaDigest: "c".repeat(64) }),
+					);
+				if (variant === "pin race") writeFileSync(pin, "changed");
+			}
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(snapshot));
+		});
+		await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+		for (variant of [
+			"control",
+			"owner mismatch",
+			"backend mismatch",
+			"missing selected",
+			"worker race",
+			"runtime race",
+			"pin race",
+		]) {
+			calls = 0;
+			writeFileSync(pin, "pin");
+			runtime = {
+				oldPid: proof.pid,
+				oldStartTime: proof.startTime,
+				pinPath: pin,
+				pinHash: fileHash(pin),
+				schemaDigest: "a".repeat(64),
+				managedWorkers: health.managedWorkers,
+			};
+			writeFileSync(runtimePath, JSON.stringify(runtime));
+			const child = spawn(
+				resolveNodeExecutable(),
+				[
+					join(import.meta.dir, "../hov-router-deployment-transaction.mjs"),
+					"classify",
+					runtimePath,
+					join(import.meta.dir, "../.."),
+					"a".repeat(40),
+					"b".repeat(64),
+					`http://127.0.0.1:${server.address().port}`,
+				],
+				{ stdio: ["ignore", "pipe", "pipe"] },
+			);
+			let stdout = "",
+				stderr = "";
+			child.stdout.on("data", (chunk) => {
+				stdout += chunk;
+			});
+			child.stderr.on("data", (chunk) => {
+				stderr += chunk;
+			});
+			const code = await new Promise((resolve) => child.once("exit", resolve));
+			const reason = variant.endsWith("race")
+				? "ingress ownership changed during classification"
+				: "fresh ingress ownership differs from runtime record";
+			expect({ variant, code, stderr, reason: stdout.trim() }).toEqual({
+				variant,
+				code: variant === "control" ? 1 : 2,
+				stderr:
+					variant === "control" ? "" : `backend transaction held: ${reason}\n`,
+				reason:
+					variant === "control"
+						? "schema digest changed"
+						: `deployment identity unavailable: ${reason}`,
+			});
+			expect(calls).toBe(
+				variant === "control" || variant.endsWith("race") ? 2 : 1,
+			);
+		}
+	} finally {
+		if (server) {
+			server.closeAllConnections();
+			await new Promise((resolve) => server.close(resolve));
+		}
+		await guard.shutdown("test");
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
+
+test("unprivileged classifier reads fresh health without private deployment credential", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "hov-classifier-health-"));
+	const guard = createManagedGuard({
+		env: { GUARD_UPSTREAM_PID: String(process.pid) },
+		listenPort: 0,
+		shutdownGraceMs: 100,
+		logger() {},
+	});
+	try {
+		const address = await guard.listen();
+		const healthUrl = `http://127.0.0.1:${address.port}/_guard/health`;
+		const health = await (await fetch(healthUrl)).json();
+		const pin = join(dir, "pin");
+		writeFileSync(pin, "pin");
+		const credential = join(dir, "deploy-credential");
+		writeFileSync(credential, "fixture-only", { mode: 0o000 });
+		expect(() => readFileSync(credential)).toThrow();
+		const runtimePath = join(dir, "runtime.json");
+		const proof = health.managedWorkers.owner.process;
+		writeFileSync(
+			runtimePath,
+			JSON.stringify({
+				oldPid: proof.pid,
+				oldStartTime: proof.startTime,
+				pinPath: pin,
+				pinHash: fileHash(pin),
+				schemaDigest: "a".repeat(64),
+				controlDir: dir,
+				managedWorkers: health.managedWorkers,
+			}),
+		);
+		const child = spawn(
+			resolveNodeExecutable(),
+			[
+				join(import.meta.dir, "../hov-router-deployment-transaction.mjs"),
+				"classify",
+				runtimePath,
+				join(import.meta.dir, "../.."),
+				"a".repeat(40),
+				"b".repeat(64),
+				healthUrl,
+			],
+			{ stdio: ["ignore", "pipe", "pipe"] },
+		);
+		let stdout = "",
+			stderr = "";
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		const code = await new Promise((resolve) => child.once("exit", resolve));
+		expect(stderr).toBe("");
+		expect(stdout.trim()).toBe("schema digest changed");
+		expect(code).toBe(1);
+	} finally {
+		await guard.shutdown("test");
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
+
+test("healthy managed and standalone streams outlive response-start eligibility", async () => {
+	const upstream = http.createServer((_req, res) => {
+		res.writeHead(200);
+		res.write("start\n");
+		const timer = setInterval(() => res.write("live\n"), 40);
+		res.once("close", () => clearInterval(timer));
+		setTimeout(() => res.end("done\n"), 1700).unref();
+	});
+	await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+	try {
+		for (const create of [createGuard, createManagedGuard]) {
+			const guard = create({
+				env: {},
+				listenPort: 0,
+				totalDeadlineMs: 200,
+				shutdownGraceMs: 100,
+				upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+				logger() {},
+			});
+			try {
+				const address = await guard.listen();
+				const base = `http://127.0.0.1:${address.port}`;
+				const responses = await Promise.all([
+					fetch(`${base}/one`),
+					fetch(`${base}/two`),
+				]);
+				const bodies = await Promise.all(
+					responses.map((response) => response.text()),
+				);
+				for (const body of bodies) expect(body).toEndWith("done\n");
+				if (create === createManagedGuard)
+					expect(guard.state.workers).toHaveLength(1);
+			} finally {
+				await guard.shutdown("test");
+			}
+		}
+	} finally {
+		upstream.closeAllConnections();
+		await new Promise((resolve) => upstream.close(resolve));
+	}
+}, 15000);
+
+test("worker executable resolves before applying isolated worker PATH", async () => {
+	const guard = createManagedGuard({
+		nodeBin: "node",
+		env: { PATH: "/nonexistent-hov-worker-path" },
+		listenPort: 0,
+		shutdownGraceMs: 100,
+		logger() {},
+	});
+	try {
+		const address = await guard.listen();
+		const response = await fetch(
+			`http://127.0.0.1:${address.port}/_guard/health`,
+		);
+		expect(response.status).toBe(200);
+		expect(guard.state.workers).toHaveLength(1);
+	} finally {
+		await guard.shutdown("test");
+	}
+}, 15000);
+
+test("accepted-work expiry settles real managed streams without replacing the worker", async () => {
+	const upstream = http.createServer((_req, res) => {
+		res.writeHead(200);
+		res.write("start");
+		const timer = setInterval(() => res.write("live"), 20);
+		res.once("close", () => clearInterval(timer));
+	});
+	await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+	const guard = createManagedGuard({
+		env: {},
+		listenPort: 0,
+		totalDeadlineMs: 100,
+		acceptedCapMs: 500,
+		shutdownGraceMs: 100,
+		upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+		logger() {},
+	});
+	try {
+		const address = await guard.listen();
+		const pid = guard.state.workers[0].pid;
+		const response = await fetch(`http://127.0.0.1:${address.port}/stream`);
+		await expect(response.text()).rejects.toThrow();
+		await Bun.sleep(1200);
+		expect(guard.state.workers[0].pid).toBe(pid);
+		const health = await (
+			await fetch(`http://127.0.0.1:${address.port}/_guard/health`)
+		).json();
+		expect(health.active).toBe(0);
+	} finally {
+		await guard.shutdown("test");
+		upstream.closeAllConnections();
+		await new Promise((resolve) => upstream.close(resolve));
+	}
+}, 15000);
 
 test("managed and standalone admission configuration preserve defaults, coercion and ceilings", async () => {
 	for (const input of [

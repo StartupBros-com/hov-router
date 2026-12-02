@@ -67,7 +67,12 @@ process.on("message", async (message, socket) => {
 			const metadata = (id) => {
 				const context = contexts.get(id);
 				if (!context) throw failure();
-				return { deadlineAt: context.deadlineAt, fair: context.fair };
+				return {
+					deadlineAt: context.deadlineAt,
+					workDeadlineAt: context.workDeadlineAt,
+					cleanupDeadlineAt: context.cleanupDeadlineAt,
+					fair: context.fair,
+				};
 			};
 			guard = createGuard({
 				...config.options,
@@ -143,6 +148,8 @@ process.on("message", async (message, socket) => {
 								{
 									id: context.id,
 									deadlineAt: context.deadlineAt,
+									workDeadlineAt: context.workDeadlineAt,
+									cleanupDeadlineAt: context.cleanupDeadlineAt,
 									fair: context.fair,
 									drainAdmissible: context.drainAdmissible,
 									generation: context.generation,

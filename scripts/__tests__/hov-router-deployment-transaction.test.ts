@@ -207,7 +207,58 @@ test("worker selection requires readiness, matching actual pin and durable trans
 				nonce: "5".repeat(32),
 			}),
 		).toThrow();
+		// A later full deployment changes the backend, after this completed
+		// worker transaction's entire process family has been reaped.
+		const completed = JSON.parse(readFileSync(path, "utf8"));
+		durableWrite(path, { ...completed, phase: "attached" });
+		const nextBinary = join(f.dir, "next-backend");
+		writeFileSync(nextBinary, "next-backend", { mode: 0o555 });
+		const receipt = {
+			binary: nextBinary,
+			binaryHash: fileHash(nextBinary),
+			sourceSha: "6".repeat(40),
+			schemaDigest: f.runtime.schemaDigest,
+			pinHash: fileHash(f.pin),
+		};
+		prepareBootstrap(f.dir, receipt);
+		const configured = { ...receipt, pinPath: f.pin };
+		expect(recoverTransaction(f.dir, () => false, configured)).toEqual({
+			action: "start_bootstrap",
+		});
+		expect(recoverTransaction(f.dir, () => true, configured).action).toBe(
+			"hold",
+		);
+		expect(
+			recoverTransaction(f.dir, (pid) => pid === process.pid, configured)
+				.action,
+		).toBe("hold");
+		expect(
+			recoverTransaction(
+				f.dir,
+				() => {
+					throw new Error("identity unavailable");
+				},
+				configured,
+			).action,
+		).toBe("hold");
+		expect(
+			recoverTransaction(f.dir, () => false, {
+				...configured,
+				sourceSha: "7".repeat(40),
+			}).action,
+		).toBe("hold");
+		durableWrite(path, { ...completed, phase: "worker_ready" });
+		expect(recoverTransaction(f.dir, () => false, configured).action).toBe(
+			"hold",
+		);
+		durableWrite(path, { ...completed, phase: "rolled_back" });
+		expect(recoverTransaction(f.dir, () => false, configured)).toEqual({
+			action: "start_bootstrap",
+		});
 		writeFileSync(f.pin, "external-pin");
+		expect(recoverTransaction(f.dir, () => false, configured).action).toBe(
+			"hold",
+		);
 		expect(() =>
 			verifyWorkerDecision(f.dir, manifest.transactionId, binding),
 		).toThrow();

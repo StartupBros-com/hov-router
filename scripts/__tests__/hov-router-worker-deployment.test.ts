@@ -20,6 +20,7 @@ import {
 	fileHash,
 	commitWorkerTransaction,
 	durableWrite,
+	prepareBootstrap,
 } from "../hov-router-deployment-transaction.mjs";
 import {
 	startRunner,
@@ -42,6 +43,7 @@ async function until(check) {
 }
 test.each([
 	"normal",
+	"full-bootstrap-after-worker",
 	"watchdog-prepared",
 	"owner-before-receipt",
 	"owner-after-receipt",
@@ -562,6 +564,34 @@ test.each([
 		}
 		await runner.stop();
 		expect(runner.recover().status).toBe(0);
+		if (mode === "full-bootstrap-after-worker") {
+			const oldRuntime = JSON.parse(readFileSync(runtimePath, "utf8"));
+			const nextBinary = join(root, "next-backend");
+			copyFileSync(oldRuntime.binary, nextBinary);
+			chmodSync(nextBinary, 0o555);
+			writeFileSync(pin, "full-bootstrap-pin");
+			prepareBootstrap(runner.handoff, {
+				binary: nextBinary,
+				binaryHash: fileHash(nextBinary),
+				sourceSha: "d".repeat(40),
+				schemaDigest: oldRuntime.schemaDigest,
+				pinHash: fileHash(pin),
+			});
+			runner = await startRunner(layout, {
+				...extra,
+				HOV_ROUTER_BIN: nextBinary,
+				HOV_ROUTER_SOURCE_SHA: "d".repeat(40),
+				HOV_ROUTER_GIT_SHA: "d".repeat(40),
+			});
+			await runner.waitForOutput("hov-router stack ready");
+			const fresh = await (
+				await fetch(`http://127.0.0.1:${runner.guardPort}/_guard/health`)
+			).json();
+			expect(fresh.runtime.process.upstreamPid).not.toBe(backend);
+			expect(fresh.managedWorkers.owner.pid).not.toBe(owner.process.pid);
+			expect(fresh.backendSourceSha).toBe("d".repeat(40));
+			return;
+		}
 		runner = await startRunner(layout, extra);
 		await runner.waitForOutput("hov-router stack ready");
 		const cold = await (

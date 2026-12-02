@@ -1,7 +1,13 @@
 import { fork } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import {
+	accessSync,
+	constants,
+	chmodSync,
+	lstatSync,
+	readFileSync,
+} from "node:fs";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createAdmissionOwner } from "./hov-router-guard-admission.mjs";
@@ -27,6 +33,7 @@ import {
 	recordWorkerPhase,
 	verifyRetainedWorkerPin,
 	ownerClosure,
+	workerBootstrapSupersedes,
 } from "./hov-router-deployment-transaction.mjs";
 
 // Stable owner imports no versioned request handlers. Worker artifacts may live
@@ -114,6 +121,8 @@ export function createManagedGuard(options = {}) {
 			return Boolean(
 				context &&
 					context.deadlineAt === message.deadlineAt &&
+					context.workDeadlineAt === message.workDeadlineAt &&
+					context.cleanupDeadlineAt === message.cleanupDeadlineAt &&
 					JSON.stringify(context.fair) === JSON.stringify(message.fair),
 			);
 		},
@@ -398,7 +407,11 @@ export function createManagedGuard(options = {}) {
 			if (!context) {
 				if (
 					contexts.size >= admission.capacity ||
-					!Number.isFinite(message.deadlineAt)
+					!Number.isFinite(message.deadlineAt) ||
+					!Number.isFinite(message.workDeadlineAt) ||
+					!Number.isFinite(message.cleanupDeadlineAt) ||
+					message.workDeadlineAt < message.deadlineAt ||
+					message.cleanupDeadlineAt < message.workDeadlineAt
 				)
 					throw failure("GUARD_QUEUE_FULL");
 				const controller = new AbortController();
@@ -418,6 +431,8 @@ export function createManagedGuard(options = {}) {
 					controller,
 					signal: controller.signal,
 					deadlineAt: message.deadlineAt,
+					workDeadlineAt: message.workDeadlineAt,
+					cleanupDeadlineAt: message.cleanupDeadlineAt,
 					drainAdmissible: message.drainAdmissible === true,
 					ensureBudget() {
 						if (controller.signal.aborted || Date.now() >= this.deadlineAt)
@@ -437,6 +452,8 @@ export function createManagedGuard(options = {}) {
 			}
 			if (
 				context.deadlineAt !== message.deadlineAt ||
+				context.workDeadlineAt !== message.workDeadlineAt ||
+				context.cleanupDeadlineAt !== message.cleanupDeadlineAt ||
 				JSON.stringify(context.fair) !== JSON.stringify(message.fair)
 			)
 				throw failure("GUARD_IPC_IDENTITY");
@@ -489,8 +506,30 @@ export function createManagedGuard(options = {}) {
 		if (artifact.closure) verifyWorkerClosure(artifact.closure);
 		if (artifact.sha256 && artifact.sha256 !== identity?.sha256)
 			throw failure("GUARD_WORKER_ARTIFACT");
+		// Resolve against the owner's environment before applying the deliberately
+		// isolated worker environment. In Node, reuse the actual running runtime.
+		const nodeCandidate =
+			options.nodeBin ||
+			process.env.NODE_BIN ||
+			(!process.versions.bun ? process.execPath : "node");
+		const resolvedNode = isAbsolute(nodeCandidate)
+			? nodeCandidate
+			: nodeCandidate.includes("/")
+				? resolve(nodeCandidate)
+				: (process.env.PATH || "")
+						.split(delimiter)
+						.map((dir) => resolve(dir, nodeCandidate))
+						.find((path) => {
+							try {
+								accessSync(path, constants.X_OK);
+								return true;
+							} catch {
+								return false;
+							}
+						});
+		if (!resolvedNode) throw failure("GUARD_WORKER_RUNTIME");
 		const child = fork(path, [], {
-			execPath: options.nodeBin || process.env.NODE_BIN || "node",
+			execPath: resolvedNode,
 			stdio: ["ignore", "ignore", "pipe", "ipc"],
 			env: { ...env, GUARD_CONTROL_SOCKET: "", GUARD_CONTROL_SECRET: "" },
 		});
@@ -870,7 +909,15 @@ export function createManagedGuard(options = {}) {
 			if (transactionDir) {
 				try {
 					const intent = readIntent(transactionDir);
-					if (intent.manifest.kind === "worker") {
+					if (
+						intent.manifest.kind === "worker" &&
+						!workerBootstrapSupersedes(transactionDir, {
+							binary: env.HOV_ROUTER_BIN,
+							sourceSha: env.HOV_ROUTER_SOURCE_SHA,
+							schemaDigest: env.HOV_ROUTER_SCHEMA_DIGEST,
+							pinPath: env.HOV_ROUTER_PIN_PATH,
+						})
+					) {
 						const hash = fileHash(intent.previous.pinPath);
 						if (
 							hash === intent.manifest.previousPinHash &&

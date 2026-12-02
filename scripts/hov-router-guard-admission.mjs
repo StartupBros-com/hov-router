@@ -225,6 +225,25 @@ export function createAdmissionOwner(options) {
 			fence(worker);
 			return;
 		}
+		const workDeadlineAt = msg.workDeadlineAt ?? msg.deadlineAt;
+		const cleanupDeadlineAt =
+			msg.cleanupDeadlineAt ??
+			workDeadlineAt + (options.settlementTimeoutMs ?? 1000);
+		if (
+			!Number.isFinite(workDeadlineAt) ||
+			!Number.isFinite(cleanupDeadlineAt) ||
+			workDeadlineAt < msg.deadlineAt ||
+			cleanupDeadlineAt < workDeadlineAt ||
+			(record.workDeadlineAt != null &&
+				record.workDeadlineAt !== workDeadlineAt) ||
+			(record.cleanupDeadlineAt != null &&
+				record.cleanupDeadlineAt !== cleanupDeadlineAt)
+		) {
+			fence(worker);
+			return;
+		}
+		record.workDeadlineAt = workDeadlineAt;
+		record.cleanupDeadlineAt = cleanupDeadlineAt;
 		record.deadlineAt = msg.deadlineAt;
 		record.seq = msg.seq;
 		record.resource = msg.resource;
@@ -241,15 +260,21 @@ export function createAdmissionOwner(options) {
 		clearTimeout(record.timer);
 		const expire = () => {
 			record.controller.abort(protocolError("GUARD_DEADLINE_EXCEEDED"));
-			record.settlementTimer = setTimeout(() => {
-				if (record.lease || record.status === "pending") fence(worker);
-			}, options.settlementTimeoutMs ?? 1000);
+			record.settlementTimer = setTimeout(
+				() => {
+					if (record.lease || record.status === "pending") fence(worker);
+				},
+				Math.min(
+					options.settlementTimeoutMs ?? 1000,
+					Math.max(0, cleanupDeadlineAt - now()),
+				),
+			);
 		};
-		if (msg.deadlineAt <= now()) expire();
+		if (workDeadlineAt <= now()) expire();
 		else
 			record.timer = setTimeout(
 				expire,
-				Math.min(2147483647, msg.deadlineAt - now()),
+				Math.min(2147483647, workDeadlineAt - now()),
 			);
 		let operation;
 		if (record.controller.signal.aborted)
@@ -511,6 +536,8 @@ export function createAdmissionClient({
 					bytes,
 					scope,
 					deadlineAt,
+					workDeadlineAt: metadata.workDeadlineAt,
+					cleanupDeadlineAt: metadata.cleanupDeadlineAt,
 					fair,
 				});
 			} catch (error) {

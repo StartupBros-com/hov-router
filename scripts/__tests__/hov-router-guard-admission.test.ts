@@ -503,3 +503,77 @@ test("real IPC cancellation crosses grants without refunding physical permits; p
 	}
 	expect(owner.recordCount).toBe(0);
 }, 15000);
+
+for (const variant of [
+	"work finite",
+	"cleanup finite",
+	"work order",
+	"cleanup order",
+	"work changed",
+	"cleanup changed",
+]) {
+	test(`real IPC deadline metadata fails closed: ${variant}`, async () => {
+		const owner = createAdmissionOwner(options);
+		const child = fork(
+			new URL("./fixtures/guard-admission-worker.mjs", import.meta.url),
+			["metadata", JSON.stringify(options)],
+			{
+				execPath: resolveNodeExecutable(),
+				stdio: ["ignore", "ignore", "pipe", "ipc"],
+			},
+		);
+		const worker = owner.attach(child, "metadata");
+		const events: any[] = [];
+		child.on("message", (message) => events.push(message));
+		child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+		const deadlineAt = Date.now() + 10000;
+		const message = {
+			channel: "hov-router-admission-v1",
+			generation: "metadata",
+			id: "1",
+			requestId: "logical",
+			seq: 1,
+			type: "acquire",
+			resource: "active",
+			bytes: 0,
+			deadlineAt,
+			workDeadlineAt: deadlineAt + 1000,
+			cleanupDeadlineAt: deadlineAt + 2000,
+			fair: { kind: "anonymous", value: "fixture" },
+			scope: "legacy",
+		};
+		const raw = (extra = {}) =>
+			child.send({ command: "raw", message: { ...message, ...extra } });
+		try {
+			await until(() => events.some((e) => e.event === "ready"));
+			if (variant.endsWith("changed")) {
+				raw();
+				await until(() => owner.scheduler.state.active === 1);
+				raw({ type: "release" });
+				await until(() => owner.scheduler.state.active === 0);
+				raw({
+					seq: 2,
+					...(variant === "work changed"
+						? { workDeadlineAt: deadlineAt + 1500 }
+						: { cleanupDeadlineAt: deadlineAt + 2500 }),
+				});
+			} else {
+				raw(
+					variant === "work finite"
+						? { workDeadlineAt: "invalid" }
+						: variant === "cleanup finite"
+							? { cleanupDeadlineAt: "invalid" }
+							: variant === "work order"
+								? { workDeadlineAt: deadlineAt - 1 }
+								: { cleanupDeadlineAt: deadlineAt + 999 },
+				);
+			}
+			await until(() => worker.fenced);
+			expect(owner.scheduler.state.active).toBe(0);
+		} finally {
+			const exited = new Promise((resolve) => child.once("exit", resolve));
+			child.kill("SIGKILL");
+			await exited;
+		}
+	});
+}

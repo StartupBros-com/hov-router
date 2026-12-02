@@ -157,14 +157,21 @@ restart_with_deploy_stop_grace() {
 		node -e '
 			let h = {};
 			try { h = JSON.parse(process.argv[1]); } catch {}
-			const pid = h?.runtime?.process?.guardPid;
-			const script = h?.runtime?.artifacts?.guard?.path;
+			const managed = h?.managedWorkers !== undefined;
+			const owner = h?.managedWorkers?.owner;
+			const pid = managed ? owner?.process?.pid : h?.runtime?.process?.guardPid;
+			const script = managed ? owner?.artifact?.path : h?.runtime?.artifacts?.guard?.path;
 			const port = h?.listenPort;
+			const start = owner?.process?.startTime;
 			console.log(Number.isSafeInteger(pid) ? pid : "");
 			console.log(typeof script === "string" ? script : "");
 			console.log(Number.isSafeInteger(port) ? port : "");
+			console.log(managed ? (typeof start === "string" && /^\d+$/.test(start) ? start : "invalid") : "");
 		' "$health"
 	)
+	if [[ -n "${guard_fields[3]-}" && "$(process_start_ticks "${guard_fields[0]-}" /proc 2>/dev/null)" != "${guard_fields[3]}" ]]; then
+		guard_fields[0]=""
+	fi
 	restart_with_stop_grace "${guard_fields[0]-}" "${guard_fields[1]-}" "${guard_fields[2]-}" "$DEPLOY_STOP_GRACE_MS" /proc "$@"
 }
 
@@ -200,7 +207,7 @@ report_deploy_plan() {
 		echo "restart: unknown: could not compute the target's schema digest"
 		return 0
 	fi
-	verdict="$(node "$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$schema")" || verdict_status=$?
+	verdict="$(node "$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$schema" "$GUARD_HEALTH_URL")" || verdict_status=$?
 	if [[ ! -f "$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" ]]; then verdict_status=2; verdict="deployment classifier unavailable"; fi
 	case "$verdict_status" in
 		0) echo "restart: backend-only (the running guard and runner stay up)" ;;
@@ -694,7 +701,7 @@ sudo cp --preserve=all "$PIN" "$PIN_BACKUP"
 # compare-and-swap installation below requires to remain current.
 SCHEMA_DIGEST="$(deploy_schema_digest "$BUILD_SOURCE_ROOT")"
 HANDOFF_STATUS=0
-HANDOFF_REASON="$(sudo node "$SOURCE_TRANSACTION" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST")" || HANDOFF_STATUS=$?
+HANDOFF_REASON="$(sudo node "$SOURCE_TRANSACTION" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL")" || HANDOFF_STATUS=$?
 if ((HANDOFF_STATUS == 2)); then echo "HOLD: $HANDOFF_REASON; no process stop authorized" >&2; exit 70; fi
 if ((HANDOFF_STATUS == 4)); then echo "==> No runtime change: $HANDOFF_REASON"; exit 0; fi
 if ((HANDOFF_STATUS == 3)); then WORKER_DEPLOYMENT=1; fi

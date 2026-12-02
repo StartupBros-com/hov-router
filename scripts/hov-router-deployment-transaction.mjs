@@ -545,9 +545,11 @@ export function classifyInstalledDeployment(
 	repo,
 	targetSha,
 	schemaDigest,
+	liveRuntime,
 ) {
 	try {
-		const runtime = JSON.parse(readFileSync(runtimePath, "utf8"));
+		const runtime =
+			liveRuntime ?? JSON.parse(readFileSync(runtimePath, "utf8"));
 		if (
 			fileHash(runtime.pinPath) !== runtime.pinHash ||
 			!processExists(runtime.oldPid, runtime.oldStartTime)
@@ -835,6 +837,47 @@ export function prepareBootstrap(dir, receipt) {
 		throw new Error("unfinished transaction cannot bootstrap");
 	durableWrite(join(dir, "bootstrap.json"), { version: 1, ...receipt });
 }
+export function workerBootstrapSupersedes(
+	dir,
+	configured,
+	exists = processExists,
+) {
+	const intent = readIntent(dir);
+	if (
+		intent.manifest.kind !== "worker" ||
+		!["attached", "rolled_back"].includes(intent.phase) ||
+		!configured ||
+		!existsSync(join(dir, "bootstrap.json"))
+	)
+		return false;
+	const receipt = JSON.parse(readFileSync(join(dir, "bootstrap.json"), "utf8"));
+	if (
+		fileHash(configured.pinPath) !== receipt.pinHash ||
+		!matchesStartup(
+			configured,
+			receipt.binary,
+			receipt.binaryHash,
+			receipt.sourceSha,
+			receipt.schemaDigest,
+		)
+	)
+		return false;
+	for (const proof of [
+		{ pid: intent.previous.oldPid, startTime: intent.previous.oldStartTime },
+		intent.previous.owner,
+		intent.previous.worker,
+		intent.worker,
+		retiringIdentity(intent.previous),
+	].filter(Boolean)) {
+		if (
+			!Number.isSafeInteger(proof.pid) ||
+			typeof proof.startTime !== "string" ||
+			exists(proof.pid, proof.startTime)
+		)
+			throw new Error("unreaped or ambiguous previous family");
+	}
+	return true;
+}
 /**
  * Record who owns the database: "spawning" before a backend is started,
  * "running" with its identity once it is. Returns how the record was written.
@@ -909,6 +952,8 @@ export function recoverTransaction(dir, exists = processExists, configured) {
 		const intentPath = join(dir, "intent.json");
 		const transaction = existsSync(intentPath) ? readIntent(dir) : null;
 		if (transaction?.manifest.kind === "worker") {
+			if (workerBootstrapSupersedes(dir, configured, exists))
+				return { action: "start_bootstrap" };
 			if (
 				exists(transaction.previous.oldPid, transaction.previous.oldStartTime)
 			)
@@ -1333,18 +1378,44 @@ if (
 	try {
 		if (command === "classify") {
 			const recorded = JSON.parse(readFileSync(dir, "utf8"));
-			if (recorded.managedWorkers) {
-				const refreshed = await client(dirname(dir), {
-					command: "worker-status",
+			let liveRuntime;
+			let healthIdentity;
+			const readHealthIdentity = async () => {
+				if (!args[3]) throw new Error("fresh ingress health proof unavailable");
+				const response = await fetch(args[3], {
+					signal: AbortSignal.timeout(5000),
 				});
-				if (!refreshed.ok) throw new Error("live ownership refresh refused");
+				if (!response.ok) throw new Error("ingress health unavailable");
+				const health = await response.json();
+				if (
+					!health.managedWorkers?.selected ||
+					!same(health.managedWorkers.owner, recorded.managedWorkers.owner) ||
+					health.runtime?.process?.upstreamPid !== recorded.oldPid ||
+					!processExists(recorded.oldPid, recorded.oldStartTime)
+				)
+					throw new Error(
+						"fresh ingress ownership differs from runtime record",
+					);
+				return health.managedWorkers;
+			};
+			if (recorded.managedWorkers) {
+				healthIdentity = await readHealthIdentity();
+				liveRuntime = { ...recorded, managedWorkers: healthIdentity };
 			}
 			const result = classifyInstalledDeployment(
 				dir,
 				args[0],
 				args[1],
 				args[2],
+				liveRuntime,
 			);
+			if (
+				healthIdentity &&
+				(!same(healthIdentity, await readHealthIdentity()) ||
+					!same(recorded, JSON.parse(readFileSync(dir, "utf8"))) ||
+					fileHash(recorded.pinPath) !== recorded.pinHash)
+			)
+				throw new Error("ingress ownership changed during classification");
 			console.log(result.reason);
 			process.exitCode = { backend: 0, full: 1, hold: 2, worker: 3, none: 4 }[
 				result.kind

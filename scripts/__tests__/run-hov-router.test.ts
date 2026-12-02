@@ -1465,6 +1465,35 @@ describe("run-hov-router supervisor lifecycle", () => {
 });
 
 describe("persistent guard memory replacement (real Node guard, mock upstream only)", () => {
+	const observeHealth = async (base: string, timeoutMs: number) =>
+		(
+			await fetch(`${base}/_guard/health`, {
+				signal: AbortSignal.timeout(timeoutMs),
+			})
+		).json();
+	test("worker recovery observation bounds a connected but stalled health body", async () => {
+		const server = (await import("node:http")).createServer((_req, res) => {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.write('{"status":');
+		});
+		await new Promise<void>((resolve) =>
+			server.listen(0, "127.0.0.1", resolve),
+		);
+		try {
+			const base = `http://127.0.0.1:${server.address().port}`;
+			const outcome = await Promise.race([
+				observeHealth(base, 80).then(
+					() => "resolved",
+					() => "aborted",
+				),
+				Bun.sleep(300).then(() => "stalled"),
+			]);
+			expect(outcome).toBe("aborted");
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
 	async function start(
 		extra: Record<string, string> = {},
 		guardStartupDelayMs = 0,
@@ -1547,25 +1576,81 @@ describe("persistent guard memory replacement (real Node guard, mock upstream on
 		});
 		let workerPid: number | undefined;
 		try {
-			const before = await (await fetch(`${base}/_guard/health`)).json();
+			const before = await observeHealth(base, 1000);
 			workerPid = before.managedWorkers.selected?.pid;
-			const live = await (await fetch(`${base}/_guard/health`)).json();
+			const live = await observeHealth(base, 1000);
+			expect(live.runtime.artifacts.guard.path).toBe(
+				join(repoRoot, "scripts/hov-router-guard.mjs"),
+			);
+			const deploySource = readFileSync(
+				join(repoRoot, "scripts/deploy-hov-router.sh"),
+				"utf8",
+			);
+			const stopStart = deploySource.indexOf(
+				"restart_with_deploy_stop_grace() {",
+			);
+			expect(stopStart).toBeGreaterThanOrEqual(0);
+			const stopWrapper = deploySource.slice(
+				stopStart,
+				deploySource.indexOf("\n}\n", stopStart) + 3,
+			);
+			for (const stale of [false, true]) {
+				const health = structuredClone(live);
+				if (stale) health.managedWorkers.owner.process.startTime = "0";
+				const identity = spawnSync(
+					"bash",
+					[
+						"-c",
+						[
+							'source "$1"',
+							'HEALTH_JSON="$2"; GUARD_HEALTH_URL=fixture; DEPLOY_STOP_GRACE_MS=0',
+							'curl() { printf "%s" "$HEALTH_JSON"; }',
+							stopWrapper,
+							// A no-op restart leaves the listener open, so this verifies the
+							// real process identity without stopping or signalling the owner.
+							"restart_with_deploy_stop_grace true",
+						].join("\n"),
+						"identity",
+						join(repoRoot, "scripts/deploy-hov-router-lib.sh"),
+						JSON.stringify(health),
+					],
+					{ encoding: "utf8", timeout: 5000 },
+				);
+				expect(identity.stderr).toBe("");
+				expect(identity.status).toBe(0);
+				expect(identity.stdout).toContain(
+					stale ? "No verified, listening guard" : "gets 0ms to drain",
+				);
+			}
 			workerPid = live.managedWorkers.selected.pid;
 			expect(workerPid).not.toBe(live.runtime.process.guardPid);
 			process.kill(workerPid, "SIGKILL");
 			let replacement;
+			let lastObservation: unknown;
 			const deadline = Date.now() + 5000;
 			while (Date.now() < deadline) {
 				try {
-					const health = await (await fetch(`${base}/_guard/health`)).json();
-					if (health.managedWorkers.selected?.pid !== workerPid) {
+					const health = await observeHealth(
+						base,
+						Math.max(1, Math.min(1000, deadline - Date.now())),
+					);
+					lastObservation = health;
+					if (
+						health.managedWorkers.selected?.pid &&
+						health.managedWorkers.selected.pid !== workerPid
+					) {
 						replacement = health;
 						break;
 					}
-				} catch {}
-				await Bun.sleep(20);
+				} catch (error) {
+					lastObservation = String(error);
+				}
+				await Bun.sleep(Math.max(0, Math.min(20, deadline - Date.now())));
 			}
-			expect(replacement).toBeDefined();
+			expect(
+				replacement,
+				`worker ${workerPid} recovery: ${JSON.stringify(lastObservation)}`,
+			).toBeDefined();
 			expect(replacement.runtime.process.guardPid).toBe(
 				live.runtime.process.guardPid,
 			);
@@ -1574,6 +1659,11 @@ describe("persistent guard memory replacement (real Node guard, mock upstream on
 			);
 			expect(generationCount(runner)).toBe(1);
 			workerPid = replacement.managedWorkers.selected.pid;
+			const response = await fetch(`${base}/api/settings`, {
+				signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+			});
+			expect(response.status).toBe(200);
+			expect(await response.json()).toEqual({ git_sha: "01234567" });
 		} finally {
 			await stopRunner(runner);
 		}

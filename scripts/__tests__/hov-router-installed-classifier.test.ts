@@ -208,11 +208,28 @@ test("installed classifier uses source-consistent artifacts and refreshes a rest
 				repo,
 				source,
 				runtime.schemaDigest,
+				`http://127.0.0.1:${runner.guardPort}/_guard/health`,
 			],
 			{ encoding: "utf8", timeout: 10000 },
 		);
 		expect({ status: result.status, stderr: result.stderr }).toEqual({
 			status: 4,
+			stderr: "",
+		});
+		// --check is read-only. The privileged status command still refreshes
+		// the durable record for the deployment listener's existing consumers.
+		expect(
+			JSON.parse(readFileSync(runtimePath, "utf8")).managedWorkers.selected.pid,
+		).toBe(selected);
+		const commandPath = join(root, "status.json");
+		writeFileSync(commandPath, JSON.stringify({ command: "worker-status" }));
+		const refreshed = spawnSync(
+			resolveNodeExecutable(),
+			[transactionModule, "client", runner.handoff, commandPath],
+			{ encoding: "utf8", timeout: 10000 },
+		);
+		expect({ status: refreshed.status, stderr: refreshed.stderr }).toEqual({
+			status: 0,
 			stderr: "",
 		});
 		expect(
