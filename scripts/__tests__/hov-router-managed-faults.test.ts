@@ -29,12 +29,12 @@ test("managed overlap enforces queue cap and session fairness across generations
 	try {
 		const address = await guard.listen(),
 			base = `http://127.0.0.1:${address.port}`;
-		const send = (id: string, session: string) => {
+		const send = (id: string, session: string, body: BodyInit = "{}") => {
 			const p = fetch(`${base}/v1/messages`, {
 				signal: controller.signal,
 				method: "POST",
 				headers: { "x-test-request": id, "x-claude-code-session-id": session },
-				body: "{}",
+				body,
 			});
 			responses.push(
 				p
@@ -45,14 +45,55 @@ test("managed overlap enforces queue cap and session fairness across generations
 			);
 			return p;
 		};
-		await send("held1", "same");
-		await send("held2", "same");
-		send("A-wait", "same");
-		await Bun.sleep(80);
+		const paused = (id: string, session: string) => {
+			let finish!: () => void;
+			send(
+				id,
+				session,
+				new ReadableStream({
+					start(stream) {
+						stream.enqueue(new TextEncoder().encode("{"));
+						finish = () => {
+							stream.enqueue(new TextEncoder().encode("}"));
+							stream.close();
+						};
+					},
+				}),
+			);
+			return finish;
+		};
+		// Observe initial admission reaching body reading with no physical work.
+		const finishA = paused("A-wait", "same");
+		await until(
+			() => guard.state.bodyReaders.active === 1 && guard.state.active === 0,
+		);
+		expect(arrivals).toEqual([]);
 		const b = await guard.prepareWorker();
 		expect(guard.selectWorker(b.id).ok).toBe(true);
-		send("B-wait", "other");
-		await Bun.sleep(80);
+		const finishB = paused("B-wait", "other");
+		await until(
+			() => guard.state.bodyReaders.active === 2 && guard.state.active === 0,
+		);
+		expect(arrivals).toEqual([]);
+		await send("held1", "same");
+		await send("held2", "same");
+		// Only physical reacquires can now queue: both initial passes finished.
+		const queued = async (count: number) => {
+			const deadline = Date.now() + 3000;
+			for (;;) {
+				const health = await (
+					await fetch(`${base}/_guard/health`, { signal: controller.signal })
+				).json();
+				if (health.queued === count && health.active === 2) return;
+				if (Date.now() > deadline)
+					throw new Error("managed fault condition timeout");
+				await Bun.sleep(10);
+			}
+		};
+		finishA();
+		await queued(1);
+		finishB();
+		await queued(2);
 		const rejected = await send("overflow", "third");
 		expect(rejected.status).toBe(503);
 		expect(arrivals).toEqual(["held1", "held2"]);
