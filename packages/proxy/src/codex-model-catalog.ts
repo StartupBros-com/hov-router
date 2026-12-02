@@ -4,6 +4,7 @@ import {
 	type CodexCatalogFamily,
 	type CodexIdentityRecordError,
 	emitCodexCatalogEvent,
+	newestCodexLineModel,
 	registerHeartbeat,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
@@ -14,7 +15,6 @@ import {
 	clearDerivedAccountModelDefaults,
 	extractChatGptAccountId,
 	hasDerivedProviderModelDefaults,
-	newestSupportedLineModel,
 	normalizeAutoModelCapabilities,
 	resolveCodexClientIdentity,
 	setCodexAccountModelContextMetadata,
@@ -718,7 +718,7 @@ export function getCodexCatalogLineTarget(
 ): string | null {
 	const own = getKnownCodexModels(accountId);
 	if (!own) return null;
-	return newestSupportedLineModel(
+	return newestCodexLineModel(
 		line,
 		own.models.map((model) => model.id),
 	);
