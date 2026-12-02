@@ -1102,7 +1102,7 @@ For support and updates, check the project repository and documentation.
 
 A deploy that changes the runner, guard, recovery policy, timing or transaction module, the schema or the systemd pin restarts the whole unit. `systemctl restart` stops the unit before it starts it, and the stopping guard closes its listener and then waits for its open streams. Every new connection is refused until the old guard has exited and the new one listens.
 
-Left alone, the guard waits up to `GUARD_SHUTDOWN_GRACE_MS` (600 s), so one long stream keeps the listener closed for 10 minutes. Claude Code retries a refused connection for about 9 minutes and then ends the turn: a 10-minute refusal on 2026-12-01 ended 7 turns. So `scripts/deploy-hov-router.sh` gives the running guard `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default, 0 to 3600) from the moment its port stops listening, and then sends SIGKILL to that one process:
+Left alone, the guard waits up to `GUARD_SHUTDOWN_GRACE_MS` (600 s), so one long stream keeps the listener closed for 10 minutes. Claude Code retries a refused connection for about 9 minutes and then ends the turn: a 10-minute refusal on 2026-12-01 ended 6 turns. So `scripts/deploy-hov-router.sh` gives the running guard `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default, 0 to 3600) from the moment its port stops listening, and then sends SIGKILL to that one process:
 - It reads the guard's PID, script and port from its health just before the restart, and signals only a process whose PID, start time and script still match. A guard it cannot verify, or whose port is not listening or cannot be checked, keeps the full grace.
 - The clock starts when the port stops listening, which is when refusals begin and only after the runner has asked the guard to stop, so even a grace of 0 never cuts a guard that is still serving.
 - It logs the number of connections still open on the port before the cut.
@@ -1120,7 +1120,7 @@ New connections are then refused for the grace plus that stop and startup. After
 
 300 s keeps the refusal, measured that way, about 4 minutes inside Claude Code's retry budget, leaving room for a slow start and for clients that retry for less time, while cutting no stream at most busy moments. Set `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS=600` for a deploy that should keep the full drain.
 
-Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the runner's memory recycles keep the full grace. Removing the refusal entirely needs the new guard to take over the old one's listening socket ([#1101](https://github.com/StartupBros-com/hov-router/issues/1101)).
+Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the runner's memory recycles keep the full grace. Measured on a scratch guard with default settings and one stream held open: its port refused connections from 0.5 s after SIGTERM for the whole 600 s, and then the guard cut the stream and exited. The backend's stop and the new stack's start come on top of that. A router run without the guard, as in [systemd.md](systemd.md), waits only `HOV_ROUTER_SHUTDOWN_DRAIN_MS` (60 s): in the same test it refused connections for 61 s and reset the held request. Removing the refusal entirely needs the new guard to take over the old one's listening socket ([#1101](https://github.com/StartupBros-com/hov-router/issues/1101)).
 
 ### Retained-ingress backend transactions
 
