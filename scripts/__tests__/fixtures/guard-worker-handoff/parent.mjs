@@ -14,7 +14,7 @@ const scenario = process.argv[2],
 	requests = [],
 	transfers = [],
 	metrics = {};
-const dir = await mkdtemp(join(tmpdir(), "u1-parent-"));
+const dir = await mkdtemp(join(tmpdir(), "transport-parent-"));
 let selected = 0,
 	seq = 0,
 	delay = 0,
@@ -46,6 +46,7 @@ async function worker(name) {
 		}
 	});
 	await until(() => w.ready);
+	if (process.connected) process.send({ type: "worker-ready", ...w.ready });
 	return w;
 }
 async function listener(origin, path) {
@@ -127,7 +128,10 @@ try {
 	assert.notEqual(workers[0].pid, workers[1].pid);
 	const tcp = await listener("public-tcp"),
 		uds = await listener("private-uds", join(dir, "ingress.sock"));
-	if (scenario === "bytes-origin-keepalive-pipeline") {
+	if (scenario === "parent-loss") {
+		// The harness kills this parent after receiving both private paths.
+		await new Promise(() => {});
+	} else if (scenario === "bytes-origin-keepalive-pipeline") {
 		for (const [address, origin] of [
 			[tcp, "public-tcp"],
 			[uds, "private-uds"],

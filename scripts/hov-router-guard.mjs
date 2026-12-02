@@ -39,6 +39,12 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+	createLocalAdmission,
+	deriveQueueKey,
+	ANONYMOUS_QUEUE_KEY,
+} from "./hov-router-guard-admission.mjs";
+
+import {
 	DEFAULT_GUARD_POLICY_ID,
 	evaluateGuardRetry,
 	recoveryHeaderStatus,
@@ -109,7 +115,8 @@ export const GUARD_FORWARDED_HOST_HEADER = "x-hov-router-forwarded-host";
 // requests.unified_ratelimit_headers. See #450.
 export const UNIFIED_OVERAGE_IN_USE_HEADER =
 	"anthropic-ratelimit-unified-overage-in-use";
-export const GUARD_CORRELATION_SECRET_ENV = "HOV_ROUTER_GUARD_CORRELATION_SECRET";
+export const GUARD_CORRELATION_SECRET_ENV =
+	"HOV_ROUTER_GUARD_CORRELATION_SECRET";
 
 const GUARD_CORRELATION_VERSION = "v1";
 const GUARD_CORRELATION_SIGNING_DOMAIN = "hov-router/guard-correlation/v1";
@@ -221,7 +228,9 @@ export function inspectRuntimeIdentity(options = {}) {
 			guard: fileIdentity(options.guardPath || GUARD_MODULE_PATH),
 			policy: fileIdentity(options.policyPath || POLICY_MODULE_PATH),
 			timing: fileIdentity(
-				fileURLToPath(new URL("./hov-router-managed-timing.mjs", import.meta.url)),
+				fileURLToPath(
+					new URL("./hov-router-managed-timing.mjs", import.meta.url),
+				),
 			),
 			transaction: (() => {
 				const runner = parentRunnerIdentity(runnerPid, procRoot);
@@ -429,8 +438,7 @@ function allowedLogin(req, config) {
 		login?.length !== 1 ||
 		!config.users.has(login[0]) ||
 		(site &&
-			(site.length !== 1 ||
-				!["same-origin", "none"].includes(site[0]))) ||
+			(site.length !== 1 || !["same-origin", "none"].includes(site[0]))) ||
 		(h.origin && (h.origin.length !== 1 || h.origin[0] !== config.origin)) ||
 		(!["GET", "HEAD"].includes(req.method) && !h.origin)
 	)
@@ -753,71 +761,12 @@ async function readBody(
 // are salted per process and never carry the raw header value. The header is
 // client-supplied: this shares capacity between well-behaved sessions and is
 // not an abuse control.
-export const GUARD_QUEUE_SESSION_HEADER = "x-claude-code-session-id";
-export const ANONYMOUS_QUEUE_KEY = "anonymous";
-const QUEUE_KEY_VALUE_LIMIT = 1_024;
-
-function singleHeaderValue(value) {
-	return typeof value === "string"
-		? value.trim().slice(0, QUEUE_KEY_VALUE_LIMIT)
-		: "";
-}
-
-export function deriveQueueKey(headers, salt) {
-	const session = singleHeaderValue(headers?.[GUARD_QUEUE_SESSION_HEADER]);
-	const credential =
-		singleHeaderValue(headers?.["x-api-key"]) ||
-		singleHeaderValue(headers?.authorization);
-	const [kind, value] = session
-		? ["session", session]
-		: credential
-			? ["credential", credential]
-			: [null, ""];
-	if (!kind) return ANONYMOUS_QUEUE_KEY;
-	const digest = createHmac("sha256", salt)
-		.update(kind)
-		.update("\0")
-		.update(value)
-		.digest("base64url")
-		.slice(0, 16);
-	return `${kind}:${digest}`;
-}
-
-// Index of the eligible waiter whose key holds the fewest units, or -1.
-export function pickFairWaiter(waiters, heldByKey, eligible = () => true) {
-	let best = -1;
-	let bestHeld = Number.POSITIVE_INFINITY;
-	for (let index = 0; index < waiters.length; index += 1) {
-		const entry = waiters[index];
-		if (!entry || entry.settled || !eligible(entry)) continue;
-		const held = heldByKey.get(entry.key) ?? 0;
-		if (held < bestHeld) {
-			best = index;
-			bestHeld = held;
-			if (held === 0) break;
-		}
-	}
-	return best;
-}
-
-function holdKey(heldByKey, key) {
-	const before = heldByKey.get(key) ?? 0;
-	heldByKey.set(key, before + 1);
-	return before;
-}
-
-function releaseKey(heldByKey, key) {
-	const held = heldByKey.get(key) ?? 0;
-	if (held <= 1) heldByKey.delete(key);
-	else heldByKey.set(key, held - 1);
-}
-
-function dropSettled(waiters) {
-	for (let index = waiters.length - 1; index >= 0; index -= 1) {
-		if (!waiters[index] || waiters[index].settled) waiters.splice(index, 1);
-	}
-}
-
+export {
+	GUARD_QUEUE_SESSION_HEADER,
+	ANONYMOUS_QUEUE_KEY,
+	deriveQueueKey,
+	pickFairWaiter,
+} from "./hov-router-guard-admission.mjs";
 function isLimitedPath(req) {
 	const url = req.url || "";
 	return (
@@ -834,7 +783,9 @@ function isLimitedPath(req) {
 export function isDrainAdmissibleRead(req) {
 	if (!["GET", "HEAD"].includes(req.method || "GET")) return false;
 	const path = (req.url || "").split("?", 1)[0];
-	return path !== "/v1" && !path.startsWith("/v1/") && !path.endsWith("/stream");
+	return (
+		path !== "/v1" && !path.startsWith("/v1/") && !path.endsWith("/stream")
+	);
 }
 
 function requiresAnthropicMessageStop(req) {
@@ -2013,13 +1964,6 @@ export function createGuard(options = {}) {
 		success: 0,
 		finalError: 0,
 	};
-	let active = 0;
-	let bodyReadersActive = 0;
-	let peakBodyReaders = 0;
-	let reservedBodyReaderBytes = 0;
-	let peakReservedBodyReaderBytes = 0;
-	let activeRecoveryWaits = 0;
-	let peakRecoveryWaits = 0;
 	let draining = false;
 	const controlSocketPath =
 		options.controlSocketPath ?? env.GUARD_CONTROL_SOCKET;
@@ -2168,9 +2112,15 @@ export function createGuard(options = {}) {
 	function retireGeneration(requestedGeneration) {
 		if (lifecycleEnabled && retiring?.generation === requestedGeneration)
 			return retiring.promise;
-		if (lifecycleEnabled && lastRetireOutcome?.generation === requestedGeneration)
+		if (
+			lifecycleEnabled &&
+			lastRetireOutcome?.generation === requestedGeneration
+		)
 			return Promise.resolve({ ok: true, ...lastRetireOutcome });
-		return Promise.resolve({ ok: false, reason: "invalid_generation_or_state" });
+		return Promise.resolve({
+			ok: false,
+			reason: "invalid_generation_or_state",
+		});
 	}
 	function beginRecycle(requestedGeneration) {
 		if (
@@ -2559,35 +2509,56 @@ export function createGuard(options = {}) {
 									: command.command === "retire"
 										? await retireGeneration(command.generation)
 										: command.command === "verify"
-									? await verifyReplacement(command)
-											.then((identity) => ({ ok: true, identity }))
-											.catch(() => ({
-												ok: false,
-												reason: "verification_failed",
-											}))
-									: command.command === "attach"
-										? await attachReplacement(command)
-										: { ok: false, reason: "unknown_command" };
+											? await verifyReplacement(command)
+													.then((identity) => ({ ok: true, identity }))
+													.catch(() => ({
+														ok: false,
+														reason: "verification_failed",
+													}))
+											: command.command === "attach"
+												? await attachReplacement(command)
+												: { ok: false, reason: "unknown_command" };
 					socket.end(JSON.stringify(result));
 				});
 			})
 		: null;
-	const queue = [];
-	const bodyReaderQueue = [];
 	const queueKeySalt = randomBytes(32);
-	const activeByKey = new Map();
-	const bodyReadersByKey = new Map();
-	const queueKeyFor = (id) =>
-		contexts.get(id)?.queueKey ?? ANONYMOUS_QUEUE_KEY;
+	const admission = createLocalAdmission({
+		maxActive,
+		maxQueue,
+		maxBodyReaders,
+		maxBufferedRequestBodyBytes,
+		maxRecoveryWaits,
+		now,
+		counters,
+		queueKeyFor: (id) => contexts.get(id)?.queueKey ?? ANONYMOUS_QUEUE_KEY,
+		eligibleActive: (id) =>
+			lifecycle === "serving" ||
+			(lifecycle === "shutdown" && shutdownAllowsAdmission) ||
+			contexts.get(id)?.generation === generation,
+		eligibleBody: (id) => admitsWithoutGeneration(contexts.get(id)),
+	});
+	const {
+		acquire,
+		acquireBodyReader,
+		tryAcquireRecoveryWait,
+		recordTrustedRecovery,
+		drainQueue,
+		drainBodyReaderQueue,
+		queue,
+		bodyReaderQueue,
+		activeByKey,
+		bodyReadersByKey,
+	} = admission;
 
 	function log(event, data = {}) {
 		logger(
 			JSON.stringify({
 				ts: new Date(now()).toISOString(),
 				event,
-				active,
+				active: admission.state.active,
 				queue: queue.length,
-				recoveryWaits: activeRecoveryWaits,
+				recoveryWaits: admission.state.activeRecoveryWaits,
 				sourceId,
 				policyId,
 				...data,
@@ -2623,245 +2594,6 @@ export function createGuard(options = {}) {
 		drainRequest(req, timeoutMs, (details) =>
 			onRequestDrainTimeout(context, res, cleanupPhase, details),
 		);
-	}
-
-	function grantLease(queuedMs, queueKey) {
-		active += 1;
-		const queueKeyHeld = holdKey(activeByKey, queueKey);
-		let released = false;
-		return {
-			queuedMs,
-			queueKey,
-			queueKeyHeld,
-			release() {
-				if (released) return;
-				released = true;
-				active = Math.max(0, active - 1);
-				releaseKey(activeByKey, queueKey);
-				drainQueue();
-			},
-		};
-	}
-
-	function drainQueue() {
-		while (active < maxActive && queue.length > 0) {
-			dropSettled(queue);
-			const index = pickFairWaiter(
-				queue,
-				activeByKey,
-				(entry) =>
-					lifecycle === "serving" ||
-					(lifecycle === "shutdown" && shutdownAllowsAdmission) ||
-					contexts.get(entry.id)?.generation === generation,
-			);
-			if (index < 0) return;
-			const [next] = queue.splice(index, 1);
-			next.settled = true;
-			next.signal?.removeEventListener("abort", next.abort);
-			next.resolve(grantLease(now() - next.enqueuedAt, next.key));
-		}
-	}
-
-	function grantBodyReaderLease(queuedMs, reservationBytes, queueKey) {
-		bodyReadersActive += 1;
-		holdKey(bodyReadersByKey, queueKey);
-		reservedBodyReaderBytes += reservationBytes;
-		peakBodyReaders = Math.max(peakBodyReaders, bodyReadersActive);
-		peakReservedBodyReaderBytes = Math.max(
-			peakReservedBodyReaderBytes,
-			reservedBodyReaderBytes,
-		);
-		let released = false;
-		return {
-			queuedMs,
-			release() {
-				if (released) return;
-				released = true;
-				bodyReadersActive = Math.max(0, bodyReadersActive - 1);
-				releaseKey(bodyReadersByKey, queueKey);
-				reservedBodyReaderBytes = Math.max(
-					0,
-					reservedBodyReaderBytes - reservationBytes,
-				);
-				drainBodyReaderQueue();
-			},
-		};
-	}
-
-	function canAcquireBodyReader(reservationBytes, id) {
-		return (
-			admitsWithoutGeneration(contexts.get(id)) &&
-			bodyReadersActive < maxBodyReaders &&
-			reservationBytes <= maxBufferedRequestBodyBytes - reservedBodyReaderBytes
-		);
-	}
-
-	function drainBodyReaderQueue() {
-		while (bodyReaderQueue.length > 0) {
-			dropSettled(bodyReaderQueue);
-			// The fair-share pick is the head of the line: if it does not fit the
-			// byte budget, later and smaller bodies still wait behind it.
-			const index = pickFairWaiter(bodyReaderQueue, bodyReadersByKey);
-			if (index < 0) return;
-			const next = bodyReaderQueue[index];
-			if (!canAcquireBodyReader(next.reservationBytes, next.id)) {
-				if (bodyReadersActive < maxBodyReaders) {
-					counters.bodyReaderBudgetBlocked += 1;
-				}
-				return;
-			}
-			bodyReaderQueue.splice(index, 1);
-			next.settled = true;
-			next.signal?.removeEventListener("abort", next.abort);
-			next.resolve(
-				grantBodyReaderLease(
-					now() - next.enqueuedAt,
-					next.reservationBytes,
-					next.key,
-				),
-			);
-		}
-	}
-
-	function acquireBodyReader(id, signal, reservationBytes) {
-		if (signal?.aborted) return Promise.reject(signal.reason || abortError());
-		if (
-			bodyReaderQueue.length === 0 &&
-			canAcquireBodyReader(reservationBytes, id)
-		) {
-			return Promise.resolve(
-				grantBodyReaderLease(0, reservationBytes, queueKeyFor(id)),
-			);
-		}
-		if (bodyReaderQueue.length >= maxQueue) {
-			counters.bodyReaderQueueFull += 1;
-			const error = new Error("guard body-reader queue full");
-			error.code = "GUARD_BODY_READER_QUEUE_FULL";
-			return Promise.reject(error);
-		}
-		const enqueuedAt = now();
-		counters.bodyReaderQueued += 1;
-		return new Promise((resolve, reject) => {
-			const entry = {
-				id,
-				key: queueKeyFor(id),
-				enqueuedAt,
-				reservationBytes,
-				resolve,
-				reject,
-				signal,
-				abort: null,
-				settled: false,
-			};
-			const abort = () => {
-				if (entry.settled) return;
-				entry.settled = true;
-				const index = bodyReaderQueue.indexOf(entry);
-				if (index !== -1) bodyReaderQueue.splice(index, 1);
-				counters.bodyReaderQueueAborted += 1;
-				drainBodyReaderQueue();
-				reject(signal?.reason || abortError());
-			};
-			entry.abort = abort;
-			if (signal) {
-				if (signal.aborted) {
-					abort();
-					return;
-				}
-				signal.addEventListener("abort", abort, { once: true });
-			}
-			bodyReaderQueue.push(entry);
-			drainBodyReaderQueue();
-		});
-	}
-
-	function acquire(id, signal) {
-		if (signal?.aborted) {
-			return Promise.reject(signal.reason || abortError());
-		}
-		// Do not let a newly arriving retry jump ahead of an existing waiter.
-		if (
-			active < maxActive &&
-			queue.length === 0 &&
-			(lifecycle === "serving" ||
-				(lifecycle === "shutdown" && shutdownAllowsAdmission) ||
-				contexts.get(id)?.generation === generation)
-		) {
-			return Promise.resolve(grantLease(0, queueKeyFor(id)));
-		}
-		if (queue.length >= maxQueue) {
-			counters.queueFull += 1;
-			const error = new Error("guard queue full");
-			error.code = "GUARD_QUEUE_FULL";
-			return Promise.reject(error);
-		}
-
-		counters.queued += 1;
-		const enqueuedAt = now();
-		return new Promise((resolve, reject) => {
-			const entry = {
-				id,
-				key: queueKeyFor(id),
-				enqueuedAt,
-				resolve,
-				reject,
-				signal,
-				abort: null,
-				settled: false,
-			};
-			const abort = () => {
-				if (entry.settled) return;
-				entry.settled = true;
-				const index = queue.indexOf(entry);
-				if (index !== -1) queue.splice(index, 1);
-				reject(signal?.reason || abortError());
-			};
-			entry.abort = abort;
-			if (signal) {
-				if (signal.aborted) {
-					abort();
-					return;
-				}
-				signal.addEventListener("abort", abort, { once: true });
-			}
-			queue.push(entry);
-		});
-	}
-
-	// "legacy" must stay reserved for markers emitted before scoped metadata
-	// existed: it is the signal for whether the pre-scope compatibility path is
-	// still in use. Folding a known scope into it would both hide route-circuit
-	// pressure and make legacy look live forever.
-	function recoveryScopeKey(scope) {
-		return scope === "pool" || scope === "model" || scope === "route"
-			? scope
-			: "legacy";
-	}
-
-	function recordTrustedRecovery(scope) {
-		counters.recoveryByScope[recoveryScopeKey(scope)] += 1;
-	}
-
-	function tryAcquireRecoveryWait(scope) {
-		const key = recoveryScopeKey(scope);
-		if (activeRecoveryWaits >= maxRecoveryWaits) {
-			counters.recoveryWaitCapacityFull += 1;
-			counters.recoveryWaitRejectedByScope[key] += 1;
-			return null;
-		}
-		activeRecoveryWaits += 1;
-		peakRecoveryWaits = Math.max(peakRecoveryWaits, activeRecoveryWaits);
-		counters.recoveryWaitAdmitted += 1;
-		counters.recoveryWaitAdmittedByScope[key] += 1;
-		let released = false;
-		return {
-			release() {
-				if (released) return;
-				released = true;
-				activeRecoveryWaits = Math.max(0, activeRecoveryWaits - 1);
-				counters.recoveryWaitReleased += 1;
-			},
-		};
 	}
 
 	function sleep(ms, signal) {
@@ -3153,7 +2885,10 @@ export function createGuard(options = {}) {
 		if (!context.claimAbortHandling()) return true;
 		// The queue key lets abandonment and deadline outcomes be grouped per
 		// client, as the countermetric for fair share (#1095).
-		const ownerFields = { ...context.abortFields(), queueKey: context.queueKey };
+		const ownerFields = {
+			...context.abortFields(),
+			queueKey: context.queueKey,
+		};
 		if (context.abortCause === "maintenance") {
 			log("guard_recycle_request_terminated", {
 				id: context.id,
@@ -3411,7 +3146,11 @@ export function createGuard(options = {}) {
 						return;
 					}
 					attempt += 1;
-					responseTelemetry = createRawResponseTelemetry(now(), now, context.acceptedAt);
+					responseTelemetry = createRawResponseTelemetry(
+						now(),
+						now,
+						context.acceptedAt,
+					);
 					upstreamResponse = withRawResponseTelemetry(
 						await fetchUpstream(
 							req,
@@ -3652,7 +3391,9 @@ export function createGuard(options = {}) {
 						sendAttemptsExhausted(res, context, attempt);
 						return;
 					}
-					const waitLease = tryAcquireRecoveryWait(recoveryScope);
+					// Local admission remains synchronous; the managed adapter can use
+					// the same boundary without leaving a recovery acquisition unobserved.
+					const waitLease = await tryAcquireRecoveryWait(recoveryScope);
 					if (waitLease === null) {
 						await forwardRecoveryWithoutRetry(
 							res,
@@ -3693,7 +3434,6 @@ export function createGuard(options = {}) {
 					lease = null;
 					continue;
 				}
-
 
 				// Header denies recovery or is absent: the retry decision needs no
 				// body at all, so stream the response straight through rather
@@ -3761,7 +3501,11 @@ export function createGuard(options = {}) {
 		let responseTelemetry = null;
 		try {
 			context.ensureBudget();
-			responseTelemetry = createRawResponseTelemetry(now(), now, context.acceptedAt);
+			responseTelemetry = createRawResponseTelemetry(
+				now(),
+				now,
+				context.acceptedAt,
+			);
 			const upstreamResponse = withRawResponseTelemetry(
 				await fetchUpstream(
 					req,
@@ -3912,22 +3656,22 @@ export function createGuard(options = {}) {
 								maxRecoveryWaits,
 							},
 						},
-						active,
+						active: admission.state.active,
 						queued: queue.length,
 						bodyReaders: {
 							configured: maxBodyReaders,
 							queueLimit: maxQueue,
 							reservationLimitBytes: maxBufferedRequestBodyBytes,
-							reservedBytes: reservedBodyReaderBytes,
-							reservedBytesPeak: peakReservedBodyReaderBytes,
-							current: bodyReadersActive,
+							reservedBytes: admission.state.reservedBodyReaderBytes,
+							reservedBytesPeak: admission.state.peakReservedBodyReaderBytes,
+							current: admission.state.bodyReadersActive,
 							queued: bodyReaderQueue.length,
-							peak: peakBodyReaders,
+							peak: admission.state.peakBodyReaders,
 						},
 						recoveryWaits: {
 							configured: maxRecoveryWaits,
-							current: activeRecoveryWaits,
-							peak: peakRecoveryWaits,
+							current: admission.state.activeRecoveryWaits,
+							peak: admission.state.peakRecoveryWaits,
 						},
 						counters,
 					}),
@@ -4297,7 +4041,7 @@ export function createGuard(options = {}) {
 				return draining;
 			},
 			get active() {
-				return active;
+				return admission.state.active;
 			},
 			get queued() {
 				return queue.length;
@@ -4315,18 +4059,18 @@ export function createGuard(options = {}) {
 					configured: maxBodyReaders,
 					queueLimit: maxQueue,
 					reservationLimitBytes: maxBufferedRequestBodyBytes,
-					reservedBytes: reservedBodyReaderBytes,
-					reservedBytesPeak: peakReservedBodyReaderBytes,
-					active: bodyReadersActive,
+					reservedBytes: admission.state.reservedBodyReaderBytes,
+					reservedBytesPeak: admission.state.peakReservedBodyReaderBytes,
+					active: admission.state.bodyReadersActive,
 					queued: bodyReaderQueue.length,
-					peak: peakBodyReaders,
+					peak: admission.state.peakBodyReaders,
 				};
 			},
 			get recoveryWaits() {
 				return {
 					configured: maxRecoveryWaits,
-					current: activeRecoveryWaits,
-					peak: peakRecoveryWaits,
+					current: admission.state.activeRecoveryWaits,
+					peak: admission.state.peakRecoveryWaits,
 				};
 			},
 		},

@@ -57,16 +57,20 @@ const server = http.createServer(
 server.keepAliveTimeout = 5000;
 // A real private listener activates Node's parser-expiry checker. It is not an
 // alternate ingress: every non-injected connection is destroyed before parsing.
-const dir = await mkdtemp(join(tmpdir(), "u1-worker-"));
+const dir = await mkdtemp(join(tmpdir(), "transport-worker-"));
 server.prependListener("connection", (socket) => {
 	if (!sockets.has(socket)) socket.destroy();
 });
-if (!process.env.U1_NO_EXPIRY_LISTENER)
+if (!process.env.TRANSPORT_NO_EXPIRY_LISTENER)
 	await new Promise((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(join(dir, "expiry.sock"), resolve);
 	});
-async function stop() {
+let stopping;
+function stop() {
+	return (stopping ??= cleanup());
+}
+async function cleanup() {
 	for (const socket of sockets) socket.destroy();
 	for (const timer of timers.values()) clearTimeout(timer);
 	await new Promise((resolve) => server.close(resolve));
@@ -76,6 +80,12 @@ async function stop() {
 		process.disconnect();
 	}
 }
+process.on("disconnect", () => {
+	stop().catch((error) => {
+		console.error(error);
+		process.exitCode = 1;
+	});
+});
 process.on("SIGTERM", () => {
 	stop().catch((error) => {
 		console.error(error);

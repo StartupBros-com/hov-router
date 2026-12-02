@@ -2857,6 +2857,41 @@ describe("source-controlled guard", () => {
 		expect(peakActive).toBe(1);
 	});
 
+	test("retains body reservation through final slow response delivery", async () => {
+		let finish: (() => void) | undefined;
+		const upstreamBase = await listen(
+			http.createServer((req, res) => {
+				req.resume();
+				res.writeHead(200);
+				res.write("prefix");
+				finish = () => res.end("suffix");
+			}),
+		);
+		const { baseUrl, guard } = await startGuard(upstreamBase, {
+			maxActive: 2,
+			maxBodyReaders: 1,
+			maxQueue: 4,
+			totalDeadlineMs: 5_000,
+		});
+		try {
+			const response = await fetch(`${baseUrl}/v1/messages`, {
+				method: "POST",
+				body: "abc",
+			});
+			expect(guard.state.bodyReaders.active).toBe(1);
+			// The existing buffer policy reserves two copies of the three-byte body.
+			expect(guard.state.bodyReaders.reservedBytes).toBe(6);
+			await Bun.sleep(40);
+			expect(guard.state.bodyReaders.reservedBytes).toBe(6);
+			finish?.();
+			expect(await response.text()).toBe("prefixsuffix");
+			await waitFor(() => guard.state.bodyReaders.active === 0);
+			expect(guard.state.bodyReaders.reservedBytes).toBe(0);
+		} finally {
+			finish?.();
+		}
+	});
+
 	test("enforces FIFO aggregate reservations before body listeners", async () => {
 		const upstreamBase = await listen(
 			http.createServer((_req, res) => res.end("upstream-ok")),
