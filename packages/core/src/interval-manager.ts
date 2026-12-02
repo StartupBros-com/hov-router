@@ -21,9 +21,6 @@ interface ActiveInterval {
 	runCount: number;
 }
 
-/**
- * Centralized interval manager that tracks and manages all intervals
- */
 export class IntervalManager {
 	private intervals = new Map<string, ActiveInterval>();
 	private isShuttingDown = false;
@@ -39,7 +36,6 @@ export class IntervalManager {
 			return () => {};
 		}
 
-		// Remove existing interval with same ID
 		if (this.intervals.has(config.id)) {
 			log.warn(`Interval ${config.id} already exists, replacing it`);
 			this.unregister(config.id);
@@ -57,7 +53,6 @@ export class IntervalManager {
 
 		this.intervals.set(config.id, activeInterval);
 
-		// Run immediately if requested
 		if (config.immediate) {
 			wrappedCallback();
 		}
@@ -66,7 +61,6 @@ export class IntervalManager {
 			`Registered interval ${config.id} (${config.intervalMs}ms)${config.description ? ` - ${config.description}` : ""}`,
 		);
 
-		// Return cleanup function
 		return () => this.unregister(config.id);
 	}
 
@@ -86,9 +80,6 @@ export class IntervalManager {
 		return true;
 	}
 
-	/**
-	 * Check if an interval is registered
-	 */
 	has(id: string): boolean {
 		return this.intervals.has(id);
 	}
@@ -139,9 +130,6 @@ export class IntervalManager {
 		log.info(`Stopped ${count} intervals`);
 	}
 
-	/**
-	 * Create a wrapped callback with error handling and tracking
-	 */
 	private createWrappedCallback(config: IntervalConfig): () => void {
 		return async () => {
 			const interval = this.intervals.get(config.id);
@@ -149,7 +137,6 @@ export class IntervalManager {
 				return;
 			}
 
-			// Skip if already running (for async operations)
 			if (interval.isRunning && config.maxConcurrent === 1) {
 				log.debug(`Skipping interval ${config.id} - already running`);
 				return;
@@ -169,7 +156,6 @@ export class IntervalManager {
 	}
 }
 
-// Global singleton instance
 export const intervalManager = new IntervalManager();
 
 /**

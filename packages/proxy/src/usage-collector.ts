@@ -1248,18 +1248,24 @@ export class UsageCollector {
 			state.billingType = "overage";
 			// Extra-usage switch: hold the login on every model so later requests
 			// route elsewhere. Written straight to the database, not through the
-			// write queue, so a full queue cannot drop it; the guarded write
-			// rechecks the switch and leaves any other pause reason alone.
-			if (msg.accountAutoPauseOnOverageEnabled === 1 && msg.accountId) {
+			// write queue, so a full queue cannot drop it. The guarded write is
+			// the only gate: it rechecks the stored switch, so a switch turned on
+			// after the account was selected still holds, and it leaves any other
+			// pause reason alone.
+			if (msg.accountId && msg.accountId !== NO_ACCOUNT_ID) {
 				const accountId = msg.accountId;
 				const accountName = msg.accountName || "unknown";
 				const model = msg.accounting?.model ?? null;
 				const family = model ? getModelFamily(model) : null;
-				log.info(
-					`Holding account '${accountName}' (${accountId}): a response was billed to extra usage (extra-usage switch on)`,
-				);
 				void this.dbOps
 					.holdForBilledResponse(accountId, Date.now(), family)
+					.then((held) => {
+						if (held) {
+							log.info(
+								`Holding account '${accountName}' (${accountId}): a response was billed to extra usage (extra-usage switch on)`,
+							);
+						}
+					})
 					.catch((err) =>
 						log.warn(
 							`Failed to hold account '${accountName}' (${accountId}) after a billed response: ${err}`,

@@ -229,9 +229,6 @@ export function parseModelMappings(
 	}
 }
 
-/**
- * Normalise a model mapping value to an array.
- */
 function toArray(value: string | string[]): string[] {
 	return Array.isArray(value) ? value : [value];
 }
@@ -285,7 +282,6 @@ function mergeAccountModelMappings(
 	account: Account,
 	mappings: Record<string, string | string[]>,
 ): Record<string, string | string[]> {
-	// Check for account-specific mappings in model_mappings field
 	const accountMappings = parseModelMappings(account.model_mappings);
 	if (accountMappings) {
 		Object.assign(mappings, accountMappings);
@@ -322,7 +318,6 @@ export function getConfiguredModelMapping(
  */
 function hasAccountModelMappings(account: Account): boolean {
 	if (account.model_mappings) return true;
-	// Check env override
 	if (
 		typeof process !== "undefined" &&
 		process.env?.OPENAI_COMPATIBLE_MODEL_MAPPINGS
@@ -415,7 +410,6 @@ export function getEndpointUrl(
 	const customEndpointData = parseCustomEndpointData(account.custom_endpoint);
 
 	if (customEndpointData?.endpoint) {
-		// Use the parsed endpoint from JSON
 		return customEndpointData.endpoint;
 	}
 
@@ -423,12 +417,29 @@ export function getEndpointUrl(
 		account.custom_endpoint &&
 		!account.custom_endpoint.trim().startsWith("{")
 	) {
-		// Plain string URL
 		return account.custom_endpoint.trim();
 	}
 
 	// No custom endpoint — return null so callers can fail closed (R3)
 	return null;
+}
+
+/**
+ * True for an `anthropic` account that is (or may be) a Claude subscription
+ * login: anything that is not a pure API-key (console) account. This is what
+ * the `anthropic-oauth` provider exclusion covers. It is decided from the
+ * credential shape the account was stored with, failing closed: an account with
+ * any stored refresh token (even an empty one), or with no API key at all,
+ * counts as a login, so an OAuth row whose refresh token was cleared can never
+ * slip into excluded traffic. Only an account holding an API key and no refresh
+ * token is treated as an API-key account.
+ */
+export function isAnthropicSubscriptionLogin(
+	account: Pick<Account, "provider" | "refresh_token" | "api_key">,
+): boolean {
+	if (account.provider !== "anthropic") return false;
+	if (account.refresh_token != null) return true;
+	return !account.api_key?.trim();
 }
 
 /**

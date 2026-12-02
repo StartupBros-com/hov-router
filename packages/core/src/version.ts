@@ -1,7 +1,3 @@
-/**
- * Version utility that works in both development and production environments
- */
-
 // Claude CLI version to use in user-agent headers
 export const CLAUDE_CLI_VERSION = "2.1.250";
 

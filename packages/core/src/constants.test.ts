@@ -11,8 +11,8 @@ import {
 } from "@hov-router/core";
 
 describe("resolveCooldownUntil", () => {
-	const now = 1_700_000_000_000; // fixed reference time
-	const maxCooldownMs = 12 * 60 * 60 * 1000; // 12h
+	const now = 1_700_000_000_000;
+	const maxCooldownMs = 12 * 60 * 60 * 1000;
 
 	it("returns now + backoffMs when no resetTime is provided", () => {
 		const backoffMs = 30 * 1000;
@@ -22,24 +22,24 @@ describe("resolveCooldownUntil", () => {
 	});
 
 	it("honors a resetTime sooner than the backoff instead of flooring it up (probe single-flight already guards short cooldowns)", () => {
-		const backoffMs = 30 * 1000; // 30s
-		const resetTime = now + 10 * 1000; // 10s out (sooner than backoff)
+		const backoffMs = 30 * 1000;
+		const resetTime = now + 10 * 1000;
 		expect(
 			resolveCooldownUntil({ now, backoffMs, maxCooldownMs, resetTime }),
 		).toBe(resetTime);
 	});
 
 	it("honors resetTime when it sits between backoff and max ceiling", () => {
-		const backoffMs = 30 * 1000; // 30s
-		const resetTime = now + 30 * 60 * 1000; // 30min out
+		const backoffMs = 30 * 1000;
+		const resetTime = now + 30 * 60 * 1000;
 		expect(
 			resolveCooldownUntil({ now, backoffMs, maxCooldownMs, resetTime }),
 		).toBe(resetTime);
 	});
 
 	it("caps at now + maxCooldownMs when resetTime is beyond max", () => {
-		const backoffMs = 30 * 1000; // 30s
-		const resetTime = now + 2.5 * 24 * 60 * 60 * 1000; // 2.5 days out
+		const backoffMs = 30 * 1000;
+		const resetTime = now + 2.5 * 24 * 60 * 60 * 1000;
 		expect(
 			resolveCooldownUntil({ now, backoffMs, maxCooldownMs, resetTime }),
 		).toBe(now + maxCooldownMs);

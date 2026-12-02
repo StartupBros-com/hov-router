@@ -65,7 +65,6 @@ export function isRouteOnlyClaudeModelId(
 	);
 }
 
-// Model display names
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
 	[CLAUDE_MODEL_IDS.SONNET_4]: "Claude Sonnet 4",
 	[CLAUDE_MODEL_IDS.SONNET_4_5]: "Claude Sonnet 4.5",
@@ -128,25 +127,20 @@ export const LATEST_MODEL_BY_FAMILY: Readonly<
 	haiku: LATEST_HAIKU_MODEL,
 };
 
-// Default model for various contexts
 export const DEFAULT_MODEL = CLAUDE_MODEL_IDS.SONNET_5;
 export const DEFAULT_AGENT_MODEL = CLAUDE_MODEL_IDS.SONNET_5;
 
-// Type for all valid model IDs
 export type ClaudeModelId =
 	(typeof CLAUDE_MODEL_IDS)[keyof typeof CLAUDE_MODEL_IDS];
 
-// Helper function to get short name from full model ID
 export function getModelShortName(modelId: string): string {
 	return MODEL_SHORT_NAMES[modelId] || modelId;
 }
 
-// Helper function to get display name from model ID
 export function getModelDisplayName(modelId: string): string {
 	return MODEL_DISPLAY_NAMES[modelId] || modelId;
 }
 
-// Helper function to validate if a string is a valid model ID
 export function isValidModelId(modelId: string): modelId is ClaudeModelId {
 	return Object.values(CLAUDE_MODEL_IDS).includes(modelId as ClaudeModelId);
 }
@@ -161,7 +155,6 @@ const FORCED_TOOL_CHOICE_UNSUPPORTED: ReadonlySet<string> = new Set([
 	CLAUDE_MODEL_IDS.FABLE_5_2,
 ]);
 
-// Helper function to check whether a model accepts a forced tool_choice
 export function supportsForcedToolChoice(modelId: string): boolean {
 	return !FORCED_TOOL_CHOICE_UNSUPPORTED.has(modelId);
 }

@@ -916,9 +916,6 @@ export class AccountRepository extends BaseRepository<Account> {
 		return cleared;
 	}
 
-	/**
-	 * Check if there are any accounts for a specific provider
-	 */
 	async hasAccountsForProvider(provider: string): Promise<boolean> {
 		const result = await this.getMain<{ count: number }>(
 			`SELECT COUNT(*) as count FROM accounts WHERE provider = ?`,

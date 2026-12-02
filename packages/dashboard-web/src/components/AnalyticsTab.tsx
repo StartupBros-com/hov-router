@@ -49,11 +49,9 @@ export const AnalyticsTab = React.memo(() => {
 	const [allSeenModels, setAllSeenModels] = useState<Set<string>>(new Set());
 	const [allSeenApiKeys, setAllSeenApiKeys] = useState<Set<string>>(new Set());
 
-	// Update seen values whenever analytics data changes
 	useMemo(() => {
 		if (!analytics) return;
 
-		// Add new accounts
 		if (analytics.accountPerformance) {
 			setAllSeenAccounts((prev) => {
 				const updated = new Set(prev);
@@ -64,7 +62,6 @@ export const AnalyticsTab = React.memo(() => {
 			});
 		}
 
-		// Add new models
 		if (analytics.modelDistribution) {
 			setAllSeenModels((prev) => {
 				const updated = new Set(prev);
@@ -75,7 +72,6 @@ export const AnalyticsTab = React.memo(() => {
 			});
 		}
 
-		// Add new API keys
 		if (analytics.apiKeyPerformance) {
 			setAllSeenApiKeys((prev) => {
 				const updated = new Set(prev);
@@ -87,7 +83,6 @@ export const AnalyticsTab = React.memo(() => {
 		}
 	}, [analytics]);
 
-	// Convert sets to sorted arrays for filter dropdowns
 	const availableAccounts = useMemo(
 		() => Array.from(allSeenAccounts).sort(),
 		[allSeenAccounts],
@@ -101,13 +96,11 @@ export const AnalyticsTab = React.memo(() => {
 		[allSeenApiKeys],
 	);
 
-	// Memoize filter function
 	const filterData = useCallback(
 		<T extends { errorRate?: number | string }>(data: T[]): T[] => {
 			if (!analytics) return data;
 
 			return data.filter((point) => {
-				// Status filter
 				if (filters.status !== "all") {
 					const errorRate =
 						typeof point.errorRate === "string"
@@ -149,7 +142,6 @@ export const AnalyticsTab = React.memo(() => {
 		}));
 	}, [analytics?.timeSeries, timeRange, filterData]);
 
-	// Memoize token usage breakdown calculation
 	const tokenBreakdown = useMemo(() => {
 		if (!analytics?.tokenBreakdown) return [];
 
@@ -183,7 +175,6 @@ export const AnalyticsTab = React.memo(() => {
 		}));
 	}, [analytics?.tokenBreakdown, analytics?.totals.totalTokens]);
 
-	// Use real model performance data from backend with filters
 	const _modelPerformance =
 		analytics?.modelPerformance
 			?.filter(
@@ -197,7 +188,6 @@ export const AnalyticsTab = React.memo(() => {
 				errorRate: parseFloat(perf.errorRate.toFixed(1)),
 			})) || [];
 
-	// Use real cost by model data with filters
 	const costByModel =
 		analytics?.costByModel
 			?.filter(
@@ -206,7 +196,6 @@ export const AnalyticsTab = React.memo(() => {
 			)
 			?.slice(0, 4) || [];
 
-	// Count active filters
 	const activeFilterCount =
 		filters.accounts.length +
 		filters.models.length +

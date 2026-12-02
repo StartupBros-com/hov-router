@@ -1114,24 +1114,28 @@ describe("resolveDashboardRoute", () => {
 
 // Structural guard, for the same reason as the wiring guards below: the fetch
 // handler cannot be booted in a unit test. The proxy fallback must
-// authenticate through authenticateProxyRequest(), which refuses a request
-// whose only credential is an exemption for an API route. With plain
-// authenticateRequest() here, an exemption broader than its route sends a
-// keyless request upstream on a configured account, which has happened three
-// times (auth-service-static-exemption-bypass.test.ts covers the behavior).
+// authenticate through APIRouter.authorizeProxyRequest(), which calls
+// authenticateProxyRequest() and refuses a request whose only credential is
+// an exemption for an API route. With plain authenticateRequest() here, an
+// exemption broader than its route sends a keyless request upstream on a
+// configured account, which has happened three times
+// (auth-service-static-exemption-bypass.test.ts covers the behavior).
 describe("proxy fallback authentication", () => {
-	it("authenticates through authenticateProxyRequest before either proxy entry point", () => {
+	it("authenticates through authorizeProxyRequest before either proxy entry point", () => {
 		const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
 		const apiRoutesAt = src.indexOf(
 			"const apiResponse = await apiRouter.handleRequest(url, req);",
 		);
 		expect(apiRoutesAt).toBeGreaterThanOrEqual(0);
 		const doorAt = src.indexOf(
-			"authService.authenticateProxyRequest(",
+			"await apiRouter.authorizeProxyRequest(url, req);",
 			apiRoutesAt,
 		);
 		expect(doorAt).toBeGreaterThan(apiRoutesAt);
-		const refusalAt = src.indexOf("if (!authResult.isAuthenticated) {", doorAt);
+		const refusalAt = src.indexOf(
+			"if (!proxyAuth.allowed) return proxyAuth.response;",
+			doorAt,
+		);
 		expect(refusalAt).toBeGreaterThan(doorAt);
 
 		// Each proxy entry point is called once in the server, after the door
@@ -1146,6 +1150,42 @@ describe("proxy fallback authentication", () => {
 		expect(src.slice(apiRoutesAt)).not.toContain(
 			"authService.authenticateRequest(",
 		);
+	});
+
+	// The /api namespace belongs to the router (#1054): when it returns null for
+	// an /api path, server.ts answers 404 itself instead of proxying it to a
+	// provider account. The router uses the same isApiNamespace helper.
+	it("refuses to proxy an /api path, between the router and the proxy door", () => {
+		const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+		const apiRoutesAt = src.indexOf(
+			"const apiResponse = await apiRouter.handleRequest(url, req);",
+		);
+		expect(apiRoutesAt).toBeGreaterThanOrEqual(0);
+		const doorAt = src.indexOf(
+			"await apiRouter.authorizeProxyRequest(url, req);",
+			apiRoutesAt,
+		);
+		const guardAt = src.indexOf(
+			"if (isApiNamespace(url.pathname))",
+			apiRoutesAt,
+		);
+		expect(guardAt).toBeGreaterThan(apiRoutesAt);
+		expect(guardAt).toBeLessThan(doorAt);
+		const refusalAt = src.indexOf("return apiNotFoundResponse();", guardAt);
+		expect(refusalAt).toBeGreaterThan(guardAt);
+		expect(refusalAt).toBeLessThan(doorAt);
+		for (const entry of ["handleResponsesRequest(", "handleProxy("]) {
+			expect(src.indexOf(entry)).toBeGreaterThan(refusalAt);
+		}
+	});
+
+	// The per-Request memo lives on one AuthService. A second instance in the
+	// server authenticated every proxied request again and counted it twice
+	// in the key's usage_count (#1075); router-proxy-usage-count.test.ts
+	// covers the behavior.
+	it("uses the API router's AuthService rather than building its own", () => {
+		const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+		expect(src).not.toContain("new AuthService(");
 	});
 });
 

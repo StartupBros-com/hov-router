@@ -358,13 +358,11 @@ describe("processResponse – JSON (application/json)", () => {
 
 	it("malformed JSON upstream does not throw — returns original response", async () => {
 		const provider = makeProvider();
-		// Build a Response with content-type application/json but invalid JSON body
 		const upstream = new Response("not-valid-json{{{", {
 			status: 200,
 			headers: { "content-type": "application/json" },
 		});
 
-		// Should not throw
 		const result = await provider.processResponse(upstream, makeAccount());
 		expect(result).toBeInstanceOf(Response);
 	});

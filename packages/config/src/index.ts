@@ -997,22 +997,17 @@ export interface ConfigData {
 		| undefined;
 }
 
-/**
- * Validates database configuration parameters
- */
 function validateDatabaseConfig(
 	config: Partial<RuntimeConfig["database"]>,
 ): void {
 	if (!config) return;
 
-	// Validate synchronous mode
 	if (config.synchronous !== undefined) {
 		validateString(config.synchronous, "db_synchronous", {
 			allowedValues: ["OFF", "NORMAL", "FULL"],
 		});
 	}
 
-	// Validate numeric parameters with reasonable bounds
 	if (config.busyTimeoutMs !== undefined) {
 		validateNumber(config.busyTimeoutMs, "db_busy_timeout_ms", {
 			min: 0,
@@ -1037,7 +1032,6 @@ function validateDatabaseConfig(
 		});
 	}
 
-	// Validate retry configuration consistency
 	if (config.retry) {
 		const retry = config.retry;
 
@@ -1072,7 +1066,6 @@ function validateDatabaseConfig(
 			});
 		}
 
-		// Ensure maxDelayMs is greater than delayMs if both are specified
 		if (retry.delayMs !== undefined && retry.maxDelayMs !== undefined) {
 			if (retry.maxDelayMs < retry.delayMs) {
 				throw new ValidationError(
@@ -1430,7 +1423,6 @@ export class Config extends EventEmitter {
 	constructor(configPath?: string) {
 		super();
 		const rawPath = configPath ?? resolveConfigPath();
-		// Validate config path for security
 		this.configPath = validatePathOrThrow(rawPath, {
 			description: "config file",
 		});
@@ -1565,7 +1557,6 @@ export class Config extends EventEmitter {
 		this.data[key] = value;
 		this.saveConfig();
 
-		// Emit change event
 		this.emit("change", { key, oldValue, newValue: value });
 	}
 
@@ -1730,7 +1721,7 @@ export class Config extends EventEmitter {
 		}
 		const fromFile = this.data.store_payloads;
 		if (typeof fromFile === "boolean") return fromFile;
-		return true; // default: store payloads
+		return true;
 	}
 
 	setStorePayloads(value: boolean): void {
@@ -2704,7 +2695,6 @@ export class Config extends EventEmitter {
 	}
 
 	getRuntime(): RuntimeConfig {
-		// Default values
 		const defaults: RuntimeConfig = {
 			clientId: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
 			retry: {
@@ -2807,7 +2797,6 @@ export class Config extends EventEmitter {
 			};
 		}
 
-		// Ensure retry configuration object exists
 		if (!defaults.database.retry) {
 			defaults.database.retry = {
 				attempts: 3,
@@ -2854,7 +2843,6 @@ export class Config extends EventEmitter {
 			defaults.database.retry.maxDelayMs = this.data.db_retry_max_delay_ms;
 		}
 
-		// Validate the final database configuration
 		try {
 			validateDatabaseConfig(defaults.database);
 		} catch (error) {
@@ -2869,7 +2857,6 @@ export class Config extends EventEmitter {
 	}
 }
 
-// Re-export types
 export type { StrategyName } from "@hov-router/core";
 export { resolveConfigPath } from "./paths";
 export {

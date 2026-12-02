@@ -35,7 +35,7 @@ export interface AccountCreated {
 	id: string;
 	name: string;
 	provider: "anthropic" | "claude-console-api";
-	authType: "oauth" | "api_key"; // Track authentication type
+	authType: "oauth" | "api_key";
 }
 
 /**
@@ -85,13 +85,11 @@ export class OAuthFlow {
 			}
 		}
 
-		// Get OAuth provider
 		const oauthProvider = getOAuthProvider("anthropic");
 		if (!oauthProvider) {
 			throw new Error("Anthropic OAuth provider not found");
 		}
 
-		// Generate PKCE challenge
 		const pkce = await generatePKCE();
 
 		// Get OAuth config with runtime client ID
@@ -99,10 +97,8 @@ export class OAuthFlow {
 		const oauthConfig = oauthProvider.getOAuthConfig(mode);
 		oauthConfig.clientId = runtime.clientId;
 
-		// Generate auth URL
 		const authUrl = oauthProvider.generateAuthUrl(oauthConfig, pkce);
 
-		// Create session ID for this OAuth flow
 		const sessionId = crypto.randomUUID();
 
 		// NOTE: OAuthFlow itself does not persist the session.
@@ -140,13 +136,11 @@ export class OAuthFlow {
 	): Promise<AccountCreated> {
 		const { code, name, priority = 0, customEndpoint } = opts;
 
-		// Get OAuth provider
 		const oauthProvider = getOAuthProvider("anthropic");
 		if (!oauthProvider) {
 			throw new Error("Anthropic OAuth provider not found");
 		}
 
-		// Exchange authorization code for tokens
 		const tokens = await oauthProvider.exchangeCode(
 			code,
 			flowData.pkce.verifier,
@@ -197,13 +191,11 @@ export class OAuthFlow {
 			throw new Error("Account id is required for re-authentication");
 		}
 
-		// Get OAuth provider
 		const oauthProvider = getOAuthProvider("anthropic");
 		if (!oauthProvider) {
 			throw new Error("Anthropic OAuth provider not found");
 		}
 
-		// Exchange authorization code for tokens
 		const tokens = await oauthProvider.exchangeCode(
 			code,
 			flowData.pkce.verifier,

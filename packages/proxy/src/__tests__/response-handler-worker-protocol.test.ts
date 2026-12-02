@@ -48,7 +48,6 @@ describe("forwardToClient usage-collector protocol", () => {
 			}),
 		};
 
-		// Spy on getUsageCollector to return our mock
 		const spy = spyOn(
 			usageCollectorModule,
 			"getUsageCollector",
@@ -1856,7 +1855,6 @@ describe("forwardToClient usage-collector protocol", () => {
 			isStream: false,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,

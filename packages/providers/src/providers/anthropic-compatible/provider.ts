@@ -4,10 +4,8 @@ import {
 	BaseAnthropicCompatibleProvider,
 } from "../base-anthropic-compatible";
 
-// Re-export the config type
 export type { AnthropicCompatibleConfig };
 
-// Default configuration
 const DEFAULT_CONFIG: Partial<AnthropicCompatibleConfig> = {
 	name: "anthropic-compatible",
 	baseUrl:
@@ -55,9 +53,6 @@ export class AnthropicCompatibleProvider extends BaseAnthropicCompatibleProvider
 		}
 	}
 
-	/**
-	 * Update the configuration
-	 */
 	updateConfig(newConfig: Partial<AnthropicCompatibleConfig>): void {
 		this.config = { ...this.config, ...newConfig };
 		this.name =
@@ -67,9 +62,6 @@ export class AnthropicCompatibleProvider extends BaseAnthropicCompatibleProvider
 		}
 	}
 
-	/**
-	 * Get the current configuration
-	 */
 	getConfig(): AnthropicCompatibleConfig {
 		return { ...this.config };
 	}

@@ -15,7 +15,6 @@ import {
 	createQwenReauthHandler,
 } from "../oauth";
 
-// Test database path
 const TEST_DB_PATH = `${process.env.TMPDIR || "/tmp"}/test-oauth-handler.db`;
 
 // Spy used to assert clearAccountRefreshCache is invoked on successful reauth.
@@ -74,11 +73,9 @@ describe("OAuth Handler - Backward Compatibility", () => {
 			console.warn("Failed to clean up existing test database:", error);
 		}
 
-		// Initialize test database
 		DatabaseFactory.initialize(TEST_DB_PATH);
 		dbOps = DatabaseFactory.getInstance();
 
-		// Create handler
 		handler = createOAuthInitHandler(dbOps);
 	});
 

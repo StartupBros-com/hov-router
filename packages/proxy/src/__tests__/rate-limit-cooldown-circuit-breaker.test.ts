@@ -233,7 +233,6 @@ describe("cooldown chokepoint — breaker fed from applyRateLimitCooldown", () =
 	});
 });
 
-// Tiny helper to keep the describe bodies readable.
 function accountFor(): Account {
 	return makeAccount();
 }

@@ -149,8 +149,8 @@ describe("fetchProviderModelDefaultsResponse", () => {
 		it("drops a provider entry with a missing or wrong-typed provider name, keeping good siblings", async () => {
 			mockResponse({
 				providers: [
-					{ fields: [] }, // missing provider -> dropped
-					{ provider: 42, fields: [] }, // wrong type -> dropped
+					{ fields: [] },
+					{ provider: 42, fields: [] },
 					{ provider: "codex", fields: [] }, // good sibling -> kept
 				],
 			});

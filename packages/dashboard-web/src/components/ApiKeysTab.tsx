@@ -109,7 +109,7 @@ export function ApiKeysTab() {
 		queryFn: async () => {
 			return api.get<ApiKeyStatsResponse>("/api/api-keys/stats");
 		},
-		enabled: !generatedKey, // Don't fetch while showing generated key
+		enabled: !generatedKey,
 	});
 
 	// Default to admin if this is the first key, otherwise api-only
@@ -133,7 +133,6 @@ export function ApiKeysTab() {
 		enabled: !generatedKey, // Don't fetch while showing generated key
 	});
 
-	// Generate API key mutation
 	const generateKeyMutation = useMutation({
 		mutationFn: async (params: {
 			name: string;
@@ -159,13 +158,11 @@ export function ApiKeysTab() {
 	});
 
 	const handleSavedKey = () => {
-		// Close the dialog
 		setGeneratedKey(null);
 		// Trigger auth dialog so user can paste the key they just copied
 		window.dispatchEvent(new CustomEvent("auth-required"));
 	};
 
-	// Toggle API key status mutation
 	const toggleKeyMutation = useMutation({
 		mutationFn: async ({ name, enable }: { name: string; enable: boolean }) => {
 			const endpoint = enable
@@ -182,7 +179,6 @@ export function ApiKeysTab() {
 		},
 	});
 
-	// Delete API key mutation
 	const deleteKeyMutation = useMutation({
 		mutationFn: async (name: string) => {
 			return api.delete(`/api/api-keys/${encodeURIComponent(name)}`);
@@ -198,7 +194,6 @@ export function ApiKeysTab() {
 		},
 	});
 
-	// Update API key role mutation
 	const updateRoleMutation = useMutation({
 		mutationFn: async ({
 			keyId,
@@ -245,7 +240,6 @@ export function ApiKeysTab() {
 		updateRoleMutation.mutate({ keyId: key.id, role: newRole });
 	};
 
-	// Determine if a key's role can be changed
 	const canChangeRole = (key: ApiKey) => {
 		// Cannot change the first key (oldest by creation date)
 		const sortedKeys = [...apiKeys].sort(

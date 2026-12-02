@@ -166,6 +166,9 @@ The `requests` table logs all proxied requests for analytics and debugging.
 - `idx_requests_account_timestamp` on `account_used, timestamp DESC` for per-account analytics
 - `idx_requests_api_key_timestamp` on `api_key_id, timestamp DESC` WHERE `api_key_id IS NOT NULL` for API key filtering and time-based API key analytics
 - `idx_requests_project_timestamp` on `project, timestamp DESC` WHERE `project IS NOT NULL` for project-scoped analytics
+- `idx_requests_account_valuation` on `account_used, timestamp DESC, path, billing_type, model, input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens, advisor_usage`, which holds every column usage-window valuation reads, so the public value feed never reads a request row (#959)
+
+Startup creates `idx_requests_account_valuation` only while `requests` spans at most 100,000 rowids. CREATE INDEX reads the whole table under the write lock before the backend answers `/health`, and the runner restarts a backend that is not ready within 60 s, which rolls the build back. On a larger table, startup logs a warning to `app.log` and valuation reads through `idx_requests_account_timestamp`, as before, until [`--build-indexes`](cli.md#--build-indexes) builds the index.
 
 Migrations drop `idx_requests_account_used` (on `account_used`) and `idx_requests_api_key` (on `api_key_id`), which earlier releases created: the `account_used, timestamp DESC` and `api_key_id, timestamp DESC` indexes start with the same column and serve every query they did.
 
@@ -255,7 +258,7 @@ Key migrations include:
 #### BunSqlAdapter
 Thin wrapper around `bun:sqlite` that provides an async interface:
 - `queryOffThread<R>(sql, params, lane)` and `getOffThread<R>(sql, params, lane)`: SELECT on a reader thread, returning every row or one row (or `null`). `lane` is `"interactive"` for a read a page or request waits on and `"bulk"` for scans and background work. There is no default.
-- `queryMain<R>(sql, params)` and `getMain<R>(sql, params)`: SELECT on the main connection, whose thread also relays every live stream. `packages/database/src/__tests__/main-thread-reads.test.ts` fails on a call that `main-thread-reads.json` does not list (#1042).
+- `queryMain<R>(sql, params)` and `getMain<R>(sql, params)`: SELECT on the main connection, whose thread also relays every live stream. The reads left here are small lookups kept on the main connection on purpose; moving them off the thread was evaluated and declined (#1042). Aggregates and scans use `queryOffThread` with a lane.
 - `run(sql, params)`: INSERT/UPDATE/DELETE with no return value
 - `runWithChanges(sql, params)`: INSERT/UPDATE/DELETE returning the affected-row count
 - `runReturningOne<R>(sql, params)`: one DML statement with a `RETURNING` clause
@@ -414,6 +417,7 @@ The database includes comprehensive performance indexes that are automatically a
 - `idx_requests_model_timestamp` on `model, timestamp DESC` WHERE `model IS NOT NULL` - For model analytics
 - `idx_requests_success_timestamp` on `success, timestamp DESC` - For success rate calculations
 - `idx_requests_account_timestamp` on `account_used, timestamp DESC` - For per-account analytics
+- `idx_requests_account_valuation` - Covers usage-window valuation; startup builds it only on a small table (see [requests Table](#requests-table))
 
 **OAuth Sessions Table Indexes:**
 - `idx_oauth_sessions_expires` on `expires_at` - For efficient cleanup of expired sessions

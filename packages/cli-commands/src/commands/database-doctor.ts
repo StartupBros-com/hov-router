@@ -27,7 +27,6 @@ export async function runDoctor(
 			console.log(`Error: ${checkResult}`);
 			logger.error(`Integrity check failed: ${checkResult}`);
 
-			// Signal non-zero exit on corruption
 			exitCode = 1;
 		}
 	} catch (error) {

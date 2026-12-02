@@ -38,7 +38,8 @@ describe("exact-model capability normalization", () => {
 			[{ effort: "HIGH" }],
 			[{ effort: " high " }],
 			[{ effort: "high" }, { effort: "unknown" }],
-			Array(7).fill({ effort: "high" }),
+			// One more entry than the seven-value effort vocabulary.
+			Array(8).fill({ effort: "high" }),
 			Object.assign(Array(2), { 0: { effort: "high" } }),
 		].map((levels) => ({ levels })),
 	)("keeps invalid reasoning support unknown ($levels)", ({ levels }) => {
@@ -47,6 +48,21 @@ describe("exact-model capability normalization", () => {
 				supported_reasoning_levels: levels,
 			}).supportedReasoningEfforts,
 		).toBeNull();
+	});
+	it("keeps reasoning support that advertises ultra", () => {
+		expect(
+			normalizeAutoModelCapabilities("codex", {
+				supported_reasoning_levels: [
+					{ effort: "low" },
+					{ effort: "xhigh" },
+					{ effort: "ultra" },
+				],
+				default_reasoning_level: "ultra",
+			}),
+		).toMatchObject({
+			supportedReasoningEfforts: ["low", "xhigh", "ultra"],
+			defaultReasoningEffort: "ultra",
+		});
 	});
 	it("captures immutable exact reasoning support and revisions support changes", () => {
 		const levels = [{ effort: "high", description: "High" }, { effort: "max" }];

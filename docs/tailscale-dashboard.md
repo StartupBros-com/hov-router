@@ -14,7 +14,10 @@ trust Tailscale identity headers, forwarded addresses, or a localhost peer.
 
 - AI clients still send their existing Router API keys. Dashboard identity never
   authorizes inference, including an unmatched API route that falls through to
-  the proxy.
+  the proxy. It can create an API-only key, though: from another device whose
+  login is allowed, `hov-router --setup-claude-code <name> --enroll <origin>`
+  creates one through the private URL and writes it into that device's Claude
+  Code settings ([Connect Claude Code](API_AUTHENTICATION.md#3-connect-claude-code)).
 - Explicit API-key or Bearer credentials keep their existing role and validity
   checks. An API-only key is not upgraded to admin by Tailscale identity.
 - The ordinary guard listener, direct backend listener, and public routes retain
@@ -23,6 +26,28 @@ trust Tailscale identity headers, forwarded addresses, or a localhost peer.
 - Keep at least one active API key. As before, removing the last active key opens
   ordinary API and proxy access; this feature is not a replacement for protecting
   those other entry points.
+
+## What a login can and cannot do
+
+Every login on `HOV_ROUTER_TAILSCALE_USERS` is a full dashboard admin on every
+device where that user is signed in to Tailscale, phones included. Adding a
+login is like handing out an admin key that works from each of those devices.
+
+A login has a few limits, so that removing it from the list takes its access
+away and it cannot switch authentication off:
+
+- It cannot create an admin key, change a key's role to admin, or re-enable a
+  disabled admin key. It can create API-only keys, change a key to API-only,
+  and re-enable an API-only key.
+- It cannot create the first key of a router that has no active key, since that
+  key must be an admin key.
+- It can disable and delete keys, except the router's last active key.
+- It cannot take a heap snapshot (`/api/debug/snapshot`), which holds every
+  secret in the router's memory. The other debug routes are unchanged.
+
+Each refusal is a `403` that says what to do instead. An admin key, or the CLI
+on the router's host, can still do all of these. For example, create an admin
+key on the host with `hov-router --generate-api-key <name> --admin`.
 
 ## Trust boundary
 
@@ -116,6 +141,15 @@ not the dashboard's origin and must not gain authority through an operator's
 browser, even for GET diagnostics. Mutations require the configured origin.
 These checks prevent another site from using the browser's Tailscale access. The
 normal dashboard already sends the required same-origin headers automatically.
+
+A dashboard opened through the ordinary guard port, such as
+`http://localhost:8788`, still asks for a key. Its key dialog also shows an
+**Open on Tailscale** link to the same page on the configured origin, which
+`/health` reports as `tailscaleDashboardOrigin`. When the guard refuses a
+request on the private URL with `403 guard_dashboard_forbidden`, for example
+for a login missing from `HOV_ROUTER_TAILSCALE_USERS` or a tagged device with
+no user login, the dialog says Tailscale did not accept the login and still
+accepts a key.
 
 An explicitly supplied invalid browser key is still rejected rather than
 silently promoted. After the dashboard clears it, reload to use automatic

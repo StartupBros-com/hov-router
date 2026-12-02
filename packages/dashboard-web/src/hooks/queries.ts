@@ -710,7 +710,7 @@ export const useAnalytics = (
 		retry: (failureCount, error) => {
 			logger.debug(`Analytics query retry attempt ${failureCount + 1}`, {
 				error: error instanceof Error ? error.message : String(error),
-				willRetry: failureCount < 3, // Retry up to 3 times
+				willRetry: failureCount < 3,
 				timestamp: new Date().toISOString(),
 			});
 			return failureCount < 3;

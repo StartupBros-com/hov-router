@@ -3,6 +3,7 @@
 import {
 	createHash,
 	createHmac,
+	randomBytes,
 	randomUUID,
 	timingSafeEqual,
 } from "node:crypto";
@@ -93,6 +94,12 @@ export const GUARD_REQUEST_ID_HEADER = "x-hov-router-guard-request-id";
 export const GUARD_CORRELATION_SECRET_HEADER =
 	"x-hov-router-guard-correlation-secret";
 const PROXY_REQUEST_ID_HEADER = "x-hov-router-request-id";
+// The Host the browser sent to this listener. The guard forwards under the
+// backend's own address, so without this the backend cannot compare a plain
+// HTTP dashboard's Origin with the address the browser used (#1099). It rides
+// only on a signed hop: the backend reads it only when the correlation
+// envelope verifies, and a client's copy is always discarded here.
+export const GUARD_FORWARDED_HOST_HEADER = "x-hov-router-forwarded-host";
 // Claude Code (2.1.289) latches "Fable requires usage credits" for the whole
 // process when one Fable response carries this header as "true", then holds
 // the next Fable turn on a consent prompt that expires in background sessions
@@ -452,8 +459,13 @@ function requestHeaders(req, bodyLength, guardCorrelationEnvelope) {
 	headers.delete(GUARD_CORRELATION_SECRET_HEADER);
 	headers.delete(MANAGED_TIMING_HEADER);
 	headers.delete(CLIENT_TIMEOUT_HEADER);
+	headers.delete(GUARD_FORWARDED_HOST_HEADER);
 	if (guardCorrelationEnvelope) {
 		headers.set(GUARD_REQUEST_ID_HEADER, guardCorrelationEnvelope);
+		const host = req.headers.host;
+		if (typeof host === "string" && host !== "") {
+			headers.set(GUARD_FORWARDED_HOST_HEADER, host);
+		}
 	}
 	if (bodyLength > 0) headers.set("content-length", String(bodyLength));
 	return headers;
@@ -470,6 +482,7 @@ function responseHeaders(fetchHeaders, bodyLength = null) {
 			lower === MANAGED_TIMING_HEADER ||
 			lower === CLIENT_TIMEOUT_HEADER ||
 			lower === PROXY_REQUEST_ID_HEADER ||
+			lower === GUARD_FORWARDED_HOST_HEADER ||
 			lower === UNIFIED_OVERAGE_IN_USE_HEADER
 		) {
 			return;
@@ -569,6 +582,11 @@ export function drainRequest(
 	timeoutMs = DEFAULT_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
 	onTimeout,
 ) {
+	// A request whose socket is already gone (the client left while queued) or
+	// whose body was fully read has nothing left to discard. Attaching listeners
+	// to it would only let the timer expire and log a drain timeout for what was
+	// an ordinary client cancel.
+	if (req.destroyed || req.readableEnded || req.complete === true) return;
 	let drained = false;
 	let timer;
 	let discardedBytes = 0;
@@ -725,6 +743,79 @@ async function readBody(
 			else signal.addEventListener("abort", onAbort, { once: true });
 		}
 	});
+}
+
+// Fair share between clients. The permit queue and the body-reader queue each
+// grant a freed slot to the waiter whose client holds the fewest slots of that
+// resource; arrival order breaks ties, so a single client still sees plain FIFO.
+// A client is its Claude Code session (subagents send their parent's session
+// id), else the credential it presented, else one shared anonymous key. Keys
+// are salted per process and never carry the raw header value. The header is
+// client-supplied: this shares capacity between well-behaved sessions and is
+// not an abuse control.
+export const GUARD_QUEUE_SESSION_HEADER = "x-claude-code-session-id";
+export const ANONYMOUS_QUEUE_KEY = "anonymous";
+const QUEUE_KEY_VALUE_LIMIT = 1_024;
+
+function singleHeaderValue(value) {
+	return typeof value === "string"
+		? value.trim().slice(0, QUEUE_KEY_VALUE_LIMIT)
+		: "";
+}
+
+export function deriveQueueKey(headers, salt) {
+	const session = singleHeaderValue(headers?.[GUARD_QUEUE_SESSION_HEADER]);
+	const credential =
+		singleHeaderValue(headers?.["x-api-key"]) ||
+		singleHeaderValue(headers?.authorization);
+	const [kind, value] = session
+		? ["session", session]
+		: credential
+			? ["credential", credential]
+			: [null, ""];
+	if (!kind) return ANONYMOUS_QUEUE_KEY;
+	const digest = createHmac("sha256", salt)
+		.update(kind)
+		.update("\0")
+		.update(value)
+		.digest("base64url")
+		.slice(0, 16);
+	return `${kind}:${digest}`;
+}
+
+// Index of the eligible waiter whose key holds the fewest units, or -1.
+export function pickFairWaiter(waiters, heldByKey, eligible = () => true) {
+	let best = -1;
+	let bestHeld = Number.POSITIVE_INFINITY;
+	for (let index = 0; index < waiters.length; index += 1) {
+		const entry = waiters[index];
+		if (!entry || entry.settled || !eligible(entry)) continue;
+		const held = heldByKey.get(entry.key) ?? 0;
+		if (held < bestHeld) {
+			best = index;
+			bestHeld = held;
+			if (held === 0) break;
+		}
+	}
+	return best;
+}
+
+function holdKey(heldByKey, key) {
+	const before = heldByKey.get(key) ?? 0;
+	heldByKey.set(key, before + 1);
+	return before;
+}
+
+function releaseKey(heldByKey, key) {
+	const held = heldByKey.get(key) ?? 0;
+	if (held <= 1) heldByKey.delete(key);
+	else heldByKey.set(key, held - 1);
+}
+
+function dropSettled(waiters) {
+	for (let index = waiters.length - 1; index >= 0; index -= 1) {
+		if (!waiters[index] || waiters[index].settled) waiters.splice(index, 1);
+	}
 }
 
 function isLimitedPath(req) {
@@ -2483,6 +2574,11 @@ export function createGuard(options = {}) {
 		: null;
 	const queue = [];
 	const bodyReaderQueue = [];
+	const queueKeySalt = randomBytes(32);
+	const activeByKey = new Map();
+	const bodyReadersByKey = new Map();
+	const queueKeyFor = (id) =>
+		contexts.get(id)?.queueKey ?? ANONYMOUS_QUEUE_KEY;
 
 	function log(event, data = {}) {
 		logger(
@@ -2529,15 +2625,19 @@ export function createGuard(options = {}) {
 		);
 	}
 
-	function grantLease(queuedMs) {
+	function grantLease(queuedMs, queueKey) {
 		active += 1;
+		const queueKeyHeld = holdKey(activeByKey, queueKey);
 		let released = false;
 		return {
 			queuedMs,
+			queueKey,
+			queueKeyHeld,
 			release() {
 				if (released) return;
 				released = true;
 				active = Math.max(0, active - 1);
+				releaseKey(activeByKey, queueKey);
 				drainQueue();
 			},
 		};
@@ -2545,7 +2645,10 @@ export function createGuard(options = {}) {
 
 	function drainQueue() {
 		while (active < maxActive && queue.length > 0) {
-			const index = queue.findIndex(
+			dropSettled(queue);
+			const index = pickFairWaiter(
+				queue,
+				activeByKey,
 				(entry) =>
 					lifecycle === "serving" ||
 					(lifecycle === "shutdown" && shutdownAllowsAdmission) ||
@@ -2553,15 +2656,15 @@ export function createGuard(options = {}) {
 			);
 			if (index < 0) return;
 			const [next] = queue.splice(index, 1);
-			if (!next || next.settled) continue;
 			next.settled = true;
 			next.signal?.removeEventListener("abort", next.abort);
-			next.resolve(grantLease(now() - next.enqueuedAt));
+			next.resolve(grantLease(now() - next.enqueuedAt, next.key));
 		}
 	}
 
-	function grantBodyReaderLease(queuedMs, reservationBytes) {
+	function grantBodyReaderLease(queuedMs, reservationBytes, queueKey) {
 		bodyReadersActive += 1;
+		holdKey(bodyReadersByKey, queueKey);
 		reservedBodyReaderBytes += reservationBytes;
 		peakBodyReaders = Math.max(peakBodyReaders, bodyReadersActive);
 		peakReservedBodyReaderBytes = Math.max(
@@ -2575,6 +2678,7 @@ export function createGuard(options = {}) {
 				if (released) return;
 				released = true;
 				bodyReadersActive = Math.max(0, bodyReadersActive - 1);
+				releaseKey(bodyReadersByKey, queueKey);
 				reservedBodyReaderBytes = Math.max(
 					0,
 					reservedBodyReaderBytes - reservationBytes,
@@ -2594,22 +2698,27 @@ export function createGuard(options = {}) {
 
 	function drainBodyReaderQueue() {
 		while (bodyReaderQueue.length > 0) {
-			const next = bodyReaderQueue[0];
-			if (!next || next.settled) {
-				bodyReaderQueue.shift();
-				continue;
-			}
+			dropSettled(bodyReaderQueue);
+			// The fair-share pick is the head of the line: if it does not fit the
+			// byte budget, later and smaller bodies still wait behind it.
+			const index = pickFairWaiter(bodyReaderQueue, bodyReadersByKey);
+			if (index < 0) return;
+			const next = bodyReaderQueue[index];
 			if (!canAcquireBodyReader(next.reservationBytes, next.id)) {
 				if (bodyReadersActive < maxBodyReaders) {
 					counters.bodyReaderBudgetBlocked += 1;
 				}
 				return;
 			}
-			bodyReaderQueue.shift();
+			bodyReaderQueue.splice(index, 1);
 			next.settled = true;
 			next.signal?.removeEventListener("abort", next.abort);
 			next.resolve(
-				grantBodyReaderLease(now() - next.enqueuedAt, next.reservationBytes),
+				grantBodyReaderLease(
+					now() - next.enqueuedAt,
+					next.reservationBytes,
+					next.key,
+				),
 			);
 		}
 	}
@@ -2620,7 +2729,9 @@ export function createGuard(options = {}) {
 			bodyReaderQueue.length === 0 &&
 			canAcquireBodyReader(reservationBytes, id)
 		) {
-			return Promise.resolve(grantBodyReaderLease(0, reservationBytes));
+			return Promise.resolve(
+				grantBodyReaderLease(0, reservationBytes, queueKeyFor(id)),
+			);
 		}
 		if (bodyReaderQueue.length >= maxQueue) {
 			counters.bodyReaderQueueFull += 1;
@@ -2633,6 +2744,7 @@ export function createGuard(options = {}) {
 		return new Promise((resolve, reject) => {
 			const entry = {
 				id,
+				key: queueKeyFor(id),
 				enqueuedAt,
 				reservationBytes,
 				resolve,
@@ -2675,7 +2787,7 @@ export function createGuard(options = {}) {
 				(lifecycle === "shutdown" && shutdownAllowsAdmission) ||
 				contexts.get(id)?.generation === generation)
 		) {
-			return Promise.resolve(grantLease(0));
+			return Promise.resolve(grantLease(0, queueKeyFor(id)));
 		}
 		if (queue.length >= maxQueue) {
 			counters.queueFull += 1;
@@ -2689,6 +2801,7 @@ export function createGuard(options = {}) {
 		return new Promise((resolve, reject) => {
 			const entry = {
 				id,
+				key: queueKeyFor(id),
 				enqueuedAt,
 				resolve,
 				reject,
@@ -2919,6 +3032,7 @@ export function createGuard(options = {}) {
 			id: randomUUID(),
 			generation: null,
 			drainAdmissible: isDrainAdmissibleRead(req),
+			queueKey: deriveQueueKey(req.headers, queueKeySalt),
 			abortRecycle() {
 				abortOwner.record("maintenance", "recycle");
 				recycleController.abort(lifecycleError());
@@ -3037,7 +3151,9 @@ export function createGuard(options = {}) {
 		if (context.abortCause == null || context.abortCause === "provider_failure")
 			return false;
 		if (!context.claimAbortHandling()) return true;
-		const ownerFields = context.abortFields();
+		// The queue key lets abandonment and deadline outcomes be grouped per
+		// client, as the countermetric for fair share (#1095).
+		const ownerFields = { ...context.abortFields(), queueKey: context.queueKey };
 		if (context.abortCause === "maintenance") {
 			log("guard_recycle_request_terminated", {
 				id: context.id,
@@ -3353,6 +3469,8 @@ export function createGuard(options = {}) {
 						status: upstreamResponse.status,
 						outcome,
 						queuedMs: lease.queuedMs,
+						queueKey: lease.queueKey,
+						queueKeyHeld: lease.queueKeyHeld,
 						elapsedMs: now() - context.acceptedAt,
 						...telemetryFields,
 					});
@@ -4183,6 +4301,14 @@ export function createGuard(options = {}) {
 			},
 			get queued() {
 				return queue.length;
+			},
+			// In-process only (never served on /_guard/health): how many clients
+			// currently hold an upstream permit or a body reader.
+			get fairShare() {
+				return {
+					permitHolders: activeByKey.size,
+					bodyReaderHolders: bodyReadersByKey.size,
+				};
 			},
 			get bodyReaders() {
 				return {

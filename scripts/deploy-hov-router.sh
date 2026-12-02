@@ -56,6 +56,11 @@
 #      unless the running runner, guard, policy, timing and transaction
 #      modules match the candidate byte for byte and the schema digest is
 #      unchanged: then only the backend is replaced (backend-only handoff).
+#      A full restart gives the running guard HOV_ROUTER_DEPLOY_STOP_GRACE_SECS
+#      (300 by default, 0-3600) to drain once it stops listening, then cuts
+#      that one process, so new connections are refused for about that long
+#      plus the stack's stop and start, not for the guard's whole 600 s
+#      shutdown grace (#1101).
 #   6. Poll both proxy and guard health endpoints until they respond.
 #   7. Require exact binary SHA, guard source ID, and guard policy ID matches.
 #      Any failure after the pin backup restores the old pin and restarts it.
@@ -63,7 +68,8 @@
 #      removes the artifacts that are newly deployed or currently pinned.
 #
 # REQUIRES: git, node, bun, curl, systemctl, systemd-analyze, and sudo
-# (for the systemd pin + restart).
+# (for the systemd pin + restart). Without ss (iproute2), a full restart
+# keeps the old guard's whole drain.
 #
 set -Eeuo pipefail
 
@@ -137,6 +143,27 @@ verify_service_process_identity() {
 	[[ "$main_pid" == "$health_runner_pid" ]] || return 1
 	verify_process_start_identity "$main_pid" "$expected_runner" || return 1
 	printf '%s\n' "$main_pid"
+}
+
+# Run a full-restart command with the deploy stop grace applied to the guard
+# running now (restart_with_stop_grace, #1101). The guard's PID, script and
+# port come from its health, read just before the restart.
+restart_with_deploy_stop_grace() {
+	local health guard_fields=()
+	health="$(curl -sf --max-time 5 "$GUARD_HEALTH_URL" 2>/dev/null || true)"
+	readarray -t guard_fields < <(
+		node -e '
+			let h = {};
+			try { h = JSON.parse(process.argv[1]); } catch {}
+			const pid = h?.runtime?.process?.guardPid;
+			const script = h?.runtime?.artifacts?.guard?.path;
+			const port = h?.listenPort;
+			console.log(Number.isSafeInteger(pid) ? pid : "");
+			console.log(typeof script === "string" ? script : "");
+			console.log(Number.isSafeInteger(port) ? port : "");
+		' "$health"
+	)
+	restart_with_stop_grace "${guard_fields[0]-}" "${guard_fields[1]-}" "${guard_fields[2]-}" "$DEPLOY_STOP_GRACE_MS" /proc "$@"
 }
 
 # --check: report what a deploy of HEAD_SHA would do, without a lock, a build,
@@ -251,7 +278,7 @@ rollback_on_failure() {
 		fi
 		if [[ "$SERVICE_RESTART_ATTEMPTED" == "0" ]]; then
 			echo "==> Restored prior pin before any service restart; live process was left untouched." >&2
-		elif ! sudo systemctl restart hov-router.service \
+		elif ! restart_with_deploy_stop_grace sudo systemctl restart hov-router.service \
 			|| ! poll_stack_health \
 			|| ! restored_runner_path="$(
 				node -e '
@@ -288,10 +315,17 @@ for arg in "$@"; do
 	case "$arg" in
 		--check) CHECK_ONLY=1 ;;
 		--no-prune) NO_PRUNE=1 ;;
-		-h|--help) sed -n '2,66p' "$0"; exit 0 ;;
+		-h|--help) sed -n '2,72p' "$0"; exit 0 ;;
 		*) echo "Unknown arg: $arg" >&2; exit 2 ;;
 	esac
 done
+
+DEPLOY_STOP_GRACE_SECS="${HOV_ROUTER_DEPLOY_STOP_GRACE_SECS:-300}"
+if [[ ! "$DEPLOY_STOP_GRACE_SECS" =~ ^[0-9]{1,4}$ ]] || ((10#$DEPLOY_STOP_GRACE_SECS > 3600)); then
+	echo "ERROR: HOV_ROUTER_DEPLOY_STOP_GRACE_SECS must be whole seconds from 0 to 3600, not '$DEPLOY_STOP_GRACE_SECS'" >&2
+	exit 2
+fi
+DEPLOY_STOP_GRACE_MS=$((10#$DEPLOY_STOP_GRACE_SECS * 1000))
 
 # ---------------------------------------------------------------------------
 # 0) Bootstrap — run origin/main's own copy of this script from a detached
@@ -765,7 +799,7 @@ if ((BACKEND_DEPLOYMENT)); then
 else
 	echo "==> Restarting hov-router.service (bootstrap lifecycle/schema change)…"
 	SERVICE_RESTART_ATTEMPTED=1
-	sudo systemctl restart hov-router.service
+	restart_with_deploy_stop_grace sudo systemctl restart hov-router.service
 fi
 
 # ---------------------------------------------------------------------------

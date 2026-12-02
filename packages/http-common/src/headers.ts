@@ -11,6 +11,15 @@ export const TAILSCALE_DASHBOARD_HEADER =
 	"x-hov-router-tailscale-dashboard" as const;
 
 /**
+ * The Host a browser sent to hov-router-guard, which forwards to its backend
+ * under the backend's own address. Read only on a request whose guard
+ * correlation envelope verifies (the guard replaces any client copy), and
+ * never sent on to a provider, persisted or returned.
+ */
+export const GUARD_FORWARDED_HOST_HEADER =
+	"x-hov-router-forwarded-host" as const;
+
+/**
  * Reserved defense-in-depth name for the env-only guard credential.
  * Legitimate stack components never transmit the credential over HTTP.
  */
@@ -33,12 +42,14 @@ const CLIENT_FORWARDING_HEADER_EXACT_NAMES = [
 	"cdn-loop",
 	"forwarded",
 	"x-real-ip",
+	GUARD_FORWARDED_HOST_HEADER,
 ] as const;
 const CLIENT_FORWARDING_HEADER_PREFIXES = ["cf-", "x-forwarded-"] as const;
 
 /**
- * Strips a CLIENT's own Cookie, CDN-Loop, Forwarded, X-Real-IP, and any
- * header prefixed "cf-" or "x-forwarded-" before a request is dispatched to
+ * Strips a CLIENT's own Cookie, CDN-Loop, Forwarded, X-Real-IP, the guard's
+ * x-hov-router-forwarded-host, and any header prefixed "cf-" or
+ * "x-forwarded-" before a request is dispatched to
  * an upstream provider. These describe (or claim to describe) the network path the
  * request took to reach this proxy -- they are meaningless to, and none of
  * this proxy's business to relay to, the upstream API. Left unstripped they
@@ -83,7 +94,7 @@ export function stripClientForwardingHeaders(headers: Headers): void {
  *
  * Removes: content-encoding, content-length, transfer-encoding,
  * x-hov-router-pool-status, x-hov-router-recovery-scope,
- * x-hov-router-guard-request-id,
+ * x-hov-router-guard-request-id, x-hov-router-forwarded-host,
  * x-hov-router-logical-model-family, x-codex-turn-state
  */
 export function sanitizeProxyHeaders(original: Headers): Headers {
@@ -112,6 +123,7 @@ export function sanitizeProxyHeaders(original: Headers): Headers {
 	// a same-named value that the client or guard could mistake for internal state.
 	sanitized.delete(GUARD_REQUEST_ID_HEADER);
 	sanitized.delete(GUARD_CORRELATION_SECRET_HEADER);
+	sanitized.delete(GUARD_FORWARDED_HOST_HEADER);
 	sanitized.delete(CODEX_LOGICAL_MODEL_FAMILY_HEADER);
 
 	// The Codex CLI turn-state header must never reach clients, including raw
@@ -128,7 +140,7 @@ export function sanitizeProxyHeaders(original: Headers): Headers {
  *
  * Removes: accept-encoding, content-encoding, transfer-encoding, content-length,
  * authorization, x-api-key, cookie, x-hov-router-guard-request-id,
- * x-hov-router-logical-model-family
+ * x-hov-router-forwarded-host, x-hov-router-logical-model-family
  */
 export function sanitizeRequestHeaders(original: Headers): Headers {
 	const h = new Headers(original);
@@ -145,6 +157,7 @@ export function sanitizeRequestHeaders(original: Headers): Headers {
 	// with request payload metadata would unnecessarily widen its trust boundary.
 	h.delete(GUARD_REQUEST_ID_HEADER);
 	h.delete(GUARD_CORRELATION_SECRET_HEADER);
+	h.delete(GUARD_FORWARDED_HOST_HEADER);
 	h.delete(CODEX_LOGICAL_MODEL_FAMILY_HEADER);
 	// keep in sync with INTERNAL_PROBE_SECRET_HEADER
 	// (@hov-router/proxy already depends on http-common, so importing the

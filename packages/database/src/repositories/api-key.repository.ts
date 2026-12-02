@@ -31,9 +31,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return rows.map(toApiKey);
 	}
 
-	/**
-	 * Find API key by ID
-	 */
 	async findById(id: string): Promise<ApiKey | null> {
 		const row = await this.getMain<ApiKeyRow>(
 			`
@@ -49,9 +46,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? toApiKey(row) : null;
 	}
 
-	/**
-	 * Find API key by name
-	 */
 	async findByName(name: string): Promise<ApiKey | null> {
 		const row = await this.getMain<ApiKeyRow>(
 			`
@@ -67,9 +61,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? toApiKey(row) : null;
 	}
 
-	/**
-	 * Check if an API key name already exists
-	 */
 	async nameExists(name: string): Promise<boolean> {
 		const row = await this.getMain<{ count: number }>(
 			`
@@ -83,9 +74,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? row.count > 0 : false;
 	}
 
-	/**
-	 * Create a new API key
-	 */
 	async create(apiKey: Omit<ApiKeyRow, "usage_count">): Promise<void> {
 		await this.run(
 			`
@@ -139,6 +127,24 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	}
 
 	/**
+	 * Disable the key unless no other key is active. The check and the write
+	 * are one statement, so two of these at once cannot both pass.
+	 */
+	async disableKeepingOneActive(id: string): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`
+			UPDATE api_keys
+			SET is_active = 0
+			WHERE id = ?
+				AND EXISTS (SELECT 1 FROM api_keys WHERE is_active = 1 AND id <> ?)
+		`,
+			[id, id],
+		);
+
+		return changes > 0;
+	}
+
+	/**
 	 * Enable (reactivate) a disabled API key
 	 */
 	async enable(id: string): Promise<boolean> {
@@ -170,8 +176,25 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	}
 
 	/**
-	 * Update the role of an API key
+	 * Delete the key unless it is active and no other key is. The check and
+	 * the write are one statement, as in disableKeepingOneActive.
 	 */
+	async deleteKeepingOneActive(id: string): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`
+			DELETE FROM api_keys
+			WHERE id = ?
+				AND (
+					is_active = 0
+					OR EXISTS (SELECT 1 FROM api_keys WHERE is_active = 1 AND id <> ?)
+				)
+		`,
+			[id, id],
+		);
+
+		return changes > 0;
+	}
+
 	async updateRole(id: string, role: "admin" | "api-only"): Promise<boolean> {
 		const changes = await this.runWithChanges(
 			`
@@ -185,9 +208,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return changes > 0;
 	}
 
-	/**
-	 * Count the number of active API keys
-	 */
 	async countActive(): Promise<number> {
 		const row = await this.getMain<{ count: number }>(`
 			SELECT COUNT(*) as count

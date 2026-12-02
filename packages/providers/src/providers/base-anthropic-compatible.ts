@@ -80,7 +80,7 @@ export abstract class BaseAnthropicCompatibleProvider extends BaseProvider {
 	getAuthType(): "bearer" | "direct" {
 		const authType = this.config.authType;
 		if (authType !== "bearer" && authType !== "direct") {
-			return "direct"; // sensible default
+			return "direct";
 		}
 		return authType;
 	}
@@ -152,7 +152,6 @@ export abstract class BaseAnthropicCompatibleProvider extends BaseProvider {
 			}
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		// Remove compression headers to avoid decompression issues
