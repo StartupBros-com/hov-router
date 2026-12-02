@@ -141,6 +141,60 @@ test.each([
 		)
 			await Bun.sleep(20);
 		const before = JSON.parse(readFileSync(runtimePath, "utf8"));
+		const priorProxy = await (
+			await fetch(`http://127.0.0.1:${runner.guardPort}/health`)
+		).json();
+		const priorGuard = await (
+			await fetch(`http://127.0.0.1:${runner.guardPort}/_guard/health`)
+		).json();
+		const retained = (proxy, guard = priorGuard) =>
+			spawnSync(
+				"bash",
+				[
+					"-c",
+					'source "$1"; retained_backend_build_identity "$2" "$3" "$4" "$5"',
+					"fixture",
+					lib,
+					join(repo, "scripts/hov-router-deployment-transaction.mjs"),
+					runtimePath,
+					JSON.stringify(proxy),
+					JSON.stringify(guard),
+				],
+				{ encoding: "utf8" },
+			);
+		const retainedProof = retained(priorProxy);
+		expect({
+			status: retainedProof.status,
+			stderr: retainedProof.stderr,
+		}).toEqual({ status: 0, stderr: "" });
+		expect(retainedProof.stdout).toBe(priorProxy.git_sha);
+		expect(
+			retained({ ...priorProxy, git_sha: b.slice(0, 12) }).status,
+		).not.toBe(0);
+		expect(
+			retained(priorProxy, {
+				...priorGuard,
+				runtime: {
+					...priorGuard.runtime,
+					process: { ...priorGuard.runtime.process, upstreamPid: 1 },
+				},
+			}).status,
+		).not.toBe(0);
+		expect(
+			retained(priorProxy, {
+				...priorGuard,
+				runtime: {
+					...priorGuard.runtime,
+					artifacts: {
+						...priorGuard.runtime.artifacts,
+						binary: {
+							...priorGuard.runtime.artifacts.binary,
+							sha256: "f".repeat(64),
+						},
+					},
+				},
+			}).status,
+		).not.toBe(0);
 		const originalPin = readFileSync(pin, "utf8"),
 			backendHash = fileHash(before.binary);
 		// Execute the production packaging, classification, pin CAS, receipt,
@@ -188,7 +242,7 @@ test.each([
 				`source ${quote(lib)}`,
 				`REPO_ROOT=${quote(repo)}; BUILD_SOURCE_ROOT=${quote(repo)}; HEAD_SHA=${b}; SHORT=${b.slice(0, 12)}; VERSION=8.0.0; DEST=${quote(dest)}; PIN=${quote(pin)}; HANDOFF_DIR=${quote(runner.handoff)}`,
 				`HEALTH_URL=http://127.0.0.1:${runner.guardPort}/health; GUARD_HEALTH_URL=http://127.0.0.1:${runner.guardPort}/_guard/health; HEALTH_WAIT_SECS=10; GUARD_POLICY_ID=pool-exhaustion-finite-recovery-v1`,
-				"PIN_BACKUP=''; PIN_RENDERED=''; PIN_STAGED=''; PIN_ROLLBACK_ARMED=0; SERVICE_RESTART_ATTEMPTED=0; BACKEND_DEPLOYMENT=0; WORKER_DEPLOYMENT=0; WORKER_PREPARED=0; GUARD_STAGE_DIR=''; RUNNER_STAGE_DIR=''; BOOTSTRAP_ROOT=''; BOOTSTRAP_PARENT=''; BUILD_SOURCE_REGISTERED=0; BUILD_SNAPSHOT_PARENT=''; PRIOR_PROXY_HEALTH_JSON=''; PRIOR_GUARD_HEALTH_JSON=''; ROLLBACK_HARD_FAILURE=70",
+				"PIN_BACKUP=''; PIN_RENDERED=''; PIN_STAGED=''; PIN_ROLLBACK_ARMED=0; BOOTSTRAP_ROLLBACK_SNAPSHOT=''; BOOTSTRAP_ROLLBACK_DIGEST=''; SERVICE_RESTART_ATTEMPTED=0; BACKEND_DEPLOYMENT=0; WORKER_DEPLOYMENT=0; WORKER_PREPARED=0; GUARD_STAGE_DIR=''; RUNNER_STAGE_DIR=''; BOOTSTRAP_ROOT=''; BOOTSTRAP_PARENT=''; BUILD_SOURCE_REGISTERED=0; BUILD_SNAPSHOT_PARENT=''; PRIOR_PROXY_HEALTH_JSON=''; PRIOR_GUARD_HEALTH_JSON=''; ROLLBACK_HARD_FAILURE=70",
 				host,
 				functions,
 				"trap 'rollback_on_failure $?' EXIT",
