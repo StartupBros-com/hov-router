@@ -1314,12 +1314,16 @@ validate_effective_systemd_policy() {
 }
 
 reload_validate_or_restore_systemd_policy() {
-	if [[ "$#" -ne 3 || ! -f "$1" || ! -f "$2" ]]; then
-		echo "reload_validate_or_restore_systemd_policy requires: pin backup service" >&2
+	if [[ "$#" -lt 3 || "$#" -gt 4 || ! -f "$1" || ! -f "$2" ]]; then
+		echo "reload_validate_or_restore_systemd_policy requires: pin backup service [pair-restore-function]" >&2
 		return 2
 	fi
-	local pin="$1" backup="$2" service="$3"
+	local pin="$1" backup="$2" service="$3" pair_restore="${4:-}"
 	local rollback_stage="${pin}.pre-restart-rollback-$$"
+	if [[ -n "$pair_restore" ]] && ! declare -F "$pair_restore" >/dev/null; then
+		echo "bootstrap pair restoration function is unavailable" >&2
+		return 2
+	fi
 
 	if sudo systemctl daemon-reload \
 		&& validate_effective_systemd_policy "$service"; then
@@ -1327,9 +1331,20 @@ reload_validate_or_restore_systemd_policy() {
 	fi
 
 	echo "ERROR: effective systemd policy is unsafe; restoring the prior pin before restart" >&2
-	if ! sudo cp --preserve=all "$backup" "$rollback_stage" \
-		|| ! sudo mv -f "$rollback_stage" "$pin" \
-		|| ! sudo systemctl daemon-reload; then
+	# Full bootstraps must use the same ownership-checked receipt/pin restore
+	# as the exit trap, before any raw pin copy can erase an operator's edit.
+	if [[ -n "$pair_restore" ]]; then
+		if ! "$pair_restore"; then
+			echo "HARD FAILURE: pre-restart bootstrap pair restoration failed" >&2
+			return 70
+		fi
+	elif ! sudo cp --preserve=all "$backup" "$rollback_stage" \
+		|| ! sudo mv -f "$rollback_stage" "$pin"; then
+		echo "HARD FAILURE: pre-restart systemd pin restoration failed" >&2
+		sudo rm -f "$rollback_stage" 2>/dev/null || true
+		return 70
+	fi
+	if ! sudo systemctl daemon-reload; then
 		echo "HARD FAILURE: pre-restart systemd pin restoration failed" >&2
 		sudo rm -f "$rollback_stage" 2>/dev/null || true
 		return 70
@@ -1340,6 +1355,28 @@ reload_validate_or_restore_systemd_policy() {
 		return 70
 	fi
 	return 1
+}
+
+# Preserve the exact compiled abbreviation of a retained backend only after
+# checking its full source, disk artifact and live process ownership proofs.
+retained_backend_build_identity() {
+	node --input-type=module - "$@" <<'NODE'
+import fs from "node:fs";
+import {pathToFileURL} from "node:url";
+const [modulePath,path,proxyText,guardText]=process.argv.slice(2);
+const {fileHash,processExists}=await import(pathToFileURL(modulePath));
+const r=JSON.parse(fs.readFileSync(path)),p=JSON.parse(proxyText),g=JSON.parse(guardText);
+if (!/^[0-9a-f]{40}$/.test(r.backendSourceSha) ||
+    !/^[0-9a-f]{4,40}$/.test(p.git_sha) || !r.backendSourceSha.startsWith(p.git_sha) ||
+    fileHash(r.binary)!==r.binaryHash || fileHash(r.pinPath)!==r.pinHash ||
+    !processExists(r.oldPid,r.oldStartTime) ||
+    fileHash(`/proc/${r.oldPid}/exe`)!==r.binaryHash ||
+    g.runtime?.process?.upstreamPid!==r.oldPid ||
+    g.runtime?.artifacts?.binary?.path!==r.binary ||
+    g.runtime?.artifacts?.binary?.sha256!==r.binaryHash)
+    throw Error("retained backend build identity unproven");
+process.stdout.write(p.git_sha);
+NODE
 }
 
 validate_deploy_health() {
