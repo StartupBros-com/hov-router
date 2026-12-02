@@ -1,6 +1,7 @@
-import { validateNumber } from "@hov-router/core";
+import { resolveBuildProvenance, validateNumber } from "@hov-router/core";
 import {
 	BadRequest,
+	Forbidden,
 	NotFound,
 	ServiceUnavailable,
 	Unauthorized,
@@ -10,6 +11,11 @@ import {
 	getCachePacingStats,
 	readCachePacingMs,
 } from "@hov-router/proxy";
+import {
+	apiMethodNotAllowedResponse,
+	apiNotFoundResponse,
+	isApiNamespace,
+} from "./api-namespace";
 import { createAccountPublicValueHandler } from "./handlers/account-public-value";
 import {
 	createAccountAddHandler,
@@ -162,15 +168,23 @@ import {
 	findRemovedEndpoint,
 	removedEndpointResponse,
 } from "./removed-endpoints";
-import { AuthService } from "./services/auth-service";
+import {
+	type AuthenticationResult,
+	AuthService,
+} from "./services/auth-service";
 import type { DeviceSetupCoordinator } from "./services/device-setup-jobs";
-import type { DashboardIdentityVerifier } from "./services/tailscale-dashboard-auth";
+import type {
+	DashboardIdentityVerifier,
+	ForwardedHostReader,
+} from "./services/tailscale-dashboard-auth";
 import type { APIContext } from "./types";
 import { errorResponse, jsonResponse } from "./utils/http-error";
 
 export interface APIRouterOptions {
 	deviceSetupCoordinator?: DeviceSetupCoordinator;
 	dashboardIdentityVerifier?: DashboardIdentityVerifier;
+	/** The Host a browser sent to the guard, read off a verified guard hop. */
+	forwardedHost?: ForwardedHostReader;
 }
 
 /**
@@ -182,7 +196,10 @@ export class APIRouter {
 		string,
 		(req: Request, url: URL) => Response | Promise<Response>
 	>;
-	private authService: AuthService;
+	/** The process's one AuthService: the proxy fallback goes through
+	 * authorizeProxyRequest on it too. Its per-Request memo is per instance,
+	 * so a second instance counted every proxied request twice (#1075). */
+	readonly authService: AuthService;
 	private qwenStatusHandler: (sessionId: string) => Response;
 	private codexStatusHandler: (sessionId: string) => Response;
 	private deviceSetupCoordinator?: DeviceSetupCoordinator;
@@ -196,6 +213,7 @@ export class APIRouter {
 			context.internalProbeSecret,
 			context.localControlSecret,
 			options.dashboardIdentityVerifier,
+			options.forwardedHost,
 		);
 		this.qwenStatusHandler = createQwenDeviceFlowStatusHandler();
 		this.codexStatusHandler = createCodexDeviceFlowStatusHandler();
@@ -328,7 +346,6 @@ export class APIRouter {
 
 		// API Key handlers
 		const apiKeysListHandler = createApiKeysListHandler(dbOps);
-		const apiKeysGenerateHandler = createApiKeysGenerateHandler(dbOps);
 		const apiKeysStatsHandler = createApiKeysStatsHandler(dbOps);
 
 		// Register routes
@@ -548,6 +565,34 @@ export class APIRouter {
 		this.handlers.set("GET:/api/usage-windows", (_req, url) =>
 			usageWindowsHandler(url.searchParams),
 		);
+		// Claude Code's non-critical telemetry beacon, answered for every method
+		// the proxy branch it replaces accepted (any).
+		for (const method of [
+			"GET",
+			"POST",
+			"PUT",
+			"PATCH",
+			"DELETE",
+			"HEAD",
+			"OPTIONS",
+		]) {
+			this.handlers.set(`${method}:/api/event_logging/batch`, () =>
+				jsonResponse({ success: true }),
+			);
+		}
+		// Resolver-only provenance: no installation inference, no remote lookup.
+		this.handlers.set("GET:/api/system/package-manager", () => {
+			const provenance = resolveBuildProvenance();
+			return jsonResponse({
+				provenance: {
+					identity: provenance.identity,
+					producer: provenance.producer,
+					artifactMode: provenance.artifactMode,
+					proven: provenance.proven,
+					reason: provenance.reason,
+				},
+			});
+		});
 		this.handlers.set("GET:/api/public/subscription-value", () =>
 			publicSubscriptionValueHandler(),
 		);
@@ -589,9 +634,6 @@ export class APIRouter {
 
 		// API Key routes
 		this.handlers.set("GET:/api/api-keys", () => apiKeysListHandler());
-		this.handlers.set("POST:/api/api-keys", (req) =>
-			apiKeysGenerateHandler(req),
-		);
 		this.handlers.set("GET:/api/api-keys/stats", () => apiKeysStatsHandler());
 
 		// Combo routes
@@ -699,15 +741,31 @@ export class APIRouter {
 		// Every authenticated principal goes through the same role check.
 		if (authResult.role) {
 			const authzResult = await this.authService.authorizeEndpoint(
-				{ role: authResult.role },
+				{
+					role: authResult.role,
+					dashboardIdentity: authResult.dashboardIdentity,
+				},
 				path,
 				method,
 			);
 			if (!authzResult.authorized) {
+				const reason = authzResult.reason || "Authorization failed";
 				return errorResponse(
-					Unauthorized(authzResult.reason || "Authorization failed"),
+					authzResult.status === 403 ? Forbidden(reason) : Unauthorized(reason),
 				);
 			}
+		}
+
+		// A caller signed in by a Tailscale login, with no key, has limits on
+		// key changes (#1084). The key routes below take it from here.
+		const keyCaller = { byLogin: authResult.dashboardIdentity !== undefined };
+
+		if (method === "POST" && path === "/api/api-keys") {
+			const generateHandler = createApiKeysGenerateHandler(this.context.dbOps);
+			return await this.wrapHandler((req) => generateHandler(req, keyCaller))(
+				req,
+				url,
+			);
 		}
 
 		// Stream token minting (#379, #479): needs the authenticated caller's
@@ -1006,7 +1064,7 @@ export class APIRouter {
 					this.context.dbOps,
 				);
 				return await this.wrapHandler((req) =>
-					updateRoleHandler(req, keyIdOrName, authResult.apiKeyId),
+					updateRoleHandler(req, keyIdOrName, authResult.apiKeyId, keyCaller),
 				)(req, url);
 			}
 
@@ -1014,26 +1072,24 @@ export class APIRouter {
 			if (path.endsWith("/disable") && method === "POST") {
 				const disableHandler = createApiKeyDisableHandler(this.context.dbOps);
 				return await this.wrapHandler((req) =>
-					disableHandler(req, keyIdOrName),
+					disableHandler(req, keyIdOrName, keyCaller),
 				)(req, url);
 			}
 
 			// API key enable
 			if (path.endsWith("/enable") && method === "POST") {
 				const enableHandler = createApiKeyEnableHandler(this.context.dbOps);
-				return await this.wrapHandler((req) => enableHandler(req, keyIdOrName))(
-					req,
-					url,
-				);
+				return await this.wrapHandler((req) =>
+					enableHandler(req, keyIdOrName, keyCaller),
+				)(req, url);
 			}
 
 			// API key delete
 			if (parts.length === 4 && method === "DELETE") {
 				const deleteHandler = createApiKeyDeleteHandler(this.context.dbOps);
-				return await this.wrapHandler((req) => deleteHandler(req, keyIdOrName))(
-					req,
-					url,
-				);
+				return await this.wrapHandler((req) =>
+					deleteHandler(req, keyIdOrName, keyCaller),
+				)(req, url);
 			}
 		}
 
@@ -1271,7 +1327,88 @@ export class APIRouter {
 			}
 		}
 
-		// No matching route
+		// The /api namespace is terminal: an unmatched path, or a wrong method on
+		// a live route, is answered here and never reaches the inference proxy
+		// (#1054). Everything else is the proxy's. A wrong method on an
+		// exact-match route gets 405 with Allow; the parameterised routes above
+		// dispatch in code, so a wrong method there is a plain 404 rather than an
+		// Allow list kept by hand beside them.
+		if (isApiNamespace(path)) {
+			const allow = this.allowedMethods(path);
+			return allow.length > 0
+				? apiMethodNotAllowedResponse(allow)
+				: apiNotFoundResponse();
+		}
 		return null;
 	}
+
+	private allowedMethods(path: string): string[] {
+		const methods = new Set<string>();
+		for (const key of this.handlers.keys()) {
+			const split = key.indexOf(":");
+			if (key.slice(split + 1) === path) methods.add(key.slice(0, split));
+		}
+		return [...methods].sort();
+	}
+
+	/**
+	 * Authenticate and authorize a request no route answered, before server.ts
+	 * proxies it. The Request was already authenticated by handleRequest on
+	 * this same AuthService, so the memo answers and the key is counted once.
+	 * authenticateProxyRequest, not authenticateRequest: an exemption that
+	 * opened an API route must not carry a keyless request to a provider when
+	 * that route did not match.
+	 */
+	async authorizeProxyRequest(
+		url: URL,
+		req: Request,
+	): Promise<
+		| { allowed: true; auth: AuthenticationResult }
+		| { allowed: false; response: Response }
+	> {
+		const auth = await this.authService.authenticateProxyRequest(
+			req,
+			url.pathname,
+			req.method,
+		);
+		if (!auth.isAuthenticated) {
+			return {
+				allowed: false,
+				response: proxyAuthError(
+					401,
+					"authentication_error",
+					auth.error || "Authentication failed",
+				),
+			};
+		}
+		if (auth.apiKey) {
+			const authz = await this.authService.authorizeEndpoint(
+				auth.apiKey,
+				url.pathname,
+				req.method,
+			);
+			if (!authz.authorized) {
+				return {
+					allowed: false,
+					response: proxyAuthError(
+						403,
+						"authorization_error",
+						authz.reason || "Access denied",
+					),
+				};
+			}
+		}
+		return { allowed: true, auth };
+	}
+}
+
+/** The Anthropic-shaped error body clients of the proxied paths expect. */
+function proxyAuthError(status: 401 | 403, type: string, message: string) {
+	return new Response(
+		JSON.stringify({ type: "error", error: { type, message } }),
+		{
+			status,
+			headers: { "Content-Type": "application/json" },
+		},
+	);
 }

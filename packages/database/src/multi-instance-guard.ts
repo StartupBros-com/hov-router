@@ -317,7 +317,6 @@ export async function runStartupGuard(
 		// Purge rows from crashed predecessors so the table does not grow.
 		await purgeStaleHeartbeats(adapter, now, expiryMs);
 
-		// Insert (or refresh) this instance's row.
 		await writeHeartbeat(adapter, now);
 	} catch (error) {
 		// A start must not need a disk write (#827). In warn mode a heartbeat
@@ -332,7 +331,6 @@ export async function runStartupGuard(
 		);
 	}
 
-	// Scan for peers.
 	const result = await scanHeartbeats(adapter, now, expiryMs);
 
 	if (result.peers.length > 0) {

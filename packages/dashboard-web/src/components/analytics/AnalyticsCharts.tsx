@@ -86,7 +86,6 @@ export function MainMetricsChart({
 	modelBreakdown = false,
 	onModelBreakdownChange,
 }: MainMetricsChartProps) {
-	// Process data for multi-model chart if model breakdown is enabled (not in cumulative mode)
 	const processedMultiModelData =
 		rawTimeSeries && modelBreakdown && viewMode !== "cumulative"
 			? (() => {
@@ -116,28 +115,23 @@ export function MainMetricsChart({
 						}
 					});
 
-					// Sort time points chronologically using the original timestamps
 					const sortedTimes = Array.from(timePoints).sort((a, b) => {
 						const tsA = timeToTimestamp.get(a) || 0;
 						const tsB = timeToTimestamp.get(b) || 0;
 						return tsA - tsB;
 					});
 
-					// Initialize data structure
 					const modelArrays = Array.from(models).sort();
 
-					// Process time points in order
 					sortedTimes.forEach((time) => {
 						grouped[time] = { time };
 
-						// Initialize all models for this time point
 						modelArrays.forEach((model) => {
 							// Default to 0 for missing data points
 							grouped[time][model] = 0;
 						});
 					});
 
-					// Fill in actual values
 					rawTimeSeries.forEach((point) => {
 						if (point.model) {
 							const time =
@@ -148,7 +142,6 @@ export function MainMetricsChart({
 											minute: "2-digit",
 										});
 
-							// Map the metric value
 							let value = 0;
 							switch (selectedMetric) {
 								case "requests":
@@ -172,7 +165,6 @@ export function MainMetricsChart({
 						}
 					});
 
-					// Sort and return the data
 					const finalData = sortedTimes.map((time) => grouped[time]);
 
 					return {
@@ -226,7 +218,6 @@ export function MainMetricsChart({
 			</CardHeader>
 			<CardContent>
 				{(() => {
-					// Show multi-model chart if breakdown is enabled
 					if (modelBreakdown && processedMultiModelData) {
 						return (
 							<MultiModelChart
@@ -247,7 +238,6 @@ export function MainMetricsChart({
 						);
 					}
 
-					// Otherwise show normal charts
 					const commonProps = {
 						data,
 						loading,
@@ -429,7 +419,6 @@ export function PerformanceIndicatorsChart({
 }: PerformanceIndicatorsChartProps) {
 	const [currentMetric, setCurrentMetric] = useState(selectedMetric);
 
-	// Process data for multi-model chart if model breakdown is enabled
 	const processedMultiModelData =
 		rawTimeSeries && modelBreakdown
 			? (() => {
@@ -455,7 +444,6 @@ export function PerformanceIndicatorsChart({
 						}
 					});
 
-					// Sort time points chronologically
 					const sortedTimes = Array.from(new Set(timeToTimestamp.keys())).sort(
 						(a, b) => {
 							const tsA = timeToTimestamp.get(a) || 0;
@@ -466,7 +454,6 @@ export function PerformanceIndicatorsChart({
 
 					const modelArrays = Array.from(models).sort();
 
-					// Initialize all time points with all models
 					sortedTimes.forEach((time) => {
 						grouped[time] = { time };
 						modelArrays.forEach((model) => {
@@ -474,7 +461,6 @@ export function PerformanceIndicatorsChart({
 						});
 					});
 
-					// Fill in actual values
 					rawTimeSeries.forEach((point) => {
 						if (point.model) {
 							const time =
@@ -485,7 +471,6 @@ export function PerformanceIndicatorsChart({
 											minute: "2-digit",
 										});
 
-							// Map the metric value
 							const value =
 								currentMetric === "errorRate"
 									? point.errorRate

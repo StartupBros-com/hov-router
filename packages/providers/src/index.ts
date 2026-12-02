@@ -1,17 +1,11 @@
 export * from "./auto-model-capabilities";
 // Export all types
 
-// Export Alibaba Coding Plan usage fetcher
 export * from "./alibaba-coding-plan-usage-fetcher";
-// Export base provider class
 export { BaseProvider, parseStandardRetryAfter429 } from "./base";
-// Export Kilo usage fetcher
 export * from "./kilo-usage-fetcher";
-// Export Minimax usage fetcher
 export * from "./minimax-usage-fetcher";
-// Export NanoGPT usage fetcher
 export * from "./nanogpt-usage-fetcher";
-// Export OAuth utilities
 export * from "./oauth";
 // Export pure request capability and admission primitives
 export * from "./provider-attempt-plan";
@@ -28,7 +22,6 @@ export {
 	extractChatGptAccountId,
 	getCodexSubscriptionFacts,
 } from "./providers/codex/api-usage";
-// Export providers
 export * from "./providers/index";
 // Export registry functions
 export {
@@ -46,7 +39,6 @@ export * from "./server-tools/history-projection";
 export { HOSTED_SEARCH_LIFECYCLE_LIMITS } from "./server-tools/hosted-search-lifecycle";
 export * from "./server-tools/replay-envelope";
 export * from "./types";
-// Export usage fetcher
 export * from "./usage-fetcher";
 export {
 	CODEX_REASONING_RETENTION_PREFIX,
@@ -55,9 +47,7 @@ export {
 } from "./utils/codex-reasoning-retention";
 // Export shared request-body helper (Bun 1.3.x clone().json() leak, #382)
 export * from "./utils/request-json";
-// Export xAI usage fetcher
 export * from "./xai-usage-fetcher";
-// Export Zai usage fetcher
 export * from "./zai-usage-fetcher";
 
 import { AlibabaCodingPlanProvider } from "./providers/alibaba-coding-plan/provider";

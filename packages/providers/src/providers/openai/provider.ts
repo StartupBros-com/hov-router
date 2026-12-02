@@ -31,13 +31,15 @@ import {
 
 const log = new Logger("OpenAICompatibleProvider");
 
-/** Rounds up onto the chat template's off/low/high/max ladder. */
+/** Rounds up onto the chat template's off/low/high/max ladder; `ultra`, above
+ * its top, takes `max`. */
 const CHAT_TEMPLATE_EFFORT_MAP: Readonly<Record<string, string>> = {
 	low: "low",
 	medium: "high",
 	high: "high",
 	xhigh: "max",
 	max: "max",
+	ultra: "max",
 };
 
 export class OpenAICompatibleProvider extends BaseProvider {
@@ -146,7 +148,6 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			newHeaders.set("Authorization", `Bearer ${_accessToken}`);
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		// Remove Anthropic-specific headers

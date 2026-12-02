@@ -42,12 +42,10 @@ export class ErrorBoundary extends React.Component<
 			errorInfo,
 		});
 
-		// Call error handler if provided
 		if (this.props.onError) {
 			this.props.onError(error, errorInfo);
 		}
 
-		// Log error for debugging
 		console.error("ErrorBoundary caught an error:", error, errorInfo);
 	}
 
@@ -71,9 +69,6 @@ export class ErrorBoundary extends React.Component<
 	}
 }
 
-/**
- * Default error fallback component
- */
 interface DefaultErrorFallbackProps {
 	error: Error | null;
 	reset: () => void;
@@ -132,20 +127,13 @@ export function TokenStatusErrorFallback() {
 	);
 }
 
-/**
- * API Error Boundary for components that make API calls
- */
 export function APIErrorBoundary({ children }: { children: React.ReactNode }) {
 	const handleAPIError = (error: Error, errorInfo: React.ErrorInfo) => {
-		// Log API errors with additional context
 		console.error("API Error Boundary - Error:", error);
 		console.error(
 			"API Error Boundary - Component Stack:",
 			errorInfo.componentStack,
 		);
-
-		// You could also send errors to an error reporting service here
-		// trackError(error, { componentStack: errorInfo.componentStack, type: 'api-error' });
 	};
 
 	return (

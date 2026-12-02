@@ -44,12 +44,14 @@ import {
 import {
 	AlertService,
 	APIRouter,
-	AuthService,
+	apiNotFoundResponse,
 	CodexResetCreditObserver,
 	classifyAuthPath,
+	createForwardedHostReader,
 	createServerDeviceSetupCoordinator,
 	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
+	isApiNamespace,
 	memberNoticeStartupWarning,
 	runMemberNoticePass,
 	startMemberNoticeScheduler,
@@ -635,7 +637,6 @@ export function bootstrapMinimaxUsagePolling(
 // Helper function to resolve dashboard assets with fallback
 function resolveDashboardAsset(assetPath: string): string | null {
 	try {
-		// Try resolving as a package first
 		return Bun.resolveSync(
 			`@hov-router/dashboard-web/dist${assetPath}`,
 			dirname(import.meta.path),
@@ -653,13 +654,11 @@ function resolveDashboardAsset(assetPath: string): string | null {
 	}
 }
 
-// Helper function to serve dashboard files with proper headers
 function serveDashboardFile(
 	assetPath: string,
 	contentType?: string,
 	cacheControl?: string,
 ): Response {
-	// Security headers for dashboard files
 	const securityHeaders: Record<string, string> = {
 		"X-Content-Type-Options": "nosniff",
 		"X-Frame-Options": "DENY",
@@ -667,7 +666,6 @@ function serveDashboardFile(
 		"Referrer-Policy": "strict-origin-when-cross-origin",
 	};
 
-	// Add Content Security Policy for HTML files
 	const isHtml = assetPath.endsWith(".html") || contentType === "text/html";
 	if (isHtml) {
 		// Strict CSP for React apps: only bundled scripts and styles from same origin
@@ -2084,14 +2082,10 @@ export default async function startServer(options?: {
 			dashboardIdentityVerifier: createTailscaleDashboardVerifier(
 				readGuardCorrelationSecret(),
 			),
+			forwardedHost: createForwardedHostReader(
+				createGuardCorrelationVerifier(readGuardCorrelationSecret()),
+			),
 		},
-	);
-
-	// Initialize AuthService for proxy authentication
-	const authService = new AuthService(
-		dbOps,
-		internalProbeSecret,
-		localControlSecret,
 	);
 
 	// Run startup maintenance once (cleanup only) - fire and forget
@@ -2646,7 +2640,7 @@ export default async function startServer(options?: {
 	});
 	// Main server
 	// Build server configuration with optional TLS and hostname binding
-	const hostname = process.env.HOV_ROUTER_HOST || "0.0.0.0"; // Allow binding configuration
+	const hostname = process.env.HOV_ROUTER_HOST || "0.0.0.0";
 	try {
 		const serverConfig = {
 			port: runtime.port,
@@ -2710,57 +2704,22 @@ export default async function startServer(options?: {
 						return apiResponse;
 					}
 
+					// The /api namespace belongs to the router, which answers every
+					// /api path itself; this backstop keeps one it ever returns null for
+					// from reaching a provider account (#1054).
+					if (isApiNamespace(url.pathname)) {
+						return apiNotFoundResponse();
+					}
+
 					// All other paths go to proxy
 					// Authenticate the proxy request with error handling to prevent bypass.
 					// authenticateProxyRequest, not authenticateRequest: an exemption
 					// that opened an API route must not carry a keyless request to a
 					// provider when that route did not match.
 					try {
-						const authResult = await authService.authenticateProxyRequest(
-							req,
-							url.pathname,
-							req.method,
-						);
-						if (!authResult.isAuthenticated) {
-							return new Response(
-								JSON.stringify({
-									type: "error",
-									error: {
-										type: "authentication_error",
-										message: authResult.error || "Authentication failed",
-									},
-								}),
-								{
-									status: 401,
-									headers: { "Content-Type": "application/json" },
-								},
-							);
-						}
-
-						// Authorization check - verify API key has permission for this endpoint
-						if (authResult.apiKey) {
-							const authzResult = await authService.authorizeEndpoint(
-								authResult.apiKey,
-								url.pathname,
-								req.method,
-							);
-
-							if (!authzResult.authorized) {
-								return new Response(
-									JSON.stringify({
-										type: "error",
-										error: {
-											type: "authorization_error",
-											message: authzResult.reason || "Access denied",
-										},
-									}),
-									{
-										status: 403,
-										headers: { "Content-Type": "application/json" },
-									},
-								);
-							}
-						}
+						const proxyAuth = await apiRouter.authorizeProxyRequest(url, req);
+						if (!proxyAuth.allowed) return proxyAuth.response;
+						const authResult = proxyAuth.auth;
 
 						try {
 							// Codex CLI first tries WebSocket transport for /v1/responses.
@@ -2967,7 +2926,8 @@ Available endpoints:
 		warnIfOpenBind({
 			hostname,
 			port: serverInstance?.port ?? runtime.port,
-			isAuthenticationEnabled: () => authService.isAuthenticationEnabled(),
+			isAuthenticationEnabled: () =>
+				apiRouter.authService.isAuthenticationEnabled(),
 			warn: (message) => log.warn(message),
 		}),
 	);
@@ -3752,7 +3712,6 @@ process.on("SIGTERM", () => {
 	handleGracefulShutdown("SIGTERM");
 });
 
-// Run server if this is the main entry point
 if (import.meta.main) {
 	refuseRetiredNames();
 	// Parse command line arguments

@@ -1,4 +1,5 @@
 import {
+	type ApiKeyCaller,
 	deleteApiKey,
 	disableApiKey,
 	enableApiKey,
@@ -32,7 +33,7 @@ export function createApiKeysListHandler(dbOps: DatabaseOperations) {
 }
 
 export function createApiKeysGenerateHandler(dbOps: DatabaseOperations) {
-	return async (req: Request): Promise<Response> => {
+	return async (req: Request, caller: ApiKeyCaller = {}): Promise<Response> => {
 		try {
 			const body = await req.json();
 			const { name, role = "api-only" } = body;
@@ -50,7 +51,7 @@ export function createApiKeysGenerateHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			const result = await generateApiKey(dbOps, name.trim(), role);
+			const result = await generateApiKey(dbOps, name.trim(), role, caller);
 			const response: ApiKeyGenerationResult = {
 				id: result.id,
 				name: result.name,
@@ -71,9 +72,13 @@ export function createApiKeysGenerateHandler(dbOps: DatabaseOperations) {
 }
 
 export function createApiKeyDisableHandler(dbOps: DatabaseOperations) {
-	return async (_req: Request, name: string): Promise<Response> => {
+	return async (
+		_req: Request,
+		name: string,
+		caller: ApiKeyCaller = {},
+	): Promise<Response> => {
 		try {
-			await disableApiKey(dbOps, name);
+			await disableApiKey(dbOps, name, caller);
 			const response = {
 				success: true,
 				message: `API key '${name}' disabled successfully`,
@@ -90,9 +95,13 @@ export function createApiKeyDisableHandler(dbOps: DatabaseOperations) {
 }
 
 export function createApiKeyEnableHandler(dbOps: DatabaseOperations) {
-	return async (_req: Request, name: string): Promise<Response> => {
+	return async (
+		_req: Request,
+		name: string,
+		caller: ApiKeyCaller = {},
+	): Promise<Response> => {
 		try {
-			await enableApiKey(dbOps, name);
+			await enableApiKey(dbOps, name, caller);
 			const response = {
 				success: true,
 				message: `API key '${name}' enabled successfully`,
@@ -109,9 +118,13 @@ export function createApiKeyEnableHandler(dbOps: DatabaseOperations) {
 }
 
 export function createApiKeyDeleteHandler(dbOps: DatabaseOperations) {
-	return async (_req: Request, name: string): Promise<Response> => {
+	return async (
+		_req: Request,
+		name: string,
+		caller: ApiKeyCaller = {},
+	): Promise<Response> => {
 		try {
-			await deleteApiKey(dbOps, name);
+			await deleteApiKey(dbOps, name, caller);
 			const response = {
 				success: true,
 				message: `API key '${name}' deleted successfully`,
@@ -158,6 +171,7 @@ export function createApiKeyUpdateRoleHandler(dbOps: DatabaseOperations) {
 		req: Request,
 		keyId: string,
 		currentApiKeyId?: string,
+		caller: ApiKeyCaller = {},
 	): Promise<Response> => {
 		try {
 			const body = await req.json();
@@ -169,7 +183,7 @@ export function createApiKeyUpdateRoleHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			await updateApiKeyRole(dbOps, keyId, role, currentApiKeyId);
+			await updateApiKeyRole(dbOps, keyId, role, currentApiKeyId, caller);
 			const response = {
 				success: true,
 				message: `API key role updated to '${role}' successfully`,

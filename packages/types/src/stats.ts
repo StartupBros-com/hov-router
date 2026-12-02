@@ -466,6 +466,12 @@ export interface HealthResponse {
 		reason: string;
 	};
 	pool?: PoolStatus;
+	/**
+	 * The HTTPS origin the guard serves the dashboard on over Tailscale, or
+	 * null. A dashboard opened elsewhere links to it from the API key dialog,
+	 * since an allowed Tailscale login there needs no key.
+	 */
+	tailscaleDashboardOrigin?: string | null;
 	routing?: RoutingHealth;
 	/**
 	 * Where the running backend's route profiles came from. With a file source,

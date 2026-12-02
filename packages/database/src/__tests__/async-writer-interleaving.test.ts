@@ -47,7 +47,6 @@ test("processQueue yields the event loop so concurrent setInterval can fire", as
 		tickerFires++;
 	}, 50);
 
-	// Run the load for ~2 seconds and observe.
 	const observeMs = 2000;
 	await new Promise((resolve) => setTimeout(resolve, observeMs));
 
@@ -70,7 +69,6 @@ test("processQueue yields the event loop so concurrent setInterval can fire", as
 	// and tolerates CI slowness.
 	expect(tickerFires).toBeGreaterThanOrEqual(5);
 
-	// Surface the observed values in test output for later inspection.
 	console.log(
 		`[interleaving] jobsRun=${jobsRun}, tickerFires=${tickerFires}, observeMs=${observeMs}`,
 	);
@@ -107,7 +105,6 @@ test("drain budget caps tick duration to MAX_DRAIN_MS_PER_TICK + slowest job", a
 	expect(queued).toBeGreaterThanOrEqual(40);
 	expect(queued).toBeLessThanOrEqual(100);
 
-	// Surface the observed values in test output for later inspection.
 	console.log(
 		`[drain-budget] queuedAfterFirstTick=${queued}, elapsed_ms=${elapsed}`,
 	);

@@ -62,7 +62,6 @@ export class WorkspacePersistence {
 
 			const content = JSON.stringify(data, null, 2);
 
-			// Ensure directory exists
 			const dir = dirname(this.workspacesFile);
 			if (!existsSync(dir)) {
 				await mkdir(dir, { recursive: true });

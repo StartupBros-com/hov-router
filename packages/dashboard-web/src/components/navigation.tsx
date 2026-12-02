@@ -201,7 +201,6 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 	// Below lg the closed drawer is off-canvas; keep it out of the tab order.
 	const isDesktop = useMediaQuery("(min-width: 1024px)");
 
-	// Build nav items with the current alert badge
 	const navItems: NavItem[] = useMemo(() => {
 		const item = (page: PageKey, icon: NavItem["icon"]): NavItem => ({
 			label: PAGE_META[page].title,

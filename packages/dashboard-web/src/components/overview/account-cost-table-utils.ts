@@ -20,9 +20,6 @@ export function getSortedAccountCostRows(
 	return [...rows].sort((a, b) => b.totalCostUsd - a.totalCostUsd);
 }
 
-/**
- * Computes aggregate totals across all account cost rows
- */
 export function getAccountCostTotals(
 	rows: AccountCostRow[],
 ): AccountCostTotals {

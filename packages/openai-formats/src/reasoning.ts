@@ -6,6 +6,13 @@
  */
 import { getModelFamily, ValidationError } from "@hov-router/core";
 
+/**
+ * Every effort value the router accepts, lowest to highest. This is the one
+ * vocabulary: request validation, the Codex catalog gate and route-profile
+ * defaults all read it. Which values a model takes comes from its account's
+ * catalog when primed, else the static tables below. `ultra` is Codex's top
+ * level; a model that does not list it is clamped to its highest level.
+ */
 export const REASONING_EFFORT_VALUES = [
 	"minimal",
 	"low",
@@ -13,6 +20,7 @@ export const REASONING_EFFORT_VALUES = [
 	"high",
 	"xhigh",
 	"max",
+	"ultra",
 ] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORT_VALUES)[number];
 
@@ -23,6 +31,7 @@ const EFFORT_RANK: Record<ReasoningEffort, number> = {
 	high: 3,
 	xhigh: 4,
 	max: 5,
+	ultra: 6,
 };
 
 const CLAUDE_REASONING_EFFORTS: Record<

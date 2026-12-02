@@ -34,7 +34,7 @@ describe("buildFleetChartData", () => {
 		]);
 		expect(lines).toHaveLength(2);
 		const dataKeys = lines.map((l) => l.dataKey);
-		expect(new Set(dataKeys).size).toBe(2); // both unique
+		expect(new Set(dataKeys).size).toBe(2);
 		expect(lines.every((l) => l.dataKey.includes("acc1"))).toBe(true);
 	});
 
@@ -85,7 +85,7 @@ describe("buildFleetChartData", () => {
 		);
 		const { lines } = buildFleetChartData(many);
 		expect(lines[0].color).toBe(CHART_COLORS[0]);
-		expect(lines[CHART_COLORS.length].color).toBe(CHART_COLORS[0]); // wraps around
+		expect(lines[CHART_COLORS.length].color).toBe(CHART_COLORS[0]);
 	});
 
 	it("merges points into shared minute buckets, nulling absent series", () => {

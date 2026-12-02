@@ -301,7 +301,6 @@ export function recordRoutingTerminalRequest(
 							.includes("text/event-stream") === true,
 					providerName: attemptedIdentity?.provider ?? options.providerName,
 					accountBillingType: null,
-					accountAutoPauseOnOverageEnabled: 0,
 					accountName: null,
 					agentUsed: requestMeta.agentUsed ?? null,
 					originalModel: modelRewritten

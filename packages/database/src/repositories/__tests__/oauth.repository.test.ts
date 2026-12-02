@@ -9,7 +9,6 @@ describe("OAuthRepository - priority round-trip", () => {
 	let repo: OAuthRepository;
 
 	beforeEach(() => {
-		// Fresh in-memory SQLite DB with the full schema applied.
 		db = new Database(":memory:");
 		ensureSchema(db);
 		runMigrations(db);
@@ -101,7 +100,6 @@ describe("oauth_sessions tier-drop migration preserves constraints", () => {
 
 			const byName = new Map(columns.map((c) => [c.name, c]));
 
-			// tier is gone
 			expect(byName.has("tier")).toBe(false);
 
 			// id is the primary key

@@ -167,7 +167,7 @@ describe("convertAnthropicRequestToOpenAI — basic fields", () => {
 				} as unknown as Partial<AnthropicRequest>),
 			),
 		).toThrow(
-			"output_config.effort must be one of: minimal, low, medium, high, xhigh, max",
+			"output_config.effort must be one of: minimal, low, medium, high, xhigh, max, ultra",
 		);
 	});
 });

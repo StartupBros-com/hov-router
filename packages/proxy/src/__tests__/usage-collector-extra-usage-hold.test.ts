@@ -1,9 +1,10 @@
 /**
- * With the extra-usage switch on, a response Anthropic reports as billed to
- * extra usage holds the login: the recorder sends the guarded billed-hold
- * write straight to the database, not through the write queue, with the
- * billed time and the model family. The request is still labelled
- * `overage` whatever the switch says.
+ * A response Anthropic reports as billed to extra usage holds the login when
+ * the account's stored extra-usage switch is on: the recorder sends the
+ * guarded billed-hold write straight to the database, not through the write
+ * queue, with the billed time and the model family. The recorder keeps no
+ * copy of the switch; the write's own check is the only gate. The request is
+ * still labelled `overage` whatever the switch says.
  *
  * The database's hold write is stubbed, so this covers the recorder's
  * decision and the call; the SQL guard itself is covered in
@@ -118,7 +119,6 @@ async function record(
 		responseHeaders: { "content-type": "application/json", ...BILLED },
 		isStream: false,
 		accountBillingType: null,
-		accountAutoPauseOnOverageEnabled: 1,
 		accountName: "claude",
 		agentUsed: null,
 		comboName: null,
@@ -168,10 +168,17 @@ describe("a billed response holds the login", () => {
 		expect(billedAt).toBeLessThanOrEqual(after);
 	});
 
-	it("with the switch off, no hold is written and the request is still labelled overage", async () => {
-		const label = await record({ accountAutoPauseOnOverageEnabled: 0 });
+	it("with the stored switch off, the guarded write changes nothing and the request is still labelled overage", async () => {
+		// The recorder no longer gates on a copy of the switch: it always
+		// attempts the guarded write, and the write's stored-switch check
+		// declines (stubbed here to report no row changed).
+		holdSpy.mockImplementationOnce(async (accountId, billedAt, family) => {
+			holdCalls.push([accountId, billedAt, family]);
+			return false;
+		});
+		const label = await record({});
 		expect(label).toBe("overage");
-		expect(holdCalls).toEqual([]);
+		expect(holdCalls).toHaveLength(1);
 	});
 
 	it("a response not billed to extra usage writes no hold", async () => {
@@ -228,5 +235,95 @@ describe("a billed response holds the login", () => {
 		await db.resumeAccount(ACCOUNT_ID);
 		await record({});
 		expect(holdCalls).toHaveLength(2);
+	});
+});
+
+describe("the stored switch, not a copy taken at selection, gates the hold", () => {
+	it("switch turned on after selection: a billed response pauses the account with reason overage", async () => {
+		// A real database, no stub: the guarded write is the only gate.
+		const realDb = new DatabaseOperations(":memory:", { cacheSize: -2048 });
+		const realWriter = new AsyncDbWriter();
+		const realCollector = new UsageCollector(
+			realDb,
+			realWriter,
+			() => false,
+			() => {},
+		);
+		try {
+			await realDb
+				.getAdapter()
+				.run(
+					"INSERT INTO accounts (id, name, provider, created_at, auto_pause_on_overage_enabled) VALUES (?, 'claude', 'anthropic', 1, 1)",
+					[ACCOUNT_ID],
+				);
+			const requestId = "request-switch-after-selection";
+			realCollector.handleStart({
+				type: "start",
+				messageId: "message-switch-after-selection",
+				requestId,
+				accountId: ACCOUNT_ID,
+				method: "POST",
+				path: "/v1/messages",
+				timestamp: Date.now(),
+				requestHeaders: {},
+				requestBody: null,
+				project: null,
+				responseStatus: 200,
+				responseHeaders: { "content-type": "application/json", ...BILLED },
+				isStream: false,
+				accountBillingType: null,
+				accountName: "claude",
+				agentUsed: null,
+				comboName: null,
+				apiKeyId: null,
+				apiKeyName: null,
+				retryAttempt: 0,
+				failoverAttempts: 0,
+				providerName: "anthropic",
+				accounting: {
+					accountGeneration: 1,
+					provider: "anthropic",
+					model: "claude-opus-5-5",
+					nativeCache: true,
+					internal: false,
+				},
+			} as StartMessage);
+			await realCollector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+				responseBody: REPLY,
+			});
+			await realCollector.drain();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const row = await realDb
+				.getAdapter()
+				.getMain<{ paused: number; pause_reason: string | null }>(
+					"SELECT paused, pause_reason FROM accounts WHERE id = ?",
+					[ACCOUNT_ID],
+				);
+			expect(row).toEqual({ paused: 1, pause_reason: "overage" });
+		} finally {
+			realCollector.dispose();
+			await realWriter.dispose();
+			await realDb.close();
+		}
+	});
+
+	it("stored switch off: the guarded write changes nothing", async () => {
+		const realDb = new DatabaseOperations(":memory:", { cacheSize: -2048 });
+		try {
+			await realDb
+				.getAdapter()
+				.run(
+					"INSERT INTO accounts (id, name, provider, created_at, auto_pause_on_overage_enabled) VALUES (?, 'claude', 'anthropic', 1, 0)",
+					[ACCOUNT_ID],
+				);
+			expect(await realDb.holdForBilledResponse(ACCOUNT_ID, 1, "opus")).toBe(
+				false,
+			);
+		} finally {
+			await realDb.close();
+		}
 	});
 });

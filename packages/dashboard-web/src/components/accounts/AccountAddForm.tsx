@@ -433,7 +433,6 @@ export function AccountAddForm({
 		}
 	}, [activeDeviceSetup, observedDeviceJob, transitionAccountSetup]);
 
-	// Load AWS profiles when bedrock mode is selected
 	useEffect(() => {
 		if (newAccount.mode === "bedrock") {
 			setLoadingProfiles(true);
@@ -752,7 +751,6 @@ export function AccountAddForm({
 				region: newAccount.region || "global",
 				priority: newAccount.priority,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -800,7 +798,6 @@ export function AccountAddForm({
 					modelMappings: zaiModelMappings,
 				}),
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -816,7 +813,6 @@ export function AccountAddForm({
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -861,7 +857,6 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for NanoGPT accounts");
 				return;
 			}
-			// Build model mappings from form fields
 			const modelMappings = buildAccountModelMappings(newAccount);
 			// For NanoGPT accounts, we don't need OAuth flow
 			const identity = await onAddNanoGPTAccount({
@@ -872,7 +867,6 @@ export function AccountAddForm({
 				modelMappings:
 					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -939,7 +933,6 @@ export function AccountAddForm({
 				);
 				return;
 			}
-			// Build model mappings object
 			const modelMappings = buildAccountModelMappings(newAccount);
 
 			// For Anthropic-compatible accounts, we don't need OAuth flow and use default tier
@@ -951,7 +944,6 @@ export function AccountAddForm({
 				modelMappings:
 					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -970,7 +962,6 @@ export function AccountAddForm({
 				return;
 			}
 
-			// Build model mappings object
 			const modelMappings = buildAccountModelMappings(newAccount);
 
 			// For OpenAI-compatible accounts, we don't need OAuth flow
@@ -983,7 +974,6 @@ export function AccountAddForm({
 					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
 			});
 
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -1024,12 +1014,10 @@ export function AccountAddForm({
 		const { authUrl, sessionId } = await onAddAccount(accountParams);
 		setSessionId(sessionId);
 
-		// Open auth URL in new tab
 		if (typeof window !== "undefined") {
 			window.open(authUrl, "_blank");
 		}
 
-		// Move to code entry step
 		setAuthStep("code");
 	};
 

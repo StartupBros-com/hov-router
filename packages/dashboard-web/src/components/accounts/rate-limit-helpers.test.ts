@@ -347,7 +347,7 @@ describe("collectAnthropicLimitRows — scoped identity (Greptile P2)", () => {
 			s("Fable 1"),
 		]);
 		const windows = rows.map((r) => r.window);
-		expect(new Set(windows).size).toBe(3); // all distinct, no collision
+		expect(new Set(windows).size).toBe(3);
 		expect(windows[0]).toBe("seven_day_fable");
 	});
 

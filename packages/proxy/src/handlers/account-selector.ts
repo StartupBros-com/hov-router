@@ -9,6 +9,7 @@ import {
 	getModelFamily,
 	getModelList,
 	isAccountAvailable,
+	isAnthropicSubscriptionLogin,
 	isFirstPartyAnthropicAccount,
 	isOfficialXaiEndpoint,
 	PAUSE_REASON_NEEDS_REAUTH,
@@ -1549,6 +1550,30 @@ interface CandidateCapacityEvaluationOptions {
 	readonly modelScopedCapacityRouting: ModelScopedCapacityRoutingMode;
 	readonly routeIntent: CapacityRouteIntent;
 	readonly syntheticProbe: boolean;
+	/**
+	 * The request is a count_tokens call, derived once from the request path.
+	 * Where the provider answers it locally (capability "local-advisory") it
+	 * spends nothing upstream, so no capacity blocker applies to that account.
+	 */
+	readonly countTokens: boolean;
+}
+
+function isCountTokensRequest(meta: RequestMeta): boolean {
+	return meta.path === "/v1/messages/count_tokens";
+}
+
+/** A count_tokens the account's provider answers locally, spending no capacity. */
+function spendsNoCapacity(
+	account: Account,
+	options: CandidateCapacityEvaluationOptions,
+): boolean {
+	if (!options.countTokens) return false;
+	const provider = resolveProviderForAccount(account.provider);
+	return (
+		provider !== undefined &&
+		getProviderPathCapability(provider, "/v1/messages/count_tokens").support ===
+			"local-advisory"
+	);
 }
 
 function getModelScopedCapacityRoutingMode(
@@ -1577,6 +1602,7 @@ function evaluateCandidateCapacity(
 	const blockers: RoutingCapacityBlocker[] = [];
 	let quotaPressure: AccountQuotaPressure | null = null;
 	const enforceModelScopedCapacity = enforcesModelScopedCapacity(options);
+	const freeOfCapacity = spendsNoCapacity(account, options);
 
 	if (snapshot) {
 		// Credit drain serves client traffic only: internal probes (cache
@@ -1590,14 +1616,16 @@ function evaluateCandidateCapacity(
 			creditDrainActive:
 				!internalProbe && isCodexCreditDrainActive(account, now),
 		});
-		blockers.push(
-			...hardCapacity.exclusions
-				.filter(
-					(exclusion) =>
-						exclusion.scope === "account" || enforceModelScopedCapacity,
-				)
-				.map(snapshotBlocker),
-		);
+		if (!freeOfCapacity) {
+			blockers.push(
+				...hardCapacity.exclusions
+					.filter(
+						(exclusion) =>
+							exclusion.scope === "account" || enforceModelScopedCapacity,
+					)
+					.map(snapshotBlocker),
+			);
+		}
 
 		const pressure = getWeeklyQuotaPressure(snapshot.data, {
 			requestModel: model,
@@ -1627,11 +1655,19 @@ function evaluateCandidateCapacity(
 
 	// A stored extra-usage hold applies whatever the routing mode, the route
 	// intent or the probe kind: the login would bill for this model.
-	blockers.push(
-		...coveringExtraUsageHolds(account, model, now).map(extraUsageHoldBlocker),
-	);
+	if (!freeOfCapacity) {
+		blockers.push(
+			...coveringExtraUsageHolds(account, model, now).map(
+				extraUsageHoldBlocker,
+			),
+		);
+	}
 
-	if (!options.syntheticProbe && enforceModelScopedCapacity) {
+	if (
+		!freeOfCapacity &&
+		!options.syntheticProbe &&
+		enforceModelScopedCapacity
+	) {
 		const reactive = getReactiveModelCapacityBlocker(
 			account.id,
 			model,
@@ -2349,9 +2385,7 @@ function isProviderExcludedForRequest(
 		if (excluded === NATIVE_ANTHROPIC_ONLY_EXCLUSION) {
 			if (!isFirstPartyAnthropicAccount(account)) return true;
 		} else if (excluded === "anthropic-oauth") {
-			if (account.provider === "anthropic" && account.refresh_token != null) {
-				return true;
-			}
+			if (isAnthropicSubscriptionLogin(account)) return true;
 		} else if (account.provider === excluded) {
 			return true;
 		}
@@ -2584,6 +2618,7 @@ export function isImplicitCodexDiscoveryEligible(
 				modelScopedCapacityRouting: getModelScopedCapacityRoutingMode(ctx),
 				routeIntent: "capability",
 				syntheticProbe,
+				countTokens: isCountTokensRequest(meta),
 			},
 		).blockers.length === 0
 	);
@@ -3070,6 +3105,7 @@ async function selectCapabilityDescendantAccounts(
 		modelScopedCapacityRouting,
 		routeIntent: "capability",
 		syntheticProbe,
+		countTokens: isCountTokensRequest(meta),
 	};
 	const profileId = meta.routeProfileId?.trim() || "capability-route";
 	const rootModel = meta.routeProfileLogicalModel?.trim();
@@ -3207,6 +3243,7 @@ async function selectCapabilityDescendantAccounts(
 					specification.constraint === "profile" ? "capability" : "ordinary",
 				observationMeta: meta,
 				syntheticProbe,
+				countTokens: isCountTokensRequest(meta),
 			},
 		);
 		routing.quotaPressure = evaluation.quotaPressure;
@@ -3302,6 +3339,7 @@ export async function getOrderedAccounts(
 				? "capability"
 				: "ordinary",
 			syntheticProbe,
+			countTokens: isCountTokensRequest(meta),
 		};
 		const loadedAccounts =
 			preloadedAccounts ??
@@ -3517,6 +3555,7 @@ async function selectAccountsForRequestInternal(
 		modelScopedCapacityRouting,
 		routeIntent,
 		syntheticProbe: options.syntheticProbe === true,
+		countTokens: isCountTokensRequest(meta),
 	});
 	meta.affinityLaneKey = deriveAffinityLaneKey(meta, effectiveModel);
 	meta.hardExcludedAccountIds = null;
@@ -3743,6 +3782,7 @@ async function selectAccountsForRequestInternal(
 							routeIntent: "force",
 							observationMeta: meta,
 							syntheticProbe: options.syntheticProbe === true,
+							countTokens: isCountTokensRequest(meta),
 						},
 					);
 					meta.quotaPressureByAccountId = evaluation.quotaPressure
@@ -4285,6 +4325,7 @@ async function selectAccountsForRequestInternal(
 						modelScopedCapacityRouting,
 						routeIntent: "combo",
 						syntheticProbe: options.syntheticProbe === true,
+						countTokens: isCountTokensRequest(meta),
 					};
 					for (const [ordinal, member] of resolution.members.entries()) {
 						const account = accountMap.get(member.account_id);

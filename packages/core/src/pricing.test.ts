@@ -77,13 +77,11 @@ function mockModelsDevFetch(catalogue: Record<string, unknown>) {
 	});
 }
 
-// Mock logger for testing
 const mockLogger = {
 	warn: vi.fn(),
 	debug: vi.fn(),
 };
 
-// Mock AccountRepository for testing
 const mockAccountRepository = {
 	hasAccountsForProvider: vi.fn(),
 };
@@ -247,27 +245,22 @@ describe("NanoGPT Pricing", () => {
 
 	beforeEach(() => {
 		originalFetch = global.fetch;
-		// Clear any existing intervals
 		stopNanoGPTPricingRefresh();
 		// Reset the global cache state to ensure test isolation
 		resetNanoGPTPricingCacheForTest();
 
-		// Clear mocks
 		vi.clearAllMocks();
 	});
 
 	afterEach(() => {
 		global.fetch = originalFetch;
-		// Stop any intervals after each test
 		stopNanoGPTPricingRefresh();
 		// Reset the global cache state to ensure test isolation
 		resetNanoGPTPricingCacheForTest();
-		// Restore all mocks to clean up between tests
 		vi.restoreAllMocks();
 	});
 
 	it("should fetch NanoGPT pricing data successfully", async () => {
-		// Mock fetch response
 		const mockResponse = {
 			object: "list",
 			data: [
@@ -343,11 +336,9 @@ describe("NanoGPT Pricing", () => {
 			json: async () => mockResponse,
 		} as Response);
 
-		// First call should fetch
 		const result1 = await getCachedNanoGPTPricing(mockLogger);
 		expect(fetch).toHaveBeenCalledTimes(1);
 
-		// Second call should use cache (no additional fetch)
 		const result2 = await getCachedNanoGPTPricing(mockLogger);
 		expect(fetch).toHaveBeenCalledTimes(1);
 
@@ -375,7 +366,6 @@ describe("NanoGPT Pricing", () => {
 		const fetchMock = vi.fn();
 		global.fetch = fetchMock
 			.mockResolvedValueOnce({
-				// First call
 				ok: true,
 				json: async () => mockResponse,
 			} as Response)
@@ -396,7 +386,6 @@ describe("NanoGPT Pricing", () => {
 				}),
 			} as Response);
 
-		// First call should fetch
 		await getCachedNanoGPTPricing(mockLogger);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -404,11 +393,9 @@ describe("NanoGPT Pricing", () => {
 		// This tests the cache expiration behavior by clearing the cache and ensuring it fetches again
 		resetNanoGPTPricingCacheForTest();
 
-		// Second call should fetch again since cache was cleared (simulating expiration)
 		await getCachedNanoGPTPricing(mockLogger);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 
-		// Restore original functions
 		global.fetch = originalFetch;
 	});
 
@@ -429,7 +416,6 @@ describe("NanoGPT Pricing", () => {
 			],
 		};
 
-		// Mock the global fetch function
 		const originalFetch = global.fetch;
 		global.fetch = vi.fn().mockResolvedValue({
 			ok: true,
@@ -438,10 +424,8 @@ describe("NanoGPT Pricing", () => {
 
 		await initializeNanoGPTPricingRefresh(mockLogger);
 
-		// Should have fetched initially
 		expect(global.fetch).toHaveBeenCalledTimes(1);
 
-		// Restore original functions
 		global.fetch = originalFetch;
 	});
 
@@ -467,10 +451,8 @@ describe("NanoGPT Pricing", () => {
 			json: async () => mockResponse,
 		} as Response);
 
-		// First, ensure the cache is populated
 		await getCachedNanoGPTPricing(mockLogger);
 
-		// Now test the cost calculation with specific token counts
 		const tokenBreakdown: TokenBreakdown = {
 			inputTokens: 500000, // 0.5 million tokens
 			outputTokens: 250000, // 0.25 million tokens
@@ -487,21 +469,17 @@ describe("NanoGPT Pricing", () => {
 		// This will use the cached pricing data that includes our nanogpt model
 		const cost = await estimateCostUSD("nanogpt-test-model", tokenBreakdown);
 
-		// Use toBeCloseTo for floating point comparison
 		expect(cost).toBeCloseTo(expectedTotalCost, 10); // Allow for floating point precision
 	});
 
 	it("should initialize NanoGPT pricing when NanoGPT accounts exist", async () => {
-		// Mock that there are nanogpt accounts
 		mockAccountRepository.hasAccountsForProvider.mockReturnValue(true);
 
-		// Spy on initializeNanoGPTPricingRefresh to verify it gets called
 		const initializeRefreshSpy = vi.spyOn(
 			await import("./pricing"),
 			"initializeNanoGPTPricingRefresh",
 		);
 
-		// Import and call the function
 		const { initializeNanoGPTPricingIfAccountsExist } = await import(
 			"./pricing"
 		);
@@ -510,7 +488,6 @@ describe("NanoGPT Pricing", () => {
 			mockLogger,
 		);
 
-		// Verify that initializeNanoGPTPricingRefresh was called
 		expect(mockAccountRepository.hasAccountsForProvider).toHaveBeenCalledWith(
 			"nanogpt",
 		);
@@ -518,16 +495,13 @@ describe("NanoGPT Pricing", () => {
 	});
 
 	it("should not initialize NanoGPT pricing when no NanoGPT accounts exist", async () => {
-		// Mock that there are no nanogpt accounts
 		mockAccountRepository.hasAccountsForProvider.mockReturnValue(false);
 
-		// Spy on initializeNanoGPTPricingRefresh to verify it doesn't get called
 		const initializeRefreshSpy = vi.spyOn(
 			await import("./pricing"),
 			"initializeNanoGPTPricingRefresh",
 		);
 
-		// Import and call the function
 		const { initializeNanoGPTPricingIfAccountsExist } = await import(
 			"./pricing"
 		);
@@ -536,7 +510,6 @@ describe("NanoGPT Pricing", () => {
 			mockLogger,
 		);
 
-		// Verify that initializeNanoGPTPricingRefresh was not called
 		expect(mockAccountRepository.hasAccountsForProvider).toHaveBeenCalledWith(
 			"nanogpt",
 		);

@@ -88,7 +88,7 @@ describe("DeepseekProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("access-token-123");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("content-type")).toBe("application/json");
 		});
 
@@ -101,7 +101,7 @@ describe("DeepseekProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("api-key-456");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("content-type")).toBe("application/json");
 		});
 
@@ -114,7 +114,7 @@ describe("DeepseekProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("access-token-123");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 		});
 
 		it("should remove hop-by-hop headers and set x-api-key", () => {
@@ -130,7 +130,7 @@ describe("DeepseekProvider", () => {
 			const preparedHeaders = provider.prepareHeaders(headers, "new-token");
 
 			expect(preparedHeaders.get("x-api-key")).toBe("new-token");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("host")).toBeNull();
 			expect(preparedHeaders.get("accept-encoding")).toBeNull();
 			expect(preparedHeaders.get("content-encoding")).toBeNull();
@@ -232,10 +232,10 @@ describe("DeepseekProvider", () => {
 			expect(processedResponse.headers.get("content-type")).toBe(
 				"application/json",
 			);
-			expect(processedResponse.headers.get("connection")).toBe("keep-alive"); // Should remain
-			expect(processedResponse.headers.get("content-encoding")).toBeNull(); // Should be removed
-			expect(processedResponse.headers.get("transfer-encoding")).toBeNull(); // Should be removed
-			expect(processedResponse.headers.get("content-length")).toBeNull(); // Should be removed
+			expect(processedResponse.headers.get("connection")).toBe("keep-alive");
+			expect(processedResponse.headers.get("content-encoding")).toBeNull();
+			expect(processedResponse.headers.get("transfer-encoding")).toBeNull();
+			expect(processedResponse.headers.get("content-length")).toBeNull();
 		});
 	});
 

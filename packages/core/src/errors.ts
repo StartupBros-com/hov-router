@@ -1,7 +1,3 @@
-/**
- * Custom error classes for standardized error handling across the application
- */
-
 import { MAX_OAUTH_ERROR_INPUT_LENGTH } from "./oauth-response";
 
 /**

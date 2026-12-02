@@ -52,7 +52,6 @@ describe("Inference Profile Cache", () => {
 	};
 
 	beforeEach(() => {
-		// Clear cache before each test
 		clearInferenceProfileCache();
 		mockSend.mockClear();
 		mockBedrockClient.mockClear();
@@ -173,7 +172,6 @@ describe("Inference Profile Cache", () => {
 		});
 
 		it("should use cached profiles on second call", async () => {
-			// Mock API response
 			mockSend.mockResolvedValueOnce({
 				inferenceProfileSummaries: [
 					{
@@ -199,12 +197,10 @@ describe("Inference Profile Cache", () => {
 				mockAccount,
 			);
 
-			// API should only be called once
 			expect(mockSend).toHaveBeenCalledTimes(1);
 		});
 
 		it("should normalize model IDs with version suffixes", async () => {
-			// Mock API response
 			mockSend.mockResolvedValueOnce({
 				inferenceProfileSummaries: [
 					{
@@ -227,7 +223,6 @@ describe("Inference Profile Cache", () => {
 		});
 
 		it("should handle unknown models optimistically", async () => {
-			// Mock API response with no profiles
 			mockSend.mockResolvedValueOnce({
 				inferenceProfileSummaries: [],
 			});
@@ -243,7 +238,6 @@ describe("Inference Profile Cache", () => {
 		});
 
 		it("should handle API errors gracefully", async () => {
-			// Mock API error
 			mockSend.mockRejectedValueOnce(
 				new Error("AccessDeniedException: Not authorized"),
 			);
@@ -402,7 +396,6 @@ describe("Inference Profile Cache", () => {
 		});
 
 		it("should return null when no fallback exists", async () => {
-			// Mock API response with no profiles
 			mockSend.mockResolvedValueOnce({
 				inferenceProfileSummaries: [],
 			});
@@ -420,7 +413,6 @@ describe("Inference Profile Cache", () => {
 
 	describe("Cache behavior", () => {
 		it("should clear cache when clearInferenceProfileCache is called", async () => {
-			// Mock API response
 			mockSend.mockResolvedValue({
 				inferenceProfileSummaries: [
 					{
@@ -432,14 +424,12 @@ describe("Inference Profile Cache", () => {
 				],
 			});
 
-			// First call
 			await canUseInferenceProfile(
 				"claude-opus-4-6",
 				"geographic",
 				mockAccount,
 			);
 
-			// Clear cache
 			clearInferenceProfileCache();
 
 			// Second call should fetch from API again
@@ -455,7 +445,6 @@ describe("Inference Profile Cache", () => {
 
 	describe("Error handling", () => {
 		it("should show ListInferenceProfiles permission error message", async () => {
-			// Mock permission error
 			mockSend.mockRejectedValueOnce(
 				new Error(
 					"AccessDeniedException: User is not authorized to perform: bedrock:ListInferenceProfiles",

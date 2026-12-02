@@ -62,9 +62,12 @@ Check the health status of the HoV Router service.
     "paused": 1,
     "rate_limited": 1,
     "next_available_at": "2024-12-17T11:00:00.000Z"
-  }
+  },
+  "tailscaleDashboardOrigin": null
 }
 ```
+
+`tailscaleDashboardOrigin` is the HTTPS origin the guard serves the dashboard on over Tailscale (`HOV_ROUTER_TAILSCALE_ORIGIN`, see [Tailscale dashboard login](tailscale-dashboard.md)), or `null` when that ingress is not configured. The dashboard's API key dialog links there. Like the rest of `/health` it needs no key, so anyone who can reach `/health` can read the hostname. Tailscale already publishes that name on a public certificate ledger when it issues the HTTPS certificate ([Enabling HTTPS](https://tailscale.com/kb/1153/enabling-https)).
 
 **Status values:**
 - `ok` — runtime healthy and at least one account is routable

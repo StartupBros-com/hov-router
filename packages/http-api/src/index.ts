@@ -1,5 +1,10 @@
 // Export router - the main public API
 
+export {
+	apiMethodNotAllowedResponse,
+	apiNotFoundResponse,
+	isApiNamespace,
+} from "./api-namespace";
 // Export handlers
 export * from "./handlers/storage";
 export { APIRouter, type APIRouterOptions } from "./router";
@@ -25,7 +30,10 @@ export {
 	startMemberNoticeScheduler,
 } from "./services/member-notices";
 export { createServerDeviceSetupCoordinator } from "./services/server-device-setup";
-export { createTailscaleDashboardVerifier } from "./services/tailscale-dashboard-auth";
+export {
+	createForwardedHostReader,
+	createTailscaleDashboardVerifier,
+} from "./services/tailscale-dashboard-auth";
 export { UsageWindowLedger } from "./services/usage-window-ledger";
 // Export types
 export * from "./types";

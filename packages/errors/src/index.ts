@@ -159,12 +159,10 @@ export function formatError(
 		includeDetails = false,
 	} = options;
 
-	// Handle null/undefined
 	if (error == null) {
 		return defaultMessage;
 	}
 
-	// Handle Error instances
 	if (error instanceof Error) {
 		const message = error.message;
 
@@ -184,11 +182,9 @@ export function formatError(
 			return defaultTypeMessage;
 		}
 
-		// Return the actual error message
 		return message;
 	}
 
-	// Handle string errors
 	if (typeof error === "string") {
 		return error;
 	}
@@ -198,7 +194,6 @@ export function formatError(
 		return String(error.message);
 	}
 
-	// Fallback
 	return defaultMessage;
 }
 

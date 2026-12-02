@@ -60,7 +60,6 @@ export const AlertsView = React.memo(() => {
 	const ack = useAcknowledgeAlert();
 	const ackAll = useAcknowledgeAllAlerts();
 
-	// Connect SSE stream and invalidate alerts query on new events.
 	useAlertStream({
 		onAlert: () => {
 			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
