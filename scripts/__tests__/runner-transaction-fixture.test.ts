@@ -7,6 +7,8 @@
  */
 import { afterEach, expect, test } from "bun:test";
 import {
+	copyFileSync,
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -21,7 +23,13 @@ import {
 	type RunnerFixture,
 	type RunnerLayout,
 	startRunner,
+	stopRunnerChecked,
+	repoRoot,
 } from "./runner-transaction-fixture";
+import {
+	WORKER_MODULES,
+	OWNER_MODULES,
+} from "../hov-router-deployment-transaction.mjs";
 
 const READY = "hov-router stack ready";
 /** The runner's status after a stop it was asked for. */
@@ -29,6 +37,50 @@ const STOPPED_EXIT_STATUS = 143;
 
 const roots: string[] = [];
 const runners: RunnerFixture[] = [];
+
+test("an aborted managed fixture reaps its isolated owner family and preserves stop failure", async () => {
+	const where = layout();
+	const bundle = join(where.scratch, "bundle");
+	mkdirSync(bundle);
+	for (const name of new Set([...WORKER_MODULES, ...OWNER_MODULES])) {
+		copyFileSync(join(repoRoot, "scripts", name), join(bundle, name));
+		chmodSync(
+			join(bundle, name),
+			name === "hov-router-guard.mjs" ? 0o555 : 0o444,
+		);
+	}
+	const runner = await startRunner(where, {
+		HOV_ROUTER_GUARD_MANAGED_WORKERS: "1",
+		GUARD_SCRIPT: join(bundle, "hov-router-guard.mjs"),
+	});
+	runners.push(runner);
+	await runner.waitForOutput(READY);
+	const health = await (
+		await fetch(`http://127.0.0.1:${runner.guardPort}/_guard/health`)
+	).json();
+	const owned = [
+		runner.child.pid,
+		health.managedWorkers.owner.pid,
+		health.managedWorkers.selected.pid,
+		health.runtime.process.upstreamPid,
+	];
+	const failure = new Error("injected aborted scratch test stop timeout");
+	const aborted = {
+		...runner,
+		stop: async () => {
+			throw failure;
+		},
+	};
+	await expect(stopRunnerChecked(aborted, where)).rejects.toThrow(
+		failure.message,
+	);
+	for (const pid of owned) {
+		const deadline = Date.now() + 5000;
+		while (existsSync(`/proc/${pid}`) && Date.now() < deadline)
+			await Bun.sleep(20);
+		expect(existsSync(`/proc/${pid}`)).toBe(false);
+	}
+}, 30000);
 
 afterEach(async () => {
 	for (const runner of runners.splice(0)) runner.destroy();

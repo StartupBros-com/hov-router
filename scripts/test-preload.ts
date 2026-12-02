@@ -17,7 +17,7 @@
 // in-process code still sees the real home. A spawned CLI or server would
 // otherwise read the developer's home directory, and since 8.0.0 refuses to
 // start where it finds a directory with a pre-8.0.0 name.
-import { afterAll } from "bun:test";
+import { afterAll, beforeAll } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +31,13 @@ process.env.HOME = join(dir, "home");
 mkdirSync(process.env.HOME);
 process.env.HOV_ROUTER_LOG_DIR = join(dir, "logs");
 process.env.HOV_ROUTER_MODELS_CACHE_DIR = join(dir, "models-cache");
+
+// Bun reruns file hooks without reevaluating this preload. Preserve paths that
+// imported modules captured, and do not reset test-specific environment overrides.
+beforeAll(() => {
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	mkdirSync(join(dir, "home"), { recursive: true, mode: 0o700 });
+});
 
 function cleanup(): void {
 	try {

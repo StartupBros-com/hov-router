@@ -45,11 +45,7 @@ import {
 	type UsageWindow,
 } from "@hov-router/database";
 import { Logger } from "@hov-router/logger";
-import {
-	getProviderModelDefaultOverrides,
-	getSupportedLineIdentities,
-	getSupportedLines,
-} from "@hov-router/providers";
+import { getProviderModelDefaultOverrides } from "@hov-router/providers";
 import type {
 	Account,
 	AlertEvent,
@@ -644,9 +640,8 @@ export function buildCatalogNewModelAlert(
 		message = `${seen} ${describeCatalogRates(catalogEntryCost(catalog, gap))}, but LIST_PRICE_ERAS has no era for it, so usage on it closes usage windows with unpriced tokens. Check the rates on the provider's pricing page, add an era in packages/core/src/value-pricing.ts, bump VALUE_PRICING_VERSION and deploy; closed windows re-price at the next startup.`;
 	} else {
 		severity = "info";
-		const supported = gap.autoLineModels ?? [];
-		title = "New model outside its approved line";
-		message = `${seen}, but the approved line ${gap.autoLine} supports only ${supported.join(", ") || "no identities"}, so route profiles pinned to ${gap.autoLine} (physicalModelPolicy "line") keep serving those until reviewed support evidence adds ${gap.modelId} to SUPPORTED_IDENTITIES in packages/providers/src/auto-model-capabilities.ts. No action is needed if staying on the older model is deliberate.`;
+		title = "New model has an unrecognized family version";
+		message = `${seen}, but its ID does not match the canonical numeric-version naming rule for ${gap.autoLine}. Line routes automatically follow recognized versions in each account's own catalog. Check whether this is an alias, preview, or a new naming convention before changing the shared family resolver in packages/core/src/codex-model-lines.ts; do not add a release allowlist.`;
 	}
 	return {
 		id: `model_routing_drift:catalog_new_model:${encodeScopePart(gap.modelId)}:${gap.gap}`,
@@ -711,33 +706,13 @@ export function buildEraRateMismatchAlert(
 	};
 }
 
-/**
- * The approved lines a route profile can pin (`physicalModelPolicy: "line"`,
- * Codex only) and their supported identities. The Claude lines served only the
- * removed Auto lane (#816), so a newer Claude model outside them is not drift.
- */
-export function getRouteProfileLineIdentities(): Record<
-	string,
-	readonly string[]
-> {
-	const identities = getSupportedLineIdentities();
-	const lines: Record<string, readonly string[]> = {};
-	for (const line of getSupportedLines("codex")) lines[line] = identities[line];
-	return lines;
-}
-
-/**
- * Every catalogue-derived alert for one loaded models.dev catalogue. Pure:
- * `autoLines` is the approved lines to check and their identities
- * (getRouteProfileLineIdentities).
- */
+/** Every catalogue-derived alert for one loaded models.dev catalogue. */
 export function buildPricingCatalogAlerts(
 	catalog: PricingCatalog,
 	nowMs: number,
-	autoLines: Readonly<Record<string, readonly string[]>>,
 ): AlertEvent[] {
 	return [
-		...findCatalogNewModels(catalog, { nowMs, autoLines }).map((gap) =>
+		...findCatalogNewModels(catalog, { nowMs }).map((gap) =>
 			buildCatalogNewModelAlert(gap, catalog, nowMs),
 		),
 		...findEraRateMismatches(catalog, nowMs).map((mismatch) =>
@@ -1275,10 +1250,10 @@ export function buildDiscordAlertContent(alert: AlertEvent): string {
 	) {
 		const gap = alert.id.split(":").at(-1);
 		if (gap === "auto_line") {
-			condition = "A newly released model is outside its approved line.";
-			impact = "Nothing moves to the new model on its own; no requests fail.";
+			condition = "A newly released model has an unrecognized family version.";
+			impact = "Line routes do not guess unfamiliar model IDs into a family.";
 			action =
-				"Review support evidence before adding it to the line, or keep the older model deliberately.";
+				"Check the current catalog and family naming rule; ordinary numeric releases follow automatically.";
 		} else {
 			condition =
 				gap === "era"
@@ -1873,11 +1848,7 @@ export class AlertService {
 		catalog: PricingCatalog,
 		nowMs = Date.now(),
 	): Promise<void> {
-		const alerts = buildPricingCatalogAlerts(
-			catalog,
-			nowMs,
-			getRouteProfileLineIdentities(),
-		);
+		const alerts = buildPricingCatalogAlerts(catalog, nowMs);
 		if (alerts.length === 0) return;
 		const { webhookUrl } = getAlertsConfig(this.config);
 		for (const alert of alerts) {

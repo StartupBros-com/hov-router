@@ -3,7 +3,7 @@ import {
 	REASONING_EFFORT_VALUES,
 	type ReasoningEffort,
 } from "@hov-router/openai-formats";
-import type { QualityApprovedLine, QualityProvider } from "@hov-router/types";
+import type { QualityProvider } from "@hov-router/types";
 
 type EvidenceValue =
 	| null
@@ -33,67 +33,15 @@ export interface AutoModelCapabilities {
 	readonly revision: string;
 }
 
-/** Exact supported identities, oldest to newest. This is not lane policy or
- * entitlement: the compiled U1 policy still owns assignments/enrollment. No
- * prefix matcher, catalog priority or upgrade-to-an-unfamiliar-name adds an ID.
- * Sources: approved native model facts and observed Codex catalog identities.
- * New identities require reviewed support evidence before joining this adapter.
- */
-const SUPPORTED_IDENTITIES: Readonly<
-	Record<
-		QualityApprovedLine,
-		{ provider: QualityProvider; models: readonly string[] }
-	>
-> = {
-	"claude-fable": { provider: "anthropic", models: ["claude-fable-5-1"] },
-	"gpt-astra": { provider: "codex", models: ["gpt-6-astra"] },
-	"claude-opus": { provider: "anthropic", models: ["claude-opus-5-5"] },
-	"gpt-sol": { provider: "codex", models: ["gpt-5.6-sol", "gpt-6.1-sol"] },
-	"claude-sonnet": { provider: "anthropic", models: ["claude-sonnet-5-5"] },
-	"claude-haiku": {
-		provider: "anthropic",
-		models: ["claude-haiku-4-5-20251001", "claude-haiku-4-5"],
-	},
-};
-
-/** Approved lines whose supported identities `provider` serves. */
-export function getSupportedLines(
-	provider: QualityProvider,
-): QualityApprovedLine[] {
-	return (Object.keys(SUPPORTED_IDENTITIES) as QualityApprovedLine[]).filter(
-		(line) => SUPPORTED_IDENTITIES[line].provider === provider,
-	);
-}
-
-/**
- * Every approved line's supported identities, oldest to newest, as a fresh
- * copy. Read-only reporting (the catalogue-gap alert): adding an identity
- * here still needs reviewed support evidence in SUPPORTED_IDENTITIES.
- */
-export function getSupportedLineIdentities(): Record<
-	QualityApprovedLine,
-	readonly string[]
-> {
-	const lines = {} as Record<QualityApprovedLine, readonly string[]>;
-	for (const line of Object.keys(
-		SUPPORTED_IDENTITIES,
-	) as QualityApprovedLine[]) {
-		lines[line] = [...SUPPORTED_IDENTITIES[line].models];
-	}
-	return lines;
-}
-
-/** The newest supported identity of `line` among `modelIds`, or null. */
-export function newestSupportedLineModel(
-	line: QualityApprovedLine,
-	modelIds: readonly string[],
-): string | null {
-	return (
-		[...SUPPORTED_IDENTITIES[line].models]
-			.reverse()
-			.find((id) => modelIds.includes(id)) ?? null
-	);
-}
+/** Reviewed native text-input facts, not a routing policy. Codex capabilities
+ * come from its catalog; model-family selection lives in core/codex-model-lines. */
+const NATIVE_TEXT_BASELINE_MODELS: ReadonlySet<string> = new Set([
+	"claude-fable-5-1",
+	"claude-opus-5-5",
+	"claude-sonnet-5-5",
+	"claude-haiku-4-5-20251001",
+	"claude-haiku-4-5",
+]);
 
 export function positiveSafeCapacity(value: unknown): number | null {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0
@@ -147,14 +95,7 @@ export function normalizeAutoModelCapabilities(
 	if (provider === "anthropic") {
 		// Reviewed exact IDs share the documented text baseline; never infer by prefix.
 		// https://platform.claude.com/docs/en/about-claude/models/overview.md
-		if (
-			Object.values(SUPPORTED_IDENTITIES).some(
-				(support) =>
-					support.provider === provider &&
-					typeof raw.id === "string" &&
-					support.models.includes(raw.id),
-			)
-		)
+		if (typeof raw.id === "string" && NATIVE_TEXT_BASELINE_MODELS.has(raw.id))
 			inputModalities.add("text");
 		if (
 			nativeCapabilities &&

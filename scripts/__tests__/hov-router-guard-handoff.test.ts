@@ -53,15 +53,40 @@ async function until(check: () => boolean) {
 }
 const secret = Buffer.alloc(32, 1).toString("base64url");
 const identity = { pid: process.pid, startTime: "1", sha256: "a".repeat(64) };
+test("standalone lifecycle retains the authoritative generation across repeated replacements", async () => {
+	const guard = createGuard({
+		env: {},
+		lifecycleEnabled: true,
+		logger: () => {},
+		guardCorrelationSecret: secret,
+		verifyReplacement: async () => identity,
+	});
+	for (const generation of [1, 2, 3]) {
+		expect(await guard.recycle.begin(generation)).toEqual({
+			ok: true,
+			generation,
+			outcome: "natural",
+		});
+		expect(
+			await guard.recycle.attach({
+				generation: generation + 1,
+				correlationSecret: secret,
+			}),
+		).toEqual({ ok: true, generation: generation + 1 });
+		expect(guard.state.lifecycle.generation).toBe(generation + 1);
+		expect(await guard.recycle.fence(generation)).toEqual({
+			ok: false,
+			reason: "invalid_generation_or_state",
+		});
+	}
+});
 async function fixture(options: Record<string, unknown> = {}) {
 	let hold: http.ServerResponse | undefined;
 	const calls: string[] = [];
 	const signatures: string[] = [];
 	const upstream = http.createServer((req, res) => {
 		calls.push(req.url!);
-		signatures.push(
-			String(req.headers["x-hov-router-guard-request-id"] || ""),
-		);
+		signatures.push(String(req.headers["x-hov-router-guard-request-id"] || ""));
 		if (req.url?.includes("hold")) {
 			hold = res;
 			res.writeHead(200);
@@ -560,7 +585,9 @@ test("dashboard reads mid-drain reach the draining backend; inference, writes an
 	const read = await fetch(`${f.base}/api/accounts`);
 	expect(read.status).toBe(200);
 	expect(await read.text()).toBe("done");
-	expect((await fetch(`${f.base}/api/config/strategy`, { method: "HEAD" })).status).toBe(200);
+	expect(
+		(await fetch(`${f.base}/api/config/strategy`, { method: "HEAD" })).status,
+	).toBe(200);
 
 	const inference = fetch(`${f.base}/v1/messages`, {
 		method: "POST",
@@ -592,7 +619,12 @@ test("dashboard reads mid-drain reach the draining backend; inference, writes an
 		expect((await pending).status).toBe(200);
 	}
 	expect(f.calls.slice(3).sort()).toEqual(
-		["/api/accounts", "/api/accounts/a/pause", "/api/logs/stream", "/v1/messages"].sort(),
+		[
+			"/api/accounts",
+			"/api/accounts/a/pause",
+			"/api/logs/stream",
+			"/v1/messages",
+		].sort(),
 	);
 });
 

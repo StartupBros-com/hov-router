@@ -4270,9 +4270,9 @@ describe("catalog-role Codex route profiles", () => {
 	});
 
 	describe("line pools", () => {
-		// Real identities: a line follows only curated supported models. Sol tops
+		// A future release is eligible on this account. Sol tops
 		// the listing, so the sonnet slot (index 1) holds Astra.
-		const SOL_FIRST = ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-mini"] as const;
+		const SOL_FIRST = ["gpt-7.2-sol", "gpt-6-astra", "gpt-5.6-mini"] as const;
 		const LINE_PICKER = "claude-bccf-route-pro-primary-sol";
 
 		function makeLineContext(accounts: Account[]) {
@@ -4327,7 +4327,7 @@ describe("catalog-role Codex route profiles", () => {
 
 				expect(routed.response.status, routed.text).toBe(200);
 				expect(await upstreamModels(upstream.responses)).toEqual([
-					"gpt-6.1-sol",
+					"gpt-7.2-sol",
 				]);
 			} finally {
 				if (previous === undefined)
@@ -4349,7 +4349,7 @@ describe("catalog-role Codex route profiles", () => {
 
 			expect(first.response.status, first.text).toBe(200);
 			expect(upstream.catalogReads).toEqual([`Bearer ${account.access_token}`]);
-			expect(await upstreamModels(upstream.responses)).toEqual(["gpt-6.1-sol"]);
+			expect(await upstreamModels(upstream.responses)).toEqual(["gpt-7.2-sol"]);
 		});
 
 		it("keeps a same-family native child on the line's model", async () => {
@@ -4368,8 +4368,8 @@ describe("catalog-role Codex route profiles", () => {
 			expect(child.response.status, child.text).toBe(200);
 
 			expect(await upstreamModels(upstream.responses)).toEqual([
-				"gpt-6.1-sol",
-				"gpt-6.1-sol",
+				"gpt-7.2-sol",
+				"gpt-7.2-sol",
 			]);
 		});
 
@@ -4419,8 +4419,8 @@ describe("catalog-role Codex route profiles", () => {
 
 			expect(routed.response.status, routed.text).toBe(200);
 			expect(await upstreamModels(upstream.responses)).toEqual([
-				"gpt-6.1-sol",
-				"gpt-6.1-sol",
+				"gpt-7.2-sol",
+				"gpt-7.2-sol",
 			]);
 			const replay = await fetchedJson(upstream.responses[1]?.clone());
 			expect(
@@ -4453,8 +4453,8 @@ describe("catalog-role Codex route profiles", () => {
 
 			expect(routed.response.status, routed.text).toBe(200);
 			expect(await upstreamModels(upstream.responses)).toEqual([
-				"gpt-6.1-sol",
-				"gpt-6.1-sol",
+				"gpt-7.2-sol",
+				"gpt-7.2-sol",
 			]);
 		});
 
@@ -4497,7 +4497,7 @@ describe("catalog-role Codex route profiles", () => {
 			};
 
 			await publish(upstream, account, harness.ctx, SOL_FIRST);
-			expect(await labels()).toEqual(["gpt-6.1-sol"]);
+			expect(await labels()).toEqual(["gpt-7.2-sol"]);
 
 			await publish(upstream, account, harness.ctx, [
 				"gpt-6-astra",

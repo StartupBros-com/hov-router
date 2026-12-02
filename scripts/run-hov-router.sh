@@ -125,6 +125,7 @@ retiring_generation=""
 reaper_pid=""
 transaction_enabled=0
 if [[ "${HOV_ROUTER_SCHEMA_DIGEST:-}" =~ ^[0-9a-f]{64}$ && -n "${HOV_ROUTER_PIN_PATH:-}" && -f "$TRANSACTION_MODULE" ]]; then transaction_enabled=1; fi
+if ((transaction_enabled)); then export HOV_ROUTER_TRANSACTION_DIR="$TRANSACTION_DIR"; fi
 if ((transaction_enabled)); then "$NODE_BIN" "$TRANSACTION_MODULE" recover "$TRANSACTION_DIR" >/dev/null || { printf "unfinished backend transaction requires operator recovery\n" >&2; exit 70; }; fi
 control_dir=""
 control_pid=""
@@ -298,6 +299,17 @@ stop_child() {
 
 	log "${name} pid=${pid} did not stop after ${stop_budget_ms}ms; sending SIGKILL"
 	kill -KILL "$pid" 2>/dev/null || true
+	if [[ "$pid" == "${guard_pid:-}" && "${HOV_ROUTER_GUARD_MANAGED_WORKERS:-0}" == "1" ]]; then
+		kill -KILL -- "-$pid" 2>/dev/null || true
+	fi
+}
+
+# Managed ingress has grandchildren. A dead owner cannot reap an unresponsive
+# worker; the isolated ingress process group remains our terminal cleanup unit.
+stop_guard_descendants() {
+	if [[ -n "${guard_pid:-}" && "${HOV_ROUTER_GUARD_MANAGED_WORKERS:-0}" == "1" ]]; then
+		kill -KILL -- "-$guard_pid" 2>/dev/null || true
+	fi
 }
 
 remaining_stop_budget() {
@@ -326,7 +338,7 @@ start_deployment_listener() {
 const fs=require("node:fs"),crypto=require("node:crypto"),path=require("node:path");const e=process.env;const hash=p=>crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");const r={generation:Number(e.HOV_ROUTER_ACTIVE_GENERATION),oldPid:Number(e.HOV_ROUTER_ACTIVE_PID),oldStartTime:e.HOV_ROUTER_ACTIVE_START,binary:fs.realpathSync(e.HOV_ROUTER_ACTIVE_BIN),binaryHash:hash(e.HOV_ROUTER_ACTIVE_BIN),backendSourceSha:e.HOV_ROUTER_SOURCE_SHA,schemaDigest:e.HOV_ROUTER_SCHEMA_DIGEST,ingress:{runner:hash(e.HOV_ROUTER_ACTIVE_RUNNER),guard:hash(e.HOV_ROUTER_ACTIVE_GUARD),policy:hash(path.join(path.dirname(e.HOV_ROUTER_ACTIVE_GUARD),"hov-router-guard-policy.mjs")),timing:hash(path.join(path.dirname(e.HOV_ROUTER_ACTIVE_GUARD),"hov-router-managed-timing.mjs")),transaction:hash(path.join(path.dirname(e.HOV_ROUTER_ACTIVE_RUNNER),"hov-router-deployment-transaction.mjs"))},pinPath:e.HOV_ROUTER_PIN_PATH,pinHash:hash(e.HOV_ROUTER_PIN_PATH),controlDir:e.HOV_ROUTER_ACTIVE_CONTROL,...(e.HOV_ROUTER_RETIRING_PID?{retiring:{pid:Number(e.HOV_ROUTER_RETIRING_PID),startTime:e.HOV_ROUTER_RETIRING_START}}:{})};process.stdout.write(JSON.stringify(r));
 NODE
  )"
- HOV_ROUTER_DEPLOYMENT_RUNTIME="$runtime" "$NODE_BIN" "$TRANSACTION_MODULE" serve "$TRANSACTION_DIR" &
+ GUARD_CONTROL_SECRET="$guard_control_secret" HOV_ROUTER_DEPLOYMENT_RUNTIME="$runtime" "$NODE_BIN" "$TRANSACTION_MODULE" serve "$TRANSACTION_DIR" &
  deployment_pid=$!
 }
 # How long a helper (the deploy listener, the retiring backend's reaper, a
@@ -400,6 +412,7 @@ stop_stack_children() {
 		stop_child "ai-gateway ssh tunnel" "$ai_gateway_tunnel_pid" "$remaining_ms"
 	fi
 	wait "${guard_pid:-0}" 2>/dev/null || true
+	stop_guard_descendants
 	wait "${upstream_pid:-0}" 2>/dev/null || true
 	if [[ -n "$retiring_pid" ]]; then wait "$retiring_pid" 2>/dev/null || true; fi
 	retiring_pid=""
@@ -407,8 +420,7 @@ stop_stack_children() {
 	retiring_generation=""
 	wait "${ai_gateway_tunnel_pid:-0}" 2>/dev/null || true
 	if [[ -n "$watchdog_pid" ]]; then
-		kill "$watchdog_pid" 2>/dev/null || true
-		wait "$watchdog_pid" 2>/dev/null || true
+		stop_owned_helper "$watchdog_pid" "RSS watchdog"
 	fi
 	guard_pid=""
 	upstream_pid=""
@@ -602,17 +614,20 @@ wait_watchdog_interval() {
 	local interval_ms="$1" sleep_pid status
 	sleep "$(printf '%d.%03d' "$((interval_ms / 1000))" "$((interval_ms % 1000))")" &
 	sleep_pid=$!
-	trap 'kill "$sleep_pid" 2>/dev/null || true' TERM INT EXIT
+	trap 'kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
+	trap 'kill "$sleep_pid" 2>/dev/null || true' EXIT
 	set +e
 	wait "$sleep_pid"
 	status=$?
 	set -e
-	trap - TERM INT EXIT
+	trap 'exit 0' TERM INT
+	trap - EXIT
 	return "$status"
 }
 
 rss_watchdog() {
 	local pid="$1" identity="$2" generation_started_ms="$3" streak=0 now sample mem rss swap current_identity
+	trap 'exit 0' TERM INT
 	while :; do
 		wait_watchdog_interval "$RUNNER_RSS_POLL_INTERVAL_MS" || return 0
 		current_identity="$(proc_start_time "$pid" 2>/dev/null)" || continue
@@ -668,6 +683,7 @@ stop_guard_for_memory_recycle() {
 	set +e
 	wait "$pid"
 	status=$?
+	stop_guard_descendants
 	kill "$enforcer_pid" 2>/dev/null
 	wait "$enforcer_pid" 2>/dev/null
 	set -e
@@ -692,7 +708,7 @@ stop_stack_for_memory_recycle() {
 	guard_pid=""
 	stop_child "hov-router upstream" "$upstream_pid" "$UPSTREAM_STOP_BUDGET_MS"
 	stop_child "ai-gateway ssh tunnel" "$ai_gateway_tunnel_pid" 5000
-	[[ -n "$watchdog_pid" ]] && { kill "$watchdog_pid" 2>/dev/null || true; wait "$watchdog_pid" 2>/dev/null || true; }
+	stop_owned_helper "$watchdog_pid" "RSS watchdog"
 	wait "${upstream_pid:-0}" 2>/dev/null || true
 	wait "${ai_gateway_tunnel_pid:-0}" 2>/dev/null || true
 	upstream_pid=""; ai_gateway_tunnel_pid=""; watchdog_pid=""
@@ -1010,7 +1026,7 @@ begin_backend_deployment() {
   handoff_phase=old_reaped
  fi
  upstream_pid=""
- if [[ -n "$watchdog_pid" ]]; then kill "$watchdog_pid" 2>/dev/null || true; wait "$watchdog_pid" 2>/dev/null || true; watchdog_pid=""; fi
+ if [[ -n "$watchdog_pid" ]]; then stop_owned_helper "$watchdog_pid" "RSS watchdog"; watchdog_pid=""; fi
  HOV_ROUTER_BIN="$(deployment_field manifest.candidateBinary)"
  export HOV_ROUTER_SOURCE_SHA="$(deployment_field manifest.candidateSourceSha)" HOV_ROUTER_GIT_SHA="$(deployment_field manifest.candidateSourceSha)"
  ((upstream_generation+=1));pending_replacement=1;pending_deployment=1
@@ -1036,7 +1052,7 @@ recycle_upstream_with_persistent_guard() {
 	stop_child "hov-router upstream" "$upstream_pid" "$UPSTREAM_STOP_BUDGET_MS"
 	wait "$upstream_pid" 2>/dev/null || true
 	upstream_pid=""
-	[[ -n "$watchdog_pid" ]] && { wait "$watchdog_pid" 2>/dev/null || true; }
+	stop_owned_helper "$watchdog_pid" "RSS watchdog"
 	watchdog_pid=""
 	((upstream_generation += 1))
 	pending_replacement=1
@@ -1139,6 +1155,16 @@ start_recorded_upstream() {
 
 run_stack_once() {
 	local control_base
+	if ((transaction_enabled)) && [[ -z "$guard_pid" ]]; then
+		local recovery worker_identity
+		recovery="$("$NODE_BIN" "$TRANSACTION_MODULE" recover "$TRANSACTION_DIR")" || { log "cold startup held by transaction reconciliation"; fatal_startup=1; return 1; }
+		worker_identity="$("$NODE_BIN" -e 'const r=JSON.parse(process.argv[1]);if(r.worker)process.stdout.write(r.worker.path+"\n"+r.worker.sourceSha)' "$recovery")" || return 1
+		if [[ -n "$worker_identity" ]]; then
+			HOV_ROUTER_WORKER_PATH="${worker_identity%%$'\n'*}"
+			HOV_ROUTER_WORKER_SOURCE_SHA="${worker_identity#*$'\n'}"
+			export HOV_ROUTER_WORKER_PATH HOV_ROUTER_WORKER_SOURCE_SHA
+		fi
+	fi
 	fatal_startup=0
 	child_exit_name=""
 	child_exit_status=1
@@ -1239,6 +1265,10 @@ run_stack_once() {
 		start_retiring_reaper
 	else
 	log "starting hov-router guard on 127.0.0.1:${GUARD_PORT} -> 127.0.0.1:${UPSTREAM_PORT}; failure_cleanup_budget_ms=${RUNNER_FAILURE_STOP_BUDGET_MS}; intentional_stop_budget_ms=${GUARD_STOP_BUDGET_MS}"
+	local -a ingress_launcher=("$NODE_BIN" "$GUARD_SCRIPT")
+	if [[ "${HOV_ROUTER_GUARD_MANAGED_WORKERS:-0}" == "1" ]]; then
+		ingress_launcher=(setsid "$NODE_BIN" "$(dirname "$GUARD_SCRIPT")/hov-router-guard-owner.mjs")
+	fi
 	HOME="$HOME" \
 		USER="$USER" \
 		GUARD_HOST=127.0.0.1 \
@@ -1258,7 +1288,7 @@ run_stack_once() {
 		GUARD_RETRY_JITTER_MS=2000 \
 		GUARD_MAX_INSPECTION_BYTES=65536 \
 		GUARD_SHUTDOWN_GRACE_MS="$GUARD_SHUTDOWN_GRACE_MS" \
-		"$NODE_BIN" "$GUARD_SCRIPT" &
+		"${ingress_launcher[@]}" &
 	guard_pid=$!
 	if ! wait_for_url hov-router-guard "http://127.0.0.1:${GUARD_PORT}/_guard/health" "$guard_pid"; then
 		if [[ -z "$child_exit_name" ]]; then
@@ -1453,6 +1483,11 @@ while :; do
 			stop_child "backend deployment listener" "$deployment_pid" 5000
 			wait "${deployment_pid:-0}" 2>/dev/null || true
 			deployment_pid=""
+			if [[ -f "$TRANSACTION_DIR/intent.json" && "$(deployment_field manifest.kind 2>/dev/null || true)" == "worker" ]]; then
+				if ! GUARD_CONTROL_SECRET="$guard_control_secret" "$NODE_BIN" "$TRANSACTION_MODULE" worker-reconcile "$TRANSACTION_DIR"; then
+					log "RSS recycle held by unresolved worker transaction"; wait_for_operator; exit 70
+				fi
+			fi
 			if [[ -f "$TRANSACTION_DIR/intent.json" && "$(deployment_field phase)" == "prepared" ]]; then
 				if [[ "$(deployment_field manifest.expectedGeneration)" == "$upstream_generation" ]] && begin_backend_deployment; then
 					log "prepared deployment superseded RSS recycle after listener retirement"
