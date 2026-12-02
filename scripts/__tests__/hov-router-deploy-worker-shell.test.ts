@@ -152,15 +152,16 @@ test.each([
 				"bash",
 				[
 					"-c",
-					'source "$1"; retained_backend_build_identity "$2" "$3" "$4" "$5"',
+					'source "$1"; IFS= read -r proxy; IFS= read -r guard; retained_backend_build_identity "$2" "$3" "$proxy" "$guard"',
 					"fixture",
 					lib,
 					join(repo, "scripts/hov-router-deployment-transaction.mjs"),
 					runtimePath,
-					JSON.stringify(proxy),
-					JSON.stringify(guard),
 				],
-				{ encoding: "utf8" },
+				{
+					encoding: "utf8",
+					input: `${JSON.stringify(proxy)}\n${JSON.stringify(guard)}\n`,
+				},
 			);
 		const retainedProof = retained(priorProxy);
 		expect({
