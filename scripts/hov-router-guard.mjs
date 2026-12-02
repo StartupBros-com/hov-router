@@ -44,6 +44,7 @@ import {
 } from "./hov-router-managed-timing.mjs";
 
 import { createGuardLifecycle } from "./hov-router-guard-lifecycle.mjs";
+import { resolveAdmissionLimits } from "./hov-router-guard-config.mjs";
 import {
 	fileIdentity,
 	processExecutableIdentity,
@@ -1659,38 +1660,16 @@ export function createGuard(options = {}) {
 	const upstreamBase =
 		options.upstreamBase ?? env.HOV_ROUTER_UPSTREAM ?? "http://127.0.0.1:8789";
 	const upstreamUrl = new URL(upstreamBase);
-	const maxActive = Math.max(
-		1,
-		Math.floor(configuredNumber(options.maxActive ?? env.GUARD_MAX_ACTIVE, 4)),
-	);
-	const maxQueue = Math.max(
-		0,
-		Math.floor(configuredNumber(options.maxQueue ?? env.GUARD_MAX_QUEUE, 500)),
-	);
+	const {
+		maxActive,
+		maxQueue,
+		maxBodyReaders,
+		maxRecoveryWaits,
+		maxBufferedRequestBodyBytes,
+	} = resolveAdmissionLimits(options, env);
 	// Body readers are intentionally independent from upstream permits. The
 	// default allows a small amount of inbound overlap (at least eight readers)
 	// while the hard cap keeps aggregate request buffering bounded.
-	const maxBodyReaders = configuredBoundedInteger(
-		options.maxBodyReaders ?? env.GUARD_MAX_BODY_READERS,
-		Math.min(
-			MAX_GUARD_MAX_BODY_READERS,
-			Math.max(DEFAULT_GUARD_MAX_BODY_READERS, maxActive * 2),
-		),
-		{
-			name: "GUARD_MAX_BODY_READERS",
-			min: MIN_GUARD_MAX_BODY_READERS,
-			max: MAX_GUARD_MAX_BODY_READERS,
-		},
-	);
-	const maxRecoveryWaits = configuredBoundedInteger(
-		options.maxRecoveryWaits ?? env.GUARD_MAX_RECOVERY_WAITS,
-		maxActive,
-		{
-			name: "GUARD_MAX_RECOVERY_WAITS",
-			min: 1,
-			max: 1_000_000,
-		},
-	);
 	const totalDeadlineMs = Math.max(
 		1,
 		configuredNumber(
@@ -1751,16 +1730,6 @@ export function createGuard(options = {}) {
 			name: "GUARD_MAX_REQUEST_BODY_BYTES",
 			min: MIN_GUARD_REQUEST_BODY_BYTES,
 			max: MAX_GUARD_REQUEST_BODY_BYTES,
-		},
-	);
-	const maxBufferedRequestBodyBytes = configuredBoundedInteger(
-		options.maxBufferedRequestBodyBytes ??
-			env.GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES,
-		DEFAULT_GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES,
-		{
-			name: "GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES",
-			min: MIN_GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES,
-			max: MAX_GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES,
 		},
 	);
 	if (maxBufferedRequestBodyBytes < 2 * maxRequestBodyBytes) {
@@ -1901,7 +1870,7 @@ export function createGuard(options = {}) {
 	const dashboardLogins = new WeakMap();
 	if (managedTimingEnabled) monotonicNowNs();
 	const contexts = new Map();
-	const backend = createGuardLifecycle({
+	const backend = (options.lifecycleFactory || createGuardLifecycle)({
 		options,
 		env,
 		sourceId,
@@ -1936,7 +1905,7 @@ export function createGuard(options = {}) {
 		controlSockets,
 	} = backend;
 	const queueKeySalt = randomBytes(32);
-	const admission = createLocalAdmission({
+	const admission = (options.admissionFactory || createLocalAdmission)({
 		maxActive,
 		maxQueue,
 		maxBodyReaders,
@@ -2043,7 +2012,7 @@ export function createGuard(options = {}) {
 	) {
 		const context = contexts.get(guardRequestId);
 		do {
-			await waitForServing(context);
+			await waitForServing(context, true);
 		} while (context.generation == null && !admitsWithoutGeneration(context));
 		context.ensureBudget();
 		context.generation ??= backend.generation;
@@ -2096,6 +2065,8 @@ export function createGuard(options = {}) {
 			);
 		}
 		if (!["GET", "HEAD"].includes(req.method || "GET")) init.body = body;
+		backend.beforeFetch?.(context);
+		context.ensureBudget();
 		return fetchImpl(upstreamTarget, init);
 	}
 
@@ -2254,10 +2225,13 @@ export function createGuard(options = {}) {
 				req.socket.off("close", onSocketClose);
 				combined.dispose();
 				contexts.delete(context.id);
+				backend.disposeContext?.(context);
+				admission.close?.(context.id);
 				checkRecycle();
 			},
 		};
 		contexts.set(context.id, context);
+		backend.registerContext?.(context, req);
 		return context;
 	}
 
@@ -2806,7 +2780,13 @@ export function createGuard(options = {}) {
 					}
 					// Local admission remains synchronous; the managed adapter can use
 					// the same boundary without leaving a recovery acquisition unobserved.
-					const waitLease = await tryAcquireRecoveryWait(recoveryScope);
+					const waitLease = await (admission.acquireRecovery
+						? admission.acquireRecovery(
+								recoveryScope,
+								context.id,
+								context.signal,
+							)
+						: tryAcquireRecoveryWait(recoveryScope));
 					if (waitLease === null) {
 						await forwardRecoveryWithoutRetry(
 							res,
@@ -2993,6 +2973,14 @@ export function createGuard(options = {}) {
 			}
 
 			if (req.url === "/_guard/health") {
+				let managedHealth;
+				try {
+					managedHealth = await backend.readHealth?.();
+				} catch {
+					res.writeHead(503);
+					res.end();
+					return;
+				}
 				// Even a GET may carry a slow body. Health bypasses admission, so it
 				// must own its bounded discard after the immediate response.
 				drainRequest(req, requestDrainTimeoutMs, (details) =>
@@ -3017,6 +3005,9 @@ export function createGuard(options = {}) {
 						acceptedCapMs,
 						timingContract: MANAGED_TIMING_VERSION,
 						backendSourceSha: backend.backendSourceSha,
+						...(backend.managedIdentity
+							? { managedWorkers: backend.managedIdentity }
+							: {}),
 						retryAttemptHeadroomMs,
 						maxRecoverySleepMs,
 						recoverySilenceBudgetMs: maxRecoverySleepMs,
@@ -3087,6 +3078,7 @@ export function createGuard(options = {}) {
 							peak: admission.state.peakRecoveryWaits,
 						},
 						counters,
+						...managedHealth,
 					}),
 				);
 				return;
@@ -3302,7 +3294,11 @@ export function createGuard(options = {}) {
 		};
 	}
 
-	const ingressOptions = { requestTimeout: 0, headersTimeout: 60_000 };
+	const ingressOptions = {
+		requestTimeout: 0,
+		headersTimeout: options.headersTimeoutMs ?? 60_000,
+		connectionsCheckingInterval: options.headersTimeoutMs ? 20 : 30_000,
+	};
 	const server = http.createServer(ingressOptions, ingressHandler(false));
 	const privateServer = tailnet
 		? http.createServer(ingressOptions, ingressHandler(true))
@@ -3422,6 +3418,14 @@ export function createGuard(options = {}) {
 
 	return {
 		server,
+		privateServer,
+		contexts,
+		rotateTransport: () => upstreamTransport?.rotate(),
+		setRetiring(value) {
+			draining = value;
+			if (value)
+				for (const listener of listeners) listener.closeIdleConnections?.();
+		},
 		listen,
 		shutdown,
 		recycle: {
@@ -3481,11 +3485,18 @@ const isMain =
 	import.meta.url === pathToFileURL(invokedPath).href;
 
 if (isMain) {
-	const guard = createGuard();
-	guard.listen().catch((error) => {
-		console.error(error);
-		process.exit(1);
-	});
-	process.on("SIGTERM", () => guard.shutdown("SIGTERM", { exitProcess: true }));
-	process.on("SIGINT", () => guard.shutdown("SIGINT", { exitProcess: true }));
+	if (process.env.HOV_ROUTER_GUARD_MANAGED_WORKERS === "1") {
+		const { runManagedGuard } = await import("./hov-router-guard-owner.mjs");
+		runManagedGuard();
+	} else {
+		const guard = createGuard();
+		guard.listen().catch((error) => {
+			console.error(error);
+			process.exit(1);
+		});
+		process.on("SIGTERM", () =>
+			guard.shutdown("SIGTERM", { exitProcess: true }),
+		);
+		process.on("SIGINT", () => guard.shutdown("SIGINT", { exitProcess: true }));
+	}
 }

@@ -121,6 +121,14 @@ export function createAdmissionOwner(options) {
 			return;
 		}
 		const key = `${worker.generation}/${msg.id}`;
+		if (
+			msg.type === "acquire" &&
+			options.validateRequest &&
+			!options.validateRequest(worker.generation, msg)
+		) {
+			fence(worker);
+			return;
+		}
 		let record = records.get(key);
 		if (!record) {
 			if (msg.type !== "acquire") return;

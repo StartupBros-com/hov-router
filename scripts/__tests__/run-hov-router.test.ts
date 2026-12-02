@@ -9,6 +9,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readFileSync,
+	readdirSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
@@ -473,6 +474,24 @@ function readProcStatus(
 async function stopRunner(
 	runner: Awaited<ReturnType<typeof spawnRunner>>,
 ): Promise<void> {
+	const owned = new Map<number, string>();
+	const capture = (pid: number) => {
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			owned.set(pid, stat.split(") ")[1].split(" ")[19]);
+			for (const task of readdirSync(`/proc/${pid}/task`)) {
+				const children = readFileSync(
+					`/proc/${pid}/task/${task}/children`,
+					"utf8",
+				).trim();
+				for (const child of children.split(/\s+/).filter(Boolean))
+					capture(Number(child));
+			}
+		} catch (error) {
+			if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
+		}
+	};
+	if (runner.child.pid) capture(runner.child.pid);
 	if (runner.child.exitCode === null && runner.child.signalCode === null) {
 		runner.child.kill("SIGTERM");
 		try {
@@ -485,6 +504,24 @@ async function stopRunner(
 			);
 		}
 	}
+	const alive = () =>
+		[...owned].filter(([pid, identity]) => {
+			try {
+				const fields = readFileSync(`/proc/${pid}/stat`, "utf8")
+					.split(") ")[1]
+					.split(" ");
+				return fields[19] === identity && fields[0] !== "Z";
+			} catch (error) {
+				if (error.code === "ENOENT" || error.code === "ESRCH") return false;
+				throw error;
+			}
+		});
+	const end = Date.now() + 1500;
+	while (alive().length && Date.now() < end) await Bun.sleep(10);
+	expect(
+		alive(),
+		`owned descendants survived fixture shutdown: ${JSON.stringify(runner.getOutput())}`,
+	).toEqual([]);
 }
 
 describe("run-hov-router millisecond clock", () => {
@@ -536,6 +573,27 @@ describe("run-hov-router millisecond clock", () => {
 });
 
 describe("run-hov-router upstream environment", () => {
+	test("watchdog TERM at completed sleep boundary exits instead of losing shutdown", () => {
+		const source = readFileSync(runnerScript, "utf8");
+		const wait = source.match(/wait_watchdog_interval\(\) \{[\s\S]*?\n\}/)?.[0];
+		expect(wait).toBeDefined();
+		const result = spawnSync(
+			"bash",
+			[
+				"-c",
+				[
+					wait,
+					// Deliver a real TERM after the owned sleep completes, before trap reset.
+					'wait() { builtin wait "$@"; kill -TERM "$BASHPID"; }',
+					"wait_watchdog_interval 1; echo WATCHDOG_CONTINUED",
+				].join("\n"),
+			],
+			{ encoding: "utf8", timeout: 2000 },
+		);
+		expect(result.error).toBeUndefined();
+		expect(result.stdout).not.toContain("WATCHDOG_CONTINUED");
+	});
+
 	test("uses one owned sleep per RSS sample instead of the restart backoff slicer", () => {
 		const source = readFileSync(runnerScript, "utf8");
 		const watchdog = source.match(/rss_watchdog\(\) \{([\s\S]*?)\n\}/)?.[1];
@@ -1082,7 +1140,10 @@ describe("run-hov-router retired names", () => {
 		});
 		const { code } = await waitForExit(runner.child, 10_000);
 		expect(code).toBe(78);
-		const starts = readFileSync(join(runner.captureDir, "lifecycle.log"), "utf8")
+		const starts = readFileSync(
+			join(runner.captureDir, "lifecycle.log"),
+			"utf8",
+		)
 			.split("\n")
 			.filter((line) => line.startsWith("upstream-start"));
 		expect(starts).toHaveLength(1);
@@ -1109,9 +1170,8 @@ describe("run-hov-router supervisor lifecycle", () => {
 		expect(output.stdout).toContain("restart circuit open");
 		expect(output.stdout).toContain("backoff_ms=20");
 		expect(output.stdout).toContain("backoff_ms=40");
-		const starts = (
-			output.stdout.match(/starting hov-router upstream/g) ?? []
-		).length;
+		const starts = (output.stdout.match(/starting hov-router upstream/g) ?? [])
+			.length;
 		expect(starts).toBe(3);
 		const secrets = readFileSync(
 			join(runner.captureDir, "upstream.json"),
@@ -1204,9 +1264,8 @@ describe("run-hov-router supervisor lifecycle", () => {
 		expect(output.stdout).toContain("class=clean");
 		expect(output.stdout).toContain("restarting stack via supervisor");
 		expect(output.stdout).toContain("restart circuit open");
-		const starts = (
-			output.stdout.match(/starting hov-router upstream/g) ?? []
-		).length;
+		const starts = (output.stdout.match(/starting hov-router upstream/g) ?? [])
+			.length;
 		expect(starts).toBe(2);
 	}, 10_000);
 
@@ -1261,8 +1320,8 @@ describe("run-hov-router supervisor lifecycle", () => {
 		await waitForOutput(runner, "restarting stack via supervisor");
 		const restartStartedAt = Date.now();
 		while (
-			(runner.getOutput().stdout.match(/hov-router stack ready/g) ?? []).length <
-				2 &&
+			(runner.getOutput().stdout.match(/hov-router stack ready/g) ?? [])
+				.length < 2 &&
 			Date.now() - restartStartedAt < 5_000
 		) {
 			await Bun.sleep(10);
@@ -1276,7 +1335,8 @@ describe("run-hov-router supervisor lifecycle", () => {
 			JSON.stringify(recoveredOutput),
 		).toBe(2);
 		expect(
-			(recoveredOutput.stdout.match(/ai-gateway tunnel ready at/g) ?? []).length,
+			(recoveredOutput.stdout.match(/ai-gateway tunnel ready at/g) ?? [])
+				.length,
 			JSON.stringify(recoveredOutput),
 		).toBe(2);
 		expect(runner.child.kill("SIGTERM")).toBe(true);
@@ -1383,9 +1443,7 @@ describe("run-hov-router supervisor lifecycle", () => {
 	}, 10_000);
 
 	test("ignores explicit hold under a systemd invocation", async () => {
-		const fixtureDir = tempDir(
-			"hov-router-circuit-service-override-fixture-",
-		);
+		const fixtureDir = tempDir("hov-router-circuit-service-override-fixture-");
 		const programs = writeGuardExitFixture(fixtureDir, 42);
 		const runner = await spawnRunner(programs, {
 			INVOCATION_ID: "fixture-invocation",
@@ -1433,7 +1491,7 @@ describe("persistent guard memory replacement (real Node guard, mock upstream on
 		// than that: the guard then drained nothing and reported "absent" (#882).
 		source = source.replace(
 			"const server = http.createServer((_req, res) => {",
-			"const server = http.createServer((_req, res) => { if(_req.url === '/hold') { res.writeHead(200); res.write('first'); const release = setInterval(() => { if (existsSync(`${process.env.CAPTURE_DIR}/release-hold`)) { clearInterval(release); res.end('last'); } }, 5); res.on('close', () => clearInterval(release)); return; }",
+			"const server = http.createServer((_req, res) => { appendFileSync(`${process.env.CAPTURE_DIR}/arrivals.jsonl`, JSON.stringify({pid:process.pid,url:_req.url,method:_req.method})+'\\n'); if (_req.url === '/v1/messages' && _req.headers['x-fixture-recovery']) { res.writeHead(503, {'content-type':'application/json','retry-after':'1','x-hov-router-pool-status':'exhausted'}); res.end('{\"type\":\"error\",\"error\":{\"type\":\"service_unavailable\",\"code\":\"model_pool_exhausted\"}}'); return; } if(_req.url === '/hold') { res.writeHead(200); res.write('first'); const release = setInterval(() => { if (existsSync(`${process.env.CAPTURE_DIR}/release-hold`)) { clearInterval(release); res.end('last'); } }, 5); res.on('close', () => clearInterval(release)); return; }",
 		);
 		writeFileSync(programs.upstream, source);
 		const guardPort = await allocatePort();
@@ -1483,6 +1541,173 @@ describe("persistent guard memory replacement (real Node guard, mock upstream on
 		}
 		return { runner, base: `http://127.0.0.1:${guardPort}` };
 	}
+	test("managed owner retains backend through selected worker death and terminally reaps workers", async () => {
+		const { runner, base } = await start({
+			HOV_ROUTER_GUARD_MANAGED_WORKERS: "1",
+		});
+		let workerPid: number | undefined;
+		try {
+			const before = await (await fetch(`${base}/_guard/health`)).json();
+			workerPid = before.managedWorkers.selected?.pid;
+			const live = await (await fetch(`${base}/_guard/health`)).json();
+			workerPid = live.managedWorkers.selected.pid;
+			expect(workerPid).not.toBe(live.runtime.process.guardPid);
+			process.kill(workerPid, "SIGKILL");
+			let replacement;
+			const deadline = Date.now() + 5000;
+			while (Date.now() < deadline) {
+				try {
+					const health = await (await fetch(`${base}/_guard/health`)).json();
+					if (health.managedWorkers.selected?.pid !== workerPid) {
+						replacement = health;
+						break;
+					}
+				} catch {}
+				await Bun.sleep(20);
+			}
+			expect(replacement).toBeDefined();
+			expect(replacement.runtime.process.guardPid).toBe(
+				live.runtime.process.guardPid,
+			);
+			expect(replacement.runtime.process.upstreamPid).toBe(
+				live.runtime.process.upstreamPid,
+			);
+			expect(generationCount(runner)).toBe(1);
+			workerPid = replacement.managedWorkers.selected.pid;
+		} finally {
+			await stopRunner(runner);
+		}
+		if (workerPid) expect(existsSync(`/proc/${workerPid}`)).toBe(false);
+	}, 30000);
+
+	test("managed watchdog non-quiesce fallback drains held response and reopens replacement", async () => {
+		const { runner, base } = await start({
+			HOV_ROUTER_GUARD_MANAGED_WORKERS: "1",
+			GUARD_MAX_RECOVERY_SLEEP_MS: "1500",
+			GUARD_TOTAL_DEADLINE_MS: "6000",
+			GUARD_SHUTDOWN_GRACE_MS: "6000",
+		});
+		try {
+			const before = await (await fetch(`${base}/_guard/health`)).json();
+			const held = await fetch(`${base}/hold`);
+			const body = held.text();
+			const sleeper = fetch(`${base}/v1/messages`, {
+				method: "POST",
+				body: "{}",
+				headers: { "x-fixture-recovery": "1" },
+			});
+			const deadline = Date.now() + 3000;
+			let sleeping;
+			do {
+				sleeping = await (await fetch(`${base}/_guard/health`)).json();
+				if (sleeping.recoveryWaits.current === 1) break;
+				await Bun.sleep(10);
+			} while (Date.now() < deadline);
+			expect(sleeping.recoveryWaits.current).toBe(1);
+			setRssKiB(runner, 20);
+			await waitForOutput(runner, "guard_recycle_begin");
+			expect((await fetch(`${base}/api/settings`)).status).toBe(200);
+			let inferenceDone = false,
+				writeDone = false;
+			const waiting = fetch(`${base}/v1/messages`, {
+				method: "POST",
+				body: "fixture",
+			}).then((r) => {
+				inferenceDone = true;
+				return r;
+			});
+			const write = fetch(`${base}/api/settings`, {
+				method: "PUT",
+				body: "{}",
+			}).then((r) => {
+				writeDone = true;
+				return r;
+			});
+			await Bun.sleep(50);
+			expect(inferenceDone).toBe(false);
+			expect(writeDone).toBe(false);
+			releaseHold(runner);
+			expect(await body).toBe("firstlast");
+			expect((await sleeper).status).toBe(503);
+			expect((await waiting).status).toBe(200);
+			expect((await write).status).toBe(200);
+			const after = await (await fetch(`${base}/_guard/health`)).json();
+			expect(after.lifecycle.generation).toBe(2);
+			expect(after.runtime.process.guardPid).toBe(
+				before.runtime.process.guardPid,
+			);
+			expect(after.runtime.process.upstreamPid).not.toBe(
+				before.runtime.process.upstreamPid,
+			);
+			expect(after.managedWorkers.selected.pid).toBe(
+				before.managedWorkers.selected.pid,
+			);
+			const arrivals = readFileSync(
+				join(runner.captureDir, "arrivals.jsonl"),
+				"utf8",
+			)
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			expect(
+				arrivals.some(
+					(r) =>
+						r.url === "/api/settings" &&
+						r.method === "GET" &&
+						r.pid === before.runtime.process.upstreamPid,
+				),
+			).toBe(true);
+			expect(
+				arrivals.filter(
+					(r) =>
+						r.url === "/v1/messages" &&
+						r.pid === after.runtime.process.upstreamPid,
+				),
+			).toHaveLength(1);
+			expect(
+				arrivals.some(
+					(r) =>
+						r.method === "PUT" && r.pid === before.runtime.process.upstreamPid,
+				),
+			).toBe(false);
+		} finally {
+			await stopRunner(runner);
+		}
+	}, 30000);
+
+	test("managed runner reaps stopped serving descendant after owner crash", async () => {
+		const { runner, base } = await start({
+			HOV_ROUTER_GUARD_MANAGED_WORKERS: "1",
+			RUNNER_RESTART_MAX_ATTEMPTS: "1",
+		});
+		let workerPid: number | undefined;
+		try {
+			const health = await (await fetch(`${base}/_guard/health`)).json();
+			workerPid = health.managedWorkers.selected.pid;
+			process.kill(workerPid, "SIGSTOP");
+			process.kill(health.runtime.process.guardPid, "SIGKILL");
+			const deadline = Date.now() + 4000;
+			while (Date.now() < deadline && existsSync(`/proc/${workerPid}`)) {
+				const stat = readFileSync(`/proc/${workerPid}/stat`, "utf8");
+				if (stat.split(") ")[1].startsWith("Z ")) break;
+				await Bun.sleep(20);
+			}
+			const alive =
+				existsSync(`/proc/${workerPid}`) &&
+				!readFileSync(`/proc/${workerPid}/stat`, "utf8")
+					.split(") ")[1]
+					.startsWith("Z ");
+			expect(alive).toBe(false);
+		} finally {
+			if (workerPid) {
+				try {
+					process.kill(workerPid, "SIGKILL");
+				} catch {}
+			}
+			await stopRunner(runner);
+		}
+	}, 30000);
+
 	test("failed startup readiness reaps its owned fixture runner", async () => {
 		await expect(
 			start({ FIXTURE_READY_TIMEOUT_MS: "200" }, 1500),

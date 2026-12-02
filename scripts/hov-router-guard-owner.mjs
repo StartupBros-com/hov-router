@@ -1,0 +1,754 @@
+import { fork } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, lstatSync } from "node:fs";
+import { dirname, isAbsolute } from "node:path";
+import net from "node:net";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createAdmissionOwner } from "./hov-router-guard-admission.mjs";
+import { createGuardLifecycle } from "./hov-router-guard-lifecycle.mjs";
+import {
+	fileIdentity,
+	processExecutableIdentity,
+} from "./hov-router-guard-identity.mjs";
+import { CHANNEL, createPeer, failure } from "./hov-router-guard-runtime.mjs";
+import {
+	configuredNumber,
+	resolveAdmissionLimits,
+} from "./hov-router-guard-config.mjs";
+
+// Stable owner imports no versioned request handlers. Worker artifacts may live
+// in another immutable directory; their own relative imports stay with them.
+export function createManagedGuard(options = {}) {
+	const env = options.env || process.env;
+	const number = (key, name, fallback) =>
+		configuredNumber(options[key] ?? env[name], fallback);
+	const limits = resolveAdmissionLimits(options, env);
+	const grace = number("shutdownGraceMs", "GUARD_SHUTDOWN_GRACE_MS", 600000);
+	const contexts = new Map(),
+		workers = new Map();
+	const counters = {
+		recycles: 0,
+		retires: 0,
+		retireForcedRequests: 0,
+		recycleForcedRequests: 0,
+		recycleQueued: 0,
+		recycleQueueFull: 0,
+	};
+	const logger =
+		options.logger || ((line) => process.stdout.write(`${line}\n`));
+	const log = (event, data) => logger(JSON.stringify({ event, ...data }));
+	let selected,
+		candidate,
+		retiring,
+		stopping = false,
+		epoch = 1,
+		serial = 0;
+	let secret =
+		options.guardCorrelationSecret ??
+		env.HOV_ROUTER_GUARD_CORRELATION_SECRET ??
+		randomBytes(32).toString("base64url");
+	const sourceId =
+		options.sourceId ?? env.GUARD_SOURCE_ID ?? "hov-router-source-guard-v1";
+	const ownerIdentity = {
+		pid: process.pid,
+		sourceId,
+		artifact: fileIdentity(fileURLToPath(import.meta.url)),
+	};
+	const upstreamBase =
+		options.upstreamBase ?? env.HOV_ROUTER_UPSTREAM ?? "http://127.0.0.1:8789";
+	const admission = createAdmissionOwner({
+		...limits,
+		validateRequest: (workerId, message) => {
+			const context = contexts.get(`${workerId}/${message.requestId}`);
+			return Boolean(
+				context &&
+					context.deadlineAt === message.deadlineAt &&
+					JSON.stringify(context.fair) === JSON.stringify(message.fair),
+			);
+		},
+		eligibleActive: (record) =>
+			backend.lifecycle === "serving" ||
+			(backend.lifecycle === "shutdown" && backend.shutdownAllowsAdmission) ||
+			contexts.get(`${record.worker.generation}/${record.requestId}`)
+				?.generation === backend.generation,
+		eligibleBody: (record) =>
+			backend.admitsWithoutGeneration(
+				contexts.get(`${record.worker.generation}/${record.requestId}`),
+			),
+		onFence: (child) => {
+			child.kill("SIGKILL");
+		},
+	});
+	const backend = createGuardLifecycle({
+		options: {
+			...options,
+			guardCorrelationSecret: secret,
+			lifecycleEnabled: true,
+			onStateChange: () => broadcastBinding(),
+			onAttached: async (value) => {
+				secret = value.correlationSecret;
+				epoch++;
+				await broadcastBinding();
+			},
+			beforeFence: async () => {
+				epoch++;
+				await broadcastBinding();
+			},
+			controlCommand: async (command) => {
+				if (
+					candidate &&
+					["begin", "fence", "attach", "prepare"].includes(command.command)
+				)
+					return { ok: false, reason: "worker_prepare_in_progress" };
+				if (command.command === "worker-prepare")
+					return prepareWorker(command.artifact);
+				if (command.command === "worker-select")
+					return selectWorker(command.id);
+				if (command.command === "worker-rollback")
+					return rollbackWorker(command.id);
+				if (command.command === "worker-release")
+					return releaseRetiring(command.id);
+			},
+		},
+		env,
+		sourceId,
+		contexts,
+		counters,
+		shutdownGraceMs: grace,
+		maxQueue: limits.maxQueue,
+		upstreamUrl: new URL(upstreamBase),
+		runtimeIdentity: options.runtimeIdentity || {
+			artifacts: {
+				binary: processExecutableIdentity(
+					Number(env.GUARD_UPSTREAM_PID),
+					"/proc",
+				),
+			},
+		},
+		fetchImpl: fetch,
+		managedTimingEnabled: env.HOV_ROUTER_MANAGED_TIMING === "1",
+		log,
+		abortError: failure,
+		rotateTransport: () => () => {},
+		wakeAdmission: () => {
+			admission.scheduler.drainQueue();
+			admission.scheduler.drainBodyReaderQueue();
+		},
+	});
+	const snapshot = () => ({
+		state: backend.lifecycle,
+		generation: backend.generation,
+		epoch,
+		candidateNonce: backend.candidateNonce,
+		backendSourceSha: backend.backendSourceSha,
+		secret,
+		replacementIdentity: backend.replacementIdentity,
+		shutdownAllowsAdmission: backend.shutdownAllowsAdmission,
+		admission: {
+			active: admission.scheduler.state.active,
+			activeRecoveryWaits: admission.scheduler.state.activeRecoveryWaits,
+			bodyReadersActive: admission.scheduler.state.bodyReadersActive,
+			reservedBodyReaderBytes:
+				admission.scheduler.state.reservedBodyReaderBytes,
+			peakReservedBodyReaderBytes:
+				admission.scheduler.state.peakReservedBodyReaderBytes,
+			peakBodyReaders: admission.scheduler.state.peakBodyReaders,
+			peakRecoveryWaits: admission.scheduler.state.peakRecoveryWaits,
+		},
+		identity: {
+			owner: ownerIdentity,
+			selected: selected
+				? {
+						id: selected.id,
+						pid: selected.child.pid,
+						artifact: fileIdentity(selected.path),
+						sourceId: selected.artifact.sourceId || sourceId,
+					}
+				: null,
+			retiring: retiring
+				? {
+						id: retiring.id,
+						pid: retiring.child.pid,
+						artifact: fileIdentity(retiring.path),
+						sourceId: retiring.artifact.sourceId || sourceId,
+					}
+				: null,
+			backend: {
+				sourceId: backend.backendSourceSha,
+				generation: backend.generation,
+			},
+		},
+	});
+	const keyFor = (worker, id) => `${worker.id}/${id}`;
+	const completedCounters = {};
+	function addCounters(target, source) {
+		for (const [key, value] of Object.entries(source || {})) {
+			if (typeof value === "number") target[key] = (target[key] || 0) + value;
+			else if (value && typeof value === "object")
+				addCounters((target[key] ??= {}), value);
+		}
+		return target;
+	}
+	let healthSnapshot;
+	function readHealth() {
+		if (!healthSnapshot)
+			healthSnapshot = collectHealth().finally(() => {
+				healthSnapshot = null;
+			});
+		return healthSnapshot;
+	}
+	async function collectHealth() {
+		const aggregate = addCounters({}, completedCounters);
+		await Promise.all(
+			[...workers.values()].map(async (worker) => {
+				try {
+					worker.stats = (await worker.peer.request("stats")).counters;
+				} catch {
+					await reap(worker);
+				}
+				addCounters(aggregate, worker.stats);
+			}),
+		);
+		const recoveryByScope = aggregate.recoveryByScope;
+		Object.assign(aggregate, admission.scheduler.counters, counters);
+		if (recoveryByScope) aggregate.recoveryByScope = recoveryByScope;
+		const state = admission.scheduler.state;
+		return {
+			managedWorkers: snapshot().identity,
+			backendSourceSha: backend.backendSourceSha,
+			lifecycle: backend.lifecycleSnapshot(),
+			active: state.active,
+			queued: admission.scheduler.queue.length,
+			bodyReaders: {
+				configured: limits.maxBodyReaders,
+				queueLimit: limits.maxQueue,
+				reservationLimitBytes: limits.maxBufferedRequestBodyBytes,
+				reservedBytes: state.reservedBodyReaderBytes,
+				reservedBytesPeak: state.peakReservedBodyReaderBytes,
+				current: state.bodyReadersActive,
+				queued: admission.scheduler.bodyReaderQueue.length,
+				peak: state.peakBodyReaders,
+			},
+			recoveryWaits: {
+				configured: limits.maxRecoveryWaits,
+				current: state.activeRecoveryWaits,
+				peak: state.peakRecoveryWaits,
+			},
+			counters: aggregate,
+		};
+	}
+	async function reap(worker) {
+		if (!worker || worker.exited) return;
+		worker.child.kill("SIGKILL");
+		await worker.exit;
+	}
+	async function broadcastBinding() {
+		await Promise.all(
+			[...workers.values()].map(async (worker) => {
+				try {
+					const ack = await worker.peer.request("binding", {
+						binding: snapshot(),
+					});
+					if (ack.epoch !== epoch) throw failure();
+					if (backend.lifecycle === "fenced") {
+						for (const context of contexts.values())
+							if (
+								context.worker === worker &&
+								context.generation != null &&
+								!context.everConsumed
+							)
+								context.generation = null;
+					}
+				} catch {
+					await reap(worker);
+				}
+			}),
+		);
+	}
+	async function handle(worker, message) {
+		if (
+			message?.channel !== CHANNEL ||
+			message.type === "reply" ||
+			worker.exited
+		)
+			return;
+		try {
+			if (JSON.stringify(message).length > 16384)
+				throw failure("GUARD_IPC_SIZE");
+			if (message.type === "health") {
+				worker.peer.reply(message, await readHealth());
+				return;
+			}
+			if (
+				!["dispatch", "dispose", "consumed", "reconciled"].includes(
+					message.type,
+				)
+			)
+				throw failure("GUARD_IPC_TYPE");
+			if (
+				typeof message.id !== "string" ||
+				!/^[A-Za-z0-9_-]{1,128}$/.test(message.id)
+			)
+				throw failure("GUARD_IPC_ID");
+			const key = keyFor(worker, message.id);
+			let context = contexts.get(key);
+			if (message.type === "dispose") {
+				worker.stats = message.counters;
+				clearTimeout(context?.timer);
+				context?.controller.abort();
+				contexts.delete(key);
+				backend.checkRecycle();
+				return;
+			}
+			if (message.type === "consumed" || message.type === "reconciled") {
+				if (context?.token === message.token) {
+					context.everConsumed = true;
+				}
+				return;
+			}
+			if (!context) {
+				if (
+					contexts.size >= admission.capacity ||
+					!Number.isFinite(message.deadlineAt)
+				)
+					throw failure("GUARD_QUEUE_FULL");
+				const controller = new AbortController();
+				if (
+					!["session", "credential", "anonymous"].includes(
+						message.fair?.kind,
+					) ||
+					typeof message.fair?.value !== "string" ||
+					message.fair.value.length > 1024
+				)
+					throw failure("GUARD_IPC_FAIR");
+				context = {
+					id: message.id,
+					fair: message.fair,
+					generation: null,
+					worker,
+					controller,
+					signal: controller.signal,
+					deadlineAt: message.deadlineAt,
+					drainAdmissible: message.drainAdmissible === true,
+					ensureBudget() {
+						if (controller.signal.aborted || Date.now() >= this.deadlineAt)
+							throw failure("GUARD_DEADLINE_EXCEEDED");
+					},
+					abortRecycle() {
+						controller.abort(failure());
+						if (worker.child.connected)
+							worker.peer.send({ type: "abort", id: message.id });
+					},
+				};
+				contexts.set(key, context);
+				context.timer = setTimeout(
+					() => controller.abort(failure("GUARD_DEADLINE_EXCEEDED")),
+					Math.max(1, Math.min(2147483647, context.deadlineAt - Date.now())),
+				);
+			}
+			if (
+				context.deadlineAt !== message.deadlineAt ||
+				JSON.stringify(context.fair) !== JSON.stringify(message.fair)
+			)
+				throw failure("GUARD_IPC_IDENTITY");
+			if (context.pending) throw failure("GUARD_IPC_BUSY");
+			context.pending = true;
+			try {
+				await backend.waitForServing(context);
+			} finally {
+				context.pending = false;
+			}
+			context.ensureBudget();
+			// No awaited gap between eligibility, generation binding and grant. A
+			// delayed delivery/consumption report is still counted by checkRecycle.
+			if (
+				context.generation != null &&
+				context.generation !== backend.generation
+			)
+				throw failure();
+			if (
+				context.generation == null &&
+				!backend.admitsWithoutGeneration(context)
+			)
+				throw failure();
+			if (message.physical) context.generation ??= backend.generation;
+			context.token = randomUUID();
+			worker.peer.reply(message, {
+				token: context.token,
+				generation: context.generation ?? backend.generation,
+				epoch,
+				binding: snapshot(),
+			});
+		} catch (error) {
+			if (worker.child.connected) worker.peer.reply(message, null, error);
+		}
+	}
+	async function startWorker(artifact = {}) {
+		if (workers.size >= 2) throw failure("GUARD_WORKER_LIMIT");
+		const id = String(++serial);
+		const path =
+			artifact.path ||
+			options.workerPath ||
+			fileURLToPath(new URL("./hov-router-guard-worker.mjs", import.meta.url));
+		const identity = fileIdentity(path);
+		if (artifact.sha256 && artifact.sha256 !== identity?.sha256)
+			throw failure("GUARD_WORKER_ARTIFACT");
+		const child = fork(path, [], {
+			execPath: options.nodeBin || process.env.NODE_BIN || "node",
+			stdio: ["ignore", "ignore", "pipe", "ipc"],
+			env: { ...env, GUARD_CONTROL_SOCKET: "", GUARD_CONTROL_SECRET: "" },
+		});
+		const worker = {
+			id,
+			child,
+			path,
+			artifact: { ...artifact, sha256: identity?.sha256 },
+			exited: false,
+			transfers: 0,
+		};
+		workers.set(id, worker);
+		worker.exit = new Promise((resolve) =>
+			child.once("exit", (code, signal) => {
+				addCounters(completedCounters, worker.stats);
+				worker.exitCode = code;
+				worker.exited = true;
+				workers.delete(id);
+				worker.peer.close();
+				for (const [key, context] of contexts)
+					if (context.worker === worker) {
+						clearTimeout(context.timer);
+						context.controller.abort();
+						contexts.delete(key);
+					}
+				backend.checkRecycle();
+				log("guard_worker_exit", { id, code, signal });
+				resolve();
+				if (selected === worker && !stopping) {
+					selected = null;
+					Promise.resolve()
+						.then(() => startWorker(worker.artifact))
+						.then((next) => {
+							if (!stopping) selected = next;
+							else reap(next);
+						})
+						.catch((error) => {
+							log("guard_worker_restart_failed", { error: error.message });
+							options.onFatal?.(error);
+						});
+				}
+			}),
+		);
+		child.stderr.on("data", (chunk) => {
+			if (!options.logger) process.stderr.write(chunk);
+		});
+		worker.peer = createPeer(child, {
+			limit: admission.capacity,
+			timeoutMs: options.ipcTimeoutMs || 2000,
+			onFailure: () => reap(worker),
+		});
+		admission.attach(child, id);
+		child.on("message", (message) => handle(worker, message));
+		const workerOptions = {
+			...options,
+			upstreamBase,
+			guardCorrelationSecret: secret,
+			guardPid: process.pid,
+			runnerPid: process.ppid,
+			sourceId: artifact.sourceId || sourceId,
+		};
+		delete workerOptions.controlSocketPath;
+		delete workerOptions.controlSecret;
+		for (const name of [
+			"env",
+			"logger",
+			"verifyReplacement",
+			"onFatal",
+			"runtimeIdentity",
+		])
+			delete workerOptions[name];
+		try {
+			worker.ready = await worker.peer.request("boot", {
+				config: {
+					id,
+					options: workerOptions,
+					limits,
+					capacity: admission.capacity,
+					ipcTimeoutMs: options.ipcTimeoutMs || 2000,
+				},
+				binding: snapshot(),
+			});
+			if (
+				worker.ready.id !== id ||
+				worker.ready.pid !== child.pid ||
+				worker.ready.binding.generation !== backend.generation
+			)
+				throw failure("GUARD_WORKER_READINESS");
+			if (fileIdentity(path)?.sha256 !== identity?.sha256)
+				throw failure("GUARD_WORKER_ARTIFACT");
+			return worker;
+		} catch (error) {
+			await reap(worker);
+			throw error;
+		}
+	}
+	async function prepareWorker(artifact = {}) {
+		if (
+			stopping ||
+			!selected ||
+			candidate ||
+			retiring ||
+			backend.lifecycle !== "serving" ||
+			backend.lifecycleSnapshot().retiring
+		)
+			return { ok: false, reason: "transition_in_progress" };
+		candidate = { preparing: true };
+		try {
+			candidate = await startWorker(artifact);
+			return { ok: true, id: candidate.id, identity: candidate.ready };
+		} catch (error) {
+			candidate = null;
+			return { ok: false, reason: error.code || error.message };
+		}
+	}
+	function selectWorker(id) {
+		if (
+			stopping ||
+			candidate?.id !== id ||
+			candidate.exited ||
+			retiring ||
+			backend.lifecycle !== "serving" ||
+			backend.lifecycleSnapshot().retiring
+		)
+			return { ok: false, reason: "invalid_selection" };
+		retiring = selected;
+		selected = candidate;
+		candidate = null;
+		if (retiring) {
+			const old = retiring;
+			old.peer.request("retiring", { value: true }).catch(() => reap(old));
+		}
+		for (const worker of workers.values())
+			worker.peer
+				.request("identity", { identity: snapshot().identity })
+				.catch(() => reap(worker));
+		return { ok: true, id: selected.id };
+	}
+	async function rollbackWorker(id) {
+		if (
+			!retiring ||
+			retiring.id !== id ||
+			retiring.exited ||
+			backend.lifecycle !== "serving"
+		)
+			return { ok: false, reason: "invalid_rollback" };
+		const old = retiring;
+		await old.peer.request("retiring", { value: false });
+		if (old.exited || backend.lifecycle !== "serving")
+			return { ok: false, reason: "rollback_superseded" };
+		retiring = selected;
+		selected = old;
+		await retiring.peer.request("retiring", { value: true });
+		return { ok: true, id };
+	}
+	async function releaseRetiring(id) {
+		if (retiring?.id !== id) return { ok: false, reason: "invalid_retiring" };
+		const worker = retiring;
+		// This ACK follows every context registration emitted for requests parsed
+		// before retirement, including requests still waiting on owner admission.
+		try {
+			await worker.peer.request("retiring", { value: true });
+		} catch {
+			await reap(worker);
+			if (retiring === worker) retiring = null;
+			return { ok: true, id };
+		}
+		const maybeStop = () => {
+			if ([...contexts.values()].some((context) => context.worker === worker))
+				return;
+			clearInterval(worker.releaseTimer);
+			worker.child.kill("SIGTERM");
+		};
+		worker.releaseTimer = setInterval(maybeStop, 20);
+		worker.releaseTimer.unref();
+		worker.exit.then(() => {
+			clearInterval(worker.releaseTimer);
+			if (retiring === worker) retiring = null;
+		});
+		maybeStop();
+		return { ok: true, id };
+	}
+	const transfer = (origin) => (socket) => {
+		const worker = selected;
+		if (
+			stopping ||
+			!worker ||
+			worker.exited ||
+			worker.transfers >= admission.capacity
+		) {
+			socket.destroy();
+			return;
+		}
+		worker.transfers++;
+		worker.peer
+			.request("socket", { origin, acceptedAt: Date.now() }, socket)
+			.catch(() => {
+				socket.destroy();
+				return reap(worker);
+			})
+			.finally(() => {
+				worker.transfers--;
+				socket.destroy();
+			});
+	};
+	const server = net.createServer({ pauseOnConnect: true }, transfer("public"));
+	const privatePath =
+		options.privateSocketPath || env.HOV_ROUTER_TAILSCALE_SOCKET;
+	const privateServer = privatePath
+		? net.createServer({ pauseOnConnect: true }, transfer("private"))
+		: null;
+	const listeners = [server, privateServer, backend.controlServer].filter(
+		Boolean,
+	);
+	async function listen() {
+		try {
+			selected = await startWorker();
+			await selected.peer.request("identity", {
+				identity: snapshot().identity,
+			});
+			const bind = (listener, ...args) =>
+				new Promise((resolve, reject) => {
+					listener.once("error", reject);
+					listener.listen(...args, () => {
+						listener.off("error", reject);
+						resolve();
+					});
+				});
+			if (privateServer) {
+				const parent = lstatSync(dirname(privatePath));
+				if (
+					!isAbsolute(privatePath) ||
+					Buffer.byteLength(privatePath) > 107 ||
+					!parent.isDirectory() ||
+					parent.uid !== process.geteuid() ||
+					(parent.mode & 0o7777) !== 0o700 ||
+					lstatSync(privatePath, { throwIfNoEntry: false })
+				)
+					throw new Error(
+						"Tailscale socket requires a private owned 0700 directory and unused path",
+					);
+				await bind(privateServer, privatePath);
+				chmodSync(privatePath, 0o600);
+			}
+			if (backend.controlServer) {
+				await bind(backend.controlServer, backend.controlSocketPath);
+				chmodSync(backend.controlSocketPath, 0o600);
+			}
+			await bind(
+				server,
+				number("listenPort", "GUARD_PORT", 8788),
+				options.listenHost ?? env.GUARD_HOST ?? "127.0.0.1",
+			);
+			return server.address();
+		} catch (error) {
+			await shutdown("startup");
+			throw error;
+		}
+	}
+	let shutdownPromise;
+	function shutdown(signal) {
+		return (shutdownPromise ??= (async () => {
+			stopping = true;
+			backend.shutdown();
+			for (const listener of listeners) listener.close();
+			await broadcastBinding();
+			const live = [...workers.values()];
+			for (const worker of live) worker.peer.send({ type: "stop" });
+			let forced = false;
+			const timer = setTimeout(() => {
+				forced = true;
+				for (const worker of live) worker.child.kill("SIGKILL");
+			}, grace);
+			await Promise.all(live.map((worker) => worker.exit));
+			clearTimeout(timer);
+			forced ||= live.some((worker) => worker.exitCode !== 0);
+			log("guard_shutdown_terminal", {
+				signal,
+				outcome: forced ? "forced" : "natural",
+				exitStatus: forced ? 70 : 0,
+			});
+			return {
+				outcome: forced ? "forced" : "natural",
+				exitStatus: forced ? 70 : 0,
+			};
+		})());
+	}
+	return {
+		listen,
+		shutdown,
+		server,
+		prepareWorker,
+		selectWorker,
+		rollbackWorker,
+		releaseRetiring,
+		recycle: {
+			begin: (generation) => {
+				if (candidate)
+					return Promise.resolve({
+						ok: false,
+						reason: "worker_prepare_in_progress",
+					});
+				return backend.beginRecycle(generation);
+			},
+			fence: async (generation) => {
+				if (candidate)
+					return { ok: false, reason: "worker_prepare_in_progress" };
+				return backend.fenceReplacement(generation);
+			},
+			attach: (value) => backend.attachReplacement(value),
+			retire: backend.retireGeneration,
+		},
+		state: {
+			get selected() {
+				return selected?.id;
+			},
+			get workers() {
+				return [...workers.values()].map((worker) => ({
+					id: worker.id,
+					pid: worker.child.pid,
+				}));
+			},
+			get lifecycle() {
+				return backend.lifecycleSnapshot();
+			},
+			get active() {
+				return admission.scheduler.state.active;
+			},
+			get contextCount() {
+				return contexts.size;
+			},
+			get bodyReaders() {
+				return {
+					active: admission.scheduler.state.bodyReadersActive,
+					reservedBytes: admission.scheduler.state.reservedBodyReaderBytes,
+				};
+			},
+		},
+	};
+}
+
+export function runManagedGuard() {
+	const guard = createManagedGuard({
+		onFatal: () => guard.shutdown("fatal").then(() => process.exit(1)),
+	});
+	guard.listen().catch((error) => {
+		console.error(error);
+		process.exit(1);
+	});
+	for (const signal of ["SIGTERM", "SIGINT"])
+		process.on(signal, () =>
+			guard.shutdown(signal).then((result) => process.exit(result.exitStatus)),
+		);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+	runManagedGuard();

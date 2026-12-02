@@ -47,7 +47,11 @@ export function createGuardLifecycle({
 	);
 	let lifecycle = "serving";
 	let shutdownAllowsAdmission = false;
-	let generation = 1;
+	let generation = Number(
+		options.initialGeneration ?? env.HOV_ROUTER_MANAGED_GENERATION ?? 1,
+	);
+	if (!Number.isSafeInteger(generation) || generation < 1)
+		throw new Error("invalid backend generation");
 	const lifecycleWaiters = new Set();
 	let recyclePending = null;
 	let recycleTimer = null;
@@ -121,6 +125,15 @@ export function createGuardLifecycle({
 			return { ok: false, reason: "invalid_generation_or_state" };
 		if (retiring) return { ok: false, reason: "retire_in_progress" };
 		lifecycle = "fenced";
+		if (options.beforeFence)
+			return Promise.resolve(options.beforeFence()).then(() =>
+				lifecycle === "fenced"
+					? finishFence()
+					: { ok: false, reason: "fence_superseded" },
+			);
+		return finishFence();
+	}
+	function finishFence() {
 		fence = { generation, identity: oldIdentity };
 		counters.retires += 1;
 		let resolve;
@@ -174,6 +187,7 @@ export function createGuardLifecycle({
 		}
 		if (recyclePending) return recyclePending.promise;
 		lifecycle = "draining";
+		options.onStateChange?.();
 		counters.recycles += 1;
 		let resolve;
 		const promise = new Promise((done) => {
@@ -470,6 +484,7 @@ export function createGuardLifecycle({
 			log("guard_recycle_attached", { generation, upstreamPid: identity.pid });
 			for (const entry of [...lifecycleWaiters]) entry.finish();
 			wakeAdmission();
+			await options.onAttached?.(candidate);
 			return { ok: true, generation };
 		} catch {
 			log("guard_recycle_verification_failed", {
@@ -537,13 +552,15 @@ export function createGuardLifecycle({
 						() => socket.destroy(),
 						shutdownGraceMs + 5000,
 					);
+					const extension = await options.controlCommand?.(command);
 					const result =
-						command.command === "prepare"
+						extension ??
+						(command.command === "prepare"
 							? prepareReplacement(command.manifest)
 							: command.command === "begin"
 								? await beginRecycle(command.generation)
 								: command.command === "fence"
-									? fenceReplacement(command.generation)
+									? await fenceReplacement(command.generation)
 									: command.command === "retire"
 										? await retireGeneration(command.generation)
 										: command.command === "verify"
@@ -555,7 +572,7 @@ export function createGuardLifecycle({
 													}))
 											: command.command === "attach"
 												? await attachReplacement(command)
-												: { ok: false, reason: "unknown_command" };
+												: { ok: false, reason: "unknown_command" });
 					socket.end(JSON.stringify(result));
 				});
 			})
