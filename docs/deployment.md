@@ -1100,7 +1100,7 @@ For support and updates, check the project repository and documentation.
 
 ### Full-restart deploys
 
-A deploy that changes the runner, guard, recovery policy, timing or transaction module, the schema or the systemd pin restarts the whole unit. `systemctl restart` stops the unit before it starts it, and the stopping guard closes its listener and then waits for its open streams. Every new connection is refused until the old guard has exited and the new one listens.
+A deploy that changes the owner/scheduler closure, runner, shared protocol/timing contract, schema, listener topology or incompatible managed pin requires a full restart. Mixed backend/worker changes and unknown runtime inputs also require full restart. Compatible worker-only changes use the transaction below. First installation of the managed split requires an approved full restart. `systemctl restart` stops the unit before it starts it, and the stopping guard closes its listener and then waits for its open streams. Every new connection is refused until the old guard has exited and the new one listens.
 
 Left alone, the guard waits up to `GUARD_SHUTDOWN_GRACE_MS` (600 s), so one long stream keeps the listener closed for 10 minutes. Claude Code retries a refused connection for about 9 minutes and then ends the turn: a 10-minute refusal on 2026-12-01 ended 6 turns. So `scripts/deploy-hov-router.sh` gives the running guard `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default, 0 to 3600) from the moment its port stops listening, and then sends SIGKILL to that one process:
 - It reads the guard's PID, script and port from its health just before the restart, and signals only a process whose PID, start time and script still match. A guard it cannot verify, or whose port is not listening or cannot be checked, keeps the full grace.
@@ -1120,11 +1120,11 @@ New connections are then refused for the grace plus that stop and startup. After
 
 300 s keeps the refusal, measured that way, about 4 minutes inside Claude Code's retry budget, leaving room for a slow start and for clients that retry for less time, while cutting no stream at most busy moments. Set `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS=600` for a deploy that should keep the full drain.
 
-Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the runner's memory recycles keep the full grace. Measured on a scratch guard with default settings and one stream held open: its port refused connections from 0.5 s after SIGTERM for the whole 600 s, and then the guard cut the stream and exited. The backend's stop and the new stack's start come on top of that. A router run without the guard, as in [systemd.md](systemd.md), waits only `HOV_ROUTER_SHUTDOWN_DRAIN_MS` (60 s): in the same test it refused connections for 61 s and reset the held request. Removing the refusal entirely needs the new guard to take over the old one's listening socket ([#1101](https://github.com/StartupBros-com/hov-router/issues/1101)).
+Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the runner's memory recycles keep the full grace. Measured on a scratch guard with default settings and one stream held open: its port refused connections from 0.5 s after SIGTERM for the whole 600 s, and then the guard cut the stream and exited. The backend's stop and the new stack's start come on top of that. A router run without the guard, as in [systemd.md](systemd.md), waits only `HOV_ROUTER_SHUTDOWN_DRAIN_MS` (60 s): in the same test it refused connections for 61 s and reset the held request. Compatible worker replacement avoids this terminal lifecycle by retaining the listener owner. Full-service restart still closes ingress; [#1101](https://github.com/StartupBros-com/hov-router/issues/1101) remains open for its original full-restart acceptance.
 
 ### Retained-ingress backend transactions
 
-The managed Linux stack has two different lifecycle operations. A terminal service shutdown closes the public listener and drains existing requests. A compatible backend-only deployment keeps that listener and its Node guard running, fences new backend dispatch, and queues a bounded number of unread requests while replacing the single Bun database/routing owner. It preserves admission, not continuous dispatch or completion. Queue expiry and forced old-stream retirement remain possible and are reported separately.
+The managed Linux stack distinguishes terminal shutdown, backend replacement and compatible worker replacement. A terminal service shutdown closes the public listener and drains existing requests. A compatible backend-only deployment keeps that listener and its Node guard running, fences new backend dispatch, and queues a bounded number of unread requests while replacing the single Bun database/routing owner. It preserves admission, not continuous dispatch or completion. Queue expiry and forced old-stream retirement remain possible and are reported separately.
 
 When the running backend's `/health` advertises `handoff: {"protocol": "quiesce-v1", "pid": <its pid>}`, the deployment overlaps the old backend instead of draining it first:
 
@@ -1138,6 +1138,41 @@ A retiring request that would need a guard retry after the fence gets a 503 inst
 The deployment script and `--check` use one classifier. Missing or conflicting live ownership or actual pin evidence holds deployment without stopping processes. Proven owner, runner, schema, listener or shared protocol changes require a full restart. Unchanged executable inputs require no runtime change; backend inputs alone use the backend transaction; compatible worker inputs alone use a durable worker transaction. Mixed or unclassified runtime changes require a full restart. The first installation of managed workers requires the full-stack bootstrap path. No database-sharing blue/green instance is started.
 
 Worker transactions retain the exact backend binary path, hash and source SHA: a newly compiled binary embeds the deployment SHA even when backend inputs have not changed. Immutable owner and worker dependency closures and their source identities are reported separately in `managedWorkers`. Candidate readiness binds its process/start identity, backend generation and nonce, signing context, protocol, configuration and transaction. Production sockets reach the candidate only after the actual pin and transaction-matched durable receipt agree. The previous worker remains rollback-ready through verification; rollback requires its original process and artifact proof plus the exact previous pin. If that worker has exited, rollback reports failure and holds. After release, selected-worker death restarts the verified committed bundle without replaying its requests. Owner death instead triggers terminal family/backend cleanup and pin-reconciled cold startup.
+
+### Compatible worker classification and recovery
+
+Run `scripts/deploy-hov-router.sh --check` before choosing a deployment path. Its actual output prefixes are:
+
+```text
+restart: backend-only (the running guard and runner stay up)
+restart: compatible worker transaction: <reason>
+restart: full restart: <reason>
+restart: no runtime change: <reason>
+restart: unknown: <reason>
+```
+
+Unknown means hold until ownership/pin evidence is resolved. Backend-only retains the owner and selected worker; worker-only retains the owner, runner and exact backend. No runtime change needs neither transaction. Imported owner/worker dependencies and backend build inputs participate in classification; unknown inputs are not assumed compatible.
+
+The stable owner holds public TCP, private HTTP and authenticated control sockets and one admission scheduler. It transfers fresh paused connections to the selected worker. A retiring worker finishes accepted requests under the same active, reader, byte, recovery-wait and queue bounds and fairness. Promotion preserves original deadlines and never replays physically dispatched work. Another worker promotion waits for retirement; backend replacement can operate across both workers.
+
+In `/_guard/health`, inspect `managedWorkers.owner`, `managedWorkers.selected`, `managedWorkers.retiring` and `managedWorkers.backend` separately. Worker and backend `sourceId` can differ; the backend's `/health` field `git_sha` still names its actual compiled source. The deployment target does not relabel retained components. The owner closure stays immutable until full restart, and a later backend-only pin preserves the selected worker.
+
+The exact candidate pin and transaction-matched durable receipt precede worker selection. A pin write alone does not authorize the candidate; a matching receipt and pin survive a lost selection acknowledgement. Before verification completes, live rollback requires the exact previous pin and verified original worker; loss of that process fails and holds. Cold recovery can select verified previous bytes according to the durable decision. Ambiguous receipt, pin or artifact evidence holds. Selected-worker death restarts its committed bundle without replacing the backend or replaying interrupted requests. Owner death instead requires terminal worker-family/backend cleanup before reconciled cold startup.
+
+The existing standing deployment permission covers backend-only handoff. A compatible worker verdict does not itself authorize deployment. Bootstrap and full restart require the operator's go.
+
+Build assets first and run local proof files separately:
+
+```bash
+bun run build:dashboard
+bun run build:cli
+bun test --timeout 15000 scripts/__tests__/hov-router-worker-deployment.test.ts
+bun test --timeout 15000 scripts/__tests__/hov-router-deploy-worker-shell.test.ts
+bun test --timeout 120000 scripts/__tests__/hov-router-managed-cutover.test.ts
+bun test --timeout 120000 scripts/__tests__/hov-router-zero-account.test.ts
+```
+
+The long fixture checks fresh connections and new-worker backend responses while old public/private streams run beyond 60 seconds. Negative controls reject sparse/delayed-connect evidence, withheld responses and the old drain order. The real-Router suite rebuilds at HEAD, checks build identity and uses an isolated zero-account database. These local fixture/control proofs do not establish production acceptance or separately measured queue delay. Approved installation and a genuine compatible production upgrade remain pending; #1101's original full-restart acceptance remains open.
 
 The classifier observes the managed pin, recorded process identities, installed artifacts and source/build inputs. It does **not** prove that other systemd drop-ins or environment files are unchanged. A deployment accompanied by such changes still requires the full restart mandated by the repository deployment policy, even if `--check` reports a compatible class. Scratch transaction tests are not production rollout or availability acceptance.
 
