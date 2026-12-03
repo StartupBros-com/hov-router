@@ -1161,6 +1161,10 @@ The exact candidate pin and transaction-matched durable receipt precede worker s
 
 The existing standing deployment permission covers backend-only handoff. A compatible worker verdict does not itself authorize deployment. Bootstrap and full restart require the operator's go.
 
+**Bootstrap rollback.** Restoring the previous systemd pin alone can leave the old runner looking at the candidate's `handoff/bootstrap.json`. Before changing either file, the deploy saves the prior receipt (or records that it was absent) alongside the pin backup. On failure, it checks both files against the saved state, restores the receipt and pin, then restarts if a restart was already attempted. The two restores are separate writes: if the deployer dies between them, the legacy runner can refuse startup with `transaction_ambiguous`. Preserve the backup and its snapshot for operator recovery; restarting again does not repair a mismatched pair.
+
+Use `scripts/deploy-hov-router.sh --no-prune` until [#1111](https://github.com/StartupBros-com/hov-router/issues/1111) is fixed. The current pruning rule counts companion `.bootstrap.json` snapshots as pin backups and can discard a backup that a retained snapshot needs.
+
 Build assets first and run local proof files separately:
 
 ```bash
@@ -1172,7 +1176,11 @@ bun test --timeout 120000 scripts/__tests__/hov-router-managed-cutover.test.ts
 bun test --timeout 120000 scripts/__tests__/hov-router-zero-account.test.ts
 ```
 
-The long fixture checks fresh connections and new-worker backend responses while old public/private streams run beyond 60 seconds. Negative controls reject sparse/delayed-connect evidence, withheld responses and the old drain order. The real-Router suite rebuilds at HEAD, checks build identity and uses an isolated zero-account database. These local fixture/control proofs do not establish production acceptance or separately measured queue delay. Approved installation and a genuine compatible production upgrade remain pending; #1101's original full-restart acceptance remains open.
+The long fixture checks fresh connections and new-worker backend responses while old public/private streams run beyond 60 seconds. Negative controls reject sparse/delayed-connect evidence, withheld responses and the old drain order. The real-Router suite rebuilds at HEAD, checks build identity and uses an isolated zero-account database. These tests do not establish production acceptance or measure queue delay separately.
+
+**Production rollout (2026-12-02).** Managed workers were installed at `18186bfc`. The guard, backend and selected worker reported that revision, and the bootstrap receipt matched the installed pin and binary. During that full restart, the observer recorded 113 refusals in 156 health probes and a 57-second gap between successful probes. The probes did not measure the first client acceptance or individual stream cuts. [The full-restart target of at most 10 seconds remains open (#1101).](https://github.com/StartupBros-com/hov-router/issues/1101#issuecomment-7361726193)
+
+The first genuine **compatible worker-only upgrade** has not yet been observed in production. At the next such upgrade, verify that the new worker serves a backend response while an old stream continues beyond 60 seconds, with no gap over 10 seconds between successful fresh connections on either the public or private listener. Do not trigger a production change just for this check. A passing worker-only upgrade does not prove full-restart availability.
 
 The classifier observes the managed pin, recorded process identities, installed artifacts and source/build inputs. It does **not** prove that other systemd drop-ins or environment files are unchanged. A deployment accompanied by such changes still requires the full restart mandated by the repository deployment policy, even if `--check` reports a compatible class. Scratch transaction tests are not production rollout or availability acceptance.
 

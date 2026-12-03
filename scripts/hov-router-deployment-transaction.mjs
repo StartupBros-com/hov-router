@@ -11,6 +11,7 @@ import {
 	fchmodSync,
 	fstatSync,
 	fsyncSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
@@ -815,7 +816,131 @@ function matchesStartup(configured, binary, hash, source, schema) {
 		fileHash(binary) === hash
 	);
 }
-export function prepareBootstrap(dir, receipt) {
+// Keep byte and metadata proofs together; only ENOENT proves absence.
+function bootstrapFile(path) {
+	try {
+		const s = lstatSync(path);
+		if (!s.isFile())
+			throw new Error("bootstrap rollback requires regular files");
+		return {
+			bytes: readFileSync(path).toString("base64"),
+			mode: s.mode & 0o7777,
+			uid: s.uid,
+			gid: s.gid,
+		};
+	} catch (error) {
+		if (error.code === "ENOENT") return null;
+		throw error;
+	}
+}
+const bootstrapEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function bootstrapCandidateReceipt(receipt) {
+	const owner = statSync(receipt.binary);
+	return {
+		bytes: Buffer.from(JSON.stringify({ version: 1, ...receipt })).toString(
+			"base64",
+		),
+		mode: 0o600,
+		uid: owner.uid,
+		gid: owner.gid,
+	};
+}
+function readBootstrapRollback(snapshot, digest) {
+	const bytes = readFileSync(snapshot);
+	if (!digest || createHash("sha256").update(bytes).digest("hex") !== digest)
+		throw new Error("bootstrap rollback snapshot changed");
+	return JSON.parse(bytes.toString("utf8"));
+}
+function restoreBootstrapFile(path, value) {
+	if (bootstrapEqual(bootstrapFile(path), value)) return;
+	if (value === null) {
+		unlinkSync(path);
+	} else {
+		const stage = `${path}.restore-${process.pid}-${randomBytes(8).toString("hex")}`;
+		const fd = openSync(stage, "wx", value.mode);
+		try {
+			writeFileSync(fd, Buffer.from(value.bytes, "base64"));
+			fchownSync(fd, value.uid, value.gid);
+			fchmodSync(fd, value.mode);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(stage, path);
+	}
+	const fd = openSync(dirname(path), "r");
+	try {
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+}
+export function prepareBootstrapRollback(dir, receipt, pin, backup, snapshot) {
+	const priorPin = bootstrapFile(pin),
+		savedPin = bootstrapFile(backup);
+	if (!priorPin || !bootstrapEqual(priorPin, savedPin))
+		throw new Error("bootstrap pin backup differs");
+	const receiptPath = join(dir, "bootstrap.json");
+	const priorReceipt = bootstrapFile(receiptPath);
+	const candidateReceipt = bootstrapCandidateReceipt(receipt);
+	const record = {
+		pin,
+		backup,
+		receiptPath,
+		priorPin,
+		priorReceipt,
+		candidateReceipt,
+		candidatePinHash: receipt.pinHash,
+	};
+	if (existsSync(snapshot))
+		throw new Error("bootstrap rollback snapshot already exists");
+	durableWrite(snapshot, record);
+	return fileHash(snapshot);
+}
+export function restoreBootstrapRollback(snapshot, digest) {
+	const r = readBootstrapRollback(snapshot, digest);
+	if (!bootstrapEqual(bootstrapFile(r.backup), r.priorPin))
+		throw new Error("bootstrap rollback backup changed");
+	const pin = bootstrapFile(r.pin),
+		receipt = bootstrapFile(r.receiptPath);
+	if (
+		!bootstrapEqual(pin, r.priorPin) &&
+		(!pin ||
+			fileHash(r.pin) !== r.candidatePinHash ||
+			pin.mode !== r.priorPin.mode ||
+			pin.uid !== r.priorPin.uid ||
+			pin.gid !== r.priorPin.gid)
+	)
+		throw new Error("bootstrap rollback pin changed");
+	if (
+		!bootstrapEqual(receipt, r.priorReceipt) &&
+		!bootstrapEqual(receipt, r.candidateReceipt)
+	)
+		throw new Error("bootstrap rollback receipt changed");
+	// Both states are validated before either is restored. Each restore is
+	// idempotent if interrupted between the two durable renames.
+	restoreBootstrapFile(r.receiptPath, r.priorReceipt);
+	restoreBootstrapFile(r.pin, r.priorPin);
+}
+export function prepareBootstrap(dir, receipt, rollback) {
+	if (rollback) {
+		const saved = readBootstrapRollback(rollback.path, rollback.digest);
+		if (
+			saved.receiptPath !== join(dir, "bootstrap.json") ||
+			saved.candidatePinHash !== receipt.pinHash ||
+			!bootstrapEqual(
+				saved.candidateReceipt,
+				bootstrapCandidateReceipt(receipt),
+			)
+		)
+			throw new Error("bootstrap candidate differs from rollback snapshot");
+		if (
+			!bootstrapEqual(bootstrapFile(saved.pin), saved.priorPin) ||
+			!bootstrapEqual(bootstrapFile(saved.backup), saved.priorPin) ||
+			!bootstrapEqual(bootstrapFile(saved.receiptPath), saved.priorReceipt)
+		)
+			throw new Error("bootstrap prior state changed before preparation");
+	}
 	if (
 		!/^[0-9a-f]{64}$/.test(receipt.pinHash) ||
 		!/^[0-9a-f]{64}$/.test(receipt.binaryHash) ||

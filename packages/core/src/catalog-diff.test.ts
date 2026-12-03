@@ -86,28 +86,17 @@ describe("findCatalogNewModels", () => {
 		});
 	});
 
-	it("flags a registered model outside its approved line", () => {
+	it("flags an unfamiliar version shape in a known Codex family", () => {
 		const gaps = findCatalogNewModels(
-			catalog({
-				anthropic: {
-					[CLAUDE_MODEL_IDS.FABLE_5_2]: { release_date: recent, cost: COST },
-				},
-			}),
-			{
-				nowMs: NOW,
-				autoLines: { "claude-fable": [CLAUDE_MODEL_IDS.FABLE_5_1] },
-			},
+			catalog({ openai: { "gpt-7-preview-sol": { release_date: recent } } }),
+			{ nowMs: NOW },
 		);
-		expect(gaps).toEqual([
-			{
-				modelId: CLAUDE_MODEL_IDS.FABLE_5_2,
-				section: "anthropic",
-				releaseDate: recent,
-				gap: "auto_line",
-				autoLine: "claude-fable",
-				autoLineModels: [CLAUDE_MODEL_IDS.FABLE_5_1],
-			},
-		]);
+		expect(gaps.map((gap) => gap.gap)).toEqual(["auto_line", "era"]);
+		expect(gaps[0]).toMatchObject({
+			modelId: "gpt-7-preview-sol",
+			section: "openai",
+			autoLine: "gpt-sol",
+		});
 	});
 
 	it("is silent for a model that is registered, priced and in its line", () => {
@@ -119,7 +108,6 @@ describe("findCatalogNewModels", () => {
 			}),
 			{
 				nowMs: NOW,
-				autoLines: { "claude-fable": [CLAUDE_MODEL_IDS.FABLE_5_1] },
 			},
 		);
 		expect(gaps).toEqual([]);
@@ -131,7 +119,7 @@ describe("findCatalogNewModels", () => {
 			catalog({
 				openai: { "gpt-6.2-terra": { release_date: recent, cost: COST } },
 			}),
-			{ nowMs: NOW, autoLines: { "gpt-sol": ["gpt-6.1-sol"] } },
+			{ nowMs: NOW },
 		);
 		expect(gaps.map((g) => [g.modelId, g.gap])).toEqual([
 			["gpt-6.2-terra", "era"],
@@ -143,17 +131,17 @@ describe("findCatalogNewModels", () => {
 			catalog({
 				openai: { "gpt-6.1-terra": { release_date: recent, cost: COST } },
 			}),
-			{ nowMs: NOW, autoLines: { "gpt-sol": ["gpt-6.1-sol"] } },
+			{ nowMs: NOW },
 		);
 		expect(gaps).toEqual([]);
 	});
 
-	it("flags a fresh GPT model outside an existing approved line", () => {
+	it("does not treat a future numeric generation as a family gap", () => {
 		const gaps = findCatalogNewModels(
 			catalog({ openai: { "gpt-7-sol": { release_date: recent } } }),
-			{ nowMs: NOW, autoLines: { "gpt-sol": ["gpt-6.1-sol"] } },
+			{ nowMs: NOW },
 		);
-		expect(gaps.map((g) => g.gap)).toEqual(["auto_line", "era"]);
+		expect(gaps.map((g) => g.gap)).toEqual(["era"]);
 	});
 
 	it("ignores models released before the window, or with no exact release day", () => {

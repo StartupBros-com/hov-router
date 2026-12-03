@@ -20,13 +20,11 @@ import {
 	warmPricingCatalog,
 } from "@hov-router/core";
 import { BunSqlAdapter, ensureSchema } from "@hov-router/database";
-import { getSupportedLineIdentities } from "@hov-router/providers";
 import type { AlertEvent } from "@hov-router/types";
 import {
 	AlertService,
 	buildDiscordAlertContent,
 	buildPricingCatalogAlerts,
-	getRouteProfileLineIdentities,
 } from "../alerts";
 
 const NOW = Date.parse("2026-11-10T03:00:00Z");
@@ -95,8 +93,6 @@ const NEW_MODELS = catalogWith({
 	},
 });
 
-const AUTO_LINES = { "claude-fable": [CLAUDE_MODEL_IDS.FABLE_5_1] };
-
 describe("buildPricingCatalogAlerts", () => {
 	const SYNTHETIC = "claude-zeta-9";
 	afterEach(() => {
@@ -104,12 +100,8 @@ describe("buildPricingCatalogAlerts", () => {
 	});
 
 	it("raises one alert per catalogue gap with a content-addressed id", () => {
-		const alerts = buildPricingCatalogAlerts(NEW_MODELS, NOW, AUTO_LINES);
+		const alerts = buildPricingCatalogAlerts(NEW_MODELS, NOW);
 		expect(alerts.map((a) => [a.id, a.severity])).toEqual([
-			[
-				`model_routing_drift:catalog_new_model:${CLAUDE_MODEL_IDS.FABLE_5_2.length}:${CLAUDE_MODEL_IDS.FABLE_5_2}:auto_line`,
-				"info",
-			],
 			["model_routing_drift:catalog_new_model:13:claude-opus-6:era", "warning"],
 			[
 				"model_routing_drift:catalog_new_model:13:claude-opus-6:registry",
@@ -122,14 +114,7 @@ describe("buildPricingCatalogAlerts", () => {
 			expect(alert.timestamp).toBe(NOW);
 			expect(alert.account).toBeNull();
 		}
-		const [autoLine, era, registry] = alerts as [
-			AlertEvent,
-			AlertEvent,
-			AlertEvent,
-		];
-		expect(autoLine.model).toBe(CLAUDE_MODEL_IDS.FABLE_5_2);
-		expect(autoLine.message).toContain("claude-fable");
-		expect(autoLine.message).toContain(CLAUDE_MODEL_IDS.FABLE_5_1);
+		const [era, registry] = alerts as [AlertEvent, AlertEvent];
 		expect(era.message).toContain("$5 input");
 		expect(era.message).toContain("LIST_PRICE_ERAS");
 		expect(registry.message).toContain("CLAUDE_MODEL_IDS");
@@ -153,7 +138,7 @@ describe("buildPricingCatalogAlerts", () => {
 				},
 			},
 		});
-		const alerts = buildPricingCatalogAlerts(catalog, NOW, {});
+		const alerts = buildPricingCatalogAlerts(catalog, NOW);
 		expect(alerts).toHaveLength(1);
 		const [alert] = alerts as [AlertEvent];
 		const fingerprint = "cache_read=0.1";
@@ -176,44 +161,36 @@ describe("buildPricingCatalogAlerts", () => {
 					},
 				}),
 				NOW,
-				AUTO_LINES,
 			),
 		).toEqual([]);
 	});
 });
 
-describe("getRouteProfileLineIdentities", () => {
-	it("checks only the Codex lines a route profile can pin", () => {
-		const all = getSupportedLineIdentities();
-		const lines = getRouteProfileLineIdentities();
-		expect(Object.keys(lines).sort()).toEqual(["gpt-astra", "gpt-sol"]);
-		for (const [line, identities] of Object.entries(lines)) {
-			expect(identities).toEqual(all[line as keyof typeof all]);
-		}
-		// The Claude lines still exist in the identity table; they served only
-		// the removed Auto lane (#816), so the alert no longer checks them.
-		expect(Object.keys(all)).toContain("claude-opus");
-		expect(Object.keys(lines).some((line) => line.startsWith("claude-"))).toBe(
-			false,
-		);
-	});
-});
-
 describe("catalogue alert Discord wording", () => {
 	it("names each catalogue gap and the rate mismatch in its own terms", () => {
-		const [autoLine, era, registry] = buildPricingCatalogAlerts(
-			NEW_MODELS,
-			NOW,
-			AUTO_LINES,
-		) as [AlertEvent, AlertEvent, AlertEvent];
+		const [era, registry] = buildPricingCatalogAlerts(NEW_MODELS, NOW) as [
+			AlertEvent,
+			AlertEvent,
+		];
 		expect(buildDiscordAlertContent(registry)).toContain(
 			"A newly released model is missing from the bundled catalog.",
 		);
 		expect(buildDiscordAlertContent(era)).toContain(
 			"A newly released model has no list-price era.",
 		);
-		expect(buildDiscordAlertContent(autoLine)).toContain(
-			"A newly released model is outside its approved line.",
+		const autoLine = buildPricingCatalogAlerts(
+			catalogWith({
+				openai: { "gpt-7-preview-sol": { release_date: RECENT } },
+			}),
+			NOW,
+		).find((alert) => alert.id.endsWith(":auto_line"));
+		expect(autoLine).toBeDefined();
+		expect(autoLine?.message).toContain(
+			"canonical numeric-version naming rule",
+		);
+		expect(autoLine?.message).not.toContain("SUPPORTED_IDENTITIES");
+		expect(buildDiscordAlertContent(autoLine as AlertEvent)).toContain(
+			"A newly released model has an unrecognized family version.",
 		);
 
 		// Legacy rows carry no classification; the id still names the reason.
@@ -280,7 +257,7 @@ describe("AlertService pricing catalogue watch", () => {
 		},
 		openai: {
 			models: {
-				// Synthetic: in the gpt-astra line, which supports only gpt-6-astra.
+				// Synthetic future Astra release: recognized version, no list-price era.
 				"gpt-9-astra": {
 					id: "gpt-9-astra",
 					name: "GPT-9 Astra",
@@ -296,10 +273,9 @@ describe("AlertService pricing catalogue watch", () => {
 		service.watchPricingCatalog();
 		await service.pricingCatalogSettled();
 		const ids = (await service.listAlerts()).map((a) => a.id).sort();
-		// Only lines a route profile can pin are checked (#816): gpt-9-astra is
-		// outside gpt-astra, while claude-opus-6 has no line to be outside.
+		// Future numeric Astra releases are recognized without a release list.
+		// Missing prices and native registry entries still raise their own alerts.
 		expect(ids).toEqual([
-			"model_routing_drift:catalog_new_model:11:gpt-9-astra:auto_line",
 			"model_routing_drift:catalog_new_model:11:gpt-9-astra:era",
 			"model_routing_drift:catalog_new_model:13:claude-opus-6:era",
 			"model_routing_drift:catalog_new_model:13:claude-opus-6:registry",
@@ -334,7 +310,7 @@ describe("AlertService pricing catalogue watch", () => {
 		await warmPricingCatalog();
 		service.watchPricingCatalog();
 		await service.pricingCatalogSettled();
-		expect(await service.listAlerts()).toHaveLength(4);
+		expect(await service.listAlerts()).toHaveLength(3);
 	});
 
 	it("ignores the bundled fallback, which only restates this build", async () => {

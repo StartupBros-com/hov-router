@@ -588,13 +588,21 @@ HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
   sonnet or haiku family, and no `expectedPhysicalModel`, `contextWindow` or
   `maxOutputTokens`. The family in `logicalModel` only decides which subagent
   requests stay on the route; it does not choose the model.
-- **A new generation needs one line of code.** "Supported" means the curated
-  `SUPPORTED_IDENTITIES` list in
-  `packages/providers/src/auto-model-capabilities.ts`. A new Sol such as a
-  future `gpt-6.2-sol` is followed only after it is added there and HoV Router
-  is redeployed; until then the route keeps sending the newest Sol on the
-  list, and no alert reports the newer one. Catalog-role needs no code change
-  for a new generation, but it follows a position rather than a line.
+- **New numeric versions follow automatically.** The shared family resolver
+  recognizes canonical `gpt-<numeric-version>-astra` and
+  `gpt-<numeric-version>-sol` IDs in each account's own visible catalog. It
+  compares numeric components (`6.10` is newer than `6.2`), not catalog rank,
+  and needs no per-release source edit or deployment. Hidden entries, preview
+  or date suffixes, aliases, malformed versions and other families are not
+  guessed into the line. A new naming convention needs a resolver update;
+  a new numeric generation does not. Provider replacement hints cannot switch
+  the family. Capability checks and intentional exact-model requests are
+  unchanged.
+- **Availability is account-local.** An account that lists only an older
+  version can still serve it. Discovery labels the versions actually available
+  across the pool, and request records retain the selected physical model.
+  Existing catalog refresh and last-good behavior apply; a failed refresh does
+  not make old evidence fresh or prove that every account has a new release.
 
 Line profiles reuse the catalog-role failure reasons.
 `catalog_role_unavailable` means no candidate has read its own catalog yet,

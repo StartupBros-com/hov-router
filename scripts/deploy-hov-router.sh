@@ -96,6 +96,8 @@ PIN_BACKUP=""
 PIN_RENDERED=""
 PIN_STAGED=""
 PIN_ROLLBACK_ARMED=0
+BOOTSTRAP_ROLLBACK_SNAPSHOT=""
+BOOTSTRAP_ROLLBACK_DIGEST=""
 SERVICE_RESTART_ATTEMPTED=0
 BACKEND_DEPLOYMENT=0
 WORKER_DEPLOYMENT=0
@@ -173,6 +175,15 @@ restart_with_deploy_stop_grace() {
 		guard_fields[0]=""
 	fi
 	restart_with_stop_grace "${guard_fields[0]-}" "${guard_fields[1]-}" "${guard_fields[2]-}" "$DEPLOY_STOP_GRACE_MS" /proc "$@"
+}
+
+restore_bootstrap_pair() {
+	sudo node --input-type=module - "${BOOTSTRAP_ROLLBACK_MODULE:-$SOURCE_TRANSACTION}" "$BOOTSTRAP_ROLLBACK_SNAPSHOT" "$BOOTSTRAP_ROLLBACK_DIGEST" <<'NODE'
+import {pathToFileURL} from "node:url";
+const [modulePath,snapshot,digest]=process.argv.slice(2);
+const {restoreBootstrapRollback}=await import(pathToFileURL(modulePath));
+restoreBootstrapRollback(snapshot,digest);
+NODE
 }
 
 # --check: report what a deploy of HEAD_SHA would do, without a lock, a build,
@@ -281,13 +292,20 @@ NODE
 		sudo systemctl daemon-reload || exit 70
 		PIN_ROLLBACK_ARMED=0
 	fi
-	if [[ "$status" -ne 0 && "$PIN_ROLLBACK_ARMED" == "1" ]]; then
+	if [[ "$status" -ne 0 && ( "$PIN_ROLLBACK_ARMED" == "1" || -n "${BOOTSTRAP_ROLLBACK_DIGEST:-}" ) ]]; then
 		echo "ERROR: deployment failed; restoring systemd pin from $PIN_BACKUP" >&2
 		local rollback_stage="${PIN}.rollback-$$"
 		local restored_runner_path="" restored_main_pid=""
-		if ! sudo cp --preserve=all "$PIN_BACKUP" "$rollback_stage" \
-			|| ! sudo mv -f "$rollback_stage" "$PIN" \
-			|| ! sudo systemctl daemon-reload; then
+		if [[ -n "${BOOTSTRAP_ROLLBACK_DIGEST:-}" ]]; then
+			if ! restore_bootstrap_pair; then
+				echo "HARD FAILURE: bootstrap pair restoration failed" >&2
+				exit "$ROLLBACK_HARD_FAILURE"
+			fi
+		elif ! sudo cp --preserve=all "$PIN_BACKUP" "$rollback_stage" || ! sudo mv -f "$rollback_stage" "$PIN"; then
+			echo "HARD FAILURE: systemd pin restoration failed" >&2
+			exit "$ROLLBACK_HARD_FAILURE"
+		fi
+		if ! sudo systemctl daemon-reload; then
 			echo "HARD FAILURE: systemd pin restoration failed" >&2
 			sudo rm -f "$rollback_stage" 2>/dev/null
 			exit "$ROLLBACK_HARD_FAILURE"
@@ -567,6 +585,7 @@ GUARD_MODULES=(
 echo "==> Building hov-router v${VERSION} (${SHORT}) from verified source snapshot…"
 # The same toolchain gate CI applies after setup-bun.
 validate_bun_runtime_version "build toolchain" bun "$BUILD_SOURCE_ROOT/.bun-version"
+EXPECTED_BACKEND_BUILD_SHA="$(git -C "$BUILD_SOURCE_ROOT/apps/cli" rev-parse --short HEAD)"
 (
 	cd "$BUILD_SOURCE_ROOT"
 	bun install --frozen-lockfile
@@ -733,6 +752,9 @@ NODE
 	echo "==> Backend-only transaction: retaining existing ingress and runner artifacts."
 fi
 BACKEND_SOURCE_SHA="${BACKEND_SOURCE_SHA:-$HEAD_SHA}"
+if ((WORKER_DEPLOYMENT)); then
+	EXPECTED_BACKEND_BUILD_SHA="$(retained_backend_build_identity "$SOURCE_TRANSACTION" "$HANDOFF_DIR/runtime.json" "$PRIOR_PROXY_HEALTH_JSON" "$PRIOR_GUARD_HEALTH_JSON")"
+fi
 PIN_RENDERED="$(mktemp)"
 render_systemd_pin \
 	"$PIN_BACKUP" \
@@ -781,8 +803,18 @@ NODE
 	sudo node "$SOURCE_TRANSACTION" client "$HANDOFF_DIR" "$WORKER_COMMAND"
 	rm -f "$WORKER_COMMAND"
 elif ((!BACKEND_DEPLOYMENT)); then
- sudo node --input-type=module - "$SOURCE_TRANSACTION" "$HANDOFF_DIR" "$DEST_BIN" "$HEAD_SHA" "$SCHEMA_DIGEST" "$(sha256_file "$PIN_RENDERED")" <<'NODE'
-const {pathToFileURL}=await import("node:url");const [modulePath,dir,binary,sourceSha,schemaDigest,pinHash]=process.argv.slice(2);const {prepareBootstrap,fileHash}=await import(pathToFileURL(modulePath));prepareBootstrap(dir,{binary,binaryHash:fileHash(binary),sourceSha,schemaDigest,pinHash});
+ # Cleanup removes the build worktree before rollback; use the installed copy.
+ BOOTSTRAP_ROLLBACK_MODULE="${GUARD_DIR:-$(dirname "$SOURCE_TRANSACTION")}/hov-router-deployment-transaction.mjs"
+ BOOTSTRAP_ROLLBACK_SNAPSHOT="${PIN_BACKUP}.bootstrap.json"
+ BOOTSTRAP_ROLLBACK_DIGEST="$(sudo node --input-type=module - "$SOURCE_TRANSACTION" "$HANDOFF_DIR" "$DEST_BIN" "$HEAD_SHA" "$SCHEMA_DIGEST" "$(sha256_file "$PIN_RENDERED")" "$PIN" "$PIN_BACKUP" "$BOOTSTRAP_ROLLBACK_SNAPSHOT" <<'NODE'
+import {pathToFileURL} from "node:url";
+const [modulePath,dir,binary,sourceSha,schemaDigest,pinHash,pin,backup,snapshot]=process.argv.slice(2);
+const {prepareBootstrapRollback,fileHash}=await import(pathToFileURL(modulePath));
+console.log(prepareBootstrapRollback(dir,{binary,binaryHash:fileHash(binary),sourceSha,schemaDigest,pinHash},pin,backup,snapshot));
+NODE
+)"
+ sudo node --input-type=module - "$SOURCE_TRANSACTION" "$HANDOFF_DIR" "$DEST_BIN" "$HEAD_SHA" "$SCHEMA_DIGEST" "$(sha256_file "$PIN_RENDERED")" "$BOOTSTRAP_ROLLBACK_SNAPSHOT" "$BOOTSTRAP_ROLLBACK_DIGEST" <<'NODE'
+const {pathToFileURL}=await import("node:url");const [modulePath,dir,binary,sourceSha,schemaDigest,pinHash,path,digest]=process.argv.slice(2);const {prepareBootstrap,fileHash}=await import(pathToFileURL(modulePath));prepareBootstrap(dir,{binary,binaryHash:fileHash(binary),sourceSha,schemaDigest,pinHash},{path,digest});
 NODE
 fi
 PIN_STAGED="${PIN}.new-${SHORT}-$$"
@@ -837,11 +869,15 @@ echo "==> Pin backed up to $PIN_BACKUP"
 #    touching the still-running service.
 # ---------------------------------------------------------------------------
 PRE_RESTART_POLICY_STATUS=0
+POLICY_ROLLBACK_ARGS=()
+if [[ -n "$BOOTSTRAP_ROLLBACK_DIGEST" ]]; then
+	POLICY_ROLLBACK_ARGS=(restore_bootstrap_pair)
+fi
 EFFECTIVE_DEPLOYMENT_TIMING="$(
 	reload_validate_or_restore_systemd_policy \
 		"$PIN" \
 		"$PIN_BACKUP" \
-		hov-router.service
+		hov-router.service "${POLICY_ROLLBACK_ARGS[@]}"
 )" \
 	|| PRE_RESTART_POLICY_STATUS="$?"
 if [[ "$PRE_RESTART_POLICY_STATUS" -ne 0 ]]; then
@@ -901,7 +937,7 @@ fi
 
 EXPECTED_IDENTITY_JSON="$(
 	node - \
-		"${BACKEND_SOURCE_SHA:0:12}" \
+		"$EXPECTED_BACKEND_BUILD_SHA" \
 		"$GUARD_SOURCE_ID" \
 		"$GUARD_POLICY_ID" \
 		"$MAIN_PID" \

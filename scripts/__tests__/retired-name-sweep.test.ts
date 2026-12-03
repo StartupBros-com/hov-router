@@ -9,6 +9,8 @@ import { join } from "node:path";
 // keeps the old name on purpose; each exemption here is one of those.
 
 const repoRoot = join(import.meta.dir, "../..");
+const legacyRunnerFixture =
+	"scripts/__tests__/fixtures/bootstrap-legacy-10e92df2/run-hov-router.sh";
 
 /** Upstream's own names, which every file may cite. */
 const UPSTREAM_IDENTITY =
@@ -32,8 +34,10 @@ const CODE_EXEMPTIONS: Record<string, string> = {
 	"apps/server/src/retired-names-server.test.ts": "the refusal",
 	"apps/cli/__tests__/cli.test.ts": "the refusal",
 	"scripts/run-hov-router.sh": "the refusal",
+	[legacyRunnerFixture]: "the frozen legacy refusal, digest-checked below",
 	"scripts/__tests__/run-hov-router.test.ts": "the refusal",
-	"packages/core/src/product-identity.test.ts": "checks the old command is gone",
+	"packages/core/src/product-identity.test.ts":
+		"checks the old command is gone",
 	"packages/database/src/__tests__/postgres-url-refusal.test.ts":
 		"checks an old ccflare.db is never opened",
 	"scripts/deploy-hov-router.sh": "refuses a host still on the 7.x unit",
@@ -42,7 +46,8 @@ const CODE_EXEMPTIONS: Record<string, string> = {
 		"refuses a host still on the 7.x unit",
 	"scripts/hov-router-cutover.sh": "the one-time host move",
 	"scripts/__tests__/hov-router-cutover.test.ts": "the one-time host move",
-	"scripts/__tests__/migration-recipes.test.ts": "the documented one-time storage move",
+	"scripts/__tests__/migration-recipes.test.ts":
+		"the documented one-time storage move",
 	"apps/cli/build-provenance.ts": "published releases and their provenance",
 	"apps/cli/router-artifacts.ts": "published releases and their provenance",
 	"apps/cli/__tests__/build-multi-arch.test.ts":
@@ -127,7 +132,18 @@ describe("retired better-ccflare names", () => {
 
 	test("the sweep reads the tree", () => {
 		// The refusal names the old names, so an empty result means git grep found nothing to read.
-		expect(hits.some((hit) => hit.path === "packages/config/src/retired-names.ts")).toBe(true);
+		expect(
+			hits.some((hit) => hit.path === "packages/config/src/retired-names.ts"),
+		).toBe(true);
+	});
+
+	test("the legacy refusal exemption is exactly the frozen 10e92df2 runner", async () => {
+		const bytes = await Bun.file(
+			join(repoRoot, legacyRunnerFixture),
+		).arrayBuffer();
+		expect(new Bun.CryptoHasher("sha256").update(bytes).digest("hex")).toBe(
+			"f98343060b0ab7f284264345ef82440b83d5c62ecfe3973a5ab33e44f7cf17ad",
+		);
 	});
 
 	test("code and config name ccflare only to point at upstream", () => {
@@ -154,9 +170,10 @@ describe("retired better-ccflare names", () => {
 
 	test("every exemption still names a file that needs one", () => {
 		const needing = new Set(hits.map((hit) => hit.path));
-		const stale = [...Object.keys(CODE_EXEMPTIONS), ...Object.keys(DOC_EXEMPTIONS)].filter(
-			(path) => !needing.has(path),
-		);
+		const stale = [
+			...Object.keys(CODE_EXEMPTIONS),
+			...Object.keys(DOC_EXEMPTIONS),
+		].filter((path) => !needing.has(path));
 		expect(stale).toEqual([]);
 	});
 });
