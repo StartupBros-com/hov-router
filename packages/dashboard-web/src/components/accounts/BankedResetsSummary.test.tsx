@@ -297,8 +297,7 @@ it("wraps the header between whole phrases on a narrow screen", () => {
 });
 
 it("says the router uses a reset by itself only where the switch is on", () => {
-	const html = render(summary());
-	const visible = html.replace(/<[^>]+>/g, "").replace(/&quot;/g, '"');
+	const visible = text(render(summary()));
 	expect(visible).toContain("uses one by itself only on an account");
 	expect(visible).toContain("Use banked resets automatically");
 	expect(visible).not.toContain("always your choice");
