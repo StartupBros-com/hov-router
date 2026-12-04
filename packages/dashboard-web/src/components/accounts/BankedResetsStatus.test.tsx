@@ -490,6 +490,41 @@ describe("BankedResetsStatus automatic use (#1114)", () => {
 		expect(out).not.toContain("Automatic use sends it again");
 	});
 
+	it("keeps the Use reset its open-request lines name, even with none held or a stale count", () => {
+		const open = use({ state: "unknown", outcome: "unclear", attempts: 3 });
+		for (const compact of [false, true]) {
+			for (const resets of [
+				{ ...held, availableCount: 0, lastAutomaticUse: open },
+				{ ...held, stale: true, lastAutomaticUse: open },
+			]) {
+				const html = renderToStaticMarkup(
+					<BankedResetsStatus
+						resets={resets}
+						accountName="codex-pro-1"
+						now={NOW}
+						autoRedeemEnabled
+						compact={compact}
+						onUseReset={() => {}}
+					/>,
+				);
+				const button = html.match(/<button\b[^>]*>Use reset<\/button>/)?.[0];
+				expect(button).toBeDefined();
+				expect(button).not.toMatch(/\sdisabled=""/);
+			}
+		}
+		// Answered, at zero held, it goes as before.
+		const done = renderToStaticMarkup(
+			<BankedResetsStatus
+				resets={{ ...held, availableCount: 0, lastAutomaticUse: use() }}
+				accountName="codex-pro-1"
+				now={NOW}
+				autoRedeemEnabled
+				onUseReset={() => {}}
+			/>,
+		);
+		expect(done).not.toContain(">Use reset</button>");
+	});
+
 	it("waits for a person once an open request has 3 attempts", () => {
 		const out = renderAuto(
 			true,
