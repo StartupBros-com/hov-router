@@ -1,4 +1,4 @@
-import type { BankedResets } from "@hov-router/types";
+import type { BankedResets, BankedResetsAutomaticUse } from "@hov-router/types";
 import { ChevronDown } from "lucide-react";
 import { useId } from "react";
 import { cn } from "../../lib/utils";
@@ -9,7 +9,10 @@ import {
 	describeBankedResetExpiry,
 	formatBankedResetObserved,
 } from "./BankedResetsSummary";
-import { resetActionAvailability } from "./reset-redemption-flow";
+import {
+	outcomeSentence,
+	resetActionAvailability,
+} from "./reset-redemption-flow";
 
 export type BankedResetsRowKind = "not_tracked" | "unknown" | "none" | "held";
 
@@ -86,6 +89,42 @@ function staleDetail(observedAt: number | null): string {
 		: `Last read ${formatBankedResetObserved(observedAt)}. The router has not been able to refresh it.`;
 }
 
+/** The automatic-use switch's attempts allowed before it waits for a person. */
+const AUTOMATIC_ATTEMPTS = 3;
+
+/**
+ * What the account's automatic-use switch says: on or off, then its latest
+ * request when it has made one (#1114). Open requests (pending, unknown,
+ * retryable) wait for OpenAI, or for a person once the sends run out.
+ */
+export function describeAutomaticUse(
+	enabled: boolean,
+	last: BankedResetsAutomaticUse | null | undefined,
+): string[] {
+	const lines = [enabled ? "Automatic use: on." : "Automatic use: off."];
+	if (!last) {
+		if (enabled) lines.push("It has not used a reset yet.");
+		return lines;
+	}
+	lines.push(
+		`Last automatic use: requested ${formatBankedResetObserved(last.requestedAt)}.`,
+	);
+	const open =
+		last.state === "pending" ||
+		last.state === "unknown" ||
+		last.state === "retryable";
+	if (open) {
+		lines.push(
+			last.attempts >= AUTOMATIC_ATTEMPTS
+				? "Automatic use is waiting until someone resends that request from Use reset."
+				: "Waiting for OpenAI's answer.",
+		);
+	} else {
+		lines.push(outcomeSentence(last.outcome));
+	}
+	return lines;
+}
+
 /**
  * One Codex account's banked resets, in its own block below the status line.
  * Every explanation is visible text; nothing here is green, because a held
@@ -99,8 +138,11 @@ export function BankedResetsStatus({
 	now = Date.now(),
 	onUseReset,
 	compact = false,
+	autoRedeemEnabled,
 }: {
 	compact?: boolean;
+	/** The account's automatic-use switch; the line is left out when undefined. */
+	autoRedeemEnabled?: boolean;
 	resets: BankedResets;
 	accountName: string;
 	now?: number;
@@ -112,6 +154,18 @@ export function BankedResetsStatus({
 	const count = resets.availableCount;
 	const showsStale = stale && count !== null && kind !== "not_tracked";
 	const holdsResets = kind === "held";
+	const automatic =
+		autoRedeemEnabled === undefined || kind === "not_tracked"
+			? null
+			: describeAutomaticUse(autoRedeemEnabled, resets.lastAutomaticUse);
+	const automaticLine = automatic && (
+		<p
+			data-testid="auto-redeem-status"
+			className="text-xs text-muted-foreground"
+		>
+			{automatic.join(" ")}
+		</p>
+	);
 
 	let value: string;
 	let detail: string;
@@ -170,6 +224,7 @@ export function BankedResetsStatus({
 					<p id={detailId} className="py-1 text-muted-foreground">
 						{detail}
 					</p>
+					{automaticLine}
 					{action?.shown && (
 						<Button
 							variant="outline"
@@ -217,6 +272,7 @@ export function BankedResetsStatus({
 			<p id={detailId} className="text-xs text-muted-foreground">
 				{detail}
 			</p>
+			{automaticLine}
 		</fieldset>
 	);
 }

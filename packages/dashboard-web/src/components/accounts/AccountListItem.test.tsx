@@ -25,6 +25,7 @@ import {
 } from "./AccountList";
 import {
 	AccountListItem,
+	CodexAutoRedeemControl,
 	CodexCreditDrainControl,
 	PublicValueControl,
 } from "./AccountListItem";
@@ -1800,6 +1801,74 @@ describe("AccountListItem Codex credit drain toggle", () => {
 		expect(serving).toContain("on credits");
 		expect(armedOnly).not.toContain("on credits");
 		expect(inactive).not.toContain("on credits");
+	});
+});
+
+describe("AccountListItem Codex automatic reset use (#1114)", () => {
+	const tracked: BankedResets = {
+		tracked: true,
+		availableCount: 1,
+		applicableCount: 1,
+		soonestExpiresAt: null,
+		doesNotExpire: true,
+		appliesNow: true,
+		stale: false,
+		observedAt: Date.now(),
+	};
+	function render(account: Account, handler?: (a: Account) => void) {
+		return renderToStaticMarkup(
+			<AccountListItem
+				account={account}
+				{...requiredHandlers}
+				onCodexAutoRedeemToggle={handler}
+			/>,
+		);
+	}
+	const LABEL = "Use banked resets automatically";
+
+	it("renders only for tracked Codex accounts with a handler", () => {
+		const on = makeAccount({ provider: "codex", bankedResets: tracked });
+		expect(render(on, noop)).toContain(`${LABEL}</span>`);
+		expect(render(on)).not.toContain(`${LABEL}</span>`);
+		expect(render(makeAccount({ provider: "codex" }), noop)).not.toContain(
+			`${LABEL}</span>`,
+		);
+		expect(
+			render(
+				makeAccount({
+					provider: "codex",
+					bankedResets: { ...tracked, tracked: false },
+				}),
+				noop,
+			),
+		).not.toContain(`${LABEL}</span>`);
+		expect(
+			render(
+				makeAccount({ provider: "anthropic", bankedResets: tracked }),
+				noop,
+			),
+		).not.toContain(`${LABEL}</span>`);
+	});
+
+	it("reflects codexAutoRedeemEnabled and calls the handler with the account", () => {
+		const account = makeAccount({
+			provider: "codex",
+			bankedResets: tracked,
+			codexAutoRedeemEnabled: true,
+		});
+		const html = render(account, noop);
+		expect(html.slice(html.indexOf(LABEL))).toContain('aria-checked="true"');
+		const calls: Account[] = [];
+		const found = findSwitchByTitle(
+			CodexAutoRedeemControl({
+				account,
+				onToggle: (a: Account) => calls.push(a),
+			}),
+			"spend one banked reset",
+		);
+		expect(found).not.toBeNull();
+		found?.onCheckedChange?.(false);
+		expect(calls).toEqual([account]);
 	});
 });
 

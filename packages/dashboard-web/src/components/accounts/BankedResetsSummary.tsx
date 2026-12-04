@@ -108,8 +108,9 @@ export function BankedResetsSummary({
 	const explanation = (
 		<p className="max-w-prose text-sm text-muted-foreground">
 			A banked reset is a saved reset that restores an account's usage limits
-			ahead of schedule. Each account's limit also resets on its own timer.
-			Using a banked reset is always your choice.
+			ahead of schedule. Each account's limit also resets on its own timer. The
+			router uses one by itself only on an account where you turned on "Use
+			banked resets automatically". Otherwise using one is your choice.
 		</p>
 	);
 

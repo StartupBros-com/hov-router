@@ -2,6 +2,7 @@ import type {
 	AnthropicUsageData,
 	BankedResets,
 	CodexResetRedemptionState,
+	RedeemResetOutcome,
 	RedeemResetResponse,
 	RedeemResetSpend,
 } from "@hov-router/types";
@@ -74,8 +75,9 @@ const SPEND_SENTENCE: Record<RedeemResetSpend, string> = {
 		"Not confirmed yet whether a banked reset was used. Refresh usage to see the current count.",
 };
 
-function outcomeSentence(response: RedeemResetResponse): string {
-	switch (response.outcome) {
+/** What the Use reset dialog says each outcome means; the status line reuses it. */
+export function outcomeSentence(outcome: RedeemResetOutcome): string {
+	switch (outcome) {
 		case "reset":
 			return "OpenAI reset this account's usage windows.";
 		case "already_redeemed":
@@ -98,7 +100,7 @@ function outcomeSentence(response: RedeemResetResponse): string {
 }
 
 function describeResult(response: RedeemResetResponse): RedeemAnswerView {
-	const lines = [outcomeSentence(response)];
+	const lines = [outcomeSentence(response.outcome)];
 	if (response.spend !== null) lines.push(SPEND_SENTENCE[response.spend]);
 	const { availableBefore, availableAfter } = response;
 	return {

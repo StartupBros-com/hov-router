@@ -1458,6 +1458,25 @@ class API extends HttpClient {
 		}
 	}
 
+	async updateAccountCodexAutoRedeem(
+		accountId: string,
+		enabled: boolean,
+	): Promise<void> {
+		const url = `/api/accounts/${accountId}/codex-auto-redeem`;
+		this.logger.debug(`→ POST ${url}`, { enabled });
+		try {
+			await this.post(url, { enabled: enabled ? 1 : 0 });
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
 	async setAccountPublicValue(
 		accountId: string,
 		enabled: boolean,

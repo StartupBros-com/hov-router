@@ -33,6 +33,7 @@ import {
 	AccountPriorityDialog,
 	AnthropicReauthDialog,
 	BankedResetsSummary,
+	CodexAutoRedeemDialog,
 	CodexReauthDialog,
 	DeleteConfirmationDialog,
 	PublicValueDialog,
@@ -98,6 +99,7 @@ type RoutingSettingClient = Pick<
 	| "updateAccountAutoFallback"
 	| "updateAccountAutoPauseOnOverage"
 	| "updateAccountCodexCreditDrain"
+	| "updateAccountCodexAutoRedeem"
 	| "updateAccountPeakHoursPause"
 >;
 
@@ -134,6 +136,13 @@ export function createRoutingSettingToggles(
 				client.updateAccountCodexCreditDrain(
 					account.id,
 					!account.codexCreditDrainEnabled,
+				),
+			),
+		codexAutoRedeem: (account: Account) =>
+			afterWrite(
+				client.updateAccountCodexAutoRedeem(
+					account.id,
+					!account.codexAutoRedeemEnabled,
 				),
 			),
 		peakHoursPause: (account: Account) =>
@@ -403,6 +412,9 @@ export function AccountsTab() {
 	// The account as it was when Use reset was opened. A refetch after the
 	// answer must not unmount the dialog that is showing it.
 	const [useResetAccount, setUseResetAccount] = useState<Account | null>(null);
+	const [autoRedeemAccount, setAutoRedeemAccount] = useState<Account | null>(
+		null,
+	);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [settingsErrors, setSettingsErrors] = useState<
 		Record<string, string | null>
@@ -712,6 +724,17 @@ export function AccountsTab() {
 	const handleCodexCreditDrainToggle = (account: Account) =>
 		runSetting(account, () => routingSettingToggles.codexCreditDrain(account));
 
+	// Turning it on asks first; turning it off writes at once.
+	const handleCodexAutoRedeemToggle = (account: Account) => {
+		if (account.codexAutoRedeemEnabled) {
+			return runSetting(account, () =>
+				routingSettingToggles.codexAutoRedeem(account),
+			);
+		}
+		setAutoRedeemAccount(account);
+		return Promise.resolve();
+	};
+
 	const handlePublicValueToggle = (account: Account) =>
 		runSetting(account, async () => {
 			const outcome = await togglePublicValue(account, api);
@@ -914,6 +937,7 @@ export function AccountsTab() {
 							onBillingTypeToggle={handleBillingTypeToggle}
 							onAutoPauseOnOverageToggle={handleAutoPauseOnOverageToggle}
 							onCodexCreditDrainToggle={handleCodexCreditDrainToggle}
+							onCodexAutoRedeemToggle={handleCodexAutoRedeemToggle}
 							onPublicValueToggle={handlePublicValueToggle}
 							onPublicValueEditLabel={handlePublicValueEditLabel}
 							onPeakHoursPauseToggle={handlePeakHoursPauseToggle}
@@ -1076,6 +1100,20 @@ export function AccountsTab() {
 					)
 				}
 			/>
+			{autoRedeemAccount && (
+				<CodexAutoRedeemDialog
+					key={autoRedeemAccount.id}
+					account={autoRedeemAccount}
+					onConfirm={() => {
+						const account = autoRedeemAccount;
+						setAutoRedeemAccount(null);
+						void runSetting(account, () =>
+							routingSettingToggles.codexAutoRedeem(account),
+						);
+					}}
+					onClose={() => setAutoRedeemAccount(null)}
+				/>
+			)}
 			{useResetAccount && (
 				// Keyed by account: each opening mints its own request id.
 				<UseResetDialog

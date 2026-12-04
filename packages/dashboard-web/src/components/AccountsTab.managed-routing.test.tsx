@@ -35,6 +35,11 @@ describe("routing setting toggles (#866)", () => {
 			"updateAccountCodexCreditDrain",
 			"codexCreditDrainEnabled",
 		],
+		[
+			"codexAutoRedeem",
+			"updateAccountCodexAutoRedeem",
+			"codexAutoRedeemEnabled",
+		],
 		["peakHoursPause", "updateAccountPeakHoursPause", "peakHoursPauseEnabled"],
 	] as const) {
 		it(`${toggle} writes the flipped value, then refreshes accounts and routing views`, async () => {
@@ -50,6 +55,7 @@ describe("routing setting toggles (#866)", () => {
 					"updateAccountAutoPauseOnOverage",
 				),
 				updateAccountCodexCreditDrain: record("updateAccountCodexCreditDrain"),
+				updateAccountCodexAutoRedeem: record("updateAccountCodexAutoRedeem"),
 				updateAccountPeakHoursPause: record("updateAccountPeakHoursPause"),
 			} as unknown as Parameters<typeof createRoutingSettingToggles>[0];
 			const invalidate = mock(async (options: unknown) => {
@@ -539,7 +545,7 @@ describe("Details setting error handling", () => {
 	});
 });
 
-it("routes each of the six real AccountsTab callbacks through account-scoped catches", async () => {
+it("routes each of the seven real AccountsTab callbacks through account-scoped catches", async () => {
 	const React = await import("react");
 	const { api } = await import("../api");
 	const { spyOn } = await import("bun:test");
@@ -553,7 +559,11 @@ it("routes each of the six real AccountsTab callbacks through account-scoped cat
 	const queryClient = new QueryClient({
 		defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
 	});
-	const account = { ...makeAccount(), publicValueEnabled: true };
+	const account = {
+		...makeAccount(),
+		publicValueEnabled: true,
+		codexAutoRedeemEnabled: true,
+	};
 	queryClient.setQueryData(queryKeys.accounts(), [account]);
 	const state: unknown[] = [];
 	type SettingHandler =
@@ -561,6 +571,7 @@ it("routes each of the six real AccountsTab callbacks through account-scoped cat
 		| "onBillingTypeToggle"
 		| "onAutoPauseOnOverageToggle"
 		| "onCodexCreditDrainToggle"
+		| "onCodexAutoRedeemToggle"
 		| "onPeakHoursPauseToggle"
 		| "onPublicValueToggle";
 	type CapturedProps = Record<
@@ -625,6 +636,7 @@ it("routes each of the six real AccountsTab callbacks through account-scoped cat
 		["onBillingTypeToggle", "updateAccountBillingType"],
 		["onAutoPauseOnOverageToggle", "updateAccountAutoPauseOnOverage"],
 		["onCodexCreditDrainToggle", "updateAccountCodexCreditDrain"],
+		["onCodexAutoRedeemToggle", "updateAccountCodexAutoRedeem"],
 		["onPeakHoursPauseToggle", "updateAccountPeakHoursPause"],
 		["onPublicValueToggle", "setAccountPublicValue"],
 	] as const;
