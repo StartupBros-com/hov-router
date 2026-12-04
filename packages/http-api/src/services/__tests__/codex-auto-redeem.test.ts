@@ -459,6 +459,33 @@ describe("CodexAutoRedeemService", () => {
 			});
 		});
 
+		it("judges a router account by the ChatGPT login it is signed in to now", async () => {
+			hashes[B] = "hash-a";
+			await seedAccount(A);
+			await seedAccount(B);
+			expect(await poll(A, full())).toMatchObject({ action: "asked" });
+
+			// A signs in to another ChatGPT login; nothing reads hash-a's room.
+			hashes[A] = "hash-b";
+			clock += MINUTE;
+			await refreshCounts(A, 1);
+			await poll(A, room());
+			expect(
+				(await redemptions().findByRequestId("auto-1"))?.capacitySeenAt,
+			).toBeNull();
+
+			clock += MINUTE;
+			expect(await poll(B, full())).toEqual({
+				action: "skipped",
+				reason: "awaiting_capacity",
+			});
+			expect(await poll(A, full())).toMatchObject({
+				action: "asked",
+				resend: false,
+			});
+			expect(dispatches.map((d) => d.accountId)).toEqual([A, A]);
+		});
+
 		it("never acts on a full reading that carries no fetch time", async () => {
 			await seedAccount(A);
 			expect(await service.observePoll({ accountId: A, data: full() })).toEqual(

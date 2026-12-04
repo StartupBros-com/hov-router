@@ -827,6 +827,28 @@ describe("codex_reset_redemptions automatic use", () => {
 		).toBe("created");
 	});
 
+	it("resends on the account's new login despite an unmarked request on its old one", async () => {
+		await repo.insertPending(automatic("old-login", "acc-1", "hash-a", 1_000));
+		await close("old-login");
+		await repo.insertPending(automatic("auto-1", "acc-1", "hash-b", 2_000));
+		await repo.recordOutcome("auto-1", {
+			attemptedAt: 2_000,
+			state: "unknown",
+			code: null,
+			windowsReset: null,
+			httpStatus: null,
+			at: 2_100,
+		});
+		expect(
+			await repo.claimResend("auto-1", {
+				expectedState: "unknown",
+				expectedAttemptedAt: 2_000,
+				at: 9_000,
+				observedAt: 5_000,
+			}),
+		).toBe(1);
+	});
+
 	it("resends an automatic request only on a full reading newer than every attempt and room mark on its login", async () => {
 		await repo.insertPending(automatic("auto-1", "acc-1", "hash-a", 1_000));
 		await repo.recordOutcome("auto-1", {
