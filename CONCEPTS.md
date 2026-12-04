@@ -310,7 +310,8 @@ Automatic use is opt-in per account and off by default. When on, the router uses
 by itself once the account's weekly window reads full, unless that window resets on its own
 within the hour. It waits for room between uses: after any redemption on a ChatGPT login, it sends
 no further automatic request until a poll fetched after that request shows the weekly window below
-full. An unanswered automatic request is resent up to 3 attempts in all, then left for a person.
+full. An unanswered automatic request is resent, only on full polls, up to 3 attempts in all,
+then left for a person.
 
 A redemption rolls the windows over early, so the usage-window ledger cannot tell it from a
 provider's own early reset (shown as a "bonus reset") unless the redemption is recorded.

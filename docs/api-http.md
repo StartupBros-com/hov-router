@@ -739,6 +739,8 @@ It also holds back under the per-login wait and the resend limit below.
 
 **Resends.** An automatic request that has no answer yet (`pending`, `unknown` or `retryable`) is resent with the same request id on later full polls, 3 attempts in all, the first send included. After the third, the request stays open and automatic use on that account waits until a person resends it from the Use reset dialog (or sends `redeem-reset` with the open request id). A request a person opened is never touched by the switch.
 
+Only a full poll resends. If the next poll reads room, or the switch is off, an open automatic request waits unsent until the weekly window fills again or a person resends it. A poll that reads room is no proof the request was never applied, so the router does not resend it then. If OpenAI had in fact applied it, the later resend spends nothing (the request id is the same), and the switch then waits for room again, so that later full window gets no automatic reset. Resending an open request from Use reset settles it sooner.
+
 Turning the switch off stops new automatic requests. It never undoes a request already sent.
 
 **Errors** carry `{ "error": "..." }`:

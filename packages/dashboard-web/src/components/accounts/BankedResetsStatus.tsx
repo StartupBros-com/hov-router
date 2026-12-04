@@ -94,8 +94,9 @@ const AUTOMATIC_ATTEMPTS = 3;
 
 /**
  * What the account's automatic-use switch says: on or off, then its latest
- * request when it has made one (#1114). Open requests (pending, unknown,
- * retryable) wait for OpenAI, or for a person once the sends run out.
+ * request when it has made one (#1114). An open request (pending, unknown,
+ * retryable) is sent again only by a later full poll while the switch is on
+ * and sends remain, or by a person from Use reset; the line says which.
  */
 export function describeAutomaticUse(
 	enabled: boolean,
@@ -114,11 +115,19 @@ export function describeAutomaticUse(
 		last.state === "unknown" ||
 		last.state === "retryable";
 	if (open) {
-		lines.push(
-			last.attempts >= AUTOMATIC_ATTEMPTS
-				? "Automatic use is waiting until someone resends that request from Use reset."
-				: "Waiting for OpenAI's answer.",
-		);
+		if (last.attempts >= AUTOMATIC_ATTEMPTS) {
+			lines.push(
+				"Automatic use is waiting until someone resends that request from Use reset.",
+			);
+		} else if (enabled) {
+			lines.push(
+				"OpenAI has not answered it yet. Automatic use sends it again only on a later poll that reads the weekly limit full; Use reset sends it again now.",
+			);
+		} else {
+			lines.push(
+				"OpenAI has not answered it yet. Automatic use is off, so only Use reset sends it again.",
+			);
+		}
 	} else {
 		lines.push(outcomeSentence(last.outcome));
 	}

@@ -464,15 +464,30 @@ describe("BankedResetsStatus automatic use (#1114)", () => {
 		).toContain("OpenAI refused the router's request.");
 	});
 
-	it("waits for OpenAI while open with fewer than 3 attempts", () => {
+	it("says what settles an open request with fewer than 3 attempts while the switch is on", () => {
 		for (const state of ["pending", "unknown", "retryable"] as const) {
 			const out = renderAuto(
 				true,
 				use({ state, outcome: "unclear", attempts: 2 }),
 			);
-			expect(out).toContain("Waiting for OpenAI's answer.");
+			expect(out).toContain(
+				"OpenAI has not answered it yet. Automatic use sends it again only on a later poll that reads the weekly limit full; Use reset sends it again now.",
+			);
+			expect(out).not.toContain("Waiting for OpenAI's answer.");
 			expect(out).not.toContain("until someone resends");
 		}
+	});
+
+	it("names Use reset as the only way to settle an open request once the switch is off", () => {
+		const out = renderAuto(
+			false,
+			use({ state: "unknown", outcome: "unclear", attempts: 1 }),
+		);
+		expect(out).toContain("Automatic use: off.");
+		expect(out).toContain(
+			"OpenAI has not answered it yet. Automatic use is off, so only Use reset sends it again.",
+		);
+		expect(out).not.toContain("Automatic use sends it again");
 	});
 
 	it("waits for a person once an open request has 3 attempts", () => {
