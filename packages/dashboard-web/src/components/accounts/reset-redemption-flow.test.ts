@@ -9,6 +9,7 @@ import type {
 import type { RedeemResetAnswer } from "../../lib/redeem-reset";
 import {
 	accountResetWindows,
+	cardResetAction,
 	describeRedeemAnswer,
 	formatWindowReset,
 	openAutomaticRequestId,
@@ -369,7 +370,7 @@ describe("resetActionAvailability (R8)", () => {
 		attempts: 1,
 	});
 
-	it("is shown and enabled at any count while an automatic request is unanswered, so a person can finish it (#1114)", () => {
+	it("on the account card, is shown and enabled at any count while an automatic request is unanswered, so a person can finish it (#1114)", () => {
 		for (const [state, outcome] of [
 			["pending", "unclear"],
 			["unknown", "unclear"],
@@ -382,12 +383,16 @@ describe("resetActionAvailability (R8)", () => {
 				{ ...held, availableCount: null, lastAutomaticUse },
 				{ ...held, stale: true, lastAutomaticUse },
 			]) {
-				expect(resetActionAvailability(resets)).toEqual({
+				expect(cardResetAction(resets)).toEqual({
 					shown: true,
 					enabled: true,
 					note: null,
 				});
 				expect(openAutomaticRequestId(resets)).toBe(OPEN_ID);
+				// The offer of a held reset (overview lever, forecast) stays on the count.
+				expect(resetActionAvailability(resets)).toEqual(
+					resetActionAvailability({ ...resets, lastAutomaticUse: null }),
+				);
 			}
 		}
 	});
@@ -403,7 +408,7 @@ describe("resetActionAvailability (R8)", () => {
 				availableCount: 0,
 				lastAutomaticUse: automaticUse(state, outcome),
 			};
-			expect(resetActionAvailability(resets).shown).toBe(false);
+			expect(cardResetAction(resets).shown).toBe(false);
 			expect(openAutomaticRequestId(resets)).toBeNull();
 		}
 		expect(openAutomaticRequestId(held)).toBeNull();

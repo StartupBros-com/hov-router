@@ -203,15 +203,13 @@ export function openAutomaticRequestId(resets: BankedResets): string | null {
  * Codex CLI offers Redeem reset on the held count alone, and OpenAI decides
  * what a consume resets (#772).
  *
- * An unanswered automatic request keeps it shown and enabled at any count:
- * sending it again checks no count and cannot spend a second reset.
+ * This is the offer of a held reset, as the overview's lever and forecast
+ * use it. The account card also offers Use reset on an unanswered automatic
+ * request (`cardResetAction`).
  */
 export function resetActionAvailability(
 	resets: BankedResets,
 ): ResetActionAvailability {
-	if (openAutomaticRequestId(resets) !== null) {
-		return { shown: true, enabled: true, note: null };
-	}
 	// The same test as bankedResetsRowState's "held" kind.
 	const holdsResets =
 		resets.tracked &&
@@ -226,6 +224,19 @@ export function resetActionAvailability(
 		};
 	}
 	return { shown: true, enabled: true, note: null };
+}
+
+/**
+ * The account card's Use reset. On top of a held reset, it stays shown and
+ * enabled at any count while an automatic request is unanswered (#1114):
+ * the dialog then sends that same request again, which checks no count and
+ * cannot use a second reset.
+ */
+export function cardResetAction(resets: BankedResets): ResetActionAvailability {
+	if (openAutomaticRequestId(resets) !== null) {
+		return { shown: true, enabled: true, note: null };
+	}
+	return resetActionAvailability(resets);
 }
 
 export interface ResetWindow {

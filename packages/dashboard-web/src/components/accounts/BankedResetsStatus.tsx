@@ -9,10 +9,7 @@ import {
 	describeBankedResetExpiry,
 	formatBankedResetObserved,
 } from "./BankedResetsSummary";
-import {
-	outcomeSentence,
-	resetActionAvailability,
-} from "./reset-redemption-flow";
+import { cardResetAction, outcomeSentence } from "./reset-redemption-flow";
 
 export type BankedResetsRowKind = "not_tracked" | "unknown" | "none" | "held";
 
@@ -159,7 +156,7 @@ export function BankedResetsStatus({
 }) {
 	const detailId = useId();
 	const { kind, stale } = bankedResetsRowState(resets);
-	const action = onUseReset ? resetActionAvailability(resets) : null;
+	const action = onUseReset ? cardResetAction(resets) : null;
 	const count = resets.availableCount;
 	const showsStale = stale && count !== null && kind !== "not_tracked";
 	const holdsResets = kind === "held";

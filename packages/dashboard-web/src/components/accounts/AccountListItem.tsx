@@ -60,6 +60,7 @@ import {
 	formatRateLimitStatus,
 	formatUsagePercent,
 } from "./rate-limit-helpers";
+import { openAutomaticRequestId } from "./reset-redemption-flow";
 import { STATUS_PILL_TONE } from "./status-tones";
 
 export { BankedResetsStatus } from "./BankedResetsStatus";
@@ -403,7 +404,9 @@ export function AccountListItem({
 		account.provider === "codex" &&
 		account.bankedResets?.tracked &&
 		account.bankedResets.availableCount === 0 &&
-		!account.bankedResets.stale;
+		!account.bankedResets.stale &&
+		// An unanswered automatic request waits on a person (#1114).
+		openAutomaticRequestId(account.bankedResets) === null;
 	const presenter = new AccountPresenter(account, now);
 	const status = presenter.status;
 	const extraUsage = extraUsageStatus(account, now);

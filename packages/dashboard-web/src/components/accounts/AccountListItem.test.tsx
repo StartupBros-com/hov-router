@@ -2610,6 +2610,40 @@ describe("compact hybrid list", () => {
 		expect(html).toContain("Banked resets:");
 		expect(withoutDetailsContent(html)).not.toContain("Banked resets:");
 	});
+	it("keeps an unanswered automatic request in the row, with Use reset, at zero held (#1114)", () => {
+		const html = renderToStaticMarkup(
+			<AccountListItem
+				account={makeAccount({
+					provider: "codex",
+					codexAutoRedeemEnabled: true,
+					bankedResets: {
+						tracked: true,
+						availableCount: 0,
+						applicableCount: 0,
+						soonestExpiresAt: null,
+						doesNotExpire: false,
+						appliesNow: false,
+						stale: false,
+						observedAt: Date.now(),
+						lastAutomaticUse: {
+							requestId: "00000000-0000-4000-8000-000000000001",
+							state: "unknown",
+							outcome: "unclear",
+							requestedAt: Date.now() - 60_000,
+							completedAt: null,
+							attempts: 3,
+						},
+					},
+				})}
+				{...requiredHandlers}
+				onUseReset={noop}
+			/>,
+		);
+		const row = withoutDetailsContent(html);
+		expect(row).toContain("0 banked");
+		expect(row).toContain("until someone resends that request from Use reset");
+		expect(row).toMatch(/<button\b[^>]*>Use reset<\/button>/);
+	});
 	it("offers a global review action and aligned comparison headings", () => {
 		const html = renderToStaticMarkup(
 			<AccountList
