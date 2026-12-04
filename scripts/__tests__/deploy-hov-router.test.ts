@@ -3849,7 +3849,8 @@ describe("deploy --no-prune", () => {
 				// Protect an old artifact outside the retention window as the real
 				// deploy does; the other old artifacts must still prune by default.
 				`DEST_BIN="$DEST/hov-router-v1.0.0-0"; GUARD_DIR="$GUARDS_ROOT/${"0".repeat(40)}"; RUNNER_DIR="$RUNNERS_ROOT/${"0".repeat(40)}"`,
-				"KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5; KEEP_BACKUPS=3",
+				// As the script initializes it; this fixture takes no backup.
+				'KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5; KEEP_BACKUPS=3; PIN_BACKUP=""',
 				'sudo() { "$@"; }',
 				source.slice(
 					source.indexOf("GUARD_MODULES=("),
@@ -3918,13 +3919,17 @@ describe("pin backup retention across deploys (#1111)", () => {
 
 	// Run successive deploys through the script's own sections: the pin backup,
 	// the bootstrap snapshot (#1110) written by the real transaction module, the
-	// compare-and-swap pin install, then step 8's pruning with KEEP_BACKUPS=3.
-	// A "backend" deploy skips the snapshot, as a backend-only handoff does.
-	// Only sudo, the build, systemd and health checks are left out.
+	// compare-and-swap pin install, then step 8's pruning with the given
+	// KEEP_BACKUPS ("script" takes the script's own value). A "backend" deploy
+	// skips the snapshot, as a backend-only handoff does. Only sudo, the build,
+	// systemd and health checks are left out.
 	function runDeploys(
 		root: string,
 		kinds: ("full" | "backend")[],
-		sudo = 'sudo() { "$@"; }',
+		{
+			sudo = 'sudo() { "$@"; }',
+			keep = 3,
+		}: { sudo?: string; keep?: number | "script" } = {},
 	) {
 		const dest = join(root, "artifacts");
 		const handoff = join(root, "handoff");
@@ -3939,6 +3944,11 @@ describe("pin backup retention across deploys (#1111)", () => {
 			return source.slice(from, to);
 		};
 		const snapshotBranch = "elif ((!BACKEND_DEPLOYMENT)); then";
+		const keepBackups =
+			keep === "script"
+				? source.match(/^KEEP_BACKUPS=\d+$/m)?.[0]
+				: `KEEP_BACKUPS=${keep}`;
+		if (!keepBackups) throw new Error("KEEP_BACKUPS not found in the script");
 		return bash(
 			[
 				"set -Eeuo pipefail",
@@ -3948,7 +3958,8 @@ describe("pin backup retention across deploys (#1111)", () => {
 				`DEST=${shellQuote(dest)}; PIN=${shellQuote(join(root, "pins", "50-pinned-build.conf"))}; HANDOFF_DIR=${shellQuote(handoff)}`,
 				`SOURCE_TRANSACTION=${shellQuote(join(repoRoot, "scripts", "hov-router-deployment-transaction.mjs"))}; SCHEMA_DIGEST=${"c".repeat(64)}`,
 				'GUARDS_ROOT="$DEST/guards"; RUNNERS_ROOT="$DEST/runners"',
-				"KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5; KEEP_BACKUPS=3",
+				"KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5",
+				keepBackups,
 				sudo,
 				`${between("GUARD_MODULES=(", "\n)")}\n)`,
 				`KINDS=(${kinds.join(" ")})`,
@@ -4061,7 +4072,7 @@ describe("pin backup retention across deploys (#1111)", () => {
 		expectSnapshotsReferenceTheirBackups(pins, snapshots);
 	}, 60000);
 
-	test("an orphaned snapshot or an unfinished snapshot write takes no backup's place", () => {
+	test("an orphaned snapshot is removed, and neither it nor an unfinished snapshot write takes a backup's place", () => {
 		const root = tempDir();
 		const pins = pinDir(root);
 		// An older deploy's pruning removed this snapshot's backup (#1111), and
@@ -4089,15 +4100,18 @@ describe("pin backup retention across deploys (#1111)", () => {
 			"d00000000003",
 			"d00000000004",
 		]);
-		// Only a pin backup's own pruning removes its snapshot.
-		expect(existsSync(orphan)).toBe(true);
+		// Nothing can restore from a snapshot whose backup is gone, so pruning
+		// removes it. An unfinished write is not a snapshot and is left alone.
+		expect(existsSync(orphan)).toBe(false);
+		expect(capturedOutput(result.stdout, "stdout")).toContain(
+			`removed ${orphan}`,
+		);
 		expect(existsSync(unfinished)).toBe(true);
-		const own = snapshots.filter((name) => join(pins, name) !== orphan);
-		expect(own).toEqual(backups.map((name) => `${name}${SNAPSHOT}`));
-		expectSnapshotsReferenceTheirBackups(pins, own);
-		const stderr = capturedOutput(result.stderr, "stderr");
-		expect(stderr).toContain(`kept orphaned snapshot ${orphan}`);
-		expect(stderr).not.toContain("Permission denied");
+		expect(snapshots).toEqual(backups.map((name) => `${name}${SNAPSHOT}`));
+		expectSnapshotsReferenceTheirBackups(pins, snapshots);
+		expect(capturedOutput(result.stderr, "stderr")).not.toContain(
+			"Permission denied",
+		);
 	}, 60000);
 
 	test("a backup that cannot be removed keeps its snapshot and does not fail the verified deploy", () => {
@@ -4111,11 +4125,9 @@ describe("pin backup retention across deploys (#1111)", () => {
 		// Removing the first deploy's backup fails on every later deploy. Step 8
 		// runs with the rollback trap armed, so a failure that escaped would
 		// abort the deploy instead of finishing it.
-		const result = runDeploys(
-			root,
-			Array(5).fill("full"),
-			'sudo() { if [[ "$1" == rm && "$3" == *-d00000000001 ]]; then return 1; fi; "$@"; }',
-		);
+		const result = runDeploys(root, Array(5).fill("full"), {
+			sudo: 'sudo() { if [[ "$1" == rm && "$3" == *-d00000000001 ]]; then return 1; fi; "$@"; }',
+		});
 		expectCommandOk(result);
 		const { backups, snapshots } = backupsAndSnapshots(pins);
 		expect(backups.map(deployOf)).toEqual([
@@ -4127,9 +4139,65 @@ describe("pin backup retention across deploys (#1111)", () => {
 		expect(snapshots).toEqual(backups.map((name) => `${name}${SNAPSHOT}`));
 		expectSnapshotsReferenceTheirBackups(pins, snapshots);
 		for (const path of dropIns) expect(existsSync(path)).toBe(true);
-		expect(capturedOutput(result.stderr, "stderr")).not.toContain(
-			"orphaned snapshot",
+		// The kept backup's snapshot was not taken for an orphan.
+		expect(capturedOutput(result.stdout, "stdout")).not.toContain(
+			"d00000000001.bootstrap.json",
 		);
+	}, 60000);
+
+	test("the script keeps one pin backup: the previous build's pin, with its snapshot", () => {
+		const root = tempDir();
+		const pins = pinDir(root);
+		const result = runDeploys(root, Array(3).fill("full"), { keep: "script" });
+		expectCommandOk(result);
+		const { backups, snapshots } = backupsAndSnapshots(pins);
+		expect(backups.map(deployOf)).toEqual(["d00000000003"]);
+		expect(snapshots).toEqual([`${backups[0]}${SNAPSHOT}`]);
+		expectSnapshotsReferenceTheirBackups(pins, snapshots);
+		// The kept backup holds the pin the last deploy replaced.
+		expect(readFileSync(join(pins, backups[0]), "utf8")).toContain(
+			"hov-router-v1.0.0-d00000000002",
+		);
+	}, 60000);
+
+	test("pruning never removes the backup this deploy's armed rollback restores", () => {
+		const root = tempDir();
+		const pins = pinDir(root);
+		// A recovery backup copied by hand without --preserve carries a newer
+		// mtime than any deploy's backup, so an mtime window of one holds it.
+		const recoveryName = "50-pinned-build.conf.bak-recovery-20261204T000000Z";
+		const recovery = join(pins, recoveryName);
+		writeFileSync(recovery, "[Service]\n");
+		const later = Date.now() / 1000 + 86400;
+		utimesSync(recovery, later, later);
+		const result = runDeploys(root, Array(2).fill("full"), { keep: 1 });
+		expectCommandOk(result);
+		const { backups, snapshots } = backupsAndSnapshots(pins);
+		expect(existsSync(recovery)).toBe(true);
+		const own = backups.filter((name) => name !== recoveryName);
+		// Each deploy kept its own backup through its own pruning; the second
+		// deploy then removed the first one's.
+		expect(own.map(deployOf)).toEqual(["d00000000002"]);
+		expect(snapshots).toEqual([`${own[0]}${SNAPSHOT}`]);
+		expectSnapshotsReferenceTheirBackups(pins, snapshots);
+		expect(capturedOutput(result.stdout, "stdout")).toMatch(
+			/removed \S+-d00000000001\n/,
+		);
+	}, 60000);
+
+	test("an orphaned snapshot that cannot be removed does not fail the verified deploy", () => {
+		const root = tempDir();
+		const pins = pinDir(root);
+		const orphan = join(
+			pins,
+			`50-pinned-build.conf.bak-20261202T231051Z-aaaaaaaaaaaa${SNAPSHOT}`,
+		);
+		writeFileSync(orphan, "{}\n");
+		const result = runDeploys(root, ["full"], {
+			sudo: 'sudo() { if [[ "$1" == rm && "$3" == *-aaaaaaaaaaaa.bootstrap.json ]]; then return 1; fi; "$@"; }',
+		});
+		expectCommandOk(result);
+		expect(existsSync(orphan)).toBe(true);
 	}, 60000);
 });
 
