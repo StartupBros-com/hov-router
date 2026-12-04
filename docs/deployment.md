@@ -1163,7 +1163,7 @@ The existing standing deployment permission covers backend-only handoff. A compa
 
 **Bootstrap rollback.** Restoring the previous systemd pin alone can leave the old runner looking at the candidate's `handoff/bootstrap.json`. Before changing either file, the deploy saves the prior receipt (or records that it was absent) alongside the pin backup. On failure, it checks both files against the saved state, restores the receipt and pin, then restarts if a restart was already attempted. The two restores are separate writes: if the deployer dies between them, the legacy runner can refuse startup with `transaction_ambiguous`. Preserve the backup and its snapshot for operator recovery; restarting again does not repair a mismatched pair.
 
-Use `scripts/deploy-hov-router.sh --no-prune` until [#1111](https://github.com/StartupBros-com/hov-router/issues/1111) is fixed. The current pruning rule counts companion `.bootstrap.json` snapshots as pin backups and can discard a backup that a retained snapshot needs.
+Pruning keeps the three newest pin backups. A snapshot does not count as one: each older backup is removed together with its `.bootstrap.json` snapshot, and a snapshot is removed only with its own backup ([#1111](https://github.com/StartupBros-com/hov-router/issues/1111)). Pruning before that fix counted snapshots as backups and could delete a backup while keeping its snapshot. The deploy keeps such an orphaned snapshot and names it in a warning on every deploy, because it still holds the deleted backup's pin and the prior receipt; delete it by hand once you no longer need them. `--no-prune` skips pruning entirely.
 
 Build assets first and run local proof files separately:
 
