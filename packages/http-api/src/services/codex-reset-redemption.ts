@@ -74,6 +74,9 @@ export type RedeemResetServiceResult =
 	| { status: 200; body: RedeemResetResponse }
 	| { status: 409 | 503; body: RedeemResetErrorBody };
 
+/** The automatic guard held the request: nothing was stored or sent. */
+export type AwaitingCapacity = { status: "awaiting_capacity" };
+
 type ServiceErrorReason = Extract<
 	RedeemResetErrorReason,
 	| "in_progress"
@@ -209,7 +212,7 @@ export class CodexResetRedemptionService {
 		accountId: string,
 		requestId: string,
 	): Promise<RedeemResetServiceResult> {
-		const result = await this.open(accountId, requestId, false);
+		const result = await this.open(accountId, requestId);
 		// A manual request is never guarded; the union only says so for TS.
 		return result.status === "awaiting_capacity"
 			? refuse(409, "in_progress", { requestId })
@@ -217,25 +220,30 @@ export class CodexResetRedemptionService {
 	}
 
 	/**
-	 * Open and send a request for the account's automatic-use switch (#1114).
-	 * Same gates as `redeem`, plus the guard in the insert itself: while an
-	 * earlier request on this ChatGPT account is open or no poll since has
-	 * shown room, nothing is stored or sent (`awaiting_capacity`).
+	 * Open and send a request for the account's automatic-use switch (#1114),
+	 * or resend its own unanswered one when `requestId` is already stored.
+	 * `observedAt` is when the full reading behind it was fetched. Same gates
+	 * as `redeem`, plus a guard in the same statement as the insert or resend
+	 * claim: while another request on this ChatGPT account is open, no poll
+	 * since has shown room, or a request or room reading came at or after
+	 * `observedAt`, nothing is stored or sent (`awaiting_capacity`).
 	 */
 	async redeemAutomatically(
 		accountId: string,
 		requestId: string,
-	): Promise<RedeemResetServiceResult | { status: "awaiting_capacity" }> {
-		return this.open(accountId, requestId, true);
+		observedAt: number,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
+		return this.open(accountId, requestId, observedAt);
 	}
 
+	/** `observedAt` set means an automatic request, guarded as above. */
 	private async open(
 		accountId: string,
 		requestId: string,
-		automatic: boolean,
-	): Promise<RedeemResetServiceResult | { status: "awaiting_capacity" }> {
+		observedAt?: number,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
 		const stored = await this.redemptions.findByRequestId(requestId);
-		if (stored) return this.answerStored(stored, accountId);
+		if (stored) return this.answerStored(stored, accountId, observedAt);
 
 		const open = await this.redemptions.findOpenForAccount(accountId);
 		if (open) {
@@ -269,7 +277,7 @@ export class CodexResetRedemptionService {
 			chatgptAccountHash: await this.deps.readChatGptAccountHash(accountId),
 			availableBefore: assessment.availableCount,
 			at: now,
-			automatic,
+			...(observedAt === undefined ? {} : { automatic: true, observedAt }),
 		});
 		switch (inserted.result) {
 			case "created":
@@ -292,7 +300,8 @@ export class CodexResetRedemptionService {
 	private async answerStored(
 		row: CodexResetRedemptionRow,
 		accountId: string,
-	): Promise<RedeemResetServiceResult> {
+		observedAt?: number,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
 		if (row.accountId !== accountId) return refuse(409, "request_conflict");
 		if (isClosed(row)) return ok(row);
 		if (
@@ -303,12 +312,13 @@ export class CodexResetRedemptionService {
 		}
 		// An unclear or retryable answer, or a pending attempt that never
 		// finished: resend the same id and credit, whatever the counts say.
-		return this.resend(row);
+		return this.resend(row, observedAt);
 	}
 
 	private async resend(
 		row: CodexResetRedemptionRow,
-	): Promise<RedeemResetServiceResult> {
+		observedAt?: number,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
 		if (!this.deps.hasRedeemer()) {
 			return refuse(503, "not_sent", { requestId: row.requestId });
 		}
@@ -317,8 +327,22 @@ export class CodexResetRedemptionService {
 			expectedState: row.state,
 			expectedAttemptedAt: row.attemptedAt,
 			at,
+			...(observedAt === undefined ? {} : { observedAt }),
 		});
-		if (claimed === 0) return this.answerWithoutSending(row.requestId);
+		if (claimed === 0) {
+			if (observedAt !== undefined) {
+				// Unmoved by anyone else, so the automatic guard refused it.
+				const now = await this.redemptions.findByRequestId(row.requestId);
+				if (
+					now &&
+					now.state === row.state &&
+					now.attemptedAt === row.attemptedAt
+				) {
+					return { status: "awaiting_capacity" };
+				}
+			}
+			return this.answerWithoutSending(row.requestId);
+		}
 		return this.send(row, at);
 	}
 

@@ -167,6 +167,7 @@ describe("GET /api/accounts: automatic use of banked resets", () => {
 			availableBefore: 2,
 			at: 1_000,
 			automatic: true,
+			observedAt: 1_000,
 		});
 		await redemptions.recordOutcome("00000000-0000-4000-8000-000000000001", {
 			attemptedAt: 1_000,

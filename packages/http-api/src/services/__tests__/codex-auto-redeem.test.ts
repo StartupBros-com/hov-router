@@ -365,6 +365,107 @@ describe("CodexAutoRedeemService", () => {
 			});
 			expect(dispatches).toHaveLength(1);
 		});
+
+		it("a full poll that resumes after a person's redemption and a newer room poll spends nothing", async () => {
+			await seedAccount(A);
+			// The full poll goes out, then waits on its credit read...
+			const staleFetch = clock;
+			clock += 5 * SECOND;
+			// ...while a person uses a reset and its refresh shows room.
+			const manualId = "00000000-0000-4000-8000-000000000001";
+			expect((await redemption.redeem(A, manualId)).status).toBe(200);
+			clock += 5 * SECOND;
+			await poll(A, room());
+			expect(
+				(await redemptions().findByRequestId(manualId))?.capacitySeenAt,
+			).toBe(clock);
+
+			clock += 5 * SECOND;
+			await refreshCounts(A, 1);
+			expect(await poll(A, full(), staleFetch)).toEqual({
+				action: "skipped",
+				reason: "awaiting_capacity",
+			});
+			expect(dispatches).toHaveLength(1);
+
+			// A full reading fetched after the room reading may use one.
+			clock += 2 * DAY;
+			await refreshCounts(A, 1);
+			expect(await poll(A, full())).toMatchObject({
+				action: "asked",
+				resend: false,
+			});
+			expect(dispatches).toHaveLength(2);
+		});
+
+		it("a full poll fetched before its own request's last attempt does not resend it", async () => {
+			await seedAccount(A);
+			nextDispatch = async () => ({ sent: true, result: { kind: "network" } });
+			const firstAttempt = clock;
+			await poll(A, full());
+
+			clock += 2 * MINUTE;
+			await refreshCounts(A);
+			expect(await poll(A, full(), firstAttempt - 10 * SECOND)).toEqual({
+				action: "skipped",
+				reason: "awaiting_capacity",
+			});
+			expect(dispatches).toHaveLength(1);
+			expect(await redemptions().findByRequestId("auto-1")).toMatchObject({
+				attempts: 1,
+			});
+
+			expect(await poll(A, full())).toMatchObject({
+				action: "asked",
+				requestId: "auto-1",
+				resend: true,
+			});
+			expect(dispatches).toHaveLength(2);
+		});
+
+		it("a person's redemption on the same login holds a resend until a later poll shows room", async () => {
+			hashes[B] = "hash-a";
+			await seedAccount(A);
+			await seedAccount(B, { armed: false });
+			nextDispatch = async () => ({ sent: true, result: { kind: "network" } });
+			await poll(A, full());
+
+			clock += MINUTE;
+			nextDispatch = async () => answered("reset");
+			expect(
+				(await redemption.redeem(B, "00000000-0000-4000-8000-000000000002"))
+					.status,
+			).toBe(200);
+
+			clock += MINUTE;
+			await refreshCounts(A);
+			expect(await poll(A, full())).toEqual({
+				action: "skipped",
+				reason: "awaiting_capacity",
+			});
+			expect(dispatches.map((d) => d.requestId)).toEqual([
+				"auto-1",
+				"00000000-0000-4000-8000-000000000002",
+			]);
+
+			clock += MINUTE;
+			await poll(B, room());
+			clock += MINUTE;
+			await refreshCounts(A);
+			expect(await poll(A, full())).toMatchObject({
+				action: "asked",
+				requestId: "auto-1",
+				resend: true,
+			});
+		});
+
+		it("never acts on a full reading that carries no fetch time", async () => {
+			await seedAccount(A);
+			expect(await service.observePoll({ accountId: A, data: full() })).toEqual(
+				{ action: "skipped", reason: "no_fetch_time" },
+			);
+			expect(dispatches).toHaveLength(0);
+		});
 	});
 
 	it("needs room after the last attempt, not after an earlier one, before the next use", async () => {

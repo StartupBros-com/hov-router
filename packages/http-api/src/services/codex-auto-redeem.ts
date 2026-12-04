@@ -36,8 +36,13 @@ export type AutoRedeemSkip =
 	| "busy"
 	/** A person's request, or one out of attempts, is open on the account. */
 	| "open_request"
-	/** An earlier request on this ChatGPT account has no poll showing room since. */
-	| "awaiting_capacity";
+	/**
+	 * Another request on this ChatGPT account has no poll showing room since,
+	 * or came after this full reading was fetched.
+	 */
+	| "awaiting_capacity"
+	/** A full reading with no fetch time cannot be ordered against a reset. */
+	| "no_fetch_time";
 
 export type AutoRedeemOutcome =
 	| { action: "skipped"; reason: AutoRedeemSkip }
@@ -54,10 +59,7 @@ export interface CodexAutoRedeemDeps {
 		DatabaseOperations,
 		"getAccount" | "getCodexResetRedemptionsRepository"
 	>;
-	redemption: Pick<
-		CodexResetRedemptionService,
-		"redeem" | "redeemAutomatically"
-	>;
+	redemption: Pick<CodexResetRedemptionService, "redeemAutomatically">;
 	/** The hashed ChatGPT account the stored token names, or null when none. */
 	readChatGptAccountHash(accountId: string): Promise<string | null>;
 	newRequestId(): string;
@@ -152,6 +154,10 @@ export class CodexAutoRedeemService {
 		if (reading.resetMs - now < AUTO_REDEEM_MIN_RESET_LEAD_MS) {
 			return skipped("reset_soon");
 		}
+		// The guard orders this reading against every attempt and room reading
+		// on the login by fetch time; without one it could predate a reset.
+		const observedAt = input.fetchStartedAt;
+		if (observedAt === undefined) return skipped("no_fetch_time");
 
 		const hash = await this.deps.readChatGptAccountHash(accountId);
 		const key = hash ?? `account:${accountId}`;
@@ -159,7 +165,7 @@ export class CodexAutoRedeemService {
 		if (this.busy.has(key)) return skipped("busy");
 		this.busy.add(key);
 		try {
-			return await this.redeem(accountId, account.name);
+			return await this.redeem(accountId, account.name, observedAt);
 		} finally {
 			this.busy.delete(key);
 		}
@@ -168,28 +174,25 @@ export class CodexAutoRedeemService {
 	private async redeem(
 		accountId: string,
 		accountName: string,
+		observedAt: number,
 	): Promise<AutoRedeemOutcome> {
 		const open = await this.redemptions.findOpenForAccount(accountId);
 		if (open) {
 			if (open.origin !== "auto" || open.attempts >= AUTO_REDEEM_MAX_ATTEMPTS) {
 				return skipped("open_request");
 			}
-			const result = await this.deps.redemption.redeem(
-				accountId,
-				open.requestId,
-			);
-			return this.report(accountName, open.requestId, true, result);
 		}
-
-		const requestId = this.deps.newRequestId();
+		const resend = open !== null;
+		const requestId = open?.requestId ?? this.deps.newRequestId();
 		const result = await this.deps.redemption.redeemAutomatically(
 			accountId,
 			requestId,
+			observedAt,
 		);
 		if (result.status === "awaiting_capacity") {
 			return skipped("awaiting_capacity");
 		}
-		return this.report(accountName, requestId, false, result);
+		return this.report(accountName, requestId, resend, result);
 	}
 
 	private report(

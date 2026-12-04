@@ -88,11 +88,25 @@ function toRow(row: Raw): CodexResetRedemptionRow {
 const OPEN_STATES_SQL = "('pending', 'unknown', 'retryable')";
 
 /**
- * Rows that belong to the account or to any account whose token names the
- * same ChatGPT account. Binds: accountId, hash, hash.
+ * Rows that may hold an automatic request by router account `accountId`
+ * whose token names ChatGPT login `hash`: a row made on that login, from any
+ * router account, and the account's own rows that name no login. While the
+ * token names none, every row of the account holds it, since its login is
+ * unknown. A row made on another login does not: that redemption says
+ * nothing about this login's window. Binds: hash, accountId, hash.
  */
-const SAME_LOGIN_SQL =
-	"(account_id = ? OR (? IS NOT NULL AND chatgpt_account_hash = ?))";
+const SAME_LOGIN_SQL = `((chatgpt_account_hash IS NOT NULL AND chatgpt_account_hash = ?)
+	OR (account_id = ? AND (chatgpt_account_hash IS NULL OR ? IS NULL)))`;
+
+/**
+ * Same-login rows that keep an automatic request from opening or resending
+ * on a full reading fetched at `observedAt`: one still open, one with no
+ * room seen since, or one attempted or shown room at or after that fetch, so
+ * the full reading may predate a reset that already landed (#1114).
+ * Binds: observedAt, observedAt.
+ */
+const HOLDS_AUTOMATIC_SQL = `(state IN ${OPEN_STATES_SQL} OR capacity_seen_at IS NULL
+	OR capacity_seen_at >= ? OR attempted_at >= ?)`;
 
 /**
  * One row per redemption request id (KTD8). Every state change is
@@ -127,10 +141,11 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 	 * the account). The affected-row count picks the winner.
 	 *
 	 * An `automatic` insert also refuses, in the same statement, while any
-	 * request on the account or its ChatGPT account is open or has no later
-	 * poll showing room (`capacity_seen_at`). A poll read before a reset
-	 * landed can still show the window full; this keeps that stale read from
-	 * spending a second reset.
+	 * request on the account or its ChatGPT account is open, has no later
+	 * poll showing room (`capacity_seen_at`), or was attempted or shown room
+	 * at or after `observedAt`, when the triggering full reading was fetched.
+	 * A poll read before a reset landed can still show the window full; this
+	 * keeps that stale read from spending a second reset.
 	 */
 	async insertPending(input: {
 		requestId: string;
@@ -140,7 +155,15 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 		availableBefore: number | null;
 		at: number;
 		automatic?: boolean;
+		/** Automatic only: when the full reading behind it was fetched. */
+		observedAt?: number;
 	}): Promise<InsertPendingResult> {
+		const observedAt = input.observedAt;
+		if (input.automatic && observedAt === undefined) {
+			throw new Error(
+				"An automatic redemption needs the fetch time of the full reading behind it",
+			);
+		}
 		const values = [
 			input.requestId,
 			input.accountId,
@@ -160,14 +183,16 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 					WHERE NOT EXISTS (
 						SELECT 1 FROM codex_reset_redemptions
 						WHERE ${SAME_LOGIN_SQL}
-						  AND (state IN ${OPEN_STATES_SQL} OR capacity_seen_at IS NULL)
+						  AND ${HOLDS_AUTOMATIC_SQL}
 					)
 					ON CONFLICT DO NOTHING`,
 					[
 						...values,
+						input.chatgptAccountHash,
 						input.accountId,
 						input.chatgptAccountHash,
-						input.chatgptAccountHash,
+						observedAt,
+						observedAt,
 					],
 				)
 			: await this.runWithChanges(
@@ -195,10 +220,13 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 
 	/**
 	 * Record that a usage poll fetched at `observedAt` showed the weekly
-	 * window below its limit. Marks each closed request on the account or its
-	 * ChatGPT account whose latest attempt came before that fetch, once. An
-	 * open request is never marked: a resend would move its attempt past the
-	 * mark, and the next poll could then read the old window.
+	 * window below its limit. Marks each closed request made on the same
+	 * ChatGPT account whose latest attempt came before that fetch, once. A
+	 * request with a known login is marked only by a reading of that login,
+	 * even from its own router account after a sign-in to another; one with
+	 * no known login is marked through its router account. An open request is
+	 * never marked: a resend would move its attempt past the mark, and the
+	 * next poll could then read the old window.
 	 */
 	async markCapacitySeen(input: {
 		accountId: string;
@@ -209,13 +237,14 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 			`UPDATE codex_reset_redemptions SET capacity_seen_at = ?
 			 WHERE capacity_seen_at IS NULL AND attempted_at < ?
 			   AND state NOT IN ${OPEN_STATES_SQL}
-			   AND ${SAME_LOGIN_SQL}`,
+			   AND CASE WHEN chatgpt_account_hash IS NOT NULL
+			            THEN chatgpt_account_hash = ?
+			            ELSE account_id = ? END`,
 			[
 				input.observedAt,
 				input.observedAt,
+				input.chatgptAccountHash,
 				input.accountId,
-				input.chatgptAccountHash,
-				input.chatgptAccountHash,
 			],
 		);
 	}
@@ -239,6 +268,11 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 	 * Take an open row back to `pending` for one more attempt. Only the caller
 	 * whose expected state and attempt time still match wins. Any room mark
 	 * goes: it predates this attempt.
+	 *
+	 * With `observedAt` (the automatic switch's resend), the claim also needs
+	 * the full reading behind it fetched after this row's last attempt, and no
+	 * other request on its account or ChatGPT account that would hold a new
+	 * automatic one (`HOLDS_AUTOMATIC_SQL`), all in the same statement.
 	 */
 	async claimResend(
 		requestId: string,
@@ -246,15 +280,45 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 			expectedState: CodexResetRedemptionRowState;
 			expectedAttemptedAt: number;
 			at: number;
+			observedAt?: number;
 		},
 	): Promise<number> {
+		const claim = [
+			input.at,
+			requestId,
+			input.expectedState,
+			input.expectedAttemptedAt,
+		];
+		if (input.observedAt === undefined) {
+			return this.runWithChanges(
+				`UPDATE codex_reset_redemptions
+				 SET state = 'pending', attempted_at = ?, attempts = attempts + 1,
+				     capacity_seen_at = NULL
+				 WHERE request_id = ? AND state = ? AND attempted_at = ?
+				   AND state IN ${OPEN_STATES_SQL}`,
+				claim,
+			);
+		}
 		return this.runWithChanges(
 			`UPDATE codex_reset_redemptions
 			 SET state = 'pending', attempted_at = ?, attempts = attempts + 1,
 			     capacity_seen_at = NULL
 			 WHERE request_id = ? AND state = ? AND attempted_at = ?
-			   AND state IN ${OPEN_STATES_SQL}`,
-			[input.at, requestId, input.expectedState, input.expectedAttemptedAt],
+			   AND state IN ${OPEN_STATES_SQL}
+			   AND attempted_at < ?
+			   AND NOT EXISTS (
+			     SELECT 1 FROM codex_reset_redemptions AS other
+			     WHERE other.request_id <> codex_reset_redemptions.request_id
+			       -- SAME_LOGIN_SQL, keyed on this row's account and login.
+			       AND ((other.chatgpt_account_hash IS NOT NULL
+			             AND other.chatgpt_account_hash = codex_reset_redemptions.chatgpt_account_hash)
+			            OR (other.account_id = codex_reset_redemptions.account_id
+			                AND (other.chatgpt_account_hash IS NULL
+			                     OR codex_reset_redemptions.chatgpt_account_hash IS NULL)))
+			       AND (other.state IN ${OPEN_STATES_SQL} OR other.capacity_seen_at IS NULL
+			            OR other.capacity_seen_at >= ? OR other.attempted_at >= ?)
+			   )`,
+			[...claim, input.observedAt, input.observedAt, input.observedAt],
 		);
 	}
 

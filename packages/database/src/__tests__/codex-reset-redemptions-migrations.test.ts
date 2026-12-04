@@ -460,6 +460,8 @@ describe("codex_reset_redemptions automatic use", () => {
 		chatgptAccountHash,
 		at,
 		automatic: true,
+		// The full reading that triggered it was fetched as it opened.
+		observedAt: at,
 	});
 
 	async function close(
@@ -713,6 +715,158 @@ describe("codex_reset_redemptions automatic use", () => {
 			attemptedAt: 3_000,
 			attempts: 2,
 			capacitySeenAt: null,
+		});
+	});
+
+	it("holds an automatic request whose full reading predates the login's last room mark or attempt", async () => {
+		// A person's redemption at 10_000, then a poll fetched at 30_000 shows room.
+		await repo.insertPending(pending("manual-1"));
+		await close("manual-1");
+		await repo.markCapacitySeen({
+			accountId: "acc-1",
+			chatgptAccountHash: "hash-a",
+			observedAt: 30_000,
+		});
+
+		// A full reading fetched before that room reading resumes late.
+		expect(
+			(
+				await repo.insertPending({
+					...automatic("auto-1", "acc-1", "hash-a", 40_000),
+					observedAt: 25_000,
+				})
+			).result,
+		).toBe("guarded");
+		// Nor may one fetched before the redemption itself, on another account.
+		expect(
+			(
+				await repo.insertPending({
+					...automatic("auto-2", "acc-2", "hash-a", 40_000),
+					observedAt: 9_000,
+				})
+			).result,
+		).toBe("guarded");
+		// A full reading fetched after the room reading is current.
+		expect(
+			(
+				await repo.insertPending({
+					...automatic("auto-3", "acc-1", "hash-a", 40_000),
+					observedAt: 35_000,
+				})
+			).result,
+		).toBe("created");
+	});
+
+	it("refuses an automatic insert that names no full reading", async () => {
+		await expect(
+			repo.insertPending({
+				...automatic("auto-1"),
+				observedAt: undefined,
+			}),
+		).rejects.toThrow();
+		expect(await repo.findByRequestId("auto-1")).toBeNull();
+	});
+
+	it("lets only a room reading from the request's own ChatGPT login mark it", async () => {
+		// acc-1 redeemed on login hash-a, then signed in to hash-b.
+		await repo.insertPending(automatic("auto-1", "acc-1", "hash-a", 1_000));
+		await close("auto-1");
+		expect(
+			await repo.markCapacitySeen({
+				accountId: "acc-1",
+				chatgptAccountHash: "hash-b",
+				observedAt: 5_000,
+			}),
+		).toBe(0);
+		expect(
+			await repo.markCapacitySeen({
+				accountId: "acc-1",
+				chatgptAccountHash: null,
+				observedAt: 5_000,
+			}),
+		).toBe(0);
+		expect((await repo.findByRequestId("auto-1"))?.capacitySeenAt).toBeNull();
+		// acc-2, still on hash-a, stays held.
+		expect(
+			(await repo.insertPending(automatic("auto-2", "acc-2", "hash-a", 6_000)))
+				.result,
+		).toBe("guarded");
+
+		// A request made with no known login is marked through its router account.
+		await repo.insertPending(automatic("auto-n", "acc-3", null, 1_000));
+		await close("auto-n");
+		expect(
+			await repo.markCapacitySeen({
+				accountId: "acc-3",
+				chatgptAccountHash: "hash-z",
+				observedAt: 5_000,
+			}),
+		).toBe(1);
+	});
+
+	it("holds a router account by the login it is signed in to now, and by all its requests while that is unknown", async () => {
+		// acc-1 redeemed on login hash-a, then signed in to hash-b; nothing
+		// polls hash-a any more, so its request is never marked.
+		await repo.insertPending(automatic("auto-1", "acc-1", "hash-a", 1_000));
+		await close("auto-1");
+
+		// A token that names no login could still be hash-a's: held.
+		expect(
+			(await repo.insertPending(automatic("auto-2", "acc-1", null, 20_000)))
+				.result,
+		).toBe("guarded");
+		// Another account on hash-a: held.
+		expect(
+			(await repo.insertPending(automatic("auto-3", "acc-2", "hash-a", 20_000)))
+				.result,
+		).toBe("guarded");
+		// acc-1 on hash-b: hash-a's request says nothing about hash-b's window.
+		expect(
+			(await repo.insertPending(automatic("auto-4", "acc-1", "hash-b", 20_000)))
+				.result,
+		).toBe("created");
+	});
+
+	it("resends an automatic request only on a full reading newer than every attempt and room mark on its login", async () => {
+		await repo.insertPending(automatic("auto-1", "acc-1", "hash-a", 1_000));
+		await repo.recordOutcome("auto-1", {
+			attemptedAt: 1_000,
+			state: "unknown",
+			code: null,
+			windowsReset: null,
+			httpStatus: null,
+			at: 1_100,
+		});
+		const claim = (observedAt: number) =>
+			repo.claimResend("auto-1", {
+				expectedState: "unknown",
+				expectedAttemptedAt: 1_000,
+				at: 9_000,
+				observedAt,
+			});
+
+		// Fetched before its own attempt.
+		expect(await claim(900)).toBe(0);
+		// A person's redemption on the same login after it, with no room since.
+		await repo.insertPending({
+			...pending("manual-1", "acc-2"),
+			at: 2_000,
+		});
+		await close("manual-1");
+		expect(await claim(3_000)).toBe(0);
+		// Room shows at 4_000 (the open request itself is never marked).
+		await repo.markCapacitySeen({
+			accountId: "acc-2",
+			chatgptAccountHash: "hash-a",
+			observedAt: 4_000,
+		});
+		expect(await claim(3_500)).toBe(0);
+		expect((await repo.findByRequestId("auto-1"))?.state).toBe("unknown");
+		expect(await claim(5_000)).toBe(1);
+		expect(await repo.findByRequestId("auto-1")).toMatchObject({
+			state: "pending",
+			attemptedAt: 9_000,
+			attempts: 2,
 		});
 	});
 
