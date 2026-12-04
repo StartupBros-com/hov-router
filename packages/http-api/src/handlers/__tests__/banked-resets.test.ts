@@ -206,6 +206,7 @@ describe("bankedResets on the accounts list", () => {
 			appliesNow: false,
 			stale: false,
 			observedAt: null,
+			lastAutomaticUse: null,
 		});
 	});
 
@@ -223,6 +224,7 @@ describe("bankedResets on the accounts list", () => {
 			appliesNow: false,
 			stale: true,
 			observedAt: null,
+			lastAutomaticUse: null,
 		});
 	});
 
