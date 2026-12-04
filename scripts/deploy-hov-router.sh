@@ -17,8 +17,9 @@
 # USAGE
 #   scripts/deploy-hov-router.sh            Build, deploy, restart, verify.
 #   scripts/deploy-hov-router.sh --no-prune  Deploy normally, but preserve all old
-#                                        binaries, guards, runners and pin
-#                                        backups (including recovery backups).
+#                                        binaries, guards, runners, pin backups
+#                                        and their bootstrap snapshots
+#                                        (including recovery backups).
 #                                        Skips only step 8; all gates still run.
 #   scripts/deploy-hov-router.sh --check    Run the source gate, then report what
 #                                        a deploy would do: the target SHA, the
@@ -64,8 +65,9 @@
 #   6. Poll both proxy and guard health endpoints until they respond.
 #   7. Require exact binary SHA, guard source ID, and guard policy ID matches.
 #      Any failure after the pin backup restores the old pin and restarts it.
-#   8. Prune old binaries, guard pairs, and pin backups conservatively. Never
-#      removes the artifacts that are newly deployed or currently pinned.
+#   8. Prune old binaries, guard pairs, and pin backups conservatively, each
+#      backup with its bootstrap snapshot. Never removes the artifacts that are
+#      newly deployed or currently pinned.
 #
 # REQUIRES: git, node, bun, curl, systemctl, systemd-analyze, and sudo
 # (for the systemd pin + restart). Without ss (iproute2), a full restart
@@ -349,7 +351,7 @@ for arg in "$@"; do
 	case "$arg" in
 		--check) CHECK_ONLY=1 ;;
 		--no-prune) NO_PRUNE=1 ;;
-		-h|--help) sed -n '2,72p' "$0"; exit 0 ;;
+		-h|--help) awk 'NR > 1 { if (!/^#/) exit; print }' "$0"; exit 0 ;;
 		*) echo "Unknown arg: $arg" >&2; exit 2 ;;
 	esac
 done
@@ -1038,14 +1040,20 @@ fi
 #    pinned, and only remove things strictly beyond the keep window.
 # ---------------------------------------------------------------------------
 if [[ "$NO_PRUNE" == "1" ]]; then
-	echo "==> Skipping artifact pruning (--no-prune): preserving all binaries, guards, runners and pin backups (including recovery backups)."
+	echo "==> Skipping artifact pruning (--no-prune): preserving all binaries, guards, runners, pin backups and their bootstrap snapshots (including recovery backups)."
 else
 echo "==> Pruning old binaries, guard pairs, and pin backups…"
 
 PIN_DIR="$(dirname "$PIN")"
+# A full-restart deploy saves its bootstrap rollback snapshot beside its pin
+# backup as "<backup>.bootstrap.json" (root 0600), staged through
+# "<backup>.bootstrap.json.new-*". A snapshot is not a pin backup: it names no
+# artifact to protect, does not count toward KEEP_BACKUPS, and is removed only
+# together with its own backup (#1111).
 mapfile -t PIN_REFERENCE_FILES < <(
 	find "$PIN_DIR" -maxdepth 1 -type f \
 		\( -name '50-pinned-build.conf' -o -name '50-pinned-build.conf.bak-*' \) \
+		! -name '*.bootstrap.json*' \
 		-print 2>/dev/null
 )
 PROTECTED_BINARIES=("$DEST_BIN")
@@ -1113,25 +1121,44 @@ for runner_dir in "${OLD_RUNNER_DIRS[@]:-}"; do
 	echo "    removed $runner_dir"
 done
 
+# Callers run this in an && list, where set -e is off: a failed removal must
+# not fail the verified deploy, whose exit trap would roll it back.
+remove_pin_backup() {
+	sudo rm -f "$1" || return 0
+	echo "    removed $1"
+	if [[ -e "$1.bootstrap.json" ]] && sudo rm -f "$1.bootstrap.json"; then
+		echo "    removed $1.bootstrap.json"
+	fi
+}
+
 mapfile -t OLD_PIN_BAKS < <(
-	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*' -printf '%T@ %p\n' 2>/dev/null \
+	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*' ! -name '*.bootstrap.json*' -printf '%T@ %p\n' 2>/dev/null \
 		| sort -rn \
 		| awk '{print $2}' \
 		| tail -n "+$((KEEP_BACKUPS + 1))"
 )
 for f in "${OLD_PIN_BAKS[@]:-}"; do
-	[[ -n "$f" ]] && sudo rm -f "$f" && echo "    removed $f"
+	[[ -n "$f" ]] && remove_pin_backup "$f"
 done
 
 mapfile -t OLD_RECOVERY_BAKS < <(
-	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-recovery-*' -printf '%T@ %p\n' 2>/dev/null \
+	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-recovery-*' ! -name '*.bootstrap.json*' -printf '%T@ %p\n' 2>/dev/null \
 		| sort -rn \
 		| awk '{print $2}' \
 		| tail -n "+$((KEEP_BACKUPS + 1))"
 )
 for f in "${OLD_RECOVERY_BAKS[@]:-}"; do
-	[[ -n "$f" ]] && sudo rm -f "$f" && echo "    removed $f"
+	[[ -n "$f" ]] && remove_pin_backup "$f"
 done
+
+# A snapshot whose backup is already gone (pruning before #1111 removed
+# backups and left their snapshots) still holds that backup's pin bytes and
+# the prior receipt. Keep it, and name it so the operator can decide.
+while IFS= read -r snapshot; do
+	if [[ -n "$snapshot" && ! -e "${snapshot%.bootstrap.json}" ]]; then
+		echo "WARNING: kept orphaned snapshot $snapshot: its pin backup is gone, and it still holds that pin and its receipt. Delete it by hand once you no longer need them." >&2
+	fi
+done < <(find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*.bootstrap.json' -print 2>/dev/null)
 
 fi
 

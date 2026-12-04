@@ -3913,6 +3913,226 @@ describe("deploy --no-prune", () => {
 	});
 });
 
+describe("pin backup retention across deploys (#1111)", () => {
+	const SNAPSHOT = ".bootstrap.json";
+
+	// Run successive deploys through the script's own sections: the pin backup,
+	// the bootstrap snapshot (#1110) written by the real transaction module, the
+	// compare-and-swap pin install, then step 8's pruning with KEEP_BACKUPS=3.
+	// A "backend" deploy skips the snapshot, as a backend-only handoff does.
+	// Only sudo, the build, systemd and health checks are left out.
+	function runDeploys(
+		root: string,
+		kinds: ("full" | "backend")[],
+		sudo = 'sudo() { "$@"; }',
+	) {
+		const dest = join(root, "artifacts");
+		const handoff = join(root, "handoff");
+		for (const dir of [join(dest, "guards"), join(dest, "runners"), handoff])
+			mkdirSync(dir, { recursive: true });
+		const source = readFileSync(deployScript, "utf8");
+		const between = (start: string, end: string) => {
+			const from = source.indexOf(start);
+			const to = source.indexOf(end, from);
+			if (from < 0 || to < 0)
+				throw new Error(`deploy script marker not found: ${start} … ${end}`);
+			return source.slice(from, to);
+		};
+		const snapshotBranch = "elif ((!BACKEND_DEPLOYMENT)); then";
+		return bash(
+			[
+				"set -Eeuo pipefail",
+				`source ${shellQuote(helperScriptForShell)}`,
+				"set --",
+				between("CHECK_ONLY=0", "# 0) Bootstrap"),
+				`DEST=${shellQuote(dest)}; PIN=${shellQuote(join(root, "pins", "50-pinned-build.conf"))}; HANDOFF_DIR=${shellQuote(handoff)}`,
+				`SOURCE_TRANSACTION=${shellQuote(join(repoRoot, "scripts", "hov-router-deployment-transaction.mjs"))}; SCHEMA_DIGEST=${"c".repeat(64)}`,
+				'GUARDS_ROOT="$DEST/guards"; RUNNERS_ROOT="$DEST/runners"',
+				"KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5; KEEP_BACKUPS=3",
+				sudo,
+				`${between("GUARD_MODULES=(", "\n)")}\n)`,
+				`KINDS=(${kinds.join(" ")})`,
+				'for deploy in "${!KINDS[@]}"; do',
+				'SHORT="d$(printf %011d "$((deploy + 1))")"; HEAD_SHA="$(printf %040d "$((deploy + 1))")"',
+				'DEST_BIN="$DEST/hov-router-v1.0.0-$SHORT"; printf "binary %s\\n" "$SHORT" >"$DEST_BIN"',
+				'GUARD_DIR="$GUARDS_ROOT/$HEAD_SHA"; RUNNER_DIR="$RUNNERS_ROOT/$HEAD_SHA"',
+				'PIN_RENDERED="$DEST/rendered-$SHORT"; printf "[Service]\\nEnvironment=HOV_ROUTER_BIN=%s\\n" "$DEST_BIN" >"$PIN_RENDERED"',
+				between('PIN_BACKUP="${PIN}.bak-', "\n\n# Render from the exact backup"),
+				'if [[ "${KINDS[$deploy]}" == full ]]; then',
+				between(snapshotBranch, 'PIN_STAGED="${PIN}.new-').slice(
+					snapshotBranch.length,
+				),
+				between('PIN_STAGED="${PIN}.new-', "\n\nfor expected_line in"),
+				// Production snapshots are root 0600, and step 8 runs as the
+				// deploying user, so it cannot read them.
+				`find "$(dirname "$PIN")" -maxdepth 1 -name '*${SNAPSHOT}' -exec chmod 000 {} +`,
+				between("# 8) Prune old artifacts", "# Summary"),
+				"done",
+				// The real script continues with a successful summary after cleanup.
+				":",
+			].join("\n"),
+		);
+	}
+
+	function pinDir(root: string) {
+		const pins = join(root, "pins");
+		mkdirSync(pins);
+		writeFileSync(join(pins, "50-pinned-build.conf"), "[Service]\n");
+		return pins;
+	}
+
+	function backupsAndSnapshots(pins: string) {
+		const names = readdirSync(pins).sort();
+		return {
+			backups: names.filter(
+				(name) =>
+					name.startsWith("50-pinned-build.conf.bak-") &&
+					!name.includes(SNAPSHOT),
+			),
+			snapshots: names.filter((name) => name.endsWith(SNAPSHOT)),
+		};
+	}
+
+	// The deploy that took a backup is the short SHA at the end of its name.
+	const deployOf = (name: string) =>
+		name.replace(SNAPSHOT, "").slice(-"d00000000001".length);
+
+	function expectSnapshotsReferenceTheirBackups(
+		pins: string,
+		snapshots: string[],
+	) {
+		for (const snapshot of snapshots) {
+			const path = join(pins, snapshot);
+			chmodSync(path, 0o600);
+			const { backup, priorPin } = JSON.parse(readFileSync(path, "utf8")) as {
+				backup: string;
+				priorPin: { bytes: string };
+			};
+			expect(backup).toBe(join(pins, snapshot.slice(0, -SNAPSHOT.length)));
+			expect(existsSync(backup)).toBe(true);
+			// The snapshot carries the very pin its backup holds.
+			expect(Buffer.from(priorPin.bytes, "base64").toString()).toBe(
+				readFileSync(backup, "utf8"),
+			);
+		}
+	}
+
+	test("full-restart deploys keep three pin backups, each with its own snapshot", () => {
+		const root = tempDir();
+		const pins = pinDir(root);
+		const result = runDeploys(root, Array(6).fill("full"));
+		expectCommandOk(result);
+		const { backups, snapshots } = backupsAndSnapshots(pins);
+		expect(backups.map(deployOf)).toEqual([
+			"d00000000004",
+			"d00000000005",
+			"d00000000006",
+		]);
+		expect(snapshots).toEqual(backups.map((name) => `${name}${SNAPSHOT}`));
+		expectSnapshotsReferenceTheirBackups(pins, snapshots);
+		expect(readFileSync(join(pins, "50-pinned-build.conf"), "utf8")).toContain(
+			"hov-router-v1.0.0-d00000000006",
+		);
+		// Snapshots hold no pin references; reading them as pins fails.
+		expect(capturedOutput(result.stderr, "stderr")).not.toContain(
+			"Permission denied",
+		);
+	}, 60000);
+
+	test("backend-only deploys keep their backups in the same window without a snapshot", () => {
+		const root = tempDir();
+		const pins = pinDir(root);
+		const result = runDeploys(root, [
+			"full",
+			"backend",
+			"full",
+			"full",
+			"backend",
+			"full",
+		]);
+		expectCommandOk(result);
+		const { backups, snapshots } = backupsAndSnapshots(pins);
+		expect(backups.map(deployOf)).toEqual([
+			"d00000000004",
+			"d00000000005",
+			"d00000000006",
+		]);
+		expect(snapshots.map(deployOf)).toEqual(["d00000000004", "d00000000006"]);
+		expectSnapshotsReferenceTheirBackups(pins, snapshots);
+	}, 60000);
+
+	test("an orphaned snapshot or an unfinished snapshot write takes no backup's place", () => {
+		const root = tempDir();
+		const pins = pinDir(root);
+		// An older deploy's pruning removed this snapshot's backup (#1111), and
+		// a snapshot write stopped before its rename. Both are newer than every
+		// backup, so counting them would crowd real backups out.
+		const orphan = join(
+			pins,
+			`50-pinned-build.conf.bak-20261202T231051Z-aaaaaaaaaaaa${SNAPSHOT}`,
+		);
+		const unfinished = join(
+			pins,
+			`50-pinned-build.conf.bak-20261203T000000Z-bbbbbbbbbbbb${SNAPSHOT}.new-1-0123456789abcdef`,
+		);
+		const later = Date.now() / 1000 + 86400;
+		for (const path of [orphan, unfinished]) {
+			writeFileSync(path, "{}\n");
+			chmodSync(path, 0o000);
+			utimesSync(path, later, later);
+		}
+		const result = runDeploys(root, Array(4).fill("full"));
+		expectCommandOk(result);
+		const { backups, snapshots } = backupsAndSnapshots(pins);
+		expect(backups.map(deployOf)).toEqual([
+			"d00000000002",
+			"d00000000003",
+			"d00000000004",
+		]);
+		// Only a pin backup's own pruning removes its snapshot.
+		expect(existsSync(orphan)).toBe(true);
+		expect(existsSync(unfinished)).toBe(true);
+		const own = snapshots.filter((name) => join(pins, name) !== orphan);
+		expect(own).toEqual(backups.map((name) => `${name}${SNAPSHOT}`));
+		expectSnapshotsReferenceTheirBackups(pins, own);
+		const stderr = capturedOutput(result.stderr, "stderr");
+		expect(stderr).toContain(`kept orphaned snapshot ${orphan}`);
+		expect(stderr).not.toContain("Permission denied");
+	}, 60000);
+
+	test("a backup that cannot be removed keeps its snapshot and does not fail the verified deploy", () => {
+		const root = tempDir();
+		const pins = pinDir(root);
+		// Other drop-ins share the pin directory and are never pruned.
+		const dropIns = ["10-other.conf", "55-other.conf"].map((name) =>
+			join(pins, name),
+		);
+		for (const path of dropIns) writeFileSync(path, "[Service]\n");
+		// Removing the first deploy's backup fails on every later deploy. Step 8
+		// runs with the rollback trap armed, so a failure that escaped would
+		// abort the deploy instead of finishing it.
+		const result = runDeploys(
+			root,
+			Array(5).fill("full"),
+			'sudo() { if [[ "$1" == rm && "$3" == *-d00000000001 ]]; then return 1; fi; "$@"; }',
+		);
+		expectCommandOk(result);
+		const { backups, snapshots } = backupsAndSnapshots(pins);
+		expect(backups.map(deployOf)).toEqual([
+			"d00000000001",
+			"d00000000003",
+			"d00000000004",
+			"d00000000005",
+		]);
+		expect(snapshots).toEqual(backups.map((name) => `${name}${SNAPSHOT}`));
+		expectSnapshotsReferenceTheirBackups(pins, snapshots);
+		for (const path of dropIns) expect(existsSync(path)).toBe(true);
+		expect(capturedOutput(result.stderr, "stderr")).not.toContain(
+			"orphaned snapshot",
+		);
+	}, 60000);
+});
+
 describe("deploy source gate in disposable repositories", () => {
 	function runCheck(checkout: string, scratch: string, prefix = "") {
 		const sudo = recordingSudo();
