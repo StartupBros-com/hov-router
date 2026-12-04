@@ -195,8 +195,10 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 
 	/**
 	 * Record that a usage poll fetched at `observedAt` showed the weekly
-	 * window below its limit. Marks each request on the account or its
-	 * ChatGPT account whose latest attempt came before that fetch, once.
+	 * window below its limit. Marks each closed request on the account or its
+	 * ChatGPT account whose latest attempt came before that fetch, once. An
+	 * open request is never marked: a resend would move its attempt past the
+	 * mark, and the next poll could then read the old window.
 	 */
 	async markCapacitySeen(input: {
 		accountId: string;
@@ -206,6 +208,7 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 		return this.runWithChanges(
 			`UPDATE codex_reset_redemptions SET capacity_seen_at = ?
 			 WHERE capacity_seen_at IS NULL AND attempted_at < ?
+			   AND state NOT IN ${OPEN_STATES_SQL}
 			   AND ${SAME_LOGIN_SQL}`,
 			[
 				input.observedAt,
@@ -234,7 +237,8 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 
 	/**
 	 * Take an open row back to `pending` for one more attempt. Only the caller
-	 * whose expected state and attempt time still match wins.
+	 * whose expected state and attempt time still match wins. Any room mark
+	 * goes: it predates this attempt.
 	 */
 	async claimResend(
 		requestId: string,
@@ -246,7 +250,8 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 	): Promise<number> {
 		return this.runWithChanges(
 			`UPDATE codex_reset_redemptions
-			 SET state = 'pending', attempted_at = ?, attempts = attempts + 1
+			 SET state = 'pending', attempted_at = ?, attempts = attempts + 1,
+			     capacity_seen_at = NULL
 			 WHERE request_id = ? AND state = ? AND attempted_at = ?
 			   AND state IN ${OPEN_STATES_SQL}`,
 			[input.at, requestId, input.expectedState, input.expectedAttemptedAt],

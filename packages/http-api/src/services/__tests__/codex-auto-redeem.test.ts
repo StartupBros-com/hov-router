@@ -369,6 +369,57 @@ describe("CodexAutoRedeemService", () => {
 		});
 	});
 
+	it("needs room after the last attempt, not after an earlier one, before the next use", async () => {
+		await seedAccount(A);
+		nextDispatch = async () => ({ sent: true, result: { kind: "network" } });
+		await poll(A, full());
+
+		// Room shows while the request is still unanswered...
+		clock += MINUTE;
+		await poll(A, room());
+		// ...then a full reading resends it, and this time OpenAI answers.
+		clock += 2 * MINUTE;
+		await refreshCounts(A, 1);
+		nextDispatch = async () => answered("already_redeemed");
+		expect(await poll(A, full())).toMatchObject({
+			action: "asked",
+			requestId: "auto-1",
+			resend: true,
+		});
+		expect(await redemptions().findByRequestId("auto-1")).toMatchObject({
+			state: "done",
+			capacitySeenAt: null,
+		});
+
+		// A full reading now is no proof the window filled again.
+		clock += MINUTE;
+		expect(await poll(A, full())).toEqual({
+			action: "skipped",
+			reason: "awaiting_capacity",
+		});
+		expect(dispatches.map((d) => d.requestId)).toEqual(["auto-1", "auto-1"]);
+	});
+
+	it("needs room after a person's resend too", async () => {
+		await seedAccount(A);
+		nextDispatch = async () => ({ sent: true, result: { kind: "network" } });
+		const id = "00000000-0000-4000-8000-000000000001";
+		await redemption.redeem(A, id);
+		clock += MINUTE;
+		await poll(A, room());
+		clock += MINUTE;
+		nextDispatch = async () => answered("reset");
+		expect((await redemption.redeem(A, id)).status).toBe(200);
+
+		clock += 30 * SECOND;
+		await refreshCounts(A, 1);
+		expect(await poll(A, full())).toEqual({
+			action: "skipped",
+			reason: "awaiting_capacity",
+		});
+		expect(dispatches).toHaveLength(2);
+	});
+
 	it("keeps router accounts on different ChatGPT accounts apart", async () => {
 		await seedAccount(A);
 		await seedAccount(B);

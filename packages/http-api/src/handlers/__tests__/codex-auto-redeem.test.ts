@@ -45,9 +45,10 @@ async function readFlag(id: string): Promise<number> {
 	return Number(row?.v);
 }
 
-function post(body: unknown): Request {
+function post(body: unknown, contentType = "application/json"): Request {
 	return new Request("http://localhost/api/accounts/x/codex-auto-redeem", {
 		method: "POST",
+		headers: { "content-type": contentType },
 		body: typeof body === "string" ? body : JSON.stringify(body),
 	});
 }
@@ -97,6 +98,33 @@ describe("POST /api/accounts/:id/codex-auto-redeem", () => {
 		expect((await handler(post({ enabled: "yes" }), "c3")).status).toBe(400);
 		expect((await handler(post("not json"), "c3")).status).toBe(400);
 		expect(await readFlag("c3")).toBe(0);
+	});
+
+	it("turns on only from an application/json request, which a cross-site page cannot send unasked", async () => {
+		await insertAccount("c5", "codex");
+		const handler = createAccountCodexAutoRedeemHandler(dbOps);
+		for (const contentType of [
+			"text/plain",
+			"application/x-www-form-urlencoded",
+			"multipart/form-data; boundary=x",
+		]) {
+			const res = await handler(post({ enabled: 1 }, contentType), "c5");
+			expect(res.status).toBe(415);
+		}
+		const bare = new Request("http://localhost/api/accounts/x/codex-auto-redeem", {
+			method: "POST",
+			body: JSON.stringify({ enabled: 1 }),
+		});
+		bare.headers.delete("content-type");
+		expect((await handler(bare, "c5")).status).toBe(415);
+		expect(await readFlag("c5")).toBe(0);
+
+		const ok = await handler(
+			post({ enabled: 1 }, "Application/JSON; charset=utf-8"),
+			"c5",
+		);
+		expect(ok.status).toBe(200);
+		expect(await readFlag("c5")).toBe(1);
 	});
 
 	it("returns 404 for an unknown account", async () => {

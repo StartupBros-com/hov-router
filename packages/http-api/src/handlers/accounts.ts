@@ -86,6 +86,7 @@ import { accountCreatedResponse } from "../utils/account-created-response";
 import { createLastGoodCache } from "../utils/last-good-cache";
 import { labelRevealsAccount } from "./account-public-value";
 import { loadBankedResets } from "./banked-resets";
+import { isJsonRequest } from "./redeem-reset";
 import {
 	computeRateLimitStatusDisplay,
 	getRepresentativeUsageResetMs,
@@ -3377,11 +3378,20 @@ export function createAccountCodexCreditDrainHandler(
  * Turning it on lets the router use one banked reset by itself once the
  * account's weekly window is full (#1114). Only Codex subscription accounts
  * hold banked resets. Turning it off never undoes a request already sent.
+ * Like redeem-reset, only an application/json request is taken: the switch
+ * is standing permission to spend, and a cross-site page cannot send JSON
+ * without a CORS preflight this server never answers.
  */
 export function createAccountCodexAutoRedeemHandler(
 	dbOps: DatabaseOperations,
 ) {
 	return async (req: Request, accountId: string): Promise<Response> => {
+		if (!isJsonRequest(req)) {
+			return jsonResponse(
+				{ error: "Send the request as application/json." },
+				415,
+			);
+		}
 		try {
 			let body: { enabled?: unknown };
 			try {

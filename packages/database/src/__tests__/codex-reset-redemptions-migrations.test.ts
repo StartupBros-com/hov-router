@@ -545,7 +545,8 @@ describe("codex_reset_redemptions automatic use", () => {
 				.all(),
 		).toEqual([
 			{ request_id: "closed", origin: "manual", capacity_seen_at: 200 },
-			{ request_id: "open", origin: "manual", capacity_seen_at: 300 },
+			// Still open: once it closes, a later poll must show room.
+			{ request_id: "open", origin: "manual", capacity_seen_at: null },
 		]);
 		old.close();
 	});
@@ -676,6 +677,43 @@ describe("codex_reset_redemptions automatic use", () => {
 			{ request_id: "before-same-account", capacity_seen_at: 5_000 },
 			{ request_id: "before-same-login", capacity_seen_at: 5_000 },
 		]);
+	});
+
+	it("never marks an open request, so room seen before its answer does not count", async () => {
+		await repo.insertPending(automatic("auto-1", "acc-1", "hash-a", 1_000));
+		expect(
+			await repo.markCapacitySeen({
+				accountId: "acc-1",
+				chatgptAccountHash: "hash-a",
+				observedAt: 5_000,
+			}),
+		).toBe(0);
+		await close("auto-1");
+		expect((await repo.findByRequestId("auto-1"))?.capacitySeenAt).toBeNull();
+		expect(
+			(await repo.insertPending(automatic("auto-2", "acc-1", "hash-a", 20_000)))
+				.result,
+		).toBe("guarded");
+	});
+
+	it("clears a room mark when a request is sent again", async () => {
+		db.run(
+			`INSERT INTO codex_reset_redemptions (request_id, account_id, chatgpt_account_hash, state, requested_at, attempted_at, capacity_seen_at)
+			 VALUES ('marked-open', 'acc-1', 'hash-a', 'unknown', 1_000, 1_000, 2_000)`,
+		);
+		expect(
+			await repo.claimResend("marked-open", {
+				expectedState: "unknown",
+				expectedAttemptedAt: 1_000,
+				at: 3_000,
+			}),
+		).toBe(1);
+		expect(await repo.findByRequestId("marked-open")).toMatchObject({
+			state: "pending",
+			attemptedAt: 3_000,
+			attempts: 2,
+			capacitySeenAt: null,
+		});
 	});
 
 	it("lists each account's latest automatic request and ignores manual ones", async () => {

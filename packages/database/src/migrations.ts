@@ -2032,9 +2032,11 @@ function dropRedundantIndexes(db: Database): void {
 
 /**
  * Automatic use of banked resets (#1114) added `origin` and
- * `capacity_seen_at`. Rows written before it were all manual, and each one
- * counts as already followed by room, so an older redemption never holds the
- * switch back on its first use.
+ * `capacity_seen_at`. Rows written before it were all manual, and each
+ * closed one counts as already followed by room, so an older redemption never
+ * holds the switch back on its first use. An open row stays unmarked: it
+ * holds the switch back while open, and once it closes, a later poll must
+ * show room.
  */
 function migrateCodexResetRedemptionsAutomaticUse(db: Database): void {
 	if (!tableHasColumn(db, "codex_reset_redemptions", "origin")) {
@@ -2049,7 +2051,8 @@ function migrateCodexResetRedemptionsAutomaticUse(db: Database): void {
 		db.run(
 			`UPDATE codex_reset_redemptions
 			 SET capacity_seen_at = COALESCE(completed_at, attempted_at)
-			 WHERE capacity_seen_at IS NULL`,
+			 WHERE capacity_seen_at IS NULL
+			   AND state NOT IN ('pending', 'unknown', 'retryable')`,
 		);
 	}
 }
