@@ -16,8 +16,62 @@ import {
 	AccountsTab,
 	buildRoutingByAccountId,
 	createAccountCreationCallbacks,
+	createCodexAutoRedeemSwitch,
 	createRoutingSettingToggles,
 } from "./AccountsTab";
+
+describe("automatic banked-reset switch click (#1114)", () => {
+	// The switch's own click: off writes at once, on asks first. The write goes
+	// through the real routing toggle, so the recorded call is what the API sends.
+	function harness() {
+		const calls: unknown[][] = [];
+		const client = {
+			updateAccountCodexAutoRedeem: async (...args: unknown[]) => {
+				calls.push(["updateAccountCodexAutoRedeem", ...args]);
+			},
+		} as unknown as Parameters<typeof createRoutingSettingToggles>[0];
+		const toggles = createRoutingSettingToggles(client, async () => {});
+		let dialog: Account | null = null;
+		const autoRedeem = createCodexAutoRedeemSwitch({
+			write: (account) => toggles.codexAutoRedeem(account),
+			openDialog: (account) => {
+				dialog = account;
+			},
+			closeDialog: () => {
+				dialog = null;
+			},
+		});
+		return { calls, autoRedeem, dialog: () => dialog };
+	}
+	const account = (enabled: boolean) =>
+		({ id: "acct-1", codexAutoRedeemEnabled: enabled }) as Account;
+
+	it("turns the switch off at once, with no dialog", async () => {
+		const h = harness();
+		await h.autoRedeem.click(account(true));
+		expect(h.calls).toEqual([
+			["updateAccountCodexAutoRedeem", "acct-1", false],
+		]);
+		expect(h.dialog()).toBeNull();
+	});
+
+	it("asks before turning it on, and writes nothing until confirmed", async () => {
+		const h = harness();
+		await h.autoRedeem.click(account(false));
+		expect(h.dialog()?.id).toBe("acct-1");
+		expect(h.calls).toEqual([]);
+	});
+
+	it("turns it on when the dialog is confirmed, and closes the dialog", async () => {
+		const h = harness();
+		await h.autoRedeem.click(account(false));
+		const opened = h.dialog();
+		expect(opened).not.toBeNull();
+		await h.autoRedeem.confirm(opened as Account);
+		expect(h.calls).toEqual([["updateAccountCodexAutoRedeem", "acct-1", true]]);
+		expect(h.dialog()).toBeNull();
+	});
+});
 
 describe("routing setting toggles (#866)", () => {
 	// Each switch changes how routing treats the account, so the write must be

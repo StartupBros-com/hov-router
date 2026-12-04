@@ -104,6 +104,30 @@ type RoutingSettingClient = Pick<
 >;
 
 /**
+ * The automatic banked-reset switch's click (#1114). Turning it off writes at
+ * once; turning it on opens the confirm dialog, and only its confirm writes,
+ * because a spent reset cannot be given back. `write` flips the account's
+ * stored value, so the dialog passes back the account it opened with (off).
+ */
+export function createCodexAutoRedeemSwitch(deps: {
+	write: (account: Account) => Promise<unknown>;
+	openDialog: (account: Account) => void;
+	closeDialog: () => void;
+}) {
+	return {
+		click: (account: Account): Promise<unknown> => {
+			if (account.codexAutoRedeemEnabled) return deps.write(account);
+			deps.openDialog(account);
+			return Promise.resolve();
+		},
+		confirm: (account: Account): Promise<unknown> => {
+			deps.closeDialog();
+			return deps.write(account);
+		},
+	};
+}
+
+/**
  * The Details switches that change how routing treats an account. After each
  * write the routing views refresh along with the account records; refetching
  * accounts alone left the row's routing notices stale (#866).
@@ -724,16 +748,13 @@ export function AccountsTab() {
 	const handleCodexCreditDrainToggle = (account: Account) =>
 		runSetting(account, () => routingSettingToggles.codexCreditDrain(account));
 
-	// Turning it on asks first; turning it off writes at once.
-	const handleCodexAutoRedeemToggle = (account: Account) => {
-		if (account.codexAutoRedeemEnabled) {
-			return runSetting(account, () =>
-				routingSettingToggles.codexAutoRedeem(account),
-			);
-		}
-		setAutoRedeemAccount(account);
-		return Promise.resolve();
-	};
+	const codexAutoRedeemSwitch = createCodexAutoRedeemSwitch({
+		write: (account) =>
+			runSetting(account, () => routingSettingToggles.codexAutoRedeem(account)),
+		openDialog: setAutoRedeemAccount,
+		closeDialog: () => setAutoRedeemAccount(null),
+	});
+	const handleCodexAutoRedeemToggle = codexAutoRedeemSwitch.click;
 
 	const handlePublicValueToggle = (account: Account) =>
 		runSetting(account, async () => {
@@ -1105,11 +1126,7 @@ export function AccountsTab() {
 					key={autoRedeemAccount.id}
 					account={autoRedeemAccount}
 					onConfirm={() => {
-						const account = autoRedeemAccount;
-						setAutoRedeemAccount(null);
-						void runSetting(account, () =>
-							routingSettingToggles.codexAutoRedeem(account),
-						);
+						void codexAutoRedeemSwitch.confirm(autoRedeemAccount);
 					}}
 					onClose={() => setAutoRedeemAccount(null)}
 				/>
