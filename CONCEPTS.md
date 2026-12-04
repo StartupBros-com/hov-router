@@ -306,6 +306,12 @@ redemption still resets it. The Codex CLI and the router's Use reset both redeem
 count alone, and the dashboard shows only that count. Credits arrive in grant waves that reach
 many accounts within minutes.
 
+Automatic use is opt-in per account and off by default. When on, the router uses one banked reset
+by itself once the account's weekly window reads full, unless that window resets on its own
+within the hour. It waits for room between uses: after any redemption on a ChatGPT login, it sends
+no further automatic request until a poll fetched after that request shows the weekly window below
+full. An unanswered automatic request is resent up to 3 attempts in all, then left for a person.
+
 A redemption rolls the windows over early, so the usage-window ledger cannot tell it from a
 provider's own early reset (shown as a "bonus reset") unless the redemption is recorded.
 

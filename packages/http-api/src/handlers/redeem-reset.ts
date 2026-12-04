@@ -28,6 +28,7 @@ import {
 	CodexResetRedemptionService,
 	readAvailableCountFromUsage,
 } from "../services/codex-reset-redemption";
+import { isJsonRequest } from "../utils/json-request";
 
 const log = new Logger("RedeemResetHandler");
 
@@ -41,15 +42,6 @@ function reject(
 ): Response {
 	const body: RedeemResetErrorBody = { error, reason };
 	return jsonResponse(body, status);
-}
-
-/**
- * Only `application/json` bodies are accepted (KTD8): a cross-site page can
- * send one only after a CORS preflight, which this server never answers.
- */
-export function isJsonRequest(req: Request): boolean {
-	const mediaType = req.headers.get("content-type")?.split(";")[0];
-	return mediaType?.trim().toLowerCase() === "application/json";
 }
 
 async function readRequestId(req: Request): Promise<string | null> {

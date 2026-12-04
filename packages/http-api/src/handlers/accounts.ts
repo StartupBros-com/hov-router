@@ -83,10 +83,10 @@ import {
 } from "../services/public-subscription-roster";
 import type { AccountResponse } from "../types";
 import { accountCreatedResponse } from "../utils/account-created-response";
+import { isJsonRequest } from "../utils/json-request";
 import { createLastGoodCache } from "../utils/last-good-cache";
 import { labelRevealsAccount } from "./account-public-value";
 import { loadBankedResets } from "./banked-resets";
-import { isJsonRequest } from "./redeem-reset";
 import {
 	computeRateLimitStatusDisplay,
 	getRepresentativeUsageResetMs,
@@ -3382,9 +3382,7 @@ export function createAccountCodexCreditDrainHandler(
  * is standing permission to spend, and a cross-site page cannot send JSON
  * without a CORS preflight this server never answers.
  */
-export function createAccountCodexAutoRedeemHandler(
-	dbOps: DatabaseOperations,
-) {
+export function createAccountCodexAutoRedeemHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		if (!isJsonRequest(req)) {
 			return jsonResponse(
