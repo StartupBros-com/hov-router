@@ -139,21 +139,41 @@ test("a runner's stop ignores listener starts from an earlier runner on the same
 			.split("\n")
 			.filter((command) => command === "serve").length;
 	expect(serves()).toBe(1);
-	writeFileSync(join(first.capture, "delay-command-serve"), "2");
+	writeFileSync(join(first.capture, "hold-serve-start"), "");
 	const second = await startRunner(where);
 	runners.push(second);
-	await second.waitForOutput(READY);
-	expect(serves()).toBe(1);
-
-	// Assert at signal time: the EXIT path can wait long enough for a
-	// delayed listener to start after an incorrectly early signal.
 	const kill = second.child.kill.bind(second.child);
-	let servesAtTerm: number | undefined;
-	second.child.kill = (signal) => {
-		if (signal === "SIGTERM") servesAtTerm = serves();
-		return kill(signal);
+	let released = false;
+	const release = () => {
+		if (released) return;
+		writeFileSync(join(second.capture, "release-serve-start"), "");
+		released = true;
 	};
-	const exit = await second.stop();
-	expect(servesAtTerm).toBe(2);
-	expect(exit.code).toBe(STOPPED_EXIT_STATUS);
+	try {
+		await Promise.all([
+			second.waitForOutput(READY, { timeoutMs: 10_000 }),
+			second.waitForHeld("serve-start", 10_000),
+		]);
+		expect(serves()).toBe(1);
+
+		// Assert at signal time: EXIT cleanup can let an incorrectly stopped
+		// listener start after the signal.
+		let servesAtTerm: number | undefined;
+		second.child.kill = (signal) => {
+			if (signal !== "SIGTERM") return kill(signal);
+			servesAtTerm = serves();
+			const sent = kill(signal);
+			// An old barrier could signal early; release only after that
+			// signal so cleanup cannot hang behind the negative control.
+			release();
+			return sent;
+		};
+
+		const exit = await second.stop(10_000, release);
+		expect(servesAtTerm).toBe(2);
+		expect(exit.code).toBe(STOPPED_EXIT_STATUS);
+	} finally {
+		second.child.kill = kill;
+		release();
+	}
 }, 30_000);
