@@ -84,20 +84,18 @@ describe("CodexAutoRedeemService", () => {
 			customEndpoint?: string | null;
 		} = {},
 	) {
-		await dbOps
-			.getAdapter()
-			.run(
-				`INSERT INTO accounts (id, name, provider, created_at, codex_auto_redeem_enabled, paused, custom_endpoint)
+		await dbOps.getAdapter().run(
+			`INSERT INTO accounts (id, name, provider, created_at, codex_auto_redeem_enabled, paused, custom_endpoint)
 				 VALUES (?, ?, ?, 0, ?, ?, ?)`,
-				[
-					id,
-					`synthetic-${id}`,
-					options.provider ?? "codex",
-					options.armed === false ? 0 : 1,
-					options.paused ? 1 : 0,
-					options.customEndpoint ?? null,
-				],
-			);
+			[
+				id,
+				`synthetic-${id}`,
+				options.provider ?? "codex",
+				options.armed === false ? 0 : 1,
+				options.paused ? 1 : 0,
+				options.customEndpoint ?? null,
+			],
+		);
 		const credits = dbOps.getCodexResetCreditsRepository();
 		await credits.recordCounts(id, {
 			availableCount: 2,
@@ -307,9 +305,9 @@ describe("CodexAutoRedeemService", () => {
 				(await redemptions().findByRequestId("auto-1"))?.capacitySeenAt,
 			).toBeNull();
 			// A poll that carries no fetch time is never taken as room.
-			expect(
-				await service.observePoll({ accountId: A, data: room() }),
-			).toEqual({ action: "skipped", reason: "room" });
+			expect(await service.observePoll({ accountId: A, data: room() })).toEqual(
+				{ action: "skipped", reason: "room" },
+			);
 			expect(
 				(await redemptions().findByRequestId("auto-1"))?.capacitySeenAt,
 			).toBeNull();
@@ -331,9 +329,9 @@ describe("CodexAutoRedeemService", () => {
 				poll(A, full()),
 				poll(B, full()),
 			]);
-			expect(
-				[first, second].filter((o) => o.action === "asked"),
-			).toHaveLength(1);
+			expect([first, second].filter((o) => o.action === "asked")).toHaveLength(
+				1,
+			);
 			expect(dispatches).toHaveLength(1);
 
 			clock += 90 * SECOND;

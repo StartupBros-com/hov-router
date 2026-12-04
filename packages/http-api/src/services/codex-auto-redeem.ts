@@ -54,7 +54,10 @@ export interface CodexAutoRedeemDeps {
 		DatabaseOperations,
 		"getAccount" | "getCodexResetRedemptionsRepository"
 	>;
-	redemption: Pick<CodexResetRedemptionService, "redeem" | "redeemAutomatically">;
+	redemption: Pick<
+		CodexResetRedemptionService,
+		"redeem" | "redeemAutomatically"
+	>;
 	/** The hashed ChatGPT account the stored token names, or null when none. */
 	readChatGptAccountHash(accountId: string): Promise<string | null>;
 	newRequestId(): string;
@@ -246,7 +249,9 @@ export class CodexPollFollowUp {
 		try {
 			await this.credits.observeSnapshot(payload);
 		} catch (err) {
-			this.warn(`Reset credit tracking failed for account ${accountId}: ${err}`);
+			this.warn(
+				`Reset credit tracking failed for account ${accountId}: ${err}`,
+			);
 		}
 		try {
 			if (!(await isCurrent())) return;
@@ -256,9 +261,7 @@ export class CodexPollFollowUp {
 				fetchStartedAt: payload.fetchStartedAt,
 			});
 		} catch (err) {
-			this.warn(
-				`Automatic reset use failed for account ${accountId}: ${err}`,
-			);
+			this.warn(`Automatic reset use failed for account ${accountId}: ${err}`);
 		}
 	}
 }

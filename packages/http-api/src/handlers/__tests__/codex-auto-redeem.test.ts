@@ -111,10 +111,13 @@ describe("POST /api/accounts/:id/codex-auto-redeem", () => {
 			const res = await handler(post({ enabled: 1 }, contentType), "c5");
 			expect(res.status).toBe(415);
 		}
-		const bare = new Request("http://localhost/api/accounts/x/codex-auto-redeem", {
-			method: "POST",
-			body: JSON.stringify({ enabled: 1 }),
-		});
+		const bare = new Request(
+			"http://localhost/api/accounts/x/codex-auto-redeem",
+			{
+				method: "POST",
+				body: JSON.stringify({ enabled: 1 }),
+			},
+		);
 		bare.headers.delete("content-type");
 		expect((await handler(bare, "c5")).status).toBe(415);
 		expect(await readFlag("c5")).toBe(0);
@@ -174,12 +177,10 @@ describe("GET /api/accounts: automatic use of banked resets", () => {
 			at: 1_500,
 		});
 		// A person's later request is not an automatic use.
-		await dbOps
-			.getAdapter()
-			.run(
-				`INSERT INTO codex_reset_redemptions (request_id, account_id, state, requested_at, attempted_at, completed_at, code)
+		await dbOps.getAdapter().run(
+			`INSERT INTO codex_reset_redemptions (request_id, account_id, state, requested_at, attempted_at, completed_at, code)
 				 VALUES ('manual', 'c5', 'done', 5000, 5000, 5100, 'reset')`,
-			);
+		);
 
 		const account = await listAccount("c5");
 		expect(account.codexAutoRedeemEnabled).toBe(true);

@@ -5,6 +5,7 @@ export {
 	apiNotFoundResponse,
 	isApiNamespace,
 } from "./api-namespace";
+export { createCodexPollFollowUp } from "./handlers/redeem-reset";
 // Export handlers
 export * from "./handlers/storage";
 export { APIRouter, type APIRouterOptions } from "./router";
@@ -13,7 +14,6 @@ export { AlertService, memberNoticeStartupWarning } from "./services/alerts";
 export { classifyAuthPath } from "./services/auth-paths";
 // Export services
 export { AuthService } from "./services/auth-service";
-export { createCodexPollFollowUp } from "./handlers/redeem-reset";
 export {
 	type AutoRedeemOutcome,
 	CodexAutoRedeemService,

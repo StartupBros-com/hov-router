@@ -24,7 +24,9 @@ function insertAccount(db: Database, id: string, provider = "codex"): void {
 const readSwitch = (db: Database, id: string) =>
 	(
 		db
-			.prepare("SELECT codex_auto_redeem_enabled AS v FROM accounts WHERE id = ?")
+			.prepare(
+				"SELECT codex_auto_redeem_enabled AS v FROM accounts WHERE id = ?",
+			)
 			.get(id) as { v: number }
 	).v;
 
@@ -277,7 +279,9 @@ describe("codex_auto_redeem_enabled migrations", () => {
 		try {
 			ensureSchema(db);
 			runMigrations(db);
-			db.exec(`DROP INDEX IF EXISTS idx_accounts_unique_name_provider_endpoint`);
+			db.exec(
+				`DROP INDEX IF EXISTS idx_accounts_unique_name_provider_endpoint`,
+			);
 			const now = Date.now();
 			const ins = db.prepare(
 				`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, codex_auto_redeem_enabled)
