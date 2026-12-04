@@ -65,9 +65,10 @@
 #   6. Poll both proxy and guard health endpoints until they respond.
 #   7. Require exact binary SHA, guard source ID, and guard policy ID matches.
 #      Any failure after the pin backup restores the old pin and restarts it.
-#   8. Prune old binaries, guard pairs, and pin backups conservatively, each
-#      backup with its bootstrap snapshot. Never removes the artifacts that are
-#      newly deployed or currently pinned.
+#   8. Prune old binaries, guard pairs, and pin backups conservatively. Keeps
+#      one pin backup, this deploy's own (the pin it replaced), with its
+#      bootstrap snapshot, and removes snapshots whose backup is gone. Never
+#      removes the artifacts that are newly deployed or currently pinned.
 #
 # REQUIRES: git, node, bun, curl, systemctl, systemd-analyze, and sudo
 # (for the systemd pin + restart). Without ss (iproute2), a full restart
@@ -90,7 +91,9 @@ HEALTH_WAIT_SECS=60
 KEEP_BINARIES=5
 KEEP_GUARDS=5
 KEEP_RUNNERS=5
-KEEP_BACKUPS=3
+# Rollback reads only the backup this deploy took. Older pins have no reader:
+# going further back is a revert on main and a deploy.
+KEEP_BACKUPS=1
 GUARD_POLICY_ID="pool-exhaustion-finite-recovery-v1"
 ROLLBACK_HARD_FAILURE=70
 
@@ -1048,8 +1051,8 @@ PIN_DIR="$(dirname "$PIN")"
 # A full-restart deploy saves its bootstrap rollback snapshot beside its pin
 # backup as "<backup>.bootstrap.json" (root 0600), staged through
 # "<backup>.bootstrap.json.new-*". A snapshot is not a pin backup: it names no
-# artifact to protect, does not count toward KEEP_BACKUPS, and is removed only
-# together with its own backup (#1111).
+# artifact to protect, does not count toward KEEP_BACKUPS, and goes with its own
+# backup (#1111).
 mapfile -t PIN_REFERENCE_FILES < <(
 	find "$PIN_DIR" -maxdepth 1 -type f \
 		\( -name '50-pinned-build.conf' -o -name '50-pinned-build.conf.bak-*' \) \
@@ -1122,8 +1125,11 @@ for runner_dir in "${OLD_RUNNER_DIRS[@]:-}"; do
 done
 
 # Callers run this in an && list, where set -e is off: a failed removal must
-# not fail the verified deploy, whose exit trap would roll it back.
+# not fail the verified deploy, whose exit trap would roll it back. That
+# rollback restores this deploy's own backup, so it is never removed here,
+# even when a newer-looking file fills the mtime window.
 remove_pin_backup() {
+	[[ "$1" == "$PIN_BACKUP" ]] && return 0
 	sudo rm -f "$1" || return 0
 	echo "    removed $1"
 	if [[ -e "$1.bootstrap.json" ]] && sudo rm -f "$1.bootstrap.json"; then
@@ -1151,13 +1157,12 @@ for f in "${OLD_RECOVERY_BAKS[@]:-}"; do
 	[[ -n "$f" ]] && remove_pin_backup "$f"
 done
 
-# A snapshot whose backup is already gone (pruning before #1111 removed
-# backups and left their snapshots) still holds that backup's pin bytes and
-# the prior receipt. Keep it, and name it so the operator can decide.
+# A snapshot whose backup is gone (pruning before #1111 left them, or its own
+# removal above failed) has no reader: rollback restores from the backup.
 while IFS= read -r snapshot; do
-	if [[ -n "$snapshot" && ! -e "${snapshot%.bootstrap.json}" ]]; then
-		echo "WARNING: kept orphaned snapshot $snapshot: its pin backup is gone, and it still holds that pin and its receipt. Delete it by hand once you no longer need them." >&2
-	fi
+	[[ -n "$snapshot" && ! -e "${snapshot%.bootstrap.json}" ]] \
+		&& sudo rm -f "$snapshot" \
+		&& echo "    removed $snapshot"
 done < <(find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*.bootstrap.json' -print 2>/dev/null)
 
 fi
