@@ -209,6 +209,31 @@ export class CodexResetRedemptionService {
 		accountId: string,
 		requestId: string,
 	): Promise<RedeemResetServiceResult> {
+		const result = await this.open(accountId, requestId, false);
+		// A manual request is never guarded; the union only says so for TS.
+		return result.status === "awaiting_capacity"
+			? refuse(409, "in_progress", { requestId })
+			: result;
+	}
+
+	/**
+	 * Open and send a request for the account's automatic-use switch (#1114).
+	 * Same gates as `redeem`, plus the guard in the insert itself: while an
+	 * earlier request on this ChatGPT account is open or no poll since has
+	 * shown room, nothing is stored or sent (`awaiting_capacity`).
+	 */
+	async redeemAutomatically(
+		accountId: string,
+		requestId: string,
+	): Promise<RedeemResetServiceResult | { status: "awaiting_capacity" }> {
+		return this.open(accountId, requestId, true);
+	}
+
+	private async open(
+		accountId: string,
+		requestId: string,
+		automatic: boolean,
+	): Promise<RedeemResetServiceResult | { status: "awaiting_capacity" }> {
 		const stored = await this.redemptions.findByRequestId(requestId);
 		if (stored) return this.answerStored(stored, accountId);
 
@@ -244,6 +269,7 @@ export class CodexResetRedemptionService {
 			chatgptAccountHash: await this.deps.readChatGptAccountHash(accountId),
 			availableBefore: assessment.availableCount,
 			at: now,
+			automatic,
 		});
 		switch (inserted.result) {
 			case "created":
@@ -258,6 +284,8 @@ export class CodexResetRedemptionService {
 							openRequestId: inserted.row.requestId,
 						})
 					: refuse(409, "in_progress", { requestId });
+			case "guarded":
+				return { status: "awaiting_capacity" };
 		}
 	}
 

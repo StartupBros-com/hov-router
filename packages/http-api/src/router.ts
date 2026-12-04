@@ -22,6 +22,7 @@ import {
 	createAccountAutoFallbackHandler,
 	createAccountAutoPauseOnOverageHandler,
 	createAccountBillingTypeHandler,
+	createAccountCodexAutoRedeemHandler,
 	createAccountCodexCreditDrainHandler,
 	createAccountCustomEndpointUpdateHandler,
 	createAccountForceResetRateLimitHandler,
@@ -932,6 +933,16 @@ export class APIRouter {
 				);
 				return await this.wrapHandler((req) =>
 					codexCreditDrainHandler(req, accountId),
+				)(req, url);
+			}
+
+			// Automatic use of banked resets (Codex subscription accounts only)
+			if (path.endsWith("/codex-auto-redeem") && method === "POST") {
+				const codexAutoRedeemHandler = createAccountCodexAutoRedeemHandler(
+					this.context.dbOps,
+				);
+				return await this.wrapHandler((req) =>
+					codexAutoRedeemHandler(req, accountId),
 				)(req, url);
 			}
 

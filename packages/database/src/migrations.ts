@@ -440,6 +440,11 @@ function ensureCodexResetCreditsSchema(db: Database): void {
  * The partial unique index allows one open request per account.
  * `chatgpt_account_hash` names the ChatGPT account the request was confirmed
  * for; a retry is sent only while the token still names that account.
+ * `origin` says whether a person asked for the request or the account's
+ * automatic-use switch did. `capacity_seen_at` is when a usage poll fetched
+ * after the request's latest attempt first showed the weekly window below
+ * its limit; until then no automatic request may open on the account or on
+ * any account that signs in to the same ChatGPT account.
  */
 function ensureCodexResetRedemptionsSchema(db: Database): void {
 	db.run(`
@@ -459,7 +464,9 @@ function ensureCodexResetRedemptionsSchema(db: Database): void {
 			requested_at INTEGER NOT NULL,
 			attempted_at INTEGER NOT NULL,
 			completed_at INTEGER,
-			attempts INTEGER NOT NULL DEFAULT 1
+			attempts INTEGER NOT NULL DEFAULT 1,
+			origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual', 'auto')),
+			capacity_seen_at INTEGER
 		)
 	`);
 	db.run(
@@ -586,7 +593,8 @@ export function ensureSchema(db: Database): void {
 			requires_reauth INTEGER DEFAULT 0,
 			extra_usage_holds TEXT,
 			overage_billed_at INTEGER,
-			overage_billed_family TEXT
+			overage_billed_family TEXT,
+			codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0
 		)
 	`);
 
@@ -1484,6 +1492,7 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 		   auto_pause_on_overage_enabled = ${agg("MAX", "auto_pause_on_overage_enabled")},
 		   peak_hours_pause_enabled = ${agg("MAX", "peak_hours_pause_enabled")},
 		   codex_credit_drain_enabled = ${agg("MAX", "codex_credit_drain_enabled")},
+		   codex_auto_redeem_enabled = ${agg("MAX", "codex_auto_redeem_enabled")},
 		   -- public_value_* (including public_value_plan) is deliberately NOT
 		   -- merged: published state is never inherited from a deleted duplicate
 		   -- (fail closed). The survivor keeps only its own values.
@@ -2021,10 +2030,35 @@ function dropRedundantIndexes(db: Database): void {
 	}
 }
 
+/**
+ * Automatic use of banked resets (#1114) added `origin` and
+ * `capacity_seen_at`. Rows written before it were all manual, and each one
+ * counts as already followed by room, so an older redemption never holds the
+ * switch back on its first use.
+ */
+function migrateCodexResetRedemptionsAutomaticUse(db: Database): void {
+	if (!tableHasColumn(db, "codex_reset_redemptions", "origin")) {
+		db.run(
+			`ALTER TABLE codex_reset_redemptions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual', 'auto'))`,
+		);
+	}
+	if (!tableHasColumn(db, "codex_reset_redemptions", "capacity_seen_at")) {
+		db.run(
+			`ALTER TABLE codex_reset_redemptions ADD COLUMN capacity_seen_at INTEGER`,
+		);
+		db.run(
+			`UPDATE codex_reset_redemptions
+			 SET capacity_seen_at = COALESCE(completed_at, attempted_at)
+			 WHERE capacity_seen_at IS NULL`,
+		);
+	}
+}
+
 export function runMigrations(db: Database, dbPath?: string): void {
 	ensureQualityRouteSchema(db);
 	// Ensure base schema exists first (outside transaction as it creates tables)
 	ensureSchema(db);
+	migrateCodexResetRedemptionsAutomaticUse(db);
 	db.run(CACHE_HEALTH_STATE_SCHEMA);
 	for (const [column, type] of [
 		["account_generation", "BIGINT"],
@@ -2619,6 +2653,16 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Added codex_credit_drain_enabled column to accounts table");
 		}
 
+		// Add codex_auto_redeem_enabled column: per-account opt-in to have the
+		// router use one banked reset by itself once the account's weekly
+		// window is full (issue #1114). Default 0 = only a person spends one.
+		if (!initialAccountsColumnNames.includes("codex_auto_redeem_enabled")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0",
+			).run();
+			log.info("Added codex_auto_redeem_enabled column to accounts table");
+		}
+
 		// Public subscription value feed roster (issue #536): per-account opt-in
 		// publication plus a server-generated opaque public id. Default 0 = not
 		// published; label and id stay NULL until set.
@@ -2779,7 +2823,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					public_value_plan TEXT,
 					extra_usage_holds TEXT,
 					overage_billed_at INTEGER,
-					overage_billed_family TEXT
+					overage_billed_family TEXT,
+					codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0
 				)
 			`).run();
 
@@ -2799,7 +2844,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					codex_credit_drain_enabled,
 					public_value_enabled, public_value_label, public_value_id,
 					public_value_plan,
-					extra_usage_holds, overage_billed_at, overage_billed_family
+					extra_usage_holds, overage_billed_at, overage_billed_family,
+					codex_auto_redeem_enabled
 				FROM accounts
 			`).run();
 
@@ -3140,7 +3186,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			       pause_reason, requires_reauth, codex_credit_drain_enabled,
 			       public_value_enabled, public_value_label, public_value_id,
 			       public_value_plan,
-			       extra_usage_holds, overage_billed_at, overage_billed_family
+			       extra_usage_holds, overage_billed_at, overage_billed_family,
+			       codex_auto_redeem_enabled
 			FROM accounts
 		`).run();
 

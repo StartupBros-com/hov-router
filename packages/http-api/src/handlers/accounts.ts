@@ -39,9 +39,11 @@ import {
 	getRepresentativeUtilizationForProvider,
 	getRepresentativeWindow,
 	hasAwsCredentialsProfile,
+	isCodexSubscriptionEndpoint,
 	META_DEFAULT_ENDPOINT,
 	parseCodexUsageHeaders,
 	readAwsConfigRegion,
+	resolveCodexEndpoint,
 	type UsageData,
 	type UsageSnapshot,
 	usageCache,
@@ -667,6 +669,7 @@ export function createAccountsListHandler(
 			auto_pause_on_overage_enabled: 0 | 1;
 			peak_hours_pause_enabled: 0 | 1;
 			codex_credit_drain_enabled: 0 | 1;
+			codex_auto_redeem_enabled: 0 | 1;
 			public_value_enabled: 0 | 1;
 			public_value_label: string | null;
 			public_value_plan: string | null;
@@ -706,6 +709,7 @@ export function createAccountsListHandler(
 					COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 					COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 					COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+					COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
 					COALESCE(public_value_enabled, 0) as public_value_enabled,
 					public_value_label,
 					public_value_plan,
@@ -1097,6 +1101,8 @@ export function createAccountsListHandler(
 						: {}),
 					peakHoursPauseEnabled: account.peak_hours_pause_enabled === 1,
 					codexCreditDrainEnabled: account.codex_credit_drain_enabled === 1,
+					codexAutoRedeemEnabled:
+						Number(account.codex_auto_redeem_enabled) === 1,
 					publicValueEnabled: Number(account.public_value_enabled) === 1,
 					publicValueLabel: account.public_value_label ?? null,
 					publicValuePlan: account.public_value_plan ?? null,
@@ -3360,6 +3366,79 @@ export function createAccountCodexCreditDrainHandler(
 				error instanceof Error
 					? error
 					: new Error("Failed to toggle codex credit drain"),
+			);
+		}
+	};
+}
+
+/**
+ * POST /api/accounts/:id/codex-auto-redeem — body `{ enabled: 0 | 1 }`.
+ *
+ * Turning it on lets the router use one banked reset by itself once the
+ * account's weekly window is full (#1114). Only Codex subscription accounts
+ * hold banked resets. Turning it off never undoes a request already sent.
+ */
+export function createAccountCodexAutoRedeemHandler(
+	dbOps: DatabaseOperations,
+) {
+	return async (req: Request, accountId: string): Promise<Response> => {
+		try {
+			let body: { enabled?: unknown };
+			try {
+				body = await req.json();
+			} catch {
+				return errorResponse(BadRequest("The body must be JSON"));
+			}
+			if (!body || typeof body !== "object") {
+				return errorResponse(BadRequest("Enabled field is required (0 or 1)"));
+			}
+			rejectRetiredModelMappingInput(body);
+
+			const enabled = validateNumber(body.enabled, "enabled", {
+				required: true,
+				allowedValues: [0, 1] as const,
+			});
+
+			if (enabled === undefined) {
+				return errorResponse(BadRequest("Enabled field is required (0 or 1)"));
+			}
+
+			const account = await dbOps.getAdapter().getMain<{
+				name: string;
+				provider: string;
+				custom_endpoint: string | null;
+			}>("SELECT name, provider, custom_endpoint FROM accounts WHERE id = ?", [
+				accountId,
+			]);
+
+			if (!account) {
+				return errorResponse(NotFound("Account not found"));
+			}
+
+			if (
+				account.provider !== "codex" ||
+				!isCodexSubscriptionEndpoint(
+					resolveCodexEndpoint(account.custom_endpoint, account.name),
+				)
+			) {
+				return errorResponse(
+					BadRequest("Only Codex subscription accounts hold banked resets"),
+				);
+			}
+
+			await dbOps.setCodexAutoRedeemEnabled(accountId, enabled === 1);
+
+			return jsonResponse({
+				success: true,
+				message: `Automatic use of banked resets turned ${enabled === 1 ? "on" : "off"} for account '${account.name}'`,
+				codexAutoRedeemEnabled: enabled === 1,
+			});
+		} catch (error) {
+			log.error("Account codex-auto-redeem toggle error:", error);
+			return errorResponse(
+				error instanceof Error
+					? error
+					: new Error("Failed to change automatic use of banked resets"),
 			);
 		}
 	};

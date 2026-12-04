@@ -60,6 +60,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
@@ -96,6 +97,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
@@ -810,6 +812,16 @@ export class AccountRepository extends BaseRepository<Account> {
 	): Promise<void> {
 		await this.run(
 			`UPDATE accounts SET codex_credit_drain_enabled = ? WHERE id = ?`,
+			[enabled ? 1 : 0, accountId],
+		);
+	}
+
+	async setCodexAutoRedeemEnabled(
+		accountId: string,
+		enabled: boolean,
+	): Promise<void> {
+		await this.run(
+			`UPDATE accounts SET codex_auto_redeem_enabled = ? WHERE id = ?`,
 			[enabled ? 1 : 0, accountId],
 		);
 	}

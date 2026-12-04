@@ -33,6 +33,13 @@ export interface CodexResetRedemptionRow {
 	attemptedAt: number;
 	completedAt: number | null;
 	attempts: number;
+	/** `auto` when the account's automatic-use switch opened the request. */
+	origin: "manual" | "auto";
+	/**
+	 * When a usage poll fetched after the latest attempt first showed the
+	 * weekly window below its limit; null until then.
+	 */
+	capacitySeenAt: number | null;
 }
 
 /**
@@ -40,11 +47,15 @@ export interface CodexResetRedemptionRow {
  * for the same account and credit. `conflict`: the request id names a
  * different account or credit. `lost`: the account already had another open
  * request; `row` is that open row, or null if it closed in between.
+ * `guarded`: an automatic request found an earlier request on the account,
+ * or on another account signed in to the same ChatGPT account, that is
+ * still open or that no later poll has shown room after.
  */
 export type InsertPendingResult =
 	| { result: "created" | "exists"; row: CodexResetRedemptionRow }
 	| { result: "conflict"; row: CodexResetRedemptionRow }
-	| { result: "lost"; row: CodexResetRedemptionRow | null };
+	| { result: "lost"; row: CodexResetRedemptionRow | null }
+	| { result: "guarded"; row: null };
 
 type Raw = Record<string, unknown>;
 
@@ -69,10 +80,19 @@ function toRow(row: Raw): CodexResetRedemptionRow {
 		attemptedAt: Number(row.attempted_at),
 		completedAt: numOrNull(row.completed_at),
 		attempts: Number(row.attempts),
+		origin: row.origin === "auto" ? "auto" : "manual",
+		capacitySeenAt: numOrNull(row.capacity_seen_at),
 	};
 }
 
 const OPEN_STATES_SQL = "('pending', 'unknown', 'retryable')";
+
+/**
+ * Rows that belong to the account or to any account whose token names the
+ * same ChatGPT account. Binds: accountId, hash, hash.
+ */
+const SAME_LOGIN_SQL =
+	"(account_id = ? OR (? IS NOT NULL AND chatgpt_account_hash = ?))";
 
 /**
  * One row per redemption request id (KTD8). Every state change is
@@ -105,6 +125,12 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 	 * Open a `pending` row. The insert ignores every conflict: the primary
 	 * key (same request id) and the partial unique index (another open row on
 	 * the account). The affected-row count picks the winner.
+	 *
+	 * An `automatic` insert also refuses, in the same statement, while any
+	 * request on the account or its ChatGPT account is open or has no later
+	 * poll showing room (`capacity_seen_at`). A poll read before a reset
+	 * landed can still show the window full; this keeps that stale read from
+	 * spending a second reset.
 	 */
 	async insertPending(input: {
 		requestId: string;
@@ -113,23 +139,45 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 		chatgptAccountHash: string | null;
 		availableBefore: number | null;
 		at: number;
+		automatic?: boolean;
 	}): Promise<InsertPendingResult> {
-		const changes = await this.runWithChanges(
-			`INSERT INTO codex_reset_redemptions (
-				request_id, account_id, credit_id, chatgpt_account_hash, state,
-				available_before, requested_at, attempted_at, attempts
-			) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, 1)
-			ON CONFLICT DO NOTHING`,
-			[
-				input.requestId,
-				input.accountId,
-				input.creditId,
-				input.chatgptAccountHash,
-				input.availableBefore,
-				input.at,
-				input.at,
-			],
-		);
+		const values = [
+			input.requestId,
+			input.accountId,
+			input.creditId,
+			input.chatgptAccountHash,
+			input.availableBefore,
+			input.at,
+			input.at,
+		];
+		const changes = input.automatic
+			? await this.runWithChanges(
+					`INSERT INTO codex_reset_redemptions (
+						request_id, account_id, credit_id, chatgpt_account_hash, state,
+						available_before, requested_at, attempted_at, attempts, origin
+					)
+					SELECT ?, ?, ?, ?, 'pending', ?, ?, ?, 1, 'auto'
+					WHERE NOT EXISTS (
+						SELECT 1 FROM codex_reset_redemptions
+						WHERE ${SAME_LOGIN_SQL}
+						  AND (state IN ${OPEN_STATES_SQL} OR capacity_seen_at IS NULL)
+					)
+					ON CONFLICT DO NOTHING`,
+					[
+						...values,
+						input.accountId,
+						input.chatgptAccountHash,
+						input.chatgptAccountHash,
+					],
+				)
+			: await this.runWithChanges(
+					`INSERT INTO codex_reset_redemptions (
+						request_id, account_id, credit_id, chatgpt_account_hash, state,
+						available_before, requested_at, attempted_at, attempts
+					) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, 1)
+					ON CONFLICT DO NOTHING`,
+					values,
+				);
 		const existing = await this.findByRequestId(input.requestId);
 		if (existing) {
 			if (changes === 1) return { result: "created", row: existing };
@@ -140,10 +188,48 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 				? { result: "exists", row: existing }
 				: { result: "conflict", row: existing };
 		}
-		return {
-			result: "lost",
-			row: await this.findOpenForAccount(input.accountId),
-		};
+		const open = await this.findOpenForAccount(input.accountId);
+		if (input.automatic && !open) return { result: "guarded", row: null };
+		return { result: "lost", row: open };
+	}
+
+	/**
+	 * Record that a usage poll fetched at `observedAt` showed the weekly
+	 * window below its limit. Marks each request on the account or its
+	 * ChatGPT account whose latest attempt came before that fetch, once.
+	 */
+	async markCapacitySeen(input: {
+		accountId: string;
+		chatgptAccountHash: string | null;
+		observedAt: number;
+	}): Promise<number> {
+		return this.runWithChanges(
+			`UPDATE codex_reset_redemptions SET capacity_seen_at = ?
+			 WHERE capacity_seen_at IS NULL AND attempted_at < ?
+			   AND ${SAME_LOGIN_SQL}`,
+			[
+				input.observedAt,
+				input.observedAt,
+				input.accountId,
+				input.chatgptAccountHash,
+				input.chatgptAccountHash,
+			],
+		);
+	}
+
+	/** Each account's most recent automatic request. */
+	async listLatestAutomatic(): Promise<CodexResetRedemptionRow[]> {
+		const rows = await this.queryMain<Raw>(
+			`SELECT * FROM codex_reset_redemptions AS r
+			 WHERE r.origin = 'auto'
+			   AND r.request_id = (
+			     SELECT latest.request_id FROM codex_reset_redemptions AS latest
+			     WHERE latest.account_id = r.account_id AND latest.origin = 'auto'
+			     ORDER BY latest.requested_at DESC, latest.request_id DESC
+			     LIMIT 1
+			   )`,
+		);
+		return rows.map(toRow);
 	}
 
 	/**

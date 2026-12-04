@@ -491,6 +491,63 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 			startPolling.mockRestore();
 		}
 	});
+
+	it("lets the Codex follow-up ask whether this poll registration is still current (#1114)", async () => {
+		const account = makeAccount({ created_at: 100 });
+		let snapshotCallback: ((payload: unknown) => void) | undefined;
+		let stored: typeof account | null = account;
+		const checks: Array<() => Promise<boolean>> = [];
+		const startPolling = spyOn(usageCache, "startPolling").mockImplementation(
+			(...args) => {
+				snapshotCallback = args[7] as typeof snapshotCallback;
+			},
+		);
+		const lifecycle = new UsagePollingLifecycle<number>({
+			schedule: () => 1,
+			cancel: () => {},
+		});
+		const settle = async () => {
+			for (let i = 0; i < 20; i++) await Promise.resolve();
+		};
+		try {
+			startUsagePollingWithRefresh(
+				account,
+				{
+					dbOps: {
+						getAccount: async () => stored,
+						recordUsageSnapshot: async () => {},
+					},
+				} as never,
+				{ evaluateUsageSnapshot: async () => {} } as never,
+				{ observeSnapshot: async () => {} } as never,
+				lifecycle,
+				0,
+				90_000,
+				{
+					observeSnapshot: async (_payload, isCurrent) => {
+						if (isCurrent) checks.push(isCurrent);
+					},
+				},
+			);
+			await settle();
+			snapshotCallback?.({
+				accountId: account.id,
+				provider: "codex",
+				data: {},
+				windows: [],
+				fetchStartedAt: 5,
+			});
+			await settle();
+			expect(checks).toHaveLength(1);
+			expect(await checks[0]?.()).toBe(true);
+
+			// The account was removed: the follow-up must not act for it.
+			stored = null;
+			expect(await checks[0]?.()).toBe(false);
+		} finally {
+			startPolling.mockRestore();
+		}
+	});
 });
 
 describe("refreshPollingAccessToken (R25: rotation no longer defeats the pause)", () => {

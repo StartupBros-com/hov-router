@@ -13,6 +13,13 @@ export { AlertService, memberNoticeStartupWarning } from "./services/alerts";
 export { classifyAuthPath } from "./services/auth-paths";
 // Export services
 export { AuthService } from "./services/auth-service";
+export { createCodexPollFollowUp } from "./handlers/redeem-reset";
+export {
+	type AutoRedeemOutcome,
+	CodexAutoRedeemService,
+	CodexPollFollowUp,
+	type CodexPollSnapshot,
+} from "./services/codex-auto-redeem";
 export {
 	assessBankedResets,
 	type BankedResetsAssessment,
