@@ -662,6 +662,21 @@ OpenAI grants ChatGPT accounts banked rate-limit resets that can be redeemed lat
 }
 ```
 
+`bankedResets` also carries `lastAutomaticUse`: the account's latest request that [automatic use](#post-apiaccountsaccountidcodex-auto-redeem) opened, or `null` if it never opened one. A request a person opened never appears here.
+
+```json
+{
+  "requestId": "3f2b8c1e-7a4d-4b9e-9c21-5d6e7f8a9b0c",
+  "state": "done",
+  "outcome": "reset",
+  "requestedAt": 1793660000000,
+  "completedAt": 1793660001200,
+  "attempts": 1
+}
+```
+
+`state` is `pending`, `unknown` or `retryable` while the request is open, and `done`, `refused` or `abandoned` once closed. `attempts` counts sends so far; the switch stops resending after 3.
+
 - `availableCount` is OpenAI's count of banked resets, not the length of the credit list.
 - `applicableCount` is OpenAI's `applicable_available_count`, passed through as reported, and `appliesNow` is true when it is above zero. Neither gates a redemption, and the dashboard shows neither: the Codex CLI never reads the field, and the router, like it, sends a redemption whenever a fresh count shows a reset held. On 2026-11-10 one account at its weekly limit read `applicableCount` 0, and a redemption still reset its windows.
 - `soonestExpiresAt` is the earliest expiry among available resets, in epoch milliseconds. `doesNotExpire` is true when resets are held and none of them has an expiry.
@@ -686,9 +701,67 @@ Fleet summary of banked Codex resets. Requires the same authentication as the ot
 
 `totalAvailable` counts each ChatGPT account once, from its freshest observation, so two router accounts signed in to one ChatGPT account are not double counted. `soonestExpiresAt` is the earliest expiry across tracked accounts. `appliesNow` lists every account whose `applicableCount` is above zero; the dashboard does not show it. `anyStale` is true when any tracked account is stale, so the total may include old values. Neither route returns the ChatGPT account id or anything derived from it.
 
+#### POST /api/accounts/:accountId/codex-auto-redeem
+
+Turn automatic use of banked resets on or off for a Codex subscription account. **A spent reset cannot be given back.** The default is off. Requires the same authentication as the other `/api` routes. Codex subscription accounts only: other providers and Codex accounts on a custom endpoint get `400`, unknown accounts `404`. The request must be sent as `Content-Type: application/json`; anything else gets `415`.
+
+**Request Body:**
+```json
+{ "enabled": 1 }
+```
+`enabled` must be `0` or `1`.
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "Automatic use of banked resets turned on for account 'name'",
+  "codexAutoRedeemEnabled": true
+}
+```
+
+`GET /api/accounts` returns `codexAutoRedeemEnabled` (boolean) on each Codex account, and `bankedResets.lastAutomaticUse` (see [Banked resets](#banked-resets-codex)).
+
+**When it uses a reset.** After each Codex usage poll (about every 90 seconds) the router checks the account. While the switch is on and the weekly window (`seven_day`) reads 100% or more, it sends one redemption through the same path as [`redeem-reset`](#post-apiaccountsaccountidredeem-reset). A full 5-hour window alone never triggers it. The "Use purchased credits" (credit drain) switch does not block it.
+
+**When it does not.** Nothing is sent when:
+
+- the weekly window resets on its own within one hour, or its reset time is unknown;
+- the account is paused, for any reason;
+- the account is not a Codex subscription account;
+- the counts are stale, or no banked reset is held. These are the same `counts_stale` and `none_held` checks as `redeem-reset`. Nothing is recorded; the router writes one debug log line;
+- a request a person opened is still open on the account;
+- another poll is already handling the same ChatGPT login.
+
+It also holds back under the per-login wait and the resend limit below.
+
+**One at a time per ChatGPT login.** Router accounts signed in to the same ChatGPT account share one guard. After any redemption on that login, manual or automatic, no automatic request opens until a usage poll fetched after that request shows the weekly window below 100%. OpenAI has kept reporting 100% for a while after a real reset, so a full reading alone is never taken as proof that the last reset failed. The full reading that triggers a request must itself have been fetched after the latest request on that login and after the room reading that released it, so a poll that went out before a reset the router sent and finished late cannot spend another one. The guard sees only redemptions made through the router: a reset used in the Codex CLI leaves no record, so a poll fetched before it can still read the window full afterwards. Only a reading of the same login counts as room: a room reading from a router account that has since signed in to another ChatGPT login does not release a request made on the old one. That account is then judged by its new login, and while its token names no login, every earlier request of its own holds it.
+
+**Resends.** An automatic request that has no answer yet (`pending`, `unknown` or `retryable`) is resent with the same request id on later full polls, 3 attempts in all, the first send included. A resend follows the same guard: the full poll must have been fetched after the request's last attempt, and after every other request on the login and the room reading that released it. After the third, the request stays open and automatic use on that account waits until a person resends it from the Use reset dialog (or sends `redeem-reset` with the open request id). A request a person opened is never touched by the switch.
+
+Only a full poll resends. If the next poll reads room, or the switch is off, an open automatic request waits unsent until the weekly window fills again or a person resends it. A poll that reads room is no proof the request was never applied, so the router does not resend it then. If OpenAI had in fact applied it, the later resend spends nothing (the request id is the same), and the switch then waits for room again, so that later full window gets no automatic reset. Resending an open request from Use reset settles it sooner. While an automatic request is unanswered, the dashboard keeps Use reset available on that account, even with no resets held or a stale count, and the dialog sends that same request again rather than a new one.
+
+Turning the switch off stops new automatic requests. It never undoes a request already sent.
+
+**Errors** carry `{ "error": "..." }`:
+
+| Status | Meaning |
+|---|---|
+| `400` | `enabled` is missing or not `0` or `1`, the body is not JSON, or the account is not a Codex subscription account |
+| `404` | Unknown account |
+| `415` | The body was not sent as `application/json` |
+
+**Example:**
+```bash
+curl -X POST http://localhost:8080/api/accounts/uuid-here/codex-auto-redeem \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: $API_KEY" \
+  -d '{"enabled": 1}'
+```
+
 #### POST /api/accounts/:accountId/redeem-reset
 
-Spend one banked reset on a Codex subscription account. **A spent reset cannot be given back.** The router never redeems on its own; only this request does, and the dashboard sends it only after the operator confirms. A paused account may redeem. Requires the same authentication as the other `/api` routes.
+Spend one banked reset on a Codex subscription account. **A spent reset cannot be given back.** The router redeems on its own only for an account whose [`codex-auto-redeem`](#post-apiaccountsaccountidcodex-auto-redeem) switch is on; otherwise only this request does, and the dashboard sends it only after the operator confirms. A paused account may redeem. Requires the same authentication as the other `/api` routes.
 
 The request must be sent as `Content-Type: application/json`; anything else gets `415`. A cross-site page can send that content type only after a CORS preflight, which this server never answers.
 

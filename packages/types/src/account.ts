@@ -325,6 +325,7 @@ export interface AccountRow {
 	auto_pause_on_overage_enabled?: boolean | number | null;
 	peak_hours_pause_enabled?: boolean | number | null;
 	codex_credit_drain_enabled?: boolean | number | null;
+	codex_auto_redeem_enabled?: boolean | number | null;
 	public_value_enabled?: boolean | number | null;
 	public_value_label?: string | null;
 	public_value_id?: string | null;
@@ -374,6 +375,11 @@ export interface Account {
 	 * Account fixtures need no edit. toAccount always sets it.
 	 */
 	codex_credit_drain_enabled?: boolean;
+	/**
+	 * Codex only (#1114): use one banked reset by itself once the weekly
+	 * window is full. Optional like the drain flag: absent = off.
+	 */
+	codex_auto_redeem_enabled?: boolean;
 	/**
 	 * Public subscription value feed (#536). Optional like the drain flag so
 	 * existing fixtures need no edit: absent = not published. toAccount always
@@ -459,6 +465,23 @@ export interface BankedResets {
 	appliesNow: boolean;
 	stale: boolean;
 	observedAt: number | null;
+	/**
+	 * The latest request the account's automatic-use switch made (#1114), or
+	 * null when it never made one. The account list always sets it.
+	 */
+	lastAutomaticUse?: BankedResetsAutomaticUse | null;
+}
+
+/** One request made by an account's automatic-use switch (#1114). */
+export interface BankedResetsAutomaticUse {
+	requestId: string;
+	/** `pending`, `unknown` and `retryable` mean the request is still open. */
+	state: CodexResetRedemptionState;
+	outcome: RedeemResetOutcome;
+	requestedAt: number;
+	completedAt: number | null;
+	/** Sends so far; the switch stops resending after three. */
+	attempts: number;
 }
 
 export interface BankedResetsAppliesNowEntry {
@@ -609,6 +632,8 @@ export interface AccountResponse {
 	/** Claude logins only: the hold from a billed response, while the switch is on. */
 	extraUsageBilledHold?: AccountExtraUsageBilledHold | null;
 	codexCreditDrainEnabled?: boolean;
+	/** Codex only: use one banked reset by itself once the weekly window is full (#1114). */
+	codexAutoRedeemEnabled?: boolean;
 	/** Published on the public subscription value feed (#536). */
 	publicValueEnabled?: boolean;
 	/** Public label; kept while unpublished so a re-publish reuses it. */
@@ -773,6 +798,7 @@ export function toAccount(row: AccountRow): Account {
 		auto_pause_on_overage_enabled: !!row.auto_pause_on_overage_enabled,
 		peak_hours_pause_enabled: !!row.peak_hours_pause_enabled,
 		codex_credit_drain_enabled: !!row.codex_credit_drain_enabled,
+		codex_auto_redeem_enabled: !!row.codex_auto_redeem_enabled,
 		public_value_enabled: !!row.public_value_enabled,
 		public_value_label: row.public_value_label ?? null,
 		public_value_id: row.public_value_id ?? null,
@@ -850,6 +876,7 @@ export function toAccountResponse(account: Account): AccountResponse {
 		autoPauseOnOverageEnabled: account.auto_pause_on_overage_enabled,
 		peakHoursPauseEnabled: account.peak_hours_pause_enabled,
 		codexCreditDrainEnabled: !!account.codex_credit_drain_enabled,
+		codexAutoRedeemEnabled: !!account.codex_auto_redeem_enabled,
 		publicValueEnabled: !!account.public_value_enabled,
 		publicValueLabel: account.public_value_label ?? null,
 		publicValuePlan: account.public_value_plan ?? null,

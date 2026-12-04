@@ -13,6 +13,7 @@ import type {
 	BankedResetsSummary,
 } from "@hov-router/types";
 import { assessBankedResets } from "../services/codex-reset-credits";
+import { toRedeemResetResponse } from "../services/codex-reset-redemption";
 
 export interface BankedResetsAccount {
 	id: string;
@@ -89,7 +90,35 @@ export async function loadBankedResets(
 	now: number,
 ): Promise<Map<string, BankedResets>> {
 	const assessed = await assessCodexAccounts(dbOps, accounts, now);
-	return new Map(assessed.map((entry) => [entry.account.id, entry.resets]));
+	if (assessed.length === 0) return new Map();
+	const latestAutomatic = new Map(
+		(
+			await dbOps.getCodexResetRedemptionsRepository().listLatestAutomatic()
+		).map((row) => [row.accountId, row]),
+	);
+	return new Map(
+		assessed.map((entry) => {
+			const row = latestAutomatic.get(entry.account.id);
+			const answer = row ? toRedeemResetResponse(row) : null;
+			return [
+				entry.account.id,
+				{
+					...entry.resets,
+					lastAutomaticUse:
+						row && answer
+							? {
+									requestId: row.requestId,
+									state: row.state,
+									outcome: answer.outcome,
+									requestedAt: row.requestedAt,
+									completedAt: row.completedAt,
+									attempts: row.attempts,
+								}
+							: null,
+				},
+			];
+		}),
+	);
 }
 
 function summarizeBankedResets(

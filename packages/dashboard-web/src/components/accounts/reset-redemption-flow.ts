@@ -2,6 +2,7 @@ import type {
 	AnthropicUsageData,
 	BankedResets,
 	CodexResetRedemptionState,
+	RedeemResetOutcome,
 	RedeemResetResponse,
 	RedeemResetSpend,
 } from "@hov-router/types";
@@ -74,8 +75,9 @@ const SPEND_SENTENCE: Record<RedeemResetSpend, string> = {
 		"Not confirmed yet whether a banked reset was used. Refresh usage to see the current count.",
 };
 
-function outcomeSentence(response: RedeemResetResponse): string {
-	switch (response.outcome) {
+/** What the Use reset dialog says each outcome means; the status line reuses it. */
+export function outcomeSentence(outcome: RedeemResetOutcome): string {
+	switch (outcome) {
 		case "reset":
 			return "OpenAI reset this account's usage windows.";
 		case "already_redeemed":
@@ -98,7 +100,7 @@ function outcomeSentence(response: RedeemResetResponse): string {
 }
 
 function describeResult(response: RedeemResetResponse): RedeemAnswerView {
-	const lines = [outcomeSentence(response)];
+	const lines = [outcomeSentence(response.outcome)];
 	if (response.spend !== null) lines.push(SPEND_SENTENCE[response.spend]);
 	const { availableBefore, availableAfter } = response;
 	return {
@@ -185,11 +187,25 @@ export interface ResetActionAvailability {
 }
 
 /**
+ * The id of the automatic-use switch's request when OpenAI has not answered
+ * it yet (#1114), else null. Use reset opens on this id, so a person's send
+ * finishes that request instead of starting another.
+ */
+export function openAutomaticRequestId(resets: BankedResets): string | null {
+	const last = resets.lastAutomaticUse;
+	return last && OPEN_STATES.has(last.state) ? last.requestId : null;
+}
+
+/**
  * Whether the account card offers Use reset (R8). It is shown whenever the
  * account holds a reset, and enabled on any fresh count, which is when the
  * router would send it. OpenAI's applicable count does not gate it: the
  * Codex CLI offers Redeem reset on the held count alone, and OpenAI decides
  * what a consume resets (#772).
+ *
+ * This is the offer of a held reset, as the overview's lever and forecast
+ * use it. The account card also offers Use reset on an unanswered automatic
+ * request (`cardResetAction`).
  */
 export function resetActionAvailability(
 	resets: BankedResets,
@@ -208,6 +224,19 @@ export function resetActionAvailability(
 		};
 	}
 	return { shown: true, enabled: true, note: null };
+}
+
+/**
+ * The account card's Use reset. On top of a held reset, it stays shown and
+ * enabled at any count while an automatic request is unanswered (#1114):
+ * the dialog then sends that same request again, which checks no count and
+ * cannot use a second reset.
+ */
+export function cardResetAction(resets: BankedResets): ResetActionAvailability {
+	if (openAutomaticRequestId(resets) !== null) {
+		return { shown: true, enabled: true, note: null };
+	}
+	return resetActionAvailability(resets);
 }
 
 export interface ResetWindow {

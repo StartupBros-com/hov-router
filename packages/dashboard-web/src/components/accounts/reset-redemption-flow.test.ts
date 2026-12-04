@@ -9,8 +9,10 @@ import type {
 import type { RedeemResetAnswer } from "../../lib/redeem-reset";
 import {
 	accountResetWindows,
+	cardResetAction,
 	describeRedeemAnswer,
 	formatWindowReset,
+	openAutomaticRequestId,
 	openResetFlow,
 	receiveAnswer,
 	resetActionAvailability,
@@ -354,6 +356,65 @@ describe("resetActionAvailability (R8)", () => {
 				note: "Use reset needs a fresh count.",
 			});
 		}
+	});
+
+	const automaticUse = (
+		state: NonNullable<BankedResets["lastAutomaticUse"]>["state"],
+		outcome: RedeemResetOutcome,
+	): BankedResets["lastAutomaticUse"] => ({
+		requestId: OPEN_ID,
+		state,
+		outcome,
+		requestedAt: NOW - 60_000,
+		completedAt: null,
+		attempts: 1,
+	});
+
+	it("on the account card, is shown and enabled at any count while an automatic request is unanswered, so a person can finish it (#1114)", () => {
+		for (const [state, outcome] of [
+			["pending", "unclear"],
+			["unknown", "unclear"],
+			["retryable", "retry"],
+		] as const) {
+			const lastAutomaticUse = automaticUse(state, outcome);
+			for (const resets of [
+				{ ...held, lastAutomaticUse },
+				{ ...held, availableCount: 0, lastAutomaticUse },
+				{ ...held, availableCount: null, lastAutomaticUse },
+				{ ...held, stale: true, lastAutomaticUse },
+			]) {
+				expect(cardResetAction(resets)).toEqual({
+					shown: true,
+					enabled: true,
+					note: null,
+				});
+				expect(openAutomaticRequestId(resets)).toBe(OPEN_ID);
+				// The offer of a held reset (overview lever, forecast) stays on the count.
+				expect(resetActionAvailability(resets)).toEqual(
+					resetActionAvailability({ ...resets, lastAutomaticUse: null }),
+				);
+			}
+		}
+	});
+
+	it("goes back to the count alone once the automatic request is answered", () => {
+		for (const [state, outcome] of [
+			["done", "reset"],
+			["refused", "refused"],
+			["abandoned", "abandoned"],
+		] as const) {
+			const resets = {
+				...held,
+				availableCount: 0,
+				lastAutomaticUse: automaticUse(state, outcome),
+			};
+			expect(cardResetAction(resets).shown).toBe(false);
+			expect(openAutomaticRequestId(resets)).toBeNull();
+		}
+		expect(openAutomaticRequestId(held)).toBeNull();
+		expect(openAutomaticRequestId({ ...held, lastAutomaticUse: null })).toBe(
+			null,
+		);
 	});
 
 	it("is not shown when no reset is held or the count is unknown", () => {

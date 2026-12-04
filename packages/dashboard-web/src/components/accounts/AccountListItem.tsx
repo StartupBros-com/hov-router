@@ -60,6 +60,7 @@ import {
 	formatRateLimitStatus,
 	formatUsagePercent,
 } from "./rate-limit-helpers";
+import { openAutomaticRequestId } from "./reset-redemption-flow";
 import { STATUS_PILL_TONE } from "./status-tones";
 
 export { BankedResetsStatus } from "./BankedResetsStatus";
@@ -185,6 +186,7 @@ interface AccountListItemProps {
 	onBillingTypeToggle: (account: Account) => void;
 	onAutoPauseOnOverageToggle?: (account: Account) => void;
 	onCodexCreditDrainToggle?: (account: Account) => void;
+	onCodexAutoRedeemToggle?: (account: Account) => void;
 	onPublicValueToggle?: (account: Account) => void;
 	onPublicValueEditLabel?: (account: Account) => void;
 	onPeakHoursPauseToggle?: (account: Account) => void;
@@ -230,6 +232,38 @@ export function CodexCreditDrainControl({
 					on credits
 				</span>
 			)}
+		</div>
+	);
+}
+
+/**
+ * Per-account switch that lets the router spend one banked reset by itself
+ * once the weekly window is full (#1114). Hook-free so tests can call it
+ * directly. The caller asks for confirmation before it goes on.
+ */
+export function CodexAutoRedeemControl({
+	account,
+	onToggle,
+}: {
+	account: Account;
+	onToggle: (account: Account) => void;
+}) {
+	return (
+		<div className={SETTING_CLASS}>
+			<span className="text-sm font-medium">
+				Use banked resets automatically
+			</span>
+			<Switch
+				className={SETTING_SWITCH_CLASS}
+				checked={account.codexAutoRedeemEnabled ?? false}
+				aria-label={`Use banked resets automatically for ${account.name}`}
+				onCheckedChange={() => onToggle(account)}
+				title={`Lets ${PRODUCT_NAME} spend one banked reset when this account's weekly limit is full and its own reset is more than an hour away.`}
+			/>
+			<p className="basis-full text-xs text-muted-foreground">
+				Spends one banked reset when the weekly limit is full. A spent reset
+				cannot be given back.
+			</p>
 		</div>
 	);
 }
@@ -338,6 +372,7 @@ export function AccountListItem({
 	onBillingTypeToggle,
 	onAutoPauseOnOverageToggle,
 	onCodexCreditDrainToggle,
+	onCodexAutoRedeemToggle,
 	onPublicValueToggle,
 	onPublicValueEditLabel,
 	onPeakHoursPauseToggle,
@@ -369,7 +404,9 @@ export function AccountListItem({
 		account.provider === "codex" &&
 		account.bankedResets?.tracked &&
 		account.bankedResets.availableCount === 0 &&
-		!account.bankedResets.stale;
+		!account.bankedResets.stale &&
+		// An unanswered automatic request waits on a person (#1114).
+		openAutomaticRequestId(account.bankedResets) === null;
 	const presenter = new AccountPresenter(account, now);
 	const status = presenter.status;
 	const extraUsage = extraUsageStatus(account, now);
@@ -513,6 +550,12 @@ export function AccountListItem({
 		account.provider === "anthropic" && Boolean(onAutoPauseOnOverageToggle);
 	const showCreditDrain =
 		account.provider === "codex" && Boolean(onCodexCreditDrainToggle);
+	// The server takes the switch on Codex accounts without a custom endpoint,
+	// the same accounts whose banked resets are tracked.
+	const showAutoRedeem =
+		account.provider === "codex" &&
+		account.bankedResets?.tracked === true &&
+		Boolean(onCodexAutoRedeemToggle);
 	const showPeakHoursPause =
 		account.provider === "zai" && Boolean(onPeakHoursPauseToggle);
 	const hasSettings =
@@ -520,6 +563,7 @@ export function AccountListItem({
 		showPlanBilling ||
 		showAutoPause ||
 		showCreditDrain ||
+		showAutoRedeem ||
 		Boolean(onPublicValueToggle) ||
 		showPeakHoursPause ||
 		extraUsage !== null;
@@ -831,6 +875,7 @@ export function AccountListItem({
 							<BankedResetsStatus
 								compact
 								resets={account.bankedResets}
+								autoRedeemEnabled={account.codexAutoRedeemEnabled ?? false}
 								accountName={account.name}
 								onUseReset={onUseReset ? () => onUseReset(account) : undefined}
 							/>
@@ -955,6 +1000,7 @@ export function AccountListItem({
 							{account.provider === "codex" && account.bankedResets && (
 								<BankedResetsStatus
 									resets={account.bankedResets}
+									autoRedeemEnabled={account.codexAutoRedeemEnabled ?? false}
 									accountName={account.name}
 									onUseReset={
 										onUseReset ? () => onUseReset(account) : undefined
@@ -1248,6 +1294,12 @@ export function AccountListItem({
 										<CodexCreditDrainControl
 											account={account}
 											onToggle={onCodexCreditDrainToggle}
+										/>
+									)}
+									{showAutoRedeem && onCodexAutoRedeemToggle && (
+										<CodexAutoRedeemControl
+											account={account}
+											onToggle={onCodexAutoRedeemToggle}
 										/>
 									)}
 									{onPublicValueToggle && (

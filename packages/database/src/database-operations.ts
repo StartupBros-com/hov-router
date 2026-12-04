@@ -1764,6 +1764,13 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.setCodexCreditDrainEnabled(accountId, enabled);
 	}
 
+	async setCodexAutoRedeemEnabled(
+		accountId: string,
+		enabled: boolean,
+	): Promise<void> {
+		await this.accounts.setCodexAutoRedeemEnabled(accountId, enabled);
+	}
+
 	async listPublishedPublicValue(
 		limit: number,
 	): Promise<PublishedPublicValueRow[]> {

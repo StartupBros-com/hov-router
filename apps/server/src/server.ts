@@ -45,8 +45,10 @@ import {
 	AlertService,
 	APIRouter,
 	apiNotFoundResponse,
+	type CodexPollFollowUp,
 	CodexResetCreditObserver,
 	classifyAuthPath,
+	createCodexPollFollowUp,
 	createForwardedHostReader,
 	createServerDeviceSetupCoordinator,
 	createTailscaleDashboardVerifier,
@@ -1086,7 +1088,7 @@ export function startUsagePollingWithRefresh(
 	lifecycle: UsagePollingLifecycle<NodeJS.Timeout>,
 	startupDelayMs: number = 0,
 	intervalMs: number = 90000,
-	codexResetCredits?: Pick<CodexResetCreditObserver, "observeSnapshot">,
+	codexPollFollowUp?: Pick<CodexPollFollowUp, "observeSnapshot">,
 ): Promise<void> {
 	const logger = new Logger("UsagePolling");
 	const MAX_RETRY_ATTEMPTS = 10;
@@ -1221,13 +1223,16 @@ export function startUsagePollingWithRefresh(
 						}
 						if (!(await isCurrent())) return;
 
-						if (codexResetCredits && payload.provider === "codex") {
-							// Not awaited: a credit list read must not delay alerts.
-							void codexResetCredits.observeSnapshot(payload).catch((err) => {
-								logger.warn(
-									`Reset credit tracking failed for account ${accountId}: ${err}`,
-								);
-							});
+						if (codexPollFollowUp && payload.provider === "codex") {
+							// Not awaited: a credit list read or a banked reset request
+							// must not delay alerts.
+							void codexPollFollowUp
+								.observeSnapshot(payload, isCurrent)
+								.catch((err) => {
+									logger.warn(
+										`Reset credit tracking failed for account ${accountId}: ${err}`,
+									);
+								});
 						}
 
 						try {
@@ -2307,6 +2312,9 @@ export default async function startServer(options?: {
 				: null;
 		},
 	);
+	// After each Codex poll: reset tracking, then automatic use of a banked
+	// reset on accounts whose switch is on (#1114).
+	const codexPollFollowUp = createCodexPollFollowUp(dbOps, codexResetCredits);
 
 	// This concrete owner is captured by account-removal callbacks below. Do not
 	// read the module-level variable from those callbacks: a later server start
@@ -2368,7 +2376,7 @@ export default async function startServer(options?: {
 			pollingLifecycle,
 			0,
 			config.getUsagePollIntervalMs(),
-			codexResetCredits,
+			codexPollFollowUp,
 		);
 		return true;
 	});
@@ -2989,7 +2997,7 @@ Available endpoints:
 					pollingLifecycle,
 					startupDelayMs,
 					config.getUsagePollIntervalMs(),
-					codexResetCredits,
+					codexPollFollowUp,
 				);
 				log.info(
 					`Started usage polling for ${account.provider} account ${account.name}${startupDelayMs > 0 ? ` (delayed ${startupDelayMs / 1000}s)` : ""}`,

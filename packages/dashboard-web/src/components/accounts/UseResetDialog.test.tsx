@@ -133,6 +133,87 @@ describe("UseResetDialog return focus", () => {
 	}
 });
 
+const OPEN_AUTO_ID = "9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d";
+const unanswered: BankedResets = {
+	...resets,
+	availableCount: 0,
+	lastAutomaticUse: {
+		requestId: OPEN_AUTO_ID,
+		state: "unknown",
+		outcome: "unclear",
+		requestedAt: NOW - 60_000,
+		completedAt: null,
+		attempts: 3,
+	},
+};
+
+describe("Use reset on an unanswered automatic request (#1114)", () => {
+	/** The flow UseResetDialog starts with, read through its first useState. */
+	function seededFlow(bankedResets: BankedResets): ResetFlowState {
+		const React = require("react");
+		const internals =
+			React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+		const previous = internals.H;
+		const seeded: unknown[] = [];
+		internals.H = {
+			useState: (init: unknown) => {
+				const value = typeof init === "function" ? init() : init;
+				seeded.push(value);
+				return [value, () => {}];
+			},
+			useRef: () => ({ current: false }),
+		};
+		try {
+			UseResetDialog({
+				account: { id: "acc-1", name: "codex-pro-1", bankedResets } as Account,
+				redeem: async () => ({ kind: "no_answer" }),
+				onClose: () => {},
+			});
+		} finally {
+			internals.H = previous;
+		}
+		return seeded[0] as ResetFlowState;
+	}
+
+	it("opens on that request's id, so the first send finishes it", () => {
+		expect(seededFlow(unanswered)).toEqual({
+			requestId: OPEN_AUTO_ID,
+			phase: "confirm",
+			answer: null,
+		});
+		expect(seededFlow(resets).requestId).not.toBe(OPEN_AUTO_ID);
+		expect(
+			seededFlow({
+				...unanswered,
+				lastAutomaticUse: {
+					...(unanswered.lastAutomaticUse as NonNullable<
+						BankedResets["lastAutomaticUse"]
+					>),
+					state: "done",
+					outcome: "reset",
+				},
+			}).requestId,
+		).not.toBe(OPEN_AUTO_ID);
+	});
+
+	it("says it sends the same request again and cannot use a second reset", () => {
+		const html = render(
+			{ requestId: OPEN_AUTO_ID, phase: "confirm", answer: null },
+			{ resets: unanswered },
+		);
+		const visible = text(html);
+		expect(visible).toContain(
+			"This sends the automatic request OpenAI has not answered again. It reuses that request's id, so it cannot use a second reset.",
+		);
+		expect(visible).not.toContain("It spends");
+		const confirm = buttons(html).find(
+			(button) => button.label === "Send it again",
+		);
+		expect(confirm?.tag).toBeDefined();
+		expect(confirm?.tag).not.toMatch(/\sdisabled=""/);
+	});
+});
+
 describe("UseResetPanel confirmation (R9, KTD12)", () => {
 	it("states each effect and the cost before anything is sent", () => {
 		const visible = text(render(flow("confirm")));

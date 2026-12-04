@@ -31,6 +31,7 @@ interface AccountListProps {
 	onBillingTypeToggle: (account: Account) => void;
 	onAutoPauseOnOverageToggle?: (account: Account) => void;
 	onCodexCreditDrainToggle?: (account: Account) => void;
+	onCodexAutoRedeemToggle?: (account: Account) => void;
 	onPublicValueToggle?: (account: Account) => void;
 	onPublicValueEditLabel?: (account: Account) => void;
 	onPeakHoursPauseToggle?: (account: Account) => void;

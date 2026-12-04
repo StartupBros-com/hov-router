@@ -16,6 +16,7 @@ import {
 	accountResetWindows,
 	describeRedeemAnswer,
 	formatWindowReset,
+	openAutomaticRequestId,
 	openResetFlow,
 	type ResetFlowState,
 	type ResetWindow,
@@ -39,10 +40,13 @@ function ConfirmBody({
 	resets,
 	windows,
 	now,
+	resend,
 }: {
 	resets: BankedResets;
 	windows: ResetWindow[];
 	now: number;
+	/** The flow holds the automatic switch's unanswered request (#1114). */
+	resend: boolean;
 }) {
 	const weekFromNow = `${formatBankedResetExpiry(now + SEVEN_DAYS_MS)} UTC`;
 	return (
@@ -57,7 +61,11 @@ function ConfirmBody({
 					</li>
 				</ul>
 			</div>
-			<p>{spendSentence(resets)}</p>
+			<p>
+				{resend
+					? "This sends the automatic request OpenAI has not answered again. It reuses that request's id, so it cannot use a second reset."
+					: spendSentence(resets)}
+			</p>
 			{windows.length > 0 ? (
 				<div>
 					<p>Without a reset, this account's windows reset:</p>
@@ -101,6 +109,7 @@ export function UseResetPanel({
 	onClose,
 }: UseResetPanelProps) {
 	const sending = flow.phase === "sending";
+	const resend = flow.requestId === openAutomaticRequestId(resets);
 	const view =
 		flow.phase === "answered" && flow.answer
 			? describeRedeemAnswer(flow.answer)
@@ -119,7 +128,14 @@ export function UseResetPanel({
 				</DialogDescription>
 			</DialogHeader>
 
-			{!view && <ConfirmBody resets={resets} windows={windows} now={now} />}
+			{!view && (
+				<ConfirmBody
+					resets={resets}
+					windows={windows}
+					now={now}
+					resend={resend}
+				/>
+			)}
 
 			{/* One live region for both phases, so the result is announced. */}
 			<div role="status" className="space-y-2 text-sm">
@@ -160,7 +176,11 @@ export function UseResetPanel({
 							No, go back
 						</Button>
 						<Button size="touch" disabled={sending} onClick={onConfirm}>
-							{sending ? "Sending..." : "Use 1 reset"}
+							{sending
+								? "Sending..."
+								: resend
+									? "Send it again"
+									: "Use 1 reset"}
 						</Button>
 					</>
 				)}
@@ -183,7 +203,13 @@ export function UseResetDialog({
 	redeem: (accountId: string, requestId: string) => Promise<RedeemResetAnswer>;
 	onClose: () => void;
 }) {
-	const [flow, setFlow] = useState<ResetFlowState>(() => openResetFlow());
+	// An unanswered automatic request is finished, never joined by a new one.
+	const [flow, setFlow] = useState<ResetFlowState>(() => {
+		const open = account.bankedResets
+			? openAutomaticRequestId(account.bankedResets)
+			: null;
+		return open ? openResetFlow(() => open) : openResetFlow();
+	});
 	// Controller-mounted dialogs have no Radix trigger to restore focus to.
 	const [returnFocusTo] = useState(() =>
 		typeof document !== "undefined" &&

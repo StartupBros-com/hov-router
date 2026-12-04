@@ -45,6 +45,7 @@ describe("AccountRepository requires_reauth", () => {
 				auto_pause_on_overage_enabled INTEGER DEFAULT 0,
 				peak_hours_pause_enabled INTEGER DEFAULT 0,
 				codex_credit_drain_enabled INTEGER NOT NULL DEFAULT 0,
+				codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
 				public_value_enabled INTEGER NOT NULL DEFAULT 0,
 				public_value_label TEXT,
 				public_value_id TEXT,
