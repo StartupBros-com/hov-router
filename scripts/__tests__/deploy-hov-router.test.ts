@@ -3849,7 +3849,8 @@ describe("deploy --no-prune", () => {
 				// Protect an old artifact outside the retention window as the real
 				// deploy does; the other old artifacts must still prune by default.
 				`DEST_BIN="$DEST/hov-router-v1.0.0-0"; GUARD_DIR="$GUARDS_ROOT/${"0".repeat(40)}"; RUNNER_DIR="$RUNNERS_ROOT/${"0".repeat(40)}"`,
-				// As the script initializes it; this fixture takes no backup.
+				// Wider windows than the script's own, so the fixture can tell the
+				// window from protection; this fixture takes no backup.
 				'KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5; KEEP_BACKUPS=3; PIN_BACKUP=""',
 				'sudo() { "$@"; }',
 				source.slice(
@@ -3923,13 +3924,24 @@ describe("pin backup retention across deploys (#1111)", () => {
 	// KEEP_BACKUPS ("script" takes the script's own value). A "backend" deploy
 	// skips the snapshot, as a backend-only handoff does. Only sudo, the build,
 	// systemd and health checks are left out.
+	//
+	// With `builds: "script"` the binary, guard and runner limits are the
+	// script's own. Each deploy then also installs its guard and runner
+	// directories, as step 2 does, and its pin names them. A "backend" deploy's
+	// pin names the guard, worker and runner the live pin already names, as the
+	// backend-only handoff keeps the running ingress.
 	function runDeploys(
 		root: string,
 		kinds: ("full" | "backend")[],
 		{
 			sudo = 'sudo() { "$@"; }',
 			keep = 3,
-		}: { sudo?: string; keep?: number | "script" } = {},
+			builds = 5,
+		}: {
+			sudo?: string;
+			keep?: number | "script";
+			builds?: 5 | "script";
+		} = {},
 	) {
 		const dest = join(root, "artifacts");
 		const handoff = join(root, "handoff");
@@ -3949,6 +3961,30 @@ describe("pin backup retention across deploys (#1111)", () => {
 				? source.match(/^KEEP_BACKUPS=\d+$/m)?.[0]
 				: `KEEP_BACKUPS=${keep}`;
 		if (!keepBackups) throw new Error("KEEP_BACKUPS not found in the script");
+		const buildLimits =
+			builds === "script"
+				? ["BINARIES", "GUARDS", "RUNNERS"].map(
+						(kind) => source.match(new RegExp(`^KEEP_${kind}=\\d+$`, "m"))?.[0],
+					)
+				: ["KEEP_BINARIES=5", "KEEP_GUARDS=5", "KEEP_RUNNERS=5"];
+		if (buildLimits.some((line) => !line))
+			throw new Error("a KEEP_* build limit is missing from the script");
+		const renderPin =
+			builds === "script"
+				? [
+						'mkdir "$GUARD_DIR" "$RUNNER_DIR"',
+						'for module in "${GUARD_MODULES[@]}"; do printf "fixture\\n" >"$GUARD_DIR/$module"; done',
+						'printf "fixture\\n" >"$RUNNER_DIR/run-hov-router.sh"; printf "fixture\\n" >"$RUNNER_DIR/hov-router-deployment-transaction.mjs"',
+						// Each deploy's artifacts are newer than the last one's.
+						'touch -d "@$((1700000000 + deploy))" "$DEST_BIN" "$GUARD_DIR" "$RUNNER_DIR"',
+						'if [[ "${KINDS[$deploy]}" == backend ]]; then',
+						'GUARD_SCRIPT="$(sed -n "s/^Environment=GUARD_SCRIPT=//p" "$PIN")"; WORKER_PATH="$(sed -n "s/^Environment=HOV_ROUTER_WORKER_PATH=//p" "$PIN")"; RUNNER_SCRIPT="$(sed -n "s/^ExecStart=//p" "$PIN")"',
+						'else GUARD_SCRIPT="$GUARD_DIR/hov-router-guard.mjs"; WORKER_PATH="$GUARD_DIR/hov-router-guard-worker.mjs"; RUNNER_SCRIPT="$RUNNER_DIR/run-hov-router.sh"; fi',
+						'PIN_RENDERED="$DEST/rendered-$SHORT"; printf "[Service]\\nEnvironment=HOV_ROUTER_BIN=%s\\nEnvironment=GUARD_SCRIPT=%s\\nEnvironment=HOV_ROUTER_WORKER_PATH=%s\\nExecStart=%s\\n" "$DEST_BIN" "$GUARD_SCRIPT" "$WORKER_PATH" "$RUNNER_SCRIPT" >"$PIN_RENDERED"',
+					]
+				: [
+						'PIN_RENDERED="$DEST/rendered-$SHORT"; printf "[Service]\\nEnvironment=HOV_ROUTER_BIN=%s\\n" "$DEST_BIN" >"$PIN_RENDERED"',
+					];
 		return bash(
 			[
 				"set -Eeuo pipefail",
@@ -3958,7 +3994,7 @@ describe("pin backup retention across deploys (#1111)", () => {
 				`DEST=${shellQuote(dest)}; PIN=${shellQuote(join(root, "pins", "50-pinned-build.conf"))}; HANDOFF_DIR=${shellQuote(handoff)}`,
 				`SOURCE_TRANSACTION=${shellQuote(join(repoRoot, "scripts", "hov-router-deployment-transaction.mjs"))}; SCHEMA_DIGEST=${"c".repeat(64)}`,
 				'GUARDS_ROOT="$DEST/guards"; RUNNERS_ROOT="$DEST/runners"',
-				"KEEP_BINARIES=5; KEEP_GUARDS=5; KEEP_RUNNERS=5",
+				buildLimits.join("; "),
 				keepBackups,
 				sudo,
 				`${between("GUARD_MODULES=(", "\n)")}\n)`,
@@ -3967,7 +4003,7 @@ describe("pin backup retention across deploys (#1111)", () => {
 				'SHORT="d$(printf %011d "$((deploy + 1))")"; HEAD_SHA="$(printf %040d "$((deploy + 1))")"',
 				'DEST_BIN="$DEST/hov-router-v1.0.0-$SHORT"; printf "binary %s\\n" "$SHORT" >"$DEST_BIN"',
 				'GUARD_DIR="$GUARDS_ROOT/$HEAD_SHA"; RUNNER_DIR="$RUNNERS_ROOT/$HEAD_SHA"',
-				'PIN_RENDERED="$DEST/rendered-$SHORT"; printf "[Service]\\nEnvironment=HOV_ROUTER_BIN=%s\\n" "$DEST_BIN" >"$PIN_RENDERED"',
+				...renderPin,
 				between('PIN_BACKUP="${PIN}.bak-', "\n\n# Render from the exact backup"),
 				'if [[ "${KINDS[$deploy]}" == full ]]; then',
 				between(snapshotBranch, 'PIN_STAGED="${PIN}.new-').slice(
@@ -4158,6 +4194,34 @@ describe("pin backup retention across deploys (#1111)", () => {
 		expect(readFileSync(join(pins, backups[0]), "utf8")).toContain(
 			"hov-router-v1.0.0-d00000000002",
 		);
+	}, 60000);
+
+	test("the script keeps only the running build and the build its rollback restores", () => {
+		const root = tempDir();
+		pinDir(root);
+		// Two backend-only handoffs after each full restart keep that restart's
+		// guard and runner running while the backend moves on.
+		const result = runDeploys(
+			root,
+			["full", "backend", "backend", "full", "backend", "backend"],
+			{ keep: "script", builds: "script" },
+		);
+		expectCommandOk(result);
+		const artifacts = join(root, "artifacts");
+		const sha = (deploy: number) => String(deploy).padStart(40, "0");
+		// The live pin names build 6; the backup, which rollback restores, build 5.
+		expect(
+			readdirSync(artifacts)
+				.filter((name) => name.startsWith("hov-router-v"))
+				.sort(),
+		).toEqual(["hov-router-v1.0.0-d00000000005", "hov-router-v1.0.0-d00000000006"]);
+		// Both pins name build 4's guard and runner, still running after two
+		// handoffs. Build 6 installed its own pair, as every deploy does.
+		for (const kind of ["guards", "runners"])
+			expect(readdirSync(join(artifacts, kind)).sort()).toEqual([
+				sha(4),
+				sha(6),
+			]);
 	}, 60000);
 
 	test("pruning never removes the backup this deploy's armed rollback restores", () => {
