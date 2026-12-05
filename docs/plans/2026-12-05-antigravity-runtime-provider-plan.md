@@ -89,6 +89,48 @@ Existing HTTP providers keep their current execution interface and defaults. Com
 
 An agent task needs a stable task ID and input fingerprint, authenticated caller/runtime/workspace binding, selected model, native session association, task content, and cancellation. Normalized events distinguish assistant output, execution progress, permission requests, usage observations, and terminal outcomes. Never emit forged Anthropic thinking/signature blocks or rebrand already-executed actions as client tool requests.
 
+## Cross-repository integration
+
+For the managed HoV environment, this feature spans Router, hov-stack, and the personal dotfiles layer. **One implementation supplies the capability; the environment layers install, select, and launch it.** Standalone Router users must not need hov-stack or a private dotfiles repository.
+
+The public integration review inspected hov-stack at [`c5b33fe`][stack-snapshot]. Personal configuration informed the proposed adoption boundary, but no private configuration contents, machine inventory, or credential values belong in this public plan. Repository source inspection does not establish which symlink, shell, or configuration is currently active on a live host.
+
+| Repository | Proposed responsibility | Integration boundary |
+| --- | --- | --- |
+| **hov-router** | Official runtime/ACP implementation; account and task lifecycle; model/routing/usage semantics; client-only connector commands and status; supported runtime-version policy | Publish one callable setup/status/execution contract. Keep client enrollment and transport-setting behavior in the existing [`claude-code-setup.ts`](../../packages/cli-commands/src/commands/claude-code-setup.ts) owner. Client-only use must not initialize another Router server or database. |
+| **hov-stack** | Optional installation/detection through existing setup; harness reconciliation; client registration; shared launch integration and diagnostics | Call Router-owned commands and consume their version/status result. Reuse [`setup`][stack-setup], [`sync.sh`][stack-sync], and the [`hov-setup` workflow][stack-hov-setup]. Do not add an independent Google login implementation, version pin, provider selector, or task retry loop. |
+| **Personal dotfiles** | Host opt-in and non-secret defaults; adoption through the shell entrypoint actually installed on that machine | Use the existing overlay mechanism and call shared code where needed. A thin preference or launcher change may suffice; no dotfiles change is required if the selected integration already works through its current contract. |
+
+Google credentials, native sessions, and host-local Router credentials remain outside tracked configuration. The reusable connector owns its process lifecycle; hov-stack can install a user service through existing mechanisms only if the proven transport needs one. ACP over stdio alone does not justify a permanent daemon or a second supervisor.
+
+### Resolve the existing configuration overlaps
+
+The current repositories do not yet have a single owner for every transport field. Three concrete observations need implementation treatment:
+
+1. **Endpoint reconciliation can undo connector selection.** Router's client setup writes `ANTHROPIC_BASE_URL`, while hov-stack's [`reconcile_runtime_env()`][stack-sync] derives that field from the host role and merges it over live settings. A one-time write of a local connector URL is therefore insufficient. Prefer an explicit per-launch connector configuration that leaves the shared Router origin intact. If persistent selection is necessary, teach the existing role/configuration resolver that selection; do not have setup and sync repeatedly overwrite each other.
+2. **Key installation already has overlapping writers.** The stack's [`hov-router-key-install`][stack-key-install] also writes Router custom headers. Keep new enrollment behavior in Router's existing contract, and have any stack wrapper changed by this feature delegate to it. Avoid a third Antigravity-specific settings writer. Preserve the native Claude login, unrelated headers/settings, and existing credential locality.
+3. **A tracked shell file is not proof of installation.** hov-stack's [layout contract][stack-layout] explicitly excludes its root `.bashrc` from public setup. Determine the installed launcher's source before changing it. If common launch glue must move into hov-stack, migrate the actual consumer to call that helper; do not maintain new provider logic in two shell-file copies.
+
+Use one compatible runtime selection and one installation implementation. Hov-stack should invoke the Router-owned installation/validation path rather than independently upgrading `agy` through a generic updater. Repeat setup must preserve the account/runtime binding and must not create duplicate keys, processes, or client registrations. Signing into Google's runtime remains a native user interaction; cloning a repository is not sign-in.
+
+### Test the real launch paths
+
+The existing [managed launcher contract][stack-launcher] includes an authenticated gateway preflight, explicit-setting precedence, and native fallback. Other destinations/selectors can bypass that managed path. A local Messages front end must therefore integrate with the applicable readiness/auth contract and explicit route policy; merely answering `/v1/messages` does not establish everyday launch compatibility. A pinned Antigravity selection must not silently become native Claude when the connector is unavailable.
+
+The [headless model helper][stack-headless] also applies a default model only within its existing local-gateway scope. Interactive shell functions, Agents View, and background/headless callers do not all enter through the same wrapper. Identify supported entrypoints and validate their effective model, endpoint, and workspace individually. Launcher success is not evidence that every other entrypoint is wired correctly.
+
+ACP does not itself require a new skill, plugin, or MCP server in Claude Code. If the selected product mode is MCP task delegation, register it through the harness's actual [MCP placement and approval rules][stack-mcp], with project-scoped stdio where appropriate. Do not write an ineffective `settings.json.mcpServers` entry or register an unrestricted agent globally just to simplify setup. Claude Code hooks and approvals must not be claimed to govern tools executed inside Antigravity without a demonstrated bridge.
+
+The cross-repository acceptance run must demonstrate:
+
+- A fresh setup and repeated setup yield one intended binding and no local Router server/database on a client-only machine.
+- Setup, update, sync, and SessionStart reconciliation preserve the selected mode, Router authentication, explicit model pins, and unrelated settings.
+- The normal installed interactive launcher, Agents View, and applicable headless/background paths have tested behavior; unsupported paths are named explicitly.
+- Connector unavailability, an incompatible runtime version, and cancelled login produce a useful status without silently changing the selected provider or billing mode.
+- A small real task still reaches the intended runtime after reconciliation and a client restart. A direct native-binary experiment alone does not close this integration check.
+
+Implement Router's reusable contract first, then the hov-stack consumer, then any necessary personal-overlay adoption. Keep those as linked implementation PRs with compatible version boundaries. Enable automatic usage only after the integrated launch/reconciliation check; do not open speculative scaffold PRs in every repository before the client transport is chosen.
+
 ## Account setup and authentication
 
 ### Reuse the current durable lifecycle
@@ -201,6 +243,7 @@ ACP also defines genuine **pre-execution** client [filesystem][acp-files] and [t
 | Permissions | Deny one requested action with no side effect; separately approve one scoped operation through the selected real UI/policy path. | Missing interaction is replaced by blanket approval, a denial is ignored, or the product claims Claude permissions still apply when they do not. |
 | Streaming and continuation | Claude Code accepts incremental output, a truthful terminal result, and a follow-up about the completed change in the correct native session. | Output is duplicated, history is re-executed, context mixes across conversations, or a successful HTTP response hides a failed task. |
 | Conversation transitions | Exercise actual Claude Code compaction, exit/resume, and entry from an existing non-Antigravity conversation; inspect session identity and action counts. | A transition loses required context or replays completed work. Until proven, explicitly limit the route to fresh, pinned Antigravity conversations rather than offering it as general fallback. |
+| Managed launch and reconciliation | After the direct-client experiment, repeat through the installed normal launcher and supported harness entrypoints, then run settings reconciliation and restart. | A sync overwrites connector selection, a launcher bypasses the intended route, or only a hand-invoked native binary works. |
 | Client tool expectations | Exercise a representative local read/edit/command workflow and identify what happens to Claude-only tools, MCP tools, hooks, and auxiliary calls. | A working text demo is being advertised as general Claude Code compatibility. Unsupported features need explicit scope, not silent dropping. |
 | Cancellation | Interrupt after a fixture command starts but before its delayed marker write. Observe cancelled approvals, terminal settlement, and child cleanup. | The task keeps mutating after cancellation is reported, leaves an orphan, or applies an old approval to a new turn. |
 | Disconnect and retry | Drop transport after dispatch, observe the real client's retry, and correlate task identity and action count. | The client or Router repeats uncertain work, or sends it to another provider. |
@@ -224,7 +267,7 @@ Existing paths below are the inspected seams. Proposed paths describe ownership,
 | --- | --- | --- |
 | Provider metadata and registration | [`providers/types.ts`](../../packages/providers/src/types.ts), [`registry.ts`](../../packages/providers/src/registry.ts), [`provider-config.ts`](../../packages/types/src/provider-config.ts) | Add execution/credential ownership and native Antigravity metadata; keep existing provider contracts working. |
 | Runtime execution | [`provider-attempt-plan.ts`](../../packages/providers/src/provider-attempt-plan.ts), [`proxy-operations.ts`](../../packages/proxy/src/handlers/proxy-operations.ts) | Add a separate typed task execution seam if the proven adapter needs it; do not extend the Bedrock/synthetic-HTTP exception into a runtime framework. Proposed implementation: `packages/providers/src/providers/antigravity/`. |
-| Task types and local client | Existing types and CLI packages | Proposed `packages/types/src/agent-runtime.ts` and a small CLI adapter under `packages/cli-commands/src/commands/`; select Messages or MCP after the gate. Reuse one runtime module for setup, status, and execution. |
+| Task types and local client | Existing types and CLI packages | Proposed `packages/types/src/agent-runtime.ts` and a small CLI adapter under `packages/cli-commands/src/commands/`; select Messages or MCP after the gate. Reuse one runtime module for setup, status, and execution, consumed by hov-stack and personal launchers through the cross-repository contract. |
 | Durable setup | [`device-setup-jobs.ts`](../../packages/http-api/src/services/device-setup-jobs.ts), [`server-device-setup.ts`](../../packages/http-api/src/services/server-device-setup.ts), [`device-setup-job.repository.ts`](../../packages/database/src/repositories/device-setup-job.repository.ts) | Extend authorization variants and local-driver completion; preserve idempotency, lease ownership, and routing finalization. |
 | Credentials | [`token-manager.ts`](../../packages/proxy/src/handlers/token-manager.ts) | Make runtime ownership explicit; never route it through a fake Google token refresher. |
 | Persistence and caller binding | [`migrations.ts`](../../packages/database/src/migrations.ts), [`auth-service.ts`](../../packages/http-api/src/services/auth-service.ts) | Add minimal non-secret runtime bindings; extend setup constraints for new and existing databases; authenticate task preparation/reporting. |
@@ -242,9 +285,9 @@ Each implementation PR contains a usable increment and meaningful tests. Do not 
 | --- | --- | --- |
 | 1. Real-client feasibility | Narrow local official-runtime adapter and disposable-worktree experiment; explicit Messages/delegation decision | The boundary checks above have real results, with failures and simulated cases labeled. No production routing change. |
 | 2. Runtime and selected client adapter | Native process/session owner, honest permissions, cancellation, workspace binding, deduplication, bounded queue | Protocol lifecycle tests plus one real supported client task. Crash after dispatch never causes automatic re-execution. Other providers remain unaffected. |
-| 3. Shared account/setup integration | Native runtime account, local enrollment, migration, connect/reconnect/status UI and CLI | Duplicate setup, reload, interrupted login, reauth, and stale completion retain one account and the intended binding. Google credential columns remain empty. |
+| 3. Shared account/setup integration | Native runtime account, local enrollment, migration, connect/reconnect/status UI and CLI; hov-stack consumes the same client contract | Duplicate setup, reload, interrupted login, reauth, and stale completion retain one account and the intended binding. Google credential columns remain empty. Harness reconciliation preserves the selected configuration. |
 | 4. Routing and accounting | Existing policy integration, actual model discovery, runtime usage observations, isolated canary | Wrong execution kinds/owners/workspaces are ineligible; exact routing reports actual model; unknown quota remains unknown; no paid fallback. |
-| 5. Automatic eligible usage | Selected client configuration and explicit preference/delegation policy with operational docs | A representative Claude Code workflow sends useful work to Ultra, reports its result and limitations, and can be disabled without replaying or abandoning active work. |
+| 5. Automatic eligible usage | Selected client configuration, any required personal-overlay/launcher adoption, and explicit preference/delegation policy with operational docs | A representative workflow through the normal installed Claude Code entrypoints sends useful work to Ultra after sync/restart, reports its result and limitations, and can be disabled without replaying or abandoning active work. |
 
 Write tests first for new behavior, run affected suites individually, and follow repository lint/typecheck/format requirements for code changes. Review the final implementation revision independently. Mock protocol coverage is not live subscription proof; this planning PR supplies neither.
 
@@ -277,6 +320,7 @@ The inline references separate current primary contracts from community implemen
 - Developer clarification: [Rody's exact post][rody-provider], [parent conditions][rody-parent], [usage reply][rody-usage], and [retrieved thread copy][rody-copy].
 - Implementation evidence: [OMP discussion][omp-discussion] and [`Takalele/oh-my-pi` at `210ad1c`][omp-fork], branch `feat/antigravity-acp-compliance`. This is not a claim about every current upstream OMP provider.
 - Other public contracts: [Claude Code MCP][claude-mcp], [ACP Registry artifact manifest][acp-registry], [AI Studio plan credits][aistudio-plans].
+- Managed HoV integration at [`c5b33fe`][stack-snapshot]: [setup][stack-setup], [sync/reconciliation][stack-sync], [layout/install ownership][stack-layout], [Router key helper][stack-key-install], [launcher contract][stack-launcher], [headless model helper][stack-headless], [MCP placement][stack-mcp], and [setup workflow][stack-hov-setup].
 
 [google-terms]: https://antigravity.google/terms/
 [google-acp]: https://antigravity.google/docs/ide/extensions/acp/
@@ -301,3 +345,12 @@ The inline references separate current primary contracts from community implemen
 [omp-fork]: https://github.com/Takalele/oh-my-pi/tree/210ad1cc91466ae596e66b2e86c62bb34ce69549
 [claude-mcp]: https://code.claude.com/docs/en/mcp
 [aistudio-plans]: https://aistudio.google.com/docs/google-ai-plans
+[stack-snapshot]: https://github.com/StartupBros-com/hov-stack/tree/c5b33fe624a1e85521bc629308f68aa26cc22dad
+[stack-setup]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/setup
+[stack-sync]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/sync.sh
+[stack-layout]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/docs/layout.md
+[stack-key-install]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/bin/hov-router-key-install
+[stack-launcher]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/harness/hov-router-launcher.md
+[stack-headless]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/scripts/lib/headless-gateway-model.sh
+[stack-mcp]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/harness/cc-mcp-architecture.md
+[stack-hov-setup]: https://github.com/StartupBros-com/hov-stack/tree/c5b33fe624a1e85521bc629308f68aa26cc22dad/plugins/hov-stack/skills/hov-setup
