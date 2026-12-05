@@ -30,6 +30,7 @@ Router releases publish a Linux x86_64 binary only. The [platform notes](referen
 
 - [Architecture](architecture.md), [data flow](data-flow.md), and [source-checkout commands](reference.md#source-checkout-reference).
 - [Contribution guide](contributing.md) and [acknowledgements](acknowledgements.md).
+- [Proposed Antigravity runtime integration](plans/2026-12-05-antigravity-runtime-provider-plan.md): architecture, Claude Code feasibility gate, and implementation sequence for personal Google AI Ultra usage; not yet implemented.
 - [Release automation](hov-router-releases.md): maintainer draft-release workflow, separate from consumer installation.
 - [Anthropic usage API changelog](anthropic-api-changelog.md).
 
