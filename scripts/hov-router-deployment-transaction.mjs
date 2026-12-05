@@ -513,10 +513,13 @@ export function classifyDeployment({
 	let worker = false,
 		backend = false;
 	for (const path of changedPaths) {
+		// The release manifest is read only by release tooling; a release
+		// commit's version reaches the binary through apps/cli/package.json.
 		if (
 			/^(docs\/|\.claude\/deliverables\/)/.test(path) ||
 			/(^|\/)__tests__\//.test(path) ||
-			/(^|\/)(README\.md|CHANGELOG\.md)$/.test(path)
+			/(^|\/)(README\.md|CHANGELOG\.md)$/.test(path) ||
+			path === ".release-please-manifest.json"
 		)
 			continue;
 		if (WORKER_ONLY_PATHS.has(path)) {
