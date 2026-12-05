@@ -67,8 +67,11 @@
 #      Any failure after the pin backup restores the old pin and restarts it.
 #   8. Prune old binaries, guard pairs, and pin backups conservatively. Keeps
 #      one pin backup, this deploy's own (the pin it replaced), with its
-#      bootstrap snapshot, and removes snapshots whose backup is gone. Never
-#      removes the artifacts that are newly deployed or currently pinned.
+#      bootstrap snapshot, and removes snapshots whose backup is gone. Keeps
+#      only the binaries, guards and runners the new pin or that backup
+#      names, plus this deploy's own: what is running and what rollback
+#      restores. Never removes the artifacts that are newly deployed or
+#      currently pinned.
 #
 # REQUIRES: git, node, bun, curl, systemctl, systemd-analyze, and sudo
 # (for the systemd pin + restart). Without ss (iproute2), a full restart
