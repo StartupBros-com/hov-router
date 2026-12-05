@@ -36,13 +36,14 @@ Success means useful eligible work consumes the personal plan, with observable m
 | Evidence | Finding | Architectural consequence |
 | --- | --- | --- |
 | [Google's current terms, section 6][google-terms] | The documented distinction is between supported use of the unmodified runtime and exporting credentials or turning the harness into a raw inference proxy. Supported wrappers, headless calls, and tool/subagent integrations are described. | Keep Google's runtime and agent loop intact. Bind an individual entitlement to its owner; do not add a Google account pool shared across users. This is not a blanket endorsement of an unbuilt HoV adapter. |
+| [Google's FAQ][google-faq], read December 5 | Its third-party-software question names Claude Code, OpenClaw and OpenCode, and answers with the same split as section 6: wrapping the unmodified harness through ACP, headless use, and tool/subagent calls are permitted; exporting credentials, raw-model proxying, and pooling are not. Its next answer repeats that headless `agy -p`, including calls from another harness, is permitted, while raw-model proxying and pooling are not. It adds that connecting a third-party agent directly to Gemini models outside Antigravity needs a Gemini API key. An older FAQ sentence, quoted in one Hermes plugin's documentation, said wrapping is "not supported under consumer plans"; the December 5 FAQ no longer contains it. | Naming Claude Code in the question does not endorse a Messages gateway in front of it. The FAQ supports the pattern this plan relies on, an unmodified runtime behind a third-party interface; whether a specific HoV adapter stays inside it is decided by the execution-ownership rules below. Claude Code's own agent loop driving Gemini as a bare model would need an API key, which this plan does not use. |
 | [Rody Davis's December 1 clarification][rody-provider] and [parent][rody-parent] | The exact post distinguishes the rebuilt ACP/headless provider from earlier OMP OAuth/proxy implementations and links discussion 17950. | A provider in a third-party UI can use the supported runtime pattern. Requiring a separate Meridian service is not inherent to that pattern. |
 | [OMP discussion 17950][omp-discussion], especially the December 2 explanation | OMP submits a turn, Antigravity executes its tools, and OMP displays results while suppressing re-execution. | Preserve one execution owner. OMP's internal `kCursorExecResolved` marker is not an ACP field or something Claude Code is known to understand. |
 | [Pinned OMP fork][omp-fork] | The referenced implementation is a separate fork/branch. Its credential ownership and process lifecycle are useful examples. | Do not label arbitrary current OMP providers, token-export code, historical runtime pins, or automatic permission approval as the approved implementation. |
 | [Google's ACP integration][google-acp] and [ACP tool semantics][acp-tools] | The official process exposes sessions, native model options, and permission interaction. Tool updates report agent execution. | Separate execution reports from actual requests for a client to perform an operation. |
 | [Headless documentation][google-headless], [usage command][google-usage], and [Rody's usage reply][rody-usage] | Task token counts and remaining subscription allowance are different. The documented standalone usage command is `agy -p "/usage"`. | Use supported reporting; do not call an internal quota endpoint or infer remaining allowance from token totals. |
 
-Direct X retrieval was unavailable. The exact authored posts and replies were read through an [indexed thread copy][rody-copy]; the linked GitHub discussion and Google documentation were read directly. The older November policy description in the discussion must not override the later December clarification. No source above proves HoV-to-Claude-Code compatibility, and no live Google login or inference test was performed for this plan.
+Direct X retrieval was unavailable when this plan was first written, so the exact authored posts and replies were read through an [indexed thread copy][rody-copy]. A later direct read of the [parent post][rody-parent] on December 5 confirmed its full text, which lists four conditions for using Antigravity in other tools: do not modify the harness or binary, use only the ACP or headless `-p` method, do not use internal APIs, and do not pool accounts. The linked GitHub discussion and Google documentation were read directly. The older November policy description in the discussion must not override the later December clarification. No source above proves HoV-to-Claude-Code compatibility, and no live Google login or inference test was performed for this plan.
 
 ## Architecture and ownership
 
@@ -161,7 +162,7 @@ Google's private credential store stays under the native runtime's control. HoV 
 
 ## Workspace authority and permissions
 
-**A model request does not authorize filesystem execution on Router's host.** Production Router is a privileged service; it must not become the implicit owner of an agent's shell/file tools.
+**A model request does not authorize filesystem execution on Router's host.** Production Router is a privileged service that holds every account's credentials; it must not become the implicit owner of an agent's shell/file tools. Where a Router unit runs unprivileged on the same host and under the same identity as the Claude Code sessions it serves, a co-located mode is technically reachable. It remains an explicit opt-in. Router's deploys replace the backend process while counting in-flight requests, not child processes, so a co-located runtime child needs its own shutdown handling to avoid being killed mid-task or orphaned.
 
 The local driver binds an explicit canonical project/worktree under the invoking user's identity. The server knows an enrolled workspace identifier, not an arbitrary execution path supplied by a prompt. Check authorization independently of model content, forwarded session headers, source IP, or strings in Claude Code's system prompt. Existing agent-discovery paths and session-account observations are not execution authority.
 
@@ -170,6 +171,12 @@ A `cwd` is context, not a sandbox. The first writable acceptance run uses a disp
 During a delegated writable turn, one agent owns the affected worktree. Start with one active mutating task per workspace and prevent HoV from dispatching overlapping writes. This cannot stop the user or an unrelated process from editing the files; surface conflicts and inspect the resulting diff. Parallel mutating agents require separate worktrees or a later proven ownership mechanism.
 
 [ACP permission requests][acp-tools] must reach a real decision channel before the action proceeds. Return the actual offered option ID, not a guessed constant. If interaction is unavailable, deny/cancel and report that outcome. Never silently replace the missing path with blanket approval or a permission-bypass flag.
+
+Without a working decision channel every native edit is cancelled and the Gemini route cannot do useful work, so Unit 1 tests these candidates in order:
+
+1. **An explicit per-workspace policy chosen before the turn.** The ACP session stays in Antigravity's `default` mode. T3 Code found that the CLI's ACP side rejects its `yolo` and `auto_edit` modes and offers `auto` only on some sessions, and the headless `--mode accept-edits` option does not apply to ACP. The adapter answers each request from a policy the user set for that enrolled worktree, for example "edits inside this worktree yes, commands ask". It always picks the offered option by its `kind`, and fails closed for anything outside the policy, including paths outside the worktree after symlink resolution. Run it with `agy acp --sandbox` where available. The policy is the user's earlier decision, recorded with the session, not a blanket approval.
+2. **Approval at the turn boundary.** When a request falls outside the policy, the adapter ends the Claude Code turn with the pending action shown as text: what, where, and the options offered. It keeps the ACP request open, and the user's next message answers it with the matching option ID. The wait is bounded. A timeout, an unrelated message, or a cancelled turn cancels the request. This needs a proof that the held prompt survives between Claude Code requests and that a late answer cannot approve a different action.
+3. **MCP elicitation**, only if the whole-task delegation mode is selected (see below).
 
 For MCP, test supported elicitation against the installed Claude Code version, including decline, timeout, and cancellation. [Claude Code documents mid-task elicitation][claude-mcp], but that is not evidence that every headless or remote surface provides an interactive approval UI. Approving the outer task is not automatically permission for every nested action. Any preauthorized native policy must be explicit and remain within the user's existing project permissions.
 
@@ -193,13 +200,70 @@ Initially implement ACP v1 and advertise only capabilities actually supported by
 
 Record a compatibility tuple: official runtime family, version/artifact identity, verification metadata, ACP major version, observed capabilities, and HoV adapter version. The CLI and [separately distributed standalone ACP agent][acp-registry] have different artifacts and release histories; do not compare their version numbers as one release train.
 
-Prefer the official CLI for the first implementation because it also supplies documented login, model discovery, and usage commands. Do not copy the older OMP pin or silently install an unqualified latest release. Resolve a supported artifact during implementation, keep a bounded known-compatible range, and re-run the real-client checks before promoting it. Preserve active sessions across configuration changes where supported; never replace their executable mid-turn.
+Prefer the official CLI for the first implementation because it also supplies documented login, model discovery, and usage commands. CLI 1.5.25, installed through Google's install script on a Linux x86_64 (WSL2) host on December 5 and inspected only through its help output, offers:
+
+- `agy acp` with `--login` (interactive Google sign-in for ACP, then exit), `--sandbox`, `--process-per-session`, `--add-dir`, `--agent`, and `--disable-telemetry`. Its `--dangerously-skip-permissions` flag stays forbidden here.
+- A multi-turn headless mode, `agy -p --input-format stream-json --output-format stream-json`, which reads one NDJSON message per line and runs a turn for each. It is the documented fallback transport if ACP fails the real-client gate.
+- `--effort low|medium|high|xhigh|max`, `--mode accept-edits|auto|plan`, and the `agy models` and `agy usage` subcommands.
+
+The installer also appends a `PATH` line to the user's shell profiles. The CLI updates itself in the background during regular runs, so the version can change between sessions. The compatibility tuple must therefore be read from the running binary for each session, not assumed from install time, and a managed host needs a supported way to hold the version inside the known-compatible range. Do not copy the older OMP pin or silently install an unqualified latest release. Resolve a supported artifact during implementation, keep a bounded known-compatible range, and re-run the real-client checks before promoting it. Preserve active sessions across configuration changes where supported; never replace their executable mid-turn.
 
 Do not patch the binary, replace its native tool set with a synthetic bare-model loop, or feed an external agent's full system/tool machinery into it as an inference backend. Supported task instructions and extensions remain available, but their presence does not erase the execution boundary.
+
+## Reuse from existing open-source integrations
+
+Several open-source agents already drive Google's runtime. A December 5 survey read their code in shallow clones at the commits shown, and a separate pass re-read each license file and spot-checked the compliance and reuse claims against fresh clones. **Most of them run Antigravity in a shape this plan forbids, so being listed in a plugin catalog or shipping in a popular tool is not evidence of compliance.** Reuse decisions follow the shape, not the project's popularity.
+
+Limits of that survey: most readers lost shell access partway and finished by reading files without search, so some files were read in ranges rather than exhaustively; a fan-out cap left a few compliance and reuse claims unchecked by the second pass; and several failure reports below come from project READMEs or from older `agy` releases (1.2 to 1.5.17), not from 1.5.25. No cloned code was run. Treat the failures list as hypotheses for the Unit 1 checks, not as observed behavior of the selected runtime.
+
+| Project (commit) | License | How it runs Antigravity | Decision for Router |
+| --- | --- | --- | --- |
+| [T3 Code][t3code] (`cdfc3a7`) | MIT | `agy acp` as a third-party UI. Antigravity runs its own tools; T3 declares no client file-write or terminal capability, and its own approval mode shows Antigravity's permission options to the user. Gray: its quota probe copies the token file into a private home, it reads Antigravity's private session database for turn outcomes, and its generic ACP permission policy allows by default in full-access mode or when no sandbox is set. | **Primary reference.** Port the session recipe, permission and question handling, and progress labelling. Port the policy without its allow-by-default branches. Do not copy the quota probe or session-file reads. |
+| [Takalele/oh-my-pi][omp-fork] (`210ad1c`) | MIT | Registry ACP binary as a model in a third-party UI; renders Antigravity's own actions without re-executing them. Auto-selects `allow_once` for every permission request. | **Vendor the process transport with attribution; port the rendering logic.** Do not copy the auto-approval or the stale 1.4.5 pins. |
+| [carrion256/omp-antigravity][carrion-omp] (`25ec0d0`) | none published | `agy acp --stdio` and headless `-p`; strict flag denylist; never sends the host's tools. Adds the bypass flag when no UI is attached. | **Ideas only** (no license). Its delta-only prompting and resume fallback are worth porting. |
+| [can1357/oh-my-pi][omp-upstream] `antigravity-cli` (`8079c28`) | MIT | Strips Antigravity's tools, re-issues the model's calls as host tools over an MCP bridge, passes the bypass flag, and exports and refreshes the OAuth token itself. | **Do not reuse.** Prohibited on both counts. |
+| [rhgo1749/hermes-antigravity-acp][hermes-acp] (`56945d5`) | MIT | Official ACP binary with native tools disabled and work re-issued as host tools; optional multi-account mux. | **Do not reuse the design.** Its permission-frame fixtures (1.4.0), process-group teardown, and stderr-classification lessons are useful. |
+| Hermes headless plugins ([soyelmismo][hermes-soyelmismo], neerazz, Realtyxxx, gogogoogle) | MIT | Mostly tool re-issue or token-file linking around `agy -p`; gogogoogle delegates whole tasks. | **Knowledge only.** The stream-json event schema, quota output, and error strings help a headless fallback. |
+| [rynfar/meridian][meridian] (v1.97.0) | MIT | Claude Code to `agy` bridge that parks Claude Code's tools behind MCP and needs the bypass flag. | **Do not reuse the runtime.** Its Claude Code session-identity and auxiliary-request classification code is MIT and worth porting. |
+| [@agentclientprotocol/sdk][acp-sdk] 2.12.1 | Apache-2.0 | Official ACP library; no direct runtime dependencies, but a required `zod` peer dependency; Web-stream framing. | **Take as the dependency**, pinned exactly, stable v1 entry only, after a Bun smoke test against a fake agent. Record its notice. |
+| [acpx][acpx] 0.23.0 | MIT | Node CLI client with approve-all modes, its own session store, and the registry binary. | **Do not depend on it.** Port its rule that cancels permission requests with no active owner. |
+
+### What to take, by Router component
+
+- **ACP client:** the official SDK, with Router-owned transport code adapted from the Takalele fork's `packages/utils/src/antigravity/connect.ts`: spawn in its own process group, divert non-JSON stdout, write stdin without blocking, and kill the group as a backstop.
+- **Session recipe (from T3 Code):** resume rather than load, since loading replays tool calls; authenticate eagerly; on cancel, wait for the prompt response, then kill after a short grace; advertise no client file-write or terminal capability so Antigravity edits natively. Send only the new user turn on a resumed session. A cold session's bounded context is labelled as history so it is not taken as new work.
+- **Model and effort:** set both through `session/set_config_option`, finding the effort option by its `thought_level` category rather than a hard-coded ID. Fail loudly when the account does not advertise the requested model.
+- **Permissions:** select options by `kind`, never by title. Requests whose `toolCallId` starts with `interaction_` are questions with one `allow_once` option per answer. Surface them as questions and never auto-select one. A request with no live decision channel is cancelled.
+- **Progress rendering (ported from the Takalele fork and T3 Code):** link a permission echo to its execution frame by ID or by kind and target; drop echoes for denied or never-run calls; close open blocks at turn end; show commands with their exit status. Router emits all of it as labelled text. It never emits `tool_use` or `server_tool_use`, whose only existing producer in Router is web search.
+- **Claude Code request identity (ported from Meridian):** derive the conversation from `metadata.user_id`, key subagents by `x-claude-code-agent-id`, and send title, progress-caption and other side requests away from the runtime. These strings are version-specific, so keep fixtures per Claude Code version.
+- **Install and verification:** reuse the pattern of a host-allowlisted URL, a mandatory digest, and an atomic rename from T3 Code's `antigravityCliRelease.ts`, or Router's existing deploy patterns. Never reuse another project's digests.
+
+### Failures other implementations hit
+
+- **Silent auto-approval** in two of the three compliant-shaped clients, and the bypass flag in every tool-re-issue design.
+- **History replay** (Hermes core resends the whole transcript every turn), and a replay that produced two identical writes after a backend replacement (Meridian).
+- **Orphaned children:** an Antigravity worker held a conversation for 17 hours after its parent exited, and the extracted `localharness_external` process can outlive the server.
+- **Silent waits:** Antigravity retries rate limits internally for several minutes with no output, so the SSE stream needs keepalives rather than a short idle timeout.
+- **Quota notices as answer text:** newer versions report exhaustion as a final assistant line (`Quota reached … Resets in …`). Hold such lines back and surface a rate-limit error instead.
+- **Two processes on one login** contend for token refresh, and the loser reports that it is signed out. One owner per account and host.
+- **Unknown conversation IDs** start a new conversation and still report success; very long single messages are truncated to their head.
+- **Post-prompt work:** Antigravity's scheduler can resume after the prompt returns. Unattended permission requests after the turn ends are denied.
+- **stderr misclassification:** informational lines containing rate-limit words were read as 429s. Classify by severity.
 
 ## Models, usage, and subscription-only operation
 
 Discover models from the signed-in runtime's supported model/configuration interface, with [`agy models`][google-headless] as a documented inspection path. Store actual model IDs and capabilities; do not derive availability or quality from sample documentation, list position, or an old Gemini version name. Reject an unavailable pinned model truthfully.
+
+### Selecting a model and effort level in Claude Code
+
+The target experience is choosing a Gemini model in Claude Code's `/model` picker and setting `/effort xhigh`. Claude Code supports two documented ways to show a non-Claude model in its picker ([model configuration][claude-model-config], [gateway model discovery][claude-gateway-discovery]):
+
+- **Gateway discovery through a route profile.** With `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`, Claude Code calls `GET /v1/models?limit=1000` at startup and keeps only IDs that contain `claude` or `anthropic`, so a bare `gemini-4-neon` never reaches the picker. Router already lists route profiles as `claude-bccf-route-<id>` rows ([`model-route-profiles.ts`](../../packages/proxy/src/model-route-profiles.ts), [picker learning](../solutions/integration-issues/claude-code-model-picker-wrong-labels-and-frozen-discovery-cache.md)), with the served model as `display_name`. A Gemini row is therefore a profile pinned to the runtime account with `exclusiveAccount`. `exclusiveAccount` reserves the account for exact profiles, but it does not bind it to a client. Add an owner check (the calling key belongs to the account's owner) before the row is listed or a request is admitted.
+- **A single custom entry.** `ANTHROPIC_CUSTOM_MODEL_OPTION` adds one model ID without validation or filtering. `ANTHROPIC_CUSTOM_MODEL_OPTION_SUPPORTED_CAPABILITIES` declares its features.
+
+Claude Code enables effort levels by recognizing model IDs, and a Gemini ID is not recognized. Its documentation says such features stay disabled unless the capability is declared, for example `effort,xhigh_effort`. Discovered models have no documented capability field, so the Unit 1 experiment must check which selection path actually delivers the requested level. A route profile's existing `defaultEffort` field can pin `xhigh` for a Gemini row when the client sends no effort, so the picker row alone can deliver the target level. Map the effort Claude Code sends (the Messages `output_config.effort` field) to the runtime's native thinking-level option. Use only levels the runtime advertises for the model; Google documents low, medium, high, and xhigh for Gemini 4 Neon. Clamp anything else to the nearest advertised level and report the effective level.
+
+Anthropic documents that it does not support routing Claude Code to non-Claude models through a gateway. Router already does this for other providers; it is a support boundary, not a terms question.
 
 Keep three observations separate:
 
@@ -235,6 +299,32 @@ Use one official runtime, one personal account, one discovered Gemini model, one
 
 First characterize the ACP handshake, native authentication, model selection, and one read-only turn. Then connect the smallest local `/v1/messages` experiment that can hand a complete turn to that runtime. Stream real assistant text and accurately labeled progress; do not emit `tool_use` for actions Antigravity already owns. Inspect the actual client requests, including auxiliary calls, before assigning sessions or translating history.
 
+By code reading (not yet run), Router's existing path appears able to carry this experiment without proxy changes:
+
+- **How Codex reaches the picker today.** Router serves Codex in Claude Code's picker through a route profile. It translates the request in `transformRequestBody` and the response stream in `processResponse`.
+- **Why `agy acp` can't plug straight in.** Both inference dispatch sites in [`proxy-operations.ts`](../../packages/proxy/src/handlers/proxy-operations.ts) end in `makeProxyRequest`, an HTTP fetch, so no provider can supply its own inference transport today. Bedrock's `beforePhysicalTransport` gate covers SDK lookups during body transformation, not inference.
+- **What makes a no-change route possible.** The `anthropic-compatible` provider forwards Messages requests to the account's endpoint. Endpoint validation ([`validation.ts`](../../packages/core/src/validation.ts)) accepts any `http` or `https` URL with a hostname, so a loopback endpoint is allowed. A route profile accepts any `expectedProvider` and any `logicalModel` string, so an exact-account profile can name a Gemini ID. The provider's body transform maps the model only when the account defines a mapping for it and does not touch `output_config`.
+- **How `xhigh` arrives even if Claude Code sends no effort.** A route profile's `defaultEffort` (which accepts `xhigh`) is written into `output_config.effort` when the request carries none ([`proxy.ts`](../../packages/proxy/src/proxy.ts), `applyExplicitModelRoute`). An effort the client does send is kept.
+
+Confirm each of those on the scratch instance before relying on it. The experiment can then run as: Claude Code → a scratch Router → a `claude-bccf-route-<id>` profile → an `anthropic-compatible` account → a throwaway loopback Messages shim that drives `agy acp`. That path exercises, through Router:
+
+- the real picker row;
+- effort delivery;
+- auxiliary requests;
+- streaming, continuation and cancellation.
+
+The shim's rules:
+
+- It listens only on loopback.
+- It treats the account's API key as a per-run secret.
+- It is deleted after the gate.
+- The scratch Router holds no Anthropic-backed account, so no request can reach one.
+
+The results decide where the permanent adapter lives:
+
+- **Client side,** as this plan proposes.
+- **A provider-owned transport in Router,** for the co-located mode. That would be a new optional attempt-plan member called at the dispatch site in place of `makeProxyRequest`. It would keep the existing admission gates and dispatch bookkeeping.
+
 ACP also defines genuine **pre-execution** client [filesystem][acp-files] and [terminal][acp-terminals] RPCs. A narrow probe may implement and advertise those capabilities to see whether the selected Antigravity binary uses them. An actual pending RPC might support a later client-tool bridge; a tool-status notification never does. Do not build remote execution or a parked-tool protocol merely because the ACP standard permits client capabilities.
 
 | Check | Evidence required from the real client | Stop or reduce scope when |
@@ -266,7 +356,7 @@ Existing paths below are the inspected seams. Proposed paths describe ownership,
 | Concern | Existing owner | Bounded change |
 | --- | --- | --- |
 | Provider metadata and registration | [`providers/types.ts`](../../packages/providers/src/types.ts), [`registry.ts`](../../packages/providers/src/registry.ts), [`provider-config.ts`](../../packages/types/src/provider-config.ts) | Add execution/credential ownership and native Antigravity metadata; keep existing provider contracts working. |
-| Runtime execution | [`provider-attempt-plan.ts`](../../packages/providers/src/provider-attempt-plan.ts), [`proxy-operations.ts`](../../packages/proxy/src/handlers/proxy-operations.ts) | Add a separate typed task execution seam if the proven adapter needs it; do not extend the Bedrock/synthetic-HTTP exception into a runtime framework. Proposed implementation: `packages/providers/src/providers/antigravity/`. |
+| Runtime execution | [`provider-attempt-plan.ts`](../../packages/providers/src/provider-attempt-plan.ts), [`proxy-operations.ts`](../../packages/proxy/src/handlers/proxy-operations.ts) | Both inference dispatch sites call `makeProxyRequest` (HTTP fetch) unconditionally. Add a separate typed task execution seam if the proven adapter needs it; do not extend the Bedrock/synthetic-HTTP exception into a runtime framework. Proposed implementation: `packages/providers/src/providers/antigravity/`. |
 | Task types and local client | Existing types and CLI packages | Proposed `packages/types/src/agent-runtime.ts` and a small CLI adapter under `packages/cli-commands/src/commands/`; select Messages or MCP after the gate. Reuse one runtime module for setup, status, and execution, consumed by hov-stack and personal launchers through the cross-repository contract. |
 | Durable setup | [`device-setup-jobs.ts`](../../packages/http-api/src/services/device-setup-jobs.ts), [`server-device-setup.ts`](../../packages/http-api/src/services/server-device-setup.ts), [`device-setup-job.repository.ts`](../../packages/database/src/repositories/device-setup-job.repository.ts) | Extend authorization variants and local-driver completion; preserve idempotency, lease ownership, and routing finalization. |
 | Credentials | [`token-manager.ts`](../../packages/proxy/src/handlers/token-manager.ts) | Make runtime ownership explicit; never route it through a fake Google token refresher. |
@@ -323,6 +413,7 @@ The inline references separate current primary contracts from community implemen
 - Managed HoV integration at [`c5b33fe`][stack-snapshot]: [setup][stack-setup], [sync/reconciliation][stack-sync], [layout/install ownership][stack-layout], [Router key helper][stack-key-install], [launcher contract][stack-launcher], [headless model helper][stack-headless], [MCP placement][stack-mcp], and [setup workflow][stack-hov-setup].
 
 [google-terms]: https://antigravity.google/terms/
+[google-faq]: https://antigravity.google/docs/faq/
 [google-acp]: https://antigravity.google/docs/ide/extensions/acp/
 [google-install]: https://antigravity.google/docs/install/
 [google-headless]: https://antigravity.google/docs/cli/headless/
@@ -344,6 +435,16 @@ The inline references separate current primary contracts from community implemen
 [omp-discussion]: https://github.com/can1357/oh-my-pi/discussions/17950
 [omp-fork]: https://github.com/Takalele/oh-my-pi/tree/210ad1cc91466ae596e66b2e86c62bb34ce69549
 [claude-mcp]: https://code.claude.com/docs/en/mcp
+[t3code]: https://github.com/pingdotgg/t3code/tree/cdfc3a783e9a31d911fe4915bf0b7499984d2f77
+[carrion-omp]: https://github.com/carrion256/omp-antigravity/tree/25ec0d0a153836bf8a2971ac3af0d91ef1775146
+[omp-upstream]: https://github.com/can1357/oh-my-pi/tree/8079c28c3803d6c5de5378ca884c9d178680f55c
+[hermes-acp]: https://github.com/rhgo1749/hermes-antigravity-acp
+[hermes-soyelmismo]: https://github.com/soyelmismo/hermes-antigravity-subscription
+[meridian]: https://github.com/rynfar/meridian
+[acp-sdk]: https://github.com/agentclientprotocol/typescript-sdk
+[acpx]: https://github.com/openclaw/acpx
+[claude-model-config]: https://code.claude.com/docs/en/model-config#add-a-custom-model-option
+[claude-gateway-discovery]: https://code.claude.com/docs/en/llm-gateway-protocol#model-discovery
 [aistudio-plans]: https://aistudio.google.com/docs/google-ai-plans
 [stack-snapshot]: https://github.com/StartupBros-com/hov-stack/tree/c5b33fe624a1e85521bc629308f68aa26cc22dad
 [stack-setup]: https://github.com/StartupBros-com/hov-stack/blob/c5b33fe624a1e85521bc629308f68aa26cc22dad/setup
