@@ -44,7 +44,7 @@ The practice: run the deployed binary and the previous kept production binary si
 
 ## Guidance
 
-**1. Get two binaries.** `scripts/deploy-hov-router.sh` keeps the last five production binaries (`KEEP_BINARIES=5` at line 66, prune block at lines 674-685) named `hov-router-v<version>-<short-sha>` (`BIN_NAME="hov-router-v${VERSION}-${SHORT}"`, line 323) under `~/.config/hov-router/`. Pick the deployed one and the immediately prior one that predates the fix commit.
+**1. Get two binaries.** Production binaries are named `hov-router-v<version>-<short-sha>` under `~/.config/hov-router/`. Since 2026-12-05, `scripts/deploy-hov-router.sh` keeps only two of them: the live binary and the one its pin backup names, which is the build the last deploy replaced. When that build predates the fix commit, use it. Otherwise build the older commit yourself from a worktree.
 
 **2. Build a mock Codex upstream.** A small Bun server listening on `127.0.0.1:18790`:
 

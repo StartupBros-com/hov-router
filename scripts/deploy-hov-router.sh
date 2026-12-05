@@ -67,8 +67,11 @@
 #      Any failure after the pin backup restores the old pin and restarts it.
 #   8. Prune old binaries, guard pairs, and pin backups conservatively. Keeps
 #      one pin backup, this deploy's own (the pin it replaced), with its
-#      bootstrap snapshot, and removes snapshots whose backup is gone. Never
-#      removes the artifacts that are newly deployed or currently pinned.
+#      bootstrap snapshot, and removes snapshots whose backup is gone. Keeps
+#      only the binaries, guards and runners the new pin or that backup
+#      names, plus this deploy's own: what is running and what rollback
+#      restores. Never removes the artifacts that are newly deployed or
+#      currently pinned.
 #
 # REQUIRES: git, node, bun, curl, systemctl, systemd-analyze, and sudo
 # (for the systemd pin + restart). Without ss (iproute2), a full restart
@@ -88,9 +91,13 @@ LEGACY_UNIT_FILE="/etc/systemd/system/ccflare-stack.service"
 HEALTH_URL="http://127.0.0.1:8788/health"
 GUARD_HEALTH_URL="http://127.0.0.1:8788/_guard/health"
 HEALTH_WAIT_SECS=60
-KEEP_BINARIES=5
-KEEP_GUARDS=5
-KEEP_RUNNERS=5
+# Pruning always keeps what the live pin and the kept backup name: the build
+# that is running (a backend-only or worker handoff writes the retained guard,
+# worker and runner into the new pin) and the one rollback restores. Older
+# builds have no reader, so each limit keeps only this deploy's own artifacts.
+KEEP_BINARIES=1
+KEEP_GUARDS=1
+KEEP_RUNNERS=1
 # Rollback reads only the backup this deploy took. Older pins have no reader:
 # going further back is a revert on main and a deploy.
 KEEP_BACKUPS=1
@@ -1053,6 +1060,51 @@ PIN_DIR="$(dirname "$PIN")"
 # "<backup>.bootstrap.json.new-*". A snapshot is not a pin backup: it names no
 # artifact to protect, does not count toward KEEP_BACKUPS, and goes with its own
 # backup (#1111).
+
+# Callers run this in an && list, where set -e is off: a failed removal must
+# not fail the verified deploy, whose exit trap would roll it back. That
+# rollback restores this deploy's own backup, so it is never removed here,
+# even when a newer-looking file fills the mtime window.
+remove_pin_backup() {
+	[[ "$1" == "$PIN_BACKUP" ]] && return 0
+	sudo rm -f "$1" || return 0
+	echo "    removed $1"
+	if [[ -e "$1.bootstrap.json" ]] && sudo rm -f "$1.bootstrap.json"; then
+		echo "    removed $1.bootstrap.json"
+	fi
+}
+
+mapfile -t OLD_PIN_BAKS < <(
+	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*' ! -name '*.bootstrap.json*' -printf '%T@ %p\n' 2>/dev/null \
+		| sort -rn \
+		| awk '{print $2}' \
+		| tail -n "+$((KEEP_BACKUPS + 1))"
+)
+for f in "${OLD_PIN_BAKS[@]:-}"; do
+	[[ -n "$f" ]] && remove_pin_backup "$f"
+done
+
+mapfile -t OLD_RECOVERY_BAKS < <(
+	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-recovery-*' ! -name '*.bootstrap.json*' -printf '%T@ %p\n' 2>/dev/null \
+		| sort -rn \
+		| awk '{print $2}' \
+		| tail -n "+$((KEEP_BACKUPS + 1))"
+)
+for f in "${OLD_RECOVERY_BAKS[@]:-}"; do
+	[[ -n "$f" ]] && remove_pin_backup "$f"
+done
+
+# A snapshot whose backup is gone (pruning before #1111 left them, or its own
+# removal above failed) has no reader: rollback restores from the backup.
+while IFS= read -r snapshot; do
+	[[ -n "$snapshot" && ! -e "${snapshot%.bootstrap.json}" ]] \
+		&& sudo rm -f "$snapshot" \
+		&& echo "    removed $snapshot"
+done < <(find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*.bootstrap.json' -print 2>/dev/null)
+
+# Only the pins left now protect artifacts. A backup pruned above has no
+# reader, so neither does a build only it named. One whose removal failed is
+# still here and still protects its build.
 mapfile -t PIN_REFERENCE_FILES < <(
 	find "$PIN_DIR" -maxdepth 1 -type f \
 		\( -name '50-pinned-build.conf' -o -name '50-pinned-build.conf.bak-*' \) \
@@ -1123,47 +1175,6 @@ for runner_dir in "${OLD_RUNNER_DIRS[@]:-}"; do
 	rmdir "$runner_dir"
 	echo "    removed $runner_dir"
 done
-
-# Callers run this in an && list, where set -e is off: a failed removal must
-# not fail the verified deploy, whose exit trap would roll it back. That
-# rollback restores this deploy's own backup, so it is never removed here,
-# even when a newer-looking file fills the mtime window.
-remove_pin_backup() {
-	[[ "$1" == "$PIN_BACKUP" ]] && return 0
-	sudo rm -f "$1" || return 0
-	echo "    removed $1"
-	if [[ -e "$1.bootstrap.json" ]] && sudo rm -f "$1.bootstrap.json"; then
-		echo "    removed $1.bootstrap.json"
-	fi
-}
-
-mapfile -t OLD_PIN_BAKS < <(
-	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*' ! -name '*.bootstrap.json*' -printf '%T@ %p\n' 2>/dev/null \
-		| sort -rn \
-		| awk '{print $2}' \
-		| tail -n "+$((KEEP_BACKUPS + 1))"
-)
-for f in "${OLD_PIN_BAKS[@]:-}"; do
-	[[ -n "$f" ]] && remove_pin_backup "$f"
-done
-
-mapfile -t OLD_RECOVERY_BAKS < <(
-	find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-recovery-*' ! -name '*.bootstrap.json*' -printf '%T@ %p\n' 2>/dev/null \
-		| sort -rn \
-		| awk '{print $2}' \
-		| tail -n "+$((KEEP_BACKUPS + 1))"
-)
-for f in "${OLD_RECOVERY_BAKS[@]:-}"; do
-	[[ -n "$f" ]] && remove_pin_backup "$f"
-done
-
-# A snapshot whose backup is gone (pruning before #1111 left them, or its own
-# removal above failed) has no reader: rollback restores from the backup.
-while IFS= read -r snapshot; do
-	[[ -n "$snapshot" && ! -e "${snapshot%.bootstrap.json}" ]] \
-		&& sudo rm -f "$snapshot" \
-		&& echo "    removed $snapshot"
-done < <(find "$PIN_DIR" -maxdepth 1 -type f -name '50-pinned-build.conf.bak-*.bootstrap.json' -print 2>/dev/null)
 
 fi
 
