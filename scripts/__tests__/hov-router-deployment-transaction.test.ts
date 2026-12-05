@@ -90,6 +90,18 @@ test("classification holds ambiguous ownership and distinguishes every executabl
 		classifyDeployment({ ...input, changedPaths, ...extra }).kind;
 	expect(classify([], { ownership: false })).toBe("hold");
 	expect(classify(["docs/deployment.md"])).toBe("none");
+	// Only release tooling reads the release manifest, so a release commit is
+	// its version bump: a backend change, not a full restart.
+	expect(classify([".release-please-manifest.json"])).toBe("none");
+	expect(
+		classify([
+			".release-please-manifest.json",
+			"CHANGELOG.md",
+			"apps/cli/package.json",
+			"bun.lock",
+			"package.json",
+		]),
+	).toBe("backend");
 	for (const path of [
 		"scripts/hov-router-guard.mjs",
 		"scripts/hov-router-guard-worker.mjs",
