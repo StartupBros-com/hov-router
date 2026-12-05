@@ -517,21 +517,16 @@ echo "✅ API keys generated for deployment"
 ```
 
 ### Docker Integration
-```dockerfile
-# Dockerfile.example
-FROM node:18-alpine
+HoV Router publishes no container image. Build it from a checkout of this repository, as [Run HoV Router in Docker](docker.md) describes (`docker compose up -d --build`, or `docker build -t hov-router:local .` with the repository `Dockerfile`).
 
-# Install better-ccflare. NOTE: this installs the UPSTREAM npm package (tombii/better-ccflare);
-# HoV Router has no registry package. To run HoV Router, install from source instead:
-# see docs/reference.md#install-from-source
-RUN npm install -g better-ccflare
+Generate keys in the running container, not at build time, so a key never lands in an image layer. The container's data volume holds the database, and `hov-router` is on its `PATH`:
 
-# Generate API key during build
-RUN better-ccflare --generate-api-key "docker-container" | grep "Key:" | awk '{print $2}' > /app/api-key
+```bash
+# The first key must be an admin key
+docker exec hov-router hov-router --generate-api-key "first-admin" --admin
 
-# Your application code
-COPY . /app
-CMD ["node", "server.js"]
+# Later keys are API-only unless you pass --admin
+docker exec hov-router hov-router --generate-api-key "docker-container"
 ```
 
 ---
