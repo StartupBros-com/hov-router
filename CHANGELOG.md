@@ -1,5 +1,53 @@
 # Changelog
 
+## [8.1.0](https://github.com/StartupBros-com/hov-router/compare/v8.0.0...v8.1.0) (2026-12-05)
+
+
+### Features
+
+* **auth:** allow verified Tailscale dashboard access ([#1068](https://github.com/StartupBros-com/hov-router/issues/1068)) ([7d27f6d](https://github.com/StartupBros-com/hov-router/commit/7d27f6d9158c14a3c3e735019a0cf32cab78a861))
+* **banked-resets:** use a banked reset automatically once a Codex account's weekly window is full ([#1115](https://github.com/StartupBros-com/hov-router/issues/1115)) ([dd658e2](https://github.com/StartupBros-com/hov-router/commit/dd658e25bc8fd11d769906624e5220021060d33b))
+* **cli:** write a router key into Claude Code's settings ([#1081](https://github.com/StartupBros-com/hov-router/issues/1081)) ([fbadba8](https://github.com/StartupBros-com/hov-router/commit/fbadba8035e0a878e502d039d0a9635a1430809b))
+* **dashboard:** link the key dialog to the Tailscale dashboard ([#1079](https://github.com/StartupBros-com/hov-router/issues/1079)) ([cebb1b1](https://github.com/StartupBros-com/hov-router/commit/cebb1b1873899d44f97eae73a4dd91accd7dcae9))
+* **guard:** hand off compatible serving-worker upgrades ([#1107](https://github.com/StartupBros-com/hov-router/issues/1107)) ([7888735](https://github.com/StartupBros-com/hov-router/commit/7888735cf1196f650b98d41483297a13babed841)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+
+
+### Bug Fixes
+
+* **api:** answer every unmatched /api path in the router instead of proxying it ([#1090](https://github.com/StartupBros-com/hov-router/issues/1090)) ([da018cf](https://github.com/StartupBros-com/hov-router/commit/da018cf1fc49e9914862ede1c68446a11ff1f7c8)), refs [#1054](https://github.com/StartupBros-com/hov-router/issues/1054)
+* **auth:** count each proxied request once in API key usage ([#1077](https://github.com/StartupBros-com/hov-router/issues/1077)) ([65809e2](https://github.com/StartupBros-com/hov-router/commit/65809e2ee7cc36a8bb33fac22fef541e82658d02))
+* **billing:** hold on the stored switch, not a snapshot taken at selection ([#1089](https://github.com/StartupBros-com/hov-router/issues/1089)) ([e1563bf](https://github.com/StartupBros-com/hov-router/commit/e1563bfe849cb27188fa97f1381067039c192448)), refs [#895](https://github.com/StartupBros-com/hov-router/issues/895)
+* **dashboard:** fail the compile when a prediction state is added unlabelled ([#1094](https://github.com/StartupBros-com/hov-router/issues/1094)) ([73cc14a](https://github.com/StartupBros-com/hov-router/commit/73cc14a7e049058041d700d2f51aec9ece1bacaa))
+* **deploy:** count only pin backups toward the keep limit and prune each with its snapshot ([#1118](https://github.com/StartupBros-com/hov-router/issues/1118)) ([0f3d642](https://github.com/StartupBros-com/hov-router/commit/0f3d6420362c89206876ab520303adf2136ba17b)), refs [#1111](https://github.com/StartupBros-com/hov-router/issues/1111)
+* **deploy:** cut the old guard after a 300 s drain on a full-restart deploy ([#1104](https://github.com/StartupBros-com/hov-router/issues/1104)) ([6e272f5](https://github.com/StartupBros-com/hov-router/commit/6e272f5567ebb75a86a4272c1e3a4431def42cc6)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+* **deploy:** keep only the pin backup this deploy's rollback restores and remove orphaned snapshots ([#1119](https://github.com/StartupBros-com/hov-router/issues/1119)) ([41944bc](https://github.com/StartupBros-com/hov-router/commit/41944bc00e4eacd33c3282dbd1341e462ffda529)), refs [#1111](https://github.com/StartupBros-com/hov-router/issues/1111)
+* **deploy:** keep only the running build and the build its rollback restores ([#1122](https://github.com/StartupBros-com/hov-router/issues/1122)) ([0536ede](https://github.com/StartupBros-com/hov-router/commit/0536ede8e5d90f72c4faebcdda780d74e37c1279)), refs [#1111](https://github.com/StartupBros-com/hov-router/issues/1111)
+* **deploy:** restore bootstrap receipt and pin together ([18186bf](https://github.com/StartupBros-com/hov-router/commit/18186bfc30296f654a306869c111dee42fc3c9c2)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+* **deploy:** stop treating the release manifest as a runtime input ([#1123](https://github.com/StartupBros-com/hov-router/issues/1123)) ([aa6bcf6](https://github.com/StartupBros-com/hov-router/commit/aa6bcf673e2a2c2b7f0ba06efcc5f5f00536cd78))
+* **effort:** accept ultra where the routed model's catalog advertises it ([#1100](https://github.com/StartupBros-com/hov-router/issues/1100)) ([00b778d](https://github.com/StartupBros-com/hov-router/commit/00b778de18642c79088bf38075254e4d7a4b3481))
+* **guard:** send the browser's Host to the backend on a signed hop ([#1103](https://github.com/StartupBros-com/hov-router/issues/1103)) ([10e92df](https://github.com/StartupBros-com/hov-router/commit/10e92df2ca2db07d7a8d83afb7c9cc739e502d7b)), refs [#1099](https://github.com/StartupBros-com/hov-router/issues/1099)
+* **guard:** share queue slots fairly across sessions and stop mislabelling client cancels ([#1097](https://github.com/StartupBros-com/hov-router/issues/1097)) ([aea8fb5](https://github.com/StartupBros-com/hov-router/commit/aea8fb55c95c793e8e062720fa86a71e2c2ff0ba))
+* **http:** log an unhandled error's name and message instead of an empty object ([#1093](https://github.com/StartupBros-com/hov-router/issues/1093)) ([52242ff](https://github.com/StartupBros-com/hov-router/commit/52242ff9a642ecc214cde3c914442422e0893717))
+* **public-value:** serve verified timer replacement after roster wait ([#1011](https://github.com/StartupBros-com/hov-router/issues/1011)) ([8d746a9](https://github.com/StartupBros-com/hov-router/commit/8d746a9f35b8ad5317d011c31f58198489d68c03))
+* refuse storage copy fallbacks during migration ([#1071](https://github.com/StartupBros-com/hov-router/issues/1071)) ([ad8be0c](https://github.com/StartupBros-com/hov-router/commit/ad8be0cb442ae4cd85015867542faddb7836d332)), refs [#1056](https://github.com/StartupBros-com/hov-router/issues/1056)
+* **routing:** a count_tokens call answered locally is not refused on spent capacity ([#1091](https://github.com/StartupBros-com/hov-router/issues/1091)) ([1d28894](https://github.com/StartupBros-com/hov-router/commit/1d2889462f944f08eb82fb80bceaf64813045903))
+* **routing:** follow current Codex families without release lists ([b22084a](https://github.com/StartupBros-com/hov-router/commit/b22084a4d4158046cb2e2351fddb9fdd5b40c2b2)), refs [#1108](https://github.com/StartupBros-com/hov-router/issues/1108)
+* **routing:** follow current Codex families without release lists ([#1109](https://github.com/StartupBros-com/hov-router/issues/1109)) ([b22084a](https://github.com/StartupBros-com/hov-router/commit/b22084a4d4158046cb2e2351fddb9fdd5b40c2b2))
+* **routing:** keep Responses traffic off Anthropic logins with no refresh token ([#1096](https://github.com/StartupBros-com/hov-router/issues/1096)) ([ac5ee2a](https://github.com/StartupBros-com/hov-router/commit/ac5ee2a8ccb27c41a1243b7e62bbe2131d3688c1))
+* **routing:** make the hosted replay scan exact so long plain conversations are not refused ([#1088](https://github.com/StartupBros-com/hov-router/issues/1088)) ([a24c170](https://github.com/StartupBros-com/hov-router/commit/a24c17049158591731e8b60e80ff9fe0d37babd4)), refs [#431](https://github.com/StartupBros-com/hov-router/issues/431)
+
+
+### Security
+
+* a Tailscale login cannot obtain an admin key or a heap snapshot ([#1085](https://github.com/StartupBros-com/hov-router/issues/1085)) ([7689dad](https://github.com/StartupBros-com/hov-router/commit/7689dad1e9bfb1d8b47c373087287f2c47371ce4)), refs [#1084](https://github.com/StartupBros-com/hov-router/issues/1084)
+* **auth:** a plain-HTTP Origin counts as same-origin only at an IP address or localhost ([#1102](https://github.com/StartupBros-com/hov-router/issues/1102)) ([beea7bb](https://github.com/StartupBros-com/hov-router/commit/beea7bb2a21c78a87442cd4b34974a197cf6a99e)), refs [#1099](https://github.com/StartupBros-com/hov-router/issues/1099)
+* **auth:** a router with no keys refuses cross-site browser requests and heap snapshots ([#1092](https://github.com/StartupBros-com/hov-router/issues/1092)) ([7503377](https://github.com/StartupBros-com/hov-router/commit/75033779796198d45183e6c9bb30634768121da0))
+
+
+### Performance Improvements
+
+* **database:** cover usage-window valuation with an index ([#1073](https://github.com/StartupBros-com/hov-router/issues/1073)) ([8f869a5](https://github.com/StartupBros-com/hov-router/commit/8f869a5ca2f536056da1206bdd6160a5f0893385)), refs [#959](https://github.com/StartupBros-com/hov-router/issues/959)
+
 ## [8.0.0](https://github.com/StartupBros-com/hov-router/compare/v7.0.0...v8.0.0) (2026-11-27)
 
 
