@@ -25,6 +25,7 @@ import {
 import { Logger } from "@hov-router/logger";
 import {
 	type AnthropicReasoningEffortSource,
+	decodeToolUseId,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 	sanitizeSchemaForOpenAI,
@@ -3724,7 +3725,9 @@ export class CodexProvider extends BaseProvider {
 				flushText();
 				items.push({
 					type: "function_call",
-					call_id: block.id,
+					// An id from a Gemini route carries its thought signature;
+					// Codex gets the provider's own call id (see gemini.ts).
+					call_id: decodeToolUseId(block.id).id,
 					name: block.name,
 					arguments: JSON.stringify(
 						this.sanitizeToolUseInput(block.name, block.input),
@@ -3743,7 +3746,7 @@ export class CodexProvider extends BaseProvider {
 				}
 				items.push({
 					type: "function_call_output",
-					call_id: block.tool_use_id,
+					call_id: decodeToolUseId(block.tool_use_id).id,
 					output,
 					status: "completed",
 				});

@@ -58,6 +58,7 @@ import {
 	resolveProviderForAccount,
 	stripCodexReasoningRetention,
 	usageCache,
+	withoutForeignToolUseIdSignatures,
 } from "@hov-router/providers";
 import {
 	drainReader,
@@ -3553,7 +3554,11 @@ export async function proxyWithAccount(
 			physicalModel: string | null | undefined,
 		): Promise<Request> => {
 			assertAttemptPlanCapabilityIsCurrent(plan);
-			const transformed = await plan.transformRequestBody(request);
+			// Every send passes here, so this one call keeps Gemini's packed
+			// tool_use ids (#1132) away from every other upstream.
+			const transformed = await plan.transformRequestBody(
+				await withoutForeignToolUseIdSignatures(request, plan.targetUrl),
+			);
 			if (
 				!physicalModel ||
 				plan.cacheReplayModelStrategy !== "transformed-body" ||

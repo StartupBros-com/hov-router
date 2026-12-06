@@ -586,6 +586,22 @@ refreshToken(account): { accessToken: apiKey, expiresAt: +1yr }
 ### Tool Calling
 Full support: Anthropic `tools` ↔ OpenAI `tools`, streaming args accumulated.
 
+### Gemini through Google's OpenAI-compatible endpoint
+An `openai-compatible` account whose endpoint host is `generativelanguage.googleapis.com` gets Gemini handling. There is no separate provider name. Set the endpoint to `https://generativelanguage.googleapis.com/v1beta/openai` and the API key to a Gemini API key, which Google bills per token to the key's Cloud project. Do not put a Gemini subscription login (Antigravity, Gemini CLI) behind Router: Google's FAQ for those plans does not permit exporting their credentials, proxying them as a raw model, or pooling them.
+
+Changes made only for that host:
+- **URL:** Router appends `/chat/completions` to the endpoint as given, with no `/v1` and no query string. Google answers HTTP 400 to any query parameter it does not know, including Claude Code's `?beta=true`.
+- **Effort:** Router sends the flat `reasoning_effort` field, since Google answers 400 to the nested `reasoning` object. `max` and `ultra` become `xhigh`, the highest level Gemini accepts, and `minimal` becomes `low`, since `gemini-4-neon` answers 400 to it.
+- **Thought signatures:** Gemini signs each tool call (`extra_content.google.thought_signature`) and answers 400 when the next request leaves the signature off. Router keeps it inside the tool_use id it gives the client (`<id>__hrts__<base64url>`) and puts it back on the outbound call. A message whose tool calls carry no signature, such as history from another model, gets Google's documented placeholder `skip_thought_signature_validator` on its first call. Every other upstream gets the id with the suffix removed, at the one transform every send passes through, so a conversation can move off Gemini without its tool history: Bedrock, for one, drops a tool pair whose id is over 64 characters.
+- **Usage:** `completion_tokens` leaves out thinking tokens, so output tokens are counted as `total_tokens - prompt_tokens` when that is larger.
+
+Changes that apply to every OpenAI-compatible upstream, found on Gemini:
+- Streamed tool calls without an `index` take slots by the qwen-code rule (a new id at an occupied slot moves to the lowest free slot once the occupant's arguments parse). Tool calls that end with `finish_reason: "stop"` report `stop_reason: "tool_use"`.
+- An error object wrapped in a one-element array, as Google sends it, is unwrapped so the client sees the upstream message.
+- Cost comes from the models.dev `google` section, which wins over reseller copies of the same model id.
+
+To keep the key out of the pool, give the account an [exact-account route profile](configuration.md#bounded-exact-account-profiles) with `"exclusiveAccount": true`, `"expectedProvider": "openai-compatible"` and `"expectedPhysicalModel": "gemini-4-neon"`; Claude Code then picks it as `claude-bccf-route-<id>`. Claude Code's WebSearch tool does not run on this adapter; see [Subscription WebSearch helper opt-in](configuration.md#subscription-websearch-helper-opt-in).
+
 ### CLI Testing (OpenRouter free model)
 ```bash
 curl -X POST http://localhost:8081/v1/messages \

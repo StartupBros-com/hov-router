@@ -9,8 +9,10 @@ import {
 	convertAnthropicPathToOpenAI,
 	convertAnthropicRequestToOpenAI,
 	convertOpenAIResponseToAnthropic,
+	isGeminiOpenAIEndpoint,
 	type OpenAIRequest,
 	sanitizeHeaders,
+	toGeminiReasoningEffort,
 	transformStreamingResponse,
 } from "@hov-router/openai-formats";
 import type { Account } from "@hov-router/types";
@@ -114,12 +116,18 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
 		// Convert Anthropic paths to OpenAI-compatible paths
 		// Anthropic: /v1/messages → OpenAI: /v1/chat/completions
+		// Google's endpoint carries its own version (`/v1beta/openai`), so it
+		// takes the path without `/v1`, like an endpoint ending in `/v1`.
+		const gemini = isGeminiOpenAIEndpoint(endpoint);
 		let openaiPath = convertAnthropicPathToOpenAI(path);
-		if (endpoint.endsWith("/v1") && openaiPath.startsWith("/v1/")) {
+		if ((endpoint.endsWith("/v1") || gemini) && openaiPath.startsWith("/v1/")) {
 			openaiPath = openaiPath.replace(/^\/v1/, "");
 		}
 
-		return `${endpoint}${openaiPath}${query}`;
+		// Google binds query parameters to request fields and answers 400 for
+		// unknown ones, such as Claude Code's `?beta=true`. Router
+		// authenticates by header, so Google's endpoint gets no query.
+		return `${endpoint}${openaiPath}${gemini ? "" : query}`;
 	}
 
 	prepareHeaders(
@@ -194,11 +202,15 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		// Convert OpenAI response format back to Anthropic format
 		const contentType = response.headers.get("content-type");
 
+		const outputTokensFromTotal = this.isGeminiAccount(account);
+
 		if (contentType?.includes("application/json")) {
 			try {
 				const clone = response.clone();
 				const data = await clone.json();
-				const anthropicData = convertOpenAIResponseToAnthropic(data);
+				const anthropicData = convertOpenAIResponseToAnthropic(data, {
+					outputTokensFromTotal,
+				});
 
 				// Success path: callers receive the converted response, so the
 				// original is discarded here. `clone()` teed the body — leaving
@@ -232,6 +244,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			const transformed = transformStreamingResponse(response, {
 				contextWindowForModel: (model) =>
 					this.resolveStreamContextWindow(model, account),
+				outputTokensFromTotal,
 			});
 			transferResponseDrainTransport(response, transformed);
 			return transformed;
@@ -288,10 +301,12 @@ export class OpenAICompatibleProvider extends BaseProvider {
 					endpoint = resolution.endpoint;
 				}
 			}
+			const gemini = isGeminiOpenAIEndpoint(endpoint);
 			const effectiveAccount = this.beforeConvert(body, account);
 			const openaiBody = convertAnthropicRequestToOpenAI(
 				body,
 				effectiveAccount,
+				{ geminiThoughtSignatures: gemini },
 			);
 			const physicalModel = openaiBody.model;
 			this.afterConvert(openaiBody, endpoint, physicalModel);
@@ -301,6 +316,8 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
 			// Opt-in: route effort through the chat template for allowlisted accounts
 			this.injectChatTemplateReasoning(openaiBody, account);
+
+			if (gemini) this.applyGeminiReasoningEffort(openaiBody);
 
 			const newHeaders = new Headers(request.headers);
 			newHeaders.set("content-type", "application/json");
@@ -321,6 +338,25 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			);
 			return request; // Return original request if transformation fails
 		}
+	}
+
+	private isGeminiAccount(account: Account | null | undefined): boolean {
+		if (!account) return false;
+		const resolution = resolveCompatibleEndpoint(account);
+		return resolution.ok && isGeminiOpenAIEndpoint(resolution.endpoint);
+	}
+
+	/**
+	 * Google's OpenAI-compatible endpoint answers the nested `reasoning` object
+	 * with HTTP 400 ("Unknown name") and reads only the flat
+	 * `reasoning_effort`, whose top value is `xhigh` (it refuses `max`).
+	 * Probed live on gemini-4-neon, 2026-12-06 (#1132).
+	 */
+	private applyGeminiReasoningEffort(openaiBody: OpenAIRequest): void {
+		const effort = openaiBody.reasoning?.effort;
+		delete openaiBody.reasoning;
+		if (effort === undefined) return;
+		openaiBody.reasoning_effort = toGeminiReasoningEffort(effort);
 	}
 
 	/**
