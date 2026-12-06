@@ -68,6 +68,44 @@ export function decodeToolUseId(toolUseId: string): {
 	};
 }
 
+/** Present in any request that carries a signed tool_use id. */
+export const TOOL_USE_ID_SIGNATURE_MARKER = SIGNATURE_MARKER;
+
+/**
+ * Put back the provider's own call ids in an Anthropic request body, in place,
+ * for an upstream other than Gemini. A signed id runs past 1,000 characters
+ * and Bedrock drops any tool pair whose id is over 64, so a conversation moved
+ * off Gemini would otherwise lose its tool history. Only tool_use `id` and
+ * tool_result `tool_use_id` change; text that merely contains the marker is
+ * left alone. Returns whether anything changed.
+ */
+export function stripToolUseIdSignatures(body: unknown): boolean {
+	const messages = asRecord(body)?.messages;
+	if (!Array.isArray(messages)) return false;
+	let changed = false;
+	for (const message of messages) {
+		const content = asRecord(message)?.content;
+		if (!Array.isArray(content)) continue;
+		for (const item of content) {
+			const block = asRecord(item);
+			const key =
+				block?.type === "tool_use"
+					? "id"
+					: block?.type === "tool_result"
+						? "tool_use_id"
+						: undefined;
+			if (!block || !key || typeof block[key] !== "string") continue;
+			const value = block[key] as string;
+			const { id } = decodeToolUseId(value);
+			if (id !== value) {
+				block[key] = id;
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
 		? (value as Record<string, unknown>)
@@ -99,10 +137,13 @@ export function readThoughtSignature(toolCall: unknown): string | undefined {
 }
 
 /**
- * Gemini's `reasoning_effort` ladder is none/minimal/low/medium/high/xhigh;
- * it refuses `max` with HTTP 400. Router's efforts above `xhigh` therefore
- * take `xhigh`, the highest Gemini offers. Other values pass through.
+ * Gemini's `reasoning_effort` ladder tops out at `xhigh`, and the endpoint
+ * answered HTTP 400 to `max` and, on gemini-4-neon, to `minimal` (probed
+ * 2026-12-06). Router's efforts above `xhigh` therefore take `xhigh`, and
+ * `minimal` takes `low`. Other values pass through.
  */
 export function toGeminiReasoningEffort(effort: string): string {
-	return effort === "max" || effort === "ultra" ? "xhigh" : effort;
+	if (effort === "max" || effort === "ultra") return "xhigh";
+	if (effort === "minimal") return "low";
+	return effort;
 }

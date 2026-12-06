@@ -9,6 +9,7 @@ import {
 	GEMINI_SKIP_THOUGHT_SIGNATURE,
 	isGeminiOpenAIEndpoint,
 	readThoughtSignature,
+	stripToolUseIdSignatures,
 } from "../gemini";
 import type { AnthropicRequest, OpenAIResponse } from "../types";
 
@@ -249,5 +250,58 @@ describe("response conversion", () => {
 				outputTokensFromTotal: true,
 			}).usage?.output_tokens,
 		).toBe(125);
+	});
+});
+
+describe("stripToolUseIdSignatures (non-Gemini upstreams)", () => {
+	const signed = encodeToolUseId("call_a", SIGNATURE);
+
+	function body() {
+		return {
+			model: "claude-opus-5-5",
+			messages: [
+				{ role: "user", content: "hi" as unknown },
+				{
+					role: "assistant",
+					content: [
+						{ type: "text", text: `see ${signed}` },
+						{ type: "tool_use", id: signed, name: "Bash", input: {} },
+						{ type: "tool_use", id: "toolu_plain", name: "Bash", input: {} },
+					] as unknown,
+				},
+				{
+					role: "user",
+					content: [
+						{ type: "tool_result", tool_use_id: signed, content: "ok" },
+						{ type: "tool_result", tool_use_id: "toolu_plain", content: "ok" },
+					] as unknown,
+				},
+			],
+		};
+	}
+
+	it("puts back the provider id on tool_use and tool_result, nothing else", () => {
+		const b = body();
+		expect(stripToolUseIdSignatures(b)).toBe(true);
+		const blocks = b.messages[1].content as Array<Record<string, unknown>>;
+		expect(blocks[0].text).toBe(`see ${signed}`);
+		expect(blocks[1].id).toBe("call_a");
+		expect(blocks[2].id).toBe("toolu_plain");
+		const results = b.messages[2].content as Array<Record<string, unknown>>;
+		expect(results[0].tool_use_id).toBe("call_a");
+		expect(results[1].tool_use_id).toBe("toolu_plain");
+	});
+
+	it("reports no change when no id is signed or the body is malformed", () => {
+		const b = body();
+		b.messages.splice(1, 2);
+		expect(stripToolUseIdSignatures(b)).toBe(false);
+		expect(stripToolUseIdSignatures(null)).toBe(false);
+		expect(stripToolUseIdSignatures({ messages: "x" })).toBe(false);
+		expect(
+			stripToolUseIdSignatures({
+				messages: [{ role: "user", content: [null, 3, { type: "tool_use" }] }],
+			}),
+		).toBe(false);
 	});
 });

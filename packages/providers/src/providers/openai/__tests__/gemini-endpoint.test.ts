@@ -143,6 +143,7 @@ describe("Gemini OpenAI-compatible endpoint", () => {
 		["xhigh", "xhigh"],
 		["max", "xhigh"],
 		["high", "high"],
+		["minimal", "low"],
 	] as const) {
 		it(`sends flat reasoning_effort ${expected} for effort ${effort}`, async () => {
 			const body = await transform(GEMINI, {
