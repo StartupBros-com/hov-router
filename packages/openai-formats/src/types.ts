@@ -1,5 +1,10 @@
 // OpenAI API Requests/Response Types
 
+/** Gemini's thought signature on a tool call (see gemini.ts). */
+export interface OpenAIToolCallExtraContent {
+	google?: { thought_signature?: string };
+}
+
 export interface OpenAIToolCall {
 	id: string;
 	type: "function";
@@ -7,6 +12,7 @@ export interface OpenAIToolCall {
 		name: string;
 		arguments: string;
 	};
+	extra_content?: OpenAIToolCallExtraContent;
 }
 
 export interface OpenAIMessage {
@@ -51,6 +57,8 @@ export interface OpenAIRequest {
 	tools?: OpenAITool[];
 	tool_choice?: OpenAIToolChoice;
 	reasoning?: { effort?: string };
+	/** Chat Completions' flat effort field (xAI, Gemini). */
+	reasoning_effort?: string;
 	/** Request-level chat-template kwargs (oMLX/vLLM-style servers). */
 	chat_template_kwargs?: Record<string, unknown>;
 }
@@ -189,6 +197,20 @@ export interface TransformStreamContext {
 	nextBlockIndex: number;
 	/** Maps OpenAI tool_call delta index → Anthropic content_block index. */
 	toolCallBlockIndices: Record<number, number>;
+	/** Provider tool-call id → accumulator slot. */
+	toolCallIdSlots: Record<string, number>;
+	/** Accumulator slot → the provider tool-call id that opened it. */
+	toolCallSlotIds: Record<number, string>;
+	/**
+	 * Provider index → slot, for a call moved off a provider index already
+	 * holding another complete call; later id-less deltas at that index follow.
+	 */
+	toolCallIndexRemaps: Record<number, number>;
+	/**
+	 * Count output as total_tokens - prompt_tokens when that is larger than
+	 * completion_tokens (Gemini leaves thinking tokens out of completion_tokens).
+	 */
+	outputTokensFromTotal: boolean;
 	maxToolCallLength: number;
 	maxToolCallIndex: number;
 }
@@ -197,13 +219,15 @@ export interface OpenAIStreamDelta {
 	content?: string;
 	reasoning_content?: string;
 	tool_calls?: Array<{
-		index: number;
+		/** Gemini omits it: each of its tool calls arrives whole in one delta. */
+		index?: number;
 		id?: string;
 		type?: "function";
 		function?: {
 			name?: string;
 			arguments?: string;
 		};
+		extra_content?: OpenAIToolCallExtraContent;
 	}>;
 }
 

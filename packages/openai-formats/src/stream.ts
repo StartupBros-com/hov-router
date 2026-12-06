@@ -1,6 +1,7 @@
 import { Logger } from "@hov-router/logger";
+import { encodeToolUseId, readThoughtSignature } from "./gemini";
 import type { TransformStreamContext } from "./types";
-import { normalizeOpenAIInputUsage } from "./usage";
+import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
 import { repairTruncatedToolJson } from "./utils";
 
 const log = new Logger("openai-formats");
@@ -56,6 +57,11 @@ type CancellableTransformer<I, O> = Transformer<I, O> & {
 
 export interface TransformStreamingResponseOptions {
 	contextWindowForModel?: (model: string) => number | undefined;
+	/**
+	 * Count output as total_tokens - prompt_tokens when that is larger than
+	 * completion_tokens (Gemini leaves thinking tokens out of completion_tokens).
+	 */
+	outputTokensFromTotal?: boolean;
 	/** Non-positive disables the keepalive ping. */
 	keepaliveIntervalMs?: number;
 	keepaliveMaxUpstreamSilenceMs?: number;
@@ -395,6 +401,51 @@ function emitContentDelta(
 	);
 }
 
+function isCompleteToolArguments(buffer: string): boolean {
+	if (!buffer.trim()) return true;
+	try {
+		JSON.parse(buffer);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The accumulator slot for one streamed tool-call delta, by the collision
+ * rule of qwen-code's StreamingToolCallParser (QwenLM/qwen-code 4ef193f0): a
+ * known id keeps its slot; a new id at a provider index whose slot already
+ * holds a different, complete call takes the lowest free slot, and later
+ * id-less deltas at that provider index follow it. Everything else keeps the
+ * provider index, as before.
+ */
+function resolveToolCallSlot(
+	context: TransformStreamContext,
+	providerIdx: number,
+	id: string | undefined,
+): number {
+	if (!id) return context.toolCallIndexRemaps[providerIdx] ?? providerIdx;
+	const known = context.toolCallIdSlots[id];
+	if (known !== undefined) return known;
+	let slot = providerIdx;
+	const occupant = context.toolCallSlotIds[providerIdx];
+	if (occupant !== undefined && occupant !== id) {
+		if (
+			isCompleteToolArguments(context.toolCallAccumulators[providerIdx] ?? "")
+		) {
+			slot = 0;
+			while (context.toolCallAccumulators[slot] !== undefined) slot++;
+			context.toolCallIndexRemaps[providerIdx] = slot;
+		} else {
+			log.warn(
+				`Tool call ${id} reuses index ${providerIdx} while another call there is incomplete`,
+			);
+		}
+	}
+	context.toolCallIdSlots[id] = slot;
+	return slot;
+}
+
 /**
  * tool_use blocks as [openaiIdx, anthropicIdx] pairs in Anthropic block order.
  * Object iteration order is OpenAI tool_call index order, which only matches
@@ -576,6 +627,10 @@ export function transformStreamingResponse(
 					toolCallAccumulators: {},
 					nextBlockIndex: 0,
 					toolCallBlockIndices: {},
+					toolCallIdSlots: {},
+					toolCallSlotIds: {},
+					toolCallIndexRemaps: {},
+					outputTokensFromTotal: options.outputTokensFromTotal === true,
 					maxToolCallLength: 1_000_000,
 					maxToolCallIndex: 100,
 				};
@@ -684,6 +739,16 @@ export function transformStreamingResponse(
 								if (data.usage.completion_tokens !== undefined) {
 									context.completionTokens = data.usage.completion_tokens;
 								}
+								if (context.outputTokensFromTotal) {
+									context.completionTokens = resolveOpenAIOutputTokens(
+										{
+											prompt_tokens: context.promptTokens,
+											completion_tokens: context.completionTokens,
+											total_tokens: data.usage.total_tokens,
+										},
+										true,
+									);
+								}
 								// Extract cache statistics from prompt_tokens_details (Qwen/DashScope)
 								if (data.usage.prompt_tokens_details) {
 									const details = data.usage.prompt_tokens_details as {
@@ -732,16 +797,30 @@ export function transformStreamingResponse(
 							if (delta?.tool_calls) {
 								for (const toolCall of delta.tool_calls) {
 									context.encounteredToolCall = true;
-									const idx = toolCall.index;
+									// Gemini sends no index: each of its calls arrives whole in
+									// one delta. Like qwen-code, take 0 and let the slot rules
+									// below keep several such calls apart.
+									const providerIdx = toolCall.index ?? 0;
 
 									// Validate tool call index bounds
 									if (
-										typeof idx !== "number" ||
-										idx < 0 ||
-										idx >= context.maxToolCallIndex
+										!Number.isSafeInteger(providerIdx) ||
+										providerIdx < 0 ||
+										providerIdx >= context.maxToolCallIndex
 									) {
 										log.warn(
-											`Invalid tool call index: ${idx} (max: ${context.maxToolCallIndex})`,
+											`Invalid tool call index: ${providerIdx} (max: ${context.maxToolCallIndex})`,
+										);
+										continue;
+									}
+									const idx = resolveToolCallSlot(
+										context,
+										providerIdx,
+										toolCall.id,
+									);
+									if (idx >= context.maxToolCallIndex) {
+										log.warn(
+											`Tool call slot ${idx} exceeds max ${context.maxToolCallIndex}`,
 										);
 										continue;
 									}
@@ -760,6 +839,7 @@ export function transformStreamingResponse(
 										// Close the open thinking/text block before the tool block
 										closeOpenBlock(controller, encoder, context);
 										context.toolCallAccumulators[idx] = "";
+										context.toolCallSlotIds[idx] = toolCall.id;
 										const anthropicBlockIdx = context.nextBlockIndex++;
 										context.toolCallBlockIndices[idx] = anthropicBlockIdx;
 										const contentBlockStart = {
@@ -767,7 +847,12 @@ export function transformStreamingResponse(
 											index: anthropicBlockIdx,
 											content_block: {
 												type: "tool_use",
-												id: toolCall.id,
+												// A Gemini thought signature rides in the id
+												// Claude Code sees (see gemini.ts).
+												id: encodeToolUseId(
+													toolCall.id,
+													readThoughtSignature(toolCall),
+												),
 												name: toolCall.function.name,
 												input: {},
 											},

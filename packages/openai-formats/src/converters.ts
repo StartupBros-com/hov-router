@@ -1,6 +1,12 @@
 import { mapModelName } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import type { Account } from "@hov-router/types";
+import {
+	decodeToolUseId,
+	encodeToolUseId,
+	GEMINI_SKIP_THOUGHT_SIGNATURE,
+	readThoughtSignature,
+} from "./gemini";
 import { resolveAnthropicReasoningEffort } from "./reasoning";
 import type {
 	AnthropicContent,
@@ -14,8 +20,9 @@ import type {
 	OpenAIMessage,
 	OpenAIRequest,
 	OpenAIResponse,
+	OpenAIToolCall,
 } from "./types";
-import { normalizeOpenAIInputUsage } from "./usage";
+import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
 import { mapOpenAIFinishReason, sanitizeSchemaForOpenAI } from "./utils";
 
 const log = new Logger("openai-formats/converters");
@@ -79,12 +86,23 @@ export function stripCacheControlFromOpenAIRequest(body: OpenAIRequest): void {
 	}
 }
 
+export interface ConvertAnthropicRequestOptions {
+	/**
+	 * Send each tool call's thought signature as Gemini's
+	 * `extra_content.google.thought_signature`, and Google's placeholder on the
+	 * first call of an assistant message that has none. Only Gemini accepts the
+	 * field; every endpoint gets the provider's own call id back either way.
+	 */
+	geminiThoughtSignatures?: boolean;
+}
+
 /**
  * Convert Anthropic request format to OpenAI format
  */
 export function convertAnthropicRequestToOpenAI(
 	anthropicData: AnthropicRequest,
 	account?: Account,
+	options: ConvertAnthropicRequestOptions = {},
 ): OpenAIRequest {
 	// Map model name if account has custom mappings, otherwise forward as-is
 	const mappedModel = account
@@ -244,14 +262,37 @@ export function convertAnthropicRequestToOpenAI(
 				};
 
 				if (toolUseBlocks.length > 0) {
-					openaiMessage.tool_calls = toolUseBlocks.map((toolCall) => ({
-						id: toolCall.id,
-						type: "function",
-						function: {
-							name: toolCall.name,
-							arguments: JSON.stringify(toolCall.input || {}),
-						},
-					}));
+					const decoded = toolUseBlocks.map((toolCall) =>
+						decodeToolUseId(toolCall.id),
+					);
+					const anySigned = decoded.some((d) => d.thoughtSignature);
+					openaiMessage.tool_calls = toolUseBlocks.map((toolCall, i) => {
+						const openaiToolCall: OpenAIToolCall = {
+							id: decoded[i].id,
+							type: "function",
+							function: {
+								name: toolCall.name,
+								arguments: JSON.stringify(toolCall.input || {}),
+							},
+						};
+						if (options.geminiThoughtSignatures) {
+							// Parallel calls go back exactly as Gemini sent them: it signs
+							// only the first. A message with no signature at all was
+							// written by another model, so its first call gets the
+							// placeholder Gemini documents for that case.
+							const signature =
+								decoded[i].thoughtSignature ??
+								(!anySigned && i === 0
+									? GEMINI_SKIP_THOUGHT_SIGNATURE
+									: undefined);
+							if (signature) {
+								openaiToolCall.extra_content = {
+									google: { thought_signature: signature },
+								};
+							}
+						}
+						return openaiToolCall;
+					});
 				}
 
 				// Pass reasoning_content back for providers that require it (e.g. DeepSeek)
@@ -295,7 +336,7 @@ export function convertAnthropicRequestToOpenAI(
 					messages.push({
 						role: "tool",
 						content: toolContent,
-						tool_call_id: toolResult.tool_use_id,
+						tool_call_id: decodeToolUseId(toolResult.tool_use_id).id,
 					});
 				}
 
@@ -333,8 +374,18 @@ export function convertAnthropicRequestToOpenAI(
 /**
  * Convert OpenAI response format to Anthropic format
  */
+export interface ConvertOpenAIResponseOptions {
+	/**
+	 * Count output as total_tokens - prompt_tokens when that is larger than
+	 * completion_tokens. Gemini leaves thinking tokens out of completion_tokens
+	 * but bills them as output, and reports them only inside total_tokens.
+	 */
+	outputTokensFromTotal?: boolean;
+}
+
 export function convertOpenAIResponseToAnthropic(
 	openaiData: OpenAIResponse,
+	options: ConvertOpenAIResponseOptions = {},
 ): AnthropicResponse {
 	// Handle error responses
 	if (openaiData.error) {
@@ -387,7 +438,7 @@ export function convertOpenAIResponseToAnthropic(
 	for (const toolCall of toolCalls) {
 		content.push({
 			type: "tool_use",
-			id: toolCall.id,
+			id: encodeToolUseId(toolCall.id, readThoughtSignature(toolCall)),
 			name: toolCall.function.name,
 			// Tool call arguments are always a JSON object per the OpenAI spec;
 			// safeParseJSON is intentionally generic (used with arbitrary JSON
@@ -412,11 +463,21 @@ export function convertOpenAIResponseToAnthropic(
 		role: "assistant",
 		content,
 		model: openaiData.model,
-		stop_reason: mapOpenAIFinishReason(choice.finish_reason),
+		// Gemini finishes a tool-calling turn with "stop", not "tool_calls";
+		// Claude Code runs the calls only on a tool_use stop. A "length" stop
+		// keeps max_tokens: its calls may be cut off.
+		stop_reason:
+			toolCalls.length > 0 &&
+			(choice.finish_reason === "stop" || !choice.finish_reason)
+				? "tool_use"
+				: mapOpenAIFinishReason(choice.finish_reason),
 		stop_sequence: undefined,
 		usage: {
 			input_tokens: normalizedInput.inputTokens,
-			output_tokens: openaiData.usage?.completion_tokens ?? 0,
+			output_tokens: resolveOpenAIOutputTokens(
+				openaiData.usage,
+				options.outputTokensFromTotal,
+			),
 			...(normalizedInput.cacheReadInputTokens !== undefined
 				? { cache_read_input_tokens: normalizedInput.cacheReadInputTokens }
 				: {}),
