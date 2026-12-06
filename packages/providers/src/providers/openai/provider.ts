@@ -118,15 +118,16 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		// Anthropic: /v1/messages → OpenAI: /v1/chat/completions
 		// Google's endpoint carries its own version (`/v1beta/openai`), so it
 		// takes the path without `/v1`, like an endpoint ending in `/v1`.
+		const gemini = isGeminiOpenAIEndpoint(endpoint);
 		let openaiPath = convertAnthropicPathToOpenAI(path);
-		if (
-			(endpoint.endsWith("/v1") || isGeminiOpenAIEndpoint(endpoint)) &&
-			openaiPath.startsWith("/v1/")
-		) {
+		if ((endpoint.endsWith("/v1") || gemini) && openaiPath.startsWith("/v1/")) {
 			openaiPath = openaiPath.replace(/^\/v1/, "");
 		}
 
-		return `${endpoint}${openaiPath}${query}`;
+		// Google binds query parameters to request fields and answers 400 for
+		// unknown ones, such as Claude Code's `?beta=true`. Router
+		// authenticates by header, so Google's endpoint gets no query.
+		return `${endpoint}${openaiPath}${gemini ? "" : query}`;
 	}
 
 	prepareHeaders(

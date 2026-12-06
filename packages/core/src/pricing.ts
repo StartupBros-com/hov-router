@@ -612,7 +612,7 @@ class PriceCatalogue {
 		// elsewhere in the catalogue - putting them first here means
 		// findModel()'s first-match-wins scan sees the canonical entry
 		// before any reseller duplicate.
-		const preferredProviders = ["zai", "anthropic", "openai"];
+		const preferredProviders = ["zai", "anthropic", "openai", "google"];
 
 		for (const providerName of preferredProviders) {
 			if (remote[providerName]) {

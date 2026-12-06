@@ -80,6 +80,44 @@ describe("Gemini OpenAI-compatible endpoint", () => {
 		).toBe(`${GEMINI}/chat/completions`);
 	});
 
+	it("drops the client's query string for Google's endpoint", () => {
+		// Claude Code calls /v1/messages?beta=true; Google binds query
+		// parameters to request fields and answers 400 for unknown ones.
+		expect(
+			new OpenAICompatibleProvider().buildUrl(
+				"/v1/messages",
+				"?beta=true",
+				makeAccount(GEMINI),
+			),
+		).toBe(`${GEMINI}/chat/completions`);
+	});
+
+	it("passes Google's error message through from its error array", async () => {
+		const upstream = new Response(
+			JSON.stringify([
+				{
+					error: {
+						code: 400,
+						message: "Function call is missing a thought_signature",
+						status: "INVALID_ARGUMENT",
+					},
+				},
+			]),
+			{ status: 400, headers: { "content-type": "application/json" } },
+		);
+		const out = await new OpenAICompatibleProvider().processResponse(
+			upstream,
+			makeAccount(GEMINI),
+		);
+		expect(out.status).toBe(400);
+		const body = (await out.json()) as {
+			type: string;
+			error: { message: string };
+		};
+		expect(body.type).toBe("error");
+		expect(body.error.message).toContain("missing a thought_signature");
+	});
+
 	it("leaves other endpoints' URLs as they were", () => {
 		const provider = new OpenAICompatibleProvider();
 		expect(
@@ -92,6 +130,13 @@ describe("Gemini OpenAI-compatible endpoint", () => {
 		expect(
 			provider.buildUrl("/v1/messages", "", makeAccount("https://a.example")),
 		).toBe("https://a.example/v1/chat/completions");
+		expect(
+			provider.buildUrl(
+				"/v1/messages",
+				"?beta=true",
+				makeAccount("https://a.example/v1"),
+			),
+		).toBe("https://a.example/v1/chat/completions?beta=true");
 	});
 
 	for (const [effort, expected] of [

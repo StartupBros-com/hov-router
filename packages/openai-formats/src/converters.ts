@@ -371,6 +371,15 @@ export function convertAnthropicRequestToOpenAI(
 	return openaiRequest;
 }
 
+function unwrapErrorArray(data: OpenAIResponse): OpenAIResponse {
+	const items: unknown = data;
+	if (Array.isArray(items) && items.length === 1) {
+		const only = items[0] as OpenAIResponse | null;
+		if (only && typeof only === "object" && only.error) return only;
+	}
+	return data;
+}
+
 /**
  * Convert OpenAI response format to Anthropic format
  */
@@ -384,9 +393,12 @@ export interface ConvertOpenAIResponseOptions {
 }
 
 export function convertOpenAIResponseToAnthropic(
-	openaiData: OpenAIResponse,
+	response: OpenAIResponse,
 	options: ConvertOpenAIResponseOptions = {},
 ): AnthropicResponse {
+	// Google's endpoint wraps an error object in a one-element array.
+	const openaiData = unwrapErrorArray(response);
+
 	// Handle error responses
 	if (openaiData.error) {
 		const code = safeUpstreamErrorCode(openaiData.error.code);

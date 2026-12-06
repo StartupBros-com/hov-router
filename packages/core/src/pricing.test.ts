@@ -211,6 +211,37 @@ describe("models.dev pricing", () => {
 		});
 	});
 
+	it("prefers Google's own section for a Gemini model a reseller lists first (#1132)", async () => {
+		// Live models.dev on 2026-12-06 listed gemini-4-neon under the reseller
+		// "kenari" at $3.77/$18.86 before Google's own $3/$15 entry.
+		global.fetch = mockModelsDevFetch({
+			kenari: {
+				models: {
+					"gemini-4-neon": {
+						id: "gemini-4-neon",
+						name: "Gemini 4 Neon (reseller)",
+						cost: { input: 3.77, output: 18.86, cache_read: 0.1886 },
+					},
+				},
+			},
+			google: {
+				models: {
+					"gemini-4-neon": {
+						id: "gemini-4-neon",
+						name: "Gemini 4 Neon",
+						cost: { input: 3, output: 15, cache_read: 0.15 },
+					},
+				},
+			},
+		}) as typeof global.fetch;
+
+		const rates = await getModelRates("gemini-4-neon");
+
+		expect(rates?.input).toBe(3);
+		expect(rates?.output).toBe(15);
+		expect(rates?.cacheRead).toBe(0.15);
+	});
+
 	it("still resolves a model that exists only in a non-canonical (reseller) section", async () => {
 		global.fetch = mockModelsDevFetch({
 			"ai-router": {
