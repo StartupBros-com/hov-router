@@ -3,6 +3,7 @@ import {
 	SERVER_TOOL_REPLAY_ENVELOPE_PREFIX,
 	type ServerToolReplayEnvelopeBinding,
 } from "./replay-envelope";
+import { hasLoneSurrogate } from "./unicode-scalar";
 
 const RESERVED_PROXY_NAMESPACE_PREFIX = "bccf";
 const WEB_SEARCH_TOOL_TYPE = "web_search_20250305" as const;
@@ -148,20 +149,6 @@ function invalidProjection(): InvalidServerToolHistoryProjectionError {
 
 function isRecord(value: unknown): value is JsonRecord {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasLoneSurrogate(value: string): boolean {
-	for (let index = 0; index < value.length; index += 1) {
-		const codeUnit = value.charCodeAt(index);
-		if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-			const next = value.charCodeAt(index + 1);
-			if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
-			index += 1;
-			continue;
-		}
-		if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) return true;
-	}
-	return false;
 }
 
 function utf8ByteLength(value: string): number {
