@@ -20,7 +20,7 @@
 		"@hov-router/types": "workspace:*"
 	},
 	"devDependencies": {
-		"@types/node": "^22.5.4",
+		"@types/node": "^22.20.7",
 		"typescript": "^6.0.3"
 	}
 }
