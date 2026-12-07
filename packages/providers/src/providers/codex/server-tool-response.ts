@@ -4,6 +4,10 @@ import {
 	type HostedSearchLifecycleInput,
 	type HostedSearchSourceInput,
 } from "../../server-tools/hosted-search-lifecycle";
+import {
+	hasLoneSurrogate,
+	isScalarBoundary,
+} from "../../server-tools/unicode-scalar";
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -313,20 +317,6 @@ function utf8Bytes(value: string): number {
 	return textEncoder.encode(value).byteLength;
 }
 
-function hasLoneSurrogate(value: string): boolean {
-	for (let index = 0; index < value.length; index += 1) {
-		const codeUnit = value.charCodeAt(index);
-		if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-			const next = value.charCodeAt(index + 1);
-			if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
-			index += 1;
-			continue;
-		}
-		if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) return true;
-	}
-	return false;
-}
-
 function boundedString(
 	value: unknown,
 	maxBytes: number,
@@ -393,18 +383,6 @@ function eventType(record: UnknownRecord): string {
 		nonEmpty: true,
 		structural: true,
 	});
-}
-
-function isScalarBoundary(text: string, index: number): boolean {
-	if (index <= 0 || index >= text.length) return true;
-	const previous = text.charCodeAt(index - 1);
-	const current = text.charCodeAt(index);
-	return !(
-		previous >= 0xd800 &&
-		previous <= 0xdbff &&
-		current >= 0xdc00 &&
-		current <= 0xdfff
-	);
 }
 
 function base64url(bytes: Uint8Array): string {
