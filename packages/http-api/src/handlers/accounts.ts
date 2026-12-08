@@ -1634,6 +1634,20 @@ export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 	};
 }
 
+/**
+ * Validate the optional `paused` flag of an API-key account-create body and
+ * return the `paused` / `pause_reason` column values for the same INSERT that
+ * creates the row, so a paused account never exists in a routable state.
+ * Omitted means unpaused. A non-boolean value throws a ValidationError (400).
+ */
+function parseCreatePaused(body: Record<string, unknown>): {
+	paused: 0 | 1;
+	pauseReason: "manual" | null;
+} {
+	const paused = validateBoolean(body.paused, "paused") ?? false;
+	return { paused: paused ? 1 : 0, pauseReason: paused ? "manual" : null };
+}
+
 export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
@@ -1700,6 +1714,8 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create z.ai account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 
@@ -1718,8 +1734,8 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -1735,6 +1751,8 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					customEndpoint || null,
 					modelMappingsJson,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -1884,7 +1902,8 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 			// quarantine recipe (PR #236): create the account already paused so
 			// it cannot receive traffic until it has been canaried. Defaults to
 			// false (the historical behaviour — row is immediately route-eligible).
-			const createPaused = validateBoolean(body.paused, "paused") ?? false;
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 
 			// Create account
 			const accountId = crypto.randomUUID();
@@ -1922,8 +1941,8 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					customEndpoint,
 					finalModelMappings,
-					createPaused ? 1 : 0,
-					createPaused ? "manual" : null,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2049,6 +2068,8 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 			});
 
 			// Create Vertex AI account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2064,8 +2085,8 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2079,6 +2100,8 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 					0,
 					priority,
 					vertexConfig,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2184,6 +2207,8 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				}) || 0;
 
 			// Create Minimax account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2199,8 +2224,8 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint
-				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2215,6 +2240,8 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 					0,
 					priority,
 					null, // No custom endpoint for Minimax
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2339,6 +2366,8 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 				}
 			}
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const endpoint = "https://api.deepseek.com/anthropic";
@@ -2354,8 +2383,8 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2367,6 +2396,8 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					endpoint,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2380,7 +2411,7 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 					totalRequests: 0,
 					lastUsed: null,
 					created: new Date(now).toISOString(),
-					paused: false,
+					paused: createPaused === 1,
 					priority,
 					tokenStatus: "valid" as const,
 					tokenExpiresAt: new Date(
@@ -2484,6 +2515,8 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 				}
 			}
 			// Create NanoGPT account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2499,8 +2532,8 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2515,6 +2548,8 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					customEndpoint || null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 			log.info(
@@ -2656,6 +2691,8 @@ export function createAnthropicCompatibleAccountAddHandler(
 			}
 
 			// Create Anthropic-compatible account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2671,8 +2708,8 @@ export function createAnthropicCompatibleAccountAddHandler(
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2688,6 +2725,8 @@ export function createAnthropicCompatibleAccountAddHandler(
 					priority,
 					customEndpoint || null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2836,6 +2875,8 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create Meta account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2851,8 +2892,8 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2871,6 +2912,8 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					endpoint,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -3004,6 +3047,8 @@ export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 			// Ollama doesn't require an API key; use a placeholder
 			const apiKey = "ollama";
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -3019,8 +3064,8 @@ export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -3035,6 +3080,8 @@ export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					customEndpoint || null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -3155,6 +3202,8 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 				modelMappings = JSON.stringify(validatedMappings);
 			}
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -3170,8 +3219,8 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -3186,6 +3235,8 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					"https://ollama.com",
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -4094,6 +4145,8 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 			const bedrockConfig = `bedrock:${profile}:${region}`;
 
 			// Create Bedrock account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const oneYearFromNow = now + 365 * 24 * 60 * 60 * 1000; // 1 year expiry
@@ -4109,8 +4162,8 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, cross_region_mode, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, cross_region_mode, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -4126,6 +4179,8 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 					bedrockConfig,
 					crossRegionMode,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -4246,6 +4301,8 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create Kilo account in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -4261,8 +4318,8 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -4277,6 +4334,8 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					null,
 					validatedModelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -4401,6 +4460,8 @@ export function createAlibabaCodingPlanAccountAddHandler(
 				}
 			}
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -4416,8 +4477,8 @@ export function createAlibabaCodingPlanAccountAddHandler(
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -4432,6 +4493,8 @@ export function createAlibabaCodingPlanAccountAddHandler(
 					priority,
 					null,
 					validatedModelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -4559,6 +4622,8 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create OpenRouter account in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -4574,8 +4639,8 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -4590,6 +4655,8 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
