@@ -99,8 +99,9 @@ Adding the account and profile to a shared production Router, and enabling the u
 
 | Request | Behaviour |
 | --- | --- |
-| Main-thread turn with new human text | Sent to `agy` as one prompt in the conversation's own ACP session. Only the newest user text goes; Claude Code's reminders, wrapper blocks and interrupt markers are stripped. |
+| Main-thread turn with new human text | Sent to `agy` as one prompt in the conversation's own ACP session. Only the newest user text goes; Claude Code's reminders, wrapper blocks and interrupt markers are stripped. So is the workflow-authoring reference that ultracode attaches to every message as its own text block (about 17,000 characters), unless that message typed `/workflow-authoring`; the request log counts such blocks as `droppedAttachments`. |
 | Title generation | Answered locally from the first words. Never reaches `agy`. |
+| Away summary (the recap Claude Code asks for when the user comes back, starting "The user stepped away and is coming back.") | Answered locally with the last request and the first sentence of `agy`'s last reply, logged as `recap-local`. Never reaches `agy`, so it cannot answer a pending permission card. |
 | `/compact` and auto-compaction | Answered locally with a pointer to the ACP session and the user's requests so far. `agy` keeps its own context, so nothing is lost. |
 | Subagent | Refused with a 400 (fail closed). A subagent is any request carrying Claude Code's own subagent marker: the `x-claude-code-agent-id` or `x-claude-code-parent-agent-id` header, or `cc_is_subagent=true` on the billing line Claude Code puts first in the system prompt. The Router's own subagent test reads the same markers. |
 | Anything else (no tools, structured output, non-streaming) | Refused with a 400 (fail closed). |
