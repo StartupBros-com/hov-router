@@ -242,6 +242,93 @@ describe("models.dev pricing", () => {
 		expect(rates?.cacheRead).toBe(0.15);
 	});
 
+	it("prices grok-4.7 from xAI's own section when a reseller lists it first (#1150)", async () => {
+		// Live models.dev on 2026-12-08 listed grok-4.7 under the reseller
+		// "jzstoken" at $0.3892/$1.95 before xAI's own $2/$6 entry, and every
+		// xAI request was recorded at about a tenth of list price.
+		global.fetch = mockModelsDevFetch({
+			jzstoken: {
+				models: {
+					"grok-4.7": {
+						id: "grok-4.7",
+						name: "Grok 4.7 (reseller)",
+						cost: { input: 0.3892, output: 1.95, cache_read: 0.0389 },
+					},
+				},
+			},
+			xai: {
+				models: {
+					"grok-4.7": {
+						id: "grok-4.7",
+						name: "Grok 4.7",
+						cost: { input: 2, output: 6, cache_read: 0.5 },
+					},
+				},
+			},
+		}) as typeof global.fetch;
+
+		const rates = await getModelRates("grok-4.7");
+		const cost = await estimateCostUSD("grok-4.7", {
+			inputTokens: 1_000,
+			cacheReadInputTokens: 100_000,
+			outputTokens: 1_000,
+		});
+
+		expect(rates).toMatchObject({ input: 2, output: 6, cacheRead: 0.5 });
+		// 1k input at $2 + 100k cache reads at $0.5 + 1k output at $6, per 1M.
+		expect(cost).toBeCloseTo(0.058, 10);
+	});
+
+	it("prefers every first-party vendor's own section over a reseller that sorts first", async () => {
+		// Each collision used to be fixed one vendor at a time after it had
+		// already mispriced live traffic (#254 openai, #1132 google, #1150
+		// xai). One reseller lists a model from every first-party section the
+		// router can route to; each must still price from its vendor.
+		const vendors = [
+			"xai",
+			"deepseek",
+			"moonshotai",
+			"minimax",
+			"mistral",
+			"alibaba",
+			"meta",
+		];
+		const reseller = Object.fromEntries(
+			vendors.map((vendor) => [
+				`${vendor}-model`,
+				{
+					id: `${vendor}-model`,
+					name: `${vendor} model (reseller)`,
+					cost: { input: 0.1, output: 0.2 },
+				},
+			]),
+		);
+		const catalogue: Record<string, unknown> = {
+			"aaa-reseller": { models: reseller },
+		};
+		for (const vendor of vendors) {
+			catalogue[vendor] = {
+				models: {
+					[`${vendor}-model`]: {
+						id: `${vendor}-model`,
+						name: `${vendor} model`,
+						cost: { input: 1, output: 4 },
+					},
+				},
+			};
+		}
+		global.fetch = mockModelsDevFetch(catalogue) as typeof global.fetch;
+
+		for (const vendor of vendors) {
+			const rates = await getModelRates(`${vendor}-model`);
+			expect({ vendor, input: rates?.input, output: rates?.output }).toEqual({
+				vendor,
+				input: 1,
+				output: 4,
+			});
+		}
+	});
+
 	it("still resolves a model that exists only in a non-canonical (reseller) section", async () => {
 		global.fetch = mockModelsDevFetch({
 			"ai-router": {
