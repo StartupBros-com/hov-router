@@ -201,6 +201,8 @@ export interface Res {
 	text: string;
 	events: string[];
 	error: { type: string; message: string } | null;
+	/** The usage on the final message_delta, as Claude Code reads it. */
+	usage: J | null;
 	ms: number;
 }
 
@@ -245,6 +247,7 @@ export async function post(
 	const events: string[] = [];
 	let text = "";
 	let error: Res["error"] = null;
+	let usage: J | null = null;
 	if (status === 200) {
 		for (const block of raw.split("\n\n")) {
 			const ev = /^event: (\S+)/m.exec(block)?.[1];
@@ -253,6 +256,7 @@ export async function post(
 			events.push(ev);
 			const d = data ? JSON.parse(data) : {};
 			if (ev === "content_block_delta") text += d.delta?.text ?? "";
+			if (ev === "message_delta") usage = d.usage ?? null;
 			if (ev === "error") error = d.error;
 		}
 	} else if (raw) {
@@ -262,7 +266,7 @@ export async function post(
 			error = { type: "unparsed", message: raw.slice(0, 300) };
 		}
 	}
-	return { status, text, events, error, ms: Date.now() - t0 };
+	return { status, text, events, error, usage, ms: Date.now() - t0 };
 }
 
 export const fakeLog = (env: Env): J[] =>

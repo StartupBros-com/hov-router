@@ -42,7 +42,7 @@ export type Ev =
 	| { k: "text"; text: string }
 	| { k: "progress"; text: string }
 	| { k: "ask"; text: string }
-	| { k: "end"; stop: string }
+	| { k: "end"; stop: string; usage?: TurnUsage }
 	| { k: "error"; etype: string; message: string };
 export type State =
 	| "dispatched"
@@ -90,6 +90,18 @@ interface Segment {
 	open: number;
 	graceTimer: ReturnType<typeof setTimeout> | null;
 }
+/** agy's numbers for one turn: the result's totals over all its model calls, and the context the session holds. */
+export interface TurnUsage {
+	inputTokens: number;
+	outputTokens: number;
+	cachedReadTokens: number;
+	cachedWriteTokens: number;
+	thoughtTokens: number;
+	totalTokens: number;
+	contextUsed: number | null;
+	contextSize: number | null;
+}
+
 export interface Sess {
 	key: string;
 	acpId: string;
@@ -100,6 +112,8 @@ export interface Sess {
 	compacted: boolean;
 	humanLog: string[];
 	orphanChunks: number;
+	// The last usage_update agy sent for this session: how much of its context window is in use.
+	context: { used: number; size: number } | null;
 }
 
 export interface TurnArgs {
@@ -368,6 +382,14 @@ export class AgentHost {
 			Array.isArray(u.configOptions)
 		) {
 			sess.cfg = u.configOptions; // none is recorded for agy 1.5.x; the ACP schema defines it
+			return;
+		}
+		if (sess && u.sessionUpdate === "usage_update") {
+			const used = Number(u.used);
+			const size = Number(u.size);
+			if (Number.isFinite(used) && used >= 0)
+				sess.context = { used, size: Number.isFinite(size) ? size : 0 };
+			if (task && !terminal(task)) task.lastActivity = Date.now();
 			return;
 		}
 		if (!task || terminal(task)) {
@@ -768,6 +790,7 @@ export class AgentHost {
 					compacted: false,
 					humanLog: [],
 					orphanChunks: 0,
+					context: null,
 				};
 				this.log("acp-session-resumed", {
 					sessionKey: key.slice(0, 8),
@@ -798,6 +821,7 @@ export class AgentHost {
 					compacted: false,
 					humanLog: [],
 					orphanChunks: 0,
+					context: null,
 				};
 				this.log("acp-session-new", {
 					sessionKey: key.slice(0, 8),
@@ -1063,7 +1087,13 @@ export class AgentHost {
 				prompt: [{ type: "text", text: sendText }],
 			})
 			.then((r) => {
-				this.log("prompt-result", { acpSession, stopReason: r.stopReason });
+				// The stable ACP schema has no usage field; the unstable one defines PromptResponse.usage, which agy sends.
+				const usage = turnUsage((r as { usage?: unknown }).usage, sess.context);
+				this.log("prompt-result", {
+					acpSession,
+					stopReason: r.stopReason,
+					...(usage ? { usage } : {}),
+				});
 				if (r.stopReason === "cancelled")
 					this.finish(
 						task,
@@ -1107,7 +1137,11 @@ export class AgentHost {
 							message: `Antigravity ended the turn with an error: ${last.slice(0, 300)}${hint}`,
 						});
 					} else
-						this.finish(task, "completed", { k: "end", stop: r.stopReason });
+						this.finish(task, "completed", {
+							k: "end",
+							stop: r.stopReason,
+							...(usage ? { usage } : {}),
+						});
 				}
 			})
 			.catch((e) => {
@@ -1190,8 +1224,8 @@ export class AgentHost {
 				);
 				let i = seg.start;
 				let chars = 0;
-				const end = (stop: string) => {
-					for (const e of messageEnd(stop, chars)) write(e);
+				const end = (stop: string, usage?: TurnUsage) => {
+					for (const e of messageEnd(stop, chars, usage)) write(e);
 					closed = true;
 					if (pinger) clearInterval(pinger);
 					ctl.close();
@@ -1216,6 +1250,7 @@ export class AgentHost {
 								}
 								return end(
 									ev.stop === "max_tokens" ? "max_tokens" : "end_turn",
+									ev.usage,
 								);
 							}
 							if (ev.k === "error") {
@@ -1252,6 +1287,28 @@ export class AgentHost {
 			},
 		});
 	}
+}
+
+const count = (v: unknown) =>
+	typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+
+/** agy's result usage for a turn, or null when it sent none. */
+export function turnUsage(
+	raw: unknown,
+	context: Sess["context"],
+): TurnUsage | null {
+	if (!raw || typeof raw !== "object") return null;
+	const u = raw as Record<string, unknown>;
+	return {
+		inputTokens: count(u.inputTokens),
+		outputTokens: count(u.outputTokens),
+		cachedReadTokens: count(u.cachedReadTokens),
+		cachedWriteTokens: count(u.cachedWriteTokens),
+		thoughtTokens: count(u.thoughtTokens),
+		totalTokens: count(u.totalTokens),
+		contextUsed: context?.used ?? null,
+		contextSize: context?.size ?? null,
+	};
 }
 
 export const fingerprint = (key: string, idx: number, human: string) =>

@@ -39,13 +39,27 @@ export function textDelta(text: string) {
 	});
 }
 
-export function messageEnd(stop: string, outputChars: number): Uint8Array[] {
+/**
+ * Claude Code reads this usage as the size of its context and compacts the conversation past the model's window. agy's
+ * result totals sum every model call in a turn, so input here is the context agy holds (its last usage_update), and
+ * the totals go to the adapter's log. Without agy's numbers, output is estimated from the streamed text.
+ */
+export function messageEnd(
+	stop: string,
+	outputChars: number,
+	usage?: { outputTokens: number; contextUsed: number | null },
+): Uint8Array[] {
 	return [
 		sse("content_block_stop", { type: "content_block_stop", index: 0 }),
 		sse("message_delta", {
 			type: "message_delta",
 			delta: { stop_reason: stop, stop_sequence: null },
-			usage: { output_tokens: Math.max(1, Math.ceil(outputChars / 4)) },
+			usage: usage
+				? {
+						input_tokens: usage.contextUsed ?? 0,
+						output_tokens: usage.outputTokens,
+					}
+				: { output_tokens: Math.max(1, Math.ceil(outputChars / 4)) },
 		}),
 		sse("message_stop", { type: "message_stop" }),
 	];

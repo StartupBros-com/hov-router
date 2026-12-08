@@ -192,7 +192,8 @@ Does not work, by design:
 - **No network from `agy`'s commands** unless `HOV_AGY_BYPASS=allow` (the guard's default is to deny `BypassSandbox` retries).
 - **No images, tool results or non-streaming requests.** Subagents started by Claude Code's `Task` tool and side queries are refused.
 - **One folder per conversation**, under the project roots, on the adapter's host.
-- Token usage and cost are not reported (usage accounting is a later unit); `usage` is an estimate from output length.
+
+**Token usage.** The final `message_delta` carries `agy`'s own numbers: `input_tokens` is how much of its context window the conversation holds (the last `usage_update` `used`), and `output_tokens` is the turn's `outputTokens`, thinking included. Input is not the turn's total: `agy`'s result sums every model call in the turn, and Claude Code reads input as the conversation's size. Against a local fake endpoint, Claude Code 2.1.339, which assumes a 1,000,000-token window for this route, compacted the conversation when that figure was 1,500,000 and did not at 950,000 (2026-12-08). Summed totals would trip that on a long turn while `agy`'s real context is far smaller; [Hermes' adapter](https://github.com/rhgo1749/hermes-antigravity-acp/blob/8ab6b2b/docs/acp-usage-telemetry.md) saw 861,529 summed cache-read tokens against a ~57K transcript. The full totals (`inputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `outputTokens`, `totalTokens`) and the context size go to the adapter's `prompt-result` log line. When `agy` sends no usage (a turn that ends on a permission card, a cancelled turn), output is estimated from the streamed text and input is left out. Set the account's billing type to `plan` so the dashboard does not price these subscription tokens as API spend.
 
 ## Disclosed limits
 
