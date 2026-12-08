@@ -7,6 +7,9 @@
 //   agy-1684/1570  quota and sign-in failures arrive as assistant text followed by end_turn
 //   registry       -32000 "Authentication required" on session/new, -32002 "Session not found" on session/resume
 //   agy-1460       a new-process resume reverts model, thought_level and mode to defaults
+//   agy-1.5.25     live trace 2026-12-08: usage_update {used, size} during a turn; the session/prompt result carries
+//                  usage {inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}
+//                  summed over the turn's model calls (total = input + cachedRead + output; thought within output)
 //   synthetic      shapes no recording shows, kept because an adapter branch or a test depends on them
 // Test switches are files in the state folder: flag-auth-required, flag-config-no-body.
 // Environment: FAKE_LOG (ndjson event log, required) and FAKE_STATE (folder for sessions and flags, required).
@@ -105,6 +108,7 @@ interface Sess {
 	cfg: J[];
 	prompts: number;
 	cancelled: boolean;
+	usage?: J;
 }
 const sessions = new Map<string, Sess>();
 const pending = new Map<string, (r: J) => void>();
@@ -363,6 +367,32 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		}
 		return end(s, ["Slow task finished."]);
 	}
+	if (/\bUSAGE(NOCTX)?\b/.test(text)) {
+		// agy-1.5.25: the numbers are one recorded turn's (19848 + 15572 + 248 = 35668). USAGENOCTX sends no usage_update.
+		const ctx = !text.includes("USAGENOCTX");
+		if (ctx)
+			update(s.id, {
+				sessionUpdate: "usage_update",
+				used: 17745,
+				size: 1048576,
+			});
+		const stop = await end(s, ["usage turn done."]);
+		if (ctx)
+			update(s.id, {
+				sessionUpdate: "usage_update",
+				used: 20500,
+				size: 1048576,
+			});
+		s.usage = {
+			inputTokens: 19848,
+			outputTokens: 248,
+			cachedReadTokens: 15572,
+			cachedWriteTokens: 0,
+			thoughtTokens: 154,
+			totalTokens: 35668,
+		};
+		return stop;
+	}
 	if (text.includes("STREAMY")) {
 		const parts = Array.from({ length: 10 }, (_, i) => `chunk-${i + 1} `);
 		return (await say(s, parts, 150)) ? "cancelled" : "end_turn";
@@ -482,7 +512,12 @@ function handle(m: J): boolean | undefined {
 			runPrompt(s, text)
 				.then((stopReason) => {
 					log("prompt-end", { session: s.id, n: s.prompts, stopReason });
-					send({ id: m.id, result: { stopReason } });
+					const usage = s.usage;
+					s.usage = undefined;
+					send({
+						id: m.id,
+						result: usage ? { stopReason, usage } : { stopReason },
+					});
 				})
 				.catch((e) =>
 					send({ id: m.id, error: { code: -32603, message: String(e) } }),
