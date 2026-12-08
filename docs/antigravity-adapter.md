@@ -178,9 +178,13 @@ The adapter cannot recall work agy has already started, and the frame shape for 
 
 ## Compatibility scope
 
-Works: interactive Claude Code turns on the main thread; `/model` and `/effort`; streaming text; permission cards; `/compact`; `/clear`; resuming a conversation after a restart; several folders at once up to `--max-processes`.
+Works: interactive and headless (`claude -p`) Claude Code turns on the main thread; `/model` and `/effort`; streaming text; permission cards; `/compact`; `/clear`; resuming a conversation after a restart; several folders at once up to `--max-processes`.
 
 Headless `claude -p` main-thread turns are admitted. Before this, the adapter told the main thread from other requests by the "You are Claude Code" line in the system prompt. Claude Code 2.1.339 sends that line only from an interactive main thread: a headless main thread and every subagent open with "You are a Claude agent, built on Anthropic's Claude Agent SDK." instead. Every `claude -p` turn was therefore refused (seen live 2026-12-08), and a subagent request that did carry the interactive line would have been sent to `agy`. The subagent markers above tell them apart in both modes (request shapes captured 2026-12-08 from Claude Code 2.1.339 against a local fake endpoint). The request log records each main turn's `entrypoint` (`cli` interactive, `sdk-cli` headless).
+
+Live on 2026-12-08 at 21:03 UTC, with the Router and the adapter at 4f465623: `claude -p --model claude-bccf-route-gemini-neon` asked for the newest commit subject. `agy` ran `git log` with its own tool and the run printed the right subject, exit 0 after 11 s. The adapter logged one main turn with entrypoint `sdk-cli` at effort `xhigh` (the route profile's default), and the Router logged one 200.
+
+In headless use, nobody is there to answer a permission card. A turn whose `agy` action needs approval ends with the card as its output, and the pending request is cancelled when the card expires after 10 minutes. A follow-up `claude -p --continue` with the option number, sent within that time, would answer it; this was not run live. In `auto` mode most in-workspace commands run in `agy`'s sandbox without asking.
 
 Does not work, by design:
 
@@ -221,7 +225,7 @@ The same route on a production Router (8.2.0) with the adapter built from `main`
 
 Later the same day, after a deploy put the adapter into the pinned build, the user service ran it through the launcher above. With `HOV_AGY_BYPASS=allow` added to the service and nothing else changed, the same repository's commit went through: `git add` and `git commit` each ran twice (the sandbox attempt, then the bypass retry), and the turn took 1 min 39 s.
 
-Not run live: the frames of `schedule`, `swarm` and `run_workflow` (the refusal matches the same `name` field), headless `claude -p` through this adapter, and macOS.
+Not run live: the frames of `schedule`, `swarm` and `run_workflow` (the refusal matches the same `name` field), and macOS.
 
 ## Tests
 
