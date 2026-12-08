@@ -11,16 +11,24 @@
 //                  usage {inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}
 //                  summed over the turn's model calls (total = input + cachedRead + output; thought within output)
 //   synthetic      shapes no recording shows, kept because an adapter branch or a test depends on them
-// Test switches are files in the state folder: flag-auth-required, flag-config-no-body.
+// Test switches are files in the state folder: flag-auth-required, flag-config-no-body, flag-slow-init, flag-slow-new,
+// flag-slow-resume.
+// Opens: a marker sits in <state>/opening from initialize until this process first answers session/new or
+// session/resume, and for each session/new or session/resume until it is answered. Starting an open while another
+// process's or another session's marker is there logs an "overlap" event: Hermes #177 saw overlapping cold opens hang
+// the second session/new and open a Google sign-in page, so the adapter must never overlap them.
 // Environment: FAKE_LOG (ndjson event log, required) and FAKE_STATE (folder for sessions and flags, required).
 import { randomBytes, randomUUID } from "node:crypto";
 import {
 	appendFileSync,
 	existsSync,
+	mkdirSync,
+	readdirSync,
 	readFileSync,
+	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 const LOG = process.env.FAKE_LOG ?? "";
 const STATE = process.env.FAKE_STATE ?? "";
@@ -93,6 +101,32 @@ const BAN_TEXT =
 
 const send = (o: J) =>
 	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...o })}\n`);
+const OPENING = resolve(STATE, "opening");
+const myOpens = new Set<string>();
+const openBegin = (tag: string) => {
+	mkdirSync(OPENING, { recursive: true });
+	const others = readdirSync(OPENING).filter(
+		(f) => f !== `${process.pid}-init`,
+	);
+	if (others.length) log("overlap", { tag, others });
+	const name = `${process.pid}-${tag}`;
+	writeFileSync(join(OPENING, name), "");
+	myOpens.add(name);
+};
+const openEnd = (tag: string) => {
+	const name = `${process.pid}-${tag}`;
+	rmSync(join(OPENING, name), { force: true });
+	myOpens.delete(name);
+};
+// Answering session/new or session/resume also ends this process's start-up open.
+const answerOpen = (id: unknown, o: J) => {
+	openEnd(`open-${id}`);
+	openEnd("init");
+	send({ id, ...o });
+};
+process.on("exit", () => {
+	for (const n of myOpens) rmSync(join(OPENING, n), { force: true });
+});
 const update = (sessionId: string, u: J) =>
 	send({ method: "session/update", params: { sessionId, update: u } });
 const known = (): string[] =>
@@ -427,13 +461,20 @@ function handle(m: J): boolean | undefined {
 	log("recv", { method: m.method, id: m.id, sessionId: m.params?.sessionId });
 	switch (m.method) {
 		case "initialize":
+			openBegin("init");
 			if (flag("silent-init")) return; // never answers
+			// slow-init: answer late, so a second start would overlap this one
+			if (flag("slow-init"))
+				return void setTimeout(
+					() => send({ id: m.id, result: clone(INIT) }),
+					400,
+				);
 			send({ id: m.id, result: clone(INIT) });
 			return;
 		case "session/new": {
+			openBegin(`open-${m.id}`);
 			if (flag("auth-required"))
-				return send({
-					id: m.id,
+				return answerOpen(m.id, {
 					error: { code: -32000, message: "Authentication required" },
 				});
 			const id = randomUUID();
@@ -448,14 +489,14 @@ function handle(m: J): boolean | undefined {
 			});
 			// slow-new: answer late, so concurrent callers overlap the creation
 			if (flag("slow-new"))
-				return void setTimeout(() => send({ id: m.id, result: res }), 400);
-			return send({ id: m.id, result: res });
+				return void setTimeout(() => answerOpen(m.id, { result: res }), 400);
+			return answerOpen(m.id, { result: res });
 		}
 		case "session/resume": {
+			openBegin(`open-${m.id}`);
 			const id = String(m.params.sessionId);
 			if (!known().includes(id))
-				return send({
-					id: m.id,
+				return answerOpen(m.id, {
 					error: {
 						code: -32002,
 						message: "Session not found in the current GEMINI_HOME",
@@ -463,7 +504,11 @@ function handle(m: J): boolean | undefined {
 				});
 			const res = openSession(id, m.params.cwd);
 			log("session-resume", { session: id, cwd: m.params.cwd });
-			return send({ id: m.id, result: { configOptions: res.configOptions } });
+			const reply = () =>
+				answerOpen(m.id, { result: { configOptions: res.configOptions } });
+			// slow-resume: answer late, so a second open would overlap this one
+			if (flag("slow-resume")) return void setTimeout(reply, 400);
+			return reply();
 		}
 		case "session/set_config_option": {
 			const s = sessions.get(m.params.sessionId);

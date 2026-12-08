@@ -1,17 +1,21 @@
 import { AgentHost, type HostDeps } from "./agent-host";
 import { HttpError } from "./errors";
+import { OpenLock } from "./open-lock";
 
 /**
  * One agy process per workspace, at most maxProcesses alive at once. A request for a workspace without a
  * process takes a free slot, else evicts the least recently used idle process, else waits in a bounded queue.
- * A full queue, or a wait past queueWaitMs, is an overloaded error: the request is never re-routed.
+ * A full queue, or a wait past queueWaitMs, is an overloaded error: the request is never re-routed. A process that
+ * is still starting or opening a session counts as busy, so it is never stopped mid-start, and starts and opens across
+ * the pool take turns through one OpenLock.
  */
 export class HostPool {
 	private readonly hosts = new Map<string, AgentHost>();
 	private waiters = new Set<() => void>();
 	private queued = 0;
+	private readonly openLock = new OpenLock();
 
-	constructor(private readonly deps: Omit<HostDeps, "onChange">) {}
+	constructor(private readonly deps: Omit<HostDeps, "onChange" | "openLock">) {}
 
 	private wake = () => {
 		const w = [...this.waiters];
@@ -38,7 +42,11 @@ export class HostPool {
 	private hostFor(workspace: string): AgentHost {
 		let h = this.hosts.get(workspace);
 		if (!h) {
-			h = new AgentHost(workspace, { ...this.deps, onChange: this.wake });
+			h = new AgentHost(workspace, {
+				...this.deps,
+				onChange: this.wake,
+				openLock: this.openLock,
+			});
 			this.hosts.set(workspace, h);
 		}
 		return h;
