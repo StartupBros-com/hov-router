@@ -11,10 +11,12 @@ import {
 	entrypoint,
 	isCompaction,
 	isMainThread,
+	isRecap,
 	isSubagent,
 	isTitle,
 	newestHuman,
 	projectDir,
+	recapText,
 	systemText,
 	titleFromRequest,
 } from "./request";
@@ -163,7 +165,23 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			}
 		}
 
-		const { idx, human, parts, prevAssistant } = newestHuman(body.messages);
+		const { idx, human, parts, prevAssistant, droppedAttachments } =
+			newestHuman(body.messages);
+		if (isRecap(parts)) {
+			// Claude Code's away summary: answered from the conversation in the request, so it never reaches agy and
+			// cannot settle a pending permission card.
+			state.log("request", {
+				kind: "recap-local",
+				sessionKey: key.slice(0, 8),
+				idx,
+				retry,
+			});
+			return localTextResponse(
+				model,
+				recapText(body.messages, idx, prevAssistant),
+				stream,
+			);
+		}
 		const effort = body.output_config?.effort ?? null;
 		const fp = fingerprint(key, idx, human);
 		state.log("request", {
@@ -173,6 +191,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			fp: fp.slice(0, 12),
 			idx,
 			humanChars: human.length,
+			...(droppedAttachments ? { droppedAttachments } : {}),
 			model,
 			effort,
 			retry,

@@ -18,11 +18,44 @@ export function stripReminders(t: string): string {
 	}
 }
 
+// With ultracode on, Claude Code attaches its bundled workflow-authoring skill to every user turn as a separate
+// text block (17,036 characters in 2.1.339). agy cannot run Claude Code workflows and keeps every copy in its own
+// session, so the attachment is dropped unless the user typed /workflow-authoring in the same message.
+const WORKFLOW_SKILL_HEAD = "# Workflow authoring reference";
+const TYPED_WORKFLOW_SKILL =
+	/<command-name>\/?workflow-authoring<\/command-name>/;
+
+/** The human-typed text parts of one user message, and how many machine attachments were dropped from it. */
+function humanParts(content: Body): { parts: string[]; dropped: number } {
+	const texts: string[] =
+		typeof content === "string"
+			? [content]
+			: (content as Body[])
+					.filter((b) => b.type === "text")
+					.map((b) => String(b.text));
+	const typedWorkflow = texts.some((t) => TYPED_WORKFLOW_SKILL.test(t));
+	let dropped = 0;
+	const parts = texts
+		.filter((t) => {
+			if (typedWorkflow || !t.trimStart().startsWith(WORKFLOW_SKILL_HEAD))
+				return true;
+			dropped++;
+			return false;
+		})
+		.filter(
+			(t) => !WRAPPER_RE.test(t.trimStart()) && !INTERRUPT_RE.test(t.trim()),
+		)
+		.map((t) => stripReminders(t).trim())
+		.filter(Boolean);
+	return { parts, dropped };
+}
+
 export function newestHuman(messages: Body[]): {
 	idx: number;
 	human: string;
 	parts: string[];
 	prevAssistant: string;
+	droppedAttachments: number;
 } {
 	let idx = -1;
 	for (let i = messages.length - 1; i >= 0; i--) {
@@ -48,13 +81,7 @@ export function newestHuman(messages: Body[]): {
 			"invalid_request_error",
 			`unsupported block types in the user message: ${[...new Set(blocks.map((b) => b.type))].join(", ")}`,
 		);
-	const parts = blocks
-		.map((b) => String(b.text))
-		.filter(
-			(t) => !WRAPPER_RE.test(t.trimStart()) && !INTERRUPT_RE.test(t.trim()),
-		)
-		.map((t) => stripReminders(t).trim())
-		.filter(Boolean);
+	const { parts, dropped } = humanParts(blocks);
 	let prevAssistant = "";
 	for (let i = idx - 1; i >= 0; i--) {
 		if (messages[i].role === "assistant") {
@@ -69,7 +96,68 @@ export function newestHuman(messages: Body[]): {
 			break;
 		}
 	}
-	return { idx, human: parts.join("\n\n"), parts, prevAssistant };
+	return {
+		idx,
+		human: parts.join("\n\n"),
+		parts,
+		prevAssistant,
+		droppedAttachments: dropped,
+	};
+}
+
+// Claude Code's away summary forks the main thread and appends this instruction (then, with the advisor on, an
+// advisor line) as a user turn, so it passes isMainThread. On 2026-12-08 one reached agy while its ask_question card
+// was pending and became the card's answers. The wording sits behind a Claude Code feature flag, so only the opening
+// sentence is matched, and only as the first part: a user who quotes it mid-message still reaches the agent.
+const RECAP_HEAD = "The user stepped away and is coming back.";
+export const isRecap = (parts: string[]) =>
+	parts[0]?.startsWith(RECAP_HEAD) === true;
+
+const RECAP_ASK_WORDS = 18;
+const RECAP_REPLY_WORDS = 16;
+
+/** One line of plain text: no status lines, and no markdown markup (heading and list markers, bold, code, links). */
+function plain(text: string): string {
+	return text
+		.split("\n")
+		.filter((l) => !l.trimStart().startsWith("›"))
+		.map((l) => l.replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)/, ""))
+		.join(" ")
+		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\*\*|`/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+function firstWords(text: string, n: number): string {
+	const words = text.split(" ").filter(Boolean);
+	const cut = words.slice(0, n).join(" ");
+	if (words.length > n) return `${cut}…`;
+	return /[.!?…:]$/.test(cut) ? cut : `${cut}.`;
+}
+
+/**
+ * A recap under 40 words assembled from the request's own conversation: the newest earlier human request and the
+ * opening of the reply that followed it. Nothing is sent to the agent, so a pending permission card stays pending.
+ */
+export function recapText(
+	messages: Body[],
+	idx: number,
+	prevAssistant: string,
+): string {
+	let asked = "";
+	for (let i = idx - 1; i >= 0 && !asked; i--)
+		if (messages[i].role === "user")
+			asked = plain(humanParts(messages[i].content).parts.join(" "));
+	const replyStart = plain(prevAssistant).split(/(?<=[.!?])\s/)[0] ?? "";
+	const pieces = [
+		asked && `Last request: ${firstWords(asked, RECAP_ASK_WORDS)}`,
+		replyStart &&
+			`Antigravity's last reply: ${firstWords(replyStart, RECAP_REPLY_WORDS)}`,
+	].filter(Boolean);
+	return pieces.length
+		? pieces.join(" ")
+		: "Nothing has been sent to Antigravity in this conversation yet.";
 }
 
 export function systemText(body: Body): string {
