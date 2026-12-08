@@ -57,6 +57,7 @@ import {
 	resolveModelContextCapability,
 	resolveProviderForAccount,
 	stripCodexReasoningRetention,
+	stripUnsignedThinking,
 	usageCache,
 	withoutForeignToolUseIdSignatures,
 } from "@hov-router/providers";
@@ -3263,6 +3264,29 @@ export async function proxyWithAccount(
 					effectiveBodyContext = new RequestBodyContext(strippedBuffer);
 					effectiveBodyBuffer = strippedBuffer;
 				}
+			}
+		}
+
+		// Pre-send guard: thinking that Anthropic did not sign (Router's
+		// OpenAI-format converters write reasoning without a signature, and so
+		// would a non-Anthropic route showing its model's thoughts) is rejected
+		// with a 400 once Claude Code replays it to a Claude account, for example
+		// after /model. Claude allows omitting earlier turns' thinking, so drop it
+		// up front instead of paying that 400 and having the reactive retry below
+		// turn thinking off for the whole request. Runs before
+		// currentReplayBody is set, so every retry inherits it.
+		if (isClaudeProvider && effectiveBodyBuffer) {
+			const parsedBody = effectiveBodyContext.getParsedJson();
+			const unsigned = parsedBody ? stripUnsignedThinking(parsedBody) : null;
+			if (unsigned && unsigned.strippedCount > 0) {
+				log.info(
+					`Removed ${unsigned.strippedCount} unsigned thinking block(s) before sending to account ${account.name}`,
+				);
+				effectiveBodyContext = RequestBodyContext.fromParsed(
+					effectiveBodyBuffer,
+					unsigned.body,
+				);
+				effectiveBodyBuffer = effectiveBodyContext.getBuffer();
 			}
 		}
 
