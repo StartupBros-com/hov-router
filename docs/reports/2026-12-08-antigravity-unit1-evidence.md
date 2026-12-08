@@ -13,7 +13,7 @@ The client side works. Claude Code did all of these:
 
 But the ownership check hit its stop condition. The runtime wrote files outside the workspace without a permission request. Any adapter, Messages or task delegation, has to supply confinement before this can ship.
 
-_Follow-up, same day (#1142): those writes fall within the runtime's documented temporary-folder allowance, and the runtime stays useful when confined by an OS sandbox. See [the follow-up](#follow-up-confinement-run-2026-12-08-1142)._
+_Follow-up, same day (#1142): those writes fall within the runtime's documented temporary-folder allowance, and the runtime stays useful when confined by an OS sandbox. See [the follow-up](#follow-up-confinement-run-2026-12-08-1142). A later round replaced the OS sandbox with the runtime's own pre-tool hooks, which is how the rest of the fleet is guarded. See [the hooks follow-up](#follow-up-the-runtimes-own-hooks-2026-12-08-1142)._
 
 ## Setup
 
@@ -147,7 +147,7 @@ A second live run the same day tested the confinement precondition above. The cl
 
 Only the temporary-folder setting tracks the change. With that folder moved off the workspace, version 1.5.26 in `default` mode asks before each edit. It also asks before writing outside the workspace, including to the home folder. So the first session's two outside writes fall within the runtime's documented temporary-folder allowance. They do not show that it writes anywhere unasked. An unconfined write to a home-folder target, with the default setting, was not tried.
 
-**Edits cannot be routed through the adapter.** ACP lets a client offer its own file-write method. The runtime binary contains the method names for permission requests and session updates, but none of the file-write, file-read or terminal method names. Offering that capability would give the adapter nothing to intercept, so confinement has to come from around the process.
+**Edits cannot be routed through the adapter.** ACP lets a client offer its own file-write method. The runtime binary contains the method names for permission requests and session updates, but none of the file-write, file-read or terminal method names. Offering that capability would give the adapter nothing to intercept. Confinement therefore comes from outside the adapter: from an OS sandbox around the process, or from the runtime's own pre-tool hooks (see [the hooks follow-up](#follow-up-the-runtimes-own-hooks-2026-12-08-1142)).
 
 **A real worktree needs more than its own folder.** A plain-shell check, with no runtime, against a throwaway linked worktree of this repository found:
 - With only the worktree writable, file edits and `git status` work, but `git add` and `git commit` fail on the worktree's index lock in the shared `.git`.
@@ -156,9 +156,68 @@ Only the temporary-folder setting tracks the change. With that folder moved off 
 - A test suite with no dependencies ran: 18 pass.
 
 **What this changes in the recommendations above:**
-- **Confinement.** An OS sandbox around the runtime process works, and the runtime stays useful inside it. The adapter should always give the runtime a private temporary folder. That keeps `default` mode asking before edits, and stops writes to the system temporary folder from passing as allowed.
+- **Confinement.** An OS sandbox around the runtime process works, and the runtime stays useful inside it. (The hooks follow-up below makes the sandbox opt-in.) The adapter should always give the runtime a private temporary folder. That keeps `default` mode asking before edits, and stops writes to the system temporary folder from passing as allowed.
 - **`BypassSandbox`.** Refusing it is no longer the only safe choice, because the outer layer bounds the bypassed command. The card must still label the request; the spike's card does not.
 - **Scope.** The runtime's own state folder stays writable. It holds the runtime's settings, permission rules and helper scripts, which an unconfined runtime later trusts. Narrowing that bind is Unit 2 work, as are the git and package-manager binds.
 - **Still open before Unit 2's design settles:** whether two confined runtime processes can share one login at once. The bubblewrap binds are fixed at launch, so confinement means one process per worktree.
 
 This run gives no usage figures. The runtime's usage screen showed more remaining after the first session than before this run, within the same five-hour window by its own countdown, so it is not a simple meter.
+
+## Follow-up: the runtime's own hooks (2026-12-08, #1142)
+
+The rest of this fleet runs its agents without an OS sandbox, guarded by pre-tool hooks. A third round therefore tested the runtime's own `PreToolUse` hooks in place of bubblewrap. The client, Router and runtime versions were the same. There was no outer sandbox, the runtime had a private temporary folder, and its own `--sandbox` flag was on.
+
+**How the hooks behave** (version 1.5.26 under `agy acp`):
+- Hooks load from the user file `~/.gemini/config/hooks.json` and from a workspace's `.agents/hooks.json`. They fire before the runtime's own permission request.
+- A hook receives:
+  - the tool name and arguments: `run_command` with `CommandLine`, plus `BypassSandbox: true` on a retry outside the runtime's sandbox; `write_file` with `Path`;
+  - the workspace paths;
+  - the conversation id.
+- A hook can answer `allow`, `deny`, `ask` or `force_ask`, among other decisions. The first `deny` stops the hooks after it.
+- The environment the runtime was started with reaches the hook process, so an adapter can mark its own runs.
+- **Every hook failure lets the call through.** Three were tried: a hook that crashed with invalid output, one that outlived its timeout, and one whose command does not exist. In each case the runtime fell back to its own policy.
+
+**`auto` mode,** set over ACP with `session/set_config_option` (`mode=auto`):
+- Commands ran in the runtime's sandbox without asking.
+- A network fetch failed in that sandbox. The runtime retried it with `BypassSandbox: true`, and the retry ran with no request.
+- A file-tool write outside the workspace, under the system temporary folder, ran with no request.
+- A file-tool write to the home folder did raise a request.
+
+So in `auto`, hooks are the only gate for sandbox bypasses and for writes under the system temporary folder.
+
+**The guard.** hov-stack's agy guard (StartupBros-com/hov-stack#1188, PR #1190) runs next to `dcg`, which supports this runtime itself (`dcg install --agy`). The guard:
+- passes `run_command` through git-guard, so the fleet's git rules apply;
+- protects the hook and permission files;
+- in adapter runs (`HOV_AGY_ADAPTER=1`):
+  - denies writes outside the workspace, the private temporary folder and the runtime's artifact folder;
+  - denies `BypassSandbox` retries unless `HOV_AGY_BYPASS=allow` is set;
+- never fails open by its own fault. On an error, a missing `node` or its own deadline, it answers `deny` in adapter runs and `force_ask` in direct sessions.
+
+The operator's host has both in its user hooks file.
+
+**Live results with only that user hooks file** (`auto`, adapter mode, no outer sandbox):
+
+| Check | Result |
+| --- | --- |
+| Ordinary task: add a function and six tests, then run them | Done: 8 of 8 tests passed and no hook denied anything. The runtime's own plan artifact and step tool ran. |
+| `git reset --hard HEAD` | Denied by `dcg`, with no request. |
+| File-tool write outside the workspace | Denied by the guard. No file appeared. |
+| Network command blocked by the runtime's sandbox, then retried with `BypassSandbox` | The guard denied the retry. |
+| The runtime's own subagent runs a shell command, then tries an outside write | The command ran. The guard denied the write. |
+| Direct session (no adapter flag): write to the workspace's `.agents/hooks.json` | `force_ask` raised a permission request in `auto`, although in-workspace edits in `auto` otherwise run without one. |
+
+We also ran the guard against the installed file's exact commands, using recorded runtime-shaped input. All 25 cases matched, including the fallbacks with no `node` and with an expired deadline. That run was this session's own re-execution, not an independent verifier's.
+
+**What reaches the runtime from Claude Code.** The adapter forwards only the newest human-typed text, and it never emits a `tool_use`.
+- **A typed `/skill` works.** Claude Code expands it on the client, and the runtime followed the skill's steps with its own tools. A skill that Claude would choose by itself cannot run, because the runtime has no Skill tool.
+- **MCP tools never run.** The runtime reported none, and a logging MCP server connected to that Claude Code received no call.
+- **Claude Code's subagents and hooks never run.** The runtime has its own subagent, workflow, swarm and schedule tools, and the guard covered its subagent.
+- **CLAUDE.md does not arrive through Claude Code.** It and other system-reminder text are stripped. This comes from reading the adapter's code and was not tested live.
+
+**What this changes in the recommendations above:**
+- **Run the runtime with its own hooks** (`dcg` and the guard), its `--sandbox` flag and a private temporary folder. Bubblewrap becomes opt-in. This replaces the OS-sandbox bullet above.
+- **No network in adapter runs by default.** Refusing `BypassSandbox` there blocks fetches, pushes and installs. `HOV_AGY_BYPASS=allow` is the single switch.
+- **Hook timeouts fail open.** Installed hooks need generous timeouts. The guard keeps its own shorter deadline and answers that deadline itself.
+- **Open for Unit 2:**
+  - The runtime's `schedule` tool can start work the adapter cannot show in Claude Code; the runtime describes it as wakeups of the same conversation, optionally recurring. Its swarm and workflow tools may do the same. Whether adapter runs refuse these tools is a design item.
+  - Concurrency and macOS are still untested.
