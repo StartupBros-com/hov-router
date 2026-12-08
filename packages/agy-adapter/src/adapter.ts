@@ -8,8 +8,10 @@ import { HttpError, jsonError, PreconditionError } from "./errors";
 import { checkGuardPrecondition } from "./guard-check";
 import { HostPool } from "./pool";
 import {
+	entrypoint,
 	isCompaction,
 	isMainThread,
+	isSubagent,
 	isTitle,
 	newestHuman,
 	projectDir,
@@ -92,9 +94,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			});
 			return localTextResponse(model, JSON.stringify({ title }), stream);
 		}
-		if (!isMainThread(body)) {
+		if (!isMainThread(body, req.headers)) {
 			state.log("request", {
-				kind: "refused-unknown",
+				kind: isSubagent(req.headers, body)
+					? "refused-subagent"
+					: "refused-unknown",
 				sessionKey: key.slice(0, 8),
 				systemHead: systemText(body).slice(0, 120),
 				tools: body.tools?.length ?? 0,
@@ -164,6 +168,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		const fp = fingerprint(key, idx, human);
 		state.log("request", {
 			kind: "main",
+			entrypoint: entrypoint(req.headers, body),
 			sessionKey: key.slice(0, 8),
 			fp: fp.slice(0, 12),
 			idx,

@@ -102,7 +102,8 @@ Adding the account and profile to a shared production Router, and enabling the u
 | Main-thread turn with new human text | Sent to `agy` as one prompt in the conversation's own ACP session. Only the newest user text goes; Claude Code's reminders, wrapper blocks and interrupt markers are stripped. |
 | Title generation | Answered locally from the first words. Never reaches `agy`. |
 | `/compact` and auto-compaction | Answered locally with a pointer to the ACP session and the user's requests so far. `agy` keeps its own context, so nothing is lost. |
-| Anything else (subagent, tool-search, side queries, non-streaming) | Refused with a 400 (fail closed). |
+| Subagent | Refused with a 400 (fail closed). A subagent is any request carrying Claude Code's own subagent marker: the `x-claude-code-agent-id` or `x-claude-code-parent-agent-id` header, or `cc_is_subagent=true` on the billing line Claude Code puts first in the system prompt. The Router's own subagent test reads the same markers. |
+| Anything else (no tools, structured output, non-streaming) | Refused with a 400 (fail closed). |
 | Non-streaming retry of a turn that ended in an error | Gets that turn's own error back as a 400, and nothing is sent to `agy` again. Claude Code 2.1.339 answers an in-stream error by sending the same turn without streaming and shows that reply's error, so without this the user saw "non-streaming requests are not supported" instead of the reason (measured 2026-12-08). |
 | Model and `/effort` | Set on the ACP session with `session/set_config_option` (`model`, `thought_level`). A value `agy` does not offer is refused. |
 | Session mode | `auto` by default (`--mode`); `default` stays available. Mode is re-applied after a resume because a new process reverts to its defaults. |
@@ -177,7 +178,9 @@ The adapter cannot recall work agy has already started, and the frame shape for 
 
 ## Compatibility scope
 
-Works: interactive and headless Claude Code turns on the main thread; `/model` and `/effort`; streaming text; permission cards; `/compact`; `/clear`; resuming a conversation after a restart; several folders at once up to `--max-processes`.
+Works: interactive Claude Code turns on the main thread; `/model` and `/effort`; streaming text; permission cards; `/compact`; `/clear`; resuming a conversation after a restart; several folders at once up to `--max-processes`.
+
+Headless `claude -p` main-thread turns are admitted. Before this, the adapter told the main thread from other requests by the "You are Claude Code" line in the system prompt. Claude Code 2.1.339 sends that line only from an interactive main thread: a headless main thread and every subagent open with "You are a Claude agent, built on Anthropic's Claude Agent SDK." instead. Every `claude -p` turn was therefore refused (seen live 2026-12-08), and a subagent request that did carry the interactive line would have been sent to `agy`. The subagent markers above tell them apart in both modes (request shapes captured 2026-12-08 from Claude Code 2.1.339 against a local fake endpoint). The request log records each main turn's `entrypoint` (`cli` interactive, `sdk-cli` headless).
 
 Does not work, by design:
 
