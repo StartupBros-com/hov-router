@@ -78,7 +78,7 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
      -d "{\"name\":\"agy-neon\",\"apiKey\":\"$KEY\",\"customEndpoint\":\"http://127.0.0.1:8793\",\"priority\":0,\"paused\":true,\"modelMappings\":{\"opus\":\"gemini-4-neon\",\"sonnet\":\"gemini-4-neon\",\"haiku\":\"gemini-4-neon\"}}"
    ```
 
-   Check `paused` in the response. A Router that ignores `paused` at creation for this provider (8.2.0 does) returns `false`: pause the account at once (`POST /api/accounts/<id>/pause`), or create it while the adapter is stopped so nothing answers on its port.
+   Check `account.paused` in the response. A Router that ignores `paused` at creation for this provider (8.2.0 does) returns `false`: pause the account at once (`POST /api/accounts/<id>/pause`), or create it while the adapter is stopped so nothing answers on its port.
 
 5. **Add the route profile** that puts the account in `/model` (read the revision, add the profile, send it back; see [Edit lanes live](configuration.md#edit-lanes-live)). `exclusiveAccount` keeps ordinary routing from ever reaching the account:
 
@@ -91,7 +91,7 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
 
    `ACCOUNT_ID` is the `id` returned by step 4. A profile edit takes effect on the next request with no restart. Read the profiles back, check that `exclusiveAccount` is `true` and the other profiles are unchanged, then resume the account (`POST /api/accounts/<id>/resume`).
 
-   Claude Code lists the route in `/model` only after its gateway model discovery runs (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`). It skips discovery when the Router key reaches it only through `ANTHROPIC_CUSTOM_HEADERS` (`claude --debug` logs `[gatewayDiscovery] skipped: no credential`) and keeps showing the list cached in `~/.claude/cache/gateway-models.json` by an earlier discovery. `/model claude-bccf-route-gemini-neon` selects the route either way.
+   The route's row appears in `/model` only after Claude Code's gateway model discovery runs again, which a setup that sends the Router key only through `ANTHROPIC_CUSTOM_HEADERS` skips; [Claude Code `/model` setup](configuration.md#claude-code-model-setup) says how to check and what to do then.
 
 Adding the account and profile to a shared production Router, and enabling the user service, are operator decisions.
 
