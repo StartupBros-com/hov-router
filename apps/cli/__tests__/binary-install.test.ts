@@ -30,16 +30,16 @@ const migrationGuide = readFileSync(
 );
 const readme = readFileSync(join(root, "README.md"), "utf8");
 const releaseDigest =
-	"9445d2ca5cb1f45040ab22de5fda51c07422716c1d21397801e1b55dca5f67bf";
+	"663848381366351fd2f9a82d1b22e8208c928351fd66e92af8c2ea146ec7f697";
 const releaseUrl =
-	"https://github.com/StartupBros-com/hov-router/releases/download/v8.1.0/hov-router-linux-amd64";
-const sourceSha = "d69ebb752f3ea8b01a3f96b60ccf59a5281b0ba8";
+	"https://github.com/StartupBros-com/hov-router/releases/download/v8.2.0/hov-router-linux-amd64";
+const sourceSha = "f5a03693d3094c382092263808e73c01fbce23a8";
 /** 8.0.0 renamed the release asset; a published bundle keeps its signed name. */
 function releaseAssetName(tag: string): string {
 	const major = Number(tag.slice(1).split(".")[0]);
 	return major >= 8 ? "hov-router-linux-amd64" : "better-ccflare-linux-amd64";
 }
-const release800Sha = "8087e32434170222db2e0b5556c28939db17edef";
+const release810Sha = "d69ebb752f3ea8b01a3f96b60ccf59a5281b0ba8";
 const release621Sha = "786722ba026b7095e31aef91ca62f34bda79d490";
 const historicalDigest =
 	"b01a4989323ecf4e2d0a68394b45828741430d89eb35288f7318a28c45b4c9d7";
@@ -56,17 +56,17 @@ case "$1" in
 esac
 `;
 }
-const payload = syntheticBinary("HoV Router", "8.1.0", sourceSha);
+const payload = syntheticBinary("HoV Router", "8.2.0", sourceSha);
 const historicalPayload = syntheticBinary(
 	"wstack Router",
 	"3.6.2",
 	historicalSha,
 );
-// The earlier HoV Router release. Its guide installed it under hov-router/8.0.0;
-// a new install created hov-router, and an upgrade from 7.0.0 also kept
-// better-ccflare, without wstack-router. Its row in the table of releases signed
-// in the organization verifies the same path and bytes.
-const previousPayload = syntheticBinary("HoV Router", "8.0.0", release800Sha);
+// The earlier HoV Router release. Its guide installed it under hov-router/8.1.0,
+// with the same layout as 8.0.0's: a new install created hov-router, and an
+// upgrade from 7.0.0 also kept better-ccflare, without wstack-router. Its row in
+// the table of releases signed in the organization verifies the same path and bytes.
+const previousPayload = syntheticBinary("HoV Router", "8.1.0", release810Sha);
 const sha256 = (bytes: string | Buffer) =>
 	createHash("sha256").update(bytes).digest("hex");
 // Each documented block fetches the bundle committed under docs/provenance and
@@ -88,13 +88,13 @@ const release371Sha = "6b88f789e30c3a86ee918d35a6673e7be12f9243";
 const provenanceReleases = [
 	{
 		marker: "router-release-provenance",
-		tag: "v8.1.0",
+		tag: "v8.2.0",
 		signer: currentHome,
-		binary: ".local/lib/hov-router/8.1.0/hov-router",
+		binary: ".local/lib/hov-router/8.2.0/hov-router",
 		sha: sourceSha,
 		digest: releaseDigest,
 		manifestDigest:
-			"b93e80668829a1549adf285b919e61b2b0f961bdc1a8205bd849baf2a1fb2ce3",
+			"64f44149131785ffae745228a1bb92597b46adc2abffe9aa5895c2181aec6e96",
 		payload,
 	},
 	{
@@ -303,11 +303,11 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 		home,
 		".local/lib/wstack-router/3.6.2/wstack-router",
 	);
-	const previousBinary = join(home, ".local/lib/hov-router/8.0.0/hov-router");
+	const previousBinary = join(home, ".local/lib/hov-router/8.1.0/hov-router");
 	return {
 		home,
-		binary: join(home, ".local/lib/hov-router/8.1.0/hov-router"),
-		versionDir: join(home, ".local/lib/hov-router/8.1.0"),
+		binary: join(home, ".local/lib/hov-router/8.2.0/hov-router"),
+		versionDir: join(home, ".local/lib/hov-router/8.2.0"),
 		historicalBinary,
 		previousBinary,
 		binDir,
@@ -319,8 +319,8 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 			for (const name of aliases)
 				symlinkSync(historicalBinary, join(binDir, name));
 		},
-		// Plant the layout that the 8.0.0 version of this guide produced on an
-		// upgrade from 7.0.0.
+		// Plant the layout that the 8.1.0 version of this guide produced, the same
+		// as 8.0.0's, on an install upgraded from 7.0.0.
 		installPrevious(aliases: readonly string[] = previousGuideAliases) {
 			mkdirSync(dirname(previousBinary), { recursive: true });
 			writeFileSync(previousBinary, previousPayload, { mode: 0o755 });
@@ -380,15 +380,15 @@ describe("documented binary install (synthetic downloads)", () => {
 		const policy = block("router-release-provenance");
 		// This checks documented policy, not live GitHub signatures or authenticity.
 		for (const pin of [
-			'binary="$HOME/.local/lib/hov-router/8.1.0/hov-router"',
+			'binary="$HOME/.local/lib/hov-router/8.2.0/hov-router"',
 			`source_sha=${sourceSha}`,
 			`digest=${releaseDigest}`,
-			`${bundleBase}v8.1.0.jsonl`,
+			`${bundleBase}v8.2.0.jsonl`,
 			'gh attestation verify "$binary"',
 			`--repo ${currentHome}`,
 			'--source-digest "$source_sha"',
-			"--source-ref refs/tags/v8.1.0",
-			`--cert-identity https://github.com/${currentHome}/.github/workflows/router-release-artifacts.yml@refs/tags/v8.1.0`,
+			"--source-ref refs/tags/v8.2.0",
+			`--cert-identity https://github.com/${currentHome}/.github/workflows/router-release-artifacts.yml@refs/tags/v8.2.0`,
 			'--signer-digest "$source_sha"',
 			"--deny-self-hosted-runners",
 			'--bundle "$bundle"',
@@ -592,19 +592,19 @@ describe("documented binary install (synthetic downloads)", () => {
 
 	it("names the current release in the guide's first line and the previous one first among the earlier releases", () => {
 		expect(releaseGuide).toContain(
-			"For the current published release, 8.1.0 (Linux x86_64)",
+			"For the current published release, 8.2.0 (Linux x86_64)",
 		);
-		expect(reference).toContain("HoV Router 8.1.0, like the earlier 8.0.0, ");
+		expect(reference).toContain("HoV Router 8.2.0, like the earlier 8.1.0, ");
 	});
 
 	it("reports the release display and source SHA through the installed command (fixture)", () => {
-		expect(reference).toContain("HoV Router v8.1.0");
+		expect(reference).toContain("HoV Router v8.2.0");
 		const f = fixture();
 		expect(f.run("router-release-install").status).toBe(0);
 		expect(f.run("router-release-path").status).toBe(0);
 		for (const name of COMMAND_NAMES) {
 			for (const [flag, output] of [
-				["--version", "HoV Router v8.1.0\n"],
+				["--version", "HoV Router v8.2.0\n"],
 				["--git-sha", `${sourceSha}\n`],
 			]) {
 				const result = spawnSync(join(f.binDir, name), [flag], {
@@ -661,13 +661,13 @@ describe("documented binary install (synthetic downloads)", () => {
 
 describe("documented upgrade of an earlier binary install (synthetic)", () => {
 	const currentBinaryLine =
-		'binary="$HOME/.local/lib/hov-router/8.1.0/hov-router"';
+		'binary="$HOME/.local/lib/hov-router/8.2.0/hov-router"';
 	const toHistorical = (script: string) =>
 		script.replace(
 			currentBinaryLine,
 			'binary="$HOME/.local/lib/wstack-router/3.6.2/wstack-router"',
 		);
-	const previousBinaryPath = "$HOME/.local/lib/hov-router/8.0.0/hov-router";
+	const previousBinaryPath = "$HOME/.local/lib/hov-router/8.1.0/hov-router";
 	const toPrevious = (script: string) =>
 		script.replace(currentBinaryLine, `binary="${previousBinaryPath}"`);
 
@@ -711,7 +711,7 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 		);
 	});
 
-	it("repoints 8.0.0 aliases to the verified release, keeps 8.0.0, and rolls back", () => {
+	it("repoints 8.1.0 aliases to the verified release, keeps 8.1.0, and rolls back", () => {
 		const f = fixture();
 		f.installPrevious();
 		expect(f.run("router-release-install").status).toBe(0);
@@ -826,7 +826,7 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 });
 
 describe("documented provenance from committed bundles (synthetic policy fixture, not cryptographic proof)", () => {
-	it("verifies the installed 8.1.0 binary from its committed bundle before the separate run step", () => {
+	it("verifies the installed 8.2.0 binary from its committed bundle before the separate run step", () => {
 		const f = fixture();
 		expect(f.run("router-release-install").status).toBe(0);
 		const verified = f.run("router-release-provenance");
@@ -840,20 +840,20 @@ describe("documented provenance from committed bundles (synthetic policy fixture
 				`attestation verify ${f.binary}`,
 				`--repo ${currentHome}`,
 				`--source-digest ${sourceSha}`,
-				"--source-ref refs/tags/v8.1.0",
-				`--cert-identity https://github.com/${currentHome}/.github/workflows/router-release-artifacts.yml@refs/tags/v8.1.0`,
+				"--source-ref refs/tags/v8.2.0",
+				`--cert-identity https://github.com/${currentHome}/.github/workflows/router-release-artifacts.yml@refs/tags/v8.2.0`,
 				`--signer-digest ${sourceSha}`,
 				"--deny-self-hosted-runners",
 				`--bundle ${f.home}/router-provenance.`,
 			].join(" "),
 		);
-		expect(calls[0]).toEndWith("/v8.1.0.jsonl");
+		expect(calls[0]).toEndWith("/v8.2.0.jsonl");
 		const downloads = readFileSync(join(f.home, "downloads"), "utf8")
 			.trim()
 			.split("\n");
 		expect(downloads).toHaveLength(2);
 		expect(downloads[0]).toContain(releaseUrl);
-		expect(downloads[1]).toContain(`${bundleBase}v8.1.0.jsonl`);
+		expect(downloads[1]).toContain(`${bundleBase}v8.2.0.jsonl`);
 		expect(existsSync(join(f.home, "executed"))).toBe(false);
 		expect(f.run("router-release-run").status).toBe(0);
 		expect(readFileSync(join(f.home, "executed"), "utf8")).toBe("executed\n");
@@ -881,16 +881,16 @@ describe("documented provenance from committed bundles (synthetic policy fixture
 
 	it("pins the release and asset evidence", () => {
 		for (const pin of [
-			"470185017",
+			"473463817",
 			sourceSha,
-			"refs/tags/v8.1.0",
-			"836059332",
-			"96593376",
+			"refs/tags/v8.2.0",
+			"849635225",
+			"96339424",
 			releaseDigest,
-			"836059644",
-			"b93e80668829a1549adf285b919e61b2b0f961bdc1a8205bd849baf2a1fb2ce3",
-			"836059097",
-			"fbc5d476a56cff89318b58b27798ed953bb5f6f3753b6621bcf6fdc46896c3dc",
+			"849635822",
+			"64f44149131785ffae745228a1bb92597b46adc2abffe9aa5895c2181aec6e96",
+			"849634788",
+			"43948edd357272b935eb499f6a2af7f5627085be871ff1cc598f9932b887b41c",
 		])
 			expect(releaseGuide).toContain(pin);
 	});
