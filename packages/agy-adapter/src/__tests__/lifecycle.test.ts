@@ -530,6 +530,7 @@ describe("schedule, swarm and run_workflow", () => {
 	for (const [word, tool] of [
 		["SCHEDULE", "schedule"],
 		["SWARM", "swarm"],
+		["MANAGE_SWARM", "manage_swarm"],
 		["WORKFLOW", "run_workflow"],
 	] as const) {
 		test(`${tool} is refused: the turn is stopped and the notice names it`, async () => {
