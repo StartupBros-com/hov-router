@@ -158,13 +158,13 @@ The adapter launches `agy` with `HOV_AGY_ADAPTER=1` (the guard then denies inste
 
 `agy` also has `define_subagent`, `invoke_subagent`, `manage_subagents`, `send_message`, `schedule`, `run_workflow` and `swarm`. Subagents and `send_message` run inside the turn and show up as ordinary tool lines, so they stay allowed. `schedule` creates one-shot or cron wakeups of the same conversation that keep firing after the turn, and `run_workflow` and `swarm` start parallel work; none of that output can be shown in Claude Code.
 
-**Decision: adapter runs refuse `schedule`, `swarm` and `run_workflow`** (`--deny-tool` replaces the list). The adapter side:
+**Decision: adapter runs refuse `schedule`, `swarm` and `run_workflow`** (`--deny-tool` replaces the list). `agy` 1.5.26 calls its swarm tool `swarm` in its own coordinator docs and implements it as `manage_swarm`, so the default list carries both names. The adapter side:
 
 - a permission request for one is rejected;
 - a `tool_call` frame for one (agy runs them without asking) stops the turn with `session/cancel` and a notice naming the tool;
 - output that arrives with no open turn is counted and reported at the start of the next turn.
 
-The adapter cannot recall work agy has already started, and the frame shape for these tools is unrecorded (the match is on the tool name or a `Run <tool>` title). The layer that refuses them before they run is the guard; asking hov-stack's agy guard to deny them when `HOV_AGY_ADAPTER=1` is the matching change (it is not in this repository).
+The adapter cannot recall work agy has already started, and the frame shape for these tools is unrecorded (the match is on the tool name or a `Run <tool>` title). The layer that refuses them before they run is the guard: hov-stack's agy guard denies the same four names when `HOV_AGY_ADAPTER=1` ([hov-stack#1194](https://github.com/StartupBros-com/hov-stack/issues/1194)), and `HOV_AGY_BYPASS=allow` does not widen that.
 
 ## Failure handling
 
@@ -215,6 +215,8 @@ One run with real Claude Code 2.1.339 through a scratch Router to this adapter a
 - **Two folders:** at a cap of 1 the second folder's turn queued for about 30 s, then took the slot and resumed its session; at a cap of 2 two `agy` processes ran side by side and both committed in their own worktree.
 
 The same route on a production Router (8.2.0) with the adapter built from `main` and run as the user service above, the same day: an everyday Claude Code 2.1.339 session picked the route in `/model` (after its model cache was refreshed, see step 5) and `agy` fixed two bugs and ran the tests in about 60 s. In that plain repository the commit failed in the sandbox and the guard refused the bypass retry (see [Disclosed limits](#disclosed-limits)). No ordinary request reached the account during the run or in the 5 minutes after it was resumed (46 production requests).
+
+Later the same day, after a deploy put the adapter into the pinned build, the user service ran it through the launcher above. With `HOV_AGY_BYPASS=allow` added to the service and nothing else changed, the same repository's commit went through: `git add` and `git commit` each ran twice (the sandbox attempt, then the bypass retry), and the turn took 1 min 39 s.
 
 Not run live: the frames of `schedule`, `swarm` and `run_workflow` (the refusal matches the same `name` field), headless `claude -p` through this adapter, and macOS.
 

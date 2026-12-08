@@ -282,12 +282,14 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		});
 	const run = /(BYPASS|RUN) (.+)$/m.exec(text);
 	if (run) return runCommand(s, run[2].trim(), run[1] === "BYPASS");
-	const sched = /\b(SCHEDULE|SWARM|WORKFLOW)\b/.exec(text);
+	const sched = /\b(SCHEDULE|MANAGE_SWARM|SWARM|WORKFLOW)\b/.exec(text);
 	if (sched) {
 		// synthetic: an ungated tool_call for a tool the adapter refuses; the frame shape is a guess ("Run <tool>" titles
-		// are recorded for invoke_subagent in agy-2079)
+		// are recorded for invoke_subagent in agy-2079). agy 1.5.26 names its swarm tool `swarm` in the coordinator docs
+		// and implements it as manage_swarm, so both are exercised.
 		const name = {
 			SCHEDULE: "schedule",
+			MANAGE_SWARM: "manage_swarm",
 			SWARM: "swarm",
 			WORKFLOW: "run_workflow",
 		}[sched[1] as "SCHEDULE"];

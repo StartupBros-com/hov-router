@@ -66,8 +66,15 @@ export const DEFAULT_POLICY: Record<string, Decision> = {
  * schedule: one-shot or cron wakeups of the same conversation that keep firing
  * after the turn ends; run_workflow and swarm start parallel work. None of
  * their output can be shown in Claude Code, so adapter runs refuse them.
+ * agy 1.5.26 calls its swarm tool `swarm` in its coordinator docs and
+ * implements it as manage_swarm, so both names are listed.
  */
-export const DEFAULT_DENY_TOOLS = ["schedule", "run_workflow", "swarm"];
+export const DEFAULT_DENY_TOOLS = [
+	"schedule",
+	"run_workflow",
+	"swarm",
+	"manage_swarm",
+];
 
 export const DEFAULT_AGENT_ARGV = ["acp", "--disable-telemetry", "--sandbox"];
 
@@ -126,7 +133,7 @@ Usage: hov-router agy-adapter [options]
   --max-queue <n>             Waiting requests before an overloaded error (default 4)
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, ask or deny
-  --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm)
+  --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm, manage_swarm)
   --trace                     Record raw ACP traffic in the state dir (contains prompts)
   --help                      Show this text
 
