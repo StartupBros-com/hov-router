@@ -504,6 +504,10 @@ bun run cli
 bun run cli --serve
 ```
 
+#### `agy-adapter`
+
+A subcommand, not a flag: `hov-router agy-adapter [options]` runs the loopback adapter that drives the Antigravity CLI behind an `anthropic-compatible` account. It starts no Router and opens no Router database. See [Antigravity through Claude Code](antigravity-adapter.md) for setup and `hov-router agy-adapter --help` for the options.
+
 ### Server and Monitoring
 
 #### `--serve`

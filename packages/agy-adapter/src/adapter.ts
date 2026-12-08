@@ -1,0 +1,292 @@
+import { timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { makeTrace } from "./acp-process";
+import { fingerprint } from "./agent-host";
+import type { AdapterConfig } from "./config";
+import { HttpError, jsonError, PreconditionError } from "./errors";
+import { checkGuardPrecondition } from "./guard-check";
+import { HostPool } from "./pool";
+import {
+	isCompaction,
+	isMainThread,
+	isTitle,
+	newestHuman,
+	projectDir,
+	systemText,
+	titleFromRequest,
+} from "./request";
+import { localTextResponse } from "./sse";
+import { AdapterState } from "./state";
+import {
+	findTranscript,
+	isValidSessionId,
+	resolveWorkspace,
+	waitForTranscript,
+} from "./workspace";
+
+// biome-ignore lint/suspicious/noExplicitAny: Anthropic request bodies are untyped JSON.
+type Body = any;
+
+export interface RunningAdapter {
+	port: number;
+	state: AdapterState;
+	pool: HostPool;
+	stop(): Promise<void>;
+}
+
+/**
+ * Start the adapter. Refuses (throws PreconditionError) unless agy's hooks file confines an adapter run.
+ * Serves only loopback; every request must carry the configured API key.
+ */
+export function startAdapter(cfg: AdapterConfig): RunningAdapter {
+	const guard = checkGuardPrecondition(cfg.hooksFile);
+	const bin = cfg.agentCommand[0] ?? "";
+	if (!(bin.includes("/") ? existsSync(bin) : Bun.which(bin)))
+		throw new PreconditionError(
+			`the agent command '${bin}' was not found; install agy or pass --agy-bin`,
+		);
+	const state = new AdapterState(cfg.stateDir);
+	state.log("start", {
+		hooks: guard.commands.length,
+		mode: cfg.mode,
+		maxProcesses: cfg.maxProcesses,
+		hostBinding: cfg.hostBinding,
+	});
+	const trace = makeTrace(
+		cfg.trace ? join(cfg.stateDir, "acp-trace.ndjson") : null,
+	);
+	const pool = new HostPool({ cfg, state, trace });
+	const KEY = Buffer.from(cfg.apiKey);
+
+	async function handleMessages(req: Request, body: Body): Promise<Response> {
+		const model = String(body.model ?? "");
+		const stream = body.stream === true;
+		const key = req.headers.get("x-claude-code-session-id") ?? "";
+		const retry = req.headers.get("x-stainless-retry-count") ?? "0";
+		if (isTitle(body)) {
+			const title = titleFromRequest(body);
+			state.log("request", {
+				kind: "title-local",
+				sessionKey: key.slice(0, 8),
+				retry,
+			});
+			return localTextResponse(model, JSON.stringify({ title }), stream);
+		}
+		if (!isMainThread(body)) {
+			state.log("request", {
+				kind: "refused-unknown",
+				sessionKey: key.slice(0, 8),
+				systemHead: systemText(body).slice(0, 120),
+				tools: body.tools?.length ?? 0,
+				messages: body.messages?.length ?? 0,
+				topKeys: Object.keys(body),
+			});
+			return jsonError(
+				400,
+				"invalid_request_error",
+				"agy-adapter: this request type is not supported on the Antigravity route (fail closed)",
+			);
+		}
+		if (!key)
+			return jsonError(
+				400,
+				"invalid_request_error",
+				"missing x-claude-code-session-id",
+			);
+		if (!isValidSessionId(key))
+			return jsonError(
+				400,
+				"invalid_request_error",
+				"x-claude-code-session-id is not a plausible session id",
+			);
+		if (state.banned)
+			return jsonError(
+				403,
+				"permission_error",
+				`Antigravity access is suspended; the adapter refuses all prompts (latch ${state.banFilePath})`,
+			);
+
+		// Per-conversation workspace: the folder Claude Code reports must exist here, sit under a project root, and
+		// stay the same for the whole conversation.
+		const reported = projectDir(body);
+		const workspace = resolveWorkspace(reported, cfg.projectRoots);
+		const bound = state.binding(key);
+		if (bound && bound.workspace !== workspace)
+			return jsonError(
+				400,
+				"invalid_request_error",
+				`this conversation is bound to ${bound.workspace}; Claude Code now reports ${reported}. Start a new conversation (/clear) in the other folder.`,
+			);
+		// Host binding: Claude Code's own transcript for this session must exist on this host.
+		if (cfg.hostBinding === "transcript") {
+			// The first turn waits briefly (Claude Code may write the transcript just after the request); later turns check once.
+			const folders = [reported ?? "", workspace];
+			const found = bound
+				? findTranscript(cfg.claudeConfigDirs, folders, key)
+				: await waitForTranscript(
+						cfg.claudeConfigDirs,
+						folders,
+						key,
+						cfg.transcriptWaitMs,
+					);
+			if (!found) {
+				state.log("host-binding-refused", { sessionKey: key.slice(0, 8) });
+				return jsonError(
+					400,
+					"invalid_request_error",
+					"no Claude Code transcript for this session exists on the host that runs the Antigravity adapter; this route serves only conversations that run on its host",
+				);
+			}
+		}
+
+		const { idx, human, parts, prevAssistant } = newestHuman(body.messages);
+		const effort = body.output_config?.effort ?? null;
+		const fp = fingerprint(key, idx, human);
+		state.log("request", {
+			kind: "main",
+			sessionKey: key.slice(0, 8),
+			fp: fp.slice(0, 12),
+			idx,
+			humanChars: human.length,
+			model,
+			effort,
+			retry,
+			messages: body.messages.length,
+		});
+		if (!human)
+			return jsonError(
+				400,
+				"invalid_request_error",
+				"the newest user message has no human-typed text (fail closed)",
+			);
+
+		if (isCompaction(human)) {
+			// Antigravity keeps the real context in its own ACP session, so the Claude Code side only needs a pointer.
+			const info = pool.peek(workspace)?.compactionInfo(key) ?? {
+				acpId: bound?.acpId ?? "(none yet)",
+				turns: [],
+			};
+			const summary = [
+				"<analysis>This conversation runs on the Antigravity route; Antigravity holds the full working context in its own session.</analysis>",
+				"<summary>",
+				`Antigravity session: ${info.acpId}. Its context is unchanged by this compaction; continue normally.`,
+				info.turns.length
+					? `User requests so far (most recent last):\n${info.turns.map((t, i) => `${i + 1}. ${t}`).join("\n")}`
+					: "No requests have been sent to Antigravity yet.",
+				"</summary>",
+			].join("\n");
+			state.log("compaction-local", {
+				sessionKey: key.slice(0, 8),
+				acpSession: info.acpId,
+				turns: info.turns.length,
+			});
+			return localTextResponse(model, summary, stream);
+		}
+		// Refuse before anything reaches Antigravity.
+		if (!stream)
+			return jsonError(
+				400,
+				"invalid_request_error",
+				"non-streaming requests are not supported on the Antigravity route",
+			);
+
+		const live = pool.peek(workspace);
+		const known = live?.segment(key, fp);
+		if (known && live) {
+			state.log("attach", {
+				fp: fp.slice(0, 12),
+				taskState: known.task.state,
+				from: known.start,
+				events: known.task.events.length,
+				retry,
+			});
+			return live.streamSegment(known, model);
+		}
+		if (state.priorRuns.has(fp))
+			return jsonError(
+				400,
+				"invalid_request_error",
+				`this turn was already dispatched to Antigravity (last state ${state.priorRuns.get(fp)}); not re-sending`,
+			);
+
+		// Bind on the first accepted turn; later turns must name the same folder.
+		if (!bound) state.setBinding(key, { workspace, acpId: null });
+		const host = await pool.acquire(workspace);
+		try {
+			return await host.turn({
+				key,
+				model,
+				effort,
+				idx,
+				fp,
+				parts,
+				prevAssistant,
+			});
+		} finally {
+			host.releaseIfUnused();
+		}
+	}
+
+	const server = Bun.serve({
+		hostname: cfg.host,
+		port: cfg.port,
+		idleTimeout: 255,
+		async fetch(req) {
+			const url = new URL(req.url);
+			const got = Buffer.from(req.headers.get("x-api-key") ?? "");
+			if (got.length !== KEY.length || !timingSafeEqual(got, KEY)) {
+				state.log("auth-refused", { path: url.pathname });
+				return jsonError(401, "authentication_error", "invalid key");
+			}
+			if (
+				req.method === "POST" &&
+				url.pathname === "/v1/messages/count_tokens"
+			) {
+				const t = await req.text();
+				return Response.json({ input_tokens: Math.ceil(t.length / 4) });
+			}
+			if (req.method !== "POST" || url.pathname !== "/v1/messages")
+				return jsonError(404, "not_found_error", "not found");
+			let body: Body;
+			try {
+				body = await req.json();
+			} catch {
+				return jsonError(400, "invalid_request_error", "body is not JSON");
+			}
+			try {
+				return await handleMessages(req, body);
+			} catch (e) {
+				if (e instanceof HttpError) {
+					state.log("http-error", { status: e.status, message: e.message });
+					return jsonError(e.status, e.etype, e.message);
+				}
+				state.log("internal-error", {
+					error: String(e),
+					stack: (e as Error)?.stack?.slice(0, 600),
+				});
+				return jsonError(
+					500,
+					"api_error",
+					`agy-adapter internal error: ${String(e).slice(0, 200)}`,
+				);
+			}
+		},
+	});
+	const sweep = setInterval(
+		() => void pool.sweepIdle(cfg.idleProcessMs),
+		60_000,
+	);
+	(sweep as { unref?: () => void }).unref?.();
+	state.log("listening", { port: server.port });
+	return {
+		port: server.port ?? cfg.port,
+		state,
+		pool,
+		async stop() {
+			clearInterval(sweep);
+			server.stop(true);
+			await pool.shutdown();
+		},
+	};
+}

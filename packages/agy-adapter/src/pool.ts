@@ -1,0 +1,111 @@
+import { AgentHost, type HostDeps } from "./agent-host";
+import { HttpError } from "./errors";
+
+/**
+ * One agy process per workspace, at most maxProcesses alive at once. A request for a workspace without a
+ * process takes a free slot, else evicts the least recently used idle process, else waits in a bounded queue.
+ * A full queue, or a wait past queueWaitMs, is an overloaded error: the request is never re-routed.
+ */
+export class HostPool {
+	private readonly hosts = new Map<string, AgentHost>();
+	private waiters = new Set<() => void>();
+	private queued = 0;
+
+	constructor(private readonly deps: Omit<HostDeps, "onChange">) {}
+
+	private wake = () => {
+		const w = [...this.waiters];
+		this.waiters.clear();
+		for (const f of w) f();
+	};
+
+	/** The host for a workspace if its process slot is already held. */
+	peek(workspace: string): AgentHost | undefined {
+		const h = this.hosts.get(workspace);
+		return h?.live ? h : undefined;
+	}
+
+	get liveCount(): number {
+		let n = 0;
+		for (const h of this.hosts.values()) if (h.live) n++;
+		return n;
+	}
+
+	get queueLength(): number {
+		return this.queued;
+	}
+
+	private hostFor(workspace: string): AgentHost {
+		let h = this.hosts.get(workspace);
+		if (!h) {
+			h = new AgentHost(workspace, { ...this.deps, onChange: this.wake });
+			this.hosts.set(workspace, h);
+		}
+		return h;
+	}
+
+	async acquire(workspace: string): Promise<AgentHost> {
+		const { maxProcesses, maxQueue, queueWaitMs } = this.deps.cfg;
+		const host = this.hostFor(workspace);
+		let counted = false;
+		const deadline = Date.now() + queueWaitMs;
+		try {
+			for (;;) {
+				if (host.live) return host;
+				if (this.liveCount < maxProcesses) {
+					host.reserve();
+					return host;
+				}
+				// Evict the least recently used idle process of another workspace.
+				const idle = [...this.hosts.values()]
+					.filter((h) => h.hasProcess && h !== host && !h.busy)
+					.sort((a, b) => a.lastUsed - b.lastUsed)[0];
+				if (idle) {
+					await idle.stopIdle("slot needed by another workspace");
+					continue;
+				}
+				if (!counted) {
+					if (this.queued >= maxQueue)
+						throw new HttpError(
+							529,
+							"overloaded_error",
+							`the Antigravity adapter is at its limit (${maxProcesses} process(es), ${this.queued} queued); try again later`,
+						);
+					counted = true;
+					this.queued += 1;
+					this.deps.state.log("queued", { queued: this.queued });
+				}
+				const left = deadline - Date.now();
+				if (left <= 0)
+					throw new HttpError(
+						529,
+						"overloaded_error",
+						`the Antigravity adapter stayed at its limit for ${Math.round(queueWaitMs / 1000)} s; try again later`,
+					);
+				await new Promise<void>((resolve) => {
+					const t = setTimeout(done, left);
+					const w = () => done();
+					function done() {
+						clearTimeout(t);
+						resolve();
+					}
+					this.waiters.add(w);
+				});
+			}
+		} finally {
+			if (counted) this.queued -= 1;
+		}
+	}
+
+	/** Stop processes idle longer than idleMs. */
+	async sweepIdle(idleMs: number) {
+		const now = Date.now();
+		for (const h of this.hosts.values())
+			if (h.hasProcess && !h.busy && now - h.lastUsed > idleMs)
+				await h.stopIdle("idle timeout");
+	}
+
+	async shutdown() {
+		await Promise.all([...this.hosts.values()].map((h) => h.shutdown()));
+	}
+}

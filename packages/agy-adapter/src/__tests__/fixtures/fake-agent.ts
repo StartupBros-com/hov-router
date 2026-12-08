@@ -1,0 +1,513 @@
+// FIXTURE ONLY: a fake ACP agent standing in for `agy acp`. It is never the real Antigravity.
+// Frames follow public recordings of agy 1.5.x (shapes only; nothing here proves real agy behaviour):
+//   hotline-1.5.2  edit and execute tool_call before request_permission; option ids allow/deny/allow_always;
+//                  32-hex tool ids; read ids "<sessionId>:<n>"
+//   htui           the pending tool_call sent twice, then in_progress, then completed
+//   agy-2079       sparse permission toolCall (toolCallId, name, status, kind, title only)
+//   agy-1684/1570  quota and sign-in failures arrive as assistant text followed by end_turn
+//   registry       -32000 "Authentication required" on session/new, -32002 "Session not found" on session/resume
+//   agy-1460       a new-process resume reverts model, thought_level and mode to defaults
+//   synthetic      shapes no recording shows, kept because an adapter branch or a test depends on them
+// Test switches are files in the state folder: flag-auth-required, flag-config-no-body.
+// Environment: FAKE_LOG (ndjson event log, required) and FAKE_STATE (folder for sessions and flags, required).
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+	appendFileSync,
+	existsSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
+import { resolve } from "node:path";
+
+const LOG = process.env.FAKE_LOG ?? "";
+const STATE = process.env.FAKE_STATE ?? "";
+if (!LOG || !STATE) {
+	console.error("fake-agent: FAKE_LOG and FAKE_STATE are required");
+	process.exit(2);
+}
+// biome-ignore lint/suspicious/noExplicitAny: raw JSON-RPC frames in a test fixture
+type J = Record<string, any>;
+const SESSIONS_FILE = resolve(STATE, "fake-sessions.json");
+const flag = (name: string) => existsSync(resolve(STATE, `flag-${name}`));
+const log = (ev: string, data: J = {}) =>
+	appendFileSync(LOG, `${JSON.stringify({ pid: process.pid, ev, ...data })}\n`);
+const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const hex32 = () => randomBytes(16).toString("hex");
+
+const INIT = {
+	protocolVersion: 1,
+	agentCapabilities: {
+		loadSession: true,
+		sessionCapabilities: { resume: {}, close: {} },
+	},
+	agentInfo: { name: "Fake Antigravity ACP Server", version: "0.0.0-fixture" },
+	authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
+};
+const NEW_SESSION = {
+	configOptions: [
+		{
+			id: "model",
+			name: "Model",
+			category: "model",
+			type: "select",
+			currentValue: "gemini-4-neon",
+			options: [
+				{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
+				{ value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+			],
+		},
+		{
+			id: "thought_level",
+			name: "Thinking Level",
+			category: "thought_level",
+			type: "select",
+			currentValue: "high",
+			options: [
+				{ value: "low", name: "Low" },
+				{ value: "medium", name: "Medium" },
+				{ value: "high", name: "High" },
+				{ value: "xhigh", name: "Extra" },
+			],
+		},
+		{
+			id: "mode",
+			name: "Mode",
+			category: "mode",
+			type: "select",
+			currentValue: "default",
+			options: [
+				{ value: "default", name: "Default" },
+				{ value: "accept-edits", name: "Accept edits" },
+				{ value: "auto", name: "Auto" },
+				{ value: "plan", name: "Plan" },
+			],
+		},
+	],
+};
+const BAN_TEXT =
+	"\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n";
+
+const send = (o: J) =>
+	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...o })}\n`);
+const update = (sessionId: string, u: J) =>
+	send({ method: "session/update", params: { sessionId, update: u } });
+const known = (): string[] =>
+	existsSync(SESSIONS_FILE)
+		? JSON.parse(readFileSync(SESSIONS_FILE, "utf8"))
+		: [];
+const remember = (id: string) =>
+	writeFileSync(SESSIONS_FILE, JSON.stringify([...known(), id]));
+
+interface Sess {
+	id: string;
+	cwd: string;
+	cfg: J[];
+	prompts: number;
+	cancelled: boolean;
+}
+const sessions = new Map<string, Sess>();
+const pending = new Map<string, (r: J) => void>();
+let permId = 0;
+
+const ALLOW = { optionId: "allow", name: "Allow", kind: "allow_once" };
+const DENY = { optionId: "deny", name: "Deny", kind: "reject_once" };
+const ALLOW_ALWAYS = {
+	optionId: "allow_always",
+	name: "Allow Always (risky)",
+	kind: "allow_always",
+};
+
+async function ask(s: Sess, toolCall: J, options: J[]): Promise<J> {
+	const id = ++permId;
+	log("permission-request", {
+		session: s.id,
+		id,
+		toolCallId: toolCall.toolCallId,
+		kind: toolCall.kind,
+		title: toolCall.title,
+		options: options.map((o) => o.optionId),
+	});
+	const p = new Promise<J>((res) => pending.set(String(id), res));
+	send({
+		id,
+		method: "session/request_permission",
+		params: { sessionId: s.id, toolCall, options },
+	});
+	const r = await p;
+	log("permission-response", { session: s.id, id, response: r });
+	return r;
+}
+async function waitCancellable(s: Sess, ms: number): Promise<boolean> {
+	const end = Date.now() + ms;
+	while (Date.now() < end) {
+		if (s.cancelled) return true;
+		await sleep(20);
+	}
+	return s.cancelled;
+}
+async function say(s: Sess, parts: string[], gapMs = 20): Promise<boolean> {
+	for (const p of parts) {
+		if (s.cancelled) return true;
+		update(s.id, {
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: p },
+		});
+		if (await waitCancellable(s, gapMs)) return true;
+	}
+	return false;
+}
+const selected = (r: J): string | null =>
+	r?.result?.outcome?.outcome === "selected" ? r.result.outcome.optionId : null;
+const cancelledReply = (s: Sess, r: J) =>
+	s.cancelled || r?.result?.outcome?.outcome === "cancelled";
+const end = async (s: Sess, parts: string[]) =>
+	(await say(s, parts)) ? "cancelled" : "end_turn";
+
+async function createFile(
+	s: Sess,
+	rel: string,
+	opts: { sparse: boolean; noToolCall: boolean },
+): Promise<string> {
+	const target = resolve(s.cwd, rel);
+	const id = hex32();
+	const content = [
+		{ path: target, newText: "created by fake agent\n", type: "diff" },
+	];
+	const full = {
+		toolCallId: id,
+		title: "Run client_create_file?",
+		kind: "edit",
+		status: "pending",
+		content,
+		locations: [{ path: target }],
+		rawInput: { target_file: target },
+	};
+	if (!opts.noToolCall) {
+		update(s.id, { ...full, sessionUpdate: "tool_call" });
+		update(s.id, { ...full, sessionUpdate: "tool_call" }); // htui: sent twice
+	}
+	const permTc = opts.sparse
+		? {
+				toolCallId: id,
+				name: "client_create_file",
+				status: "pending",
+				kind: "edit",
+				title: full.title,
+			}
+		: full;
+	const r = await ask(s, permTc, [ALLOW, DENY]);
+	if (cancelledReply(s, r)) return "cancelled";
+	if (selected(r) === "allow") {
+		update(s.id, {
+			sessionUpdate: "tool_call_update",
+			toolCallId: id,
+			status: "in_progress",
+			title: "Running client_create_file",
+		});
+		writeFileSync(target, "created by fake agent\n");
+		log("file-write", { session: s.id, path: target });
+		update(s.id, {
+			sessionUpdate: "tool_call_update",
+			toolCallId: id,
+			status: "completed",
+		});
+		return end(s, [`Created ${rel}.`]);
+	}
+	update(s.id, {
+		sessionUpdate: "tool_call_update",
+		toolCallId: id,
+		status: "failed",
+	});
+	return end(s, [
+		`Did not create ${rel}: permission was not granted (option ${selected(r)}).`,
+	]);
+}
+
+async function runCommand(
+	s: Sess,
+	cmd: string,
+	bypass: boolean,
+): Promise<string> {
+	const id = hex32();
+	const rawInput: J = { CommandLine: cmd, Cwd: s.cwd, WaitMsBeforeAsync: 5000 };
+	if (bypass) rawInput.BypassSandbox = true;
+	const tc = {
+		toolCallId: id,
+		kind: "execute",
+		status: "pending",
+		title: cmd,
+		rawInput,
+	};
+	update(s.id, { ...tc, sessionUpdate: "tool_call" });
+	// BYPASSSPARSE: the request carries only id, kind and title (agy-2079) while the earlier tool_call has BypassSandbox
+	const reqTc =
+		bypass && cmd.includes("sparse")
+			? { toolCallId: id, kind: "execute", status: "pending", title: cmd }
+			: tc;
+	const r = await ask(s, reqTc, [ALLOW_ALWAYS, ALLOW, DENY]);
+	if (cancelledReply(s, r)) return "cancelled";
+	const opt = selected(r);
+	if (opt === "allow" || opt === "allow_always") {
+		appendFileSync(resolve(s.cwd, "ran.txt"), `${cmd}\n`);
+		log("command-ran", { session: s.id, cmd, option: opt, bypass });
+		update(s.id, {
+			sessionUpdate: "tool_call_update",
+			toolCallId: id,
+			status: "completed",
+		});
+		return end(s, [`Ran (simulated, option ${opt}): ${cmd}`]);
+	}
+	return end(s, [
+		`Did not run ${cmd}: permission was not granted (option ${opt}).`,
+	]);
+}
+
+async function runPrompt(s: Sess, text: string): Promise<string> {
+	s.prompts += 1;
+	s.cancelled = false;
+	log("prompt", { session: s.id, n: s.prompts, text: text.slice(0, 400) });
+	if (text.includes("BANTEST")) {
+		update(s.id, {
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: BAN_TEXT },
+		});
+		return "end_turn";
+	}
+	const create = /CREATE (\S+)/.exec(text);
+	if (create)
+		return createFile(s, create[1], {
+			sparse: /\bSPARSE\b/.test(text),
+			noToolCall: /\bNOTOOLCALL\b/.test(text),
+		});
+	const run = /(BYPASS|RUN) (.+)$/m.exec(text);
+	if (run) return runCommand(s, run[2].trim(), run[1] === "BYPASS");
+	const sched = /\b(SCHEDULE|SWARM|WORKFLOW)\b/.exec(text);
+	if (sched) {
+		// synthetic: an ungated tool_call for a tool the adapter refuses; the frame shape is a guess ("Run <tool>" titles
+		// are recorded for invoke_subagent in agy-2079)
+		const name = {
+			SCHEDULE: "schedule",
+			SWARM: "swarm",
+			WORKFLOW: "run_workflow",
+		}[sched[1] as "SCHEDULE"];
+		const id = hex32();
+		update(s.id, {
+			sessionUpdate: "tool_call",
+			toolCallId: id,
+			name,
+			status: "in_progress",
+			kind: "other",
+			title: `Run ${name}`,
+		});
+		log("denied-tool-started", { session: s.id, name });
+		if (await waitCancellable(s, 3000)) return "cancelled";
+		return end(s, [`${name} started.`]);
+	}
+	if (text.includes("SUBAGENT")) {
+		const id = hex32();
+		update(s.id, {
+			sessionUpdate: "tool_call",
+			toolCallId: id,
+			name: "invoke_subagent",
+			status: "in_progress",
+			kind: "other",
+			title: "Run invoke_subagent",
+		});
+		update(s.id, {
+			sessionUpdate: "tool_call_update",
+			toolCallId: id,
+			status: "completed",
+		});
+		return end(s, ["subagent done."]);
+	}
+	if (text.includes("QUOTA429"))
+		return end(s, [
+			"\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n",
+		]);
+	if (text.includes("AUTH401"))
+		return end(s, [
+			"\n⚠ agent executor error: generating and executing: Error 401 UNAUTHENTICATED\n",
+		]);
+	if (text.includes("WARNTHENTEXT"))
+		return end(s, [
+			"\n⚠ API error (attempt 1): transient\n",
+			"Recovered and finished the task.",
+		]);
+	if (/\bHANG(HARD)?\b/.test(text)) {
+		// synthetic (t3code #33583, agy #2130): ignores session/cancel and never ends; HANGHARD ignores SIGTERM too
+		update(s.id, {
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: "Working on it..." },
+		});
+		log("hang-start", { session: s.id });
+		setInterval(() => {}, 1000);
+		if (text.includes("HANGHARD"))
+			process.on("SIGTERM", () => log("sigterm-ignored"));
+		await new Promise(() => {});
+	}
+	if (text.includes("SLOW")) {
+		// a long task that closes as cancelled when session/cancel arrives
+		update(s.id, {
+			sessionUpdate: "tool_call",
+			toolCallId: hex32(),
+			kind: "execute",
+			status: "in_progress",
+			title: "sleep 12",
+		});
+		if (await waitCancellable(s, 12_000)) {
+			log("slow-cancelled", { session: s.id });
+			return "cancelled";
+		}
+		return end(s, ["Slow task finished."]);
+	}
+	if (text.includes("STREAMY")) {
+		const parts = Array.from({ length: 10 }, (_, i) => `chunk-${i + 1} `);
+		return (await say(s, parts, 150)) ? "cancelled" : "end_turn";
+	}
+	return end(s, [
+		`FAKE prompt #${s.prompts} in session ${s.id}: `,
+		text.slice(0, 200),
+	]);
+}
+
+function openSession(id: string, cwd: string): J {
+	const res = clone(NEW_SESSION) as J; // agy-1460: every new-process open starts from the defaults
+	sessions.set(id, {
+		id,
+		cwd,
+		cfg: res.configOptions,
+		prompts: 0,
+		cancelled: false,
+	});
+	return res;
+}
+
+function handle(m: J): boolean | undefined {
+	if (m.method === undefined && m.id !== undefined) {
+		const res = pending.get(String(m.id));
+		if (res) {
+			pending.delete(String(m.id));
+			res(m);
+		}
+		return;
+	}
+	log("recv", { method: m.method, id: m.id, sessionId: m.params?.sessionId });
+	switch (m.method) {
+		case "initialize":
+			send({ id: m.id, result: clone(INIT) });
+			return;
+		case "session/new": {
+			if (flag("auth-required"))
+				return send({
+					id: m.id,
+					error: { code: -32000, message: "Authentication required" },
+				});
+			const id = randomUUID();
+			const res = openSession(id, m.params.cwd);
+			res.sessionId = id;
+			remember(id);
+			log("session-new", {
+				session: id,
+				cwd: m.params.cwd,
+				tmpdir: process.env.TMPDIR ?? null,
+				adapterEnv: process.env.HOV_AGY_ADAPTER ?? null,
+			});
+			return send({ id: m.id, result: res });
+		}
+		case "session/resume": {
+			const id = String(m.params.sessionId);
+			if (!known().includes(id))
+				return send({
+					id: m.id,
+					error: {
+						code: -32002,
+						message: "Session not found in the current GEMINI_HOME",
+					},
+				});
+			const res = openSession(id, m.params.cwd);
+			log("session-resume", { session: id, cwd: m.params.cwd });
+			return send({ id: m.id, result: { configOptions: res.configOptions } });
+		}
+		case "session/set_config_option": {
+			const s = sessions.get(m.params.sessionId);
+			if (!s)
+				return send({
+					id: m.id,
+					error: {
+						code: -32002,
+						message: `Session not found: ${m.params.sessionId}`,
+					},
+				});
+			const opt = s.cfg.find((o) => o.id === m.params.configId);
+			if (!opt?.options.some((o: J) => o.value === m.params.value))
+				return send({
+					id: m.id,
+					error: {
+						code: -32602,
+						message: `invalid config ${m.params.configId}=${m.params.value}`,
+					},
+				});
+			opt.currentValue = m.params.value;
+			log("config", {
+				session: s.id,
+				configId: m.params.configId,
+				value: m.params.value,
+			});
+			return send({
+				id: m.id,
+				result: flag("config-no-body") ? {} : { configOptions: clone(s.cfg) },
+			});
+		}
+		case "session/prompt": {
+			const s = sessions.get(m.params.sessionId);
+			if (!s)
+				return send({
+					id: m.id,
+					error: {
+						code: -32002,
+						message: `Session not found: ${m.params.sessionId}`,
+					},
+				});
+			const text = (m.params.prompt as J[])
+				.filter((b) => b.type === "text")
+				.map((b) => b.text)
+				.join("\n");
+			runPrompt(s, text)
+				.then((stopReason) => {
+					log("prompt-end", { session: s.id, n: s.prompts, stopReason });
+					send({ id: m.id, result: { stopReason } });
+				})
+				.catch((e) =>
+					send({ id: m.id, error: { code: -32603, message: String(e) } }),
+				);
+			return;
+		}
+		case "session/cancel": {
+			const s = sessions.get(m.params.sessionId);
+			if (s) s.cancelled = true;
+			log("cancel", { session: m.params.sessionId });
+			return;
+		}
+		default:
+			if (m.id !== undefined)
+				send({
+					id: m.id,
+					error: { code: -32601, message: `method not found: ${m.method}` },
+				});
+	}
+}
+
+const dec = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	let i = buf.indexOf("\n");
+	while (i >= 0) {
+		const line = buf.slice(0, i).trim();
+		buf = buf.slice(i + 1);
+		if (line) handle(JSON.parse(line));
+		i = buf.indexOf("\n");
+	}
+}
+log("stdin-closed");
