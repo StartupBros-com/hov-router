@@ -199,7 +199,7 @@ From the [Unit 1 report](reports/2026-12-08-antigravity-unit1-evidence.md):
 - Google can suspend an account for a Terms-of-Service violation, and a repeat may be permanent. The adapter drives only the unmodified `agy`, with telemetry off, and latches on the first sign of a suspension.
 
 - **Commits in a plain repository.** `agy`'s sandbox mounts the workspace's `.git` read-only, so `git commit` fails there (`Unable to create '.git/index.lock': Read-only file system`). `agy` then retries outside the sandbox, which the guard refuses unless `HOV_AGY_BYPASS=allow`. In a linked worktree, whose git directory is outside the workspace, the commit went through without a bypass (see [Live results](#live-results-2026-12-08)).
-- **Turn length.** Behind a deployed Router the guard ends any response at its accepted-request cap (`GUARD_ACCEPTED_CAP_MS`, 1,470,000 ms by default, about 24.5 minutes), and Router never re-sends a cut stream. Split longer work across turns.
+- **Turn length.** Behind a deployed Router the guard ends any response at its accepted-request cap (`GUARD_ACCEPTED_CAP_MS`, 1,470,000 ms by default, about 24.5 minutes). It is a fixed timer from the moment the guard accepts the request, and the adapter's pings and `agy`'s progress do not extend it ([timer table](solutions/integration-issues/translated-stream-keepalive-ping-timer-contract.md)). Split longer work across turns.
 
 - In `auto` mode `agy` announces a tool with a `tool_call` frame whose status is already `in_progress`, without a permission request (seen for `search_web`). The adapter's tool refusal therefore stops the turn after the tool has started; only a guard hook that denies the tool can prevent it.
 
