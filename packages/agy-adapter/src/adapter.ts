@@ -202,13 +202,25 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			});
 			return localTextResponse(model, summary, stream);
 		}
-		// Refuse before anything reaches Antigravity.
-		if (!stream)
+		// Refuse before anything reaches Antigravity. Claude Code answers an in-stream error by sending the same
+		// turn again without streaming and shows that reply's error (2.1.339, measured 2026-12-08), so a turn that
+		// already ended in an error gets its own message back here; it is never dispatched again.
+		if (!stream) {
+			const ended = pool
+				.peek(workspace)
+				?.segment(key, fp)
+				?.task.events.find((ev) => ev.k === "error");
+			const prior = state.priorRuns.get(fp);
 			return jsonError(
 				400,
 				"invalid_request_error",
-				"non-streaming requests are not supported on the Antigravity route",
+				ended?.k === "error"
+					? ended.message
+					: prior
+						? `this turn was already dispatched to Antigravity (last state ${prior}); not re-sending`
+						: "non-streaming requests are not supported on the Antigravity route",
 			);
+		}
 
 		return withAdmission(key, async () => {
 			const live = pool.peek(workspace);

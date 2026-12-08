@@ -452,6 +452,43 @@ describe("agent failures", () => {
 		expect(w.text).toContain("Recovered and finished the task.");
 	});
 
+	// Claude Code 2.1.339 answers an in-stream error event by sending the same turn again without streaming
+	// ("Error streaming, falling back to non-streaming mode"), then shows that request's error, not the
+	// streamed one. Measured live 2026-12-08: a refused tool surfaced as "non-streaming requests are not supported".
+	test("the non-streaming fallback after an in-stream error gets that turn's error, and nothing is sent again", async () => {
+		const { env, id, ws } = setup("fallback");
+		const body = mainBody(ws, [user("please SCHEDULE it")]);
+		const r = await post(env, id, body);
+		expect(r.error?.message).toContain("schedule is refused on this route");
+		const fb = await post(env, id, { ...body, stream: false });
+		expect(fb.status).toBe(400);
+		expect(fb.error?.message).toContain("schedule is refused on this route");
+		expect(promptsWith(env, "SCHEDULE")).toBe(1);
+
+		const signin = await post(env, id, mainBody(ws, [user("AUTH401")]));
+		expect(signin.error?.message).toContain("Sign in again with agy itself");
+		const fb2 = await post(env, id, {
+			...mainBody(ws, [user("AUTH401")]),
+			stream: false,
+		});
+		expect(fb2.status).toBe(400);
+		expect(fb2.error?.message).toContain("Sign in again with agy itself");
+		expect(promptsWith(env, "AUTH401")).toBe(1);
+	});
+
+	test("a non-streaming request for a turn that was never dispatched is still refused before Antigravity", async () => {
+		const { env, id, ws } = setup("nostream");
+		const r = await post(env, id, {
+			...mainBody(ws, [user("NEVERSENT")]),
+			stream: false,
+		});
+		expect(r.status).toBe(400);
+		expect(r.error?.message).toContain(
+			"non-streaming requests are not supported",
+		);
+		expect(promptsWith(env, "NEVERSENT")).toBe(0);
+	});
+
 	test("a 401 line carries the sign-in hint; a session/new auth error maps to a 400 with the hint", async () => {
 		const { env, id, ws } = setup("signin");
 		const a = await post(env, id, mainBody(ws, [user("AUTH401")]));
