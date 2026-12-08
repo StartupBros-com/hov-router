@@ -20,27 +20,40 @@ The runtime module is `packages/agy-adapter`; the command is a thin entry point 
 
 Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude Code's `/login` does not apply to this route), a `hov-router` build that includes the `agy-adapter` command on the host, and hov-stack's agy hooks installed (see [Guard precondition](#guard-precondition)).
 
-1. **Start the adapter once by hand** to create its key and check the preconditions:
+1. **Install the launcher.** A service that names one deployed build stops starting once a later deploy deletes that build, so `scripts/run-agy-adapter.sh` finds the binary each time the service starts: `HOV_ROUTER_AGY_ADAPTER_BIN` if set, else the build that `scripts/deploy-hov-router.sh` pinned for `hov-router.service` (the last `HOV_ROUTER_BIN` line of `/etc/systemd/system/hov-router.service.d/50-pinned-build.conf`, or of `HOV_ROUTER_PIN_PATH`), else `hov-router` on `PATH`. The first source that names a binary decides. If that binary is missing or has no `agy-adapter` command (8.2.0 and earlier exit 1 with "unknown argument"), the launcher exits 78 and says which binary it found where. From a checkout of `main`:
 
    ```bash
-   hov-router agy-adapter --port 8793
+   install -m 0755 scripts/run-agy-adapter.sh ~/.local/bin/hov-router-agy-adapter
    ```
 
-   It prints the state folder and exits 78 with the reason if a precondition is missing. The first start creates `~/.local/state/hov-router/agy-adapter/adapter-key` (mode 0600). The key authenticates Router to the adapter; it is not an Anthropic or Google credential.
+   Until a deploy includes the adapter, point `HOV_ROUTER_AGY_ADAPTER_BIN` at a build of `main` kept outside `~/.config/hov-router`, where the deploy deletes old builds.
 
-2. **Run it as a user service.** `~/.config/systemd/user/hov-router-agy-adapter.service`:
+2. **Start the adapter once by hand** to create its key and check the preconditions:
+
+   ```bash
+   hov-router-agy-adapter --port 8793
+   ```
+
+   It prints the binary it chose and the state folder, and exits 78 with the reason if a precondition is missing. The first start creates `~/.local/state/hov-router/agy-adapter/adapter-key` (mode 0600). The key authenticates Router to the adapter; it is not an Anthropic or Google credential. Stop it with Ctrl-C.
+
+3. **Run it as a user service.** `~/.config/systemd/user/hov-router-agy-adapter.service`:
 
    ```ini
    [Unit]
    Description=HoV Router Antigravity adapter
    After=network.target
+   # Optional: OnFailure=<your alert unit>@%n.service
 
    [Service]
-   ExecStart=%h/.local/bin/hov-router agy-adapter --port 8793
+   ExecStart=%h/.local/bin/hov-router-agy-adapter --port 8793
    Restart=on-failure
    RestartSec=5
-   # The adapter and the agy processes it starts need the user's PATH for agy and node.
-   Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+   # 78 is a failed precondition (hooks, agy, no usable binary) and 2 a usage error; restarting fixes neither.
+   RestartPreventExitStatus=78 2
+   # agy's commands get this PATH: put the runtimes your projects need on it (bun, mise shims).
+   Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+   # The CLI opens a log file when it loads; keep the adapter's apart from the Router's.
+   Environment=HOV_ROUTER_LOG_DIR=%h/.local/state/hov-router/agy-adapter/logs
    # Opt-in, see "Disclosed limits": HOV_AGY_BYPASS=allow lets agy retry a failed command outside its sandbox.
    # Environment=HOV_AGY_BYPASS=allow
 
@@ -54,27 +67,31 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    systemctl --user status hov-router-agy-adapter.service
    ```
 
-   Stopping the unit stops every `agy` process it started.
+   Stopping the unit stops every `agy` process it started. A deploy does not restart the adapter: it keeps the build it started with, so after a deploy that changes `packages/agy-adapter`, restart the service while no turn is running (conversations resume).
 
-3. **Add the account** to Router. The account's key is the adapter's key and its endpoint is the adapter's loopback address, so this must run against a Router on the same host (Router posts to `127.0.0.1`). Use an admin key:
+4. **Add the account** to Router, paused, so it cannot take a request before the profile in step 5 reserves it. The account's key is the adapter's key and its endpoint is the adapter's loopback address, so this must run against a Router on the same host (Router posts to `127.0.0.1`). Use an admin key:
 
    ```bash
    KEY=$(cat ~/.local/state/hov-router/agy-adapter/adapter-key)
    curl -s -X POST http://localhost:8080/api/accounts/anthropic-compatible \
      -H "x-api-key: $ADMIN_KEY" -H "content-type: application/json" \
-     -d "{\"name\":\"agy-neon\",\"apiKey\":\"$KEY\",\"customEndpoint\":\"http://127.0.0.1:8793\",\"priority\":0,\"modelMappings\":{\"opus\":\"gemini-4-neon\",\"sonnet\":\"gemini-4-neon\",\"haiku\":\"gemini-4-neon\"}}"
+     -d "{\"name\":\"agy-neon\",\"apiKey\":\"$KEY\",\"customEndpoint\":\"http://127.0.0.1:8793\",\"priority\":0,\"paused\":true,\"modelMappings\":{\"opus\":\"gemini-4-neon\",\"sonnet\":\"gemini-4-neon\",\"haiku\":\"gemini-4-neon\"}}"
    ```
 
-4. **Add the route profile** that puts the account in `/model` (read the revision, add the profile, send it back; see [Edit lanes live](configuration.md#edit-lanes-live)). `exclusiveAccount` keeps ordinary routing from ever reaching the account:
+   Check `account.paused` in the response. A Router that ignores `paused` at creation for this provider (8.2.0 does) returns `false`: pause the account at once (`POST /api/accounts/<id>/pause`), or create it while the adapter is stopped so nothing answers on its port.
+
+5. **Add the route profile** that puts the account in `/model` (read the revision, add the profile, send it back; see [Edit lanes live](configuration.md#edit-lanes-live)). `exclusiveAccount` keeps ordinary routing from ever reaching the account:
 
    ```bash
    curl -s http://localhost:8080/api/route-profiles -H "x-api-key: $ADMIN_KEY" > lanes.json
-   jq --arg id "$ACCOUNT_ID" '{revision: .data.revision, profiles: (.data.profiles + [{id: "gemini-neon", displayName: "Gemini 4 Neon (Antigravity)", accountId: $id, logicalModel: "opus", defaultEffort: "xhigh", exclusiveAccount: true}])}' lanes.json |
+   jq --arg id "$ACCOUNT_ID" '{revision: .data.revision, profiles: (.data.profiles + [{id: "gemini-neon", displayName: "Gemini 4 Neon (Antigravity)", accountId: $id, logicalModel: "claude-opus-5-5", defaultEffort: "xhigh", expectedProvider: "anthropic-compatible", expectedPhysicalModel: "gemini-4-neon", exclusiveAccount: true}])}' lanes.json |
      curl -s -X PUT http://localhost:8080/api/route-profiles \
        -H "x-api-key: $ADMIN_KEY" -H "content-type: application/json" --data-binary @-
    ```
 
-   `ACCOUNT_ID` is the `id` returned by step 3. A profile edit takes effect on the next request with no restart.
+   `ACCOUNT_ID` is the `id` returned by step 4. A profile edit takes effect on the next request with no restart. Read the profiles back, check that `exclusiveAccount` is `true` and the other profiles are unchanged, then resume the account (`POST /api/accounts/<id>/resume`).
+
+   The route's row appears in `/model` only after Claude Code's gateway model discovery runs again, which a setup that sends the Router key only through `ANTHROPIC_CUSTOM_HEADERS` skips; [Claude Code `/model` setup](configuration.md#claude-code-model-setup) says how to check and what to do then.
 
 Adding the account and profile to a shared production Router, and enabling the user service, are operator decisions.
 
@@ -181,6 +198,9 @@ From the [Unit 1 report](reports/2026-12-08-antigravity-unit1-evidence.md):
 - `agy` updates itself; frames recorded against 1.5.25 and 1.5.26 may change.
 - Google can suspend an account for a Terms-of-Service violation, and a repeat may be permanent. The adapter drives only the unmodified `agy`, with telemetry off, and latches on the first sign of a suspension.
 
+- **Commits in a plain repository.** `agy`'s sandbox mounts the workspace's `.git` read-only, so `git commit` fails there (`Unable to create '.git/index.lock': Read-only file system`). `agy` then retries outside the sandbox, which the guard refuses unless `HOV_AGY_BYPASS=allow`. In a linked worktree, whose git directory is outside the workspace, the commit went through without a bypass (see [Live results](#live-results-2026-12-08)).
+- **Turn length.** Behind a deployed Router the guard ends any response at its accepted-request cap (`GUARD_ACCEPTED_CAP_MS`, 1,470,000 ms by default, about 24.5 minutes), and Router never re-sends a cut stream. Split longer work across turns.
+
 - In `auto` mode `agy` announces a tool with a `tool_call` frame whose status is already `in_progress`, without a permission request (seen for `search_web`). The adapter's tool refusal therefore stops the turn after the tool has started; only a guard hook that denies the tool can prevent it.
 
 ### Live results (2026-12-08)
@@ -193,6 +213,8 @@ One run with real Claude Code 2.1.339 through a scratch Router to this adapter a
 - **Cancel:** Esc stopped `agy` 3 s after the disconnect (the retry grace); the next turn was clean.
 - **Refused tool:** `search_web` was matched by the `name` field of agy's `tool_call` frame and the turn stopped; the user saw the refusal after the non-streaming fix above.
 - **Two folders:** at a cap of 1 the second folder's turn queued for about 30 s, then took the slot and resumed its session; at a cap of 2 two `agy` processes ran side by side and both committed in their own worktree.
+
+The same route on a production Router (8.2.0) with the adapter built from `main` and run as the user service above, the same day: an everyday Claude Code 2.1.339 session picked the route in `/model` (after its model cache was refreshed, see step 5) and `agy` fixed two bugs and ran the tests in about 60 s. In that plain repository the commit failed in the sandbox and the guard refused the bypass retry (see [Disclosed limits](#disclosed-limits)). No ordinary request reached the account during the run or in the 5 minutes after it was resumed (46 production requests).
 
 Not run live: the frames of `schedule`, `swarm` and `run_workflow` (the refusal matches the same `name` field), headless `claude -p` through this adapter, and macOS.
 
