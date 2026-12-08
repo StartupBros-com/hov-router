@@ -333,3 +333,42 @@ describe("agent environment", () => {
 		}
 	});
 });
+
+describe("guard command identity", () => {
+	const mkHooks = (dcgCmd: string, guardCmd: string) => {
+		const root = tmp();
+		const file = join(root, "h.json");
+		hooksWith(file, {
+			a: {
+				PreToolUse: [
+					{ matcher: "run_command", hooks: [{ command: dcgCmd }] },
+					{ matcher: "*", hooks: [{ command: guardCmd }] },
+				],
+			},
+		});
+		return file;
+	};
+
+	test("the guard name in a later argument of another program does not count", () => {
+		const root = tmp();
+		writeHooksFile(root, join(root, "ok.json"));
+		const file = mkHooks(
+			join(root, "bin", "dcg"),
+			"/bin/true /nonexistent/agy-guard.sh",
+		);
+		expect(() => checkGuardPrecondition(file)).toThrow("agy guard");
+	});
+
+	test("an interpreter running a missing agy-guard script refuses, and the real shape passes", () => {
+		const root = tmp();
+		writeHooksFile(root, join(root, "ok.json"));
+		const dcg = join(root, "bin", "dcg");
+		const guard = join(root, "hooks", "agy", "agy-guard.sh");
+		expect(() =>
+			checkGuardPrecondition(mkHooks(dcg, `/bin/sh ${guard}`)),
+		).not.toThrow();
+		expect(() =>
+			checkGuardPrecondition(mkHooks(dcg, "/bin/sh /nonexistent/agy-guard.sh")),
+		).toThrow("does not exist");
+	});
+});

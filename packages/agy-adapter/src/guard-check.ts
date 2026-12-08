@@ -83,6 +83,22 @@ export function commandProblem(
 	return null;
 }
 
+const GUARD_NAME = /^agy-guard(\.sh|\.js)?$/;
+
+/**
+ * True only when the command IS the guard: its program, or the script handed to
+ * an interpreter, is named agy-guard. The name in any other argument position
+ * (`/bin/true x/agy-guard.sh`) does not count.
+ */
+export function isGuardCommand(command: string): boolean {
+	const tokens = command.trim().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0) return false;
+	if (GUARD_NAME.test(basename(tokens[0]))) return true;
+	if (!INTERPRETERS.has(basename(tokens[0]))) return false;
+	const script = tokens.slice(1).find((t) => !t.startsWith("-"));
+	return script !== undefined && GUARD_NAME.test(basename(script));
+}
+
 export interface GuardCheckResult {
 	hooksFile: string;
 	commands: string[];
@@ -114,10 +130,7 @@ export function checkGuardPrecondition(
 	});
 	const guard = hooks.filter(
 		(h) =>
-			h.command
-				.trim()
-				.split(/\s+/)
-				.some((t) => /^agy-guard(\.sh|\.js)?$/.test(basename(t))) &&
+			isGuardCommand(h.command) &&
 			matcherCovers(h.matcher, "*") &&
 			matcherCovers(h.matcher, "write_file"),
 	);

@@ -395,6 +395,7 @@ function handle(m: J): boolean | undefined {
 	log("recv", { method: m.method, id: m.id, sessionId: m.params?.sessionId });
 	switch (m.method) {
 		case "initialize":
+			if (flag("silent-init")) return; // never answers
 			send({ id: m.id, result: clone(INIT) });
 			return;
 		case "session/new": {
@@ -413,6 +414,9 @@ function handle(m: J): boolean | undefined {
 				tmpdir: process.env.TMPDIR ?? null,
 				adapterEnv: process.env.HOV_AGY_ADAPTER ?? null,
 			});
+			// slow-new: answer late, so concurrent callers overlap the creation
+			if (flag("slow-new"))
+				return void setTimeout(() => send({ id: m.id, result: res }), 400);
 			return send({ id: m.id, result: res });
 		}
 		case "session/resume": {

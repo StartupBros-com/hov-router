@@ -113,6 +113,7 @@ export function makeEnv(
 		retryGraceMs: 300,
 		askTimeoutMs: 800,
 		cancelWaitMs: 800,
+		acpRequestMs: 30_000,
 		idleTurnMs: 600_000,
 		policy: { ...DEFAULT_POLICY },
 		denyTools: [...DEFAULT_DENY_TOOLS],

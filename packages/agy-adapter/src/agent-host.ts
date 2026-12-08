@@ -77,6 +77,9 @@ interface Task {
 	idleCancelAt: number | null;
 	killRequested: boolean;
 	refusedTool: string | null;
+	// Set when the adapter, not Claude Code, cancelled the turn (idle watchdog, ask timeout, denied tool): the
+	// client then gets an error instead of a clean end_turn.
+	cancelFault: string | null;
 	done: Promise<void>;
 	markDone: () => void;
 }
@@ -114,6 +117,18 @@ const terminal = (t: Task) =>
 	t.state === "failed" ||
 	t.state === "cancelled" ||
 	t.state === "interrupted-unknown";
+/** Reject after ms so a silent agent cannot hold a request or a process slot forever. */
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+	let t: ReturnType<typeof setTimeout>;
+	const timeout = new Promise<never>((_, rej) => {
+		t = setTimeout(
+			() => rej(new AcpTimeout(`${what} timed out after ${ms} ms`)),
+			ms,
+		);
+	});
+	return Promise.race([p, timeout]).finally(() => clearTimeout(t));
+}
+class AcpTimeout extends Error {}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function push(task: Task, ev: Ev) {
@@ -530,18 +545,22 @@ export class AgentHost {
 				this.deps.onChange();
 			});
 			this.agentReady = (async () => {
-				const init = await a.conn.agent.request("initialize", {
-					protocolVersion: PROTOCOL_VERSION,
-					clientCapabilities: {
-						fs: { readTextFile: false, writeTextFile: false },
-						terminal: false,
-					},
-					clientInfo: {
-						name: "hov-router-agy-adapter",
-						title: "HoV Router Antigravity adapter",
-						version: "0.1.0",
-					},
-				});
+				const init = await withTimeout(
+					a.conn.agent.request("initialize", {
+						protocolVersion: PROTOCOL_VERSION,
+						clientCapabilities: {
+							fs: { readTextFile: false, writeTextFile: false },
+							terminal: false,
+						},
+						clientInfo: {
+							name: "hov-router-agy-adapter",
+							title: "HoV Router Antigravity adapter",
+							version: "0.1.0",
+						},
+					}),
+					cfg.acpRequestMs,
+					"initialize",
+				);
 				this.log("agent-initialized", {
 					protocolVersion: init.protocolVersion,
 					agentInfo: init.agentInfo,
@@ -555,6 +574,14 @@ export class AgentHost {
 			// initialize failed: do not leave a half-started process behind
 			const a = this.agent;
 			if (a) await a.stop();
+			if (e instanceof AcpTimeout)
+				// biome-ignore lint/nursery/useErrorCause: the cause is passed in the options argument
+				throw new HttpError(
+					503,
+					"api_error",
+					"Antigravity did not answer initialize in time; its process was stopped",
+					{ cause: e },
+				);
 			throw (
 				acpHttpError(e, "initialize failed", null) ??
 				new HttpError(
@@ -621,8 +648,9 @@ export class AgentHost {
 		(this.watchdog as { unref?: () => void }).unref?.();
 	}
 
-	private async cancelTask(task: Task, why: string) {
+	private async cancelTask(task: Task, why: string, fault = true) {
 		if (terminal(task)) return;
+		if (fault && !task.cancelFault) task.cancelFault = why;
 		this.log("cancel", { acpSession: task.sess.acpId, why });
 		if (task.pending)
 			task.pending.resolve({ outcome: { outcome: "cancelled" } });
@@ -664,12 +692,40 @@ export class AgentHost {
 		return this.agentStopping;
 	}
 
+	// session/new, session/resume and set_config_option together get acpRequestMs; a silent agent is stopped so it
+	// cannot hold the slot (the exit handler frees it).
 	private async ensureSession(
 		key: string,
 		model: string,
 		effort: string | null,
 	): Promise<Sess> {
 		const a = await this.ensureAgent();
+		try {
+			return await withTimeout(
+				this.setupSession(a, key, model, effort),
+				this.deps.cfg.acpRequestMs,
+				"Antigravity session setup",
+			);
+		} catch (e) {
+			if (!(e instanceof AcpTimeout)) throw e;
+			this.log("acp-setup-timeout", { sessionKey: key.slice(0, 8) });
+			await a.stop();
+			// biome-ignore lint/nursery/useErrorCause: the cause is passed in the options argument
+			throw new HttpError(
+				503,
+				"api_error",
+				"Antigravity did not answer the session setup in time; its process was stopped",
+				{ cause: e },
+			);
+		}
+	}
+
+	private async setupSession(
+		a: AgentProcess,
+		key: string,
+		model: string,
+		effort: string | null,
+	): Promise<Sess> {
 		const cfg = this.deps.cfg;
 		let s = this.sessions.get(key);
 		if (!s) {
@@ -926,10 +982,11 @@ export class AgentHost {
 			await this.cancelTask(
 				cur,
 				"a new message did not answer the pending permission request",
+				false,
 			);
 			await Promise.race([cur.done, sleep(cfg.cancelWaitMs)]);
 		} else if (cur && !terminal(cur)) {
-			await this.cancelTask(cur, "superseded by a new message");
+			await this.cancelTask(cur, "superseded by a new message", false);
 			await Promise.race([cur.done, sleep(cfg.cancelWaitMs)]);
 		}
 		if (cur && !terminal(cur))
@@ -964,6 +1021,7 @@ export class AgentHost {
 			idleCancelAt: null,
 			killRequested: false,
 			refusedTool: null,
+			cancelFault: null,
 			done,
 			markDone,
 		};
@@ -1007,7 +1065,19 @@ export class AgentHost {
 			.then((r) => {
 				this.log("prompt-result", { acpSession, stopReason: r.stopReason });
 				if (r.stopReason === "cancelled")
-					this.finish(task, "cancelled", { k: "end", stop: "cancelled" });
+					this.finish(
+						task,
+						"cancelled",
+						task.cancelFault
+							? {
+									k: "error",
+									etype: "api_error",
+									message: task.refusedTool
+										? `Antigravity turn stopped: ${task.refusedTool} is refused on this route`
+										: `Antigravity turn cancelled by the adapter: ${task.cancelFault}`,
+								}
+							: { k: "end", stop: "cancelled" },
+					);
 				else if (r.stopReason === "refusal")
 					this.finish(task, "failed", {
 						k: "error",

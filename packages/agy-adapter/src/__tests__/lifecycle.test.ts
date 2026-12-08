@@ -261,7 +261,10 @@ describe("cancel", () => {
 		const { env, id, ws } = setup("idle", { idleTurnMs: 300 });
 		const r = await post(env, id, mainBody(ws, [user("SLOW work")]));
 		expect(r.text).toContain("no output from Antigravity");
-		expect(r.text).toContain("(Antigravity turn cancelled)");
+		// an adapter-initiated cancel is an error to Claude Code, not a finished turn
+		expect(r.error?.type).toBe("api_error");
+		expect(r.error?.message).toContain("cancelled by the adapter");
+		expect(r.events).not.toContain("message_stop");
 	});
 });
 
@@ -497,7 +500,7 @@ describe("schedule, swarm and run_workflow", () => {
 			const r = await post(env, id, mainBody(ws, [user(`please ${word} it`)]));
 			expect(r.status).toBe(200);
 			expect(r.text).toContain(`tried to use ${tool}`);
-			expect(r.text).toContain(`${tool} is refused on this route`);
+			expect(r.error?.message).toContain(`${tool} is refused on this route`);
 			expect(fakeLog(env).some((e) => e.ev === "cancel")).toBe(true);
 			expect(
 				adapterLog(env).some((e) => e.ev === "denied-tool" && e.tool === tool),
@@ -650,3 +653,55 @@ describe("compaction and resume", () => {
 function writeFlag(env: Env, name: string) {
 	writeFileSync(join(env.fakeState, `flag-${name}`), "1");
 }
+
+describe("concurrent admission and bounded setup", () => {
+	test("a retry that arrives while the first request is still creating the session attaches to it: one prompt, one ACP session", async () => {
+		const { env, id, ws } = setup("conc-retry");
+		writeFileSync(join(env.fakeState, "flag-slow-new"), "");
+		const body = mainBody(ws, [user("DUPMARK one")]);
+		const [a, b] = await Promise.all([
+			post(env, id, body),
+			post(env, id, body, { retry: "1" }),
+		]);
+		expect(a.status).toBe(200);
+		expect(b.status).toBe(200);
+		expect(promptsWith(env, "DUPMARK")).toBe(1);
+		expect(fakeLog(env).filter((e) => e.ev === "session-new")).toHaveLength(1);
+	});
+
+	test("two different first turns create one ACP session and the binding names it", async () => {
+		const { env, id, ws } = setup("conc-two");
+		writeFileSync(join(env.fakeState, "flag-slow-new"), "");
+		const [x, y] = await Promise.all([
+			post(env, id, mainBody(ws, [user("TURNX")])),
+			post(env, id, mainBody(ws, [user("TURNY")])),
+		]);
+		expect(x.status).toBe(200);
+		expect(y.status).toBe(200);
+		const created = fakeLog(env).filter((e) => e.ev === "session-new");
+		expect(created).toHaveLength(1);
+		expect(env.adapter?.state.binding(id)?.acpId).toBe(created[0].session);
+	});
+
+	test("an agent that never answers initialize is refused with 503 and its process slot is freed", async () => {
+		const env = mk({ acpRequestMs: 300 });
+		writeFileSync(join(env.fakeState, "flag-silent-init"), "");
+		const id = sid("silent");
+		const ws = makeProject(env, "silent", id);
+		const r = await post(env, id, mainBody(ws, [user("hello")]));
+		expect(r.status).toBe(503);
+		expect(r.error?.message).toContain("initialize");
+		expect(await waitFor(() => env.adapter?.pool.liveCount === 0)).toBe(true);
+	});
+
+	test("a session setup that outlasts acpRequestMs is refused with 503 and the process is stopped", async () => {
+		const env = mk({ acpRequestMs: 150 });
+		writeFileSync(join(env.fakeState, "flag-slow-new"), "");
+		const id = sid("slownew");
+		const ws = makeProject(env, "slownew", id);
+		const r = await post(env, id, mainBody(ws, [user("hello")]));
+		expect(r.status).toBe(503);
+		expect(r.error?.message).toContain("session setup");
+		expect(await waitFor(() => env.adapter?.pool.liveCount === 0)).toBe(true);
+	});
+});

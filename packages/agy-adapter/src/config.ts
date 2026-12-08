@@ -39,6 +39,8 @@ export interface AdapterConfig {
 	retryGraceMs: number;
 	askTimeoutMs: number;
 	cancelWaitMs: number;
+	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
+	acpRequestMs: number;
 	idleTurnMs: number;
 	policy: Record<string, Decision>;
 	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
@@ -272,6 +274,7 @@ export function buildConfig(
 		retryGraceMs: 3000,
 		askTimeoutMs: 10 * 60_000,
 		cancelWaitMs: 15_000,
+		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
 		// T3 Code cancels and restarts agy after 15 minutes without output (t3code #33583); silent retries alone can last 160 s.
 		idleTurnMs: 15 * 60_000,
 		policy,

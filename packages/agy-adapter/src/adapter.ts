@@ -59,6 +59,25 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 	const pool = new HostPool({ cfg, state, trace });
 	const KEY = Buffer.from(cfg.apiKey);
 
+	// One admission at a time per conversation, from the retry/attach lookup until the turn is dispatched, so a
+	// retry or a second message cannot start a second ACP session or send the same prompt twice. Streaming runs
+	// outside the lock.
+	const admission = new Map<string, Promise<unknown>>();
+	async function withAdmission<T>(
+		key: string,
+		fn: () => Promise<T>,
+	): Promise<T> {
+		const prev = admission.get(key) ?? Promise.resolve();
+		const run = prev.then(fn, fn);
+		const tail = run.catch(() => {});
+		admission.set(key, tail);
+		try {
+			return await run;
+		} finally {
+			if (admission.get(key) === tail) admission.delete(key);
+		}
+	}
+
 	async function handleMessages(req: Request, body: Body): Promise<Response> {
 		const model = String(body.model ?? "");
 		const stream = body.stream === true;
@@ -191,41 +210,44 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				"non-streaming requests are not supported on the Antigravity route",
 			);
 
-		const live = pool.peek(workspace);
-		const known = live?.segment(key, fp);
-		if (known && live) {
-			state.log("attach", {
-				fp: fp.slice(0, 12),
-				taskState: known.task.state,
-				from: known.start,
-				events: known.task.events.length,
-				retry,
-			});
-			return live.streamSegment(known, model);
-		}
-		if (state.priorRuns.has(fp))
-			return jsonError(
-				400,
-				"invalid_request_error",
-				`this turn was already dispatched to Antigravity (last state ${state.priorRuns.get(fp)}); not re-sending`,
-			);
+		return withAdmission(key, async () => {
+			const live = pool.peek(workspace);
+			const known = live?.segment(key, fp);
+			if (known && live) {
+				state.log("attach", {
+					fp: fp.slice(0, 12),
+					taskState: known.task.state,
+					from: known.start,
+					events: known.task.events.length,
+					retry,
+				});
+				return live.streamSegment(known, model);
+			}
+			if (state.priorRuns.has(fp))
+				return jsonError(
+					400,
+					"invalid_request_error",
+					`this turn was already dispatched to Antigravity (last state ${state.priorRuns.get(fp)}); not re-sending`,
+				);
 
-		// Bind on the first accepted turn; later turns must name the same folder.
-		if (!bound) state.setBinding(key, { workspace, acpId: null });
-		const host = await pool.acquire(workspace);
-		try {
-			return await host.turn({
-				key,
-				model,
-				effort,
-				idx,
-				fp,
-				parts,
-				prevAssistant,
-			});
-		} finally {
-			host.releaseIfUnused();
-		}
+			// Bind on the first accepted turn; later turns must name the same folder.
+			if (!state.binding(key))
+				state.setBinding(key, { workspace, acpId: null });
+			const host = await pool.acquire(workspace);
+			try {
+				return await host.turn({
+					key,
+					model,
+					effort,
+					idx,
+					fp,
+					parts,
+					prevAssistant,
+				});
+			} finally {
+				host.releaseIfUnused();
+			}
+		});
 	}
 
 	const server = Bun.serve({
