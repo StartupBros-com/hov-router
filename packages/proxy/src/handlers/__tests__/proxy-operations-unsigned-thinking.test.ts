@@ -363,4 +363,63 @@ describe("proxyWithAccount unsigned thinking", () => {
 		expect(retry.thinking).toBeUndefined();
 		expect(blocks(retry.messages[1]).some(isThinking)).toBe(false);
 	});
+
+	it("still recovers the next request of that tool loop", async () => {
+		// The loop continues: A2 is Claude's answer from the thinking-off retry
+		// and has no thinking. If A1's unsigned thinking were stripped up front,
+		// the request would hold no thinking for the after-400 repair to remove
+		// and "must start with a thinking block" would reach the client.
+		const body: Body = {
+			model: "claude-opus-5-5",
+			max_tokens: 1000,
+			thinking: { type: "enabled", budget_tokens: 2000 },
+			messages: [
+				{ role: "user", content: "list the files" },
+				{
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "I'll run ls." },
+						{
+							type: "tool_use",
+							id: "toolu_1",
+							name: "Bash",
+							input: { command: "ls" },
+						},
+					],
+				},
+				{
+					role: "user",
+					content: [
+						{ type: "tool_result", tool_use_id: "toolu_1", content: "a.py" },
+					],
+				},
+				{
+					role: "assistant",
+					content: [
+						{
+							type: "tool_use",
+							id: "toolu_2",
+							name: "Read",
+							input: { file_path: "a.py" },
+						},
+					],
+				},
+				{
+					role: "user",
+					content: [
+						{
+							type: "tool_result",
+							tool_use_id: "toolu_2",
+							content: "print(1)",
+						},
+					],
+				},
+			],
+		};
+		const { sentTexts, statuses } = await run(body, claudeLike);
+
+		expect(statuses).toEqual([400, 200]);
+		const retry = JSON.parse(sentTexts[1]) as Body;
+		expect(retry.thinking).toBeUndefined();
+	});
 });

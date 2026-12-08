@@ -95,7 +95,7 @@ describe("stripUnsignedThinking", () => {
 		});
 	});
 
-	it("keeps unsigned thinking in the last assistant message while it holds a tool_use", () => {
+	it("keeps unsigned thinking in the open tool loop", () => {
 		// A failover in the middle of a tool loop. Removing this block would
 		// leave a trailing tool_use with no thinking, which Claude rejects with
 		// "must start with a thinking block"; the reactive retry repairs the
@@ -118,6 +118,49 @@ describe("stripUnsignedThinking", () => {
 			content: [text("Hello.")],
 		});
 		expect(result.body.messages[3]).toBe(body.messages[3]);
+	});
+
+	it("keeps every assistant message of the open tool loop, not only the last", () => {
+		// The request after a failover's thinking-off retry: A2 is Claude's
+		// answer without thinking. Stripping A1 would leave no thinking at all,
+		// so the after-400 repair could not fire on "must start with a thinking
+		// block". The tool_result message carrying appended text and the system
+		// entry do not end the turn.
+		const body = {
+			thinking: { type: "enabled", budget_tokens: 2000 },
+			messages: [
+				{ role: "user", content: "list files" },
+				{ role: "assistant", content: [unsigned("run ls", ""), toolUse("t1")] },
+				{ role: "user", content: [toolResult("t1"), text("<reminder/>")] },
+				{ role: "system", content: "note" },
+				{ role: "assistant", content: [toolUse("t2")] },
+				{ role: "user", content: [toolResult("t2")] },
+			],
+		};
+		const result = stripUnsignedThinking(body);
+
+		expect(result.strippedCount).toBe(0);
+		expect(result.body).toBe(body);
+	});
+
+	it("strips the loop's unsigned thinking once a new prompt closes the turn", () => {
+		const body = {
+			thinking: { type: "adaptive" },
+			messages: [
+				{ role: "user", content: "list files" },
+				{ role: "assistant", content: [unsigned("run ls", ""), toolUse("t1")] },
+				{ role: "user", content: [toolResult("t1")] },
+				{ role: "assistant", content: [text("a.py")] },
+				{ role: "user", content: [text("now open it")] },
+			],
+		};
+		const result = stripUnsignedThinking(body);
+
+		expect(result.strippedCount).toBe(1);
+		expect(result.body.messages[1]).toEqual({
+			role: "assistant",
+			content: [toolUse("t1")],
+		});
 	});
 
 	it("drops an assistant message left empty and merges the user turns around it", () => {
