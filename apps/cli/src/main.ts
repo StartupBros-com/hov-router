@@ -1332,6 +1332,12 @@ async function prepareClaudeCodeSetup(parsed: ParsedArgs): Promise<{
 
 async function main() {
 	const args = process.argv.slice(2);
+	// A subcommand of its own: the Antigravity adapter is a long-running local process, not a router flag.
+	if (args[0] === "agy-adapter") {
+		const { runAgyAdapterCli } = await import("@hov-router/agy-adapter");
+		await runAgyAdapterCli(args.slice(1));
+		return;
+	}
 	// Used by Docker release verification; emit no decoration or fallback value
 	// before parsing commands or initializing any application services.
 	if (args.includes("--git-sha")) {

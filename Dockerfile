@@ -19,6 +19,7 @@ COPY package.json bun.lock ./
 COPY apps/cli/package.json ./apps/cli/package.json
 COPY apps/server/package.json ./apps/server/package.json
 COPY packages/agents/package.json ./packages/agents/package.json
+COPY packages/agy-adapter/package.json ./packages/agy-adapter/package.json
 COPY packages/cli-commands/package.json ./packages/cli-commands/package.json
 COPY packages/config/package.json ./packages/config/package.json
 COPY packages/core-di/package.json ./packages/core-di/package.json

@@ -1,0 +1,209 @@
+# Antigravity (Gemini) through Claude Code: `hov-router agy-adapter`
+
+`hov-router agy-adapter` lets an unmodified Claude Code pick a Gemini model in `/model` and run it as the agent, on the operator's own Google AI Ultra subscription. Router needs no change: the adapter is the endpoint of an `anthropic-compatible` account, and a route profile puts that account in the `/model` picker.
+
+```
+Claude Code ──► Router ──► anthropic-compatible account ──► agy-adapter (loopback) ──ACP──► agy acp --disable-telemetry --sandbox
+```
+
+The adapter serves Anthropic Messages on `127.0.0.1` and drives the unmodified Antigravity CLI (`agy`) over the Agent Client Protocol. `agy` owns its tools, permissions and retries. The adapter never emits `tool_use`: what `agy` does appears in Claude Code as streamed text (progress lines and permission cards). Evidence for the design is in the [Unit 1 report](reports/2026-12-08-antigravity-unit1-evidence.md); the plan is [#1129](https://github.com/StartupBros-com/hov-router/issues/1129), this unit is [#1148](https://github.com/StartupBros-com/hov-router/issues/1148).
+
+**Not for Anthropic accounts.** Nothing here sends a request to an Anthropic-backed account. The route replaces Claude Code's model, not its login.
+
+## Where it runs
+
+The adapter runs as your user, on the host that owns the projects. `agy` edits the folders Claude Code is working in, so the adapter must see the same filesystem. Serving a Claude Code that runs on another machine is out of scope: the adapter refuses a conversation whose Claude Code transcript is not on its own host (see [Host binding](#host-binding)).
+
+The runtime module is `packages/agy-adapter`; the command is a thin entry point in `apps/cli/src/main.ts`, so later setup and routing work can reuse the module.
+
+## Setup
+
+Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude Code's `/login` does not apply to this route), a `hov-router` build that includes the `agy-adapter` command on the host, and hov-stack's agy hooks installed (see [Guard precondition](#guard-precondition)).
+
+1. **Start the adapter once by hand** to create its key and check the preconditions:
+
+   ```bash
+   hov-router agy-adapter --port 8793
+   ```
+
+   It prints the state folder and exits 78 with the reason if a precondition is missing. The first start creates `~/.local/state/hov-router/agy-adapter/adapter-key` (mode 0600). The key authenticates Router to the adapter; it is not an Anthropic or Google credential.
+
+2. **Run it as a user service.** `~/.config/systemd/user/hov-router-agy-adapter.service`:
+
+   ```ini
+   [Unit]
+   Description=HoV Router Antigravity adapter
+   After=network.target
+
+   [Service]
+   ExecStart=%h/.local/bin/hov-router agy-adapter --port 8793
+   Restart=on-failure
+   RestartSec=5
+   # The adapter and the agy processes it starts need the user's PATH for agy and node.
+   Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+   # Opt-in, see "Disclosed limits": HOV_AGY_BYPASS=allow lets agy retry a failed command outside its sandbox.
+   # Environment=HOV_AGY_BYPASS=allow
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now hov-router-agy-adapter.service
+   systemctl --user status hov-router-agy-adapter.service
+   ```
+
+   Stopping the unit stops every `agy` process it started.
+
+3. **Add the account** to Router. The account's key is the adapter's key and its endpoint is the adapter's loopback address, so this must run against a Router on the same host (Router posts to `127.0.0.1`). Use an admin key:
+
+   ```bash
+   KEY=$(cat ~/.local/state/hov-router/agy-adapter/adapter-key)
+   curl -s -X POST http://localhost:8080/api/accounts/anthropic-compatible \
+     -H "x-api-key: $ADMIN_KEY" -H "content-type: application/json" \
+     -d "{\"name\":\"agy-neon\",\"apiKey\":\"$KEY\",\"customEndpoint\":\"http://127.0.0.1:8793\",\"priority\":0,\"modelMappings\":{\"opus\":\"gemini-4-neon\",\"sonnet\":\"gemini-4-neon\",\"haiku\":\"gemini-4-neon\"}}"
+   ```
+
+4. **Add the route profile** that puts the account in `/model` (read the revision, add the profile, send it back; see [Edit lanes live](configuration.md#edit-lanes-live)). `exclusiveAccount` keeps ordinary routing from ever reaching the account:
+
+   ```bash
+   curl -s http://localhost:8080/api/route-profiles -H "x-api-key: $ADMIN_KEY" > lanes.json
+   jq --arg id "$ACCOUNT_ID" '{revision: .data.revision, profiles: (.data.profiles + [{id: "gemini-neon", displayName: "Gemini 4 Neon (Antigravity)", accountId: $id, logicalModel: "opus", defaultEffort: "xhigh", exclusiveAccount: true}])}' lanes.json |
+     curl -s -X PUT http://localhost:8080/api/route-profiles \
+       -H "x-api-key: $ADMIN_KEY" -H "content-type: application/json" --data-binary @-
+   ```
+
+   `ACCOUNT_ID` is the `id` returned by step 3. A profile edit takes effect on the next request with no restart.
+
+Adding the account and profile to a shared production Router, and enabling the user service, are operator decisions.
+
+## What it does with a request
+
+| Request | Behaviour |
+| --- | --- |
+| Main-thread turn with new human text | Sent to `agy` as one prompt in the conversation's own ACP session. Only the newest user text goes; Claude Code's reminders, wrapper blocks and interrupt markers are stripped. |
+| Title generation | Answered locally from the first words. Never reaches `agy`. |
+| `/compact` and auto-compaction | Answered locally with a pointer to the ACP session and the user's requests so far. `agy` keeps its own context, so nothing is lost. |
+| Anything else (subagent, tool-search, side queries, non-streaming) | Refused with a 400 (fail closed). |
+| Non-streaming retry of a turn that ended in an error | Gets that turn's own error back as a 400, and nothing is sent to `agy` again. Claude Code 2.1.339 answers an in-stream error by sending the same turn without streaming and shows that reply's error, so without this the user saw "non-streaming requests are not supported" instead of the reason (measured 2026-12-08). |
+| Model and `/effort` | Set on the ACP session with `session/set_config_option` (`model`, `thought_level`). A value `agy` does not offer is refused. |
+| Session mode | `auto` by default (`--mode`); `default` stays available. Mode is re-applied after a resume because a new process reverts to its defaults. |
+
+A conversation resumes after an adapter restart or an idle stop with `session/resume`. If `agy` no longer has the session, the request fails closed and says to start a new conversation instead of silently dropping the context.
+
+## Per-conversation workspace
+
+On its first turn a conversation binds to the project folder Claude Code reports ("Primary working directory"). The folder must
+
+- exist on this host,
+- resolve, after symlinks, strictly under one of the project roots (`--project-root`, repeatable; default: the user's home, and the home itself is never a workspace),
+- and stay the same: a later turn that names another folder is refused. The binding is stored with the ACP session id in the state folder and survives restarts.
+
+## Host binding
+
+The shared Router has no caller restriction, so another machine's Claude Code could name a folder that also exists here. The adapter therefore serves a conversation only if Claude Code's own transcript for that session id exists on this host, at `<config dir>/projects/<slug>/<session id>.jsonl`.
+
+- The slug is the project folder path with every character that is not a letter or digit replaced by `-` (checked against a real `~/.claude/projects` listing; Claude Code also shortens slugs past 200 characters with a hash suffix, which the adapter matches by prefix).
+- Config dirs are `--claude-config-dir` (repeatable; default `~/.claude`).
+- The first turn of a conversation waits up to `--transcript-wait-ms` (default 2000) for the transcript; later turns check once. Measured live with Claude Code 2.1.339 (2026-12-08): in a folder Claude Code had used before, the transcript existed before the first main request (2 of 2, one of them right after `/clear`, which writes the new session's transcript at once); in a folder it had never used, the first main request arrived about 8 ms before Claude Code created the transcript folder (1 of 1). So keep the wait above zero. `--host-binding off` turns the check off for a single-user host where it does not apply.
+- **Header fallback (design note, not built; not needed so far).** If the transcript ever appears only after the first response, the fallback is a host header written by `claude-code-setup` into Claude Code's settings (`ANTHROPIC_CUSTOM_HEADERS`), which Router forwards unchanged to an `anthropic-compatible` upstream (it strips only `x-hov-router-*`). The adapter would then require that header to equal a host id it knows. The shipped mechanism is the transcript.
+
+## Guard precondition
+
+`agy` runs the user hooks in `~/.gemini/config/hooks.json` before each tool call. They fail open: a crash, a timeout or a missing command lets the call through. The adapter therefore refuses to start (exit 78) unless that file
+
+- has a `PreToolUse` hook that runs `dcg` for `run_command`,
+- has a `PreToolUse` hook that runs the agy guard (`agy-guard.sh`, hov-stack) for all tools,
+- and every one of those hook commands resolves: the executable exists and is executable, and the script an interpreter such as `sh` is given exists.
+
+It checks the file and the commands, not agy's behaviour; the hooks' behaviour is covered by the Unit 1 hooks results. `--hooks-file` points at a different file.
+
+The adapter launches `agy` with `HOV_AGY_ADAPTER=1` (the guard then denies instead of asking, and confines writes to the workspace, the private temporary folder and agy's artifact folder), a private `TMPDIR` under the state folder (off the workspace, so `default` mode keeps asking before edits), and only a small environment allowlist. `HOV_AGY_BYPASS` passes through when set.
+
+## Process owner and queue
+
+- One `agy` process per workspace, shared by that workspace's conversations. One private temporary folder per process (the environment is per process, so it is per workspace rather than per ACP session).
+- At most `--max-processes` processes at once. **The default is 1.** Two processes for two folders ran side by side once live with `--max-processes 2` (see [Live results](#live-results-2026-12-08)); raise the cap with that flag. A request for another workspace stops the least recently used idle process to make room (the first workspace resumes later).
+- When every process is busy, up to `--max-queue` requests wait (default 4, for at most `--queue-wait-ms`, default 120 s). Beyond that the request gets an `overloaded_error` (HTTP 529). A request is never re-routed to another account.
+- A process idle for 30 minutes is stopped.
+
+## Permissions and `agy`'s own tools
+
+`agy` asks for permission through ACP. The adapter decides per request:
+
+- **Allowed by policy**, when the tool kind is `read`, `search`, `think` or `edit` and every path it names resolves inside the workspace. Override with `--policy-file` (a JSON object mapping a tool kind to `allow-in-workspace`, `ask` or `deny`).
+- **Denied** when a path leaves the workspace, or the tool is on the deny list.
+- **Asked** otherwise (commands, fetches, deletes, a request with no earlier `tool_call` for its id, a kind that disagrees). The card is streamed as text and the turn ends. The user answers in the next message with the option number or name; any other message cancels the request and is sent to `agy` as a new prompt. The card expires after 10 minutes. `allow_always` is never offered.
+- **`BypassSandbox`.** `agy` retries a command that failed in its sandbox (typically for lack of network) with `BypassSandbox: true`; title, kind and options are identical to the first request. The card says `BYPASS SANDBOX` in capitals, also when only the earlier `tool_call` carried the field, and such a request always asks.
+
+### `schedule`, `swarm`, `run_workflow`
+
+`agy` also has `define_subagent`, `invoke_subagent`, `manage_subagents`, `send_message`, `schedule`, `run_workflow` and `swarm`. Subagents and `send_message` run inside the turn and show up as ordinary tool lines, so they stay allowed. `schedule` creates one-shot or cron wakeups of the same conversation that keep firing after the turn, and `run_workflow` and `swarm` start parallel work; none of that output can be shown in Claude Code.
+
+**Decision: adapter runs refuse `schedule`, `swarm` and `run_workflow`** (`--deny-tool` replaces the list). The adapter side:
+
+- a permission request for one is rejected;
+- a `tool_call` frame for one (agy runs them without asking) stops the turn with `session/cancel` and a notice naming the tool;
+- output that arrives with no open turn is counted and reported at the start of the next turn.
+
+The adapter cannot recall work agy has already started, and the frame shape for these tools is unrecorded (the match is on the tool name or a `Run <tool>` title). The layer that refuses them before they run is the guard; asking hov-stack's agy guard to deny them when `HOV_AGY_ADAPTER=1` is the matching change (it is not in this repository).
+
+## Failure handling
+
+- **Retries.** If Claude Code drops a stream and re-sends the same request within 3 s, it re-attaches to the running turn. After the grace, with nobody attached, the turn is cancelled.
+- **Never re-dispatched.** Each turn's fingerprint (session, message index, text) is journaled before it is sent. A fingerprint seen before, in this or an earlier adapter process, is refused with "not re-sending", including after an `agy` crash. Text of a failed earlier turn that Claude Code merges into the next message is sent only once.
+- **Cancel.** A new message cancels the running turn (`session/cancel`), waits up to 15 s, and signals the `agy` process group if it is still running; only the next message starts a new process. A turn with no output for 15 minutes is cancelled the same way. A turn stopped by killing the process ends with "outcome unknown".
+- **Errors.** `agy` reports quota and provider failures as ordinary text. If such a line (`RESOURCE_EXHAUSTED`, `Individual quota reached`, `agent executor error`, `API error`) is the last thing it said, the turn fails with an `api_error` carrying that line. Authentication failures (`-32000`, or a 401 line) say to sign in with `agy` itself.
+- **Ban latch.** If `agy` prints the Terms-of-Service suspension text, the adapter stops, writes `BANNED` in the state folder and refuses every later prompt (HTTP 403), also after a restart. Remove the file only after the account is restored.
+- **Rewinds.** Claude Code history that moves backwards without a compaction is refused.
+
+## Compatibility scope
+
+Works: interactive and headless Claude Code turns on the main thread; `/model` and `/effort`; streaming text; permission cards; `/compact`; `/clear`; resuming a conversation after a restart; several folders at once up to `--max-processes`.
+
+Does not work, by design:
+
+- **No Claude Code tools, MCP servers or hooks** reach `agy`. It uses its own tools and its own skills; Claude Code's typed skills are plain text to it.
+- **No network from `agy`'s commands** unless `HOV_AGY_BYPASS=allow` (the guard's default is to deny `BypassSandbox` retries).
+- **No images, tool results or non-streaming requests.** Subagents started by Claude Code's `Task` tool and side queries are refused.
+- **One folder per conversation**, under the project roots, on the adapter's host.
+- Token usage and cost are not reported (usage accounting is a later unit); `usage` is an estimate from output length.
+
+## Disclosed limits
+
+From the [Unit 1 report](reports/2026-12-08-antigravity-unit1-evidence.md):
+
+- `agy` reads, edits and runs commands in the workspace by its own rules; `auto` mode runs commands in its sandbox without asking, and the guard, not the adapter, is what confines writes. Without the hooks it would be unconfined, which is why start-up refuses.
+- `--sandbox` blocks network inside agy's commands. A failed network command makes agy ask again with `BypassSandbox`.
+- In `default` mode edits and reads were not asked in Unit 1; the adapter's own policy therefore decides them, and a private `TMPDIR` is what keeps agy's temporary-folder allowance from becoming an unasked write outside the workspace.
+- A new `agy` process starts with agy's default model, thinking level and mode; the adapter re-applies them every time.
+- `agy` updates itself; frames recorded against 1.5.25 and 1.5.26 may change.
+- Google can suspend an account for a Terms-of-Service violation, and a repeat may be permanent. The adapter drives only the unmodified `agy`, with telemetry off, and latches on the first sign of a suspension.
+
+- In `auto` mode `agy` announces a tool with a `tool_call` frame whose status is already `in_progress`, without a permission request (seen for `search_web`). The adapter's tool refusal therefore stops the turn after the tool has started; only a guard hook that denies the tool can prevent it.
+
+### Live results (2026-12-08)
+
+One run with real Claude Code 2.1.339 through a scratch Router to this adapter and the unmodified `agy` 1.5.26 (`gemini-4-neon` at `xhigh`, `auto` mode), the installed user hooks, and a disposable repository under the home folder with two linked worktrees:
+
+- **Refusals that never start `agy`:** a hooks file without the guard (exit 78), a folder outside the project roots (400), and a conversation whose transcript is not where the adapter looks (400).
+- **A real task:** fix two bugs, run the tests, and commit, in about 40 s. The commit writes into the main repository's `.git`, outside the worktree, and `agy`'s sandbox allowed it without a bypass retry.
+- **Session ids:** `/clear` and `claude --resume` (which keeps the session id) both worked; after an adapter restart the conversation resumed its ACP session.
+- **Cancel:** Esc stopped `agy` 3 s after the disconnect (the retry grace); the next turn was clean.
+- **Refused tool:** `search_web` was matched by the `name` field of agy's `tool_call` frame and the turn stopped; the user saw the refusal after the non-streaming fix above.
+- **Two folders:** at a cap of 1 the second folder's turn queued for about 30 s, then took the slot and resumed its session; at a cap of 2 two `agy` processes ran side by side and both committed in their own worktree.
+
+Not run live: the frames of `schedule`, `swarm` and `run_workflow` (the refusal matches the same `name` field), headless `claude -p` through this adapter, and macOS.
+
+## Tests
+
+`packages/agy-adapter/src/__tests__` drives the adapter over HTTP against `fixtures/fake-agent.ts`, a fake ACP agent built from public recordings of agy 1.5.x frames. It never starts the real `agy`. Run the files one at a time:
+
+```bash
+bun test packages/agy-adapter/src/__tests__/admission.test.ts
+bun test packages/agy-adapter/src/__tests__/lifecycle.test.ts
+bun test packages/agy-adapter/src/__tests__/pool.test.ts
+bun test packages/agy-adapter/src/__tests__/guard-and-config.test.ts
+bun test apps/cli/src/__tests__/agy-adapter.test.ts
+```

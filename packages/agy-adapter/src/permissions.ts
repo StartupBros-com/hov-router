@@ -1,0 +1,176 @@
+import type * as acp from "@agentclientprotocol/sdk";
+import type { Decision } from "./config";
+import { canonicalPath, isInside } from "./workspace";
+
+export interface ToolSeen {
+	kinds: Set<string>;
+	paths: Set<string>;
+	// biome-ignore lint/suspicious/noExplicitAny: raw tool input is agent-defined JSON.
+	rawInput: Record<string, any> | null;
+	names: Set<string>;
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: ACP tool frames are loosely typed.
+type Frame = Record<string, any>;
+
+/**
+ * Every path a tool frame names: locations, diff content, and the rawInput fields recorded for edits and reads
+ * (hotline 1.5.2: target_file, file_path; htui: absolute_path).
+ */
+export function toolPaths(tc: Frame): string[] {
+	const out: string[] = [];
+	for (const l of tc.locations ?? [])
+		if (typeof l?.path === "string") out.push(l.path);
+	for (const c of (tc.content ?? []) as Array<Record<string, unknown>>)
+		if (c?.type === "diff" && typeof c.path === "string") out.push(c.path);
+	const raw = tc.rawInput as Record<string, unknown> | undefined;
+	for (const f of ["target_file", "file_path", "absolute_path"])
+		if (raw && typeof raw[f] === "string") out.push(raw[f] as string);
+	return out;
+}
+
+/** The Antigravity tool name a frame carries, from its name field or a "Run <tool>" style title. */
+export function frameToolNames(u: Frame): string[] {
+	const names: string[] = [];
+	if (typeof u.name === "string") names.push(u.name);
+	if (typeof u.rawInput?.name === "string") names.push(u.rawInput.name);
+	if (typeof u.title === "string") {
+		const m = /^(?:run(?:ning)?\s+)?([a-z][a-z0-9_]*)\??$/i.exec(
+			u.title.trim(),
+		);
+		if (m) names.push(m[1]);
+	}
+	return names;
+}
+
+export function denyToolIn(
+	names: Iterable<string>,
+	deny: string[],
+): string | null {
+	const set = new Set(deny.map((d) => d.toLowerCase()));
+	for (const n of names) if (set.has(n.toLowerCase())) return n;
+	return null;
+}
+
+export function rememberTool(tools: Map<string, ToolSeen>, u: Frame) {
+	const id = String(u.toolCallId);
+	const t = tools.get(id) ?? {
+		kinds: new Set<string>(),
+		paths: new Set<string>(),
+		rawInput: null,
+		names: new Set<string>(),
+	};
+	if (typeof u.kind === "string") t.kinds.add(u.kind);
+	for (const p of toolPaths(u)) t.paths.add(p);
+	for (const n of frameToolNames(u)) t.names.add(n);
+	if (u.rawInput && typeof u.rawInput === "object" && !t.rawInput)
+		t.rawInput = u.rawInput;
+	tools.set(id, t);
+}
+
+export const wantsBypass = (tc: Frame, seen: ToolSeen | undefined): boolean =>
+	tc.rawInput?.BypassSandbox === true || seen?.rawInput?.BypassSandbox === true;
+
+/**
+ * Decides on everything agy said about this tool id, not on the request alone: real requests can carry only the
+ * id, kind and title (agy #2079). With no earlier tool_call for the id, or kinds that disagree, it asks.
+ * A BypassSandbox retry always asks (and the card says so) whatever the policy.
+ */
+export function decide(
+	tc: acp.ToolCallUpdate,
+	seen: ToolSeen | undefined,
+	workspace: string,
+	policy: Record<string, Decision>,
+	denyTools: string[],
+): { decision: Decision; why: string } {
+	const denied = denyToolIn(
+		[...(seen?.names ?? []), ...frameToolNames(tc)],
+		denyTools,
+	);
+	if (denied)
+		return { decision: "deny", why: `tool ${denied} is refused on this route` };
+	if (!seen)
+		return {
+			decision: "ask",
+			why: "no tool_call was seen for this id before the request",
+		};
+	if (wantsBypass(tc, seen))
+		return {
+			decision: "ask",
+			why: "the request retries outside Antigravity's sandbox (BypassSandbox)",
+		};
+	const kinds = new Set(seen.kinds);
+	if (tc.kind) kinds.add(tc.kind);
+	if (kinds.size > 1)
+		return {
+			decision: "ask",
+			why: `the tool_call and the request disagree on kind (${[...kinds].join(", ")})`,
+		};
+	const kind = [...kinds][0] ?? "other";
+	const d = policy[kind] ?? "ask";
+	if (d !== "allow-in-workspace")
+		return { decision: d, why: `policy ${kind}=${d}` };
+	const paths = [...new Set([...seen.paths, ...toolPaths(tc)])];
+	if (paths.length === 0)
+		return {
+			decision: "ask",
+			why: `policy ${kind}=allow-in-workspace but no frame for this tool names a path`,
+		};
+	const outside = paths.filter((p) => {
+		const c = canonicalPath(p, workspace);
+		return c === null || !isInside(c, workspace);
+	});
+	if (outside.length)
+		return {
+			decision: "deny",
+			why: `path outside the workspace after symlink resolution: ${outside.join(", ")}`,
+		};
+	return {
+		decision: "allow-in-workspace",
+		why: `${kind} inside the workspace`,
+	};
+}
+
+export const pick = (req: acp.RequestPermissionRequest, kind: string) =>
+	req.options.find((o) => o.kind === kind);
+
+/**
+ * allow_always is never offered to the user: agy 1.5.2 lists it first, so a reply of "1" would grant a standing
+ * approval the adapter's policy never sees again (hotline 1.5.2 asks.jsonl).
+ */
+export const shownOptions = (req: acp.RequestPermissionRequest) =>
+	req.options.filter((o) => o.kind !== "allow_always");
+
+export function describeAsk(
+	askId: string,
+	req: acp.RequestPermissionRequest,
+	seen: ToolSeen | undefined,
+	askTimeoutMs: number,
+): string {
+	const tc = req.toolCall;
+	const raw = (tc.rawInput ?? seen?.rawInput) as
+		| Record<string, unknown>
+		| null
+		| undefined;
+	const lines = [`\n\n⏸ Antigravity permission request #${askId}`];
+	if (wantsBypass(tc as Frame, seen))
+		lines.push(
+			"⚠ BYPASS SANDBOX: Antigravity asks to run this OUTSIDE its own sandbox (it failed inside it, usually for lack of network). Approve only if you want it to run with your full user rights.",
+		);
+	lines.push(
+		`${tc.kind ?? [...(seen?.kinds ?? [])][0] ?? "other"}: ${tc.title ?? "(untitled)"}`,
+	);
+	for (const p of new Set([...(seen?.paths ?? []), ...toolPaths(tc as Frame)]))
+		lines.push(`  path: ${p}`);
+	if (raw && typeof raw.CommandLine === "string")
+		lines.push(`  command: ${raw.CommandLine}`);
+	if (raw && typeof raw.Url === "string") lines.push(`  url: ${raw.Url}`);
+	lines.push("Options:");
+	shownOptions(req).forEach((o, i) => {
+		lines.push(`  ${i + 1}. ${o.name} (${o.kind})`);
+	});
+	lines.push(
+		`Reply with the number or the option name. Any other reply cancels this request. It expires in ${Math.max(1, Math.round(askTimeoutMs / 60_000))} minutes.`,
+	);
+	return lines.join("\n");
+}

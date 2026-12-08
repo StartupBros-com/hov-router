@@ -1,0 +1,284 @@
+import { randomBytes } from "node:crypto";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
+export type Decision = "allow-in-workspace" | "ask" | "deny";
+
+export interface AdapterConfig {
+	/** Always loopback. */
+	host: string;
+	port: number;
+	stateDir: string;
+	/** The account's API key: the adapter accepts only requests that carry it. */
+	apiKey: string;
+	/** Symlink-resolved folders a conversation's project folder must sit strictly under. */
+	projectRoots: string[];
+	claudeConfigDirs: string[];
+	/** "transcript" requires Claude Code's transcript for the session; "off" disables host binding. */
+	hostBinding: "transcript" | "off";
+	transcriptWaitMs: number;
+	hooksFile: string;
+	/** Full argv of the agent process. Tests substitute a fake ACP agent here. */
+	agentCommand: string[];
+	/** Extra environment for the agent process, on top of the allowlisted inherited one. */
+	agentEnv: Record<string, string>;
+	/** ACP session mode to set ("auto" by default); null leaves agy's own default. */
+	mode: string | null;
+	maxProcesses: number;
+	maxQueue: number;
+	queueWaitMs: number;
+	idleProcessMs: number;
+	retryGraceMs: number;
+	askTimeoutMs: number;
+	cancelWaitMs: number;
+	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
+	acpRequestMs: number;
+	idleTurnMs: number;
+	policy: Record<string, Decision>;
+	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
+	denyTools: string[];
+	/** Write the raw ACP traffic to <stateDir>/acp-trace.ndjson (contains prompts; off by default). */
+	trace: boolean;
+}
+
+export const DEFAULT_POLICY: Record<string, Decision> = {
+	read: "allow-in-workspace",
+	search: "allow-in-workspace",
+	think: "allow-in-workspace",
+	edit: "allow-in-workspace",
+	delete: "ask",
+	move: "ask",
+	execute: "ask",
+	fetch: "ask",
+	other: "ask",
+	question: "ask",
+};
+
+/**
+ * schedule: one-shot or cron wakeups of the same conversation that keep firing
+ * after the turn ends; run_workflow and swarm start parallel work. None of
+ * their output can be shown in Claude Code, so adapter runs refuse them.
+ */
+export const DEFAULT_DENY_TOOLS = ["schedule", "run_workflow", "swarm"];
+
+export const DEFAULT_AGENT_ARGV = ["acp", "--disable-telemetry", "--sandbox"];
+
+const ENV_PREFIX = "HOV_ROUTER_AGY_ADAPTER_";
+
+export function defaultStateDir(
+	env: Record<string, string | undefined> = process.env,
+	home: string = homedir(),
+): string {
+	return join(
+		env.XDG_STATE_HOME || join(home, ".local", "state"),
+		"hov-router",
+		"agy-adapter",
+	);
+}
+
+export class AdapterUsageError extends Error {
+	override name = "AdapterUsageError";
+}
+
+const VALUE_FLAGS = new Set([
+	"port",
+	"state-dir",
+	"key-file",
+	"project-root",
+	"claude-config-dir",
+	"host-binding",
+	"transcript-wait-ms",
+	"hooks-file",
+	"agy-bin",
+	"mode",
+	"max-processes",
+	"max-queue",
+	"queue-wait-ms",
+	"policy-file",
+	"deny-tool",
+]);
+const BOOL_FLAGS = new Set(["trace", "help"]);
+const _LIST_FLAGS = new Set(["project-root", "claude-config-dir", "deny-tool"]);
+
+export const ADAPTER_HELP = `hov-router agy-adapter: serve Anthropic Messages on loopback and drive the unmodified Antigravity CLI over ACP.
+
+Usage: hov-router agy-adapter [options]
+
+  --port <n>                  Loopback port (default 8793)
+  --state-dir <dir>           Journal, bindings, ban latch (default ~/.local/state/hov-router/agy-adapter)
+  --key-file <file>           File holding the API key requests must carry (created, mode 0600, when missing)
+  --project-root <dir>        Folder a project must sit strictly under (repeatable; default: home)
+  --claude-config-dir <dir>   Claude Code config dir to find session transcripts in (repeatable; default ~/.claude)
+  --host-binding <mode>       transcript (default) or off
+  --transcript-wait-ms <n>    How long to wait for the transcript before the first turn (default 2000)
+  --hooks-file <file>         agy user hooks file (default ~/.gemini/config/hooks.json)
+  --agy-bin <path>            The agy binary (default: agy on PATH)
+  --mode <id>                 ACP session mode (default auto; default, accept-edits, plan are also valid)
+  --max-processes <n>         Concurrent agy processes (default 1)
+  --max-queue <n>             Waiting requests before an overloaded error (default 4)
+  --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
+  --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, ask or deny
+  --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm)
+  --trace                     Record raw ACP traffic in the state dir (contains prompts)
+  --help                      Show this text
+
+Every option can also be set as HOV_ROUTER_AGY_ADAPTER_<FLAG> with dashes as underscores. List options take a colon-separated value there.
+`;
+
+export interface ParsedFlags {
+	values: Map<string, string[]>;
+	bools: Set<string>;
+}
+
+export function parseFlags(args: string[]): ParsedFlags {
+	const values = new Map<string, string[]>();
+	const bools = new Set<string>();
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (!a.startsWith("--"))
+			throw new AdapterUsageError(`unexpected argument '${a}'`);
+		const eq = a.indexOf("=");
+		const name = a.slice(2, eq < 0 ? undefined : eq);
+		if (BOOL_FLAGS.has(name)) {
+			bools.add(name);
+			continue;
+		}
+		if (!VALUE_FLAGS.has(name))
+			throw new AdapterUsageError(`unknown option '--${name}'`);
+		const v = eq >= 0 ? a.slice(eq + 1) : args[++i];
+		if (v === undefined || (eq < 0 && v.startsWith("--")))
+			throw new AdapterUsageError(`--${name} requires a value`);
+		values.set(name, [...(values.get(name) ?? []), v]);
+	}
+	return { values, bools };
+}
+
+function intOpt(
+	name: string,
+	raw: string | undefined,
+	dflt: number,
+	min = 0,
+): number {
+	if (raw === undefined) return dflt;
+	const n = Number(raw);
+	if (!Number.isInteger(n) || n < min)
+		throw new AdapterUsageError(
+			`--${name} must be an integer >= ${min}, got '${raw}'`,
+		);
+	return n;
+}
+
+function realOrResolve(p: string): string {
+	try {
+		return realpathSync(p);
+	} catch {
+		return resolve(p);
+	}
+}
+
+/** Create the key file with a random key when it is missing; never prints the key. */
+export function ensureKeyFile(path: string): string {
+	if (!existsSync(path)) {
+		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+		writeFileSync(path, `${randomBytes(32).toString("hex")}\n`, {
+			mode: 0o600,
+			flag: "wx",
+		});
+	}
+	chmodSync(path, 0o600);
+	const key = readFileSync(path, "utf8").trim();
+	if (key.length < 16)
+		throw new AdapterUsageError(
+			`key file ${path} holds a key shorter than 16 characters`,
+		);
+	return key;
+}
+
+export function buildConfig(
+	args: string[],
+	env: Record<string, string | undefined> = process.env,
+	home: string = homedir(),
+): AdapterConfig {
+	const flags = parseFlags(args);
+	const get = (name: string): string | undefined =>
+		flags.values.get(name)?.[0] ??
+		env[ENV_PREFIX + name.toUpperCase().replaceAll("-", "_")];
+	const list = (name: string): string[] => {
+		const f = flags.values.get(name);
+		if (f?.length) return f;
+		const e = env[ENV_PREFIX + name.toUpperCase().replaceAll("-", "_")];
+		return e ? e.split(":").filter(Boolean) : [];
+	};
+	const stateDir = resolve(get("state-dir") ?? defaultStateDir(env, home));
+	const roots = list("project-root");
+	const configDirs = list("claude-config-dir");
+	const hostBinding = get("host-binding") ?? "transcript";
+	if (hostBinding !== "transcript" && hostBinding !== "off")
+		throw new AdapterUsageError(
+			`--host-binding must be 'transcript' or 'off', got '${hostBinding}'`,
+		);
+	const policy = { ...DEFAULT_POLICY };
+	const policyFile = get("policy-file");
+	if (policyFile) {
+		const raw = JSON.parse(readFileSync(policyFile, "utf8")) as Record<
+			string,
+			string
+		>;
+		for (const [k, v] of Object.entries(raw)) {
+			if (v !== "allow-in-workspace" && v !== "ask" && v !== "deny")
+				throw new AdapterUsageError(
+					`policy ${k}='${v}' is not allow-in-workspace, ask or deny`,
+				);
+			policy[k] = v;
+		}
+	}
+	const agyBin = get("agy-bin") ?? "agy";
+	const denyTools = list("deny-tool");
+	return {
+		host: "127.0.0.1",
+		port: intOpt("port", get("port"), 8793, 0),
+		stateDir,
+		apiKey: ensureKeyFile(
+			resolve(get("key-file") ?? join(stateDir, "adapter-key")),
+		),
+		projectRoots: (roots.length ? roots : [home]).map(realOrResolve),
+		claudeConfigDirs: (configDirs.length
+			? configDirs
+			: [join(home, ".claude")]
+		).map((d) => resolve(d)),
+		hostBinding,
+		transcriptWaitMs: intOpt(
+			"transcript-wait-ms",
+			get("transcript-wait-ms"),
+			2000,
+		),
+		hooksFile: resolve(
+			get("hooks-file") ?? join(home, ".gemini", "config", "hooks.json"),
+		),
+		agentCommand: [agyBin, ...DEFAULT_AGENT_ARGV],
+		agentEnv: {},
+		mode: get("mode") ?? "auto",
+		maxProcesses: intOpt("max-processes", get("max-processes"), 1, 1),
+		maxQueue: intOpt("max-queue", get("max-queue"), 4, 0),
+		queueWaitMs: intOpt("queue-wait-ms", get("queue-wait-ms"), 120_000, 0),
+		idleProcessMs: 30 * 60_000,
+		// Claude Code re-sent a dropped stream 0.57 s after the drop (2026-12-06 fixture run); 3 s covers that.
+		retryGraceMs: 3000,
+		askTimeoutMs: 10 * 60_000,
+		cancelWaitMs: 15_000,
+		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
+		// T3 Code cancels and restarts agy after 15 minutes without output (t3code #33583); silent retries alone can last 160 s.
+		idleTurnMs: 15 * 60_000,
+		policy,
+		denyTools: denyTools.length ? denyTools : DEFAULT_DENY_TOOLS,
+		trace: flags.bools.has("trace") || env[`${ENV_PREFIX}TRACE`] === "1",
+	};
+}
