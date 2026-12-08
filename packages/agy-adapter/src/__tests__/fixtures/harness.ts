@@ -213,6 +213,7 @@ export async function post(
 		abortAfterMs?: number;
 		key?: string;
 		path?: string;
+		headers?: Record<string, string>;
 	} = {},
 ): Promise<Res> {
 	const t0 = Date.now();
@@ -230,6 +231,7 @@ export async function post(
 					"x-api-key": opts.key ?? API_KEY,
 					"x-claude-code-session-id": sessionId,
 					"x-stainless-retry-count": opts.retry ?? "0",
+					...opts.headers,
 				},
 				body: JSON.stringify(body),
 				signal: ac.signal,
