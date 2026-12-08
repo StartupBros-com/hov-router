@@ -611,8 +611,24 @@ class PriceCatalogue {
 		// re-published (often at different rates) under reseller sections
 		// elsewhere in the catalogue - putting them first here means
 		// findModel()'s first-match-wins scan sees the canonical entry
-		// before any reseller duplicate.
-		const preferredProviders = ["zai", "anthropic", "openai", "google"];
+		// before any reseller duplicate. List every first-party vendor the
+		// router can route to, not just the ones a collision has already hit
+		// (#254 openai, #1132 google, #1150 xai). Vendors come before the
+		// clouds that also host other vendors' models (mistral, alibaba,
+		// meta), so a hosted copy never outranks the vendor's own entry.
+		const preferredProviders = [
+			"zai",
+			"anthropic",
+			"openai",
+			"google",
+			"xai",
+			"deepseek",
+			"moonshotai",
+			"minimax",
+			"mistral",
+			"alibaba",
+			"meta",
+		];
 
 		for (const providerName of preferredProviders) {
 			if (remote[providerName]) {
