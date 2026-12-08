@@ -1,5 +1,17 @@
 # Changelog
 
+## [8.2.0](https://github.com/StartupBros-com/hov-router/compare/v8.1.0...v8.2.0) (2026-12-08)
+
+
+### Features
+
+* **openai-compatible:** run Gemini through Google's OpenAI-compatible endpoint ([#1133](https://github.com/StartupBros-com/hov-router/issues/1133)) ([9aec4c8](https://github.com/StartupBros-com/hov-router/commit/9aec4c806d8b479e5658ebd8a6187d432a35a003)), refs [#1132](https://github.com/StartupBros-com/hov-router/issues/1132)
+
+
+### Improvements
+
+* **providers:** share the identical lone-surrogate and scalar-boundary checks ([#1137](https://github.com/StartupBros-com/hov-router/issues/1137)) ([2070355](https://github.com/StartupBros-com/hov-router/commit/2070355c860d452088240376d8baa3dda04a07aa)), refs [#1136](https://github.com/StartupBros-com/hov-router/issues/1136)
+
 ## [8.1.0](https://github.com/StartupBros-com/hov-router/compare/v8.0.0...v8.1.0) (2026-12-05)
 
 
