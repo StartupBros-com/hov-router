@@ -873,6 +873,10 @@ Errors: `404` unknown account; `400` for malformed JSON or body, a non-boolean `
 
 `GET /api/accounts` returns `publicValueEnabled`, `publicValueLabel` and `publicValuePlan` (the stored plan key or `null`) for every account.
 
+#### Creating an account paused
+
+Every API-key account-create route (`POST /api/accounts/<provider>` for `zai`, `openai-compatible`, `vertex-ai`, `minimax`, `deepseek`, `nanogpt`, `anthropic-compatible`, `meta`, `ollama`, `ollama-cloud`, `bedrock`, `kilo`, `alibaba-coding-plan` and `openrouter`) accepts an optional boolean `paused`. With `"paused": true` the row is inserted already paused (`paused = 1`, `pause_reason = 'manual'`), so it takes no pool request before you resume it or mark its route profile exclusive. Omitted means unpaused. A value that is not a boolean (`"maybe"`) is rejected with 400; as elsewhere, the strings `"true"`, `"1"`, `"yes"`, `"false"`, `"0"` and `"no"` are read as booleans. The OAuth add flow (`POST /api/accounts`) does not take this field.
+
 #### POST /api/accounts/:accountId/pause
 
 Pause an account temporarily.

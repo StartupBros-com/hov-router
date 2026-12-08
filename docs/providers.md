@@ -832,7 +832,8 @@ on any failure.
 The CLI's `--add-account <name> --mode openai-compatible` flow is interactive (it
 prompts for API key, endpoint, priority, and model mappings), so for a non-interactive
 rollout use the HTTP API instead. `POST /api/accounts/openai-compatible` accepts the
-full account shape as JSON, including a `paused` field that creates the row already
+full account shape as JSON (every API-key provider's create route takes the same
+`paused` field, see [Creating an account paused](api-http.md#creating-an-account-paused)), including a `paused` field that creates the row already
 paused (`paused = 1`, `pause_reason = 'manual'`):
 
 ```bash
