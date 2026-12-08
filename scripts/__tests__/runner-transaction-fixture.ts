@@ -10,6 +10,7 @@
  * `scratch`, which is never on the filesystem under test.
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -133,7 +134,7 @@ export interface RunnerFixture {
 	 * `null` lets it run as it is.
 	 */
 	failAfterCommand(command: string, status: number | null): void;
-	/** Resolves once a held `command` has run and is waiting to return. */
+	/** Resolves once the held command (or the `serve-start` phase) is waiting. */
 	waitForHeld(command: string, timeoutMs?: number): Promise<void>;
 	exited(): { code: number | null; signal: NodeJS.Signals | null } | null;
 	waitForExit(
@@ -142,10 +143,12 @@ export interface RunnerFixture {
 	/**
 	 * SIGTERM, then the exit. A runner that has said it is ready is sent the
 	 * signal only once it has started its deploy listener: see
-	 * `waitForListener` in `startRunner`.
+	 * `waitForListener` in `startRunner`. The observer runs once, and only
+	 * if this stop actually waits for a listener receipt.
 	 */
 	stop(
 		timeoutMs?: number,
+		onListenerWait?: () => void,
 	): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 	/** What the transaction module's `recover` says about the handoff directory. */
 	recover(): { status: number | null; stdout: string; stderr: string };
@@ -208,6 +211,8 @@ export async function startRunner(
 ): Promise<RunnerFixture> {
 	const node = resolveNodeExecutable();
 	const capture = join(layout.scratch, "capture");
+	// A layout can be reused; wait only on listeners started by this child.
+	const listenerStarts = join(capture, `listener-starts-${randomUUID()}.log`);
 	const home = join(layout.state, "home");
 	const handoff = join(layout.state, "handoff");
 	const pin = join(layout.state, "pin");
@@ -290,9 +295,22 @@ process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(o
 			// Every transaction command is noted as it starts. A delay holds one
 			// back for that many seconds before it starts.
 			'if [[ -n "${2:-}" ]]; then',
+			// A test can hold serve before either start receipt is written.
+			'\tif [[ "$2" == serve && -f "$CAPTURE_DIR/hold-serve-start" ]]; then',
+			'\t\t: >"$CAPTURE_DIR/held-command-serve-start"',
+			'\t\tdeadline=$((SECONDS + 15))',
+			'\t\twhile [[ ! -f "$CAPTURE_DIR/release-serve-start" ]]; do',
+			'\t\t\tif (( SECONDS >= deadline )); then',
+			'\t\t\t\tprintf \'%s\\n\' \'fixture: timed out awaiting serve-start release\' >&2',
+			'\t\t\t\texit 124',
+			'\t\t\tfi',
+			'\t\t\tsleep 0.01',
+			'\t\tdone',
+			'\tfi',
 			'	delay="$CAPTURE_DIR/delay-command-$2"',
 			'	if [[ -f "$delay" ]]; then sleep "$(<"$delay")"; fi',
 			'	printf \'%s\\n\' "$2" >>"$CAPTURE_DIR/started-commands.log"',
+			'	if [[ "$2" == serve ]]; then printf \'%s\\n\' "$2" >>"$FIXTURE_LISTENER_STARTS"; fi',
 			"fi",
 			'refusal="$CAPTURE_DIR/refuse-command-${2:-}"',
 			'if [[ -n "${2:-}" && -f "$refusal" ]]; then',
@@ -360,6 +378,7 @@ process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(o
 		AI_GATEWAY_TUNNEL_REQUIRED: "0",
 		TMPDIR: layout.tmp,
 		CAPTURE_DIR: capture,
+		FIXTURE_LISTENER_STARTS: listenerStarts,
 		// The unit's values, not whatever this test process happens to carry.
 		INVOCATION_ID: undefined,
 		RUNNER_PERSISTENT_GUARD: undefined,
@@ -489,9 +508,8 @@ process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(o
 		return result;
 	};
 	const listenersStarted = () => {
-		const path = join(capture, "started-commands.log");
-		if (!existsSync(path)) return 0;
-		return readFileSync(path, "utf8")
+		if (!existsSync(listenerStarts)) return 0;
+		return readFileSync(listenerStarts, "utf8")
 			.split("\n")
 			.filter((command) => command === "serve").length;
 	};
@@ -503,13 +521,21 @@ process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(o
 	// and not where a stop from systemd does, which finds the runner waiting.
 	// From the listener's start to that wait the runner expands no command
 	// substitution, so the stop is sent once each "ready" has its listener.
-	const waitForListener = async (timeoutMs: number) => {
+	const waitForListener = async (
+		timeoutMs: number,
+		onListenerWait?: () => void,
+	) => {
 		const deadline = Date.now() + timeoutMs;
+		let notified = false;
 		while (!exit && listenersStarted() < count(READY)) {
 			if (Date.now() >= deadline)
 				throw new Error(
 					`the runner said '${READY}' ${count(READY)} time(s) but started its deploy listener ${listenersStarted()} time(s) in ${timeoutMs} ms:\n${output.slice(-4000)}`,
 				);
+			if (!notified) {
+				notified = true;
+				onListenerWait?.();
+			}
 			await Bun.sleep(10);
 		}
 	};
@@ -560,8 +586,8 @@ process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(o
 		},
 		exited: () => exit,
 		waitForExit,
-		async stop(timeoutMs = 20_000) {
-			if (!exit) await waitForListener(timeoutMs);
+		async stop(timeoutMs = 20_000, onListenerWait) {
+			if (!exit) await waitForListener(timeoutMs, onListenerWait);
 			if (!exit) child.kill("SIGTERM");
 			return waitForExit(timeoutMs);
 		},
