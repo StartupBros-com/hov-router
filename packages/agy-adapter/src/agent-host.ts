@@ -6,6 +6,7 @@ import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { type AgentProcess, startAgent, type Trace } from "./acp-process";
 import type { AdapterConfig } from "./config";
 import { HttpError, jsonError } from "./errors";
+import type { OpenLock } from "./open-lock";
 import {
 	decide,
 	denyToolIn,
@@ -16,6 +17,7 @@ import {
 	shownOptions,
 	type ToolSeen,
 } from "./permissions";
+import { escapeCommands } from "./slash";
 import {
 	messageEnd,
 	messageStart,
@@ -229,6 +231,8 @@ export interface HostDeps {
 	trace: Trace;
 	/** A slot or task changed: the pool re-checks its queue. */
 	onChange: () => void;
+	/** Shared by the pool's hosts: one agy start or session open at a time. */
+	openLock: OpenLock;
 }
 
 /**
@@ -248,6 +252,9 @@ export class AgentHost {
 	private agentStopping: Promise<void> | null = null;
 	private agentWedged = false;
 	private watchdog: ReturnType<typeof setInterval> | null = null;
+	// Turns between their session open and claiming the session. A start has a process and no task yet, so without
+	// this another folder's request read it as idle and stopped it mid-start.
+	private opening = 0;
 
 	constructor(
 		readonly workspace: string,
@@ -258,9 +265,9 @@ export class AgentHost {
 		this.deps.state.log(ev, { workspace: this.workspace, ...data });
 	}
 
-	/** A running turn, a pending permission request or a stop in progress. */
+	/** A running turn, a pending permission request, a start or session open, or a stop in progress. */
 	get busy(): boolean {
-		if (this.agentStopping) return true;
+		if (this.agentStopping || this.opening > 0) return true;
 		for (const s of this.sessions.values())
 			if (s.current && !terminal(s.current)) return true;
 		return false;
@@ -714,9 +721,37 @@ export class AgentHost {
 		return this.agentStopping;
 	}
 
+	// A start, session/new or session/resume waits its turn on the pool's OpenLock, which it holds until its own
+	// timeouts and any stop of a silent agent are done; a conversation with an open session skips the lock. The wait
+	// is bounded by queueWaitMs, like the slot queue.
+	private async ensureSession(
+		key: string,
+		model: string,
+		effort: string | null,
+	): Promise<Sess> {
+		// Wait out a stop first: after it the process is gone, and from this check to ensureAgent's start decision
+		// nothing awaits, so the lock-free path never starts agy.
+		while (this.agentStopping) await this.agentStopping;
+		if (this.agentReady && this.sessions.has(key))
+			return this.prepareSession(key, model, effort);
+		const wait = this.deps.cfg.queueWaitMs;
+		const release = await this.deps.openLock.acquire(wait);
+		if (!release)
+			throw new HttpError(
+				529,
+				"overloaded_error",
+				`another Antigravity session was still opening after ${Math.round(wait / 1000)} s; try again later`,
+			);
+		try {
+			return await this.prepareSession(key, model, effort);
+		} finally {
+			release();
+		}
+	}
+
 	// session/new, session/resume and set_config_option together get acpRequestMs; a silent agent is stopped so it
 	// cannot hold the slot (the exit handler frees it).
-	private async ensureSession(
+	private async prepareSession(
 		key: string,
 		model: string,
 		effort: string | null,
@@ -1024,7 +1059,15 @@ export class AgentHost {
 				"invalid_request_error",
 				"the previous Antigravity turn did not stop after cancellation and its process did not exit; not starting another",
 			);
-		sess = await this.ensureSession(key, model, effort);
+		// Busy from the open until the task is claimed below (no await in between); a failed open wakes the queue.
+		this.opening += 1;
+		try {
+			sess = await this.ensureSession(key, model, effort);
+		} catch (e) {
+			this.opening -= 1;
+			this.deps.onChange();
+			throw e;
+		}
 		let markDone = () => {};
 		const done = new Promise<void>((r) => {
 			markDone = r;
@@ -1050,6 +1093,7 @@ export class AgentHost {
 			markDone,
 		};
 		sess.current = task;
+		this.opening -= 1;
 		const seg: Segment = { fp, task, start: 0, open: 0, graceTimer: null };
 		sess.segments.set(fp, seg);
 		sess.lastUserIndex = idx;
@@ -1084,7 +1128,7 @@ export class AgentHost {
 		agent.conn.agent
 			.request("session/prompt", {
 				sessionId: acpSession,
-				prompt: [{ type: "text", text: sendText }],
+				prompt: [{ type: "text", text: escapeCommands(sendText) }],
 			})
 			.then((r) => {
 				// The stable ACP schema has no usage field; the unstable one defines PromptResponse.usage, which agy sends.
