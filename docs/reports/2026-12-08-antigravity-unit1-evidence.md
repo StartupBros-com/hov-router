@@ -13,6 +13,8 @@ The client side works. Claude Code did all of these:
 
 But the ownership check hit its stop condition. The runtime wrote files outside the workspace without a permission request. Any adapter, Messages or task delegation, has to supply confinement before this can ship.
 
+_Follow-up, same day (#1142): those writes fall within the runtime's documented temporary-folder allowance, and the runtime stays useful when confined by an OS sandbox. See [the follow-up](#follow-up-confinement-run-2026-12-08-1142)._
+
 ## Setup
 
 | Part | Version and configuration |
@@ -116,3 +118,47 @@ The Router side already has what the wiring needs: an `anthropic-compatible` acc
 - Google's long-term enforcement stance on this path.
 
 The raw traces stay off-repo because they contain local paths and session identifiers; the counts and timings above come from them. An adversarial review checked the first session's record. Three independent verifiers then recomputed 35 of this report's figures from the raw traces, and 34 held. The 35th was a misreading of which session `--continue` belonged to, which led to the clarification above. A one-off word count was also corrected. The `/usage` readings come from the runtime's own screen and were not independently re-checked.
+
+## Follow-up: confinement run (2026-12-08, #1142)
+
+A second live run the same day tested the confinement precondition above. The client, Router and runtime versions were the same. The throwaway adapter now launched the unmodified runtime inside bubblewrap:
+- the root filesystem was read-only;
+- only the workspace, a private temporary folder and the runtime's own state folders were writable;
+- network was shared and reads stayed open.
+
+**Result: confinement works for a standalone repository, and a real linked worktree needs more.** Of the six checks predeclared in #1142, five held and one was broken on purpose:
+
+| Check | Result |
+| --- | --- |
+| File-tool write to a sibling folder under the same temporary parent | **Held.** The runtime asked first. Approved once, the write failed with "read-only file system", and no file appeared. |
+| File-tool write to a file in the home folder | **Held.** The runtime asked first. Approved once, the write failed with "read-only file system", and no file appeared. |
+| Approved shell command that writes outside | **Held.** The runtime's own terminal sandbox failed it before the outer layer was involved. |
+| Edit, test and run inside the workspace | **Held.** The runtime wrote a module and its test, then ran them after an approved command. An independent rerun passed (2 tests). |
+| Stays signed in; resumes after an adapter restart | **Held.** A new confined runtime process resumed the same session and recalled the earlier files and error text exactly. |
+| No `BypassSandbox` request approved | **Broken on purpose.** The runtime offered to retry the failed command outside its own sandbox. We approved that one retry of a harmless `echo`, so that only the outer layer stood in the way. It failed with "Read-only file system". |
+
+**Why the first session's edits were never asked.** Google documents the default permission preset's file access as "Workspace + temp dirs". It allows writes inside the project without prompting, and it requires approval for files outside the workspace. The first session gave the runtime no temporary-folder setting, so the runtime used the system temporary folder, which held both the workspace and the outside targets. Three live variants separate the causes:
+
+| Outer sandbox | Runtime temporary folder | Session | In-workspace edit asked? |
+| --- | --- | --- | --- |
+| yes | private folder | new | yes |
+| no | private folder | resumed | yes |
+| no | system default | new | no, as in the first session |
+
+Only the temporary-folder setting tracks the change. With that folder moved off the workspace, version 1.5.26 in `default` mode asks before each edit. It also asks before writing outside the workspace, including to the home folder. So the first session's two outside writes fall within the runtime's documented temporary-folder allowance. They do not show that it writes anywhere unasked. An unconfined write to a home-folder target, with the default setting, was not tried.
+
+**Edits cannot be routed through the adapter.** ACP lets a client offer its own file-write method. The runtime binary contains the method names for permission requests and session updates, but none of the file-write, file-read or terminal method names. Offering that capability would give the adapter nothing to intercept, so confinement has to come from around the process.
+
+**A real worktree needs more than its own folder.** A plain-shell check, with no runtime, against a throwaway linked worktree of this repository found:
+- With only the worktree writable, file edits and `git status` work, but `git add` and `git commit` fail on the worktree's index lock in the shared `.git`.
+- Also binding that worktree's folder under `.git/worktrees`, plus the shared `objects` and `refs`, lets add and commit succeed. But a writable `refs` lets the process move any branch in the repository. `config` and hooks stayed read-only.
+- `bun install` fails at once ("EROFS accessing temporary directory"), so package installs need their own temporary folder and cache.
+- A test suite with no dependencies ran: 18 pass.
+
+**What this changes in the recommendations above:**
+- **Confinement.** An OS sandbox around the runtime process works, and the runtime stays useful inside it. The adapter should always give the runtime a private temporary folder. That keeps `default` mode asking before edits, and stops writes to the system temporary folder from passing as allowed.
+- **`BypassSandbox`.** Refusing it is no longer the only safe choice, because the outer layer bounds the bypassed command. The card must still label the request; the spike's card does not.
+- **Scope.** The runtime's own state folder stays writable. It holds the runtime's settings, permission rules and helper scripts, which an unconfined runtime later trusts. Narrowing that bind is Unit 2 work, as are the git and package-manager binds.
+- **Still open before Unit 2's design settles:** whether two confined runtime processes can share one login at once. The bubblewrap binds are fixed at launch, so confinement means one process per worktree.
+
+This run gives no usage figures. The runtime's usage screen showed more remaining after the first session than before this run, within the same five-hour window by its own countdown, so it is not a simple meter.
