@@ -99,7 +99,7 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    "sideRequests": { "model": "claude-opus-5-5" }
    ```
 
-   Edit the profile the same way as in step 5. The [`sideRequests` field](configuration.md#claude-code-model-route-profiles) lists which requests move and which stay.
+   Edit the profile the same way as in step 5. The [`sideRequests` field](configuration.md#claude-code-model-route-profiles) lists which requests move and which stay. A prompt you send yourself with no tools (`claude -p --tools ''`) moves too, so that model answers it instead of `agy`. To turn it off, remove the field the same way; do that before rolling Router back to a build without it, which refuses to start while it is stored.
 
 Adding the account and profile to a shared production Router, setting `sideRequests` on it, and enabling the user service are operator decisions.
 

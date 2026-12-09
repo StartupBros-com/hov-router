@@ -20,7 +20,7 @@ import {
 	clearDerivedProviderModelDefaults,
 	usageCache,
 } from "@hov-router/providers";
-import type { Account, Agent } from "@hov-router/types";
+import type { Account, Agent, RequestMeta } from "@hov-router/types";
 import { AnthropicDegradedModeCoordinator } from "../anthropic-degraded-mode";
 import {
 	clearCodexModelCacheForTests,
@@ -4983,6 +4983,24 @@ describe("adapter route side requests (#1178)", () => {
 		// The profile's defaultEffort belongs to the route, not to its helpers.
 		expect(body.output_config).toBeUndefined();
 		expect(harness.strategySelect).toHaveBeenCalledTimes(1);
+		// The reservation keeps ordinary routing off the adapter's account.
+		expect(
+			harness.strategySelect.mock.calls[0]?.[0].map((account) => account.id),
+		).toEqual(["normal-route"]);
+		// Selection sees an ordinary request for the side model; the picker id
+		// survives only as the original model.
+		const meta = (
+			harness.strategySelect.mock.calls[0] as unknown as [
+				Account[],
+				RequestMeta,
+			]
+		)[1];
+		expect(meta).toMatchObject({
+			originalModel: PROFILE_MODEL,
+			appliedModel: SIDE_MODEL,
+			requestedLogicalModel: SIDE_MODEL,
+		});
+		expect(meta.routeProfileId ?? null).toBeNull();
 	});
 
 	it("routes a request with no session header the same way", async () => {
@@ -5122,6 +5140,11 @@ describe("adapter route side requests (#1178)", () => {
 			model: CHILD_MODEL,
 		});
 		expect(await fetchedJson(requests[2])).toMatchObject({ model: SIDE_MODEL });
+		expect(
+			harness.strategySelect.mock.calls.map((call) =>
+				call[0].map((account) => account.id),
+			),
+		).toEqual([["normal-route"], ["normal-route"]]);
 
 		clock.advance(1);
 		expect(bound(registry, "s-child")).toBeUndefined();

@@ -1492,6 +1492,9 @@ async function handleProxyCoreImpl(
 			finalRequestBodyContext.setModel(sideRequestModel);
 			finalBodyBuffer = finalRequestBodyContext.getBuffer();
 			appliedModel = sideRequestModel;
+			// Diagnostics then read as an ordinary request for this model; the
+			// picker id stays in originalModel.
+			requestMeta.requestedLogicalModel = sideRequestModel;
 		}
 		log.info(
 			`Route profile ${sideRequestProfile?.id}: side request (${isSubagent ? "subagent" : "helper"}) goes to ordinary routing as ${appliedModel}`,
