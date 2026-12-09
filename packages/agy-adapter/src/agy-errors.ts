@@ -69,6 +69,22 @@ export function finalNotice(tail: string): string | null {
 	return NOTICE_RE.test(line) || TERMINATED_RE.test(line) ? line : null;
 }
 
+/**
+ * agy's own failure notice: a chunk holding nothing but one ⚠ line (agy writes "\n⚠ %s\n" as a chunk of its own),
+ * plus blank and link lines. A ⚠ line the model writes to close its reply streams in with the rest of its text, so it
+ * never counts, whatever it quotes. A model chunk made of exactly one ⚠ line would still count; it has not been seen.
+ */
+export function agyNotice(chunk: string): string | null {
+	const lines = chunk
+		.split("\n")
+		.map((l) => l.trim())
+		.filter((l) => l !== "" && !LINK_LINE_RE.test(l));
+	if (lines.length !== 1) return null;
+	return NOTICE_RE.test(lines[0]) || TERMINATED_RE.test(lines[0])
+		? lines[0]
+		: null;
+}
+
 const UNIT_MS: Record<string, number> = {
 	h: 3_600_000,
 	m: 60_000,
@@ -88,14 +104,14 @@ export function parseReset(text: string): number | null {
 		);
 	if (go) {
 		let ms = 0;
-		for (const [, n, u] of go[1].matchAll(
-			/(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g,
-		))
+		for (const [, n, u] of go[1]
+			.toLowerCase()
+			.matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g))
 			ms += Number(n) * (UNIT_MS[u] ?? 0);
-		return Math.round(ms);
+		return ms > 0 ? Math.round(ms) : null;
 	}
 	const worded =
-		/\breset in ((?:\d+ (?:days?|hours?|minutes?|seconds?),? ?(?:and )?)+)/i.exec(
+		/\bresets? in ((?:\d+ (?:days?|hours?|minutes?|seconds?),? ?(?:and )?)+)/i.exec(
 			text,
 		);
 	if (worded) {
@@ -106,11 +122,11 @@ export function parseReset(text: string): number | null {
 			s: 1000,
 		};
 		let ms = 0;
-		for (const [, n, u] of worded[1].matchAll(
-			/(\d+) (day|hour|minute|second)/g,
-		))
+		for (const [, n, u] of worded[1]
+			.toLowerCase()
+			.matchAll(/(\d+) (day|hour|minute|second)/g))
 			ms += Number(n) * (unit[u[0]] ?? 0);
-		return ms;
+		return ms > 0 ? ms : null;
 	}
 	return null;
 }
@@ -139,17 +155,33 @@ export function classifyNotice(line: string): Fault | null {
 	return null;
 }
 
+/** Every string value under a key named "reason", anywhere in a JSON-RPC error's data (Google's ErrorInfo shape). */
+function reasons(v: unknown, out: string[] = []): string[] {
+	if (Array.isArray(v)) for (const x of v) reasons(x, out);
+	else if (v && typeof v === "object")
+		for (const [k, x] of Object.entries(v)) {
+			if (k === "reason" && typeof x === "string") out.push(x);
+			else reasons(x, out);
+		}
+	return out;
+}
+
 /** What a failed ACP request's JSON-RPC error means; null when it is none of the known shapes. */
 export function classifyRpcError(e: unknown): Fault | null {
 	const err = e as { code?: unknown; message?: unknown; data?: unknown };
 	const message = String(err?.message ?? e);
+	// TOS_VIOLATION is a reason code: matched only as one, since the data may echo request text that names it.
+	if (reasons(err?.data).includes("TOS_VIOLATION"))
+		return { kind: "suspended", detail: message, resetMs: null };
 	let data = "";
 	try {
 		data = err?.data === undefined ? "" : JSON.stringify(err.data);
 	} catch {}
 	// The words first: which code agy puts on a quota or capacity error is not known, so it decides only when they say
 	// nothing.
-	const known = classifyText(`${message} ${data}`);
+	const known = classifyText(
+		`${message} ${data.replace(/\bTOS_VIOLATION\b/g, "")}`,
+	);
 	if (known) return { ...known, detail: message };
 	const code = typeof err?.code === "number" ? err.code : null;
 	if (code === -32000) return { kind: "auth", detail: message, resetMs: null };

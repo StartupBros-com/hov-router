@@ -5,6 +5,7 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { type AgentProcess, startAgent, type Trace } from "./acp-process";
 import {
+	agyNotice,
 	classifyNotice,
 	classifyRpcError,
 	type Fault,
@@ -80,6 +81,8 @@ interface Task {
 	tools: Map<string, ToolSeen>;
 	thoughtChars: number;
 	tail: string;
+	/** The last non-blank agent_message_chunk's text: agy's failure notice is a chunk of its own. */
+	lastChunk: string;
 	lastActivity: number;
 	idleCancelAt: number | null;
 	killRequested: boolean;
@@ -496,6 +499,7 @@ export class AgentHost {
 				const text = String(u.content.text);
 				// Failure and suspension notices are read from the end of this tail when the turn ends (finish).
 				task.tail = (task.tail + text).slice(-1000);
+				if (text.trim() !== "") task.lastChunk = text;
 				push(task, { k: "text", text });
 				return;
 			}
@@ -1200,6 +1204,7 @@ export class AgentHost {
 			tools: new Map(),
 			thoughtChars: 0,
 			tail: "",
+			lastChunk: "",
 			lastActivity: Date.now(),
 			idleCancelAt: null,
 			killRequested: false,
@@ -1268,10 +1273,11 @@ export class AgentHost {
 						failure("Antigravity refused the request"),
 					);
 				else {
-					// A turn fails only when one of agy's failure notices is the last thing it said; a suspension notice is
-					// handled in finish. In-stream errors are api_error: the Router benches the account on rate_limit_error
-					// and overloaded_error, and Claude Code rendered an authentication error as "Please run /login".
-					const notice = finalNotice(task.tail);
+					// A turn fails only when its last chunk is one of agy's own failure notices, not a ⚠ line the model
+					// wrote to close its reply; a suspension notice is handled in finish. In-stream errors are api_error:
+					// the Router benches the account on rate_limit_error and overloaded_error, and Claude Code rendered an
+					// authentication error as "Please run /login".
+					const notice = agyNotice(task.lastChunk);
 					const fault = notice ? classifyNotice(notice) : null;
 					if (fault && fault.kind !== "suspended") {
 						this.log("agent-error-text", {

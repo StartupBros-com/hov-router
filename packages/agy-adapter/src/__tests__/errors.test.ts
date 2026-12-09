@@ -247,6 +247,15 @@ describe("failures with no hold", () => {
 		expect(promptsWith(env, "goes through")).toBe(1);
 	});
 
+	test("the model's own closing ⚠ line quoting quota text is part of the reply, not a failure", async () => {
+		const { env, id, ws } = setup("modelwarn");
+		const r = await post(env, id, mainBody(ws, [user("MODELWARN")]));
+		expect(r.status).toBe(200);
+		expect(r.error).toBeNull();
+		expect(r.text).toContain("Individual quota reached");
+		expect(existsSync(holdFile(env))).toBe(false);
+	});
+
 	test("no capacity fails the turn and holds nothing", async () => {
 		const { env, id, ws } = setup("capacity");
 		const r = await post(env, id, mainBody(ws, [user("CAPACITY")]));

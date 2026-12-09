@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	agyNotice,
 	classifyNotice,
 	classifyRpcError,
 	finalNotice,
@@ -44,6 +45,30 @@ describe("finalNotice", () => {
 	});
 });
 
+describe("agyNotice", () => {
+	test("is agy's notice when the final chunk holds only that line, link lines allowed", () => {
+		expect(agyNotice("\n⚠ API error (attempt 3): boom\n")).toBe(
+			"⚠ API error (attempt 3): boom",
+		);
+		expect(
+			agyNotice(
+				`\n${TOS}\n\nSubmit Appeal: https://antigravity.google.com/appeal\n`,
+			),
+		).toBe(TOS);
+	});
+
+	test("is null when the ⚠ line shares its chunk with the model's own text", () => {
+		expect(
+			agyNotice("Done.\n⚠ API error responses are now logged with the id.\n"),
+		).toBe(null);
+		expect(
+			agyNotice("⚠ Note: tests hit RESOURCE_EXHAUSTED once.\nAll green now."),
+		).toBe(null);
+		expect(agyNotice("plain text")).toBe(null);
+		expect(agyNotice("")).toBe(null);
+	});
+});
+
 describe("parseReset", () => {
 	test("reads agy's Go durations, hours into the hundreds", () => {
 		expect(parseReset("Resets in 130h31m17s.")).toBe(
@@ -54,10 +79,18 @@ describe("parseReset", () => {
 		);
 		expect(parseReset("Resets in 45s")).toBe(45_000);
 		expect(parseReset("Resets in 1.5h")).toBe(5_400_000);
+		expect(parseReset("Resets in 5H")).toBe(18_000_000);
+	});
+
+	test("a zero reset is no reset", () => {
+		expect(parseReset("Resets in 0s")).toBe(null);
 	});
 
 	test("reads the managed server's worded form", () => {
 		expect(parseReset("Your limit will reset in 4 hours, 33 minutes")).toBe(
+			(4 * 3600 + 33 * 60) * 1000,
+		);
+		expect(parseReset("Resets in 4 hours, 33 minutes")).toBe(
 			(4 * 3600 + 33 * 60) * 1000,
 		);
 	});
@@ -180,6 +213,21 @@ describe("classifyRpcError", () => {
 				rpc(-32602, "No capacity available for model gemini-4-neon"),
 			)?.kind,
 		).toBe("capacity");
+	});
+
+	test("TOS_VIOLATION counts only as a reason, not anywhere in echoed data", () => {
+		expect(
+			classifyRpcError(
+				rpc(-32602, "invalid params", { prompt: "fix TOS_VIOLATION handling" }),
+			)?.kind,
+		).toBe("rejected");
+		expect(
+			classifyRpcError(
+				rpc(-32603, "forbidden", {
+					error: { details: [{ reason: "TOS_VIOLATION" }] },
+				}),
+			)?.kind,
+		).toBe("suspended");
 	});
 
 	test("anything else is unclassified", () => {

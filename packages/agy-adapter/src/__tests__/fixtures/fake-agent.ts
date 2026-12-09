@@ -339,6 +339,11 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		throw Object.assign(new Error(TOS_SENTENCE), {
 			rpcData: { reason: "TOS_VIOLATION" },
 		});
+	// the model ending its own reply on a warning line that quotes agy's quota notice, in the same chunk as its text
+	if (text.includes("MODELWARN"))
+		return end(s, [
+			"Done. The log showed one failure.\n⚠ Note: Individual quota reached. Resets in 2h0m0s.\n",
+		]);
 	// the model quoting the sentence in the middle of an ordinary reply
 	if (text.includes("QUOTEBAN"))
 		return end(s, [
