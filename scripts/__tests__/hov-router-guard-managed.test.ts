@@ -86,7 +86,7 @@ test("classifier fresh proof rejects identity mismatches and classification race
 			const child = spawn(
 				resolveNodeExecutable(),
 				[
-					join(import.meta.dir, "../hov-router-deployment-transaction.mjs"),
+					join(import.meta.dir, "../hov-router-deploy-classifier.mjs"),
 					"classify",
 					runtimePath,
 					join(import.meta.dir, "../.."),
@@ -166,7 +166,7 @@ test("unprivileged classifier reads fresh health without private deployment cred
 		const child = spawn(
 			resolveNodeExecutable(),
 			[
-				join(import.meta.dir, "../hov-router-deployment-transaction.mjs"),
+				join(import.meta.dir, "../hov-router-deploy-classifier.mjs"),
 				"classify",
 				runtimePath,
 				join(import.meta.dir, "../.."),

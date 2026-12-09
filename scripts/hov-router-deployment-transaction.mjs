@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // One cold backend transaction. Ingress stays in its original process.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import {
 	closeSync,
 	chownSync,
@@ -255,7 +254,7 @@ export function readIntent(dir) {
 	return JSON.parse(readFileSync(join(dir, "intent.json"), "utf8"));
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-function verifyWorkerArtifact(worker) {
+export function verifyWorkerArtifact(worker) {
 	verifyWorkerClosure(worker?.closure);
 	if (!worker.closure[worker.path] || !/^[0-9a-f]{40}$/.test(worker.sourceSha))
 		throw new Error("worker entrypoint or source missing");
@@ -486,172 +485,6 @@ export async function workerControl(runtime, command) {
 			}
 		});
 	});
-}
-const WORKER_ONLY_PATHS = new Set([
-	"scripts/hov-router-guard.mjs",
-	"scripts/hov-router-guard-worker.mjs",
-	"scripts/hov-router-guard-policy.mjs",
-]);
-function isBackendInput(path) {
-	return (
-		/^(apps\/|packages\/)/.test(path) ||
-		/^(bun\.lockb?|package\.json|tsconfig[^/]*\.json|\.bun-version)$/.test(path)
-	);
-}
-// Conservative source-input proof. Binary bytes contain source provenance and
-// therefore cannot distinguish a worker-only change from backend behavior.
-export function classifyDeployment({
-	ownership,
-	changedPaths,
-	compatibleWorker,
-	backendEligible,
-}) {
-	if (ownership !== true)
-		return { kind: "hold", reason: "live ownership or pin proof unavailable" };
-	if (!Array.isArray(changedPaths))
-		return { kind: "full", reason: "executable inputs unavailable" };
-	let worker = false,
-		backend = false;
-	for (const path of changedPaths) {
-		// The release manifest is read only by release tooling; a release
-		// commit's version reaches the binary through apps/cli/package.json.
-		if (
-			/^(docs\/|\.claude\/deliverables\/)/.test(path) ||
-			/(^|\/)__tests__\//.test(path) ||
-			/(^|\/)(README\.md|CHANGELOG\.md)$/.test(path) ||
-			path === ".release-please-manifest.json"
-		)
-			continue;
-		if (WORKER_ONLY_PATHS.has(path)) {
-			worker = true;
-			continue;
-		}
-		if (isBackendInput(path)) {
-			backend = true;
-			continue;
-		}
-		return { kind: "full", reason: `runtime input changed: ${path}` };
-	}
-	if (worker && backend)
-		return { kind: "full", reason: "mixed backend and worker inputs" };
-	if (worker)
-		return compatibleWorker === true
-			? { kind: "worker", reason: "compatible worker inputs only" }
-			: { kind: "full", reason: "worker protocol compatibility unavailable" };
-	if (backend)
-		return backendEligible === true
-			? { kind: "backend", reason: "backend executable inputs only" }
-			: { kind: "full", reason: "backend handoff ineligible" };
-	return { kind: "none", reason: "all executable inputs unchanged" };
-}
-export function classifyInstalledDeployment(
-	runtimePath,
-	repo,
-	targetSha,
-	schemaDigest,
-	liveRuntime,
-) {
-	try {
-		const runtime =
-			liveRuntime ?? JSON.parse(readFileSync(runtimePath, "utf8"));
-		if (
-			fileHash(runtime.pinPath) !== runtime.pinHash ||
-			!processExists(runtime.oldPid, runtime.oldStartTime)
-		)
-			return {
-				kind: "hold",
-				reason: "live backend or actual pin differs from recorded ownership",
-			};
-		const owner = runtime.managedWorkers?.owner;
-		if (owner && !processExists(owner.process.pid, owner.process.startTime))
-			return { kind: "hold", reason: "recorded ingress owner unavailable" };
-		if (runtime.schemaDigest !== schemaDigest)
-			return { kind: "full", reason: "schema digest changed" };
-		if (!owner)
-			return { kind: "full", reason: "managed worker bootstrap required" };
-		verifyWorkerClosure(owner.closure);
-		if (
-			!owner.runner?.artifact ||
-			!processExists(owner.runner.pid, owner.runner.startTime) ||
-			fileHash(owner.runner.artifact.path) !== owner.runner.artifact.sha256 ||
-			owner.runner.artifact.sha256 !== runtime.ingress.runner ||
-			!owner.executable ||
-			fileHash(`/proc/${owner.process.pid}/exe`) !== owner.executable.sha256
-		)
-			return {
-				kind: "hold",
-				reason: "runner or owner executable proof unavailable",
-			};
-		if (fileHash(runtime.binary) !== runtime.binaryHash)
-			return { kind: "hold", reason: "retained backend artifact changed" };
-		const selected = runtime.managedWorkers.selected;
-		if (
-			!selected ||
-			!processExists(selected.process.pid, selected.process.startTime)
-		)
-			return { kind: "hold", reason: "selected worker ownership unavailable" };
-		verifyWorkerArtifact(selected.bundle);
-		const verifySource = (source, closure) => {
-			if (!/^[0-9a-f]{40}$/.test(source))
-				throw new Error("artifact source unavailable");
-			for (const [path, hash] of Object.entries(closure)) {
-				const name = path.slice(path.lastIndexOf("/") + 1);
-				const bytes = execFileSync(
-					"git",
-					["show", `${source}:scripts/${name}`],
-					{ cwd: repo },
-				);
-				if (createHash("sha256").update(bytes).digest("hex") !== hash)
-					throw new Error(`loaded artifact differs from source: ${name}`);
-			}
-		};
-		verifySource(owner.sourceId, owner.closure);
-		verifySource(selected.sourceId, selected.bundle.closure);
-		if (runtime.managedWorkers.retiring) {
-			const retiring = runtime.managedWorkers.retiring;
-			// A reaped retirement record may lag the owner's event loop. It
-			// cannot justify a promotion; the owner remains the final arbiter.
-			if (!Number.isSafeInteger(retiring.pid))
-				return {
-					kind: "hold",
-					reason: "retiring worker ownership unavailable",
-				};
-		}
-		const paths = (source) => {
-			if (!/^[0-9a-f]{40}$/.test(source))
-				throw new Error("source proof unavailable");
-			return execFileSync(
-				"git",
-				["diff", "--name-only", source, targetSha, "--"],
-				{ cwd: repo, encoding: "utf8" },
-			)
-				.trim()
-				.split("\n")
-				.filter(Boolean);
-		};
-		const changed = [
-			...new Set([
-				...paths(runtime.backendSourceSha).filter(isBackendInput),
-				...paths(selected.sourceId).filter((path) =>
-					WORKER_ONLY_PATHS.has(path),
-				),
-				...paths(owner.sourceId).filter(
-					(path) => !WORKER_ONLY_PATHS.has(path) && !isBackendInput(path),
-				),
-			]),
-		];
-		return classifyDeployment({
-			ownership: true,
-			changedPaths: changed,
-			compatibleWorker: owner.protocol === "hov-router-serving-v1",
-			backendEligible: true,
-		});
-	} catch (error) {
-		return {
-			kind: "hold",
-			reason: `deployment identity unavailable: ${error.message}`,
-		};
-	}
 }
 function validManifest(m, r) {
 	const digest = (x) => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
@@ -1504,51 +1337,7 @@ if (
 			);
 	};
 	try {
-		if (command === "classify") {
-			const recorded = JSON.parse(readFileSync(dir, "utf8"));
-			let liveRuntime;
-			let healthIdentity;
-			const readHealthIdentity = async () => {
-				if (!args[3]) throw new Error("fresh ingress health proof unavailable");
-				const response = await fetch(args[3], {
-					signal: AbortSignal.timeout(5000),
-				});
-				if (!response.ok) throw new Error("ingress health unavailable");
-				const health = await response.json();
-				if (
-					!health.managedWorkers?.selected ||
-					!same(health.managedWorkers.owner, recorded.managedWorkers.owner) ||
-					health.runtime?.process?.upstreamPid !== recorded.oldPid ||
-					!processExists(recorded.oldPid, recorded.oldStartTime)
-				)
-					throw new Error(
-						"fresh ingress ownership differs from runtime record",
-					);
-				return health.managedWorkers;
-			};
-			if (recorded.managedWorkers) {
-				healthIdentity = await readHealthIdentity();
-				liveRuntime = { ...recorded, managedWorkers: healthIdentity };
-			}
-			const result = classifyInstalledDeployment(
-				dir,
-				args[0],
-				args[1],
-				args[2],
-				liveRuntime,
-			);
-			if (
-				healthIdentity &&
-				(!same(healthIdentity, await readHealthIdentity()) ||
-					!same(recorded, JSON.parse(readFileSync(dir, "utf8"))) ||
-					fileHash(recorded.pinPath) !== recorded.pinHash)
-			)
-				throw new Error("ingress ownership changed during classification");
-			console.log(result.reason);
-			process.exitCode = { backend: 0, full: 1, hold: 2, worker: 3, none: 4 }[
-				result.kind
-			];
-		} else if (command === "serve") {
+		if (command === "serve") {
 			// The runner passes what to serve in the environment. A file is
 			// still read when one is named.
 			const input = args[0]
@@ -1642,13 +1431,9 @@ if (
 		} else throw new Error("unknown transaction command");
 	} catch (error) {
 		console.error(`backend transaction held: ${error.message}`);
-		if (command === "classify")
-			console.log(`deployment identity unavailable: ${error.message}`);
 		process.exitCode =
-			command === "classify"
-				? 2
-				: ownership.includes(command) && outOfSpace(error)
-					? OUT_OF_SPACE_EXIT_STATUS
-					: 70;
+			ownership.includes(command) && outOfSpace(error)
+				? OUT_OF_SPACE_EXIT_STATUS
+				: 70;
 	}
 }

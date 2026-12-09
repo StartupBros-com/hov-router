@@ -3545,6 +3545,10 @@ describe("deploy --check report", () => {
 			join(repoRoot, "scripts/hov-router-deployment-transaction.mjs"),
 			fixture.files.transaction,
 		);
+		copyFileSync(
+			join(repoRoot, "scripts/hov-router-deploy-classifier.mjs"),
+			join(fixture.source, "scripts/hov-router-deploy-classifier.mjs"),
+		);
 		if (statSync(fixture.runtime).isFile())
 			fixture.writeRuntime({
 				...fixture.base,
@@ -4628,10 +4632,12 @@ describe("deployment flow safety contracts", () => {
 			source.indexOf("report_deploy_plan() {"),
 			source.indexOf("rollback_on_failure() {"),
 		);
-		expect(report).toContain('classify "$HANDOFF_DIR/runtime.json"');
+		expect(report).toContain(
+			'hov-router-deploy-classifier.mjs" classify "$HANDOFF_DIR/runtime.json"',
+		);
 		expect(report).not.toContain("sudo");
 		expect(source).toContain(
-			'HANDOFF_REASON="$(sudo node "$SOURCE_TRANSACTION" classify "$HANDOFF_DIR/runtime.json"',
+			'HANDOFF_REASON="$(sudo node "$SOURCE_CLASSIFIER" classify "$HANDOFF_DIR/runtime.json"',
 		);
 		// The runtime.json comparison and the schema formula live only in the
 		// library (the script still writes and health-checks schemaDigest).

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	copyFileSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -11,10 +12,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import {
-	WORKER_MODULES,
-	classifyInstalledDeployment,
-} from "../hov-router-deployment-transaction.mjs";
+import { WORKER_MODULES } from "../hov-router-deployment-transaction.mjs";
+import { classifyInstalledDeployment } from "../hov-router-deploy-classifier.mjs";
 import {
 	repoRoot,
 	startRunner,
@@ -22,6 +21,11 @@ import {
 	stopRunnerChecked,
 } from "./runner-transaction-fixture";
 import { resolveNodeExecutable } from "./node-runtime";
+
+const classifierModule = join(
+	repoRoot,
+	"scripts/hov-router-deploy-classifier.mjs",
+);
 
 test("installed classifier uses source-consistent artifacts and refreshes a restarted worker", async () => {
 	const root = mkdtempSync(join(tmpdir(), "hov-installed-classifier-"));
@@ -116,13 +120,18 @@ test("installed classifier uses source-consistent artifacts and refreshes a rest
 			["bun.lock", "backend"],
 			["package.json", "backend"],
 			[".bun-version", "backend"],
-			["unknown-build-input", "full"],
+			["Dockerfile", "none"],
+			["CONCEPTS.md", "none"],
+			["AGENTS.md", "none"],
+			[".github/workflows/ci.yml", "none"],
+			["scripts/run-agy-adapter.sh", "none"],
+			["scripts/hov-router-deploy-classifier.mjs", "none"],
 		]) {
 			git("checkout", "--detach", source);
 			mkdirSync(join(repo, path, ".."), { recursive: true });
 			writeFileSync(
 				join(repo, path),
-				(path.startsWith("scripts/")
+				(existsSync(join(repo, path))
 					? readFileSync(join(repo, path), "utf8")
 					: "") + "\n// changed fixture input\n",
 			);
@@ -202,7 +211,7 @@ test("installed classifier uses source-consistent artifacts and refreshes a rest
 		const result = spawnSync(
 			resolveNodeExecutable(),
 			[
-				transactionModule,
+				classifierModule,
 				"classify",
 				runtimePath,
 				repo,
