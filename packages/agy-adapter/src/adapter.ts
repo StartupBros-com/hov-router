@@ -32,7 +32,7 @@ import {
 	titleFromRequest,
 } from "./request";
 import { localTextResponse } from "./sse";
-import { AdapterState } from "./state";
+import { AdapterState, keyHash } from "./state";
 import {
 	findTranscript,
 	isValidSessionId,
@@ -165,9 +165,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 
 		const { idx, human, parts, images, prevAssistant, droppedAttachments } =
 			newestHuman(body.messages);
-		if (isRecap(parts)) {
+		const freshParts = state.undelivered(keyHash(key), idx, parts);
+		if (isRecap(parts) || isRecap(freshParts)) {
 			// Claude Code's away summary: answered from the conversation in the request, so it never reaches agy and
-			// cannot settle a pending permission card.
+			// cannot settle a pending permission card. Also checked against undelivered blocks in case Claude Code
+			// merged an interrupted prior turn's text ahead of the recap at the same index.
 			state.log("request", {
 				kind: "recap-local",
 				sessionKey: key.slice(0, 8),
@@ -209,7 +211,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				);
 		}
 
-		if (isCompaction(human)) {
+		if (isCompaction(human) || isCompaction(freshParts.join("\n\n"))) {
 			// Antigravity keeps the real context in its own ACP session, so the Claude Code side only needs a pointer.
 			const info = pool.peek(workspace)?.compactionInfo(key) ?? {
 				acpId: bound?.acpId ?? "(none yet)",

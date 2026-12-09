@@ -79,7 +79,7 @@ interface RenderedEntry {
 
 function renderMessage(
 	m: Msg,
-	index: number,
+	displayIndex: number,
 	toolNames: Map<string, string>,
 ): RenderedEntry | null {
 	if (!m || typeof m !== "object") return null;
@@ -121,7 +121,7 @@ function renderMessage(
 		const label =
 			parts.length === 0 && hasToolResults ? "Tool results" : "User";
 		return {
-			heading: `### Message ${index + 1} (${label})`,
+			heading: `### Message ${displayIndex} (${label})`,
 			body: lines.join("\n\n"),
 		};
 	}
@@ -145,12 +145,30 @@ function renderMessage(
 		}
 		if (lines.length === 0) return null;
 		return {
-			heading: `### Message ${index + 1} (Assistant)`,
+			heading: `### Message ${displayIndex} (Assistant)`,
 			body: lines.join("\n\n"),
 		};
 	}
 
 	return null;
+}
+
+/**
+ * True when an unseen slice contains at least one substantive user turn (human text after stripping wrappers/reminders,
+ * an image, or a tool_result from another model's tool execution). Guards return-gap detection against false positives
+ * caused by split Antigravity assistant chunks or wrapper-only slash commands / interrupt markers.
+ */
+export function hasSubstantiveUserTurn(messages: Msg[]): boolean {
+	for (const m of messages) {
+		if (!m || typeof m !== "object" || m.role !== "user") continue;
+		if (humanParts(m.content).parts.length > 0) return true;
+		if (Array.isArray(m.content)) {
+			for (const b of m.content) {
+				if (b && (b.type === "image" || b.type === "tool_result")) return true;
+			}
+		}
+	}
+	return false;
 }
 
 /**
@@ -169,7 +187,7 @@ export function buildHandoffDigest(
 	const toolNames = new Map<string, string>();
 	const entries: string[] = [];
 	for (let i = 0; i < messages.length; i++) {
-		const rendered = renderMessage(messages[i], i, toolNames);
+		const rendered = renderMessage(messages[i], entries.length + 1, toolNames);
 		if (rendered) entries.push(`${rendered.heading}\n\n${rendered.body}`);
 	}
 	if (entries.length === 0) return null;

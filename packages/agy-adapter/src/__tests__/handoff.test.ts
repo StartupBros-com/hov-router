@@ -438,4 +438,74 @@ describe("mid-conversation /model switch handoff (integration)", () => {
 		expect(prompts).toHaveLength(3);
 		expect(prompts[2].text).toBe("continue after compact");
 	});
+
+	test("return-gap does not fire when intervening messages have only assistant chunks or wrapper-only user turns", async () => {
+		const env = mk();
+		const ws = makeProject(env, "nogap", SID("nogap"));
+		const r0 = await post(env, SID("nogap"), mainBody(ws, [user("first")]));
+		expect(r0.status).toBe(200);
+
+		const r1 = await post(
+			env,
+			SID("nogap"),
+			mainBody(ws, [
+				user("first"),
+				assistant("agy part 1"),
+				user("<local-command-caveat>wrapper only</local-command-caveat>"),
+				assistant("agy part 2"),
+				user("continue normally"),
+			]),
+		);
+		expect(r1.status).toBe(200);
+		expect(r1.text).not.toContain("Context handoff");
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1].text).toBe("continue normally");
+		expect(adapterLog(env).filter((e) => e.ev === "context-handoff")).toEqual(
+			[],
+		);
+	});
+
+	test("numbers rendered digest messages sequentially and removes stale handoff files for the same session", async () => {
+		const env = mk();
+		const ws = makeProject(env, "stale", SID("stale"));
+		const priorWithWrapper = [
+			user("<local-command-caveat>ignored wrapper</local-command-caveat>"),
+			user("REAL_PRIOR_USER"),
+			assistant("REAL_PRIOR_ASSISTANT"),
+		];
+		const r1 = await post(
+			env,
+			SID("stale"),
+			mainBody(ws, [...priorWithWrapper, user("switch to neon")]),
+		);
+		expect(r1.status).toBe(200);
+		const prompts1 = fakeLog(env).filter((e) => e.ev === "prompt");
+		const firstPath = POINTER_RE.exec(prompts1[0].text)?.[1] ?? "";
+		expect(existsSync(firstPath)).toBe(true);
+		const firstMd = readFileSync(firstPath, "utf8");
+		expect(firstMd).toContain("### Message 1 (User)");
+		expect(firstMd).toContain("### Message 2 (Assistant)");
+		expect(firstMd).not.toContain("### Message 3");
+
+		// Switch away to another model, then come back -> new handoff should clean up the older file
+		const r2 = await post(
+			env,
+			SID("stale"),
+			mainBody(ws, [
+				...priorWithWrapper,
+				user("switch to neon"),
+				assistant(r1.text),
+				user("AWAY_TURN"),
+				assistant("AWAY_REPLY"),
+				user("back on neon"),
+			]),
+		);
+		expect(r2.status).toBe(200);
+		const prompts2 = fakeLog(env).filter((e) => e.ev === "prompt");
+		const secondPath = POINTER_RE.exec(prompts2[1].text)?.[1] ?? "";
+		expect(secondPath).not.toBe(firstPath);
+		expect(existsSync(secondPath)).toBe(true);
+		expect(existsSync(firstPath)).toBe(false);
+	});
 });
