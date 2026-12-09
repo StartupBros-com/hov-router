@@ -308,6 +308,9 @@ describe("the suspension latch", () => {
 		expect(next.status).toBe(403);
 		expect(noRetry(next.headers)).toBe(true);
 		expect(promptsWith(env, "again")).toBe(0);
+		expect(adapterLog(env).some((e) => e.ev === "refused-suspended")).toBe(
+			true,
+		);
 	});
 
 	test("a latch that cannot be written still refuses every prompt", async () => {

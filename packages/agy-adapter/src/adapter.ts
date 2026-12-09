@@ -131,7 +131,10 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				"invalid_request_error",
 				"x-claude-code-session-id is not a plausible session id",
 			);
-		if (state.banned) return errorResponse(suspendedRefusal(state.banFilePath));
+		if (state.banned) {
+			state.log("refused-suspended", { sessionKey: key.slice(0, 8) });
+			return errorResponse(suspendedRefusal(state.banFilePath));
+		}
 
 		// Per-conversation workspace: the folder Claude Code reports must exist here, sit under a project root, and
 		// stay the same for the whole conversation.
