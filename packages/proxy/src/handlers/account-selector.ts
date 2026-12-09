@@ -44,6 +44,7 @@ import type {
 	ComboRoutingPolicySnapshot,
 	ComboSlotInfo,
 	ExtraUsageHold,
+	RateLimitReason,
 	RequestMeta,
 	RoutingCandidateMetadata,
 	RoutingCandidateServerToolCapability,
@@ -985,6 +986,37 @@ export function forceRouteCapacityReopensAt(
 	return latest !== null && latest - now > FORCE_ROUTE_RETRY_HORIZON_MS
 		? latest
 		: null;
+}
+
+/**
+ * Bench reasons whose `rate_limited_until` is the Router's own cooldown guess
+ * rather than a reset the provider stated. Like reactive markers in
+ * `forceRouteCapacityReopensAt`, they never make a route final.
+ */
+const LOCAL_COOLDOWN_BENCH_REASONS: ReadonlySet<RateLimitReason> = new Set([
+	"upstream_429_no_reset_probe_cooldown",
+	"upstream_529_overloaded_no_reset",
+	"windowless_429",
+]);
+
+/**
+ * When a forced account is benched until a provider-stated reset past the
+ * retry horizon, that reset; otherwise null. The same rule as
+ * `forceRouteCapacityReopensAt` (#934), for the bench that `isAccountAvailable`
+ * refuses before capacity is evaluated (#1166). The Router's own cooldowns
+ * ramp to minutes (`RATE_LIMIT_BACKOFF_MAX_MS`), so in practice only a
+ * provider reset reaches the horizon; the reason check keeps a long local
+ * override from being reported as a reset.
+ */
+export function forceRouteBenchReopensAt(
+	account: Pick<Account, "rate_limited_until" | "rate_limited_reason">,
+	now: number,
+): number | null {
+	const until = account.rate_limited_until;
+	if (until == null || !Number.isFinite(until)) return null;
+	const reason = account.rate_limited_reason ?? null;
+	if (reason === null || LOCAL_COOLDOWN_BENCH_REASONS.has(reason)) return null;
+	return until - now > FORCE_ROUTE_RETRY_HORIZON_MS ? until : null;
 }
 
 // Module-level WeakMap to store combo slot info per RequestMeta
@@ -3762,10 +3794,17 @@ async function selectAccountsForRequestInternal(
 				// provider, custom-endpoint status, or the xaiCacheNativeActive flag.
 				const available = isAccountAvailable(forcedAccount);
 				if (!available) {
+					// A bench until a far provider reset cannot clear while the client
+					// retries, so tell it to stop and when to return.
+					const reopensAt = forcedAccount.paused
+						? null
+						: forceRouteBenchReopensAt(forcedAccount, Date.now());
 					throw new ForceRouteUnavailableError(
 						forcedAccountId,
 						forcedAccount.paused ? "paused" : "rate_limited_or_unavailable",
-						{ retryable: !needsOperatorToResume(forcedAccount) },
+						reopensAt === null
+							? { retryable: !needsOperatorToResume(forcedAccount) }
+							: { retryable: false, reopensAt },
 					);
 				}
 
