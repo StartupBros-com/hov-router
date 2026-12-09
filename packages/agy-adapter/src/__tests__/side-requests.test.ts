@@ -153,6 +153,61 @@ describe("Claude Code's away-summary recap", () => {
 		expect(adapterLog(env).some((e) => e.kind === "recap-local")).toBe(true);
 	});
 
+	test("strips stacked markdown/ordinal headings, skips synthetic API Error turns, and walks past repeated continue retries", async () => {
+		const { env, id, ws } = setup("recap-hardened");
+		const recap = await post(
+			env,
+			id,
+			mainBody(ws, [
+				user("audit the model backup strategy across storage nodes"),
+				assistant(
+					"### 1. What DeepSeek model we are running now\n\nAssuming DeepSeek-V4.1: mac-studio serves the 4-bit quant.",
+				),
+				user("continue", "continue", "continue"),
+				assistant(
+					"API Error: 409 non-streaming requests are not supported on the Antigravity route",
+				),
+				user(RECAP, ADVISOR_LINE),
+			]),
+		);
+		expect(recap.status).toBe(200);
+		expect(recap.text).toContain(
+			"audit the model backup strategy across storage nodes",
+		);
+		expect(recap.text).toContain("What DeepSeek model we are running now");
+		expect(recap.text).not.toContain("continue continue");
+		expect(recap.text).not.toContain("last reply: 1.");
+		expect(recap.text).not.toContain("API Error:");
+		expect(recap.text.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(
+			40,
+		);
+		expect(prompts(env)).toHaveLength(0);
+	});
+
+	test("away-summary recap merged after an undelivered failed turn is still answered locally and surfaces that prompt", async () => {
+		const { env, id, ws } = setup("recap-undelivered-merged");
+		const recap = await post(
+			env,
+			id,
+			mainBody(ws, [
+				user("initial setup"),
+				assistant("Setup complete and verified."),
+				user(
+					"back up the weights to disk3 before Hugging Face pulls them",
+					"continue",
+					RECAP,
+					ADVISOR_LINE,
+				),
+			]),
+		);
+		expect(recap.status).toBe(200);
+		expect(recap.text).toContain("back up the weights to disk3");
+		expect(recap.text).toContain("Setup complete and verified.");
+		expect(recap.text).not.toContain("stepped away");
+		expect(recap.text).not.toContain("advisor tool");
+		expect(prompts(env)).toHaveLength(0);
+	});
+
 	test("compaction merged after a previously delivered turn is still answered locally", async () => {
 		const { env, id, ws } = setup("compact-merged");
 		const r1 = await post(env, id, mainBody(ws, [user("continue")]));
