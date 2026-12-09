@@ -136,6 +136,41 @@ describe("Claude Code's away-summary recap", () => {
 		expect(r.text).toContain("FAKE prompt #1");
 		expect(promptsWith(env, "What does this prompt do?")).toBe(1);
 	});
+
+	test("away-summary recap merged after a previously delivered turn is still answered locally", async () => {
+		const { env, id, ws } = setup("recap-merged");
+		const r1 = await post(env, id, mainBody(ws, [user("continue")]));
+		expect(r1.status).toBe(200);
+		// Simulate Claude Code merging the prior turn's text block ahead of the away-summary recap at the same index.
+		const recap = await post(
+			env,
+			id,
+			mainBody(ws, [user("continue", RECAP, ADVISOR_LINE)]),
+		);
+		expect(recap.status).toBe(200);
+		expect(prompts(env)).toHaveLength(1);
+		expect(promptsWith(env, "stepped away")).toBe(0);
+		expect(adapterLog(env).some((e) => e.kind === "recap-local")).toBe(true);
+	});
+
+	test("compaction merged after a previously delivered turn is still answered locally", async () => {
+		const { env, id, ws } = setup("compact-merged");
+		const r1 = await post(env, id, mainBody(ws, [user("continue")]));
+		expect(r1.status).toBe(200);
+		const comp = await post(
+			env,
+			id,
+			mainBody(ws, [
+				user(
+					"continue",
+					"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nSummarize.",
+				),
+			]),
+		);
+		expect(comp.status).toBe(200);
+		expect(prompts(env)).toHaveLength(1);
+		expect(adapterLog(env).some((e) => e.ev === "compaction-local")).toBe(true);
+	});
 });
 
 describe("ultracode's attached workflow manual", () => {

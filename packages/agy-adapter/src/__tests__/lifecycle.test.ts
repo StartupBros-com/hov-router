@@ -554,6 +554,53 @@ describe("permission cards", () => {
 		expect(askId(r2.text)).not.toBeNull();
 		expect(r2.text).toContain("BYPASS SANDBOX");
 	});
+
+	test("concurrent permission requests are queued one at a time without overwriting task.pending", async () => {
+		const { env, id, ws } = setup("parallel-ask");
+		const m0 = [user("PARALLEL_RUN")];
+		const r1 = await post(env, id, mainBody(ws, m0));
+		expect(r1.status).toBe(200);
+		const firstAsk = askId(r1.text);
+		expect(firstAsk).not.toBeNull();
+		expect(r1.text).toContain("echo one");
+		expect(r1.text).not.toContain("echo two");
+
+		// Answer the first card; the second queued card must now appear cleanly.
+		const m1 = [...m0, assistant(r1.text), user("1")];
+		const r2 = await post(env, id, mainBody(ws, m1));
+		expect(r2.status).toBe(200);
+		expect(r2.text).toContain(`answered permission request #${firstAsk}`);
+		const secondAsk =
+			/Antigravity permission request #([0-9a-f]+)/.exec(r2.text)?.[1] ?? null;
+		expect(secondAsk).not.toBeNull();
+		expect(secondAsk).not.toBe(firstAsk);
+		expect(r2.text).toContain("echo two");
+
+		// Answer the second card; both commands run and the turn completes cleanly.
+		const m2 = [...m1, assistant(r2.text), user("1")];
+		const r3 = await post(env, id, mainBody(ws, m2));
+		expect(r3.status).toBe(200);
+		expect(r3.text).toContain(`answered permission request #${secondAsk}`);
+		expect(r3.text).toContain("Parallel done: ran:echo one, ran:echo two");
+		expect(fakeLog(env).filter((e) => e.ev === "command-ran")).toHaveLength(2);
+	});
+
+	test("cancelling a turn cancels both the active and queued concurrent permission requests", async () => {
+		const { env, id, ws } = setup("parallel-cancel");
+		const m0 = [user("PARALLEL_RUN")];
+		const r1 = await post(env, id, mainBody(ws, m0));
+		expect(askId(r1.text)).not.toBeNull();
+
+		// Send an unrelated message instead of answering -> both active and queued asks cancel immediately.
+		const r2 = await post(
+			env,
+			id,
+			mainBody(ws, [...m0, assistant(r1.text), user("nevermind do hello")]),
+		);
+		expect(r2.status).toBe(200);
+		expect(r2.text).toContain("nevermind do hello");
+		expect(fakeLog(env).filter((e) => e.ev === "command-ran")).toHaveLength(0);
+	});
 });
 
 describe("agent failures", () => {

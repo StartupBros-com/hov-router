@@ -648,6 +648,40 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		);
 		return end(s, ["Added subtract and its test."]);
 	}
+	if (text.includes("PARALLEL_RUN")) {
+		const one = async (cmd: string) => {
+			const id = hex32();
+			const tc = {
+				toolCallId: id,
+				kind: "execute",
+				status: "pending",
+				title: cmd,
+				rawInput: { CommandLine: cmd, Cwd: s.cwd, WaitMsBeforeAsync: 5000 },
+			};
+			update(s.id, { ...tc, sessionUpdate: "tool_call" });
+			const r = await ask(s, tc, [ALLOW_ALWAYS, ALLOW, DENY]);
+			if (cancelledReply(s, r)) return "cancelled";
+			const opt = selected(r);
+			if (opt === "allow" || opt === "allow_always") {
+				log("command-ran", { session: s.id, cmd, option: opt, bypass: false });
+				update(s.id, {
+					sessionUpdate: "tool_call_update",
+					toolCallId: id,
+					status: "completed",
+				});
+				return `ran:${cmd}`;
+			}
+			update(s.id, {
+				sessionUpdate: "tool_call_update",
+				toolCallId: id,
+				status: "failed",
+			});
+			return `denied:${cmd}`;
+		};
+		const results = await Promise.all([one("echo one"), one("echo two")]);
+		if (results.includes("cancelled") || s.cancelled) return "cancelled";
+		return end(s, [`Parallel done: ${results.join(", ")}`]);
+	}
 	if (text.includes("LONGCMD")) {
 		// a command that outlasts the adapter's running-line delay before it completes. agy 1.5.26 sends a command as
 		// in_progress, pending, its permission request, in_progress again, then the result (acp-trace 2026-12-08, all 7

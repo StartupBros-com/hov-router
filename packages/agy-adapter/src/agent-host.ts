@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
@@ -23,6 +23,7 @@ import {
 	buildHandoffDigest,
 	type HandoffReason,
 	handoffPointerLine,
+	hasSubstantiveUserTurn,
 } from "./handoff";
 import type { OpenLock } from "./open-lock";
 import {
@@ -84,6 +85,9 @@ interface Task {
 	state: State;
 	waiters: Set<() => void>;
 	pending: PendingAsk | null;
+	// Serializes concurrent ACP permission requests on the same turn so a second ask never overwrites task.pending.
+	pendingQueue: Array<() => void>;
+	cancelling: boolean;
 	toolTitles: Map<string, string>;
 	toolStatus: Map<string, string>;
 	// What the tool_call frames said about each tool id: real permission requests can be sparse (agy #2079, 1.5.20).
@@ -547,38 +551,62 @@ export class AgentHost {
 			return cancelled;
 		}
 		return new Promise((res) => {
-			const askId = randomBytes(3).toString("hex");
-			let settled = false;
-			const settle = (r: acp.RequestPermissionResponse, how: string) => {
-				if (settled) return;
-				settled = true;
-				clearTimeout(timer);
-				if (task.pending?.askId === askId) task.pending = null;
-				if (!terminal(task)) task.state = "running";
-				if (how === "user" && !allows(req, r))
-					task.refused.add(req.toolCall.toolCallId);
-				this.log("permission-settled", { askId, how, response: r });
-				res(r);
+			const present = () => {
+				if (terminal(task) || task.cancelling || signal.aborted) {
+					res(cancelled);
+					return;
+				}
+				const askId = randomBytes(3).toString("hex");
+				let settled = false;
+				const settle = (r: acp.RequestPermissionResponse, how: string) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					if (task.pending?.askId === askId) task.pending = null;
+					if (!terminal(task)) task.state = "running";
+					if (how === "user" && !allows(req, r))
+						task.refused.add(req.toolCall.toolCallId);
+					this.log("permission-settled", { askId, how, response: r });
+					res(r);
+					if (!task.pending && task.pendingQueue.length > 0) {
+						task.pendingQueue.shift()?.();
+					}
+				};
+				const timer = setTimeout(() => {
+					settle(cancelled, "timeout");
+					void this.cancelTask(task, "permission request expired");
+				}, cfg.askTimeoutMs);
+				task.pending = {
+					askId,
+					req,
+					resolve: (r) => settle(r, "user"),
+					askedAt: Date.now(),
+					timer,
+				};
+				task.state = "awaiting-permission";
+				signal.addEventListener("abort", () =>
+					settle(cancelled, "agent-aborted"),
+				);
+				push(task, {
+					k: "ask",
+					text: describeAsk(askId, req, seen, cfg.askTimeoutMs),
+				});
 			};
-			const timer = setTimeout(() => {
-				settle(cancelled, "timeout");
-				void this.cancelTask(task, "permission request expired");
-			}, cfg.askTimeoutMs);
-			task.pending = {
-				askId,
-				req,
-				resolve: (r) => settle(r, "user"),
-				askedAt: Date.now(),
-				timer,
+			if (!task.pending) {
+				present();
+				return;
+			}
+			const onQueuedAbort = () => {
+				const i = task.pendingQueue.indexOf(runQueued);
+				if (i >= 0) task.pendingQueue.splice(i, 1);
+				res(cancelled);
 			};
-			task.state = "awaiting-permission";
-			signal.addEventListener("abort", () =>
-				settle(cancelled, "agent-aborted"),
-			);
-			push(task, {
-				k: "ask",
-				text: describeAsk(askId, req, seen, cfg.askTimeoutMs),
-			});
+			const runQueued = () => {
+				signal.removeEventListener("abort", onQueuedAbort);
+				present();
+			};
+			signal.addEventListener("abort", onQueuedAbort, { once: true });
+			task.pendingQueue.push(runQueued);
 		});
 	}
 
@@ -732,6 +760,9 @@ export class AgentHost {
 			endEv = failure(SUSPENDED_MESSAGE, 403);
 		}
 		task.state = endState;
+		if (task.pending)
+			task.pending.resolve({ outcome: { outcome: "cancelled" } });
+		while (task.pendingQueue.length > 0) task.pendingQueue.shift()?.();
 		push(task, endEv);
 		this.deps.state.journal({
 			fpTask: task.id,
@@ -918,10 +949,12 @@ export class AgentHost {
 
 	private async cancelTask(task: Task, why: string, fault = true) {
 		if (terminal(task)) return;
+		task.cancelling = true;
 		if (fault && !task.cancelFault) task.cancelFault = why;
 		this.log("cancel", { acpSession: task.sess.acpId, why });
 		if (task.pending)
 			task.pending.resolve({ outcome: { outcome: "cancelled" } });
+		while (task.pendingQueue.length > 0) task.pendingQueue.shift()?.();
 		try {
 			await this.agent?.conn.agent.notify("session/cancel", {
 				sessionId: task.sess.acpId,
@@ -1459,13 +1492,25 @@ export class AgentHost {
 						: sess.lastUserIndex + 1;
 			}
 			if (reason && unseenStart < idx) {
-				const digest = buildHandoffDigest(messages.slice(unseenStart, idx), {
-					reason,
-				});
+				const unseen = messages.slice(unseenStart, idx);
+				const digest =
+					reason === "return-gap" && !hasSubstantiveUserTurn(unseen)
+						? null
+						: buildHandoffDigest(unseen, { reason });
 				if (digest) {
 					const tmpDir = this.privateTmpDir();
 					mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-					const handoffPath = join(tmpDir, `handoff-${kh}-${idx}.md`);
+					const prefix = `handoff-${kh}-`;
+					try {
+						for (const name of readdirSync(tmpDir)) {
+							if (name.startsWith(prefix) && name.endsWith(".md")) {
+								try {
+									unlinkSync(join(tmpDir, name));
+								} catch {}
+							}
+						}
+					} catch {}
+					const handoffPath = join(tmpDir, `${prefix}${idx}.md`);
 					writeFileSync(handoffPath, digest.markdown, { mode: 0o600 });
 					handoffPointer = handoffPointerLine(handoffPath);
 					const reasonLabel =
@@ -1499,6 +1544,8 @@ export class AgentHost {
 			state: "dispatched",
 			waiters: new Set(),
 			pending: null,
+			pendingQueue: [],
+			cancelling: false,
 			toolTitles: new Map(),
 			toolStatus: new Map(),
 			tools: new Map(),
