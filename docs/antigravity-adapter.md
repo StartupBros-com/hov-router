@@ -6,7 +6,7 @@
 Claude Code ──► Router ──► anthropic-compatible account ──► agy-adapter (loopback) ──ACP──► agy acp --disable-telemetry --sandbox
 ```
 
-The adapter serves Anthropic Messages on `127.0.0.1` and drives the unmodified Antigravity CLI (`agy`) over the Agent Client Protocol. `agy` owns its tools, permissions and retries. The adapter never emits `tool_use`: what `agy` does appears in Claude Code as streamed text (progress lines and permission cards). Evidence for the design is in the [Unit 1 report](reports/2026-12-08-antigravity-unit1-evidence.md); the plan is [#1129](https://github.com/StartupBros-com/hov-router/issues/1129), this unit is [#1148](https://github.com/StartupBros-com/hov-router/issues/1148).
+The adapter serves Anthropic Messages on `127.0.0.1` and drives the unmodified Antigravity CLI (`agy`) over the Agent Client Protocol. `agy` owns its tools, permissions and retries. The adapter never emits `tool_use`: what `agy` does appears in Claude Code as streamed text (progress lines and permission cards). Evidence for the design is in the [Unit 1 report](reports/2026-12-08-antigravity-unit1-evidence.md), and [Design decisions](#design-decisions) records what was chosen and what was not built.
 
 **Not for Anthropic accounts.** Nothing here sends a request to an Anthropic-backed account. The route replaces Claude Code's model, not its login.
 
@@ -14,7 +14,7 @@ The adapter serves Anthropic Messages on `127.0.0.1` and drives the unmodified A
 
 The adapter runs as your user, on the host that owns the projects. `agy` edits the folders Claude Code is working in, so the adapter must see the same filesystem. Serving a Claude Code that runs on another machine is out of scope: the adapter refuses a conversation whose Claude Code transcript is not on its own host (see [Host binding](#host-binding)).
 
-The runtime module is `packages/agy-adapter`; the command is a thin entry point in `apps/cli/src/main.ts`, so later setup and routing work can reuse the module.
+The runtime module is `packages/agy-adapter`; the command is a thin entry point in `apps/cli/src/main.ts`.
 
 ## Setup
 
@@ -239,6 +239,19 @@ The same route on a production Router (8.2.0) with the adapter built from `main`
 Later the same day, after a deploy put the adapter into the pinned build, the user service ran it through the launcher above. With `HOV_AGY_BYPASS=allow` added to the service and nothing else changed, the same repository's commit went through: `git add` and `git commit` each ran twice (the sandbox attempt, then the bypass retry), and the turn took 1 min 39 s.
 
 Not run live: the frames of `schedule`, `swarm` and `run_workflow` (the refusal matches the same `name` field), and macOS.
+
+## Design decisions
+
+The 2026-12-05 plan ([#1129](https://github.com/StartupBros-com/hov-router/pull/1129)) was closed unmerged once the adapter shipped, as the plan itself said to do. Its history stays on that pull request. This section keeps what it decided.
+
+- **Kept from the plan.** Google sign-in, model access and the agent loop stay in the unmodified `agy`, driven over ACP. It runs as the developer's user, on the host that owns the project.
+- **Messages route, not task delegation.** The plan left open whether unmodified Claude Code could use `agy` as a drop-in Messages backend or would need an MCP tool that hands whole tasks to `agy`. The Unit 1 report showed that the Messages route works, so that route shipped. Under delegation, Claude would still make the controller-model calls, so Gemini would not replace the model.
+- **No Router provider type.** The plan proposed a native Antigravity provider in Router, with its own execution type, connect flow and usage accounting. The adapter is instead the endpoint of an ordinary `anthropic-compatible` account created by hand ([Setup](#setup)), so Router needed no change. Sign-in stays in `agy`.
+- **Picked explicitly.** The route runs when someone selects it in `/model` or names its model. Nothing sends eligible work to it automatically.
+- **Gemini API route removed.** A route over the Gemini API's OpenAI-compatible endpoint also shipped ([#1133](https://github.com/StartupBros-com/hov-router/pull/1133)). It spends an API key's credit, not the subscription, so it was taken out of production.
+- **Plan sign-in not available.** Google's sign-in for third-party apps (OAuth with the `generative-language.peruserquota` scope) would let Gemini call Claude Code's own tools on the subscription. Google approves each app's client, and as of 2026-12-08 it published no way to apply. Router has no approved client.
+
+Open work on this route is tracked in [#1160](https://github.com/StartupBros-com/hov-router/issues/1160) (adapter features), [#1162](https://github.com/StartupBros-com/hov-router/issues/1162) (how turns read in Claude Code) and [#1166](https://github.com/StartupBros-com/hov-router/issues/1166) (Router retries after a bench).
 
 ## Tests
 
