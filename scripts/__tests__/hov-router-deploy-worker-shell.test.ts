@@ -70,6 +70,11 @@ test.each([
 			name.endsWith(".sh") || name === "hov-router-guard.mjs" ? 0o555 : 0o444,
 		);
 	}
+	// The deploy classifier runs only from the target source snapshot, never from the installed bundle.
+	copyFileSync(
+		join(repoRoot, "scripts", "hov-router-deploy-classifier.mjs"),
+		join(repo, "scripts", "hov-router-deploy-classifier.mjs"),
+	);
 	writeFileSync(
 		join(repo, "packages/database/src/migrations.ts"),
 		"export const fixtureSchema = 1;\n",

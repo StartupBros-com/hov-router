@@ -230,8 +230,8 @@ report_deploy_plan() {
 		echo "restart: unknown: could not compute the target's schema digest"
 		return 0
 	fi
-	verdict="$(node "$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$schema" "$GUARD_HEALTH_URL")" || verdict_status=$?
-	if [[ ! -f "$REPO_ROOT/scripts/hov-router-deployment-transaction.mjs" ]]; then verdict_status=2; verdict="deployment classifier unavailable"; fi
+	verdict="$(node "$REPO_ROOT/scripts/hov-router-deploy-classifier.mjs" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$schema" "$GUARD_HEALTH_URL")" || verdict_status=$?
+	if [[ ! -f "$REPO_ROOT/scripts/hov-router-deploy-classifier.mjs" ]]; then verdict_status=2; verdict="deployment classifier unavailable"; fi
 	case "$verdict_status" in
 		0) echo "restart: backend-only (the running guard and runner stay up)" ;;
 		1) echo "restart: full restart: $verdict" ;;
@@ -587,6 +587,7 @@ SOURCE_GUARD_POLICY="$BUILD_SOURCE_ROOT/scripts/hov-router-guard-policy.mjs"
 SOURCE_GUARD_TIMING="$BUILD_SOURCE_ROOT/scripts/hov-router-managed-timing.mjs"
 SOURCE_RUNNER="$BUILD_SOURCE_ROOT/scripts/run-hov-router.sh"
 SOURCE_TRANSACTION="$BUILD_SOURCE_ROOT/scripts/hov-router-deployment-transaction.mjs"
+SOURCE_CLASSIFIER="$BUILD_SOURCE_ROOT/scripts/hov-router-deploy-classifier.mjs"
 GUARD_MODULES=(
 	hov-router-guard.mjs hov-router-guard-policy.mjs hov-router-managed-timing.mjs
 	hov-router-guard-admission.mjs hov-router-guard-config.mjs hov-router-guard-identity.mjs
@@ -732,7 +733,7 @@ sudo cp --preserve=all "$PIN" "$PIN_BACKUP"
 # compare-and-swap installation below requires to remain current.
 SCHEMA_DIGEST="$(deploy_schema_digest "$BUILD_SOURCE_ROOT")"
 HANDOFF_STATUS=0
-HANDOFF_REASON="$(sudo node "$SOURCE_TRANSACTION" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL")" || HANDOFF_STATUS=$?
+HANDOFF_REASON="$(sudo node "$SOURCE_CLASSIFIER" classify "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL")" || HANDOFF_STATUS=$?
 if ((HANDOFF_STATUS == 2)); then echo "HOLD: $HANDOFF_REASON; no process stop authorized" >&2; exit 70; fi
 if ((HANDOFF_STATUS == 4)); then echo "==> No runtime change: $HANDOFF_REASON"; exit 0; fi
 if ((HANDOFF_STATUS == 3)); then WORKER_DEPLOYMENT=1; fi

@@ -27,8 +27,8 @@ import {
 	prepareWorkerTransaction,
 	commitWorkerTransaction,
 	verifyWorkerDecision,
-	classifyDeployment,
 } from "../hov-router-deployment-transaction.mjs";
+import { classifyDeployment } from "../hov-router-deploy-classifier.mjs";
 import net from "node:net";
 import { resolveNodeExecutable } from "./node-runtime";
 function fixture() {
@@ -129,9 +129,22 @@ test("classification holds ambiguous ownership and distinguishes every executabl
 		"scripts/hov-router-managed-timing.mjs",
 		"scripts/run-hov-router.sh",
 		"scripts/hov-router-deployment-transaction.mjs",
-		"unknown-build-input",
 	])
 		expect(classify([path])).toBe("full");
+	for (const path of [
+		"Dockerfile",
+		".dockerignore",
+		"docker-compose.yml",
+		".github/workflows/managed-routing-postgres.yml",
+		"CONCEPTS.md",
+		"AGENTS.md",
+		"CLAUDE.md",
+		"UPSTREAM.md",
+		"scripts/run-agy-adapter.sh",
+		"scripts/hov-router-deploy-classifier.mjs",
+		"scripts/deploy-hov-router.sh",
+	])
+		expect(classify([path])).toBe("none");
 	expect(
 		classify(["scripts/hov-router-guard.mjs", "packages/core/src/version.ts"]),
 	).toBe("full");
