@@ -10,12 +10,14 @@
 //   without benching the account. A hold's refusal also carries `retry-after`; whether the Router passes it on was not
 //   checked, and `x-should-retry: false` alone stops the retries.
 // - 403 with it is shown once, as "Failed to authenticate. API Error: 403 <message>".
-// - 429 becomes the Router's own 503 without `retry-after`, which Claude Code retries for about 3 minutes; a 402 with
-//   `retry-after` benched the account for that long and ended the same way; 400 and 422 run Claude Code's 6-request
-//   degradation ladder; 500 and 503 add "This is a server-side issue, usually temporary".
+// - A 402 with `retry-after` benched the account, and Claude Code then retried the Router's own 503 for about 3
+//   minutes. A 429 takes the same rate-limit bench in the Router's code; its runs found the account already benched,
+//   so it was not observed. 400 and 422 run Claude Code's 6-request feature fallback; 500 and 503 add "This is a
+//   server-side issue, usually temporary".
 // - An in-stream error after some text makes Claude Code resend the turn once without streaming and show that answer.
-//   An api_error before any text makes the Router drop the stream and retry the route for about 3 minutes, so the
-//   adapter always writes the message as text first.
+//   An api_error before any text is a failed route to the Router, which answers 503 route_unavailable, and Claude Code
+//   retried that for about 3 minutes, so the adapter always writes the message as text first.
+// Details: docs/solutions/integration-issues/loopback-upstream-failure-status-decides-claude-code-retries-and-benching.md
 
 import { HttpError } from "./errors";
 import type { QuotaHold } from "./state";
