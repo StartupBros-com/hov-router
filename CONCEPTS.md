@@ -748,9 +748,11 @@ refusal message calls these instructions the *host template*.
 
 The moment the router releases a held streaming response to the client. It buffers the first
 events of an attempt and commits only when one carries content, ends the message, reports an
-error, or is of a type it does not recognize. Before commit the router can still abandon the
-attempt and try another route without the client seeing anything; after commit the client has
-output on screen and the attempt is final.
+error, or is of a type it does not recognize. An overloaded, rate-limit or generic API error
+before any content does not commit: the router treats it as a failed route and abandons the
+attempt. Before commit the router can still abandon the attempt and try another route without
+the client seeing anything; after commit the client has output on screen and the attempt is
+final.
 
 ### Protocol activity and meaningful progress
 
