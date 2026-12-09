@@ -19,6 +19,7 @@ import type { AdapterConfig } from "./config";
 import { HttpError, jsonError } from "./errors";
 import type { OpenLock } from "./open-lock";
 import {
+	allows,
 	decide,
 	denyToolIn,
 	describeAsk,
@@ -29,15 +30,14 @@ import {
 	type ToolSeen,
 } from "./permissions";
 import { escapeCommands } from "./slash";
-import {
-	messageEnd,
-	messageStart,
-	msgId,
-	sse,
-	textDelta,
-	textStart,
-} from "./sse";
+import { BlockStream, messageEnd, messageStart, msgId, sse } from "./sse";
 import { type AdapterState, keyHash, sha } from "./state";
+import {
+	asWritten,
+	finishedToolText,
+	runningToolText,
+	toolFileName,
+} from "./tool-lines";
 
 // biome-ignore lint/suspicious/noExplicitAny: ACP update frames are loosely typed.
 type Frame = Record<string, any>;
@@ -47,6 +47,7 @@ export const SIGN_IN_HINT =
 
 export type Ev =
 	| { k: "text"; text: string }
+	| { k: "thought"; text: string }
 	| { k: "progress"; text: string }
 	| { k: "ask"; text: string }
 	| { k: "end"; stop: string; usage?: TurnUsage }
@@ -79,6 +80,12 @@ interface Task {
 	toolStatus: Map<string, string>;
 	// What the tool_call frames said about each tool id: real permission requests can be sparse (agy #2079, 1.5.20).
 	tools: Map<string, ToolSeen>;
+	// Files read since the last other event: consecutive reads share one status line.
+	reads: string[];
+	// Commands that get a "Running" line if they are still going after cfg.runningLineMs.
+	running: Map<string, ReturnType<typeof setTimeout>>;
+	// Tools whose permission was refused, by policy or by the user: the refusal already shows, so their failed update prints nothing.
+	refused: Set<string>;
 	thoughtChars: number;
 	tail: string;
 	/** The last non-blank agent_message_chunk's text: agy's failure notice is a chunk of its own. */
@@ -165,10 +172,28 @@ function failure(message: string, status = 409): Ev {
 	};
 }
 
-function push(task: Task, ev: Ev) {
-	task.events.push(ev);
+const MAX_READ_NAMES = 6;
+function readsLine(names: string[]): string {
+	const shown = names.slice(0, MAX_READ_NAMES).join(", ");
+	const more = names.length - MAX_READ_NAMES;
+	return `› Read ${shown}${more > 0 ? ` and ${more} more` : ""}\n`;
+}
+
+function wake(task: Task) {
 	for (const w of task.waiters) w();
 	task.waiters.clear();
+}
+/** Show the reads that are waiting for their shared line. Every other event shows them first. */
+function flushReads(task: Task) {
+	if (!task.reads.length) return;
+	task.events.push({ k: "progress", text: readsLine(task.reads) });
+	task.reads = [];
+	wake(task);
+}
+function push(task: Task, ev: Ev) {
+	flushReads(task);
+	task.events.push(ev);
+	wake(task);
 }
 function waitForEvent(task: Task, ms: number): Promise<void> {
 	return new Promise((r) => {
@@ -402,29 +427,28 @@ export class AgentHost {
 		});
 		const title = req.toolCall.title ?? "";
 		if (decision === "allow-in-workspace") {
+			// The permission log line above records it; the tool's own line shows when it finishes.
 			const o = pick(req, "allow_once");
-			push(task, {
-				k: "progress",
-				text: `\n› permission allowed by workspace policy (${why}): ${title}\n`,
-			});
 			return o
 				? { outcome: { outcome: "selected", optionId: o.optionId } }
 				: cancelled;
 		}
 		if (decision === "deny") {
 			const o = pick(req, "reject_once");
+			task.refused.add(req.toolCall.toolCallId);
 			push(task, {
 				k: "progress",
-				text: `\n› permission denied (${why}): ${title}\n`,
+				text: `› Permission denied (${asWritten(why)}): ${asWritten(title)}\n`,
 			});
 			return o
 				? { outcome: { outcome: "selected", optionId: o.optionId } }
 				: cancelled;
 		}
 		if (shownOptions(req).length === 0) {
+			task.refused.add(req.toolCall.toolCallId);
 			push(task, {
 				k: "progress",
-				text: `\n› permission request cancelled: Antigravity offered only a standing approval for ${title}\n`,
+				text: `› Permission request cancelled: Antigravity offered only a standing approval for ${asWritten(title)}\n`,
 			});
 			return cancelled;
 		}
@@ -437,6 +461,8 @@ export class AgentHost {
 				clearTimeout(timer);
 				if (task.pending?.askId === askId) task.pending = null;
 				if (!terminal(task)) task.state = "running";
+				if (how === "user" && !allows(req, r))
+					task.refused.add(req.toolCall.toolCallId);
 				this.log("permission-settled", { askId, how, response: r });
 				res(r);
 			};
@@ -503,16 +529,18 @@ export class AgentHost {
 				push(task, { k: "text", text });
 				return;
 			}
-			case "agent_thought_chunk":
+			case "agent_thought_chunk": {
 				// The model is working again, so a notice before this was a retry agy recovered from.
 				task.lastChunk = "";
-				task.thoughtChars += String(u.content?.text ?? "").length;
+				const text = String(u.content?.text ?? "");
+				task.thoughtChars += text.length;
+				if (text) push(task, { k: "thought", text });
 				return;
+			}
 			case "tool_call": {
 				task.lastChunk = "";
 				rememberTool(task.tools, u);
 				const title = String(u.title ?? u.toolCallId);
-				const status = u.status ?? "pending";
 				task.toolTitles.set(u.toolCallId, title);
 				const denied = denyToolIn(frameToolNames(u), this.deps.cfg.denyTools);
 				if (denied && !task.refusedTool) {
@@ -521,43 +549,74 @@ export class AgentHost {
 					task.refusedTool = denied;
 					push(task, {
 						k: "progress",
-						text: `\n› Antigravity tried to use ${denied}, which starts work Claude Code cannot show; stopping the turn\n`,
+						text: `› Antigravity tried to use ${denied}, which starts work Claude Code cannot show; stopping the turn\n`,
 					});
 					this.log("denied-tool", { tool: denied, toolCallId: u.toolCallId });
 					void this.cancelTask(task, `denied tool ${denied}`);
 					return;
 				}
-				// agy can send the same pending tool_call twice (htui recording); one progress line per status
-				if (task.toolStatus.get(u.toolCallId) === status) return;
-				task.toolStatus.set(u.toolCallId, status);
-				push(task, {
-					k: "progress",
-					text: `\n› Antigravity ${u.kind ?? "tool"}: ${title} (${status})\n`,
-				});
+				if (u.kind !== "read") flushReads(task);
+				this.toolStatus(task, u);
 				return;
 			}
-			case "tool_call_update": {
+			case "tool_call_update":
 				rememberTool(task.tools, u);
-				const prev = task.toolStatus.get(u.toolCallId);
-				if (!u.status || u.status === prev) return;
-				task.toolStatus.set(u.toolCallId, u.status);
-				const title =
-					u.title ?? task.toolTitles.get(u.toolCallId) ?? u.toolCallId;
-				push(task, {
-					k: "progress",
-					text: `› Antigravity ${title}: ${u.status}\n`,
-				});
+				this.toolStatus(task, u);
 				return;
-			}
 			case "plan":
 				push(task, {
 					k: "progress",
-					text: `\n› Antigravity plan: ${(u.entries ?? []).length} steps\n`,
+					text: `› Plan: ${(u.entries ?? []).length} steps\n`,
 				});
 				return;
 			default:
 				return;
 		}
+	}
+
+	/**
+	 * A tool's status change. A tool gets one line when it finishes (consecutive reads share one), and a command still
+	 * running after cfg.runningLineMs gets a "Running" line first, so a long first command still shows the turn is alive.
+	 * agy repeats statuses, and can send a sparse failed update before a full one (recorded 2026-12-08): the first
+	 * finished update is the one shown.
+	 */
+	private toolStatus(task: Task, u: Frame) {
+		const id = String(u.toolCallId);
+		const status = u.status;
+		if (typeof status !== "string") return;
+		const prev = task.toolStatus.get(id);
+		if (prev === status || prev === "completed" || prev === "failed") return;
+		task.toolStatus.set(id, status);
+		const seen = task.tools.get(id);
+		const call = {
+			toolCallId: id,
+			kind: typeof u.kind === "string" ? u.kind : [...(seen?.kinds ?? [])][0],
+			title: task.toolTitles.get(id),
+			locations: [...(seen?.paths ?? [])].map((path) => ({ path })),
+		};
+		const timer = task.running.get(id);
+		if (timer && status !== "in_progress") {
+			clearTimeout(timer);
+			task.running.delete(id);
+		}
+		if (status === "failed" && task.refused.has(id)) return;
+		if (status === "in_progress") {
+			if (call.kind === "execute" && !task.running.has(id))
+				task.running.set(
+					id,
+					setTimeout(() => {
+						task.running.delete(id);
+						if (terminal(task) || task.toolStatus.get(id) !== "in_progress")
+							return;
+						push(task, { k: "progress", text: runningToolText(call) });
+					}, this.deps.cfg.runningLineMs),
+				);
+			return;
+		}
+		if (status !== "completed" && status !== "failed") return;
+		if (call.kind === "read" && status === "completed")
+			task.reads.push(toolFileName(call, u));
+		else push(task, { k: "progress", text: finishedToolText(call, u) });
 	}
 
 	private finish(task: Task, state: State, ev: Ev) {
@@ -1205,6 +1264,9 @@ export class AgentHost {
 			toolTitles: new Map(),
 			toolStatus: new Map(),
 			tools: new Map(),
+			reads: [],
+			running: new Map(),
+			refused: new Set(),
 			thoughtChars: 0,
 			tail: "",
 			lastChunk: "",
@@ -1390,15 +1452,15 @@ export class AgentHost {
 					if (!closed) ctl.enqueue(b);
 				};
 				write(messageStart(id, model));
-				write(textStart());
+				const blocks = new BlockStream(write);
 				pinger = setInterval(
 					() => write(sse("ping", { type: "ping" })),
 					10_000,
 				);
 				let i = seg.start;
-				let chars = 0;
 				const end = (stop: string, usage?: TurnUsage) => {
-					for (const e of messageEnd(stop, chars, usage)) write(e);
+					blocks.close();
+					for (const e of messageEnd(stop, blocks.chars, usage)) write(e);
 					closed = true;
 					if (pinger) clearInterval(pinger);
 					ctl.close();
@@ -1408,19 +1470,17 @@ export class AgentHost {
 					for (;;) {
 						while (i < task.events.length && !closed) {
 							const ev = task.events[i++];
-							if (ev.k === "text" || ev.k === "progress" || ev.k === "ask") {
-								chars += ev.text.length;
-								write(textDelta(ev.text));
-							}
+							if (ev.k === "thought") blocks.thinking(ev.text);
+							if (ev.k === "text") blocks.prose(ev.text);
+							if (ev.k === "progress" || ev.k === "ask") blocks.line(ev.text);
 							if (ev.k === "ask") return end("end_turn");
 							if (ev.k === "end") {
-								if (ev.stop === "cancelled") {
-									const t = task.refusedTool
-										? `\n\n(Antigravity turn stopped: ${task.refusedTool} is refused on this route)`
-										: "\n\n(Antigravity turn cancelled)";
-									chars += t.length;
-									write(textDelta(t));
-								}
+								if (ev.stop === "cancelled")
+									blocks.line(
+										task.refusedTool
+											? `(Antigravity turn stopped: ${task.refusedTool} is refused on this route)`
+											: "(Antigravity turn cancelled)",
+									);
 								return end(
 									ev.stop === "max_tokens" ? "max_tokens" : "end_turn",
 									ev.usage,
@@ -1429,10 +1489,8 @@ export class AgentHost {
 							if (ev.k === "error") {
 								// Before any text, a proxy may treat an api_error as a failed upstream and retry the route (HoV
 								// Router did for about 3 minutes); the same message as text first makes it content.
-								if (chars === 0) {
-									chars += ev.message.length;
-									write(textDelta(ev.message));
-								}
+								if (blocks.textChars === 0) blocks.prose(ev.message);
+								blocks.close();
 								write(
 									sse("error", {
 										type: "error",

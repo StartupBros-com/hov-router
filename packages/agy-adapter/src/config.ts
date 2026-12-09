@@ -42,6 +42,8 @@ export interface AdapterConfig {
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
 	acpRequestMs: number;
 	idleTurnMs: number;
+	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
+	runningLineMs: number;
 	/** Longest quota hold: after it the next turn reaches agy again, even when agy's stated reset is days away. */
 	quotaHoldMaxMs: number;
 	policy: Record<string, Decision>;
@@ -286,6 +288,8 @@ export function buildConfig(
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
 		// T3 Code cancels and restarts agy after 15 minutes without output (t3code #33583); silent retries alone can last 160 s.
 		idleTurnMs: 15 * 60_000,
+		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
+		runningLineMs: 10_000,
 		// Hermes parks an agy lane for a fixed 900 s after a quota error; past the cap the next turn finds a top-up or a
 		// shorter window's reset.
 		quotaHoldMaxMs: 15 * 60_000,

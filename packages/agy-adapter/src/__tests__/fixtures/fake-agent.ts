@@ -7,6 +7,8 @@
 //   agy-1684/1570  quota and sign-in failures arrive as assistant text followed by end_turn
 //   registry       -32000 "Authentication required" on session/new, -32002 "Session not found" on session/resume
 //   agy-1460       a new-process resume reverts model, thought_level and mode to defaults
+//   agy-1.5.26     live trace 2026-12-08: thought chunks between tools; finished read/edit/execute updates carry
+//                  rawOutput and content (diffs, "Command output:"); agy-1.5.26-turns.ndjson replays that session
 //   agy-1.5.25     live trace 2026-12-08: usage_update {used, size} during a turn; the session/prompt result carries
 //                  usage {inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}
 //                  summed over the turn's model calls (total = input + cachedRead + output; thought within output)
@@ -302,6 +304,15 @@ async function runCommand(
 		});
 		return end(s, [`Ran (simulated, option ${opt}): ${cmd}`]);
 	}
+	// agy 1.5.26 then fails the tool with this text (acp-trace 2026-12-08)
+	update(s.id, {
+		sessionUpdate: "tool_call_update",
+		toolCallId: id,
+		status: "failed",
+		kind: "execute",
+		title: cmd,
+		rawOutput: `permission check failed for command "${cmd}": user denied permission to run command:\n${cmd}\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action.`,
+	});
 	return end(s, [
 		`Did not run ${cmd}: permission was not granted (option ${opt}).`,
 	]);
@@ -421,6 +432,15 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		});
 		return end(s, ["subagent done."]);
 	}
+	// synthetic: session/prompt rejected after a thought and before any text
+	if (text.includes("THINKFAIL")) {
+		update(s.id, {
+			sessionUpdate: "agent_thought_chunk",
+			content: { type: "text", text: "Checking the files." },
+		});
+		await sleep(50);
+		throw new Error("prompt rejected by fixture");
+	}
 	if (text.includes("QUOTA429"))
 		return end(s, [
 			"\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n",
@@ -517,6 +537,113 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 	if (text.includes("STREAMY")) {
 		const parts = Array.from({ length: 10 }, (_, i) => `chunk-${i + 1} `);
 		return (await say(s, parts, 150)) ? "cancelled" : "end_turn";
+	}
+	if (text.includes("REPLAY126")) {
+		// agy-1.5.26: the session/update frames of a recorded live session (2026-12-08), paths and names replaced
+		const frames = readFileSync(
+			join(import.meta.dir, "agy-1.5.26-turns.ndjson"),
+			"utf8",
+		)
+			.split("\n")
+			.filter(Boolean);
+		for (const f of frames) {
+			if (s.cancelled) return "cancelled";
+			update(s.id, JSON.parse(f));
+		}
+		return "end_turn";
+	}
+	if (text.includes("THOUGHTS")) {
+		// agy-1.5.26 shapes: thought chunks between tools; read, edit and execute updates carry rawOutput and content
+		const thought = (t: string) =>
+			update(s.id, {
+				sessionUpdate: "agent_thought_chunk",
+				content: { type: "text", text: t },
+			});
+		const tool = (call: J, done: J) => {
+			const id = hex32();
+			update(s.id, {
+				sessionUpdate: "tool_call",
+				toolCallId: id,
+				status: "in_progress",
+				...call,
+			});
+			update(s.id, {
+				sessionUpdate: "tool_call_update",
+				toolCallId: id,
+				...call,
+				...done,
+			});
+		};
+		const file = resolve(s.cwd, "calc.py");
+		thought("**Reading the file**\n\nI need to see calc.py first.");
+		tool(
+			{ kind: "read", title: "File calc.py", locations: [{ path: file }] },
+			{ status: "completed", rawOutput: "1: def add(a, b):" },
+		);
+		tool(
+			{ kind: "read", title: "File test_calc.py" },
+			{ status: "completed", rawOutput: "1: from calc import add" },
+		);
+		thought("**Adding subtract**\n\nNow the edit.");
+		tool(
+			{ kind: "edit", title: "File calc.py", locations: [{ path: file }] },
+			{
+				status: "completed",
+				content: [
+					{
+						type: "diff",
+						path: file,
+						oldText: "def add(a, b):\n    return a + b\n",
+						newText:
+							"def add(a, b):\n    return a + b\n\ndef subtract(a, b):\n    return a - b\n",
+					},
+				],
+			},
+		);
+		tool(
+			{ kind: "execute", title: "python3 test_calc.py" },
+			{
+				status: "completed",
+				rawOutput: {
+					output:
+						"Command exited with code 0.\n\nCommand output:\nAll tests passed\r\n",
+					exit_code: 0,
+				},
+			},
+		);
+		return end(s, ["Added subtract and its test."]);
+	}
+	if (text.includes("LONGCMD")) {
+		// a command that outlasts the adapter's running-line delay before it completes. agy 1.5.26 sends a command as
+		// in_progress, pending, its permission request, in_progress again, then the result (acp-trace 2026-12-08, all 7
+		// commands); the request is left out here, so the second in_progress must start the delay again.
+		const id = hex32();
+		const call = { kind: "execute", title: "make build" };
+		update(s.id, {
+			sessionUpdate: "tool_call",
+			toolCallId: id,
+			status: "in_progress",
+			...call,
+		});
+		for (const status of ["pending", "in_progress"])
+			update(s.id, {
+				sessionUpdate: "tool_call_update",
+				toolCallId: id,
+				status,
+				...call,
+			});
+		if (await waitCancellable(s, 1200)) return "cancelled";
+		update(s.id, {
+			sessionUpdate: "tool_call_update",
+			toolCallId: id,
+			status: "completed",
+			...call,
+			rawOutput: {
+				output: "Command exited with code 0.\n\nCommand output:\nbuilt\r\n",
+				exit_code: 0,
+			},
+		});
+		return end(s, ["Built."]);
 	}
 	return end(s, [
 		`FAKE prompt #${s.prompts} in session ${s.id}: `,

@@ -111,6 +111,7 @@ export function makeEnv(
 		queueWaitMs: 500,
 		idleProcessMs: 60_000,
 		retryGraceMs: 300,
+		runningLineMs: 400,
 		askTimeoutMs: 800,
 		cancelWaitMs: 800,
 		acpRequestMs: 30_000,
@@ -199,7 +200,12 @@ export function mainBody(workspace: string, messages: J[], extra: J = {}): J {
 
 export interface Res {
 	status: number;
+	/** The text blocks' text, joined. */
 	text: string;
+	/** The thinking blocks' thinking, joined. */
+	thinking: string;
+	/** Each content block in order: its type and what it carried. */
+	blocks: Array<{ type: string; text: string }>;
 	events: string[];
 	error: { type: string; message: string } | null;
 	/** The usage on the final message_delta, as Claude Code reads it. */
@@ -253,6 +259,8 @@ export async function post(
 	}
 	const events: string[] = [];
 	let text = "";
+	let thinking = "";
+	const blocks: Res["blocks"] = [];
 	let error: Res["error"] = null;
 	let usage: J | null = null;
 	if (status === 200) {
@@ -262,7 +270,14 @@ export async function post(
 			if (!ev) continue;
 			events.push(ev);
 			const d = data ? JSON.parse(data) : {};
-			if (ev === "content_block_delta") text += d.delta?.text ?? "";
+			if (ev === "content_block_start")
+				blocks[d.index] = { type: d.content_block?.type, text: "" };
+			if (ev === "content_block_delta") {
+				text += d.delta?.text ?? "";
+				thinking += d.delta?.thinking ?? "";
+				const b = blocks[d.index];
+				if (b) b.text += d.delta?.text ?? d.delta?.thinking ?? "";
+			}
 			if (ev === "message_delta") usage = d.usage ?? null;
 			if (ev === "error") error = d.error;
 		}
@@ -273,7 +288,17 @@ export async function post(
 			error = { type: "unparsed", message: raw.slice(0, 300) };
 		}
 	}
-	return { status, text, events, error, usage, headers, ms: Date.now() - t0 };
+	return {
+		status,
+		text,
+		thinking,
+		blocks,
+		events,
+		error,
+		usage,
+		headers,
+		ms: Date.now() - t0,
+	};
 }
 
 export const fakeLog = (env: Env): J[] =>

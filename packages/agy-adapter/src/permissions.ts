@@ -134,6 +134,18 @@ export function decide(
 export const pick = (req: acp.RequestPermissionRequest, kind: string) =>
 	req.options.find((o) => o.kind === kind);
 
+/** Whether a permission reply grants the tool. */
+export function allows(
+	req: acp.RequestPermissionRequest,
+	r: acp.RequestPermissionResponse,
+): boolean {
+	if (r.outcome.outcome !== "selected") return false;
+	const id = r.outcome.optionId;
+	return Boolean(
+		req.options.find((o) => o.optionId === id)?.kind.startsWith("allow"),
+	);
+}
+
 /**
  * allow_always is never offered to the user: agy 1.5.2 lists it first, so a reply of "1" would grant a standing
  * approval the adapter's policy never sees again (hotline 1.5.2 asks.jsonl).
