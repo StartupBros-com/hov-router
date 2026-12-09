@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
@@ -19,6 +19,11 @@ import {
 } from "./agy-errors";
 import type { AdapterConfig } from "./config";
 import { HttpError } from "./errors";
+import {
+	buildHandoffDigest,
+	type HandoffReason,
+	handoffPointerLine,
+} from "./handoff";
 import type { OpenLock } from "./open-lock";
 import {
 	allows,
@@ -128,7 +133,8 @@ export interface Sess {
 	cfg: acp.SessionConfigOption[];
 	availableModels: string[];
 	clampNotice: string | null;
-	lastUserIndex: number;
+	/** Highest messages index dispatched to Antigravity; -1 before first turn; null for legacy resumed bindings. */
+	lastUserIndex: number | null;
 	current: Task | null;
 	segments: Map<string, Segment>;
 	compacted: boolean;
@@ -147,6 +153,8 @@ export interface TurnArgs {
 	parts: string[];
 	images: PromptImage[];
 	prevAssistant: string;
+	// biome-ignore lint/suspicious/noExplicitAny: Anthropic messages array is untyped JSON.
+	messages?: any[];
 }
 
 const terminal = (t: Task) =>
@@ -373,6 +381,10 @@ export class AgentHost {
 		private readonly deps: HostDeps,
 	) {}
 
+	private privateTmpDir(): string {
+		return join(this.deps.state.stateDir, "tmp", keyHash(this.workspace));
+	}
+
 	private log(ev: string, data: Record<string, unknown> = {}) {
 		this.deps.state.log(ev, { workspace: this.workspace, ...data });
 	}
@@ -494,6 +506,7 @@ export class AgentHost {
 			cfg.policy,
 			cfg.denyTools,
 			cfg.trustHooks,
+			[this.privateTmpDir()],
 		);
 		this.log("permission", {
 			toolCallId: req.toolCall.toolCallId,
@@ -763,11 +776,7 @@ export class AgentHost {
 		if (!this.agentReady) {
 			// A private temporary folder off the workspace keeps `default` mode asking before edits (measured: agy's
 			// default TMPDIR=/tmp is writable unasked). One process serves one workspace, so one folder per process.
-			const tmp = join(
-				this.deps.state.stateDir,
-				"tmp",
-				keyHash(this.workspace),
-			);
+			const tmp = this.privateTmpDir();
 			mkdirSync(tmp, { recursive: true, mode: 0o700 });
 			const a = startAgent({
 				cmd: cfg.agentCommand,
@@ -1016,7 +1025,8 @@ export class AgentHost {
 		if (!s) {
 			// A Claude Code session this adapter served before (e.g. before a restart or an idle stop) resumes its ACP
 			// session; if the agent cannot resume it, fail closed instead of silently starting without the context.
-			const persisted = this.deps.state.binding(key)?.acpId ?? null;
+			const binding = this.deps.state.binding(key);
+			const persisted = binding?.acpId ?? null;
 			if (persisted) {
 				let r: acp.ResumeSessionResponse;
 				try {
@@ -1042,16 +1052,20 @@ export class AgentHost {
 				}
 				// A new-process resume reverts model, thought_level and mode to defaults (agy #1460); the checks below
 				// re-apply model, effort and mode from these defaults.
+				const persistedLastUserIndex =
+					typeof binding?.lastUserIndex === "number"
+						? binding.lastUserIndex
+						: null;
 				s = {
 					key,
 					acpId: persisted,
 					cfg: r.configOptions ?? [],
 					availableModels: extractAvailableModels(r),
 					clampNotice: null,
-					lastUserIndex: -1,
+					lastUserIndex: persistedLastUserIndex,
 					current: null,
 					segments: new Map(),
-					compacted: false,
+					compacted: Boolean(binding?.compacted),
 					humanLog: [],
 					orphanChunks: 0,
 					context: null,
@@ -1102,6 +1116,7 @@ export class AgentHost {
 				this.deps.state.setBinding(key, {
 					workspace: this.workspace,
 					acpId: r.sessionId,
+					lastUserIndex: -1,
 				});
 			}
 			this.sessions.set(key, s);
@@ -1222,23 +1237,57 @@ export class AgentHost {
 
 	async turn(a: TurnArgs): Promise<Response> {
 		const { state, cfg } = this.deps;
-		const { key, model, effort, idx, fp, parts, images, prevAssistant } = a;
+		const {
+			key,
+			model,
+			effort,
+			idx,
+			fp,
+			parts,
+			images,
+			prevAssistant,
+			messages,
+		} = a;
 		this.lastUsed = Date.now();
 		let sess = this.sessions.get(key);
-		if (sess && idx < sess.lastUserIndex) {
-			if (!sess.compacted)
+		let justResetAfterCompaction = false;
+		const persistedBinding = state.binding(key);
+		const priorLastIdx =
+			sess !== undefined
+				? sess.lastUserIndex
+				: typeof persistedBinding?.lastUserIndex === "number"
+					? persistedBinding.lastUserIndex
+					: null;
+		const wasCompacted = Boolean(
+			sess?.compacted || persistedBinding?.compacted,
+		);
+		if (
+			priorLastIdx !== null &&
+			priorLastIdx >= 0 &&
+			(idx < priorLastIdx || (wasCompacted && idx <= priorLastIdx))
+		) {
+			if (!wasCompacted)
 				return refusalResponse(
 					"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
 				);
 			this.log("history-reset-after-compaction", {
 				sessionKey: key.slice(0, 8),
-				from: sess.lastUserIndex,
+				from: priorLastIdx,
 				to: idx,
 			});
-			sess.compacted = false;
-			sess.lastUserIndex = -1;
+			justResetAfterCompaction = true;
+			if (sess) {
+				sess.compacted = false;
+				sess.lastUserIndex = -1;
+			}
+			state.setLastUserIndex(key, -1);
 			state.forgetDelivered(keyHash(key));
 			state.journal({ kh: keyHash(key), state: "history-reset" });
+		} else if (wasCompacted) {
+			// Compaction occurred before any rewind in index (e.g. compaction at idx 0 followed by a later index); clear the flag.
+			justResetAfterCompaction = true;
+			if (sess) sess.compacted = false;
+			state.setCompacted(key, false);
 		}
 		// Send only the blocks Antigravity has not received (a failed earlier turn's text arrives merged into this one).
 		const kh = keyHash(key);
@@ -1306,6 +1355,7 @@ export class AgentHost {
 				};
 				sess.segments.set(fp, seg);
 				sess.lastUserIndex = idx;
+				state.setLastUserIndex(key, idx);
 				state.markDelivered(kh, idx, freshHashes);
 				state.journal({
 					fp,
@@ -1380,6 +1430,64 @@ export class AgentHost {
 				"Antigravity did not advertise image prompt support (promptCapabilities.image)",
 			);
 		}
+		const agent = this.agent;
+		if (!agent) {
+			this.opening -= 1;
+			this.deps.onChange();
+			throw noRetry(503, "Antigravity process is not running");
+		}
+		// Compute optional one-time TMPDIR handoff digest for mid-conversation switches (session/new with idx > 0)
+		// or switch-away-and-back gaps (idx > lastUserIndex + 2). Never uses systemPrompt.append.
+		let handoffPointer: string | null = null;
+		let handoffNotice: string | null = null;
+		let handoffLog: Record<string, unknown> | null = null;
+		if (!justResetAfterCompaction && Array.isArray(messages) && idx > 0) {
+			let reason: HandoffReason | null = null;
+			let unseenStart = 0;
+			if (sess.lastUserIndex !== null && sess.lastUserIndex < 0) {
+				reason = "mid-chat";
+				unseenStart = 0;
+			} else if (
+				sess.lastUserIndex !== null &&
+				sess.lastUserIndex >= 0 &&
+				idx > sess.lastUserIndex + 2
+			) {
+				reason = "return-gap";
+				unseenStart =
+					messages[sess.lastUserIndex + 1]?.role === "assistant"
+						? sess.lastUserIndex + 2
+						: sess.lastUserIndex + 1;
+			}
+			if (reason && unseenStart < idx) {
+				const digest = buildHandoffDigest(messages.slice(unseenStart, idx), {
+					reason,
+				});
+				if (digest) {
+					const tmpDir = this.privateTmpDir();
+					mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+					const handoffPath = join(tmpDir, `handoff-${kh}-${idx}.md`);
+					writeFileSync(handoffPath, digest.markdown, { mode: 0o600 });
+					handoffPointer = handoffPointerLine(handoffPath);
+					const reasonLabel =
+						reason === "mid-chat"
+							? "mid-conversation switch"
+							: "turns since last Antigravity reply";
+					const omitNote =
+						digest.omittedMessages > 0
+							? `, ${digest.omittedMessages} earlier omitted`
+							: "";
+					handoffNotice = `› Context handoff (${reasonLabel}): ${digest.includedMessages} message(s)${omitNote} saved for Antigravity\n`;
+					handoffLog = {
+						acpSession: sess.acpId,
+						sessionKey: key.slice(0, 8),
+						reason,
+						handoffMessages: digest.includedMessages,
+						handoffChars: digest.chars,
+						handoffOmitted: digest.omittedMessages,
+					};
+				}
+			}
+		}
 		let markDone = () => {};
 		const done = new Promise<void>((r) => {
 			markDone = r;
@@ -1413,10 +1521,17 @@ export class AgentHost {
 		const seg: Segment = { fp, task, start: 0, open: 0, graceTimer: null };
 		sess.segments.set(fp, seg);
 		sess.lastUserIndex = idx;
+		state.setLastUserIndex(key, idx);
 		sess.humanLog = [...sess.humanLog, sendText.slice(0, 200)].slice(-20);
 		if (sess.clampNotice) {
 			push(task, { k: "progress", text: sess.clampNotice });
 			sess.clampNotice = null;
+		}
+		if (handoffNotice) {
+			push(task, { k: "progress", text: handoffNotice });
+		}
+		if (handoffLog) {
+			this.log("context-handoff", handoffLog);
 		}
 		if (sess.orphanChunks > 0) {
 			push(task, {
@@ -1436,19 +1551,20 @@ export class AgentHost {
 			state: "dispatched",
 			humanChars: sendText.length,
 		});
-		const agent = this.agent;
-		if (!agent) throw noRetry(503, "Antigravity process is not running");
 		task.state = "running";
 		const acpSession = sess.acpId;
+		const escapedText = sendText ? escapeCommands(sendText) : "";
+		const promptText =
+			handoffPointer && escapedText
+				? `${handoffPointer}\n\n${escapedText}`
+				: (handoffPointer ?? escapedText);
 		const promptBlocks: acp.ContentBlock[] = [
 			...freshImages.map((img) => ({
 				type: "image" as const,
 				data: img.data,
 				mimeType: img.mimeType,
 			})),
-			...(sendText
-				? [{ type: "text" as const, text: escapeCommands(sendText) }]
-				: []),
+			...(promptText ? [{ type: "text" as const, text: promptText }] : []),
 		];
 		agent.conn.agent
 			.request("session/prompt", {

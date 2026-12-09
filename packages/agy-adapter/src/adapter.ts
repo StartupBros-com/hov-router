@@ -215,6 +215,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				acpId: bound?.acpId ?? "(none yet)",
 				turns: [],
 			};
+			state.setCompacted(key, true);
 			const summary = [
 				"<analysis>This conversation runs on the Antigravity route; Antigravity holds the full working context in its own session.</analysis>",
 				"<summary>",
@@ -298,6 +299,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					parts,
 					images,
 					prevAssistant,
+					messages: body.messages,
 				});
 			} finally {
 				host.releaseIfUnused();

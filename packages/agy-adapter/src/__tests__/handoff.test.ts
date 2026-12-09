@@ -1,0 +1,441 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DEFAULT_POLICY } from "../config";
+import { buildHandoffDigest, DEFAULT_HANDOFF_MAX_CHARS } from "../handoff";
+import { decide } from "../permissions";
+import { keyHash } from "../state";
+import {
+	adapterLog,
+	assistant,
+	type Env,
+	fakeLog,
+	mainBody,
+	makeEnv,
+	makeProject,
+	post,
+	startIn,
+	user,
+} from "./fixtures/harness";
+
+const envs: Env[] = [];
+const mk = (o = {}) => {
+	const e = makeEnv(o);
+	envs.push(e);
+	return e;
+};
+afterEach(async () => {
+	while (envs.length) await envs.pop()?.cleanup();
+});
+
+const SID = (tag: string) => `handoff-${tag}-0000-0000-000000000001`;
+const POINTER_RE =
+	/^Earlier conversation context is saved at ([^\n;]+); read it if needed to answer the request below\.\n\n/;
+
+describe("buildHandoffDigest (unit)", () => {
+	test("strips reminders, wrappers, ultracode workflow attachment, and thinking; compacts tools and marks omitted media", () => {
+		const messages = [
+			{
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: "<local-command-caveat>ignore me</local-command-caveat>",
+					},
+					{
+						type: "text",
+						text: "# Workflow authoring reference\n17KB of bundled docs",
+					},
+					{
+						type: "text",
+						text: "Investigate auth bug <system-reminder>secret reminder</system-reminder> in login.ts",
+					},
+					{
+						type: "image",
+						source: { type: "base64", media_type: "image/png", data: "AAAA" },
+					},
+				],
+			},
+			{
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "private chain of thought" },
+					{ type: "redacted_thinking", data: "redacted" },
+					{ type: "text", text: "Let me check login.ts." },
+					{
+						type: "tool_use",
+						id: "toolu_1",
+						name: "Read",
+						input: { file_path: "src/login.ts" },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "toolu_1",
+						content: `export function login() {}\n${"x".repeat(800)}`,
+					},
+				],
+			},
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "Found a null check bug on line 42." }],
+			},
+		];
+
+		const digest = buildHandoffDigest(messages, { reason: "mid-chat" });
+		expect(digest).not.toBeNull();
+		expect(digest?.includedMessages).toBe(4);
+		expect(digest?.omittedMessages).toBe(0);
+		const md = digest?.markdown ?? "";
+		expect(md).toContain("Investigate auth bug  in login.ts");
+		expect(md).toContain("[image omitted: image/png]");
+		expect(md).toContain("Let me check login.ts.");
+		expect(md).toContain("Read(src/login.ts)");
+		expect(md).toContain("Result (Read):");
+		expect(md).toContain("truncated");
+		expect(md).toContain("Found a null check bug on line 42.");
+		expect(md).not.toContain("local-command-caveat");
+		expect(md).not.toContain("Workflow authoring reference");
+		expect(md).not.toContain("secret reminder");
+		expect(md).not.toContain("private chain of thought");
+		expect(md).not.toContain("redacted");
+	});
+
+	test("truncates earliest turns first when exceeding maxChars and notes omitted count", () => {
+		const messages = [
+			user(`OLDEST_UNIQUE_TOKEN ${"a".repeat(600)}`),
+			assistant(`MIDDLE_UNIQUE_TOKEN ${"b".repeat(600)}`),
+			user("RECENT_QUESTION about deployment"),
+			assistant("RECENT_ANSWER confirming backend-only"),
+		];
+		const digest = buildHandoffDigest(messages, {
+			reason: "mid-chat",
+			maxChars: 900,
+		});
+		expect(digest).not.toBeNull();
+		expect(digest?.omittedMessages).toBeGreaterThan(0);
+		expect(digest?.includedMessages).toBeGreaterThan(0);
+		expect(digest?.chars).toBeLessThanOrEqual(900);
+		expect(digest?.markdown).toContain("RECENT_QUESTION");
+		expect(digest?.markdown).toContain("RECENT_ANSWER");
+		expect(digest?.markdown).not.toContain("OLDEST_UNIQUE_TOKEN");
+		expect(digest?.markdown).toContain("omitted");
+	});
+
+	test("returns null when unseen messages contain only stripped wrappers", () => {
+		const messages = [
+			user("<system-reminder>only reminder</system-reminder>"),
+			{
+				role: "assistant",
+				content: [{ type: "thinking", thinking: "only thought" }],
+			},
+		];
+		expect(buildHandoffDigest(messages, { reason: "mid-chat" })).toBeNull();
+		expect(DEFAULT_HANDOFF_MAX_CHARS).toBeGreaterThan(4000);
+	});
+});
+
+describe("permission policy for private TMPDIR handoff reads", () => {
+	test("allows read inside privateTmpDir even without trustHooks, while denying edit outside workspace", () => {
+		const env = mk();
+		const ws = makeProject(env, "perm");
+		const tmpDir = join(env.stateDir, "tmp", keyHash(ws));
+		const handoffFile = join(tmpDir, "handoff-test.md");
+		const seenRead = {
+			kinds: new Set(["read"]),
+			paths: new Set([handoffFile]),
+			rawInput: { absolute_path: handoffFile },
+			names: new Set(["read_file"]),
+		};
+		const rRead = decide(
+			{ toolCallId: "t1", kind: "read", title: "read_file" },
+			seenRead,
+			ws,
+			DEFAULT_POLICY,
+			[],
+			false,
+			[tmpDir],
+		);
+		expect(rRead.decision).toBe("allow-in-workspace");
+
+		const seenEdit = {
+			kinds: new Set(["edit"]),
+			paths: new Set([handoffFile]),
+			rawInput: { target_file: handoffFile },
+			names: new Set(["edit_file"]),
+		};
+		const rEdit = decide(
+			{ toolCallId: "t2", kind: "edit", title: "edit_file" },
+			seenEdit,
+			ws,
+			DEFAULT_POLICY,
+			[],
+			false,
+			[tmpDir],
+		);
+		expect(rEdit.decision).toBe("deny");
+	});
+});
+
+describe("mid-conversation /model switch handoff (integration)", () => {
+	test("normal turn 0 does not create a handoff or prepend a pointer", async () => {
+		const env = mk();
+		const ws = makeProject(env, "turn0", SID("turn0"));
+		const r = await post(env, SID("turn0"), mainBody(ws, [user("first turn")]));
+		expect(r.status).toBe(200);
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0].text).toBe("first turn");
+		expect(r.text).not.toContain("Context handoff");
+		expect(adapterLog(env).filter((e) => e.ev === "context-handoff")).toEqual(
+			[],
+		);
+	});
+
+	test("mid-conversation switch (session/new with idx > 0) writes TMPDIR handoff once and logs only counts", async () => {
+		const env = mk();
+		const ws = makeProject(env, "mid", SID("mid"));
+		const priorMessages = [
+			user("Design the cache invalidation strategy for SECRET_PROJECT_ALPHA"),
+			assistant("I propose an event-driven invalidation queue."),
+			user("Sounds good, what about TTL fallback?"),
+			assistant("Use a 5-minute TTL safety net."),
+		];
+		const r1 = await post(
+			env,
+			SID("mid"),
+			mainBody(ws, [
+				...priorMessages,
+				user("Now write the implementation and /logout safely"),
+			]),
+		);
+		expect(r1.status).toBe(200);
+		expect(r1.text).toContain("› Context handoff (mid-conversation switch):");
+
+		const prompts1 = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts1).toHaveLength(1);
+		const m = POINTER_RE.exec(prompts1[0].text);
+		expect(m).not.toBeNull();
+		const handoffPath = m?.[1] ?? "";
+		expect(handoffPath.startsWith(join(env.stateDir, "tmp", keyHash(ws)))).toBe(
+			true,
+		);
+		expect(existsSync(handoffPath)).toBe(true);
+		const fileContent = readFileSync(handoffPath, "utf8");
+		expect(fileContent).toContain("SECRET_PROJECT_ALPHA");
+		expect(fileContent).toContain("5-minute TTL safety net.");
+		// Slash command in user text is still escaped without breaking the handoff path
+		expect(prompts1[0].text).toContain("/\u200blogout");
+		expect(prompts1[0].text).not.toContain("/\u200bhome");
+
+		// adapter.ndjson logs counts only, never prompt text
+		const handoffLogs = adapterLog(env).filter(
+			(e) => e.ev === "context-handoff",
+		);
+		expect(handoffLogs).toHaveLength(1);
+		expect(handoffLogs[0].handoffMessages).toBe(4);
+		expect(handoffLogs[0].handoffOmitted).toBe(0);
+		expect(handoffLogs[0].handoffChars).toBe(fileContent.length);
+		expect(JSON.stringify(handoffLogs[0])).not.toContain(
+			"SECRET_PROJECT_ALPHA",
+		);
+
+		// Subsequent normal turn on agy must NOT repeat the handoff
+		const r2 = await post(
+			env,
+			SID("mid"),
+			mainBody(ws, [
+				...priorMessages,
+				user("Now write the implementation and /logout safely"),
+				assistant(r1.text),
+				user("Add unit tests too"),
+			]),
+		);
+		expect(r2.status).toBe(200);
+		const prompts2 = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts2).toHaveLength(2);
+		expect(prompts2[1].text).toBe("Add unit tests too");
+		expect(r2.text).not.toContain("Context handoff");
+	});
+
+	test("switch-away-and-back gap (idx > lastUserIndex + 2) hands off only unseen gap turns", async () => {
+		const env = mk();
+		const ws = makeProject(env, "gap", SID("gap"));
+		const t0 = [user("AGY_ALREADY_SAW_THIS")];
+		const r0 = await post(env, SID("gap"), mainBody(ws, t0));
+		expect(r0.status).toBe(200);
+
+		// Simulate switching away to Claude for 2 turns, then returning to agy
+		const withGap = [
+			...t0,
+			assistant("AGY_OWN_REPLY"),
+			user("OTHER_MODEL_TURN_1"),
+			assistant("OTHER_MODEL_REPLY_1"),
+			user("OTHER_MODEL_TURN_2"),
+			assistant("OTHER_MODEL_REPLY_2"),
+			user("Back on Neon, continue"),
+		];
+		const rBack = await post(env, SID("gap"), mainBody(ws, withGap));
+		expect(rBack.status).toBe(200);
+		expect(rBack.text).toContain("› Context handoff");
+
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(2);
+		const m = POINTER_RE.exec(prompts[1].text);
+		expect(m).not.toBeNull();
+		const md = readFileSync(m?.[1] ?? "", "utf8");
+		expect(md).toContain("OTHER_MODEL_TURN_1");
+		expect(md).toContain("OTHER_MODEL_REPLY_2");
+		expect(md).not.toContain("AGY_ALREADY_SAW_THIS");
+		expect(md).not.toContain("AGY_OWN_REPLY");
+	});
+
+	test("persists lastUserIndex across restart/resume: no duplicate handoff on normal resume, catches gap after restart", async () => {
+		const env = mk();
+		const ws = makeProject(env, "restart", SID("restart"));
+		const r0 = await post(env, SID("restart"), mainBody(ws, [user("turn 0")]));
+		expect(r0.status).toBe(200);
+
+		// Restart adapter (forces session/resume)
+		await env.adapter?.stop();
+		startIn(env);
+
+		// Normal next turn (idx = 2 === lastUserIndex + 2): no handoff
+		const m1 = [
+			user("turn 0"),
+			assistant(r0.text),
+			user("turn 1 after restart"),
+		];
+		const r1 = await post(env, SID("restart"), mainBody(ws, m1));
+		expect(r1.status).toBe(200);
+		const promptsAfterResume = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(promptsAfterResume).toHaveLength(2);
+		expect(promptsAfterResume[1].text).toBe("turn 1 after restart");
+		expect(r1.text).not.toContain("Context handoff");
+
+		// Restart again, then return with a gap (idx = 6 > 2 + 2): handoff fires for unseen slice
+		await env.adapter?.stop();
+		startIn(env);
+		const mGap = [
+			...m1,
+			assistant(r1.text),
+			user("AWAY_AFTER_RESTART"),
+			assistant("AWAY_REPLY_AFTER_RESTART"),
+			user("back again"),
+		];
+		const r2 = await post(env, SID("restart"), mainBody(ws, mGap));
+		expect(r2.status).toBe(200);
+		const promptsAfterGap = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(promptsAfterGap).toHaveLength(3);
+		const m = POINTER_RE.exec(promptsAfterGap[2].text);
+		expect(m).not.toBeNull();
+		const md = readFileSync(m?.[1] ?? "", "utf8");
+		expect(md).toContain("AWAY_AFTER_RESTART");
+		expect(md).not.toContain("turn 0");
+	});
+
+	test("legacy sessions.json binding without lastUserIndex resumes without spurious handoff", async () => {
+		const env = mk();
+		const ws = makeProject(env, "legacy", SID("legacy"));
+		const r0 = await post(env, SID("legacy"), mainBody(ws, [user("initial")]));
+		expect(r0.status).toBe(200);
+		await env.adapter?.stop();
+
+		// Strip lastUserIndex from sessions.json to simulate pre-feature binding
+		const sessionsPath = join(env.stateDir, "sessions.json");
+		const bindings = JSON.parse(readFileSync(sessionsPath, "utf8"));
+		delete bindings[SID("legacy")].lastUserIndex;
+		writeFileSync(sessionsPath, JSON.stringify(bindings, null, 1));
+		startIn(env);
+
+		const r1 = await post(
+			env,
+			SID("legacy"),
+			mainBody(ws, [
+				user("initial"),
+				assistant(r0.text),
+				user("resumed from legacy"),
+			]),
+		);
+		expect(r1.status).toBe(200);
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(2);
+		expect(prompts[1].text).toBe("resumed from legacy");
+	});
+
+	test("watermark does not advance when a turn fails before dispatch", async () => {
+		const env = mk();
+		const ws = makeProject(env, "failpre", SID("failpre"));
+		const prior = [user("prior context"), assistant("prior answer")];
+
+		// First attempt uses an unoffered model -> 409 before dispatch
+		const bad = await post(
+			env,
+			SID("failpre"),
+			mainBody(ws, [...prior, user("do the thing")], {
+				model: "not-a-real-model",
+			}),
+		);
+		expect(bad.status).toBe(409);
+
+		// Retry with valid model must still receive the initial mid-chat handoff
+		const ok = await post(
+			env,
+			SID("failpre"),
+			mainBody(ws, [...prior, user("do the thing")]),
+		);
+		expect(ok.status).toBe(200);
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(1);
+		const m = POINTER_RE.exec(prompts[0].text);
+		expect(m).not.toBeNull();
+		expect(readFileSync(m?.[1] ?? "", "utf8")).toContain("prior context");
+	});
+
+	test("compaction does not trigger a spurious handoff on the post-compaction turn", async () => {
+		const env = mk();
+		const ws = makeProject(env, "compact", SID("compact"));
+		const r0 = await post(env, SID("compact"), mainBody(ws, [user("turn 0")]));
+		expect(r0.status).toBe(200);
+		const r1 = await post(
+			env,
+			SID("compact"),
+			mainBody(ws, [user("turn 0"), assistant(r0.text), user("turn 1")]),
+		);
+		expect(r1.status).toBe(200);
+
+		const comp = await post(
+			env,
+			SID("compact"),
+			mainBody(ws, [
+				user("turn 0"),
+				assistant(r0.text),
+				user("turn 1"),
+				assistant(r1.text),
+				user(
+					"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nSummarize",
+				),
+			]),
+		);
+		expect(comp.status).toBe(200);
+
+		// Post-compaction turn arrives at idx = 2 with summary at idx 0..1
+		const after = await post(
+			env,
+			SID("compact"),
+			mainBody(ws, [
+				user("This session is being continued from a previous conversation"),
+				assistant("Understood."),
+				user("continue after compact"),
+			]),
+		);
+		expect(after.status).toBe(200);
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(3);
+		expect(prompts[2].text).toBe("continue after compact");
+	});
+});
