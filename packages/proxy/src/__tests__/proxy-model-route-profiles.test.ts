@@ -5027,13 +5027,6 @@ describe("adapter route side requests (#1178)", () => {
 				},
 			},
 		},
-		{
-			label: "a tool-carrying request with structured output",
-			body: {
-				tools: [TOOL],
-				output_config: { format: { type: "json_schema", schema: {} } },
-			},
-		},
 	])("keeps $label on the route", async ({ body }) => {
 		const { harness, requests } = setup();
 		const request = apiRequest(
@@ -5049,6 +5042,98 @@ describe("adapter route side requests (#1178)", () => {
 			model: LOGICAL_MODEL,
 		});
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
+	});
+
+	it("routes tool-less helpers to helperModel and subagents or structured-output tool runs to agentModel", async () => {
+		const HELPER_MODEL = "claude-haiku-5-5";
+		const AGENT_MODEL = "claude-sonnet-5-5";
+		const { harness, registry, requests } = setup(
+			makeRegistry({
+				exclusiveAccount: true,
+				sideRequests: {
+					helperModel: HELPER_MODEL,
+					agentModel: AGENT_MODEL,
+				},
+			}),
+		);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-split" };
+
+		// Establish a main-thread binding first.
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+		expect(bound(registry, "s-split")).toBe("pro-primary-sol");
+
+		// 1. Stateless tool-less helper -> helperModel
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					tools: [],
+					output_config: { format: { type: "json_schema", schema: {} } },
+				}),
+			),
+		).toBe(200);
+
+		// 2. Structured-output headless run with tools -> agentModel
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					tools: [TOOL],
+					output_config: { format: { type: "json_schema", schema: {} } },
+				}),
+			),
+		).toBe(200);
+
+		// 3. Picker-inheriting subagent -> agentModel
+		expect(
+			await send(
+				harness,
+				apiRequest(
+					"/v1/messages",
+					PROFILE_MODEL,
+					{ ...session, "x-claude-code-agent-id": "split-child-picker" },
+					{ tools: [TOOL] },
+				),
+			),
+		).toBe(200);
+
+		// 4. Stock-model subagent -> preserves its own requested stock model
+		expect(
+			await send(
+				harness,
+				apiRequest(
+					"/v1/messages",
+					CHILD_MODEL,
+					{ ...session, "x-claude-code-agent-id": "split-child-stock" },
+					{ tools: [TOOL] },
+				),
+			),
+		).toBe(200);
+
+		expect(requests.slice(1).map((r) => r.url)).toEqual([
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+		]);
+		expect(await fetchedJson(requests[1])).toMatchObject({
+			model: HELPER_MODEL,
+		});
+		expect(await fetchedJson(requests[2])).toMatchObject({
+			model: AGENT_MODEL,
+		});
+		expect(await fetchedJson(requests[3])).toMatchObject({
+			model: AGENT_MODEL,
+		});
+		expect(await fetchedJson(requests[4])).toMatchObject({
+			model: CHILD_MODEL,
+		});
+		expect(bound(registry, "s-split")).toBe("pro-primary-sol");
 	});
 
 	it("keeps a tool-less request on the route without Claude Code's user agent", async () => {

@@ -5,6 +5,7 @@
 	"main": "./src/index.ts",
 	"exports": {
 		".": "./src/index.ts",
+		"./claude-code-wire": "./src/claude-code-wire.ts",
 		"./managed-routing": "./src/managed-routing.ts",
 		"./model-mappings": "./src/model-mappings.ts",
 		"./models": "./src/models.ts",

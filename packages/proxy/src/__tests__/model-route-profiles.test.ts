@@ -189,6 +189,32 @@ describe("sideRequests profile policy", () => {
 		).toEqual({ model: LATEST_OPUS_MODEL });
 	});
 
+	it("accepts split helperModel and agentModel and resolves bare family aliases", () => {
+		const configured = parse({
+			...exclusive,
+			sideRequests: { helperModel: "haiku", agentModel: "sonnet" },
+		});
+		expect(configured.sideRequests).toEqual({
+			helperModel: LATEST_HAIKU_MODEL,
+			agentModel: LATEST_SONNET_MODEL,
+		});
+		expect(Object.isFrozen(configured.sideRequests)).toBe(true);
+		expect(describeModelRouteProfileFlow(configured, "agy-neon")).toBe(
+			`inference on agy-neon · helpers use ${LATEST_HAIKU_MODEL} · subagents use ${LATEST_SONNET_MODEL}`,
+		);
+
+		const sameModel = parse({
+			...exclusive,
+			sideRequests: {
+				helperModel: "claude-sonnet-5-5",
+				agentModel: "claude-sonnet-5-5",
+			},
+		});
+		expect(describeModelRouteProfileFlow(sameModel, "agy-neon")).toBe(
+			"inference on agy-neon · subagents and helpers use claude-sonnet-5-5",
+		);
+	});
+
 	it.each([
 		{ sideRequests: null },
 		{ sideRequests: {} },
@@ -197,6 +223,24 @@ describe("sideRequests profile policy", () => {
 		{ sideRequests: { model: 7 } },
 		{ sideRequests: { model: "x".repeat(257) } },
 		{ sideRequests: { model: "claude-opus-5-5", extra: true } },
+		{ sideRequests: { helperModel: "haiku" } },
+		{ sideRequests: { agentModel: "sonnet" } },
+		{
+			sideRequests: {
+				model: "opus",
+				helperModel: "haiku",
+				agentModel: "sonnet",
+			},
+		},
+		{ sideRequests: { helperModel: "", agentModel: "sonnet" } },
+		{ sideRequests: { helperModel: "haiku", agentModel: "   " } },
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				extra: true,
+			},
+		},
 		{ sideRequests: ["claude-opus-5-5"] },
 	])("rejects malformed side policy $sideRequests", (fields) => {
 		expect(() => parse({ ...exclusive, ...fields })).toThrow("sideRequests");
@@ -212,6 +256,18 @@ describe("sideRequests profile policy", () => {
 			expect(() => parse({ ...exclusive, sideRequests: { model } })).toThrow(
 				"sideRequests",
 			);
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: { helperModel: model, agentModel: "sonnet" },
+				}),
+			).toThrow("sideRequests");
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: { helperModel: "haiku", agentModel: model },
+				}),
+			).toThrow("sideRequests");
 		}
 	});
 

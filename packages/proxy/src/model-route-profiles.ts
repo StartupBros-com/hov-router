@@ -115,9 +115,24 @@ export interface ModelRouteProfile {
 	readonly sideRequests?: SideRequestPolicy;
 }
 
-export interface SideRequestPolicy {
-	/** A stock model id, never a picker id; ordinary routing serves it. */
-	readonly model: string;
+export type SideRequestPolicy =
+	| {
+			/** Stock model id applied to both helpers and agents; never a picker id. */
+			readonly model: string;
+	  }
+	| {
+			/** Stock model id for stateless tool-less helpers (e.g. `haiku`). */
+			readonly helperModel: string;
+			/** Stock model id for subagents and structured-output tool runs (e.g. `sonnet`). */
+			readonly agentModel: string;
+	  };
+
+export function resolveSideRequestModel(
+	policy: SideRequestPolicy,
+	kind: "helper" | "agent",
+): string {
+	if ("model" in policy) return policy.model;
+	return kind === "helper" ? policy.helperModel : policy.agentModel;
 }
 
 /** Any first-party Anthropic OAuth account, in the load balancer's order. */
@@ -194,8 +209,13 @@ function describePlacement(
 function describeFlow(profile: ModelRouteProfile): string {
 	if (profile.selection === "capability")
 		return "subagents try the pool first · no fallback";
-	if (profile.sideRequests)
-		return `subagents and helpers use ${profile.sideRequests.model}`;
+	if (profile.sideRequests) {
+		const helper = resolveSideRequestModel(profile.sideRequests, "helper");
+		const agent = resolveSideRequestModel(profile.sideRequests, "agent");
+		return helper === agent
+			? `subagents and helpers use ${helper}`
+			: `helpers use ${helper} · subagents use ${agent}`;
+	}
 	if (isBoundedModelRouteProfile(profile))
 		return "size-capped · subagents too · no fallback";
 	if (profile.webSearchHelper)
@@ -260,36 +280,62 @@ function parseWebSearchHelperPolicy(
 	return Object.freeze({ accountIds: Object.freeze(accountIds) });
 }
 
-function parseSideRequestPolicy(
-	policy: unknown,
+function parseSideRequestModel(
+	raw: unknown,
+	field: string,
 	index: number,
-): SideRequestPolicy {
-	if (
-		!isPlainObject(policy) ||
-		Object.keys(policy).length !== 1 ||
-		!("model" in policy)
-	) {
-		throw configError(`profile ${index} sideRequests requires exactly a model`);
-	}
-	const written = typeof policy.model === "string" ? policy.model.trim() : "";
+): string {
+	const written = typeof raw === "string" ? raw.trim() : "";
 	if (!written || written.length > MAX_MODEL_ID_LENGTH) {
 		throw configError(
-			`profile ${index} sideRequests model must be 1-${MAX_MODEL_ID_LENGTH} characters`,
+			`profile ${index} sideRequests ${field} must be 1-${MAX_MODEL_ID_LENGTH} characters`,
 		);
 	}
 	if (written.startsWith(MODEL_ROUTE_PROFILE_MODEL_PREFIX)) {
 		throw configError(
-			`profile ${index} sideRequests model must be a stock model, not a picker id`,
+			`profile ${index} sideRequests ${field} must be a stock model, not a picker id`,
 		);
 	}
 	const model = resolveRouteProfileModelAlias(written);
 	// A route-only family is served only through a profile, never the pool.
 	if (isRouteOnlyClaudeModelId(model)) {
 		throw configError(
-			`profile ${index} sideRequests model ${written} is route-only; ordinary routing cannot serve it`,
+			`profile ${index} sideRequests ${field} ${written} is route-only; ordinary routing cannot serve it`,
 		);
 	}
-	return Object.freeze({ model });
+	return model;
+}
+
+function parseSideRequestPolicy(
+	policy: unknown,
+	index: number,
+): SideRequestPolicy {
+	if (!isPlainObject(policy)) {
+		throw configError(
+			`profile ${index} sideRequests requires either { model } or { helperModel, agentModel }`,
+		);
+	}
+	const keys = Object.keys(policy);
+	if (keys.length === 1 && "model" in policy) {
+		const model = parseSideRequestModel(policy.model, "model", index);
+		return Object.freeze({ model });
+	}
+	if (keys.length === 2 && "helperModel" in policy && "agentModel" in policy) {
+		const helperModel = parseSideRequestModel(
+			policy.helperModel,
+			"helperModel",
+			index,
+		);
+		const agentModel = parseSideRequestModel(
+			policy.agentModel,
+			"agentModel",
+			index,
+		);
+		return Object.freeze({ helperModel, agentModel });
+	}
+	throw configError(
+		`profile ${index} sideRequests requires either { model } or { helperModel, agentModel }`,
+	);
 }
 
 function requiredString(

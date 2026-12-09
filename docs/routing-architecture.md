@@ -125,13 +125,14 @@ Merging source does not configure, activate or deploy this option. Live acceptan
 
 ### Adapter route side requests
 
-An exact profile that reserves its account (`exclusiveAccount: true`) may set `sideRequests: { model }` ([configuration](configuration.md#claude-code-model-route-profiles)). It is for an account that answers only some Claude Code requests itself: the [Antigravity adapter](antigravity-adapter.md) serves a session title and a main-thread turn and refuses the rest. Before resolution, the proxy reads the profile the request would get, without refreshing a binding (`peekProfile`), and classifies the final body the way the adapter does (`route-side-requests.ts`, checked against the adapter's own functions in its test). A `/v1/messages` request with Claude Code's user agent that is a subagent, or that has no tools, skips the profile:
+An exact profile that reserves its account (`exclusiveAccount: true`) may set `sideRequests` to `{ model }` or `{ helperModel, agentModel }` ([configuration](configuration.md#claude-code-model-route-profiles)). It is for an account that answers only some Claude Code requests itself: the [Antigravity adapter](antigravity-adapter.md) serves a session title and a main-thread turn and refuses the rest. Before resolution, the proxy reads the profile the request would get, without refreshing a binding (`peekProfile`), and classifies the final body using the shared `@hov-router/core` wire-protocol classifier (`claude-code-wire.ts`, also used by the adapter itself). A `/v1/messages` request with Claude Code's user agent that is not `served` skips the profile:
 
+- stateless tool-less requests (`helper`: `tools` absent or empty, not a title or subagent) rewrite the picker id to `helperModel` (or `model`);
+- subagents and tool-bearing requests with `output_config.format` (`agent`) rewrite the picker id to `agentModel` (or `model`), while keeping any stock model a subagent explicitly named;
 - it gets no route resolution, so neither commit runs and it withdraws its own root reservation, as a WebSearch helper does;
-- its picker id becomes the side model, and a stock model a subagent named stays;
-- it takes ordinary routing, which the account reservation keeps away from the adapter's account.
+- it takes ordinary routing (including any assigned family Combos), which the account reservation keeps away from the adapter's account.
 
-A subagent that names another lane's picker keeps the existing conflict refusal. A token count, a title, a main-thread turn and a request with tools and structured output stay on the profile. Without the field, nothing changes.
+A subagent that names another lane's picker keeps the existing conflict refusal. A token count, a title, and a main-thread turn stay on the profile. Without the field, nothing changes.
 
 ### Hosted WebSearch routing contract
 
