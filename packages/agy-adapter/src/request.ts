@@ -97,6 +97,7 @@ export function newestHuman(messages: Body[]): {
 	human: string;
 	parts: string[];
 	images: PromptImage[];
+	mergedToolResults: Body[];
 	prevAssistant: string;
 	droppedAttachments: number;
 } {
@@ -111,12 +112,9 @@ export function newestHuman(messages: Body[]): {
 	const c = messages[idx].content;
 	const blocks: Body[] =
 		typeof c === "string" ? [{ type: "text", text: c }] : c;
-	if (blocks.some((b) => b.type === "tool_result"))
-		throw refusal(
-			"tool_result in the newest user message; this route never issues tool_use",
-		);
+	const mergedToolResults = blocks.filter((b) => b.type === "tool_result");
 	const unsupported = blocks.filter(
-		(b) => b.type !== "text" && b.type !== "image",
+		(b) => b.type !== "text" && b.type !== "image" && b.type !== "tool_result",
 	);
 	if (unsupported.length > 0)
 		throw refusal(
@@ -124,6 +122,17 @@ export function newestHuman(messages: Body[]): {
 		);
 	const images = extractImages(blocks);
 	const { parts, dropped } = humanParts(blocks);
+	// Pure tool_result turns (or tool_result at idx 0 with no prior model) must fail closed.
+	// When a user switches /model into Antigravity after another model errored mid-tool-loop (e.g. 402/429),
+	// Claude Code merges the new human text into the unanswered tool_result user message; admit it so the
+	// handoff digest carries those tool results along with the prior assistant's tool_use.
+	if (
+		mergedToolResults.length > 0 &&
+		(idx === 0 || (parts.length === 0 && images.length === 0))
+	)
+		throw refusal(
+			"tool_result in the newest user message; this route never issues tool_use",
+		);
 	let prevAssistant = "";
 	for (let i = idx - 1; i >= 0; i--) {
 		if (messages[i].role === "assistant") {
@@ -143,6 +152,7 @@ export function newestHuman(messages: Body[]): {
 		human: parts.join("\n\n"),
 		parts,
 		images,
+		mergedToolResults,
 		prevAssistant,
 		droppedAttachments: dropped,
 	};
