@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { AgentHost, type HostDeps } from "./agent-host";
 import { HttpError } from "./errors";
 import { OpenLock } from "./open-lock";
@@ -52,6 +53,16 @@ export class HostPool {
 		return h;
 	}
 
+	private busySummary(): string {
+		const names = [...this.hosts.entries()]
+			.filter(([, h]) => h.live && h.busy)
+			.map(([ws]) => basename(ws) || ws);
+		if (names.length === 0) return "";
+		const shown = names.slice(0, 4).join(", ");
+		const extra = names.length > 4 ? ` +${names.length - 4} more` : "";
+		return `, busy: ${shown}${extra}`;
+	}
+
 	async acquire(workspace: string): Promise<AgentHost> {
 		const { maxProcesses, maxQueue, queueWaitMs } = this.deps.cfg;
 		const host = this.hostFor(workspace);
@@ -77,7 +88,7 @@ export class HostPool {
 						throw new HttpError(
 							529,
 							"overloaded_error",
-							`the Antigravity adapter is at its limit (${maxProcesses} process(es), ${this.queued} queued); try again later`,
+							`the Antigravity adapter is at its limit (${maxProcesses} process(es)${this.busySummary()}, ${this.queued} queued); try again later or raise --max-processes`,
 						);
 					counted = true;
 					this.queued += 1;
@@ -88,7 +99,7 @@ export class HostPool {
 					throw new HttpError(
 						529,
 						"overloaded_error",
-						`the Antigravity adapter stayed at its limit for ${Math.round(queueWaitMs / 1000)} s; try again later`,
+						`the Antigravity adapter stayed at its limit (${maxProcesses} process(es)${this.busySummary()}) for ${Math.round(queueWaitMs / 1000)} s; try again later or raise --max-processes`,
 					);
 				await new Promise<void>((resolve) => {
 					const t = setTimeout(done, left);

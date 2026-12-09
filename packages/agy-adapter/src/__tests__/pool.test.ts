@@ -126,7 +126,20 @@ describe("process owner and queue", () => {
 		const r = await post(env, b, mainBody(wsB, [user("too late")]));
 		expect(r.status).toBe(529);
 		expect(r.error?.type).toBe("overloaded_error");
+		expect(r.error?.message).toContain("busy: A");
+		expect(r.error?.message).toContain("--max-processes");
 		expect(env.adapter?.pool.queueLength).toBe(0);
+		// Claude Code follows an exhausted streaming 529 with a non-streaming resend of the same turn:
+		// replay the real overload reason as a non-retryable 409 instead of "non-streaming requests are not supported".
+		const fallback = await post(env, b, {
+			...mainBody(wsB, [user("too late")]),
+			stream: false,
+		});
+		expect(fallback.status).toBe(409);
+		expect(fallback.headers["x-should-retry"]).toBe("false");
+		expect(fallback.error?.message).toContain("stayed at its limit");
+		expect(fallback.error?.message).toContain("busy: A");
+		expect(fallback.error?.message).not.toContain("non-streaming");
 		await post(
 			env,
 			a,

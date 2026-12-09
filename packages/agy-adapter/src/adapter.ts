@@ -80,6 +80,44 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 	// retry or a second message cannot start a second ACP session or send the same prompt twice. Streaming runs
 	// outside the lock.
 	const admission = new Map<string, Promise<unknown>>();
+	// Short-lived record of pre-dispatch errors (e.g. 529 queue timeout before a Task exists) keyed by turn
+	// fingerprint, so Claude Code's immediate non-streaming fallback shows the real reason instead of
+	// "non-streaming requests are not supported".
+	const PRE_DISPATCH_ERR_TTL_MS = 5 * 60_000;
+	const PRE_DISPATCH_ERR_MAX = 256;
+	const recentErrors = new Map<
+		string,
+		{ status: number; etype: string; message: string; at: number }
+	>();
+	function rememberError(fp: string, e: HttpError) {
+		const now = Date.now();
+		recentErrors.delete(fp);
+		recentErrors.set(fp, {
+			status: e.status,
+			etype: e.etype,
+			message: e.message,
+			at: now,
+		});
+		if (recentErrors.size > PRE_DISPATCH_ERR_MAX) {
+			for (const [k, v] of recentErrors) {
+				if (
+					now - v.at > PRE_DISPATCH_ERR_TTL_MS ||
+					recentErrors.size > PRE_DISPATCH_ERR_MAX
+				)
+					recentErrors.delete(k);
+				if (recentErrors.size <= PRE_DISPATCH_ERR_MAX) break;
+			}
+		}
+	}
+	function recallError(fp: string) {
+		const hit = recentErrors.get(fp);
+		if (!hit) return null;
+		if (Date.now() - hit.at > PRE_DISPATCH_ERR_TTL_MS) {
+			recentErrors.delete(fp);
+			return null;
+		}
+		return hit;
+	}
 	async function withAdmission<T>(
 		key: string,
 		fn: () => Promise<T>,
@@ -259,6 +297,14 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					ended.message,
 					noRetryHeaders(),
 				);
+			const recent = recallError(fp);
+			if (recent)
+				return jsonError(
+					recent.status === 403 ? 403 : 409,
+					recent.etype,
+					recent.message,
+					noRetryHeaders(),
+				);
 			const prior = state.priorRuns.get(fp);
 			return refusalResponse(
 				prior
@@ -297,9 +343,15 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			// Bind on the first accepted turn; later turns must name the same folder.
 			if (!state.binding(key))
 				state.setBinding(key, { workspace, acpId: null });
-			const host = await pool.acquire(workspace);
+			let host: Awaited<ReturnType<HostPool["acquire"]>>;
 			try {
-				return await host.turn({
+				host = await pool.acquire(workspace);
+			} catch (e) {
+				if (e instanceof HttpError) rememberError(fp, e);
+				throw e;
+			}
+			try {
+				const res = await host.turn({
 					key,
 					model,
 					effort,
@@ -311,6 +363,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					prevAssistant,
 					messages: body.messages,
 				});
+				recentErrors.delete(fp);
+				return res;
+			} catch (e) {
+				if (e instanceof HttpError) rememberError(fp, e);
+				throw e;
 			} finally {
 				host.releaseIfUnused();
 			}

@@ -161,13 +161,17 @@ export function newestHuman(messages: Body[]): {
 // Claude Code's away summary forks the main thread and appends this instruction (then, with the advisor on, an
 // advisor line) as a user turn, so it passes isMainThread. On 2026-12-08 one reached agy while its ask_question card
 // was pending and became the card's answers. The wording sits behind a Claude Code feature flag, so only the opening
-// sentence is matched, and only as the first part: a user who quotes it mid-message still reaches the agent.
+// sentence is matched at the start of a text block (including when merged after an undelivered failed turn): a user
+// who quotes it mid-message still reaches the agent.
 const RECAP_HEAD = "The user stepped away and is coming back.";
 export const isRecap = (parts: string[]) =>
-	parts[0]?.startsWith(RECAP_HEAD) === true;
+	parts.some((p) => p.startsWith(RECAP_HEAD));
 
 const RECAP_ASK_WORDS = 18;
 const RECAP_REPLY_WORDS = 16;
+const TRIVIAL_CONTINUATION_RE =
+	/^(?:continue|go|go ahead|proceed|yes|y|ok|okay|sure|retry|try again|resume|keep going|do it|\d+)[.!?]*$/i;
+const SYNTHETIC_API_ERROR_RE = /^API Error:\s*\d{3}\b/i;
 
 /** The lines outside fenced code blocks: the adapter shows edits and command output in fences. */
 function outsideFences(lines: string[]): string[] {
@@ -183,17 +187,46 @@ function outsideFences(lines: string[]): string[] {
 	return out;
 }
 
+/** Strip markdown links, emphasis/code markers, and stacked heading/list/ordinal prefixes (e.g. "### 1. **Title**"). */
+function cleanLine(line: string): string {
+	let s = line
+		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\*\*|__|`/g, "")
+		.trim();
+	for (;;) {
+		const next = s
+			.replace(/^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "")
+			.trimStart();
+		if (next === s) break;
+		s = next;
+	}
+	return s.trim();
+}
+
 /** One line of plain text: no status lines or fenced blocks, and no markdown markup (heading and list markers, bold,
  * code, links). */
 function plain(text: string): string {
 	return outsideFences(text.split("\n"))
 		.filter((l) => !l.trimStart().startsWith("›"))
-		.map((l) => l.replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)/, ""))
+		.map(cleanLine)
+		.filter(Boolean)
 		.join(" ")
-		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-		.replace(/\*\*|`/g, "")
 		.replace(/\s+/g, " ")
 		.trim();
+}
+
+/** Extract the first substantive sentence without splitting on bare ordinals ("1.") or 1-2 word stubs. */
+function firstSentence(text: string): string {
+	if (!text) return "";
+	const boundary = /([.!?])\s+/g;
+	for (let m = boundary.exec(text); m !== null; m = boundary.exec(text)) {
+		const end = m.index + m[1].length;
+		const head = text.slice(0, end).trim();
+		if (/(?:^|\s)(?:\d+|[A-Za-z])\.$/.test(head)) continue;
+		if (head.split(/\s+/).filter(Boolean).length < 3) continue;
+		return head;
+	}
+	return text;
 }
 
 function firstWords(text: string, n: number): string {
@@ -203,9 +236,46 @@ function firstWords(text: string, n: number): string {
 	return /[.!?…:]$/.test(cut) ? cut : `${cut}.`;
 }
 
+/** Collapse consecutive duplicate text blocks (e.g. repeated merged "continue" retries). */
+function dedupeAdjacent(parts: string[]): string[] {
+	const out: string[] = [];
+	let prev = "";
+	for (const p of parts) {
+		const norm = p.replace(/\s+/g, " ").trim().toLowerCase();
+		if (!norm || norm === prev) continue;
+		prev = norm;
+		out.push(p);
+	}
+	return out;
+}
+
+function extractUserPlain(content: Body, beforeRecapOnly: boolean): string {
+	let parts = humanParts(content).parts;
+	if (beforeRecapOnly) {
+		const recapAt = parts.findIndex((p) => p.startsWith(RECAP_HEAD));
+		parts = recapAt >= 0 ? parts.slice(0, recapAt) : [];
+	}
+	const deduped = dedupeAdjacent(parts);
+	const substantive = deduped.filter(
+		(p) => !TRIVIAL_CONTINUATION_RE.test(plain(p)),
+	);
+	return plain((substantive.length ? substantive : deduped).join(" "));
+}
+
+function extractAssistantText(content: Body): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((b: Body) => b?.type === "text" && typeof b.text === "string")
+		.map((b: Body) => b.text)
+		.join("\n");
+}
+
 /**
- * A recap under 40 words assembled from the request's own conversation: the newest earlier human request and the
- * opening of the reply that followed it. Nothing is sent to the agent, so a pending permission card stays pending.
+ * A recap under 40 words assembled from the request's own conversation: the newest substantive human request (walking
+ * past repeated "continue" retries, and including any unanswered prompt merged ahead of the recap at idx) and the
+ * opening of the last real assistant reply (skipping synthetic API Error turns). Nothing is sent to the agent, so a
+ * pending permission card stays pending.
  */
 export function recapText(
 	messages: Body[],
@@ -213,12 +283,38 @@ export function recapText(
 	prevAssistant: string,
 ): string {
 	let asked = "";
-	for (let i = idx - 1; i >= 0 && !asked; i--)
-		if (messages[i].role === "user")
-			asked = plain(humanParts(messages[i].content).parts.join(" "));
-	const replyStart = plain(prevAssistant).split(/(?<=[.!?])\s/)[0] ?? "";
+	let fallbackAsked = "";
+	const considerAsk = (text: string) => {
+		if (!text) return;
+		if (!fallbackAsked) fallbackAsked = text;
+		if (!asked && !TRIVIAL_CONTINUATION_RE.test(text)) asked = text;
+	};
+	if (idx >= 0 && idx < messages.length && messages[idx]?.role === "user") {
+		considerAsk(extractUserPlain(messages[idx].content, true));
+	}
+	for (let i = idx - 1; i >= 0 && !asked; i--) {
+		if (messages[i]?.role === "user") {
+			considerAsk(extractUserPlain(messages[i].content, false));
+		}
+	}
+	const chosenAsk = asked || fallbackAsked;
+
+	let replyPlain = "";
+	for (let i = idx - 1; i >= 0 && !replyPlain; i--) {
+		if (messages[i]?.role !== "assistant") continue;
+		const candidate = plain(extractAssistantText(messages[i].content));
+		if (!candidate || SYNTHETIC_API_ERROR_RE.test(candidate)) continue;
+		replyPlain = candidate;
+	}
+	if (!replyPlain) {
+		const fallbackReply = plain(prevAssistant);
+		if (fallbackReply && !SYNTHETIC_API_ERROR_RE.test(fallbackReply))
+			replyPlain = fallbackReply;
+	}
+	const replyStart = firstSentence(replyPlain);
+
 	const pieces = [
-		asked && `Last request: ${firstWords(asked, RECAP_ASK_WORDS)}`,
+		chosenAsk && `Last request: ${firstWords(chosenAsk, RECAP_ASK_WORDS)}`,
 		replyStart &&
 			`Antigravity's last reply: ${firstWords(replyStart, RECAP_REPLY_WORDS)}`,
 	].filter(Boolean);
