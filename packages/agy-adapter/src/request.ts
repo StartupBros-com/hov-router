@@ -263,6 +263,46 @@ export const isCompaction = (human: string) =>
 		"Your task is to create a detailed summary of the conversation",
 	);
 
+/**
+ * Returns the cleaned continuation text from messages[0] when it carries Claude Code's post-compaction
+ * continuation summary, or null otherwise. Used to detect compaction that happened while routed to another
+ * model (remote compaction) even when subsequent turns bring idx back to or past lastUserIndex.
+ */
+export function compactionContinuationText(messages: Body[]): string | null {
+	if (!Array.isArray(messages) || messages.length === 0) return null;
+	const first = messages[0];
+	if (!first || first.role !== "user") return null;
+	const raw =
+		typeof first.content === "string"
+			? first.content
+			: Array.isArray(first.content)
+				? first.content
+						.filter(
+							(b: Body) => b?.type === "text" && typeof b.text === "string",
+						)
+						.map((b: Body) => b.text)
+						.join("\n")
+				: "";
+	const clean = stripReminders(raw).trim();
+	if (!clean) return null;
+	const matches =
+		clean.startsWith(
+			"This session is being continued from a previous conversation",
+		) ||
+		(clean.includes("<analysis>") && clean.includes("<summary>")) ||
+		(clean.includes("Antigravity session:") &&
+			clean.includes("Its context is unchanged by this compaction"));
+	return matches ? clean : null;
+}
+
+/**
+ * True when messages[0] carries Claude Code's post-compaction continuation summary. Used to distinguish
+ * compaction that happened while routed to another model (remote compaction) from a user rewind/edit.
+ */
+export function hasCompactionContinuation(messages: Body[]): boolean {
+	return compactionContinuationText(messages) !== null;
+}
+
 export const isTitle = (b: Body) =>
 	b.output_config?.format?.type === "json_schema" &&
 	b.output_config.format.schema?.properties?.title &&
