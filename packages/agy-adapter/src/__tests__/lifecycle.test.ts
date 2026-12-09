@@ -279,10 +279,11 @@ describe("permission cards", () => {
 		const { env, id, ws } = setup("perm");
 		const { first, r1, ask } = await run(env, id, ws, "npm test");
 		expect(ask).not.toBeNull();
-		expect(r1.text).toContain("command: npm test");
-		expect(r1.text).toContain("1. Allow (allow_once)");
-		expect(r1.text).toContain("2. Deny (reject_once)");
-		expect(r1.text).not.toContain("allow_always");
+		expect(r1.text).toContain("command: `npm test`");
+		expect(r1.text).toContain("1. Allow (allow\\_once)");
+		expect(r1.text).toContain("2. Deny (reject\\_once)");
+		// Option kinds are escaped on the card, so match the standing approval in either spelling.
+		expect(r1.text).not.toMatch(/allow\\?_always/);
 		expect(r1.events.at(-1)).toBe("message_stop");
 		const r2 = await post(
 			env,

@@ -1,5 +1,6 @@
 import type * as acp from "@agentclientprotocol/sdk";
 import type { Decision } from "./config";
+import { asWritten, fencedCode, inlineCode } from "./tool-lines";
 import { canonicalPath, isInside } from "./workspace";
 
 export interface ToolSeen {
@@ -169,17 +170,28 @@ export function describeAsk(
 		lines.push(
 			"⚠ BYPASS SANDBOX: Antigravity asks to run this OUTSIDE its own sandbox (it failed inside it, usually for lack of network). Approve only if you want it to run with your full user rights.",
 		);
+	// Claude Code renders the card as markdown, so names are escaped and the command and url are code: the user
+	// approves what is shown, and a bare *.log or __pycache__ would show altered.
 	lines.push(
-		`${tc.kind ?? [...(seen?.kinds ?? [])][0] ?? "other"}: ${tc.title ?? "(untitled)"}`,
+		asWritten(
+			`${tc.kind ?? [...(seen?.kinds ?? [])][0] ?? "other"}: ${tc.title ?? "(untitled)"}`,
+		),
 	);
 	for (const p of new Set([...(seen?.paths ?? []), ...toolPaths(tc as Frame)]))
-		lines.push(`  path: ${p}`);
-	if (raw && typeof raw.CommandLine === "string")
-		lines.push(`  command: ${raw.CommandLine}`);
-	if (raw && typeof raw.Url === "string") lines.push(`  url: ${raw.Url}`);
+		lines.push(`  path: ${asWritten(p)}`);
+	if (raw && typeof raw.CommandLine === "string") {
+		const cmd = raw.CommandLine.replace(/\r/g, "").replace(/\n+$/, "");
+		lines.push(
+			cmd.includes("\n")
+				? `  command:\n${fencedCode(cmd)}`
+				: `  command: ${inlineCode(cmd)}`,
+		);
+	}
+	if (raw && typeof raw.Url === "string")
+		lines.push(`  url: ${inlineCode(raw.Url)}`);
 	lines.push("Options:");
 	shownOptions(req).forEach((o, i) => {
-		lines.push(`  ${i + 1}. ${o.name} (${o.kind})`);
+		lines.push(`  ${i + 1}. ${asWritten(`${o.name} (${o.kind})`)}`);
 	});
 	lines.push(
 		`Reply with the number or the option name. Any other reply cancels this request. It expires in ${Math.max(1, Math.round(askTimeoutMs / 60_000))} minutes.`,
