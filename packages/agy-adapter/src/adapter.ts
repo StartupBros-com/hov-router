@@ -17,6 +17,7 @@ import {
 	PreconditionError,
 } from "./errors";
 import { checkGuardPrecondition } from "./guard-check";
+import { buildHandoffDigest } from "./handoff";
 import { HostPool } from "./pool";
 import {
 	entrypoint,
@@ -257,25 +258,58 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		}
 
 		if (isCompaction(human) || isCompaction(freshParts.join("\n\n"))) {
-			// Antigravity keeps the real context in its own ACP session, so the Claude Code side only needs a pointer.
+			// Antigravity keeps the real context in its own ACP session, so the Claude Code side only needs a pointer
+			// plus a bounded digest of replies and edited files in case the user later switches /model back to another provider.
 			const info = pool.peek(workspace)?.compactionInfo(key) ?? {
 				acpId: bound?.acpId ?? "(none yet)",
 				turns: [],
+				digests: [],
+				editedFiles: [],
 			};
 			state.setCompacted(key, true);
-			const summary = [
+			const turnLines = info.digests.length
+				? info.digests.map((d, i) =>
+						d.reply
+							? `${i + 1}. ${d.asked}\n   Reply: ${d.reply}`
+							: `${i + 1}. ${d.asked}`,
+					)
+				: info.turns.map((t, i) => `${i + 1}. ${t}`);
+			const fallbackDigest =
+				turnLines.length === 0 && Array.isArray(body.messages) && idx > 0
+					? buildHandoffDigest(body.messages.slice(0, idx), {
+							reason: "mid-chat",
+							maxChars: Math.min(cfg.handoffMaxChars, 8_000),
+						})
+					: null;
+			const summaryParts = [
 				"<analysis>This conversation runs on the Antigravity route; Antigravity holds the full working context in its own session.</analysis>",
 				"<summary>",
 				`Antigravity session: ${info.acpId}. Its context is unchanged by this compaction; continue normally.`,
-				info.turns.length
-					? `User requests so far (most recent last):\n${info.turns.map((t, i) => `${i + 1}. ${t}`).join("\n")}`
-					: "No requests have been sent to Antigravity yet.",
-				"</summary>",
-			].join("\n");
+			];
+			if (info.editedFiles.length) {
+				summaryParts.push(
+					`Files modified in Antigravity: ${info.editedFiles.join(", ")}`,
+				);
+			}
+			if (turnLines.length) {
+				summaryParts.push(
+					`User requests so far (most recent last):\n${turnLines.join("\n")}`,
+				);
+			} else if (fallbackDigest) {
+				summaryParts.push(
+					`Recent conversation digest (reconstructed from request history):\n${fallbackDigest.markdown.trim()}`,
+				);
+			} else {
+				summaryParts.push("No requests have been sent to Antigravity yet.");
+			}
+			summaryParts.push("</summary>");
+			const summary = summaryParts.join("\n");
 			state.log("compaction-local", {
 				sessionKey: key.slice(0, 8),
 				acpSession: info.acpId,
 				turns: info.turns.length,
+				editedFiles: info.editedFiles.length,
+				...(fallbackDigest ? { fallbackChars: fallbackDigest.chars } : {}),
 			});
 			return localTextResponse(model, summary, stream);
 		}

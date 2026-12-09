@@ -3,11 +3,28 @@ import { humanParts, stripReminders } from "./request";
 // biome-ignore lint/suspicious/noExplicitAny: Anthropic message objects are untyped JSON.
 type Msg = any;
 
-export const DEFAULT_HANDOFF_MAX_CHARS = 32_000;
+export const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 const TOOL_INPUT_MAX_CHARS = 180;
 const TOOL_OUTPUT_MAX_CHARS = 400;
+const TOOL_ERROR_MAX_CHARS = 1_200;
+const READ_RECEIPT_OMIT_THRESHOLD = 200;
+const GOAL_ANCHOR_MAX_CHARS = 2_000;
+const GOAL_ANCHOR_MIN_BUDGET = 2_000;
 
-export type HandoffReason = "mid-chat" | "return-gap";
+const READ_TOOL_NAMES = new Set([
+	"Read",
+	"read_file",
+	"Glob",
+	"Grep",
+	"LS",
+	"ToolSearch",
+	"view_file",
+	"grep_search",
+	"find_by_name",
+	"list_dir",
+]);
+
+export type HandoffReason = "mid-chat" | "return-gap" | "remote-compaction";
 
 export interface HandoffDigest {
 	markdown: string;
@@ -21,6 +38,13 @@ function truncate(text: string, max: number): string {
 	const suffix = `… (truncated, ${text.length} chars total)`;
 	const keep = Math.max(0, max - suffix.length);
 	return `${text.slice(0, keep)}${suffix}`;
+}
+
+function truncateTail(text: string, max: number): string {
+	if (text.length <= max) return text;
+	const prefix = `… (truncated, ${text.length} chars total; tail) `;
+	const keep = Math.max(0, max - prefix.length);
+	return `${prefix}${text.slice(-keep)}`;
 }
 
 function summarizeToolInput(input: unknown): string {
@@ -107,11 +131,24 @@ function renderMessage(
 				hasToolResults = true;
 				const toolId = typeof b.tool_use_id === "string" ? b.tool_use_id : "";
 				const name = toolNames.get(toolId) ?? "tool";
-				const errTag = b.is_error ? " (error)" : "";
+				const isError = Boolean(b.is_error);
+				const errTag = isError ? " (error)" : "";
 				const rawText = extractToolResultText(b.content);
-				const summary = rawText
-					? truncate(rawText.replace(/\n{3,}/g, "\n\n"), TOOL_OUTPUT_MAX_CHARS)
-					: "(empty output)";
+				let summary: string;
+				if (!rawText) {
+					summary = "(empty output)";
+				} else if (
+					!isError &&
+					READ_TOOL_NAMES.has(name) &&
+					rawText.length > READ_RECEIPT_OMIT_THRESHOLD
+				) {
+					summary = `ok (truncated, ${rawText.length} chars total; file/search output omitted — verify on disk)`;
+				} else {
+					const compact = rawText.replace(/\n{3,}/g, "\n\n");
+					summary = isError
+						? truncateTail(compact, TOOL_ERROR_MAX_CHARS)
+						: truncate(compact, TOOL_OUTPUT_MAX_CHARS);
+				}
 				lines.push(`- Result (${name}${errTag}): ${summary}`);
 			} else if (b.type !== "text" && typeof b.type === "string") {
 				lines.push(`[${b.type} omitted]`);
@@ -195,7 +232,9 @@ export function buildHandoffDigest(
 	const headerBase =
 		opts.reason === "mid-chat"
 			? "# Prior conversation context (before switching to Antigravity)"
-			: "# Conversation context since Antigravity's last reply";
+			: opts.reason === "remote-compaction"
+				? "# Conversation context after compaction on another model"
+				: "# Conversation context since Antigravity's last reply";
 
 	const fullBody = entries.join("\n\n---\n\n");
 	const fullDoc = `${headerBase}\n\n${fullBody}\n`;
@@ -208,9 +247,59 @@ export function buildHandoffDigest(
 		};
 	}
 
+	const sep = "\n\n---\n\n";
+
+	// For mid-chat and remote-compaction switches with room above the minimum budget, anchor the opening user
+	// message (original goal or compaction summary) and drop middle messages first instead of losing the task anchor.
+	if (
+		opts.reason !== "return-gap" &&
+		entries.length >= 3 &&
+		maxChars >= GOAL_ANCHOR_MIN_BUDGET &&
+		entries[0].startsWith("### Message 1 (User)")
+	) {
+		const anchorCap = Math.min(
+			GOAL_ANCHOR_MAX_CHARS,
+			Math.floor(maxChars * 0.25),
+		);
+		const anchor = truncate(entries[0], anchorCap);
+		const tailKept: string[] = [];
+		let tailUsed = 0;
+		for (let i = entries.length - 1; i >= 1; i--) {
+			const omitted = i - 1;
+			const note =
+				omitted > 0
+					? `\n\n> Note: ${omitted} earlier middle message(s) omitted (opening goal retained above) to stay within the ${maxChars.toLocaleString("en-US")}-character handoff budget.`
+					: "";
+			const fixedLen =
+				headerBase.length + 2 + anchor.length + note.length + 2 + 1;
+			const nextTailUsed =
+				tailUsed + (tailKept.length > 0 ? sep.length : 0) + entries[i].length;
+			if (fixedLen + nextTailUsed <= maxChars) {
+				tailKept.push(entries[i]);
+				tailUsed = nextTailUsed;
+			} else {
+				break;
+			}
+		}
+		if (tailKept.length > 0) {
+			tailKept.reverse();
+			const omitted = entries.length - 1 - tailKept.length;
+			const note =
+				omitted > 0
+					? `\n\n> Note: ${omitted} earlier middle message(s) omitted (opening goal retained above) to stay within the ${maxChars.toLocaleString("en-US")}-character handoff budget.`
+					: "";
+			const markdown = `${headerBase}\n\n${anchor}${note}\n\n${tailKept.join(sep)}\n`;
+			return {
+				markdown,
+				includedMessages: 1 + tailKept.length,
+				omittedMessages: omitted,
+				chars: markdown.length,
+			};
+		}
+	}
+
 	// Keep the most recent entries that fit under maxChars, reserving room for the omission notice.
 	const kept: string[] = [];
-	const sep = "\n\n---\n\n";
 	let used = 0;
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const omitted = i;
