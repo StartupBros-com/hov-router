@@ -159,6 +159,124 @@ describe("webSearchHelper profile policy", () => {
 	});
 });
 
+describe("sideRequests profile policy", () => {
+	const exclusive = { exclusiveAccount: true };
+	const parse = (fields: Record<string, unknown>) => {
+		const configured = parseModelRouteProfiles(
+			JSON.stringify([{ ...JSON.parse(PROFILE_JSON)[0], ...fields }]),
+		)[0];
+		if (!configured) throw new Error("Expected configured profile");
+		return configured;
+	};
+
+	it("adds a frozen side model to an exclusive exact profile", () => {
+		const configured = parse({
+			...exclusive,
+			sideRequests: { model: " claude-opus-5-5 " },
+		});
+		expect(configured.sideRequests).toEqual({ model: "claude-opus-5-5" });
+		expect(Object.isFrozen(configured.sideRequests)).toBe(true);
+		expect(configured.accountId).toBe(profile().accountId);
+		expect(profile().sideRequests).toBeUndefined();
+		expect(describeModelRouteProfileFlow(configured, "agy-neon")).toBe(
+			"inference on agy-neon · subagents and helpers use claude-opus-5-5",
+		);
+	});
+
+	it("resolves a bare family name the way logicalModel does", () => {
+		expect(
+			parse({ ...exclusive, sideRequests: { model: "opus" } }).sideRequests,
+		).toEqual({ model: LATEST_OPUS_MODEL });
+	});
+
+	it.each([
+		{ sideRequests: null },
+		{ sideRequests: {} },
+		{ sideRequests: { model: "" } },
+		{ sideRequests: { model: "   " } },
+		{ sideRequests: { model: 7 } },
+		{ sideRequests: { model: "x".repeat(257) } },
+		{ sideRequests: { model: "claude-opus-5-5", extra: true } },
+		{ sideRequests: ["claude-opus-5-5"] },
+	])("rejects malformed side policy $sideRequests", (fields) => {
+		expect(() => parse({ ...exclusive, ...fields })).toThrow("sideRequests");
+	});
+
+	it("rejects a picker id or a route-only model as the side model", () => {
+		for (const model of [
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}pro-primary-sol`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}other-lane`,
+			"mythos",
+			LATEST_MYTHOS_MODEL,
+		]) {
+			expect(() => parse({ ...exclusive, sideRequests: { model } })).toThrow(
+				"sideRequests",
+			);
+		}
+	});
+
+	it("requires an exact profile that reserves its account", () => {
+		for (const fields of [
+			{},
+			{ exclusiveAccount: false },
+			{
+				selection: "capability",
+				accountId: undefined,
+				expectedPhysicalModel: "gpt-5.6-sol",
+			},
+		]) {
+			expect(() =>
+				parse({ ...fields, sideRequests: { model: "claude-opus-5-5" } }),
+			).toThrow("sideRequests");
+		}
+	});
+});
+
+describe("ModelRouteSessionRegistry.peekProfile", () => {
+	const root = (model: string) => ({
+		callerIdentity: "api-key:key-1",
+		requestModel: model,
+		sessionId: "peek-session",
+		isSubagent: false,
+	});
+	const child = {
+		callerIdentity: "api-key:key-1",
+		requestModel: "claude-sonnet-5",
+		sessionId: "peek-session",
+		isSubagent: true,
+	};
+
+	it("names the profile resolve would use, without refreshing the binding", () => {
+		const clock = makeClock();
+		const registry = new ModelRouteSessionRegistry([profile()], {
+			ttlMs: 1_000,
+			now: clock.now,
+		});
+		const picker = profile().publicModelId;
+		expect(registry.peekProfile(root(picker))?.id).toBe(profile().id);
+		expect(registry.peekProfile(root("claude-opus-5"))).toBeUndefined();
+		expect(registry.peekProfile(child)).toBeUndefined();
+
+		resolveAndCommit(registry, root(picker));
+		clock.advance(999);
+		expect(registry.peekProfile(child)?.id).toBe(profile().id);
+		clock.advance(1);
+		// The peek at 999 ms did not extend the binding, so it has expired.
+		expect(registry.peekProfile(child)).toBeUndefined();
+		expect(registry.resolve(child).kind).toBe("native");
+	});
+
+	it("leaves a pending root intent current", () => {
+		const registry = new ModelRouteSessionRegistry([profile()]);
+		const input = root(profile().publicModelId);
+		const generation = registry.beginRootIntent(input);
+		registry.peekProfile(input);
+		const resolution = registry.resolve(input, generation);
+		registry.commitExplicit(input, resolution);
+		expect(registry.peekProfile(child)?.id).toBe(profile().id);
+	});
+});
+
 describe("parseModelRouteProfiles", () => {
 	it("rejects the reserved implicit-codex namespace with a specific error", () => {
 		const base = JSON.parse(PROFILE_JSON)[0];

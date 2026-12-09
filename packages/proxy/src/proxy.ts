@@ -192,6 +192,7 @@ import {
 	runWithPreTransportDeadline,
 } from "./pre-transport-deadline";
 import { extractProjectAttributionFromRequest } from "./project-attribution";
+import { classifyRouteSideRequest } from "./route-side-requests";
 import {
 	getRequestLifecycleCoordinator,
 	recordRoutingTerminalRequest,
@@ -1448,11 +1449,65 @@ async function handleProxyCoreImpl(
 		sessionId: req.headers.get("x-claude-code-session-id"),
 		isSubagent: inheritsRouteProfile,
 	};
-	const modelRouteResolution = modelRouteRegistry?.resolve(
-		modelRouteResolutionInput,
-		rootIntentGeneration,
-		{ touchInheritedBinding: !finalRequestBodyContext.hasParseFailed },
-	);
+	// An adapter route answers only a title and a main-thread turn. A profile
+	// with sideRequests sends Claude Code's other requests (tool-less helpers
+	// and subagents) to ordinary routing with its side model (#1178). The
+	// profile is peeked, not resolved, so a side request never refreshes,
+	// commits or clears the session's binding, and it withdraws its own root
+	// reservation as a server-tool helper does. The user-agent check keeps other
+	// clients on the route's own answer; it is not a trust boundary, since any
+	// key may already name a stock model.
+	const sideRequestProfile =
+		url.pathname === "/v1/messages" &&
+		!finalRequestBodyContext.hasParseFailed &&
+		extractClaudeVersion(req.headers.get("user-agent")) !== null
+			? modelRouteRegistry?.peekProfile(modelRouteResolutionInput)
+			: undefined;
+	const sideRequestModel =
+		sideRequestProfile?.sideRequests !== undefined &&
+		// Another lane's picker keeps its own (refusing) resolution below.
+		(!configuredEffectivePicker ||
+			(effectiveModelAfterInterception !== null &&
+				modelRouteRegistry?.isPublicModelIdForProfile(
+					effectiveModelAfterInterception,
+					sideRequestProfile,
+				) === true)) &&
+		classifyRouteSideRequest(
+			finalRequestBodyContext.getParsedJson(),
+			req.headers,
+		) === "side"
+			? sideRequestProfile.sideRequests.model
+			: null;
+	if (sideRequestModel !== null) {
+		modelRouteRegistry?.cancelRootIntent(
+			{
+				callerIdentity: routeCallerIdentity(req, apiKeyId),
+				sessionId: req.headers.get("x-claude-code-session-id"),
+				isSubagent,
+			},
+			rootIntentGeneration,
+		);
+		// A stock model a subagent named stays; only the picker id is replaced.
+		if (configuredEffectivePicker) {
+			finalRequestBodyContext.setModel(sideRequestModel);
+			finalBodyBuffer = finalRequestBodyContext.getBuffer();
+			appliedModel = sideRequestModel;
+			// Diagnostics then read as an ordinary request for this model; the
+			// picker id stays in originalModel.
+			requestMeta.requestedLogicalModel = sideRequestModel;
+		}
+		log.info(
+			`Route profile ${sideRequestProfile?.id}: side request (${isSubagent ? "subagent" : "helper"}) goes to ordinary routing as ${appliedModel}`,
+		);
+	}
+	const modelRouteResolution =
+		sideRequestModel !== null
+			? undefined
+			: modelRouteRegistry?.resolve(
+					modelRouteResolutionInput,
+					rootIntentGeneration,
+					{ touchInheritedBinding: !finalRequestBodyContext.hasParseFailed },
+				);
 	// A native root remains native even if an agent preference injects a reserved
 	// picker after /model selection. Resolve first so the authoritative native
 	// intent clears the binding, then fail locally before the picker can escape.

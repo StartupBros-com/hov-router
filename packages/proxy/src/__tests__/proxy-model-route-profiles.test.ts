@@ -20,7 +20,7 @@ import {
 	clearDerivedProviderModelDefaults,
 	usageCache,
 } from "@hov-router/providers";
-import type { Account, Agent } from "@hov-router/types";
+import type { Account, Agent, RequestMeta } from "@hov-router/types";
 import { AnthropicDegradedModeCoordinator } from "../anthropic-degraded-mode";
 import {
 	clearCodexModelCacheForTests,
@@ -4920,5 +4920,311 @@ describe("catalog-role Codex route profiles", () => {
 			expect(upstream.catalogReads).toEqual([]);
 			expect(upstream.responses).toHaveLength(0);
 		});
+	});
+});
+
+describe("adapter route side requests (#1178)", () => {
+	const SIDE_MODEL = "claude-opus-5-5";
+	const CLAUDE_CODE = { "user-agent": "claude-cli/2.1.340 (external, cli)" };
+	const TOOL = {
+		name: "Bash",
+		description: "Run a command",
+		input_schema: { type: "object", properties: {} },
+	};
+	const CALLER = "api-key-id:key-1";
+	const sideRegistry = (
+		options?: ConstructorParameters<typeof ModelRouteSessionRegistry>[1],
+	) =>
+		makeRegistry(
+			{ exclusiveAccount: true, sideRequests: { model: SIDE_MODEL } },
+			options,
+		);
+	const setup = (registry = sideRegistry()) => {
+		const fallback = makeAccount("normal-route");
+		const harness = makeContext(registry, {
+			accounts: [makeAccount(), fallback],
+			normalAccountId: fallback.id,
+		});
+		return { harness, registry, ...installJsonUpstream() };
+	};
+	const send = async (
+		harness: ReturnType<typeof makeContext>,
+		request: Request,
+	) =>
+		(await handleProxy(request, new URL(request.url), harness.ctx, "key-1"))
+			.status;
+	const bound = (registry: ModelRouteSessionRegistry, sessionId: string) =>
+		registry.peekProfile({
+			callerIdentity: CALLER,
+			requestModel: null,
+			sessionId,
+			isSubagent: true,
+		})?.id;
+
+	it("sends a tool-less Claude Code request naming the picker to ordinary routing", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest(
+			"/v1/messages",
+			PROFILE_MODEL,
+			{ ...CLAUDE_CODE, "x-claude-code-session-id": "reader-session" },
+			{ tools: [], thinking: { type: "adaptive" } },
+		);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.url).toBe(
+			"https://upstream.test/normal-route/v1/messages",
+		);
+		const body = await fetchedJson(requests[0]);
+		expect(body).toMatchObject({
+			model: SIDE_MODEL,
+			thinking: { type: "adaptive" },
+		});
+		// The profile's defaultEffort belongs to the route, not to its helpers.
+		expect(body.output_config).toBeUndefined();
+		expect(harness.strategySelect).toHaveBeenCalledTimes(1);
+		// The reservation keeps ordinary routing off the adapter's account.
+		expect(
+			harness.strategySelect.mock.calls[0]?.[0].map((account) => account.id),
+		).toEqual(["normal-route"]);
+		// Selection sees an ordinary request for the side model; the picker id
+		// survives only as the original model.
+		const meta = (
+			harness.strategySelect.mock.calls[0] as unknown as [
+				Account[],
+				RequestMeta,
+			]
+		)[1];
+		expect(meta).toMatchObject({
+			originalModel: PROFILE_MODEL,
+			appliedModel: SIDE_MODEL,
+			requestedLogicalModel: SIDE_MODEL,
+		});
+		expect(meta.routeProfileId ?? null).toBeNull();
+	});
+
+	it("routes a request with no session header the same way", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest("/v1/messages", PROFILE_MODEL, CLAUDE_CODE, {
+			output_config: { format: { type: "json_schema", schema: {} } },
+		});
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain("/normal-route/");
+		expect(await fetchedJson(requests[0])).toMatchObject({ model: SIDE_MODEL });
+	});
+
+	it.each([
+		{ label: "a main-thread turn", body: { tools: [TOOL] } },
+		{
+			label: "a session title",
+			body: {
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: { properties: { title: { type: "string" } } },
+					},
+				},
+			},
+		},
+		{
+			label: "a tool-carrying request with structured output",
+			body: {
+				tools: [TOOL],
+				output_config: { format: { type: "json_schema", schema: {} } },
+			},
+		},
+	])("keeps $label on the route", async ({ body }) => {
+		const { harness, requests } = setup();
+		const request = apiRequest(
+			"/v1/messages",
+			PROFILE_MODEL,
+			{ ...CLAUDE_CODE, "x-claude-code-session-id": "kept-session" },
+			body,
+		);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+		expect(await fetchedJson(requests[0])).toMatchObject({
+			model: LOGICAL_MODEL,
+		});
+		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
+	});
+
+	it("keeps a tool-less request on the route without Claude Code's user agent", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest("/v1/messages", PROFILE_MODEL, {
+			"user-agent": "curl/8.5.0",
+		});
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+	});
+
+	it("keeps a tool-less request on a profile without sideRequests", async () => {
+		const { harness, requests } = setup(
+			makeRegistry({ exclusiveAccount: true }),
+		);
+		const request = apiRequest("/v1/messages", PROFILE_MODEL, CLAUDE_CODE);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+	});
+
+	it("never moves a token count", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest(
+			"/v1/messages/count_tokens",
+			PROFILE_MODEL,
+			CLAUDE_CODE,
+		);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+	});
+
+	it("neither binds nor clears the session", async () => {
+		const { harness, registry } = setup();
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-bind" };
+		const side = () =>
+			apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [] });
+
+		expect(await send(harness, side())).toBe(200);
+		expect(bound(registry, "s-bind")).toBeUndefined();
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+		expect(bound(registry, "s-bind")).toBe("pro-primary-sol");
+		expect(await send(harness, side())).toBe(200);
+		expect(bound(registry, "s-bind")).toBe("pro-primary-sol");
+	});
+
+	it("sends subagents of a bound session to ordinary routing without refreshing the binding", async () => {
+		const clock = makeClock();
+		const { harness, registry, requests } = setup(
+			sideRegistry({ ttlMs: 1_000, now: clock.now }),
+		);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-child" };
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+
+		clock.advance(999);
+		for (const [agentId, model] of [
+			["stock-child", CHILD_MODEL],
+			["picker-child", PROFILE_MODEL],
+		]) {
+			expect(
+				await send(
+					harness,
+					apiRequest(
+						"/v1/messages",
+						model as string,
+						{ ...session, "x-claude-code-agent-id": agentId as string },
+						{ tools: [TOOL] },
+					),
+				),
+			).toBe(200);
+		}
+		expect(requests.slice(1).map((request) => request.url)).toEqual([
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+		]);
+		expect(await fetchedJson(requests[1])).toMatchObject({
+			model: CHILD_MODEL,
+		});
+		expect(await fetchedJson(requests[2])).toMatchObject({ model: SIDE_MODEL });
+		expect(
+			harness.strategySelect.mock.calls.map((call) =>
+				call[0].map((account) => account.id),
+			),
+		).toEqual([["normal-route"], ["normal-route"]]);
+
+		clock.advance(1);
+		expect(bound(registry, "s-child")).toBeUndefined();
+	});
+
+	it("leaves an inherited subagent's binding refresh alone on a profile without sideRequests", async () => {
+		const clock = makeClock();
+		const { harness, registry, requests } = setup(
+			makeRegistry(
+				{ exclusiveAccount: true },
+				{ ttlMs: 1_000, now: clock.now },
+			),
+		);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-plain" };
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+		clock.advance(999);
+		expect(
+			await send(
+				harness,
+				apiRequest(
+					"/v1/messages",
+					CHILD_MODEL,
+					{ ...session, "x-claude-code-agent-id": "plain-child" },
+					{ tools: [] },
+				),
+			),
+		).toBe(200);
+		clock.advance(1);
+
+		expect(requests.every((r) => r.url.includes(`/${ROUTE_ACCOUNT_ID}/`))).toBe(
+			true,
+		);
+		expect(bound(registry, "s-plain")).toBe("pro-primary-sol");
+	});
+
+	it("does not move a subagent that names another lane's picker", async () => {
+		const registry = new ModelRouteSessionRegistry(
+			parseModelRouteProfiles(
+				JSON.stringify([
+					{
+						id: "pro-primary-sol",
+						displayName: "Side lane",
+						accountId: ROUTE_ACCOUNT_ID,
+						logicalModel: LOGICAL_MODEL,
+						exclusiveAccount: true,
+						sideRequests: { model: SIDE_MODEL },
+					},
+					{
+						id: "second-route",
+						displayName: "Second route",
+						accountId: SECOND_ROUTE_ACCOUNT_ID,
+						logicalModel: "claude-fable-5",
+					},
+				]),
+			),
+		);
+		const { harness, requests } = setup(registry);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-other" };
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+
+		const status = await send(
+			harness,
+			apiRequest(
+				"/v1/messages",
+				SECOND_PROFILE_MODEL,
+				{ ...session, "x-claude-code-agent-id": "other-lane-child" },
+				{ tools: [TOOL] },
+			),
+		);
+		expect(status).not.toBe(200);
+		expect(requests).toHaveLength(1);
 	});
 });
