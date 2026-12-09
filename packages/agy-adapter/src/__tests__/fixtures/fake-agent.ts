@@ -298,6 +298,15 @@ async function runCommand(
 		});
 		return end(s, [`Ran (simulated, option ${opt}): ${cmd}`]);
 	}
+	// agy 1.5.26 then fails the tool with this text (acp-trace 2026-12-08)
+	update(s.id, {
+		sessionUpdate: "tool_call_update",
+		toolCallId: id,
+		status: "failed",
+		kind: "execute",
+		title: cmd,
+		rawOutput: `permission check failed for command "${cmd}": user denied permission to run command:\n${cmd}\nDo not attempt to circumvent this denial by rephrasing the command, using alternative tools/scripts (e.g. python, sh, curl), or accessing the same target resource. Proceed without performing this action.`,
+	});
 	return end(s, [
 		`Did not run ${cmd}: permission was not granted (option ${opt}).`,
 	]);

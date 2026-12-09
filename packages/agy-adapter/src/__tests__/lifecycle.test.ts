@@ -305,6 +305,8 @@ describe("permission cards", () => {
 			mainBody(ws, [first, assistant(r1.text), user("deny")]),
 		);
 		expect(r2.text).toContain("Did not run rm -rf build");
+		// the user's own no needs no "Failed" line for agy's failed update
+		expect(r2.text).not.toContain("› Failed");
 		expect(fakeLog(env).filter((e) => e.ev === "command-ran")).toHaveLength(0);
 	});
 
@@ -429,9 +431,11 @@ describe("permission cards", () => {
 				user("CREATE ../escape.txt"),
 			]),
 		);
-		expect(out.text).toContain(
-			"› Permission denied (path outside the workspace",
+		// the refusal is one line: agy's failed update for the same tool adds nothing
+		expect(out.text).toMatch(
+			/^› Permission denied \(path outside the workspace[^\n]*\): Run client_create_file\?\n\nDid not create \.\.\/escape\.txt/,
 		);
+		expect(out.text).not.toContain("› Failed");
 		expect(existsSync(join(ws, "..", "escape.txt"))).toBe(false);
 		const { env: env2, id: id2, ws: ws2 } = setup("policy-nocall");
 		const nocall = await post(

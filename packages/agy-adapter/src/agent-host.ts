@@ -8,6 +8,7 @@ import type { AdapterConfig } from "./config";
 import { HttpError, jsonError } from "./errors";
 import type { OpenLock } from "./open-lock";
 import {
+	allows,
 	decide,
 	denyToolIn,
 	describeAsk,
@@ -72,6 +73,8 @@ interface Task {
 	reads: string[];
 	// Commands that get a "Running" line if they are still going after cfg.runningLineMs.
 	running: Map<string, ReturnType<typeof setTimeout>>;
+	// Tools whose permission was refused, by policy or by the user: the refusal already shows, so their failed update prints nothing.
+	refused: Set<string>;
 	thoughtChars: number;
 	tail: string;
 	lastActivity: number;
@@ -344,6 +347,7 @@ export class AgentHost {
 		}
 		if (decision === "deny") {
 			const o = pick(req, "reject_once");
+			task.refused.add(req.toolCall.toolCallId);
 			push(task, {
 				k: "progress",
 				text: `› Permission denied (${why}): ${title}\n`,
@@ -353,6 +357,7 @@ export class AgentHost {
 				: cancelled;
 		}
 		if (shownOptions(req).length === 0) {
+			task.refused.add(req.toolCall.toolCallId);
 			push(task, {
 				k: "progress",
 				text: `› Permission request cancelled: Antigravity offered only a standing approval for ${title}\n`,
@@ -368,6 +373,8 @@ export class AgentHost {
 				clearTimeout(timer);
 				if (task.pending?.askId === askId) task.pending = null;
 				if (!terminal(task)) task.state = "running";
+				if (how === "user" && !allows(req, r))
+					task.refused.add(req.toolCall.toolCallId);
 				this.log("permission-settled", { askId, how, response: r });
 				res(r);
 			};
@@ -513,6 +520,7 @@ export class AgentHost {
 			clearTimeout(timer);
 			task.running.delete(id);
 		}
+		if (status === "failed" && task.refused.has(id)) return;
 		if (status === "in_progress") {
 			if (call.kind === "execute" && !task.running.has(id))
 				task.running.set(
@@ -1130,6 +1138,7 @@ export class AgentHost {
 			tools: new Map(),
 			reads: [],
 			running: new Map(),
+			refused: new Set(),
 			thoughtChars: 0,
 			tail: "",
 			lastActivity: Date.now(),
