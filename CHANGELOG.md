@@ -1,5 +1,30 @@
 # Changelog
 
+## [8.3.0](https://github.com/StartupBros-com/hov-router/compare/v8.2.0...v8.3.0) (2026-12-09)
+
+
+### Features
+
+* **agy-adapter:** launcher that runs the adapter from the deployed build ([#1154](https://github.com/StartupBros-com/hov-router/issues/1154)) ([6c4c5fd](https://github.com/StartupBros-com/hov-router/commit/6c4c5fd5850ec45e3bc40bae5883918dc1361eb7)), refs [#1148](https://github.com/StartupBros-com/hov-router/issues/1148)
+* **agy-adapter:** report agy's real token usage ([#1161](https://github.com/StartupBros-com/hov-router/issues/1161)) ([7667ae6](https://github.com/StartupBros-com/hov-router/commit/7667ae6eef812bd49b16f95ec03ab37ac901ae10)), refs [#1160](https://github.com/StartupBros-com/hov-router/issues/1160)
+* **antigravity:** product adapter for agy behind Router ([#1149](https://github.com/StartupBros-com/hov-router/issues/1149)) ([8f9239a](https://github.com/StartupBros-com/hov-router/commit/8f9239a94e90f7d73418db55b7d66c82a21f67ec)), refs [#1148](https://github.com/StartupBros-com/hov-router/issues/1148)
+
+
+### Bug Fixes
+
+* **accounts:** honour paused at creation for every API-key provider ([#1152](https://github.com/StartupBros-com/hov-router/issues/1152)) ([d0da784](https://github.com/StartupBros-com/hov-router/commit/d0da784247d1808b42d972c98d2b25971a3dfe49))
+* **agy-adapter:** admit headless claude -p turns; refuse subagents by Claude Code's own markers ([#1158](https://github.com/StartupBros-com/hov-router/issues/1158)) ([4f46562](https://github.com/StartupBros-com/hov-router/commit/4f465623076afafaa054cf3d08425deb7d56c5f2))
+* **agy-adapter:** answer the adapter's own refusals with 409 and no retry ([#1173](https://github.com/StartupBros-com/hov-router/issues/1173)) ([5c3a89e](https://github.com/StartupBros-com/hov-router/commit/5c3a89e6e8dfc669ded152e1ff31eef743d94a7d)), refs [#1160](https://github.com/StartupBros-com/hov-router/issues/1160)
+* **agy-adapter:** answer the away recap locally and drop ultracode's workflow attachment ([#1163](https://github.com/StartupBros-com/hov-router/issues/1163)) ([3a23190](https://github.com/StartupBros-com/hov-router/commit/3a231906609a35f2771550614efe8f2bc455db1a)), refs [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **agy-adapter:** classify agy failures, hold a model on quota, stop on suspension ([#1167](https://github.com/StartupBros-com/hov-router/issues/1167)) ([4539920](https://github.com/StartupBros-com/hov-router/commit/4539920cfe3ead5acee6ebae332989e54dbea933))
+* **agy-adapter:** open agy sessions one at a time and escape typed slash commands ([#1164](https://github.com/StartupBros-com/hov-router/issues/1164)) ([f48bcc4](https://github.com/StartupBros-com/hov-router/commit/f48bcc4985fb6dfc3b019863cc45f7438368e19a))
+* **agy-adapter:** refuse manage_swarm alongside swarm ([#1157](https://github.com/StartupBros-com/hov-router/issues/1157)) ([7e1e2fd](https://github.com/StartupBros-com/hov-router/commit/7e1e2fdf5612fd5c24c19399e8149622a737f9a0)), refs [#1148](https://github.com/StartupBros-com/hov-router/issues/1148)
+* **agy-adapter:** show agy's thoughts as thinking blocks and each tool as one finished line ([#1168](https://github.com/StartupBros-com/hov-router/issues/1168)) ([9c380a4](https://github.com/StartupBros-com/hov-router/commit/9c380a454ed0c134315c37476560093375f2ad2e)), refs [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **agy-adapter:** show the permission card's command and names as written ([#1171](https://github.com/StartupBros-com/hov-router/issues/1171)) ([0b678fa](https://github.com/StartupBros-com/hov-router/commit/0b678fa96964b2c25f0ca0e2267f7852d4d6841e)), refs [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **pricing:** price first-party models from their vendor's own catalogue section ([#1151](https://github.com/StartupBros-com/hov-router/issues/1151)) ([16b438a](https://github.com/StartupBros-com/hov-router/commit/16b438af51b87d186b86c4c1201471cd23136ed1)), refs [#1150](https://github.com/StartupBros-com/hov-router/issues/1150)
+* **proxy:** remove unsigned thinking before a Claude account sees it ([#1165](https://github.com/StartupBros-com/hov-router/issues/1165)) ([8c403ba](https://github.com/StartupBros-com/hov-router/commit/8c403ba9997618a8930790b383680828f6e7336f))
+* **proxy:** stop retries on a forced account benched until a far provider reset ([#1174](https://github.com/StartupBros-com/hov-router/issues/1174)) ([6a60db4](https://github.com/StartupBros-com/hov-router/commit/6a60db423148a2c4601c8c79f54a0498ee406c12)), refs [#1166](https://github.com/StartupBros-com/hov-router/issues/1166)
+
 ## [8.2.0](https://github.com/StartupBros-com/hov-router/compare/v8.1.0...v8.2.0) (2026-12-08)
 
 
