@@ -108,6 +108,46 @@ describe("finishedToolText", () => {
 		);
 	});
 
+	test("a long output line is cut, so one JSON line cannot fill the screen", () => {
+		// live 2026-12-09: supabase-api printed one JSON line of ~24 KB, agy cut out its middle, and the five-line tail
+		// still put ~10k characters on screen
+		const long = `{"ok": true, "rows": [${'{"key": "value"}, '.repeat(270)}]}`;
+		const marker =
+			"<truncated 13972 of 23866 bytes from the middle of the output>";
+		const output = `Command exited with code 0.\n\nCommand output:\n${long}\n${marker}\n${long}\n`;
+		const text = finishedToolText(undefined, execDone(output, 0));
+		const cut = `${long.slice(0, 200)}… (${long.length - 200} more characters)`;
+		expect(text).toBe(
+			["› Ran `python3 test_calc.py`", "```", cut, marker, cut, "```", ""].join(
+				"\n",
+			),
+		);
+	});
+
+	test("a long line in an edit is cut too", () => {
+		const minified = `var a=${"1+".repeat(300)}1;`;
+		const text = finishedToolText(undefined, {
+			sessionUpdate: "tool_call_update",
+			toolCallId: "c8",
+			name: "write_file",
+			status: "completed",
+			kind: "edit",
+			title: "File app.min.js",
+			rawOutput: {},
+			content: [{ type: "diff", path: "/ws/app.min.js", newText: minified }],
+		});
+		const line = `+ ${minified}`;
+		expect(text).toBe(
+			[
+				"› Edited app.min.js",
+				"```diff",
+				`${line.slice(0, 200)}… (${line.length - 200} more characters)`,
+				"```",
+				"",
+			].join("\n"),
+		);
+	});
+
 	test("a command with no output is one line", () => {
 		const output = "Command exited with code 0.\n\nNo output from the command.";
 		expect(finishedToolText(undefined, execDone(output, 0))).toBe(
