@@ -398,8 +398,14 @@ describe("permission cards", () => {
 
 	test("an edit inside the workspace is allowed by policy; one outside is denied; a request with no earlier tool_call asks", async () => {
 		const { env, id, ws } = setup("policy");
+		const allowed = () =>
+			adapterLog(env).filter(
+				(e) => e.ev === "permission" && e.decision === "allow-in-workspace",
+			).length;
 		const ok = await post(env, id, mainBody(ws, [user("CREATE a.txt")]));
-		expect(ok.text).toContain("permission allowed by workspace policy");
+		// an allowed tool shows only its finished line; the decision is in the adapter's log
+		expect(allowed()).toBe(1);
+		expect(ok.text).toBe("› Edited a.txt\n\nCreated a.txt.");
 		expect(existsSync(join(ws, "a.txt"))).toBe(true);
 		const sparse = await post(
 			env,
@@ -410,7 +416,7 @@ describe("permission cards", () => {
 				user("CREATE b.txt SPARSE"),
 			]),
 		);
-		expect(sparse.text).toContain("permission allowed by workspace policy"); // decided on the earlier tool_call
+		expect(allowed()).toBe(2); // decided on the earlier tool_call
 		expect(existsSync(join(ws, "b.txt"))).toBe(true);
 		const out = await post(
 			env,
@@ -423,7 +429,9 @@ describe("permission cards", () => {
 				user("CREATE ../escape.txt"),
 			]),
 		);
-		expect(out.text).toContain("permission denied (path outside the workspace");
+		expect(out.text).toContain(
+			"› Permission denied (path outside the workspace",
+		);
 		expect(existsSync(join(ws, "..", "escape.txt"))).toBe(false);
 		const { env: env2, id: id2, ws: ws2 } = setup("policy-nocall");
 		const nocall = await post(

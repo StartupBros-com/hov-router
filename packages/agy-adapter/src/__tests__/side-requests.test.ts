@@ -94,6 +94,32 @@ describe("Claude Code's away-summary recap", () => {
 		expect(promptsWith(env, "stepped away")).toBe(0);
 	});
 
+	test("quotes the reply's prose, not its status lines, diffs or command output", async () => {
+		const { env, id, ws } = setup("recap-tools");
+		const first = user("add subtract to calc.py");
+		const r1 = await post(env, id, mainBody(ws, [user("THOUGHTS")]));
+		// sent back as Claude Code keeps it: thinking blocks (unsigned on this route) between text blocks
+		const reply = {
+			role: "assistant",
+			content: r1.blocks.map((b) =>
+				b.type === "thinking"
+					? { type: "thinking", thinking: b.text, signature: "" }
+					: { type: "text", text: b.text },
+			),
+		};
+		const recap = await post(
+			env,
+			id,
+			mainBody(ws, [first, reply, user(RECAP, ADVISOR_LINE)]),
+		);
+		expect(recap.status).toBe(200);
+		expect(recap.text).toContain(
+			"Antigravity's last reply: Added subtract and its test.",
+		);
+		expect(recap.text).not.toContain("tests passed");
+		expect(recap.text).not.toContain("subtract(a, b)");
+	});
+
 	test("a user message that only quotes the recap sentence still goes to the agent", async () => {
 		const { env, id, ws } = setup("recap-quoted");
 		const text = `What does this prompt do? ${RECAP}`;

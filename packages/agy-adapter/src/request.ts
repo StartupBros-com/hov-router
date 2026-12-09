@@ -116,10 +116,24 @@ export const isRecap = (parts: string[]) =>
 const RECAP_ASK_WORDS = 18;
 const RECAP_REPLY_WORDS = 16;
 
-/** One line of plain text: no status lines, and no markdown markup (heading and list markers, bold, code, links). */
+/** The lines outside fenced code blocks: the adapter shows edits and command output in fences. */
+function outsideFences(lines: string[]): string[] {
+	const out: string[] = [];
+	let fence = 0;
+	for (const l of lines) {
+		const run = /^\s*(`{3,})/.exec(l)?.[1].length ?? 0;
+		if (fence === 0 && run > 0) fence = run;
+		else if (fence > 0 && run >= fence && l.trim() === "`".repeat(run))
+			fence = 0;
+		else if (fence === 0) out.push(l);
+	}
+	return out;
+}
+
+/** One line of plain text: no status lines or fenced blocks, and no markdown markup (heading and list markers, bold,
+ * code, links). */
 function plain(text: string): string {
-	return text
-		.split("\n")
+	return outsideFences(text.split("\n"))
 		.filter((l) => !l.trimStart().startsWith("›"))
 		.map((l) => l.replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s+)/, ""))
 		.join(" ")

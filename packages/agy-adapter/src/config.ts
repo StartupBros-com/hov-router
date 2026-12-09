@@ -42,6 +42,8 @@ export interface AdapterConfig {
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
 	acpRequestMs: number;
 	idleTurnMs: number;
+	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
+	runningLineMs: number;
 	policy: Record<string, Decision>;
 	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
 	denyTools: string[];
@@ -284,6 +286,8 @@ export function buildConfig(
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
 		// T3 Code cancels and restarts agy after 15 minutes without output (t3code #33583); silent retries alone can last 160 s.
 		idleTurnMs: 15 * 60_000,
+		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
+		runningLineMs: 10_000,
 		policy,
 		denyTools: denyTools.length ? denyTools : DEFAULT_DENY_TOOLS,
 		trace: flags.bools.has("trace") || env[`${ENV_PREFIX}TRACE`] === "1",
