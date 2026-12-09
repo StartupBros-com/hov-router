@@ -11,8 +11,8 @@
 //                  usage {inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens}
 //                  summed over the turn's model calls (total = input + cachedRead + output; thought within output)
 //   synthetic      shapes no recording shows, kept because an adapter branch or a test depends on them
-// Test switches are files in the state folder: flag-auth-required, flag-config-no-body, flag-slow-init, flag-slow-new,
-// flag-slow-resume.
+// Test switches are files in the state folder: flag-auth-required, flag-config-no-body, flag-config-reject,
+// flag-slow-init, flag-slow-new, flag-slow-resume, flag-tos-new.
 // Opens: a marker sits in <state>/opening from initialize until this process first answers session/new or
 // session/resume, and for each session/new or session/resume until it is answered. Starting an open while another
 // process's or another session's marker is there logs an "overlap" event: Hermes #177 saw overlapping cold opens hang
@@ -96,8 +96,14 @@ const NEW_SESSION = {
 		},
 	],
 };
-const BAN_TEXT =
-	"\n⚠ This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n";
+// agy 1.5.24 in-band suspension notice: the sentence, a blank line, then the appeal link line (reported by Magpie and
+// Avibe, whose matchers allow trailing "Label: https://..." lines after it).
+const TOS_SENTENCE =
+	"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.";
+const BAN_TEXT = `\n⚠ ${TOS_SENTENCE}\n\nSubmit Appeal: https://antigravity.google.com/appeal\n`;
+// Quota notices end the turn as their own chunk, "\n⚠ %s\n" (agy binary format string; texts from agy issue reports).
+const QUOTA_RESET = (d: string) =>
+	`\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ${d}.\n`;
 
 const send = (o: J) =>
 	process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...o })}\n`);
@@ -312,6 +318,55 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		});
 		return "end_turn";
 	}
+	// synthetic: the notice followed by a refusal stop reason, or by the process exiting
+	if (text.includes("BANREFUSAL")) {
+		update(s.id, {
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: BAN_TEXT },
+		});
+		return "refusal";
+	}
+	if (text.includes("BANEXIT")) {
+		update(s.id, {
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: BAN_TEXT },
+		});
+		await sleep(50);
+		process.exit(1);
+	}
+	// synthetic: the suspension as a JSON-RPC error on session/prompt (a 403 body carries reason TOS_VIOLATION)
+	if (text.includes("BANRPC"))
+		throw Object.assign(new Error(TOS_SENTENCE), {
+			rpcData: { reason: "TOS_VIOLATION" },
+		});
+	// the model quoting the sentence in the middle of an ordinary reply
+	if (text.includes("QUOTEBAN"))
+		return end(s, [
+			"agy prints this when an account is suspended:\n",
+			`⚠ ${TOS_SENTENCE}\n`,
+			"That line ends the turn only when agy itself sends it.",
+		]);
+	const reset = /\bQUOTARESET(\d+[hms][0-9hms]*)?\b/.exec(text);
+	if (reset) return end(s, [QUOTA_RESET(reset[1] ?? "130h31m17s")]);
+	if (text.includes("QUOTAFE0F"))
+		return end(s, [
+			"\n⚠\uFE0F Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h0m0s.\n",
+		]);
+	if (text.includes("THIRDPARTY"))
+		return end(s, [
+			"\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 5h38m11s.\n",
+		]);
+	if (text.includes("CAPACITY"))
+		return end(s, [
+			"\n⚠ UNAVAILABLE (code 503): No capacity available for model gemini-4-neon on the server\n",
+		]);
+	if (text.includes("SLOWQUOTA")) {
+		if (await waitCancellable(s, 600)) return "cancelled";
+		return end(s, [QUOTA_RESET("2h0m0s")]);
+	}
+	// synthetic: session/prompt rejected before any text
+	if (text.includes("PROMPTFAIL"))
+		throw new Error("prompt rejected by fixture");
 	const create = /CREATE (\S+)/.exec(text);
 	if (create)
 		return createFile(s, create[1], {
@@ -477,6 +532,15 @@ function handle(m: J): boolean | undefined {
 				return answerOpen(m.id, {
 					error: { code: -32000, message: "Authentication required" },
 				});
+			// synthetic: the sign-in-time suspension text as a session/new error
+			if (flag("tos-new"))
+				return answerOpen(m.id, {
+					error: {
+						code: -32603,
+						message:
+							"Your account is blocked due to a Terms of Service violation.",
+					},
+				});
 			const id = randomUUID();
 			const res = openSession(id, m.params.cwd);
 			res.sessionId = id;
@@ -521,6 +585,15 @@ function handle(m: J): boolean | undefined {
 					},
 				});
 			const opt = s.cfg.find((o) => o.id === m.params.configId);
+			// config-reject: agy refuses a value it listed (the -32602 shape of "Unknown config option: %s")
+			if (flag("config-reject"))
+				return send({
+					id: m.id,
+					error: {
+						code: -32602,
+						message: `Unknown config option: ${m.params.value}`,
+					},
+				});
 			if (!opt?.options.some((o: J) => o.value === m.params.value))
 				return send({
 					id: m.id,
@@ -565,7 +638,14 @@ function handle(m: J): boolean | undefined {
 					});
 				})
 				.catch((e) =>
-					send({ id: m.id, error: { code: -32603, message: String(e) } }),
+					send({
+						id: m.id,
+						error: {
+							code: -32603,
+							message: String(e?.message ?? e),
+							...(e?.rpcData ? { data: e.rpcData } : {}),
+						},
+					}),
 				);
 			return;
 		}

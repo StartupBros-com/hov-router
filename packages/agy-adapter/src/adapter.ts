@@ -3,8 +3,14 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { makeTrace } from "./acp-process";
 import { fingerprint } from "./agent-host";
+import { noRetryHeaders, refusalFor, suspendedRefusal } from "./agy-errors";
 import type { AdapterConfig } from "./config";
-import { HttpError, jsonError, PreconditionError } from "./errors";
+import {
+	errorResponse,
+	HttpError,
+	jsonError,
+	PreconditionError,
+} from "./errors";
 import { checkGuardPrecondition } from "./guard-check";
 import { HostPool } from "./pool";
 import {
@@ -125,12 +131,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				"invalid_request_error",
 				"x-claude-code-session-id is not a plausible session id",
 			);
-		if (state.banned)
-			return jsonError(
-				403,
-				"permission_error",
-				`Antigravity access is suspended; the adapter refuses all prompts (latch ${state.banFilePath})`,
-			);
+		if (state.banned) return errorResponse(suspendedRefusal(state.banFilePath));
 
 		// Per-conversation workspace: the folder Claude Code reports must exist here, sit under a project root, and
 		// stay the same for the whole conversation.
@@ -226,6 +227,12 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			});
 			return localTextResponse(model, summary, stream);
 		}
+		// A quota hold on this model refuses the turn here; the recap and compaction answers above need no agy.
+		const held = refusalFor(state, model);
+		if (held) {
+			state.log("refused-held", { sessionKey: key.slice(0, 8), model });
+			return errorResponse(held);
+		}
 		// Refuse before anything reaches Antigravity. Claude Code answers an in-stream error by sending the same
 		// turn again without streaming and shows that reply's error (2.1.339, measured 2026-12-08), so a turn that
 		// already ended in an error gets its own message back here; it is never dispatched again.
@@ -234,15 +241,20 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				.peek(workspace)
 				?.segment(key, fp)
 				?.task.events.find((ev) => ev.k === "error");
+			if (ended?.k === "error")
+				return jsonError(
+					ended.status,
+					ended.etype,
+					ended.message,
+					noRetryHeaders(),
+				);
 			const prior = state.priorRuns.get(fp);
 			return jsonError(
 				400,
 				"invalid_request_error",
-				ended?.k === "error"
-					? ended.message
-					: prior
-						? `this turn was already dispatched to Antigravity (last state ${prior}); not re-sending`
-						: "non-streaming requests are not supported on the Antigravity route",
+				prior
+					? `this turn was already dispatched to Antigravity (last state ${prior}); not re-sending`
+					: "non-streaming requests are not supported on the Antigravity route",
 			);
 		}
 
@@ -271,6 +283,16 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				state.setBinding(key, { workspace, acpId: null });
 			const host = await pool.acquire(workspace);
 			try {
+				// A turn that queued for a process can find the account suspended or the model on hold by now.
+				const late = refusalFor(state, model);
+				if (late) {
+					state.log("refused-held", {
+						sessionKey: key.slice(0, 8),
+						model,
+						after: "queue",
+					});
+					return errorResponse(late);
+				}
 				return await host.turn({
 					key,
 					model,
@@ -317,7 +339,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			} catch (e) {
 				if (e instanceof HttpError) {
 					state.log("http-error", { status: e.status, message: e.message });
-					return jsonError(e.status, e.etype, e.message);
+					return errorResponse(e);
 				}
 				state.log("internal-error", {
 					error: String(e),
@@ -327,6 +349,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					500,
 					"api_error",
 					`agy-adapter internal error: ${String(e).slice(0, 200)}`,
+					noRetryHeaders(),
 				);
 			}
 		},

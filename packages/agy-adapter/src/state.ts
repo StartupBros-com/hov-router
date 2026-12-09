@@ -12,6 +12,17 @@ import { join } from "node:path";
 export const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 export const keyHash = (key: string) => sha(`session\u0000${key}`).slice(0, 16);
 
+/** A quota hold on one agy model: new turns for it are refused before Antigravity until `until`. */
+export interface QuotaHold {
+	/** Epoch ms when the hold ends: agy's stated reset, or the adapter's cap if that comes first. */
+	until: number;
+	/** Epoch ms of the reset agy stated. */
+	resetAt: number;
+	/** agy's notice, as it said it. */
+	notice: string;
+	since: string;
+}
+
 export interface SessionBinding {
 	/** Symlink-resolved project folder the conversation bound to on its first turn. */
 	workspace: string;
@@ -22,16 +33,17 @@ export interface SessionBinding {
 /**
  * Durable adapter state: the crash journal (a fingerprint sent before a crash is
  * never re-dispatched), the per-message delivered-block counts, the
- * conversation-to-folder bindings with their ACP session ids, and the ban latch.
+ * conversation-to-folder bindings with their ACP session ids, the ban latch and the quota holds. The latch and the
+ * holds are files read on every check, so removing one takes effect without a restart.
  * The journal never stores prompt text, only hashes.
  */
 export class AdapterState {
 	readonly priorRuns = new Map<string, string>();
 	private readonly delivered = new Map<string, Map<string, number>>();
 	private bindings: Record<string, SessionBinding> = {};
-	banned: boolean;
 	private readonly dir: string;
 	private readonly banFile: string;
+	private readonly holdFile: string;
 	private readonly sessionsFile: string;
 	private readonly journalFile: string;
 	private readonly logFile: string;
@@ -40,10 +52,10 @@ export class AdapterState {
 		this.dir = dir;
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		this.banFile = join(dir, "BANNED");
+		this.holdFile = join(dir, "quota-hold.json");
 		this.sessionsFile = join(dir, "sessions.json");
 		this.journalFile = join(dir, "journal.ndjson");
 		this.logFile = join(dir, "adapter.ndjson");
-		this.banned = existsSync(this.banFile);
 		if (existsSync(this.sessionsFile)) {
 			try {
 				this.bindings = JSON.parse(readFileSync(this.sessionsFile, "utf8"));
@@ -93,13 +105,46 @@ export class AdapterState {
 		);
 	}
 
+	get banned(): boolean {
+		return existsSync(this.banFile);
+	}
+
 	latchBan(why: string) {
-		this.banned = true;
 		writeFileSync(this.banFile, `${new Date().toISOString()} ${why}\n`);
 	}
 
 	get banFilePath(): string {
 		return this.banFile;
+	}
+
+	get holdFilePath(): string {
+		return this.holdFile;
+	}
+
+	private readHolds(): Record<string, QuotaHold> {
+		try {
+			const v = JSON.parse(readFileSync(this.holdFile, "utf8"));
+			return v && typeof v === "object" ? v : {};
+		} catch {
+			return {};
+		}
+	}
+
+	/** The hold in force for this agy model, or null. */
+	quotaHold(model: string, now = Date.now()): QuotaHold | null {
+		const h = this.readHolds()[model];
+		return h && typeof h.until === "number" && h.until > now ? h : null;
+	}
+
+	holdQuota(model: string, hold: QuotaHold) {
+		const now = Date.now();
+		const holds = Object.fromEntries(
+			Object.entries(this.readHolds()).filter(([, h]) => h?.until > now),
+		);
+		holds[model] = hold;
+		const tmp = `${this.holdFile}.tmp`;
+		writeFileSync(tmp, `${JSON.stringify(holds, null, 2)}\n`);
+		renameSync(tmp, this.holdFile);
 	}
 
 	// Claude Code merges the texts of failed turns into the next user message, so per

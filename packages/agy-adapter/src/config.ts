@@ -42,6 +42,8 @@ export interface AdapterConfig {
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
 	acpRequestMs: number;
 	idleTurnMs: number;
+	/** Longest quota hold: after it the next turn reaches agy again, even when agy's stated reset is days away. */
+	quotaHoldMaxMs: number;
 	policy: Record<string, Decision>;
 	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
 	denyTools: string[];
@@ -284,6 +286,8 @@ export function buildConfig(
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
 		// T3 Code cancels and restarts agy after 15 minutes without output (t3code #33583); silent retries alone can last 160 s.
 		idleTurnMs: 15 * 60_000,
+		// Hermes's agy mux holds a quota for 900 s; past it a top-up or a shared-bucket reset is found by the next turn.
+		quotaHoldMaxMs: 15 * 60_000,
 		policy,
 		denyTools: denyTools.length ? denyTools : DEFAULT_DENY_TOOLS,
 		trace: flags.bools.has("trace") || env[`${ENV_PREFIX}TRACE`] === "1",
