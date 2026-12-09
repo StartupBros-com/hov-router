@@ -62,6 +62,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@agentclientprotocol/sdk": "2.12.1",
+        "@hov-router/core": "workspace:*",
       },
     },
     "packages/cli-commands": {

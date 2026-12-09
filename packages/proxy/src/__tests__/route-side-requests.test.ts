@@ -41,7 +41,7 @@ const FIXTURES: ReadonlyArray<{
 	label: string;
 	body: Body;
 	headers?: Record<string, string>;
-	expected: "served" | "side" | "unsupported";
+	expected: "served" | "helper" | "agent";
 }> = [
 	{
 		label: "interactive main turn",
@@ -97,7 +97,7 @@ const FIXTURES: ReadonlyArray<{
 			output_config: { effort: "high" },
 			stream: true,
 		},
-		expected: "side",
+		expected: "helper",
 	},
 	{
 		label: "status check with no tools key",
@@ -108,24 +108,24 @@ const FIXTURES: ReadonlyArray<{
 			),
 			output_config: OTHER_FORMAT,
 		},
-		expected: "side",
+		expected: "helper",
 	},
 	{
 		label: "call with no system prompt",
 		body: { messages: user("hi"), output_config: { effort: "low" } },
-		expected: "side",
+		expected: "helper",
 	},
 	{
 		label: "subagent marked by header",
 		body: { system: system("cli"), tools: [TOOL], messages: user("search") },
 		headers: { "x-claude-code-agent-id": "agent-1" },
-		expected: "side",
+		expected: "agent",
 	},
 	{
 		label: "nested subagent marked by parent header",
 		body: { system: system("cli"), tools: [TOOL], messages: user("search") },
 		headers: { "x-claude-code-parent-agent-id": "agent-1" },
-		expected: "side",
+		expected: "agent",
 	},
 	{
 		label: "subagent marked only on the system billing line",
@@ -134,7 +134,7 @@ const FIXTURES: ReadonlyArray<{
 			tools: [TOOL],
 			messages: user("search"),
 		},
-		expected: "side",
+		expected: "agent",
 	},
 	{
 		label: "subagent marked only by the billing header",
@@ -142,7 +142,7 @@ const FIXTURES: ReadonlyArray<{
 		headers: {
 			"x-anthropic-billing-header": "cc_version=2.1.340; cc_is_subagent=true",
 		},
-		expected: "side",
+		expected: "agent",
 	},
 	{
 		label: "headless run with tools and structured output",
@@ -152,7 +152,7 @@ const FIXTURES: ReadonlyArray<{
 			messages: [...user("one"), { role: "assistant", content: "two" }],
 			output_config: OTHER_FORMAT,
 		},
-		expected: "unsupported",
+		expected: "agent",
 	},
 ];
 
@@ -169,11 +169,16 @@ describe("classifyRouteSideRequest", () => {
 		const adapterServes = Boolean(isTitle(body) || isMainThread(body, h));
 		const routerClass = classifyRouteSideRequest(body, h);
 		expect(routerClass === "served").toBe(adapterServes);
-		// A side request is one the adapter refuses: a subagent, or tool-less.
-		if (routerClass === "side") {
-			const tools = body.tools;
+		const tools = body.tools;
+		const hasTools = Array.isArray(tools) && tools.length > 0;
+		if (routerClass === "helper") {
+			expect(isSubagent(h, body)).toBe(false);
+			expect(hasTools).toBe(false);
+		} else if (routerClass === "agent") {
 			expect(
-				isSubagent(h, body) || !Array.isArray(tools) || tools.length === 0,
+				isSubagent(h, body) ||
+					(hasTools &&
+						Boolean((body.output_config as { format?: unknown })?.format)),
 			).toBe(true);
 		}
 	});

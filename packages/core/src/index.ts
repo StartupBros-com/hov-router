@@ -13,6 +13,7 @@ export {
 	findCatalogNewModels,
 	findEraRateMismatches,
 } from "./catalog-diff";
+export * from "./claude-code-wire";
 export * from "./combo-membership-resolver";
 export {
 	BUFFER_SIZES,

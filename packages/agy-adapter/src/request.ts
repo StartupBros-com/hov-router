@@ -1,3 +1,10 @@
+import {
+	claudeCodeSystemText,
+	extractClaudeCodeEntrypoint,
+	isClaudeCodeMainThreadRequest,
+	isClaudeCodeSubagentRequest,
+	isClaudeCodeTitleRequest,
+} from "@hov-router/core";
 import { refusal } from "./agy-errors";
 
 // biome-ignore lint/suspicious/noExplicitAny: Anthropic request bodies are untyped JSON.
@@ -323,12 +330,7 @@ export function recapText(
 		: "Nothing has been sent to Antigravity in this conversation yet.";
 }
 
-export function systemText(body: Body): string {
-	const s = body.system;
-	if (typeof s === "string") return s;
-	if (Array.isArray(s)) return s.map((b: Body) => b.text ?? "").join("\n");
-	return "";
-}
+export const systemText = (body: Body): string => claudeCodeSystemText(body);
 
 /** The project folder Claude Code reports in its environment block. */
 export function projectDir(body: Body): string | null {
@@ -399,59 +401,19 @@ export function hasCompactionContinuation(messages: Body[]): boolean {
 	return compactionContinuationText(messages) !== null;
 }
 
-export const isTitle = (b: Body) =>
-	b.output_config?.format?.type === "json_schema" &&
-	b.output_config.format.schema?.properties?.title &&
-	!(b.tools?.length > 0);
-
-const BILLING_PREFIX = "x-anthropic-billing-header:";
-
-/** Fields of Claude Code's billing line, which it sends as the first system block (and may send as a header). */
-function billingFields(headers: Headers, b: Body): Map<string, string> {
-	const lines = systemText(b)
-		.split("\n")
-		.filter((l) => l.toLowerCase().startsWith(BILLING_PREFIX))
-		.map((l) => l.slice(BILLING_PREFIX.length));
-	const header = headers.get("x-anthropic-billing-header");
-	if (header) lines.push(header);
-	const fields = new Map<string, string>();
-	for (const line of lines)
-		for (const field of line.split(";")) {
-			const eq = field.indexOf("=");
-			if (eq > 0)
-				fields.set(
-					field.slice(0, eq).trim().toLowerCase(),
-					field
-						.slice(eq + 1)
-						.trim()
-						.toLowerCase(),
-				);
-		}
-	return fields;
-}
+export const isTitle = (b: Body): boolean => isClaudeCodeTitleRequest(b);
 
 /** Claude Code's entrypoint (`cli` interactive, `sdk-cli` for `claude -p`), for the request log. */
-export const entrypoint = (headers: Headers, b: Body) =>
-	billingFields(headers, b).get("cc_entrypoint") ?? null;
+export const entrypoint = (headers: Headers, b: Body): string | null =>
+	extractClaudeCodeEntrypoint(headers, b);
 
-// Claude Code marks every request a subagent sends: the x-claude-code-agent-id header (x-claude-code-parent-agent-id
-// for a nested one) and cc_is_subagent=true on its billing line. A main thread carries neither, interactive or
-// headless. The identity line cannot tell them apart: a headless main thread and every subagent both open with the
-// Agent SDK line. The Router's own subagent test reads the same markers (packages/proxy/src/claude-code-request.ts).
-export function isSubagent(headers: Headers, b: Body): boolean {
-	if (
-		headers.get("x-claude-code-agent-id")?.trim() ||
-		headers.get("x-claude-code-parent-agent-id")?.trim()
-	)
-		return true;
-	return billingFields(headers, b).get("cc_is_subagent") === "true";
-}
+// Shared wire-level classifiers live in @hov-router/core/claude-code-wire so
+// Router side-request routing and adapter admission never drift.
+export const isSubagent = (headers: Headers, b: Body): boolean =>
+	isClaudeCodeSubagentRequest(headers, b);
 
-export const isMainThread = (b: Body, headers: Headers) =>
-	Array.isArray(b.tools) &&
-	b.tools.length > 0 &&
-	!b.output_config?.format &&
-	!isSubagent(headers, b);
+export const isMainThread = (b: Body, headers: Headers): boolean =>
+	isClaudeCodeMainThreadRequest(b, headers);
 
 export function titleFromRequest(body: Body): string {
 	const first = body.messages?.[0]?.content;

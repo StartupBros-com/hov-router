@@ -10,6 +10,7 @@
 		"typecheck": "bunx tsc --noEmit"
 	},
 	"dependencies": {
-		"@agentclientprotocol/sdk": "2.12.1"
+		"@agentclientprotocol/sdk": "2.12.1",
+		"@hov-router/core": "workspace:*"
 	}
 }

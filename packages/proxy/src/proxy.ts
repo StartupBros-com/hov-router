@@ -184,6 +184,7 @@ import {
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	type ModelRouteProfile,
 	type ModelRouteRootIntentInput,
+	resolveSideRequestModel,
 } from "./model-route-profiles";
 import { opaqueRuntimeId } from "./opaque-runtime-id";
 import {
@@ -1450,20 +1451,20 @@ async function handleProxyCoreImpl(
 		isSubagent: inheritsRouteProfile,
 	};
 	// An adapter route answers only a title and a main-thread turn. A profile
-	// with sideRequests sends Claude Code's other requests (tool-less helpers
-	// and subagents) to ordinary routing with its side model (#1178). The
-	// profile is peeked, not resolved, so a side request never refreshes,
-	// commits or clears the session's binding, and it withdraws its own root
-	// reservation as a server-tool helper does. The user-agent check keeps other
-	// clients on the route's own answer; it is not a trust boundary, since any
-	// key may already name a stock model.
+	// with sideRequests sends Claude Code's other requests (stateless tool-less
+	// helpers and non-main tool-bearing/subagent turns) to ordinary routing
+	// (#1178, #1198). The profile is peeked, not resolved, so a side request
+	// never refreshes, commits or clears the session's binding, and it withdraws
+	// its own root reservation as a server-tool helper does. The user-agent check
+	// keeps other clients on the route's own answer; it is not a trust boundary,
+	// since any key may already name a stock model.
 	const sideRequestProfile =
 		url.pathname === "/v1/messages" &&
 		!finalRequestBodyContext.hasParseFailed &&
 		extractClaudeVersion(req.headers.get("user-agent")) !== null
 			? modelRouteRegistry?.peekProfile(modelRouteResolutionInput)
 			: undefined;
-	const sideRequestModel =
+	const sideRequestClass =
 		sideRequestProfile?.sideRequests !== undefined &&
 		// Another lane's picker keeps its own (refusing) resolution below.
 		(!configuredEffectivePicker ||
@@ -1471,12 +1472,19 @@ async function handleProxyCoreImpl(
 				modelRouteRegistry?.isPublicModelIdForProfile(
 					effectiveModelAfterInterception,
 					sideRequestProfile,
-				) === true)) &&
-		classifyRouteSideRequest(
-			finalRequestBodyContext.getParsedJson(),
-			req.headers,
-		) === "side"
-			? sideRequestProfile.sideRequests.model
+				) === true))
+			? classifyRouteSideRequest(
+					finalRequestBodyContext.getParsedJson(),
+					req.headers,
+				)
+			: null;
+	const sideRequestModel =
+		sideRequestProfile?.sideRequests !== undefined &&
+		(sideRequestClass === "helper" || sideRequestClass === "agent")
+			? resolveSideRequestModel(
+					sideRequestProfile.sideRequests,
+					sideRequestClass,
+				)
 			: null;
 	if (sideRequestModel !== null) {
 		modelRouteRegistry?.cancelRootIntent(
@@ -1497,7 +1505,7 @@ async function handleProxyCoreImpl(
 			requestMeta.requestedLogicalModel = sideRequestModel;
 		}
 		log.info(
-			`Route profile ${sideRequestProfile?.id}: side request (${isSubagent ? "subagent" : "helper"}) goes to ordinary routing as ${appliedModel}`,
+			`Route profile ${sideRequestProfile?.id}: side request (${sideRequestClass}) goes to ordinary routing as ${appliedModel}`,
 		);
 	}
 	const modelRouteResolution =
