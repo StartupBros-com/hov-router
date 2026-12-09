@@ -106,6 +106,8 @@ export function makeEnv(
 		agentCommand: [process.execPath, FAKE_AGENT],
 		agentEnv: { FAKE_LOG: logFile, FAKE_STATE: fakeState },
 		mode: "auto",
+		sandbox: true,
+		trustHooks: false,
 		maxProcesses: 1,
 		maxQueue: 1,
 		queueWaitMs: 500,

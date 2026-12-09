@@ -31,7 +31,7 @@ export async function runAgyAdapterCli(
 		const cfg = buildConfig(args);
 		running = startAdapter(cfg);
 		console.log(
-			`agy-adapter listening on ${cfg.host}:${running.port} (state ${cfg.stateDir}, mode ${cfg.mode ?? "agy default"}, up to ${cfg.maxProcesses} agy process(es))`,
+			`agy-adapter listening on ${cfg.host}:${running.port} (state ${cfg.stateDir}, mode ${cfg.mode ?? "agy default"}, sandbox ${cfg.sandbox ? "on" : "off"}, trust-hooks ${cfg.trustHooks ? "on" : "off"}, up to ${cfg.maxProcesses} agy process(es))`,
 		);
 	} catch (e) {
 		if (e instanceof AdapterUsageError) {
