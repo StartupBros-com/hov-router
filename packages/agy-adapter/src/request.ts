@@ -21,9 +21,12 @@ export function stripReminders(t: string): string {
 // With ultracode on, Claude Code attaches its bundled workflow-authoring skill to every user turn as a separate
 // text block (17,036 characters in 2.1.339). agy cannot run Claude Code workflows and keeps every copy in its own
 // session, so the attachment is dropped unless the user typed /workflow-authoring in the same message.
+// Claude Code puts a loaded-skill block before the attachment that names the skill without a slash
+// (`<command-name>workflow-authoring</command-name>` and `<skill-format>true</skill-format>`, 2.1.336 to 2.1.340);
+// only a typed command carries the slash, so the slash is what marks the skill as asked for.
 const WORKFLOW_SKILL_HEAD = "# Workflow authoring reference";
 const TYPED_WORKFLOW_SKILL =
-	/<command-name>\/?workflow-authoring<\/command-name>/;
+	/<command-name>\/workflow-authoring<\/command-name>/;
 
 /** The human-typed text parts of one user message, and how many machine attachments were dropped from it. */
 function humanParts(content: Body): { parts: string[]; dropped: number } {

@@ -45,6 +45,14 @@ const TYPED_WORKFLOW = [
 	"<command-name>/workflow-authoring</command-name>",
 	"<command-args></command-args>",
 ].join("\n");
+// The block Claude Code puts before that attachment, as recorded in its wire requests from 2.1.336 to 2.1.340: a
+// loaded skill, named without the slash a typed command carries.
+const LOADED_WORKFLOW = [
+	"<command-message>workflow-authoring</command-message>",
+	"<command-name>workflow-authoring</command-name>",
+	"<skill-format>true</skill-format>",
+	"",
+].join("\n");
 
 const prompts = (env: Env) => fakeLog(env).filter((e) => e.ev === "prompt");
 
@@ -146,6 +154,22 @@ describe("ultracode's attached workflow manual", () => {
 		const main = adapterLog(env).find((e) => e.kind === "main");
 		expect(main.droppedAttachments).toBe(1);
 		expect(main.humanChars).toBe("run git log --oneline -1".length);
+	});
+
+	test("is dropped with its loaded-skill wrapper, as Claude Code sends it", async () => {
+		const { env, id, ws } = setup("wf-loaded");
+		const typed = "tidy the alerts channel";
+		const r = await post(
+			env,
+			id,
+			mainBody(ws, [user(typed, LOADED_WORKFLOW, WORKFLOW_BODY)]),
+		);
+		expect(r.status).toBe(200);
+		expect(promptsWith(env, "Workflow authoring reference")).toBe(0);
+		expect(promptsWith(env, "skill-format")).toBe(0);
+		const main = adapterLog(env).find((e) => e.kind === "main");
+		expect(main.droppedAttachments).toBe(1);
+		expect(main.humanChars).toBe(typed.length);
 	});
 
 	test("is kept when the user typed /workflow-authoring", async () => {
