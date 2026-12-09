@@ -1194,7 +1194,7 @@ export class AgentHost {
 				});
 				push(cur, {
 					k: "progress",
-					text: `› answered permission request #${p.askId}: ${choice.name}\n`,
+					text: `› answered permission request #${p.askId}: ${asWritten(choice.name)}\n`,
 				});
 				p.resolve({
 					outcome: { outcome: "selected", optionId: choice.optionId },

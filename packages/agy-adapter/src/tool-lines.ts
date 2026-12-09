@@ -46,15 +46,20 @@ function oneLine(text: string, max: number): string {
 	return lines.length > 1 ? `${first} …` : first;
 }
 
+const longestTicks = (text: string) =>
+	Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
+
 /** Inline code that survives backticks in the text: a longer delimiter, padded when the text starts or ends with one. */
-function inlineCode(text: string): string {
-	const longest = Math.max(
-		0,
-		...(text.match(/`+/g) ?? []).map((r) => r.length),
-	);
-	const tick = "`".repeat(longest + 1);
+export function inlineCode(text: string): string {
+	const tick = "`".repeat(longestTicks(text) + 1);
 	const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
 	return `${tick}${pad}${text}${pad}${tick}`;
+}
+
+/** A fenced block for text over several lines, which inline code would join into one; the fence outlasts any inside. */
+export function fencedCode(text: string): string {
+	const fence = "`".repeat(Math.max(3, longestTicks(text) + 1));
+	return `${fence}\n${text}\n${fence}`;
 }
 
 /** Changed lines with one line of context before them: the common head and tail of the two texts are left out. */
