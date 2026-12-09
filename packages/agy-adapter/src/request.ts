@@ -1,4 +1,4 @@
-import { HttpError } from "./errors";
+import { refusal } from "./agy-errors";
 
 // biome-ignore lint/suspicious/noExplicitAny: Anthropic request bodies are untyped JSON.
 type Body = any;
@@ -64,21 +64,16 @@ export function newestHuman(messages: Body[]): {
 			break;
 		}
 	}
-	if (idx < 0)
-		throw new HttpError(400, "invalid_request_error", "no user message");
+	if (idx < 0) throw refusal("no user message");
 	const c = messages[idx].content;
 	const blocks: Body[] =
 		typeof c === "string" ? [{ type: "text", text: c }] : c;
 	if (blocks.some((b) => b.type === "tool_result"))
-		throw new HttpError(
-			400,
-			"invalid_request_error",
+		throw refusal(
 			"tool_result in the newest user message; this route never issues tool_use",
 		);
 	if (blocks.some((b) => b.type !== "text"))
-		throw new HttpError(
-			400,
-			"invalid_request_error",
+		throw refusal(
 			`unsupported block types in the user message: ${[...new Set(blocks.map((b) => b.type))].join(", ")}`,
 		);
 	const { parts, dropped } = humanParts(blocks);

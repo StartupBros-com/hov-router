@@ -13,13 +13,15 @@
 // - A 402 with `retry-after` benched the account, and Claude Code then retried the Router's own 503 for about 3
 //   minutes. A 429 takes the same rate-limit bench in the Router's code; its runs found the account already benched,
 //   so it was not observed. 400 and 422 run Claude Code's 6-request feature fallback; 500 and 503 add "This is a
-//   server-side issue, usually temporary".
+//   server-side issue, usually temporary". So the adapter's own refusals (a folder outside the roots, a request type
+//   this route does not take, a setting agy does not offer) answer 409 too, through refusal(): the production log of
+//   2026-12-08/09 shows two turns refused with 400 that Claude Code sent six times each.
 // - An in-stream error after some text makes Claude Code resend the turn once without streaming and show that answer.
 //   An api_error before any text is a failed route to the Router, which answers 503 route_unavailable, and Claude Code
 //   retried that for about 3 minutes, so the adapter always writes the message as text first.
 // Details: docs/solutions/integration-issues/loopback-upstream-failure-status-decides-claude-code-retries-and-benching.md
 
-import { HttpError } from "./errors";
+import { errorResponse, HttpError } from "./errors";
 import type { QuotaHold } from "./state";
 
 export type FaultKind =
@@ -198,6 +200,20 @@ export function noRetryHeaders(retryAfterMs?: number): Record<string, string> {
 			}
 		: { "x-should-retry": "false" };
 }
+
+/**
+ * The adapter's refusal of a request it will not serve. 409 with `x-should-retry: false`, never 400: Claude Code 2.1.340
+ * answers a 400 by resending the turn six times with features removed, and shows this answer once (measured 2026-12-09
+ * with `invalid_request_error` as the type, the same as with `api_error`).
+ */
+export function refusal(message: string): HttpError {
+	return new HttpError(409, "invalid_request_error", message, {
+		headers: noRetryHeaders(),
+	});
+}
+
+export const refusalResponse = (message: string): Response =>
+	errorResponse(refusal(message));
 
 export const SUSPENDED_MESSAGE =
 	"Antigravity reports this account is suspended for a Terms of Service violation. The adapter has stopped sending prompts.";

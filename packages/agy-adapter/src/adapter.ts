@@ -3,7 +3,12 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { makeTrace } from "./acp-process";
 import { fingerprint } from "./agent-host";
-import { noRetryHeaders, refusalFor, suspendedRefusal } from "./agy-errors";
+import {
+	noRetryHeaders,
+	refusalFor,
+	refusalResponse,
+	suspendedRefusal,
+} from "./agy-errors";
 import type { AdapterConfig } from "./config";
 import {
 	errorResponse,
@@ -113,22 +118,13 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				messages: body.messages?.length ?? 0,
 				topKeys: Object.keys(body),
 			});
-			return jsonError(
-				400,
-				"invalid_request_error",
+			return refusalResponse(
 				"agy-adapter: this request type is not supported on the Antigravity route (fail closed)",
 			);
 		}
-		if (!key)
-			return jsonError(
-				400,
-				"invalid_request_error",
-				"missing x-claude-code-session-id",
-			);
+		if (!key) return refusalResponse("missing x-claude-code-session-id");
 		if (!isValidSessionId(key))
-			return jsonError(
-				400,
-				"invalid_request_error",
+			return refusalResponse(
 				"x-claude-code-session-id is not a plausible session id",
 			);
 		if (state.banned) {
@@ -142,9 +138,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		const workspace = resolveWorkspace(reported, cfg.projectRoots);
 		const bound = state.binding(key);
 		if (bound && bound.workspace !== workspace)
-			return jsonError(
-				400,
-				"invalid_request_error",
+			return refusalResponse(
 				`this conversation is bound to ${bound.workspace}; Claude Code now reports ${reported}. Start a new conversation (/clear) in the other folder.`,
 			);
 		// Host binding: Claude Code's own transcript for this session must exist on this host.
@@ -161,9 +155,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					);
 			if (!found) {
 				state.log("host-binding-refused", { sessionKey: key.slice(0, 8) });
-				return jsonError(
-					400,
-					"invalid_request_error",
+				return refusalResponse(
 					"no Claude Code transcript for this session exists on the host that runs the Antigravity adapter; this route serves only conversations that run on its host",
 				);
 			}
@@ -202,9 +194,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			messages: body.messages.length,
 		});
 		if (!human)
-			return jsonError(
-				400,
-				"invalid_request_error",
+			return refusalResponse(
 				"the newest user message has no human-typed text (fail closed)",
 			);
 
@@ -249,9 +239,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					noRetryHeaders(),
 				);
 			const prior = state.priorRuns.get(fp);
-			return jsonError(
-				400,
-				"invalid_request_error",
+			return refusalResponse(
 				prior
 					? `this turn was already dispatched to Antigravity (last state ${prior}); not re-sending`
 					: "non-streaming requests are not supported on the Antigravity route",
@@ -272,9 +260,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				return live.streamSegment(known, model);
 			}
 			if (state.priorRuns.has(fp))
-				return jsonError(
-					400,
-					"invalid_request_error",
+				return refusalResponse(
 					`this turn was already dispatched to Antigravity (last state ${state.priorRuns.get(fp)}); not re-sending`,
 				);
 

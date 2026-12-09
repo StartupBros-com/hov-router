@@ -168,7 +168,7 @@ describe("process owner and queue", () => {
 			a,
 			mainBody(wsA, [user("<system-reminder>only</system-reminder>")]),
 		);
-		expect(bad.status).toBe(400);
+		expect(bad.status).toBe(409);
 		expect(env.adapter?.pool.liveCount).toBe(0);
 	});
 

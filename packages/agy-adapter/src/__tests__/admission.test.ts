@@ -40,7 +40,10 @@ describe("workspace admission", () => {
 		mkdirSync(env.cfg.projectRoots[0], { recursive: true });
 		const ws = makeProject(env, "elsewhere", SID("out"));
 		const r = await post(env, SID("out"), mainBody(ws, [user("hi")]));
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
+		// 409 + x-should-retry: false, never 400: Claude Code answers a 400 with a six-request feature-fallback ladder.
+		expect(r.headers["x-should-retry"]).toBe("false");
+		expect(r.error?.type).toBe("invalid_request_error");
 		expect(r.error?.message).toContain("outside the adapter's project roots");
 		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(0);
 	});
@@ -52,7 +55,7 @@ describe("workspace admission", () => {
 			SID("none"),
 			mainBody(join(env.projects, "nope"), [user("hi")]),
 		);
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain("does not exist");
 	});
 
@@ -60,7 +63,7 @@ describe("workspace admission", () => {
 		const env = mk();
 		addTranscript(env, env.home, SID("home"));
 		const r = await post(env, SID("home"), mainBody(env.home, [user("hi")]));
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain("or is a root itself");
 	});
 
@@ -72,7 +75,7 @@ describe("workspace admission", () => {
 		symlinkSync(outside, link);
 		addTranscript(env, link, SID("sym"));
 		const r = await post(env, SID("sym"), mainBody(link, [user("hi")]));
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain("outside the adapter's project roots");
 	});
 
@@ -81,7 +84,7 @@ describe("workspace admission", () => {
 		const body = mainBody("/x", [user("hi")]);
 		body.system = [{ type: "text", text: "You are Claude Code" }];
 		const r = await post(env, SID("nodir"), body);
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain(
 			"does not name Claude Code's project folder",
 		);
@@ -98,7 +101,7 @@ describe("workspace admission", () => {
 			SID("bind"),
 			mainBody(b, [user("one"), assistant(r1.text), user("two")]),
 		);
-		expect(r2.status).toBe(400);
+		expect(r2.status).toBe(409);
 		expect(r2.error?.message).toContain("is bound to");
 		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(1);
 	});
@@ -117,7 +120,7 @@ describe("workspace admission", () => {
 			SID("persist"),
 			mainBody(b, [user("one"), assistant(r1.text), user("two")]),
 		);
-		expect(r2.status).toBe(400);
+		expect(r2.status).toBe(409);
 		expect(r2.error?.message).toContain("is bound to");
 	});
 });
@@ -127,7 +130,7 @@ describe("host binding", () => {
 		const env = mk();
 		const ws = makeProject(env, "alpha"); // no transcript
 		const r = await post(env, SID("notx"), mainBody(ws, [user("hi")]));
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain("no Claude Code transcript");
 		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(0);
 	});
@@ -164,7 +167,7 @@ describe("host binding", () => {
 		const env = mk();
 		const ws = makeProject(env, "trav");
 		const r = await post(env, "../../etc/passwd", mainBody(ws, [user("hi")]));
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain("plausible session id");
 	});
 });
@@ -187,7 +190,7 @@ describe("request admission", () => {
 			SID("ns"),
 			mainBody(ws, [user("hi")], { stream: false }),
 		);
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(0);
 	});
 
@@ -196,7 +199,7 @@ describe("request admission", () => {
 		const ws = makeProject(env, "notools", SID("notools"));
 		const noTools = mainBody(ws, [user("hi")], { tools: [] });
 		const r = await post(env, SID("notools"), noTools);
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain(
 			"not supported on the Antigravity route",
 		);
@@ -270,7 +273,7 @@ describe("main thread or subagent", () => {
 			const r = await post(env, SID("sub"), withSystem(ws, c.lines), {
 				headers: c.headers,
 			});
-			expect(r.status).toBe(400);
+			expect(r.status).toBe(409);
 			expect(r.error?.message).toContain(
 				"not supported on the Antigravity route",
 			);
