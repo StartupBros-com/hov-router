@@ -93,7 +93,15 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
 
    The route's row appears in `/model` only after Claude Code's gateway model discovery runs again, which a setup that sends the Router key only through `ANTHROPIC_CUSTOM_HEADERS` skips; [Claude Code `/model` setup](configuration.md#claude-code-model-setup) says how to check and what to do then.
 
-Adding the account and profile to a shared production Router, and enabling the user service, are operator decisions.
+6. **Optional: serve Claude Code's helper requests elsewhere.** With the route as the default model, Claude Code also sends its own helper requests with the route's model: a hook's headless `claude -p` reader with no `--model`, the check it runs after each turn, and subagents. The adapter refuses them (see [What it does with a request](#what-it-does-with-a-request)). Adding `sideRequests` to the profile makes the Router send those to ordinary routing with a stock model instead:
+
+   ```json
+   "sideRequests": { "model": "claude-opus-5-5" }
+   ```
+
+   Edit the profile the same way as in step 5. The [`sideRequests` field](configuration.md#claude-code-model-route-profiles) lists which requests move and which stay.
+
+Adding the account and profile to a shared production Router, setting `sideRequests` on it, and enabling the user service are operator decisions.
 
 ## What it does with a request
 
@@ -103,8 +111,9 @@ Adding the account and profile to a shared production Router, and enabling the u
 | Title generation | Answered locally from the first words. Never reaches `agy`. |
 | Away summary (the recap Claude Code asks for when the user comes back, starting "The user stepped away and is coming back.") | Answered locally with the last request and the first sentence of `agy`'s last reply, logged as `recap-local`. Never reaches `agy`, so it cannot answer a pending permission card. |
 | `/compact` and auto-compaction | Answered locally with a pointer to the ACP session and the user's requests so far. `agy` keeps its own context, so nothing is lost. |
-| Subagent | Refused with a 409 (fail closed). A subagent is any request carrying Claude Code's own subagent marker: the `x-claude-code-agent-id` or `x-claude-code-parent-agent-id` header, or `cc_is_subagent=true` on the billing line Claude Code puts first in the system prompt. The Router's own subagent test reads the same markers. |
-| Anything else (no tools, structured output, non-streaming) | Refused with a 409 (fail closed). |
+| Subagent | Refused with a 409 (fail closed). A subagent is any request carrying Claude Code's own subagent marker: the `x-claude-code-agent-id` or `x-claude-code-parent-agent-id` header, or `cc_is_subagent=true` on the billing line Claude Code puts first in the system prompt. The Router's own subagent test reads the same markers. With [`sideRequests`](#setup) on the route profile, the Router sends a Claude Code subagent to ordinary routing instead, so it never reaches the adapter. |
+| A request with no tools (a headless reader, Claude Code's after-turn check) | Refused with a 409 (fail closed). With `sideRequests` on the route profile, the Router sends a Claude Code request of this shape to ordinary routing instead. |
+| Anything else (tools with structured output, non-streaming) | Refused with a 409 (fail closed), with or without `sideRequests`. |
 | Non-streaming retry of a turn that ended in an error | Gets that turn's own error and status back, and nothing is sent to `agy` again. Claude Code 2.1.339 answers an in-stream error by sending the same turn without streaming and shows that reply's error, so without this the user saw "non-streaming requests are not supported" instead of the reason (measured 2026-12-08). |
 | Model and `/effort` | Set on the ACP session with `session/set_config_option` (`model`, `thought_level`). A value `agy` does not offer is refused with a 409 that lists the values it does offer. |
 | Session mode | `auto` by default (`--mode`); `default` stays available. Mode is re-applied after a resume because a new process reverts to its defaults. |
@@ -203,7 +212,7 @@ Does not work, by design:
 
 - **No Claude Code tools, MCP servers or hooks** reach `agy`. It uses its own tools and its own skills; Claude Code's typed skills are plain text to it.
 - **No network from `agy`'s commands** unless `HOV_AGY_BYPASS=allow` (the guard's default is to deny `BypassSandbox` retries).
-- **No images, tool results or non-streaming requests.** Subagents started by Claude Code's `Task` tool and side queries are refused.
+- **No images, tool results or non-streaming requests.** Subagents started by Claude Code's `Task` tool and side queries are refused, unless the profile's `sideRequests` sends them to ordinary routing.
 - **One folder per conversation**, under the project roots, on the adapter's host.
 
 **Token usage.** The final `message_delta` carries `agy`'s own numbers: `input_tokens` is how much of its context window the conversation holds (the last `usage_update` `used`), and `output_tokens` is the turn's `outputTokens`, thinking included. Input is not the turn's total: `agy`'s result sums every model call in the turn, and Claude Code reads input as the conversation's size. Against a local fake endpoint, Claude Code 2.1.339, which assumes a 1,000,000-token window for this route, compacted the conversation when that figure was 1,500,000 and did not at 950,000 (2026-12-08). Summed totals would trip that on a long turn while `agy`'s real context is far smaller; [Hermes' adapter](https://github.com/rhgo1749/hermes-antigravity-acp/blob/8ab6b2b/docs/acp-usage-telemetry.md) saw 861,529 summed cache-read tokens against a ~57K transcript. The full totals (`inputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `outputTokens`, `totalTokens`) and the context size go to the adapter's `prompt-result` log line. When `agy` sends no usage (a turn that ends on a permission card, a cancelled turn), output is estimated from the streamed text and input is left out. Set the account's billing type to `plan` so the dashboard does not price these subscription tokens as API spend.

@@ -43,6 +43,7 @@ const PROFILE_KEYS = new Set([
 	"physicalModelPolicy",
 	"line",
 	"webSearchHelper",
+	"sideRequests",
 ]);
 
 // Not the full request vocabulary: a profile default is written into requests
@@ -106,6 +107,17 @@ export interface ModelRouteProfile {
 	readonly line?: QualityApprovedLine;
 	/** Explicit native search exception; ordinary inference keeps the exact route. */
 	readonly webSearchHelper?: WebSearchHelperPolicy;
+	/**
+	 * Where the Claude Code requests an adapter route refuses go instead (#1178):
+	 * tool-less helpers and subagents take ordinary routing with this model.
+	 * Only on an exact profile that reserves its account (route-side-requests.ts).
+	 */
+	readonly sideRequests?: SideRequestPolicy;
+}
+
+export interface SideRequestPolicy {
+	/** A stock model id, never a picker id; ordinary routing serves it. */
+	readonly model: string;
 }
 
 /** Any first-party Anthropic OAuth account, in the load balancer's order. */
@@ -173,8 +185,8 @@ function describePlacement(
 	if (profile.selection === "capability")
 		return `${profile.expectedProvider ?? "account"} pool`;
 	const account = accountName?.replace(/\s+/g, " ").trim() || "one account";
-	// Search helpers may run elsewhere, so this kind never claims "only".
-	return profile.webSearchHelper
+	// Search helpers and side requests may run elsewhere, so these never claim "only".
+	return profile.webSearchHelper || profile.sideRequests
 		? `inference on ${account}`
 		: `${account} only`;
 }
@@ -182,6 +194,8 @@ function describePlacement(
 function describeFlow(profile: ModelRouteProfile): string {
 	if (profile.selection === "capability")
 		return "subagents try the pool first · no fallback";
+	if (profile.sideRequests)
+		return `subagents and helpers use ${profile.sideRequests.model}`;
 	if (isBoundedModelRouteProfile(profile))
 		return "size-capped · subagents too · no fallback";
 	if (profile.webSearchHelper)
@@ -244,6 +258,38 @@ function parseWebSearchHelperPolicy(
 		);
 	}
 	return Object.freeze({ accountIds: Object.freeze(accountIds) });
+}
+
+function parseSideRequestPolicy(
+	policy: unknown,
+	index: number,
+): SideRequestPolicy {
+	if (
+		!isPlainObject(policy) ||
+		Object.keys(policy).length !== 1 ||
+		!("model" in policy)
+	) {
+		throw configError(`profile ${index} sideRequests requires exactly a model`);
+	}
+	const written = typeof policy.model === "string" ? policy.model.trim() : "";
+	if (!written || written.length > MAX_MODEL_ID_LENGTH) {
+		throw configError(
+			`profile ${index} sideRequests model must be 1-${MAX_MODEL_ID_LENGTH} characters`,
+		);
+	}
+	if (written.startsWith(MODEL_ROUTE_PROFILE_MODEL_PREFIX)) {
+		throw configError(
+			`profile ${index} sideRequests model must be a stock model, not a picker id`,
+		);
+	}
+	const model = resolveRouteProfileModelAlias(written);
+	// A route-only family is served only through a profile, never the pool.
+	if (isRouteOnlyClaudeModelId(model)) {
+		throw configError(
+			`profile ${index} sideRequests model ${written} is route-only; ordinary routing cannot serve it`,
+		);
+	}
+	return Object.freeze({ model });
 }
 
 function requiredString(
@@ -537,6 +583,22 @@ export function parseModelRouteProfiles(
 			);
 		}
 
+		let sideRequests: ModelRouteProfile["sideRequests"];
+		if ("sideRequests" in candidate) {
+			// Side requests leave the profile for ordinary routing; only a reserved
+			// account keeps that routing from choosing the adapter's account again.
+			if (
+				selection !== undefined ||
+				accountId === undefined ||
+				exclusiveAccount !== true
+			) {
+				throw configError(
+					`profile ${index} sideRequests requires an exact profile with exclusiveAccount true`,
+				);
+			}
+			sideRequests = parseSideRequestPolicy(candidate.sideRequests, index);
+		}
+
 		const expectedProvider = optionalString(
 			candidate,
 			"expectedProvider",
@@ -694,6 +756,7 @@ export function parseModelRouteProfiles(
 			...(physicalModelPolicy === undefined ? {} : { physicalModelPolicy }),
 			...(line === undefined ? {} : { line }),
 			...(webSearchHelper === undefined ? {} : { webSearchHelper }),
+			...(sideRequests === undefined ? {} : { sideRequests }),
 		};
 		return Object.freeze(profile);
 	});
@@ -1089,6 +1152,20 @@ export class ModelRouteSessionRegistry {
 			this.rootIntents.set(key, { entries });
 		}
 		return true;
+	}
+
+	/**
+	 * The profile `resolve` would route this request to, read without
+	 * refreshing a binding or using a root intent. The proxy classifies side
+	 * requests (#1178) against it first, so a request that leaves the profile
+	 * never keeps the session's binding alive.
+	 */
+	peekProfile(input: ModelRouteResolutionInput): ModelRouteProfile | undefined {
+		if (input.isSubagent) {
+			const key = this.bindingKey(input.callerIdentity, input.sessionId);
+			return key ? this.getBinding(key, false) : undefined;
+		}
+		return this.profilesByPublicModelId.get(input.requestModel?.trim() ?? "");
 	}
 
 	resolve(
