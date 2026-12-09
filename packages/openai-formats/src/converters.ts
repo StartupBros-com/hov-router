@@ -23,7 +23,11 @@ import type {
 	OpenAIToolCall,
 } from "./types";
 import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
-import { mapOpenAIFinishReason, sanitizeSchemaForOpenAI } from "./utils";
+import {
+	mapOpenAIFinishReason,
+	sanitizeSchemaForOpenAI,
+	translateAnthropicOutputFormat,
+} from "./utils";
 
 const log = new Logger("openai-formats/converters");
 
@@ -146,6 +150,15 @@ export function convertAnthropicRequestToOpenAI(
 	}
 	if (reasoningResolution.effort !== undefined) {
 		openaiRequest.reasoning = { effort: reasoningResolution.effort };
+	}
+	const outputFormat = translateAnthropicOutputFormat(
+		anthropicData.output_config,
+	);
+	if (outputFormat !== undefined) {
+		openaiRequest.response_format = {
+			type: "json_schema",
+			json_schema: outputFormat,
+		};
 	}
 
 	// Convert tools (only if non-empty — Qwen/DashScope rejects empty tools array)

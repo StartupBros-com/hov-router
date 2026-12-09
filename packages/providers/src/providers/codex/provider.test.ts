@@ -1439,6 +1439,176 @@ describe("CodexProvider request conversion", () => {
 		expect(body.output_config).toBeUndefined();
 	});
 
+	it("translates Anthropic output_config.format json_schema into Responses text.format", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: {
+					effort: "low",
+					format: {
+						type: "json_schema",
+						schema: {
+							$schema: "https://json-schema.org/draft/2020-12/schema",
+							type: "object",
+							properties: {
+								status: { type: "string", enum: ["working", "done"] },
+							},
+							required: ["status"],
+							additionalProperties: false,
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Classify status" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.reasoning).toEqual({ effort: "low" });
+		expect(body.output_config).toBeUndefined();
+		expect(body.text).toEqual({
+			format: {
+				type: "json_schema",
+				name: "response",
+				strict: true,
+				schema: {
+					type: "object",
+					properties: {
+						status: { type: "string", enum: ["working", "done"] },
+					},
+					required: ["status"],
+					additionalProperties: false,
+				},
+			},
+		});
+	});
+
+	it("sets strict: false on Codex text.format when json_schema has optional fields or omits additionalProperties", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: {
+					format: {
+						type: "json_schema",
+						name: "verdict_schema",
+						schema: {
+							type: "object",
+							properties: {
+								verdict: { type: "string" },
+								detail: { type: "string" },
+							},
+							required: ["verdict"],
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Judge" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toEqual({
+			format: {
+				type: "json_schema",
+				name: "verdict_schema",
+				strict: false,
+				schema: {
+					type: "object",
+					properties: {
+						verdict: { type: "string" },
+						detail: { type: "string" },
+					},
+					required: ["verdict"],
+				},
+			},
+		});
+	});
+
+	it("omits Codex text when output_config.format is absent or non-json_schema", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: { format: { type: "text" } },
+				messages: [{ role: "user", content: "Hi" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toBeUndefined();
+	});
+
+	it("preserves explicit passthrough text over output_config.format on Codex", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				__hov_router_codex_passthrough: {
+					text: { verbosity: "low" },
+				},
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							properties: { a: { type: "string" } },
+							required: ["a"],
+							additionalProperties: false,
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Hi" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toEqual({ verbosity: "low" });
+	});
+
 	it("uses captured account-local catalog efforts without changing explicit requests after refresh", async () => {
 		const account = {
 			id: "reasoning-first",

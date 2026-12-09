@@ -59,6 +59,187 @@ export function sanitizeSchemaForOpenAI(schema: unknown): unknown {
 	return result;
 }
 
+const VALID_JSON_SCHEMA_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_STRICT_SCHEMA_DEPTH = 32;
+
+const STRICT_UNSUPPORTED_KEYWORDS = new Set([
+	"allOf",
+	"oneOf",
+	"not",
+	"patternProperties",
+	"minProperties",
+	"maxProperties",
+	"propertyNames",
+	"unevaluatedProperties",
+	"dependentRequired",
+	"dependentSchemas",
+	"dependencies",
+	"if",
+	"then",
+	"else",
+	"contains",
+	"minContains",
+	"maxContains",
+	"uniqueItems",
+	"minItems",
+	"maxItems",
+	"minLength",
+	"maxLength",
+	"minimum",
+	"maximum",
+	"exclusiveMinimum",
+	"exclusiveMaximum",
+	"multipleOf",
+]);
+
+const STRICT_ALLOWED_STRING_FORMATS = new Set([
+	"date-time",
+	"time",
+	"date",
+	"duration",
+	"email",
+	"hostname",
+	"ipv4",
+	"ipv6",
+	"uuid",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isObjectSchemaNode(node: Record<string, unknown>): boolean {
+	if (node.type === "object" || node.properties !== undefined) return true;
+	return Array.isArray(node.type) && node.type.includes("object");
+}
+
+function isStrictSchemaNode(value: unknown, depth: number): boolean {
+	if (depth > MAX_STRICT_SCHEMA_DEPTH || !isPlainRecord(value)) return false;
+
+	for (const key of Object.keys(value)) {
+		if (STRICT_UNSUPPORTED_KEYWORDS.has(key)) return false;
+	}
+
+	if (
+		typeof value.$ref === "string" &&
+		!value.$ref.startsWith("#/$defs/") &&
+		!value.$ref.startsWith("#/definitions/")
+	) {
+		return false;
+	}
+
+	if (
+		typeof value.format === "string" &&
+		!STRICT_ALLOWED_STRING_FORMATS.has(value.format)
+	) {
+		return false;
+	}
+
+	if (isObjectSchemaNode(value)) {
+		if (value.additionalProperties !== false) return false;
+		if (!isPlainRecord(value.properties)) return false;
+		const propKeys = Object.keys(value.properties);
+		if (!Array.isArray(value.required)) return false;
+		const requiredSet = new Set<string>();
+		for (const item of value.required) {
+			if (typeof item !== "string" || !Object.hasOwn(value.properties, item)) {
+				return false;
+			}
+			requiredSet.add(item);
+		}
+		for (const key of propKeys) {
+			if (!requiredSet.has(key)) return false;
+			if (!isStrictSchemaNode(value.properties[key], depth + 1)) return false;
+		}
+	}
+
+	if (value.items !== undefined) {
+		if (Array.isArray(value.items)) {
+			if (!value.items.every((item) => isStrictSchemaNode(item, depth + 1))) {
+				return false;
+			}
+		} else if (!isStrictSchemaNode(value.items, depth + 1)) {
+			return false;
+		}
+	}
+
+	if (value.prefixItems !== undefined) {
+		if (
+			!Array.isArray(value.prefixItems) ||
+			!value.prefixItems.every((item) => isStrictSchemaNode(item, depth + 1))
+		) {
+			return false;
+		}
+	}
+
+	if (value.anyOf !== undefined) {
+		if (
+			!Array.isArray(value.anyOf) ||
+			value.anyOf.length === 0 ||
+			!value.anyOf.every((branch) => isStrictSchemaNode(branch, depth + 1))
+		) {
+			return false;
+		}
+	}
+
+	for (const defsKey of ["$defs", "definitions"] as const) {
+		const defs = value[defsKey];
+		if (defs === undefined) continue;
+		if (!isPlainRecord(defs)) return false;
+		for (const def of Object.values(defs)) {
+			if (!isStrictSchemaNode(def, depth + 1)) return false;
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Whether a sanitized JSON schema satisfies OpenAI's strict structured-output
+ * rules (`type: "object"` root, every object sets `additionalProperties: false`
+ * with all `properties` in `required`, and no unsupported strict keywords).
+ * Returning `false` lets callers emit `strict: false` instead of triggering
+ * an upstream 400 validation error.
+ */
+export function isOpenAIStrictJsonSchema(
+	schema: Record<string, unknown>,
+): boolean {
+	if (schema.type !== "object") return false;
+	return isStrictSchemaNode(schema, 0);
+}
+
+export interface TranslatedJsonSchemaFormat {
+	name: string;
+	schema: Record<string, unknown>;
+	strict: boolean;
+}
+
+/**
+ * Translate Anthropic `output_config.format` (`type: "json_schema"`) into the
+ * normalized fields shared by OpenAI Chat Completions `response_format` and
+ * OpenAI Responses API `text.format`.
+ */
+export function translateAnthropicOutputFormat(
+	outputConfig: unknown,
+): TranslatedJsonSchemaFormat | undefined {
+	if (!isPlainRecord(outputConfig)) return undefined;
+	const format = outputConfig.format;
+	if (!isPlainRecord(format) || format.type !== "json_schema") return undefined;
+	if (!isPlainRecord(format.schema)) return undefined;
+
+	const sanitized = sanitizeSchemaForOpenAI(format.schema);
+	if (!isPlainRecord(sanitized)) return undefined;
+
+	const rawName = typeof format.name === "string" ? format.name.trim() : "";
+	const name = VALID_JSON_SCHEMA_NAME.test(rawName) ? rawName : "response";
+
+	return {
+		name,
+		schema: sanitized,
+		strict: isOpenAIStrictJsonSchema(sanitized),
+	};
+}
+
 /**
  * Map OpenAI finish_reason to Anthropic stop_reason
  */
