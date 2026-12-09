@@ -29,6 +29,7 @@ import {
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 	sanitizeSchemaForOpenAI,
+	translateAnthropicOutputFormat,
 } from "@hov-router/openai-formats";
 import type {
 	Account,
@@ -565,6 +566,15 @@ interface CodexRequest {
 		| { type: "function"; name: string };
 	parallel_tool_calls?: boolean;
 	max_output_tokens?: number;
+	text?: {
+		format?: {
+			type: "json_schema";
+			name: string;
+			schema: Record<string, unknown>;
+			strict: boolean;
+		};
+		[key: string]: unknown;
+	};
 	/**
 	 * Only ever set internally from a digest-verified prior response id (see
 	 * `selectCodexContinuationOwner` / KTD6). Never populated from a
@@ -720,7 +730,14 @@ interface AnthropicRequest {
 	stream?: boolean;
 	tools?: AnthropicTool[];
 	tool_choice?: AnthropicToolChoice;
-	output_config?: { effort?: string };
+	output_config?: {
+		effort?: string;
+		format?: {
+			type: string;
+			schema?: Record<string, unknown>;
+			name?: string;
+		};
+	};
 	reasoning?: { effort?: string };
 	metadata?: { user_id?: string };
 	[key: string]: unknown;
@@ -4299,6 +4316,25 @@ export class CodexProvider extends BaseProvider {
 				// to the 1-token minimum the usage ping already uses instead of
 				// dropping the cap and allowing unbounded generation.
 				codexRequest.max_output_tokens = 1;
+			}
+		}
+
+		const passthroughText = passthrough?.text;
+		if (
+			passthroughText &&
+			typeof passthroughText === "object" &&
+			!Array.isArray(passthroughText)
+		) {
+			codexRequest.text = passthroughText as CodexRequest["text"];
+		} else {
+			const outputFormat = translateAnthropicOutputFormat(body.output_config);
+			if (outputFormat !== undefined) {
+				codexRequest.text = {
+					format: {
+						type: "json_schema",
+						...outputFormat,
+					},
+				};
 			}
 		}
 

@@ -943,5 +943,48 @@ describe("OpenAICompatibleProvider", () => {
 			expect(body.model).toBe("claude-3-haiku-20241022");
 			expect(body.enable_thinking).toBeUndefined();
 		});
+
+		it("forwards translated output_config.format json_schema as OpenAI response_format", async () => {
+			const request = new Request("https://example.com/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: "claude-haiku-5-5",
+					max_tokens: 100,
+					output_config: {
+						format: {
+							type: "json_schema",
+							schema: {
+								type: "object",
+								properties: { status: { type: "string" } },
+								required: ["status"],
+								additionalProperties: false,
+							},
+						},
+					},
+					messages: [{ role: "user", content: "Classify" }],
+				}),
+			});
+
+			const transformed = await provider.transformRequestBody(
+				request,
+				mockAccount,
+			);
+			const body = await transformed.json();
+			expect(body.output_config).toBeUndefined();
+			expect(body.response_format).toEqual({
+				type: "json_schema",
+				json_schema: {
+					name: "response",
+					strict: true,
+					schema: {
+						type: "object",
+						properties: { status: { type: "string" } },
+						required: ["status"],
+						additionalProperties: false,
+					},
+				},
+			});
+		});
 	});
 });

@@ -170,6 +170,243 @@ describe("convertAnthropicRequestToOpenAI — basic fields", () => {
 			"output_config.effort must be one of: minimal, low, medium, high, xhigh, max, ultra",
 		);
 	});
+
+	it("translates strict-eligible output_config.format json_schema into response_format with strict: true", () => {
+		const result = convertAnthropicRequestToOpenAI(
+			anthropicRequest({
+				model: "chat",
+				output_config: {
+					effort: "low",
+					format: {
+						type: "json_schema",
+						schema: {
+							$schema: "https://json-schema.org/draft/2020-12/schema",
+							type: "object",
+							properties: {
+								status: {
+									type: "string",
+									enum: ["working", "blocked", "done", "failed"],
+								},
+								summary: { type: ["string", "null"] },
+								meta: {
+									type: "object",
+									properties: { code: { type: "integer" } },
+									required: ["code"],
+									additionalProperties: false,
+								},
+							},
+							required: ["status", "summary", "meta"],
+							additionalProperties: false,
+						},
+					},
+				},
+			}),
+		);
+
+		expect(result.reasoning).toEqual({ effort: "low" });
+		expect(result).not.toHaveProperty("output_config");
+		expect(result.response_format).toEqual({
+			type: "json_schema",
+			json_schema: {
+				name: "response",
+				strict: true,
+				schema: {
+					type: "object",
+					properties: {
+						status: {
+							type: "string",
+							enum: ["working", "blocked", "done", "failed"],
+						},
+						summary: { type: ["string", "null"] },
+						meta: {
+							type: "object",
+							properties: { code: { type: "integer" } },
+							required: ["code"],
+							additionalProperties: false,
+						},
+					},
+					required: ["status", "summary", "meta"],
+					additionalProperties: false,
+				},
+			},
+		});
+	});
+
+	it("translates optional-field and loose json_schema with strict: false and sanitizes OpenAI-unsupported schema fields", () => {
+		const result = convertAnthropicRequestToOpenAI(
+			anthropicRequest({
+				model: "chat",
+				output_config: {
+					format: {
+						type: "json_schema",
+						name: "session_status",
+						schema: {
+							type: "object",
+							properties: {
+								title: { type: "string", format: "uri" },
+								slug: { type: "string", pattern: "^(?!bad)[a-z]+$" },
+								note: { type: "string" },
+							},
+							required: ["title"],
+						},
+					},
+				},
+			}),
+		);
+
+		expect(result.response_format).toEqual({
+			type: "json_schema",
+			json_schema: {
+				name: "session_status",
+				strict: false,
+				schema: {
+					type: "object",
+					properties: {
+						title: { type: "string" },
+						slug: { type: "string" },
+						note: { type: "string" },
+					},
+					required: ["title"],
+				},
+			},
+		});
+	});
+
+	it("falls back to default name and strict: false for invalid names or unsupported strict keywords", () => {
+		const result = convertAnthropicRequestToOpenAI(
+			anthropicRequest({
+				model: "chat",
+				output_config: {
+					format: {
+						type: "json_schema",
+						name: "bad name with spaces!",
+						schema: {
+							type: "object",
+							properties: {
+								items: {
+									type: "array",
+									items: { type: "string" },
+									minItems: 1,
+								},
+							},
+							required: ["items"],
+							additionalProperties: false,
+						},
+					},
+				},
+			}),
+		);
+
+		expect(result.response_format).toEqual({
+			type: "json_schema",
+			json_schema: {
+				name: "response",
+				strict: false,
+				schema: {
+					type: "object",
+					properties: {
+						items: {
+							type: "array",
+							items: { type: "string" },
+							minItems: 1,
+						},
+					},
+					required: ["items"],
+					additionalProperties: false,
+				},
+			},
+		});
+	});
+
+	it("ignores non-json_schema or malformed output_config.format without throwing", () => {
+		for (const format of [
+			undefined,
+			null,
+			{ type: "text" },
+			{ type: "json_schema" },
+			{ type: "json_schema", schema: "not-an-object" },
+			{ type: "json_schema", schema: [] },
+		]) {
+			const result = convertAnthropicRequestToOpenAI(
+				anthropicRequest({
+					model: "chat",
+					output_config: {
+						format,
+					} as unknown as AnthropicRequest["output_config"],
+				}),
+			);
+			expect(result.response_format).toBeUndefined();
+		}
+	});
+
+	it("evaluates strict eligibility across nested $defs, anyOf, and non-object roots", () => {
+		const withDefs = convertAnthropicRequestToOpenAI(
+			anthropicRequest({
+				model: "chat",
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							$defs: {
+								item: {
+									type: "object",
+									properties: { id: { type: "string" } },
+									required: ["id"],
+									additionalProperties: false,
+								},
+							},
+							properties: {
+								entry: {
+									anyOf: [{ $ref: "#/$defs/item" }, { type: "null" }],
+								},
+							},
+							required: ["entry"],
+							additionalProperties: false,
+						},
+					},
+				},
+			}),
+		);
+		expect(withDefs.response_format?.json_schema.strict).toBe(true);
+
+		const arrayRoot = convertAnthropicRequestToOpenAI(
+			anthropicRequest({
+				model: "chat",
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: { type: "array", items: { type: "string" } },
+					},
+				},
+			}),
+		);
+		expect(arrayRoot.response_format?.json_schema.strict).toBe(false);
+
+		const looseNested = convertAnthropicRequestToOpenAI(
+			anthropicRequest({
+				model: "chat",
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							properties: {
+								nested: {
+									type: "object",
+									properties: { a: { type: "string" } },
+									required: ["a"],
+								},
+							},
+							required: ["nested"],
+							additionalProperties: false,
+						},
+					},
+				},
+			}),
+		);
+		expect(looseNested.response_format?.json_schema.strict).toBe(false);
+	});
 });
 
 describe("convertAnthropicRequestToOpenAI — system message", () => {

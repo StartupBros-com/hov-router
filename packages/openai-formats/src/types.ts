@@ -45,6 +45,15 @@ export type OpenAIToolChoice =
 	| "required"
 	| { type: "function"; function: { name: string } };
 
+export interface OpenAIJsonSchemaResponseFormat {
+	type: "json_schema";
+	json_schema: {
+		name: string;
+		schema: Record<string, unknown>;
+		strict: boolean;
+	};
+}
+
 export interface OpenAIRequest {
 	model: string;
 	messages: OpenAIMessage[];
@@ -56,6 +65,7 @@ export interface OpenAIRequest {
 	stream_options?: { include_usage: boolean };
 	tools?: OpenAITool[];
 	tool_choice?: OpenAIToolChoice;
+	response_format?: OpenAIJsonSchemaResponseFormat;
 	reasoning?: { effort?: string };
 	/** Chat Completions' flat effort field (xAI, Gemini). */
 	reasoning_effort?: string;
@@ -131,6 +141,12 @@ export type AnthropicToolChoice =
 	| { type: "none" }
 	| { type: "tool"; name: string };
 
+export interface AnthropicOutputFormat {
+	type: string;
+	schema?: Record<string, unknown>;
+	name?: string;
+}
+
 export interface AnthropicRequest {
 	model: string;
 	max_tokens: number;
@@ -148,7 +164,10 @@ export interface AnthropicRequest {
 	stream?: boolean;
 	tools?: AnthropicTool[];
 	tool_choice?: AnthropicToolChoice;
-	output_config?: { effort?: string };
+	output_config?: {
+		effort?: string;
+		format?: AnthropicOutputFormat;
+	};
 	reasoning?: { effort?: string };
 }
 
