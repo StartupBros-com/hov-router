@@ -17,6 +17,7 @@ import {
 	DEFAULT_MAX_IMAGE_BYTES,
 	DEFAULT_POLICY,
 } from "../../config";
+import { DEFAULT_HANDOFF_MAX_CHARS } from "../../handoff";
 import { claudeProjectSlug } from "../../workspace";
 
 export const FAKE_AGENT = join(import.meta.dir, "fake-agent.ts");
@@ -121,6 +122,7 @@ export function makeEnv(
 		idleTurnMs: 600_000,
 		quotaHoldMaxMs: 15 * 60_000,
 		maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
+		handoffMaxChars: DEFAULT_HANDOFF_MAX_CHARS,
 		policy: { ...DEFAULT_POLICY },
 		denyTools: [...DEFAULT_DENY_TOOLS],
 		trace: false,

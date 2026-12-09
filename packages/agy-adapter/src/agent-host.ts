@@ -37,7 +37,7 @@ import {
 	shownOptions,
 	type ToolSeen,
 } from "./permissions";
-import type { PromptImage } from "./request";
+import { hasCompactionContinuation, type PromptImage } from "./request";
 import { escapeCommands } from "./slash";
 import { BlockStream, messageEnd, messageStart, msgId, sse } from "./sse";
 import { type AdapterState, keyHash, sha } from "./state";
@@ -100,6 +100,7 @@ interface Task {
 	refused: Set<string>;
 	thoughtChars: number;
 	tail: string;
+	askedPreview: string;
 	/** The last non-blank agent_message_chunk's text: agy's failure notice is a chunk of its own. */
 	lastChunk: string;
 	lastActivity: number;
@@ -143,6 +144,8 @@ export interface Sess {
 	segments: Map<string, Segment>;
 	compacted: boolean;
 	humanLog: string[];
+	turnDigests: Array<{ asked: string; reply: string }>;
+	editedFiles: string[];
 	orphanChunks: number;
 	// The last usage_update agy sent for this session: how much of its context window is in use.
 	context: { used: number; size: number } | null;
@@ -736,6 +739,15 @@ export class AgentHost {
 			return;
 		}
 		if (status !== "completed" && status !== "failed") return;
+		if (
+			status === "completed" &&
+			(call.kind === "edit" || call.kind === "delete" || call.kind === "move")
+		) {
+			const edited = toolFileName(call, u);
+			if (edited && !task.sess.editedFiles.includes(edited)) {
+				task.sess.editedFiles = [...task.sess.editedFiles, edited].slice(-30);
+			}
+		}
 		if (call.kind === "read" && status === "completed")
 			task.reads.push(toolFileName(call, u));
 		else push(task, { k: "progress", text: finishedToolText(call, u) });
@@ -760,6 +772,13 @@ export class AgentHost {
 			endEv = failure(SUSPENDED_MESSAGE, 403);
 		}
 		task.state = endState;
+		if (endState === "completed" && task.askedPreview) {
+			const cleanReply = task.tail.replace(/\s+/g, " ").trim().slice(0, 280);
+			task.sess.turnDigests = [
+				...task.sess.turnDigests,
+				{ asked: task.askedPreview, reply: cleanReply },
+			].slice(-12);
+		}
 		if (task.pending)
 			task.pending.resolve({ outcome: { outcome: "cancelled" } });
 		while (task.pendingQueue.length > 0) task.pendingQueue.shift()?.();
@@ -1100,6 +1119,8 @@ export class AgentHost {
 					segments: new Map(),
 					compacted: Boolean(binding?.compacted),
 					humanLog: [],
+					turnDigests: [],
+					editedFiles: [],
 					orphanChunks: 0,
 					context: null,
 				};
@@ -1139,6 +1160,8 @@ export class AgentHost {
 					segments: new Map(),
 					compacted: false,
 					humanLog: [],
+					turnDigests: [],
+					editedFiles: [],
 					orphanChunks: 0,
 					context: null,
 				};
@@ -1259,12 +1282,19 @@ export class AgentHost {
 	}
 
 	/** What a compaction summary can say about this conversation without asking Antigravity. */
-	compactionInfo(key: string): { acpId: string; turns: string[] } {
+	compactionInfo(key: string): {
+		acpId: string;
+		turns: string[];
+		digests: Array<{ asked: string; reply: string }>;
+		editedFiles: string[];
+	} {
 		const sess = this.sessions.get(key);
 		if (sess) sess.compacted = true;
 		return {
 			acpId: sess?.acpId ?? this.deps.state.binding(key)?.acpId ?? "(none yet)",
 			turns: sess?.humanLog ?? [],
+			digests: sess?.turnDigests ?? [],
+			editedFiles: sess?.editedFiles ?? [],
 		};
 	}
 
@@ -1284,6 +1314,8 @@ export class AgentHost {
 		this.lastUsed = Date.now();
 		let sess = this.sessions.get(key);
 		let justResetAfterCompaction = false;
+		let remoteCompacted = false;
+		let detachedForRemoteCompaction: Sess | undefined;
 		const persistedBinding = state.binding(key);
 		const priorLastIdx =
 			sess !== undefined
@@ -1299,23 +1331,49 @@ export class AgentHost {
 			priorLastIdx >= 0 &&
 			(idx < priorLastIdx || (wasCompacted && idx <= priorLastIdx))
 		) {
-			if (!wasCompacted)
-				return refusalResponse(
-					"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
-				);
-			this.log("history-reset-after-compaction", {
-				sessionKey: key.slice(0, 8),
-				from: priorLastIdx,
-				to: idx,
-			});
-			justResetAfterCompaction = true;
-			if (sess) {
-				sess.compacted = false;
-				sess.lastUserIndex = -1;
+			if (!wasCompacted) {
+				if (Array.isArray(messages) && hasCompactionContinuation(messages)) {
+					// Compaction happened while routed to another model: reset the stale ACP binding so
+					// ensureSession opens a fresh session/new and hands off the compacted history cleanly.
+					this.log("remote-compaction-detected", {
+						sessionKey: key.slice(0, 8),
+						from: priorLastIdx,
+						to: idx,
+					});
+					remoteCompacted = true;
+					if (sess) {
+						detachedForRemoteCompaction = sess;
+						this.sessions.delete(key);
+						this.byAcp.delete(sess.acpId);
+						sess = undefined;
+					}
+					state.setBinding(key, {
+						workspace: this.workspace,
+						acpId: null,
+						lastUserIndex: -1,
+					});
+					state.forgetDelivered(keyHash(key));
+					state.journal({ kh: keyHash(key), state: "history-reset" });
+				} else {
+					return refusalResponse(
+						"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
+					);
+				}
+			} else {
+				this.log("history-reset-after-compaction", {
+					sessionKey: key.slice(0, 8),
+					from: priorLastIdx,
+					to: idx,
+				});
+				justResetAfterCompaction = true;
+				if (sess) {
+					sess.compacted = false;
+					sess.lastUserIndex = -1;
+				}
+				state.setLastUserIndex(key, -1);
+				state.forgetDelivered(keyHash(key));
+				state.journal({ kh: keyHash(key), state: "history-reset" });
 			}
-			state.setLastUserIndex(key, -1);
-			state.forgetDelivered(keyHash(key));
-			state.journal({ kh: keyHash(key), state: "history-reset" });
 		} else if (wasCompacted) {
 			// Compaction occurred before any rewind in index (e.g. compaction at idx 0 followed by a later index); clear the flag.
 			justResetAfterCompaction = true;
@@ -1355,7 +1413,7 @@ export class AgentHost {
 		const sendText = fresh.join("\n\n");
 		const freshHashes = [...fresh.map(sha), ...freshImageTokens.map(sha)];
 		// A pending permission request: this message either answers it or cancels it.
-		const cur = sess?.current;
+		const cur = (sess ?? detachedForRemoteCompaction)?.current;
 		if (sess && cur?.pending) {
 			const p = cur.pending;
 			const t = sendText.trim().toLowerCase();
@@ -1477,7 +1535,10 @@ export class AgentHost {
 		if (!justResetAfterCompaction && Array.isArray(messages) && idx > 0) {
 			let reason: HandoffReason | null = null;
 			let unseenStart = 0;
-			if (sess.lastUserIndex !== null && sess.lastUserIndex < 0) {
+			if (remoteCompacted) {
+				reason = "remote-compaction";
+				unseenStart = 0;
+			} else if (sess.lastUserIndex !== null && sess.lastUserIndex < 0) {
 				reason = "mid-chat";
 				unseenStart = 0;
 			} else if (
@@ -1496,7 +1557,10 @@ export class AgentHost {
 				const digest =
 					reason === "return-gap" && !hasSubstantiveUserTurn(unseen)
 						? null
-						: buildHandoffDigest(unseen, { reason });
+						: buildHandoffDigest(unseen, {
+								reason,
+								maxChars: cfg.handoffMaxChars,
+							});
 				if (digest) {
 					const tmpDir = this.privateTmpDir();
 					mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
@@ -1516,7 +1580,9 @@ export class AgentHost {
 					const reasonLabel =
 						reason === "mid-chat"
 							? "mid-conversation switch"
-							: "turns since last Antigravity reply";
+							: reason === "remote-compaction"
+								? "compacted on another model"
+								: "turns since last Antigravity reply";
 					const omitNote =
 						digest.omittedMessages > 0
 							? `, ${digest.omittedMessages} earlier omitted`
@@ -1554,6 +1620,7 @@ export class AgentHost {
 			refused: new Set(),
 			thoughtChars: 0,
 			tail: "",
+			askedPreview: sendText.replace(/\s+/g, " ").trim().slice(0, 200),
 			lastChunk: "",
 			lastActivity: Date.now(),
 			idleCancelAt: null,

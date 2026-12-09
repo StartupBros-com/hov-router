@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DEFAULT_HANDOFF_MAX_CHARS } from "./handoff";
 
 export type Decision = "allow" | "allow-in-workspace" | "ask" | "deny";
 
@@ -52,6 +53,8 @@ export interface AdapterConfig {
 	quotaHoldMaxMs: number;
 	/** Maximum serialized prompt size (bytes) when image blocks are attached (guards against agy prompt truncation). */
 	maxImageBytes: number;
+	/** Maximum characters written to a TMPDIR handoff digest on mid-chat, return-gap, or remote-compaction switches. */
+	handoffMaxChars: number;
 	policy: Record<string, Decision>;
 	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
 	denyTools: string[];
@@ -123,6 +126,7 @@ const VALUE_FLAGS = new Set([
 	"max-queue",
 	"queue-wait-ms",
 	"max-image-bytes",
+	"handoff-max-chars",
 	"policy-file",
 	"deny-tool",
 ]);
@@ -149,6 +153,7 @@ Usage: hov-router agy-adapter [options]
   --max-queue <n>             Waiting requests before an overloaded error (default 4)
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
   --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
+  --handoff-max-chars <n>     Maximum characters in a TMPDIR context handoff digest (default 64000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
   --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm, manage_swarm)
   --trace                     Record raw ACP traffic in the state dir (contains prompts)
@@ -326,6 +331,12 @@ export function buildConfig(
 			get("max-image-bytes"),
 			DEFAULT_MAX_IMAGE_BYTES,
 			1,
+		),
+		handoffMaxChars: intOpt(
+			"handoff-max-chars",
+			get("handoff-max-chars"),
+			DEFAULT_HANDOFF_MAX_CHARS,
+			256,
 		),
 		policy,
 		denyTools: denyTools.length ? denyTools : DEFAULT_DENY_TOOLS,

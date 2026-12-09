@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_POLICY } from "../config";
+import { buildConfig, DEFAULT_POLICY } from "../config";
 import { buildHandoffDigest, DEFAULT_HANDOFF_MAX_CHARS } from "../handoff";
 import { decide } from "../permissions";
 import { keyHash } from "../state";
@@ -124,6 +124,79 @@ describe("buildHandoffDigest (unit)", () => {
 		expect(digest?.markdown).toContain("RECENT_ANSWER");
 		expect(digest?.markdown).not.toContain("OLDEST_UNIQUE_TOKEN");
 		expect(digest?.markdown).toContain("omitted");
+	});
+
+	test("anchors opening user goal when trimming long mid-chat histories above minimum budget", () => {
+		const messages = [
+			user("ANCHOR_GOAL: migrate payment webhooks to idempotent queue"),
+			assistant(`MIDDLE_FILLER_1 ${"a".repeat(900)}`),
+			user(`MIDDLE_FILLER_2 ${"b".repeat(900)}`),
+			assistant(`MIDDLE_FILLER_3 ${"c".repeat(900)}`),
+			user("LATEST_QUESTION: should we retry 429s?"),
+			assistant("LATEST_ANSWER: yes, with jittered backoff."),
+		];
+		const digest = buildHandoffDigest(messages, {
+			reason: "mid-chat",
+			maxChars: 2_400,
+		});
+		expect(digest).not.toBeNull();
+		expect(digest?.chars).toBeLessThanOrEqual(2_400);
+		expect(digest?.omittedMessages).toBeGreaterThan(0);
+		expect(digest?.markdown).toContain("ANCHOR_GOAL: migrate payment webhooks");
+		expect(digest?.markdown).toContain("LATEST_QUESTION");
+		expect(digest?.markdown).toContain("LATEST_ANSWER");
+		expect(digest?.markdown).not.toContain("MIDDLE_FILLER_1");
+		expect(digest?.markdown).toContain("opening goal retained");
+	});
+
+	test("collapses routine Read outputs to 1-line receipts and preserves longer tails for error tool_results", () => {
+		const errPrefix = "ok setup line\n".repeat(40); // ~560 chars before actual error
+		const errTail =
+			"AssertionError: expected webhook status 200 got 500 at test.ts:88";
+		const messages = [
+			user("run the tests"),
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "t_read",
+						name: "Read",
+						input: { file_path: "src/huge.ts" },
+					},
+					{
+						type: "tool_use",
+						id: "t_bash",
+						name: "Bash",
+						input: { command: "bun test" },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "t_read",
+						content: `RAW_READ_FILE_BODY_MARKER\n${"z".repeat(1200)}`,
+					},
+					{
+						type: "tool_result",
+						tool_use_id: "t_bash",
+						is_error: true,
+						content: `${errPrefix}${errTail}`,
+					},
+				],
+			},
+		];
+		const digest = buildHandoffDigest(messages, { reason: "mid-chat" });
+		expect(digest).not.toBeNull();
+		const md = digest?.markdown ?? "";
+		expect(md).toContain("Result (Read):");
+		expect(md).not.toContain("RAW_READ_FILE_BODY_MARKER");
+		expect(md).toContain("Result (Bash (error)):");
+		expect(md).toContain(errTail);
+		expect(DEFAULT_HANDOFF_MAX_CHARS).toBe(64_000);
 	});
 
 	test("returns null when unseen messages contain only stripped wrappers", () => {
@@ -507,5 +580,117 @@ describe("mid-conversation /model switch handoff (integration)", () => {
 		expect(secondPath).not.toBe(firstPath);
 		expect(existsSync(secondPath)).toBe(true);
 		expect(existsSync(firstPath)).toBe(false);
+	});
+
+	test("recovers cleanly from remote compaction while away on another model and opens a fresh ACP session", async () => {
+		const env = mk();
+		const ws = makeProject(env, "remcompact", SID("remcompact"));
+		// Run three turns on agy so lastUserIndex reaches 4
+		const r0 = await post(
+			env,
+			SID("remcompact"),
+			mainBody(ws, [user("turn 0")]),
+		);
+		expect(r0.status).toBe(200);
+		const m1 = [user("turn 0"), assistant(r0.text), user("turn 1")];
+		const r1 = await post(env, SID("remcompact"), mainBody(ws, m1));
+		expect(r1.status).toBe(200);
+		const m2 = [...m1, assistant(r1.text), user("turn 2")];
+		const r2 = await post(env, SID("remcompact"), mainBody(ws, m2));
+		expect(r2.status).toBe(200);
+		const initialNews = adapterLog(env).filter(
+			(e) => e.ev === "acp-session-new",
+		);
+		expect(initialNews).toHaveLength(1);
+
+		// User switches away to Claude, Claude compacts (history shrinks to idx = 2 with continuation summary),
+		// then user switches back to Neon. Adapter never saw /compact, so wasCompacted is false.
+		const compactedBack = await post(
+			env,
+			SID("remcompact"),
+			mainBody(ws, [
+				user(
+					"This session is being continued from a previous conversation that ran out of context.\nSummary: migrated auth middleware and left test_refresh failing.",
+				),
+				assistant("Got it, ready to continue."),
+				user("Fix test_refresh now"),
+			]),
+		);
+		expect(compactedBack.status).toBe(200);
+		expect(compactedBack.text).toContain(
+			"› Context handoff (compacted on another model):",
+		);
+
+		// A fresh ACP session was opened so stale pre-compaction context does not collide
+		const afterNews = adapterLog(env).filter((e) => e.ev === "acp-session-new");
+		expect(afterNews).toHaveLength(2);
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(4);
+		const handoffPath = POINTER_RE.exec(prompts[3].text)?.[1] ?? "";
+		expect(existsSync(handoffPath)).toBe(true);
+		const digest = readFileSync(handoffPath, "utf8");
+		expect(digest).toContain(
+			"migrated auth middleware and left test_refresh failing",
+		);
+		expect(
+			adapterLog(env).some((e) => e.ev === "remote-compaction-detected"),
+		).toBe(true);
+	});
+
+	test("local /compact summary retains assistant reply excerpts and edited files for return switches", async () => {
+		const env = mk();
+		const ws = makeProject(env, "compact-rich", SID("compact-rich"));
+		const r1 = await post(
+			env,
+			SID("compact-rich"),
+			mainBody(ws, [user("THOUGHTS update calc.py")]),
+		);
+		expect(r1.status).toBe(200);
+		const r2 = await post(
+			env,
+			SID("compact-rich"),
+			mainBody(ws, [
+				user("THOUGHTS update calc.py"),
+				assistant(r1.text),
+				user("verify edge cases"),
+			]),
+		);
+		expect(r2.status).toBe(200);
+		const comp = await post(
+			env,
+			SID("compact-rich"),
+			mainBody(ws, [
+				user("THOUGHTS update calc.py"),
+				assistant(r1.text),
+				user("verify edge cases"),
+				assistant(r2.text),
+				user(
+					"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.",
+				),
+			]),
+		);
+		expect(comp.status).toBe(200);
+		expect(comp.text).toContain("1. THOUGHTS update calc.py");
+		expect(comp.text).toContain("2. verify edge cases");
+		expect(comp.text).toContain("Reply:");
+		expect(comp.text).toContain("FAKE prompt #2");
+		expect(comp.text).toContain("Files modified in Antigravity:");
+		expect(comp.text).toContain("calc.py");
+	});
+
+	test("handoffMaxChars defaults to 64000 and is configurable via flag and env", () => {
+		const env = mk();
+		expect(buildConfig([], {}, env.home).handoffMaxChars).toBe(64_000);
+		expect(
+			buildConfig(["--handoff-max-chars", "16384"], {}, env.home)
+				.handoffMaxChars,
+		).toBe(16_384);
+		expect(
+			buildConfig(
+				[],
+				{ HOV_ROUTER_AGY_ADAPTER_HANDOFF_MAX_CHARS: "24576" },
+				env.home,
+			).handoffMaxChars,
+		).toBe(24_576);
 	});
 });

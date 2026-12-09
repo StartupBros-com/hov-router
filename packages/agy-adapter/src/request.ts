@@ -253,6 +253,37 @@ export const isCompaction = (human: string) =>
 		"Your task is to create a detailed summary of the conversation",
 	);
 
+/**
+ * True when messages[0] carries Claude Code's post-compaction continuation summary. Used to distinguish
+ * compaction that happened while routed to another model (remote compaction) from a user rewind/edit.
+ */
+export function hasCompactionContinuation(messages: Body[]): boolean {
+	if (!Array.isArray(messages) || messages.length === 0) return false;
+	const first = messages[0];
+	if (!first || first.role !== "user") return false;
+	const raw =
+		typeof first.content === "string"
+			? first.content
+			: Array.isArray(first.content)
+				? first.content
+						.filter(
+							(b: Body) => b?.type === "text" && typeof b.text === "string",
+						)
+						.map((b: Body) => b.text)
+						.join("\n")
+				: "";
+	const clean = stripReminders(raw).trim();
+	if (!clean) return false;
+	return (
+		clean.startsWith(
+			"This session is being continued from a previous conversation",
+		) ||
+		(clean.includes("<analysis>") && clean.includes("<summary>")) ||
+		(clean.includes("Antigravity session:") &&
+			clean.includes("Its context is unchanged by this compaction"))
+	);
+}
+
 export const isTitle = (b: Body) =>
 	b.output_config?.format?.type === "json_schema" &&
 	b.output_config.format.schema?.properties?.title &&
