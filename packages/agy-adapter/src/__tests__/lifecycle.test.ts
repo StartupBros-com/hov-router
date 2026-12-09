@@ -94,7 +94,7 @@ describe("a turn", () => {
 				model: "claude-opus-9",
 			}),
 		);
-		expect(bad.status).toBe(400);
+		expect(bad.status).toBe(409);
 		expect(bad.error?.message).toContain("is not offered by Antigravity");
 	});
 
@@ -129,7 +129,7 @@ describe("a turn", () => {
 			id,
 			mainBody(ws, [user("<system-reminder>only</system-reminder>")]),
 		);
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain("no human-typed text");
 	});
 
@@ -142,7 +142,7 @@ describe("a turn", () => {
 			},
 		]);
 		const r = await post(env, id, body);
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(r.error?.message).toContain("never issues tool_use");
 	});
 });
@@ -155,7 +155,7 @@ describe("dedup, journal and retries", () => {
 		await env.adapter?.stop();
 		startIn(env);
 		const again = await post(env, id, body);
-		expect(again.status).toBe(400);
+		expect(again.status).toBe(409);
 		expect(again.error?.message).toContain("not re-sending");
 		expect(promptsWith(env, "do the thing once")).toBe(1);
 	});
@@ -169,7 +169,7 @@ describe("dedup, journal and retries", () => {
 		const r = await p;
 		expect(r.error?.message).toContain("outcome unknown");
 		const retry = await post(env, id, body, { retry: "1" });
-		expect(retry.status).toBe(400);
+		expect(retry.status).toBe(409);
 		expect(retry.error?.message).toContain("not re-sending");
 		expect(promptsWith(env, "SLOW work")).toBe(1);
 	});
@@ -496,7 +496,8 @@ describe("agent failures", () => {
 			...mainBody(ws, [user("NEVERSENT")]),
 			stream: false,
 		});
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
+		expect(r.headers["x-should-retry"]).toBe("false");
 		expect(r.error?.message).toContain(
 			"non-streaming requests are not supported",
 		);
@@ -630,7 +631,7 @@ describe("compaction and resume", () => {
 			id,
 			mainBody(ws, [user("different first")]),
 		);
-		expect(rewound.status).toBe(400);
+		expect(rewound.status).toBe(409);
 		expect(rewound.error?.message).toContain("without a compaction");
 		void r2;
 	});

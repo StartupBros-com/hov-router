@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { HttpError } from "./errors";
+import { refusal } from "./agy-errors";
 
 /**
  * Resolve a path through symlinks even when its tail does not exist yet: the
@@ -52,39 +52,27 @@ export function resolveWorkspace(
 	roots: string[],
 ): string {
 	if (!reported)
-		throw new HttpError(
-			400,
-			"invalid_request_error",
+		throw refusal(
 			"the request does not name Claude Code's project folder (no 'Primary working directory' line); refusing",
 		);
 	if (!reported.startsWith("/"))
-		throw new HttpError(
-			400,
-			"invalid_request_error",
+		throw refusal(
 			`Claude Code project folder ${reported} is not an absolute path`,
 		);
 	let real: string;
 	try {
 		real = realpathSync(reported);
 	} catch {
-		throw new HttpError(
-			400,
-			"invalid_request_error",
+		throw refusal(
 			`Claude Code project folder ${reported} does not exist on the host that runs the Antigravity adapter`,
 		);
 	}
 	if (!statSync(real).isDirectory())
-		throw new HttpError(
-			400,
-			"invalid_request_error",
-			`Claude Code project folder ${reported} is not a directory`,
-		);
+		throw refusal(`Claude Code project folder ${reported} is not a directory`);
 	for (const root of roots) {
 		if (real !== root && real.startsWith(root + sep)) return real;
 	}
-	throw new HttpError(
-		400,
-		"invalid_request_error",
+	throw refusal(
 		`Claude Code project folder ${reported} is outside the adapter's project roots (or is a root itself)`,
 	);
 }

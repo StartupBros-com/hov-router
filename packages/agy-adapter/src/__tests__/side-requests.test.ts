@@ -164,7 +164,7 @@ describe("ultracode's attached workflow manual", () => {
 	test("a message that is only the attachment is refused instead of sending the manual", async () => {
 		const { env, id, ws } = setup("wf-only");
 		const r = await post(env, id, mainBody(ws, [user(WORKFLOW_BODY)]));
-		expect(r.status).toBe(400);
+		expect(r.status).toBe(409);
 		expect(prompts(env)).toHaveLength(0);
 	});
 });

@@ -12,11 +12,13 @@ import {
 	finalNotice,
 	noRetryHeaders,
 	quotaMessage,
+	refusal,
 	refusalFor,
+	refusalResponse,
 	SUSPENDED_MESSAGE,
 } from "./agy-errors";
 import type { AdapterConfig } from "./config";
-import { HttpError, jsonError } from "./errors";
+import { HttpError } from "./errors";
 import type { OpenLock } from "./open-lock";
 import {
 	allows,
@@ -1016,9 +1018,7 @@ export class AgentHost {
 		}
 		const m = offered(s.cfg, "model");
 		if (!m.values.includes(model))
-			throw new HttpError(
-				400,
-				"invalid_request_error",
+			throw refusal(
 				`model ${model} is not offered by Antigravity (offered: ${m.values.join(", ")})`,
 			);
 		if (m.current !== model) {
@@ -1028,9 +1028,7 @@ export class AgentHost {
 		if (effort) {
 			const t = offered(s.cfg, "thought_level");
 			if (!t.values.includes(effort))
-				throw new HttpError(
-					400,
-					"invalid_request_error",
+				throw refusal(
 					`effort ${effort} is not offered by Antigravity (offered: ${t.values.join(", ")})`,
 				);
 			if (t.current !== effort) {
@@ -1041,9 +1039,7 @@ export class AgentHost {
 		if (cfg.mode) {
 			const md = offered(s.cfg, "mode");
 			if (!md.values.includes(cfg.mode))
-				throw new HttpError(
-					400,
-					"invalid_request_error",
+				throw refusal(
 					`mode ${cfg.mode} is not offered (offered: ${md.values.join(", ")})`,
 				);
 			if (md.current !== cfg.mode) {
@@ -1114,9 +1110,7 @@ export class AgentHost {
 		let sess = this.sessions.get(key);
 		if (sess && idx < sess.lastUserIndex) {
 			if (!sess.compacted)
-				return jsonError(
-					400,
-					"invalid_request_error",
+				return refusalResponse(
 					"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
 				);
 			this.log("history-reset-after-compaction", {
@@ -1133,9 +1127,7 @@ export class AgentHost {
 		const kh = keyHash(key);
 		const fresh = state.undelivered(kh, idx, parts);
 		if (fresh.length === 0)
-			return jsonError(
-				400,
-				"invalid_request_error",
+			return refusalResponse(
 				"every block of this message was already delivered to Antigravity; nothing new to send",
 			);
 		if (fresh.length < parts.length)
@@ -1222,9 +1214,7 @@ export class AgentHost {
 				"a new message arrived and the previous turn ignored cancellation",
 			);
 		if (cur && !terminal(cur))
-			return jsonError(
-				400,
-				"invalid_request_error",
+			return refusalResponse(
 				"the previous Antigravity turn did not stop after cancellation and its process did not exit; not starting another",
 			);
 		// A new prompt for a suspended account or a model on hold stops here, before agy starts or opens a session. A

@@ -92,6 +92,8 @@ The status then chooses everything else. 409 is not in Claude Code's 4xx feature
 ## Prevention
 
 - When something new sits behind an `anthropic-compatible` account, or the Router writes its own refusal for one, pick the failure answer from the table above. Use 409 with `x-should-retry: false` for "this turn failed and retrying won't help", and 403 only for a suspended account. Never use 400 or 422 for something that isn't a bad request, never 429 or 402 unless benching the account is the intent, and always write text before an error event that ends a stream.
+- The type in the error body does not change this. A 409 with `x-should-retry: false` typed `invalid_request_error` was shown once after one request, the same as `api_error`, while a 400 with that type took six (Claude Code 2.1.340 against a fake upstream, 2026-12-09). So a refusal keeps its accurate type and changes only the status.
+- The rule covers the adapter's own refusals too, not only `agy`'s failures. Until 2026-12-09 the adapter answered 400 when it refused a request itself (a folder outside its roots, a request type it does not take), and the production log shows two such turns sent six times each.
 - The Router's own refusal for a benched exclusive account is still retryable, so a bench caused by any upstream answer still costs minutes of retries (#1166).
 - To measure another status, or to re-check after a Claude Code upgrade, use this setup:
   - Run real Claude Code headless with a scratch `CLAUDE_CONFIG_DIR` and a fixture API key.
