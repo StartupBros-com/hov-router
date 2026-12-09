@@ -52,6 +52,7 @@ const INIT = {
 	protocolVersion: 1,
 	agentCapabilities: {
 		loadSession: true,
+		promptCapabilities: { image: true },
 		sessionCapabilities: { resume: {}, close: {} },
 	},
 	agentInfo: { name: "Fake Antigravity ACP Server", version: "0.0.0-fixture" },
@@ -708,17 +709,18 @@ function handle(m: J): boolean | undefined {
 	}
 	log("recv", { method: m.method, id: m.id, sessionId: m.params?.sessionId });
 	switch (m.method) {
-		case "initialize":
+		case "initialize": {
 			openBegin("init");
 			if (flag("silent-init")) return; // never answers
+			const init = clone(INIT);
+			if (flag("no-image"))
+				init.agentCapabilities.promptCapabilities.image = false;
 			// slow-init: answer late, so a second start would overlap this one
 			if (flag("slow-init"))
-				return void setTimeout(
-					() => send({ id: m.id, result: clone(INIT) }),
-					400,
-				);
-			send({ id: m.id, result: clone(INIT) });
+				return void setTimeout(() => send({ id: m.id, result: init }), 400);
+			send({ id: m.id, result: init });
 			return;
+		}
 		case "session/new": {
 			openBegin(`open-${m.id}`);
 			if (flag("auth-required"))
@@ -832,7 +834,14 @@ function handle(m: J): boolean | undefined {
 				.filter((b) => b.type === "text")
 				.map((b) => b.text)
 				.join("\n");
-			runPrompt(s, text)
+			const images = (m.params.prompt as J[])
+				.filter((b) => b.type === "image")
+				.map((b) => ({
+					mimeType: String(b.mimeType ?? ""),
+					chars: String(b.data ?? "").length,
+				}));
+			if (images.length > 0) log("prompt-images", { session: s.id, images });
+			runPrompt(s, text || `[${images.length} image(s)]`)
 				.then((stopReason) => {
 					log("prompt-end", { session: s.id, n: s.prompts, stopReason });
 					const usage = s.usage;

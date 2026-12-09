@@ -14,6 +14,7 @@ import { type RunningAdapter, startAdapter } from "../../adapter";
 import {
 	type AdapterConfig,
 	DEFAULT_DENY_TOOLS,
+	DEFAULT_MAX_IMAGE_BYTES,
 	DEFAULT_POLICY,
 } from "../../config";
 import { claudeProjectSlug } from "../../workspace";
@@ -119,6 +120,7 @@ export function makeEnv(
 		acpRequestMs: 30_000,
 		idleTurnMs: 600_000,
 		quotaHoldMaxMs: 15 * 60_000,
+		maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
 		policy: { ...DEFAULT_POLICY },
 		denyTools: [...DEFAULT_DENY_TOOLS],
 		trace: false,
