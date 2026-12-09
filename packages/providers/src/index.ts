@@ -48,6 +48,10 @@ export {
 // Export shared request-body helper (Bun 1.3.x clone().json() leak, #382)
 export * from "./utils/request-json";
 export * from "./utils/tool-use-id-signatures";
+export {
+	isUnsignedThinkingBlock,
+	stripUnsignedThinking,
+} from "./utils/unsigned-thinking";
 export * from "./xai-usage-fetcher";
 export * from "./zai-usage-fetcher";
 
