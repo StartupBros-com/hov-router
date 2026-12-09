@@ -125,6 +125,8 @@ export interface Sess {
 	key: string;
 	acpId: string;
 	cfg: acp.SessionConfigOption[];
+	availableModels: string[];
+	clampNotice: string | null;
 	lastUserIndex: number;
 	current: Task | null;
 	segments: Map<string, Segment>;
@@ -240,6 +242,79 @@ function offered(
 			if (typeof g.value === "string") values.push(g.value);
 	}
 	return { current: o.currentValue ?? null, values };
+}
+
+const EFFORT_LADDER = [
+	"minimal",
+	"low",
+	"medium",
+	"high",
+	"xhigh",
+	"max",
+	"ultra",
+] as const;
+const EFFORT_RANK = new Map<string, number>(
+	EFFORT_LADDER.map((v, i) => [v, i]),
+);
+
+/**
+ * Clamp a requested effort level to the nearest value agy advertises for the active model.
+ * Exact matches stay unclamped; empty offered lists return value: null (skip thought_level);
+ * unrecognized strings return null so the caller still refuses them with 409.
+ */
+export function clampEffort(
+	requested: string,
+	offeredValues: readonly string[],
+): { value: string | null; clamped: boolean } | null {
+	if (offeredValues.includes(requested))
+		return { value: requested, clamped: false };
+	if (offeredValues.length === 0) return { value: null, clamped: true };
+	const reqRank = EFFORT_RANK.get(requested);
+	if (reqRank === undefined) return null;
+	let best: string | null = null;
+	let bestDist = Number.POSITIVE_INFINITY;
+	let bestRank = Number.POSITIVE_INFINITY;
+	for (const v of offeredValues) {
+		const rank = EFFORT_RANK.get(v);
+		if (rank === undefined) continue;
+		const dist = Math.abs(rank - reqRank);
+		if (dist < bestDist || (dist === bestDist && rank < bestRank)) {
+			best = v;
+			bestDist = dist;
+			bestRank = rank;
+		}
+	}
+	return best ? { value: best, clamped: true } : null;
+}
+
+function extractAvailableModels(r: unknown): string[] {
+	const list = (
+		r as { models?: { availableModels?: Array<{ modelId?: unknown }> } }
+	)?.models?.availableModels;
+	if (!Array.isArray(list)) return [];
+	return list
+		.map((m) => (typeof m?.modelId === "string" ? m.modelId : ""))
+		.filter(Boolean);
+}
+
+function offeredEffortsForModel(
+	s: Sess,
+	model: string,
+): { current: string | null; values: string[] } {
+	const t = offered(s.cfg, "thought_level");
+	if (s.availableModels.length === 0) return t;
+	const prefix = `${model}-`;
+	const fromModels = s.availableModels
+		.filter((id) => id.startsWith(prefix))
+		.map((id) => id.slice(prefix.length))
+		.filter((suffix) => EFFORT_RANK.has(suffix));
+	if (fromModels.length > 0) {
+		const ordered = EFFORT_LADDER.filter((v) => fromModels.includes(v));
+		return { current: t.current, values: [...ordered] };
+	}
+	if (s.availableModels.includes(model))
+		return { current: t.current, values: [] };
+	return t;
 }
 
 // set_config_option's 1.5.x response body is unrecorded; when it carries no configOptions, record the value locally.
@@ -959,6 +1034,8 @@ export class AgentHost {
 					key,
 					acpId: persisted,
 					cfg: r.configOptions ?? [],
+					availableModels: extractAvailableModels(r),
+					clampNotice: null,
 					lastUserIndex: -1,
 					current: null,
 					segments: new Map(),
@@ -996,6 +1073,8 @@ export class AgentHost {
 					key,
 					acpId: r.sessionId,
 					cfg: r.configOptions ?? [],
+					availableModels: extractAvailableModels(r),
+					clampNotice: null,
 					lastUserIndex: -1,
 					current: null,
 					segments: new Map(),
@@ -1025,15 +1104,41 @@ export class AgentHost {
 			await this.setConfig(a, s, "model", model);
 			this.log("config", { acpSession: s.acpId, model });
 		}
+		s.clampNotice = null;
 		if (effort) {
-			const t = offered(s.cfg, "thought_level");
-			if (!t.values.includes(effort))
+			const t = offeredEffortsForModel(s, model);
+			const chosen = clampEffort(effort, t.values);
+			if (!chosen)
 				throw refusal(
 					`effort ${effort} is not offered by Antigravity (offered: ${t.values.join(", ")})`,
 				);
-			if (t.current !== effort) {
-				await this.setConfig(a, s, "thought_level", effort);
-				this.log("config", { acpSession: s.acpId, thought_level: effort });
+			if (chosen.value === null) {
+				s.clampNotice = `› Effort ignored: ${model} offers no thought levels (requested ${effort})\n`;
+				this.log("effort-clamped", {
+					acpSession: s.acpId,
+					model,
+					requested: effort,
+					applied: null,
+					offered: t.values,
+				});
+			} else {
+				if (chosen.clamped) {
+					s.clampNotice = `› Effort clamped: ${effort} -> ${chosen.value} (${model} offers ${t.values.join(", ")})\n`;
+					this.log("effort-clamped", {
+						acpSession: s.acpId,
+						model,
+						requested: effort,
+						applied: chosen.value,
+						offered: t.values,
+					});
+				}
+				if (t.current !== chosen.value) {
+					await this.setConfig(a, s, "thought_level", chosen.value);
+					this.log("config", {
+						acpSession: s.acpId,
+						thought_level: chosen.value,
+					});
+				}
 			}
 		}
 		if (cfg.mode) {
@@ -1274,6 +1379,10 @@ export class AgentHost {
 		sess.segments.set(fp, seg);
 		sess.lastUserIndex = idx;
 		sess.humanLog = [...sess.humanLog, sendText.slice(0, 200)].slice(-20);
+		if (sess.clampNotice) {
+			push(task, { k: "progress", text: sess.clampNotice });
+			sess.clampNotice = null;
+		}
 		if (sess.orphanChunks > 0) {
 			push(task, {
 				k: "progress",
