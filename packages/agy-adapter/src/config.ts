@@ -42,6 +42,8 @@ export interface AdapterConfig {
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
 	acpRequestMs: number;
 	idleTurnMs: number;
+	/** Longest quota hold: after it the next turn reaches agy again, even when agy's stated reset is days away. */
+	quotaHoldMaxMs: number;
 	policy: Record<string, Decision>;
 	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
 	denyTools: string[];
@@ -120,7 +122,7 @@ export const ADAPTER_HELP = `hov-router agy-adapter: serve Anthropic Messages on
 Usage: hov-router agy-adapter [options]
 
   --port <n>                  Loopback port (default 8793)
-  --state-dir <dir>           Journal, bindings, ban latch (default ~/.local/state/hov-router/agy-adapter)
+  --state-dir <dir>           Journal, bindings, ban latch, quota holds (default ~/.local/state/hov-router/agy-adapter)
   --key-file <file>           File holding the API key requests must carry (created, mode 0600, when missing)
   --project-root <dir>        Folder a project must sit strictly under (repeatable; default: home)
   --claude-config-dir <dir>   Claude Code config dir to find session transcripts in (repeatable; default ~/.claude)
@@ -284,6 +286,9 @@ export function buildConfig(
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
 		// T3 Code cancels and restarts agy after 15 minutes without output (t3code #33583); silent retries alone can last 160 s.
 		idleTurnMs: 15 * 60_000,
+		// Hermes parks an agy lane for a fixed 900 s after a quota error; past the cap the next turn finds a top-up or a
+		// shorter window's reset.
+		quotaHoldMaxMs: 15 * 60_000,
 		policy,
 		denyTools: denyTools.length ? denyTools : DEFAULT_DENY_TOOLS,
 		trace: flags.bools.has("trace") || env[`${ENV_PREFIX}TRACE`] === "1",

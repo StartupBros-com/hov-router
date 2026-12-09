@@ -4,6 +4,17 @@ import { join } from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { type AgentProcess, startAgent, type Trace } from "./acp-process";
+import {
+	agyNotice,
+	classifyNotice,
+	classifyRpcError,
+	type Fault,
+	finalNotice,
+	noRetryHeaders,
+	quotaMessage,
+	refusalFor,
+	SUSPENDED_MESSAGE,
+} from "./agy-errors";
 import type { AdapterConfig } from "./config";
 import { HttpError, jsonError } from "./errors";
 import type { OpenLock } from "./open-lock";
@@ -31,12 +42,6 @@ import { type AdapterState, keyHash, sha } from "./state";
 // biome-ignore lint/suspicious/noExplicitAny: ACP update frames are loosely typed.
 type Frame = Record<string, any>;
 
-// agy reports quota, rate-limit and provider failures as ordinary assistant text followed by end_turn (agy #1684 on
-// 1.5.13, #1570 on 1.5.8-1.5.9, #2059). The turn fails only when such a line is the last thing agy said.
-export const AGENT_ERROR_RE =
-	/^(⚠ (RESOURCE_EXHAUSTED|Individual quota reached|agent executor error|API error|The stream was interrupted)|\{Error Unknown: Agent execution terminated due to error\.\})/;
-export const BAN_RE =
-	/disabled in this account for violation of Terms of Service/i;
 export const SIGN_IN_HINT =
 	"Sign in again with agy itself; Claude Code's /login does not apply to this route.";
 
@@ -45,7 +50,8 @@ export type Ev =
 	| { k: "progress"; text: string }
 	| { k: "ask"; text: string }
 	| { k: "end"; stop: string; usage?: TurnUsage }
-	| { k: "error"; etype: string; message: string };
+	// status is what the non-streaming resend of the same turn gets (see agy-errors.ts).
+	| { k: "error"; etype: string; message: string; status: number };
 export type State =
 	| "dispatched"
 	| "running"
@@ -75,6 +81,8 @@ interface Task {
 	tools: Map<string, ToolSeen>;
 	thoughtChars: number;
 	tail: string;
+	/** The last non-blank agent_message_chunk's text: agy's failure notice is a chunk of its own. */
+	lastChunk: string;
 	lastActivity: number;
 	idleCancelAt: number | null;
 	killRequested: boolean;
@@ -147,6 +155,16 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 class AcpTimeout extends Error {}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** A failed turn: 409 with x-should-retry: false for the resend, or 403 for a suspension. */
+function failure(message: string, status = 409): Ev {
+	return {
+		k: "error",
+		etype: status === 403 ? "permission_error" : "api_error",
+		message,
+		status,
+	};
+}
+
 function push(task: Task, ev: Ev) {
 	task.events.push(ev);
 	for (const w of task.waiters) w();
@@ -171,27 +189,16 @@ const acpCode = (e: unknown): number | null =>
 	typeof (e as { code?: unknown })?.code === "number"
 		? (e as { code: number }).code
 		: null;
-// Recorded agy codes: -32000 "Authentication required", -32002 "Session not found" (ACP registry probe of 1.5.2).
-function acpHttpError(
-	e: unknown,
-	what: string,
-	acpSession: string | null,
-): HttpError | null {
-	const code = acpCode(e);
-	if (code === -32000)
-		return new HttpError(
-			400,
-			"invalid_request_error",
-			`Antigravity is not signed in (agy: ${String((e as Error).message ?? e).slice(0, 120)}). ${SIGN_IN_HINT}`,
-		);
-	if (code === -32002)
-		return new HttpError(
-			400,
-			"invalid_request_error",
-			`Antigravity no longer has session ${acpSession ?? "(unknown)"} (${what}); its sessions live in its own GEMINI_HOME. Start a new Claude Code conversation (/clear) to continue.`,
-		);
-	return null;
-}
+const noRetry = (status: number, message: string, cause?: unknown) =>
+	new HttpError(
+		status,
+		status === 403 ? "permission_error" : "api_error",
+		message,
+		{
+			headers: noRetryHeaders(),
+			...(cause === undefined ? {} : { cause }),
+		},
+	);
 
 function offered(
 	cfg: acp.SessionConfigOption[],
@@ -263,6 +270,82 @@ export class AgentHost {
 
 	private log(ev: string, data: Record<string, unknown> = {}) {
 		this.deps.state.log(ev, { workspace: this.workspace, ...data });
+	}
+
+	private latchSuspension(why: string) {
+		this.deps.state.latchBan(why);
+		this.log("ban-latched", { why: why.slice(0, 200) });
+	}
+
+	/**
+	 * The HTTP error for a failed ACP request, or null when its JSON-RPC error is none of the known shapes. A suspension
+	 * latches the ban; a quota with a stated reset starts a hold on the model.
+	 */
+	private rpcError(
+		e: unknown,
+		what: string,
+		acpSession: string | null,
+		model: string | null,
+	): HttpError | null {
+		const f = classifyRpcError(e);
+		if (!f) return null;
+		const said = f.detail.slice(0, 200);
+		switch (f.kind) {
+			case "suspended":
+				this.latchSuspension(`${what}: ${said}`);
+				return noRetry(403, SUSPENDED_MESSAGE);
+			case "auth":
+				return noRetry(
+					409,
+					`Antigravity is not signed in (agy: ${said}). ${SIGN_IN_HINT}`,
+				);
+			case "session-gone":
+				return noRetry(
+					409,
+					`Antigravity no longer has session ${acpSession ?? "(unknown)"} (${what}); its sessions live in its own GEMINI_HOME. Start a new Claude Code conversation (/clear) to continue.`,
+				);
+			case "rejected":
+				return noRetry(409, `Antigravity rejected ${what} (agy: ${said})`);
+			case "quota":
+				return noRetry(409, this.quotaFault(f, model));
+			default:
+				return noRetry(409, `Antigravity's ${what} failed (agy: ${said})`);
+		}
+	}
+
+	/** The message for a quota fault. With a stated reset and a known model it also starts that model's hold. */
+	private quotaFault(f: Fault, model: string | null): string {
+		if (f.resetMs === null || !model)
+			return quotaMessage(model, f.detail, null);
+		const now = Date.now();
+		const hold = {
+			until: now + Math.min(f.resetMs, this.deps.cfg.quotaHoldMaxMs),
+			resetAt: now + f.resetMs,
+			notice: f.detail,
+			since: new Date(now).toISOString(),
+		};
+		try {
+			this.deps.state.holdQuota(model, hold);
+		} catch (e) {
+			this.log("quota-hold-unwritten", {
+				model,
+				error: String(e).slice(0, 200),
+			});
+			return quotaMessage(model, f.detail, null);
+		}
+		this.log("quota-hold", {
+			model,
+			until: new Date(hold.until).toISOString(),
+			resetAt: new Date(hold.resetAt).toISOString(),
+		});
+		return quotaMessage(model, f.detail, hold);
+	}
+
+	/** The message for a turn that ended on one of agy's failure notices. */
+	private noticeMessage(f: Fault, model: string): string {
+		if (f.kind === "quota") return this.quotaFault(f, model);
+		const line = `Antigravity ended the turn with an error: ${f.detail.slice(0, 300)}`;
+		return f.kind === "auth" ? `${line} ${SIGN_IN_HINT}` : line;
 	}
 
 	/** A running turn, a pending permission request, a start or session open, or a stop in progress. */
@@ -414,28 +497,19 @@ export class AgentHost {
 			case "agent_message_chunk": {
 				if (u.content?.type !== "text") return;
 				const text = String(u.content.text);
-				if (BAN_RE.test(task.tail + text)) {
-					this.deps.state.latchBan(
-						`ban text seen on ACP session ${n.sessionId}`,
-					);
-					this.log("ban-latched", { session: n.sessionId });
-					void this.cancelTask(task, "ban text seen");
-					this.finish(task, "failed", {
-						k: "error",
-						etype: "permission_error",
-						message:
-							"Antigravity reports this account is suspended for a Terms of Service violation. The adapter has stopped sending prompts.",
-					});
-					return;
-				}
-				task.tail = (task.tail + text).slice(-400);
+				// Failure and suspension notices are read from the end of this tail when the turn ends (finish).
+				task.tail = (task.tail + text).slice(-1000);
+				if (text.trim() !== "") task.lastChunk = text;
 				push(task, { k: "text", text });
 				return;
 			}
 			case "agent_thought_chunk":
+				// The model is working again, so a notice before this was a retry agy recovered from.
+				task.lastChunk = "";
 				task.thoughtChars += String(u.content?.text ?? "").length;
 				return;
 			case "tool_call": {
+				task.lastChunk = "";
 				rememberTool(task.tools, u);
 				const title = String(u.title ?? u.toolCallId);
 				const status = u.status ?? "pending";
@@ -488,17 +562,33 @@ export class AgentHost {
 
 	private finish(task: Task, state: State, ev: Ev) {
 		if (terminal(task)) return;
-		task.state = state;
-		push(task, ev);
+		// However the turn ended (end_turn, refusal, cancel, a failed prompt, the process exiting), agy's suspension
+		// notice as its last output latches the ban. Only the final notice counts, so a quote mid-reply does not.
+		let endState = state;
+		let endEv = ev;
+		const notice = finalNotice(task.tail);
+		if (
+			notice &&
+			classifyNotice(notice)?.kind === "suspended" &&
+			!(ev.k === "error" && ev.status === 403)
+		) {
+			this.latchSuspension(
+				`suspension notice on ACP session ${task.sess.acpId}: ${notice}`,
+			);
+			endState = "failed";
+			endEv = failure(SUSPENDED_MESSAGE, 403);
+		}
+		task.state = endState;
+		push(task, endEv);
 		this.deps.state.journal({
 			fpTask: task.id,
 			sessionKey: task.sess.key.slice(0, 8),
 			acpSession: task.sess.acpId,
-			state,
+			state: endState,
 			thoughtChars: task.thoughtChars,
 		});
 		for (const [fp, seg] of task.sess.segments)
-			if (seg.task === task) this.deps.state.journal({ fp, state });
+			if (seg.task === task) this.deps.state.journal({ fp, state: endState });
 		task.markDone();
 		this.lastUsed = Date.now();
 		this.deps.onChange();
@@ -525,9 +615,8 @@ export class AgentHost {
 	private async ensureAgent(): Promise<AgentProcess> {
 		if (this.agentStopping) await this.agentStopping;
 		if (this.agentWedged)
-			throw new HttpError(
+			throw noRetry(
 				503,
-				"api_error",
 				"a stuck Antigravity process did not exit after SIGKILL; restart the adapter",
 			);
 		const cfg = this.deps.cfg;
@@ -558,12 +647,13 @@ export class AgentHost {
 				if (this.agent !== a) return;
 				for (const s of this.sessions.values())
 					if (s.current && !terminal(s.current))
-						this.finish(s.current, "interrupted-unknown", {
-							k: "error",
-							etype: "api_error",
-							message:
+						this.finish(
+							s.current,
+							"interrupted-unknown",
+							failure(
 								"the Antigravity process exited during the turn; outcome unknown",
-						});
+							),
+						);
 				this.sessions.clear();
 				this.byAcp.clear();
 				this.agent = null;
@@ -604,28 +694,20 @@ export class AgentHost {
 			const a = this.agent;
 			if (a) await a.stop();
 			if (e instanceof AcpTimeout)
-				// biome-ignore lint/nursery/useErrorCause: the cause is passed in the options argument
-				throw new HttpError(
+				throw noRetry(
 					503,
-					"api_error",
 					"Antigravity did not answer initialize in time; its process was stopped",
-					{ cause: e },
+					e,
 				);
 			throw (
-				acpHttpError(e, "initialize failed", null) ??
-				new HttpError(
+				this.rpcError(e, "initialize", null, null) ??
+				noRetry(
 					503,
-					"api_error",
 					`Antigravity did not initialize: ${String(e).slice(0, 200)}`,
 				)
 			);
 		}
-		if (!this.agent)
-			throw new HttpError(
-				503,
-				"api_error",
-				"Antigravity process is not running",
-			);
+		if (!this.agent) throw noRetry(503, "Antigravity process is not running");
 		return this.agent;
 	}
 
@@ -767,12 +849,10 @@ export class AgentHost {
 			if (!(e instanceof AcpTimeout)) throw e;
 			this.log("acp-setup-timeout", { sessionKey: key.slice(0, 8) });
 			await a.stop();
-			// biome-ignore lint/nursery/useErrorCause: the cause is passed in the options argument
-			throw new HttpError(
+			throw noRetry(
 				503,
-				"api_error",
 				"Antigravity did not answer the session setup in time; its process was stopped",
-				{ cause: e },
+				e,
 			);
 		}
 	}
@@ -805,10 +885,9 @@ export class AgentHost {
 						error: String(e),
 					});
 					throw (
-						acpHttpError(e, "resume failed", persisted) ??
-						new HttpError(
-							400,
-							"invalid_request_error",
+						this.rpcError(e, "session/resume", persisted, model) ??
+						noRetry(
+							409,
 							`could not resume Antigravity session ${persisted}; start a new Claude Code conversation (/clear) to continue`,
 						)
 					);
@@ -844,7 +923,13 @@ export class AgentHost {
 						code: acpCode(e),
 						error: String(e),
 					});
-					throw acpHttpError(e, "new session failed", null) ?? e;
+					throw (
+						this.rpcError(e, "session/new", null, model) ??
+						noRetry(
+							409,
+							`Antigravity could not open a session (agy: ${String(e).slice(0, 200)})`,
+						)
+					);
 				}
 				s = {
 					key,
@@ -878,12 +963,7 @@ export class AgentHost {
 				`model ${model} is not offered by Antigravity (offered: ${m.values.join(", ")})`,
 			);
 		if (m.current !== model) {
-			const r = await a.conn.agent.request("session/set_config_option", {
-				sessionId: s.acpId,
-				configId: "model",
-				value: model,
-			});
-			applyConfig(s, r, "model", model);
+			await this.setConfig(a, s, "model", model);
 			this.log("config", { acpSession: s.acpId, model });
 		}
 		if (effort) {
@@ -895,12 +975,7 @@ export class AgentHost {
 					`effort ${effort} is not offered by Antigravity (offered: ${t.values.join(", ")})`,
 				);
 			if (t.current !== effort) {
-				const r = await a.conn.agent.request("session/set_config_option", {
-					sessionId: s.acpId,
-					configId: "thought_level",
-					value: effort,
-				});
-				applyConfig(s, r, "thought_level", effort);
+				await this.setConfig(a, s, "thought_level", effort);
 				this.log("config", { acpSession: s.acpId, thought_level: effort });
 			}
 		}
@@ -913,12 +988,7 @@ export class AgentHost {
 					`mode ${cfg.mode} is not offered (offered: ${md.values.join(", ")})`,
 				);
 			if (md.current !== cfg.mode) {
-				const r = await a.conn.agent.request("session/set_config_option", {
-					sessionId: s.acpId,
-					configId: "mode",
-					value: cfg.mode,
-				});
-				applyConfig(s, r, "mode", cfg.mode);
+				await this.setConfig(a, s, "mode", cfg.mode);
 				this.log("config", {
 					acpSession: s.acpId,
 					mode: cfg.mode,
@@ -927,6 +997,45 @@ export class AgentHost {
 			}
 		}
 		return s;
+	}
+
+	// A value agy lists can still be refused (-32602 "Unknown config option"). Unanswered, the raw error became a 500 that
+	// Claude Code retried ten times, each retry asking agy again.
+	private async setConfig(
+		a: AgentProcess,
+		s: Sess,
+		configId: string,
+		value: string,
+	) {
+		let r: Parameters<typeof applyConfig>[1];
+		try {
+			r = await a.conn.agent.request("session/set_config_option", {
+				sessionId: s.acpId,
+				configId,
+				value,
+			});
+		} catch (e) {
+			this.log("config-failed", {
+				acpSession: s.acpId,
+				configId,
+				value,
+				code: acpCode(e),
+				error: String(e).slice(0, 200),
+			});
+			throw (
+				this.rpcError(e, `${configId}=${value}`, s.acpId, null) ??
+				noRetry(
+					409,
+					`Antigravity rejected ${configId}=${value} (agy: ${String(e).slice(0, 200)})`,
+				)
+			);
+		}
+		applyConfig(s, r, configId, value);
+	}
+
+	/** Whether this conversation's turn is waiting on a permission answer: its next message continues that turn. */
+	awaitingAnswer(key: string): boolean {
+		return Boolean(this.sessions.get(key)?.current?.pending);
 	}
 
 	/** What a compaction summary can say about this conversation without asking Antigravity. */
@@ -1059,6 +1168,13 @@ export class AgentHost {
 				"invalid_request_error",
 				"the previous Antigravity turn did not stop after cancellation and its process did not exit; not starting another",
 			);
+		// A new prompt for a suspended account or a model on hold stops here, before agy starts or opens a session. A
+		// permission answer returned above: it continues a turn agy already has.
+		const held = refusalFor(state, model);
+		if (held) {
+			this.log("refused-held", { sessionKey: key.slice(0, 8), model });
+			throw held;
+		}
 		// Busy from the open until the task is claimed below (no await in between); a failed open wakes the queue.
 		this.opening += 1;
 		try {
@@ -1067,6 +1183,13 @@ export class AgentHost {
 			this.opening -= 1;
 			this.deps.onChange();
 			throw e;
+		}
+		// The session open can wait on another turn; that turn may have hit the quota meanwhile.
+		const refused = refusalFor(state, model);
+		if (refused) {
+			this.opening -= 1;
+			this.deps.onChange();
+			throw refused;
 		}
 		let markDone = () => {};
 		const done = new Promise<void>((r) => {
@@ -1084,6 +1207,7 @@ export class AgentHost {
 			tools: new Map(),
 			thoughtChars: 0,
 			tail: "",
+			lastChunk: "",
 			lastActivity: Date.now(),
 			idleCancelAt: null,
 			killRequested: false,
@@ -1117,12 +1241,7 @@ export class AgentHost {
 			humanChars: sendText.length,
 		});
 		const agent = this.agent;
-		if (!agent)
-			throw new HttpError(
-				503,
-				"api_error",
-				"Antigravity process is not running",
-			);
+		if (!agent) throw noRetry(503, "Antigravity process is not running");
 		task.state = "running";
 		const acpSession = sess.acpId;
 		agent.conn.agent
@@ -1143,43 +1262,49 @@ export class AgentHost {
 						task,
 						"cancelled",
 						task.cancelFault
-							? {
-									k: "error",
-									etype: "api_error",
-									message: task.refusedTool
+							? failure(
+									task.refusedTool
 										? `Antigravity turn stopped: ${task.refusedTool} is refused on this route`
 										: `Antigravity turn cancelled by the adapter: ${task.cancelFault}`,
-								}
+								)
 							: { k: "end", stop: "cancelled" },
 					);
 				else if (r.stopReason === "refusal")
-					this.finish(task, "failed", {
-						k: "error",
-						etype: "invalid_request_error",
-						message: "Antigravity refused the request",
-					});
+					this.finish(
+						task,
+						"failed",
+						failure("Antigravity refused the request"),
+					);
 				else {
-					const last =
-						task.tail
-							.split("\n")
-							.map((l) => l.trim())
-							.filter(Boolean)
-							.at(-1) ?? "";
-					if (AGENT_ERROR_RE.test(last)) {
-						// api_error, not rate_limit_error or authentication_error: Claude Code rendered a 403 as "Please run /login"
-						// (2026-12-06 fixture run), and other types may mislead the same way.
-						const hint = /UNAUTHENTICATED|Error 401/.test(last)
-							? ` ${SIGN_IN_HINT}`
-							: "";
+					// A turn fails only when its last chunk is one of agy's own failure notices, not a ⚠ line the model
+					// wrote to close its reply; a suspension notice is handled in finish. In-stream errors are api_error:
+					// the Router benches the account on rate_limit_error and overloaded_error, and Claude Code rendered an
+					// authentication error as "Please run /login".
+					const notice = agyNotice(task.lastChunk);
+					const fault = notice ? classifyNotice(notice) : null;
+					if (!notice) {
+						// agy's format string writes a notice as a chunk of its own. Log a turn the old last-line rule would
+						// have failed, so a live notice that shares a chunk with other text shows up.
+						const tailLine = finalNotice(task.tail);
+						const tailFault = tailLine ? classifyNotice(tailLine) : null;
+						if (tailFault && tailFault.kind !== "suspended")
+							this.log("notice-not-own-chunk", {
+								acpSession,
+								kind: tailFault.kind,
+								line: tailFault.detail.slice(0, 200),
+							});
+					}
+					if (fault && fault.kind !== "suspended") {
 						this.log("agent-error-text", {
 							acpSession,
-							line: last.slice(0, 200),
+							kind: fault.kind,
+							line: fault.detail.slice(0, 200),
 						});
-						this.finish(task, "failed", {
-							k: "error",
-							etype: "api_error",
-							message: `Antigravity ended the turn with an error: ${last.slice(0, 300)}${hint}`,
-						});
+						this.finish(
+							task,
+							"failed",
+							failure(this.noticeMessage(fault, model)),
+						);
 					} else
 						this.finish(task, "completed", {
 							k: "end",
@@ -1192,23 +1317,27 @@ export class AgentHost {
 				this.log("prompt-error", { code: acpCode(e), error: String(e) });
 				// The process died under the turn: the connection closing rejects the prompt before the exit handler runs.
 				if (task.killRequested || /connection closed/i.test(String(e))) {
-					this.finish(task, "interrupted-unknown", {
-						k: "error",
-						etype: "api_error",
-						message: task.killRequested
-							? "Antigravity ignored cancellation and its process was stopped; this turn's outcome is unknown"
-							: "the Antigravity process exited during the turn; outcome unknown",
-					});
+					this.finish(
+						task,
+						"interrupted-unknown",
+						failure(
+							task.killRequested
+								? "Antigravity ignored cancellation and its process was stopped; this turn's outcome is unknown"
+								: "the Antigravity process exited during the turn; outcome unknown",
+						),
+					);
 					return;
 				}
-				const mapped = acpHttpError(e, "prompt refused", acpSession);
-				this.finish(task, "failed", {
-					k: "error",
-					etype: mapped?.etype ?? "api_error",
-					message:
+				const mapped = this.rpcError(e, "session/prompt", acpSession, model);
+				this.finish(
+					task,
+					"failed",
+					failure(
 						mapped?.message ??
-						`Antigravity prompt failed: ${String(e).slice(0, 300)}`,
-				});
+							`Antigravity prompt failed: ${String(e).slice(0, 300)}`,
+						mapped?.status ?? 409,
+					),
+				);
 			});
 		return this.streamSegment(seg, model);
 	}
@@ -1298,6 +1427,12 @@ export class AgentHost {
 								);
 							}
 							if (ev.k === "error") {
+								// Before any text, a proxy may treat an api_error as a failed upstream and retry the route (HoV
+								// Router did for about 3 minutes); the same message as text first makes it content.
+								if (chars === 0) {
+									chars += ev.message.length;
+									write(textDelta(ev.message));
+								}
 								write(
 									sse("error", {
 										type: "error",
