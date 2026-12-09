@@ -163,8 +163,15 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			}
 		}
 
-		const { idx, human, parts, images, prevAssistant, droppedAttachments } =
-			newestHuman(body.messages);
+		const {
+			idx,
+			human,
+			parts,
+			images,
+			mergedToolResults,
+			prevAssistant,
+			droppedAttachments,
+		} = newestHuman(body.messages);
 		const freshParts = state.undelivered(keyHash(key), idx, parts);
 		if (isRecap(parts) || isRecap(freshParts)) {
 			// Claude Code's away summary: answered from the conversation in the request, so it never reaches agy and
@@ -300,6 +307,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					fp,
 					parts,
 					images,
+					mergedToolResults,
 					prevAssistant,
 					messages: body.messages,
 				});

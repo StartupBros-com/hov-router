@@ -156,6 +156,8 @@ export interface TurnArgs {
 	fp: string;
 	parts: string[];
 	images: PromptImage[];
+	// biome-ignore lint/suspicious/noExplicitAny: Anthropic tool_result blocks are untyped JSON.
+	mergedToolResults?: any[];
 	prevAssistant: string;
 	// biome-ignore lint/suspicious/noExplicitAny: Anthropic messages array is untyped JSON.
 	messages?: any[];
@@ -1278,6 +1280,7 @@ export class AgentHost {
 			fp,
 			parts,
 			images,
+			mergedToolResults,
 			prevAssistant,
 			messages,
 		} = a;
@@ -1470,10 +1473,13 @@ export class AgentHost {
 			throw noRetry(503, "Antigravity process is not running");
 		}
 		// Compute optional one-time TMPDIR handoff digest for mid-conversation switches (session/new with idx > 0)
-		// or switch-away-and-back gaps (idx > lastUserIndex + 2). Never uses systemPrompt.append.
+		// or switch-away-and-back gaps (idx > lastUserIndex + 2, or unanswered tool_result blocks from another model
+		// merged into the newest user turn). Never uses systemPrompt.append.
 		let handoffPointer: string | null = null;
 		let handoffNotice: string | null = null;
 		let handoffLog: Record<string, unknown> | null = null;
+		const hasMergedTools =
+			Array.isArray(mergedToolResults) && mergedToolResults.length > 0;
 		if (!justResetAfterCompaction && Array.isArray(messages) && idx > 0) {
 			let reason: HandoffReason | null = null;
 			let unseenStart = 0;
@@ -1483,16 +1489,25 @@ export class AgentHost {
 			} else if (
 				sess.lastUserIndex !== null &&
 				sess.lastUserIndex >= 0 &&
-				idx > sess.lastUserIndex + 2
+				(idx > sess.lastUserIndex + 2 || hasMergedTools)
 			) {
 				reason = "return-gap";
 				unseenStart =
 					messages[sess.lastUserIndex + 1]?.role === "assistant"
 						? sess.lastUserIndex + 2
 						: sess.lastUserIndex + 1;
+			} else if (hasMergedTools) {
+				reason = "return-gap";
+				unseenStart =
+					idx > 0 && messages[idx - 1]?.role === "assistant" ? idx - 1 : idx;
 			}
-			if (reason && unseenStart < idx) {
-				const unseen = messages.slice(unseenStart, idx);
+			if (reason && (unseenStart < idx || hasMergedTools)) {
+				const unseen = [
+					...(unseenStart < idx ? messages.slice(unseenStart, idx) : []),
+					...(hasMergedTools
+						? [{ role: "user", content: mergedToolResults }]
+						: []),
+				];
 				const digest =
 					reason === "return-gap" && !hasSubstantiveUserTurn(unseen)
 						? null
