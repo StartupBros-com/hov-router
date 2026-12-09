@@ -508,4 +508,152 @@ describe("mid-conversation /model switch handoff (integration)", () => {
 		expect(existsSync(secondPath)).toBe(true);
 		expect(existsSync(firstPath)).toBe(false);
 	});
+
+	test("mid-conversation switch after prior model failed mid-tool-loop admits merged tool_result + human text and folds tool results into handoff", async () => {
+		const env = mk();
+		const ws = makeProject(env, "tool402", SID("tool402"));
+		// Prior model ran a tool call, Claude Code appended tool_result, prior model hit 402 before replying,
+		// user switched /model to gemini-neon and typed "continue" -> merged into the same final user message.
+		const messages = [
+			user("Inspect the SSH host inventory"),
+			{
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "Checking ssh-local skill" },
+					{
+						type: "tool_use",
+						id: "toolu_read_1",
+						name: "Read",
+						input: { file_path: "/home/will/.ssh/config" },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "toolu_read_1",
+						content: "Host mac-mini\n  HostName 100.64.0.10",
+					},
+					{
+						type: "text",
+						text: "<local-command-caveat>Set model to gemini-4-neon</local-command-caveat>",
+					},
+					{ type: "text", text: "continue" },
+				],
+			},
+		];
+
+		const r = await post(env, SID("tool402"), mainBody(ws, messages));
+		expect(r.status).toBe(200);
+		expect(r.text).toContain("› Context handoff (mid-conversation switch):");
+
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(1);
+		const m = POINTER_RE.exec(prompts[0].text);
+		expect(m).not.toBeNull();
+		expect(prompts[0].text.endsWith("\n\ncontinue")).toBe(true);
+		const md = readFileSync(m?.[1] ?? "", "utf8");
+		expect(md).toContain("Inspect the SSH host inventory");
+		expect(md).toContain("Read(/home/will/.ssh/config)");
+		expect(md).toContain("Result (Read): Host mac-mini");
+		expect(md).not.toContain("local-command-caveat");
+	});
+
+	test("switch-away-and-back after another model failed mid-tool-loop folds merged tool_result into return-gap handoff", async () => {
+		const env = mk();
+		const ws = makeProject(env, "gap402", SID("gap402"));
+		const r0 = await post(env, SID("gap402"), mainBody(ws, [user("turn 0")]));
+		expect(r0.status).toBe(200);
+
+		const messages = [
+			user("turn 0"),
+			assistant(r0.text),
+			user("check server logs on another model"),
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "toolu_bash_1",
+						name: "Bash",
+						input: { command: "journalctl -n 5" },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "toolu_bash_1",
+						content: "ERROR: connection refused on port 8080",
+					},
+					{ type: "text", text: "continue on neon" },
+				],
+			},
+		];
+
+		const r1 = await post(env, SID("gap402"), mainBody(ws, messages));
+		expect(r1.status).toBe(200);
+		expect(r1.text).toContain("› Context handoff");
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(2);
+		const m = POINTER_RE.exec(prompts[1].text);
+		expect(m).not.toBeNull();
+		const md = readFileSync(m?.[1] ?? "", "utf8");
+		expect(md).toContain("Bash(journalctl -n 5)");
+		expect(md).toContain("Result (Bash): ERROR: connection refused");
+		expect(md).not.toContain("turn 0");
+	});
+
+	test("tool_result-only newest user message or tool_result at idx 0 still fails closed with 409", async () => {
+		const env = mk();
+		const ws = makeProject(env, "toolrefuse", SID("toolrefuse"));
+
+		// Pure tool_result at idx > 0 with no human text or image must still be refused.
+		const r1 = await post(
+			env,
+			SID("toolrefuse"),
+			mainBody(ws, [
+				user("hello"),
+				{
+					role: "assistant",
+					content: [
+						{ type: "tool_use", id: "toolu_1", name: "Read", input: {} },
+					],
+				},
+				{
+					role: "user",
+					content: [
+						{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" },
+						{
+							type: "text",
+							text: "<system-reminder>wrapper only</system-reminder>",
+						},
+					],
+				},
+			]),
+		);
+		expect(r1.status).toBe(409);
+		expect(r1.error?.message).toContain("never issues tool_use");
+
+		// tool_result at idx 0 even with text must still be refused (no prior model turn).
+		const r2 = await post(
+			env,
+			SID("toolrefuse"),
+			mainBody(ws, [
+				{
+					role: "user",
+					content: [
+						{ type: "tool_result", tool_use_id: "toolu_0", content: "ok" },
+						{ type: "text", text: "continue" },
+					],
+				},
+			]),
+		);
+		expect(r2.status).toBe(409);
+		expect(r2.error?.message).toContain("never issues tool_use");
+	});
 });
