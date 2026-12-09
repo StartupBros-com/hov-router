@@ -6,6 +6,7 @@ type Frame = Record<string, any>;
 
 const MAX_DIFF_LINES = 15;
 const MAX_OUTPUT_LINES = 5;
+const MAX_FENCED_LINE = 200;
 const MAX_REASON = 120;
 const MAX_COMMAND = 100;
 
@@ -86,10 +87,21 @@ function diffLines(oldText: string | undefined, newText: string): string[] {
 	];
 }
 
+/**
+ * The start of a line too long to show whole. A five-line output tail or a fifteen-line diff caps the line count only:
+ * one JSON line from supabase-api put ~10k characters on screen (live 2026-12-09).
+ */
+function shortLine(line: string): string {
+	if (line.length <= MAX_FENCED_LINE) return line;
+	let head = line.slice(0, MAX_FENCED_LINE);
+	if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
+	return `${head}… (${line.length - head.length} more characters)`;
+}
+
 /** A fenced block whose fence is longer than any backtick run inside it, so its content cannot close it early. */
 function fence(lines: string[], lang = ""): string {
 	if (!lines.length) return "";
-	const body = lines.join("\n");
+	const body = lines.map(shortLine).join("\n");
 	const longest = Math.max(
 		2,
 		...(body.match(/`+/g) ?? []).map((r) => r.length),
