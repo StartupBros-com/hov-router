@@ -515,10 +515,14 @@ export function classifyDeployment({
 	for (const path of changedPaths) {
 		// The release manifest is read only by release tooling; a release
 		// commit's version reaches the binary through apps/cli/package.json.
+		// The container build and CI files are read by neither this deploy's
+		// build nor the running service. scripts/ is not skipped: the binary
+		// imports scripts/hov-router-managed-timing.mjs.
 		if (
-			/^(docs\/|\.claude\/deliverables\/)/.test(path) ||
+			/^(docs\/|\.claude\/deliverables\/|\.github\/)/.test(path) ||
 			/(^|\/)__tests__\//.test(path) ||
 			/(^|\/)(README\.md|CHANGELOG\.md)$/.test(path) ||
+			/^(Dockerfile|\.dockerignore|docker-compose\.ya?ml)$/.test(path) ||
 			path === ".release-please-manifest.json"
 		)
 			continue;
