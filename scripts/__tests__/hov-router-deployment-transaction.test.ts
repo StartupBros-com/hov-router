@@ -93,6 +93,21 @@ test("classification holds ambiguous ownership and distinguishes every executabl
 	// Only release tooling reads the release manifest, so a release commit is
 	// its version bump: a backend change, not a full restart.
 	expect(classify([".release-please-manifest.json"])).toBe("none");
+	// The systemd deploy builds from apps/, packages/ and the root manifests and
+	// never reads the container build or CI files (#1155).
+	for (const path of [
+		"Dockerfile",
+		".dockerignore",
+		"docker-compose.yml",
+		".github/workflows/router-release.yml",
+	])
+		expect(classify([path])).toBe("none");
+	expect(
+		classify(["Dockerfile", "packages/agy-adapter/package.json"]),
+	).toBe("backend");
+	// scripts/ stays a runtime input even for a file the deploy does not
+	// install: the binary itself imports scripts/hov-router-managed-timing.mjs.
+	expect(classify(["scripts/run-agy-adapter.sh"])).toBe("full");
 	expect(
 		classify([
 			".release-please-manifest.json",
