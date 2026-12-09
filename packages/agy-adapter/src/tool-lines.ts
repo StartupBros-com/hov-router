@@ -9,12 +9,21 @@ const MAX_OUTPUT_LINES = 5;
 const MAX_REASON = 120;
 const MAX_COMMAND = 100;
 
+/**
+ * Text Claude Code shows as written rather than as markdown: a bare __init__.py rendered as a bold "init.py", and [x](y)
+ * as a link (render lab round 4, 2026-12-09). File names, titles and agy's reasons go through this; commands are code.
+ */
+export const asWritten = (text: string) =>
+	text.replace(/[\\`*_[\]<>~]/g, "\\$&");
+
 /** The file a read or edit worked on, as its status line names it. */
 export const toolFileName = (call: Frame | undefined, update: Frame) =>
-	fileName(
-		String(update.title ?? call?.title ?? update.toolCallId),
-		update,
-		call,
+	asWritten(
+		fileName(
+			String(update.title ?? call?.title ?? update.toolCallId),
+			update,
+			call,
+		),
 	);
 
 /** agy titles file tools "File <path relative to the workspace>"; other titles fall back to the reported path's name. */
@@ -116,7 +125,7 @@ export function finishedToolText(
 	const rawOutput = update.rawOutput ?? null;
 	const reason =
 		typeof rawOutput === "string" && rawOutput.trim() !== ""
-			? oneLine(rawOutput, MAX_REASON)
+			? asWritten(oneLine(rawOutput, MAX_REASON))
 			: "";
 	const failed = update.status === "failed";
 
@@ -134,10 +143,12 @@ export function finishedToolText(
 		return `› Ran ${cmd}\n`;
 	}
 
-	const name =
-		kind === "read" || kind === "edit" ? fileName(title, update, call) : title;
+	const name = asWritten(
+		kind === "read" || kind === "edit" ? fileName(title, update, call) : title,
+	);
+	const tool = asWritten(String(kind ?? update.name ?? "tool"));
 	if (failed)
-		return `› Failed: ${kind ?? update.name ?? "tool"} ${name}${reason ? `: ${reason}` : ""}\n`;
+		return `› Failed: ${tool} ${name}${reason ? `: ${reason}` : ""}\n`;
 	if (kind === "read") return `› Read ${name}\n`;
 	if (kind === "edit") {
 		const diffs = (Array.isArray(update.content) ? update.content : []).filter(
@@ -146,5 +157,5 @@ export function finishedToolText(
 		const lines = diffs.flatMap((d: Frame) => diffLines(d.oldText, d.newText));
 		return `› Edited ${name}\n${fence(lines, "diff")}`;
 	}
-	return `› ${kind ?? update.name ?? "tool"}: ${name}\n`;
+	return `› ${tool}: ${name}\n`;
 }

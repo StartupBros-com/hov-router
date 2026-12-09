@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { finishedToolText, runningToolText } from "../tool-lines";
+import { finishedToolText, runningToolText, toolFileName } from "../tool-lines";
 
 // Frame shapes recorded from agy 1.5.26 over ACP on 2026-12-08 (acp-trace.ndjson), paths shortened.
 const readCall = {
@@ -162,6 +162,35 @@ describe("finishedToolText", () => {
 			title: "File calc.py",
 		});
 		expect(text).toBe("› Failed: read calc.py\n");
+	});
+
+	test("names and reasons show as written, not as markdown", () => {
+		// render lab round 4: a bare __init__.py rendered as a bold "init.py", and [x](y) as a link
+		expect(
+			finishedToolText(undefined, {
+				...readDone,
+				title: "File pkg/__init__.py",
+			}),
+		).toBe("› Read pkg/\\_\\_init\\_\\_.py\n");
+		expect(toolFileName(undefined, { ...readDone, title: "File *.log" })).toBe(
+			"\\*.log",
+		);
+		expect(
+			finishedToolText(undefined, {
+				sessionUpdate: "tool_call_update",
+				toolCallId: "c7",
+				status: "failed",
+				kind: "edit",
+				title: "File a_b.txt",
+				rawOutput: "denied <outside> [x](y) **now**",
+			}),
+		).toBe(
+			"› Failed: edit a\\_b.txt: denied \\<outside\\> \\[x\\](y) \\*\\*now\\*\\*\n",
+		);
+		// a command is inline code, which markdown leaves alone
+		expect(
+			finishedToolText(undefined, execDone("Command output:\nok\n", 0)),
+		).toStartWith("› Ran `python3 test_calc.py`\n");
 	});
 
 	test("other tools show their kind and title", () => {

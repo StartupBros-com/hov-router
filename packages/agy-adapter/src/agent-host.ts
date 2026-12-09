@@ -32,7 +32,12 @@ import {
 import { escapeCommands } from "./slash";
 import { BlockStream, messageEnd, messageStart, msgId, sse } from "./sse";
 import { type AdapterState, keyHash, sha } from "./state";
-import { finishedToolText, runningToolText, toolFileName } from "./tool-lines";
+import {
+	asWritten,
+	finishedToolText,
+	runningToolText,
+	toolFileName,
+} from "./tool-lines";
 
 // biome-ignore lint/suspicious/noExplicitAny: ACP update frames are loosely typed.
 type Frame = Record<string, any>;
@@ -433,7 +438,7 @@ export class AgentHost {
 			task.refused.add(req.toolCall.toolCallId);
 			push(task, {
 				k: "progress",
-				text: `› Permission denied (${why}): ${title}\n`,
+				text: `› Permission denied (${asWritten(why)}): ${asWritten(title)}\n`,
 			});
 			return o
 				? { outcome: { outcome: "selected", optionId: o.optionId } }
@@ -443,7 +448,7 @@ export class AgentHost {
 			task.refused.add(req.toolCall.toolCallId);
 			push(task, {
 				k: "progress",
-				text: `› Permission request cancelled: Antigravity offered only a standing approval for ${title}\n`,
+				text: `› Permission request cancelled: Antigravity offered only a standing approval for ${asWritten(title)}\n`,
 			});
 			return cancelled;
 		}

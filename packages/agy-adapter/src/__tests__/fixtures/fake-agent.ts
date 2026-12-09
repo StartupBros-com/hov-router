@@ -432,6 +432,15 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		});
 		return end(s, ["subagent done."]);
 	}
+	// synthetic: session/prompt rejected after a thought and before any text
+	if (text.includes("THINKFAIL")) {
+		update(s.id, {
+			sessionUpdate: "agent_thought_chunk",
+			content: { type: "text", text: "Checking the files." },
+		});
+		await sleep(50);
+		throw new Error("prompt rejected by fixture");
+	}
 	if (text.includes("QUOTA429"))
 		return end(s, [
 			"\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n",
@@ -605,7 +614,9 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		return end(s, ["Added subtract and its test."]);
 	}
 	if (text.includes("LONGCMD")) {
-		// a command that outlasts the adapter's running-line delay before it completes
+		// a command that outlasts the adapter's running-line delay before it completes. agy 1.5.26 sends a command as
+		// in_progress, pending, its permission request, in_progress again, then the result (acp-trace 2026-12-08, all 7
+		// commands); the request is left out here, so the second in_progress must start the delay again.
 		const id = hex32();
 		const call = { kind: "execute", title: "make build" };
 		update(s.id, {
@@ -614,6 +625,13 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 			status: "in_progress",
 			...call,
 		});
+		for (const status of ["pending", "in_progress"])
+			update(s.id, {
+				sessionUpdate: "tool_call_update",
+				toolCallId: id,
+				status,
+				...call,
+			});
 		if (await waitCancellable(s, 1200)) return "cancelled";
 		update(s.id, {
 			sessionUpdate: "tool_call_update",

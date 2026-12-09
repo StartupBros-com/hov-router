@@ -433,7 +433,7 @@ describe("permission cards", () => {
 		);
 		// the refusal is one line: agy's failed update for the same tool adds nothing
 		expect(out.text).toMatch(
-			/^› Permission denied \(path outside the workspace[^\n]*\): Run client_create_file\?\n\nDid not create \.\.\/escape\.txt/,
+			/^› Permission denied \(path outside the workspace[^\n]*\): Run client\\_create\\_file\?\n\nDid not create \.\.\/escape\.txt/,
 		);
 		expect(out.text).not.toContain("› Failed");
 		expect(existsSync(join(ws, "..", "escape.txt"))).toBe(false);

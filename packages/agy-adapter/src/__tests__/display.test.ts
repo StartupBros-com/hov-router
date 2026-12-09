@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+	askId,
 	type Env,
 	mainBody,
 	makeEnv,
@@ -37,7 +38,8 @@ describe("how a turn is shown", () => {
 				type: "thinking",
 				text: "**Reading the file**\n\nI need to see calc.py first.",
 			},
-			{ type: "text", text: "› Read calc.py, test_calc.py\n" },
+			// names are escaped so markdown shows them as written
+			{ type: "text", text: "› Read calc.py, test\\_calc.py\n" },
 			{ type: "thinking", text: "**Adding subtract**\n\nNow the edit." },
 			{
 				type: "text",
@@ -114,5 +116,49 @@ describe("how a turn is shown", () => {
 		expect(shown).toBe(finished.size);
 		// no per-status lines from before: a tool is shown once, when it ends
 		expect(r.text).not.toMatch(/\((pending|in_progress)\)/);
+	});
+
+	test("an ask is answered from the history Claude Code sends back: thinking with an empty signature, then split text", async () => {
+		const env = mk();
+		const ws = makeProject(env, "d5", SID("d5"));
+		const first = user("RUN npm test");
+		const r1 = await post(env, SID("d5"), mainBody(ws, [first]));
+		expect(askId(r1.text)).not.toBeNull();
+		// Claude Code 2.1.340 echoes each block it was sent, in order (render lab round 4, 2026-12-09)
+		const echoed = {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "Looking first.", signature: "" },
+				...r1.blocks.map((b) =>
+					b.type === "thinking"
+						? { type: "thinking", thinking: b.text, signature: "" }
+						: { type: "text", text: b.text },
+				),
+			],
+		};
+		const r2 = await post(
+			env,
+			SID("d5"),
+			mainBody(ws, [first, echoed, user("1")]),
+		);
+		expect(r2.status).toBe(200);
+		expect(r2.text).toContain("answered permission request");
+		expect(r2.text).toContain("Ran (simulated, option allow): npm test");
+	});
+
+	test("a turn that fails after thinking and before any text still shows its error as text", async () => {
+		const env = mk();
+		const ws = makeProject(env, "d4", SID("d4"));
+		const r = await post(env, SID("d4"), mainBody(ws, [user("THINKFAIL")]));
+		expect(r.status).toBe(200);
+		expect(r.blocks.map((b) => b.type)).toEqual(["thinking", "text"]);
+		expect(r.thinking).toBe("Checking the files.");
+		expect(r.error?.type).toBeDefined();
+		// the error's own message is the text, since agy wrote none
+		expect(r.text).toBe(r.error?.message);
+		// both blocks stop before the error event
+		const stops = r.events.filter((e) => e === "content_block_stop").length;
+		expect(stops).toBe(2);
+		expect(r.events.at(-1)).toBe("error");
 	});
 });
