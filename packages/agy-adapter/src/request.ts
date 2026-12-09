@@ -56,10 +56,47 @@ export function humanParts(content: Body): {
 	return { parts, dropped };
 }
 
+export interface PromptImage {
+	data: string;
+	mimeType: string;
+}
+
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+	"image/png",
+	"image/jpeg",
+	"image/gif",
+	"image/webp",
+]);
+
+function extractImages(blocks: Body[]): PromptImage[] {
+	const images: PromptImage[] = [];
+	for (const b of blocks) {
+		if (b.type !== "image") continue;
+		const src = b.source;
+		if (!src || typeof src !== "object" || src.type !== "base64")
+			throw refusal(
+				`only base64 image sources are supported on the Antigravity route (got ${String(src?.type ?? "missing")})`,
+			);
+		const mimeType =
+			typeof src.media_type === "string"
+				? src.media_type.trim().toLowerCase()
+				: "";
+		if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType))
+			throw refusal(
+				`unsupported image media type '${mimeType || "(empty)"}' on the Antigravity route (supported: ${[...ALLOWED_IMAGE_MIME_TYPES].join(", ")})`,
+			);
+		const data = typeof src.data === "string" ? src.data.trim() : "";
+		if (!data) throw refusal("image block has empty base64 data");
+		images.push({ data, mimeType });
+	}
+	return images;
+}
+
 export function newestHuman(messages: Body[]): {
 	idx: number;
 	human: string;
 	parts: string[];
+	images: PromptImage[];
 	prevAssistant: string;
 	droppedAttachments: number;
 } {
@@ -78,10 +115,14 @@ export function newestHuman(messages: Body[]): {
 		throw refusal(
 			"tool_result in the newest user message; this route never issues tool_use",
 		);
-	if (blocks.some((b) => b.type !== "text"))
+	const unsupported = blocks.filter(
+		(b) => b.type !== "text" && b.type !== "image",
+	);
+	if (unsupported.length > 0)
 		throw refusal(
-			`unsupported block types in the user message: ${[...new Set(blocks.map((b) => b.type))].join(", ")}`,
+			`unsupported block types in the user message: ${[...new Set(unsupported.map((b) => b.type))].join(", ")}`,
 		);
+	const images = extractImages(blocks);
 	const { parts, dropped } = humanParts(blocks);
 	let prevAssistant = "";
 	for (let i = idx - 1; i >= 0; i--) {
@@ -101,6 +142,7 @@ export function newestHuman(messages: Body[]): {
 		idx,
 		human: parts.join("\n\n"),
 		parts,
+		images,
 		prevAssistant,
 		droppedAttachments: dropped,
 	};

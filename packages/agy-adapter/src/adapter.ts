@@ -163,7 +163,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			}
 		}
 
-		const { idx, human, parts, prevAssistant, droppedAttachments } =
+		const { idx, human, parts, images, prevAssistant, droppedAttachments } =
 			newestHuman(body.messages);
 		if (isRecap(parts)) {
 			// Claude Code's away summary: answered from the conversation in the request, so it never reaches agy and
@@ -181,7 +181,8 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			);
 		}
 		const effort = body.output_config?.effort ?? null;
-		const fp = fingerprint(key, idx, human);
+		const fp = fingerprint(key, idx, human, images);
+		const imageBytes = images.reduce((sum, img) => sum + img.data.length, 0);
 		state.log("request", {
 			kind: "main",
 			entrypoint: entrypoint(req.headers, body),
@@ -189,16 +190,24 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			fp: fp.slice(0, 12),
 			idx,
 			humanChars: human.length,
+			...(images.length ? { images: images.length, imageBytes } : {}),
 			...(droppedAttachments ? { droppedAttachments } : {}),
 			model,
 			effort,
 			retry,
 			messages: body.messages.length,
 		});
-		if (!human)
+		if (!human && images.length === 0)
 			return refusalResponse(
 				"the newest user message has no human-typed text (fail closed)",
 			);
+		if (images.length > 0) {
+			const totalBytes = Buffer.byteLength(human, "utf8") + imageBytes;
+			if (totalBytes > cfg.maxImageBytes)
+				return refusalResponse(
+					`image prompt is ${totalBytes} bytes, exceeding the ${cfg.maxImageBytes}-byte guard (--max-image-bytes) to avoid agy prompt truncation`,
+				);
+		}
 
 		if (isCompaction(human)) {
 			// Antigravity keeps the real context in its own ACP session, so the Claude Code side only needs a pointer.
@@ -288,6 +297,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					idx,
 					fp,
 					parts,
+					images,
 					prevAssistant,
 					messages: body.messages,
 				});

@@ -36,6 +36,7 @@ import {
 	shownOptions,
 	type ToolSeen,
 } from "./permissions";
+import type { PromptImage } from "./request";
 import { escapeCommands } from "./slash";
 import { BlockStream, messageEnd, messageStart, msgId, sse } from "./sse";
 import { type AdapterState, keyHash, sha } from "./state";
@@ -150,6 +151,7 @@ export interface TurnArgs {
 	idx: number;
 	fp: string;
 	parts: string[];
+	images: PromptImage[];
 	prevAssistant: string;
 	// biome-ignore lint/suspicious/noExplicitAny: Anthropic messages array is untyped JSON.
 	messages?: any[];
@@ -364,6 +366,7 @@ export class AgentHost {
 	private readonly byAcp = new Map<string, Sess>();
 	private agent: AgentProcess | null = null;
 	private agentReady: Promise<void> | null = null;
+	private supportsImage = false;
 	// Set while a stuck agent is being stopped; ensureAgent waits on it so no request reaches the closing connection
 	// and no second agy starts beside the old one. agentWedged latches if the process outlives SIGKILL.
 	private agentStopping: Promise<void> | null = null;
@@ -804,6 +807,7 @@ export class AgentHost {
 				this.byAcp.clear();
 				this.agent = null;
 				this.agentReady = null;
+				this.supportsImage = false;
 				this.live = false;
 				if (this.watchdog) clearInterval(this.watchdog);
 				this.watchdog = null;
@@ -826,9 +830,16 @@ export class AgentHost {
 					cfg.acpRequestMs,
 					"initialize",
 				);
+				this.supportsImage =
+					(
+						init.agentCapabilities as
+							| { promptCapabilities?: { image?: unknown } }
+							| undefined
+					)?.promptCapabilities?.image === true;
 				this.log("agent-initialized", {
 					protocolVersion: init.protocolVersion,
 					agentInfo: init.agentInfo,
+					supportsImage: this.supportsImage,
 				});
 			})();
 			this.startWatchdog();
@@ -1226,7 +1237,17 @@ export class AgentHost {
 
 	async turn(a: TurnArgs): Promise<Response> {
 		const { state, cfg } = this.deps;
-		const { key, model, effort, idx, fp, parts, prevAssistant, messages } = a;
+		const {
+			key,
+			model,
+			effort,
+			idx,
+			fp,
+			parts,
+			images,
+			prevAssistant,
+			messages,
+		} = a;
 		this.lastUsed = Date.now();
 		let sess = this.sessions.get(key);
 		let justResetAfterCompaction = false;
@@ -1271,7 +1292,23 @@ export class AgentHost {
 		// Send only the blocks Antigravity has not received (a failed earlier turn's text arrives merged into this one).
 		const kh = keyHash(key);
 		const fresh = state.undelivered(kh, idx, parts);
-		if (fresh.length === 0)
+		const imageTokens = images.map(
+			(img) => `image:${img.mimeType}:${sha(img.data)}`,
+		);
+		const freshImageTokens = state.undelivered(kh, idx, imageTokens);
+		const freshImages: PromptImage[] = [];
+		const wantCounts = new Map<string, number>();
+		for (const tok of freshImageTokens)
+			wantCounts.set(tok, (wantCounts.get(tok) ?? 0) + 1);
+		for (let i = 0; i < images.length; i++) {
+			const tok = imageTokens[i];
+			const n = wantCounts.get(tok) ?? 0;
+			if (n > 0) {
+				wantCounts.set(tok, n - 1);
+				freshImages.push(images[i]);
+			}
+		}
+		if (fresh.length === 0 && freshImages.length === 0)
 			return refusalResponse(
 				"every block of this message was already delivered to Antigravity; nothing new to send",
 			);
@@ -1283,7 +1320,7 @@ export class AgentHost {
 				kept: fresh.length,
 			});
 		const sendText = fresh.join("\n\n");
-		const freshHashes = fresh.map(sha);
+		const freshHashes = [...fresh.map(sha), ...freshImageTokens.map(sha)];
 		// A pending permission request: this message either answers it or cancels it.
 		const cur = sess?.current;
 		if (sess && cur?.pending) {
@@ -1385,6 +1422,13 @@ export class AgentHost {
 			this.opening -= 1;
 			this.deps.onChange();
 			throw refused;
+		}
+		if (freshImages.length > 0 && !this.supportsImage) {
+			this.opening -= 1;
+			this.deps.onChange();
+			throw refusal(
+				"Antigravity did not advertise image prompt support (promptCapabilities.image)",
+			);
 		}
 		const agent = this.agent;
 		if (!agent) {
@@ -1509,14 +1553,23 @@ export class AgentHost {
 		});
 		task.state = "running";
 		const acpSession = sess.acpId;
-		const escapedText = escapeCommands(sendText);
-		const promptText = handoffPointer
-			? `${handoffPointer}\n\n${escapedText}`
-			: escapedText;
+		const escapedText = sendText ? escapeCommands(sendText) : "";
+		const promptText =
+			handoffPointer && escapedText
+				? `${handoffPointer}\n\n${escapedText}`
+				: (handoffPointer ?? escapedText);
+		const promptBlocks: acp.ContentBlock[] = [
+			...freshImages.map((img) => ({
+				type: "image" as const,
+				data: img.data,
+				mimeType: img.mimeType,
+			})),
+			...(promptText ? [{ type: "text" as const, text: promptText }] : []),
+		];
 		agent.conn.agent
 			.request("session/prompt", {
 				sessionId: acpSession,
-				prompt: [{ type: "text", text: promptText }],
+				prompt: promptBlocks,
 			})
 			.then((r) => {
 				// The stable ACP schema has no usage field; the unstable one defines PromptResponse.usage, which agy sends.
@@ -1755,5 +1808,14 @@ export function turnUsage(
 	};
 }
 
-export const fingerprint = (key: string, idx: number, human: string) =>
-	createHash("sha256").update(`${key}\u0000${idx}\u0000${human}`).digest("hex");
+export const fingerprint = (
+	key: string,
+	idx: number,
+	human: string,
+	images: readonly PromptImage[] = [],
+) => {
+	const h = createHash("sha256").update(`${key}\u0000${idx}\u0000${human}`);
+	for (const img of images)
+		h.update(`\u0000img:${img.mimeType}:${sha(img.data)}`);
+	return h.digest("hex");
+};

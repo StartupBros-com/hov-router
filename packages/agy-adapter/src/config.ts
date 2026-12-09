@@ -50,6 +50,8 @@ export interface AdapterConfig {
 	runningLineMs: number;
 	/** Longest quota hold: after it the next turn reaches agy again, even when agy's stated reset is days away. */
 	quotaHoldMaxMs: number;
+	/** Maximum serialized prompt size (bytes) when image blocks are attached (guards against agy prompt truncation). */
+	maxImageBytes: number;
 	policy: Record<string, Decision>;
 	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
 	denyTools: string[];
@@ -86,6 +88,9 @@ export const DEFAULT_DENY_TOOLS = [
 
 export const DEFAULT_AGENT_ARGV = ["acp", "--disable-telemetry", "--sandbox"];
 
+/** Conservative image prompt size guard, safely below the unverified ~192 KB agy truncation report (Hermes #166). */
+export const DEFAULT_MAX_IMAGE_BYTES = 160_000;
+
 const ENV_PREFIX = "HOV_ROUTER_AGY_ADAPTER_";
 
 export function defaultStateDir(
@@ -117,6 +122,7 @@ const VALUE_FLAGS = new Set([
 	"max-processes",
 	"max-queue",
 	"queue-wait-ms",
+	"max-image-bytes",
 	"policy-file",
 	"deny-tool",
 ]);
@@ -142,6 +148,7 @@ Usage: hov-router agy-adapter [options]
   --max-processes <n>         Concurrent agy processes (default 1)
   --max-queue <n>             Waiting requests before an overloaded error (default 4)
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
+  --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
   --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm, manage_swarm)
   --trace                     Record raw ACP traffic in the state dir (contains prompts)
@@ -314,6 +321,12 @@ export function buildConfig(
 		// Hermes parks an agy lane for a fixed 900 s after a quota error; past the cap the next turn finds a top-up or a
 		// shorter window's reset.
 		quotaHoldMaxMs: 15 * 60_000,
+		maxImageBytes: intOpt(
+			"max-image-bytes",
+			get("max-image-bytes"),
+			DEFAULT_MAX_IMAGE_BYTES,
+			1,
+		),
 		policy,
 		denyTools: denyTools.length ? denyTools : DEFAULT_DENY_TOOLS,
 		trace: flags.bools.has("trace") || env[`${ENV_PREFIX}TRACE`] === "1",
