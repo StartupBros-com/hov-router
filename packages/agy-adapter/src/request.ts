@@ -29,7 +29,10 @@ const TYPED_WORKFLOW_SKILL =
 	/<command-name>\/workflow-authoring<\/command-name>/;
 
 /** The human-typed text parts of one user message, and how many machine attachments were dropped from it. */
-function humanParts(content: Body): { parts: string[]; dropped: number } {
+export function humanParts(content: Body): {
+	parts: string[];
+	dropped: number;
+} {
 	const texts: string[] =
 		typeof content === "string"
 			? [content]

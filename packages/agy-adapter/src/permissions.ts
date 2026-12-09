@@ -84,6 +84,7 @@ export function decide(
 	policy: Record<string, Decision>,
 	denyTools: string[],
 	trustHooks = false,
+	allowedReadDirs: string[] = [],
 ): { decision: Decision; why: string } {
 	const denied = denyToolIn(
 		[...(seen?.names ?? []), ...frameToolNames(tc)],
@@ -127,9 +128,18 @@ export function decide(
 			decision: "ask",
 			why: `policy ${kind}=allow-in-workspace but no frame for this tool names a path`,
 		};
+	const readRoots =
+		kind === "read" && allowedReadDirs.length > 0
+			? [
+					workspace,
+					...allowedReadDirs
+						.map((d) => canonicalPath(d, workspace))
+						.filter((d): d is string => d !== null),
+				]
+			: [workspace];
 	const outside = paths.filter((p) => {
 		const c = canonicalPath(p, workspace);
-		return c === null || !isInside(c, workspace);
+		return c === null || !readRoots.some((root) => isInside(c, root));
 	});
 	if (outside.length)
 		return {

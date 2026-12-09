@@ -28,6 +28,10 @@ export interface SessionBinding {
 	workspace: string;
 	/** The Antigravity ACP session id, once one exists. */
 	acpId: string | null;
+	/** Highest Claude Code messages index already dispatched to Antigravity (-1 before first turn / after compaction). */
+	lastUserIndex?: number;
+	/** True after /compact answered locally, until the next post-compaction turn resets history tracking. */
+	compacted?: boolean;
 }
 
 /**
@@ -193,5 +197,24 @@ export class AdapterState {
 		const tmp = `${this.sessionsFile}.tmp`;
 		writeFileSync(tmp, JSON.stringify(this.bindings, null, 1), { mode: 0o600 });
 		renameSync(tmp, this.sessionsFile);
+	}
+	setLastUserIndex(key: string, idx: number) {
+		const cur = this.bindings[key];
+		if (!cur) return;
+		if (cur.lastUserIndex === idx && !cur.compacted) return;
+		this.setBinding(key, {
+			workspace: cur.workspace,
+			acpId: cur.acpId,
+			lastUserIndex: idx,
+		});
+	}
+	setCompacted(key: string, compacted: boolean) {
+		const cur = this.bindings[key];
+		if (!cur) return;
+		if (Boolean(cur.compacted) === compacted) return;
+		this.setBinding(key, {
+			...cur,
+			...(compacted ? { compacted: true } : { compacted: undefined }),
+		});
 	}
 }
