@@ -841,4 +841,225 @@ describe("mid-conversation /model switch handoff (integration)", () => {
 		expect(r2.status).toBe(409);
 		expect(r2.error?.message).toContain("never issues tool_use");
 	});
+
+	test("detects remote compaction when idx === priorLastIdx, does not re-trigger on follow-up, and still refuses rewind with same summary", async () => {
+		const env = mk();
+		const ws = makeProject(env, "rem-eq", SID("rem-eq"));
+		// Run two turns on agy so lastUserIndex === 2
+		const r0 = await post(env, SID("rem-eq"), mainBody(ws, [user("turn 0")]));
+		expect(r0.status).toBe(200);
+		const r1 = await post(
+			env,
+			SID("rem-eq"),
+			mainBody(ws, [user("turn 0"), assistant(r0.text), user("turn 1")]),
+		);
+		expect(r1.status).toBe(200);
+
+		const summaryMsg = user(
+			"This session is being continued from a previous conversation that ran out of context.\nSummary: fixed token cache TTL.",
+		);
+		// Switch back after compaction on Claude at idx === 2 (matches priorLastIdx)
+		const back = await post(
+			env,
+			SID("rem-eq"),
+			mainBody(ws, [summaryMsg, assistant("Ready."), user("now add metrics")]),
+		);
+		expect(back.status).toBe(200);
+		expect(back.text).toContain(
+			"› Context handoff (compacted on another model):",
+		);
+		expect(
+			adapterLog(env).filter((e) => e.ev === "acp-session-new"),
+		).toHaveLength(2);
+		expect(
+			adapterLog(env).filter((e) => e.ev === "remote-compaction-detected"),
+		).toHaveLength(1);
+
+		// Follow-up turn at idx = 4 with same messages[0] stays on the new ACP session (no second reset)
+		const follow = await post(
+			env,
+			SID("rem-eq"),
+			mainBody(ws, [
+				summaryMsg,
+				assistant("Ready."),
+				user("now add metrics"),
+				assistant(back.text),
+				user("and check alerting"),
+			]),
+		);
+		expect(follow.status).toBe(200);
+		expect(follow.text).not.toContain("› Context handoff");
+		expect(
+			adapterLog(env).filter((e) => e.ev === "acp-session-new"),
+		).toHaveLength(2);
+		expect(
+			adapterLog(env).filter((e) => e.ev === "remote-compaction-detected"),
+		).toHaveLength(1);
+
+		// Rewinding back to idx = 2 with the SAME messages[0] summary is still refused as a rewind
+		const rewound = await post(
+			env,
+			SID("rem-eq"),
+			mainBody(ws, [
+				summaryMsg,
+				assistant("Ready."),
+				user("different edited prompt"),
+			]),
+		);
+		expect(rewound.status).toBe(409);
+		expect(rewound.error?.message).toContain("without a compaction");
+	});
+
+	test("detects remote compaction when idx > priorLastIdx and hands off messages[0] summary on a fresh ACP session", async () => {
+		const env = mk();
+		const ws = makeProject(env, "rem-gt", SID("rem-gt"));
+		// Single turn on agy -> lastUserIndex === 0
+		const r0 = await post(env, SID("rem-gt"), mainBody(ws, [user("turn 0")]));
+		expect(r0.status).toBe(200);
+
+		// User switches away to Claude, Claude compacts AND runs a turn, then switches back at idx = 4 (> 0)
+		const back = await post(
+			env,
+			SID("rem-gt"),
+			mainBody(ws, [
+				user(
+					"This session is being continued from a previous conversation that ran out of context.\nSummary: migrated billing webhooks to idempotency keys.",
+				),
+				assistant("Understood."),
+				user("Run webhook smoke test"),
+				assistant("Webhook smoke test passed except retry-after header."),
+				user("Fix the retry-after header"),
+			]),
+		);
+		expect(back.status).toBe(200);
+		expect(back.text).toContain(
+			"› Context handoff (compacted on another model):",
+		);
+		expect(
+			adapterLog(env).filter((e) => e.ev === "acp-session-new"),
+		).toHaveLength(2);
+		const prompts = fakeLog(env).filter((e) => e.ev === "prompt");
+		expect(prompts).toHaveLength(2);
+		const handoffPath = POINTER_RE.exec(prompts[1].text)?.[1] ?? "";
+		expect(existsSync(handoffPath)).toBe(true);
+		const digest = readFileSync(handoffPath, "utf8");
+		expect(digest).toContain("migrated billing webhooks to idempotency keys");
+		expect(digest).toContain("retry-after header");
+	});
+
+	test("follow-up after local /compact keeps compactionSig and only triggers remote compaction on a newer summary", async () => {
+		const env = mk();
+		const ws = makeProject(env, "loc-then-rem", SID("loc-then-rem"));
+		const r0 = await post(
+			env,
+			SID("loc-then-rem"),
+			mainBody(ws, [user("turn 0")]),
+		);
+		expect(r0.status).toBe(200);
+		const r1 = await post(
+			env,
+			SID("loc-then-rem"),
+			mainBody(ws, [user("turn 0"), assistant(r0.text), user("turn 1")]),
+		);
+		expect(r1.status).toBe(200);
+
+		const comp = await post(
+			env,
+			SID("loc-then-rem"),
+			mainBody(ws, [
+				user("turn 0"),
+				assistant(r0.text),
+				user("turn 1"),
+				assistant(r1.text),
+				user(
+					"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nSummarize.",
+				),
+			]),
+		);
+		expect(comp.status).toBe(200);
+
+		const localSummary = user(
+			`This session is being continued from a previous conversation.\n${comp.text}`,
+		);
+		const after1 = await post(
+			env,
+			SID("loc-then-rem"),
+			mainBody(ws, [localSummary, assistant("Ok."), user("post compact 1")]),
+		);
+		expect(after1.status).toBe(200);
+		expect(after1.text).not.toContain("› Context handoff");
+
+		// Second turn after local compact with the SAME localSummary must NOT falsely trigger remote compaction
+		const after2 = await post(
+			env,
+			SID("loc-then-rem"),
+			mainBody(ws, [
+				localSummary,
+				assistant("Ok."),
+				user("post compact 1"),
+				assistant(after1.text),
+				user("post compact 2"),
+			]),
+		);
+		expect(after2.status).toBe(200);
+		expect(after2.text).not.toContain("› Context handoff");
+		expect(
+			adapterLog(env).filter((e) => e.ev === "acp-session-new"),
+		).toHaveLength(1);
+
+		// Now switch away to Claude, Claude compacts AGAIN with a NEW summary -> triggers remote compaction!
+		const afterRemote = await post(
+			env,
+			SID("loc-then-rem"),
+			mainBody(ws, [
+				user(
+					"This session is being continued from a previous conversation.\nSummary #2 from Claude: finished DB schema rollout.",
+				),
+				assistant("Ready."),
+				user("Verify rollout"),
+			]),
+		);
+		expect(afterRemote.status).toBe(200);
+		expect(afterRemote.text).toContain(
+			"› Context handoff (compacted on another model):",
+		);
+		expect(
+			adapterLog(env).filter((e) => e.ev === "acp-session-new"),
+		).toHaveLength(2);
+	});
+
+	test("local /compact after an adapter restart reconstructs a bounded summary from request history", async () => {
+		const env = mk();
+		const ws = makeProject(env, "compact-restart", SID("compact-restart"));
+		const r0 = await post(
+			env,
+			SID("compact-restart"),
+			mainBody(ws, [user("refactor auth_middleware.ts")]),
+		);
+		expect(r0.status).toBe(200);
+
+		// Restart adapter so in-memory sess.turnDigests / editedFiles are empty
+		await env.adapter?.stop();
+		startIn(env);
+
+		const comp = await post(
+			env,
+			SID("compact-restart"),
+			mainBody(ws, [
+				user("refactor auth_middleware.ts"),
+				assistant(r0.text),
+				user(
+					"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.",
+				),
+			]),
+		);
+		expect(comp.status).toBe(200);
+		expect(comp.text).toContain("Recent conversation digest");
+		expect(comp.text).toContain("refactor auth_middleware.ts");
+		expect(comp.text).not.toContain(
+			"No requests have been sent to Antigravity yet.",
+		);
+		const compEvent = adapterLog(env).find((e) => e.ev === "compaction-local");
+		expect(compEvent?.fallbackChars).toBeGreaterThan(0);
+	});
 });

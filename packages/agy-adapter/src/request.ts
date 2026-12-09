@@ -264,13 +264,14 @@ export const isCompaction = (human: string) =>
 	);
 
 /**
- * True when messages[0] carries Claude Code's post-compaction continuation summary. Used to distinguish
- * compaction that happened while routed to another model (remote compaction) from a user rewind/edit.
+ * Returns the cleaned continuation text from messages[0] when it carries Claude Code's post-compaction
+ * continuation summary, or null otherwise. Used to detect compaction that happened while routed to another
+ * model (remote compaction) even when subsequent turns bring idx back to or past lastUserIndex.
  */
-export function hasCompactionContinuation(messages: Body[]): boolean {
-	if (!Array.isArray(messages) || messages.length === 0) return false;
+export function compactionContinuationText(messages: Body[]): string | null {
+	if (!Array.isArray(messages) || messages.length === 0) return null;
 	const first = messages[0];
-	if (!first || first.role !== "user") return false;
+	if (!first || first.role !== "user") return null;
 	const raw =
 		typeof first.content === "string"
 			? first.content
@@ -283,15 +284,23 @@ export function hasCompactionContinuation(messages: Body[]): boolean {
 						.join("\n")
 				: "";
 	const clean = stripReminders(raw).trim();
-	if (!clean) return false;
-	return (
+	if (!clean) return null;
+	const matches =
 		clean.startsWith(
 			"This session is being continued from a previous conversation",
 		) ||
 		(clean.includes("<analysis>") && clean.includes("<summary>")) ||
 		(clean.includes("Antigravity session:") &&
-			clean.includes("Its context is unchanged by this compaction"))
-	);
+			clean.includes("Its context is unchanged by this compaction"));
+	return matches ? clean : null;
+}
+
+/**
+ * True when messages[0] carries Claude Code's post-compaction continuation summary. Used to distinguish
+ * compaction that happened while routed to another model (remote compaction) from a user rewind/edit.
+ */
+export function hasCompactionContinuation(messages: Body[]): boolean {
+	return compactionContinuationText(messages) !== null;
 }
 
 export const isTitle = (b: Body) =>

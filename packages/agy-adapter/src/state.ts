@@ -32,6 +32,8 @@ export interface SessionBinding {
 	lastUserIndex?: number;
 	/** True after /compact answered locally, until the next post-compaction turn resets history tracking. */
 	compacted?: boolean;
+	/** Short SHA-256 fingerprint of messages[0]'s compaction continuation text once observed for this ACP session. */
+	compactionSig?: string;
 }
 
 /**
@@ -198,14 +200,24 @@ export class AdapterState {
 		writeFileSync(tmp, JSON.stringify(this.bindings, null, 1), { mode: 0o600 });
 		renameSync(tmp, this.sessionsFile);
 	}
-	setLastUserIndex(key: string, idx: number) {
+	setLastUserIndex(key: string, idx: number, compactionSig?: string | null) {
 		const cur = this.bindings[key];
 		if (!cur) return;
-		if (cur.lastUserIndex === idx && !cur.compacted) return;
+		const nextSig =
+			compactionSig === undefined
+				? cur.compactionSig
+				: (compactionSig ?? undefined);
+		if (
+			cur.lastUserIndex === idx &&
+			!cur.compacted &&
+			cur.compactionSig === nextSig
+		)
+			return;
 		this.setBinding(key, {
 			workspace: cur.workspace,
 			acpId: cur.acpId,
 			lastUserIndex: idx,
+			...(nextSig ? { compactionSig: nextSig } : {}),
 		});
 	}
 	setCompacted(key: string, compacted: boolean) {

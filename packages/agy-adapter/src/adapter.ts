@@ -17,6 +17,7 @@ import {
 	PreconditionError,
 } from "./errors";
 import { checkGuardPrecondition } from "./guard-check";
+import { buildHandoffDigest } from "./handoff";
 import { HostPool } from "./pool";
 import {
 	entrypoint,
@@ -235,6 +236,13 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 							: `${i + 1}. ${d.asked}`,
 					)
 				: info.turns.map((t, i) => `${i + 1}. ${t}`);
+			const fallbackDigest =
+				turnLines.length === 0 && Array.isArray(body.messages) && idx > 0
+					? buildHandoffDigest(body.messages.slice(0, idx), {
+							reason: "mid-chat",
+							maxChars: Math.min(cfg.handoffMaxChars, 8_000),
+						})
+					: null;
 			const summaryParts = [
 				"<analysis>This conversation runs on the Antigravity route; Antigravity holds the full working context in its own session.</analysis>",
 				"<summary>",
@@ -245,18 +253,25 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					`Files modified in Antigravity: ${info.editedFiles.join(", ")}`,
 				);
 			}
-			summaryParts.push(
-				turnLines.length
-					? `User requests so far (most recent last):\n${turnLines.join("\n")}`
-					: "No requests have been sent to Antigravity yet.",
-				"</summary>",
-			);
+			if (turnLines.length) {
+				summaryParts.push(
+					`User requests so far (most recent last):\n${turnLines.join("\n")}`,
+				);
+			} else if (fallbackDigest) {
+				summaryParts.push(
+					`Recent conversation digest (reconstructed from request history):\n${fallbackDigest.markdown.trim()}`,
+				);
+			} else {
+				summaryParts.push("No requests have been sent to Antigravity yet.");
+			}
+			summaryParts.push("</summary>");
 			const summary = summaryParts.join("\n");
 			state.log("compaction-local", {
 				sessionKey: key.slice(0, 8),
 				acpSession: info.acpId,
 				turns: info.turns.length,
 				editedFiles: info.editedFiles.length,
+				...(fallbackDigest ? { fallbackChars: fallbackDigest.chars } : {}),
 			});
 			return localTextResponse(model, summary, stream);
 		}

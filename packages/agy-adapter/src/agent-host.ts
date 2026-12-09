@@ -37,7 +37,7 @@ import {
 	shownOptions,
 	type ToolSeen,
 } from "./permissions";
-import { hasCompactionContinuation, type PromptImage } from "./request";
+import { compactionContinuationText, type PromptImage } from "./request";
 import { escapeCommands } from "./slash";
 import { BlockStream, messageEnd, messageStart, msgId, sse } from "./sse";
 import { type AdapterState, keyHash, sha } from "./state";
@@ -143,6 +143,8 @@ export interface Sess {
 	current: Task | null;
 	segments: Map<string, Segment>;
 	compacted: boolean;
+	/** Fingerprint of messages[0]'s compaction continuation text already seen by this ACP session. */
+	compactionSig: string | null;
 	humanLog: string[];
 	turnDigests: Array<{ asked: string; reply: string }>;
 	editedFiles: string[];
@@ -1120,6 +1122,7 @@ export class AgentHost {
 					current: null,
 					segments: new Map(),
 					compacted: Boolean(binding?.compacted),
+					compactionSig: binding?.compactionSig ?? null,
 					humanLog: [],
 					turnDigests: [],
 					editedFiles: [],
@@ -1161,6 +1164,7 @@ export class AgentHost {
 					current: null,
 					segments: new Map(),
 					compacted: false,
+					compactionSig: binding?.compactionSig ?? null,
 					humanLog: [],
 					turnDigests: [],
 					editedFiles: [],
@@ -1175,6 +1179,9 @@ export class AgentHost {
 					workspace: this.workspace,
 					acpId: r.sessionId,
 					lastUserIndex: -1,
+					...(binding?.compactionSig
+						? { compactionSig: binding.compactionSig }
+						: {}),
 				});
 			}
 			this.sessions.set(key, s);
@@ -1329,58 +1336,86 @@ export class AgentHost {
 		const wasCompacted = Boolean(
 			sess?.compacted || persistedBinding?.compacted,
 		);
+		const contText = Array.isArray(messages)
+			? compactionContinuationText(messages)
+			: null;
+		const contSig = contText ? sha(contText).slice(0, 16) : null;
+		const priorCompactionSig =
+			sess !== undefined
+				? sess.compactionSig
+				: (persistedBinding?.compactionSig ?? null);
+		const priorAcpId = sess?.acpId ?? persistedBinding?.acpId ?? null;
+		// Rolling-upgrade guard: a session locally compacted by an older adapter build (before compactionSig existed)
+		// still carries its own ACP session id in messages[0] and should seed compactionSig rather than reset.
+		const isOwnLegacyCompaction =
+			priorCompactionSig === null &&
+			contText !== null &&
+			priorAcpId !== null &&
+			contText.includes(`Antigravity session: ${priorAcpId}`) &&
+			contText.includes("Its context is unchanged by this compaction");
+
 		if (
+			priorLastIdx !== null &&
+			priorLastIdx >= 0 &&
+			!wasCompacted &&
+			contSig !== null &&
+			contSig !== priorCompactionSig &&
+			!isOwnLegacyCompaction
+		) {
+			// Compaction happened while routed to another model (whether history shrank, matched priorLastIdx, or grew
+			// past it): reset the stale ACP binding so ensureSession opens a fresh session/new and hands off the
+			// compacted context cleanly.
+			this.log("remote-compaction-detected", {
+				sessionKey: key.slice(0, 8),
+				from: priorLastIdx,
+				to: idx,
+			});
+			remoteCompacted = true;
+			if (sess) {
+				detachedForRemoteCompaction = sess;
+				this.sessions.delete(key);
+				this.byAcp.delete(sess.acpId);
+				sess = undefined;
+			}
+			state.setBinding(key, {
+				workspace: this.workspace,
+				acpId: null,
+				lastUserIndex: -1,
+				compactionSig: contSig,
+			});
+			state.forgetDelivered(keyHash(key));
+			state.journal({ kh: keyHash(key), state: "history-reset" });
+		} else if (
 			priorLastIdx !== null &&
 			priorLastIdx >= 0 &&
 			(idx < priorLastIdx || (wasCompacted && idx <= priorLastIdx))
 		) {
 			if (!wasCompacted) {
-				if (Array.isArray(messages) && hasCompactionContinuation(messages)) {
-					// Compaction happened while routed to another model: reset the stale ACP binding so
-					// ensureSession opens a fresh session/new and hands off the compacted history cleanly.
-					this.log("remote-compaction-detected", {
-						sessionKey: key.slice(0, 8),
-						from: priorLastIdx,
-						to: idx,
-					});
-					remoteCompacted = true;
-					if (sess) {
-						detachedForRemoteCompaction = sess;
-						this.sessions.delete(key);
-						this.byAcp.delete(sess.acpId);
-						sess = undefined;
-					}
-					state.setBinding(key, {
-						workspace: this.workspace,
-						acpId: null,
-						lastUserIndex: -1,
-					});
-					state.forgetDelivered(keyHash(key));
-					state.journal({ kh: keyHash(key), state: "history-reset" });
-				} else {
-					return refusalResponse(
-						"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
-					);
-				}
-			} else {
-				this.log("history-reset-after-compaction", {
-					sessionKey: key.slice(0, 8),
-					from: priorLastIdx,
-					to: idx,
-				});
-				justResetAfterCompaction = true;
-				if (sess) {
-					sess.compacted = false;
-					sess.lastUserIndex = -1;
-				}
-				state.setLastUserIndex(key, -1);
-				state.forgetDelivered(keyHash(key));
-				state.journal({ kh: keyHash(key), state: "history-reset" });
+				return refusalResponse(
+					"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
+				);
 			}
+			this.log("history-reset-after-compaction", {
+				sessionKey: key.slice(0, 8),
+				from: priorLastIdx,
+				to: idx,
+			});
+			justResetAfterCompaction = true;
+			if (sess) {
+				sess.compacted = false;
+				sess.lastUserIndex = -1;
+				sess.compactionSig = contSig;
+			}
+			state.setLastUserIndex(key, -1, contSig);
+			state.forgetDelivered(keyHash(key));
+			state.journal({ kh: keyHash(key), state: "history-reset" });
 		} else if (wasCompacted) {
 			// Compaction occurred before any rewind in index (e.g. compaction at idx 0 followed by a later index); clear the flag.
 			justResetAfterCompaction = true;
-			if (sess) sess.compacted = false;
+			if (sess) {
+				sess.compacted = false;
+				if (contSig) sess.compactionSig = contSig;
+			}
 			state.setCompacted(key, false);
 		}
 		// Send only the blocks Antigravity has not received (a failed earlier turn's text arrives merged into this one).
@@ -1448,8 +1483,10 @@ export class AgentHost {
 					graceTimer: null,
 				};
 				sess.segments.set(fp, seg);
+				const nextCompactionSig = contSig ?? sess.compactionSig;
 				sess.lastUserIndex = idx;
-				state.setLastUserIndex(key, idx);
+				sess.compactionSig = nextCompactionSig;
+				state.setLastUserIndex(key, idx, nextCompactionSig);
 				state.markDelivered(kh, idx, freshHashes);
 				state.journal({
 					fp,
@@ -1649,8 +1686,10 @@ export class AgentHost {
 		this.opening -= 1;
 		const seg: Segment = { fp, task, start: 0, open: 0, graceTimer: null };
 		sess.segments.set(fp, seg);
+		const nextCompactionSig = contSig ?? sess.compactionSig;
 		sess.lastUserIndex = idx;
-		state.setLastUserIndex(key, idx);
+		sess.compactionSig = nextCompactionSig;
+		state.setLastUserIndex(key, idx, nextCompactionSig);
 		sess.humanLog = [...sess.humanLog, sendText.slice(0, 200)].slice(-20);
 		if (sess.clampNotice) {
 			push(task, { k: "progress", text: sess.clampNotice });
