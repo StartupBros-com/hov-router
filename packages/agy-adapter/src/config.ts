@@ -44,6 +44,8 @@ export interface AdapterConfig {
 	idleTurnMs: number;
 	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
 	runningLineMs: number;
+	/** Longest quota hold: after it the next turn reaches agy again, even when agy's stated reset is days away. */
+	quotaHoldMaxMs: number;
 	policy: Record<string, Decision>;
 	/** Antigravity tools an adapter run refuses (their work cannot be shown in Claude Code). */
 	denyTools: string[];
@@ -122,7 +124,7 @@ export const ADAPTER_HELP = `hov-router agy-adapter: serve Anthropic Messages on
 Usage: hov-router agy-adapter [options]
 
   --port <n>                  Loopback port (default 8793)
-  --state-dir <dir>           Journal, bindings, ban latch (default ~/.local/state/hov-router/agy-adapter)
+  --state-dir <dir>           Journal, bindings, ban latch, quota holds (default ~/.local/state/hov-router/agy-adapter)
   --key-file <file>           File holding the API key requests must carry (created, mode 0600, when missing)
   --project-root <dir>        Folder a project must sit strictly under (repeatable; default: home)
   --claude-config-dir <dir>   Claude Code config dir to find session transcripts in (repeatable; default ~/.claude)
@@ -288,6 +290,9 @@ export function buildConfig(
 		idleTurnMs: 15 * 60_000,
 		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
 		runningLineMs: 10_000,
+		// Hermes parks an agy lane for a fixed 900 s after a quota error; past the cap the next turn finds a top-up or a
+		// shorter window's reset.
+		quotaHoldMaxMs: 15 * 60_000,
 		policy,
 		denyTools: denyTools.length ? denyTools : DEFAULT_DENY_TOOLS,
 		trace: flags.bools.has("trace") || env[`${ENV_PREFIX}TRACE`] === "1",

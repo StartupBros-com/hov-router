@@ -116,6 +116,7 @@ export function makeEnv(
 		cancelWaitMs: 800,
 		acpRequestMs: 30_000,
 		idleTurnMs: 600_000,
+		quotaHoldMaxMs: 15 * 60_000,
 		policy: { ...DEFAULT_POLICY },
 		denyTools: [...DEFAULT_DENY_TOOLS],
 		trace: false,
@@ -209,6 +210,8 @@ export interface Res {
 	error: { type: string; message: string } | null;
 	/** The usage on the final message_delta, as Claude Code reads it. */
 	usage: J | null;
+	/** Response headers (lower-case names). */
+	headers: Record<string, string>;
 	ms: number;
 }
 
@@ -229,6 +232,7 @@ export async function post(
 	if (opts.abortAfterMs) setTimeout(() => ac.abort(), opts.abortAfterMs);
 	let raw = "";
 	let status = 0;
+	const headers: Record<string, string> = {};
 	try {
 		const r = await fetch(
 			`${env.url}${opts.path ?? "/v1/messages?beta=true"}`,
@@ -246,6 +250,9 @@ export async function post(
 			},
 		);
 		status = r.status;
+		r.headers.forEach((v, k) => {
+			headers[k] = v;
+		});
 		raw = await r.text();
 	} catch (e) {
 		if (!ac.signal.aborted) throw e;
@@ -289,6 +296,7 @@ export async function post(
 		events,
 		error,
 		usage,
+		headers,
 		ms: Date.now() - t0,
 	};
 }

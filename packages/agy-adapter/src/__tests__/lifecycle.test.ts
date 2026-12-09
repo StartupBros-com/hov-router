@@ -473,7 +473,8 @@ describe("agent failures", () => {
 		const r = await post(env, id, body);
 		expect(r.error?.message).toContain("schedule is refused on this route");
 		const fb = await post(env, id, { ...body, stream: false });
-		expect(fb.status).toBe(400);
+		expect(fb.status).toBe(409);
+		expect(fb.headers["x-should-retry"]).toBe("false");
 		expect(fb.error?.message).toContain("schedule is refused on this route");
 		expect(promptsWith(env, "SCHEDULE")).toBe(1);
 
@@ -483,7 +484,7 @@ describe("agent failures", () => {
 			...mainBody(ws, [user("AUTH401")]),
 			stream: false,
 		});
-		expect(fb2.status).toBe(400);
+		expect(fb2.status).toBe(409);
 		expect(fb2.error?.message).toContain("Sign in again with agy itself");
 		expect(promptsWith(env, "AUTH401")).toBe(1);
 	});
@@ -501,7 +502,7 @@ describe("agent failures", () => {
 		expect(promptsWith(env, "NEVERSENT")).toBe(0);
 	});
 
-	test("a 401 line carries the sign-in hint; a session/new auth error maps to a 400 with the hint", async () => {
+	test("a 401 line carries the sign-in hint; a session/new auth error maps to a 409 with the hint", async () => {
 		const { env, id, ws } = setup("signin");
 		const a = await post(env, id, mainBody(ws, [user("AUTH401")]));
 		expect(a.error?.message).toContain("Sign in again with agy itself");
@@ -510,7 +511,9 @@ describe("agent failures", () => {
 		const ws2 = makeProject(env2, "signin2", id2);
 		writeFlag(env2, "auth-required");
 		const b = await post(env2, id2, mainBody(ws2, [user("hello")]));
-		expect(b.status).toBe(400);
+		// 409 + x-should-retry: false: a 400 sends Claude Code down a 6-request ladder that re-opens the session each time.
+		expect(b.status).toBe(409);
+		expect(b.headers["x-should-retry"]).toBe("false");
 		expect(b.error?.message).toContain("not signed in");
 		expect(b.error?.message).toContain("Sign in again with agy itself");
 	});
@@ -671,7 +674,7 @@ describe("compaction and resume", () => {
 			id,
 			mainBody(ws, [user("start"), assistant(r1.text), user("continue")]),
 		);
-		expect(r2.status).toBe(400);
+		expect(r2.status).toBe(409);
 		expect(r2.error?.message).toContain("no longer has session");
 		expect(fakeLog(env).filter((e) => e.ev === "session-new")).toHaveLength(1);
 	});
