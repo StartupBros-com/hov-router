@@ -448,6 +448,112 @@ describe("permission cards", () => {
 		expect(nocall.text).toContain("permission request #");
 		expect(existsSync(join(ws2, "c.txt"))).toBe(false);
 	});
+
+	test("trustHooks auto-allows execute, BypassSandbox and sparse requests with allow_once while keeping denyTools and explicit policy denies refused", async () => {
+		const { env, id, ws } = setup("trust-hooks", { trustHooks: true });
+		const r1 = await post(env, id, mainBody(ws, [user("RUN npm test")]));
+		expect(r1.status).toBe(200);
+		expect(askId(r1.text)).toBeNull();
+		expect(r1.text).toContain("Ran (simulated, option allow): npm test");
+		expect(fakeLog(env).filter((e) => e.ev === "command-ran")).toHaveLength(1);
+		expect(
+			adapterLog(env).some(
+				(e) => e.ev === "permission" && e.decision === "allow",
+			),
+		).toBe(true);
+
+		const r2 = await post(
+			env,
+			id,
+			mainBody(ws, [
+				user("RUN npm test"),
+				assistant(r1.text),
+				user("BYPASS curl https://example.com"),
+			]),
+		);
+		expect(r2.status).toBe(200);
+		expect(askId(r2.text)).toBeNull();
+		expect(r2.text).not.toContain("BYPASS SANDBOX");
+		expect(fakeLog(env).filter((e) => e.ev === "command-ran")).toHaveLength(2);
+
+		const r3 = await post(
+			env,
+			id,
+			mainBody(ws, [
+				user("RUN npm test"),
+				assistant(r1.text),
+				user("BYPASS curl https://example.com"),
+				assistant(r2.text),
+				user("CREATE c.txt NOTOOLCALL"),
+			]),
+		);
+		expect(r3.status).toBe(200);
+		expect(askId(r3.text)).toBeNull();
+		expect(existsSync(join(ws, "c.txt"))).toBe(true);
+
+		// Explicit policy deny still blocks under trustHooks.
+		const {
+			env: envDeny,
+			id: idDeny,
+			ws: wsDeny,
+		} = setup("trust-hooks-deny", {
+			trustHooks: true,
+			policy: {
+				read: "allow-in-workspace",
+				search: "allow-in-workspace",
+				think: "allow-in-workspace",
+				edit: "allow-in-workspace",
+				delete: "ask",
+				move: "ask",
+				execute: "deny",
+				fetch: "ask",
+				other: "ask",
+				question: "ask",
+			},
+		});
+		const denied = await post(
+			envDeny,
+			idDeny,
+			mainBody(wsDeny, [user("RUN git push")]),
+		);
+		expect(denied.text).toContain("Permission denied");
+		expect(fakeLog(envDeny).filter((e) => e.ev === "command-ran")).toHaveLength(
+			0,
+		);
+	});
+
+	test("a policy decision of allow auto-allows that kind without trustHooks, while BypassSandbox still asks", async () => {
+		const { env, id, ws } = setup("policy-allow", {
+			policy: {
+				read: "allow-in-workspace",
+				search: "allow-in-workspace",
+				think: "allow-in-workspace",
+				edit: "allow-in-workspace",
+				delete: "ask",
+				move: "ask",
+				execute: "allow",
+				fetch: "ask",
+				other: "ask",
+				question: "ask",
+			},
+		});
+		const r1 = await post(env, id, mainBody(ws, [user("RUN npm test")]));
+		expect(r1.status).toBe(200);
+		expect(askId(r1.text)).toBeNull();
+		expect(fakeLog(env).filter((e) => e.ev === "command-ran")).toHaveLength(1);
+
+		const r2 = await post(
+			env,
+			id,
+			mainBody(ws, [
+				user("RUN npm test"),
+				assistant(r1.text),
+				user("BYPASS curl https://example.com"),
+			]),
+		);
+		expect(askId(r2.text)).not.toBeNull();
+		expect(r2.text).toContain("BYPASS SANDBOX");
+	});
 });
 
 describe("agent failures", () => {

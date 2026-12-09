@@ -69,6 +69,10 @@ const NEW_SESSION = {
 			options: [
 				{ value: "gemini-4-neon", name: "Gemini 4 Neon" },
 				{ value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+				{
+					value: "gemini-pro-orchestrator-neon",
+					name: "Orchestrator (Neon)",
+				},
 			],
 		},
 		{
@@ -98,6 +102,36 @@ const NEW_SESSION = {
 			],
 		},
 	],
+	models: {
+		availableModels: [
+			{ modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+			{ modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+			{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+			{ modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+			{ modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+			{ modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+			{ modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+			{
+				modelId: "gemini-pro-orchestrator-neon",
+				name: "Orchestrator (Neon)",
+			},
+		],
+		currentModelId: "gemini-4-neon-high",
+	},
+};
+const MODEL_EFFORTS: Record<string, Array<{ value: string; name: string }>> = {
+	"gemini-4-neon": [
+		{ value: "low", name: "Low" },
+		{ value: "medium", name: "Medium" },
+		{ value: "high", name: "High" },
+		{ value: "xhigh", name: "Extra" },
+	],
+	"gemini-4-carbon": [
+		{ value: "low", name: "Low" },
+		{ value: "medium", name: "Medium" },
+		{ value: "high", name: "High" },
+	],
+	"gemini-pro-orchestrator-neon": [],
 };
 // agy 1.5.24 in-band suspension notice: the sentence, a blank line, then the appeal link line (reported by Magpie and
 // Avibe, whose matchers allow trailing "Label: https://..." lines after it).
@@ -764,6 +798,18 @@ function handle(m: J): boolean | undefined {
 					},
 				});
 			opt.currentValue = m.params.value;
+			if (m.params.configId === "model") {
+				const efforts = MODEL_EFFORTS[String(m.params.value)];
+				const thoughtOpt = s.cfg.find((o) => o.id === "thought_level");
+				if (thoughtOpt && efforts) {
+					thoughtOpt.options = clone(efforts);
+					if (
+						!efforts.some((o) => o.value === thoughtOpt.currentValue) &&
+						efforts.length > 0
+					)
+						thoughtOpt.currentValue = efforts[efforts.length - 1].value;
+				}
+			}
 			log("config", {
 				session: s.id,
 				configId: m.params.configId,

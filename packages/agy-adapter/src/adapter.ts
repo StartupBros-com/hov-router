@@ -65,6 +65,8 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 	state.log("start", {
 		hooks: guard.commands.length,
 		mode: cfg.mode,
+		sandbox: cfg.sandbox,
+		trustHooks: cfg.trustHooks,
 		maxProcesses: cfg.maxProcesses,
 		hostBinding: cfg.hostBinding,
 	});
