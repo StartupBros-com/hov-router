@@ -1083,6 +1083,42 @@ describe("selectAccountsForRequest — x-hov-router-account-id header", () => {
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
+	// A bench whose provider-stated reset lies past the client's retry horizon
+	// cannot clear while the client retries, the rule the capacity branch below
+	// already applies (#934, #1166). A nearer reset stays retryable, and the
+	// Router's own cooldown guesses never make a route final.
+	for (const [label, hoursAway, reason, retryable] of [
+		["a reset two days away", 48, "upstream_429_with_reset", false],
+		["a reset two hours away", 2, "upstream_429_with_reset", true],
+		[
+			"a local cooldown two days long",
+			48,
+			"upstream_429_no_reset_probe_cooldown",
+			true,
+		],
+	] as const) {
+		it(`refuses a forced route benched until ${label} with retryable ${retryable}`, async () => {
+			const until = Date.now() + hoursAway * 3_600_000;
+			const benched = makeAccount({
+				id: "acc-benched",
+				rate_limited_until: until,
+				rate_limited_reason: reason,
+			});
+			const ctx = makeCtx({ accounts: [benched] });
+			const meta = makeRequestMeta({
+				headers: new Headers({ "x-hov-router-account-id": benched.id }),
+			});
+
+			await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
+				name: "ForceRouteUnavailableError",
+				accountId: benched.id,
+				reason: "rate_limited_or_unavailable",
+				retryable,
+				reopensAt: retryable ? null : until,
+			});
+		});
+	}
+
 	it("fails closed when the forced-account database lookup fails", async () => {
 		const active = makeAccount({ id: "acc-active" });
 		const ctx = makeCtx({ accounts: [active] });

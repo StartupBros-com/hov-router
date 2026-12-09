@@ -467,6 +467,36 @@ describe("handleProxy: force-route 503 retry instruction", () => {
 		expect(parsed.error.reason).toBe("rate_limited_or_unavailable");
 	});
 
+	it("tells the client not to retry a bench until a provider reset days away, and names it", async () => {
+		const until = Date.now() + 48 * 3_600_000;
+		const response = await forceRoute(
+			makeAccount({
+				rate_limited_until: until,
+				rate_limited_reason: "upstream_429_with_reset",
+			}),
+		);
+
+		expect(response.status).toBe(503);
+		expect(response.headers.get("x-should-retry")).toBe("false");
+		const parsed = (await response.json()) as {
+			error: { reason: string; message: string };
+		};
+		expect(parsed.error.reason).toBe("rate_limited_or_unavailable");
+		expect(parsed.error.message).toContain(new Date(until).toISOString());
+	});
+
+	it("leaves retrying to the client for a bench that ends within the retry horizon", async () => {
+		const response = await forceRoute(
+			makeAccount({
+				rate_limited_until: Date.now() + 2 * 3_600_000,
+				rate_limited_reason: "upstream_429_with_reset",
+			}),
+		);
+
+		expect(response.status).toBe(503);
+		expect(response.headers.get("x-should-retry")).toBeNull();
+	});
+
 	it("tells the client not to retry until a weekly reset days away, and names it", async () => {
 		const account = makeAccount({
 			id: "forced-weekly-spent",
