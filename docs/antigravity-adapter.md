@@ -56,6 +56,9 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    Environment=HOV_ROUTER_LOG_DIR=%h/.local/state/hov-router/agy-adapter/logs
    # Opt-in, see "Disclosed limits": HOV_AGY_BYPASS=allow lets agy retry a failed command outside its sandbox.
    # Environment=HOV_AGY_BYPASS=allow
+   # Opt-in fleet mode (rely on dcg + agy-guard hooks instead of agy's sandbox and permission cards):
+   # Environment=HOV_ROUTER_AGY_ADAPTER_NO_SANDBOX=1
+   # Environment=HOV_ROUTER_AGY_ADAPTER_TRUST_HOOKS=1
 
    [Install]
    WantedBy=default.target
@@ -165,10 +168,11 @@ The adapter launches `agy` with `HOV_AGY_ADAPTER=1` (the guard then denies inste
 
 `agy` asks for permission through ACP. The adapter decides per request:
 
-- **Allowed by policy**, when the tool kind is `read`, `search`, `think` or `edit` and every path it names resolves inside the workspace. Override with `--policy-file` (a JSON object mapping a tool kind to `allow-in-workspace`, `ask` or `deny`).
+- **Allowed by policy**, when the tool kind is `read`, `search`, `think` or `edit` and every path it names resolves inside the workspace (or when a tool kind is set to `allow` in `--policy-file`). Override with `--policy-file` (a JSON object mapping a tool kind to `allow-in-workspace`, `allow`, `ask` or `deny`).
 - **Denied** when a path leaves the workspace, or the tool is on the deny list.
 - **Asked** otherwise (commands, fetches, deletes, a request with no earlier `tool_call` for its id, a kind that disagrees). The card is streamed as text and the turn ends. The user answers in the next message with the option number or name; any other message cancels the request and is sent to `agy` as a new prompt. The card expires after 10 minutes. `allow_always` is never offered.
-- **`BypassSandbox`.** `agy` retries a command that failed in its sandbox (typically for lack of network) with `BypassSandbox: true`; title, kind and options are identical to the first request. The card says `BYPASS SANDBOX` in capitals, also when only the earlier `tool_call` carried the field, and such a request always asks.
+- **`BypassSandbox`.** `agy` retries a command that failed in its sandbox (typically for lack of network) with `BypassSandbox: true`; title, kind and options are identical to the first request. The card says `BYPASS SANDBOX` in capitals, also when only the earlier `tool_call` carried the field, and such a request always asks (unless `--trust-hooks` is set).
+- **Hook-guarded fleet mode (`--no-sandbox`, `--trust-hooks`).** By default the adapter launches `agy acp --disable-telemetry --sandbox` and asks via text cards whenever `agy` escalates a command to ACP. On a host that relies on `dcg` and `agy-guard.sh` (already required at startup) instead of `agy`'s OS sandbox, pass `--no-sandbox` (`HOV_ROUTER_AGY_ADAPTER_NO_SANDBOX=1`) to omit `--sandbox` and `--trust-hooks` (`HOV_ROUTER_AGY_ADAPTER_TRUST_HOOKS=1`) to answer ACP permission requests that already passed the hooks with `allow_once` instead of pausing for a text card. Under `--trust-hooks`, `denyTools`, explicit `deny` entries in `--policy-file`, and `question` requests are still enforced, and `allow_always` is still never selected.
 
 ### `schedule`, `swarm`, `run_workflow`
 

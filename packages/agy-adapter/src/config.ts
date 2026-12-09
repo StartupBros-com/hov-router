@@ -10,7 +10,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-export type Decision = "allow-in-workspace" | "ask" | "deny";
+export type Decision = "allow" | "allow-in-workspace" | "ask" | "deny";
 
 export interface AdapterConfig {
 	/** Always loopback. */
@@ -32,6 +32,10 @@ export interface AdapterConfig {
 	agentEnv: Record<string, string>;
 	/** ACP session mode to set ("auto" by default); null leaves agy's own default. */
 	mode: string | null;
+	/** Pass --sandbox to agy acp (true by default; disable with --no-sandbox when relying on hooks). */
+	sandbox: boolean;
+	/** Auto-allow ACP permission requests that already passed dcg and agy-guard PreToolUse hooks (false by default). */
+	trustHooks: boolean;
 	maxProcesses: number;
 	maxQueue: number;
 	queueWaitMs: number;
@@ -116,7 +120,7 @@ const VALUE_FLAGS = new Set([
 	"policy-file",
 	"deny-tool",
 ]);
-const BOOL_FLAGS = new Set(["trace", "help"]);
+const BOOL_FLAGS = new Set(["no-sandbox", "trust-hooks", "trace", "help"]);
 const _LIST_FLAGS = new Set(["project-root", "claude-config-dir", "deny-tool"]);
 
 export const ADAPTER_HELP = `hov-router agy-adapter: serve Anthropic Messages on loopback and drive the unmodified Antigravity CLI over ACP.
@@ -133,10 +137,12 @@ Usage: hov-router agy-adapter [options]
   --hooks-file <file>         agy user hooks file (default ~/.gemini/config/hooks.json)
   --agy-bin <path>            The agy binary (default: agy on PATH)
   --mode <id>                 ACP session mode (default auto; default, accept-edits, plan are also valid)
+  --no-sandbox                Launch agy acp without --sandbox (rely on dcg and agy-guard hooks instead)
+  --trust-hooks               Auto-allow ACP permission requests that passed dcg and agy-guard hooks (still asks on question, denies denyTools and explicit policy denies)
   --max-processes <n>         Concurrent agy processes (default 1)
   --max-queue <n>             Waiting requests before an overloaded error (default 4)
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
-  --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, ask or deny
+  --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
   --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm, manage_swarm)
   --trace                     Record raw ACP traffic in the state dir (contains prompts)
   --help                      Show this text
@@ -244,15 +250,28 @@ export function buildConfig(
 			string
 		>;
 		for (const [k, v] of Object.entries(raw)) {
-			if (v !== "allow-in-workspace" && v !== "ask" && v !== "deny")
+			if (
+				v !== "allow-in-workspace" &&
+				v !== "allow" &&
+				v !== "ask" &&
+				v !== "deny"
+			)
 				throw new AdapterUsageError(
-					`policy ${k}='${v}' is not allow-in-workspace, ask or deny`,
+					`policy ${k}='${v}' is not allow-in-workspace, allow, ask or deny`,
 				);
 			policy[k] = v;
 		}
 	}
 	const agyBin = get("agy-bin") ?? "agy";
 	const denyTools = list("deny-tool");
+	const sandbox = !(
+		flags.bools.has("no-sandbox") || env[`${ENV_PREFIX}NO_SANDBOX`] === "1"
+	);
+	const trustHooks =
+		flags.bools.has("trust-hooks") || env[`${ENV_PREFIX}TRUST_HOOKS`] === "1";
+	const agentArgv = sandbox
+		? DEFAULT_AGENT_ARGV
+		: DEFAULT_AGENT_ARGV.filter((a) => a !== "--sandbox");
 	return {
 		host: "127.0.0.1",
 		port: intOpt("port", get("port"), 8793, 0),
@@ -274,9 +293,11 @@ export function buildConfig(
 		hooksFile: resolve(
 			get("hooks-file") ?? join(home, ".gemini", "config", "hooks.json"),
 		),
-		agentCommand: [agyBin, ...DEFAULT_AGENT_ARGV],
+		agentCommand: [agyBin, ...agentArgv],
 		agentEnv: {},
 		mode: get("mode") ?? "auto",
+		sandbox,
+		trustHooks,
 		maxProcesses: intOpt("max-processes", get("max-processes"), 1, 1),
 		maxQueue: intOpt("max-queue", get("max-queue"), 4, 0),
 		queueWaitMs: intOpt("queue-wait-ms", get("queue-wait-ms"), 120_000, 0),

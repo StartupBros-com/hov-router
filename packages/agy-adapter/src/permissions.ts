@@ -83,6 +83,7 @@ export function decide(
 	workspace: string,
 	policy: Record<string, Decision>,
 	denyTools: string[],
+	trustHooks = false,
 ): { decision: Decision; why: string } {
 	const denied = denyToolIn(
 		[...(seen?.names ?? []), ...frameToolNames(tc)],
@@ -90,6 +91,16 @@ export function decide(
 	);
 	if (denied)
 		return { decision: "deny", why: `tool ${denied} is refused on this route` };
+	const kinds = new Set(seen?.kinds ?? []);
+	if (tc.kind) kinds.add(tc.kind);
+	if (trustHooks) {
+		if (kinds.has("question"))
+			return { decision: "ask", why: "question requires user input" };
+		for (const k of kinds)
+			if (policy[k] === "deny")
+				return { decision: "deny", why: `policy ${k}=deny` };
+		return { decision: "allow", why: "trusted hooks (dcg + agy-guard)" };
+	}
 	if (!seen)
 		return {
 			decision: "ask",
@@ -100,8 +111,6 @@ export function decide(
 			decision: "ask",
 			why: "the request retries outside Antigravity's sandbox (BypassSandbox)",
 		};
-	const kinds = new Set(seen.kinds);
-	if (tc.kind) kinds.add(tc.kind);
 	if (kinds.size > 1)
 		return {
 			decision: "ask",
@@ -109,6 +118,7 @@ export function decide(
 		};
 	const kind = [...kinds][0] ?? "other";
 	const d = policy[kind] ?? "ask";
+	if (d === "allow") return { decision: "allow", why: `policy ${kind}=allow` };
 	if (d !== "allow-in-workspace")
 		return { decision: d, why: `policy ${kind}=${d}` };
 	const paths = [...new Set([...seen.paths, ...toolPaths(tc)])];

@@ -11,9 +11,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { childEnv } from "../acp-process";
 import { startAdapter } from "../adapter";
-import { AdapterUsageError, buildConfig, DEFAULT_DENY_TOOLS } from "../config";
+import {
+	AdapterUsageError,
+	buildConfig,
+	DEFAULT_DENY_TOOLS,
+	DEFAULT_POLICY,
+} from "../config";
 import { PreconditionError } from "../errors";
 import { checkGuardPrecondition, commandProblem } from "../guard-check";
+import { decide } from "../permissions";
 import { claudeProjectSlug, findTranscript } from "../workspace";
 import { makeEnv, writeHooksFile } from "./fixtures/harness";
 
@@ -210,6 +216,8 @@ describe("config", () => {
 		expect(cfg.claudeConfigDirs).toEqual([join(h, ".claude")]);
 		expect(cfg.hooksFile).toBe(join(h, ".gemini", "config", "hooks.json"));
 		expect(cfg.mode).toBe("auto");
+		expect(cfg.sandbox).toBe(true);
+		expect(cfg.trustHooks).toBe(false);
 		expect(cfg.maxProcesses).toBe(1);
 		expect(cfg.denyTools).toEqual(DEFAULT_DENY_TOOLS);
 		expect(cfg.agentCommand).toEqual([
@@ -274,8 +282,11 @@ describe("config", () => {
 	test("a policy file overrides single kinds and rejects unknown decisions", () => {
 		const h = home();
 		const f = join(h, "policy.json");
-		writeFileSync(f, JSON.stringify({ edit: "ask" }));
+		writeFileSync(f, JSON.stringify({ edit: "ask", execute: "allow" }));
 		expect(buildConfig(["--policy-file", f], {}, h).policy.edit).toBe("ask");
+		expect(buildConfig(["--policy-file", f], {}, h).policy.execute).toBe(
+			"allow",
+		);
 		expect(buildConfig(["--policy-file", f], {}, h).policy.read).toBe(
 			"allow-in-workspace",
 		);
@@ -283,6 +294,94 @@ describe("config", () => {
 		expect(() => buildConfig(["--policy-file", f], {}, h)).toThrow(
 			"is not allow-in-workspace",
 		);
+	});
+
+	test("--no-sandbox and --trust-hooks (and env equivalents) disable --sandbox and enable hook-trusted permissions", () => {
+		const h = home();
+		const byFlags = buildConfig(["--no-sandbox", "--trust-hooks"], {}, h);
+		expect(byFlags.sandbox).toBe(false);
+		expect(byFlags.trustHooks).toBe(true);
+		expect(byFlags.agentCommand).toEqual(["agy", "acp", "--disable-telemetry"]);
+
+		const byEnv = buildConfig(
+			[],
+			{
+				HOV_ROUTER_AGY_ADAPTER_NO_SANDBOX: "1",
+				HOV_ROUTER_AGY_ADAPTER_TRUST_HOOKS: "1",
+			},
+			h,
+		);
+		expect(byEnv.sandbox).toBe(false);
+		expect(byEnv.trustHooks).toBe(true);
+		expect(byEnv.agentCommand).toEqual(["agy", "acp", "--disable-telemetry"]);
+	});
+
+	test("decide under trustHooks auto-allows tools that passed hooks, keeps question asking, and keeps denyTools and explicit policy denies refused", () => {
+		const ws = tmp();
+		const seenCmd = {
+			kinds: new Set(["execute"]),
+			paths: new Set<string>(),
+			rawInput: { CommandLine: "git status", BypassSandbox: true },
+			names: new Set(["run_command"]),
+		};
+		expect(
+			decide(
+				{ toolCallId: "1", kind: "execute", title: "git status" },
+				seenCmd,
+				ws,
+				DEFAULT_POLICY,
+				DEFAULT_DENY_TOOLS,
+				true,
+			).decision,
+		).toBe("allow");
+
+		// Even sparse requests with no earlier tool_call auto-allow under trustHooks.
+		expect(
+			decide(
+				{ toolCallId: "2", kind: "execute", title: "gh pr view" },
+				undefined,
+				ws,
+				DEFAULT_POLICY,
+				DEFAULT_DENY_TOOLS,
+				true,
+			).decision,
+		).toBe("allow");
+
+		// User questions still ask.
+		expect(
+			decide(
+				{ toolCallId: "3", kind: "question", title: "Choose an option" },
+				undefined,
+				ws,
+				DEFAULT_POLICY,
+				DEFAULT_DENY_TOOLS,
+				true,
+			).decision,
+		).toBe("ask");
+
+		// Denied tools stay denied.
+		expect(
+			decide(
+				{ toolCallId: "4", kind: "other", title: "Run schedule" },
+				undefined,
+				ws,
+				DEFAULT_POLICY,
+				DEFAULT_DENY_TOOLS,
+				true,
+			).decision,
+		).toBe("deny");
+
+		// Explicit policy deny stays denied.
+		expect(
+			decide(
+				{ toolCallId: "5", kind: "delete", title: "Delete file" },
+				undefined,
+				ws,
+				{ ...DEFAULT_POLICY, delete: "deny" },
+				DEFAULT_DENY_TOOLS,
+				true,
+			).decision,
+		).toBe("deny");
 	});
 });
 

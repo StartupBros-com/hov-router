@@ -415,6 +415,7 @@ export class AgentHost {
 			this.workspace,
 			cfg.policy,
 			cfg.denyTools,
+			cfg.trustHooks,
 		);
 		this.log("permission", {
 			toolCallId: req.toolCall.toolCallId,
@@ -428,7 +429,7 @@ export class AgentHost {
 			why,
 		});
 		const title = req.toolCall.title ?? "";
-		if (decision === "allow-in-workspace") {
+		if (decision === "allow" || decision === "allow-in-workspace") {
 			// The permission log line above records it; the tool's own line shows when it finishes.
 			const o = pick(req, "allow_once");
 			return o
