@@ -147,17 +147,17 @@ export function classifyRpcError(e: unknown): Fault | null {
 	try {
 		data = err?.data === undefined ? "" : JSON.stringify(err.data);
 	} catch {}
-	const text = `${message} ${data}`;
-	if (SUSPENDED_RE.test(text))
-		return { kind: "suspended", detail: message, resetMs: null };
+	// The words first: which code agy puts on a quota or capacity error is not known, so it decides only when they say
+	// nothing.
+	const known = classifyText(`${message} ${data}`);
+	if (known) return { ...known, detail: message };
 	const code = typeof err?.code === "number" ? err.code : null;
 	if (code === -32000) return { kind: "auth", detail: message, resetMs: null };
 	if (code === -32002)
 		return { kind: "session-gone", detail: message, resetMs: null };
 	if (code === -32602)
 		return { kind: "rejected", detail: message, resetMs: null };
-	const known = classifyText(text);
-	return known ? { ...known, detail: message } : null;
+	return null;
 }
 
 /** Headers that tell Claude Code not to retry; retry-after (whole seconds) when a hold says how long. */
@@ -184,7 +184,7 @@ export function quotaMessage(
 	const head = `Antigravity's quota is used up${model ? ` for ${model}` : ""} (agy: ${said(notice)})`;
 	if (!hold) return head;
 	const capped = hold.until < hold.resetAt;
-	return `${head}. agy's reset: ${new Date(hold.resetAt).toISOString()}. New ${model} turns are refused here until ${new Date(hold.until).toISOString()}${capped ? ", then one is let through to check" : ""}; removing quota-hold.json from the adapter's state folder lifts the hold sooner.`;
+	return `${head}. agy's reset: ${new Date(hold.resetAt).toISOString()}. New ${model} turns are refused here until ${new Date(hold.until).toISOString()}${capped ? " (a shorter hold than agy's reset, in case a short window was all that ran out)" : ""}; removing quota-hold.json from the adapter's state folder lifts the hold sooner.`;
 }
 
 /** The refusal for every prompt while the suspension latch is set. */

@@ -321,7 +321,15 @@ export class AgentHost {
 			notice: f.detail,
 			since: new Date(now).toISOString(),
 		};
-		this.deps.state.holdQuota(model, hold);
+		try {
+			this.deps.state.holdQuota(model, hold);
+		} catch (e) {
+			this.log("quota-hold-unwritten", {
+				model,
+				error: String(e).slice(0, 200),
+			});
+			return quotaMessage(model, f.detail, null);
+		}
 		this.log("quota-hold", {
 			model,
 			until: new Date(hold.until).toISOString(),
@@ -1018,6 +1026,11 @@ export class AgentHost {
 		applyConfig(s, r, configId, value);
 	}
 
+	/** Whether this conversation's turn is waiting on a permission answer: its next message continues that turn. */
+	awaitingAnswer(key: string): boolean {
+		return Boolean(this.sessions.get(key)?.current?.pending);
+	}
+
 	/** What a compaction summary can say about this conversation without asking Antigravity. */
 	compactionInfo(key: string): { acpId: string; turns: string[] } {
 		const sess = this.sessions.get(key);
@@ -1148,6 +1161,13 @@ export class AgentHost {
 				"invalid_request_error",
 				"the previous Antigravity turn did not stop after cancellation and its process did not exit; not starting another",
 			);
+		// A new prompt for a suspended account or a model on hold stops here, before agy starts or opens a session. A
+		// permission answer returned above: it continues a turn agy already has.
+		const held = refusalFor(state, model);
+		if (held) {
+			this.log("refused-held", { sessionKey: key.slice(0, 8), model });
+			throw held;
+		}
 		// Busy from the open until the task is claimed below (no await in between); a failed open wakes the queue.
 		this.opening += 1;
 		try {
@@ -1157,7 +1177,7 @@ export class AgentHost {
 			this.deps.onChange();
 			throw e;
 		}
-		// A turn that waited for its session can find the account suspended or the model on hold by now.
+		// The session open can wait on another turn; that turn may have hit the quota meanwhile.
 		const refused = refusalFor(state, model);
 		if (refused) {
 			this.opening -= 1;

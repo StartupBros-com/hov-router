@@ -44,6 +44,8 @@ export class AdapterState {
 	private readonly dir: string;
 	private readonly banFile: string;
 	private readonly holdFile: string;
+	// Set only when writing BANNED failed (disk full, permissions): the latch then holds in memory until a restart.
+	private banUnwritten: string | null = null;
 	private readonly sessionsFile: string;
 	private readonly journalFile: string;
 	private readonly logFile: string;
@@ -106,11 +108,20 @@ export class AdapterState {
 	}
 
 	get banned(): boolean {
-		return existsSync(this.banFile);
+		return this.banUnwritten !== null || existsSync(this.banFile);
 	}
 
+	/** Never throws: a latch that fails to reach the disk still refuses every prompt until the adapter restarts. */
 	latchBan(why: string) {
-		writeFileSync(this.banFile, `${new Date().toISOString()} ${why}\n`);
+		try {
+			writeFileSync(this.banFile, `${new Date().toISOString()} ${why}\n`);
+		} catch (e) {
+			this.banUnwritten = why;
+			this.log("ban-latch-unwritten", {
+				path: this.banFile,
+				error: String(e).slice(0, 200),
+			});
+		}
 	}
 
 	get banFilePath(): string {

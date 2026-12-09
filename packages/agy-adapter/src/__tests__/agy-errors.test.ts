@@ -169,6 +169,19 @@ describe("classifyRpcError", () => {
 		).toBe("quota");
 	});
 
+	test("the words decide before the code: a quota or capacity error under any code keeps its class", () => {
+		const q = classifyRpcError(
+			rpc(-32000, "Individual quota reached. Resets in 2h0m0s."),
+		);
+		expect(q?.kind).toBe("quota");
+		expect(q?.resetMs).toBe(7_200_000);
+		expect(
+			classifyRpcError(
+				rpc(-32602, "No capacity available for model gemini-4-neon"),
+			)?.kind,
+		).toBe("capacity");
+	});
+
 	test("anything else is unclassified", () => {
 		expect(classifyRpcError(rpc(-32603, "trajectory not found"))).toBe(null);
 		expect(classifyRpcError(new Error("connection closed"))).toBe(null);

@@ -227,16 +227,13 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			});
 			return localTextResponse(model, summary, stream);
 		}
-		// A quota hold on this model refuses the turn here; the recap and compaction answers above need no agy.
-		const held = refusalFor(state, model);
-		if (held) {
-			state.log("refused-held", { sessionKey: key.slice(0, 8), model });
-			return errorResponse(held);
-		}
 		// Refuse before anything reaches Antigravity. Claude Code answers an in-stream error by sending the same
 		// turn again without streaming and shows that reply's error (2.1.339, measured 2026-12-08), so a turn that
 		// already ended in an error gets its own message back here; it is never dispatched again.
 		if (!stream) {
+			// A quota hold answers first, so the resend of the turn that hit the quota carries the hold's retry-after.
+			const held = refusalFor(state, model);
+			if (held) return errorResponse(held);
 			const ended = pool
 				.peek(workspace)
 				?.segment(key, fp)
@@ -278,21 +275,20 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					`this turn was already dispatched to Antigravity (last state ${state.priorRuns.get(fp)}); not re-sending`,
 				);
 
+			// A quota hold refuses a new prompt before it waits for a process; the host checks again once it has one.
+			// A reattach (above) or a permission answer continues a turn agy already has, so neither is refused.
+			if (!live?.awaitingAnswer(key)) {
+				const held = refusalFor(state, model);
+				if (held) {
+					state.log("refused-held", { sessionKey: key.slice(0, 8), model });
+					return errorResponse(held);
+				}
+			}
 			// Bind on the first accepted turn; later turns must name the same folder.
 			if (!state.binding(key))
 				state.setBinding(key, { workspace, acpId: null });
 			const host = await pool.acquire(workspace);
 			try {
-				// A turn that queued for a process can find the account suspended or the model on hold by now.
-				const late = refusalFor(state, model);
-				if (late) {
-					state.log("refused-held", {
-						sessionKey: key.slice(0, 8),
-						model,
-						after: "queue",
-					});
-					return errorResponse(late);
-				}
 				return await host.turn({
 					key,
 					model,

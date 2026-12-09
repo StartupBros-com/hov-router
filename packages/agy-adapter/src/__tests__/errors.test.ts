@@ -1,5 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
 	adapterLog,
@@ -119,30 +125,24 @@ describe("quota with a reset", () => {
 		expect(later.status).toBe(200);
 		expect(promptsWith(short.env, "later")).toBe(1);
 
-		const capped = setup("quota-cap", { quotaHoldMaxMs: 1500 });
-		await post(
+		const capped = setup("quota-cap", { quotaHoldMaxMs: 1000 });
+		const c = await post(
 			capped.env,
 			capped.id,
 			mainBody(capped.ws, [user("QUOTARESET")]),
 		);
-		const held = await post(
-			capped.env,
-			capped.id,
-			mainBody(capped.ws, [user("QUOTARESET"), assistant("x"), user("held")]),
-		);
-		expect(held.status).toBe(409);
-		expect(held.error?.message).toContain("130h31m17s");
-		await sleep(1600);
+		expect(c.error?.message).toContain("130h31m17s");
+		const hold = JSON.parse(readFileSync(holdFile(capped.env), "utf8"))[
+			"gemini-4-neon"
+		];
+		const since = Date.parse(hold.since);
+		expect(hold.until - since).toBe(1000);
+		expect(hold.resetAt - since).toBe((130 * 3600 + 31 * 60 + 17) * 1000);
+		await sleep(Math.max(0, hold.until - Date.now()) + 100);
 		const probe = await post(
 			capped.env,
 			capped.id,
-			mainBody(capped.ws, [
-				user("QUOTARESET"),
-				assistant("x"),
-				user("held"),
-				assistant("y"),
-				user("probe"),
-			]),
+			mainBody(capped.ws, [user("QUOTARESET"), assistant("x"), user("probe")]),
 		);
 		expect(probe.status).toBe(200);
 		expect(promptsWith(capped.env, "probe")).toBe(1);
@@ -160,6 +160,39 @@ describe("quota with a reset", () => {
 		);
 		expect(other.status).toBe(200);
 		expect(promptsWith(env, "on carbon")).toBe(1);
+	});
+
+	test("a permission answer in another conversation on the held model still goes through", async () => {
+		const env = mk({ maxProcesses: 2 });
+		const idA = sid("perm-a");
+		const idB = sid("perm-b");
+		const wsA = makeProject(env, "perm-a", idA);
+		const wsB = makeProject(env, "perm-b", idB);
+		const first = user("RUN npm test");
+		const r1 = await post(env, idA, mainBody(wsA, [first]));
+		expect(r1.text).toContain("permission request #");
+		await post(env, idB, mainBody(wsB, [user("QUOTARESET")]));
+		expect(existsSync(holdFile(env))).toBe(true);
+		const answer = await post(
+			env,
+			idA,
+			mainBody(wsA, [first, assistant(r1.text), user("1")]),
+		);
+		expect(answer.status).toBe(200);
+		expect(answer.text).toContain("answered permission request");
+		const fresh = await post(
+			env,
+			idA,
+			mainBody(wsA, [
+				first,
+				assistant(r1.text),
+				user("1"),
+				assistant(answer.text),
+				user("a new prompt"),
+			]),
+		);
+		expect(fresh.status).toBe(409);
+		expect(promptsWith(env, "a new prompt")).toBe(0);
 	});
 
 	test("the emoji-presentation ⚠️ and the third-party notice are quota too", async () => {
@@ -274,6 +307,27 @@ describe("the suspension latch", () => {
 		);
 		expect(next.status).toBe(403);
 		expect(noRetry(next.headers)).toBe(true);
+		expect(promptsWith(env, "again")).toBe(0);
+	});
+
+	test("a latch that cannot be written still refuses every prompt", async () => {
+		const { env, id, ws } = setup("ban-unwritten");
+		// A dangling link into a missing folder: the file does not exist and writing it fails.
+		symlinkSync(
+			join(env.stateDir, "missing-folder", "BANNED"),
+			join(env.stateDir, "BANNED"),
+		);
+		const r = await post(env, id, mainBody(ws, [user("BANTEST")]));
+		expect(r.error?.type).toBe("permission_error");
+		expect(adapterLog(env).some((e) => e.ev === "ban-latch-unwritten")).toBe(
+			true,
+		);
+		const next = await post(
+			env,
+			id,
+			mainBody(ws, [user("BANTEST"), assistant("x"), user("again")]),
+		);
+		expect(next.status).toBe(403);
 		expect(promptsWith(env, "again")).toBe(0);
 	});
 
