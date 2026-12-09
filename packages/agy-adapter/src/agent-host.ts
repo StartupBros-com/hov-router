@@ -504,9 +504,12 @@ export class AgentHost {
 				return;
 			}
 			case "agent_thought_chunk":
+				// The model is working again, so a notice before this was a retry agy recovered from.
+				task.lastChunk = "";
 				task.thoughtChars += String(u.content?.text ?? "").length;
 				return;
 			case "tool_call": {
+				task.lastChunk = "";
 				rememberTool(task.tools, u);
 				const title = String(u.title ?? u.toolCallId);
 				const status = u.status ?? "pending";
@@ -1279,6 +1282,18 @@ export class AgentHost {
 					// authentication error as "Please run /login".
 					const notice = agyNotice(task.lastChunk);
 					const fault = notice ? classifyNotice(notice) : null;
+					if (!notice) {
+						// agy's format string writes a notice as a chunk of its own. Log a turn the old last-line rule would
+						// have failed, so a live notice that shares a chunk with other text shows up.
+						const tailLine = finalNotice(task.tail);
+						const tailFault = tailLine ? classifyNotice(tailLine) : null;
+						if (tailFault && tailFault.kind !== "suspended")
+							this.log("notice-not-own-chunk", {
+								acpSession,
+								kind: tailFault.kind,
+								line: tailFault.detail.slice(0, 200),
+							});
+					}
 					if (fault && fault.kind !== "suspended") {
 						this.log("agent-error-text", {
 							acpSession,

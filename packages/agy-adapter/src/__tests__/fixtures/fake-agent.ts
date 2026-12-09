@@ -429,6 +429,33 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		return end(s, [
 			"\n⚠ agent executor error: generating and executing: Error 401 UNAUTHENTICATED\n",
 		]);
+	// a retry notice agy recovered from, followed only by tool work or thinking before the turn ends
+	if (text.includes("WARNTHENTOOL") || text.includes("WARNTHENTHINK")) {
+		update(s.id, {
+			sessionUpdate: "agent_message_chunk",
+			content: { type: "text", text: "\n⚠ API error (attempt 1): transient\n" },
+		});
+		if (text.includes("WARNTHENTOOL")) {
+			const id = hex32();
+			update(s.id, {
+				sessionUpdate: "tool_call",
+				toolCallId: id,
+				kind: "read",
+				status: "pending",
+				title: "Read notes.md",
+			});
+			update(s.id, {
+				sessionUpdate: "tool_call_update",
+				toolCallId: id,
+				status: "completed",
+			});
+		} else
+			update(s.id, {
+				sessionUpdate: "agent_thought_chunk",
+				content: { type: "text", text: "Nothing more to say." },
+			});
+		return "end_turn";
+	}
 	if (text.includes("WARNTHENTEXT"))
 		return end(s, [
 			"\n⚠ API error (attempt 1): transient\n",

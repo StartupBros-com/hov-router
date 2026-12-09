@@ -256,6 +256,15 @@ describe("failures with no hold", () => {
 		expect(existsSync(holdFile(env))).toBe(false);
 	});
 
+	test("a retry notice followed only by tool work or thinking does not fail the turn", async () => {
+		for (const word of ["WARNTHENTOOL", "WARNTHENTHINK"]) {
+			const { env, id, ws } = setup(word.toLowerCase());
+			const r = await post(env, id, mainBody(ws, [user(word)]));
+			expect(r.status).toBe(200);
+			expect(r.error).toBeNull();
+		}
+	});
+
 	test("no capacity fails the turn and holds nothing", async () => {
 		const { env, id, ws } = setup("capacity");
 		const r = await post(env, id, mainBody(ws, [user("CAPACITY")]));

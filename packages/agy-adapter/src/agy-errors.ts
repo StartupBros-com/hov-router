@@ -7,7 +7,8 @@
 // How each answer reaches the screen was measured on 2026-12-08 with Claude Code 2.1.340 behind HoV Router's guard and
 // an exclusive route profile (a scratch Router and a fake upstream):
 // - 409 with `x-should-retry: false` is shown once, as "API Error: 409 <message>", and the Router passes it through
-//   without benching the account. `retry-after` rides along for a quota hold.
+//   without benching the account. A hold's refusal also carries `retry-after`; whether the Router passes it on was not
+//   checked, and `x-should-retry: false` alone stops the retries.
 // - 403 with it is shown once, as "Failed to authenticate. API Error: 403 <message>".
 // - 429 becomes the Router's own 503 without `retry-after`, which Claude Code retries for about 3 minutes; a 402 with
 //   `retry-after` benched the account for that long and ended the same way; 400 and 422 run Claude Code's 6-request
@@ -173,15 +174,9 @@ export function classifyRpcError(e: unknown): Fault | null {
 	// TOS_VIOLATION is a reason code: matched only as one, since the data may echo request text that names it.
 	if (reasons(err?.data).includes("TOS_VIOLATION"))
 		return { kind: "suspended", detail: message, resetMs: null };
-	let data = "";
-	try {
-		data = err?.data === undefined ? "" : JSON.stringify(err.data);
-	} catch {}
-	// The words first: which code agy puts on a quota or capacity error is not known, so it decides only when they say
-	// nothing.
-	const known = classifyText(
-		`${message} ${data.replace(/\bTOS_VIOLATION\b/g, "")}`,
-	);
+	// The words come from the message only: the data may echo the request. Which code agy puts on a quota or capacity
+	// error is not known, so the code decides only when the words say nothing.
+	const known = classifyText(message);
 	if (known) return { ...known, detail: message };
 	const code = typeof err?.code === "number" ? err.code : null;
 	if (code === -32000) return { kind: "auth", detail: message, resetMs: null };

@@ -230,6 +230,19 @@ describe("classifyRpcError", () => {
 		).toBe("suspended");
 	});
 
+	test("words in error data never classify: the data may echo the request", () => {
+		expect(
+			classifyRpcError(rpc(-32602, "invalid params", { prompt: TOS }))?.kind,
+		).toBe("rejected");
+		expect(
+			classifyRpcError(
+				rpc(-32602, "invalid params", {
+					prompt: "Individual quota reached. Resets in 2h0m0s.",
+				}),
+			)?.kind,
+		).toBe("rejected");
+	});
+
 	test("anything else is unclassified", () => {
 		expect(classifyRpcError(rpc(-32603, "trajectory not found"))).toBe(null);
 		expect(classifyRpcError(new Error("connection closed"))).toBe(null);
