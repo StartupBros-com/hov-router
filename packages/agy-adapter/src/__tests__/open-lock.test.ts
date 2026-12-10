@@ -177,6 +177,7 @@ describe("one agy start or session open at a time", () => {
 		expect(await waitFor(() => initsReceived(env).length === 1)).toBe(true);
 		const rb = await post(env, b, mainBody(ws, [user("second")]));
 		expect(rb.status).toBe(529);
+		expect(rb.headers["x-should-retry"]).toBe("false");
 		expect(rb.error?.message).toContain("opening");
 		expect((await pa).status).toBe(503);
 	});

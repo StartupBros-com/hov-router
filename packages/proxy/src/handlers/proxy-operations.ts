@@ -7114,9 +7114,14 @@ export async function proxyWithAccount(
 		// In-place retry for reset-less 529 (overloaded_error) — bounded attempts with
 		// full-jitter exponential backoff before applying account cooldown. This prevents
 		// all accounts cooling simultaneously under concurrency spikes. Skipped for
-		// synthetic (cache-keepalive) requests to avoid loop amplification.
+		// synthetic (cache-keepalive) requests to avoid loop amplification, and skipped
+		// when upstream explicitly instructs `x-should-retry: false` (e.g. a local
+		// adapter whose queue wait already elapsed).
+		const upstreamRefusedRetry = (res: Response): boolean =>
+			res.headers.get("x-should-retry")?.trim().toLowerCase() === "false";
 		if (
 			response.status === 529 &&
+			!upstreamRefusedRetry(response) &&
 			!irreversibleSearchDispatchCommitted() &&
 			!isSyntheticInternal &&
 			!wasProtectedLifecycleForLatestResponse()
@@ -7314,6 +7319,9 @@ export async function proxyWithAccount(
 						// out after a single retry and silently capped the budget
 						// at 1. Status is known to be 529 here (checked below);
 						// only a reset hint stops the loop.
+						if (upstreamRefusedRetry(retryResponse)) {
+							break;
+						}
 						const retryRlInfo = attemptPlan.parseRateLimit(retryResponse);
 						if (retryRlInfo.resetTime) {
 							// Got a reset hint on retry — stop; let processProxyResponse apply cooldown

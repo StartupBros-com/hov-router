@@ -1036,6 +1036,7 @@ export class AgentHost {
 				529,
 				"overloaded_error",
 				`another Antigravity session was still opening after ${Math.round(wait / 1000)} s; try again later`,
+				{ headers: noRetryHeaders() },
 			);
 		try {
 			return await this.prepareSession(key, model, effort);
