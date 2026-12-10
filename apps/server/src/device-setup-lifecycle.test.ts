@@ -14,6 +14,16 @@ mock.module("@hov-router/database", () => ({
 }));
 
 class MockHttpApiService {}
+class MockIncidentService {
+	setProbes() {}
+	watchPricingCatalog() {}
+	start() {}
+	stop() {}
+	notifyUsageSnapshot() {}
+	async handleMemberNoticeDeliveryFailed() {}
+	async handleMemberNoticeDelivered() {}
+	async evaluateClosedWindowPricing() {}
+}
 // startServer() calls this on the ledger it constructs; keep the stand-in
 // complete so booting startServer against this mock cannot throw.
 class MockUsageWindowLedger {
@@ -35,13 +45,14 @@ const restorePendingRotations = mock(async () => 0);
 
 mock.module("@hov-router/http-api", () => ({
 	ExternalCodexScanner,
-	AlertService: MockHttpApiService,
+	IncidentService: MockIncidentService,
 	APIRouter: MockHttpApiService,
 	AuthService: MockHttpApiService,
 	CodexResetCreditObserver: MockCodexResetCreditObserver,
 	UsageWindowLedger: MockUsageWindowLedger,
 	apiNotFoundResponse: () => new Response(null, { status: 404 }),
 	classifyAuthPath: () => null,
+	collectRoutingReviewItems: async () => [],
 	createCodexPollFollowUp: () => ({ observeSnapshot: async () => {} }),
 	createForwardedHostReader: () => () => null,
 	createTailscaleDashboardVerifier: () => () => null,

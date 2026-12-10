@@ -29,7 +29,7 @@ describe("page meta", () => {
 			"/": `Monitor your ${PRODUCT_NAME} performance and usage`,
 			"/analytics": "Usage patterns and trends over time",
 			"/alerts":
-				"Alerts on usage windows, cache health, account auth and routing",
+				"Actionable incidents, maintenance advisories and alert routing rules",
 			"/requests": "View detailed request and response data",
 			"/accounts": "Provider accounts, usage limits and routing settings",
 			"/usage-history":

@@ -25,7 +25,7 @@ export const PAGE_META = {
 		path: "/alerts",
 		title: "Alerts",
 		description:
-			"Alerts on usage windows, cache health, account auth and routing",
+			"Actionable incidents, maintenance advisories and alert routing rules",
 	},
 	requests: {
 		path: "/requests",

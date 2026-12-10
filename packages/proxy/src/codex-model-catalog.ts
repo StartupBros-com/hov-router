@@ -231,9 +231,9 @@ const lastRefreshFailedAt = new Map<string, number>();
 
 /**
  * A fail-closed catalog-role route is reported at most once per this window
- * per (profile, account, reason). The AlertService dedupes by cooldown bucket
+ * per (profile, account, reason). IncidentService dedupes by fingerprint
  * anyway; this only keeps a client retry loop against a failing profile from
- * turning every local 503 into an alert-table write.
+ * turning every local 503 into an incident-table write.
  */
 const CATALOG_ROLE_ROUTE_REPORT_INTERVAL_MS = 60_000;
 const lastCatalogRoleRouteReportAt = new Map<string, number>();
@@ -856,7 +856,7 @@ export const CODEX_CATALOG_STALE_ALERT_MS = 4 * CATALOG_REFRESH_INTERVAL_MS;
  * failed. An account that never had a catalog of its own (some accounts only
  * ever answer 401 here) is not reported: there is no last-good catalog to go
  * stale, and borrowed listings are advisory. The refresh heartbeat calls this
- * once per refresh cycle; AlertService buckets the resulting alerts.
+ * once per refresh cycle; IncidentService deduplicates by fingerprint.
  */
 export function evaluateCodexCatalogStaleness(
 	accounts: readonly Account[],

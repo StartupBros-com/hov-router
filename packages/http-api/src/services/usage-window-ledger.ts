@@ -7,7 +7,14 @@ import {
 import type { DatabaseOperations, UsageWindow } from "@hov-router/database";
 import { Logger } from "@hov-router/logger";
 import type { CanonicalUsageWindow } from "@hov-router/types";
-import type { AlertService } from "./alerts";
+export interface ClosedWindowPricingAlertSink {
+	evaluateClosedWindowPricing(
+		window: UsageWindow,
+		accountName: string,
+		nowMs?: number,
+	): Promise<void>;
+}
+
 import { valueWindowAggregates } from "./usage-window-valuation";
 
 const log = new Logger("UsageWindowLedger");
@@ -128,19 +135,20 @@ const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
  * a different window (a rollover or an early/bonus reset) — see
  * `observeSnapshot` for the exact clustering/grant-type rules.
  *
- * Instantiated once alongside `AlertService` and driven from the same usage
- * poll callbacks in apps/server/src/server.ts, right after
- * `evaluateUsageSnapshot`. Every public entry point mirrors AlertService's
- * resilience contract: a single window's failure is logged and swallowed,
- * never allowed to break the poll loop or take down sibling accounts/windows.
+ * Instantiated once alongside `IncidentService` and driven from the same usage
+ * poll callbacks in apps/server/src/server.ts. Every public entry point shares
+ * the same resilience contract: a single window's failure is logged and
+ * swallowed, never allowed to break the poll loop or take down sibling
+ * accounts/windows.
  *
- * `alertService` is optional (mirrors this class's own tests, which
- * construct it without one) and drives the `usage_window_value_drop` alert
- * (issue #252, task P1.6): closeAndValue calls back into
- * `alertService.evaluateClosedWindow` right after a successful close (or,
- * during a re-valuation pass, once that pass ends), with the same
+ * `alertService` is optional (mirrors this class's own tests, which construct
+ * it without one) and drives the `catalog.unpriced_window` advisory rule
+ * (#774, #1202): closeAndValue calls back into
+ * `alertService.evaluateClosedWindowPricing` right after a successful close
+ * (or, during a re-valuation pass, once that pass ends), with the same
  * swallow-and-log isolation as every other window-level failure in this
- * class — an alert failure must never surface as a closeAndValue failure.
+ * class — an incident evaluation failure must never surface as a
+ * closeAndValue failure.
  */
 export class UsageWindowLedger {
 	/** Settles (never rejects) when the latest re-valuation pass ends; a
@@ -150,7 +158,7 @@ export class UsageWindowLedger {
 
 	constructor(
 		private readonly dbOps: DatabaseOperations,
-		private readonly alertService?: AlertService,
+		private readonly alertService?: ClosedWindowPricingAlertSink,
 	) {}
 
 	/** Rebuild affected closed windows only while request history covers their start
@@ -259,8 +267,7 @@ export class UsageWindowLedger {
 	 * skipped outright (no ledger row, no error). Each remaining window is
 	 * handled inside its own try/catch so one bad window (or one account,
 	 * since this is called once per account per poll) can never cancel the
-	 * rest of the poll loop — matches `AlertService.evaluateUsageSnapshot`'s
-	 * per-window resilience.
+	 * rest of the poll loop.
 	 */
 	async observeSnapshot(
 		accountId: string,
@@ -273,8 +280,7 @@ export class UsageWindowLedger {
 			// `normalizeProviderUsageWindows` preserves inactive limits[] rows
 			// rather than dropping them, leaving the filter to consumers. An
 			// inactive row describes no currently consumable capacity, so its
-			// resets_at must never close the live window or open a new cluster
-			// — same guard, same reason as `AlertService.evaluateUsageSnapshot`.
+			// resets_at must never close the live window or open a new cluster.
 			if (!window.active) continue;
 			if (window.resetsAtMs == null) continue;
 			// A freshly reset account that hasn't been used yet reports a SLIDING
@@ -417,9 +423,8 @@ export class UsageWindowLedger {
 	 * breakdowns (no request-table scan), at each window's own started_at era.
 	 * This is what makes a VALUE_PRICING_VERSION bump take effect on history.
 	 *
-	 * Deliberately silent: never notifies AlertService (a re-price is not a
-	 * newly closed window, and would skew usage_window_value_drop's sibling
-	 * median), never touches open windows, and writes through a guard on the
+	 * Deliberately silent: never notifies IncidentService (a re-price is not a
+	 * newly closed window), never touches open windows, and writes through a guard on the
 	 * version it read, so a concurrent writer wins. A window whose row cannot
 	 * be read, whose recomputed totals disagree with its stored columns, whose
 	 * breakdown is malformed, or whose write throws is skipped untouched and
@@ -592,7 +597,7 @@ export class UsageWindowLedger {
 				await this.notifyClosedWindow(closedWindow, expectedCreatedAt);
 			} catch (error) {
 				log.warn(
-					`usage_window_value_drop evaluation failed for account ${window.accountId} window ${window.id}: ${error}`,
+					`closed-window pricing notification failed for account ${window.accountId} window ${window.id}: ${error}`,
 				);
 			}
 		}
@@ -603,7 +608,7 @@ export class UsageWindowLedger {
 	 * Fills limit points and counter resets for closed windows that have none
 	 * and whose readings are still fully retained (the startup counterpart of
 	 * the close-time measurement). Silent like `revalueStaleClosedWindows`: one
-	 * bad window never stops the pass and nothing goes to AlertService. A
+	 * bad window never stops the pass and nothing goes to IncidentService. A
 	 * window with no readings stays NULL. Idempotent: `recordLimitCycles`
 	 * never overwrites a recorded value.
 	 */
@@ -681,16 +686,12 @@ export class UsageWindowLedger {
 	}
 
 	/**
-	 * Resolves the account's CURRENT name (not a closure-captured one — the
-	 * same "resolve at dispatch" rule server.ts's alert-evaluation callback
-	 * already follows for usage_window_threshold/usage_window_exhaustion_
-	 * projected) and hands the closed window to AlertService for the
-	 * unpriced-window (#774) and usage_window_value_drop evaluations. Each is
-	 * isolated, so one failing never skips the other.
+	 * Resolves the account's current name and hands the closed window to the
+	 * incident service for unpriced-window advisory detection (#774, #1202).
 	 */
 	private async notifyClosedWindow(
 		closedWindow: UsageWindow,
-		expectedCreatedAt?: number,
+		_expectedCreatedAt?: number,
 	): Promise<void> {
 		if (!this.alertService) return;
 		await this.revaluationSettled;
@@ -706,10 +707,5 @@ export class UsageWindowLedger {
 				`unpriced_window evaluation failed for account ${closedWindow.accountId} window ${closedWindow.id}: ${error}`,
 			);
 		}
-		await this.alertService.evaluateClosedWindow(
-			closedWindow,
-			accountName,
-			expectedCreatedAt,
-		);
 	}
 }

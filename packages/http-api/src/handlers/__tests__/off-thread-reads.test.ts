@@ -12,20 +12,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "@hov-router/config";
-import { normalizeProviderUsageWindows } from "@hov-router/core";
 import { DatabaseOperations } from "@hov-router/database";
 import { usageCache } from "@hov-router/providers";
 import type { AccountResponse } from "@hov-router/types";
 import { OffThreadReader } from "../../../../database/src/off-thread-reader";
-import {
-	CACHE_TEST_TIME,
-	cacheTestState,
-	seedCacheAccount,
-} from "../../../../database/src/repositories/__tests__/cache-health-contract";
-import { CacheHealthRepository } from "../../../../database/src/repositories/cache-health.repository";
 import { ExternalUsageRepository } from "../../../../database/src/repositories/external-usage.repository";
 import { createCacheParityConfigStub } from "../../__tests__/support/cache-parity-config-stub";
-import { AlertService } from "../../services/alerts";
+import { IncidentService } from "../../services/incidents";
 import type { APIContext } from "../../types";
 import { createAccountsListHandler } from "../accounts";
 import { createAnalyticsHandler } from "../analytics";
@@ -46,16 +39,10 @@ function alertConfig(): Config {
 		getAlertDailySpendUsd: () => 0,
 		getAlertTokensPerHour: () => 0,
 		getAlertRequestTokens: () => 0,
-		getAlertUsageWindowThresholdPercent: () => 90,
-		getAlertCacheHealthEnabled: () => false,
-		getAlertCacheHealthThresholdPercent: () => 80,
-		getAlertCacheHealthDurationMinutes: () => 15,
-		getAlertCacheHealthMinRequests: () => 5,
-		getAlertCacheHealthMinInputTokens: () => 10000,
-		getAlertCacheHealthReminderMinutes: () => 60,
+		getAlertRuleOverrides: () => ({}),
+		setAlertRuleOverrides: () => {},
 		getMemberNoticeWebhookUrl: () => "",
 		getMemberNoticeSigningSecret: () => "",
-		getAlertCooldownMinutes: () => 60,
 		getAlertWebhookUrl: () => "",
 		get: (key: string, fallback?: unknown) =>
 			store.has(key) ? store.get(key) : fallback,
@@ -507,71 +494,29 @@ describe("heavy read result equivalence", () => {
 			for (const id of ids) usageCache.delete(id);
 		}
 	});
-	it("preserves the alerts exhaustion projection after a synchronously committed snapshot", async () => {
+	it("runs the incident list and external scanner source reads on the reader", async () => {
 		const adapter = db.getAdapter();
-		const resetsAt = NOW + 60 * 60_000;
-		for (let i = 0; i < 7; i++)
-			await adapter.run(
-				"INSERT INTO usage_snapshots (account_id,timestamp,window_key,utilization,resets_at) VALUES ('a1',?,'five_hour',?,?)",
-				[NOW - (60 - i * 10) * 60_000, 50 + i * 5, resetsAt],
-			);
-		const config = alertConfig();
-		const windows = normalizeProviderUsageWindows(
-			{
-				five_hour: {
-					utilization: 80,
-					resets_at: new Date(resetsAt).toISOString(),
-				},
-			},
-			"anthropic",
-		);
-		async function evaluate() {
-			const service = new AlertService(adapter, config);
-			try {
-				const write = db.recordUsageSnapshot("a1", windows, NOW);
-				await service.evaluateUsageSnapshot("a1", "Account 1", windows, NOW);
-				await write;
-				return await service.listAlerts();
-			} finally {
-				service.stop();
-			}
-		}
-		const main = await evaluate();
-		expect(
-			main.filter(
-				(alert) => alert.type === "usage_window_exhaustion_projected",
-			),
-		).toHaveLength(1);
-		await adapter.run("DELETE FROM alerts");
-		adapter.setOffThreadReader(reader);
-		const readerAll = spyOn(reader, "all");
-		expect(JSON.stringify(await evaluate())).toBe(JSON.stringify(main));
-		// The projection's snapshot read, then the alert history read.
-		expect(
-			readerAll.mock.calls.map(([sql]) =>
-				/FROM usage_snapshots/.test(String(sql))
-					? "snapshots"
-					: /FROM alerts ORDER BY timestamp DESC/.test(String(sql))
-						? "history"
-						: String(sql),
-			),
-		).toEqual(["snapshots", "history"]);
-	});
-	it("runs the alert history, scanner source and cache-health bucket reads on the reader", async () => {
-		const adapter = db.getAdapter();
-		// Fixture requests carry no account generation; fence them to the
-		// accounts' generation so the bucket aggregate has rows to compare.
-		await adapter.run("UPDATE requests SET account_generation = 0");
 		for (let i = 0; i < 3; i++)
 			await adapter.run(
-				"INSERT INTO alerts (id,timestamp,type,severity,title,message,value,threshold,account,acknowledged) VALUES (?,?,'daily_spend','warning',?,?,?,10,'Account 1',?)",
+				`INSERT INTO incidents (
+					id, fingerprint, rule_id, category, tier, severity, status,
+					title, summary, action_label, action_href,
+					account_id, account_name, provider,
+					evidence_json, occurrences, flap_count,
+					first_seen_at, opened_at, last_seen_at, resolved_at
+				) VALUES (?, ?, 'account.reauth_required', 'auth', 'page', 'warning', ?, ?, ?, 'Re-authenticate', '/accounts', ?, ?, 'anthropic', '{}', 1, 0, ?, ?, ?, ?)`,
 				[
-					`alert-${i}`,
+					`inc-${i}`,
+					`account.reauth_required:a${i + 1}`,
+					i === 2 ? "resolved" : "open",
+					`Incident ${i}`,
+					`summary ${i}`,
+					`a${i + 1}`,
+					`Account ${i + 1}`,
 					NOW - i * 60_000,
-					`Alert ${i}`,
-					`message ${i}`,
-					i,
-					i % 2,
+					NOW - i * 60_000,
+					NOW - i * 30_000,
+					i === 2 ? NOW - 10_000 : null,
 				],
 			);
 		const external = new ExternalUsageRepository(adapter);
@@ -585,34 +530,40 @@ describe("heavy read result equivalence", () => {
 				sessionTimestamp: "2027-01-15T08:00:00Z",
 				lastScannedAt: NOW,
 			});
-		const cacheHealth = new CacheHealthRepository(adapter);
-		const service = new AlertService(adapter, alertConfig());
+		const service = new IncidentService(adapter, alertConfig());
 		const readAll = async () => ({
-			alerts: await service.listAlerts(),
+			incidents: await service.list(50),
 			sources: await external.getSources(),
-			buckets: await cacheHealth.fetchBuckets(NOW - 6 * 600_000, NOW),
 		});
 		try {
 			const main = await readAll();
-			expect(main.alerts.map((alert) => alert.id)).toEqual([
-				"alert-0",
-				"alert-1",
-				"alert-2",
-			]);
+			expect(
+				main.incidents.incidents
+					.filter((inc) => inc.status === "open")
+					.map((inc) => inc.id),
+			).toEqual(["inc-0", "inc-1"]);
+			expect(
+				main.incidents.incidents
+					.filter((inc) => inc.status === "resolved")
+					.map((inc) => inc.id),
+			).toEqual(["inc-2"]);
+			expect(main.incidents.counts).toEqual({
+				attention: 2,
+				active: 2,
+				advisories: 0,
+				resolved: 1,
+			});
 			expect(main.sources).toHaveLength(2);
-			expect(main.buckets.length).toBeGreaterThan(0);
 			adapter.setOffThreadReader(reader);
 			const mainQuery = spyOn(adapter, "queryMain");
 			const readerAll = spyOn(reader, "all");
 			expect(JSON.stringify(await readAll())).toBe(JSON.stringify(main));
-			for (const moved of [
-				/FROM alerts ORDER BY timestamp DESC/,
-				/FROM external_usage_sources/,
-				/WITH source AS/,
-			]) {
+			for (const moved of [/FROM incidents/, /FROM external_usage_sources/]) {
 				const matches = ([sql]: unknown[]) => moved.test(String(sql));
 				expect(mainQuery.mock.calls.filter(matches)).toEqual([]);
-				expect(readerAll.mock.calls.filter(matches)).toHaveLength(1);
+				expect(
+					readerAll.mock.calls.filter(matches).length,
+				).toBeGreaterThanOrEqual(1);
 			}
 		} finally {
 			service.stop();
@@ -650,43 +601,6 @@ describe("heavy read result equivalence", () => {
 			expect(mainQuery.mock.calls.filter(matches)).toEqual([]);
 			expect(readerAll.mock.calls.filter(matches)).toHaveLength(1);
 		}
-	});
-	it("loads and prunes cache-health state on the bulk reader, never the interactive one", async () => {
-		const adapter = db.getAdapter();
-		await seedCacheAccount(adapter);
-		const repo = new CacheHealthRepository(adapter);
-		const unclassified = cacheTestState();
-		unclassified.scope.provider = "openai-compatible";
-		unclassified.enrolled = false;
-		unclassified.reuse = {
-			sequence: 0,
-			incident: null,
-			bad: null,
-			recovery: null,
-		};
-		expect(await repo.commit(0, cacheTestState(), [])).toBe(true);
-		expect(await repo.commit(0, unclassified, [])).toBe(true);
-		const stateReads = ([sql]: unknown[]) =>
-			/^\s*SELECT[\s\S]*FROM cache_health_state/.test(String(sql));
-		// The alert scanner's state reads share the bulk lane with its bucket
-		// aggregate; an interactive-only reader takes none of them.
-		adapter.setOffThreadReader(reader, "interactive");
-		const mainQuery = spyOn(adapter, "queryMain");
-		const readerAll = spyOn(reader, "all");
-		expect(await repo.loadStates(CACHE_TEST_TIME)).toHaveLength(2);
-		expect(readerAll.mock.calls.filter(stateReads)).toEqual([]);
-		expect(mainQuery.mock.calls.filter(stateReads)).toHaveLength(2);
-		adapter.setOffThreadReader(undefined, "interactive");
-		adapter.setOffThreadReader(reader);
-		mainQuery.mockClear();
-		readerAll.mockClear();
-		// Two days on, the prune's select and the load both run on the reader and
-		// see the prune's own committed delete: only the enrolled state is left.
-		expect(await repo.loadStates(CACHE_TEST_TIME + 2 * DAY)).toEqual([
-			cacheTestState(),
-		]);
-		expect(mainQuery.mock.calls.filter(stateReads)).toEqual([]);
-		expect(readerAll.mock.calls.filter(stateReads)).toHaveLength(2);
 	});
 	it("wires file-backed databases by default and honors every opt-out spelling", async () => {
 		const wired = new DatabaseOperations(join(dir, "test.db"));

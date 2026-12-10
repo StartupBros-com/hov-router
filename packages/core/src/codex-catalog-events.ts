@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 
 /**
  * Codex catalog, pin and client-identity conditions observed by the proxy and
- * turned into alerts by AlertService (packages/http-api/src/services/alerts.ts).
+ * turned into incidents by IncidentService (packages/http-api/src/services/incidents/).
  *
  * The bus lives in core for the same reason as auth-failure-events.ts: the
  * proxy must emit without importing http-api, which already depends on the

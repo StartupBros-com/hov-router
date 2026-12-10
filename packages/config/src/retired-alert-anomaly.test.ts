@@ -57,11 +57,11 @@ describe("retired anomaly alert settings", () => {
 			alert_anomaly_enabled: false,
 			alert_anomaly_loop_min_requests: 25,
 		});
-		new Config(path).setAlertCooldownMinutes(45);
+		new Config(path).setAlertDailySpendUsd(45);
 		const saved = JSON.parse(readFileSync(path, "utf8"));
 		expect(saved.alert_anomaly_enabled).toBe(false);
 		expect(saved.alert_anomaly_loop_min_requests).toBe(25);
-		expect(saved.alert_cooldown_minutes).toBe(45);
+		expect(saved.alert_daily_spend_usd).toBe(45);
 	});
 
 	it("ignores enabled and malformed leftovers without validating them", () => {
