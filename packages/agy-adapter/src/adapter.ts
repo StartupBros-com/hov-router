@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { getVersionSync } from "@hov-router/core";
 import { makeTrace } from "./acp-process";
 import { fingerprint } from "./agent-host";
 import {
@@ -426,6 +427,23 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			if (got.length !== KEY.length || !timingSafeEqual(got, KEY)) {
 				state.log("auth-refused", { path: url.pathname });
 				return jsonError(401, "authentication_error", "invalid key");
+			}
+			if (
+				req.method === "GET" &&
+				(url.pathname === "/health" || url.pathname === "/status")
+			) {
+				const snap = pool.statusSnapshot();
+				return Response.json({
+					ok: !state.banned,
+					version: getVersionSync(),
+					banned: state.banned,
+					activeTurns: snap.activeTurns,
+					liveProcesses: snap.liveProcesses,
+					maxProcesses: cfg.maxProcesses,
+					queueLength: pool.queueLength,
+					workspaces: snap.workspaces,
+					quotaHolds: state.activeQuotaHolds(),
+				});
 			}
 			if (
 				req.method === "POST" &&

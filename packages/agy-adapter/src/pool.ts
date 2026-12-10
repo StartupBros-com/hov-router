@@ -41,6 +41,43 @@ export class HostPool {
 		return this.queued;
 	}
 
+	/** Structured snapshot of live processes, active turns, and workspaces for /health and /status. */
+	statusSnapshot(): {
+		activeTurns: number;
+		liveProcesses: number;
+		workspaces: Array<{
+			workspace: string;
+			live: boolean;
+			busy: boolean;
+			activeTurns: number;
+			sessions: number;
+		}>;
+	} {
+		let activeTurns = 0;
+		let liveProcesses = 0;
+		const workspaces: Array<{
+			workspace: string;
+			live: boolean;
+			busy: boolean;
+			activeTurns: number;
+			sessions: number;
+		}> = [];
+		for (const h of this.hosts.values()) {
+			if (!h.live) continue;
+			liveProcesses += 1;
+			const turns = h.activeTurnCount;
+			activeTurns += turns;
+			workspaces.push({
+				workspace: h.workspace,
+				live: h.live,
+				busy: h.busy,
+				activeTurns: turns,
+				sessions: h.sessions.size,
+			});
+		}
+		return { activeTurns, liveProcesses, workspaces };
+	}
+
 	private hostFor(workspace: string): AgentHost {
 		let h = this.hosts.get(workspace);
 		if (!h) {
@@ -105,12 +142,13 @@ export class HostPool {
 						{ headers: noRetryHeaders() },
 					);
 				await new Promise<void>((resolve) => {
-					const t = setTimeout(done, left);
 					const w = () => done();
-					function done() {
+					const done = () => {
 						clearTimeout(t);
+						this.waiters.delete(w);
 						resolve();
-					}
+					};
+					const t = setTimeout(done, left);
 					this.waiters.add(w);
 				});
 			}

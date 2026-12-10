@@ -820,8 +820,8 @@ describe("compaction and resume", () => {
 		expect(fakeLog(env).filter((e) => e.ev === "session-new")).toHaveLength(1);
 	});
 
-	test("a session the agent no longer has fails closed instead of silently starting without the context", async () => {
-		const { env, id, ws } = setup("lost");
+	test("a session the agent no longer has fails closed when --no-recover-lost-session is set", async () => {
+		const { env, id, ws } = setup("lost", { recoverLostSession: false });
 		const r1 = await post(env, id, mainBody(ws, [user("start")]));
 		await env.adapter?.stop();
 		rmSync(join(env.fakeState, "fake-sessions.json"));

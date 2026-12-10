@@ -28,7 +28,8 @@ export type HandoffReason =
 	| "mid-chat"
 	| "return-gap"
 	| "remote-compaction"
-	| "manual-compaction";
+	| "manual-compaction"
+	| "session-recovery";
 
 export interface HandoffDigest {
 	markdown: string;
@@ -240,7 +241,9 @@ export function buildHandoffDigest(
 				? "# Conversation context after compaction on another model"
 				: opts.reason === "manual-compaction"
 					? "# Conversation context after manual /compact"
-					: "# Conversation context since Antigravity's last reply";
+					: opts.reason === "session-recovery"
+						? "# Conversation context after recovering expired Antigravity session"
+						: "# Conversation context since Antigravity's last reply";
 
 	const fullBody = entries.join("\n\n---\n\n");
 	const fullDoc = `${headerBase}\n\n${fullBody}\n`;

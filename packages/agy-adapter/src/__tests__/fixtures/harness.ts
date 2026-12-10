@@ -112,6 +112,7 @@ export function makeEnv(
 		mode: "auto",
 		sandbox: true,
 		trustHooks: false,
+		recoverLostSession: true,
 		maxProcesses: 1,
 		maxQueue: 1,
 		queueWaitMs: 500,
