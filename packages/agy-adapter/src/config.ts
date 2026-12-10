@@ -37,6 +37,8 @@ export interface AdapterConfig {
 	sandbox: boolean;
 	/** Auto-allow ACP permission requests that already passed dcg and agy-guard PreToolUse hooks (false by default). */
 	trustHooks: boolean;
+	/** Transparently recover lost ACP sessions (-32002) via fresh session/new + TMPDIR handoff (true by default). */
+	recoverLostSession: boolean;
 	maxProcesses: number;
 	maxQueue: number;
 	queueWaitMs: number;
@@ -143,7 +145,13 @@ const VALUE_FLAGS = new Set([
 	"policy-file",
 	"deny-tool",
 ]);
-const BOOL_FLAGS = new Set(["no-sandbox", "trust-hooks", "trace", "help"]);
+const BOOL_FLAGS = new Set([
+	"no-sandbox",
+	"trust-hooks",
+	"no-recover-lost-session",
+	"trace",
+	"help",
+]);
 const _LIST_FLAGS = new Set(["project-root", "claude-config-dir", "deny-tool"]);
 
 export const ADAPTER_HELP = `hov-router agy-adapter: serve Anthropic Messages on loopback and drive the unmodified Antigravity CLI over ACP.
@@ -162,6 +170,7 @@ Usage: hov-router agy-adapter [options]
   --mode <id>                 ACP session mode (default auto; default, accept-edits, plan are also valid)
   --no-sandbox                Launch agy acp without --sandbox (rely on dcg and agy-guard hooks instead)
   --trust-hooks               Auto-allow ACP permission requests that passed dcg and agy-guard hooks (still asks on question, denies denyTools and explicit policy denies)
+  --no-recover-lost-session   Fail closed with 409 on ACP -32002 (session not found) instead of transparently opening a fresh session with TMPDIR handoff
   --max-processes <n>         Concurrent agy processes (default 1)
   --max-queue <n>             Waiting requests before an overloaded error (default 4)
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
@@ -294,6 +303,10 @@ export function buildConfig(
 	);
 	const trustHooks =
 		flags.bools.has("trust-hooks") || env[`${ENV_PREFIX}TRUST_HOOKS`] === "1";
+	const recoverLostSession = !(
+		flags.bools.has("no-recover-lost-session") ||
+		env[`${ENV_PREFIX}NO_RECOVER_LOST_SESSION`] === "1"
+	);
 	const agentArgv = sandbox
 		? DEFAULT_AGENT_ARGV
 		: DEFAULT_AGENT_ARGV.filter((a) => a !== "--sandbox");
@@ -323,6 +336,7 @@ export function buildConfig(
 		mode: get("mode") ?? "auto",
 		sandbox,
 		trustHooks,
+		recoverLostSession,
 		maxProcesses: intOpt("max-processes", get("max-processes"), 1, 1),
 		maxQueue: intOpt("max-queue", get("max-queue"), 4, 0),
 		queueWaitMs: intOpt("queue-wait-ms", get("queue-wait-ms"), 120_000, 0),

@@ -122,7 +122,9 @@ Adding the account and profile to a shared production Router, setting `sideReque
 | Model and `/effort` | Set on the ACP session with `session/set_config_option` (`model`, `thought_level`). An unknown model or unrecognized effort is refused with a 409 listing the values `agy` offers. A recognized effort level that the active model does not offer (such as `xhigh` on `gemini-4-carbon`, or `max`/`ultra` on `gemini-4-neon`) is clamped to the nearest offered level (preferring lower on ties), or skipped when a model offers no thought levels, and noted in the streamed reply. |
 | Session mode | `auto` by default (`--mode`); `default` stays available. Mode is re-applied after a resume because a new process reverts to its defaults. |
 
-A conversation resumes after an adapter restart or an idle stop with `session/resume`. If `agy` no longer has the session, the request fails closed and says to start a new conversation instead of silently dropping the context.
+A conversation resumes after an adapter restart or an idle stop with `session/resume`. If `agy` no longer has the session (`-32002`), by default the adapter transparently clears the stale ACP id, opens a fresh `session/new`, writes a goal-anchored `TMPDIR` handoff digest (never `_meta.antigravity.systemPrompt.append`), updates `sessions.json`, and streams `› Recovered expired Antigravity session (context handed off)`. Pass `--no-recover-lost-session` (`HOV_ROUTER_AGY_ADAPTER_NO_RECOVER_LOST_SESSION=1`) to preserve 409 fail-closed behavior instead.
+
+Authenticated loopback endpoints `GET /health` and `GET /status` (requiring `x-api-key` matching `adapter-key`) return JSON `{ ok, version, banned, activeTurns, liveProcesses, maxProcesses, queueLength, workspaces, quotaHolds }` for clean drain checks before service restarts.
 
 ## Per-conversation workspace
 
@@ -266,7 +268,7 @@ The 2026-12-05 plan ([#1129](https://github.com/StartupBros-com/hov-router/pull/
 - **Gemini API route removed.** A route over the Gemini API's OpenAI-compatible endpoint also shipped ([#1133](https://github.com/StartupBros-com/hov-router/pull/1133)). It spends an API key's credit, not the subscription, so it was taken out of production.
 - **Plan sign-in not available.** Google's sign-in for third-party apps (OAuth with the `generative-language.peruserquota` scope) would let Gemini call Claude Code's own tools on the subscription. Google approves each app's client, and as of 2026-12-08 it published no way to apply. Router has no approved client.
 
-The initial feature, display and bench-retry trackers ([#1160](https://github.com/StartupBros-com/hov-router/issues/1160), [#1162](https://github.com/StartupBros-com/hov-router/issues/1162), [#1166](https://github.com/StartupBros-com/hov-router/issues/1166), [#1178](https://github.com/StartupBros-com/hov-router/issues/1178), [#1196](https://github.com/StartupBros-com/hov-router/issues/1196)) have shipped and closed across 8.3.0–8.4.0. The only remaining tracked adapter item is `-32002` (`session-gone`) recovery in [#1177](https://github.com/StartupBros-com/hov-router/issues/1177) (effort clamping and images from `#1177` shipped in 8.4.0).
+The initial feature, display, bench-retry, and `-32002` recovery trackers ([#1160](https://github.com/StartupBros-com/hov-router/issues/1160), [#1162](https://github.com/StartupBros-com/hov-router/issues/1162), [#1166](https://github.com/StartupBros-com/hov-router/issues/1166), [#1177](https://github.com/StartupBros-com/hov-router/issues/1177), [#1178](https://github.com/StartupBros-com/hov-router/issues/1178), [#1196](https://github.com/StartupBros-com/hov-router/issues/1196), [#1216](https://github.com/StartupBros-com/hov-router/issues/1216)) track the native Claude Code parity milestones on `main` (live verification remains required after deploy + service restart).
 
 ## Tests
 
