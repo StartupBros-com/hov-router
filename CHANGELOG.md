@@ -1,5 +1,28 @@
 # Changelog
 
+## [8.4.0](https://github.com/StartupBros-com/hov-router/compare/v8.3.0...v8.4.0) (2026-12-10)
+
+
+### Features
+
+* **agy-adapter:** add --no-sandbox and --trust-hooks options ([#1185](https://github.com/StartupBros-com/hov-router/issues/1185)) ([b0730ca](https://github.com/StartupBros-com/hov-router/commit/b0730ca87857dc5769cf2f6a766ae28dd3b9cb11))
+* **agy-adapter:** clamp effort to the active model's offered thought levels ([#1186](https://github.com/StartupBros-com/hov-router/issues/1186)) ([6a49377](https://github.com/StartupBros-com/hov-router/commit/6a493770c5960529b7488988b549d41c2cf505ce)), refs [#1177](https://github.com/StartupBros-com/hov-router/issues/1177)
+* **agy-adapter:** forward base64 image blocks over ACP with size guard ([#1187](https://github.com/StartupBros-com/hov-router/issues/1187)) ([4afcd0b](https://github.com/StartupBros-com/hov-router/commit/4afcd0be13ad0f9706836dba0e37db074ab76d8a))
+* **agy-adapter:** hand off prior turns via TMPDIR file on mid-chat /model switch ([#1188](https://github.com/StartupBros-com/hov-router/issues/1188)) ([b83bdb9](https://github.com/StartupBros-com/hov-router/commit/b83bdb9ce5c618cb21b558c84e634f6c05f83156))
+* **agy-adapter:** remote compaction recovery, goal-anchored handoff, and richer /compact digest ([#1193](https://github.com/StartupBros-com/hov-router/issues/1193)) ([d0aebe4](https://github.com/StartupBros-com/hov-router/commit/d0aebe4fdf818853d02cfc5daef611c3442e0807))
+* **providers:** translate output_config.format json_schema for OpenAI and Codex ([#1199](https://github.com/StartupBros-com/hov-router/issues/1199)) ([5b7a169](https://github.com/StartupBros-com/hov-router/commit/5b7a1698917db9f2fbc69a8a50669f8a1f73bb52))
+* **routing:** serve an adapter route's Claude Code helper requests on a stock model ([#1179](https://github.com/StartupBros-com/hov-router/issues/1179)) ([ea73a29](https://github.com/StartupBros-com/hov-router/commit/ea73a29bffcbcdc17c84e95ed4b10f4958a2e414)), refs [#1178](https://github.com/StartupBros-com/hov-router/issues/1178) [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **routing:** split sideRequests into helperModel and agentModel with shared wire classifier ([#1200](https://github.com/StartupBros-com/hov-router/issues/1200)) ([1b2c757](https://github.com/StartupBros-com/hov-router/commit/1b2c757f02c2f79432c7253a3c5099b7ae0cbbbe))
+
+
+### Bug Fixes
+
+* **agy-adapter,proxy:** respect x-should-retry: false on reset-less 529s ([#1201](https://github.com/StartupBros-com/hov-router/issues/1201)) ([affa763](https://github.com/StartupBros-com/hov-router/commit/affa76391e0cfb768e8941f4ffb46543125b4ee5)), refs [#1196](https://github.com/StartupBros-com/hov-router/issues/1196)
+* **agy-adapter:** drop ultracode's workflow manual behind its loaded-skill block ([#1180](https://github.com/StartupBros-com/hov-router/issues/1180)) ([ccb8610](https://github.com/StartupBros-com/hov-router/commit/ccb861018da7952277114b8aa2ef6f4085fd8306))
+* **agy-adapter:** fold merged prior-model tool_result blocks into handoff on /model switch ([#1192](https://github.com/StartupBros-com/hov-router/issues/1192)) ([1f1d8fa](https://github.com/StartupBros-com/hov-router/commit/1f1d8faffe20f1fa7963c7af82bee09c640937ef))
+* **agy-adapter:** harden merged-turn recap, return-gap handoff, and concurrent permission asks ([#1190](https://github.com/StartupBros-com/hov-router/issues/1190)) ([f2005e3](https://github.com/StartupBros-com/hov-router/commit/f2005e3e64d395dfa7d0108aee458810c75a4714))
+* **agy-adapter:** replay pre-dispatch errors on non-streaming fallback and harden local recaps ([#1195](https://github.com/StartupBros-com/hov-router/issues/1195)) ([ec922c7](https://github.com/StartupBros-com/hov-router/commit/ec922c70c5b5284c2cdcfd7c6bb16caa4fc04e9d))
+
 ## [8.3.0](https://github.com/StartupBros-com/hov-router/compare/v8.2.0...v8.3.0) (2026-12-09)
 
 
