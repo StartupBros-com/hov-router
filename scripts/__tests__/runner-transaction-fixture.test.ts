@@ -125,3 +125,87 @@ test("stop waits until the runner has started its deploy listener", async () => 
 	expect(commands).toContain("serve");
 	expect(exit.code).toBe(STOPPED_EXIT_STATUS);
 }, 30_000);
+
+function stubRunner(
+	overrides: Pick<
+		RunnerFixture,
+		"stop" | "destroy" | "waitForExit" | "ownedProcesses"
+	>,
+): RunnerFixture {
+	return {
+		...overrides,
+	} as unknown as RunnerFixture;
+}
+
+test("stopRunnerChecked waits for emergency-killed processes to exit after a failed stop (#1124)", async () => {
+	const failure = new Error("injected stop timeout");
+	let checks = 0;
+	let destroyed = 0;
+	const runner = stubRunner({
+		stop: async () => {
+			throw failure;
+		},
+		destroy: () => {
+			destroyed += 1;
+		},
+		waitForExit: async () => ({ code: null, signal: "SIGKILL" }),
+		ownedProcesses: () => (++checks < 3 ? [4242] : []),
+	});
+	const caught = await stopRunnerChecked(runner, {
+		scratch: "/tmp/stub-scratch",
+		state: "/tmp/stub-state",
+		tmp: "/tmp/stub-tmp",
+	}).catch((e) => e);
+	expect(caught).toBe(failure);
+	expect(destroyed).toBe(1);
+	expect(checks).toBe(3);
+});
+
+test("stopRunnerChecked reports survivors that outlive emergency cleanup after a failed stop", async () => {
+	const failure = new Error("injected stop timeout");
+	const runner = stubRunner({
+		stop: async () => {
+			throw failure;
+		},
+		destroy: () => {},
+		waitForExit: async () => ({ code: null, signal: "SIGKILL" }),
+		ownedProcesses: () => [4242],
+	});
+	const caught = await stopRunnerChecked(
+		runner,
+		{
+			scratch: "/tmp/stub-scratch",
+			state: "/tmp/stub-state",
+			tmp: "/tmp/stub-tmp",
+		},
+		{ emergencyReapTimeoutMs: 60 },
+	).catch((e) => e);
+	expect(caught).toBeInstanceOf(AggregateError);
+	const agg = caught as AggregateError;
+	expect(agg.message).toBe("runner stop and cleanup failed");
+	expect(agg.errors[0]).toBe(failure);
+	expect(String(agg.errors[1])).toContain(
+		"owned scratch processes survived stop: 4242",
+	);
+});
+
+test("stopRunnerChecked keeps the immediate survivor check when ordinary stop succeeds", async () => {
+	let checks = 0;
+	let destroyed = 0;
+	const runner = stubRunner({
+		stop: async () => ({ code: STOPPED_EXIT_STATUS, signal: null }),
+		destroy: () => {
+			destroyed += 1;
+		},
+		waitForExit: async () => ({ code: STOPPED_EXIT_STATUS, signal: null }),
+		ownedProcesses: () => (++checks === 1 ? [4242] : []),
+	});
+	await expect(
+		stopRunnerChecked(runner, {
+			scratch: "/tmp/stub-scratch",
+			state: "/tmp/stub-state",
+			tmp: "/tmp/stub-tmp",
+		}),
+	).rejects.toThrow("owned processes survived ordinary stop: 4242");
+	expect(destroyed).toBe(1);
+});

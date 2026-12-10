@@ -47,11 +47,14 @@ export interface RunnerLayout {
 export async function stopRunnerChecked(
 	runner: RunnerFixture,
 	layout: RunnerLayout,
+	options: { emergencyReapTimeoutMs?: number } = {},
 ) {
 	const errors: unknown[] = [];
+	let stopFailed = false;
 	try {
 		await runner.stop();
 	} catch (error) {
+		stopFailed = true;
 		errors.push(error);
 		try {
 			runner.destroy();
@@ -64,8 +67,25 @@ export async function stopRunnerChecked(
 			errors.push(cleanup);
 		}
 	}
+	const reapTimeoutMs = options.emergencyReapTimeoutMs ?? 5000;
 	let survivors = runner.ownedProcesses();
-	if (survivors.length) {
+	if (stopFailed) {
+		// Emergency destroy() just sent SIGKILL; let the kernel finish reaping
+		// child processes before recording survivors, while keeping the immediate
+		// check below when ordinary stop() reported success (#1124).
+		const deadline = Date.now() + reapTimeoutMs;
+		while (survivors.length && Date.now() < deadline) {
+			await Bun.sleep(20);
+			survivors = runner.ownedProcesses();
+		}
+		if (survivors.length) {
+			errors.push(
+				new Error(
+					`owned scratch processes survived stop: ${survivors.join(", ")}; scratch=${layout.scratch}`,
+				),
+			);
+		}
+	} else if (survivors.length) {
 		errors.push(
 			new Error(
 				`owned processes survived ordinary stop: ${survivors.join(", ")}`,
@@ -76,7 +96,7 @@ export async function stopRunnerChecked(
 		} catch (cleanup) {
 			errors.push(cleanup);
 		}
-		const deadline = Date.now() + 5000;
+		const deadline = Date.now() + reapTimeoutMs;
 		while (
 			(survivors = runner.ownedProcesses()).length &&
 			Date.now() < deadline
