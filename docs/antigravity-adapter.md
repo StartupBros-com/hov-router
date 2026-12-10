@@ -158,7 +158,7 @@ The adapter launches `agy` with `HOV_AGY_ADAPTER=1` (the guard then denies inste
 - One `agy` process per workspace, shared by that workspace's conversations. One private temporary folder per process (the environment is per process, so it is per workspace rather than per ACP session).
 - At most `--max-processes` processes at once. **The default is 1.** Two processes for two folders ran side by side once live with `--max-processes 2` (see [Live results](#live-results-2026-12-08)); raise the cap with that flag. A request for another workspace stops the least recently used idle process to make room (the first workspace resumes later).
 - When every process is busy, up to `--max-queue` requests wait (default 4, for at most `--queue-wait-ms`, default 120 s). Beyond that the request gets an `overloaded_error` (HTTP 529). A request is never re-routed to another account.
-- One start or session open at a time across all processes: an `agy` start (through `initialize`), `session/new` and `session/resume` wait for each other, at most `--queue-wait-ms` (then HTTP 529), while prompts and turns in conversations that already have a session never wait. Hermes saw two near-simultaneous cold opens hang the second `session/new` for 60 s and open a Google sign-in page in the browser ([hermes-antigravity-acp #177](https://github.com/rhgo1749/hermes-antigravity-acp/pull/177)). A process that is still starting counts as busy, so another folder's request waits for it instead of stopping it mid-start. Since the adapter keeps a turn going after the client disconnects (a retry attaches to it), a wait does not end when the client goes away; the 529 bounds it.
+- One start or session open at a time across all processes: an `agy` start (through `initialize`), `session/new` and `session/resume` wait for each other, at most `--queue-wait-ms` (then HTTP 529 with `x-should-retry: false`), while prompts and turns in conversations that already have a session never wait. Hermes saw two near-simultaneous cold opens hang the second `session/new` for 60 s and open a Google sign-in page in the browser ([hermes-antigravity-acp #177](https://github.com/rhgo1749/hermes-antigravity-acp/pull/177)). A process that is still starting counts as busy, so another folder's request waits for it instead of stopping it mid-start. Since the adapter keeps a turn going after the client disconnects (a retry attaches to it), a wait does not end when the client goes away; the 529 bounds it, and `x-should-retry: false` stops Router's in-place 529 retry loop from doubling the wait.
 - A process idle for 30 minutes is stopped.
 
 ## Slash commands in your text
@@ -266,7 +266,7 @@ The 2026-12-05 plan ([#1129](https://github.com/StartupBros-com/hov-router/pull/
 - **Gemini API route removed.** A route over the Gemini API's OpenAI-compatible endpoint also shipped ([#1133](https://github.com/StartupBros-com/hov-router/pull/1133)). It spends an API key's credit, not the subscription, so it was taken out of production.
 - **Plan sign-in not available.** Google's sign-in for third-party apps (OAuth with the `generative-language.peruserquota` scope) would let Gemini call Claude Code's own tools on the subscription. Google approves each app's client, and as of 2026-12-08 it published no way to apply. Router has no approved client.
 
-Open work on this route is tracked in [#1160](https://github.com/StartupBros-com/hov-router/issues/1160) (adapter features), [#1162](https://github.com/StartupBros-com/hov-router/issues/1162) (how turns read in Claude Code) and [#1166](https://github.com/StartupBros-com/hov-router/issues/1166) (Router retries after a bench).
+The initial feature, display and bench-retry trackers ([#1160](https://github.com/StartupBros-com/hov-router/issues/1160), [#1162](https://github.com/StartupBros-com/hov-router/issues/1162), [#1166](https://github.com/StartupBros-com/hov-router/issues/1166), [#1178](https://github.com/StartupBros-com/hov-router/issues/1178), [#1196](https://github.com/StartupBros-com/hov-router/issues/1196)) have shipped and closed across 8.3.0–8.4.0. The only remaining tracked adapter item is `-32002` (`session-gone`) recovery in [#1177](https://github.com/StartupBros-com/hov-router/issues/1177) (effort clamping and images from `#1177` shipped in 8.4.0).
 
 ## Tests
 
@@ -276,6 +276,10 @@ Open work on this route is tracked in [#1160](https://github.com/StartupBros-com
 bun test packages/agy-adapter/src/__tests__/admission.test.ts
 bun test packages/agy-adapter/src/__tests__/lifecycle.test.ts
 bun test packages/agy-adapter/src/__tests__/pool.test.ts
+bun test packages/agy-adapter/src/__tests__/open-lock.test.ts
+bun test packages/agy-adapter/src/__tests__/handoff.test.ts
+bun test packages/agy-adapter/src/__tests__/side-requests.test.ts
+bun test packages/agy-adapter/src/__tests__/errors.test.ts
 bun test packages/agy-adapter/src/__tests__/guard-and-config.test.ts
 bun test apps/cli/src/__tests__/agy-adapter.test.ts
 ```
