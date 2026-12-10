@@ -1,10 +1,14 @@
 import { describe, expect, it } from "bun:test";
+import { classifyClaudeCodeRequest } from "@hov-router/core";
 // The adapter's own classifier, read across the package boundary on purpose:
-// the Router must agree with it on what the adapter answers itself (#1178).
+// the Router must agree with it on what the adapter answers itself (#1178, #1216).
 import {
+	isCompaction,
 	isMainThread,
+	isRecap,
 	isSubagent,
 	isTitle,
+	newestHuman,
 } from "../../../agy-adapter/src/request";
 import { classifyRouteSideRequest } from "../route-side-requests";
 
@@ -35,13 +39,21 @@ const system = (entrypoint: string, extra = "") => [
 	{ type: "text", text: "You are Claude Code." },
 ];
 
-// Shapes seen in the adapter log on 2026-12-08 and 12-09, plus the ones the
-// adapter answers itself. Each fixture is checked against the adapter below.
+// Shapes seen in the adapter log on 2026-12-08 through 12-10, plus planted negatives.
+// Each fixture is checked against both Router side-request routing and agy-adapter admission.
 const FIXTURES: ReadonlyArray<{
 	label: string;
 	body: Body;
 	headers?: Record<string, string>;
 	expected: "served" | "helper" | "agent";
+	expectedKind:
+		| "main_turn"
+		| "title"
+		| "helper"
+		| "agent"
+		| "fork_recap"
+		| "fork_compact";
+	adapterLocalFallback: boolean;
 }> = [
 	{
 		label: "interactive main turn",
@@ -52,23 +64,55 @@ const FIXTURES: ReadonlyArray<{
 			output_config: { effort: "xhigh" },
 		},
 		expected: "served",
+		expectedKind: "main_turn",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "headless main turn",
 		body: { system: system("sdk-cli"), tools: [TOOL], messages: user("go") },
 		expected: "served",
+		expectedKind: "main_turn",
+		adapterLocalFallback: false,
 	},
 	{
-		label: "away recap (main-shaped)",
+		label: "main turn quoting recap mid-sentence (planted negative)",
+		body: {
+			system: system("cli"),
+			tools: [TOOL],
+			messages: user(
+				'Explain why "The user stepped away and is coming back." appeared.',
+			),
+		},
+		expected: "served",
+		expectedKind: "main_turn",
+		adapterLocalFallback: false,
+	},
+	{
+		label: "main turn quoting compaction mid-sentence (planted negative)",
+		body: {
+			system: system("cli"),
+			tools: [TOOL],
+			messages: user(
+				'Debug why "Your task is to create a detailed summary of the conversation" ran.',
+			),
+		},
+		expected: "served",
+		expectedKind: "main_turn",
+		adapterLocalFallback: false,
+	},
+	{
+		label: "away recap (main-shaped fork)",
 		body: {
 			system: system("cli"),
 			tools: [TOOL],
 			messages: user("The user stepped away and is coming back."),
 		},
-		expected: "served",
+		expected: "helper",
+		expectedKind: "fork_recap",
+		adapterLocalFallback: true,
 	},
 	{
-		label: "compaction (main-shaped)",
+		label: "compaction (main-shaped fork)",
 		body: {
 			system: system("cli"),
 			tools: [TOOL],
@@ -76,7 +120,9 @@ const FIXTURES: ReadonlyArray<{
 				"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation",
 			),
 		},
-		expected: "served",
+		expected: "helper",
+		expectedKind: "fork_compact",
+		adapterLocalFallback: true,
 	},
 	{
 		label: "session title",
@@ -85,7 +131,9 @@ const FIXTURES: ReadonlyArray<{
 			messages: user("<session>fix the bug</session>"),
 			output_config: TITLE_FORMAT,
 		},
-		expected: "served",
+		expected: "helper",
+		expectedKind: "title",
+		adapterLocalFallback: true,
 	},
 	{
 		label: "headless reader with an empty tool list",
@@ -98,6 +146,8 @@ const FIXTURES: ReadonlyArray<{
 			stream: true,
 		},
 		expected: "helper",
+		expectedKind: "helper",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "status check with no tools key",
@@ -109,23 +159,31 @@ const FIXTURES: ReadonlyArray<{
 			output_config: OTHER_FORMAT,
 		},
 		expected: "helper",
+		expectedKind: "helper",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "call with no system prompt",
 		body: { messages: user("hi"), output_config: { effort: "low" } },
 		expected: "helper",
+		expectedKind: "helper",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "subagent marked by header",
 		body: { system: system("cli"), tools: [TOOL], messages: user("search") },
 		headers: { "x-claude-code-agent-id": "agent-1" },
 		expected: "agent",
+		expectedKind: "agent",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "nested subagent marked by parent header",
 		body: { system: system("cli"), tools: [TOOL], messages: user("search") },
 		headers: { "x-claude-code-parent-agent-id": "agent-1" },
 		expected: "agent",
+		expectedKind: "agent",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "subagent marked only on the system billing line",
@@ -135,6 +193,8 @@ const FIXTURES: ReadonlyArray<{
 			messages: user("search"),
 		},
 		expected: "agent",
+		expectedKind: "agent",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "subagent marked only by the billing header",
@@ -143,6 +203,8 @@ const FIXTURES: ReadonlyArray<{
 			"x-anthropic-billing-header": "cc_version=2.1.340; cc_is_subagent=true",
 		},
 		expected: "agent",
+		expectedKind: "agent",
+		adapterLocalFallback: false,
 	},
 	{
 		label: "headless run with tools and structured output",
@@ -153,28 +215,51 @@ const FIXTURES: ReadonlyArray<{
 			output_config: OTHER_FORMAT,
 		},
 		expected: "agent",
+		expectedKind: "agent",
+		adapterLocalFallback: false,
 	},
 ];
 
 describe("classifyRouteSideRequest", () => {
-	it.each(FIXTURES)("$label is $expected", ({ body, headers, expected }) => {
-		expect(classifyRouteSideRequest(body, new Headers(headers))).toBe(expected);
+	it.each(FIXTURES)("$label is $expected ($expectedKind)", ({
+		body,
+		headers,
+		expected,
+		expectedKind,
+	}) => {
+		const h = new Headers(headers);
+		expect(classifyRouteSideRequest(body, h)).toBe(expected);
+		expect(classifyClaudeCodeRequest(body, h)).toBe(expectedKind);
 	});
 
 	it.each(FIXTURES)("agrees with the adapter on $label", ({
 		body,
 		headers,
+		adapterLocalFallback,
 	}) => {
 		const h = new Headers(headers);
-		const adapterServes = Boolean(isTitle(body) || isMainThread(body, h));
 		const routerClass = classifyRouteSideRequest(body, h);
-		expect(routerClass === "served").toBe(adapterServes);
-		const tools = body.tools;
-		const hasTools = Array.isArray(tools) && tools.length > 0;
-		if (routerClass === "helper") {
+		const adapterAdmits = Boolean(isTitle(body) || isMainThread(body, h));
+		if (routerClass === "served") {
+			// Only real main turns reach agy: adapter admits them AND does not intercept as title/recap/compact.
+			expect(adapterAdmits).toBe(true);
+			expect(isTitle(body)).toBe(false);
+			const { parts } = newestHuman(body.messages as unknown[]);
+			expect(isRecap(parts)).toBe(false);
+			expect(isCompaction(parts)).toBe(false);
+		} else if (routerClass === "helper") {
 			expect(isSubagent(h, body)).toBe(false);
-			expect(hasTools).toBe(false);
+			// Locally-handled helpers (title, fork_recap, fork_compact) stay admitted by agy-adapter as fallbacks
+			// when sideRequests is unset; pure tool-less helpers are refused by agy-adapter.
+			expect(adapterAdmits).toBe(adapterLocalFallback);
+			if (adapterLocalFallback && !isTitle(body)) {
+				const { parts } = newestHuman(body.messages as unknown[]);
+				expect(isRecap(parts) || isCompaction(parts)).toBe(true);
+			}
 		} else if (routerClass === "agent") {
+			expect(adapterAdmits).toBe(false);
+			const tools = body.tools;
+			const hasTools = Array.isArray(tools) && tools.length > 0;
 			expect(
 				isSubagent(h, body) ||
 					(hasTools &&

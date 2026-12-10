@@ -260,7 +260,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				);
 		}
 
-		if (isCompaction(human) || isCompaction(freshParts.join("\n\n"))) {
+		if (isCompaction(parts) || isCompaction(freshParts)) {
 			// Antigravity keeps the real context in its own ACP session, so the Claude Code side only needs a pointer
 			// plus a bounded digest of replies and edited files in case the user later switches /model back to another provider.
 			const info = pool.peek(workspace)?.compactionInfo(key) ?? {

@@ -1,4 +1,5 @@
 import {
+	distillClaudeCodeForkRequest,
 	extractClaudeVersion,
 	formatXaiCacheCanary,
 	getModelFamily,
@@ -193,7 +194,10 @@ import {
 	runWithPreTransportDeadline,
 } from "./pre-transport-deadline";
 import { extractProjectAttributionFromRequest } from "./project-attribution";
-import { classifyRouteSideRequest } from "./route-side-requests";
+import {
+	classifyClaudeCodeRequest,
+	sideRequestClassForKind,
+} from "./route-side-requests";
 import {
 	getRequestLifecycleCoordinator,
 	recordRoutingTerminalRequest,
@@ -1452,21 +1456,22 @@ async function handleProxyCoreImpl(
 		sessionId: req.headers.get("x-claude-code-session-id"),
 		isSubagent: inheritsRouteProfile,
 	};
-	// An adapter route answers only a title and a main-thread turn. A profile
-	// with sideRequests sends Claude Code's other requests (stateless tool-less
-	// helpers and non-main tool-bearing/subagent turns) to ordinary routing
-	// (#1178, #1198). The profile is peeked, not resolved, so a side request
-	// never refreshes, commits or clears the session's binding, and it withdraws
-	// its own root reservation as a server-tool helper does. The user-agent check
-	// keeps other clients on the route's own answer; it is not a trust boundary,
-	// since any key may already name a stock model.
+	// An adapter route sends actual main-thread turns to agy. A profile with
+	// sideRequests sends Claude Code's side traffic (stateless tool-less helpers,
+	// session titles, anchored main-thread recap/compaction forks, and non-main
+	// tool-bearing/subagent turns) to ordinary routing (#1178, #1198, #1216).
+	// The profile is peeked, not resolved, so a side request never refreshes,
+	// commits or clears the session's binding, and it withdraws its own root
+	// reservation as a server-tool helper does. The user-agent check keeps other
+	// clients on the route's own answer; it is not a trust boundary, since any
+	// key may already name a stock model.
 	const sideRequestProfile =
 		url.pathname === "/v1/messages" &&
 		!finalRequestBodyContext.hasParseFailed &&
 		extractClaudeVersion(req.headers.get("user-agent")) !== null
 			? modelRouteRegistry?.peekProfile(modelRouteResolutionInput)
 			: undefined;
-	const sideRequestClass =
+	const sideRequestKind =
 		sideRequestProfile?.sideRequests !== undefined &&
 		// Another lane's picker keeps its own (refusing) resolution below.
 		(!configuredEffectivePicker ||
@@ -1475,11 +1480,13 @@ async function handleProxyCoreImpl(
 					effectiveModelAfterInterception,
 					sideRequestProfile,
 				) === true))
-			? classifyRouteSideRequest(
+			? classifyClaudeCodeRequest(
 					finalRequestBodyContext.getParsedJson(),
 					req.headers,
 				)
 			: null;
+	const sideRequestClass =
+		sideRequestKind !== null ? sideRequestClassForKind(sideRequestKind) : null;
 	const sideRequestModel =
 		sideRequestProfile?.sideRequests !== undefined &&
 		(sideRequestClass === "helper" || sideRequestClass === "agent")
@@ -1497,6 +1504,16 @@ async function handleProxyCoreImpl(
 			},
 			rootIntentGeneration,
 		);
+		if (
+			sideRequestKind === "fork_recap" ||
+			sideRequestKind === "fork_compact"
+		) {
+			const forkKind = sideRequestKind;
+			finalRequestBodyContext.mutateParsedJson((body) => {
+				distillClaudeCodeForkRequest(body, forkKind);
+			});
+			finalBodyBuffer = finalRequestBodyContext.getBuffer();
+		}
 		// A stock model a subagent named stays; only the picker id is replaced.
 		if (configuredEffectivePicker) {
 			finalRequestBodyContext.setModel(sideRequestModel);
@@ -1507,7 +1524,7 @@ async function handleProxyCoreImpl(
 			requestMeta.requestedLogicalModel = sideRequestModel;
 		}
 		log.info(
-			`Route profile ${sideRequestProfile?.id}: side request (${sideRequestClass}) goes to ordinary routing as ${appliedModel}`,
+			`Route profile ${sideRequestProfile?.id}: side request (${sideRequestClass}/${sideRequestKind}) goes to ordinary routing as ${appliedModel}`,
 		);
 	}
 	const modelRouteResolution =

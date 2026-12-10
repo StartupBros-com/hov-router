@@ -1,9 +1,13 @@
 import {
+	CLAUDE_CODE_RECAP_PREFIX,
 	claudeCodeSystemText,
 	extractClaudeCodeEntrypoint,
+	isClaudeCodeCompactionText,
 	isClaudeCodeMainThreadRequest,
+	isClaudeCodeRecapText,
 	isClaudeCodeSubagentRequest,
 	isClaudeCodeTitleRequest,
+	stripSystemReminders,
 } from "@hov-router/core";
 import { refusal } from "./agy-errors";
 
@@ -14,16 +18,7 @@ const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
 const WRAPPER_RE =
 	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
-export function stripReminders(t: string): string {
-	let out = t;
-	for (;;) {
-		const a = out.indexOf("<system-reminder>");
-		if (a < 0) return out;
-		const b = out.indexOf("</system-reminder>", a);
-		if (b < 0) return out.slice(0, a);
-		out = out.slice(0, a) + out.slice(b + "</system-reminder>".length);
-	}
-}
+export const stripReminders = (t: string): string => stripSystemReminders(t);
 
 // With ultracode on, Claude Code attaches its bundled workflow-authoring skill to every user turn as a separate
 // text block (17,036 characters in 2.1.339). agy cannot run Claude Code workflows and keeps every copy in its own
@@ -166,13 +161,10 @@ export function newestHuman(messages: Body[]): {
 }
 
 // Claude Code's away summary forks the main thread and appends this instruction (then, with the advisor on, an
-// advisor line) as a user turn, so it passes isMainThread. On 2026-12-08 one reached agy while its ask_question card
-// was pending and became the card's answers. The wording sits behind a Claude Code feature flag, so only the opening
-// sentence is matched at the start of a text block (including when merged after an undelivered failed turn): a user
-// who quotes it mid-message still reaches the agent.
-const RECAP_HEAD = "The user stepped away and is coming back.";
-export const isRecap = (parts: string[]) =>
-	parts.some((p) => p.startsWith(RECAP_HEAD));
+// advisor line) as a user turn, so it passes isMainThread. Shared with @hov-router/core/claude-code-wire so Router
+// side-request routing and adapter local fallbacks stay identical.
+const RECAP_HEAD = CLAUDE_CODE_RECAP_PREFIX;
+export const isRecap = (parts: string[]) => parts.some(isClaudeCodeRecapText);
 
 const RECAP_ASK_WORDS = 18;
 const RECAP_REPLY_WORDS = 16;
@@ -351,15 +343,13 @@ export function projectDir(body: Body): string | null {
 	return null;
 }
 
-// Claude Code's /compact and auto-compaction send a main-thread-shaped request whose "user" text is this
-// instruction (seen twice in the 2026-12-06 fixture run). It is machine-written and must never reach the agent.
-export const isCompaction = (human: string) =>
-	human.startsWith(
-		"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
-	) ||
-	human.includes(
-		"Your task is to create a detailed summary of the conversation",
-	);
+// Claude Code's /compact and auto-compaction send a main-thread-shaped fork whose newest user text block starts with
+// an anchored compaction instruction. Shared with @hov-router/core/claude-code-wire so mid-sentence human quotes stay
+// main_turn while merged failed-turn + compaction blocks still match locally when sideRequests is unset.
+export const isCompaction = (input: string | readonly string[]) =>
+	typeof input === "string"
+		? isClaudeCodeCompactionText(input)
+		: input.some(isClaudeCodeCompactionText);
 
 /**
  * Returns the cleaned continuation text from messages[0] when it carries Claude Code's post-compaction

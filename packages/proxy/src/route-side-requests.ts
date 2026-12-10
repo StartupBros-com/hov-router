@@ -1,18 +1,23 @@
 /**
- * Which Claude Code requests an adapter-backed route answers itself (#1178, #1198).
+ * Which Claude Code requests an adapter-backed route answers itself vs routes
+ * to `sideRequests` (#1178, #1198, #1216).
  *
- * Delegates directly to `@hov-router/core`'s shared wire-protocol classifier so
- * the Router and `@hov-router/agy-adapter` share a single source of truth:
+ * Delegates directly to `@hov-router/core`'s shared 2-layer classifier so
+ * Router and `@hov-router/agy-adapter` share a single source of truth:
  *
- * - `served`: the adapter answers it (session title or main-thread turn);
- *   the request stays on the route.
- * - `helper`: stateless tool-less request (`tools` absent or empty, not a
- *   title, not a subagent); routed to `sideRequests.helperModel` (or `.model`).
+ * - `served`: actual main-thread turn (`main_turn`); stays on the adapter route.
+ * - `helper`: stateless tool-less helper, session `title`, or anchored
+ *   main-thread stateless fork (`fork_recap`, `fork_compact`); routed to
+ *   `sideRequests.helperModel` (or `.model`) when configured (with safe fork
+ *   distillation for `fork_recap` / `fork_compact`).
  * - `agent`: non-main tool-bearing or subagent request (subagent markers, or
  *   `tools` with `output_config.format`); routed to `sideRequests.agentModel`
  *   (or `.model`, preserving an explicit stock model requested by a subagent).
  */
 export {
+	type ClaudeCodeRequestKind,
 	classifyAdapterSideRequest as classifyRouteSideRequest,
+	classifyClaudeCodeRequest,
 	type RouteSideRequestClass,
+	sideRequestClassForKind,
 } from "@hov-router/core";

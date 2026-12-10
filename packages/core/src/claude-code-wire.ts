@@ -1,8 +1,7 @@
 /**
  * Pure wire-protocol helpers for classifying Claude Code Anthropic Messages
  * requests. Shared between `@hov-router/proxy` and `@hov-router/agy-adapter`
- * so routing and adapter admission stay mathematically identical with zero
- * prompt-text regexes.
+ * so routing and adapter admission stay mathematically identical.
  */
 
 export const CLAUDE_CODE_AGENT_HEADER = "x-claude-code-agent-id" as const;
@@ -10,23 +9,93 @@ export const CLAUDE_CODE_PARENT_AGENT_HEADER =
 	"x-claude-code-parent-agent-id" as const;
 export const ANTHROPIC_BILLING_HEADER = "x-anthropic-billing-header" as const;
 
+export const CLAUDE_CODE_RECAP_PREFIX =
+	"The user stepped away and is coming back." as const;
+export const CLAUDE_CODE_COMPACT_CRITICAL_PREFIX =
+	"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools." as const;
+export const CLAUDE_CODE_COMPACT_SUMMARY_PREFIX =
+	"Your task is to create a detailed summary of the conversation" as const;
+
 const BILLING_LINE_PREFIX = `${ANTHROPIC_BILLING_HEADER}:`;
+const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
+const WRAPPER_RE =
+	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
 /**
- * Pure wire-level partition of requests hitting an adapter-backed route:
+ * Coarse 3-way partition used by Router's `sideRequests` policy (preserving
+ * the existing `{ model } | { helperModel, agentModel }` profile schema):
  *
- * - `served`: the adapter handles it itself (session title or main-thread turn).
- * - `helper`: stateless tool-less request the adapter refuses (`tools` absent
- *   or empty, not a title, not a subagent).
- * - `agent`: non-main tool-bearing or subagent request the adapter refuses
- *   (any subagent, or a tool-bearing request with `output_config.format`).
+ * - `served`: an actual main-thread turn (`main_turn`) that must reach the
+ *   adapter's agent backend.
+ * - `helper`: stateless tool-less helper, session `title`, or anchored
+ *   main-thread stateless fork (`fork_recap`, `fork_compact`); routed to
+ *   `sideRequests.helperModel` (or `.model`) when configured.
+ * - `agent`: non-main tool-bearing or subagent request (any subagent, or a
+ *   tool-bearing request with `output_config.format`); routed to
+ *   `sideRequests.agentModel` (or `.model`).
  */
 export type RouteSideRequestClass = "served" | "helper" | "agent";
+
+/**
+ * Rich 2-layer taxonomy of Claude Code Anthropic Messages requests:
+ * - Wire-level classes: `main_turn`, `title`, `helper`, `agent`
+ * - Anchored main-thread stateless forks: `fork_recap`, `fork_compact`
+ */
+export type ClaudeCodeRequestKind =
+	| "main_turn"
+	| "title"
+	| "helper"
+	| "agent"
+	| "fork_recap"
+	| "fork_compact";
 
 type JsonObject = Record<string, unknown>;
 
 function isPlainObject(value: unknown): value is JsonObject {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Strip `<system-reminder>...</system-reminder>` blocks from text. */
+export function stripSystemReminders(text: string): string {
+	let out = text;
+	for (;;) {
+		const start = out.indexOf("<system-reminder>");
+		if (start < 0) return out;
+		const end = out.indexOf("</system-reminder>", start);
+		if (end < 0) return out.slice(0, start);
+		out = out.slice(0, start) + out.slice(end + "</system-reminder>".length);
+	}
+}
+
+/** Extract cleaned, non-wrapper text blocks from the newest `user` message in `body.messages`. */
+function newestUserTextBlocks(body: unknown): string[] {
+	if (!isPlainObject(body) || !Array.isArray(body.messages)) return [];
+	let newestUser: JsonObject | null = null;
+	for (let i = body.messages.length - 1; i >= 0; i--) {
+		const msg = body.messages[i];
+		if (isPlainObject(msg) && msg.role === "user") {
+			newestUser = msg;
+			break;
+		}
+	}
+	if (!newestUser) return [];
+	const content = newestUser.content;
+	const rawTexts: string[] =
+		typeof content === "string"
+			? [content]
+			: Array.isArray(content)
+				? content
+						.filter(
+							(b): b is JsonObject =>
+								isPlainObject(b) &&
+								b.type === "text" &&
+								typeof b.text === "string",
+						)
+						.map((b) => String(b.text))
+				: [];
+	return rawTexts
+		.map((t) => stripSystemReminders(t).trim())
+		.filter((t) => Boolean(t) && !WRAPPER_RE.test(t) && !INTERRUPT_RE.test(t));
 }
 
 /** Extract concatenated text blocks from an Anthropic `system` field. */
@@ -143,9 +212,46 @@ export function isClaudeCodeTitleRequest(body: unknown): boolean {
 	);
 }
 
+/** Anchored check for a single cleaned text block starting with Claude Code's away-recap prompt. */
+export function isClaudeCodeRecapText(text: string): boolean {
+	return text.trimStart().startsWith(CLAUDE_CODE_RECAP_PREFIX);
+}
+
 /**
- * A Claude Code main-thread turn: non-empty tools, no structured output format,
- * and no subagent markers.
+ * Anchored check for a single cleaned text block starting with Claude Code's
+ * `/compact` or precompact prompt. Must match at block start so mid-sentence
+ * human quotes remain ordinary main-thread turns.
+ */
+export function isClaudeCodeCompactionText(text: string): boolean {
+	const trimmed = text.trimStart();
+	return (
+		trimmed.startsWith(CLAUDE_CODE_COMPACT_CRITICAL_PREFIX) ||
+		trimmed.startsWith(CLAUDE_CODE_COMPACT_SUMMARY_PREFIX)
+	);
+}
+
+/**
+ * Claude Code's away-summary fork: any cleaned text block in the newest user
+ * message starts with `"The user stepped away and is coming back."`.
+ */
+export function isClaudeCodeRecapRequest(body: unknown): boolean {
+	return newestUserTextBlocks(body).some(isClaudeCodeRecapText);
+}
+
+/**
+ * Claude Code's `/compact` / auto-compact / speculative precompact fork: any
+ * cleaned text block in the newest user message starts with Claude Code's
+ * anchored compaction instruction prefix.
+ */
+export function isClaudeCodeCompactionRequest(body: unknown): boolean {
+	return newestUserTextBlocks(body).some(isClaudeCodeCompactionText);
+}
+
+/**
+ * A Claude Code main-thread-shaped request: non-empty tools, no structured
+ * output format, and no subagent markers. Includes `main_turn`, `fork_recap`,
+ * and `fork_compact` so `agy-adapter` continues to admit and answer the fork
+ * kinds locally when `sideRequests` is unset.
  */
 export function isClaudeCodeMainThreadRequest(
 	body: unknown,
@@ -159,22 +265,56 @@ export function isClaudeCodeMainThreadRequest(
 }
 
 /**
+ * Classify a Claude Code request across both wire-level shapes (`main_turn`,
+ * `title`, `helper`, `agent`) and anchored main-thread stateless forks
+ * (`fork_recap`, `fork_compact`).
+ */
+export function classifyClaudeCodeRequest(
+	body: unknown,
+	headers: Headers,
+): ClaudeCodeRequestKind {
+	// An unreadable/non-object body stays on the route so it answers as before.
+	if (!isPlainObject(body)) return "main_turn";
+	if (isClaudeCodeTitleRequest(body)) return "title";
+	if (isClaudeCodeSubagentRequest(headers, body)) return "agent";
+	if (!hasAnthropicToolList(body)) return "helper";
+	if (getAnthropicOutputFormat(body)) return "agent";
+	if (isClaudeCodeRecapRequest(body)) return "fork_recap";
+	if (isClaudeCodeCompactionRequest(body)) return "fork_compact";
+	return "main_turn";
+}
+
+/** Map a detailed request kind to the 3-way `sideRequests` routing tier. */
+export function sideRequestClassForKind(
+	kind: ClaudeCodeRequestKind,
+): RouteSideRequestClass {
+	switch (kind) {
+		case "main_turn":
+			return "served";
+		case "title":
+		case "helper":
+		case "fork_recap":
+		case "fork_compact":
+			return "helper";
+		case "agent":
+			return "agent";
+	}
+}
+
+/**
  * Exhaustively partition a request hitting an adapter-backed route into
  * `"served"`, `"helper"`, or `"agent"`.
  *
- * Invariant: `classifyAdapterSideRequest(body, headers) === "served"` iff
- * `body` is not a JSON object OR `isClaudeCodeTitleRequest(body)` OR
- * `isClaudeCodeMainThreadRequest(body, headers)`.
+ * When `sideRequests` is configured on an exclusive profile:
+ * - `"served"` (`main_turn`) stays on the adapter route.
+ * - `"helper"` (`title`, `helper`, `fork_recap`, `fork_compact`) routes to
+ *   `sideRequests.helperModel` (or `.model`).
+ * - `"agent"` (subagents, structured-output tool runs) routes to
+ *   `sideRequests.agentModel` (or `.model`).
  */
 export function classifyAdapterSideRequest(
 	body: unknown,
 	headers: Headers,
 ): RouteSideRequestClass {
-	// An unreadable/non-object body stays on the route so it answers as before.
-	if (!isPlainObject(body)) return "served";
-	if (isClaudeCodeTitleRequest(body)) return "served";
-	if (isClaudeCodeSubagentRequest(headers, body)) return "agent";
-	if (!hasAnthropicToolList(body)) return "helper";
-	if (!getAnthropicOutputFormat(body)) return "served";
-	return "agent";
+	return sideRequestClassForKind(classifyClaudeCodeRequest(body, headers));
 }
