@@ -434,6 +434,10 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	>;
 	/** Stop function returned by the multi-instance guard's heartbeat loop. */
 	private heartbeatStop: (() => Promise<void>) | null = null;
+	/** Memoized in-flight or completed startup guard + heartbeat init promise. */
+	private initPromise?: Promise<void>;
+	/** Set when retireInstanceHeartbeat() runs so an in-flight init cannot start a new timer. */
+	private heartbeatRetired = false;
 	/**
 	 * Hourly `incrementalVacuum()` ticks that bailed because the worker
 	 * couldn't claim the writer slot (SQLITE_BUSY). Bumped on every failure,
@@ -654,16 +658,35 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 
 	/**
 	 * Start the multi-instance guard and heartbeat loop. Call after construction.
+	 * Idempotent: concurrent and repeat calls share one initialization promise so
+	 * only a single heartbeat timer is ever started. Failed attempts clear the
+	 * memoized promise so callers can retry.
 	 */
-	async initializeAsync(): Promise<void> {
+	initializeAsync(): Promise<void> {
+		if (this.closing) return Promise.resolve();
+		if (this.initPromise) return this.initPromise;
+
+		const pending = this.runInitializeAsync();
+		this.initPromise = pending;
+		void pending.catch(() => {
+			if (this.initPromise === pending) {
+				this.initPromise = undefined;
+			}
+		});
+		return pending;
+	}
+
+	private async runInitializeAsync(): Promise<void> {
 		// Run the multi-instance guard after migrations so the heartbeat table
 		// exists before we probe it. SQLite migrations are synchronous so they
 		// were applied inside the constructor.
 		// Default mode is "warn" — see #351.
 		const mode = readMultiInstanceMode();
 		await runStartupGuard(this.adapter, { mode });
+		if (this.closing || this.heartbeatRetired) return;
 		// Start the heartbeat loop so this instance's row is refreshed
-		// while it lives. The stopper is invoked from close().
+		// while it lives. The stopper is invoked from close() or
+		// retireInstanceHeartbeat().
 		this.heartbeatStop = startHeartbeatLoop(this.adapter, {
 			isClosing: () => this.closing,
 		});
@@ -2217,6 +2240,7 @@ OAuth tokens will need to be re-authenticated.
 	close(): Promise<void> {
 		if (this.closePromise) return this.closePromise;
 		this.closing = true;
+		this.initPromise = undefined;
 		this.requestsDeletedListeners.clear();
 		this.invalidateTableRowCounts();
 		this.closePromise = this.closeOwnedResources();
@@ -2225,6 +2249,7 @@ OAuth tokens will need to be re-authenticated.
 
 	/** Retire only this process's heartbeat without closing the serving database. */
 	async retireInstanceHeartbeat(): Promise<void> {
+		this.heartbeatRetired = true;
 		const stop = this.heartbeatStop;
 		this.heartbeatStop = null;
 		if (!stop) return;

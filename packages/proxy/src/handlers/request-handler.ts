@@ -30,8 +30,11 @@ import {
 function stripInternalControlHeaders(headers: Headers): void {
 	headers.delete(INTERNAL_PROBE_SECRET_HEADER);
 	headers.delete(RESPONSES_ADAPTER_SECRET_HEADER);
+	headers.delete("x-hov-router-internal-auto-refresh-token");
+	headers.delete("x-hov-router-local-control-secret");
 	headers.delete("x-hov-router-auto-refresh");
 	headers.delete("x-hov-router-keepalive");
+	headers.delete("x-hov-router-bypass-session");
 	headers.delete(GUARD_REQUEST_ID_HEADER);
 	headers.delete(GUARD_CORRELATION_SECRET_HEADER);
 	// The rest of this list is every other in-use x-hov-router-* internal

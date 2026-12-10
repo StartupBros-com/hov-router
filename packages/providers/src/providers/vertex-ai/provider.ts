@@ -1,4 +1,10 @@
-import { TIME_CONSTANTS } from "@hov-router/core";
+import {
+	TIME_CONSTANTS,
+	ValidationError,
+	validateVertexModel,
+	validateVertexProjectId,
+	validateVertexRegion,
+} from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import type { Account } from "@hov-router/types";
 import { GoogleAuth } from "google-auth-library";
@@ -68,7 +74,7 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 	}
 
 	/**
-	 * Parse Vertex AI configuration from custom_endpoint field
+	 * Parse and validate Vertex AI configuration from custom_endpoint field
 	 */
 	private parseVertexConfig(account: Account): VertexAIConfig {
 		if (!account.custom_endpoint) {
@@ -77,18 +83,31 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 			);
 		}
 
+		let rawConfig: unknown;
 		try {
-			const config = JSON.parse(account.custom_endpoint) as VertexAIConfig;
-			if (!config.projectId || !config.region) {
-				throw new Error("Invalid Vertex AI configuration");
-			}
-			return config;
+			rawConfig = JSON.parse(account.custom_endpoint);
 		} catch (error) {
 			throw new Error(
 				`Failed to parse Vertex AI configuration for account ${account.name}: ${error}`,
 				{ cause: error },
 			);
 		}
+
+		if (
+			!rawConfig ||
+			typeof rawConfig !== "object" ||
+			Array.isArray(rawConfig)
+		) {
+			throw new ValidationError(
+				`Invalid Vertex AI configuration for account ${account.name}`,
+				"custom_endpoint",
+			);
+		}
+
+		const config = rawConfig as Partial<VertexAIConfig>;
+		const projectId = validateVertexProjectId(config.projectId, "projectId");
+		const region = validateVertexRegion(config.region, "region");
+		return { projectId, region };
 	}
 
 	/**
@@ -148,7 +167,13 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 			// Extract model from request body
 			const bodyText = new TextDecoder().decode(requestBodyBuffer);
 			const body = JSON.parse(bodyText);
-			const originalModel = body.model || "claude-sonnet-4-5-20250929";
+			if (body.model !== undefined && typeof body.model !== "string") {
+				throw new ValidationError(
+					"Vertex AI request model must be a string",
+					"model",
+				);
+			}
+			const originalModel = body.model ?? "claude-sonnet-4-5-20250929";
 
 			log.debug(
 				`[Vertex AI] prepareRequest - extracted model: ${originalModel}`,
@@ -164,7 +189,10 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 			}
 
 			// Convert to Vertex AI format
-			const vertexModel = convertToVertexAIModel(transformedModel);
+			const vertexModel = validateVertexModel(
+				convertToVertexAIModel(transformedModel),
+				"model",
+			);
 			log.debug(`prepareRequest - Vertex format: ${vertexModel}`);
 
 			// Store models in account for buildUrl to use
@@ -181,6 +209,9 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 				}
 			)._originalModel = originalModel;
 		} catch (error) {
+			if (error instanceof ValidationError) {
+				throw error;
+			}
 			log.error("[Vertex AI] prepareRequest - failed to extract model:", error);
 		}
 	}
@@ -199,11 +230,12 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 
 		const config = this.parseVertexConfig(account);
 
-		// Get model from temporary storage (set in transformRequestBody)
+		// Get model from temporary storage (set in prepareRequest)
 		// Fallback to sonnet in Vertex AI format if not set
-		const model =
-			(account as Account & { _vertexModel?: string })._vertexModel ||
+		const rawModel =
+			(account as Account & { _vertexModel?: string })._vertexModel ??
 			"claude-sonnet-4-5@20250929";
+		const model = validateVertexModel(rawModel, "model");
 
 		log.debug(`buildUrl called - using model: ${model}`);
 
@@ -213,13 +245,32 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 		const specifier = isStreaming ? "streamRawPredict" : "rawPredict";
 
 		// Build base URL - use global endpoint for 'global' region
-		const baseUrl =
+		const expectedHostname =
 			config.region === "global"
-				? "https://aiplatform.googleapis.com"
-				: `https://${config.region}-aiplatform.googleapis.com`;
+				? "aiplatform.googleapis.com"
+				: `${config.region}-aiplatform.googleapis.com`;
+		const baseUrl = `https://${expectedHostname}`;
 
 		// Build full Vertex AI URL with model in path
-		const fullUrl = `${baseUrl}/v1/projects/${config.projectId}/locations/${config.region}/publishers/anthropic/models/${model}:${specifier}`;
+		const expectedPath = `/v1/projects/${config.projectId}/locations/${config.region}/publishers/anthropic/models/${model}:${specifier}`;
+		const fullUrl = `${baseUrl}${expectedPath}`;
+
+		const parsed = new URL(fullUrl);
+		if (
+			parsed.protocol !== "https:" ||
+			parsed.hostname !== expectedHostname ||
+			!/^(?:[a-z]+-[a-z]+\d+-)?aiplatform\.googleapis\.com$/.test(
+				parsed.hostname,
+			) ||
+			parsed.pathname !== expectedPath ||
+			parsed.search !== "" ||
+			parsed.hash !== ""
+		) {
+			throw new ValidationError(
+				`Invalid Vertex AI URL constructed for account ${account.name}`,
+				"custom_endpoint",
+			);
+		}
 
 		log.debug(`Full Vertex AI URL: ${fullUrl}`);
 

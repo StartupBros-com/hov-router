@@ -1292,13 +1292,12 @@ export class UsageCollector {
 			return;
 		}
 
-		// Update account usage if authenticated
-		if (msg.accountId && msg.accountId !== NO_ACCOUNT_ID) {
-			const accountId = msg.accountId; // Capture for closure
-			this.asyncWriter.enqueue(async () =>
-				this.dbOps.updateAccountUsage(accountId),
-			);
-		}
+		// Account usage (`request_count`, `total_requests`, `session_start`,
+		// `session_request_count`) is updated solely by
+		// `response-processor.ts#updateAccountMetadata`, which also honors the
+		// trusted keepalive `bypassSession` contract. Calling `updateAccountUsage`
+		// again here double-counted every delivered request (+2) and broke
+		// keepalive session bypass.
 	}
 
 	handleChunk(requestId: string, data: Uint8Array): void {

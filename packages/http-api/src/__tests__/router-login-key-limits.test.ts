@@ -142,6 +142,53 @@ describe("a Tailscale login and API keys", () => {
 		expect(await dbOps.countAllApiKeys()).toBe(0);
 	});
 
+	it("cannot bypass first-key refusal with a dummy x-api-key or Authorization header when no keys exist", async () => {
+		const url = new URL("http://localhost/api/api-keys");
+		const attempts: Array<Record<string, string>> = [
+			// Dummy key with a valid Tailscale dashboard proof
+			{
+				origin,
+				[TAILSCALE_DASHBOARD_HEADER]: proof("POST", "/api/api-keys"),
+				"x-api-key": "dummy-key",
+			},
+			{
+				origin,
+				[TAILSCALE_DASHBOARD_HEADER]: proof("POST", "/api/api-keys"),
+				authorization: "Bearer dummy-key",
+			},
+			// Dummy key without a Tailscale dashboard proof (e.g. guard omitted proof)
+			{
+				"x-api-key": "dummy-key",
+			},
+			{
+				authorization: "Bearer dummy-key",
+			},
+			// Empty or malformed credential headers must fail closed too
+			{
+				"x-api-key": "",
+			},
+			{
+				authorization: "Basic dummy",
+			},
+		];
+		for (const extraHeaders of attempts) {
+			const headers = new Headers({
+				"content-type": "application/json",
+				...extraHeaders,
+			});
+			const response = await router.handleRequest(
+				url,
+				new Request(url, {
+					method: "POST",
+					headers,
+					body: JSON.stringify({ name: "escalated-admin", role: "admin" }),
+				}),
+			);
+			expect(response?.status).toBe(401);
+		}
+		expect(await dbOps.countAllApiKeys()).toBe(0);
+	});
+
 	it("can make a key API-only but not admin; an admin key still promotes", async () => {
 		const admin = await hostKey("host-admin", "admin");
 		const second = await hostKey("second-admin", "admin");

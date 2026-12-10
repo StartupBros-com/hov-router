@@ -33,8 +33,11 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 		const headers = new Headers({
 			"x-hov-router-internal-probe-secret": "s3cr3t",
 			"x-hov-router-responses-adapter-secret": "s3cr3t",
+			"x-hov-router-internal-auto-refresh-token": "s3cr3t",
+			"x-hov-router-local-control-secret": "s3cr3t",
 			"x-hov-router-auto-refresh": "true",
 			"x-hov-router-keepalive": "true",
+			"x-hov-router-bypass-session": "true",
 			"x-hov-router-guard-request-id": "signed-envelope",
 			"x-hov-router-guard-correlation-secret": "must-never-be-http",
 			"x-hov-router-request-id": "req-1",
@@ -58,8 +61,13 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 		expect(
 			sentHeaders?.get("x-hov-router-responses-adapter-secret"),
 		).toBeNull();
+		expect(
+			sentHeaders?.get("x-hov-router-internal-auto-refresh-token"),
+		).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-local-control-secret")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-auto-refresh")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-keepalive")).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-bypass-session")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-guard-request-id")).toBeNull();
 		expect(
 			sentHeaders?.get("x-hov-router-guard-correlation-secret"),
@@ -135,7 +143,10 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 			headers: {
 				"x-hov-router-internal-probe-secret": "s3cr3t",
 				"x-hov-router-responses-adapter-secret": "s3cr3t",
+				"x-hov-router-internal-auto-refresh-token": "s3cr3t",
+				"x-hov-router-local-control-secret": "s3cr3t",
 				"x-hov-router-keepalive": "true",
+				"x-hov-router-bypass-session": "true",
 				"x-hov-router-guard-request-id": "signed-envelope",
 				"x-hov-router-guard-correlation-secret": "must-never-be-http",
 				"x-hov-router-request-id": "req-1",
@@ -148,7 +159,12 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 		expect(
 			sentHeaders?.get("x-hov-router-responses-adapter-secret"),
 		).toBeNull();
+		expect(
+			sentHeaders?.get("x-hov-router-internal-auto-refresh-token"),
+		).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-local-control-secret")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-keepalive")).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-bypass-session")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-guard-request-id")).toBeNull();
 		expect(
 			sentHeaders?.get("x-hov-router-guard-correlation-secret"),

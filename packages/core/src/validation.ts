@@ -283,6 +283,80 @@ export function validateEndpointUrl(url: unknown, field = "endpoint"): string {
 	}
 }
 
+export const VERTEX_REGION_PATTERN = /^(global|[a-z]+-[a-z]+\d+)$/;
+export const VERTEX_PROJECT_ID_PATTERN = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+export const VERTEX_MODEL_PATTERN = /^[A-Za-z0-9._@-]+$/;
+
+/**
+ * Validate a Google Cloud Vertex AI region ("global" or regional identifier
+ * such as "us-east5", "us-central1", "europe-west1").
+ */
+export function validateVertexRegion(
+	region: unknown,
+	field = "region",
+): string {
+	const value = validateString(region, field, {
+		required: true,
+		minLength: 1,
+		maxLength: 64,
+		transform: sanitizers.trim,
+	});
+	if (!value || !VERTEX_REGION_PATTERN.test(value)) {
+		throw new ValidationError(
+			`${field} must be 'global' or a valid Google Cloud region (e.g. 'us-east5')`,
+			field,
+			region,
+		);
+	}
+	return value;
+}
+
+/**
+ * Validate a Google Cloud Project ID (6-30 lowercase letters, digits, or
+ * hyphens, starting with a letter and ending with a letter or digit).
+ */
+export function validateVertexProjectId(
+	projectId: unknown,
+	field = "projectId",
+): string {
+	const value = validateString(projectId, field, {
+		required: true,
+		minLength: 6,
+		maxLength: 30,
+		transform: sanitizers.trim,
+	});
+	if (!value || !VERTEX_PROJECT_ID_PATTERN.test(value)) {
+		throw new ValidationError(
+			`${field} must be a valid Google Cloud project ID (6-30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit)`,
+			field,
+			projectId,
+		);
+	}
+	return value;
+}
+
+/**
+ * Validate a Vertex AI model path segment. Rejects path traversal (`..`, `/`),
+ * query/fragment delimiters (`?`, `#`), and any character outside `[A-Za-z0-9._@-]`.
+ */
+export function validateVertexModel(model: unknown, field = "model"): string {
+	if (typeof model !== "string" || model.length === 0) {
+		throw new ValidationError(`${field} must be a non-empty string`, field);
+	}
+	if (
+		model.length > 128 ||
+		model.includes("..") ||
+		!VERTEX_MODEL_PATTERN.test(model)
+	) {
+		throw new ValidationError(
+			`${field} contains invalid characters for a Vertex AI model identifier`,
+			field,
+			model,
+		);
+	}
+	return model;
+}
+
 /**
  * Validate API key format (basic check)
  */

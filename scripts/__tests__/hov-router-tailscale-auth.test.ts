@@ -328,6 +328,104 @@ test("only private keyless dashboard requests carry an accepted proof", async ()
 	expect(guard.log()).not.toContain(login);
 });
 
+test("private ingress with zero active keys rejects dummy credentials and malformed auth headers", async () => {
+	const socket = `${directory()}/serve.sock`;
+	const secret = randomBytes(32);
+	const auth = new AuthService(
+		{
+			countActiveApiKeys: async () => 0,
+			getActiveApiKeys: async () => [],
+			updateApiKeyUsage: async () => {},
+		} as never,
+		undefined,
+		undefined,
+		createTailscaleDashboardVerifier(secret),
+	);
+	let backendHits = 0;
+	const backend = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req) {
+			backendHits++;
+			const path = new URL(req.url).pathname;
+			const result = await auth.authenticateRequest(req, path, req.method);
+			return Response.json(
+				{
+					authenticated: result.isAuthenticated,
+					byLogin: result.dashboardIdentity !== undefined,
+					error: result.error,
+				},
+				{ status: result.isAuthenticated ? 200 : 401 },
+			);
+		},
+	});
+	cleanup.push(() => backend.stop(true));
+	const guard = start({
+		...config(socket, secret),
+		HOV_ROUTER_UPSTREAM: backend.url.origin,
+	});
+	await guard.port;
+
+	// Non-allowlisted peer with empty or malformed credential headers is refused
+	// at the guard (403) without reaching the backend.
+	const beforeMalformed = backendHits;
+	for (const headers of [
+		{ "tailscale-user-login": "stranger@example.test", "x-api-key": "" },
+		{
+			"tailscale-user-login": "stranger@example.test",
+			authorization: "Basic junk",
+		},
+		{ "x-api-key": ["a", "b"] },
+	]) {
+		const res = await send(
+			socket,
+			"/api/api-keys",
+			headers as Record<string, string | string[]>,
+			"POST",
+		);
+		expect(res.status).toBe(403);
+	}
+	expect(backendHits).toBe(beforeMalformed);
+
+	// Non-allowlisted peer or allowed login sending a dummy x-api-key / Bearer
+	// token cannot authenticate or drop byLogin to create the first key.
+	for (const caller of [
+		{ "tailscale-user-login": "stranger@example.test" },
+		{ ...identity, origin },
+	]) {
+		for (const cred of [
+			{ "x-api-key": "dummy-key" },
+			{ authorization: "Bearer dummy-key" },
+		]) {
+			const postRes = await send(
+				socket,
+				"/api/api-keys",
+				{ ...caller, ...cred },
+				"POST",
+			);
+			expect(postRes.status).toBe(401);
+			expect(JSON.parse(postRes.body)).toMatchObject({
+				authenticated: false,
+				error: "Invalid API key",
+			});
+
+			const getRes = await send(socket, "/api/accounts", {
+				...caller,
+				...cred,
+			});
+			expect(getRes.status).toBe(401);
+		}
+	}
+
+	// Allowed login without an explicit credential still authenticates with byLogin=true.
+	const allowed = await send(socket, "/api/api-keys", { ...identity, origin }, "POST");
+	expect(allowed.status).toBe(200);
+	expect(JSON.parse(allowed.body)).toMatchObject({
+		authenticated: true,
+		byLogin: true,
+	});
+});
+
 test("a private request waiting across handoff is signed with the replacement credential", async () => {
 	const socket = `${directory()}/serve.sock`;
 	const firstSecret = randomBytes(32);

@@ -47,7 +47,7 @@ const MINIMAL_BODIES: Record<string, Record<string, unknown>> = {
 	zai: { ...KEY },
 	minimax: { ...KEY },
 	deepseek: { ...KEY },
-	"vertex-ai": { projectId: "proj", region: "us-central1" },
+	"vertex-ai": { projectId: "test-proj", region: "us-central1" },
 	bedrock: { profile: "default", region: "us-east-1" },
 	"alibaba-coding-plan": { ...KEY },
 	kilo: { ...KEY },

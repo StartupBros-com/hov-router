@@ -4,6 +4,7 @@ import {
 	createHostedSearchLifecycleReducer,
 	type HostedSearchLifecycleInput,
 } from "../../server-tools/hosted-search-lifecycle";
+import { processCodexHostedSearchResponse } from "./server-tool-attempt-plan";
 import {
 	CODEX_HOSTED_SEARCH_NONSEMANTIC_EVENT_TYPES,
 	CODEX_SERVER_TOOL_RESPONSE_LIMITS,
@@ -450,8 +451,28 @@ describe("Codex native hosted-search response decoder", () => {
 				.map((event) => event.type),
 		).toEqual(CODEX_HOSTED_SEARCH_NONSEMANTIC_EVENT_TYPES);
 		const instance = decoder();
-		for (const event of generic)
-			expect(instance.acceptSseEvent(event)).toEqual([]);
+		for (const event of generic) {
+			const emitted = instance.acceptSseEvent(event);
+			if (
+				event.type === "response.output_item.done" &&
+				(event.item as JsonRecord | undefined)?.type === "message"
+			) {
+				expect(emitted.map((entry) => entry.type)).toEqual([
+					"answer_text_started",
+					"answer_text_completed",
+				]);
+				expect(
+					(
+						emitted[0] as Extract<
+							HostedSearchLifecycleInput,
+							{ type: "answer_text_started" }
+						>
+					).text,
+				).toBe("fixture");
+			} else {
+				expect(emitted).toEqual([]);
+			}
+		}
 		expectContentFreeFailure(() =>
 			instance.acceptSseEvent({
 				type: "response.audio.delta",
@@ -837,16 +858,27 @@ describe("Codex native hosted-search response decoder", () => {
 		const exactTextBytes =
 			CODEX_SERVER_TOOL_RESPONSE_LIMITS.retainedBytes -
 			exact.snapshot().retainedBytes;
+		const exactText = "x".repeat(exactTextBytes);
+		const emitted = exact.acceptSseEvent({
+			type: "response.output_text.done",
+			sequence_number: 1,
+			output_index: 0,
+			content_index: 0,
+			item_id: "msg_text",
+			text: exactText,
+		});
+		expect(emitted.map((entry) => entry.type)).toEqual([
+			"answer_text_started",
+			"answer_text_completed",
+		]);
 		expect(
-			exact.acceptSseEvent({
-				type: "response.output_text.done",
-				sequence_number: 1,
-				output_index: 0,
-				content_index: 0,
-				item_id: "msg_text",
-				text: "x".repeat(exactTextBytes),
-			}),
-		).toEqual([]);
+			(
+				emitted[0] as Extract<
+					HostedSearchLifecycleInput,
+					{ type: "answer_text_started" }
+				>
+			).text,
+		).toBe(exactText);
 		expect(exact.snapshot().retainedBytes).toBeLessThan(1024);
 
 		const over = prepare();
@@ -1415,5 +1447,103 @@ describe("opaque id shape (issue #149)", () => {
 	it("keeps an alphanumeric leading character on the first draw", () => {
 		const callId = declaredCallId(riggedRandomBytes([0]));
 		expect(callId).toMatch(/^srvtoolu_A/u);
+	});
+});
+
+describe("Codex hosted-search uncited assistant output_text", () => {
+	it("emits answer_text_started and answer_text_completed for non-empty uncited output_text", () => {
+		const events = decoder().acceptResponse(
+			completedResponse([
+				messageItem("msg_uncited", "Direct answer without citations.", []),
+			]),
+		);
+
+		expect(events.map((event) => event.type)).toEqual([
+			"answer_text_started",
+			"answer_text_completed",
+			"usage_observation",
+			"terminal",
+		]);
+		const started = events[0] as Extract<
+			HostedSearchLifecycleInput,
+			{ type: "answer_text_started" }
+		>;
+		const completed = events[1] as Extract<
+			HostedSearchLifecycleInput,
+			{ type: "answer_text_completed" }
+		>;
+		expect(started.text).toBe("Direct answer without citations.");
+		expect(completed.blockId).toBe(started.blockId);
+		assertLifecycleAccepts(events);
+	});
+
+	it("still skips empty uncited output_text without emitting an empty block", () => {
+		const events = decoder().acceptResponse(
+			completedResponse([messageItem("msg_empty", "", [])]),
+		);
+
+		expect(events.map((event) => event.type)).toEqual([
+			"usage_observation",
+			"terminal",
+		]);
+		assertLifecycleAccepts(events);
+	});
+
+	it("preserves uncited assistant text through HostedResponsePipeline (JSON and SSE)", async () => {
+		const sseBody = [
+			'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"resp_uncited","model":"gpt-5.4","status":"in_progress","usage":{"input_tokens":10,"output_tokens":0}}}\n\n',
+			'event: response.output_item.added\ndata: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_uncited","type":"message","status":"in_progress","role":"assistant","content":[]}}\n\n',
+			'event: response.content_part.added\ndata: {"type":"response.content_part.added","sequence_number":2,"item_id":"msg_uncited","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}\n\n',
+			'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_uncited","output_index":0,"content_index":0,"delta":"Plain uncited answer."}\n\n',
+			'event: response.output_text.done\ndata: {"type":"response.output_text.done","sequence_number":4,"item_id":"msg_uncited","output_index":0,"content_index":0,"text":"Plain uncited answer."}\n\n',
+			'event: response.content_part.done\ndata: {"type":"response.content_part.done","sequence_number":5,"item_id":"msg_uncited","output_index":0,"content_index":0,"part":{"type":"output_text","text":"Plain uncited answer.","annotations":[]}}\n\n',
+			'event: response.output_item.done\ndata: {"type":"response.output_item.done","sequence_number":6,"output_index":0,"item":{"id":"msg_uncited","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Plain uncited answer.","annotations":[]}]}}\n\n',
+			'event: response.completed\ndata: {"type":"response.completed","sequence_number":7,"response":{"id":"resp_uncited","model":"gpt-5.4","status":"completed","output":[{"id":"msg_uncited","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Plain uncited answer.","annotations":[]}]}],"usage":{"input_tokens":10,"output_tokens":5}}}\n\n',
+		].join("");
+
+		const replayIssuer = async () => "opaque-replay-token";
+
+		const jsonResponse = await processCodexHostedSearchResponse({
+			response: new Response(sseBody, {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			}),
+			requestedStream: false,
+			physicalModel: "gpt-5.4",
+			capabilityProofKey: "codex-web-search-v1",
+			replayIssuer,
+			sanitizeHeaders: (h) => new Headers(h),
+			sanitizeClientFunctionArguments: (_name, args) => args,
+			fallback: () => {
+				throw new Error("unexpected fallback");
+			},
+		});
+		expect(jsonResponse.status).toBe(200);
+		const jsonBody = (await jsonResponse.json()) as {
+			content: Array<{ type: string; text?: string }>;
+		};
+		expect(jsonBody.content).toEqual([
+			{ type: "text", text: "Plain uncited answer." },
+		]);
+
+		const sseResponse = await processCodexHostedSearchResponse({
+			response: new Response(sseBody, {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			}),
+			requestedStream: true,
+			physicalModel: "gpt-5.4",
+			capabilityProofKey: "codex-web-search-v1",
+			replayIssuer,
+			sanitizeHeaders: (h) => new Headers(h),
+			sanitizeClientFunctionArguments: (_name, args) => args,
+			fallback: () => {
+				throw new Error("unexpected fallback");
+			},
+		});
+		expect(sseResponse.status).toBe(200);
+		const sseText = await sseResponse.text();
+		expect(sseText).toContain('"type":"text_delta"');
+		expect(sseText).toContain('"text":"Plain uncited answer."');
 	});
 });

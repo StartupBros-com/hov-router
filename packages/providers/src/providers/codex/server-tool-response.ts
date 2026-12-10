@@ -1431,7 +1431,7 @@ export class CodexServerToolResponseDecoder {
 		state.signature = signature;
 		state.annotations.splice(0);
 		this.enforceAggregateBounds();
-		if (citations.length === 0) return prelude;
+		if (citations.length === 0 && text.length === 0) return prelude;
 		const blockId = this.newOpaqueId("srvtext_");
 		this.enforceAggregateBounds();
 		return [

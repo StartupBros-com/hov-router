@@ -14,6 +14,8 @@ import {
 	validateApiKey,
 	validateEndpointUrl,
 	validatePriority,
+	validateVertexProjectId,
+	validateVertexRegion,
 } from "@hov-router/core";
 import type { DatabaseOperations } from "@hov-router/database";
 import { createOAuthFlow } from "@hov-router/oauth-flow";
@@ -562,18 +564,14 @@ async function createVertexAIAccount(
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 
-	if (!projectId || projectId.trim().length === 0) {
-		throw new Error("Project ID is required for Vertex AI account");
-	}
-	if (!region || region.trim().length === 0) {
-		throw new Error("Region is required for Vertex AI account");
-	}
+	const validatedProjectId = validateVertexProjectId(projectId, "projectId");
+	const validatedRegion = validateVertexRegion(region, "region");
 	const validatedPriority = validatePriority(priority, "priority");
 
 	// Store project ID and region in custom_endpoint as JSON
 	const vertexConfig = JSON.stringify({
-		projectId: projectId.trim(),
-		region: region.trim(),
+		projectId: validatedProjectId,
+		region: validatedRegion,
 	});
 
 	await dbOps.getAdapter().run(
