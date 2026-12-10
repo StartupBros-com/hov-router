@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Logger } from "@hov-router/logger";
-import { CACHE_HEALTH_STATE_SCHEMA } from "./cache-health-schema";
 import { restrictDbFile } from "./file-modes";
 import { foldLegacyModelMappings } from "./legacy-model-mapping-fold";
 import { addPerformanceIndexes } from "./performance-indexes";
@@ -508,6 +507,54 @@ function ensureMemberNoticesSchema(db: Database): void {
 	);
 }
 
+function ensureIncidentsSchema(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS incidents (
+			id TEXT PRIMARY KEY,
+			fingerprint TEXT NOT NULL,
+			rule_id TEXT NOT NULL,
+			category TEXT NOT NULL,
+			tier TEXT NOT NULL CHECK (tier IN ('page', 'advisory')),
+			severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+			status TEXT NOT NULL CHECK (status IN ('pending', 'open', 'resolved')),
+			title TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			blast_radius TEXT,
+			action_label TEXT,
+			action_href TEXT,
+			account_id TEXT,
+			account_name TEXT,
+			provider TEXT,
+			model TEXT,
+			evidence_json TEXT NOT NULL DEFAULT '{}',
+			occurrences INTEGER NOT NULL DEFAULT 1,
+			flap_count INTEGER NOT NULL DEFAULT 0,
+			first_seen_at INTEGER NOT NULL,
+			opened_at INTEGER,
+			last_seen_at INTEGER NOT NULL,
+			resolved_at INTEGER,
+			acknowledged_at INTEGER,
+			snoozed_until INTEGER,
+			notified_at INTEGER,
+			resolved_notified_at INTEGER,
+			discord_message_id TEXT,
+			delivery_error TEXT
+		)
+	`);
+	db.run(
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_fingerprint ON incidents(fingerprint) WHERE status IN ('pending', 'open')`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_status_tier ON incidents(status, tier, last_seen_at DESC)`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_resolved_at ON incidents(resolved_at DESC) WHERE status = 'resolved'`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_fingerprint_resolved ON incidents(fingerprint, resolved_at DESC) WHERE status = 'resolved'`,
+	);
+}
+
 function ensureRoutingAttemptsSchema(db: Database): void {
 	db.run(`
 		CREATE TABLE IF NOT EXISTS routing_attempts (
@@ -649,7 +696,7 @@ export function ensureSchema(db: Database): void {
 	`);
 
 	ensureRoutingAttemptsSchema(db);
-	db.run(CACHE_HEALTH_STATE_SCHEMA);
+	ensureIncidentsSchema(db);
 
 	// Create indexes for faster queries
 	db.run(
@@ -666,31 +713,6 @@ export function ensureSchema(db: Database): void {
 	// index load-bearing (#252).
 	db.run(
 		`CREATE INDEX IF NOT EXISTS idx_requests_account_timestamp ON requests(account_used, timestamp DESC)`,
-	);
-
-	// Create alerts table for threshold and anomaly alert history
-	db.run(`
-		CREATE TABLE IF NOT EXISTS alerts (
-			id TEXT PRIMARY KEY,
-			timestamp INTEGER NOT NULL,
-			type TEXT NOT NULL,
-			severity TEXT NOT NULL,
-			title TEXT NOT NULL,
-			message TEXT NOT NULL,
-			value REAL,
-			threshold REAL,
-			account TEXT,
-			model TEXT,
-			project TEXT,
-			request_id TEXT,
-			acknowledged INTEGER NOT NULL DEFAULT 0
-		)
-	`);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_alerts_timestamp ON alerts(timestamp DESC)`,
-	);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_alerts_acknowledged ON alerts(acknowledged)`,
 	);
 
 	// Create request_payloads table for storing full request/response data
@@ -2062,7 +2084,10 @@ export function runMigrations(db: Database, dbPath?: string): void {
 	// Ensure base schema exists first (outside transaction as it creates tables)
 	ensureSchema(db);
 	migrateCodexResetRedemptionsAutomaticUse(db);
-	db.run(CACHE_HEALTH_STATE_SCHEMA);
+	ensureIncidentsSchema(db);
+	// Clean break from legacy append-only alerts & cache-health reuse tables (#1202).
+	db.run("DROP TABLE IF EXISTS alerts");
+	db.run("DROP TABLE IF EXISTS cache_health_state");
 	for (const [column, type] of [
 		["account_generation", "BIGINT"],
 		["cache_health_native", "INTEGER"],

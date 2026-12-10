@@ -61,11 +61,14 @@ import {
 import { createAgentUpdateHandler } from "./handlers/agents-update";
 import {
 	createAlertAcknowledgeHandler,
+	createAlertResolveHandler,
+	createAlertSnoozeHandler,
 	createAlertsAcknowledgeAllHandler,
 	createAlertsConfigGetHandler,
 	createAlertsConfigSetHandler,
 	createAlertsHistoryHandler,
 	createAlertsStreamHandler,
+	createAlertsTestWebhookHandler,
 } from "./handlers/alerts";
 import { createAnalyticsHandler } from "./handlers/analytics";
 import {
@@ -312,6 +315,9 @@ export class APIRouter {
 		const alertsHistoryHandler = createAlertsHistoryHandler(this.context);
 		const alertsConfigGetHandler = createAlertsConfigGetHandler(this.context);
 		const alertsConfigSetHandler = createAlertsConfigSetHandler(this.context);
+		const alertsTestWebhookHandler = createAlertsTestWebhookHandler(
+			this.context,
+		);
 		const alertsAckAllHandler = createAlertsAcknowledgeAllHandler(this.context);
 		const alertsStreamHandler = createAlertsStreamHandler();
 		const oauthInitHandler = createOAuthInitHandler(dbOps);
@@ -600,12 +606,15 @@ export class APIRouter {
 		// The cache-parity and alert routes lived under /api/insights until
 		// 7.0.0; the old paths answer 410 (removed-endpoints.ts).
 		this.handlers.set("GET:/api/cache-parity", () => cacheParityHandler());
-		// Alert routes
+		// Alert / Incident routes
 		this.handlers.set("GET:/api/alerts", (_req, url) =>
 			alertsHistoryHandler(url.searchParams),
 		);
 		this.handlers.set("POST:/api/alerts", (req) => alertsConfigSetHandler(req));
 		this.handlers.set("GET:/api/alerts/config", () => alertsConfigGetHandler());
+		this.handlers.set("POST:/api/alerts/test", () =>
+			alertsTestWebhookHandler(),
+		);
 		this.handlers.set("POST:/api/alerts/acknowledge-all", () =>
 			alertsAckAllHandler(),
 		);
@@ -1200,17 +1209,44 @@ export class APIRouter {
 			}
 		}
 
-		// Alert acknowledge by ID (guard against the static acknowledge-all path)
+		// Incident actions by ID:
+		// - POST /api/alerts/:id                (acknowledge)
+		// - POST /api/alerts/:id/acknowledge    (acknowledge)
+		// - POST /api/alerts/:id/snooze         (snooze / unsnooze)
+		// - POST /api/alerts/:id/resolve        (manual resolve / dismiss)
 		if (
 			path.startsWith("/api/alerts/") &&
 			method === "POST" &&
-			!path.endsWith("/acknowledge-all")
+			path !== "/api/alerts/acknowledge-all" &&
+			path !== "/api/alerts/test"
 		) {
-			// ["", "api", "alerts", "<id>"]
-			const alertId = decodeURIComponent(path.split("/")[3] ?? "");
+			const parts = path.split("/");
+			const alertId = decodeURIComponent(parts[3] ?? "");
+			const subAction = parts[4];
 			if (alertId) {
-				const alertAckHandler = createAlertAcknowledgeHandler(this.context);
-				return await this.wrapHandler(() => alertAckHandler(alertId))(req, url);
+				if (
+					parts.length === 4 ||
+					(parts.length === 5 && subAction === "acknowledge")
+				) {
+					const alertAckHandler = createAlertAcknowledgeHandler(this.context);
+					return await this.wrapHandler(() => alertAckHandler(alertId))(
+						req,
+						url,
+					);
+				}
+				if (parts.length === 5 && subAction === "snooze") {
+					const alertSnoozeHandler = createAlertSnoozeHandler(this.context);
+					return await this.wrapHandler((request) =>
+						alertSnoozeHandler(request, alertId),
+					)(req, url);
+				}
+				if (parts.length === 5 && subAction === "resolve") {
+					const alertResolveHandler = createAlertResolveHandler(this.context);
+					return await this.wrapHandler(() => alertResolveHandler(alertId))(
+						req,
+						url,
+					);
+				}
 			}
 		}
 

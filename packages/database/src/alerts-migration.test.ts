@@ -1,141 +1,97 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { ensureSchema, runMigrations } from "./migrations";
 
-const EXPECTED_ALERT_COLUMNS = [
-	"id",
-	"timestamp",
-	"type",
-	"severity",
-	"title",
-	"message",
-	"value",
-	"threshold",
-	"account",
-	"model",
-	"project",
-	"request_id",
-	"acknowledged",
-];
+describe("incidents schema migration (#1202)", () => {
+	it("creates the incidents table and enforces one active row per fingerprint", () => {
+		const db = new Database(":memory:");
+		ensureSchema(db);
 
-describe("Alerts Table Migration (issue #250)", () => {
-	let db: Database;
+		const insert = db.prepare(`
+			INSERT INTO incidents (
+				id, fingerprint, rule_id, category, tier, severity, status,
+				title, summary, first_seen_at, opened_at, last_seen_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`);
 
-	beforeEach(() => {
-		db = new Database(":memory:");
-	});
+		insert.run(
+			"inc-1",
+			"account.auth_required:00000000-0000-4000-8000-000000000001",
+			"account.auth_required",
+			"account",
+			"page",
+			"warning",
+			"open",
+			"Account needs re-authentication",
+			"OAuth refresh failed",
+			1_000,
+			1_000,
+			1_000,
+		);
 
-	afterEach(() => {
+		// A second active row with the same fingerprint is rejected by the partial unique index.
+		expect(() =>
+			insert.run(
+				"inc-2",
+				"account.auth_required:00000000-0000-4000-8000-000000000001",
+				"account.auth_required",
+				"account",
+				"page",
+				"critical",
+				"open",
+				"Duplicate",
+				"Duplicate",
+				2_000,
+				2_000,
+				2_000,
+			),
+		).toThrow();
+
+		// Once resolved, a new episode with the same fingerprint is allowed.
+		db.prepare(
+			"UPDATE incidents SET status = 'resolved', resolved_at = ? WHERE id = ?",
+		).run(3_000, "inc-1");
+
+		insert.run(
+			"inc-2",
+			"account.auth_required:00000000-0000-4000-8000-000000000001",
+			"account.auth_required",
+			"account",
+			"page",
+			"warning",
+			"open",
+			"Account needs re-authentication",
+			"Second outage",
+			4_000,
+			4_000,
+			4_000,
+		);
+
+		const rows = db
+			.prepare("SELECT id, status FROM incidents ORDER BY first_seen_at ASC")
+			.all() as Array<{ id: string; status: string }>;
+		expect(rows).toEqual([
+			{ id: "inc-1", status: "resolved" },
+			{ id: "inc-2", status: "open" },
+		]);
 		db.close();
 	});
 
-	it("creates the alerts table with expected columns on a fresh database", () => {
-		ensureSchema(db);
-		runMigrations(db);
-
-		const columns = db.prepare("PRAGMA table_info(alerts)").all() as Array<{
-			name: string;
-			type: string;
-			notnull: number;
-		}>;
-		const columnNames = columns.map((col) => col.name);
-
-		for (const expected of EXPECTED_ALERT_COLUMNS) {
-			expect(columnNames).toContain(expected);
-		}
-	});
-
-	it("uses the expected column types and constraints", () => {
-		ensureSchema(db);
-
-		const columns = db.prepare("PRAGMA table_info(alerts)").all() as Array<{
-			name: string;
-			type: string;
-			notnull: number;
-			pk: number;
-		}>;
-		const byName = new Map(columns.map((col) => [col.name, col]));
-
-		expect(byName.get("id")?.pk).toBe(1);
-		expect(byName.get("timestamp")?.type.toUpperCase()).toBe("INTEGER");
-		expect(byName.get("timestamp")?.notnull).toBe(1);
-		expect(byName.get("type")?.notnull).toBe(1);
-		expect(byName.get("severity")?.notnull).toBe(1);
-		expect(byName.get("title")?.notnull).toBe(1);
-		expect(byName.get("message")?.notnull).toBe(1);
-		expect(byName.get("value")?.type.toUpperCase()).toBe("REAL");
-		expect(byName.get("threshold")?.type.toUpperCase()).toBe("REAL");
-		expect(byName.get("acknowledged")?.type.toUpperCase()).toBe("INTEGER");
-		expect(byName.get("acknowledged")?.notnull).toBe(1);
-	});
-
-	it("creates the alerts indexes", () => {
-		ensureSchema(db);
-
-		const indexes = db
-			.prepare(
-				"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'alerts'",
-			)
-			.all() as Array<{ name: string }>;
-		const indexNames = indexes.map((idx) => idx.name);
-
-		expect(indexNames).toContain("idx_alerts_timestamp");
-		expect(indexNames).toContain("idx_alerts_acknowledged");
-	});
-
-	it("adds the alerts table when upgrading an existing pre-alerts database", () => {
-		// Simulate an existing install: full schema except the alerts table.
-		ensureSchema(db);
-		db.run("DROP TABLE alerts");
+	it("drops legacy alerts and cache_health_state tables during runMigrations", () => {
+		const db = new Database(":memory:");
+		db.run("CREATE TABLE alerts (id TEXT PRIMARY KEY)");
+		db.run("CREATE TABLE cache_health_state (scope_key TEXT PRIMARY KEY)");
 
 		runMigrations(db);
 
-		const columns = db.prepare("PRAGMA table_info(alerts)").all() as Array<{
-			name: string;
-		}>;
-		const columnNames = columns.map((col) => col.name);
-		for (const expected of EXPECTED_ALERT_COLUMNS) {
-			expect(columnNames).toContain(expected);
-		}
-	});
-
-	it("stores and reads back an alert row with defaults applied", () => {
-		ensureSchema(db);
-
-		db.prepare(`
-			INSERT INTO alerts (id, timestamp, type, severity, title, message)
-			VALUES (?, ?, ?, ?, ?, ?)
-		`).run(
-			"alert-1",
-			1717900000000,
-			"daily_spend",
-			"warning",
-			"Daily spend threshold exceeded",
-			"Spend reached $12.50 of $10.00 limit",
-		);
-
-		const row = db
-			.prepare(
-				"SELECT id, timestamp, type, severity, value, threshold, account, acknowledged FROM alerts WHERE id = ?",
-			)
-			.get("alert-1") as {
-			id: string;
-			timestamp: number;
-			type: string;
-			severity: string;
-			value: number | null;
-			threshold: number | null;
-			account: string | null;
-			acknowledged: number;
-		};
-
-		expect(row.id).toBe("alert-1");
-		expect(row.timestamp).toBe(1717900000000);
-		expect(row.type).toBe("daily_spend");
-		expect(row.severity).toBe("warning");
-		expect(row.value).toBeNull();
-		expect(row.threshold).toBeNull();
-		expect(row.account).toBeNull();
-		expect(row.acknowledged).toBe(0);
+		const tables = (
+			db
+				.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+				.all() as Array<{ name: string }>
+		).map((row) => row.name);
+		expect(tables).toContain("incidents");
+		expect(tables).not.toContain("alerts");
+		expect(tables).not.toContain("cache_health_state");
+		db.close();
 	});
 });

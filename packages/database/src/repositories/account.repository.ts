@@ -223,7 +223,7 @@ export class AccountRepository extends BaseRepository<Account> {
 		const generationClause =
 			expectedCreatedAt === undefined ? "" : " AND created_at = ?";
 		const changes = await this.runWithChanges(
-			`UPDATE accounts SET requires_reauth = 1 WHERE id = ? AND refresh_token = ?${generationClause}`,
+			`UPDATE accounts SET requires_reauth = 1 WHERE id = ? AND refresh_token = ? AND COALESCE(requires_reauth, 0) = 0${generationClause}`,
 			expectedCreatedAt === undefined
 				? [accountId, expectedRefreshToken]
 				: [accountId, expectedRefreshToken, expectedCreatedAt],

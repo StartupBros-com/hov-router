@@ -1,25 +1,19 @@
+import type { Incident } from "@hov-router/types";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 
 const RECONNECT_MAX_DELAY = 30_000;
 
 export interface AlertStreamEvent {
-	type: "alert";
-	payload: {
-		id: string;
-		timestamp: number;
-		type: string;
-		severity: string;
-		title: string;
-		message: string;
-		value: number | null;
-		threshold: number | null;
-		account: string | null;
-		model: string | null;
-		project: string | null;
-		requestId: string | null;
-		acknowledged: boolean;
-	};
+	type: "incident";
+	action:
+		| "opened"
+		| "updated"
+		| "resolved"
+		| "acknowledged"
+		| "snoozed"
+		| "config";
+	payload?: Incident;
 }
 
 interface UseAlertStreamOptions {

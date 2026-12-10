@@ -42,17 +42,18 @@ import {
 	initPayloadEncryption,
 } from "@hov-router/database";
 import {
-	AlertService,
 	APIRouter,
 	apiNotFoundResponse,
 	type CodexPollFollowUp,
 	CodexResetCreditObserver,
 	classifyAuthPath,
+	collectRoutingReviewItems,
 	createCodexPollFollowUp,
 	createForwardedHostReader,
 	createServerDeviceSetupCoordinator,
 	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
+	IncidentService,
 	isApiNamespace,
 	memberNoticeStartupWarning,
 	runMemberNoticePass,
@@ -1044,6 +1045,11 @@ export async function refreshPollingAccessToken(
 			`Account ${account.id} generation is no longer current; refusing stale polling refresh`,
 		);
 	}
+	if (currentAccount.requires_reauth) {
+		throw new Error(
+			`Account ${currentAccount.name} requires re-authentication; skipping polling token refresh`,
+		);
+	}
 	account.access_token = currentAccount.access_token;
 	account.refresh_token = currentAccount.refresh_token;
 	account.expires_at = currentAccount.expires_at;
@@ -1083,7 +1089,7 @@ export async function refreshPollingAccessToken(
 export function startUsagePollingWithRefresh(
 	account: Account,
 	proxyContext: ProxyContext,
-	alertService: AlertService,
+	alertService: Pick<IncidentService, "notifyUsageSnapshot"> | undefined,
 	usageWindowLedger: UsageWindowLedger,
 	lifecycle: UsagePollingLifecycle<NodeJS.Timeout>,
 	startupDelayMs: number = 0,
@@ -1236,19 +1242,11 @@ export function startUsagePollingWithRefresh(
 						}
 
 						try {
-							const currentAccount =
-								await proxyContext.dbOps.getAccount(accountId);
 							if (!(await isCurrent())) return;
-							await alertService.evaluateUsageSnapshot(
-								accountId,
-								currentAccount?.name ?? account.name,
-								windows,
-								now,
-								lease.createdAt,
-							);
+							await alertService?.notifyUsageSnapshot?.();
 						} catch (err) {
 							logger.warn(
-								`Failed to evaluate usage-window alerts for account ${accountId}: ${err}`,
+								`Failed to reconcile pool incidents for account ${accountId}: ${err}`,
 							);
 						}
 						if (!(await isCurrent())) return;
@@ -1743,10 +1741,9 @@ export default async function startServer(options?: {
 	container.registerInstance(SERVICE_KEYS.PricingLogger, pricingLogger);
 	setPricingLogger(pricingLogger);
 
-	const alertService = new AlertService(db, config);
-	alertService.start();
-	// Diff each models.dev load against the shipped tables (#774); stop()
-	// unsubscribes.
+	const alertService = new IncidentService(db, config);
+	// Diff each models.dev load against the shipped tables (#774, #1202);
+	// stop() unsubscribes. start() runs below once runtime health probes are ready.
 	alertService.watchPricingCatalog();
 	stopAlertJob = () => alertService.stop();
 	registerDisposable({ dispose: () => alertService.stop() });
@@ -1763,6 +1760,7 @@ export default async function startServer(options?: {
 			fetch: (url, init) => fetch(url, init),
 			onDeliveryFailed: (status) =>
 				alertService.handleMemberNoticeDeliveryFailed(status),
+			onDelivered: () => alertService.handleMemberNoticeDelivered(),
 		}),
 	);
 	stopMemberNoticeJob = stopMemberNotices;
@@ -1770,7 +1768,7 @@ export default async function startServer(options?: {
 
 	// Window Value Ledger (issue #252): tracks and prices each account's
 	// rolling 'seven_day' usage window. Driven from the same poll callbacks
-	// as alertService, immediately after evaluateUsageSnapshot, on both the
+	// as alertService, immediately after notifyUsageSnapshot, on both the
 	// refresh-backed onSnapshot path below and makeSnapshotDispatch's
 	// API-key-poller path — a minimax account's 'seven_day' window would
 	// otherwise never reach the ledger. Internally resilient: see
@@ -1815,12 +1813,10 @@ export default async function startServer(options?: {
 	});
 
 	// Shared successful-poll snapshot dispatch for the API-key pollers
-	// (nanogpt/zai/kilo/minimax): history persistence + usage-window alert
-	// evaluation, mirroring the refresh-backed path's onSnapshot callback.
-	// Without this these pollers were silently unwired from both surfaces
-	// (pro-gate finding). Best-effort on both calls — never fatal to polling.
+	// (nanogpt/zai/kilo/minimax): history persistence + pool incident
+	// reconciliation + window value ledger.
 	const makeSnapshotDispatch =
-		(accountName: string) => (payload: UsageSnapshotPayload) => {
+		(_accountName: string) => (payload: UsageSnapshotPayload) => {
 			const { accountId, windows } = payload;
 			const now = Date.now();
 			dbOps
@@ -1830,19 +1826,11 @@ export default async function startServer(options?: {
 						`Failed to record usage snapshot for account ${accountId}: ${err}`,
 					),
 				);
-			dbOps
-				.getAccount(accountId)
-				.then((acc) =>
-					alertService.evaluateUsageSnapshot(
-						accountId,
-						acc?.name ?? accountName,
-						windows,
-						now,
-					),
-				)
+			alertService
+				.notifyUsageSnapshot()
 				.catch((err) =>
 					log.warn(
-						`Failed to evaluate usage-window alerts for account ${accountId}: ${err}`,
+						`Failed to reconcile pool incidents for account ${accountId}: ${err}`,
 					),
 				);
 			// Window Value Ledger (issue #252). API-key pollers (nanogpt/zai/kilo/
@@ -1921,6 +1909,17 @@ export default async function startServer(options?: {
 		// Null, not zero, until the handlers are on: nothing is counting.
 		uncaughtErrors: storageFullBackstop?.status() ?? null,
 	});
+
+	alertService.setProbes({
+		getIntegrityStatus: () => dbOps.getIntegrityStatus(),
+		getFullDiskStatus,
+		getAsyncWriterHealth: () => asyncWriter.getHealth(),
+		getUsageWorkerHealth: () => getUsageCollectorHealth(),
+		getUpstreamTransportHealth: () => upstreamTransportTracker.snapshot(),
+		getRetentionStatus,
+		getRoutingReviewItems: () => collectRoutingReviewItems(dbOps),
+	});
+	alertService.start();
 
 	// apiRouter itself is constructed further below (after the
 	// data-retention-cleanup job is registered) so its getRetentionStatus and

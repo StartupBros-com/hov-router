@@ -1,8 +1,15 @@
 import { EventEmitter } from "node:events";
 
 export type AlertEvt = {
-	type: "alert";
-	payload: import("@hov-router/types").AlertEvent;
+	type: "incident";
+	action:
+		| "opened"
+		| "updated"
+		| "resolved"
+		| "acknowledged"
+		| "snoozed"
+		| "config";
+	payload?: import("@hov-router/types").Incident;
 };
 
 class AlertEventBus extends EventEmitter {}

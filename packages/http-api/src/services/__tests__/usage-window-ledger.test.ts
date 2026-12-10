@@ -7,8 +7,10 @@ import {
 } from "@hov-router/core";
 import { DatabaseOperations, type UsageWindow } from "@hov-router/database";
 import type { CanonicalUsageWindow } from "@hov-router/types";
-import type { AlertService } from "../alerts";
-import { UsageWindowLedger } from "../usage-window-ledger";
+import {
+	type ClosedWindowPricingAlertSink,
+	UsageWindowLedger,
+} from "../usage-window-ledger";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ACCOUNT_ID = "acct-1";
@@ -106,27 +108,18 @@ async function seedAccount(
 		]);
 }
 
-/** Minimal AlertService double for wiring tests below — only
- * evaluateClosedWindow and evaluateClosedWindowPricing are exercised by
- * UsageWindowLedger, so nothing else on the real class needs a fake. */
-function fakeAlertService(
-	impl: (window: UsageWindow, accountName: string) => Promise<void>,
+/** Minimal ClosedWindowPricingAlertSink double for wiring tests below. */
+function fakePricingAlertSink(
 	pricingImpl: (
 		window: UsageWindow,
 		accountName: string,
 	) => Promise<void> = async () => {},
 ): {
-	service: AlertService;
-	calls: Array<[UsageWindow, string]>;
+	service: ClosedWindowPricingAlertSink;
 	pricingCalls: Array<[UsageWindow, string]>;
 } {
-	const calls: Array<[UsageWindow, string]> = [];
 	const pricingCalls: Array<[UsageWindow, string]> = [];
-	const service = {
-		evaluateClosedWindow: async (window: UsageWindow, accountName: string) => {
-			calls.push([window, accountName]);
-			await impl(window, accountName);
-		},
+	const service: ClosedWindowPricingAlertSink = {
 		evaluateClosedWindowPricing: async (
 			window: UsageWindow,
 			accountName: string,
@@ -134,8 +127,8 @@ function fakeAlertService(
 			pricingCalls.push([window, accountName]);
 			await pricingImpl(window, accountName);
 		},
-	} as unknown as AlertService;
-	return { service, calls, pricingCalls };
+	};
+	return { service, pricingCalls };
 }
 
 describe("UsageWindowLedger", () => {
@@ -532,9 +525,9 @@ describe("UsageWindowLedger alertService wiring", () => {
 		await dbOps.dispose();
 	});
 
-	it("invokes alertService.evaluateClosedWindow with the closed window and the account's current name after a successful close", async () => {
+	it("invokes evaluateClosedWindowPricing with the closed window and the account's current name after a successful close", async () => {
 		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 
 		const startedAt = Date.parse("2026-08-10T00:00:00Z");
@@ -550,8 +543,8 @@ describe("UsageWindowLedger alertService wiring", () => {
 		const closedOk = await ledger.closeAndValue(opened, closedAt);
 		expect(closedOk).toBe(true);
 
-		expect(calls).toHaveLength(1);
-		const [closedWindow, accountName] = calls[0];
+		expect(pricingCalls).toHaveLength(1);
+		const [closedWindow, accountName] = pricingCalls[0];
 		expect(accountName).toBe("Primary account");
 		expect(closedWindow.id).toBe(opened.id);
 		expect(closedWindow.closedAt).toBe(closedAt);
@@ -560,7 +553,7 @@ describe("UsageWindowLedger alertService wiring", () => {
 
 	it("falls back to the accountId when no accounts row exists", async () => {
 		// No seedAccount call — dbOps.getAccount returns null for an unknown id.
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 
 		const startedAt = Date.parse("2026-08-10T00:00:00Z");
@@ -575,13 +568,13 @@ describe("UsageWindowLedger alertService wiring", () => {
 
 		await ledger.closeAndValue(opened, closedAt);
 
-		expect(calls).toHaveLength(1);
-		expect(calls[0][1]).toBe(ACCOUNT_ID);
+		expect(pricingCalls).toHaveLength(1);
+		expect(pricingCalls[0][1]).toBe(ACCOUNT_ID);
 	});
 
 	it("does not invoke alertService on a no-op close (window already closed)", async () => {
 		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 
 		const startedAt = Date.parse("2026-08-10T00:00:00Z");
@@ -601,13 +594,13 @@ describe("UsageWindowLedger alertService wiring", () => {
 		const secondClose = await ledger.closeAndValue(opened, closedAt + 1_000);
 		expect(secondClose).toBe(false);
 
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 	});
 
 	it("isolates an alertService failure from the close path — closeAndValue still succeeds and does not throw", async () => {
 		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, calls } = fakeAlertService(async () => {
-			throw new Error("boom: alert evaluation exploded");
+		const { service, pricingCalls } = fakePricingAlertSink(async () => {
+			throw new Error("boom: pricing evaluation exploded");
 		});
 		const ledger = new UsageWindowLedger(dbOps, service);
 
@@ -629,61 +622,12 @@ describe("UsageWindowLedger alertService wiring", () => {
 		).resolves.toBeUndefined();
 
 		expect(closedOk).toBe(true);
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 
 		// The window itself is genuinely closed in the DB despite the alert
 		// failure — the failure isolation must not roll back or skip the close.
 		const windows = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
 		expect(windows[0]?.closedAt).toBe(closedAt);
-	});
-
-	it("hands the closed window and account name to the unpriced-window check (#774)", async () => {
-		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, pricingCalls } = fakeAlertService(async () => {});
-		const ledger = new UsageWindowLedger(dbOps, service);
-
-		const startedAt = Date.parse("2026-08-10T00:00:00Z");
-		const closedAt = startedAt + 7 * DAY_MS;
-		const opened = await dbOps.openUsageWindow({
-			accountId: ACCOUNT_ID,
-			windowKey: "seven_day",
-			startedAt,
-			resetsAt: closedAt,
-			grantType: "natural",
-		});
-
-		await ledger.closeAndValue(opened, closedAt);
-
-		expect(pricingCalls).toHaveLength(1);
-		const [closedWindow, accountName] = pricingCalls[0];
-		expect(accountName).toBe("Primary account");
-		expect(closedWindow.id).toBe(opened.id);
-		expect(closedWindow.closedAt).toBe(closedAt);
-	});
-
-	it("still runs the value-drop check when the unpriced-window check fails", async () => {
-		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, calls, pricingCalls } = fakeAlertService(
-			async () => {},
-			async () => {
-				throw new Error("boom: pricing evaluation exploded");
-			},
-		);
-		const ledger = new UsageWindowLedger(dbOps, service);
-
-		const startedAt = Date.parse("2026-08-10T00:00:00Z");
-		const closedAt = startedAt + 7 * DAY_MS;
-		const opened = await dbOps.openUsageWindow({
-			accountId: ACCOUNT_ID,
-			windowKey: "seven_day",
-			startedAt,
-			resetsAt: closedAt,
-			grantType: "natural",
-		});
-
-		await expect(ledger.closeAndValue(opened, closedAt)).resolves.toBe(true);
-		expect(pricingCalls).toHaveLength(1);
-		expect(calls).toHaveLength(1);
 	});
 
 	it("does not require an alertService at all (backward compatible)", async () => {
@@ -1360,7 +1304,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			return realRevalue(id, input, expected);
 		});
 		const staleAtEvaluation: number[] = [];
-		const { service, calls } = fakeAlertService(async () => {
+		const { service, pricingCalls } = fakePricingAlertSink(async () => {
 			staleAtEvaluation.push(await countStaleClosed());
 		});
 		const ledger = new UsageWindowLedger(dbOps, service);
@@ -1372,7 +1316,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			await Bun.sleep(20);
 			// The close itself is written; only its evaluation waits.
 			expect((await reload(next.id)).closedAt).toBe(STARTED_AT + 10 * DAY_MS);
-			expect(calls).toHaveLength(0);
+			expect(pricingCalls).toHaveLength(0);
 			release();
 			expect(await closing).toBe(true);
 			expect((await pass).stamped).toBe(3);
@@ -1380,7 +1324,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			release();
 			revalueSpy.mockRestore();
 		}
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 		expect(staleAtEvaluation).toEqual([0]);
 	});
 
@@ -1389,7 +1333,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			dbOps,
 			"listClosedWindowsNotAtProjectionVersion",
 		).mockRejectedValue(new Error("database is locked"));
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 		try {
 			await expect(ledger.revalueStaleClosedWindows()).rejects.toThrow(
@@ -1402,7 +1346,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		expect(await ledger.closeAndValue(next, STARTED_AT + 7 * DAY_MS)).toBe(
 			true,
 		);
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 	});
 
 	it("does not apply when projection_version changed between list and update", async () => {
@@ -1447,13 +1391,13 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			valueUsd: 9.99,
 			version: "old-version",
 		});
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const summary = await new UsageWindowLedger(
 			dbOps,
 			service,
 		).revalueStaleClosedWindows();
 		expect(summary.stamped).toBe(1);
-		expect(calls).toHaveLength(0);
+		expect(pricingCalls).toHaveLength(0);
 	});
 
 	it("re-prices a production-shaped breakdown: empty-model entry, cache writes, key order", async () => {

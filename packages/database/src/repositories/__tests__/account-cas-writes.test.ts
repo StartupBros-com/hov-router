@@ -352,6 +352,24 @@ describe("AccountRepository — compare-and-set token/requires_reauth writes (ro
 			expect(result).toBe(false);
 			expect(getRaw("account-1").requires_reauth).toBe(0);
 		});
+
+		it("returns false when requires_reauth is already 1 so repeated failures do not re-emit alerts (#1202)", async () => {
+			expect(
+				await repository.flagRequiresReauthIfTokenMatches(
+					"account-1",
+					"rt-original",
+				),
+			).toBe(true);
+			expect(getRaw("account-1").requires_reauth).toBe(1);
+
+			expect(
+				await repository.flagRequiresReauthIfTokenMatches(
+					"account-1",
+					"rt-original",
+				),
+			).toBe(false);
+			expect(getRaw("account-1").requires_reauth).toBe(1);
+		});
 	});
 
 	describe("pauseIfActive", () => {

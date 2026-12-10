@@ -1,206 +1,189 @@
 /**
- * Types for the alerting system (issue #250): threshold rules, alert
- * history, and alert configuration.
- *
- * Pure data shapes shared between the HTTP API, the alert engine,
- * and the dashboard.
+ * Domain types for HoV Router's stateful Incident Engine (#1202):
+ * durable incident lifecycle, three-plane actionability tiers, rule
+ * registry descriptors, HTTP payloads, and configuration.
  */
 
-/** Severity level attached to an alert event. */
-export type AlertSeverity = "info" | "warning" | "critical";
-
-/** Discriminates which rule produced an alert. */
-export type AlertType =
-	| "daily_spend"
-	| "tokens_per_hour"
-	| "request_tokens"
-	// The four anomaly_* types are retired: the anomaly sweep that raised them
-	// was removed in 7.0.0 and nothing raises them any more. They stay valid
-	// so stored alerts keep their type, and so a webhook allowlist naming them
-	// still reads and saves. Dropping them would turn an allowlist naming only
-	// these types into an empty list, which delivers every type.
-	| "anomaly_token_outlier"
-	| "anomaly_output_blowup"
-	| "anomaly_runaway_loop"
-	| "anomaly_model_misrouting"
-	| "auth_failure"
-	| "model_routing_drift"
-	/** A usage window's (e.g. five_hour, seven_day) utilization crossed the
-	 * configured threshold percent. See AlertService.evaluateUsageSnapshot in
-	 * packages/http-api/src/services/alerts.ts. */
-	| "usage_window_threshold"
-	/** A usage window is at least 50% utilized and the server-side linear
-	 * projection (computeUsagePrediction, packages/http-api/src/services/
-	 * usage-prediction.ts) says it will exhaust before its resets_at. Fires
-	 * unconditionally (no separate enable toggle), like model_routing_drift. */
-	| "usage_window_exhaustion_projected"
-	/** A usage window CLOSED (fully settled and priced) with a value
-	 * markedly lower than its recent history: closedValue fell more than
-	 * the configured fraction below the median of its priced prior closed
-	 * siblings. Unlike the two alerts above, this evaluates a settled
-	 * window after the fact rather than an open window's live utilization
-	 * — see AlertService.evaluateClosedWindow and
-	 * UsageWindowLedger.closeAndValue in packages/http-api/src/services/
-	 * (alerts.ts, usage-window-ledger.ts), issue #252's Window Value
-	 * Ledger. Needs at least two priced prior closed windows to have a
-	 * baseline; with fewer, it never fires. */
-	| "usage_window_value_drop"
-	| "cache_efficiency_low"
-	| "cache_efficiency_critical"
-	| "cache_telemetry_gap"
-	| "cache_efficiency_recovered"
-	/** info: a Codex account's own catalog moved a family's AUTOMATIC role
-	 * target (the model unpinned families follow). Fires once per new target.
-	 * Webhook opt-in: see WEBHOOK_OPT_IN_ALERT_TYPES. */
-	| "codex_role_target_changed"
-	/** info: a pinned Codex family's model is still offered but is no longer
-	 * the catalog's role target. An intentional pin is not an error. Webhook
-	 * opt-in: see WEBHOOK_OPT_IN_ALERT_TYPES. */
-	| "codex_pin_superseded"
-	/** warning: a pinned Codex family's model is absent from the account's
-	 * own fresh catalog. */
-	| "codex_pin_unavailable"
-	/** warning: an account's own Codex catalog is old and its latest refresh
-	 * failed, so routing is still serving the last-good catalog. */
-	| "codex_catalog_stale"
-	/** warning: a catalog-role or line route profile failed closed. */
-	| "codex_route_role_unavailable"
-	/** warning: a configured verified Codex CLI version record is stale or
-	 * unreadable — the managed updater has stalled. */
-	| "codex_identity_record_stale"
-	/** warning: the member notice address refused a notice, so it will not
-	 * be retried. The alert never names the address. */
-	| "member_notice_delivery_failed"
-	/** Anthropic refuses an account's organization (403 `permission_error`,
-	 * rate-limit reason `org_permission_denied`): critical when a refusal
-	 * episode starts, info when the account serves a request again. The phase
-	 * is the second segment of the id (`org_permission_denied:refused:…` or
-	 * `…:recovered:…`). See AlertService.handleOrgPermissionDenied (#877). */
-	| "org_permission_denied";
+/** Severity of an active incident. Resolved incidents use status="resolved", not an info row. */
+export type IncidentSeverity = "warning" | "critical";
 
 /**
- * Every known `AlertType` value, in the same order as the union above. The
- * single source of truth for validating a caller-supplied alert type name
- * (e.g. `ALERT_WEBHOOK_TYPES` / `alert_webhook_types`, see
- * packages/config/src/index.ts's parseAlertWebhookTypes) — a hand-maintained
- * duplicate list would silently drift the day a new AlertType is added.
+ * Operator delivery plane for a rule:
+ * - `page`: Active tab + truthful sidebar badge + webhook / Discord push.
+ * - `advisory`: Advisories maintenance tab only (never pages Discord or lights the badge).
+ * - `off`: Rule disabled.
  */
-export const ALERT_TYPES: readonly AlertType[] = [
-	"daily_spend",
-	"tokens_per_hour",
-	"request_tokens",
-	// Retired in 7.0.0; see AlertType.
-	"anomaly_token_outlier",
-	"anomaly_output_blowup",
-	"anomaly_runaway_loop",
-	"anomaly_model_misrouting",
-	"auth_failure",
-	"model_routing_drift",
-	"usage_window_threshold",
-	"usage_window_exhaustion_projected",
-	"usage_window_value_drop",
-	"cache_efficiency_low",
-	"cache_efficiency_critical",
-	"cache_telemetry_gap",
-	"cache_efficiency_recovered",
-	"codex_role_target_changed",
-	"codex_pin_superseded",
-	"codex_pin_unavailable",
-	"codex_catalog_stale",
-	"codex_route_role_unavailable",
-	"codex_identity_record_stale",
-	"member_notice_delivery_failed",
-	"org_permission_denied",
-];
+export type IncidentTier = "page" | "advisory" | "off";
 
-const ALERT_TYPE_SET: ReadonlySet<string> = new Set(ALERT_TYPES);
+/** Lifecycle state of a persisted incident row. */
+export type IncidentStatus = "pending" | "open" | "resolved";
 
-/** Type guard: is `value` one of the known `AlertType` names? */
-export function isAlertType(value: string): value is AlertType {
-	return ALERT_TYPE_SET.has(value);
+/** High-level grouping for filtering and UI display. */
+export type IncidentCategory =
+	| "account"
+	| "pool"
+	| "routing"
+	| "runtime"
+	| "catalog"
+	| "integration"
+	| "budget";
+
+/** Exhaustive set of built-in incident rules. */
+export type IncidentRuleId =
+	// Plane 1: page by default (urgent, actionable, real impact)
+	| "account.auth_required"
+	| "account.org_refused"
+	| "account.payment_required"
+	| "pool.exhausted"
+	| "route.failed_closed"
+	| "route.silent_downgrade"
+	| "upstream.unreachable"
+	| "storage.corrupted"
+	| "storage.disk_full"
+	| "runtime.writer_unhealthy"
+	| "integration.member_notice_failed"
+	| "codex.pin_unavailable"
+	| "codex.catalog_stale"
+	| "codex.identity_stale"
+	| "telemetry.cache_gap"
+	// Plane 2: advisory by default (maintenance backlog; never pages Discord)
+	| "catalog.new_model"
+	| "catalog.unknown_model"
+	| "catalog.era_rate_mismatch"
+	| "catalog.unpriced_window"
+	| "account.routing_review"
+	| "storage.retention_failed"
+	// Plane 3: off by default (opt-in budget guards when threshold > 0)
+	| "budget.daily_spend"
+	| "budget.tokens_per_hour"
+	| "budget.request_tokens";
+
+export const INCIDENT_RULE_IDS: readonly IncidentRuleId[] = Object.freeze([
+	"account.auth_required",
+	"account.org_refused",
+	"account.payment_required",
+	"pool.exhausted",
+	"route.failed_closed",
+	"route.silent_downgrade",
+	"upstream.unreachable",
+	"storage.corrupted",
+	"storage.disk_full",
+	"runtime.writer_unhealthy",
+	"integration.member_notice_failed",
+	"codex.pin_unavailable",
+	"codex.catalog_stale",
+	"codex.identity_stale",
+	"telemetry.cache_gap",
+	"catalog.new_model",
+	"catalog.unknown_model",
+	"catalog.era_rate_mismatch",
+	"catalog.unpriced_window",
+	"account.routing_review",
+	"storage.retention_failed",
+	"budget.daily_spend",
+	"budget.tokens_per_hour",
+	"budget.request_tokens",
+]);
+
+const INCIDENT_RULE_ID_SET: ReadonlySet<string> = new Set(INCIDENT_RULE_IDS);
+
+export function isIncidentRuleId(value: string): value is IncidentRuleId {
+	return INCIDENT_RULE_ID_SET.has(value);
 }
 
-/**
- * Informational alert types that an EMPTY webhook allowlist does not deliver:
- * they are recorded, listed and streamed to the dashboard, but reach the
- * webhook only when the operator names them in `ALERT_WEBHOOK_TYPES` /
- * `alert_webhook_types`. Healthy adoption of a new model and an intentional
- * pin are not worth a push notification by default.
- *
- * Every type that existed before this list keeps its original delivery (an
- * empty allowlist still delivers it); only types added here opt out.
- */
-export const WEBHOOK_OPT_IN_ALERT_TYPES: readonly AlertType[] = [
-	"codex_role_target_changed",
-	"codex_pin_superseded",
-];
+export const INCIDENT_TIERS: readonly IncidentTier[] = Object.freeze([
+	"page",
+	"advisory",
+	"off",
+]);
 
-const WEBHOOK_OPT_IN_ALERT_TYPE_SET: ReadonlySet<string> = new Set(
-	WEBHOOK_OPT_IN_ALERT_TYPES,
-);
-
-/** True for types an empty webhook allowlist keeps in-app only. */
-export function isWebhookOptInAlertType(type: AlertType): boolean {
-	return WEBHOOK_OPT_IN_ALERT_TYPE_SET.has(type);
+export function isIncidentTier(value: unknown): value is IncidentTier {
+	return value === "page" || value === "advisory" || value === "off";
 }
 
-/**
- * Discriminates the two staleness classes detected under the
- * `model_routing_drift` alert type (see AlertService.buildModelRoutingDriftAlerts
- * in packages/http-api/src/services/alerts.ts):
- * - `stale_policy`: a combo's stored model override rewrites traffic AWAY
- *   from what is currently the family's canonical latest model — the "Opus 5
- *   incident", where a pinned combo policy silently downgraded every request
- *   for hours after a new model released.
- * - `unknown_model`: a client requested a plausibly-shaped Claude model ID
- *   that isn't in the bundled catalog (CLAUDE_MODEL_IDS) — the day-0 signal
- *   that packages/core/src/models.ts itself needs a bump.
- * - `catalog_new_model`: the models.dev catalogue lists a recently released
- *   first-party model that CLAUDE_MODEL_IDS, LIST_PRICE_ERAS or its approved
- *   Auto line does not include (one alert per model and gap; the id ends in
- *   `registry`, `era` or `auto_line`).
- * - `era_rate_mismatch`: a list-price era's rates disagree with the model's
- *   own first-party catalogue section.
- * - `unpriced_window`: a usage window closed with tokens for a model the
- *   catalogue prices but the list-price table could not.
- *
- * There is no dedicated schema column for this discriminator (the `alerts`
- * table's fixed columns are shared by every alert type). Following how other
- * alert types pack extra semantics into the existing fields instead of a
- * generic payload, the reason is carried in the alert `id`'s cooldown-bucket
- * scope (`model_routing_drift:<reason>:...`, via buildThresholdAlertId) and
- * spelled out in `title`/`message`.
- */
-export type ModelRoutingDriftReason =
-	| "stale_policy"
-	| "unknown_model"
-	| "catalog_new_model"
-	| "era_rate_mismatch"
-	| "unpriced_window";
+export type IncidentRuleOverrides = Partial<
+	Record<IncidentRuleId, IncidentTier>
+>;
 
-/** A single alert raised by the alert engine. */
-export interface AlertEvent {
-	/** Publication-time classification; legacy persisted rows use the structured ID reason. */
-	classification?: {
-		reason: "cache_efficiency" | "cache_telemetry" | ModelRoutingDriftReason;
-		phase?: "opened" | "escalated" | "reminder" | "recovered";
-	};
+/** Direct remediation link inside the dashboard (relative path). */
+export interface IncidentAction {
+	label: string;
+	href: string;
+}
+
+/** Flat structured evidence attached to an incident. */
+export type IncidentEvidence = Record<string, string | number | boolean | null>;
+
+/** Durable stateful incident returned by the HTTP API and SSE stream. */
+export interface Incident {
 	id: string;
-	/** ms epoch */
-	timestamp: number;
-	type: AlertType;
-	severity: AlertSeverity;
+	fingerprint: string;
+	ruleId: IncidentRuleId;
+	category: IncidentCategory;
+	tier: Exclude<IncidentTier, "off">;
+	severity: IncidentSeverity;
+	status: IncidentStatus;
 	title: string;
-	message: string;
-	/** Observed value that triggered the alert. */
-	value: number | null;
-	/** Configured threshold (null for an alert raised without one). */
-	threshold: number | null;
-	account: string | null;
+	summary: string;
+	blastRadius: string | null;
+	action: IncidentAction | null;
+	accountId: string | null;
+	accountName: string | null;
+	provider: string | null;
 	model: string | null;
-	project: string | null;
-	requestId: string | null;
-	acknowledged: boolean;
+	evidence: IncidentEvidence;
+	occurrences: number;
+	flapCount: number;
+	firstSeenAt: number;
+	openedAt: number | null;
+	lastSeenAt: number;
+	resolvedAt: number | null;
+	acknowledgedAt: number | null;
+	snoozedUntil: number | null;
+	notifiedAt: number | null;
+	resolvedNotifiedAt: number | null;
+	discordMessageId: string | null;
+	deliveryError: string | null;
+}
+
+/** Rule descriptor + live state shown in the `/alerts` Rules tab. */
+export interface IncidentRuleSummary {
+	id: IncidentRuleId;
+	category: IncidentCategory;
+	title: string;
+	description: string;
+	defaultTier: IncidentTier;
+	effectiveTier: IncidentTier;
+	overridden: boolean;
+	defaultSeverity: IncidentSeverity;
+	holdDownMs: number;
+	autoResolves: boolean;
+	openCount: number;
+}
+
+export interface AlertsCounts {
+	/** Open, unacknowledged, unsnoozed `page` incidents — drives sidebar nav badge. */
+	attention: number;
+	/** All currently open `page` incidents (including acknowledged or snoozed). */
+	active: number;
+	/** All currently open `advisory` incidents. */
+	advisories: number;
+	/** Resolved incidents included in the returned history slice. */
+	resolved: number;
+}
+
+export interface AlertsWebhookStatus {
+	configured: boolean;
+	kind: "discord" | "generic" | "none";
+	lastError: string | null;
+}
+
+/** Payload returned by `GET /api/alerts`. */
+export interface AlertsListResponse {
+	incidents: Incident[];
+	counts: AlertsCounts;
+	rules: IncidentRuleSummary[];
+	webhook: AlertsWebhookStatus;
 }
 
 /**
@@ -215,38 +198,26 @@ export type MemberNoticeState =
 	| "missing_secret"
 	| "on";
 
-/** Alert configuration payload exchanged with the settings API. */
+/** Alert / incident configuration exchanged with `/api/alerts/config` and `POST /api/alerts`. */
 export interface AlertsConfigPayload {
+	/** Webhook target URL; "" = disabled. */
+	webhookUrl: string;
+	/** Sparse per-rule tier overrides replacing the legacy flat allowlist. */
+	ruleOverrides: IncidentRuleOverrides;
 	/** Daily spend threshold in USD; 0 = disabled. */
 	dailySpendUsd: number;
 	/** Tokens-per-hour threshold; 0 = disabled. */
 	tokensPerHour: number;
 	/** Per-request token threshold; 0 = disabled. */
 	requestTokens: number;
-	/** Usage-window utilization percent (0-100) that triggers
-	 * usage_window_threshold; 0 = disabled. Does not gate
-	 * usage_window_exhaustion_projected, which is unconditional. */
-	usageWindowThresholdPercent: number;
-	/** Fraction (0-1) a closed usage window's priced value must fall below
-	 * the median of its recent priced prior closed windows before
-	 * usage_window_value_drop fires — e.g. 0.25 fires once the closed
-	 * value is more than 25% below that median. Optional (unlike its
-	 * sibling thresholds above) so a hand-built payload that omits it
-	 * still satisfies this type; getAlertsConfig always populates a real
-	 * number (default 0.25). See AlertService.evaluateClosedWindow. */
-	usageWindowValueDropThreshold?: number;
-	/** Optional so older settings clients preserve the saved cache policy. */
-	cacheHealthEnabled?: boolean;
-	cacheHealthThresholdPercent?: number;
-	/** Whole ten-minute buckets; the default is thirty minutes. */
-	cacheHealthDurationMinutes?: number;
-	cacheHealthMinRequests?: number;
-	cacheHealthMinInputTokens?: number;
-	cacheHealthReminderMinutes?: number;
-	cooldownMinutes: number;
-	/** Webhook target URL; "" = disabled. */
-	webhookUrl: string;
-	/** Read-only. The member address is set only by env or the config
-	 * file, so the settings API reports its state and never accepts it. */
+	/** Read-only. Member notice destination is configured only by env or config file. */
 	memberNotices?: { state: MemberNoticeState };
+}
+
+/** Payload returned by `POST /api/alerts/test`. */
+export interface AlertTestWebhookResponse {
+	ok: boolean;
+	kind: "discord" | "generic" | "none";
+	status?: number;
+	error?: string;
 }

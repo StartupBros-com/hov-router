@@ -2,7 +2,7 @@ import { afterAll, expect, it, mock, spyOn } from "bun:test";
 import "@hov-router/core";
 import {
 	AsyncDbWriter,
-	CacheHealthRepository,
+	type BunSqlAdapter,
 	DatabaseOperations,
 } from "@hov-router/database";
 import type { Account, RequestResponse } from "@hov-router/types";
@@ -21,6 +21,85 @@ afterAll(() => mock.module("@hov-router/core", () => actualCore));
 const usageCollectorModule = await import("../usage-collector");
 const { UsageCollector } = usageCollectorModule;
 const { forwardToClient } = await import("../response-handler");
+
+interface CacheAccountingSummary {
+	scope: { model: string; accountGeneration: number };
+	eligible: number;
+	measured: number;
+	missing: number;
+	failed: number;
+	internal: number;
+	inputTokens: number;
+	cacheReadTokens: number;
+}
+
+/**
+ * Summarize persisted server-owned cache-accounting columns directly from the
+ * `requests` table (replaces the retired CacheHealthRepository in tests).
+ */
+async function summarizePersistedCacheAccounting(
+	adapter: BunSqlAdapter,
+): Promise<CacheAccountingSummary[]> {
+	const rows = await adapter.queryMain<{
+		account_generation: number | null;
+		model: string | null;
+		routed_model: string | null;
+		success: number;
+		internal_origin: number | null;
+		cache_health_native: number | null;
+		input_tokens: number | null;
+		prompt_tokens: number | null;
+		cache_read_input_tokens: number | null;
+		cache_creation_input_tokens: number | null;
+	}>(
+		`SELECT account_generation, model, routed_model, success,
+			internal_origin, cache_health_native, input_tokens, prompt_tokens,
+			cache_read_input_tokens, cache_creation_input_tokens
+		FROM requests`,
+	);
+	const grouped = new Map<string, CacheAccountingSummary>();
+	for (const row of rows) {
+		const effectiveModel =
+			row.model && row.model.trim().length > 0
+				? row.model.trim()
+				: (row.routed_model?.trim() ?? "");
+		const accountGeneration = row.account_generation ?? 0;
+		const key = `${accountGeneration}:${effectiveModel}`;
+		let summary = grouped.get(key);
+		if (!summary) {
+			summary = {
+				scope: { model: effectiveModel, accountGeneration },
+				eligible: 0,
+				measured: 0,
+				missing: 0,
+				failed: 0,
+				internal: 0,
+				inputTokens: 0,
+				cacheReadTokens: 0,
+			};
+			grouped.set(key, summary);
+		}
+		if (row.internal_origin === 1) {
+			summary.internal += 1;
+			continue;
+		}
+		if (row.success !== 1) {
+			summary.failed += 1;
+			continue;
+		}
+		summary.eligible += 1;
+		const hasUsage =
+			row.input_tokens !== null && row.cache_read_input_tokens !== null;
+		if (hasUsage) {
+			summary.measured += 1;
+			summary.inputTokens += row.input_tokens ?? 0;
+			summary.cacheReadTokens += row.cache_read_input_tokens ?? 0;
+		} else {
+			summary.missing += 1;
+		}
+	}
+	return [...grouped.values()];
+}
 
 it("persists server-owned accounting even when a successful completion has no usage", async () => {
 	// This fixture must always use its own SQLite database, even with an
@@ -104,10 +183,7 @@ it("persists server-owned accounting even when a successful completion has no us
 		});
 		await collector.drain();
 		await adapter.run("UPDATE requests SET timestamp = 1800000000000");
-		const rows = await new CacheHealthRepository(adapter).fetchBuckets(
-			1_800_000_000_000,
-			1_800_000_600_000,
-		);
+		const rows = await summarizePersistedCacheAccounting(adapter);
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({
 			scope: { model: "physical", accountGeneration: 1 },
@@ -251,10 +327,7 @@ async function forwardAccountingFixture(options: {
 		);
 		expect(row).not.toBeNull();
 		await adapter.run("UPDATE requests SET timestamp = 1800000000000");
-		const buckets = await new CacheHealthRepository(adapter).fetchBuckets(
-			1_800_000_000_000,
-			1_800_000_600_000,
-		);
+		const buckets = await summarizePersistedCacheAccounting(adapter);
 		expect(reportCandidateFailure).not.toHaveBeenCalled();
 		expect(reportCandidateSuccess).not.toHaveBeenCalled();
 		return { row: row!, summary, buckets };

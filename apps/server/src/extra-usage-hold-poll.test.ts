@@ -95,7 +95,7 @@ async function startPoll(account: Awaited<ReturnType<typeof seedClaudeLogin>>) {
 	await startUsagePollingWithRefresh(
 		account,
 		{ dbOps, refreshInFlight: new Map() } as never,
-		{ evaluateUsageSnapshot: async () => {} } as never,
+		{ notifyUsageSnapshot: async () => {} } as never,
 		{ observeSnapshot: async () => {} } as never,
 		lifecycle as never,
 	);

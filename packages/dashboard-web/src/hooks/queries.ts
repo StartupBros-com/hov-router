@@ -1383,6 +1383,35 @@ export const useAlerts = () => {
 	});
 };
 
+export const useAlertsConfig = () => {
+	return useQuery({
+		queryKey: queryKeys.alertsConfig(),
+		queryFn: () => api.getAlertsConfig(),
+		staleTime: 30_000,
+	});
+};
+
+export const useUpdateAlertsConfig = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (
+			patch: Partial<import("@hov-router/types").AlertsConfigPayload>,
+		) => api.updateAlertsConfig(patch),
+		onSuccess: () => {
+			void Promise.all([
+				queryClient.invalidateQueries({ queryKey: queryKeys.alerts() }),
+				queryClient.invalidateQueries({ queryKey: queryKeys.alertsConfig() }),
+			]);
+		},
+	});
+};
+
+export const useTestAlertWebhook = () => {
+	return useMutation({
+		mutationFn: () => api.testAlertWebhook(),
+	});
+};
+
 export const useAcknowledgeAlert = () => {
 	const queryClient = useQueryClient();
 	return useMutation({
@@ -1397,6 +1426,34 @@ export const useAcknowledgeAllAlerts = () => {
 	const queryClient = useQueryClient();
 	return useMutation({
 		mutationFn: () => api.acknowledgeAllAlerts(),
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+		},
+	});
+};
+
+export const useSnoozeAlert = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: ({
+			id,
+			durationMinutes,
+			until,
+		}: {
+			id: string;
+			durationMinutes?: number;
+			until?: number | null;
+		}) => api.snoozeAlert(id, { durationMinutes, until }),
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+		},
+	});
+};
+
+export const useResolveAlert = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (id: string) => api.resolveAlert(id),
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
 		},

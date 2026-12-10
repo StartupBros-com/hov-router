@@ -277,33 +277,22 @@ describe("navigation identity", () => {
 
 describe("navigation alert badge", () => {
 	const NOW = 1_800_000_000_000;
-	const HOUR = 60 * 60 * 1000;
-	const alert = (
-		id: string,
-		severity: "info" | "warning" | "critical",
-		ageHours: number,
-		acknowledged = false,
-	) => ({
-		id,
-		timestamp: NOW - ageHours * HOUR,
-		type: "auth_failure",
-		severity,
-		title: `Alert ${id}`,
-		message: "Made up for a badge check.",
-		value: null,
-		threshold: null,
-		account: null,
-		model: null,
-		project: null,
-		requestId: null,
-		acknowledged,
-	});
 	/** The Alerts nav item's badge text, or null when it shows no badge. */
-	const alertsBadge = (alerts: unknown[], unacknowledgedCount: number) => {
+	const alertsBadge = (counts: {
+		attention: number;
+		active: number;
+		advisories: number;
+		resolved: number;
+	}) => {
 		const queryClient = new QueryClient();
 		queryClient.setQueryData(
 			queryKeys.alerts(),
-			{ alerts, unacknowledgedCount },
+			{
+				incidents: [],
+				counts,
+				rules: [],
+				webhook: { configured: false, kind: "none", lastError: null },
+			},
 			{ updatedAt: NOW },
 		);
 		const theme = spyOn(themeContext, "useTheme").mockReturnValue({
@@ -330,22 +319,15 @@ describe("navigation alert badge", () => {
 		}
 	};
 
-	it("counts recent unacknowledged warning and critical alerts", () => {
+	it("shows the truthful count of open, unacknowledged, unsnoozed page incidents", () => {
 		expect(
-			alertsBadge([alert("a", "critical", 1), alert("b", "warning", 2)], 2),
+			alertsBadge({ attention: 2, active: 2, advisories: 3, resolved: 10 }),
 		).toBe("2");
 	});
 
-	it("shows no badge for info, acknowledged or day-old alerts, whatever the stored total", () => {
+	it("hides the badge when attention is zero even if advisories or history exist", () => {
 		expect(
-			alertsBadge(
-				[
-					alert("info", "info", 1),
-					alert("acked", "critical", 1, true),
-					alert("old", "critical", 25),
-				],
-				2428,
-			),
+			alertsBadge({ attention: 0, active: 1, advisories: 5, resolved: 100 }),
 		).toBeNull();
 	});
 });

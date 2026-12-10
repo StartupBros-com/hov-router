@@ -1778,6 +1778,90 @@ curl http://localhost:8080/api/logs/history
 
 ---
 
+### Alerts and Incidents
+
+#### GET /api/alerts
+
+List open incidents (active pages and advisories), resolved history, badge counts, per-rule effective tiers, and webhook delivery status.
+
+**Query Parameters:**
+- `limit` (optional): maximum resolved history rows to include (`1`–`500`, default `100`). All open incidents are always returned.
+
+**Response:**
+```json
+{
+  "incidents": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "fingerprint": "account.auth_required:00000000-0000-4000-8000-000000000001",
+      "ruleId": "account.auth_required",
+      "category": "account",
+      "tier": "page",
+      "severity": "warning",
+      "status": "open",
+      "title": "Account needs re-authentication",
+      "summary": "Account max-primary (anthropic) refresh failed; paused until re-authenticated.",
+      "blastRadius": "3 of 4 anthropic accounts still routable",
+      "action": { "label": "Re-authenticate in Accounts", "href": "/accounts" },
+      "accountId": "00000000-0000-4000-8000-000000000001",
+      "accountName": "max-primary",
+      "provider": "anthropic",
+      "model": null,
+      "evidence": {},
+      "occurrences": 1,
+      "flapCount": 0,
+      "firstSeenAt": 1734431445123,
+      "openedAt": 1734431445123,
+      "lastSeenAt": 1734431445123,
+      "resolvedAt": null,
+      "acknowledgedAt": null,
+      "snoozedUntil": null,
+      "notifiedAt": 1734431445456,
+      "resolvedNotifiedAt": null,
+      "discordMessageId": "1318500000000000000",
+      "deliveryError": null
+    }
+  ],
+  "counts": { "attention": 1, "active": 1, "advisories": 0, "resolved": 0 },
+  "rules": [],
+  "webhook": { "configured": true, "kind": "discord", "lastError": null }
+}
+```
+
+#### GET /api/alerts/config
+
+Read current alert configuration (`webhookUrl`, sparse `ruleOverrides`, `dailySpendUsd`, `tokensPerHour`, `requestTokens`, and read-only `memberNotices.state`).
+
+#### POST /api/alerts
+
+Update alert configuration. Accepts any subset of `{ webhookUrl, ruleOverrides, dailySpendUsd, tokensPerHour, requestTokens }`. Rejects invalid URLs, unknown rule IDs or tiers, and negative thresholds with `400`.
+
+#### POST /api/alerts/test
+
+Send a synthetic test notification to the configured webhook URL and return `{ ok, kind, status?, error? }` without opening a database incident.
+
+#### POST /api/alerts/acknowledge-all
+
+Acknowledge every currently open `page` incident. Returns `{ ok: true, acknowledged }`.
+
+#### POST /api/alerts/:id/acknowledge
+
+Acknowledge one open incident (also accepted on `POST /api/alerts/:id`). Returns `404` if the incident does not exist or is already resolved.
+
+#### POST /api/alerts/:id/snooze
+
+Snooze or unsnooze one open incident. Body accepts `{ durationMinutes: number }` (`> 0` to snooze up to 30 days, `0` to clear) or `{ until: number | null }`. Returns `{ ok: true, snoozedUntil }`.
+
+#### POST /api/alerts/:id/resolve
+
+Manually resolve/dismiss an open incident (and edit its Discord message to resolved if one was posted). Returns `404` if not found or already resolved.
+
+#### GET /api/alerts/stream
+
+Server-Sent Events (SSE) stream emitting incident lifecycle events (`incident_opened`, `incident_updated`, `incident_resolved`, `incidents_changed`). Mint a short-lived token with `POST /api/alerts/stream/token` when API-key authentication is enabled.
+
+---
+
 ## Error Handling
 
 All API errors follow a consistent format:

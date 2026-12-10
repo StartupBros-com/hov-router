@@ -10,7 +10,6 @@ export { createCodexPollFollowUp } from "./handlers/redeem-reset";
 export * from "./handlers/storage";
 export { APIRouter, type APIRouterOptions } from "./router";
 export { createServerOwnedAccountRoutingFinalizer } from "./services/account-routing-operations";
-export { AlertService, memberNoticeStartupWarning } from "./services/alerts";
 export { classifyAuthPath } from "./services/auth-paths";
 // Export services
 export { AuthService } from "./services/auth-service";
@@ -33,6 +32,13 @@ export {
 } from "./services/device-setup-jobs";
 export { ExternalCodexScanner } from "./services/external-codex-scanner";
 export {
+	collectRoutingReviewItems,
+	IncidentService,
+} from "./services/incidents";
+export {
+	getMemberNoticeDestination,
+	type MemberNoticeDestination,
+	memberNoticeStartupWarning,
 	runMemberNoticePass,
 	startMemberNoticeScheduler,
 } from "./services/member-notices";

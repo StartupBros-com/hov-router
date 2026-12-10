@@ -128,6 +128,38 @@ describe("refreshPollingAccessToken (R25: no temporary resume/restore)", () => {
 		expect(account.refresh_token).toBe("refresh-from-generation-a");
 	});
 
+	it("skips token refresh while requires_reauth is true (#1202)", async () => {
+		const account = makeAccount({
+			created_at: 100,
+			requires_reauth: true,
+			access_token: "at-expired",
+			expires_at: Date.now() - 60_000,
+		});
+		let refreshCalled = false;
+		const dbOps = {
+			getAccount: async (_id: string) => ({ ...account }),
+			...makeNeverCalledPauseSpies(),
+		};
+		const proxyContext = {
+			dbOps,
+			refreshInFlight: new Map<string, Promise<string>>(),
+			provider: {
+				refreshToken: async () => {
+					refreshCalled = true;
+					return {
+						accessToken: "unexpected",
+						expiresAt: Date.now() + 3600_000,
+					};
+				},
+			},
+		} as unknown as Parameters<typeof refreshPollingAccessToken>[1];
+
+		await expect(
+			refreshPollingAccessToken(account, proxyContext),
+		).rejects.toThrow("requires re-authentication");
+		expect(refreshCalled).toBe(false);
+	});
+
 	it("fails closed without adopting replacement credentials for the same account ID", async () => {
 		const account = makeAccount({
 			created_at: 100,
@@ -370,6 +402,7 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 		let snapshotCallback:
 			| ((payload: { accountId: string; windows: never[] }) => void)
 			| undefined;
+		const snapshotWriteCalls: unknown[][] = [];
 		const alertCalls: unknown[][] = [];
 		const ledgerCalls: unknown[][] = [];
 		const startPolling = spyOn(usageCache, "startPolling").mockImplementation(
@@ -387,11 +420,13 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 				{
 					dbOps: {
 						getAccount: async () => account,
-						recordUsageSnapshot: async () => {},
+						recordUsageSnapshot: async (...args: unknown[]) => {
+							snapshotWriteCalls.push(args);
+						},
 					},
 				} as never,
 				{
-					evaluateUsageSnapshot: async (...args: unknown[]) => {
+					notifyUsageSnapshot: async (...args: unknown[]) => {
 						alertCalls.push(args);
 					},
 				} as never,
@@ -406,7 +441,8 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 			expect(snapshotCallback).toBeDefined();
 			snapshotCallback?.({ accountId: account.id, windows: [] });
 			for (let i = 0; i < 20; i++) await Promise.resolve();
-			expect(alertCalls[0]?.[4]).toBe(account.created_at);
+			expect(snapshotWriteCalls[0]?.[3]).toBe(account.created_at);
+			expect(alertCalls).toHaveLength(1);
 			expect(ledgerCalls[0]?.[3]).toBe(account.created_at);
 		} finally {
 			startPolling.mockRestore();
@@ -446,7 +482,7 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 					},
 				} as never,
 				{
-					evaluateUsageSnapshot: async (...args: unknown[]) => {
+					notifyUsageSnapshot: async (...args: unknown[]) => {
 						alertCalls.push(args);
 					},
 				} as never,
@@ -518,7 +554,7 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 						recordUsageSnapshot: async () => {},
 					},
 				} as never,
-				{ evaluateUsageSnapshot: async () => {} } as never,
+				{ notifyUsageSnapshot: async () => {} } as never,
 				{ observeSnapshot: async () => {} } as never,
 				lifecycle,
 				0,
@@ -688,7 +724,7 @@ describe("startUsagePollingWithRefresh restart hand-off (#866)", () => {
 			await startUsagePollingWithRefresh(
 				account,
 				proxyContext,
-				{ evaluateUsageSnapshot: async () => {} } as never,
+				{ notifyUsageSnapshot: async () => {} } as never,
 				{ observeSnapshot: async () => {} } as never,
 				lifecycle,
 			);

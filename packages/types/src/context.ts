@@ -7,7 +7,11 @@ import type {
 	ModelRouteProfilesStatus,
 } from "@hov-router/proxy";
 import type { Account } from "./account";
-import type { AlertEvent } from "./alerts";
+import type {
+	AlertsConfigPayload,
+	AlertsListResponse,
+	AlertTestWebhookResponse,
+} from "./alerts";
 import type { AffinityOwnerSnapshot, RequestMeta } from "./api";
 import type { ApiKey } from "./api-key";
 import type { RouteHomeAction, RoutingAffinityLaneRecord } from "./request";
@@ -61,10 +65,16 @@ export interface APIContext {
 	config: Config;
 	dbOps: DatabaseOperations;
 	alertService: {
-		listAlerts(limit?: number): Promise<AlertEvent[]>;
-		getUnacknowledgedCount(): Promise<number>;
-		acknowledgeAlert(id: string): Promise<boolean>;
-		acknowledgeAll(): Promise<void>;
+		list(limit?: number): Promise<AlertsListResponse>;
+		acknowledge(id: string): Promise<boolean>;
+		acknowledgeAll(): Promise<number>;
+		snooze(id: string, until: number | null): Promise<boolean>;
+		resolve(id: string): Promise<boolean>;
+		getConfig(): AlertsConfigPayload;
+		updateConfig(
+			patch: Partial<AlertsConfigPayload>,
+		): Promise<AlertsConfigPayload>;
+		testWebhook(): Promise<AlertTestWebhookResponse>;
 	};
 	auth?: {
 		isAuthenticated: boolean;

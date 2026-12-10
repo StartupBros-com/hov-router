@@ -8,7 +8,6 @@ import type { APIContext } from "../types";
 // loading DatabaseOperations and its generated worker dependencies.
 mock.module("@hov-router/database", () => ({
 	AsyncDbWriter: class AsyncDbWriter {},
-	CacheHealthRepository: class CacheHealthRepository {},
 	DatabaseFactory: class DatabaseFactory {},
 	DatabaseOperations: class DatabaseOperations {},
 	ModelTranslationRepository: class ModelTranslationRepository {},
@@ -57,10 +56,35 @@ describe("APIRouter routing-attempt summary route", () => {
 			},
 			config: {} as Config,
 			alertService: {
-				listAlerts: async () => [],
-				getUnacknowledgedCount: async () => 0,
-				acknowledgeAlert: async () => true,
-				acknowledgeAll: async () => {},
+				list: async () => ({
+					incidents: [],
+					counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+					rules: [],
+					webhook: {
+						configured: false,
+						kind: "none" as const,
+						lastError: null,
+					},
+				}),
+				acknowledge: async () => true,
+				acknowledgeAll: async () => 0,
+				snooze: async () => true,
+				resolve: async () => true,
+				getConfig: () => ({
+					webhookUrl: "",
+					ruleOverrides: {},
+					dailySpendUsd: 0,
+					tokensPerHour: 0,
+					requestTokens: 0,
+				}),
+				updateConfig: async () => ({
+					webhookUrl: "",
+					ruleOverrides: {},
+					dailySpendUsd: 0,
+					tokensPerHour: 0,
+					requestTokens: 0,
+				}),
+				testWebhook: async () => ({ ok: true, kind: "none" as const }),
 			},
 		} as unknown as APIContext);
 

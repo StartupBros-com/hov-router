@@ -14,6 +14,15 @@ Record the current executable location with `command -v` and the command name yo
 
 `hov-router --show-config` reads configuration without opening the account database or contacting a provider, and tags each value it took from the config file `[Config file]`. `--help` and `--version` alone do not prove that configuration was loaded. When a config file exists, `--show-config` leaves its contents unchanged; when none exists, it creates one holding only the default load-balancing strategy.
 
+## Stateful Incident Engine
+
+**What changed.** The append-only `alerts` event log and the `cache_health_state` subsystem are replaced by a stateful Incident Engine (`incidents` table):
+
+- **Database migration (breaking schema change).** Startup creates the `incidents` table with a partial unique index enforcing at most one active (`pending` or `open`) row per `fingerprint`, and drops the legacy `alerts` and `cache_health_state` tables. Deploying this change requires a **full restart** of `hov-router.service` (not a backend-only handoff).
+- **HTTP API changes.** `GET /api/alerts` now returns `{ incidents, counts: { attention, active, advisories, resolved }, rules, webhook }` instead of `{ alerts, unacknowledgedCount }`. `GET /api/alerts/config` and `POST /api/alerts` replace `webhookTypes`, `cooldownMinutes`, `cacheHealth*`, and `usageWindow*` with sparse `ruleOverrides` (`Record<IncidentRuleId, "page" | "advisory" | "off">`). New routes: `POST /api/alerts/test`, `POST /api/alerts/:id/acknowledge`, `POST /api/alerts/:id/snooze`, and `POST /api/alerts/:id/resolve`.
+- **Retired settings stay inert.** Existing keys in `hov-router.json` (`alert_webhook_types`, `alert_cooldown_minutes`, `alert_cache_health_*`, `alert_usage_window_*`, `alert_anomaly_*`) and their `ALERT_*` environment variables are ignored without blocking startup; remove them from your config file at your convenience.
+- **Webhook format.** Discord webhooks now use structured embeds sent with `?wait=true` and edited in place on escalation/resolution; generic webhooks receive `{ type: "incident", event, incident }`.
+
 ## Renamed in 8.0.0
 
 **What changed.** Until 8.0.0 this fork kept the names it inherited from better-ccflare for its command, storage, settings and headers. Release 8.0.0 renames them and reads only the new names:

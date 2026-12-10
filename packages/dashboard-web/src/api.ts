@@ -2697,15 +2697,37 @@ class API extends HttpClient {
 		}
 	}
 
-	async getAlerts(limit = 100): Promise<{
-		alerts: import("@hov-router/types").AlertEvent[];
-		unacknowledgedCount: number;
-	}> {
-		const res = await this.get<{
-			alerts: import("@hov-router/types").AlertEvent[];
-			unacknowledgedCount: number;
-		}>(`/api/alerts?limit=${Math.min(Math.max(1, limit), 500)}`);
-		return res;
+	async getAlerts(
+		limit = 100,
+	): Promise<import("@hov-router/types").AlertsListResponse> {
+		return this.get<import("@hov-router/types").AlertsListResponse>(
+			`/api/alerts?limit=${Math.min(Math.max(1, limit), 500)}`,
+		);
+	}
+
+	async getAlertsConfig(): Promise<
+		import("@hov-router/types").AlertsConfigPayload
+	> {
+		return this.get<import("@hov-router/types").AlertsConfigPayload>(
+			"/api/alerts/config",
+		);
+	}
+
+	async updateAlertsConfig(
+		patch: Partial<import("@hov-router/types").AlertsConfigPayload>,
+	): Promise<import("@hov-router/types").AlertsConfigPayload> {
+		return this.post<import("@hov-router/types").AlertsConfigPayload>(
+			"/api/alerts",
+			patch,
+		);
+	}
+
+	async testAlertWebhook(): Promise<
+		import("@hov-router/types").AlertTestWebhookResponse
+	> {
+		return this.post<import("@hov-router/types").AlertTestWebhookResponse>(
+			"/api/alerts/test",
+		);
 	}
 
 	async acknowledgeAlert(id: string): Promise<void> {
@@ -2714,6 +2736,17 @@ class API extends HttpClient {
 
 	async acknowledgeAllAlerts(): Promise<void> {
 		await this.post("/api/alerts/acknowledge-all");
+	}
+
+	async snoozeAlert(
+		id: string,
+		options: { durationMinutes?: number; until?: number | null },
+	): Promise<void> {
+		await this.post(`/api/alerts/${encodeURIComponent(id)}/snooze`, options);
+	}
+
+	async resolveAlert(id: string): Promise<void> {
+		await this.post(`/api/alerts/${encodeURIComponent(id)}/resolve`);
 	}
 }
 
