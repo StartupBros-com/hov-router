@@ -1,7 +1,7 @@
 ---
 title: A drift alert naming a new Claude model means the bundled catalog lags, not that routing failed
 date: 2026-10-15
-last_updated: 2026-11-16
+last_updated: 2026-12-10
 category: integration-issues
 module: model-catalog
 problem_type: integration_issue
@@ -30,6 +30,8 @@ tags:
 ---
 
 # A drift alert naming a new Claude model means the bundled catalog lags, not that routing failed
+
+> **2026-12-10 update (PR #1204):** Uncatalogued models, `models.dev` catalog gaps, era rate mismatches, and unpriced closed windows are now deduplicated once per model/scope as **`advisory`** incidents (`catalog.unknown_model`, `catalog.new_model`, `catalog.era_rate_mismatch`, `catalog.unpriced_window`) in the stateful [Incident Engine](../observability/stateful-incident-engine-and-level-triggered-pool-reconciliation.md) rather than hourly paging alerts. The registration checklist below remains authoritative.
 
 ## Problem
 
