@@ -245,20 +245,23 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 		const specifier = isStreaming ? "streamRawPredict" : "rawPredict";
 
 		// Build base URL - use global endpoint for 'global' region
-		const baseUrl =
+		const expectedHostname =
 			config.region === "global"
-				? "https://aiplatform.googleapis.com"
-				: `https://${config.region}-aiplatform.googleapis.com`;
+				? "aiplatform.googleapis.com"
+				: `${config.region}-aiplatform.googleapis.com`;
+		const baseUrl = `https://${expectedHostname}`;
 
 		// Build full Vertex AI URL with model in path
-		const fullUrl = `${baseUrl}/v1/projects/${config.projectId}/locations/${config.region}/publishers/anthropic/models/${model}:${specifier}`;
+		const expectedPath = `/v1/projects/${config.projectId}/locations/${config.region}/publishers/anthropic/models/${model}:${specifier}`;
+		const fullUrl = `${baseUrl}${expectedPath}`;
 
 		const parsed = new URL(fullUrl);
-		const expectedPath = `/v1/projects/${config.projectId}/locations/${config.region}/publishers/anthropic/models/${model}:${specifier}`;
 		if (
 			parsed.protocol !== "https:" ||
-			(parsed.hostname !== "aiplatform.googleapis.com" &&
-				!parsed.hostname.endsWith("-aiplatform.googleapis.com")) ||
+			parsed.hostname !== expectedHostname ||
+			!/^(?:[a-z]+-[a-z]+\d+-)?aiplatform\.googleapis\.com$/.test(
+				parsed.hostname,
+			) ||
 			parsed.pathname !== expectedPath ||
 			parsed.search !== "" ||
 			parsed.hash !== ""
