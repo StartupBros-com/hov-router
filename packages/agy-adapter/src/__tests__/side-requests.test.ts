@@ -208,6 +208,19 @@ describe("Claude Code's away-summary recap", () => {
 		expect(prompts(env)).toHaveLength(0);
 	});
 
+	test("a user message that only quotes the compaction sentence mid-sentence still goes to the agent", async () => {
+		const { env, id, ws } = setup("compact-quoted");
+		const text =
+			'Explain why "Your task is to create a detailed summary of the conversation" appeared in logs.';
+		const r = await post(env, id, mainBody(ws, [user(text)]));
+		expect(r.status).toBe(200);
+		expect(r.text).toContain("FAKE prompt #1");
+		expect(promptsWith(env, "Explain why")).toBe(1);
+		expect(adapterLog(env).some((e) => e.ev === "compaction-local")).toBe(
+			false,
+		);
+	});
+
 	test("compaction merged after a previously delivered turn is still answered locally", async () => {
 		const { env, id, ws } = setup("compact-merged");
 		const r1 = await post(env, id, mainBody(ws, [user("continue")]));

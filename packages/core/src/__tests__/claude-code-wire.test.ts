@@ -1,10 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import {
 	classifyAdapterSideRequest,
+	classifyClaudeCodeRequest,
 	claudeCodeSystemText,
 	extractClaudeCodeBillingFields,
 	extractClaudeCodeEntrypoint,
+	isClaudeCodeCompactionRequest,
 	isClaudeCodeMainThreadRequest,
+	isClaudeCodeRecapRequest,
 	isClaudeCodeSubagentRequest,
 	isClaudeCodeTitleRequest,
 } from "../claude-code-wire";
@@ -14,6 +17,13 @@ const TOOL = {
 	description: "Run command",
 	input_schema: { type: "object", properties: {} },
 };
+
+const RECAP_TEXT =
+	"The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown.";
+const COMPACT_CRITICAL_TEXT =
+	"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.";
+const COMPACT_SUMMARY_TEXT =
+	"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests.";
 
 describe("claude-code-wire", () => {
 	it("extracts billing fields and entrypoint from system blocks and header", () => {
@@ -60,7 +70,106 @@ describe("claude-code-wire", () => {
 		).toBe(true);
 	});
 
-	it("exhaustively partitions requests into served, helper, and agent with exact parity", () => {
+	it("detects anchored recap and compaction forks while rejecting mid-sentence quotes (planted negatives)", () => {
+		// Positive recaps: plain string, after wrapper/reminder, merged after prior turn
+		expect(
+			isClaudeCodeRecapRequest({
+				messages: [{ role: "user", content: RECAP_TEXT }],
+			}),
+		).toBe(true);
+		expect(
+			isClaudeCodeRecapRequest({
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: "<system-reminder>hook note</system-reminder>",
+							},
+							{ type: "text", text: "continue" },
+							{
+								type: "text",
+								text: `<system-reminder>note</system-reminder>\n${RECAP_TEXT}`,
+							},
+						],
+					},
+				],
+			}),
+		).toBe(true);
+
+		// Planted negative: mid-sentence quote of recap prefix
+		expect(
+			isClaudeCodeRecapRequest({
+				messages: [
+					{
+						role: "user",
+						content: `Why did Claude send "${RECAP_TEXT}" during our session?`,
+					},
+				],
+			}),
+		).toBe(false);
+
+		// Positive compactions: CRITICAL prefix, anchored summary prefix, with PreCompact instructions appended
+		expect(
+			isClaudeCodeCompactionRequest({
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: COMPACT_CRITICAL_TEXT },
+							{
+								type: "text",
+								text: "Preserve these in the summary, verbatim: PR #1216",
+							},
+						],
+					},
+				],
+			}),
+		).toBe(true);
+		expect(
+			isClaudeCodeCompactionRequest({
+				messages: [
+					{
+						role: "user",
+						content: [
+							{
+								type: "text",
+								text: "<local-command-caveat>caveat</local-command-caveat>",
+							},
+							{ type: "text", text: COMPACT_SUMMARY_TEXT },
+						],
+					},
+				],
+			}),
+		).toBe(true);
+
+		// Planted negative: mid-sentence quote of compaction phrasing MUST return false
+		expect(
+			isClaudeCodeCompactionRequest({
+				messages: [
+					{
+						role: "user",
+						content:
+							'Check why the prompt "Your task is to create a detailed summary of the conversation" failed in logs.',
+					},
+				],
+			}),
+		).toBe(false);
+		expect(
+			isClaudeCodeCompactionRequest({
+				messages: [
+					{
+						role: "user",
+						content:
+							'In tests we check "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools." as a prefix.',
+					},
+				],
+			}),
+		).toBe(false);
+	});
+
+	it("classifies the 2-layer taxonomy (detailed kind + side-request partition) with exact parity", () => {
 		const titleFormat = {
 			format: {
 				type: "json_schema",
@@ -77,51 +186,110 @@ describe("claude-code-wire", () => {
 		const cases = [
 			{
 				label: "main turn",
-				body: { tools: [TOOL], messages: [] },
-				expected: "served" as const,
+				body: { tools: [TOOL], messages: [{ role: "user", content: "hi" }] },
+				expectedKind: "main_turn" as const,
+				expectedSide: "served" as const,
+				adapterAdmits: true,
+			},
+			{
+				label: "main turn quoting recap mid-sentence (planted negative)",
+				body: {
+					tools: [TOOL],
+					messages: [{ role: "user", content: `Explain: ${RECAP_TEXT}` }],
+				},
+				expectedKind: "main_turn" as const,
+				expectedSide: "served" as const,
+				adapterAdmits: true,
+			},
+			{
+				label: "main turn quoting compaction mid-sentence (planted negative)",
+				body: {
+					tools: [TOOL],
+					messages: [
+						{
+							role: "user",
+							content: `Audit why "${COMPACT_SUMMARY_TEXT}" fired early.`,
+						},
+					],
+				},
+				expectedKind: "main_turn" as const,
+				expectedSide: "served" as const,
+				adapterAdmits: true,
 			},
 			{
 				label: "title",
 				body: { output_config: titleFormat, messages: [] },
-				expected: "served" as const,
+				expectedKind: "title" as const,
+				expectedSide: "helper" as const,
+				adapterAdmits: true,
+			},
+			{
+				label: "main-thread fork recap",
+				body: {
+					tools: [TOOL],
+					messages: [{ role: "user", content: RECAP_TEXT }],
+				},
+				expectedKind: "fork_recap" as const,
+				expectedSide: "helper" as const,
+				adapterAdmits: true,
+			},
+			{
+				label: "main-thread fork compact",
+				body: {
+					tools: [TOOL],
+					messages: [{ role: "user", content: COMPACT_CRITICAL_TEXT }],
+				},
+				expectedKind: "fork_compact" as const,
+				expectedSide: "helper" as const,
+				adapterAdmits: true,
 			},
 			{
 				label: "tool-less helper without format",
 				body: { tools: [], messages: [] },
-				expected: "helper" as const,
+				expectedKind: "helper" as const,
+				expectedSide: "helper" as const,
+				adapterAdmits: false,
 			},
 			{
 				label: "tool-less structured status check",
 				body: { output_config: otherFormat, messages: [] },
-				expected: "helper" as const,
+				expectedKind: "helper" as const,
+				expectedSide: "helper" as const,
+				adapterAdmits: false,
 			},
 			{
 				label: "subagent with tools",
 				body: { tools: [TOOL], messages: [] },
 				headers: { "x-claude-code-agent-id": "sub-1" },
-				expected: "agent" as const,
+				expectedKind: "agent" as const,
+				expectedSide: "agent" as const,
+				adapterAdmits: false,
 			},
 			{
 				label: "subagent without tools",
 				body: { tools: [], messages: [] },
 				headers: { "x-claude-code-agent-id": "sub-2" },
-				expected: "agent" as const,
+				expectedKind: "agent" as const,
+				expectedSide: "agent" as const,
+				adapterAdmits: false,
 			},
 			{
 				label: "headless structured-output agent with tools",
 				body: { tools: [TOOL], output_config: otherFormat, messages: [] },
-				expected: "agent" as const,
+				expectedKind: "agent" as const,
+				expectedSide: "agent" as const,
+				adapterAdmits: false,
 			},
 		];
 
 		for (const c of cases) {
 			const h = new Headers(c.headers);
-			const result = classifyAdapterSideRequest(c.body, h);
-			expect(result).toBe(c.expected);
-			const served =
+			expect(classifyClaudeCodeRequest(c.body, h)).toBe(c.expectedKind);
+			expect(classifyAdapterSideRequest(c.body, h)).toBe(c.expectedSide);
+			const localAdmit =
 				isClaudeCodeTitleRequest(c.body) ||
 				isClaudeCodeMainThreadRequest(c.body, h);
-			expect(result === "served").toBe(served);
+			expect(localAdmit).toBe(c.adapterAdmits);
 		}
 	});
 });

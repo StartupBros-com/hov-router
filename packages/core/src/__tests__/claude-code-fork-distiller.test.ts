@@ -1,0 +1,235 @@
+import { describe, expect, it } from "bun:test";
+import {
+	distillClaudeCodeForkRequest,
+	FORK_COMPACT_MAX_CHARS,
+	FORK_RECAP_MAX_CHARS,
+} from "../claude-code-fork-distiller";
+
+const BILLING_SYSTEM = [
+	{
+		type: "text",
+		text: "x-anthropic-billing-header: cc_version=2.1.341; cc_entrypoint=cli;",
+	},
+	{
+		type: "text",
+		text: "You are Claude Code, Anthropic's official CLI for Claude.",
+	},
+];
+
+const TOOLS = [
+	{
+		name: "Bash",
+		description: "Run command",
+		input_schema: {
+			type: "object",
+			properties: { command: { type: "string" } },
+		},
+	},
+	{
+		type: "web_search_20250305",
+		name: "web_search",
+	},
+];
+
+describe("distillClaudeCodeForkRequest", () => {
+	it("strips tools, tool_choice, thinking, output_config.effort, and clear_thinking edits on fork_recap while preserving system header and flattening historical tool blocks", () => {
+		const body: Record<string, unknown> = {
+			model: "claude-haiku-5-5",
+			system: BILLING_SYSTEM,
+			tools: TOOLS,
+			tool_choice: { type: "auto" },
+			thinking: { type: "adaptive" },
+			output_config: { effort: "xhigh" },
+			context_management: {
+				edits: [
+					{ type: "clear_thinking_20251015" },
+					{ type: "clear_tool_uses_20250919" },
+				],
+			},
+			messages: [
+				{ role: "user", content: "Fix the auth middleware bug." },
+				{
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "internal reasoning", signature: "" },
+						{ type: "text", text: "Let me inspect auth.ts." },
+						{
+							type: "tool_use",
+							id: "toolu_1",
+							name: "Read",
+							input: { file_path: "src/auth.ts" },
+						},
+					],
+				},
+				{
+					role: "user",
+					content: [
+						{
+							type: "tool_result",
+							tool_use_id: "toolu_1",
+							content: "export function verifyToken() { return false; }",
+						},
+					],
+				},
+				{
+					role: "assistant",
+					content: [
+						{ type: "text", text: "Found the null check bug in auth.ts." },
+					],
+				},
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "The user stepped away and is coming back. Recap in under 40 words.",
+						},
+					],
+				},
+			],
+		};
+
+		const stats = distillClaudeCodeForkRequest(body, "fork_recap");
+		expect(stats.kind).toBe("fork_recap");
+		expect(stats.flattenedToolBlocks).toBe(2);
+
+		// System billing + Claude Code identity preserved intact
+		expect(body.system).toEqual(BILLING_SYSTEM);
+		// Tools, tool_choice, thinking, output_config.effort stripped
+		expect(body.tools).toBeUndefined();
+		expect(body.tool_choice).toBeUndefined();
+		expect(body.thinking).toBeUndefined();
+		expect(body.output_config).toBeUndefined();
+		// clear_thinking stripped, other context_management edits kept
+		expect(body.context_management).toEqual({
+			edits: [{ type: "clear_tool_uses_20250919" }],
+		});
+
+		// Zero tool_use, tool_result, or thinking blocks remain anywhere in messages
+		const serialized = JSON.stringify(body.messages);
+		expect(serialized).not.toContain('"type":"tool_use"');
+		expect(serialized).not.toContain('"type":"tool_result"');
+		expect(serialized).not.toContain('"type":"thinking"');
+		expect(serialized).toContain("Read(src/auth.ts)");
+		expect(serialized).toContain("verifyToken");
+		expect(serialized).toContain("The user stepped away and is coming back.");
+	});
+
+	it("preserves PreCompact hook instructions verbatim and strips clear_thinking edits on fork_compact", () => {
+		const preCompactMarker =
+			"Preserve these in the summary, verbatim where present in the conversation:\n1. Work tracking: PR #1216\n2. XYZZY-VERBATIM-MARKER";
+		const body: Record<string, unknown> = {
+			model: "claude-sonnet-5-5",
+			system: BILLING_SYSTEM,
+			tools: TOOLS,
+			tool_choice: { type: "none" },
+			thinking: { type: "enabled", budget_tokens: 4096 },
+			output_config: { effort: "high" },
+			context_management: {
+				edits: [{ type: "clear_thinking_20251015" }],
+			},
+			messages: [
+				{ role: "user", content: "GOAL_ANCHOR: build native agy parity" },
+				{ role: "assistant", content: "Starting analysis." },
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation.",
+						},
+						{ type: "text", text: preCompactMarker },
+					],
+				},
+			],
+		};
+
+		distillClaudeCodeForkRequest(body, "fork_compact");
+
+		expect(body.system).toEqual(BILLING_SYSTEM);
+		expect(body.tools).toBeUndefined();
+		expect(body.tool_choice).toBeUndefined();
+		// clear_thinking was the only edit -> context_management deleted completely
+		expect(body.context_management).toBeUndefined();
+		// fork_compact keeps thinking and output_config.effort intact if sent
+		expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 4096 });
+		expect(body.output_config).toEqual({ effort: "high" });
+		const msgs = body.messages as Array<{
+			role: string;
+			content: Array<{ type: string; text: string }>;
+		}>;
+		const last = msgs[msgs.length - 1];
+		expect(last.content[1].text).toBe(preCompactMarker);
+	});
+
+	it("applies recency + goal-anchored budget when history exceeds threshold while keeping alternating roles and verbatim final prompt", () => {
+		expect(FORK_RECAP_MAX_CHARS).toBe(60_000);
+		expect(FORK_COMPACT_MAX_CHARS).toBe(240_000);
+
+		const preCompactInstructions =
+			"Preserve these verbatim:\n- UNIQUE_PRECOMPACT_INSTRUCTION_999";
+		const messages: Array<{ role: string; content: unknown }> = [
+			{
+				role: "user",
+				content:
+					"OPENING_GOAL_ANCHOR: migrate billing pipeline to idempotent queue",
+			},
+			{ role: "assistant", content: `EARLY_FILLER_0 ${"a".repeat(25_000)}` },
+			{ role: "user", content: `MIDDLE_FILLER_1 ${"b".repeat(25_000)}` },
+			{ role: "assistant", content: `MIDDLE_FILLER_2 ${"c".repeat(25_000)}` },
+			{ role: "user", content: `MIDDLE_FILLER_3 ${"d".repeat(25_000)}` },
+			{ role: "assistant", content: `MIDDLE_FILLER_4 ${"e".repeat(25_000)}` },
+			{ role: "user", content: "RECENT_USER_TURN: verify retry backoff test" },
+			{
+				role: "assistant",
+				content: "RECENT_ASSISTANT_TURN: retry backoff test passed 12/12.",
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation.",
+					},
+					{ type: "text", text: preCompactInstructions },
+				],
+			},
+		];
+		const body: Record<string, unknown> = {
+			system: BILLING_SYSTEM,
+			tools: TOOLS,
+			messages,
+		};
+
+		const stats = distillClaudeCodeForkRequest(body, "fork_compact", {
+			maxChars: 12_000,
+		});
+		expect(stats.omittedMessages).toBeGreaterThan(0);
+
+		const distilled = body.messages as Array<{
+			role: string;
+			content: unknown;
+		}>;
+		const serialized = JSON.stringify(distilled);
+		expect(serialized.length).toBeLessThanOrEqual(12_000);
+		// Opening goal anchored
+		expect(serialized).toContain("OPENING_GOAL_ANCHOR");
+		// Recent turns preserved
+		expect(serialized).toContain("RECENT_USER_TURN");
+		expect(serialized).toContain("RECENT_ASSISTANT_TURN");
+		// Middle filler dropped
+		expect(serialized).not.toContain("MIDDLE_FILLER_1");
+		expect(serialized).not.toContain("MIDDLE_FILLER_2");
+		// PreCompact instructions preserved verbatim in the final user turn
+		const last = distilled[distilled.length - 1];
+		expect(last.role).toBe("user");
+		expect(
+			(last.content as Array<{ type: string; text: string }>)[1]?.text,
+		).toBe(preCompactInstructions);
+		// Valid Anthropic role alternation: starts with user, alternates strictly
+		expect(distilled[0].role).toBe("user");
+		for (let i = 1; i < distilled.length; i++) {
+			expect(distilled[i].role).not.toBe(distilled[i - 1].role);
+		}
+	});
+});

@@ -5017,14 +5017,29 @@ describe("adapter route side requests (#1178)", () => {
 	it.each([
 		{ label: "a main-thread turn", body: { tools: [TOOL] } },
 		{
-			label: "a session title",
+			label: "a main-thread turn quoting recap mid-sentence",
 			body: {
-				output_config: {
-					format: {
-						type: "json_schema",
-						schema: { properties: { title: { type: "string" } } },
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content:
+							'Why did "The user stepped away and is coming back." appear?',
 					},
-				},
+				],
+			},
+		},
+		{
+			label: "a main-thread turn quoting compaction mid-sentence",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content:
+							'Explain "Your task is to create a detailed summary of the conversation" in logs.',
+					},
+				],
 			},
 		},
 	])("keeps $label on the route", async ({ body }) => {
@@ -5042,6 +5057,180 @@ describe("adapter route side requests (#1178)", () => {
 			model: LOGICAL_MODEL,
 		});
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
+	});
+
+	it("routes session title, fork_recap, and fork_compact to helperModel with safe fork distillation", async () => {
+		const HELPER_MODEL = "claude-haiku-5-5";
+		const AGENT_MODEL = "claude-sonnet-5-5";
+		const { harness, registry, requests } = setup(
+			makeRegistry({
+				exclusiveAccount: true,
+				sideRequests: {
+					helperModel: HELPER_MODEL,
+					agentModel: AGENT_MODEL,
+				},
+			}),
+		);
+		const session = {
+			...CLAUDE_CODE,
+			"x-claude-code-session-id": "s-forks",
+		};
+		const billingSystem = [
+			{
+				type: "text",
+				text: "x-anthropic-billing-header: cc_version=2.1.341; cc_entrypoint=cli;",
+			},
+			{
+				type: "text",
+				text: "You are Claude Code, Anthropic's official CLI for Claude.",
+			},
+		];
+
+		// Establish main-thread binding
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL],
+				}),
+			),
+		).toBe(200);
+		expect(bound(registry, "s-forks")).toBe("pro-primary-sol");
+
+		// 1. Session title -> helperModel
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					output_config: {
+						format: {
+							type: "json_schema",
+							schema: { properties: { title: { type: "string" } } },
+						},
+					},
+					messages: [{ role: "user", content: "<session>fix auth</session>" }],
+				}),
+			),
+		).toBe(200);
+
+		// 2. Main-thread fork_recap -> helperModel, distilled
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL, { type: "web_search_20250305", name: "web_search" }],
+					tool_choice: { type: "auto" },
+					thinking: { type: "adaptive" },
+					output_config: { effort: "xhigh" },
+					context_management: {
+						edits: [{ type: "clear_thinking_20251015" }],
+					},
+					messages: [
+						{ role: "user", content: "Inspect auth.ts" },
+						{
+							role: "assistant",
+							content: [
+								{ type: "thinking", thinking: "checking", signature: "" },
+								{
+									type: "tool_use",
+									id: "tu_1",
+									name: "Read",
+									input: { file_path: "src/auth.ts" },
+								},
+							],
+						},
+						{
+							role: "user",
+							content: [
+								{
+									type: "tool_result",
+									tool_use_id: "tu_1",
+									content: "export const ok = true;",
+								},
+							],
+						},
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "Looks good." }],
+						},
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: "The user stepped away and is coming back. Recap in under 40 words.",
+								},
+							],
+						},
+					],
+				}),
+			),
+		).toBe(200);
+
+		// 3. Main-thread fork_compact -> helperModel, distilled with PreCompact preserved verbatim
+		const preCompactNote =
+			"Preserve these in the summary, verbatim: PR #1216 branch agy-taxonomy";
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL],
+					tool_choice: { type: "auto" },
+					context_management: {
+						edits: [{ type: "clear_thinking_20251015" }],
+					},
+					messages: [
+						{ role: "user", content: "Build parity" },
+						{ role: "assistant", content: "Working on it." },
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation.",
+								},
+								{ type: "text", text: preCompactNote },
+							],
+						},
+					],
+				}),
+			),
+		).toBe(200);
+
+		expect(requests.slice(1).map((r) => r.url)).toEqual([
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+		]);
+
+		const titleBody = await fetchedJson(requests[1]);
+		expect(titleBody.model).toBe(HELPER_MODEL);
+
+		const recapBody = await fetchedJson(requests[2]);
+		expect(recapBody.model).toBe(HELPER_MODEL);
+		expect(recapBody.system).toEqual(billingSystem);
+		expect(recapBody.tools).toBeUndefined();
+		expect(recapBody.tool_choice).toBeUndefined();
+		expect(recapBody.thinking).toBeUndefined();
+		expect(recapBody.output_config).toBeUndefined();
+		expect(recapBody.context_management).toBeUndefined();
+		const recapMessagesStr = JSON.stringify(recapBody.messages);
+		expect(recapMessagesStr).not.toContain('"type":"tool_use"');
+		expect(recapMessagesStr).not.toContain('"type":"tool_result"');
+		expect(recapMessagesStr).toContain("Read(src/auth.ts)");
+
+		const compactBody = await fetchedJson(requests[3]);
+		expect(compactBody.model).toBe(HELPER_MODEL);
+		expect(compactBody.system).toEqual(billingSystem);
+		expect(compactBody.tools).toBeUndefined();
+		expect(compactBody.tool_choice).toBeUndefined();
+		expect(compactBody.context_management).toBeUndefined();
+		expect(JSON.stringify(compactBody.messages)).toContain(preCompactNote);
+		expect(bound(registry, "s-forks")).toBe("pro-primary-sol");
 	});
 
 	it("routes tool-less helpers to helperModel and subagents or structured-output tool runs to agentModel", async () => {
@@ -5146,14 +5335,62 @@ describe("adapter route side requests (#1178)", () => {
 		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
 	});
 
-	it("keeps a tool-less request on a profile without sideRequests", async () => {
+	it.each([
+		{ label: "a tool-less request", body: {} },
+		{
+			label: "a session title",
+			body: {
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: { properties: { title: { type: "string" } } },
+					},
+				},
+			},
+		},
+		{
+			label: "a fork_recap request",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content: "The user stepped away and is coming back.",
+					},
+				],
+			},
+		},
+		{
+			label: "a fork_compact request",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content:
+							"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nSummarize.",
+					},
+				],
+			},
+		},
+	])("keeps $label untouched on a profile without sideRequests", async ({
+		body,
+	}) => {
 		const { harness, requests } = setup(
 			makeRegistry({ exclusiveAccount: true }),
 		);
-		const request = apiRequest("/v1/messages", PROFILE_MODEL, CLAUDE_CODE);
+		const request = apiRequest(
+			"/v1/messages",
+			PROFILE_MODEL,
+			CLAUDE_CODE,
+			body,
+		);
 
 		expect(await send(harness, request)).toBe(200);
 		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+		if ("tools" in body) {
+			expect((await fetchedJson(requests[0])).tools).toEqual([TOOL]);
+		}
 	});
 
 	it("never moves a token count", async () => {
