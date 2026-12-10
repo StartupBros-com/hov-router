@@ -1,6 +1,6 @@
 # HoV Router release automation (draft-only)
 
-For the current published release, 8.3.0 (Linux x86_64), follow the technical
+For the current published release, 8.4.0 (Linux x86_64), follow the technical
 reference's [consumer installation and verification instructions](reference.md#install-the-linux-x86_64-release).
 
 This is the operator guide for HoV Router release automation at
@@ -59,21 +59,21 @@ bundles are never deleted or rewritten, so each block's download address keeps w
 ```bash
 (
   set -eu
-  binary="$HOME/.local/lib/hov-router/8.3.0/hov-router"
-  source_sha=b8f7a11f0503756e27ebcad8ec90165fb81f485a
-  digest=06fdb2f998b71cf19ba3bc135edf25604fb4d3e6890cabbc05db2d47a6973b42
-  bundle_sha=86d407c48be778006ce575a73b5ebe5b86c288246e11f436e96b5cca60677d15
+  binary="$HOME/.local/lib/hov-router/8.4.0/hov-router"
+  source_sha=028f17f54dadf0f4b6b4bd77445b82fd487e9894
+  digest=2926895187c4e1fd8619a0744709fddce026843ff19328b44e3341e07086d64c
+  bundle_sha=eb11004529e91448da5b82ae3178a38be30493697590ecb03c72ab61daf824d5
   printf '%s  %s\n' "$digest" "$binary" | sha256sum --check --strict -
   bundle_dir=$(mktemp -d "${TMPDIR:-/tmp}/router-provenance.XXXXXX")
-  bundle="$bundle_dir/v8.3.0.jsonl"
+  bundle="$bundle_dir/v8.4.0.jsonl"
   curl -q --fail --location --proto '=https' --proto-redir '=https' \
-    --output "$bundle" https://raw.githubusercontent.com/StartupBros-com/hov-router/refs/heads/main/docs/provenance/v8.3.0.jsonl
+    --output "$bundle" https://raw.githubusercontent.com/StartupBros-com/hov-router/refs/heads/main/docs/provenance/v8.4.0.jsonl
   printf '%s  %s\n' "$bundle_sha" "$bundle" | sha256sum --check --strict -
   gh attestation verify "$binary" \
     --repo StartupBros-com/hov-router \
     --source-digest "$source_sha" \
-    --source-ref refs/tags/v8.3.0 \
-    --cert-identity https://github.com/StartupBros-com/hov-router/.github/workflows/router-release-artifacts.yml@refs/tags/v8.3.0 \
+    --source-ref refs/tags/v8.4.0 \
+    --cert-identity https://github.com/StartupBros-com/hov-router/.github/workflows/router-release-artifacts.yml@refs/tags/v8.4.0 \
     --signer-digest "$source_sha" \
     --deny-self-hosted-runners \
     --bundle "$bundle"
@@ -94,17 +94,17 @@ release auditing; neither is required by the consumer install above. The operato
 pipeline below still verifies the complete inventory and both attestations before
 executing release smoke checks. Its strict verification policy is unchanged.
 
-Release ID **474686324** and tag `refs/tags/v8.3.0` identify source commit
-`b8f7a11f0503756e27ebcad8ec90165fb81f485a`. The exact certificate is
-`https://github.com/StartupBros-com/hov-router/.github/workflows/router-release-artifacts.yml@refs/tags/v8.3.0`.
+Release ID **476195877** and tag `refs/tags/v8.4.0` identify source commit
+`028f17f54dadf0f4b6b4bd77445b82fd487e9894`. The exact certificate is
+`https://github.com/StartupBros-com/hov-router/.github/workflows/router-release-artifacts.yml@refs/tags/v8.4.0`.
 
-| 8.3.0 asset | Asset ID | Size (bytes) | SHA-256 |
+| 8.4.0 asset | Asset ID | Size (bytes) | SHA-256 |
 | --- | --- | --- | --- |
-| `hov-router-linux-amd64` | 853728634 | 96556512 | `06fdb2f998b71cf19ba3bc135edf25604fb4d3e6890cabbc05db2d47a6973b42` |
-| `release-manifest.json` | 853729340 | 805 | `d3992dfacdb95985ce4307d2ecf089bdc9ac2e81e462573de7ed0793111299dd` |
-| `SHA256SUMS` | 853728117 | 89 | `b60357f3908d6406d420fc69243f4d1b15411a7621dc8dc70b542abf01e5d37f` |
+| `hov-router-linux-amd64` | 858760065 | 96581088 | `2926895187c4e1fd8619a0744709fddce026843ff19328b44e3341e07086d64c` |
+| `release-manifest.json` | 858760540 | 805 | `f8b26b9ec02ee1bdcab51b710a2d884a10116e6c2a849b4139cd8de1e0fc9a4e` |
+| `SHA256SUMS` | 858759673 | 89 | `41a307349b97e71da0f211855c0eea9152b9f58971c5eb5ccbbf5ec82c8ebbcd` |
 
-For a manifest audit, download `release-manifest.json` from the v8.3.0 release,
+For a manifest audit, download `release-manifest.json` from the v8.4.0 release,
 check its digest above, then run the same block with `binary` set to that local
 manifest and `digest` set to its SHA-256. The bundle stays the same: one signed
 statement names both the binary and the manifest. The signed manifest names repository
@@ -132,7 +132,7 @@ certificate is
 | `SHA256SUMS` | 774422735 | 93 | `8b79b1669b6ba39c87467d41098da165cb0386fe6bc09ebe9ac5ae890db2e34e` |
 
 To install it, use the reference's install block the same way: `6.2.1` in place of
-`8.3.0` in the version directory and download URL, and the binary's digest above. Use the historical asset name `better-ccflare-linux-amd64` in place of `hov-router-linux-amd64` in the download URL.
+`8.4.0` in the version directory and download URL, and the binary's digest above. Use the historical asset name `better-ccflare-linux-amd64` in place of `hov-router-linux-amd64` in the download URL.
 Then verify it, before running it, with this block. It expects that install path,
 the one this guide used while 6.2.1 was the current release. For a manifest audit, set `binary`
 and `digest` as described for the current release; the bundle stays the same.
@@ -176,6 +176,7 @@ Each release has one bundle, whose signed statement names both its binary and it
 
 | Release | Source commit | Binary SHA-256 | Bundle SHA-256 |
 | --- | --- | --- | --- |
+| [8.3.0](https://github.com/StartupBros-com/hov-router/releases/tag/v8.3.0) | `b8f7a11f0503756e27ebcad8ec90165fb81f485a` | `06fdb2f998b71cf19ba3bc135edf25604fb4d3e6890cabbc05db2d47a6973b42` | `86d407c48be778006ce575a73b5ebe5b86c288246e11f436e96b5cca60677d15` |
 | [8.1.0](https://github.com/StartupBros-com/hov-router/releases/tag/v8.1.0) | `d69ebb752f3ea8b01a3f96b60ccf59a5281b0ba8` | `9445d2ca5cb1f45040ab22de5fda51c07422716c1d21397801e1b55dca5f67bf` | `938d951037d1ab5bb61835f83baa29ae099d0e6f01ac6cac4ac14068089cc6bb` |
 | [8.2.0](https://github.com/StartupBros-com/hov-router/releases/tag/v8.2.0) | `f5a03693d3094c382092263808e73c01fbce23a8` | `663848381366351fd2f9a82d1b22e8208c928351fd66e92af8c2ea146ec7f697` | `e83557dc4c0f67dd681715794de6bc3945d8d3a5a66c7621087ea21baa145c50` |
 | [8.0.0](https://github.com/StartupBros-com/hov-router/releases/tag/v8.0.0) | `8087e32434170222db2e0b5556c28939db17edef` | `2e05c84aa432c3f60d58406bf611d29fa52032666e84819282178640f936da65` | `c48591e7ecd725e6736c86378a31d5a2dcd7dce1fb288e112e2e1eff5db0292b` |
@@ -201,7 +202,7 @@ commit `6b88f789e30c3a86ee918d35a6673e7be12f9243`. The exact certificate is
 | `SHA256SUMS` | 675764852 | 93 | `923d6041201ba6ade61ff3dcd2ec200970475076ae7b9af261058211394545e5` |
 
 To install it, use the reference's install block the same way: `3.7.1` in place of
-`8.3.0` in the version directory and download URL, and the binary's digest above. Use the historical asset name `better-ccflare-linux-amd64` in place of `hov-router-linux-amd64` in the download URL.
+`8.4.0` in the version directory and download URL, and the binary's digest above. Use the historical asset name `better-ccflare-linux-amd64` in place of `hov-router-linux-amd64` in the download URL.
 Then verify it, before running it, with this block. It expects that install path,
 the one this guide used while 3.7.1 was the current release. For a manifest audit, set `binary`
 and `digest` as described for the current release; the bundle stays the same.
@@ -558,7 +559,7 @@ kept under [its own heading](#verify-release-621), as the 3.7.1 block is kept.
 Later releases signed in the organization get rows, as each leaves the current
 block, in [a table of their own](#verify-another-release-signed-in-the-organization)
 that points at the 6.2.1 block, the way the pre-move table points at the 3.7.1
-block. 6.2.2 was the first of them, when 6.3.0 replaced it; 6.3.0 joined it when 6.4.0 did, and 6.4.0 when 7.0.0 did. 7.0.0 joined them when 8.0.0 replaced it, 8.0.0 when 8.1.0 did, 8.1.0 when 8.2.0 did, and 8.2.0 when 8.3.0 did.
+block. 6.2.2 was the first of them, when 6.3.0 replaced it; 6.3.0 joined it when 6.4.0 did, and 6.4.0 when 7.0.0 did. 7.0.0 joined them when 8.0.0 replaced it, 8.0.0 when 8.1.0 did, 8.1.0 when 8.2.0 did, 8.2.0 when 8.3.0 did, and 8.3.0 when 8.4.0 did.
 
 Never delete or rewrite a committed bundle: copies of this guide in older checkouts
 download them from `main`.
