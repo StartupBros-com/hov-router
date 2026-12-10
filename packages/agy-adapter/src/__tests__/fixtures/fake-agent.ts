@@ -682,6 +682,28 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		if (results.includes("cancelled") || s.cancelled) return "cancelled";
 		return end(s, [`Parallel done: ${results.join(", ")}`]);
 	}
+	if (text.includes("SILENT")) {
+		// synthetic: no tool_call, no agent_message_chunk, no usage_update — pure silent hang until cancelled
+		log("silent-start", { session: s.id });
+		if (await waitCancellable(s, 10_000)) {
+			log("silent-cancelled", { session: s.id });
+			return "cancelled";
+		}
+		return end(s, ["Silent task finished."]);
+	}
+	if (text.includes("LONGREPLY")) {
+		const chunks = [
+			"\n  ",
+			"OPENING_SUMMARY_START Completed the full architecture audit across every package and verified the migration boundary conditions in detail. ",
+			...Array.from(
+				{ length: 16 },
+				(_, i) =>
+					`Section ${i + 1} covers deterministic verification of stream framing and state persistence across restarts. `,
+			),
+			"TAIL_END_MARKER final line.",
+		];
+		return (await say(s, chunks, 5)) ? "cancelled" : "end_turn";
+	}
 	if (text.includes("LONGCMD")) {
 		// a command that outlasts the adapter's running-line delay before it completes. agy 1.5.26 sends a command as
 		// in_progress, pending, its permission request, in_progress again, then the result (acp-trace 2026-12-08, all 7

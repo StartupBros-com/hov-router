@@ -183,10 +183,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				`this conversation is bound to ${bound.workspace}; Claude Code now reports ${reported}. Start a new conversation (/clear) in the other folder.`,
 			);
 		// Host binding: Claude Code's own transcript for this session must exist on this host.
+		const folders = [reported ?? "", workspace];
+		let transcriptPath: string | null = null;
 		if (cfg.hostBinding === "transcript") {
 			// The first turn waits briefly (Claude Code may write the transcript just after the request); later turns check once.
-			const folders = [reported ?? "", workspace];
-			const found = bound
+			transcriptPath = bound
 				? findTranscript(cfg.claudeConfigDirs, folders, key)
 				: await waitForTranscript(
 						cfg.claudeConfigDirs,
@@ -194,12 +195,14 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 						key,
 						cfg.transcriptWaitMs,
 					);
-			if (!found) {
+			if (!transcriptPath) {
 				state.log("host-binding-refused", { sessionKey: key.slice(0, 8) });
 				return refusalResponse(
 					"no Claude Code transcript for this session exists on the host that runs the Antigravity adapter; this route serves only conversations that run on its host",
 				);
 			}
+		} else {
+			transcriptPath = findTranscript(cfg.claudeConfigDirs, folders, key);
 		}
 
 		const {
@@ -265,8 +268,12 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				turns: [],
 				digests: [],
 				editedFiles: [],
+				lastUserIndex:
+					typeof bound?.lastUserIndex === "number" ? bound.lastUserIndex : null,
 			};
-			state.setCompacted(key, true);
+			if (info.lastUserIndex !== null && info.lastUserIndex >= 0) {
+				state.setLocalCompactedAtIndex(key, info.lastUserIndex);
+			}
 			const turnLines = info.digests.length
 				? info.digests.map((d, i) =>
 						d.reply
@@ -396,6 +403,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					mergedToolResults,
 					prevAssistant,
 					messages: body.messages,
+					transcriptPath,
 				});
 				recentErrors.delete(fp);
 				return res;

@@ -127,6 +127,27 @@ export function runningToolText(call: Frame): string {
 	return `› Running ${inlineCode(oneLine(title, MAX_COMMAND))} …\n`;
 }
 
+function formatElapsed(elapsedMs: number): string {
+	const secs = Math.max(0, Math.round(elapsedMs / 1000));
+	if (secs < 60) return `${secs}s`;
+	const mins = Math.floor(secs / 60);
+	const remSecs = secs % 60;
+	if (mins < 60) return remSecs === 0 ? `${mins}m` : `${mins}m ${remSecs}s`;
+	const hrs = Math.floor(mins / 60);
+	const remMins = mins % 60;
+	return remMins === 0 ? `${hrs}h` : `${hrs}h ${remMins}m`;
+}
+
+/** Periodic heartbeat for an in_progress tool, resetting Claude Code's consecutive-ping counter during long steps. */
+export function stillRunningToolText(call: Frame, elapsedMs: number): string {
+	const title = String(call.title ?? call.toolCallId ?? "tool");
+	const label =
+		call.kind === "execute"
+			? inlineCode(oneLine(title, MAX_COMMAND))
+			: asWritten(oneLine(title, MAX_COMMAND));
+	return `› Still running ${label} (${formatElapsed(elapsedMs)}) …\n`;
+}
+
 /**
  * The text shown for a tool when agy reports it completed or failed. `call` is the tool_call frame for the same id,
  * when one was seen: agy can send a sparse failed update with only the id, name, status and title.
