@@ -108,6 +108,7 @@ describe("process owner and queue", () => {
 			mainBody(wss[2], [user("refused C")]),
 		);
 		expect(refused.status).toBe(529);
+		expect(refused.headers["x-should-retry"]).toBe("false");
 		expect(refused.error?.type).toBe("overloaded_error");
 		expect(promptsWith(env, "refused C")).toBe(0);
 		await running;
@@ -125,6 +126,7 @@ describe("process owner and queue", () => {
 		expect(await waitFor(() => promptsWith(env, "SLOW") === 1)).toBe(true);
 		const r = await post(env, b, mainBody(wsB, [user("too late")]));
 		expect(r.status).toBe(529);
+		expect(r.headers["x-should-retry"]).toBe("false");
 		expect(r.error?.type).toBe("overloaded_error");
 		expect(r.error?.message).toContain("busy: A");
 		expect(r.error?.message).toContain("--max-processes");
