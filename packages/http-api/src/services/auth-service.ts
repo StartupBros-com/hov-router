@@ -209,11 +209,11 @@ export class AuthService {
 			};
 		}
 
-		// If no API keys are configured, authentication is disabled
+		// With zero active keys no presented API key can be valid.
 		if (!(await this.isAuthenticationEnabled())) {
 			return {
-				isAuthenticated: true,
-				error: undefined,
+				isAuthenticated: false,
+				error: "Invalid API key",
 			};
 		}
 
@@ -521,10 +521,16 @@ export class AuthService {
 		}
 
 		// API key management: Only allow initial key creation without auth if no keys exist
-		// All other operations require authentication
+		// and no explicit API key header was supplied. An explicit credential must
+		// always validate rather than falling back to keyless bootstrap.
+		// All other operations require authentication.
 		if (path.startsWith("/api/api-keys")) {
-			// Only allow POST (key creation) without auth if no keys exist
-			if (path === "/api/api-keys" && method === "POST") {
+			if (
+				path === "/api/api-keys" &&
+				method === "POST" &&
+				!headers?.has("x-api-key") &&
+				!headers?.has("authorization")
+			) {
 				// Only exempt if no keys exist
 				return (await this.isAuthenticationEnabled()) ? null : "api-route";
 			}
@@ -678,13 +684,12 @@ export class AuthService {
 				? this.validateAndConsumeStreamToken(token, audience)
 				: null;
 
+		const hasExplicitCredential =
+			req.headers.has("x-api-key") || req.headers.has("authorization");
+
 		// Verify the short-lived proof before any database wait. Explicit keys
 		// retain their existing role and validity checks instead of being upgraded.
-		if (
-			path.startsWith("/api/") &&
-			!req.headers.has("x-api-key") &&
-			!req.headers.has("authorization")
-		) {
+		if (path.startsWith("/api/") && !hasExplicitCredential) {
 			const dashboardIdentity = this.dashboardIdentityVerifier?.(req);
 			if (dashboardIdentity) {
 				return { isAuthenticated: true, role: "admin", dashboardIdentity };
@@ -712,8 +717,20 @@ export class AuthService {
 			};
 		}
 
-		// If authentication is not enabled (no API keys), allow
+		// If authentication is not enabled (no API keys), allow — except when an
+		// explicit credential header (`x-api-key` or `authorization`) was supplied
+		// to an `/api/*` endpoint. With zero active keys no presented API key can
+		// be valid; falling through to keyless mode would let a dummy key bypass
+		// Tailscale login limits (#1084) or private-ingress allowlist checks.
+		// Proxy endpoints (/v1/*, /messages/*) keep keyless pass-through because
+		// AI SDKs routinely send a placeholder key header.
 		if (!(await this.isAuthenticationEnabled())) {
+			if (hasExplicitCredential && path.startsWith("/api/")) {
+				return {
+					isAuthenticated: false,
+					error: "Invalid API key",
+				};
+			}
 			if (crossSite) {
 				return {
 					isAuthenticated: false,

@@ -185,6 +185,9 @@ export {
 	MAX_MODEL_MAPPING_CANDIDATES,
 	patterns,
 	sanitizers,
+	VERTEX_MODEL_PATTERN,
+	VERTEX_PROJECT_ID_PATTERN,
+	VERTEX_REGION_PATTERN,
 	validateApiKey,
 	validateBoolean,
 	validateEndpointUrl,
@@ -192,6 +195,9 @@ export {
 	validateNumber,
 	validatePriority,
 	validateString,
+	validateVertexModel,
+	validateVertexProjectId,
+	validateVertexRegion,
 } from "./validation";
 export {
 	LIST_PRICE_ERAS,

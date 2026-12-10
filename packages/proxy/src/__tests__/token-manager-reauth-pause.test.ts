@@ -191,10 +191,27 @@ describe("upstream auth quarantine and terminal refresh classification", () => {
 		);
 	});
 
-	it("does not classify a Qwen refresh token as OAuth", () => {
+	it("classifies a Qwen refresh token as OAuth and a compatible provider without OAuth refresh as auth_failure", () => {
 		expect(
 			upstreamAuthFailureReason(
 				makeAccount({ provider: "qwen", refresh_token: "rt-qwen" }),
+			),
+		).toBe("oauth_invalid_grant");
+		expect(
+			canAttemptStaleTokenRefresh(
+				makeAccount({
+					provider: "qwen",
+					refresh_token: "rt-qwen",
+					api_key: null,
+				}),
+			),
+		).toBe(true);
+		expect(
+			upstreamAuthFailureReason(
+				makeAccount({
+					provider: "openai-compatible",
+					refresh_token: "rt-compat",
+				}),
 			),
 		).toBe("auth_failure");
 	});

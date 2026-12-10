@@ -21,6 +21,8 @@ import {
 	validateNumber,
 	validatePriority,
 	validateString,
+	validateVertexProjectId,
+	validateVertexRegion,
 } from "@hov-router/core";
 import type { DatabaseOperations } from "@hov-router/database";
 import { ValidationError } from "@hov-router/errors";
@@ -2039,25 +2041,8 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			const projectId = validateString(body.projectId, "projectId", {
-				required: true,
-				minLength: 1,
-				transform: sanitizers.trim,
-			});
-
-			if (!projectId) {
-				return errorResponse(BadRequest("Project ID is required"));
-			}
-
-			const region = validateString(body.region, "region", {
-				required: true,
-				minLength: 1,
-				transform: sanitizers.trim,
-			});
-
-			if (!region) {
-				return errorResponse(BadRequest("Region is required"));
-			}
+			const projectId = validateVertexProjectId(body.projectId, "projectId");
+			const region = validateVertexRegion(body.region, "region");
 
 			const priority = validatePriority(body.priority);
 

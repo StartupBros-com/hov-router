@@ -136,6 +136,48 @@ describe("verified Tailscale dashboard identity", () => {
 		expect(result.isAuthenticated).toBe(false);
 	});
 
+	test("rejects dummy explicit credentials on /api/* even when zero active keys exist", async () => {
+		const keyless = new AuthService(
+			{
+				countActiveApiKeys: async () => 0,
+				getActiveApiKeys: async () => [],
+				updateApiKeyUsage: async () => {},
+			} as never,
+			undefined,
+			undefined,
+			identity,
+		);
+		for (const [path, method] of [
+			["/api/api-keys", "POST"],
+			["/api/accounts", "GET"],
+		] as const) {
+			for (const headers of [
+				{ "x-api-key": "dummy" },
+				{ Authorization: "Bearer dummy" },
+				{ "x-api-key": "" },
+				{ Authorization: "Basic dummy" },
+			]) {
+				const result = await keyless.authenticateRequest(
+					request(path, { method, headers }),
+					path,
+					method,
+				);
+				expect(result.isAuthenticated).toBe(false);
+				expect(result.error).toBe("Invalid API key");
+			}
+		}
+		// Proxy endpoints keep keyless pass-through for SDK placeholder headers.
+		const proxyResult = await keyless.authenticateProxyRequest(
+			request("/v1/messages", {
+				method: "POST",
+				headers: { Authorization: "Bearer placeholder" },
+			}),
+			"/v1/messages",
+			"POST",
+		);
+		expect(proxyResult.isAuthenticated).toBe(true);
+	});
+
 	test("keyless stream tokens require verified identity again and cannot escape to normal ingress", async () => {
 		for (const audience of ["logs", "requests", "alerts"] as const) {
 			const trusted = service(identity);

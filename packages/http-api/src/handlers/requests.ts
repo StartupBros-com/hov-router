@@ -1,5 +1,8 @@
 import type { BunSqlAdapter, DatabaseOperations } from "@hov-router/database";
-import { jsonResponse } from "@hov-router/http-common";
+import {
+	jsonResponse,
+	redactPersistedRequestHeaders,
+} from "@hov-router/http-common";
 // Subpath, not the package barrel: these are RUNTIME imports, and evaluating
 // the barrel first trips the documented types↔core cycle (see the header of
 // packages/types/src/request.ts). `types/request` imports nothing.
@@ -14,6 +17,29 @@ import type { RequestResponse } from "../types";
 
 const MAX_BODY_PREVIEW_BYTES = 256 * 1024; // 256KB - match response body cap to preserve full conversation history
 const MAX_REQUEST_DETAILS_LIMIT = 50;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Redact sensitive/internal headers from a stored payload's `request.headers`
+ * object on read so legacy DB rows persisted before a header was added to
+ * `sanitizeRequestHeaders` can never leak internal secrets via the API.
+ */
+function redactPayloadRequestHeaders<T extends Record<string, unknown>>(
+	payload: T,
+): T {
+	if (!isPlainRecord(payload.request)) return payload;
+	if (!isPlainRecord(payload.request.headers)) return payload;
+	return {
+		...payload,
+		request: {
+			...payload.request,
+			headers: redactPersistedRequestHeaders(payload.request.headers),
+		},
+	};
+}
 
 function truncateBase64(body: unknown): {
 	body: string | null;
@@ -163,10 +189,9 @@ export function createRequestsDetailHandler(dbOps: DatabaseOperations) {
 		const rows = await dbOps.listRequestPayloadsWithAccountNames(safeLimit);
 		const parsed = rows.map((r) => {
 			try {
-				const data = (r.json ? JSON.parse(r.json) : {}) as Record<
-					string,
-					unknown
-				>;
+				const data = redactPayloadRequestHeaders(
+					(r.json ? JSON.parse(r.json) : {}) as Record<string, unknown>,
+				);
 
 				const request = data.request as
 					| { body?: string | null; truncated?: boolean }
@@ -254,6 +279,9 @@ export function createRequestPayloadHandler(dbOps: DatabaseOperations) {
 		}
 
 		if (typeof payload === "object" && !Array.isArray(payload)) {
+			const safePayload = redactPayloadRequestHeaders(
+				payload as Record<string, unknown>,
+			);
 			const row = await dbOps
 				.getAdapter()
 				.getMain<{ quality_decision: string | null }>(
@@ -261,7 +289,7 @@ export function createRequestPayloadHandler(dbOps: DatabaseOperations) {
 					[requestId],
 				);
 			return jsonResponse({
-				...payload,
+				...safePayload,
 				qualityDecision: sanitizeQualityDecision(row?.quality_decision),
 			});
 		}

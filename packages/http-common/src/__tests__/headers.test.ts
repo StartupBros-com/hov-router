@@ -5,6 +5,7 @@ import {
 	GUARD_CORRELATION_SECRET_HEADER,
 	GUARD_FORWARDED_HOST_HEADER,
 	GUARD_REQUEST_ID_HEADER,
+	redactPersistedRequestHeaders,
 	sanitizeProxyHeaders,
 	sanitizeRequestHeaders,
 	sanitizeResponseHeaders,
@@ -217,6 +218,45 @@ describe("request analytics privacy", () => {
 
 		expect(sanitized.has(CODEX_LOGICAL_MODEL_FAMILY_HEADER)).toBe(false);
 		expect(sanitized.get("content-type")).toBe("application/json");
+	});
+
+	test("strips all internal secret headers from persisted request payloads", () => {
+		const original = new Headers({
+			"content-type": "application/json",
+			"x-hov-router-internal-probe-secret": "probe-secret",
+			"x-hov-router-responses-adapter-secret": "adapter-secret",
+			"x-hov-router-internal-auto-refresh-token": "refresh-secret",
+			"x-hov-router-local-control-secret": "control-secret",
+		});
+
+		const sanitized = sanitizeRequestHeaders(original);
+
+		expect(sanitized.has("x-hov-router-internal-probe-secret")).toBe(false);
+		expect(sanitized.has("x-hov-router-responses-adapter-secret")).toBe(false);
+		expect(sanitized.has("x-hov-router-internal-auto-refresh-token")).toBe(
+			false,
+		);
+		expect(sanitized.has("x-hov-router-local-control-secret")).toBe(false);
+		expect(sanitized.get("content-type")).toBe("application/json");
+	});
+
+	test("redactPersistedRequestHeaders strips internal secrets case-insensitively without mutating input", () => {
+		const stored = {
+			"Content-Type": "application/json",
+			"X-Hov-Router-Responses-Adapter-Secret": "leaked-probe-secret",
+			"X-Hov-Router-Internal-Probe-Secret": "leaked-probe-secret",
+			"X-Hov-Router-Internal-Auto-Refresh-Token": "leaked-refresh-token",
+			"X-Hov-Router-Local-Control-Secret": "leaked-control-secret",
+			Authorization: "Bearer secret",
+			"X-Api-Key": "sk-secret",
+		};
+
+		const redacted = redactPersistedRequestHeaders(stored);
+
+		expect(redacted).toEqual({ "Content-Type": "application/json" });
+		expect(stored["X-Hov-Router-Responses-Adapter-Secret"]).toBe(
+			"leaked-probe-secret",
+		);
 	});
 });
 

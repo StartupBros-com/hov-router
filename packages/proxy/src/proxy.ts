@@ -907,10 +907,12 @@ async function handleProxyCoreImpl(
 	// The auto-refresh marker is trusted nowhere: delete it at ingress so it
 	// cannot suppress pacing or analytics, or reach an upstream.
 	req.headers.delete("x-hov-router-auto-refresh");
-	// The keepalive marker is meaningful only after internal authentication.
-	// Remove spoofed markers so they cannot suppress pacing or cache staging.
+	// The keepalive and session-bypass markers are meaningful only after
+	// internal authentication. Remove spoofed markers so they cannot suppress
+	// pacing, cache staging, or session tracking.
 	if (!trustedInternalKeepalive) {
 		req.headers.delete("x-hov-router-keepalive");
+		req.headers.delete("x-hov-router-bypass-session");
 		req.headers.delete(CACHE_REPLAY_MODEL_HEADER);
 	}
 

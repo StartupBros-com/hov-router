@@ -370,6 +370,24 @@ function checkSocketPath(socket) {
 		throw new Error("Tailscale socket path already exists");
 }
 
+function hasExplicitApiCredential(req) {
+	const h = req.headersDistinct ?? {};
+	const apiKeys = h["x-api-key"];
+	if (apiKeys?.length === 1 && apiKeys[0].trim().length > 0) return true;
+	const auths = h.authorization;
+	if (auths?.length === 1) {
+		const parts = auths[0].trim().split(/\s+/);
+		if (
+			parts.length === 2 &&
+			parts[0].toLowerCase() === "bearer" &&
+			parts[1].length > 0
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function allowedLogin(req, config) {
 	// headersDistinct preserves duplicate field lines (including empty ones).
 	const h = req.headersDistinct;
@@ -3115,11 +3133,13 @@ export function createGuard(options = {}) {
 				return;
 			}
 
+			const hasAnyCredentialHeader =
+				req.headers["x-api-key"] !== undefined ||
+				req.headers.authorization !== undefined;
 			if (
 				privateIngress &&
 				upstreamTarget.pathname.startsWith("/api/") &&
-				req.headers["x-api-key"] === undefined &&
-				req.headers.authorization === undefined
+				!hasExplicitApiCredential(req)
 			) {
 				const login = allowedLogin(req, tailnet);
 				if (!login) {
@@ -3134,7 +3154,12 @@ export function createGuard(options = {}) {
 					context.dispose();
 					return;
 				}
-				dashboardLogins.set(req, login);
+				// Only attach Tailscale dashboard proof when no credential header was
+				// supplied at all; empty or malformed credential headers must fail
+				// closed at the backend rather than silently upgrading to login auth.
+				if (!hasAnyCredentialHeader) {
+					dashboardLogins.set(req, login);
+				}
 			}
 
 			try {

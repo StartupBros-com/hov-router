@@ -101,18 +101,19 @@ export function markAccountTokensFresh(account: Account): void {
  * Deliberately a positive ALLOWLIST, not a denylist. Several providers carry a
  * `refresh_token` and/or report `supportsOAuth() === true`, yet inherit
  * `OpenAICompatibleProvider.refreshToken`, which just echoes `account.refresh_token`
- * back as the access token (no exchange) — Qwen is the notable case. Reactively
- * "refreshing" one of those would overwrite the stored access token with the
- * refresh token and retry upstream with the wrong bearer (credential corruption),
- * so a denylist that forgets one is a security bug. An allowlist fails safe: an
- * unlisted provider simply falls over on 401 as before. `anthropic` and `codex`
- * and `xai` are the providers with a real OAuth refresh; `claude-oauth` is the
- * legacy alias for anthropic OAuth accounts.
+ * back as the access token (no exchange). Reactively "refreshing" one of those
+ * would overwrite the stored access token with the refresh token and retry
+ * upstream with the wrong bearer (credential corruption), so a denylist that
+ * forgets one is a security bug. An allowlist fails safe: an unlisted provider
+ * simply falls over on 401 as before. `anthropic`, `codex`, `qwen`, and `xai`
+ * are the providers with a real OAuth refresh; `claude-oauth` is the legacy
+ * alias for anthropic OAuth accounts.
  */
 const OAUTH_REACTIVE_REFRESH_PROVIDERS: ReadonlySet<string> = new Set([
 	"anthropic",
 	"claude-oauth",
 	"codex",
+	"qwen",
 	"xai",
 ]);
 

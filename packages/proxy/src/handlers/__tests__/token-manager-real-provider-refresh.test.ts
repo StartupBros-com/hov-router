@@ -132,7 +132,7 @@ afterEach(() => {
 });
 
 describe("getValidAccessToken refreshes an expired token before the send", () => {
-	for (const provider of ["codex", "xai"] as const) {
+	for (const provider of ["codex", "qwen", "xai"] as const) {
 		it(`refreshes an expired ${provider} token through the provider and persists the rotation`, async () => {
 			const account = makeAccount(`${provider}-expired`, provider);
 			const { ctx, persistCalls } = makeContext(account);
@@ -177,7 +177,7 @@ describe("getValidAccessToken refreshes an expired token before the send", () =>
 });
 
 describe("getValidAccessToken when the rotation write loses its CAS", () => {
-	for (const provider of ["codex", "xai"] as const) {
+	for (const provider of ["codex", "qwen", "xai"] as const) {
 		it(`serves the authoritative ${provider} token another writer stored`, async () => {
 			const account = makeAccount(`${provider}-cas-loser`, provider);
 			const { ctx, persistCalls } = makeContext(account, {

@@ -297,6 +297,9 @@ export async function processProxyResponse(
 	// synthetic replays carry it, so it cannot be confused for a real
 	// user-driven request.
 	const isKeepalive = isInternalProbe(requestMeta?.headers, ctx);
+	const bypassSession =
+		isKeepalive &&
+		requestMeta?.headers?.get("x-hov-router-bypass-session") === "true";
 
 	if (rateLimitInfo.isRateLimited) {
 		// Skip cooldown application on synthetic cache-keepalive replays. The
@@ -394,8 +397,6 @@ export async function processProxyResponse(
 			}
 		}
 		// Also update metadata for rate-limited responses
-		const bypassSession =
-			requestMeta?.headers?.get("x-hov-router-bypass-session") === "true";
 		updateAccountMetadata(account, response, ctx, bypassSession);
 		return true; // Signal rate limit
 	}
@@ -403,8 +404,6 @@ export async function processProxyResponse(
 	const skipAccountMetadata = isSyntheticCountTokensRequest(ctx, requestMeta);
 	if (!skipAccountMetadata) {
 		// Update account metadata in background
-		const bypassSession =
-			requestMeta?.headers?.get("x-hov-router-bypass-session") === "true";
 		updateAccountMetadata(account, response, ctx, bypassSession);
 	}
 
