@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { AgentHost, type HostDeps } from "./agent-host";
+import { noRetryHeaders } from "./agy-errors";
 import { HttpError } from "./errors";
 import { OpenLock } from "./open-lock";
 
@@ -89,6 +90,7 @@ export class HostPool {
 							529,
 							"overloaded_error",
 							`the Antigravity adapter is at its limit (${maxProcesses} process(es)${this.busySummary()}, ${this.queued} queued); try again later or raise --max-processes`,
+							{ headers: noRetryHeaders() },
 						);
 					counted = true;
 					this.queued += 1;
@@ -100,6 +102,7 @@ export class HostPool {
 						529,
 						"overloaded_error",
 						`the Antigravity adapter stayed at its limit (${maxProcesses} process(es)${this.busySummary()}) for ${Math.round(queueWaitMs / 1000)} s; try again later or raise --max-processes`,
+						{ headers: noRetryHeaders() },
 					);
 				await new Promise<void>((resolve) => {
 					const t = setTimeout(done, left);
