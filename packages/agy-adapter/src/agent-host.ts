@@ -45,8 +45,10 @@ import {
 	asWritten,
 	finishedToolText,
 	runningToolText,
+	stillRunningToolText,
 	toolFileName,
 } from "./tool-lines";
+import { inspectCompactionOrigin } from "./workspace";
 
 // biome-ignore lint/suspicious/noExplicitAny: ACP update frames are loosely typed.
 type Frame = Record<string, any>;
@@ -96,14 +98,20 @@ interface Task {
 	reads: string[];
 	// Commands that get a "Running" line if they are still going after cfg.runningLineMs.
 	running: Map<string, ReturnType<typeof setTimeout>>;
+	// Tools currently in_progress, for periodic active-tool heartbeats that reset Claude Code's ping cap.
+	inProgress: Map<string, { call: Frame; startedAt: number }>;
 	// Tools whose permission was refused, by policy or by the user: the refusal already shows, so their failed update prints nothing.
 	refused: Set<string>;
 	thoughtChars: number;
 	tail: string;
+	/** First ~600 chars of non-empty prose from agent_message_chunk, used for clean turnDigests replies. */
+	replyHead: string;
 	askedPreview: string;
 	/** The last non-blank agent_message_chunk's text: agy's failure notice is a chunk of its own. */
 	lastChunk: string;
 	lastActivity: number;
+	/** Last time a visible SSE frame (prose, thought, progress, ask) was queued for this turn. */
+	lastVisibleAt: number;
 	idleCancelAt: number | null;
 	killRequested: boolean;
 	refusedTool: string | null;
@@ -142,7 +150,8 @@ export interface Sess {
 	lastUserIndex: number | null;
 	current: Task | null;
 	segments: Map<string, Segment>;
-	compacted: boolean;
+	/** Last user index when a local compaction/precompact prompt was answered (hint only; never permits non-compaction rewinds). */
+	localCompactedAtIndex: number | null;
 	/** Fingerprint of messages[0]'s compaction continuation text already seen by this ACP session. */
 	compactionSig: string | null;
 	humanLog: string[];
@@ -166,6 +175,8 @@ export interface TurnArgs {
 	prevAssistant: string;
 	// biome-ignore lint/suspicious/noExplicitAny: Anthropic messages array is untyped JSON.
 	messages?: any[];
+	/** Resolved Claude Code transcript path for this session, when available on host. */
+	transcriptPath?: string | null;
 }
 
 const terminal = (t: Task) =>
@@ -212,13 +223,38 @@ function wake(task: Task) {
 function flushReads(task: Task) {
 	if (!task.reads.length) return;
 	task.events.push({ k: "progress", text: readsLine(task.reads) });
+	task.lastVisibleAt = Date.now();
 	task.reads = [];
 	wake(task);
 }
 function push(task: Task, ev: Ev) {
 	flushReads(task);
 	task.events.push(ev);
+	if (
+		ev.k === "text" ||
+		ev.k === "thought" ||
+		ev.k === "progress" ||
+		ev.k === "ask"
+	) {
+		task.lastVisibleAt = Date.now();
+	}
 	wake(task);
+}
+
+/** Collapse whitespace and truncate to <= maxChars on a word boundary when possible. */
+export function truncateWordBoundary(text: string, maxChars: number): string {
+	const clean = text.replace(/\s+/g, " ").trim();
+	if (clean.length <= maxChars) return clean;
+	if (maxChars <= 1) return clean.slice(0, Math.max(0, maxChars));
+	const budget = maxChars - 1;
+	const slice = clean.slice(0, budget);
+	if (clean[budget] === " ") return `${slice.trimEnd()}…`;
+	const lastSpace = slice.lastIndexOf(" ");
+	const cut =
+		lastSpace >= Math.floor(budget * 0.5)
+			? slice.slice(0, lastSpace).trimEnd()
+			: slice.trimEnd();
+	return `${cut}…`;
 }
 function waitForEvent(task: Task, ms: number): Promise<void> {
 	return new Promise((r) => {
@@ -655,6 +691,13 @@ export class AgentHost {
 				// Failure and suspension notices are read from the end of this tail when the turn ends (finish).
 				task.tail = (task.tail + text).slice(-1000);
 				if (text.trim() !== "") task.lastChunk = text;
+				if (task.replyHead.length < 600 && !agyNotice(text)) {
+					const candidate =
+						task.replyHead.length === 0 ? text.trimStart() : text;
+					if (candidate) {
+						task.replyHead = (task.replyHead + candidate).slice(0, 600);
+					}
+				}
 				push(task, { k: "text", text });
 				return;
 			}
@@ -728,8 +771,14 @@ export class AgentHost {
 			clearTimeout(timer);
 			task.running.delete(id);
 		}
+		if (status !== "in_progress") {
+			task.inProgress.delete(id);
+		}
 		if (status === "failed" && task.refused.has(id)) return;
 		if (status === "in_progress") {
+			const existing = task.inProgress.get(id);
+			if (existing) existing.call = call;
+			else task.inProgress.set(id, { call, startedAt: Date.now() });
 			if (call.kind === "execute" && !task.running.has(id))
 				task.running.set(
 					id,
@@ -776,8 +825,11 @@ export class AgentHost {
 			endEv = failure(SUSPENDED_MESSAGE, 403);
 		}
 		task.state = endState;
+		for (const timer of task.running.values()) clearTimeout(timer);
+		task.running.clear();
+		task.inProgress.clear();
 		if (endState === "completed" && task.askedPreview) {
-			const cleanReply = task.tail.replace(/\s+/g, " ").trim().slice(0, 280);
+			const cleanReply = truncateWordBoundary(task.replyHead || task.tail, 280);
 			task.sess.turnDigests = [
 				...task.sess.turnDigests,
 				{ asked: task.askedPreview, reply: cleanReply },
@@ -940,10 +992,16 @@ export class AgentHost {
 	}
 
 	// Idle watchdog: a running turn with no agent frame for idleTurnMs is cancelled, then stopped if it ignores the
-	// cancel. A pending permission request has its own expiry and is skipped here.
+	// cancel. While an ACP tool is in_progress and no visible frame has streamed for activeToolHeartbeatMs, emits a
+	// periodic "Still running" progress line without touching lastActivity (so idleTurnMs still bounds hung agents).
+	// A pending permission request has its own expiry and is skipped here.
 	private startWatchdog() {
-		const { idleTurnMs, cancelWaitMs } = this.deps.cfg;
+		const { idleTurnMs, cancelWaitMs, activeToolHeartbeatMs } = this.deps.cfg;
 		if (this.watchdog) clearInterval(this.watchdog);
+		const tickTarget =
+			activeToolHeartbeatMs > 0
+				? Math.min(idleTurnMs, activeToolHeartbeatMs)
+				: idleTurnMs;
 		this.watchdog = setInterval(
 			() => {
 				const now = Date.now();
@@ -962,10 +1020,23 @@ export class AgentHost {
 						now - t.idleCancelAt > cancelWaitMs
 					) {
 						void this.stopStuckAgent(t, "idle turn ignored cancellation");
+					} else if (
+						t.idleCancelAt === null &&
+						activeToolHeartbeatMs > 0 &&
+						t.inProgress.size > 0 &&
+						now - t.lastVisibleAt >= activeToolHeartbeatMs
+					) {
+						const oldest = t.inProgress.values().next().value;
+						if (oldest) {
+							push(t, {
+								k: "progress",
+								text: stillRunningToolText(oldest.call, now - oldest.startedAt),
+							});
+						}
 					}
 				}
 			},
-			Math.max(20, Math.min(5000, idleTurnMs / 4)),
+			Math.max(20, Math.min(5000, tickTarget / 4)),
 		);
 		(this.watchdog as { unref?: () => void }).unref?.();
 	}
@@ -1122,7 +1193,10 @@ export class AgentHost {
 					lastUserIndex: persistedLastUserIndex,
 					current: null,
 					segments: new Map(),
-					compacted: Boolean(binding?.compacted),
+					localCompactedAtIndex:
+						typeof binding?.localCompactedAtIndex === "number"
+							? binding.localCompactedAtIndex
+							: null,
 					compactionSig: binding?.compactionSig ?? null,
 					humanLog: [],
 					turnDigests: [],
@@ -1164,7 +1238,7 @@ export class AgentHost {
 					lastUserIndex: -1,
 					current: null,
 					segments: new Map(),
-					compacted: false,
+					localCompactedAtIndex: null,
 					compactionSig: binding?.compactionSig ?? null,
 					humanLog: [],
 					turnDigests: [],
@@ -1297,14 +1371,25 @@ export class AgentHost {
 		turns: string[];
 		digests: Array<{ asked: string; reply: string }>;
 		editedFiles: string[];
+		lastUserIndex: number | null;
 	} {
 		const sess = this.sessions.get(key);
-		if (sess) sess.compacted = true;
+		const binding = this.deps.state.binding(key);
+		const lastUserIndex =
+			sess !== undefined
+				? sess.lastUserIndex
+				: typeof binding?.lastUserIndex === "number"
+					? binding.lastUserIndex
+					: null;
+		if (sess && lastUserIndex !== null && lastUserIndex >= 0) {
+			sess.localCompactedAtIndex = lastUserIndex;
+		}
 		return {
-			acpId: sess?.acpId ?? this.deps.state.binding(key)?.acpId ?? "(none yet)",
+			acpId: sess?.acpId ?? binding?.acpId ?? "(none yet)",
 			turns: sess?.humanLog ?? [],
 			digests: sess?.turnDigests ?? [],
 			editedFiles: sess?.editedFiles ?? [],
+			lastUserIndex,
 		};
 	}
 
@@ -1321,11 +1406,15 @@ export class AgentHost {
 			mergedToolResults,
 			prevAssistant,
 			messages,
+			transcriptPath,
 		} = a;
 		this.lastUsed = Date.now();
 		let sess = this.sessions.get(key);
 		let justResetAfterCompaction = false;
-		let remoteCompacted = false;
+		let compactionResetReason:
+			| "remote-compaction"
+			| "manual-compaction"
+			| null = null;
 		let detachedForRemoteCompaction: Sess | undefined;
 		const persistedBinding = state.binding(key);
 		const priorLastIdx =
@@ -1334,9 +1423,12 @@ export class AgentHost {
 				: typeof persistedBinding?.lastUserIndex === "number"
 					? persistedBinding.lastUserIndex
 					: null;
-		const wasCompacted = Boolean(
-			sess?.compacted || persistedBinding?.compacted,
-		);
+		const localCompactedAtIndex =
+			sess !== undefined
+				? sess.localCompactedAtIndex
+				: typeof persistedBinding?.localCompactedAtIndex === "number"
+					? persistedBinding.localCompactedAtIndex
+					: null;
 		const contText = Array.isArray(messages)
 			? compactionContinuationText(messages)
 			: null;
@@ -1346,78 +1438,73 @@ export class AgentHost {
 				? sess.compactionSig
 				: (persistedBinding?.compactionSig ?? null);
 		const priorAcpId = sess?.acpId ?? persistedBinding?.acpId ?? null;
-		// Rolling-upgrade guard: a session locally compacted by an older adapter build (before compactionSig existed)
-		// still carries its own ACP session id in messages[0] and should seed compactionSig rather than reset.
-		const isOwnLegacyCompaction =
-			priorCompactionSig === null &&
+		const isOwnLocalStub =
 			contText !== null &&
 			priorAcpId !== null &&
 			contText.includes(`Antigravity session: ${priorAcpId}`) &&
 			contText.includes("Its context is unchanged by this compaction");
+		const hasNewCompaction = contSig !== null && contSig !== priorCompactionSig;
 
-		if (
-			priorLastIdx !== null &&
-			priorLastIdx >= 0 &&
-			!wasCompacted &&
-			contSig !== null &&
-			contSig !== priorCompactionSig &&
-			!isOwnLegacyCompaction
-		) {
-			// Compaction happened while routed to another model (whether history shrank, matched priorLastIdx, or grew
-			// past it): reset the stale ACP binding so ensureSession opens a fresh session/new and hands off the
-			// compacted context cleanly.
-			this.log("remote-compaction-detected", {
-				sessionKey: key.slice(0, 8),
-				from: priorLastIdx,
-				to: idx,
-			});
-			remoteCompacted = true;
-			if (sess) {
-				detachedForRemoteCompaction = sess;
-				this.sessions.delete(key);
-				this.byAcp.delete(sess.acpId);
-				sess = undefined;
+		if (priorLastIdx !== null && priorLastIdx >= 0 && hasNewCompaction) {
+			const origin = inspectCompactionOrigin(transcriptPath);
+			const keepWarm =
+				origin === "local-auto-idle" ||
+				(origin !== "remote" &&
+					(isOwnLocalStub ||
+						(origin === "unknown" && localCompactedAtIndex === priorLastIdx)));
+			if (keepWarm) {
+				this.log("history-reset-after-compaction", {
+					sessionKey: key.slice(0, 8),
+					from: priorLastIdx,
+					to: idx,
+					origin,
+				});
+				justResetAfterCompaction = true;
+				if (sess) {
+					sess.localCompactedAtIndex = null;
+					sess.lastUserIndex = -1;
+					sess.compactionSig = contSig;
+				}
+				state.setLastUserIndex(key, -1, contSig);
+				state.forgetDelivered(keyHash(key));
+				state.journal({ kh: keyHash(key), state: "history-reset" });
+			} else {
+				const isManual = origin === "local-manual";
+				compactionResetReason = isManual
+					? "manual-compaction"
+					: "remote-compaction";
+				this.log(
+					isManual ? "manual-compaction-reset" : "remote-compaction-detected",
+					{
+						sessionKey: key.slice(0, 8),
+						from: priorLastIdx,
+						to: idx,
+						origin,
+					},
+				);
+				if (sess) {
+					detachedForRemoteCompaction = sess;
+					this.sessions.delete(key);
+					this.byAcp.delete(sess.acpId);
+					sess = undefined;
+				}
+				state.setBinding(key, {
+					workspace: this.workspace,
+					acpId: null,
+					lastUserIndex: -1,
+					compactionSig: contSig,
+				});
+				state.forgetDelivered(keyHash(key));
+				state.journal({ kh: keyHash(key), state: "history-reset" });
 			}
-			state.setBinding(key, {
-				workspace: this.workspace,
-				acpId: null,
-				lastUserIndex: -1,
-				compactionSig: contSig,
-			});
-			state.forgetDelivered(keyHash(key));
-			state.journal({ kh: keyHash(key), state: "history-reset" });
 		} else if (
 			priorLastIdx !== null &&
 			priorLastIdx >= 0 &&
-			(idx < priorLastIdx || (wasCompacted && idx <= priorLastIdx))
+			idx < priorLastIdx
 		) {
-			if (!wasCompacted) {
-				return refusalResponse(
-					"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
-				);
-			}
-			this.log("history-reset-after-compaction", {
-				sessionKey: key.slice(0, 8),
-				from: priorLastIdx,
-				to: idx,
-			});
-			justResetAfterCompaction = true;
-			if (sess) {
-				sess.compacted = false;
-				sess.lastUserIndex = -1;
-				sess.compactionSig = contSig;
-			}
-			state.setLastUserIndex(key, -1, contSig);
-			state.forgetDelivered(keyHash(key));
-			state.journal({ kh: keyHash(key), state: "history-reset" });
-		} else if (wasCompacted) {
-			// Compaction occurred before any rewind in index (e.g. compaction at idx 0 followed by a later index); clear the flag.
-			justResetAfterCompaction = true;
-			if (sess) {
-				sess.compacted = false;
-				if (contSig) sess.compactionSig = contSig;
-			}
-			state.setCompacted(key, false);
+			return refusalResponse(
+				"conversation history moved backwards without a compaction (rewind or edit); not supported on this route",
+			);
 		}
 		// Send only the blocks Antigravity has not received (a failed earlier turn's text arrives merged into this one).
 		const kh = keyHash(key);
@@ -1486,6 +1573,7 @@ export class AgentHost {
 				sess.segments.set(fp, seg);
 				const nextCompactionSig = contSig ?? sess.compactionSig;
 				sess.lastUserIndex = idx;
+				sess.localCompactedAtIndex = null;
 				sess.compactionSig = nextCompactionSig;
 				state.setLastUserIndex(key, idx, nextCompactionSig);
 				state.markDelivered(kh, idx, freshHashes);
@@ -1579,8 +1667,8 @@ export class AgentHost {
 		if (!justResetAfterCompaction && Array.isArray(messages) && idx > 0) {
 			let reason: HandoffReason | null = null;
 			let unseenStart = 0;
-			if (remoteCompacted) {
-				reason = "remote-compaction";
+			if (compactionResetReason) {
+				reason = compactionResetReason;
 				unseenStart = 0;
 			} else if (sess.lastUserIndex !== null && sess.lastUserIndex < 0) {
 				reason = "mid-chat";
@@ -1635,7 +1723,9 @@ export class AgentHost {
 							? "mid-conversation switch"
 							: reason === "remote-compaction"
 								? "compacted on another model"
-								: "turns since last Antigravity reply";
+								: reason === "manual-compaction"
+									? "manual /compact"
+									: "turns since last Antigravity reply";
 					const omitNote =
 						digest.omittedMessages > 0
 							? `, ${digest.omittedMessages} earlier omitted`
@@ -1656,6 +1746,7 @@ export class AgentHost {
 		const done = new Promise<void>((r) => {
 			markDone = r;
 		});
+		const now = Date.now();
 		const task: Task = {
 			id: fp.slice(0, 12),
 			sess,
@@ -1670,12 +1761,15 @@ export class AgentHost {
 			tools: new Map(),
 			reads: [],
 			running: new Map(),
+			inProgress: new Map(),
 			refused: new Set(),
 			thoughtChars: 0,
 			tail: "",
+			replyHead: "",
 			askedPreview: sendText.replace(/\s+/g, " ").trim().slice(0, 200),
 			lastChunk: "",
-			lastActivity: Date.now(),
+			lastActivity: now,
+			lastVisibleAt: now,
 			idleCancelAt: null,
 			killRequested: false,
 			refusedTool: null,
@@ -1689,6 +1783,7 @@ export class AgentHost {
 		sess.segments.set(fp, seg);
 		const nextCompactionSig = contSig ?? sess.compactionSig;
 		sess.lastUserIndex = idx;
+		sess.localCompactedAtIndex = null;
 		sess.compactionSig = nextCompactionSig;
 		state.setLastUserIndex(key, idx, nextCompactionSig);
 		sess.humanLog = [...sess.humanLog, sendText.slice(0, 200)].slice(-20);
@@ -1873,25 +1968,46 @@ export class AgentHost {
 					);
 			}, graceMs);
 		};
-		let pinger: ReturnType<typeof setInterval> | null = null;
+		const pingMs = this.deps.cfg.keepalivePingMs;
+		let pinger: ReturnType<typeof setTimeout> | null = null;
 		let closed = false;
+		const clearPing = () => {
+			if (pinger) {
+				clearTimeout(pinger);
+				pinger = null;
+			}
+		};
 		const body = new ReadableStream<Uint8Array>({
 			start: async (ctl) => {
+				const armPing = () => {
+					clearPing();
+					if (closed || pingMs <= 0) return;
+					pinger = setTimeout(() => {
+						pinger = null;
+						if (closed) return;
+						try {
+							ctl.enqueue(sse("ping", { type: "ping" }));
+						} catch {
+							closed = true;
+							clearPing();
+							return;
+						}
+						armPing();
+					}, pingMs);
+				};
 				const write = (b: Uint8Array) => {
-					if (!closed) ctl.enqueue(b);
+					if (closed) return;
+					ctl.enqueue(b);
+					armPing();
 				};
 				write(messageStart(id, model));
 				const blocks = new BlockStream(write);
-				pinger = setInterval(
-					() => write(sse("ping", { type: "ping" })),
-					10_000,
-				);
 				let i = seg.start;
 				const end = (stop: string, usage?: TurnUsage) => {
 					blocks.close();
 					for (const e of messageEnd(stop, blocks.chars, usage)) write(e);
 					closed = true;
-					if (pinger) clearInterval(pinger);
+					clearPing();
 					ctl.close();
 					detach("complete");
 				};
@@ -1927,7 +2043,7 @@ export class AgentHost {
 									}),
 								);
 								closed = true;
-								if (pinger) clearInterval(pinger);
+								clearPing();
 								ctl.close();
 								detach("complete");
 								return;
@@ -1937,12 +2053,14 @@ export class AgentHost {
 						await waitForEvent(task, 10_000);
 					}
 				} catch (e) {
+					closed = true;
+					clearPing();
 					this.log("stream-error", { error: String(e) });
 				}
 			},
 			cancel: (reason) => {
 				closed = true;
-				if (pinger) clearInterval(pinger);
+				clearPing();
 				detach(`client cancel: ${String(reason).slice(0, 80)}`);
 			},
 		});

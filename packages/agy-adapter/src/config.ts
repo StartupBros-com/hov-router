@@ -49,6 +49,10 @@ export interface AdapterConfig {
 	idleTurnMs: number;
 	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
 	runningLineMs: number;
+	/** Downstream SSE silence before emitting an Anthropic keepalive ping (reset on every non-ping write). */
+	keepalivePingMs: number;
+	/** Elapsed silence before emitting a periodic "Still running" progress line for an active in_progress tool. */
+	activeToolHeartbeatMs: number;
 	/** Longest quota hold: after it the next turn reaches agy again, even when agy's stated reset is days away. */
 	quotaHoldMaxMs: number;
 	/** Maximum serialized prompt size (bytes) when image blocks are attached (guards against agy prompt truncation). */
@@ -93,6 +97,15 @@ export const DEFAULT_AGENT_ARGV = ["acp", "--disable-telemetry", "--sandbox"];
 
 /** Conservative image prompt size guard, safely below the unverified ~192 KB agy truncation report (Hermes #166). */
 export const DEFAULT_MAX_IMAGE_BYTES = 160_000;
+
+/**
+ * Silence-gated SSE keepalive ping interval. Matches packages/openai-formats/src/stream.ts:
+ * Claude Code caps consecutive pings at 30 before its 300 s idle watchdog, so 25 s covers ~17.5 min.
+ */
+export const DEFAULT_KEEPALIVE_PING_MS = 25_000;
+
+/** Periodic visible heartbeat while an ACP tool stays in_progress, resetting Claude Code's consecutive-ping counter. */
+export const DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS = 120_000;
 
 const ENV_PREFIX = "HOV_ROUTER_AGY_ADAPTER_";
 
@@ -323,6 +336,8 @@ export function buildConfig(
 		idleTurnMs: 15 * 60_000,
 		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
 		runningLineMs: 10_000,
+		keepalivePingMs: DEFAULT_KEEPALIVE_PING_MS,
+		activeToolHeartbeatMs: DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS,
 		// Hermes parks an agy lane for a fixed 900 s after a quota error; past the cap the next turn finds a top-up or a
 		// shorter window's reset.
 		quotaHoldMaxMs: 15 * 60_000,

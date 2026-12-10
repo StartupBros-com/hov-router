@@ -30,8 +30,11 @@ export interface SessionBinding {
 	acpId: string | null;
 	/** Highest Claude Code messages index already dispatched to Antigravity (-1 before first turn / after compaction). */
 	lastUserIndex?: number;
-	/** True after /compact answered locally, until the next post-compaction turn resets history tracking. */
-	compacted?: boolean;
+	/**
+	 * Hint recording lastUserIndex when a local compaction/precompact prompt was answered.
+	 * Consulted only when messages[0] carries a NEW compactionSig and transcript origin is unavailable.
+	 */
+	localCompactedAtIndex?: number;
 	/** Short SHA-256 fingerprint of messages[0]'s compaction continuation text once observed for this ACP session. */
 	compactionSig?: string;
 }
@@ -209,7 +212,7 @@ export class AdapterState {
 				: (compactionSig ?? undefined);
 		if (
 			cur.lastUserIndex === idx &&
-			!cur.compacted &&
+			cur.localCompactedAtIndex === undefined &&
 			cur.compactionSig === nextSig
 		)
 			return;
@@ -220,13 +223,19 @@ export class AdapterState {
 			...(nextSig ? { compactionSig: nextSig } : {}),
 		});
 	}
-	setCompacted(key: string, compacted: boolean) {
+	setLocalCompactedAtIndex(key: string, atIndex: number | null) {
 		const cur = this.bindings[key];
 		if (!cur) return;
-		if (Boolean(cur.compacted) === compacted) return;
+		const next = atIndex === null ? undefined : atIndex;
+		if (cur.localCompactedAtIndex === next) return;
 		this.setBinding(key, {
-			...cur,
-			...(compacted ? { compacted: true } : { compacted: undefined }),
+			workspace: cur.workspace,
+			acpId: cur.acpId,
+			...(typeof cur.lastUserIndex === "number"
+				? { lastUserIndex: cur.lastUserIndex }
+				: {}),
+			...(next !== undefined ? { localCompactedAtIndex: next } : {}),
+			...(cur.compactionSig ? { compactionSig: cur.compactionSig } : {}),
 		});
 	}
 }

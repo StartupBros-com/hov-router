@@ -757,12 +757,14 @@ describe("compaction and resume", () => {
 		expect(c.text).toContain("1. build the parser");
 		expect(c.text).toContain("2. add tests");
 		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(2);
-		// after compaction Claude Code's history is short again
+		// after compaction Claude Code's history is short again with messages[0] carrying the continuation summary
 		const after = await post(
 			env,
 			id,
 			mainBody(ws, [
-				user("summary placeholder"),
+				user(
+					`This session is being continued from a previous conversation.\n${c.text}`,
+				),
 				assistant("ok"),
 				user("continue with docs"),
 			]),

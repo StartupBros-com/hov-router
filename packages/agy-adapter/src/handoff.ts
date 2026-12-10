@@ -24,7 +24,11 @@ const READ_TOOL_NAMES = new Set([
 	"list_dir",
 ]);
 
-export type HandoffReason = "mid-chat" | "return-gap" | "remote-compaction";
+export type HandoffReason =
+	| "mid-chat"
+	| "return-gap"
+	| "remote-compaction"
+	| "manual-compaction";
 
 export interface HandoffDigest {
 	markdown: string;
@@ -234,7 +238,9 @@ export function buildHandoffDigest(
 			? "# Prior conversation context (before switching to Antigravity)"
 			: opts.reason === "remote-compaction"
 				? "# Conversation context after compaction on another model"
-				: "# Conversation context since Antigravity's last reply";
+				: opts.reason === "manual-compaction"
+					? "# Conversation context after manual /compact"
+					: "# Conversation context since Antigravity's last reply";
 
 	const fullBody = entries.join("\n\n---\n\n");
 	const fullDoc = `${headerBase}\n\n${fullBody}\n`;

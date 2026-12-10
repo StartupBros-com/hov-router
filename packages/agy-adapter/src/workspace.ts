@@ -1,4 +1,13 @@
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	fstatSync,
+	openSync,
+	readdirSync,
+	readSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { refusal } from "./agy-errors";
 
@@ -123,4 +132,101 @@ export async function waitForTranscript(
 		if (found || Date.now() >= deadline) return found;
 		await new Promise((r) => setTimeout(r, Math.min(100, waitMs)));
 	}
+}
+
+export type CompactionOrigin =
+	| "local-auto-idle"
+	| "local-manual"
+	| "remote"
+	| "unknown";
+
+const COMPACTION_TAIL_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Inspect the tail (last 2 MB) of Claude Code's session transcript JSONL to classify
+ * the origin of the most recent committed compaction:
+ * - `"remote"` when any non-synthetic assistant entry after the last `msg_agy_*` /
+ *   `msg_cut_msg_agy_*` entry came from another model.
+ * - `"local-manual"` when `compactMetadata.trigger === "manual"` with no newer remote turn.
+ * - `"local-auto-idle"` when `compactMetadata.trigger` is `"auto"` or `"idle"` after
+ *   only `msg_agy_*` turns.
+ * - `"unknown"` when no transcript or `compact_boundary` is present.
+ */
+export function inspectCompactionOrigin(
+	transcriptPath: string | null | undefined,
+): CompactionOrigin {
+	if (!transcriptPath) return "unknown";
+	let text = "";
+	let fd: number | null = null;
+	try {
+		fd = openSync(transcriptPath, "r");
+		const size = fstatSync(fd).size;
+		if (size <= 0) return "unknown";
+		const len = Math.min(size, COMPACTION_TAIL_BYTES);
+		const offset = size - len;
+		const buf = Buffer.allocUnsafe(len);
+		const read = readSync(fd, buf, 0, len, offset);
+		text = buf.subarray(0, read).toString("utf8");
+		if (offset > 0) {
+			const nl = text.indexOf("\n");
+			text = nl >= 0 ? text.slice(nl + 1) : "";
+		}
+	} catch {
+		return "unknown";
+	} finally {
+		if (fd !== null) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+	}
+
+	let lastBoundaryIdx = -1;
+	let lastBoundaryTrigger: string | null = null;
+	let lastAgyIdx = -1;
+	let lastNonAgyIdx = -1;
+
+	const lines = text.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (!line) continue;
+		if (!line.includes("compact_boundary") && !line.includes('"assistant"'))
+			continue;
+		let entry: Record<string, unknown>;
+		try {
+			entry = JSON.parse(line) as Record<string, unknown>;
+		} catch {
+			continue;
+		}
+		if (entry.type === "system" && entry.subtype === "compact_boundary") {
+			lastBoundaryIdx = i;
+			const meta = entry.compactMetadata as Record<string, unknown> | undefined;
+			lastBoundaryTrigger =
+				typeof meta?.trigger === "string" ? meta.trigger : null;
+		} else if (entry.type === "assistant") {
+			if (entry.isSynthetic === true || entry.isApiErrorMessage === true)
+				continue;
+			const msg = entry.message as Record<string, unknown> | undefined;
+			if (!msg || typeof msg !== "object") continue;
+			if (msg.model === "<synthetic>") continue;
+			const id = typeof msg.id === "string" ? msg.id : "";
+			if (!id) continue;
+			if (id.startsWith("msg_agy_") || id.startsWith("msg_cut_msg_agy_")) {
+				lastAgyIdx = i;
+			} else {
+				lastNonAgyIdx = i;
+			}
+		}
+	}
+
+	if (lastBoundaryIdx < 0) return "unknown";
+	if (lastNonAgyIdx > lastAgyIdx) return "remote";
+	if (lastAgyIdx >= 0) {
+		if (lastBoundaryTrigger === "manual") return "local-manual";
+		if (lastBoundaryTrigger === "auto" || lastBoundaryTrigger === "idle")
+			return "local-auto-idle";
+		return "unknown";
+	}
+	if (lastBoundaryTrigger === "manual") return "local-manual";
+	return "unknown";
 }

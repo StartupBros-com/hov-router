@@ -13,7 +13,9 @@ import { join } from "node:path";
 import { type RunningAdapter, startAdapter } from "../../adapter";
 import {
 	type AdapterConfig,
+	DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS,
 	DEFAULT_DENY_TOOLS,
+	DEFAULT_KEEPALIVE_PING_MS,
 	DEFAULT_MAX_IMAGE_BYTES,
 	DEFAULT_POLICY,
 } from "../../config";
@@ -116,6 +118,8 @@ export function makeEnv(
 		idleProcessMs: 60_000,
 		retryGraceMs: 300,
 		runningLineMs: 400,
+		keepalivePingMs: DEFAULT_KEEPALIVE_PING_MS,
+		activeToolHeartbeatMs: DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS,
 		askTimeoutMs: 800,
 		cancelWaitMs: 800,
 		acpRequestMs: 30_000,
