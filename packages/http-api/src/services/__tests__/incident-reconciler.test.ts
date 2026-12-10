@@ -151,6 +151,87 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 		expect(refusedInc?.blastRadius).toContain("1 of 2");
 	});
 
+	it("includes earliest usage-window reset ETA in pool.exhausted and avoids synthetic ETAs for lapsed 402/refused accounts (#1208)", async () => {
+		const now = 1_800_000_000_000;
+		const earlierReset = now + 2 * 3_600_000;
+		const laterReset = now + 10 * 3_600_000;
+		const holdDownDone = now + 5 * 60_000 + 1_000;
+
+		const usageByAccount = new Map<
+			string,
+			{ utilization: number; resetMs: number | null }
+		>([
+			[
+				"00000000-0000-4000-8000-000000000001",
+				{ utilization: 100, resetMs: laterReset },
+			],
+			[
+				"00000000-0000-4000-8000-000000000002",
+				{ utilization: 100, resetMs: earlierReset },
+			],
+		]);
+
+		const h = createReconcilerHarness({
+			getAccountUsageInfo: (acc) => usageByAccount.get(acc.id) ?? null,
+		});
+
+		const insertAccount = h.rawDb.prepare(`
+			INSERT INTO accounts (id, name, provider, refresh_token, created_at, paused, pause_reason, requires_reauth, rate_limited_reason, rate_limited_at)
+			VALUES (?, ?, ?, 'rt', ?, 0, NULL, 0, ?, ?)
+		`);
+		// Anthropic pool: 2 active accounts, both at 100% with future resets.
+		insertAccount.run(
+			"00000000-0000-4000-8000-000000000001",
+			"max-primary",
+			"anthropic",
+			now,
+			null,
+			null,
+		);
+		insertAccount.run(
+			"00000000-0000-4000-8000-000000000002",
+			"max-secondary",
+			"anthropic",
+			now,
+			null,
+			null,
+		);
+		// OpenRouter pool: 1 active account stuck in lapsed 402 payment-required (no cooldown timestamp).
+		insertAccount.run(
+			"00000000-0000-4000-8000-000000000003",
+			"openrouter-primary",
+			"openrouter",
+			now,
+			"upstream_402_payment_required",
+			now - 600_000,
+		);
+
+		await h.reconciler.reconcileAccountsAndPools(now);
+		await h.reconciler.reconcileAccountsAndPools(holdDownDone);
+
+		const list = await h.engine.list(50, holdDownDone);
+		const anthropicExhausted = list.incidents.find(
+			(i) => i.fingerprint === "pool.exhausted:anthropic",
+		);
+		expect(anthropicExhausted?.status).toBe("open");
+		expect(anthropicExhausted?.summary).toContain(
+			`Next recovery expected around ${new Date(earlierReset).toISOString()}.`,
+		);
+		expect(anthropicExhausted?.evidence.nextAvailableAt).toBe(
+			new Date(earlierReset).toISOString(),
+		);
+
+		const openrouterExhausted = list.incidents.find(
+			(i) => i.fingerprint === "pool.exhausted:openrouter",
+		);
+		expect(openrouterExhausted?.status).toBe("open");
+		expect(openrouterExhausted?.summary).toContain("1 requiring payment");
+		expect(openrouterExhausted?.summary).toContain(
+			"No automatic recovery time is known.",
+		);
+		expect(openrouterExhausted?.evidence.nextAvailableAt).toBeNull();
+	});
+
 	it("reconciles runtime health probes (corruption, disk full, writer unhealthy, retention advisory)", async () => {
 		const now = 1_800_000_000_000;
 		let corrupt = true;

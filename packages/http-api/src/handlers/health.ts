@@ -143,19 +143,37 @@ export function computePoolStatus(
 		);
 	}).length;
 
-	const earliestRateLimit = rateLimitedAccounts.reduce<number | null>(
-		(min, account) => {
-			if (!account.rate_limited_until) return min;
-			return min === null
+	let earliestRecovery: number | null = null;
+	for (const account of accounts) {
+		if (account.paused) continue;
+		const rateLimitMs =
+			account.rate_limited_until && account.rate_limited_until >= now
 				? account.rate_limited_until
-				: Math.min(min, account.rate_limited_until);
-		},
-		null,
-	);
+				: null;
+		const usage = usageInfoFor(account);
+		const usageExhausted =
+			usage !== null && isUsageExhausted(usage.utilization, usage.resetMs, now);
+		if (rateLimitMs === null && !usageExhausted) continue;
+		// Usage-exhausted without a known future reset time has no automatic
+		// recovery ETA, even if a shorter cooldown is also set.
+		if (usageExhausted && (usage.resetMs === null || usage.resetMs < now)) {
+			continue;
+		}
+		const usageResetMs = usageExhausted ? usage.resetMs : null;
+		const accountRecoveryMs =
+			rateLimitMs !== null && usageResetMs !== null
+				? Math.max(rateLimitMs, usageResetMs)
+				: (rateLimitMs ?? usageResetMs);
+		if (
+			accountRecoveryMs !== null &&
+			(earliestRecovery === null || accountRecoveryMs < earliestRecovery)
+		) {
+			earliestRecovery = accountRecoveryMs;
+		}
+	}
 
-	const next_available_at = earliestRateLimit
-		? new Date(earliestRateLimit).toISOString()
-		: null;
+	const next_available_at =
+		earliestRecovery !== null ? new Date(earliestRecovery).toISOString() : null;
 
 	return {
 		configured,

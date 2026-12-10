@@ -471,15 +471,6 @@ export class IncidentReconciler {
 			);
 			statusByAccountId.set(row.id, status);
 			const account = toAccountShape(row);
-			// Treat accounts stuck in lapsed 402 payment-required or org-refused
-			// states as non-routable for blast-radius and pool-exhaustion math.
-			if (
-				(status.reason === "payment" || status.reason === "refused") &&
-				!account.paused &&
-				(!account.rate_limited_until || account.rate_limited_until < nowMs)
-			) {
-				account.rate_limited_until = nowMs + 60_000;
-			}
 			const list = byProvider.get(account.provider) ?? [];
 			list.push(account);
 			byProvider.set(account.provider, list);
@@ -492,7 +483,24 @@ export class IncidentReconciler {
 		const poolExhaustedSignals: IncidentSignal[] = [];
 
 		for (const [provider, accounts] of byProvider) {
-			const pool = computePoolStatus(accounts, nowMs, getUsageInfo);
+			// Exclude accounts stuck in lapsed 402 payment-required or org-refused
+			// states (no live cooldown) from routable/ETA math without fabricating
+			// a synthetic cooldown timestamp.
+			const poolAccounts = accounts.map((account) => {
+				const status = statusByAccountId.get(account.id);
+				const hasActiveCooldown =
+					account.rate_limited_until != null &&
+					account.rate_limited_until >= nowMs;
+				if (
+					(status?.reason === "payment" || status?.reason === "refused") &&
+					!account.paused &&
+					!hasActiveCooldown
+				) {
+					return { ...account, paused: true };
+				}
+				return account;
+			});
+			const pool = computePoolStatus(poolAccounts, nowMs, getUsageInfo);
 			// Exclude manually paused accounts from active pool denominators,
 			// but count auth-quarantined accounts (`oauth_invalid_grant`) since they
 			// represent involuntary loss of capacity.
@@ -522,6 +530,26 @@ export class IncidentReconciler {
 				).length;
 				if (authPaused > 0) {
 					causes.push(`${authPaused} needing re-authentication`);
+				}
+				const lapsedPayment = activePoolAccounts.filter((a) => {
+					const status = statusByAccountId.get(a.id);
+					return (
+						status?.reason === "payment" &&
+						(!a.rate_limited_until || a.rate_limited_until < nowMs)
+					);
+				}).length;
+				if (lapsedPayment > 0) {
+					causes.push(`${lapsedPayment} requiring payment`);
+				}
+				const lapsedRefused = activePoolAccounts.filter((a) => {
+					const status = statusByAccountId.get(a.id);
+					return (
+						status?.reason === "refused" &&
+						(!a.rate_limited_until || a.rate_limited_until < nowMs)
+					);
+				}).length;
+				if (lapsedRefused > 0) {
+					causes.push(`${lapsedRefused} org-refused`);
 				}
 				const nextBack = pool.next_available_at
 					? ` Next recovery expected around ${pool.next_available_at}.`

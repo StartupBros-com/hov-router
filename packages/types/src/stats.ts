@@ -244,7 +244,7 @@ export interface PoolStatus {
 	// Surfaced separately so `routable > 0` stops masking an exhausted pool
 	// (incident 2026-07-09).
 	usage_exhausted: number;
-	next_available_at: string | null; // ISO timestamp when earliest rate-limit expires
+	next_available_at: string | null; // ISO timestamp when earliest cooldown or usage-window limit clears
 }
 
 export interface AffinityRestoreHealth {
