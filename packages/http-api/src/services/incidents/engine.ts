@@ -463,12 +463,14 @@ export class IncidentEngine {
 	/**
 	 * Level-triggered reconciliation for one rule: every currently active signal
 	 * is observed, and every previously active row for that rule absent from
-	 * `activeSignals` is auto-resolved.
+	 * `activeSignals` (and not listed in `deferredResolveFingerprints`) is
+	 * auto-resolved.
 	 */
 	async reconcileRule(
 		ruleId: IncidentRuleId,
 		activeSignals: readonly IncidentSignal[],
 		nowMs: number = Date.now(),
+		deferredResolveFingerprints?: ReadonlySet<string>,
 	): Promise<void> {
 		const activeFingerprints = new Set<string>();
 		for (const signal of activeSignals) {
@@ -481,7 +483,10 @@ export class IncidentEngine {
 			[ruleId],
 		);
 		for (const row of existing) {
-			if (!activeFingerprints.has(row.fingerprint)) {
+			if (
+				!activeFingerprints.has(row.fingerprint) &&
+				!deferredResolveFingerprints?.has(row.fingerprint)
+			) {
 				await this.closeRow(row, nowMs);
 			}
 		}

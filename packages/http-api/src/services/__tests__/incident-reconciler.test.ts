@@ -232,6 +232,164 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 		expect(openrouterExhausted?.evidence.nextAvailableAt).toBeNull();
 	});
 
+	it("defers resolving pool.exhausted during cold-cache startup grace until confirmed routable or grace expires (#1211)", async () => {
+		const t0 = 1_800_000_000_000;
+		const resetAt = t0 + 6 * 3_600_000;
+		const holdDownDone = t0 + 5 * 60_000 + 1_000;
+
+		const usageByAccount = new Map<
+			string,
+			{ utilization: number; resetMs: number | null }
+		>([
+			[
+				"00000000-0000-4000-8000-000000000001",
+				{ utilization: 100, resetMs: resetAt },
+			],
+			[
+				"00000000-0000-4000-8000-000000000002",
+				{ utilization: 100, resetMs: resetAt + 3_600_000 },
+			],
+		]);
+
+		const h = createReconcilerHarness({
+			getAccountUsageInfo: (acc) => usageByAccount.get(acc.id) ?? null,
+		});
+
+		const insertAccount = h.rawDb.prepare(`
+			INSERT INTO accounts (id, name, provider, refresh_token, created_at, paused, pause_reason, requires_reauth, rate_limited_reason, rate_limited_at)
+			VALUES (?, ?, ?, 'rt', ?, 0, NULL, 0, ?, ?)
+		`);
+		insertAccount.run(
+			"00000000-0000-4000-8000-000000000001",
+			"max-primary",
+			"anthropic",
+			t0,
+			null,
+			null,
+		);
+		insertAccount.run(
+			"00000000-0000-4000-8000-000000000002",
+			"max-secondary",
+			"anthropic",
+			t0,
+			null,
+			null,
+		);
+		insertAccount.run(
+			"00000000-0000-4000-8000-000000000003",
+			"openrouter-primary",
+			"openrouter",
+			t0,
+			"upstream_402_payment_required",
+			t0,
+		);
+
+		// Open both pool.exhausted:anthropic and pool.exhausted:openrouter prior to restart.
+		await h.reconciler.reconcileAccountsAndPools(t0);
+		await h.reconciler.reconcileAccountsAndPools(holdDownDone);
+		const beforeRestart = await h.engine.list(50, holdDownDone);
+		const origAnthropic = beforeRestart.incidents.find(
+			(i) =>
+				i.fingerprint === "pool.exhausted:anthropic" && i.status === "open",
+		);
+		expect(origAnthropic).toBeDefined();
+		expect(h.webhookCalls).toHaveLength(3); // 1 payment_required + 2 pool.exhausted
+
+		// Simulate backend handoff: new reconciler starts with cold usageCache (empty),
+		// while openrouter's 402 was cleared.
+		const restartAt = holdDownDone + 60_000;
+		usageByAccount.clear();
+		h.rawDb
+			.prepare(
+				`UPDATE accounts SET rate_limited_reason = NULL, rate_limited_at = NULL WHERE id = ?`,
+			)
+			.run("00000000-0000-4000-8000-000000000003");
+
+		const restartedReconciler = new IncidentReconciler(
+			h.db,
+			h.engine,
+			{ getAccountUsageInfo: (acc) => usageByAccount.get(acc.id) ?? null },
+			{ startedAtMs: restartAt, poolResolveGraceMs: 90_000 },
+		);
+
+		// t=+5s: cold usageCache -> anthropic MUST stay open (deferred), while non-usage-tracked openrouter resolves immediately!
+		await restartedReconciler.reconcileAccountsAndPools(restartAt + 5_000);
+		let afterWarmup = await h.engine.list(50, restartAt + 5_000);
+		expect(
+			afterWarmup.incidents.find((i) => i.id === origAnthropic?.id)?.status,
+		).toBe("open");
+		expect(
+			afterWarmup.incidents.find(
+				(i) => i.fingerprint === "pool.exhausted:openrouter",
+			)?.status,
+		).toBe("resolved");
+		// Only openrouter's payment_required + pool.exhausted PATCHes fired; zero PATCHes for anthropic.
+		const callsAfterOpenRouterResolve = h.webhookCalls.length;
+
+		// t=+15s: 1 of 2 anthropic accounts polled at 100%, second still cold -> still held open!
+		usageByAccount.set("00000000-0000-4000-8000-000000000001", {
+			utilization: 100,
+			resetMs: resetAt,
+		});
+		await restartedReconciler.reconcileAccountsAndPools(restartAt + 15_000);
+		afterWarmup = await h.engine.list(50, restartAt + 15_000);
+		expect(
+			afterWarmup.incidents.find((i) => i.id === origAnthropic?.id)?.status,
+		).toBe("open");
+		expect(h.webhookCalls).toHaveLength(callsAfterOpenRouterResolve);
+
+		// t=+25s: second account polls at 100% -> original incident stays open and updates in place, zero extra Discord posts!
+		usageByAccount.set("00000000-0000-4000-8000-000000000002", {
+			utilization: 100,
+			resetMs: resetAt + 3_600_000,
+		});
+		await restartedReconciler.reconcileAccountsAndPools(restartAt + 25_000);
+		afterWarmup = await h.engine.list(50, restartAt + 25_000);
+		const sameAnthropic = afterWarmup.incidents.find(
+			(i) => i.id === origAnthropic?.id,
+		);
+		expect(sameAnthropic?.status).toBe("open");
+		expect(h.webhookCalls).toHaveLength(callsAfterOpenRouterResolve);
+
+		// t=+35s: first account genuinely recovers (20% used) STILL inside 90s grace -> resolves IMMEDIATELY!
+		usageByAccount.set("00000000-0000-4000-8000-000000000001", {
+			utilization: 20,
+			resetMs: resetAt,
+		});
+		await restartedReconciler.reconcileAccountsAndPools(restartAt + 35_000);
+		afterWarmup = await h.engine.list(50, restartAt + 35_000);
+		expect(
+			afterWarmup.incidents.find((i) => i.id === origAnthropic?.id)?.status,
+		).toBe("resolved");
+		expect(h.webhookCalls).toHaveLength(callsAfterOpenRouterResolve + 1);
+
+		// Fail-safe check: if a broken usage poller leaves usageCache empty past poolResolveGraceMs (90s),
+		// pool.exhausted is not pinned open forever.
+		usageByAccount.set("00000000-0000-4000-8000-000000000001", {
+			utilization: 100,
+			resetMs: resetAt,
+		});
+		const reopenT = restartAt + 2 * 60 * 60_000;
+		await h.reconciler.reconcileAccountsAndPools(reopenT);
+		await h.reconciler.reconcileAccountsAndPools(reopenT + 5 * 60_000 + 1_000);
+		const stuckRestartAt = reopenT + 6 * 60_000;
+		usageByAccount.clear();
+		const stuckReconciler = new IncidentReconciler(
+			h.db,
+			h.engine,
+			{ getAccountUsageInfo: (acc) => usageByAccount.get(acc.id) ?? null },
+			{ startedAtMs: stuckRestartAt, poolResolveGraceMs: 90_000 },
+		);
+		await stuckReconciler.reconcileAccountsAndPools(stuckRestartAt + 91_000);
+		const afterGrace = await h.engine.list(50, stuckRestartAt + 91_000);
+		expect(
+			afterGrace.incidents.find(
+				(i) =>
+					i.fingerprint === "pool.exhausted:anthropic" && i.status === "open",
+			),
+		).toBeUndefined();
+	});
+
 	it("reconciles runtime health probes (corruption, disk full, writer unhealthy, retention advisory)", async () => {
 		const now = 1_800_000_000_000;
 		let corrupt = true;

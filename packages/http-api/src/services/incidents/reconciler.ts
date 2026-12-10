@@ -4,6 +4,7 @@ import {
 	type EraRateMismatch,
 	findCatalogNewModels,
 	findEraRateMismatches,
+	isAccountAvailable,
 	isValidModelId,
 	LIST_PRICE_ERAS,
 	type PricingCatalog,
@@ -14,12 +15,14 @@ import {
 	getRepresentativeUtilizationForProvider,
 	usageCache,
 } from "@hov-router/providers";
-import type {
-	Account,
-	FullDiskStatus,
-	IntegrityStatus,
-	RetentionStatus,
-	UpstreamTransportHealth,
+import { isCodexCreditDrainActive } from "@hov-router/proxy/usage-throttling";
+import {
+	type Account,
+	type FullDiskStatus,
+	type IntegrityStatus,
+	type RetentionStatus,
+	supportsUsageTracking,
+	type UpstreamTransportHealth,
 } from "@hov-router/types";
 import { classifyAccountStatus } from "@hov-router/ui-common";
 import {
@@ -235,6 +238,19 @@ function formatPerMillion(value: number): string {
 	return `$${Number(value.toFixed(4))}`;
 }
 
+export const DEFAULT_POOL_RESOLVE_GRACE_MS = 90_000;
+
+export interface IncidentReconcilerOptions {
+	/** Process/service start time used to bound cold-`usageCache` startup grace. */
+	startedAtMs?: number;
+	/**
+	 * How long after startup `pool.exhausted` auto-resolution waits for at least
+	 * one confirmed non-exhausted usage poll on usage-tracked providers before
+	 * falling back to normal resolution (fail-safe against broken pollers).
+	 */
+	poolResolveGraceMs?: number;
+}
+
 /**
  * Level-triggered reconciliation probes. Each probe reads current ground truth
  * and reconciles open/pending incidents against it so recoveries converge even
@@ -244,15 +260,25 @@ export class IncidentReconciler {
 	private readonly db: BunSqlAdapter;
 	private readonly engine: IncidentEngine;
 	private readonly probes: RuntimeHealthProbes;
+	private startedAtMs: number;
+	private readonly poolResolveGraceMs: number;
 
 	constructor(
 		db: BunSqlAdapter,
 		engine: IncidentEngine,
 		probes: RuntimeHealthProbes = {},
+		options: IncidentReconcilerOptions = {},
 	) {
 		this.db = db;
 		this.engine = engine;
 		this.probes = probes;
+		this.startedAtMs = options.startedAtMs ?? Date.now();
+		this.poolResolveGraceMs =
+			options.poolResolveGraceMs ?? DEFAULT_POOL_RESOLVE_GRACE_MS;
+	}
+
+	setStartedAt(startedAtMs: number): void {
+		this.startedAtMs = startedAtMs;
 	}
 
 	async reconcileAll(nowMs: number = Date.now()): Promise<void> {
@@ -481,6 +507,12 @@ export class IncidentReconciler {
 			{ routable: number; nonPaused: number; configured: number }
 		>();
 		const poolExhaustedSignals: IncidentSignal[] = [];
+		const deferredPoolResolves = new Set<string>();
+		const startupElapsedMs = nowMs - this.startedAtMs;
+		const inStartupGrace =
+			this.poolResolveGraceMs > 0 &&
+			startupElapsedMs >= 0 &&
+			startupElapsedMs < this.poolResolveGraceMs;
 
 		for (const [provider, accounts] of byProvider) {
 			// Exclude accounts stuck in lapsed 402 payment-required or org-refused
@@ -513,6 +545,29 @@ export class IncidentReconciler {
 				nonPaused: nonManuallyPaused,
 				configured: pool.configured,
 			});
+
+			// During cold-cache startup warm-up, an unpolled usage-tracked account
+			// (`getUsageInfo === null`) looks routable until its first poll returns.
+			// Defer resolving any persisted `pool.exhausted` incident until either
+			// at least one active account is confirmed routable by live usage data
+			// (or Codex credit drain) or the bounded grace window expires (#1211).
+			if (
+				inStartupGrace &&
+				nonManuallyPaused > 0 &&
+				pool.routable > 0 &&
+				supportsUsageTracking(provider)
+			) {
+				const hasConfirmedRoutable = poolAccounts.some((account) => {
+					if (isCodexCreditDrainActive(account, nowMs)) {
+						return isAccountAvailable(account, nowMs);
+					}
+					const usage = getUsageInfo(account);
+					return usage !== null && isAccountAvailable(account, nowMs, usage);
+				});
+				if (!hasConfirmedRoutable) {
+					deferredPoolResolves.add(`pool.exhausted:${provider}`);
+				}
+			}
 
 			// Only consider a provider pool exhausted when it has >=1 intended active
 			// account and 0 routable accounts. (A pool whose accounts are all manually
@@ -668,6 +723,7 @@ export class IncidentReconciler {
 			"pool.exhausted",
 			poolExhaustedSignals,
 			nowMs,
+			deferredPoolResolves,
 		);
 	}
 

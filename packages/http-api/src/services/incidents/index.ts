@@ -27,7 +27,11 @@ import { tailscaleDashboardOrigin } from "../tailscale-dashboard-auth";
 import { sendTestIncidentWebhook } from "./discord";
 import { IncidentEngine, type IncidentEngineOptions } from "./engine";
 import { IncidentEventBridge } from "./events";
-import { IncidentReconciler, type RuntimeHealthProbes } from "./reconciler";
+import {
+	IncidentReconciler,
+	type IncidentReconcilerOptions,
+	type RuntimeHealthProbes,
+} from "./reconciler";
 
 export {
 	ALERT_WEBHOOK_USER_AGENT,
@@ -49,7 +53,9 @@ export {
 export { IncidentEventBridge } from "./events";
 export {
 	collectRoutingReviewItems,
+	DEFAULT_POOL_RESOLVE_GRACE_MS,
 	IncidentReconciler,
+	type IncidentReconcilerOptions,
 	type RoutingReviewItem,
 	type RuntimeHealthProbes,
 } from "./reconciler";
@@ -66,7 +72,9 @@ const log = new Logger("IncidentService");
 const DEFAULT_RECONCILE_INTERVAL_MS = 30_000;
 const PRUNE_INTERVAL_MS = 6 * 60 * 60_000;
 
-export interface IncidentServiceOptions extends IncidentEngineOptions {
+export interface IncidentServiceOptions
+	extends IncidentEngineOptions,
+		IncidentReconcilerOptions {
 	probes?: RuntimeHealthProbes;
 	reconcileIntervalMs?: number;
 }
@@ -133,6 +141,7 @@ export class IncidentService {
 	private pricingCatalogWarm: Promise<void> = Promise.resolve();
 	private pricingCatalogUnsubscribe: (() => void) | null = null;
 	private lastPruneAt = 0;
+	private startedAtMs: number;
 	private started = false;
 
 	constructor(
@@ -143,8 +152,12 @@ export class IncidentService {
 		this.db = db;
 		this.config = config;
 		this.options = options;
+		this.startedAtMs = options.startedAtMs ?? Date.now();
 		this.engine = new IncidentEngine(db, config, options);
-		this.reconciler = new IncidentReconciler(db, this.engine, options.probes);
+		this.reconciler = new IncidentReconciler(db, this.engine, options.probes, {
+			startedAtMs: this.startedAtMs,
+			poolResolveGraceMs: options.poolResolveGraceMs,
+		});
 		this.events = new IncidentEventBridge(db, config, this.engine);
 
 		this.requestListener = (event) => {
@@ -191,6 +204,10 @@ export class IncidentService {
 	start(): void {
 		if (this.started) return;
 		this.started = true;
+		if (this.options.startedAtMs === undefined) {
+			this.startedAtMs = Date.now();
+			this.reconciler.setStartedAt(this.startedAtMs);
+		}
 		requestEvents.on("event", this.requestListener);
 		authFailureEvents.on("event", this.authFailureListener);
 		codexCatalogEvents.on("event", this.codexCatalogListener);
@@ -239,7 +256,10 @@ export class IncidentService {
 
 	/** Attach runtime health probes after server components are initialized. */
 	setProbes(probes: RuntimeHealthProbes): void {
-		this.reconciler = new IncidentReconciler(this.db, this.engine, probes);
+		this.reconciler = new IncidentReconciler(this.db, this.engine, probes, {
+			startedAtMs: this.startedAtMs,
+			poolResolveGraceMs: this.options.poolResolveGraceMs,
+		});
 	}
 
 	/** Poke account/pool reconciliation after a fresh usage snapshot lands. */
