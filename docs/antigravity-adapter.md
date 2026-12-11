@@ -47,6 +47,10 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    [Service]
    ExecStart=%h/.local/bin/hov-router-agy-adapter --port 8793
    Restart=on-failure
+   # A stop lets running turns finish for up to 10 minutes (--drain-ms): the signal goes to the adapter alone, which
+   # stops its agy processes itself; systemd kills what is left once it exits, or after TimeoutStopSec.
+   KillMode=mixed
+   TimeoutStopSec=660
    RestartSec=5
    # 78 is a failed precondition (hooks, agy, no usable binary) and 2 a usage error; restarting fixes neither.
    RestartPreventExitStatus=78 2
@@ -70,7 +74,12 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    systemctl --user status hov-router-agy-adapter.service
    ```
 
-   Stopping the unit stops every `agy` process it started. A deploy does not restart the adapter: it keeps the build it started with, so after a deploy that changes `packages/agy-adapter`, restart the service while no turn is running (conversations resume).
+   Stopping the unit stops every `agy` process it started, after a drain:
+   - The running turns get up to 10 minutes to finish (`--drain-ms`), and a continuation or permission answer for one is still served.
+   - A new message meanwhile gets a 409 with a `retry-after` of at most 60 s. Claude Code sends it again by itself, up to 10 times, so it reaches the restarted adapter.
+   - A turn still running at the end is stopped. A second stop signal (`systemctl --user kill -s TERM hov-router-agy-adapter`) skips the drain.
+
+   A deploy does not restart the adapter: it keeps the build it started with, so after a deploy that changes `packages/agy-adapter`, restart the service (conversations resume). From inside an `agy` turn, restart with `systemctl --user restart --no-block hov-router-agy-adapter`: a blocking restart waits for the drain, and the drain waits for the turn that is waiting on the restart.
 
 4. **Add the account** to Router, paused, so it cannot take a request before the profile in step 5 reserves it. The account's key is the adapter's key and its endpoint is the adapter's loopback address, so this must run against a Router on the same host (Router posts to `127.0.0.1`). Use an admin key:
 
@@ -124,7 +133,7 @@ Adding the account and profile to a shared production Router, setting `sideReque
 
 A conversation resumes after an adapter restart or an idle stop with `session/resume`. If `agy` no longer has the session (`-32002`), by default the adapter transparently clears the stale ACP id, opens a fresh `session/new`, writes a goal-anchored `TMPDIR` handoff digest (never `_meta.antigravity.systemPrompt.append`), updates `sessions.json`, and streams `› Recovered expired Antigravity session (context handed off)`. Pass `--no-recover-lost-session` (`HOV_ROUTER_AGY_ADAPTER_NO_RECOVER_LOST_SESSION=1`) to preserve 409 fail-closed behavior instead.
 
-Authenticated loopback endpoints `GET /health` and `GET /status` (requiring `x-api-key` matching `adapter-key`) return JSON `{ ok, version, banned, activeTurns, liveProcesses, maxProcesses, queueLength, workspaces, quotaHolds }` for clean drain checks before service restarts.
+Authenticated loopback endpoints `GET /health` and `GET /status` (requiring `x-api-key` matching `adapter-key`) return JSON `{ ok, version, banned, draining, activeTurns, liveProcesses, maxProcesses, queueLength, workspaces, quotaHolds }`; `draining` is true while a stop waits for running turns.
 
 ## Per-conversation workspace
 
