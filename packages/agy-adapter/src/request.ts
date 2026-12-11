@@ -30,32 +30,139 @@ const WORKFLOW_SKILL_HEAD = "# Workflow authoring reference";
 const TYPED_WORKFLOW_SKILL =
 	/<command-name>\/workflow-authoring<\/command-name>/;
 
+const ARTIFACT_AUTHORSHIP_PREAMBLE_RE =
+	/^<artifact-content-authored-by-others\s*\/>\s*(?:The summarized conversation included Artifact content[^\n]*\n+)?/i;
+const COMPACTION_REPLAY_HEADER_RE =
+	/^<system-reminder>\s*This conversation was compacted\.\s*What follows are the user's earlier messages\b/i;
+
+/**
+ * Anchored detector for a single Claude Code post-compaction continuation text block.
+ * Handles the optional `<artifact-content-authored-by-others/>` preamble ahead of
+ * `"This session is being continued from a previous conversation"`, `<analysis>`+`<summary>`,
+ * and legacy adapter compaction stubs. A human prompt quoting the phrase mid-sentence returns false.
+ */
+export function isCompactionContinuationBlock(text: string): boolean {
+	if (WRAPPER_RE.test(text.trimStart())) return false;
+	const clean = stripReminders(text).trim();
+	if (!clean) return false;
+	const body = clean.replace(ARTIFACT_AUTHORSHIP_PREAMBLE_RE, "").trimStart();
+	return (
+		body.startsWith(
+			"This session is being continued from a previous conversation",
+		) ||
+		(body.includes("<analysis>") && body.includes("<summary>")) ||
+		(body.includes("Antigravity session:") &&
+			body.includes("Its context is unchanged by this compaction"))
+	);
+}
+
+function rawTextBlocks(content: Body): string[] {
+	if (typeof content === "string") return [content];
+	if (!Array.isArray(content)) return [];
+	return content
+		.filter((b: Body) => b?.type === "text" && typeof b.text === "string")
+		.map((b: Body) => String(b.text));
+}
+
+/**
+ * Returns the cleaned text of the newest compaction continuation block inside one user message,
+ * or null if the message carries no continuation block.
+ */
+export function compactionContinuationInMessage(msg: Body): string | null {
+	if (!msg || msg.role !== "user") return null;
+	const texts = rawTextBlocks(msg.content);
+	for (let i = texts.length - 1; i >= 0; i--) {
+		if (isCompactionContinuationBlock(texts[i])) {
+			return stripReminders(texts[i]).trim();
+		}
+	}
+	return null;
+}
+
 /** The human-typed text parts of one user message, and how many machine attachments were dropped from it. */
-export function humanParts(content: Body): {
+export function humanParts(
+	content: Body,
+	opts?: { stripCompactionContext?: boolean },
+): {
 	parts: string[];
 	dropped: number;
+	strippedCompaction: boolean;
 } {
-	const texts: string[] =
-		typeof content === "string"
-			? [content]
-			: (content as Body[])
-					.filter((b) => b.type === "text")
-					.map((b) => String(b.text));
+	const texts = rawTextBlocks(content);
 	const typedWorkflow = texts.some((t) => TYPED_WORKFLOW_SKILL.test(t));
-	let dropped = 0;
-	const parts = texts
-		.filter((t) => {
-			if (typedWorkflow || !t.trimStart().startsWith(WORKFLOW_SKILL_HEAD))
-				return true;
-			dropped++;
-			return false;
-		})
-		.filter(
-			(t) => !WRAPPER_RE.test(t.trimStart()) && !INTERRUPT_RE.test(t.trim()),
-		)
-		.map((t) => stripReminders(t).trim())
-		.filter(Boolean);
-	return { parts, dropped };
+	const hasReplayHeader = texts.some((t) =>
+		COMPACTION_REPLAY_HEADER_RE.test(t.trimStart()),
+	);
+	let lastContIdx = -1;
+	for (let i = texts.length - 1; i >= 0; i--) {
+		if (isCompactionContinuationBlock(texts[i])) {
+			lastContIdx = i;
+			break;
+		}
+	}
+
+	const cleanSlice = (
+		slice: string[],
+	): { parts: string[]; dropped: number } => {
+		let dropped = 0;
+		const parts = slice
+			.filter((t) => {
+				if (typedWorkflow || !t.trimStart().startsWith(WORKFLOW_SKILL_HEAD))
+					return true;
+				dropped++;
+				return false;
+			})
+			.filter(
+				(t) => !WRAPPER_RE.test(t.trimStart()) && !INTERRUPT_RE.test(t.trim()),
+			)
+			.map((t) => stripReminders(t).trim())
+			.filter(Boolean);
+		return { parts, dropped };
+	};
+
+	if (lastContIdx >= 0) {
+		if (opts?.stripCompactionContext) {
+			// Shapes A & C: new user prompt appears after the continuation block (drop replayed prompts, prior failed
+			// prompts, and the continuation summary itself).
+			const after = cleanSlice(texts.slice(lastContIdx + 1));
+			if (after.parts.length > 0) {
+				return {
+					parts: after.parts,
+					dropped: after.dropped,
+					strippedCompaction: true,
+				};
+			}
+			// Shape B (preservedSegment auto-compact): `[newUserPrompt, continuationBlock]` with no replay header.
+			if (!hasReplayHeader) {
+				const before = cleanSlice(texts.slice(0, lastContIdx));
+				if (before.parts.length > 0) {
+					return {
+						parts: before.parts,
+						dropped: before.dropped,
+						strippedCompaction: true,
+					};
+				}
+			}
+			return { parts: [], dropped: after.dropped, strippedCompaction: true };
+		}
+		// Handoff digest mode: drop raw replayed earlier user messages ahead of the summary when a replay header
+		// is present, while keeping the compaction continuation block itself.
+		if (hasReplayHeader) {
+			const kept = cleanSlice(texts.slice(lastContIdx));
+			return {
+				parts: kept.parts,
+				dropped: kept.dropped,
+				strippedCompaction: false,
+			};
+		}
+	}
+
+	const cleaned = cleanSlice(texts);
+	return {
+		parts: cleaned.parts,
+		dropped: cleaned.dropped,
+		strippedCompaction: false,
+	};
 }
 
 export interface PromptImage {
@@ -123,18 +230,31 @@ export function newestHuman(messages: Body[]): {
 			`unsupported block types in the user message: ${[...new Set(unsupported.map((b) => b.type))].join(", ")}`,
 		);
 	const images = extractImages(blocks);
-	const { parts, dropped } = humanParts(blocks);
+	const {
+		parts: extractedParts,
+		dropped,
+		strippedCompaction,
+	} = humanParts(blocks, { stripCompactionContext: true });
 	// Pure tool_result turns (or tool_result at idx 0 with no prior model) must fail closed.
 	// When a user switches /model into Antigravity after another model errored mid-tool-loop (e.g. 402/429),
 	// Claude Code merges the new human text into the unanswered tool_result user message; admit it so the
 	// handoff digest carries those tool results along with the prior assistant's tool_use.
 	if (
 		mergedToolResults.length > 0 &&
-		(idx === 0 || (parts.length === 0 && images.length === 0))
+		(idx === 0 || (extractedParts.length === 0 && images.length === 0))
 	)
 		throw refusal(
 			"tool_result in the newest user message; this route never issues tool_use",
 		);
+	// Mid-turn auto-compact resumes with only a continuation block and no new user prompt; send a short
+	// continuation nudge rather than refusing with 409 or dumping the entire summary as a prompt.
+	const parts =
+		strippedCompaction &&
+		extractedParts.length === 0 &&
+		images.length === 0 &&
+		mergedToolResults.length === 0
+			? ["Continue from where we left off."]
+			: extractedParts;
 	let prevAssistant = "";
 	for (let i = idx - 1; i >= 0; i--) {
 		if (messages[i].role === "assistant") {
@@ -249,7 +369,7 @@ function dedupeAdjacent(parts: string[]): string[] {
 }
 
 function extractUserPlain(content: Body, beforeRecapOnly: boolean): string {
-	let parts = humanParts(content).parts;
+	let parts = humanParts(content, { stripCompactionContext: true }).parts;
 	if (beforeRecapOnly) {
 		const recapAt = parts.findIndex((p) => p.startsWith(RECAP_HEAD));
 		parts = recapAt >= 0 ? parts.slice(0, recapAt) : [];
@@ -352,35 +472,18 @@ export const isCompaction = (input: string | readonly string[]) =>
 		: input.some(isClaudeCodeCompactionText);
 
 /**
- * Returns the cleaned continuation text from messages[0] when it carries Claude Code's post-compaction
- * continuation summary, or null otherwise. Used to detect compaction that happened while routed to another
- * model (remote compaction) even when subsequent turns bring idx back to or past lastUserIndex.
+ * Returns the cleaned text of the newest post-compaction continuation block across user messages,
+ * or null if none is present. Scanning newest-to-oldest handles both full `/compact` at `messages[0]`
+ * (including multi-block replay shapes) and `preservedSegment` compactions at `messages[idx > 0]`
+ * while keeping `contSig` stable across subsequent turns.
  */
 export function compactionContinuationText(messages: Body[]): string | null {
 	if (!Array.isArray(messages) || messages.length === 0) return null;
-	const first = messages[0];
-	if (!first || first.role !== "user") return null;
-	const raw =
-		typeof first.content === "string"
-			? first.content
-			: Array.isArray(first.content)
-				? first.content
-						.filter(
-							(b: Body) => b?.type === "text" && typeof b.text === "string",
-						)
-						.map((b: Body) => b.text)
-						.join("\n")
-				: "";
-	const clean = stripReminders(raw).trim();
-	if (!clean) return null;
-	const matches =
-		clean.startsWith(
-			"This session is being continued from a previous conversation",
-		) ||
-		(clean.includes("<analysis>") && clean.includes("<summary>")) ||
-		(clean.includes("Antigravity session:") &&
-			clean.includes("Its context is unchanged by this compaction"));
-	return matches ? clean : null;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const found = compactionContinuationInMessage(messages[i]);
+		if (found) return found;
+	}
+	return null;
 }
 
 /**

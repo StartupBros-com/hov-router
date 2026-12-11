@@ -115,7 +115,7 @@ describe("distillClaudeCodeForkRequest", () => {
 		expect(serialized).toContain("The user stepped away and is coming back.");
 	});
 
-	it("preserves PreCompact hook instructions verbatim and strips clear_thinking edits on fork_compact", () => {
+	it("strips thinking, output_config.effort, historical thinking blocks, and clear_thinking edits on fork_compact while preserving PreCompact hook instructions verbatim", () => {
 		const preCompactMarker =
 			"Preserve these in the summary, verbatim where present in the conversation:\n1. Work tracking: PR #1216\n2. XYZZY-VERBATIM-MARKER";
 		const body: Record<string, unknown> = {
@@ -123,14 +123,24 @@ describe("distillClaudeCodeForkRequest", () => {
 			system: BILLING_SYSTEM,
 			tools: TOOLS,
 			tool_choice: { type: "none" },
-			thinking: { type: "enabled", budget_tokens: 4096 },
-			output_config: { effort: "high" },
+			thinking: { type: "adaptive" },
+			output_config: { effort: "xhigh" },
 			context_management: {
 				edits: [{ type: "clear_thinking_20251015" }],
 			},
 			messages: [
 				{ role: "user", content: "GOAL_ANCHOR: build native agy parity" },
-				{ role: "assistant", content: "Starting analysis." },
+				{
+					role: "assistant",
+					content: [
+						{
+							type: "thinking",
+							thinking: "prior reasoning",
+							signature: "sig-abc123",
+						},
+						{ type: "text", text: "Starting analysis." },
+					],
+				},
 				{
 					role: "user",
 					content: [
@@ -144,22 +154,43 @@ describe("distillClaudeCodeForkRequest", () => {
 			],
 		};
 
-		distillClaudeCodeForkRequest(body, "fork_compact");
+		const stats = distillClaudeCodeForkRequest(body, "fork_compact");
 
 		expect(body.system).toEqual(BILLING_SYSTEM);
 		expect(body.tools).toBeUndefined();
 		expect(body.tool_choice).toBeUndefined();
 		// clear_thinking was the only edit -> context_management deleted completely
 		expect(body.context_management).toBeUndefined();
-		// fork_compact keeps thinking and output_config.effort intact if sent
-		expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 4096 });
-		expect(body.output_config).toEqual({ effort: "high" });
+		// fork_compact strips thinking and output_config.effort so helperModel stays fast and never 400s on Haiku
+		expect(body.thinking).toBeUndefined();
+		expect(body.output_config).toBeUndefined();
+		expect(stats.strippedThinkingBlocks).toBe(1);
+		expect(JSON.stringify(body.messages)).not.toContain('"type":"thinking"');
 		const msgs = body.messages as Array<{
 			role: string;
 			content: Array<{ type: string; text: string }>;
 		}>;
 		const last = msgs[msgs.length - 1];
 		expect(last.content[1].text).toBe(preCompactMarker);
+
+		// Also verify enabled thinking + non-effort output_config fields preserved cleanly
+		const bodyWithFormat: Record<string, unknown> = {
+			system: BILLING_SYSTEM,
+			thinking: { type: "enabled", budget_tokens: 4096 },
+			output_config: { effort: "high", format: { type: "text" } },
+			messages: [
+				{
+					role: "user",
+					content:
+						"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nSummarize.",
+				},
+			],
+		};
+		distillClaudeCodeForkRequest(bodyWithFormat, "fork_compact");
+		expect(bodyWithFormat.thinking).toBeUndefined();
+		expect(bodyWithFormat.output_config).toEqual({
+			format: { type: "text" },
+		});
 	});
 
 	it("applies recency + goal-anchored budget when history exceeds threshold while keeping alternating roles and verbatim final prompt", () => {

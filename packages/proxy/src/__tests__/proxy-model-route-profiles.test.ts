@@ -5180,6 +5180,8 @@ describe("adapter route side requests (#1178)", () => {
 					system: billingSystem,
 					tools: [TOOL],
 					tool_choice: { type: "auto" },
+					thinking: { type: "adaptive" },
+					output_config: { effort: "xhigh" },
 					context_management: {
 						edits: [{ type: "clear_thinking_20251015" }],
 					},
@@ -5228,6 +5230,8 @@ describe("adapter route side requests (#1178)", () => {
 		expect(compactBody.system).toEqual(billingSystem);
 		expect(compactBody.tools).toBeUndefined();
 		expect(compactBody.tool_choice).toBeUndefined();
+		expect(compactBody.thinking).toBeUndefined();
+		expect(compactBody.output_config).toBeUndefined();
 		expect(compactBody.context_management).toBeUndefined();
 		expect(JSON.stringify(compactBody.messages)).toContain(preCompactNote);
 		expect(bound(registry, "s-forks")).toBe("pro-primary-sol");
