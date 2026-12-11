@@ -57,7 +57,7 @@ export interface AdapterConfig {
 	 * Keep it under the Router guard's accepted-response cap (1 470 000 ms, of which 30 000 ms is cleanup reserve).
 	 */
 	yieldAfterMs: number;
-	/** After a max_tokens yield, how long the turn waits for Claude Code's continuation before it is cancelled. */
+	/** After a yield, how long the turn waits for a continuation (Claude Code's own, or a typed `continue`) before it is cancelled. */
 	yieldGraceMs: number;
 	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
 	runningLineMs: number;
@@ -125,7 +125,7 @@ export const DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS = 120_000;
  * proxy to adapter lag and the adapter's own queue wait.
  */
 export const DEFAULT_YIELD_AFTER_MS = 1_320_000;
-/** A compaction can run before Claude Code's continuation (one Router helper compaction took 76 s). */
+/** A compaction can run before Claude Code's continuation (one Router helper compaction took 76 s); a human gets the same. */
 export const DEFAULT_YIELD_GRACE_MS = 300_000;
 /** A quiet command such as a CI wait can run for an hour or more; the turn still has a bound. */
 export const DEFAULT_TOOL_IDLE_TURN_MS = 2 * 60 * 60_000;
