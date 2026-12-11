@@ -6,7 +6,11 @@ import {
 	handoffPointerLine,
 	hasSubstantiveUserTurn,
 } from "./handoff";
-import { compactionContinuationText, type PromptImage } from "./request";
+import {
+	compactionContinuationInMessage,
+	compactionContinuationText,
+	type PromptImage,
+} from "./request";
 import { type AdapterState, sha } from "./state";
 import { type CompactionOrigin, inspectCompactionOrigin } from "./workspace";
 
@@ -168,8 +172,16 @@ export function prepareHandoff(opts: {
 
 	const hasMergedTools =
 		Array.isArray(mergedToolResults) && mergedToolResults.length > 0;
+	const contInNewest =
+		Array.isArray(messages) && idx >= 0 && idx < messages.length
+			? compactionContinuationInMessage(messages[idx])
+			: null;
 
-	if (justResetAfterCompaction || !Array.isArray(messages) || idx <= 0) {
+	if (
+		justResetAfterCompaction ||
+		!Array.isArray(messages) ||
+		(idx <= 0 && !contInNewest)
+	) {
 		return {
 			pointer: null,
 			notice: recoveredFromLostSession
@@ -207,7 +219,13 @@ export function prepareHandoff(opts: {
 			idx > 0 && messages[idx - 1]?.role === "assistant" ? idx - 1 : idx;
 	}
 
-	if (!reason || !(unseenStart < idx || hasMergedTools)) {
+	const includeContInNewest =
+		contInNewest !== null && reason !== null && reason !== "return-gap";
+
+	if (
+		!reason ||
+		!(unseenStart < idx || hasMergedTools || includeContInNewest)
+	) {
 		return {
 			pointer: null,
 			notice: recoveredFromLostSession
@@ -219,6 +237,7 @@ export function prepareHandoff(opts: {
 
 	const unseen = [
 		...(unseenStart < idx ? messages.slice(unseenStart, idx) : []),
+		...(includeContInNewest ? [{ role: "user", content: contInNewest }] : []),
 		...(hasMergedTools ? [{ role: "user", content: mergedToolResults }] : []),
 	];
 	const digest =

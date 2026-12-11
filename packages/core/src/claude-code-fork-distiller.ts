@@ -6,9 +6,11 @@
  * Keeps `system` billing header + Claude Code identity intact, strips `tools`
  * and `tool_choice`, flattens historical tool blocks into concise plain-text
  * receipts so Anthropic/Codex/OpenAI upstreams never 400 on tool blocks
- * without `tools`, strips `clear_thinking_*` edits (plus `thinking` and
- * `output_config.effort` on `fork_recap`), applies a recency + goal-anchored
- * character budget, and preserves `PreCompact` hook instructions verbatim.
+ * without `tools`, strips `clear_thinking_*` edits, `thinking`, and
+ * `output_config.effort` on both `fork_recap` and `fork_compact` (keeping
+ * helper summaries fast and safe across Haiku/Codex upstreams), applies a
+ * recency + goal-anchored character budget, and preserves `PreCompact` hook
+ * instructions verbatim.
  */
 
 export type DistillableForkKind = "fork_recap" | "fork_compact";
@@ -404,16 +406,16 @@ export function distillClaudeCodeForkRequest(
 
 	stripClearThinkingEdits(body);
 
-	if (kind === "fork_recap") {
-		delete body.thinking;
-		if (isPlainObject(body.output_config)) {
-			const nextOutputConfig: JsonObject = { ...body.output_config };
-			delete nextOutputConfig.effort;
-			if (Object.keys(nextOutputConfig).length > 0) {
-				body.output_config = nextOutputConfig;
-			} else {
-				delete body.output_config;
-			}
+	// Both fork_recap and fork_compact run on `sideRequests.helperModel` (e.g. Haiku / fast lane):
+	// strip main-thread thinking/effort so summaries stay fast and never 400 on upstreams without adaptive/xhigh.
+	delete body.thinking;
+	if (isPlainObject(body.output_config)) {
+		const nextOutputConfig: JsonObject = { ...body.output_config };
+		delete nextOutputConfig.effort;
+		if (Object.keys(nextOutputConfig).length > 0) {
+			body.output_config = nextOutputConfig;
+		} else {
+			delete body.output_config;
 		}
 	}
 
@@ -440,7 +442,7 @@ export function distillClaudeCodeForkRequest(
 					toolNames,
 					{
 						isFinalPrompt: i === rawMessages.length - 1,
-						stripAllThinking: kind === "fork_recap",
+						stripAllThinking: true,
 						omitImages: kind === "fork_recap",
 					},
 					counters,
