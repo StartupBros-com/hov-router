@@ -6,7 +6,7 @@ import type { AdapterConfig } from "./config";
 import { HttpError } from "./errors";
 import type { OpenLock } from "./open-lock";
 import type { ToolSeen } from "./permissions";
-import type { PromptImage } from "./request";
+import type { PromptImage, ResumeKind } from "./request";
 import { type AdapterState, sha } from "./state";
 
 // biome-ignore lint/suspicious/noExplicitAny: ACP update frames are loosely typed.
@@ -79,8 +79,41 @@ export interface Task {
 	// Set when the adapter, not Claude Code, cancelled the turn (idle watchdog, ask timeout, denied tool): the
 	// client then gets an error instead of a clean end_turn.
 	cancelFault: string | null;
+	/** Set while the turn runs on with no response attached because the adapter ended one early (see Yield). */
+	yielded: Yield | null;
+	/** Responses ended with max_tokens since the last human message; Claude Code continues MAX_AUTO_RESUMES of them. */
+	yieldsSinceHuman: number;
 	done: Promise<void>;
 	markDone: () => void;
+}
+
+/**
+ * Claude Code 2.1.346 answers stop_reason max_tokens by sending the conversation back with an "Output token limit hit"
+ * reminder, up to 3 times per human message; a 4th shows "API Error: Claude's response exceeded the 128000 output
+ * token maximum". The count survives compaction, and the reminder does not, so the adapter keeps its own count.
+ */
+export const MAX_AUTO_RESUMES = 3;
+
+/**
+ * A response the adapter ended before the turn did, so the Router guard's fixed response cap never cuts it: max_tokens
+ * asks Claude Code to continue at once, end_turn (after MAX_AUTO_RESUMES) waits for the human. The turn keeps running;
+ * the next response that attaches streams from deliveredTo.
+ */
+export interface Yield {
+	/** Index of the first event the ended response did not deliver. */
+	deliveredTo: number;
+	stop: "max_tokens" | "end_turn";
+	at: number;
+	/** After a max_tokens yield: cancels the turn when no continuation attaches in time. */
+	grace: ReturnType<typeof setTimeout> | null;
+}
+
+/** What a response being streamed knows about its own HTTP request. */
+export interface ResponseCtx {
+	/** When the adapter accepted the request: the yield clock starts here. */
+	acceptedAt: number;
+	/** The request's own size in tokens (estimated), reported to Claude Code as input_tokens. */
+	requestTokens: number;
 }
 
 export interface Segment {
@@ -142,6 +175,12 @@ export interface TurnArgs {
 	messages?: any[];
 	/** Resolved Claude Code transcript path for this session, when available on host. */
 	transcriptPath?: string | null;
+	ctx: ResponseCtx;
+	/**
+	 * Set when the newest user message carries no human text but is Claude Code continuing on its own (after a
+	 * max_tokens stop, or after a compaction); parts then hold a substituted "Continue from where we left off.".
+	 */
+	resume: ResumeKind | null;
 }
 
 export interface HostDeps {

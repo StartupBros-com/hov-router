@@ -1,5 +1,11 @@
 import type * as acp from "@agentclientprotocol/sdk";
-import type { HostDeps, Segment, Sess, TurnArgs } from "./host-types";
+import type {
+	HostDeps,
+	ResponseCtx,
+	Segment,
+	Sess,
+	TurnArgs,
+} from "./host-types";
 import { ProcessSupervisor } from "./process-supervisor";
 import { clampEffort, SessionManager } from "./session-manager";
 import { TurnRunner } from "./turn-runner";
@@ -122,8 +128,15 @@ export class AgentHost {
 		return this.turnRunner.runTurn(a);
 	}
 
-	streamSegment(seg: Segment, model: string): Response {
-		return this.turnRunner.streamSegment(seg, model);
+	streamSegment(seg: Segment, model: string, ctx: ResponseCtx): Response {
+		return this.turnRunner.streamSegment(seg, model, ctx);
+	}
+
+	/** Continue a turn whose last response yielded; null when this conversation has none (see TurnRunner). */
+	attachYielded(
+		a: Parameters<TurnRunner["attachYielded"]>[0],
+	): Response | null {
+		return this.turnRunner.attachYielded(a);
 	}
 
 	stopIdle(why: string): Promise<boolean> {

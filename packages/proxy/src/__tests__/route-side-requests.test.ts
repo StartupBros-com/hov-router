@@ -34,6 +34,8 @@ const OTHER_FORMAT = {
 };
 
 const user = (text: string) => [{ role: "user", content: text }];
+const OUTPUT_LIMIT_REMINDER =
+	"<system-reminder>\nOutput token limit hit. Resume directly — no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.\n</system-reminder>";
 const system = (entrypoint: string, extra = "") => [
 	{ type: "text", text: `${BILLING} cc_entrypoint=${entrypoint};${extra}` },
 	{ type: "text", text: "You are Claude Code." },
@@ -70,6 +72,56 @@ const FIXTURES: ReadonlyArray<{
 	{
 		label: "headless main turn",
 		body: { system: system("sdk-cli"), tools: [TOOL], messages: user("go") },
+		expected: "served",
+		expectedKind: "main_turn",
+		adapterLocalFallback: false,
+	},
+	{
+		// Claude Code 2.1.346 after a max_tokens stop (captured 2026-12-11, trimmed): the adapter attaches it to the turn
+		// still running in agy, so the Router must serve it.
+		label: "continuation after max_tokens",
+		body: {
+			system: system("cli"),
+			tools: [TOOL],
+			messages: [
+				...user("say hi"),
+				{
+					role: "system",
+					content: "# Environment\n - Primary working directory: /w",
+				},
+				{ role: "assistant", content: [{ type: "text", text: "PART-1" }] },
+				{
+					role: "user",
+					content: [{ type: "text", text: OUTPUT_LIMIT_REMINDER }],
+				},
+			],
+		},
+		expected: "served",
+		expectedKind: "main_turn",
+		adapterLocalFallback: false,
+	},
+	{
+		label: "continuation after a compaction and max_tokens",
+		body: {
+			system: system("cli"),
+			tools: [TOOL],
+			messages: [
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary: dripping.",
+						},
+						{ type: "text", text: OUTPUT_LIMIT_REMINDER },
+					],
+				},
+				{
+					role: "system",
+					content: [{ type: "text", text: "Today's date is 2026-12-11." }],
+				},
+			],
+		},
 		expected: "served",
 		expectedKind: "main_turn",
 		adapterLocalFallback: false,
@@ -244,9 +296,10 @@ describe("classifyRouteSideRequest", () => {
 			// Only real main turns reach agy: adapter admits them AND does not intercept as title/recap/compact.
 			expect(adapterAdmits).toBe(true);
 			expect(isTitle(body)).toBe(false);
-			const { parts } = newestHuman(body.messages as unknown[]);
+			const { parts, resume } = newestHuman(body.messages as unknown[]);
 			expect(isRecap(parts)).toBe(false);
 			expect(isCompaction(parts)).toBe(false);
+			expect(parts.length > 0 || resume !== null).toBe(true);
 		} else if (routerClass === "helper") {
 			expect(isSubagent(h, body)).toBe(false);
 			// Locally-handled helpers (title, fork_recap, fork_compact) stay admitted by agy-adapter as fallbacks

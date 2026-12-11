@@ -144,26 +144,32 @@ export class BlockStream {
 }
 
 /**
- * Claude Code reads this usage as the size of its context and compacts the conversation past the model's window. agy's
- * result totals sum every model call in a turn, so input here is the context agy holds (its last usage_update), and
- * the totals go to the adapter's log. Without agy's numbers, output is estimated from the streamed text and thinking.
- * The caller closes the content blocks first (BlockStream.close).
+ * Claude Code reads this usage as the size of its own context and compacts its conversation when that nears the
+ * model's window, so input_tokens is the size of the request Claude Code sent (inputTokens, estimated by the caller).
+ * agy holds the real context in its own session and trims it itself: within single sessions its usage_update fell
+ * from 414k-515k tokens 17 times and never passed 515k of 1 048 576 (adapter log, 2026-12-11). Reporting that figure
+ * here made Claude Code compact every 10-35 minutes through a Router helper call while its own history held 33k-65k
+ * tokens, and a compaction then ran before every max_tokens continuation. agy's own numbers go to the adapter log
+ * (prompt-result). Output is agy's figure when it reports one, else estimated from the streamed text and thinking.
+ * A local answer passes null and reports no input. The caller closes the content blocks first (BlockStream.close).
  */
 export function messageEnd(
 	stop: string,
 	outputChars: number,
-	usage?: { outputTokens: number; contextUsed: number | null },
+	inputTokens: number | null,
+	usage?: { outputTokens: number },
 ): Uint8Array[] {
+	const output_tokens = usage
+		? usage.outputTokens
+		: Math.max(1, Math.ceil(outputChars / 4));
 	return [
 		sse("message_delta", {
 			type: "message_delta",
 			delta: { stop_reason: stop, stop_sequence: null },
-			usage: usage
-				? {
-						input_tokens: usage.contextUsed ?? 0,
-						output_tokens: usage.outputTokens,
-					}
-				: { output_tokens: Math.max(1, Math.ceil(outputChars / 4)) },
+			usage:
+				inputTokens === null
+					? { output_tokens }
+					: { input_tokens: inputTokens, output_tokens },
 		}),
 		sse("message_stop", { type: "message_stop" }),
 	];
@@ -194,7 +200,7 @@ export function localTextResponse(
 			const blocks = new BlockStream((b) => ctl.enqueue(b));
 			blocks.prose(text);
 			blocks.close();
-			for (const e of messageEnd("end_turn", 4)) ctl.enqueue(e);
+			for (const e of messageEnd("end_turn", 4, null)) ctl.enqueue(e);
 			ctl.close();
 		},
 	});

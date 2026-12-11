@@ -49,6 +49,16 @@ export interface AdapterConfig {
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
 	acpRequestMs: number;
 	idleTurnMs: number;
+	/** Silence allowed while an ACP tool is in_progress (a long command prints nothing until it ends). */
+	toolIdleTurnMs: number;
+	/**
+	 * Age of a response at which the adapter ends it with stop_reason max_tokens (or end_turn after
+	 * MAX_AUTO_RESUMES) and keeps the turn running for Claude Code's automatic continuation; 0 never yields.
+	 * Keep it under the Router guard's accepted-response cap (1 470 000 ms, of which 30 000 ms is cleanup reserve).
+	 */
+	yieldAfterMs: number;
+	/** After a yield, how long the turn waits for a continuation (Claude Code's own, or a typed `continue`) before it is cancelled. */
+	yieldGraceMs: number;
 	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
 	runningLineMs: number;
 	/** Downstream SSE silence before emitting an Anthropic keepalive ping (reset on every non-ping write). */
@@ -109,6 +119,17 @@ export const DEFAULT_KEEPALIVE_PING_MS = 25_000;
 /** Periodic visible heartbeat while an ACP tool stays in_progress, resetting Claude Code's consecutive-ping counter. */
 export const DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS = 120_000;
 
+/**
+ * The Router guard ends every response 1 440 s after it accepted the request (DEFAULT_ACCEPTED_CAP_MS 1 470 000 less
+ * its 30 s cleanup reserve, hov-router-managed-timing.mjs). Yielding 120 s before that leaves room for the guard to
+ * proxy to adapter lag and the adapter's own queue wait.
+ */
+export const DEFAULT_YIELD_AFTER_MS = 1_320_000;
+/** A compaction can run before Claude Code's continuation (one Router helper compaction took 76 s); a human gets the same. */
+export const DEFAULT_YIELD_GRACE_MS = 300_000;
+/** A quiet command such as a CI wait can run for an hour or more; the turn still has a bound. */
+export const DEFAULT_TOOL_IDLE_TURN_MS = 2 * 60 * 60_000;
+
 const ENV_PREFIX = "HOV_ROUTER_AGY_ADAPTER_";
 
 export function defaultStateDir(
@@ -142,6 +163,7 @@ const VALUE_FLAGS = new Set([
 	"queue-wait-ms",
 	"max-image-bytes",
 	"handoff-max-chars",
+	"yield-after-ms",
 	"policy-file",
 	"deny-tool",
 ]);
@@ -176,6 +198,7 @@ Usage: hov-router agy-adapter [options]
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
   --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
   --handoff-max-chars <n>     Maximum characters in a TMPDIR context handoff digest (default 64000)
+  --yield-after-ms <n>        End a response this old with max_tokens and let Claude Code continue the running turn (default 1320000; 0 never)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
   --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm, manage_swarm)
   --trace                     Record raw ACP traffic in the state dir (contains prompts)
@@ -348,6 +371,14 @@ export function buildConfig(
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
 		// T3 Code cancels and restarts agy after 15 minutes without output (t3code #33583); silent retries alone can last 160 s.
 		idleTurnMs: 15 * 60_000,
+		toolIdleTurnMs: DEFAULT_TOOL_IDLE_TURN_MS,
+		yieldAfterMs: intOpt(
+			"yield-after-ms",
+			get("yield-after-ms"),
+			DEFAULT_YIELD_AFTER_MS,
+			0,
+		),
+		yieldGraceMs: DEFAULT_YIELD_GRACE_MS,
 		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
 		runningLineMs: 10_000,
 		keepalivePingMs: DEFAULT_KEEPALIVE_PING_MS,

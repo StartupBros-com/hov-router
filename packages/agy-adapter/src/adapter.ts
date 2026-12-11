@@ -21,8 +21,11 @@ import { checkGuardPrecondition } from "./guard-check";
 import { buildHandoffDigest } from "./handoff";
 import { HostPool } from "./pool";
 import {
+	compactionContinuationText,
 	entrypoint,
+	estimateRequestTokens,
 	isCompaction,
+	isContinuation,
 	isMainThread,
 	isRecap,
 	isSubagent,
@@ -34,7 +37,7 @@ import {
 	titleFromRequest,
 } from "./request";
 import { localTextResponse } from "./sse";
-import { AdapterState, keyHash } from "./state";
+import { AdapterState, keyHash, sha } from "./state";
 import {
 	findTranscript,
 	isValidSessionId,
@@ -135,7 +138,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		}
 	}
 
-	async function handleMessages(req: Request, body: Body): Promise<Response> {
+	async function handleMessages(
+		req: Request,
+		body: Body,
+		acceptedAt: number,
+	): Promise<Response> {
 		const model = String(body.model ?? "");
 		const stream = body.stream === true;
 		const key = req.headers.get("x-claude-code-session-id") ?? "";
@@ -214,6 +221,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			mergedToolResults,
 			prevAssistant,
 			droppedAttachments,
+			resume,
 		} = newestHuman(body.messages);
 		const freshParts = state.undelivered(keyHash(key), idx, parts);
 		if (isRecap(parts) || isRecap(freshParts)) {
@@ -233,7 +241,16 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			);
 		}
 		const effort = body.output_config?.effort ?? null;
-		const fp = fingerprint(key, idx, human, images);
+		// A continuation carries the same substituted text every time, often at index 0 after a compaction. What tells
+		// two apart, and stays the same when Claude Code retries one, is the compaction summary and the reply it follows.
+		const fp = fingerprint(
+			key,
+			idx,
+			resume
+				? `${human}\u0000resume:${sha(compactionContinuationText(body.messages) ?? "")}:${sha(prevAssistant)}`
+				: human,
+			images,
+		);
 		const imageBytes = images.reduce((sum, img) => sum + img.data.length, 0);
 		state.log("request", {
 			kind: "main",
@@ -242,6 +259,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			fp: fp.slice(0, 12),
 			idx,
 			humanChars: human.length,
+			...(resume ? { resume } : {}),
 			...(images.length ? { images: images.length, imageBytes } : {}),
 			...(droppedAttachments ? { droppedAttachments } : {}),
 			model,
@@ -355,6 +373,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			);
 		}
 
+		const ctx = { acceptedAt, requestTokens: estimateRequestTokens(body) };
 		return withAdmission(key, async () => {
 			const live = pool.peek(workspace);
 			const known = live?.segment(key, fp);
@@ -366,7 +385,22 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					events: known.task.events.length,
 					retry,
 				});
-				return live.streamSegment(known, model);
+				return live.streamSegment(known, model, ctx);
+			}
+			// Claude Code continuing after a yield, or a typed "continue": the turn is still running (or finished
+			// meanwhile); attach to it instead of sending anything to Antigravity.
+			if (live && (resume || isContinuation(parts))) {
+				const attached = live.attachYielded({
+					key,
+					fp,
+					idx,
+					model,
+					human: resume === null,
+					messages: body.messages,
+					transcriptPath,
+					ctx,
+				});
+				if (attached) return attached;
 			}
 			if (state.priorRuns.has(fp))
 				return refusalResponse(
@@ -405,6 +439,8 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					prevAssistant,
 					messages: body.messages,
 					transcriptPath,
+					ctx,
+					resume,
 				});
 				recentErrors.delete(fp);
 				return res;
@@ -454,6 +490,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			}
 			if (req.method !== "POST" || url.pathname !== "/v1/messages")
 				return jsonError(404, "not_found_error", "not found");
+			const acceptedAt = Date.now();
 			let body: Body;
 			try {
 				body = await req.json();
@@ -461,7 +498,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				return jsonError(400, "invalid_request_error", "body is not JSON");
 			}
 			try {
-				return await handleMessages(req, body);
+				return await handleMessages(req, body, acceptedAt);
 			} catch (e) {
 				if (e instanceof HttpError) {
 					state.log("http-error", { status: e.status, message: e.message });
