@@ -23,6 +23,12 @@ export interface TurnHistoryPlanInput {
 	// biome-ignore lint/suspicious/noExplicitAny: Anthropic messages array is untyped JSON.
 	messages?: any[];
 	transcriptPath?: string | null;
+	/**
+	 * Claude Code is continuing a turn that is still running in this Antigravity session (turn-runner attachYielded),
+	 * so the session already holds everything the summary covers: a compaction never resets it, whatever the
+	 * transcript tail says (an older manual boundary, or a summary written by another model).
+	 */
+	continuation?: boolean;
 }
 
 export type TurnHistoryPlan =
@@ -79,7 +85,7 @@ export function planTurnHistory(input: TurnHistoryPlanInput): TurnHistoryPlan {
 			(origin !== "remote" &&
 				(isOwnLocalStub ||
 					(origin === "unknown" && localCompactedAtIndex === priorLastIdx)));
-		if (keepWarm) {
+		if (keepWarm || input.continuation) {
 			return { action: "keep-warm-compaction", contSig, origin };
 		}
 		if (origin === "local-manual") {

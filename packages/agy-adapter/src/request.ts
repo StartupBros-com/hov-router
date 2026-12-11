@@ -170,6 +170,17 @@ export interface PromptImage {
 	mimeType: string;
 }
 
+/**
+ * Claude Code continuing on its own, with no human text: after a max_tokens stop it appends a user message holding only
+ * an "Output token limit hit" reminder (output-limit); when it compacts first, the newest user message holds the
+ * continuation summary instead, with or without that reminder (compaction).
+ */
+export type ResumeKind = "output-limit" | "compaction";
+
+const OUTPUT_LIMIT_REMINDER_RE =
+	/^<system-reminder>\s*Output token limit hit\b/;
+export const CONTINUE_PROMPT = "Continue from where we left off.";
+
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
 	"image/png",
 	"image/jpeg",
@@ -209,6 +220,7 @@ export function newestHuman(messages: Body[]): {
 	mergedToolResults: Body[];
 	prevAssistant: string;
 	droppedAttachments: number;
+	resume: ResumeKind | null;
 } {
 	let idx = -1;
 	for (let i = messages.length - 1; i >= 0; i--) {
@@ -246,15 +258,27 @@ export function newestHuman(messages: Body[]): {
 		throw refusal(
 			"tool_result in the newest user message; this route never issues tool_use",
 		);
-	// Mid-turn auto-compact resumes with only a continuation block and no new user prompt; send a short
-	// continuation nudge rather than refusing with 409 or dumping the entire summary as a prompt.
-	const parts =
-		strippedCompaction &&
+	// Claude Code continuing on its own carries no human text: after a compaction only the continuation block, after a
+	// max_tokens stop only the "Output token limit hit" reminder. The caller attaches it to the turn still running;
+	// when none runs (after a restart, or when agy itself stopped on max_tokens) a short nudge is sent instead of a 409
+	// or the whole summary. Any other reminder-only message stays without parts and is refused.
+	const bare =
 		extractedParts.length === 0 &&
 		images.length === 0 &&
-		mergedToolResults.length === 0
-			? ["Continue from where we left off."]
-			: extractedParts;
+		mergedToolResults.length === 0;
+	const resume: ResumeKind | null = !bare
+		? null
+		: strippedCompaction
+			? "compaction"
+			: blocks.some(
+						(b) =>
+							b.type === "text" &&
+							typeof b.text === "string" &&
+							OUTPUT_LIMIT_REMINDER_RE.test(b.text.trimStart()),
+					)
+				? "output-limit"
+				: null;
+	const parts = resume ? [CONTINUE_PROMPT] : extractedParts;
 	let prevAssistant = "";
 	for (let i = idx - 1; i >= 0; i--) {
 		if (messages[i].role === "assistant") {
@@ -277,6 +301,7 @@ export function newestHuman(messages: Body[]): {
 		mergedToolResults,
 		prevAssistant,
 		droppedAttachments: dropped,
+		resume,
 	};
 }
 
@@ -288,8 +313,18 @@ export const isRecap = (parts: string[]) => parts.some(isClaudeCodeRecapText);
 
 const RECAP_ASK_WORDS = 18;
 const RECAP_REPLY_WORDS = 16;
-const TRIVIAL_CONTINUATION_RE =
-	/^(?:continue|go|go ahead|proceed|yes|y|ok|okay|sure|retry|try again|resume|keep going|do it|\d+)[.!?]*$/i;
+const CONTINUE_WORDS =
+	"continue|go|go ahead|proceed|yes|y|ok|okay|sure|retry|try again|resume|keep going|keep watching|do it";
+const TRIVIAL_CONTINUATION_RE = new RegExp(
+	`^(?:${CONTINUE_WORDS}|\\d+)[.!?]*$`,
+	"i",
+);
+// No digits: a number answers a permission card.
+const CONTINUE_RE = new RegExp(`^(?:${CONTINUE_WORDS})[.!?]*$`, "i");
+
+/** A typed message that only says to go on ("continue", "keep going"): it attaches to a turn that is still running. */
+export const isContinuation = (parts: readonly string[]): boolean =>
+	parts.length === 1 && CONTINUE_RE.test(parts[0].trim());
 const SYNTHETIC_API_ERROR_RE = /^API Error:\s*\d{3}\b/i;
 
 /** The lines outside fenced code blocks: the adapter shows edits and command output in fences. */
@@ -443,6 +478,36 @@ export function recapText(
 }
 
 export const systemText = (body: Body): string => claudeCodeSystemText(body);
+
+// Anthropic's estimate for a ~1.15 megapixel image; base64 length would count an image about 30 times over.
+const IMAGE_TOKENS = 1600;
+
+function contentChars(c: Body): number {
+	if (typeof c === "string") return c.length;
+	if (!Array.isArray(c)) return 0;
+	let n = 0;
+	for (const b of c) {
+		if (b?.type === "text") n += String(b.text ?? "").length;
+		else if (b?.type === "thinking") n += String(b.thinking ?? "").length;
+		else if (b?.type === "tool_use") n += JSON.stringify(b.input ?? {}).length;
+		else if (b?.type === "tool_result") n += contentChars(b.content);
+		else if (b?.type === "image" || b?.type === "document")
+			n += IMAGE_TOKENS * 4;
+	}
+	return n;
+}
+
+/**
+ * The size of the request Claude Code sent, in tokens at 4 characters each: its system prompt, tool definitions and
+ * messages. Reported as input_tokens so Claude Code measures its own history (see messageEnd).
+ */
+export function estimateRequestTokens(body: Body): number {
+	let chars = systemText(body).length;
+	if (Array.isArray(body?.tools)) chars += JSON.stringify(body.tools).length;
+	if (Array.isArray(body?.messages))
+		for (const m of body.messages) chars += contentChars(m?.content);
+	return Math.ceil(chars / 4);
+}
 
 /** The project folder Claude Code reports in its environment block. */
 export function projectDir(body: Body): string | null {

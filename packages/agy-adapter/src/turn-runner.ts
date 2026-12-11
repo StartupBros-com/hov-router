@@ -17,6 +17,7 @@ import {
 	filterUndelivered,
 	planTurnHistory,
 	prepareHandoff,
+	type TurnHistoryPlan,
 } from "./history-sync";
 import {
 	acpCode,
@@ -25,8 +26,10 @@ import {
 	failure,
 	flushReads,
 	type HostDeps,
+	MAX_AUTO_RESUMES,
 	noRetry,
 	push,
+	type ResponseCtx,
 	type Segment,
 	type Sess,
 	SIGN_IN_HINT,
@@ -456,6 +459,10 @@ export class TurnRunner {
 			endEv = failure(SUSPENDED_MESSAGE, 403);
 		}
 		task.state = endState;
+		if (task.yielded?.grace) {
+			clearTimeout(task.yielded.grace);
+			task.yielded.grace = null;
+		}
 		for (const timer of task.running.values()) clearTimeout(timer);
 		task.running.clear();
 		task.inProgress.clear();
@@ -503,6 +510,10 @@ export class TurnRunner {
 		if (terminal(task)) return;
 		task.cancelling = true;
 		if (fault && !task.cancelFault) task.cancelFault = why;
+		if (task.yielded?.grace) {
+			clearTimeout(task.yielded.grace);
+			task.yielded.grace = null;
+		}
 		this.log("cancel", { acpSession: task.sess.acpId, why });
 		if (task.pending)
 			task.pending.resolve({ outcome: { outcome: "cancelled" } });
@@ -516,12 +527,123 @@ export class TurnRunner {
 		}
 	}
 
-	streamSegment(seg: Segment, model: string): Response {
-		return streamSseSegment(seg, model, {
-			cfg: this.deps.cfg,
-			log: (ev, data) => this.log(ev, data),
-			cancelTask: (t, why, fault) => this.cancelTask(t, why, fault),
+	streamSegment(
+		seg: Segment,
+		model: string,
+		ctx: ResponseCtx,
+		opts: { resumed?: boolean } = {},
+	): Response {
+		return streamSseSegment(
+			seg,
+			model,
+			{
+				cfg: this.deps.cfg,
+				log: (ev, data) => this.log(ev, data),
+				cancelTask: (t, why, fault) => this.cancelTask(t, why, fault),
+			},
+			ctx,
+			opts,
+		);
+	}
+
+	/** After an automatic compaction the Antigravity session stays as it is; only the index bookkeeping restarts. */
+	private keepWarm(
+		key: string,
+		sess: Sess | undefined,
+		plan: TurnHistoryPlan & { action: "keep-warm-compaction" },
+		from: number | null,
+		to: number,
+	) {
+		const { state } = this.deps;
+		this.log("history-reset-after-compaction", {
+			sessionKey: key.slice(0, 8),
+			from,
+			to,
+			origin: plan.origin,
 		});
+		if (sess) {
+			sess.localCompactedAtIndex = null;
+			sess.lastUserIndex = -1;
+			sess.compactionSig = plan.contSig;
+		}
+		state.setLastUserIndex(key, -1, plan.contSig);
+		state.forgetDelivered(keyHash(key));
+		state.journal({ kh: keyHash(key), state: "history-reset" });
+	}
+
+	/**
+	 * Attach a request to the turn its conversation left running when a response yielded (sse-streamer): Claude Code's
+	 * own continuation (no human text), or a typed "continue" (human). Nothing is sent to Antigravity; the new response
+	 * streams the events the last one did not deliver, including the end of a turn that finished meanwhile. Returns
+	 * null when there is no yielded turn, or when a typed message follows a manual or remote compaction (the normal
+	 * path then stops the yielded turn and resets).
+	 */
+	attachYielded(a: {
+		key: string;
+		fp: string;
+		idx: number;
+		model: string;
+		human: boolean;
+		// biome-ignore lint/suspicious/noExplicitAny: Anthropic messages array is untyped JSON.
+		messages?: any[];
+		transcriptPath?: string | null;
+		ctx: ResponseCtx;
+	}): Response | null {
+		const { state } = this.deps;
+		const sess = this.sessions.get(a.key);
+		const task = sess?.current;
+		const y = task?.yielded;
+		if (!sess || !task || !y) return null;
+		const plan = planTurnHistory({
+			idx: a.idx,
+			priorLastIdx: sess.lastUserIndex,
+			localCompactedAtIndex: sess.localCompactedAtIndex,
+			priorCompactionSig: sess.compactionSig,
+			priorAcpId: sess.acpId,
+			messages: a.messages,
+			transcriptPath: a.transcriptPath,
+			continuation: !a.human,
+		});
+		if (plan.action !== "normal" && plan.action !== "keep-warm-compaction")
+			return null;
+		if (plan.action === "keep-warm-compaction")
+			this.keepWarm(a.key, sess, plan, sess.lastUserIndex, a.idx);
+		if (y.grace) clearTimeout(y.grace);
+		task.yielded = null;
+		if (a.human) task.yieldsSinceHuman = 0;
+		const seg: Segment = {
+			fp: a.fp,
+			task,
+			start: y.deliveredTo,
+			open: 0,
+			graceTimer: null,
+		};
+		sess.segments.set(a.fp, seg);
+		const nextCompactionSig = plan.contSig ?? sess.compactionSig;
+		sess.lastUserIndex = a.idx;
+		sess.localCompactedAtIndex = null;
+		sess.compactionSig = nextCompactionSig;
+		state.setLastUserIndex(a.key, a.idx, nextCompactionSig);
+		state.journal({
+			fp: a.fp,
+			sessionKey: a.key.slice(0, 8),
+			kh: keyHash(a.key),
+			idx: a.idx,
+			acpSession: sess.acpId,
+			state: "resume",
+			human: a.human,
+		});
+		this.log("turn-resume", {
+			fp: a.fp.slice(0, 12),
+			task: task.id,
+			human: a.human,
+			from: y.deliveredTo,
+			events: task.events.length,
+			taskState: task.state,
+			gapMs: Date.now() - y.at,
+			depth: task.yieldsSinceHuman,
+		});
+		return this.streamSegment(seg, a.model, a.ctx, { resumed: true });
 	}
 
 	async runTurn(a: TurnArgs): Promise<Response> {
@@ -538,6 +660,8 @@ export class TurnRunner {
 			prevAssistant,
 			messages,
 			transcriptPath,
+			ctx,
+			resume,
 		} = a;
 		this.supervisor.lastUsed = Date.now();
 		let sess = this.sessions.get(key);
@@ -584,21 +708,8 @@ export class TurnRunner {
 			);
 		}
 		if (plan.action === "keep-warm-compaction") {
-			this.log("history-reset-after-compaction", {
-				sessionKey: key.slice(0, 8),
-				from: priorLastIdx,
-				to: idx,
-				origin: plan.origin,
-			});
 			justResetAfterCompaction = true;
-			if (sess) {
-				sess.localCompactedAtIndex = null;
-				sess.lastUserIndex = -1;
-				sess.compactionSig = plan.contSig;
-			}
-			state.setLastUserIndex(key, -1, plan.contSig);
-			state.forgetDelivered(keyHash(key));
-			state.journal({ kh: keyHash(key), state: "history-reset" });
+			this.keepWarm(key, sess, plan, priorLastIdx, idx);
 		} else if (
 			plan.action === "reset-manual-compaction" ||
 			plan.action === "reset-remote-compaction"
@@ -654,6 +765,12 @@ export class TurnRunner {
 
 		// A pending permission request: this message either answers it or cancels it.
 		const cur = (sess ?? detachedForRemoteCompaction)?.current;
+		// Claude Code continuing on its own never stops a turn: a yielded turn it continues was attached before this
+		// point, so a turn still running here belongs to another response (a duplicate continuation).
+		if (resume && cur && !terminal(cur))
+			return refusalResponse(
+				"Antigravity is still working on this conversation's turn and no response of it is waiting to be continued; not starting another",
+			);
 		if (sess && cur?.pending) {
 			const p = cur.pending;
 			const t = sendText.trim().toLowerCase();
@@ -708,7 +825,7 @@ export class TurnRunner {
 				p.resolve({
 					outcome: { outcome: "selected", optionId: choice.optionId },
 				});
-				return this.streamSegment(seg, model);
+				return this.streamSegment(seg, model, ctx);
 			}
 			this.log("permission-not-answered", {
 				askId: p.askId,
@@ -821,6 +938,9 @@ export class TurnRunner {
 			killRequested: false,
 			refusedTool: null,
 			cancelFault: null,
+			yielded: null,
+			// Claude Code's own count is unknown when it is the one asking: yield only with end_turn.
+			yieldsSinceHuman: resume ? MAX_AUTO_RESUMES : 0,
 			done,
 			markDone,
 		};
@@ -964,6 +1084,6 @@ export class TurnRunner {
 					),
 				);
 			});
-		return this.streamSegment(seg, model);
+		return this.streamSegment(seg, model, ctx);
 	}
 }

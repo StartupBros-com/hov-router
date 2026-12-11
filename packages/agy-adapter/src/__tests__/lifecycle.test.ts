@@ -258,13 +258,33 @@ describe("cancel", () => {
 	});
 
 	test("an idle turn with no agent output is cancelled by the watchdog", async () => {
-		const { env, id, ws } = setup("idle", { idleTurnMs: 300 });
-		const r = await post(env, id, mainBody(ws, [user("SLOW work")]));
+		const { env, id, ws } = setup("idle", {
+			idleTurnMs: 300,
+			toolIdleTurnMs: 60_000,
+		});
+		const r = await post(env, id, mainBody(ws, [user("SILENT work")]));
 		expect(r.text).toContain("no output from Antigravity");
+		expect(r.text).not.toContain("while a tool ran");
 		// an adapter-initiated cancel is an error to Claude Code, not a finished turn
 		expect(r.error?.type).toBe("api_error");
 		expect(r.error?.message).toContain("cancelled by the adapter");
 		expect(r.events).not.toContain("message_stop");
+	});
+
+	test("a running command gets the tool budget, not the idle one", async () => {
+		// A command prints nothing until it ends; a CI wait inside agy outlasted the 15-minute idle budget twice.
+		const { env, id, ws } = setup("idle-tool", {
+			idleTurnMs: 300,
+			toolIdleTurnMs: 1500,
+		});
+		const t0 = Date.now();
+		const r = await post(env, id, mainBody(ws, [user("SLOW work")]));
+		const took = Date.now() - t0;
+		expect(r.text).toContain(
+			"no output from Antigravity for 2 s while a tool ran",
+		);
+		expect(took).toBeGreaterThanOrEqual(1500);
+		expect(r.error?.message).toContain("cancelled by the adapter");
 	});
 });
 

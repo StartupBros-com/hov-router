@@ -228,11 +228,14 @@ export class ProcessSupervisor {
 	}
 
 	// Idle watchdog: a running turn with no agent frame for idleTurnMs is cancelled, then stopped if it ignores the
-	// cancel. While an ACP tool is in_progress and no visible frame has streamed for activeToolHeartbeatMs, emits a
-	// periodic "Still running" progress line without touching lastActivity (so idleTurnMs still bounds hung agents).
+	// cancel. While an ACP tool is in_progress the budget is toolIdleTurnMs instead: a command prints nothing until it
+	// ends (a CI wait ran past 15 min twice on 2026-12-11 and was cancelled mid-wait). While a tool is in_progress and
+	// no visible frame has streamed for activeToolHeartbeatMs, emits a periodic "Still running" progress line without
+	// touching lastActivity (so the budget still bounds hung agents).
 	// A pending permission request has its own expiry and is skipped here.
 	private startWatchdog() {
-		const { idleTurnMs, cancelWaitMs, activeToolHeartbeatMs } = this.deps.cfg;
+		const { idleTurnMs, toolIdleTurnMs, cancelWaitMs, activeToolHeartbeatMs } =
+			this.deps.cfg;
 		if (this.watchdog) clearInterval(this.watchdog);
 		const tickTarget =
 			activeToolHeartbeatMs > 0
@@ -244,13 +247,18 @@ export class ProcessSupervisor {
 				for (const s of this.cb.getSessions()) {
 					const t = s.current;
 					if (!t || terminal(t) || t.state === "awaiting-permission") continue;
-					if (t.idleCancelAt === null && now - t.lastActivity > idleTurnMs) {
+					const budget = t.inProgress.size > 0 ? toolIdleTurnMs : idleTurnMs;
+					if (t.idleCancelAt === null && now - t.lastActivity > budget) {
 						t.idleCancelAt = now;
+						const what = t.inProgress.size > 0 ? " while a tool ran" : "";
 						push(t, {
 							k: "progress",
-							text: `\n› no output from Antigravity for ${Math.round(idleTurnMs / 1000)} s; cancelling the turn\n`,
+							text: `\n› no output from Antigravity for ${Math.round(budget / 1000)} s${what}; cancelling the turn\n`,
 						});
-						void this.cb.cancelTask(t, `no agent output for ${idleTurnMs} ms`);
+						void this.cb.cancelTask(
+							t,
+							`no agent output for ${budget} ms${what}`,
+						);
 					} else if (
 						t.idleCancelAt !== null &&
 						now - t.idleCancelAt > cancelWaitMs

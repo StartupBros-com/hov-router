@@ -18,6 +18,9 @@ import {
 	DEFAULT_KEEPALIVE_PING_MS,
 	DEFAULT_MAX_IMAGE_BYTES,
 	DEFAULT_POLICY,
+	DEFAULT_TOOL_IDLE_TURN_MS,
+	DEFAULT_YIELD_AFTER_MS,
+	DEFAULT_YIELD_GRACE_MS,
 } from "../../config";
 import { DEFAULT_HANDOFF_MAX_CHARS } from "../../handoff";
 import { claudeProjectSlug } from "../../workspace";
@@ -125,6 +128,9 @@ export function makeEnv(
 		cancelWaitMs: 800,
 		acpRequestMs: 30_000,
 		idleTurnMs: 600_000,
+		toolIdleTurnMs: DEFAULT_TOOL_IDLE_TURN_MS,
+		yieldAfterMs: DEFAULT_YIELD_AFTER_MS,
+		yieldGraceMs: DEFAULT_YIELD_GRACE_MS,
 		quotaHoldMaxMs: 15 * 60_000,
 		maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
 		handoffMaxChars: DEFAULT_HANDOFF_MAX_CHARS,
@@ -221,6 +227,8 @@ export interface Res {
 	error: { type: string; message: string } | null;
 	/** The usage on the final message_delta, as Claude Code reads it. */
 	usage: J | null;
+	/** The stop_reason on the final message_delta. */
+	stop: string | null;
 	/** Response headers (lower-case names). */
 	headers: Record<string, string>;
 	ms: number;
@@ -274,6 +282,7 @@ export async function post(
 	const blocks: Res["blocks"] = [];
 	let error: Res["error"] = null;
 	let usage: J | null = null;
+	let stop: string | null = null;
 	if (status === 200) {
 		for (const block of raw.split("\n\n")) {
 			const ev = /^event: (\S+)/m.exec(block)?.[1];
@@ -289,7 +298,10 @@ export async function post(
 				const b = blocks[d.index];
 				if (b) b.text += d.delta?.text ?? d.delta?.thinking ?? "";
 			}
-			if (ev === "message_delta") usage = d.usage ?? null;
+			if (ev === "message_delta") {
+				usage = d.usage ?? null;
+				stop = d.delta?.stop_reason ?? null;
+			}
 			if (ev === "error") error = d.error;
 		}
 	} else if (raw) {
@@ -307,6 +319,7 @@ export async function post(
 		events,
 		error,
 		usage,
+		stop,
 		headers,
 		ms: Date.now() - t0,
 	};

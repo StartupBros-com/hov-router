@@ -569,6 +569,15 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		};
 		return stop;
 	}
+	const drip = /\bDRIP(\d+)\b/.exec(text);
+	if (drip) {
+		// a long turn that streams one chunk every 100 ms, for the response-age yield
+		const parts = Array.from(
+			{ length: Number(drip[1]) },
+			(_, i) => `drip-${i + 1} `,
+		);
+		return (await say(s, parts, 100)) ? "cancelled" : end(s, ["drip done."]);
+	}
 	if (text.includes("STREAMY")) {
 		const parts = Array.from({ length: 10 }, (_, i) => `chunk-${i + 1} `);
 		return (await say(s, parts, 150)) ? "cancelled" : "end_turn";

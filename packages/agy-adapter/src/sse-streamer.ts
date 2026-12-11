@@ -1,10 +1,13 @@
 import type { AdapterConfig } from "./config";
 import {
+	MAX_AUTO_RESUMES,
+	type ResponseCtx,
 	type Segment,
 	type Task,
 	type TurnUsage,
 	terminal,
 	waitForEvent,
+	type Yield,
 } from "./host-types";
 import { BlockStream, messageEnd, messageStart, msgId, sse } from "./sse";
 
@@ -14,15 +17,31 @@ export interface SseStreamerDeps {
 	cancelTask: (task: Task, why: string, fault?: boolean) => Promise<void>;
 }
 
+/** The line that ends a max_tokens yield: Claude Code continues the response at once. */
+export const YIELD_LINE =
+	"› Antigravity is still working; the reply continues in the next response\n";
+/** The line that ends an end_turn yield, after Claude Code's automatic continuations are spent. */
+export const YIELD_WAIT_LINE =
+	"› Antigravity is still working. Reply `continue` to keep watching, or send any other message to stop it.\n";
+/** Opens a reattached response that has nothing new yet: the Router holds a response until its first text. */
+export const RESUMED_LINE = "› Antigravity is still working\n";
+
 /**
  * Attach (or re-attach after a client retry) an HTTP SSE response to a dispatched turn.
  * Uses silence-gated keepalive pings (reset on every non-ping write) and a disconnect
  * retry grace timer before cancelling the underlying ACP turn.
+ *
+ * A response older than cfg.yieldAfterMs ends early while the turn keeps running (a yield): the Router guard cuts every
+ * response at a fixed age, and a cut looks like Esc. The yield ends with max_tokens, which Claude Code answers by
+ * continuing at once, or with end_turn once MAX_AUTO_RESUMES continuations followed the last human message. The next
+ * request that attaches (turn-runner attachYielded) streams from where this one stopped.
  */
 export function streamSegment(
 	seg: Segment,
 	model: string,
 	deps: SseStreamerDeps,
+	ctx: ResponseCtx,
+	opts: { resumed?: boolean } = {},
 ): Response {
 	const task = seg.task;
 	const id = msgId();
@@ -43,7 +62,12 @@ export function streamSegment(
 			open: seg.open,
 			taskState: task.state,
 		});
-		if (seg.open > 0 || terminal(task) || task.state === "awaiting-permission")
+		if (
+			why === "yield" ||
+			seg.open > 0 ||
+			terminal(task) ||
+			task.state === "awaiting-permission"
+		)
 			return;
 		seg.graceTimer = setTimeout(() => {
 			seg.graceTimer = null;
@@ -68,6 +92,10 @@ export function streamSegment(
 			pinger = null;
 		}
 	};
+	const yieldAt =
+		deps.cfg.yieldAfterMs > 0
+			? ctx.acceptedAt + deps.cfg.yieldAfterMs
+			: Number.POSITIVE_INFINITY;
 
 	const body = new ReadableStream<Uint8Array>({
 		start: async (ctl) => {
@@ -95,13 +123,50 @@ export function streamSegment(
 			write(messageStart(id, model));
 			const blocks = new BlockStream(write);
 			let i = seg.start;
-			const end = (stop: string, usage?: TurnUsage) => {
+			if (opts.resumed && i >= task.events.length && !terminal(task))
+				blocks.line(RESUMED_LINE);
+			const end = (stop: string, usage?: TurnUsage, why = "complete") => {
 				blocks.close();
-				for (const e of messageEnd(stop, blocks.chars, usage)) write(e);
+				for (const e of messageEnd(
+					stop,
+					blocks.chars,
+					ctx.requestTokens,
+					usage,
+				))
+					write(e);
 				closed = true;
 				clearPing();
 				ctl.close();
-				detach("complete");
+				detach(why);
+			};
+			const yieldNow = (now: number) => {
+				const stop =
+					task.yieldsSinceHuman < MAX_AUTO_RESUMES ? "max_tokens" : "end_turn";
+				if (stop === "max_tokens") task.yieldsSinceHuman += 1;
+				blocks.line(stop === "max_tokens" ? YIELD_LINE : YIELD_WAIT_LINE);
+				const y: Yield = { deliveredTo: i, stop, at: now, grace: null };
+				task.yielded = y;
+				deps.log("turn-yield", {
+					fp: seg.fp.slice(0, 12),
+					stop,
+					depth: task.yieldsSinceHuman,
+					ageMs: now - ctx.acceptedAt,
+					events: i,
+				});
+				end(stop, undefined, "yield");
+				if (stop !== "max_tokens") return;
+				// Claude Code continues within seconds, or after a compaction it runs first. A client that never comes
+				// back (Esc between the responses, a closed terminal) must not leave agy working unwatched.
+				const waitMs = deps.cfg.yieldGraceMs;
+				y.grace = setTimeout(() => {
+					y.grace = null;
+					if (task.yielded === y && !terminal(task))
+						void deps.cancelTask(
+							task,
+							`Claude Code did not continue within ${waitMs} ms of a max_tokens yield`,
+							false,
+						);
+				}, waitMs);
 			};
 			try {
 				for (;;) {
@@ -118,8 +183,12 @@ export function streamSegment(
 										? `(Antigravity turn stopped: ${task.refusedTool} is refused on this route)`
 										: "(Antigravity turn cancelled)",
 								);
+							// agy's own max_tokens is continued by Claude Code too, which would be one past its limit.
 							return end(
-								ev.stop === "max_tokens" ? "max_tokens" : "end_turn",
+								ev.stop === "max_tokens" &&
+									task.yieldsSinceHuman < MAX_AUTO_RESUMES
+									? "max_tokens"
+									: "end_turn",
 								ev.usage,
 							);
 						}
@@ -142,7 +211,17 @@ export function streamSegment(
 						}
 					}
 					if (closed) return;
-					await waitForEvent(task, 10_000);
+					const now = Date.now();
+					if (
+						now >= yieldAt &&
+						!terminal(task) &&
+						task.state !== "awaiting-permission"
+					)
+						return yieldNow(now);
+					await waitForEvent(
+						task,
+						Math.max(1, Math.min(10_000, yieldAt - now)),
+					);
 				}
 			} catch (e) {
 				closed = true;
