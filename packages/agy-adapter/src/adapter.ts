@@ -52,6 +52,11 @@ export interface RunningAdapter {
 	port: number;
 	state: AdapterState;
 	pool: HostPool;
+	/**
+	 * Refuse new turns and wait until no turn is running or ms has passed. Answers and continuations for running turns
+	 * are still served. Resolves with the number of turns still running.
+	 */
+	drain(ms: number): Promise<number>;
 	stop(): Promise<void>;
 }
 
@@ -122,6 +127,28 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			return null;
 		}
 		return hit;
+	}
+	// Set by drain(): the time after which a stop no longer waits for running turns.
+	let drainUntil: number | null = null;
+	// Claude Code 2.1.346 resends a 409 by itself (10 times) and waits at least its retry-after when that is 60 s or
+	// less, so a message sent during a drain of up to 10 minutes reaches the restarted adapter without anyone retyping it.
+	function drainRefusal(key: string): Response {
+		const left = Math.max(0, (drainUntil ?? 0) - Date.now());
+		const turns = pool.statusSnapshot().activeTurns;
+		state.log("refused-draining", {
+			sessionKey: key.slice(0, 8),
+			turns,
+			leftMs: left,
+		});
+		return jsonError(
+			409,
+			"api_error",
+			`The Antigravity adapter is restarting. It lets ${turns} running turn(s) finish first, for at most ${Math.ceil(left / 60_000)} more min; Claude Code sends this message again by itself.`,
+			{
+				"x-should-retry": "true",
+				"retry-after": String(Math.min(60, Math.ceil(left / 1000) + 2)),
+			},
+		);
 	}
 	async function withAdmission<T>(
 		key: string,
@@ -407,6 +434,9 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					`this turn was already dispatched to Antigravity (last state ${state.priorRuns.get(fp)}); not re-sending`,
 				);
 
+			// A stop is draining: a new turn waits for the restarted adapter. A permission answer continues a running turn.
+			if (drainUntil !== null && !live?.awaitingAnswer(key))
+				return drainRefusal(key);
 			// A quota hold refuses a new prompt before it waits for a process; the host checks again once it has one.
 			// A reattach (above) or a permission answer continues a turn agy already has, so neither is refused.
 			if (!live?.awaitingAnswer(key)) {
@@ -473,6 +503,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 					ok: !state.banned,
 					version: getVersionSync(),
 					banned: state.banned,
+					draining: drainUntil !== null,
 					activeTurns: snap.activeTurns,
 					liveProcesses: snap.liveProcesses,
 					maxProcesses: cfg.maxProcesses,
@@ -527,6 +558,20 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		port: server.port ?? cfg.port,
 		state,
 		pool,
+		async drain(ms: number) {
+			const started = Date.now();
+			drainUntil = started + ms;
+			const turns = () => pool.statusSnapshot().activeTurns;
+			state.log("drain-start", { activeTurns: turns(), drainMs: ms });
+			while (turns() > 0 && Date.now() < drainUntil)
+				await new Promise((r) => setTimeout(r, 250));
+			const left = turns();
+			state.log("drain-end", {
+				waitedMs: Date.now() - started,
+				activeTurns: left,
+			});
+			return left;
+		},
 		async stop() {
 			clearInterval(sweep);
 			server.stop(true);

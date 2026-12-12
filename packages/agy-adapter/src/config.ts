@@ -59,6 +59,11 @@ export interface AdapterConfig {
 	yieldAfterMs: number;
 	/** After a yield, how long the turn waits for a continuation (Claude Code's own, or a typed `continue`) before it is cancelled. */
 	yieldGraceMs: number;
+	/**
+	 * On the first stop signal, how long running turns get to finish before the adapter stops anyway; new turns are
+	 * refused meanwhile with a retry-after Claude Code honours. 0 does not wait.
+	 */
+	drainMs: number;
 	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
 	runningLineMs: number;
 	/** Downstream SSE silence before emitting an Anthropic keepalive ping (reset on every non-ping write). */
@@ -127,6 +132,12 @@ export const DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS = 120_000;
 export const DEFAULT_YIELD_AFTER_MS = 1_320_000;
 /** A compaction can run before Claude Code's continuation (one Router helper compaction took 76 s); a human gets the same. */
 export const DEFAULT_YIELD_GRACE_MS = 300_000;
+/**
+ * Claude Code 2.1.346 resends a refused request 10 times and waits at least the retry-after between sends when it is
+ * 60 s or less (it does not resend at all after a retry-after of 120 s; measured 2026-12-11), so 10 minutes is the
+ * longest drain a new message rides out by itself.
+ */
+export const DEFAULT_DRAIN_MS = 600_000;
 /** A quiet command such as a CI wait can run for an hour or more; the turn still has a bound. */
 export const DEFAULT_TOOL_IDLE_TURN_MS = 2 * 60 * 60_000;
 
@@ -164,6 +175,7 @@ const VALUE_FLAGS = new Set([
 	"max-image-bytes",
 	"handoff-max-chars",
 	"yield-after-ms",
+	"drain-ms",
 	"policy-file",
 	"deny-tool",
 ]);
@@ -199,6 +211,7 @@ Usage: hov-router agy-adapter [options]
   --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
   --handoff-max-chars <n>     Maximum characters in a TMPDIR context handoff digest (default 64000)
   --yield-after-ms <n>        End a response this old with max_tokens and let Claude Code continue the running turn (default 1320000; 0 never)
+  --drain-ms <n>              On SIGTERM, let running turns finish this long before stopping; a second signal skips the drain (default 600000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
   --deny-tool <name>          Antigravity tool to refuse (repeatable; default schedule, run_workflow, swarm, manage_swarm)
   --trace                     Record raw ACP traffic in the state dir (contains prompts)
@@ -379,6 +392,7 @@ export function buildConfig(
 			0,
 		),
 		yieldGraceMs: DEFAULT_YIELD_GRACE_MS,
+		drainMs: intOpt("drain-ms", get("drain-ms"), DEFAULT_DRAIN_MS, 0),
 		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
 		runningLineMs: 10_000,
 		keepalivePingMs: DEFAULT_KEEPALIVE_PING_MS,

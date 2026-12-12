@@ -1,0 +1,213 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { stopOnSignal } from "../cli";
+import {
+	API_KEY,
+	adapterLog,
+	askId,
+	assistant,
+	type Env,
+	fakeLog,
+	mainBody,
+	makeEnv,
+	makeProject,
+	post,
+	promptsWith,
+	user,
+	waitFor,
+} from "./fixtures/harness";
+
+// A stop drains: running turns finish, new turns are refused with a retry-after Claude Code honours (2.1.346 resends a
+// 409 10 times, waiting at least a retry-after of up to 60 s; measured 2026-12-11), and the turns still running when
+// the drain ends are stopped with the adapter.
+const OUTPUT_LIMIT =
+	"<system-reminder>\nOutput token limit hit. Resume directly — no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.\n</system-reminder>";
+
+const envs: Env[] = [];
+const mk = (...a: Parameters<typeof makeEnv>) => {
+	const e = makeEnv(...a);
+	envs.push(e);
+	return e;
+};
+afterAll(async () => {
+	for (const e of envs) await e.cleanup();
+});
+const SID = (n: string) => `drain-${n}-0000-0000-000000000001`;
+const status = async (env: Env) =>
+	(await (
+		await fetch(`${env.url}/status`, { headers: { "x-api-key": API_KEY } })
+	).json()) as { activeTurns: number; draining: boolean };
+const prompted = (env: Env) =>
+	fakeLog(env).filter((e) => e.ev === "prompt").length;
+
+describe("a stop drains running turns", () => {
+	test("a running turn finishes before the drain ends, and the drain ends when it does", async () => {
+		const env = mk();
+		const sid = SID("finish");
+		const ws = makeProject(env, "finish", sid);
+		const running = post(env, sid, mainBody(ws, [user("DRIP15")]));
+		await waitFor(() => prompted(env) === 1);
+		const t0 = Date.now();
+		const left = await env.adapter?.drain(20_000);
+		const took = Date.now() - t0;
+		const r = await running;
+		expect(left).toBe(0);
+		expect(r.status).toBe(200);
+		expect(r.stop).toBe("end_turn");
+		expect(r.text).toContain("drip done.");
+		expect(took).toBeLessThan(10_000);
+		expect(fakeLog(env).some((e) => e.ev === "cancel")).toBe(false);
+		const log = adapterLog(env);
+		expect(log.find((e) => e.ev === "drain-start")?.activeTurns).toBe(1);
+		expect(log.find((e) => e.ev === "drain-end")?.activeTurns).toBe(0);
+	});
+
+	test("a new turn during the drain is refused with a retry-after under 60 s and never reaches agy", async () => {
+		const env = mk();
+		const a = SID("busy");
+		const wsA = makeProject(env, "busy", a);
+		const b = "drain-newt-0000-0000-000000000001";
+		const wsB = makeProject(env, "newt", b);
+		const running = post(env, a, mainBody(wsA, [user("DRIP15")]));
+		await waitFor(() => prompted(env) === 1);
+		const drained = env.adapter?.drain(20_000);
+		expect((await status(env)).draining).toBe(true);
+		const r = await post(env, b, mainBody(wsB, [user("a new question")]));
+		expect(r.status).toBe(409);
+		expect(r.headers["x-should-retry"]).toBe("true");
+		const after = Number(r.headers["retry-after"]);
+		expect(after).toBeGreaterThan(0);
+		expect(after).toBeLessThanOrEqual(60);
+		expect(r.error?.message).toContain("restarting");
+		expect(r.error?.message).toContain("sends this message again by itself");
+		expect(promptsWith(env, "a new question")).toBe(0);
+		expect(await drained).toBe(0);
+		expect((await running).text).toContain("drip done.");
+		expect(
+			adapterLog(env).filter((e) => e.ev === "refused-draining"),
+		).toHaveLength(1);
+	});
+
+	test("Claude Code's continuation of a yielded turn is served during the drain", async () => {
+		const env = mk({ yieldAfterMs: 400 });
+		const sid = SID("cont");
+		const ws = makeProject(env, "cont", sid);
+		const first = user("DRIP25");
+		const r1 = await post(env, sid, mainBody(ws, [first]));
+		expect(r1.stop).toBe("max_tokens");
+		const drained = env.adapter?.drain(20_000);
+		let history = [first, assistant(r1.text), user(OUTPUT_LIMIT)];
+		let text = r1.text;
+		for (let i = 0; i < 10; i++) {
+			const r = await post(env, sid, mainBody(ws, history));
+			expect(r.status).toBe(200);
+			text += r.text;
+			if (r.text.includes("drip done.")) break;
+			history = [
+				...history,
+				assistant(r.text),
+				user(r.stop === "max_tokens" ? OUTPUT_LIMIT : "continue"),
+			];
+		}
+		expect(text).toContain("drip done.");
+		expect(await drained).toBe(0);
+		expect(prompted(env)).toBe(1);
+		expect(adapterLog(env).some((e) => e.ev === "refused-draining")).toBe(
+			false,
+		);
+	});
+
+	test("an answer to a permission card is served during the drain", async () => {
+		const env = mk();
+		const sid = SID("perm");
+		const ws = makeProject(env, "perm", sid);
+		const first = user("RUN npm test");
+		const r1 = await post(env, sid, mainBody(ws, [first]));
+		expect(askId(r1.text)).not.toBeNull();
+		const drained = env.adapter?.drain(20_000);
+		const r2 = await post(
+			env,
+			sid,
+			mainBody(ws, [first, assistant(r1.text), user("1")]),
+		);
+		expect(r2.status).toBe(200);
+		expect(r2.text).toContain("Ran (simulated, option allow): npm test");
+		expect(await drained).toBe(0);
+	});
+
+	test("a turn still running when the drain ends is left to stop with the adapter", async () => {
+		const env = mk();
+		const sid = SID("hang");
+		const ws = makeProject(env, "hang", sid);
+		// the stop closes the response mid-stream
+		const hung = post(env, sid, mainBody(ws, [user("HANG")])).catch(
+			() => "closed",
+		);
+		await waitFor(() => prompted(env) === 1);
+		const t0 = Date.now();
+		const left = await env.adapter?.drain(1500);
+		const took = Date.now() - t0;
+		expect(left).toBe(1);
+		expect(took).toBeGreaterThanOrEqual(1400);
+		expect(took).toBeLessThan(3000);
+		expect(adapterLog(env).find((e) => e.ev === "drain-end")?.activeTurns).toBe(
+			1,
+		);
+		await env.adapter?.stop();
+		env.adapter = null;
+		expect(await hung).toBe("closed");
+	});
+
+	test("a drain with nothing running ends at once", async () => {
+		const env = mk();
+		const t0 = Date.now();
+		expect(await env.adapter?.drain(20_000)).toBe(0);
+		expect(Date.now() - t0).toBeLessThan(500);
+	});
+});
+
+describe("the stop signal", () => {
+	const fakeRunning = (drain: () => Promise<number>) => {
+		const calls: string[] = [];
+		return {
+			calls,
+			running: {
+				drain: async (ms: number) => {
+					calls.push(`drain ${ms}`);
+					return drain();
+				},
+				stop: async () => {
+					calls.push("stop");
+				},
+			},
+		};
+	};
+	const exitInto = (codes: number[]) =>
+		((c: number) => {
+			codes.push(c);
+			return undefined as never;
+		}) as (c: number) => never;
+
+	test("the first signal drains, then stops and exits 0", async () => {
+		const { calls, running } = fakeRunning(async () => 2);
+		const codes: number[] = [];
+		const lines: string[] = [];
+		await stopOnSignal(running, 600_000, exitInto(codes), (l) =>
+			lines.push(l),
+		)();
+		expect(calls).toEqual(["drain 600000", "stop"]);
+		expect(codes).toEqual([0]);
+		expect(lines.join("\n")).toContain("2 turn(s) still running");
+	});
+
+	test("a second signal during the drain skips it", async () => {
+		const { calls, running } = fakeRunning(() => new Promise(() => {}));
+		const codes: number[] = [];
+		const onSignal = stopOnSignal(running, 600_000, exitInto(codes), () => {});
+		void onSignal();
+		const t0 = Date.now();
+		await onSignal();
+		expect(Date.now() - t0).toBeLessThan(500);
+		expect(calls).toEqual(["drain 600000", "stop"]);
+		expect(codes).toEqual([0]);
+	});
+});
