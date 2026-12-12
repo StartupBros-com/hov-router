@@ -16,6 +16,7 @@ import {
 	CodexAutoRedeemService,
 	CodexPollFollowUp,
 } from "../codex-auto-redeem";
+import { CodexResetCreditObserver } from "../codex-reset-credits";
 import { CodexResetRedemptionService } from "../codex-reset-redemption";
 
 const SECOND = 1000;
@@ -66,7 +67,11 @@ function creditRow(accountId: string, creditId: string): CodexResetCreditRow {
 describe("CodexAutoRedeemService", () => {
 	let dbOps: DatabaseOperations;
 	let clock: number;
-	let dispatches: Array<{ accountId: string; requestId: string }>;
+	let dispatches: Array<{
+		accountId: string;
+		requestId: string;
+		creditId: string | null;
+	}>;
 	let nextDispatch: () => Promise<CodexResetRedeemDispatch>;
 	let hashes: Record<string, string | null>;
 	let minted: number;
@@ -102,6 +107,7 @@ describe("CodexAutoRedeemService", () => {
 			applicableCount: 1,
 			countsPresent: true,
 			observedAt: clock,
+			chatgptAccountHash: hashes[id] ?? null,
 		});
 		await credits.insertCreditIfAbsent(creditRow(id, `${id}-credit`));
 	}
@@ -113,6 +119,7 @@ describe("CodexAutoRedeemService", () => {
 			applicableCount: 1,
 			countsPresent: true,
 			observedAt: clock,
+			chatgptAccountHash: hashes[id] ?? null,
 		});
 	}
 
@@ -139,7 +146,11 @@ describe("CodexAutoRedeemService", () => {
 			hasRedeemer: () => true,
 			readChatGptAccountHash: async (id) => hashes[id] ?? null,
 			dispatch: async (accountId, request) => {
-				dispatches.push({ accountId, requestId: request.redeemRequestId });
+				dispatches.push({
+					accountId,
+					requestId: request.redeemRequestId,
+					creditId: request.creditId,
+				});
 				return nextDispatch();
 			},
 			refreshUsage: async () => true,
@@ -173,7 +184,9 @@ describe("CodexAutoRedeemService", () => {
 			resend: false,
 		});
 		expect(outcome.action === "asked" && outcome.result.status).toBe(200);
-		expect(dispatches).toEqual([{ accountId: A, requestId: "auto-1" }]);
+		expect(dispatches).toEqual([
+			{ accountId: A, requestId: "auto-1", creditId: `${A}-credit` },
+		]);
 		expect(await redemptions().findByRequestId("auto-1")).toMatchObject({
 			accountId: A,
 			origin: "auto",
@@ -181,6 +194,69 @@ describe("CodexAutoRedeemService", () => {
 			code: "reset",
 			capacitySeenAt: null,
 		});
+	});
+
+	it("uses the injected clock for new IDs and never retargets a retry after expiry", async () => {
+		await seedAccount(A);
+		const credits = dbOps.getCodexResetCreditsRepository();
+		for (const [id, expiry] of [
+			["expired", clock - 1],
+			["now", clock],
+			["b", clock + 1],
+			["a", clock + 1],
+			["never", null],
+		] as const) {
+			await credits.insertCreditIfAbsent({
+				...creditRow(A, id),
+				expiresAt: expiry,
+			});
+		}
+		nextDispatch = async () => ({ sent: true, result: { kind: "network" } });
+		await Promise.all([poll(A, full()), poll(A, full())]);
+		expect(dispatches).toEqual([
+			{ accountId: A, requestId: "auto-1", creditId: "a" },
+		]);
+		expect((await redemptions().findByRequestId("auto-1"))?.creditId).toBe("a");
+		clock += 2 * MINUTE;
+		nextDispatch = async () => answered("already_redeemed");
+		expect(await poll(A, full())).toMatchObject({ resend: true });
+		expect(dispatches).toHaveLength(2);
+		expect(dispatches[1]).toEqual(dispatches[0]);
+	});
+
+	it("does not open a manual or automatic request from an incomplete poll", async () => {
+		await seedAccount(A);
+		let reads = 0;
+		const tracker = new CodexResetCreditObserver(
+			dbOps,
+			async () => {
+				reads++;
+				return {
+					ok: true,
+					credits: [],
+					availableCount: 0,
+					chatgptAccountId: null,
+				};
+			},
+			() => clock,
+		);
+		await new CodexPollFollowUp(tracker, service).observeSnapshot({
+			accountId: A,
+			provider: "codex",
+			fetchStartedAt: clock,
+			data: {
+				...full(),
+				reset_credits_present: true,
+				reset_credits_applicable_count: 1,
+			},
+		});
+		expect(await redemption.redeem(A, "manual")).toMatchObject({
+			status: 409,
+			body: { reason: "counts_stale" },
+		});
+		expect(reads).toBe(0);
+		expect(dispatches).toHaveLength(0);
+		expect(await redemptions().listLatestAutomatic()).toEqual([]);
 	});
 
 	it("does nothing while the switch is off", async () => {

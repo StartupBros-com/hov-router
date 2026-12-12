@@ -115,7 +115,7 @@ async function pollOnce(body: unknown): Promise<UsageSnapshotPayload> {
 	const handled = new Promise<UsageSnapshotPayload>((resolve) => {
 		usageCache.startPolling(
 			ACCOUNT,
-			"fake-token",
+			codexToken(CHATGPT_ID),
 			"codex",
 			60_000,
 			undefined,

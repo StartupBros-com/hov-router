@@ -679,8 +679,8 @@ OpenAI grants ChatGPT accounts banked rate-limit resets that can be redeemed lat
 
 - `availableCount` is OpenAI's count of banked resets, not the length of the credit list.
 - `applicableCount` is OpenAI's `applicable_available_count`, passed through as reported, and `appliesNow` is true when it is above zero. Neither gates a redemption, and the dashboard shows neither: the Codex CLI never reads the field, and the router, like it, sends a redemption whenever a fresh count shows a reset held. On 2026-11-10 one account at its weekly limit read `applicableCount` 0, and a redemption still reset its windows.
-- `soonestExpiresAt` is the earliest expiry among available resets, in epoch milliseconds. `doesNotExpire` is true when resets are held and none of them has an expiry.
-- `stale` is true when the counts are more than 10 minutes old, when the latest poll lacked them, or when list reads have failed for more than 12 hours. A stale account keeps its last values; it never reads as zero. A Codex account with no observation yet is stale with null values.
+- `soonestExpiresAt` is the earliest future expiry among listed, available resets, in epoch milliseconds. `doesNotExpire` is true only if a positive balance has at least one eligible listed reset and none of those resets has an expiry. For new redemptions Router picks the earliest future expiry, then non-expiring credits, breaking ties by ID. If no eligible ID is listed, a fresh positive count still permits a request without a credit ID. Retries reuse the original selection.
+- `stale` is true when the count is more than 10 minutes old, when the latest poll lacked a valid `available_count`, or when list reads have failed for more than 12 hours. An incomplete poll keeps the same login's last good count and `observedAt`. Both are null before the first valid count. An explicit zero is a valid reading.
 - `tracked` is false for a custom-endpoint Codex account, which does not report resets. Its values are null and it is never stale.
 
 #### GET /api/reset-advisories
@@ -698,6 +698,7 @@ Fleet summary of banked Codex resets. Requires the same authentication as the ot
 ```json
 {
   "totalAvailable": 5,
+  "hasKnownBalance": true,
   "soonestExpiresAt": 1795996800000,
   "appliesNow": [
     { "accountId": "uuid-here", "accountName": "codex-pro-1", "applicableCount": 2, "stale": false }
@@ -707,7 +708,7 @@ Fleet summary of banked Codex resets. Requires the same authentication as the ot
 }
 ```
 
-`totalAvailable` counts each ChatGPT account once, from its freshest observation, so two router accounts signed in to one ChatGPT account are not double counted. `soonestExpiresAt` is the earliest expiry across tracked accounts. `appliesNow` lists every account whose `applicableCount` is above zero; the dashboard does not show it. `anyStale` is true when any tracked account is stale, so the total may include old values. Neither route returns the ChatGPT account id or anything derived from it.
+`totalAvailable` counts each ChatGPT account once, from its freshest observation, so two router accounts signed in to one ChatGPT account are not double counted. `hasKnownBalance` is false when there is no valid count to sum, so a total of zero is not evidence that none are held. `soonestExpiresAt` is the earliest future expiry from those same observations. `appliesNow` lists every account whose `applicableCount` is above zero; the dashboard does not show it. `anyStale` is true when any tracked account is stale, so the total may include old values. Neither route returns the ChatGPT account id or anything derived from it.
 
 #### POST /api/accounts/:accountId/codex-auto-redeem
 

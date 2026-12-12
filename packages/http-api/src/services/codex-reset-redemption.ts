@@ -18,6 +18,7 @@ import type {
 } from "@hov-router/types";
 import {
 	assessBankedResets,
+	nextAvailableCredit,
 	readResetCreditCounts,
 } from "./codex-reset-credits";
 
@@ -111,22 +112,11 @@ function refuse(
  */
 export function chooseRedeemCreditId(
 	credits: CodexResetCreditRow[],
+	now: number,
 ): string | null {
-	let best: CodexResetCreditRow | null = null;
-	for (const credit of credits) {
-		if (credit.vanishedAt != null || credit.status !== "available") continue;
-		if (best === null || redeemsBefore(credit, best)) best = credit;
-	}
-	return best?.creditId ?? null;
-}
-
-function redeemsBefore(a: CodexResetCreditRow, b: CodexResetCreditRow) {
-	if (a.expiresAt !== b.expiresAt) {
-		if (a.expiresAt == null) return false;
-		if (b.expiresAt == null) return true;
-		return a.expiresAt < b.expiresAt;
-	}
-	return a.creditId < b.creditId;
+	// A fresh positive count is authoritative even without a usable listed ID.
+	// In that case the provider chooses, just as when the list is missing.
+	return nextAvailableCredit(credits, now)?.creditId ?? null;
 }
 
 /** The available count a usage read carries, or null when it carries none. */
@@ -255,8 +245,12 @@ export class CodexResetRedemptionService {
 		const live = await credits.listCredits(accountId, {
 			includeVanished: false,
 		});
-		const now = this.deps.now();
 		if (!state) return refuse(409, "counts_stale");
+		const chatgptAccountHash =
+			await this.deps.readChatGptAccountHash(accountId);
+		if (state.chatgptAccountHash !== chatgptAccountHash)
+			return refuse(409, "counts_stale");
+		const now = this.deps.now();
 		const assessment = assessBankedResets(state, live, now);
 		if (assessment.stale) return refuse(409, "counts_stale");
 		// Like OpenAI's Codex CLI, a held reset is enough to send. OpenAI's
@@ -273,8 +267,8 @@ export class CodexResetRedemptionService {
 		const inserted = await this.redemptions.insertPending({
 			requestId,
 			accountId,
-			creditId: chooseRedeemCreditId(live),
-			chatgptAccountHash: await this.deps.readChatGptAccountHash(accountId),
+			creditId: chooseRedeemCreditId(live, now),
+			chatgptAccountHash,
 			availableBefore: assessment.availableCount,
 			at: now,
 			...(observedAt === undefined ? {} : { automatic: true, observedAt }),
