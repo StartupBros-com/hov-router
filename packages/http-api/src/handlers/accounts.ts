@@ -79,6 +79,7 @@ import {
 	parseExtraUsageHoldState,
 	requiresSessionDurationTracking,
 } from "@hov-router/types";
+import { forgetDemand } from "../services/codex-demand";
 import {
 	bumpPublicRosterGeneration,
 	runExclusiveRosterWrite,
@@ -674,6 +675,7 @@ export function createAccountsListHandler(
 			codex_credit_drain_enabled: 0 | 1;
 			codex_auto_redeem_enabled: 0 | 1;
 			codex_auto_redeem_wait_for_refill: 0 | 1;
+			codex_auto_redeem_on_demand: 0 | 1;
 			public_value_enabled: 0 | 1;
 			public_value_label: string | null;
 			public_value_plan: string | null;
@@ -715,6 +717,7 @@ export function createAccountsListHandler(
 					COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
 					COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
 					codex_auto_redeem_wait_for_refill,
+					codex_auto_redeem_on_demand,
 					COALESCE(public_value_enabled, 0) as public_value_enabled,
 					public_value_label,
 					public_value_plan,
@@ -1110,6 +1113,8 @@ export function createAccountsListHandler(
 						Number(account.codex_auto_redeem_enabled) === 1,
 					codexAutoRedeemWaitForRefill:
 						Number(account.codex_auto_redeem_wait_for_refill) === 1,
+					codexAutoRedeemOnDemand:
+						Number(account.codex_auto_redeem_on_demand) === 1,
 					publicValueEnabled: Number(account.public_value_enabled) === 1,
 					publicValueLabel: account.public_value_label ?? null,
 					publicValuePlan: account.public_value_plan ?? null,
@@ -3413,7 +3418,8 @@ export function createAccountCodexCreditDrainHandler(
 }
 
 /**
- * POST /api/accounts/:id/codex-auto-redeem — body `{ enabled: 0 | 1, waitForRefill?: 0 | 1 }`.
+ * POST /api/accounts/:id/codex-auto-redeem — body
+ * `{ enabled: 0 | 1, waitForRefill?: 0 | 1, onDemand?: 0 | 1 }`.
  *
  * Turning it on lets the router use one banked reset by itself once the
  * account's weekly window is full (#1114). Only Codex subscription accounts
@@ -3431,7 +3437,11 @@ export function createAccountCodexAutoRedeemHandler(dbOps: DatabaseOperations) {
 			);
 		}
 		try {
-			let body: { enabled?: unknown; waitForRefill?: unknown };
+			let body: {
+				enabled?: unknown;
+				waitForRefill?: unknown;
+				onDemand?: unknown;
+			};
 			try {
 				body = await req.json();
 			} catch {
@@ -3451,12 +3461,25 @@ export function createAccountCodexAutoRedeemHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Enabled field is required (0 or 1)"));
 			}
 
-			const wait = body.waitForRefill;
-			if (wait !== undefined && wait !== 0 && !(wait === 1 && enabled === 1)) {
+			for (const field of ["waitForRefill", "onDemand"] as const) {
+				const value = body[field];
+				if (
+					value !== undefined &&
+					value !== 0 &&
+					!(value === 1 && enabled === 1)
+				) {
+					return errorResponse(
+						BadRequest(
+							`${field} must be 0 or 1 and requires automatic use to be on when set to 1`,
+						),
+					);
+				}
+			}
+			const waitForRefill = body.waitForRefill === 1;
+			const onDemand = body.onDemand === 1;
+			if (waitForRefill && onDemand) {
 				return errorResponse(
-					BadRequest(
-						"waitForRefill must be 0 or 1 and requires automatic use to be on when set to 1",
-					),
+					BadRequest("waitForRefill and onDemand are mutually exclusive"),
 				);
 			}
 			const account = await dbOps.getAdapter().getMain<{
@@ -3485,14 +3508,17 @@ export function createAccountCodexAutoRedeemHandler(dbOps: DatabaseOperations) {
 			await dbOps.setCodexAutoRedeemEnabled(
 				accountId,
 				enabled === 1,
-				wait === 1,
+				waitForRefill,
+				onDemand,
 			);
+			forgetDemand(dbOps, accountId);
 
 			return jsonResponse({
 				success: true,
 				message: `Automatic use of banked resets turned ${enabled === 1 ? "on" : "off"} for account '${account.name}'`,
 				codexAutoRedeemEnabled: enabled === 1,
-				codexAutoRedeemWaitForRefill: wait === 1,
+				codexAutoRedeemWaitForRefill: waitForRefill,
+				codexAutoRedeemOnDemand: onDemand,
 			});
 		} catch (error) {
 			log.error("Account codex-auto-redeem toggle error:", error);

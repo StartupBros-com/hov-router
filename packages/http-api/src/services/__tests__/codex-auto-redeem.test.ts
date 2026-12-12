@@ -236,10 +236,48 @@ describe("CodexAutoRedeemService", () => {
 		plan_type: "pro",
 	});
 
+	it("protects a seven-hour lead and a 5h45 rollout across stale, unavailable and missing feeds", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		const notice = bulletin(420);
+		notice.advisories[0].expiresAt = new Date(
+			START + 420 * MINUTE + DAY,
+		).toISOString();
+		restart(() => notice);
+		expect(await poll(A, exhausted())).toMatchObject({
+			reason: "announced_refill",
+		});
+		for (const minutes of [425, 490, 700, 764]) {
+			clock = START + minutes * MINUTE;
+			await refreshCounts(A);
+			if (minutes === 490)
+				restart(() => ({ status: "unavailable", advisories: [] }));
+			if (minutes === 700) restart();
+			if (minutes === 764)
+				restart(() => ({
+					...notice,
+					issuedAt: new Date(clock).toISOString(),
+					validUntil: new Date(clock + MINUTE).toISOString(),
+				}));
+			expect(await poll(A, exhausted())).toMatchObject({
+				reason: "announced_refill",
+			});
+		}
+		clock += MINUTE;
+		await poll(A, room());
+		expect(
+			(await dbOps.getCodexResetCreditsRepository().getState(A))
+				?.refillWaitUntil,
+		).toBeNull();
+		expect(dispatches).toEqual([]);
+	});
+
 	it("bounds a wait across corrections and restarts; only a fresh full poll after the cutoff can spend", async () => {
 		await seedAccount(A);
 		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
-		restart(() => bulletin(20));
+		const first = bulletin(20);
+		first.advisories[0].expiresAt = new Date(START + 25 * MINUTE).toISOString();
+		restart(() => first);
 		expect(await poll(A, exhausted())).toMatchObject({
 			action: "skipped",
 			reason: "announced_refill",
@@ -261,6 +299,131 @@ describe("CodexAutoRedeemService", () => {
 			resend: false,
 		});
 		expect(dispatches).toHaveLength(1);
+	});
+
+	for (const minutes of [61, -5, -345]) {
+		it(`waits on a fresh matching notice ${minutes} minutes from its target`, async () => {
+			await seedAccount(A);
+			await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+			restart(() => bulletin(minutes));
+			expect(await poll(A, exhausted())).toMatchObject({
+				reason: "announced_refill",
+			});
+			expect(dispatches).toHaveLength(0);
+		});
+	}
+
+	it("never treats a full poll alone as demand, even without a bulletin", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, false, true);
+		restart();
+		expect(await poll(A, exhausted())).toMatchObject({ reason: "no_demand" });
+		expect(minted).toBe(0);
+		expect(dispatches).toHaveLength(0);
+	});
+
+	const blocked = (accountId: string) => ({
+		accountId,
+		resetAtMs: START + 3 * DAY,
+	});
+
+	it("spends once for an unmet route on the next eligible poll, not in the request or from another login", async () => {
+		for (const id of [A, B]) {
+			await seedAccount(id);
+			await dbOps.setCodexAutoRedeemEnabled(id, true, false, true);
+		}
+		restart(() => bulletin(20));
+		await poll(A, exhausted());
+		await poll(B, exhausted());
+		clock += 100;
+		service.noteUnmetDemand([blocked(A)]);
+		clock += 100;
+		await poll(B, exhausted());
+		await poll(A, exhausted(), clock - 101);
+		expect(dispatches).toEqual([]);
+		await poll(A, exhausted());
+		expect(dispatches.map((d) => d.accountId)).toEqual([A]);
+	});
+
+	it("never consumes a demand claim on a full alternative with no credit or no opt-in", async () => {
+		await seedAccount(A);
+		await seedAccount(B);
+		for (const id of [A, B]) {
+			await dbOps.setCodexAutoRedeemEnabled(id, true, false, true);
+			await poll(id, exhausted());
+		}
+		clock += 100;
+		service.noteUnmetDemand([blocked(A), blocked(B)]);
+		clock += 100;
+		await refreshCounts(B, 0);
+		await poll(B, exhausted());
+		await poll(A, exhausted());
+		expect(dispatches.map((d) => d.accountId)).toEqual([A]);
+	});
+
+	it("coalesces concurrent quota failures and claims at most one reset for the whole eligible set", async () => {
+		for (const id of [A, B]) {
+			await seedAccount(id);
+			await dbOps.setCodexAutoRedeemEnabled(id, true, false, true);
+			await poll(id, exhausted());
+		}
+		clock += 100;
+		service.noteUnmetDemand([blocked(A), blocked(B)]);
+		service.noteUnmetDemand([blocked(B), blocked(A)]);
+		clock += 100;
+		await Promise.all([poll(A, exhausted()), poll(B, exhausted())]);
+		expect(dispatches).toHaveLength(1);
+	});
+
+	for (const cause of [
+		"expired",
+		"restart",
+		"different login",
+		"room on alternative",
+		"different weekly window",
+		"no prior opt-in",
+	]) {
+		it(`drops a demand signal: ${cause}`, async () => {
+			await seedAccount(A);
+			await seedAccount(B, { armed: false });
+			if (cause !== "no prior opt-in") {
+				await dbOps.setCodexAutoRedeemEnabled(A, true, false, true);
+				await poll(A, exhausted());
+			}
+			clock += 100;
+			service.noteUnmetDemand([blocked(A), blocked(B)]);
+			clock += 100;
+			if (cause === "expired") clock += 4 * MINUTE;
+			if (cause === "no prior opt-in")
+				await dbOps.setCodexAutoRedeemEnabled(A, true, false, true);
+			if (cause === "restart") restart();
+			if (cause === "room on alternative") await poll(B, room());
+			if (cause === "different login") hashes[A] = "changed";
+			await refreshCounts(A);
+			await poll(
+				A,
+				cause === "different weekly window"
+					? usage(100, START + 4 * DAY)
+					: exhausted(),
+			);
+			expect(dispatches).toEqual([]);
+		});
+	}
+
+	it("does not turn an immediate poll into an on-demand spend after a policy change", async () => {
+		await seedAccount(A);
+		service = new CodexAutoRedeemService({
+			dbOps,
+			redemption,
+			readChatGptAccountHash: async () => {
+				await dbOps.setCodexAutoRedeemEnabled(A, true, false, true);
+				return "hash-a";
+			},
+			newRequestId: () => `auto-${++minted}`,
+			now: () => clock,
+		});
+		await poll(A, exhausted());
+		expect(dispatches).toHaveLength(0);
 	});
 
 	it("keeps immediate use as the default even with a matching bulletin", async () => {
@@ -288,7 +451,7 @@ describe("CodexAutoRedeemService", () => {
 		restart(() => bulletin(35));
 		await poll(A, exhausted());
 		expect((await credits.getState(A))?.refillWaitUntil).toBe(
-			START + 40 * MINUTE,
+			START + 120 * MINUTE,
 		);
 		expect(dispatches).toHaveLength(0);
 	});
@@ -380,8 +543,7 @@ describe("CodexAutoRedeemService", () => {
 		["expired source", { validUntil: new Date(START).toISOString() }],
 		["future source", { issuedAt: new Date(START + 500).toISOString() }],
 		["withdrawn", { advisories: [] }],
-		["too early", bulletin(61)],
-		["elapsed grace", bulletin(-5)],
+		["outside the observation window", bulletin(-1440)],
 		[
 			"expired item",
 			{
@@ -425,6 +587,29 @@ describe("CodexAutoRedeemService", () => {
 			expect(dispatches).toHaveLength(1);
 		});
 	}
+
+	it("shortens a long rollout for expiry and requires a fresh poll at the shortened deadline", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		const credits = dbOps.getCodexResetCreditsRepository();
+		await credits.insertCreditIfAbsent({
+			...creditRow(A, "first"),
+			expiresAt: START + 360 * MINUTE,
+		});
+		const notice = bulletin(20);
+		notice.advisories[0].expiresAt = new Date(START + DAY).toISOString();
+		restart(() => notice);
+		await poll(A, exhausted());
+		expect((await credits.getState(A))?.refillWaitUntil).toBe(
+			START + 353 * MINUTE,
+		);
+		clock += 353 * MINUTE;
+		await refreshCounts(A);
+		await poll(A, exhausted(), clock - 1);
+		expect(dispatches).toEqual([]);
+		await poll(A, exhausted());
+		expect(dispatches.map((d) => d.creditId)).toEqual(["first"]);
+	});
 
 	it("does not wait if the first credit can expire before the next check", async () => {
 		await seedAccount(A);

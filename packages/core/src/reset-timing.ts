@@ -4,10 +4,18 @@ import type {
 	ResetAdvisory,
 } from "@hov-router/types";
 
-export const RESET_LOOKAHEAD = 60 * 60_000;
-export const RESET_RECHECK = 5 * 60_000;
-/** Leave time for a regular usage poll after the grace period. */
+export const MIN_WEEKLY_RESET_LEAD = 60 * 60_000;
+/** Same horizon as local rollover evidence. This limits waiting, not propagation. */
+export const ROLLOUT_WINDOW_MS = 24 * 60 * 60_000;
 export const AUTOMATIC_POLL_BUFFER = 2 * 60_000;
+export const CREDIT_EXPIRY_MARGIN = 5 * 60_000;
+
+export function rolloutEnd(item: ResetAdvisory) {
+	return Math.min(
+		Date.parse(item.expiresAt),
+		Date.parse(item.expectedAt) + ROLLOUT_WINDOW_MS,
+	);
+}
 
 export function matchesResetPlan(item: ResetAdvisory, data: unknown) {
 	if (!item.plans) return true;
@@ -33,8 +41,8 @@ export function refillTarget(
 	if (
 		bulletin.status !== "current" ||
 		!(Date.parse(bulletin.validUntil) > now) ||
-		!(Date.parse(item.expiresAt) > now) ||
-		!(expected + RESET_RECHECK > now) ||
+		!(Date.parse(bulletin.issuedAt) <= now) ||
+		!(rolloutEnd(item) > now) ||
 		!matchesResetPlan(item, data) ||
 		bulletin.observations?.some(
 			(row) =>
@@ -56,7 +64,7 @@ export function refillTarget(
 		if (
 			automatic &&
 			key === "seven_day" &&
-			(!full || refill - now < RESET_LOOKAHEAD || refill <= expected)
+			(!full || refill - now < MIN_WEEKLY_RESET_LEAD || refill <= expected)
 		)
 			return null;
 		if (!full) continue;

@@ -84,6 +84,12 @@ import {
 	codexClientCatalogResponse,
 	reportCatalogRoleRouteFailClosed,
 } from "./codex-model-catalog";
+import {
+	discardCodexResetDemand,
+	markCodexResetDemandTerminal,
+	publishCodexResetDemand,
+	startCodexResetDemand,
+} from "./codex-reset-demand";
 import { prepareCompactFork } from "./compact-fork";
 import { readForcedAccountHeader } from "./force-account-header";
 import {
@@ -799,6 +805,7 @@ async function handleProxyImpl(
 				coordinatedResponse,
 			);
 		}
+		publishCodexResetDemand(ctx.dbOps, response, req.signal);
 		return telemetry.tracker
 			? trackDegradedResponseTerminal(response, telemetry.tracker)
 			: response;
@@ -2248,6 +2255,28 @@ async function handleProxyCoreImpl(
 		warnOnLookbackRisk(parsedBody, requestMeta.clientSessionId);
 	}
 
+	// Track only actual inference requests. Selection (including combo fallbacks)
+	// can accumulate evidence, but only an opted-in preflight terminal marks it.
+	if (
+		!syntheticProbe &&
+		req.method === "POST" &&
+		url.pathname === "/v1/messages" &&
+		!requestMeta.serverToolRequirements &&
+		!requestMeta.nativeAnthropicToolRequirement &&
+		requestMeta.routeLineage?.kind !== "helper" &&
+		requestMeta.routeLineage?.kind !== "descendant"
+	) {
+		startCodexResetDemand(ctx.dbOps, requestMeta, () => ({
+			fiveHourEnabled: ctx.config.getUsageThrottlingFiveHourEnabled(),
+			weeklyEnabled: ctx.config.getUsageThrottlingWeeklyEnabled(),
+		}));
+	}
+	const markResetDemand = (response: Response): Response => {
+		if (!routingSignal.aborted)
+			markCodexResetDemandTerminal(requestMeta, response);
+		return response;
+	};
+
 	// 6. Select after pacing.
 	try {
 		selectedAccounts = await selectAccountsWithDeadline();
@@ -2284,9 +2313,12 @@ async function handleProxyCoreImpl(
 					failClosedReason: error.reason,
 				})}`,
 			);
+			const response = createRecordedForceRouteResponse(error);
 			return finishPacing(
 				pacingObservation?.slot ?? null,
-				createRecordedForceRouteResponse(error),
+				error.reason === "account_capacity_exhausted"
+					? markResetDemand(response)
+					: response,
 			);
 		}
 		if (serverToolRequirements) {
@@ -2861,7 +2893,9 @@ async function handleProxyCoreImpl(
 		if (requestMeta.comboName && isComboFallbackDisabled(ctx, requestMeta)) {
 			return finishPacing(
 				pacingSlot,
-				await returnComboSessionFallbackDisabled(requestMeta.comboName, 0),
+				markResetDemand(
+					await returnComboSessionFallbackDisabled(requestMeta.comboName, 0),
+				),
 			);
 		}
 
@@ -2982,6 +3016,7 @@ async function handleProxyCoreImpl(
 				requestMeta.nativeAnthropicToolRequirement != null,
 			);
 		} catch (error) {
+			discardCodexResetDemand(requestMeta);
 			log.error("Failed to load terminal account state", error);
 		}
 		const routingSelectionDiagnostics = getRoutingSelectionDiagnostics(
@@ -3029,7 +3064,7 @@ async function handleProxyCoreImpl(
 		});
 
 		// (Session badge already cleared at the top of this block.)
-		return finishPacing(pacingSlot, terminal.response);
+		return finishPacing(pacingSlot, markResetDemand(terminal.response));
 	}
 
 	// A helper-shaped request withdrew its reservation at classification, so the

@@ -159,6 +159,7 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 		observedAt?: number;
 		/** Recheck the poll's authorization and any intervening room reading at insert. */
 		expectedWaitForRefill?: boolean;
+		expectedOnDemand?: boolean;
 	}): Promise<InsertPendingResult> {
 		const observedAt = input.observedAt;
 		const waitMode =
@@ -195,6 +196,8 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 						SELECT 1 FROM accounts a JOIN codex_reset_credit_state c ON c.account_id = a.id
 						WHERE a.id = ? AND a.codex_auto_redeem_enabled = 1 AND COALESCE(a.paused, 0) = 0
 						  AND a.codex_auto_redeem_wait_for_refill = ? AND c.chatgpt_account_hash IS ?
+						  AND a.codex_auto_redeem_on_demand = ?
+						  AND (a.codex_auto_redeem_on_demand = 0 OR c.refill_wait_poll_at IS NULL OR c.refill_wait_poll_at < ?)
 						  AND (a.codex_auto_redeem_wait_for_refill = 0 OR (
 							(c.refill_wait_poll_at IS NULL OR c.refill_wait_poll_at < ? OR c.refill_wait_until = ?)
 							AND (c.refill_wait_until IS NULL OR c.refill_wait_until <= ?)
@@ -212,6 +215,8 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 						input.accountId,
 						waitMode,
 						input.chatgptAccountHash,
+						Number(!!input.expectedOnDemand),
+						observedAt,
 						observedAt,
 						observedAt,
 						observedAt,

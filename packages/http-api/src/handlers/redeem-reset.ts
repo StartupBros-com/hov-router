@@ -14,6 +14,7 @@ import {
 	redeemCodexResetCreditForAccount,
 	refreshCodexUsageForAccount,
 } from "@hov-router/proxy";
+import { observeCodexResetDemand } from "@hov-router/proxy/codex-reset-demand";
 import type {
 	RedeemResetErrorBody,
 	RedeemResetErrorReason,
@@ -115,17 +116,18 @@ export function createCodexPollFollowUp(
 	getResetAdvisories?: () => ResetAdvisoriesResponse,
 ): CodexPollFollowUp {
 	const deps = defaultRedemptionDeps(dbOps);
-	return new CodexPollFollowUp(
-		credits,
-		new CodexAutoRedeemService({
-			getResetAdvisories,
-			dbOps,
-			redemption: new CodexResetRedemptionService(deps),
-			readChatGptAccountHash: deps.readChatGptAccountHash,
-			newRequestId: () => crypto.randomUUID(),
-			now: () => Date.now(),
-		}),
+	const automatic = new CodexAutoRedeemService({
+		getResetAdvisories,
+		dbOps,
+		redemption: new CodexResetRedemptionService(deps),
+		readChatGptAccountHash: deps.readChatGptAccountHash,
+		newRequestId: () => crypto.randomUUID(),
+		now: () => Date.now(),
+	});
+	observeCodexResetDemand(dbOps, (candidates) =>
+		automatic.noteUnmetDemand(candidates),
 	);
+	return new CodexPollFollowUp(credits, automatic);
 }
 
 /**

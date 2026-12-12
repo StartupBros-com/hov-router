@@ -644,7 +644,8 @@ export function ensureSchema(db: Database): void {
 			overage_billed_at INTEGER,
 			overage_billed_family TEXT,
 			codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
-			codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0
+			codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
+			codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0
 		)
 	`);
 
@@ -2703,6 +2704,12 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			);
 		}
 
+		if (!initialAccountsColumnNames.includes("codex_auto_redeem_on_demand")) {
+			db.run(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0",
+			);
+		}
+
 		// Add codex_auto_redeem_enabled column: per-account opt-in to have the
 		// router use one banked reset by itself once the account's weekly
 		// window is full (issue #1114). Default 0 = only a person spends one.
@@ -2875,7 +2882,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					overage_billed_at INTEGER,
 					overage_billed_family TEXT,
 					codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
-					codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0
+					codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
+					codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0
 				)
 			`).run();
 
@@ -2896,7 +2904,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					public_value_enabled, public_value_label, public_value_id,
 					public_value_plan,
 					extra_usage_holds, overage_billed_at, overage_billed_family,
-					codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill
+					codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
+					codex_auto_redeem_on_demand
 				FROM accounts
 			`).run();
 
@@ -3225,7 +3234,6 @@ export function runMigrations(db: Database, dbPath?: string): void {
 		// their ADD COLUMN guards read the pre-migration column names, so a
 		// column dropped here stays missing until the next boot.
 		if (finalAccountsColumnNames.includes("account_tier")) {
-			// SQLite doesn't support DROP COLUMN directly, so we need to recreate the table
 			db.prepare(`
 			CREATE TABLE accounts_new AS
 			SELECT id, name, provider, api_key, refresh_token, access_token, expires_at,
@@ -3238,9 +3246,19 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			       public_value_enabled, public_value_label, public_value_id,
 			       public_value_plan,
 			       extra_usage_holds, overage_billed_at, overage_billed_family,
-			       codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill
+			       codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
+			       codex_auto_redeem_on_demand AS saved_on_demand
 			FROM accounts
 		`).run();
+
+			// CREATE TABLE AS SELECT copies values but not defaults or NOT NULL.
+			db.run(
+				"ALTER TABLE accounts_new ADD COLUMN codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0",
+			);
+			db.run(
+				"UPDATE accounts_new SET codex_auto_redeem_on_demand = 1 WHERE saved_on_demand = 1",
+			);
+			db.run("ALTER TABLE accounts_new DROP COLUMN saved_on_demand");
 
 			db.prepare(`DROP TABLE accounts`).run();
 			db.prepare(`ALTER TABLE accounts_new RENAME TO accounts`).run();

@@ -718,7 +718,7 @@ Turn automatic use of banked resets on or off for a Codex subscription account. 
 ```json
 { "enabled": 1 }
 ```
-`enabled` must be `0` or `1`. Send `{"enabled": 1, "waitForRefill": 1}` to [wait for announced refills](reset-advisories.md#wait-before-automatic-use). Omitting `waitForRefill` or sending `0` selects immediate use. `waitForRefill: 1` requires `enabled: 1`. Disabling clears the choice. Invalid choices return `400` without changing either setting.
+`enabled` must be `0` or `1`. Send `{"enabled": 1, "waitForRefill": 1}` to [wait for announced refills](reset-advisories.md#wait-before-automatic-use). Send `{"enabled": 1, "onDemand": 1}` to require an actual quota-blocked request. The two optional flags must be numeric `0` or `1`; at most one can be `1`, and only when enabled. Both absent or zero selects immediate use. Disabling clears the choice. Invalid choices return `400` without changing settings.
 
 **Response:**
 ```json
@@ -726,13 +726,14 @@ Turn automatic use of banked resets on or off for a Codex subscription account. 
   "success": true,
   "message": "Automatic use of banked resets turned on for account 'name'",
   "codexAutoRedeemEnabled": true,
-  "codexAutoRedeemWaitForRefill": false
+  "codexAutoRedeemWaitForRefill": false,
+  "codexAutoRedeemOnDemand": false
 }
 ```
 
-`GET /api/accounts` returns `codexAutoRedeemEnabled`, `codexAutoRedeemWaitForRefill` (booleans) and `bankedResets.lastAutomaticUse` (see [Banked resets](#banked-resets-codex)). During a wait, `bankedResets.automaticWaitUntil` is the last poll's deadline in epoch milliseconds. It is not a scheduled request. Older servers do not expose the wait preference and may ignore new fields; check support before enabling.
+`GET /api/accounts` returns `codexAutoRedeemEnabled`, `codexAutoRedeemWaitForRefill`, `codexAutoRedeemOnDemand` (booleans) and `bankedResets.lastAutomaticUse` (see [Banked resets](#banked-resets-codex)). During a wait, `bankedResets.automaticWaitUntil` is the last poll's deadline in epoch milliseconds. It is not a scheduled request. Check that the desired preference is present in the response before enabling. Older servers may ignore an unsupported field and enable immediate use instead.
 
-**When it uses a reset.** After each Codex usage poll (about every 90 seconds) the router checks the account. While the switch is on and the weekly window (`seven_day`) reads 100% or more, it sends one redemption through the same path as [`redeem-reset`](#post-apiaccountsaccountidredeem-reset). A full 5-hour window alone never triggers it. The "Use purchased credits" (credit drain) switch does not block it.
+**When it uses a reset.** After each Codex usage poll (about every 90 seconds) the router checks the account. When the selected policy allows it and the weekly window (`seven_day`) reads 100% or more, it sends one redemption through the same path as [`redeem-reset`](#post-apiaccountsaccountidredeem-reset). A full 5-hour window alone never triggers it. Active purchased-credit drain bypasses waiting in the announcement policy. It does not establish unmet quota demand.
 
 **When it does not.** Nothing is sent when:
 

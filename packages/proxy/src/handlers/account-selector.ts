@@ -26,10 +26,12 @@ import {
 	deriveComboRouteClass,
 	getProvider,
 	getProviderPathCapability,
+	isCodexSubscriptionEndpoint,
 	isNativeWebSearchPassthroughEligible,
 	materializeProviderServerToolCapabilityDecision,
 	materializeProviderServerToolCapabilityTuple,
 	resolveAccountLogicalModelCapability,
+	resolveCodexEndpoint,
 	resolveCodexRequestModel,
 	resolveProviderForAccount,
 	usageCache,
@@ -58,12 +60,20 @@ import type {
 	AnthropicDegradedRouteInspection,
 	AnthropicReplayRisk,
 } from "../anthropic-degraded-mode";
-import { accountServesPhysicalModel } from "../codex-implicit-route";
+import {
+	accountServesPhysicalModel,
+	hasKnownCodexPhysicalModel,
+} from "../codex-implicit-route";
 import {
 	getCodexCatalogLineTarget,
 	getCodexCatalogRoleTarget,
 	getKnownCodexModels,
 } from "../codex-model-catalog";
+import {
+	discardCodexResetDemand,
+	isTrackingCodexResetDemand,
+	noteCodexResetExclusion,
+} from "../codex-reset-demand";
 import { readForcedAccountHeader } from "../force-account-header";
 import { evaluateServerToolReplayEligibility } from "../server-tool-replay-eligibility";
 import {
@@ -1813,6 +1823,7 @@ function resolveCapacityDeferredRoutes(
 }
 
 function candidateExclusion(
+	meta: RequestMeta,
 	account: Account,
 	model: string,
 	evaluation: CandidateCapacityEvaluation,
@@ -1820,7 +1831,7 @@ function candidateExclusion(
 	comboSlotId: string | null = null,
 	comboSlotOrdinal: number | null = null,
 ): RoutingCapacityCandidateExclusion {
-	return {
+	const exclusion: RoutingCapacityCandidateExclusion = {
 		accountId: account.id,
 		accountName: account.name,
 		model,
@@ -1831,6 +1842,44 @@ function candidateExclusion(
 		blockedUntil: evaluation.blockedUntil,
 		exclusions: evaluation.blockers,
 	};
+	if (account.provider === "codex" && isTrackingCodexResetDemand(meta)) {
+		try {
+			const now = Date.now();
+			if (
+				isAccountAvailable(account, now) &&
+				!account.requires_reauth &&
+				(account.access_token || account.refresh_token) &&
+				isCodexSubscriptionEndpoint(
+					resolveCodexEndpoint(account.custom_endpoint, account.name),
+				)
+			) {
+				const catalogTarget = meta.routeCatalogRoleTargetByAccountId?.get(
+					account.id,
+				);
+				const physicalModels = catalogTarget
+					? [catalogTarget]
+					: getConcreteCodexModelList(account, model);
+				const beta = canonicalizeBetaSignature(
+					meta.headers?.get("anthropic-beta"),
+				);
+				if (
+					physicalModels.some((physical) =>
+						hasKnownCodexPhysicalModel(account, physical),
+					)
+				) {
+					const independentBlocker = [model, ...physicalModels].some((id) =>
+						getReactiveModelCapacityBlocker(account.id, id, beta, now),
+					);
+					if (!independentBlocker)
+						noteCodexResetExclusion(meta, exclusion, now);
+				}
+			}
+		} catch {
+			// Optional demand observation must not alter account selection.
+			discardCodexResetDemand(meta);
+		}
+	}
+	return exclusion;
 }
 
 /** Throttle state for the pool-floor alarm, keyed by lane and severity. */
@@ -1941,7 +1990,13 @@ function prepareNormalRoutingMetadata(
 				if (evaluation.blockers.length > 0) {
 					preliminaryExcludedIds.add(account.id);
 					preliminaryExclusions.push(
-						candidateExclusion(account, effectiveModel, evaluation, "normal"),
+						candidateExclusion(
+							meta,
+							account,
+							effectiveModel,
+							evaluation,
+							"normal",
+						),
 					);
 				}
 			}
@@ -1994,7 +2049,7 @@ function prepareNormalRoutingMetadata(
 		if (evaluation.blockers.length > 0) {
 			excludedIds.add(account.id);
 			exclusions.push(
-				candidateExclusion(account, effectiveModel, evaluation, "normal"),
+				candidateExclusion(meta, account, effectiveModel, evaluation, "normal"),
 			);
 			const accountWide = evaluation.blockers.some(
 				(blocker) => blocker.scope === "account",
@@ -2012,6 +2067,7 @@ function prepareNormalRoutingMetadata(
 			for (const blocked of fallback.blocked) {
 				exclusions.push(
 					candidateExclusion(
+						meta,
 						account,
 						blocked.model,
 						blocked.evaluation,
@@ -2107,7 +2163,13 @@ function finalizeNormalServerToolRoutingMetadata(
 			if (evaluation.blockers.length > 0) {
 				excludedIds.add(account.id);
 				exclusions.push(
-					candidateExclusion(account, effectiveModel, evaluation, "normal"),
+					candidateExclusion(
+						meta,
+						account,
+						effectiveModel,
+						evaluation,
+						"normal",
+					),
 				);
 				const accountWide = evaluation.blockers.some(
 					(blocker) => blocker.scope === "account",
@@ -2124,6 +2186,7 @@ function finalizeNormalServerToolRoutingMetadata(
 				for (const blocked of fallback.blocked) {
 					exclusions.push(
 						candidateExclusion(
+							meta,
 							account,
 							blocked.model,
 							blocked.evaluation,
@@ -3282,6 +3345,7 @@ async function selectCapabilityDescendantAccounts(
 		if (evaluation.blockers.length > 0) {
 			exclusions.push(
 				candidateExclusion(
+					meta,
 					specification.account,
 					specification.model,
 					evaluation,
@@ -3498,6 +3562,7 @@ export async function getOrderedAccounts(
 		return affinityOrdered;
 	} catch (error) {
 		capacityDeferredModelRoutesMap.delete(meta);
+		discardCodexResetDemand(meta);
 		if (
 			error instanceof ServerToolRoutingError ||
 			error instanceof CountTokensUnsupportedError
@@ -3830,6 +3895,7 @@ async function selectAccountsForRequestInternal(
 					if (evaluation.blockers.length > 0) {
 						meta.hardExcludedAccountIds = new Set([forcedAccount.id]);
 						const exclusion = candidateExclusion(
+							meta,
 							forcedAccount,
 							effectiveModel,
 							evaluation,
@@ -4485,6 +4551,7 @@ async function selectAccountsForRequestInternal(
 						if (evaluation.blockers.length > 0) {
 							capacityExclusions.push(
 								candidateExclusion(
+									meta,
 									account,
 									member.logical_model,
 									evaluation,

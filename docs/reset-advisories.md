@@ -6,19 +6,25 @@ Off by default. Choose a local file or a signed HTTPS source, not both. Settings
 
 ## Before using a banked reset
 
-When you choose **Use reset** on Overview or Accounts, Router compares the full windows on that account with the next relevant Codex announcement. It shows the announced time up to an hour ahead and for five minutes afterward, since usage readings can lag. The announcement must precede the ordinary refill. A named plan must match. Unspecified plans or windows do not confirm eligibility.
+When you choose **Use reset** on Overview or Accounts, Router compares the full windows on that account with the next relevant Codex announcement. The notice can help from publication until its expiry, at most 24 hours after the announced time. Refills can reach different logins hours apart. The announcement must precede the ordinary refill. A named plan must match. Unspecified plans or windows do not confirm eligibility.
 
 **Wait for now** closes the dialog without sending or scheduling anything. **Use 1 reset** still works immediately. If automatic use is already on, closing the dialog does not pause it. When turning it on could spend a reset, **Keep off for now** leaves the switch off.
 
-Router warns instead of suggesting a wait if the credit expires by the announced time or within five minutes afterward. It skips the comparison for stale data, unknown expiry, an unanswered automatic request or a rollover already seen for that account. No additional provider check runs.
+Router warns instead of suggesting a wait if a credit would expire before the announced time or within five minutes of that time or now, whichever is later. Automatic use allows another two minutes for a poll. It skips the comparison for stale data, unknown expiry, an unanswered automatic request or a rollover already seen for that account. No additional provider check runs.
 
 ## Wait before automatic use
 
-In **Accounts → Details → Settings**, turn on **Use banked resets automatically** and check **Wait for announced refills** before confirming. Leave it unchecked for the usual immediate behavior. To change timing, turn automatic use off and back on. Other accounts, including other entries for the same login, keep their own settings.
+In **Accounts → Details → Settings**, turn on **Use banked resets automatically** and choose when to spend. Change timing by turning it off and back on. The choice applies to one Router account. Manual use remains available; unanswered requests follow the usual retry rules.
 
-When the weekly limit is full, a current matching notice up to an hour ahead can delay a new automatic request until five minutes after the announced time. Unspecified plans or windows are possible matches, not promises. A correction can shorten the wait, never extend it. The deadline survives restarts and applies until usage shows room. The account can remain unavailable while waiting. **Use reset** still works immediately, and unanswered requests follow their usual retry rules.
+- **Immediate** (default when enabling): use the normal weekly limit and scheduled refill checks.
+- **Wait for announced refills**: conserve a banked reset from the first current, matching announcement. A fresh weekly poll showing room ends the wait for that login. Another login refilling does not end it. Unspecified plans or windows mean a possible match, not a promise. The account can remain unavailable for hours.
+- **On demand**: require an actual request blocked by quota, even when there is no announcement. This can allow a reset during a rollout. It does not rescue or replay the failed request.
 
-The router checks again on normal usage polls. A refill means no spend. If the deadline passes, the notice disappears or goes stale, or the earliest credit might expire within two minutes of the deadline, the usual automatic rules apply on a fresh full poll. Router does not wait while purchased credits are actively draining. Unknown expiry does not justify waiting; an explicitly non-expiring credit can wait. There is no scheduled redemption.
+On demand uses a recent routing failure, not traffic volume or a generic 429. Router needs a known model on an otherwise eligible Codex login blocked only by its weekly limit and no successful fallback. It also needs a full reading with a fresh credit balance before and after that failure, for the same login and weekly window. A request cannot spend directly. Router keeps one such failure in memory for up to three minutes. The first eligible poll takes it; a reading showing room on an alternative, a restart or a settings change can discard it. This favors conserving credits over automatically recovering every failed request.
+
+The rollout wait ends no later than the notice expiry or 24 hours after the announced time. That is a limit on waiting, not a claim that propagation finished. A correction can shorten the original deadline but cannot extend it. A fresh bulletin withdrawing the notice releases the hold. A temporary outage or restart keeps an existing deadline but cannot start one. Without a matching notice or a saved wait, the normal rules apply.
+
+Router reserves seven minutes before credit expiry and skips the wait if that leaves too little time to reach the announced refill. Active purchased-credit drain or unknown expiry also bypasses waiting. An explicitly non-expiring credit can wait. Only a new qualifying weekly poll can start a redemption. No timer or announcement spends a credit.
 
 ## Local file
 

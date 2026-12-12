@@ -50,6 +50,19 @@ describe("api.updateAccountCodexAutoRedeem", () => {
 			waitForRefill: 1,
 		});
 	});
+	test("sends on-demand timing without asking to wait for a refill", async () => {
+		await api.updateAccountCodexAutoRedeem("acct-1", true, false, true);
+		expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+			enabled: 1,
+			onDemand: 1,
+		});
+	});
+	test("turning off sends neither optional timing flag", async () => {
+		await api.updateAccountCodexAutoRedeem("acct-1", false, false, true);
+		expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+			enabled: 0,
+		});
+	});
 	for (const [enabled, value] of [
 		[true, 1],
 		[false, 0],

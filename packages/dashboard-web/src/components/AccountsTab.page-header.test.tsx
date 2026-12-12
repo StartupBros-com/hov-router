@@ -87,7 +87,9 @@ describe("Accounts page header", () => {
 			html.indexOf("Search accounts"),
 		);
 		expect(html).toContain("Expected around");
-		expect(html).toContain("1 early reset");
+		expect(html).toContain("1 of 2 refilled");
+		expect(page(bulletin, [rows[0]])).toContain("1 of 1 refilled");
+		expect(page(bulletin, [rows[1]])).not.toContain("1 of 1 refilled");
 		expect(html).toContain('href="https://example.org/notice"');
 		const disabled = page({ status: "disabled", advisories: [] });
 		expect(html.replace(/<aside[^>]*>.*?<\/aside>/s, "")).toBe(disabled);

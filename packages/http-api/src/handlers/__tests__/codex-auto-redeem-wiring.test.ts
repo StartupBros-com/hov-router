@@ -18,7 +18,13 @@ import {
 	registerCodexResetRedeemer,
 	unregisterCodexResetRedeemer,
 } from "@hov-router/proxy";
-import type { ResetAdvisoriesResponse } from "@hov-router/types";
+import {
+	markCodexResetDemandTerminal,
+	noteCodexResetExclusion,
+	publishCodexResetDemand,
+	startCodexResetDemand,
+} from "@hov-router/proxy/codex-reset-demand";
+import type { RequestMeta, ResetAdvisoriesResponse } from "@hov-router/types";
 import { CodexResetCreditObserver } from "../../services/codex-reset-credits";
 import { loadBankedResets } from "../banked-resets";
 import { createCodexPollFollowUp } from "../redeem-reset";
@@ -94,16 +100,8 @@ function whamBody(weekly: number, resetInMs: number) {
 	};
 }
 
-/** Start one real poll and wait until the follow-up has finished with it. */
-async function pollOnce(
-	body: unknown,
-	snapshot?: () => ResetAdvisoriesResponse,
-): Promise<UsageSnapshotPayload> {
-	globalThis.fetch = (async (input: RequestInfo | URL) => {
-		polledUrls.push(String(input));
-		return Response.json(body);
-	}) as typeof fetch;
-	const followUp = createCodexPollFollowUp(
+function makeFollowUp(snapshot?: () => ResetAdvisoriesResponse) {
+	return createCodexPollFollowUp(
 		dbOps,
 		new CodexResetCreditObserver(
 			dbOps,
@@ -118,6 +116,18 @@ async function pollOnce(
 		),
 		snapshot,
 	);
+}
+
+/** Start one real poll and wait until the follow-up has finished with it. */
+async function pollOnce(
+	body: unknown,
+	snapshot?: () => ResetAdvisoriesResponse,
+	followUp = makeFollowUp(snapshot),
+): Promise<UsageSnapshotPayload> {
+	globalThis.fetch = (async (input: RequestInfo | URL) => {
+		polledUrls.push(String(input));
+		return Response.json(body);
+	}) as typeof fetch;
 	const handled = new Promise<UsageSnapshotPayload>((resolve) => {
 		usageCache.startPolling(
 			ACCOUNT,
@@ -177,6 +187,56 @@ afterEach(async () => {
 });
 
 describe("automatic banked-reset use, wired as the server wires it", () => {
+	it("passes a terminal weekly capacity miss to the next real poll, without spending on the request path", async () => {
+		await insertAccount(true);
+		await dbOps.setCodexAutoRedeemEnabled(ACCOUNT, true, false, true);
+		const follow = makeFollowUp();
+		const body = whamBody(100, 3 * DAY);
+		const resetAtMs = body.rate_limit.primary_window.reset_at * 1000;
+		await pollOnce(body, undefined, follow);
+		expect(consumeCalls).toEqual([]);
+		const meta = {} as RequestMeta;
+		startCodexResetDemand(dbOps, meta, () => ({
+			fiveHourEnabled: true,
+			weeklyEnabled: true,
+		}));
+		noteCodexResetExclusion(
+			meta,
+			{
+				accountId: ACCOUNT,
+				accountName: "pro-primary",
+				model: "codex",
+				modelFamily: null,
+				source: "normal",
+				comboSlotId: null,
+				comboSlotOrdinal: null,
+				blockedUntil: resetAtMs,
+				exclusions: [
+					{
+						scope: "account",
+						source: "usage_snapshot",
+						window: "seven_day",
+						windowKind: "weekly_all",
+						utilization: 100,
+						resetAtMs,
+						modelFamily: null,
+						evidenceExpiresAt: Date.now() + MINUTE,
+					},
+				],
+			},
+			Date.now(),
+		);
+		const response = new Response(null, { status: 503 });
+		markCodexResetDemandTerminal(meta, response);
+		publishCodexResetDemand(dbOps, response, new AbortController().signal);
+		// A later fetch must start strictly after the route miss, even on a fast clock.
+		await Bun.sleep(2);
+		expect(consumeCalls).toEqual([]);
+		await pollOnce(body, undefined, follow);
+		expect(consumeCalls).toHaveLength(1);
+		expect(polledUrls).toHaveLength(2);
+	});
+
 	it("holds an opted-in poll, shows its deadline and resumes on withdrawal without an extra fetch", async () => {
 		await insertAccount(true);
 		await dbOps.setCodexAutoRedeemEnabled(ACCOUNT, true, true);
@@ -211,7 +271,7 @@ describe("automatic banked-reset use, wired as the server wires it", () => {
 		const read = async () =>
 			(await loadBankedResets(dbOps, [account], Date.now())).get(ACCOUNT);
 		expect(await read()).toMatchObject({
-			automaticWaitUntil: start + 10 * MINUTE,
+			automaticWaitUntil: start + 12 * MINUTE,
 			lastAutomaticUse: null,
 		});
 		await pollOnce(body, () => ({ ...snapshot(), advisories: [] }));

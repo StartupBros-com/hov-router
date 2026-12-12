@@ -60,8 +60,6 @@ function interval(ms: number) {
 }
 
 function localStatus(rows: ResetObservation[]) {
-	const early = rows.filter((row) => row.status === "early").length;
-	if (early) return `${early} early reset${early === 1 ? "" : "s"}`;
 	if (rows.some((row) => row.status === "possible_redemption"))
 		return "Possible redemption";
 	if (rows.some((row) => row.status === "scheduled"))
@@ -155,11 +153,35 @@ export function ResetAnnouncements({
 	const notices = ordered.map((item) => {
 		const expected = Date.parse(item.expectedAt);
 		const weeklyScope = !item.windows || item.windows.includes("seven_day");
+		const scoped = new Set(
+			weeklyScope
+				? [...members.values()]
+						.filter(
+							(account) =>
+								account.provider === "codex" && matchesPlan(item, account),
+						)
+						.map((account) => account.id)
+				: [],
+		);
 		const visible = weeklyScope
 			? bulletin.observations?.filter(
-					(row) => row.advisoryId === item.id && members.has(row.accountId),
+					(row) => row.advisoryId === item.id && scoped.has(row.accountId),
 				)
 			: undefined;
+		// An early rollover is local evidence, not proof the announcement caused it.
+		const refilled = new Set(
+			visible
+				?.filter(
+					(row) =>
+						row.status === "early" &&
+						row.observedAt != null &&
+						row.observedAt <= now,
+				)
+				.map((row) => row.accountId),
+		).size;
+		const progress = refilled
+			? `Local progress · ${refilled} of ${scoped.size} refilled`
+			: null;
 		const observations = visible?.filter((row) => {
 			const key = JSON.stringify([row.accountId, row.status, row.observedAt]);
 			if (seen.has(key)) return false;
@@ -167,7 +189,7 @@ export function ResetAnnouncements({
 			return true;
 		});
 		const later =
-			weekly && weeklyScope && expected > now && !stale
+			weekly && weeklyScope && !stale
 				? weekly.filter(
 						(account) =>
 							account.state === "out" &&
@@ -196,6 +218,7 @@ export function ResetAnnouncements({
 			item,
 			expected,
 			observations,
+			progress,
 			later,
 			held,
 			showReadings: visible?.length === 0 || Boolean(observations?.length),
@@ -206,7 +229,7 @@ export function ResetAnnouncements({
 	const soonestExpiry = Math.min(
 		...lead.held.map((credit) => credit.expiresFirst ?? Infinity),
 	);
-	const status = localStatus(lead.observations ?? []);
+	const status = lead.progress ?? localStatus(lead.observations ?? []);
 	return (
 		<aside className="my-2 min-w-0 rounded-md border bg-muted/20 text-sm [overflow-wrap:anywhere]">
 			<details className="group/notice">
@@ -226,15 +249,15 @@ export function ResetAnnouncements({
 						<span className="text-xs tabular-nums">
 							{delta > 0 ? `in ${interval(delta)}` : `${interval(-delta)} ago`}
 						</span>
-						{Number.isFinite(soonestExpiry) ? (
+						{Number.isFinite(soonestExpiry) && (
 							<StatusPill tone="warning">
 								Banked reset expires in {interval(soonestExpiry - now)}
 							</StatusPill>
-						) : (
+						)}
+						{(lead.progress || !Number.isFinite(soonestExpiry)) &&
 							(delta <= 0 || status !== "Unconfirmed") && (
 								<StatusPill>{status}</StatusPill>
-							)
-						)}
+							)}
 						{notices.length > 1 && (
 							<span className="text-xs text-muted-foreground">
 								+{notices.length - 1} more
@@ -249,7 +272,15 @@ export function ResetAnnouncements({
 				<div className="divide-y px-3 text-xs leading-relaxed">
 					{notices.map(
 						(
-							{ item, expected, later, held, observations, showReadings },
+							{
+								item,
+								expected,
+								later,
+								held,
+								observations,
+								progress,
+								showReadings,
+							},
 							index,
 						) => (
 							<div key={item.id} className="space-y-2 border-t py-2">
@@ -277,6 +308,13 @@ export function ResetAnnouncements({
 										<ExternalLink className="size-3" aria-hidden="true" />
 									</a>
 								</div>
+								{progress && (
+									<p>
+										{index > 0 && `${progress}. `}
+										Counts early weekly refills on visible accounts, not proof
+										of the announced reset.
+									</p>
+								)}
 								{later.length > 0 && (
 									<p>{`${later.length} full weekly window${later.length === 1 ? " is" : "s are"} scheduled to reset later. Forecast unchanged.`}</p>
 								)}
@@ -287,9 +325,9 @@ export function ResetAnnouncements({
 												<strong className="font-medium">{name}</strong>
 												{` · Weekly refill in ${interval(refill - now)} (${interval(refill - expected)} later) · `}
 												{expiresFirst != null
-													? `Banked reset expires in ${interval(expiresFirst - now)}, ${expiresFirst <= expected ? "by the announced time" : "just after the announced time"}.`
+													? `Banked reset expires in ${interval(expiresFirst - now)}${expected <= now ? "" : expiresFirst <= expected ? ", by the announced time" : ", after the announced time"}.`
 													: armed
-														? "Automatic use is on. It may spend a reset before then."
+														? "Automatic use is on."
 														: "Waiting could save a banked reset if quota returns."}
 											</li>
 										))}

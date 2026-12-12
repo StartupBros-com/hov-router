@@ -327,6 +327,7 @@ export interface AccountRow {
 	codex_credit_drain_enabled?: boolean | number | null;
 	codex_auto_redeem_enabled?: boolean | number | null;
 	codex_auto_redeem_wait_for_refill?: boolean | number | null;
+	codex_auto_redeem_on_demand?: boolean | number | null;
 	public_value_enabled?: boolean | number | null;
 	public_value_label?: string | null;
 	public_value_id?: string | null;
@@ -382,6 +383,7 @@ export interface Account {
 	 */
 	codex_auto_redeem_enabled?: boolean;
 	codex_auto_redeem_wait_for_refill?: boolean;
+	codex_auto_redeem_on_demand?: boolean;
 	/**
 	 * Public subscription value feed (#536). Optional like the drain flag so
 	 * existing fixtures need no edit: absent = not published. toAccount always
@@ -641,6 +643,7 @@ export interface AccountResponse {
 	/** Codex only: use one banked reset by itself once the weekly window is full (#1114). */
 	codexAutoRedeemEnabled?: boolean;
 	codexAutoRedeemWaitForRefill?: boolean;
+	codexAutoRedeemOnDemand?: boolean;
 	/** Published on the public subscription value feed (#536). */
 	publicValueEnabled?: boolean;
 	/** Public label; kept while unpublished so a re-publish reuses it. */
@@ -807,6 +810,7 @@ export function toAccount(row: AccountRow): Account {
 		codex_credit_drain_enabled: !!row.codex_credit_drain_enabled,
 		codex_auto_redeem_enabled: !!row.codex_auto_redeem_enabled,
 		codex_auto_redeem_wait_for_refill: !!row.codex_auto_redeem_wait_for_refill,
+		codex_auto_redeem_on_demand: !!row.codex_auto_redeem_on_demand,
 		public_value_enabled: !!row.public_value_enabled,
 		public_value_label: row.public_value_label ?? null,
 		public_value_id: row.public_value_id ?? null,
@@ -886,6 +890,7 @@ export function toAccountResponse(account: Account): AccountResponse {
 		codexCreditDrainEnabled: !!account.codex_credit_drain_enabled,
 		codexAutoRedeemEnabled: !!account.codex_auto_redeem_enabled,
 		codexAutoRedeemWaitForRefill: !!account.codex_auto_redeem_wait_for_refill,
+		codexAutoRedeemOnDemand: !!account.codex_auto_redeem_on_demand,
 		publicValueEnabled: !!account.public_value_enabled,
 		publicValueLabel: account.public_value_label ?? null,
 		publicValuePlan: account.public_value_plan ?? null,

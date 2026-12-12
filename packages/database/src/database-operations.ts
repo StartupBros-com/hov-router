@@ -1791,11 +1791,13 @@ OAuth tokens will need to be re-authenticated.
 		accountId: string,
 		enabled: boolean,
 		waitForRefill = false,
+		onDemand = false,
 	): Promise<void> {
 		await this.accounts.setCodexAutoRedeemEnabled(
 			accountId,
 			enabled,
 			waitForRefill,
+			onDemand,
 		);
 	}
 

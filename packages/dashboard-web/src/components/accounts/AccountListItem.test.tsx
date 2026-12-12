@@ -1850,6 +1850,18 @@ describe("AccountListItem Codex automatic reset use (#1114)", () => {
 		).not.toContain(`${LABEL}</span>`);
 	});
 
+	it("describes the active timing, not an inactive or unsupported policy", () => {
+		const base = {
+			provider: "codex",
+			bankedResets: tracked,
+			codexAutoRedeemOnDemand: true,
+		} as const;
+		expect(render(makeAccount(base), noop)).not.toContain("On demand:");
+		expect(
+			render(makeAccount({ ...base, codexAutoRedeemEnabled: true }), noop),
+		).toContain("On demand:");
+	});
+
 	it("reflects codexAutoRedeemEnabled and calls the handler with the account", () => {
 		const account = makeAccount({
 			provider: "codex",

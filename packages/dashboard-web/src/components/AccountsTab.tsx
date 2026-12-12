@@ -112,7 +112,11 @@ type RoutingSettingClient = Pick<
  * stored value, so the dialog passes back the account it opened with (off).
  */
 export function createCodexAutoRedeemSwitch(deps: {
-	write: (account: Account, waitForRefill?: boolean) => Promise<unknown>;
+	write: (
+		account: Account,
+		waitForRefill?: boolean,
+		onDemand?: boolean,
+	) => Promise<unknown>;
 	openDialog: (account: Account) => void;
 	closeDialog: () => void;
 }) {
@@ -122,9 +126,13 @@ export function createCodexAutoRedeemSwitch(deps: {
 			deps.openDialog(account);
 			return Promise.resolve();
 		},
-		confirm: (account: Account, waitForRefill = false): Promise<unknown> => {
+		confirm: (
+			account: Account,
+			waitForRefill = false,
+			onDemand = false,
+		): Promise<unknown> => {
 			deps.closeDialog();
-			return deps.write(account, waitForRefill);
+			return deps.write(account, waitForRefill, onDemand);
 		},
 	};
 }
@@ -164,12 +172,17 @@ export function createRoutingSettingToggles(
 					!account.codexCreditDrainEnabled,
 				),
 			),
-		codexAutoRedeem: (account: Account, waitForRefill = false) =>
+		codexAutoRedeem: (
+			account: Account,
+			waitForRefill = false,
+			onDemand = false,
+		) =>
 			afterWrite(
 				client.updateAccountCodexAutoRedeem(
 					account.id,
 					!account.codexAutoRedeemEnabled,
-					...(waitForRefill ? [true] : []),
+					waitForRefill,
+					onDemand,
 				),
 			),
 		peakHoursPause: (account: Account) =>
@@ -755,9 +768,9 @@ export function AccountsTab() {
 		runSetting(account, () => routingSettingToggles.codexCreditDrain(account));
 
 	const codexAutoRedeemSwitch = createCodexAutoRedeemSwitch({
-		write: (account, waitForRefill) =>
+		write: (account, waitForRefill, onDemand) =>
 			runSetting(account, () =>
-				routingSettingToggles.codexAutoRedeem(account, waitForRefill),
+				routingSettingToggles.codexAutoRedeem(account, waitForRefill, onDemand),
 			),
 		openDialog: setAutoRedeemAccount,
 		closeDialog: () => setAutoRedeemAccount(null),
@@ -1135,10 +1148,11 @@ export function AccountsTab() {
 					key={autoRedeemAccount.id}
 					account={autoRedeemAccount}
 					timing={liveResetTiming(autoRedeemAccount, accounts, currentBulletin)}
-					onConfirm={(waitForRefill) => {
+					onConfirm={(waitForRefill, onDemand) => {
 						void codexAutoRedeemSwitch.confirm(
 							autoRedeemAccount,
 							waitForRefill,
+							onDemand,
 						);
 					}}
 					onClose={() => setAutoRedeemAccount(null)}

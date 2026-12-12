@@ -9,6 +9,7 @@ import type {
 	RequestMeta,
 } from "@hov-router/types";
 import { AnthropicDegradedModeCoordinator } from "../anthropic-degraded-mode";
+import { observeCodexResetDemand } from "../codex-reset-demand";
 import { DegradedOwnerOverlay } from "../degraded-owner-overlay";
 import type { ProxyContext } from "../handlers";
 import type { UsageCollector } from "../usage-collector";
@@ -335,6 +336,79 @@ function expectSanitizedComboTerminalHeaders(
 		"x-client-visible": "kept",
 	});
 }
+
+describe("Codex reset demand after combo selection", () => {
+	it.each([
+		"fallback succeeds",
+		"fallback gets 429",
+		"fallback disabled",
+		"fallback also empty",
+	])("publishes only after a weekly-only combo remains unmet: %s", async (outcome) => {
+		installUsageCollector();
+		const account = makeCodexOAuthAccount("codex-reset-combo");
+		account.model_mappings = JSON.stringify({ sonnet: "gpt-6-astra" });
+		const fallback = makeAccount("reset-combo-fallback");
+		const model = "claude-sonnet-4-5";
+		const combo: ComboWithSlots = {
+			id: "reset-combo",
+			name: "Reset combo",
+			description: null,
+			enabled: true,
+			created_at: 0,
+			updated_at: 0,
+			slots: [
+				{
+					id: "codex-reset-slot",
+					combo_id: "reset-combo",
+					account_id: account.id,
+					model,
+					priority: 0,
+					enabled: true,
+				},
+			],
+		};
+		const fallbackAttempted =
+			outcome === "fallback succeeds" || outcome === "fallback gets 429";
+		const ctx = makeContext(
+			fallbackAttempted ? [account, fallback] : [account],
+			combo,
+			(accounts) => accounts,
+		);
+		ctx.config.getComboSessionFallback = () => outcome !== "fallback disabled";
+		const observer = mock();
+		observeCodexResetDemand(ctx.dbOps, observer);
+		const resetAtMs = Date.now() + 86_400_000;
+		usageCache.set(account.id, {
+			five_hour: { utilization: 0, resets_at: null },
+			seven_day: {
+				utilization: 100,
+				resets_at: new Date(resetAtMs).toISOString(),
+			},
+		});
+		cachedUsageAccountIds.add(account.id);
+		const fetch = mock(async () =>
+			outcome === "fallback gets 429"
+				? windowless429Response()
+				: Response.json({ type: "message", content: [] }),
+		);
+		globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
+
+		const request = makeProxyRequest(model);
+		const response = await handleProxy(request, new URL(request.url), ctx);
+		await response.text();
+
+		expect(fetch).toHaveBeenCalledTimes(fallbackAttempted ? 1 : 0);
+		if (fallbackAttempted) {
+			expect(response.status).toBe(outcome === "fallback succeeds" ? 200 : 503);
+			expect(observer).not.toHaveBeenCalled();
+		} else {
+			expect(response.status).toBe(503);
+			expect(observer.mock.calls).toEqual([
+				[[{ accountId: account.id, resetAtMs }]],
+			]);
+		}
+	});
+});
 
 describe("routing observations", () => {
 	it("records the ordinary selected account order", async () => {
