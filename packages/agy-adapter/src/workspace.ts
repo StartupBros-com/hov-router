@@ -142,6 +142,12 @@ export type CompactionOrigin =
 
 const COMPACTION_TAIL_BYTES = 2 * 1024 * 1024;
 
+export interface CompactionInspection {
+	origin: CompactionOrigin;
+	/** When Claude Code wrote the last `compact_boundary` (its `timestamp`, ms); null without one or without a time. */
+	boundaryMs: number | null;
+}
+
 /**
  * Inspect the tail (last 2 MB) of Claude Code's session transcript JSONL to classify
  * the origin of the most recent committed compaction:
@@ -155,13 +161,21 @@ const COMPACTION_TAIL_BYTES = 2 * 1024 * 1024;
 export function inspectCompactionOrigin(
 	transcriptPath: string | null | undefined,
 ): CompactionOrigin {
-	if (!transcriptPath) return "unknown";
+	return inspectCompaction(transcriptPath).origin;
+}
+
+/** {@link inspectCompactionOrigin} plus when the last boundary was written. */
+export function inspectCompaction(
+	transcriptPath: string | null | undefined,
+): CompactionInspection {
+	const unknown: CompactionInspection = { origin: "unknown", boundaryMs: null };
+	if (!transcriptPath) return unknown;
 	let text = "";
 	let fd: number | null = null;
 	try {
 		fd = openSync(transcriptPath, "r");
 		const size = fstatSync(fd).size;
-		if (size <= 0) return "unknown";
+		if (size <= 0) return unknown;
 		const len = Math.min(size, COMPACTION_TAIL_BYTES);
 		const offset = size - len;
 		const buf = Buffer.allocUnsafe(len);
@@ -172,7 +186,7 @@ export function inspectCompactionOrigin(
 			text = nl >= 0 ? text.slice(nl + 1) : "";
 		}
 	} catch {
-		return "unknown";
+		return unknown;
 	} finally {
 		if (fd !== null) {
 			try {
@@ -183,6 +197,7 @@ export function inspectCompactionOrigin(
 
 	let lastBoundaryIdx = -1;
 	let lastBoundaryTrigger: string | null = null;
+	let lastBoundaryMs: number | null = null;
 	let lastAgyIdx = -1;
 	let lastNonAgyIdx = -1;
 
@@ -203,6 +218,9 @@ export function inspectCompactionOrigin(
 			const meta = entry.compactMetadata as Record<string, unknown> | undefined;
 			lastBoundaryTrigger =
 				typeof meta?.trigger === "string" ? meta.trigger : null;
+			const ms =
+				typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+			lastBoundaryMs = Number.isFinite(ms) ? ms : null;
 		} else if (entry.type === "assistant") {
 			if (entry.isSynthetic === true || entry.isApiErrorMessage === true)
 				continue;
@@ -219,14 +237,42 @@ export function inspectCompactionOrigin(
 		}
 	}
 
-	if (lastBoundaryIdx < 0) return "unknown";
-	if (lastNonAgyIdx > lastAgyIdx) return "remote";
+	if (lastBoundaryIdx < 0) return unknown;
+	const at = (origin: CompactionOrigin): CompactionInspection => ({
+		origin,
+		boundaryMs: lastBoundaryMs,
+	});
+	if (lastNonAgyIdx > lastAgyIdx) return at("remote");
 	if (lastAgyIdx >= 0) {
-		if (lastBoundaryTrigger === "manual") return "local-manual";
+		if (lastBoundaryTrigger === "manual") return at("local-manual");
 		if (lastBoundaryTrigger === "auto" || lastBoundaryTrigger === "idle")
-			return "local-auto-idle";
-		return "unknown";
+			return at("local-auto-idle");
+		return at("unknown");
 	}
-	if (lastBoundaryTrigger === "manual") return "local-manual";
-	return "unknown";
+	if (lastBoundaryTrigger === "manual") return at("local-manual");
+	return at("unknown");
+}
+
+/**
+ * Claude Code sends the first request after a compaction before the new `compact_boundary` always reaches the
+ * transcript, so the tail can still end in an older boundary. Re-read it every `pollMs` until its last boundary was
+ * written after `afterMs` (the conversation's last turn here) or `waitMs` passes; returns the last reading.
+ */
+export async function waitForBoundaryAfter(
+	transcriptPath: string | null | undefined,
+	afterMs: number,
+	waitMs: number,
+	pollMs = 50,
+): Promise<{ inspection: CompactionInspection; waitedMs: number }> {
+	const started = Date.now();
+	for (;;) {
+		const inspection = inspectCompaction(transcriptPath);
+		const waitedMs = Date.now() - started;
+		if (
+			(inspection.boundaryMs !== null && inspection.boundaryMs > afterMs) ||
+			waitedMs >= waitMs
+		)
+			return { inspection, waitedMs };
+		await new Promise((r) => setTimeout(r, pollMs));
+	}
 }

@@ -135,7 +135,7 @@ export class AgentHost {
 	/** Continue a turn whose last response yielded; null when this conversation has none (see TurnRunner). */
 	attachYielded(
 		a: Parameters<TurnRunner["attachYielded"]>[0],
-	): Response | null {
+	): Promise<Response | null> {
 		return this.turnRunner.attachYielded(a);
 	}
 
