@@ -79,7 +79,7 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    - A new message meanwhile gets a 409 with a `retry-after` of at most 60 s. Claude Code sends it again by itself, up to 10 times, so it reaches the restarted adapter.
    - A turn still running at the end is stopped. A second stop signal (`systemctl --user kill -s TERM hov-router-agy-adapter`) skips the drain.
 
-   A deploy does not restart the adapter: it keeps the build it started with, so after a deploy that changes `packages/agy-adapter`, restart the service (conversations resume). From inside an `agy` turn, restart with `systemctl --user restart --no-block hov-router-agy-adapter`: a blocking restart waits for the drain, and the drain waits for the turn that is waiting on the restart.
+   A deploy does not restart the adapter: it keeps the build it started with, so after a deploy that changes `packages/agy-adapter`, restart the service (conversations resume). From inside an `agy` turn, restart with `systemctl --user restart --no-block hov-router-agy-adapter`: a blocking restart waits for the drain, and the drain waits for the turn that is waiting on the restart. The restart takes effect once that turn ends: until it replies, the turn still talks to the old process, which `/status` shows as `draining`, so report the restart as pending instead of waiting for the new build.
 
 4. **Add the account** to Router, paused, so it cannot take a request before the profile in step 5 reserves it. The account's key is the adapter's key and its endpoint is the adapter's loopback address, so this must run against a Router on the same host (Router posts to `127.0.0.1`). Use an admin key:
 
