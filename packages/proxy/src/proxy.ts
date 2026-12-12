@@ -84,6 +84,7 @@ import {
 	codexClientCatalogResponse,
 	reportCatalogRoleRouteFailClosed,
 } from "./codex-model-catalog";
+import { prepareCompactFork } from "./compact-fork";
 import { readForcedAccountHeader } from "./force-account-header";
 import {
 	type AgentInterceptResult,
@@ -182,6 +183,7 @@ import { listModelRouteDiscoveryModels } from "./model-route-discovery";
 import {
 	apiKeyRouteCallerIdentity,
 	isBoundedModelRouteProfile,
+	isCompactOnlySideRequestPolicy,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	type ModelRouteProfile,
 	type ModelRouteRootIntentInput,
@@ -1471,8 +1473,15 @@ async function handleProxyCoreImpl(
 		extractClaudeVersion(req.headers.get("user-agent")) !== null
 			? modelRouteRegistry?.peekProfile(modelRouteResolutionInput)
 			: undefined;
+	const sideRequestPolicy = sideRequestProfile?.sideRequests;
+	const compactOnly =
+		sideRequestPolicy !== undefined &&
+		isCompactOnlySideRequestPolicy(sideRequestPolicy);
 	const sideRequestKind =
-		sideRequestProfile?.sideRequests !== undefined &&
+		sideRequestProfile !== undefined &&
+		sideRequestPolicy !== undefined &&
+		// The standalone opt-in does not supersede explicit account routing.
+		(!compactOnly || readForcedAccountHeader(req.headers) === null) &&
 		// Another lane's picker keeps its own (refusing) resolution below.
 		(!configuredEffectivePicker ||
 			(effectiveModelAfterInterception !== null &&
@@ -1488,14 +1497,10 @@ async function handleProxyCoreImpl(
 	const sideRequestClass =
 		sideRequestKind !== null ? sideRequestClassForKind(sideRequestKind) : null;
 	const sideRequestModel =
-		sideRequestProfile?.sideRequests !== undefined &&
-		(sideRequestClass === "helper" ||
-			sideRequestClass === "compact" ||
-			sideRequestClass === "agent")
-			? resolveSideRequestModel(
-					sideRequestProfile.sideRequests,
-					sideRequestClass,
-				)
+		sideRequestPolicy !== undefined &&
+		sideRequestClass !== null &&
+		sideRequestClass !== "served"
+			? resolveSideRequestModel(sideRequestPolicy, sideRequestClass)
 			: null;
 	if (sideRequestModel !== null) {
 		modelRouteRegistry?.cancelRootIntent(
@@ -1506,25 +1511,32 @@ async function handleProxyCoreImpl(
 			},
 			rootIntentGeneration,
 		);
+		// Honor a stock model named by a subagent. Compact-only policy, by
+		// definition, never selects a subagent. Budget against the model we send.
+		const rewriteModel = configuredEffectivePicker || compactOnly;
+		const destination = rewriteModel
+			? sideRequestModel
+			: (effectiveModelAfterInterception ?? sideRequestModel);
 		if (
 			sideRequestKind === "fork_recap" ||
 			sideRequestKind === "fork_compact"
 		) {
-			const forkKind = sideRequestKind;
+			let overflow: Response | null = null;
 			finalRequestBodyContext.mutateParsedJson((body) => {
-				distillClaudeCodeForkRequest(body, forkKind);
+				if (sideRequestKind === "fork_compact")
+					overflow = prepareCompactFork(body, destination);
+				else distillClaudeCodeForkRequest(body, "fork_recap");
 			});
-			finalBodyBuffer = finalRequestBodyContext.getBuffer();
+			if (overflow) return overflow;
 		}
-		// A stock model a subagent named stays; only the picker id is replaced.
-		if (configuredEffectivePicker) {
+		if (rewriteModel) {
 			finalRequestBodyContext.setModel(sideRequestModel);
-			finalBodyBuffer = finalRequestBodyContext.getBuffer();
 			appliedModel = sideRequestModel;
 			// Diagnostics then read as an ordinary request for this model; the
 			// picker id stays in originalModel.
 			requestMeta.requestedLogicalModel = sideRequestModel;
 		}
+		finalBodyBuffer = finalRequestBodyContext.getBuffer();
 		log.info(
 			`Route profile ${sideRequestProfile?.id}: side request (${sideRequestClass}/${sideRequestKind}) goes to ordinary routing as ${appliedModel}`,
 		);

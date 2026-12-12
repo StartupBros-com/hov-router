@@ -4961,6 +4961,141 @@ describe("adapter route side requests (#1178)", () => {
 			isSubagent: true,
 		})?.id;
 
+	it("routes only opted-in compaction to Sonnet without changing the session binding or force route", async () => {
+		const sessionId = "compact-only-session";
+		const headers = { ...CLAUDE_CODE, "x-claude-code-session-id": sessionId };
+		const registry = makeTwoProfileRegistry({
+			sideRequests: { compactModel: "sonnet" },
+		});
+		const fallback = makeAccount("normal-route");
+		const harness = makeContext(registry, {
+			accounts: [makeAccount(), makeAccount(SECOND_ROUTE_ACCOUNT_ID), fallback],
+			normalAccountId: fallback.id,
+		});
+		const { requests } = installJsonUpstream();
+		const picker = "claude-bccf-route-second-route";
+		const compact = {
+			messages: [
+				{
+					role: "user",
+					content:
+						"Your task is to create a detailed summary of the conversation.",
+				},
+			],
+		};
+		const call = (model: string, body: Record<string, unknown>, extra = {}) =>
+			send(
+				harness,
+				apiRequest("/v1/messages", model, { ...headers, ...extra }, body),
+			);
+
+		expect(await call(PROFILE_MODEL, compact)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+		expect(bound(registry, sessionId)).toBe("pro-primary-sol");
+
+		expect(await call(picker, compact)).toBe(200);
+		expect(requests[1]?.url).toContain("/normal-route/");
+		const body = await fetchedJson(requests[1]);
+		expect(body.model).toBe("claude-sonnet-5-5");
+		expect(body.output_config).toBeUndefined();
+		expect(bound(registry, sessionId)).toBe("pro-primary-sol");
+
+		expect(
+			await call(picker, compact, { "x-claude-code-agent-id": "child" }),
+		).toBe(503);
+		expect(
+			await call(picker, compact, {
+				"x-hov-router-account-id": ROUTE_ACCOUNT_ID,
+			}),
+		).toBe(503);
+		expect(requests).toHaveLength(2);
+
+		expect(await call(picker, { tools: [] })).toBe(200);
+		expect(requests[2]?.url).toContain(`/${SECOND_ROUTE_ACCOUNT_ID}/`);
+		expect(bound(registry, sessionId)).toBe("second-route");
+		expect(
+			await call(picker, compact, { "x-claude-code-agent-id": "child" }),
+		).toBe(200);
+		expect(requests[3]?.url).toContain(`/${SECOND_ROUTE_ACCOUNT_ID}/`);
+	});
+
+	it("checks the actual compact envelope before dispatch, never clipping the final prompt", async () => {
+		const { harness, requests } = setup(
+			makeRegistry({ sideRequests: { compactModel: "sonnet" } }),
+		);
+		const compact = (suffix: string) =>
+			apiRequest("/v1/messages", PROFILE_MODEL, CLAUDE_CODE, {
+				tools: [TOOL],
+				messages: [
+					{ role: "user", content: "Keep the deployment local." },
+					{ role: "assistant", content: "界".repeat(700_000) },
+					{
+						role: "user",
+						content: `Your task is to create a detailed summary of the conversation. ${suffix}`,
+					},
+				],
+			});
+		const impossible = compact("界".repeat(700_000));
+		const response = await handleProxy(
+			impossible,
+			new URL(impossible.url),
+			harness.ctx,
+			"key-1",
+		);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { code: "context_length_exceeded" },
+		});
+		expect(requests).toHaveLength(0);
+		expect(await send(harness, compact("Preserve this exact ending."))).toBe(
+			200,
+		);
+		expect(requests).toHaveLength(1);
+		const body = await fetchedJson(requests[0]);
+		expect(body.model).toBe("claude-sonnet-5-5");
+		expect(body.tools).toBeUndefined();
+		const messages = JSON.stringify(body.messages);
+		expect(messages).toContain("Keep the deployment local.");
+		expect(messages).toContain("Preserve this exact ending.");
+		expect(messages).not.toContain("界");
+	});
+
+	it("keeps Astra pool availability out of its opted-in compaction path", async () => {
+		const registry = makeRegistry({
+			id: "astra",
+			accountId: undefined,
+			selection: "capability",
+			expectedProvider: "codex",
+			physicalModelPolicy: "line",
+			line: "gpt-astra",
+			sideRequests: { compactModel: "sonnet" },
+		});
+		// No Codex accounts: the Astra picker should still serve compaction through Sonnet.
+		const { harness, requests } = setup(registry);
+		const picker = "claude-bccf-route-astra";
+		const messages = [
+			{
+				role: "user",
+				content: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
+			},
+		];
+		const compact = apiRequest("/v1/messages", picker, CLAUDE_CODE, {
+			messages,
+			tools: [],
+		});
+		expect(await send(harness, compact)).toBe(200);
+		expect(requests[0]?.url).toContain("/normal-route/");
+		expect(await fetchedJson(requests[0])).toMatchObject({
+			model: "claude-sonnet-5-5",
+		});
+
+		const main = apiRequest("/v1/messages", picker, CLAUDE_CODE, {
+			tools: [TOOL],
+		});
+		expect(await send(harness, main)).toBe(503);
+		expect(requests).toHaveLength(1);
+	});
+
 	it("sends a tool-less Claude Code request naming the picker to ordinary routing", async () => {
 		const { harness, requests } = setup();
 		const request = apiRequest(
