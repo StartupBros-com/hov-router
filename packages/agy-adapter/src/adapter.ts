@@ -390,7 +390,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			// Claude Code continuing after a yield, or a typed "continue": the turn is still running (or finished
 			// meanwhile); attach to it instead of sending anything to Antigravity.
 			if (live && (resume || isContinuation(parts))) {
-				const attached = live.attachYielded({
+				const attached = await live.attachYielded({
 					key,
 					fp,
 					idx,

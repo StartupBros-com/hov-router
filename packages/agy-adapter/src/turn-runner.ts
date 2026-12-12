@@ -18,6 +18,7 @@ import {
 	planTurnHistory,
 	prepareHandoff,
 	type TurnHistoryPlan,
+	type TurnHistoryPlanInput,
 } from "./history-sync";
 import {
 	acpCode,
@@ -66,8 +67,8 @@ import { waitForBoundaryAfter } from "./workspace";
 
 /**
  * How long a request whose transcript still ends in an older manual boundary waits for its own compaction's boundary.
- * Claude Code writes the boundary just before it sends the request; the 5 such misreads in production landed within
- * 60 ms of the read.
+ * In production the missing boundaries were stamped 37-64 ms before the adapter logged its reset; when they reached
+ * the disk is not known, and the compaction-boundary-wait log line's waitedMs measures it.
  */
 export const COMPACTION_BOUNDARY_WAIT_MS = 1_500;
 
@@ -586,7 +587,7 @@ export class TurnRunner {
 	 * null when there is no yielded turn, or when a typed message follows a manual or remote compaction (the normal
 	 * path then stops the yielded turn and resets).
 	 */
-	attachYielded(a: {
+	async attachYielded(a: {
 		key: string;
 		fp: string;
 		idx: number;
@@ -596,13 +597,13 @@ export class TurnRunner {
 		messages?: any[];
 		transcriptPath?: string | null;
 		ctx: ResponseCtx;
-	}): Response | null {
+	}): Promise<Response | null> {
 		const { state } = this.deps;
 		const sess = this.sessions.get(a.key);
 		const task = sess?.current;
 		const y = task?.yielded;
 		if (!sess || !task || !y) return null;
-		const plan = planTurnHistory({
+		const plan = await this.planHistory(a.key, {
 			idx: a.idx,
 			priorLastIdx: sess.lastUserIndex,
 			localCompactedAtIndex: sess.localCompactedAtIndex,
@@ -611,8 +612,16 @@ export class TurnRunner {
 			messages: a.messages,
 			transcriptPath: a.transcriptPath,
 			continuation: !a.human,
+			lastActivityMs: state.lastActivityMs(keyHash(a.key)),
 		});
 		if (plan.action !== "normal" && plan.action !== "keep-warm-compaction")
+			return null;
+		// The wait for a compaction boundary can outlast the yield (the turn ended or was cancelled meanwhile).
+		if (
+			this.sessions.get(a.key) !== sess ||
+			sess.current !== task ||
+			task.yielded !== y
+		)
 			return null;
 		if (plan.action === "keep-warm-compaction")
 			this.keepWarm(a.key, sess, plan, sess.lastUserIndex, a.idx);
@@ -652,6 +661,31 @@ export class TurnRunner {
 			depth: task.yieldsSinceHuman,
 		});
 		return this.streamSegment(seg, a.model, a.ctx, { resumed: true });
+	}
+
+	/**
+	 * planTurnHistory, waiting first for this compaction's own boundary when the transcript still ends in a manual
+	 * boundary older than the conversation's last turn (await-compaction-boundary).
+	 */
+	private async planHistory(
+		key: string,
+		input: TurnHistoryPlanInput,
+	): Promise<TurnHistoryPlan> {
+		const plan = planTurnHistory(input);
+		if (plan.action !== "await-compaction-boundary") return plan;
+		const after = input.lastActivityMs ?? 0;
+		const { inspection, waitedMs } = await waitForBoundaryAfter(
+			input.transcriptPath,
+			after,
+			COMPACTION_BOUNDARY_WAIT_MS,
+		);
+		this.log("compaction-boundary-wait", {
+			sessionKey: key.slice(0, 8),
+			waitedMs,
+			found: inspection.boundaryMs !== null && inspection.boundaryMs > after,
+			origin: inspection.origin,
+		});
+		return planTurnHistory({ ...input, inspection });
 	}
 
 	async runTurn(a: TurnArgs): Promise<Response> {
@@ -699,8 +733,7 @@ export class TurnRunner {
 				: (persistedBinding?.compactionSig ?? null);
 		const priorAcpId = sess?.acpId ?? persistedBinding?.acpId ?? null;
 
-		const lastActivityMs = state.lastActivityMs(keyHash(key));
-		const historyInput = {
+		const plan = await this.planHistory(key, {
 			idx,
 			priorLastIdx,
 			localCompactedAtIndex,
@@ -708,24 +741,8 @@ export class TurnRunner {
 			priorAcpId,
 			messages,
 			transcriptPath,
-			lastActivityMs,
-		};
-		let plan = planTurnHistory(historyInput);
-		if (plan.action === "await-compaction-boundary") {
-			const after = lastActivityMs ?? 0;
-			const { inspection, waitedMs } = await waitForBoundaryAfter(
-				transcriptPath,
-				after,
-				COMPACTION_BOUNDARY_WAIT_MS,
-			);
-			this.log("compaction-boundary-wait", {
-				sessionKey: key.slice(0, 8),
-				waitedMs,
-				found: inspection.boundaryMs !== null && inspection.boundaryMs > after,
-				origin: inspection.origin,
-			});
-			plan = planTurnHistory({ ...historyInput, inspection });
-		}
+			lastActivityMs: state.lastActivityMs(keyHash(key)),
+		});
 		const contSig = plan.contSig;
 
 		if (plan.action === "refuse-rewind") {

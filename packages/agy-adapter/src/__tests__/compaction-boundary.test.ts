@@ -24,8 +24,8 @@ import {
 
 const envs: Env[] = [];
 const tmpDirs: string[] = [];
-const mk = () => {
-	const e = makeEnv();
+const mk = (o = {}) => {
+	const e = makeEnv(o);
 	envs.push(e);
 	return e;
 };
@@ -39,6 +39,8 @@ afterEach(async () => {
 
 const SID = (tag: string) => `cbnd-${tag}-0000-0000-000000000001`;
 const HOUR = 3_600_000;
+/** When this compaction's own boundary reaches the transcript in the race tests: inside the wait, well after the read. */
+const LATE_MS = 700;
 const iso = (ms: number) => new Date(ms).toISOString();
 const agyEntry = (n: number) => ({
 	type: "assistant",
@@ -172,7 +174,7 @@ describe("the first request after a compaction waits for its own boundary (integ
 		// This compaction's own boundary reaches the transcript 300 ms after the request.
 		const late = setTimeout(
 			() => append(path, [agyEntry(2), boundary("auto", Date.now())]),
-			300,
+			LATE_MS,
 		);
 		const r = await post(
 			env,
@@ -243,7 +245,7 @@ describe("the first request after a compaction waits for its own boundary (integ
 
 		const late = setTimeout(
 			() => append(b.path, [agyEntry(2), boundary("auto", Date.now())]),
-			300,
+			LATE_MS,
 		);
 		const rb = await post(
 			env,
@@ -264,6 +266,39 @@ describe("the first request after a compaction waits for its own boundary (integ
 			origin: "local-auto-idle",
 		});
 		expect(evs(env, "manual-compaction-reset")).toHaveLength(1);
+	});
+
+	test("a typed continue after an auto compaction attaches to the yielded turn: no reset, no cancel, no new prompt", async () => {
+		const env = mk({ yieldAfterMs: 300 });
+		const sid = SID("yielded");
+		const ws = makeProject(env, "yielded", sid);
+		const path = transcriptPathFor(env, ws, sid);
+		const r1 = await post(env, sid, mainBody(ws, [user("DRIP30")]));
+		expect(r1.stop).toBe("max_tokens");
+		append(path, [agyEntry(1), boundary("manual", Date.now() - HOUR)]);
+		const late = setTimeout(
+			() => append(path, [agyEntry(2), boundary("auto", Date.now())]),
+			LATE_MS,
+		);
+		const r2 = await post(
+			env,
+			sid,
+			mainBody(ws, [
+				summary("AUTO_SUMMARY"),
+				assistant("Ready."),
+				user("continue"),
+			]),
+		);
+		clearTimeout(late);
+		expect(r2.status).toBe(200);
+		expect(r2.text).not.toContain("› Context handoff");
+		const [w] = waits(env);
+		expect(w).toMatchObject({ found: true, origin: "local-auto-idle" });
+		expect(evs(env, "turn-resume")).toMatchObject([{ human: true }]);
+		expect(evs(env, "manual-compaction-reset")).toHaveLength(0);
+		expect(fakeLog(env).some((e) => e.ev === "cancel")).toBe(false);
+		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(1);
+		expect(fakeLog(env).filter((e) => e.ev === "session-new")).toHaveLength(1);
 	});
 
 	test("planted negative: a boundary that never lands ends the wait at the cap and keeps the session warm", async () => {
