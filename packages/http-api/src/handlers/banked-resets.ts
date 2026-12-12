@@ -22,6 +22,9 @@ export interface BankedResetsAccount {
 	provider: string | null;
 	custom_endpoint: string | null;
 	access_token?: string | null;
+	codex_auto_redeem_enabled?: boolean | number;
+	codex_auto_redeem_wait_for_refill?: boolean | number;
+	paused?: boolean | number;
 }
 
 interface AssessedAccount {
@@ -92,6 +95,16 @@ async function assessCodexAccounts(
 			resets: {
 				tracked: true,
 				...assessment,
+				...(account.codex_auto_redeem_enabled &&
+				account.codex_auto_redeem_wait_for_refill &&
+				!account.paused &&
+				account.access_token &&
+				!assessment.stale &&
+				assessment.availableCount &&
+				state.refillWaitUntil != null &&
+				state.refillWaitUntil > now
+					? { automaticWaitUntil: state.refillWaitUntil }
+					: {}),
 				stale: assessment.stale || account.access_token === null,
 			},
 			chatgptAccountHash: state.chatgptAccountHash,

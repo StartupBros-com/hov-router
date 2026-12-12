@@ -261,8 +261,9 @@ export function CodexAutoRedeemControl({
 				title={`Lets ${PRODUCT_NAME} spend one banked reset when this account's weekly limit is full and its own reset is more than an hour away.`}
 			/>
 			<p className="basis-full text-xs text-muted-foreground">
-				Spends one banked reset when the weekly limit is full. A spent reset
-				cannot be given back.
+				{account.codexAutoRedeemWaitForRefill
+					? "Waits for announced refills before spending. Turn off and back on to change timing."
+					: "Spends one banked reset when the weekly limit is full. A spent reset cannot be given back."}
 			</p>
 		</div>
 	);

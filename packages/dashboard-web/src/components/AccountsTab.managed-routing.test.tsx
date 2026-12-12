@@ -33,7 +33,7 @@ describe("automatic banked-reset switch click (#1114)", () => {
 		const toggles = createRoutingSettingToggles(client, async () => {});
 		let dialog: Account | null = null;
 		const autoRedeem = createCodexAutoRedeemSwitch({
-			write: (account) => toggles.codexAutoRedeem(account),
+			write: (account, wait) => toggles.codexAutoRedeem(account, wait),
 			openDialog: (account) => {
 				dialog = account;
 			},
@@ -53,6 +53,16 @@ describe("automatic banked-reset switch click (#1114)", () => {
 			["updateAccountCodexAutoRedeem", "acct-1", false],
 		]);
 		expect(h.dialog()).toBeNull();
+	});
+
+	it("sends the wait choice only after the operator confirms", async () => {
+		const h = harness();
+		await h.autoRedeem.click(account(false));
+		expect(h.calls).toEqual([]);
+		await h.autoRedeem.confirm(h.dialog() as Account, true);
+		expect(h.calls).toEqual([
+			["updateAccountCodexAutoRedeem", "acct-1", true, true],
+		]);
 	});
 
 	it("asks before turning it on, and writes nothing until confirmed", async () => {

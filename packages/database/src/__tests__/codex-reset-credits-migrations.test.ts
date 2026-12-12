@@ -110,6 +110,37 @@ describe("codex reset credit tables", () => {
 		old.close();
 	});
 
+	it("upgrades a previous balance without a wait and resets the deadline on login change", async () => {
+		addAccount(db, "acc-1", "one");
+		db.exec(`ALTER TABLE codex_reset_credit_state DROP COLUMN refill_wait_until;
+		ALTER TABLE codex_reset_credit_state DROP COLUMN refill_wait_poll_at;
+		UPDATE accounts SET codex_auto_redeem_enabled=1,codex_auto_redeem_wait_for_refill=1;
+		INSERT INTO codex_reset_credit_state(account_id,available_count,updated_at,chatgpt_account_hash) VALUES ('acc-1',2,100,'a')`);
+		runMigrations(db);
+		expect(await repo.getState("acc-1")).toMatchObject({
+			availableCount: 2,
+			refillWaitUntil: null,
+			refillWaitPollAt: null,
+		});
+		await repo.recordRefillWait("acc-1", "a", 200, 400);
+		runMigrations(db);
+		expect(await repo.getState("acc-1")).toMatchObject({
+			refillWaitUntil: 400,
+			refillWaitPollAt: 200,
+		});
+		await repo.recordCounts("acc-1", {
+			availableCount: 2,
+			applicableCount: null,
+			countsPresent: true,
+			observedAt: 250,
+			chatgptAccountHash: "b",
+		});
+		expect(await repo.getState("acc-1")).toMatchObject({
+			refillWaitUntil: null,
+			refillWaitPollAt: null,
+		});
+	});
+
 	it("deleting an account removes its state row and keeps its credit rows", async () => {
 		addAccount(db, "acc-1", "one");
 		await repo.recordCounts("acc-1", {

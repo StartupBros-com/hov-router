@@ -1,6 +1,6 @@
 # Codex reset announcements
 
-**Overview → Pool capacity** and **Accounts** show one expandable reset notice. It highlights the next announced time or, if none is upcoming, the most recent past time. Expand it for sources, scope, other announcements and weekly readings. Accounts follows the current filter and hides the notice if no Codex accounts match. The announcement does not confirm eligibility or capacity. Router never changes account selection, cooldowns, forecasts, provider polling, banked-reset actions or outgoing notices based on it.
+**Overview → Pool capacity** and **Accounts** show one expandable reset notice. It highlights the next announced time or, if none is upcoming, the most recent past time. Expand it for sources, scope, other announcements and weekly readings. Accounts follows the current filter and hides the notice if no Codex accounts match. The announcement does not confirm eligibility or capacity. Router never changes account selection, cooldowns, forecasts, provider polling or outgoing notices based on it. Waiting before automatic use is a separate opt-in.
 
 Off by default. Choose a local file or a signed HTTPS source, not both. Settings are server-only. Environment values override the corresponding JSON settings, including empty strings. Restart after changing them. An incomplete or conflicting source shows as unavailable without affecting routing.
 
@@ -11,6 +11,14 @@ When you choose **Use reset** on Overview or Accounts, Router compares the full 
 **Wait for now** closes the dialog without sending or scheduling anything. **Use 1 reset** still works immediately. If automatic use is already on, closing the dialog does not pause it. When turning it on could spend a reset, **Keep off for now** leaves the switch off.
 
 Router warns instead of suggesting a wait if the credit expires by the announced time or within five minutes afterward. It skips the comparison for stale data, unknown expiry, an unanswered automatic request or a rollover already seen for that account. No additional provider check runs.
+
+## Wait before automatic use
+
+In **Accounts → Details → Settings**, turn on **Use banked resets automatically** and check **Wait for announced refills** before confirming. Leave it unchecked for the usual immediate behavior. To change timing, turn automatic use off and back on. Other accounts, including other entries for the same login, keep their own settings.
+
+When the weekly limit is full, a current matching notice up to an hour ahead can delay a new automatic request until five minutes after the announced time. Unspecified plans or windows are possible matches, not promises. A correction can shorten the wait, never extend it. The deadline survives restarts and applies until usage shows room. The account can remain unavailable while waiting. **Use reset** still works immediately, and unanswered requests follow their usual retry rules.
+
+The router checks again on normal usage polls. A refill means no spend. If the deadline passes, the notice disappears or goes stale, or the earliest credit might expire within two minutes of the deadline, the usual automatic rules apply on a fresh full poll. Router does not wait while purchased credits are actively draining. Unknown expiry does not justify waiting; an explicitly non-expiring credit can wait. There is no scheduled redemption.
 
 ## Local file
 

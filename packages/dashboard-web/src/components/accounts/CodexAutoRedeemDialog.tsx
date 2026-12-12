@@ -1,4 +1,5 @@
 import type { AnthropicUsageData } from "@hov-router/types";
+import { useState } from "react";
 import type { Account } from "../../api";
 import { Button } from "../ui/button";
 import {
@@ -31,16 +32,19 @@ export function weeklyWindowReadsFull(account: Account): boolean {
 export function CodexAutoRedeemPanel({
 	accountName,
 	weeklyFull,
+	supportsWait,
 	timing,
 	onConfirm,
 	onClose,
 }: {
 	accountName: string;
 	weeklyFull: boolean;
+	supportsWait?: boolean;
 	timing?: ResetTimingContext;
-	onConfirm: () => void;
+	onConfirm: (waitForRefill: boolean) => void;
 	onClose: () => void;
 }) {
+	const [waitForRefill, setWaitForRefill] = useState(false);
 	const hint = useResetTiming(timing, Date.now(), true);
 	return (
 		<>
@@ -51,22 +55,42 @@ export function CodexAutoRedeemPanel({
 				</DialogDescription>
 			</DialogHeader>
 			<div className="min-h-24 space-y-3 overflow-y-auto overscroll-contain text-sm">
-				{hint && <ResetTimingHint hint={hint} />}
 				<p>
-					The router will spend one banked reset by itself when this account's
-					weekly limit is full and its own reset is more than an hour away.
-				</p>
-				<p>
-					A spent reset cannot be given back. After it spends one, it waits for
-					a usage check to show room in the weekly limit before it can spend
-					another.
+					Spend one banked reset when weekly usage reaches 100% and the
+					scheduled refill is at least an hour away.
 				</p>
 				{weeklyFull && (
 					<p data-testid="auto-redeem-weekly-full" className="font-medium">
-						This account's weekly usage already reads 100% or more. The router
-						may spend a banked reset within the next couple of minutes.
+						Already at 100% weekly usage. A reset may be spent within the next
+						couple of minutes.
 					</p>
 				)}
+				{supportsWait && (
+					<label className="flex cursor-pointer items-start gap-2 py-1">
+						<input
+							type="checkbox"
+							className="mt-0.5 size-4 shrink-0"
+							checked={waitForRefill}
+							onChange={(event) =>
+								setWaitForRefill(event.currentTarget.checked)
+							}
+						/>
+						<span>
+							<strong className="font-medium">
+								Wait for announced refills
+							</strong>
+							<span className="block text-xs text-muted-foreground">
+								Wait up to 65 minutes if a refill is due within an hour. Without
+								a matching notice or enough time before expiry, use a reset as
+								usual.
+							</span>
+						</span>
+					</label>
+				)}
+				{hint && <ResetTimingHint hint={hint} />}
+				<p className="text-xs text-muted-foreground">
+					Another reset requires a usage check showing room first.
+				</p>
 			</div>
 			<DialogFooter className="gap-y-2">
 				<Button
@@ -80,7 +104,7 @@ export function CodexAutoRedeemPanel({
 				<Button
 					size="touch"
 					variant={hint?.canWait ? "outline" : "default"}
-					onClick={onConfirm}
+					onClick={() => onConfirm(waitForRefill)}
 				>
 					Turn on
 				</Button>
@@ -98,7 +122,7 @@ export function CodexAutoRedeemDialog({
 }: {
 	account: Account;
 	timing?: ResetTimingContext;
-	onConfirm: () => void;
+	onConfirm: (waitForRefill: boolean) => void;
 	onClose: () => void;
 }) {
 	return (
@@ -111,6 +135,7 @@ export function CodexAutoRedeemDialog({
 			<DialogContent className="max-h-[95dvh] max-w-md grid-rows-[auto_minmax(6rem,1fr)_auto] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]">
 				<CodexAutoRedeemPanel
 					accountName={account.name}
+					supportsWait={account.codexAutoRedeemWaitForRefill !== undefined}
 					timing={timing}
 					weeklyFull={weeklyWindowReadsFull(timing?.account ?? account)}
 					onConfirm={onConfirm}

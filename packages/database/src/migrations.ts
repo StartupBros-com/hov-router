@@ -393,6 +393,8 @@ function ensureCodexResetCreditsSchema(db: Database): void {
 			applicable_available_count INTEGER,
 			counts_present INTEGER NOT NULL DEFAULT 0,
 			counts_observed_at INTEGER,
+			refill_wait_until INTEGER,
+			refill_wait_poll_at INTEGER,
 			listed_available_count INTEGER,
 			listed_applicable_count INTEGER,
 			last_list_success_at INTEGER,
@@ -641,7 +643,8 @@ export function ensureSchema(db: Database): void {
 			extra_usage_holds TEXT,
 			overage_billed_at INTEGER,
 			overage_billed_family TEXT,
-			codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0
+			codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
+			codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0
 		)
 	`);
 
@@ -2083,6 +2086,17 @@ export function runMigrations(db: Database, dbPath?: string): void {
 	ensureQualityRouteSchema(db);
 	// Ensure base schema exists first (outside transaction as it creates tables)
 	ensureSchema(db);
+	if (!tableHasColumn(db, "codex_reset_credit_state", "refill_wait_until")) {
+		db.run(
+			"ALTER TABLE codex_reset_credit_state ADD COLUMN refill_wait_until INTEGER",
+		);
+	}
+	if (!tableHasColumn(db, "codex_reset_credit_state", "refill_wait_poll_at")) {
+		db.run(
+			"ALTER TABLE codex_reset_credit_state ADD COLUMN refill_wait_poll_at INTEGER",
+		);
+	}
+
 	migrateCodexResetRedemptionsAutomaticUse(db);
 	ensureIncidentsSchema(db);
 	// Clean break from legacy append-only alerts & cache-health reuse tables (#1202).
@@ -2681,6 +2695,14 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Added codex_credit_drain_enabled column to accounts table");
 		}
 
+		if (
+			!initialAccountsColumnNames.includes("codex_auto_redeem_wait_for_refill")
+		) {
+			db.run(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0",
+			);
+		}
+
 		// Add codex_auto_redeem_enabled column: per-account opt-in to have the
 		// router use one banked reset by itself once the account's weekly
 		// window is full (issue #1114). Default 0 = only a person spends one.
@@ -2852,7 +2874,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					extra_usage_holds TEXT,
 					overage_billed_at INTEGER,
 					overage_billed_family TEXT,
-					codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0
+					codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
+					codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0
 				)
 			`).run();
 
@@ -2873,7 +2896,7 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					public_value_enabled, public_value_label, public_value_id,
 					public_value_plan,
 					extra_usage_holds, overage_billed_at, overage_billed_family,
-					codex_auto_redeem_enabled
+					codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill
 				FROM accounts
 			`).run();
 
@@ -3215,7 +3238,7 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			       public_value_enabled, public_value_label, public_value_id,
 			       public_value_plan,
 			       extra_usage_holds, overage_billed_at, overage_billed_family,
-			       codex_auto_redeem_enabled
+			       codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill
 			FROM accounts
 		`).run();
 

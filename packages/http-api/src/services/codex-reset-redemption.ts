@@ -34,6 +34,11 @@ const SETTLED_OUTCOMES: ReadonlySet<string> = new Set<RedeemResetOutcome>([
 	"no_credit",
 ]);
 
+interface PollAuthorization {
+	owner: string | null;
+	waitForRefill: boolean;
+}
+
 export interface CodexResetRedemptionDeps {
 	dbOps: Pick<
 		DatabaseOperations,
@@ -222,8 +227,9 @@ export class CodexResetRedemptionService {
 		accountId: string,
 		requestId: string,
 		observedAt: number,
+		poll?: PollAuthorization,
 	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
-		return this.open(accountId, requestId, observedAt);
+		return this.open(accountId, requestId, observedAt, poll);
 	}
 
 	/** `observedAt` set means an automatic request, guarded as above. */
@@ -231,6 +237,7 @@ export class CodexResetRedemptionService {
 		accountId: string,
 		requestId: string,
 		observedAt?: number,
+		poll?: PollAuthorization,
 	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
 		const stored = await this.redemptions.findByRequestId(requestId);
 		if (stored) return this.answerStored(stored, accountId, observedAt);
@@ -248,7 +255,10 @@ export class CodexResetRedemptionService {
 		if (!state) return refuse(409, "counts_stale");
 		const chatgptAccountHash =
 			await this.deps.readChatGptAccountHash(accountId);
-		if (state.chatgptAccountHash !== chatgptAccountHash)
+		if (
+			state.chatgptAccountHash !== chatgptAccountHash ||
+			(poll && poll.owner !== chatgptAccountHash)
+		)
 			return refuse(409, "counts_stale");
 		const now = this.deps.now();
 		const assessment = assessBankedResets(state, live, now);
@@ -271,7 +281,13 @@ export class CodexResetRedemptionService {
 			chatgptAccountHash,
 			availableBefore: assessment.availableCount,
 			at: now,
-			...(observedAt === undefined ? {} : { automatic: true, observedAt }),
+			...(observedAt === undefined
+				? {}
+				: {
+						automatic: true,
+						observedAt,
+						expectedWaitForRefill: poll?.waitForRefill,
+					}),
 		});
 		switch (inserted.result) {
 			case "created":

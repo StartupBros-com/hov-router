@@ -12,6 +12,9 @@ export interface CodexResetCreditState {
 	applicableCount: number | null;
 	countsPresent: boolean;
 	countsObservedAt: number | null;
+	/** Upper bound during this continuous stretch of full weekly readings. */
+	refillWaitUntil: number | null;
+	refillWaitPollAt: number | null;
 	listedAvailableCount: number | null;
 	listedApplicableCount: number | null;
 	lastListSuccessAt: number | null;
@@ -70,6 +73,8 @@ function toState(row: Raw): CodexResetCreditState {
 		applicableCount: numOrNull(row.applicable_available_count),
 		countsPresent: Number(row.counts_present) !== 0,
 		countsObservedAt: numOrNull(row.counts_observed_at),
+		refillWaitUntil: numOrNull(row.refill_wait_until),
+		refillWaitPollAt: numOrNull(row.refill_wait_poll_at),
 		listedAvailableCount: numOrNull(row.listed_available_count),
 		listedApplicableCount: numOrNull(row.listed_applicable_count),
 		lastListSuccessAt: numOrNull(row.last_list_success_at),
@@ -120,6 +125,23 @@ export class CodexResetCreditsRepository extends BaseRepository<never> {
 		return rows.map(toState);
 	}
 
+	/** A newer room poll releases the cap. A delayed older poll cannot overwrite it. */
+	async recordRefillWait(
+		accountId: string,
+		owner: string | null,
+		fetchedAt: number,
+		until: number | null,
+	) {
+		return this.runWithChanges(
+			`UPDATE codex_reset_credit_state SET refill_wait_until = ?, refill_wait_poll_at = ?
+			 WHERE account_id = ? AND chatgpt_account_hash IS ?
+			 AND (refill_wait_poll_at IS NULL OR refill_wait_poll_at < ?)
+			 AND (? IS NULL OR EXISTS (SELECT 1 FROM accounts WHERE id = ? AND codex_auto_redeem_enabled = 1
+			 AND codex_auto_redeem_wait_for_refill = 1))`,
+			[until, fetchedAt, accountId, owner, fetchedAt, until, accountId],
+		);
+	}
+
 	/** Bind the reading even if the first list fetch fails. A different login needs a new baseline. */
 	async recordCounts(
 		accountId: string,
@@ -141,6 +163,10 @@ export class CodexResetCreditsRepository extends BaseRepository<never> {
 				applicable_available_count = excluded.applicable_available_count,
 				counts_present = excluded.counts_present,
 				counts_observed_at = excluded.counts_observed_at,
+				refill_wait_until = CASE WHEN excluded.chatgpt_account_hash IS NOT NULL AND excluded.chatgpt_account_hash IS NOT chatgpt_account_hash
+					THEN NULL ELSE refill_wait_until END,
+				refill_wait_poll_at = CASE WHEN excluded.chatgpt_account_hash IS NOT NULL AND excluded.chatgpt_account_hash IS NOT chatgpt_account_hash
+					THEN NULL ELSE refill_wait_poll_at END,
 				baseline_at = CASE WHEN excluded.chatgpt_account_hash IS NOT NULL AND excluded.chatgpt_account_hash IS NOT chatgpt_account_hash
 					THEN excluded.updated_at ELSE baseline_at END,
 				last_list_success_at = CASE WHEN excluded.chatgpt_account_hash IS NOT NULL AND excluded.chatgpt_account_hash IS NOT chatgpt_account_hash

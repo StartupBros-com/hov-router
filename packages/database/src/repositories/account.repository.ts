@@ -61,6 +61,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
 				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
+				codex_auto_redeem_wait_for_refill,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
@@ -98,6 +99,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
 				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
+				codex_auto_redeem_wait_for_refill,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
@@ -819,10 +821,11 @@ export class AccountRepository extends BaseRepository<Account> {
 	async setCodexAutoRedeemEnabled(
 		accountId: string,
 		enabled: boolean,
+		waitForRefill = false,
 	): Promise<void> {
 		await this.run(
-			`UPDATE accounts SET codex_auto_redeem_enabled = ? WHERE id = ?`,
-			[enabled ? 1 : 0, accountId],
+			`UPDATE accounts SET codex_auto_redeem_enabled = ?, codex_auto_redeem_wait_for_refill = ? WHERE id = ?`,
+			[enabled ? 1 : 0, enabled && waitForRefill ? 1 : 0, accountId],
 		);
 	}
 

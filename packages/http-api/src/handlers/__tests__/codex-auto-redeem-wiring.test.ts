@@ -18,7 +18,9 @@ import {
 	registerCodexResetRedeemer,
 	unregisterCodexResetRedeemer,
 } from "@hov-router/proxy";
+import type { ResetAdvisoriesResponse } from "@hov-router/types";
 import { CodexResetCreditObserver } from "../../services/codex-reset-credits";
+import { loadBankedResets } from "../banked-resets";
 import { createCodexPollFollowUp } from "../redeem-reset";
 
 const SERVER = "auto-redeem-wiring-test-server";
@@ -93,7 +95,10 @@ function whamBody(weekly: number, resetInMs: number) {
 }
 
 /** Start one real poll and wait until the follow-up has finished with it. */
-async function pollOnce(body: unknown): Promise<UsageSnapshotPayload> {
+async function pollOnce(
+	body: unknown,
+	snapshot?: () => ResetAdvisoriesResponse,
+): Promise<UsageSnapshotPayload> {
 	globalThis.fetch = (async (input: RequestInfo | URL) => {
 		polledUrls.push(String(input));
 		return Response.json(body);
@@ -111,6 +116,7 @@ async function pollOnce(body: unknown): Promise<UsageSnapshotPayload> {
 			Date.now,
 			async () => CHATGPT_ID,
 		),
+		snapshot,
 	);
 	const handled = new Promise<UsageSnapshotPayload>((resolve) => {
 		usageCache.startPolling(
@@ -171,6 +177,83 @@ afterEach(async () => {
 });
 
 describe("automatic banked-reset use, wired as the server wires it", () => {
+	it("holds an opted-in poll, shows its deadline and resumes on withdrawal without an extra fetch", async () => {
+		await insertAccount(true);
+		await dbOps.setCodexAutoRedeemEnabled(ACCOUNT, true, true);
+		const start = Date.now();
+		const time = (m: number) => new Date(start + m * MINUTE).toISOString();
+		const snapshot = (): ResetAdvisoriesResponse => ({
+			status: "current",
+			issuedAt: time(-1),
+			validUntil: time(15),
+			advisories: [
+				{
+					id: "refill",
+					kind: "reset_announced",
+					product: "codex",
+					plans: ["pro"],
+					windows: ["seven_day"],
+					announcedAt: time(-5),
+					expectedAt: time(5),
+					expiresAt: time(12),
+					timing: "by",
+					sourceZone: "+00:00",
+					sourceUrl: "https://example.org/refill",
+				},
+			],
+		});
+		const body = { ...whamBody(100, 3 * DAY), plan_type: "Pro" };
+		await pollOnce(body, snapshot);
+		expect(consumeCalls).toHaveLength(0);
+		expect(polledUrls).toHaveLength(1);
+		const account = await dbOps.getAccount(ACCOUNT);
+		if (!account) throw new Error("account missing");
+		const read = async () =>
+			(await loadBankedResets(dbOps, [account], Date.now())).get(ACCOUNT);
+		expect(await read()).toMatchObject({
+			automaticWaitUntil: start + 10 * MINUTE,
+			lastAutomaticUse: null,
+		});
+		await pollOnce(body, () => ({ ...snapshot(), advisories: [] }));
+		expect(consumeCalls).toHaveLength(1);
+		expect((await read())?.automaticWaitUntil).toBeUndefined();
+	});
+
+	it("does not prolong purchased-credit drain while waiting for a refill", async () => {
+		await insertAccount(true);
+		await dbOps.setCodexCreditDrainEnabled(ACCOUNT, true);
+		await dbOps.setCodexAutoRedeemEnabled(ACCOUNT, true, true);
+		const time = (minutes: number) =>
+			new Date(Date.now() + minutes * MINUTE).toISOString();
+		await pollOnce(
+			{
+				...whamBody(100, 3 * DAY),
+				credits: { has_credits: true, balance: "8" },
+			},
+			() => ({
+				status: "current",
+				issuedAt: time(-1),
+				validUntil: time(15),
+				advisories: [
+					{
+						id: "refill",
+						kind: "reset_announced",
+						product: "codex",
+						plans: null,
+						windows: null,
+						announcedAt: time(-5),
+						expectedAt: time(5),
+						expiresAt: time(12),
+						timing: "by",
+						sourceZone: "+00:00",
+						sourceUrl: "https://example.org/refill",
+					},
+				],
+			}),
+		);
+		expect(consumeCalls).toHaveLength(1);
+	});
+
 	it("spends one reset through the registered redeemer when a real poll reads the weekly window full", async () => {
 		await insertAccount(true);
 

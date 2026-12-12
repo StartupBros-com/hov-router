@@ -1,9 +1,21 @@
+import {
+	AUTOMATIC_POLL_BUFFER,
+	RESET_LOOKAHEAD,
+	RESET_RECHECK,
+	refillTarget,
+} from "@hov-router/core/reset-timing";
 import type { DatabaseOperations } from "@hov-router/database";
 import { Logger } from "@hov-router/logger";
 import {
 	isCodexSubscriptionEndpoint,
 	resolveCodexEndpoint,
 } from "@hov-router/providers";
+import {
+	DEFAULT_CAPACITY_SNAPSHOT_FRESHNESS_MS,
+	isCodexCreditDrainActive,
+} from "@hov-router/proxy/usage-throttling";
+import type { Account, ResetAdvisoriesResponse } from "@hov-router/types";
+import { assessBankedResets } from "./codex-reset-credits";
 import type {
 	CodexResetRedemptionService,
 	RedeemResetServiceResult,
@@ -15,7 +27,7 @@ const log = new Logger("CodexAutoRedeem");
  * A weekly window that resets on its own within this long is left to do so:
  * a banked reset would buy less than an hour.
  */
-export const AUTO_REDEEM_MIN_RESET_LEAD_MS = 60 * 60 * 1000;
+export const AUTO_REDEEM_MIN_RESET_LEAD_MS = RESET_LOOKAHEAD;
 
 /** Attempts in all, first send included, for one automatic request id. */
 export const AUTO_REDEEM_MAX_ATTEMPTS = 3;
@@ -32,6 +44,8 @@ export type AutoRedeemSkip =
 	| "reset_unknown"
 	/** The weekly window resets on its own within the hour. */
 	| "reset_soon"
+	| "announced_refill"
+	| "stale_poll"
 	/** Another poll is already handling this ChatGPT account. */
 	| "busy"
 	/** A person's request, or one out of attempts, is open on the account. */
@@ -57,11 +71,14 @@ export type AutoRedeemOutcome =
 export interface CodexAutoRedeemDeps {
 	dbOps: Pick<
 		DatabaseOperations,
-		"getAccount" | "getCodexResetRedemptionsRepository"
+		| "getAccount"
+		| "getCodexResetRedemptionsRepository"
+		| "getCodexResetCreditsRepository"
 	>;
 	redemption: Pick<CodexResetRedemptionService, "redeemAutomatically">;
 	/** The hashed ChatGPT account the stored token names, or null when none. */
 	readChatGptAccountHash(accountId: string): Promise<string | null>;
+	getResetAdvisories?: () => ResetAdvisoriesResponse;
 	newRequestId(): string;
 	now(): number;
 }
@@ -121,6 +138,7 @@ export class CodexAutoRedeemService {
 	async observePoll(input: {
 		accountId: string;
 		data: unknown;
+		codexAccountHash?: string | null;
 		/** When the poll's request went out; absent means room is never recorded. */
 		fetchStartedAt?: number;
 	}): Promise<AutoRedeemOutcome> {
@@ -129,11 +147,26 @@ export class CodexAutoRedeemService {
 		if (reading.kind === "none") return skipped("no_reading");
 		if (reading.kind === "room") {
 			if (input.fetchStartedAt !== undefined) {
+				const owner = await this.deps.readChatGptAccountHash(accountId);
+				if (
+					input.codexAccountHash !== undefined &&
+					input.codexAccountHash !== owner
+				)
+					return skipped("stale_poll");
 				await this.redemptions.markCapacitySeen({
 					accountId,
-					chatgptAccountHash: await this.deps.readChatGptAccountHash(accountId),
+					chatgptAccountHash: owner,
 					observedAt: input.fetchStartedAt,
 				});
+				// A room reading ends a persisted wait even if this boot has no feed.
+				if (
+					Number.isFinite(input.fetchStartedAt) &&
+					input.fetchStartedAt <= this.deps.now()
+				) {
+					await this.deps.dbOps
+						.getCodexResetCreditsRepository()
+						.recordRefillWait(accountId, owner, input.fetchStartedAt, null);
+				}
 			}
 			return skipped("room");
 		}
@@ -160,27 +193,107 @@ export class CodexAutoRedeemService {
 		if (observedAt === undefined) return skipped("no_fetch_time");
 
 		const hash = await this.deps.readChatGptAccountHash(accountId);
+		if (input.codexAccountHash !== undefined && input.codexAccountHash !== hash)
+			return skipped("stale_poll");
 		const key = hash ?? `account:${accountId}`;
 		// No await between the check and the claim.
 		if (this.busy.has(key)) return skipped("busy");
 		this.busy.add(key);
 		try {
-			return await this.redeem(accountId, account.name, observedAt);
+			return await this.redeem(account, observedAt, hash, input.data);
 		} finally {
 			this.busy.delete(key);
 		}
 	}
 
-	private async redeem(
-		accountId: string,
-		accountName: string,
+	/** Only a poll can open a request. A bulletin can veto one, never schedule it. */
+	private async waitForRefill(
+		account: Account,
+		owner: string | null,
 		observedAt: number,
+		data: unknown,
+	): Promise<AutoRedeemSkip | null> {
+		const { id: accountId } = account;
+		const repo = this.deps.dbOps.getCodexResetCreditsRepository();
+		const state = await repo.getState(accountId);
+		const now = this.deps.now();
+		if (
+			!Number.isFinite(observedAt) ||
+			observedAt > now ||
+			now - observedAt > DEFAULT_CAPACITY_SNAPSHOT_FRESHNESS_MS ||
+			(state?.refillWaitPollAt != null && observedAt <= state.refillWaitPollAt)
+		)
+			return "stale_poll";
+		if (!state || state.chatgptAccountHash !== owner) return "stale_poll";
+		const prior = state.refillWaitUntil;
+		// Even if the bulletin has since disappeared, don't spend on a reading
+		// that was already in flight when the wait expired.
+		if (prior != null && now >= prior)
+			return observedAt < prior ? "stale_poll" : null;
+		const bulletin = isCodexCreditDrainActive(account, now)
+			? undefined
+			: this.deps.getResetAdvisories?.();
+		let deadline: number | null = null;
+		if (
+			bulletin?.status === "current" &&
+			Date.parse(bulletin.issuedAt) <= now
+		) {
+			for (const item of bulletin.advisories) {
+				const target = refillTarget(bulletin, item, accountId, data, now, true);
+				if (target == null || target > now + RESET_LOOKAHEAD) continue;
+				deadline = Math.min(deadline ?? Infinity, target + RESET_RECHECK);
+			}
+		}
+		if (deadline != null) {
+			// Corrections may shorten the first deadline, never extend it.
+			deadline = Math.min(prior ?? Infinity, deadline);
+			const live = await repo.listCredits(accountId, {
+				includeVanished: false,
+			});
+			const held = assessBankedResets(state, live, now);
+			if (
+				held.stale ||
+				!held.availableCount ||
+				held.observedAt == null ||
+				held.observedAt > now
+			)
+				return "stale_poll";
+			// Leave a normal poll interval after the grace period. No listed ID
+			// is not evidence that a credit will last through the wait.
+			if (
+				!held.doesNotExpire &&
+				(held.soonestExpiresAt == null ||
+					held.soonestExpiresAt <= deadline + AUTOMATIC_POLL_BUFFER)
+			)
+				deadline = null;
+		}
+		if (deadline == null && prior == null) return null;
+		const updated = await repo.recordRefillWait(
+			accountId,
+			owner,
+			observedAt,
+			deadline ?? observedAt,
+		);
+		if (!updated) return "stale_poll";
+		return deadline != null ? "announced_refill" : null;
+	}
+
+	private async redeem(
+		account: Account,
+		observedAt: number,
+		owner: string | null,
+		data: unknown,
 	): Promise<AutoRedeemOutcome> {
+		const { id: accountId, name: accountName } = account;
 		const open = await this.redemptions.findOpenForAccount(accountId);
 		if (open) {
 			if (open.origin !== "auto" || open.attempts >= AUTO_REDEEM_MAX_ATTEMPTS) {
 				return skipped("open_request");
 			}
+		}
+		if (!open && account.codex_auto_redeem_wait_for_refill) {
+			const reason = await this.waitForRefill(account, owner, observedAt, data);
+			if (reason) return skipped(reason);
 		}
 		const resend = open !== null;
 		const requestId = open?.requestId ?? this.deps.newRequestId();
@@ -188,6 +301,7 @@ export class CodexAutoRedeemService {
 			accountId,
 			requestId,
 			observedAt,
+			{ owner, waitForRefill: !!account.codex_auto_redeem_wait_for_refill },
 		);
 		if (result.status === "awaiting_capacity") {
 			return skipped("awaiting_capacity");
@@ -224,6 +338,7 @@ export interface CodexPollSnapshot {
 	accountId: string;
 	provider: string;
 	data: unknown;
+	codexAccountHash?: string | null;
 	/** When the poll's request went out. */
 	fetchStartedAt?: number;
 }
@@ -262,6 +377,7 @@ export class CodexPollFollowUp {
 				accountId,
 				data: payload.data,
 				fetchStartedAt: payload.fetchStartedAt,
+				codexAccountHash: payload.codexAccountHash,
 			});
 		} catch (err) {
 			this.warn(`Automatic reset use failed for account ${accountId}: ${err}`);
