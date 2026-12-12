@@ -57,6 +57,8 @@ export interface SessionBinding {
  */
 export class AdapterState {
 	readonly priorRuns = new Map<string, string>();
+	/** Per conversation (key hash): when its last journal record was written, from the journal at start, then live. */
+	private readonly lastActivity = new Map<string, number>();
 	private readonly delivered = new Map<string, Map<string, number>>();
 	private bindings: Record<string, SessionBinding> = {};
 	private readonly dir: string;
@@ -122,7 +124,10 @@ export class AdapterState {
 					}
 				}
 				if (typeof r.kh === "string") {
-					if (Number.isFinite(ms)) khLastSeen.set(r.kh, ms);
+					if (Number.isFinite(ms)) {
+						khLastSeen.set(r.kh, ms);
+						this.lastActivity.set(r.kh, ms);
+					}
 					if (Array.isArray(r.parts) && typeof r.idx === "number") {
 						this.markDelivered(r.kh, r.idx, r.parts);
 					}
@@ -232,10 +237,21 @@ export class AdapterState {
 		// segment is gone (agent crash, idle stop), nothing may dispatch it again.
 		if (typeof rec.fp === "string" && typeof rec.state === "string")
 			this.priorRuns.set(rec.fp, rec.state);
+		const now = new Date();
+		if (typeof rec.kh === "string")
+			this.lastActivity.set(rec.kh, now.getTime());
 		appendFileSync(
 			this.journalFile,
-			`${JSON.stringify({ t: new Date().toISOString(), ...rec })}\n`,
+			`${JSON.stringify({ t: now.toISOString(), ...rec })}\n`,
 		);
+	}
+
+	/**
+	 * When this conversation (key hash) last had a turn dispatched, resumed or answered, or its history reset: the
+	 * journal records that carry `kh`. Null when the journal has none for it.
+	 */
+	lastActivityMs(kh: string): number | null {
+		return this.lastActivity.get(kh) ?? null;
 	}
 
 	get banned(): boolean {

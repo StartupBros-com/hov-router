@@ -62,6 +62,14 @@ import {
 	runningToolText,
 	toolFileName,
 } from "./tool-lines";
+import { waitForBoundaryAfter } from "./workspace";
+
+/**
+ * How long a request whose transcript still ends in an older manual boundary waits for its own compaction's boundary.
+ * Claude Code writes the boundary just before it sends the request; the 5 such misreads in production landed within
+ * 60 ms of the read.
+ */
+export const COMPACTION_BOUNDARY_WAIT_MS = 1_500;
 
 /**
  * Executes turns over ACP: `session/prompt` dispatch, ACP update reducer,
@@ -691,7 +699,8 @@ export class TurnRunner {
 				: (persistedBinding?.compactionSig ?? null);
 		const priorAcpId = sess?.acpId ?? persistedBinding?.acpId ?? null;
 
-		const plan = planTurnHistory({
+		const lastActivityMs = state.lastActivityMs(keyHash(key));
+		const historyInput = {
 			idx,
 			priorLastIdx,
 			localCompactedAtIndex,
@@ -699,7 +708,24 @@ export class TurnRunner {
 			priorAcpId,
 			messages,
 			transcriptPath,
-		});
+			lastActivityMs,
+		};
+		let plan = planTurnHistory(historyInput);
+		if (plan.action === "await-compaction-boundary") {
+			const after = lastActivityMs ?? 0;
+			const { inspection, waitedMs } = await waitForBoundaryAfter(
+				transcriptPath,
+				after,
+				COMPACTION_BOUNDARY_WAIT_MS,
+			);
+			this.log("compaction-boundary-wait", {
+				sessionKey: key.slice(0, 8),
+				waitedMs,
+				found: inspection.boundaryMs !== null && inspection.boundaryMs > after,
+				origin: inspection.origin,
+			});
+			plan = planTurnHistory({ ...historyInput, inspection });
+		}
 		const contSig = plan.contSig;
 
 		if (plan.action === "refuse-rewind") {

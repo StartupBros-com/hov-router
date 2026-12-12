@@ -12,7 +12,11 @@ import {
 	type PromptImage,
 } from "./request";
 import { type AdapterState, sha } from "./state";
-import { type CompactionOrigin, inspectCompactionOrigin } from "./workspace";
+import {
+	type CompactionInspection,
+	type CompactionOrigin,
+	inspectCompaction,
+} from "./workspace";
 
 export interface TurnHistoryPlanInput {
 	idx: number;
@@ -29,6 +33,13 @@ export interface TurnHistoryPlanInput {
 	 * transcript tail says (an older manual boundary, or a summary written by another model).
 	 */
 	continuation?: boolean;
+	/**
+	 * When this conversation last had a turn dispatched, resumed or answered here (journal time, ms). A manual
+	 * boundary written before it belongs to an earlier compaction, not to the one this request carries.
+	 */
+	lastActivityMs?: number | null;
+	/** The transcript reading to use: the caller waited for this request's own boundary (await-compaction-boundary). */
+	inspection?: CompactionInspection;
 }
 
 export type TurnHistoryPlan =
@@ -46,6 +57,12 @@ export type TurnHistoryPlan =
 	  }
 	| {
 			action: "reset-remote-compaction";
+			contSig: string;
+			origin: CompactionOrigin;
+	  }
+	| {
+			/** The tail ends in a manual boundary older than the last turn: wait for this compaction's own boundary. */
+			action: "await-compaction-boundary";
 			contSig: string;
 			origin: CompactionOrigin;
 	  };
@@ -79,9 +96,20 @@ export function planTurnHistory(input: TurnHistoryPlanInput): TurnHistoryPlan {
 	const hasNewCompaction = contSig !== null && contSig !== priorCompactionSig;
 
 	if (priorLastIdx !== null && priorLastIdx >= 0 && hasNewCompaction) {
-		const origin = inspectCompactionOrigin(transcriptPath);
+		const seen = input.inspection ?? inspectCompaction(transcriptPath);
+		const origin = seen.origin;
+		// Only a manual reading resets a warm session, so only a stale manual one is worth a wait. Still stale after
+		// the wait: keep the session warm, since a wrong keep-warm costs an unused summary and a wrong reset the session.
+		const staleManual =
+			origin === "local-manual" &&
+			seen.boundaryMs !== null &&
+			typeof input.lastActivityMs === "number" &&
+			seen.boundaryMs <= input.lastActivityMs;
+		if (staleManual && !input.inspection && !input.continuation)
+			return { action: "await-compaction-boundary", contSig, origin };
 		const keepWarm =
 			origin === "local-auto-idle" ||
+			(staleManual && priorAcpId !== null) ||
 			(origin !== "remote" &&
 				(isOwnLocalStub ||
 					(origin === "unknown" && localCompactedAtIndex === priorLastIdx)));
