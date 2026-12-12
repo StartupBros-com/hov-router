@@ -1,6 +1,7 @@
 import { describe, expect, it, mock } from "bun:test";
 import { ExternalUsageRepository } from "../../../packages/database/src/repositories/external-usage.repository";
 import { ExternalCodexScanner } from "../../../packages/http-api/src/services/external-codex-scanner";
+import { isAnchoredWeeklyWindow } from "../../../packages/http-api/src/services/usage-window-ledger";
 import { startExternalCodexScheduler } from "../../../packages/proxy/src/external-codex-scheduler";
 
 // Server unit tests exercise exported pure lifecycle helpers without booting a
@@ -56,6 +57,7 @@ mock.module("@hov-router/http-api", () => ({
 	createCodexPollFollowUp: () => ({ observeSnapshot: async () => {} }),
 	createForwardedHostReader: () => () => null,
 	createTailscaleDashboardVerifier: () => () => null,
+	isAnchoredWeeklyWindow,
 	isApiNamespace: () => false,
 	memberNoticeStartupWarning: () => null,
 	runMemberNoticePass: async () => {},
