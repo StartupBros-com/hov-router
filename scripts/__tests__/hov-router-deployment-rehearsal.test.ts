@@ -22,6 +22,7 @@ import {
 	prepareTransaction,
 	processExists,
 	recoverTransaction,
+	waitForBackendCommit,
 } from "../hov-router-deployment-transaction.mjs";
 import { resolveNodeExecutable } from "./node-runtime";
 const root = join(import.meta.dir, "..", "..");
@@ -49,8 +50,49 @@ async function until<T>(f: () => T | Promise<T>) {
 	}
 	throw new Error("rehearsal condition timeout");
 }
+test("receipt polling rechecks every input and times out without committing", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-receipt-"));
+	try {
+		const pinPath = join(dir, "pin");
+		const intent = join(dir, "intent.json");
+		const receipt = join(dir, "commit.json");
+		writeFileSync(pinPath, "candidate");
+		const pinHash = fileHash(pinPath);
+		const transactionId = crypto.randomUUID();
+		const manifest = { transactionId, candidatePinHash: pinHash };
+		const transaction = { phase: "candidate_verified", manifest, previous: { pinPath } };
+		durableWrite(intent, transaction);
+		let misses = 0;
+		const ready = await waitForBackendCommit(dir, transactionId, async (ms: number) => {
+			expect(ms).toBe(100);
+			switch (++misses) {
+				case 1: writeFileSync(receipt, "{"); break;
+				case 2: durableWrite(receipt, { transactionId: "old", pinHash }); break;
+				case 3:
+					durableWrite(receipt, { transactionId, pinHash });
+					durableWrite(intent, { ...transaction, manifest: { ...manifest, candidatePinHash: "other" } });
+					break;
+				case 4:
+					durableWrite(intent, transaction);
+					writeFileSync(pinPath, "previous");
+					break;
+				case 5: writeFileSync(pinPath, "candidate"); break;
+			}
+		});
+		expect(ready).toBe(true);
+		expect(misses).toBe(5);
+		let waits = 0;
+		expect(await waitForBackendCommit(dir, "different", async () => { waits++; })).toBe(false);
+		expect(waits).toBe(600);
+		expect(JSON.parse(readFileSync(intent, "utf8"))).toEqual(transaction);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test.each([
 	"commit",
+	"stop_while_polling",
 	"bad_nonce",
 	"bad_source",
 	"early_exit",
@@ -318,7 +360,7 @@ test.each([
 			}
 		}
 		if (
-			!["commit", "rss_then_commit", "rss_prepared", "runner_crash"].includes(
+			!["commit", "rss_then_commit", "rss_prepared", "runner_crash", "stop_while_polling"].includes(
 				mode,
 			)
 		) {
@@ -362,6 +404,26 @@ test.each([
 		});
 		expect(existsSync(`/proc/${runtime.oldPid}`)).toBe(false);
 		expect(verified.candidatePid).not.toBe(runtime.oldPid);
+		if (mode === "stop_while_polling" || mode === "commit") {
+			const runnerPid = runner.pid!;
+			const poller = await until(() =>
+				readFileSync(`/proc/${runnerPid}/task/${runnerPid}/children`, "utf8")
+					.trim().split(/\s+/).find((pid) =>
+						readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes("wait-commit")),
+			);
+			const start = processStart(Number(poller));
+			await Bun.sleep(350);
+			expect(processExists(Number(poller), start)).toBe(true);
+			if (mode === "stop_while_polling") {
+				waitingAbort.abort();
+				await waiting.catch(() => undefined);
+				runner.kill("SIGTERM");
+				await until(() => runner!.exitCode === 143);
+				expect(processExists(Number(poller), start)).toBe(false);
+				expect(JSON.parse(readFileSync(join(control, "intent.json"), "utf8")).phase).toBe("candidate_verified");
+				return;
+			}
+		}
 		if (mode === "runner_crash") {
 			orphanOwners.push(
 				{ pid: guardPid, start: processStart(guardPid) },

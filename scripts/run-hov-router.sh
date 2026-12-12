@@ -1032,17 +1032,20 @@ begin_backend_deployment() {
  ((upstream_generation+=1));pending_replacement=1;pending_deployment=1
 }
 verify_and_commit_backend_deployment() {
- local start="$(proc_start_time "$upstream_pid" /proc)" waited=0
- guard_control verify "$upstream_generation" "$upstream_pid" "$start" || return 1
- transaction_advance candidate_started candidate_verified || return 1
- while ((waited<600 && !shutdown_requested)); do
-  if "$NODE_BIN" - "$TRANSACTION_DIR" <<'NODE'
-const fs=require("node:fs"),crypto=require("node:crypto");try{const d=process.argv[2],t=JSON.parse(fs.readFileSync(d+"/intent.json")),r=JSON.parse(fs.readFileSync(d+"/commit.json")),hash=crypto.createHash("sha256").update(fs.readFileSync(t.previous.pinPath)).digest("hex");if(r.transactionId!==t.manifest.transactionId||r.pinHash!==t.manifest.candidatePinHash||hash!==r.pinHash)process.exit(1);}catch{process.exit(1);}
-NODE
-  then transaction_advance candidate_verified committed; return 0; fi
-  sleep_ms 100;((waited+=1))
- done
- return 1
+	local start status=0
+	start="$(proc_start_time "$upstream_pid" /proc)" || return 1
+	guard_control verify "$upstream_generation" "$upstream_pid" "$start" || return 1
+	transaction_advance candidate_started candidate_verified || return 1
+	# Reuse guard_control's owned child slot. Defer TERM only until cleanup
+	# knows its PID, then let a signal interrupt wait throughout the poll.
+	hold_shutdown
+	"$NODE_BIN" "$TRANSACTION_MODULE" wait-commit "$TRANSACTION_DIR" &
+	control_pid=$!
+	release_shutdown
+	wait "$control_pid" || status=$?
+	control_pid=""
+	((status == 0 && !shutdown_requested)) || return 1
+	transaction_advance candidate_verified committed
 }
 recycle_upstream_with_persistent_guard() {
 	log "memory recycle drain starting; ordering=guard-barrier,upstream; grace_ms=${GUARD_SHUTDOWN_GRACE_MS}; guard_listener=retained"

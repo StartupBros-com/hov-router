@@ -254,6 +254,41 @@ function retiringIdentity(r) {
 export function readIntent(dir) {
 	return JSON.parse(readFileSync(join(dir, "intent.json"), "utf8"));
 }
+
+function readCommitReceipt(dir) {
+	return JSON.parse(readFileSync(join(dir, "commit.json"), "utf8"));
+}
+function receiptMatchesPin(intent, receipt) {
+	return (
+		receipt.pinHash === intent.manifest.candidatePinHash &&
+		fileHash(intent.previous.pinPath) === receipt.pinHash
+	);
+}
+
+export async function waitForBackendCommit(
+	dir,
+	transactionId,
+	sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+) {
+	if (!transactionId) return false;
+	const runner = process.ppid;
+	for (let attempt = 0; attempt < 600 && process.ppid === runner; attempt++) {
+		try {
+			const intent = readIntent(dir);
+			const receipt = readCommitReceipt(dir);
+			if (
+				intent.phase === "candidate_verified" &&
+				intent.manifest.transactionId === transactionId &&
+				receipt.transactionId === transactionId &&
+				receiptMatchesPin(intent, receipt)
+			)
+				return true;
+		} catch {}
+		await sleep(100);
+	}
+	return false;
+}
+
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 function verifyWorkerArtifact(worker) {
 	verifyWorkerClosure(worker?.closure);
@@ -347,7 +382,7 @@ export function commitWorkerTransaction(dir, transactionId) {
 }
 export function verifyWorkerDecision(dir, transactionId, binding) {
 	const intent = readIntent(dir);
-	const receipt = JSON.parse(readFileSync(join(dir, "commit.json"), "utf8"));
+	const receipt = readCommitReceipt(dir);
 	if (
 		intent.manifest.kind !== "worker" ||
 		receipt.kind !== "worker" ||
@@ -356,8 +391,7 @@ export function verifyWorkerDecision(dir, transactionId, binding) {
 		!same(receipt.manifest, intent.manifest) ||
 		!same(receipt.worker, intent.worker) ||
 		!same(binding, intent.manifest.binding) ||
-		receipt.pinHash !== intent.manifest.candidatePinHash ||
-		fileHash(intent.previous.pinPath) !== receipt.pinHash
+		!receiptMatchesPin(intent, receipt)
 	)
 		throw new Error("worker durable decision mismatch");
 	verifyWorkerArtifact(intent.manifest.worker);
@@ -1548,6 +1582,9 @@ if (
 			process.exitCode = { backend: 0, full: 1, hold: 2, worker: 3, none: 4 }[
 				result.kind
 			];
+		} else if (command === "wait-commit") {
+			if (!(await waitForBackendCommit(dir, process.env.HOV_ROUTER_DEPLOYMENT_TRANSACTION_ID)))
+				process.exitCode = 1;
 		} else if (command === "serve") {
 			// The runner passes what to serve in the environment. A file is
 			// still read when one is named.
