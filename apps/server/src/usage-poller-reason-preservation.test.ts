@@ -596,7 +596,14 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 			}
 			await send(sample);
 			expect(calls).toEqual([
-				[account.id, persisted[0], "hash", anchor, "pro", false],
+				[
+					{ accountId: account.id, createdAt: account.created_at },
+					persisted[0],
+					"hash",
+					anchor,
+					"pro",
+					false,
+				],
 			]);
 			await send({
 				...sample,
