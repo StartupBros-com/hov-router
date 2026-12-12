@@ -47,6 +47,7 @@ async function observe(
 	reset: number,
 	identity: string | null = "hash",
 	utilization = 20,
+	plan = "Pro",
 ) {
 	await ledger.observeSnapshot(
 		"a",
@@ -62,7 +63,7 @@ async function observe(
 		],
 		time,
 	);
-	observations.recordPoll("a", time, identity, reset, "Pro");
+	observations.recordPoll("a", time, identity, reset, plan);
 }
 
 const result = async (item = notice, now = at) =>
@@ -120,6 +121,13 @@ describe("local Codex reset observations", () => {
 				expects("unknown", null),
 			);
 		}
+	});
+
+	test("a plan switch on the first anchor after idle breaks continuity", async () => {
+		await observe(start - 2 * minute, prior);
+		observations.recordPoll("a", start, "hash", null, "Pro", true);
+		await observe(at, next, "hash", 20, "Plus");
+		expect(await result()).toEqual(expects("unknown", null));
 	});
 
 	test("keeps a regular rollover separate", async () => {
@@ -208,6 +216,41 @@ describe("local Codex reset observations", () => {
 		expect(await result(notice, at + minute)).toEqual(
 			expects("possible_redemption", at),
 		);
+	});
+
+	test("does not attribute a previous login's vanished credit or legacy attempt to its replacement", async () => {
+		await observe(start - minute, prior);
+		await observe(at, next);
+		const conn = db.getAdapter();
+		await conn.run(
+			`INSERT INTO codex_reset_credit_state
+			(account_id, baseline_at, chatgpt_account_hash, updated_at) VALUES ('a', ?, 'hash', ?)`,
+			[start - 2 * minute, start],
+		);
+		await conn.run(
+			`INSERT INTO codex_reset_credits
+			(account_id, credit_id, status, first_seen_at, last_seen_at, vanished_at, vanish_reason)
+			VALUES ('a', 'old', 'vanished', ?, ?, ?, 'redeemed_elsewhere')`,
+			[start - day, start - 5 * minute, start - 4 * minute],
+		);
+		expect(await result()).toEqual(expects("early", at));
+		await conn.run(
+			`INSERT INTO codex_reset_redemptions
+			(request_id, account_id, chatgpt_account_hash, state, requested_at, attempted_at)
+			VALUES ('legacy', 'a', NULL, 'abandoned', ?, ?)`,
+			[start - 4 * minute, start - 4 * minute],
+		);
+		expect(await result()).toEqual(expects("early", at));
+		await conn.run(
+			`UPDATE codex_reset_credits SET last_seen_at = ?, vanished_at = ? WHERE credit_id = 'old'`,
+			[start - minute, start],
+		);
+		expect(await result()).toEqual(expects("possible_redemption", at));
+		await conn.run(
+			`UPDATE codex_reset_credit_state SET chatgpt_account_hash = 'different' WHERE account_id = 'a'`,
+			[],
+		);
+		expect(await result()).toEqual(expects("early", at));
 	});
 
 	test("looks up the redemption identity even when the alias has no local poll", async () => {

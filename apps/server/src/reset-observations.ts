@@ -57,19 +57,17 @@ export class ResetObservations {
 		const continuous = sameLogin && at - previous.latest.at <= POLL_FRESH_MS;
 		// An idle poll confirms continuity, not a rollover. Only bridge it if
 		// every intervening poll was fresh and the same login and plan remained.
-		const before = continuous ? previous.anchor : undefined;
-		const anchor =
-			reset != null
-				? latest
-				: idle && before?.plan === plan
-					? before
-					: undefined;
+		const before =
+			continuous && previous.anchor?.plan === plan
+				? previous.anchor
+				: undefined;
+		const anchor = reset != null ? latest : idle ? before : undefined;
 		let rollovers = sameLogin
 			? previous.rollovers.filter((item) => at - item.after.at <= HISTORY_MS)
 			: [];
 		if (before?.reset != null && reset != null) {
 			if (Math.abs(reset - before.reset) <= ANCHOR_TOLERANCE_MS) {
-				if (before.plan === plan) latest.stableSince = before.stableSince;
+				latest.stableSince = before.stableSince;
 			} else if (reset > before.reset) {
 				rollovers.push({ before, after: latest });
 				rollovers = rollovers.slice(-MAX_TRANSITIONS_PER_ACCOUNT);

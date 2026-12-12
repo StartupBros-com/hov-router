@@ -679,24 +679,28 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 			        CASE WHEN n.grant_type = 'early_reset' THEN (
 			          EXISTS (
 			            SELECT 1 FROM codex_reset_redemptions r
+			            LEFT JOIN codex_reset_credit_state s ON s.account_id = r.account_id
 			            WHERE r.state <> 'refused'
 			              AND (r.requested_at BETWEEN p.started_at AND q.at
 			                   OR r.attempted_at BETWEEN p.started_at AND q.at)
 			              AND (r.chatgpt_account_hash = q.identity OR (
-			                r.chatgpt_account_hash IS NULL AND r.account_id IN (
-			                  SELECT value FROM json_each(q.aliases)
-			                  UNION SELECT account_id FROM codex_reset_credit_state WHERE chatgpt_account_hash = q.identity
-			                )
+			                r.chatgpt_account_hash IS NULL
+			                AND (s.baseline_at IS NULL OR r.requested_at >= s.baseline_at)
+			                AND (s.chatgpt_account_hash = q.identity OR (
+			                  s.chatgpt_account_hash IS NULL AND r.account_id IN (SELECT value FROM json_each(q.aliases))
+			                ))
 			              ))
 			          ) OR EXISTS (
 			            SELECT 1 FROM codex_reset_credits c
+			            LEFT JOIN codex_reset_credit_state s ON s.account_id = c.account_id
 			            WHERE c.vanish_reason IN ('redeemed_elsewhere', 'redeemed_by_router')
 			              AND c.vanished_at BETWEEN p.started_at AND ?2
 			              AND c.last_seen_at <= q.at
-			              AND c.account_id IN (
-			                SELECT value FROM json_each(q.aliases)
-			                UNION SELECT account_id FROM codex_reset_credit_state WHERE chatgpt_account_hash = q.identity
-			              )
+			              -- Vanished rows survive re-login; require evidence from this login's baseline.
+			              AND (s.baseline_at IS NULL OR c.last_seen_at >= s.baseline_at)
+			              AND (s.chatgpt_account_hash = q.identity OR (
+			                s.chatgpt_account_hash IS NULL AND c.account_id IN (SELECT value FROM json_each(q.aliases))
+			              ))
 			          )
 			        ) ELSE 0 END AS redemption
 			 FROM pairs q
