@@ -256,7 +256,7 @@ describe("runway card", () => {
 			[{ expectedAt: time(30) }, "2 full weekly windows are scheduled"],
 			[{ windows: ["five_hour"] }, null],
 			[{ plans: ["Pro"] }, null],
-			[{ expectedAt: time(-1) }, null],
+			[{ expectedAt: time(-1) }, "2 full weekly windows are scheduled"],
 		] as [Partial<ResetAdvisory>, string | null][]) {
 			const html = render({
 				status: "current",
