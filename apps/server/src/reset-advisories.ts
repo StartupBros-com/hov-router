@@ -116,10 +116,21 @@ function parseBulletin(
 	return data;
 }
 
-async function readBounded(path: string) {
-	const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+export async function readBounded(path: string, privateFile = false) {
+	const file = await open(
+		path,
+		constants.O_RDONLY |
+			constants.O_NONBLOCK |
+			(privateFile ? constants.O_NOFOLLOW : 0),
+	);
 	try {
 		const stat = await file.stat();
+		if (
+			privateFile &&
+			process.getuid &&
+			(stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0)
+		)
+			throw new Error("Expected a private reset cache");
 		if (!stat.isFile() || stat.size > MAX_BYTES)
 			throw new Error("Not a bounded regular file");
 		const bytes = Buffer.alloc(stat.size + 1);
@@ -141,7 +152,7 @@ async function readBounded(path: string) {
 	}
 }
 
-function digest(value: Buffer | string) {
+export function digest(value: Buffer | string) {
 	return createHash("sha256").update(value).digest("hex");
 }
 
@@ -165,9 +176,13 @@ async function acceptRevision(path: string, sequence: number, hash: string) {
 		}
 		if (sequence === saved.sequence) return;
 	}
+	await replacePrivateFile(path, JSON.stringify({ sequence, hash }));
+}
+
+export async function replacePrivateFile(path: string, contents: string) {
 	const temp = `${path}.${randomUUID()}.tmp`;
 	try {
-		await writeFile(temp, JSON.stringify({ sequence, hash }), {
+		await writeFile(temp, contents, {
 			flag: "wx",
 			mode: 0o600,
 		});

@@ -4,6 +4,11 @@ import {
 	resolveCodexEndpoint,
 } from "@hov-router/providers";
 import type { ResetAdvisory, ResetObservation } from "@hov-router/types";
+import {
+	ownerKey,
+	ResetObservationCache,
+	type Rollover,
+} from "./reset-observation-cache";
 
 // Match the ledger's cluster tolerance and the Codex poll evidence age limit.
 const ANCHOR_TOLERANCE_MS = 120_000;
@@ -19,31 +24,35 @@ type Poll = {
 	plan: string | null;
 	stableSince: number;
 };
-type Rollover = { before: Poll; after: Poll };
 type AccountPolls = {
+	createdAt: number;
 	latest: Poll;
 	anchor?: Poll;
 	rollovers: Rollover[];
 	continuity: symbol;
+	recovery: "pending" | "discard" | "done";
 };
 
 export class ResetObservations {
 	private readonly polls = new Map<string, AccountPolls>();
+	private readonly cache: ResetObservationCache;
 
-	constructor(private readonly dbOps: DatabaseOperations) {}
+	constructor(private readonly dbOps: DatabaseOperations) {
+		this.cache = new ResetObservationCache(dbOps.getResolvedDbPath());
+	}
 
 	/** `at` must be the timestamp given to the ledger, `identity` the existing
 	 * ChatGPT account hash of the token that fetched the poll. Use a null anchor
 	 * for missing, inactive or sliding weekly windows, never request headers. */
 	recordPoll(
-		accountId: string,
+		{ accountId, createdAt }: { accountId: string; createdAt: number },
 		at: number,
 		identity: string | null,
 		resetMs: number | null,
 		planType?: string | null,
 		idle = false,
 	): void {
-		if (!Number.isSafeInteger(at)) return;
+		if (!Number.isSafeInteger(at) || at < createdAt) return;
 		const previous = this.polls.get(accountId);
 		if (previous && at <= previous.latest.at) return;
 		identity = identity || null;
@@ -53,28 +62,46 @@ export class ResetObservations {
 				: null;
 		const plan = planType?.trim().toLowerCase() || null;
 		const latest: Poll = { at, identity, reset, plan, stableSince: at };
-		const sameLogin = identity && previous?.latest.identity === identity;
+		const sameLogin =
+			identity &&
+			previous?.createdAt === createdAt &&
+			previous.latest.identity === identity &&
+			previous.latest.plan === plan;
 		const continuous = sameLogin && at - previous.latest.at <= POLL_FRESH_MS;
 		// An idle poll confirms continuity, not a rollover. Only bridge it if
 		// every intervening poll was fresh and the same login and plan remained.
-		const before =
-			continuous && previous.anchor?.plan === plan
-				? previous.anchor
-				: undefined;
+		const before = continuous ? previous.anchor : undefined;
 		const anchor = reset != null ? latest : idle ? before : undefined;
 		let rollovers = sameLogin
-			? previous.rollovers.filter((item) => at - item.after.at <= HISTORY_MS)
+			? previous.rollovers.filter((item) => at - item.at <= HISTORY_MS)
 			: [];
 		if (before?.reset != null && reset != null) {
 			if (Math.abs(reset - before.reset) <= ANCHOR_TOLERANCE_MS) {
 				latest.stableSince = before.stableSince;
 			} else if (reset > before.reset) {
-				rollovers.push({ before, after: latest });
+				rollovers.push({
+					at,
+					previousAt: before.at,
+					previousReset: before.reset,
+					nextReset: reset,
+				});
 				rollovers = rollovers.slice(-MAX_TRANSITIONS_PER_ACCOUNT);
 			}
 		}
 		const continuity = sameLogin ? previous.continuity : Symbol();
-		this.polls.set(accountId, { latest, anchor, rollovers, continuity });
+		const recovery = !previous
+			? "pending"
+			: sameLogin
+				? previous.recovery
+				: "discard";
+		this.polls.set(accountId, {
+			createdAt,
+			latest,
+			anchor,
+			rollovers,
+			continuity,
+			recovery,
+		});
 	}
 
 	async collect(
@@ -109,8 +136,20 @@ export class ResetObservations {
 		const existing = new Set(accounts.map(({ id }) => id));
 		for (const id of this.polls.keys())
 			if (!existing.has(id)) this.polls.delete(id);
-		const eligible = accounts.filter(({ name, custom_endpoint }) =>
-			isCodexSubscriptionEndpoint(resolveCodexEndpoint(custom_endpoint, name)),
+		const eligible = accounts
+			.filter(({ name, custom_endpoint }) =>
+				isCodexSubscriptionEndpoint(
+					resolveCodexEndpoint(custom_endpoint, name),
+				),
+			)
+			.map((account) => ({
+				...account,
+				owner: ownerKey(account.id, account.created_at),
+			}));
+		await this.cache.load(
+			now,
+			now - HISTORY_MS,
+			new Set(eligible.map((a) => a.owner)),
 		);
 		const aliases = new Map<string, string[]>();
 		const states = new Map<string, AccountPolls>();
@@ -118,13 +157,36 @@ export class ResetObservations {
 			const state = this.polls.get(account.id);
 			if (
 				!state ||
-				state.latest.at < account.created_at ||
+				state.createdAt !== account.created_at ||
 				state.latest.at > now
 			)
 				continue;
 			states.set(account.id, state);
-			const identity = state.latest.identity;
+			const { identity, plan, at, reset } = state.latest;
+			if (state.recovery === "discard") {
+				this.cache.forget(account.owner);
+				state.recovery = "done";
+			}
 			if (!identity) continue;
+			// Rebind completed pairs only. A restart never supplies a live anchor
+			// or extends stableSince across an unobserved interval.
+			if (
+				state.recovery === "pending" &&
+				plan &&
+				reset != null &&
+				reset > now &&
+				now - at <= POLL_FRESH_MS
+			) {
+				const restored = this.cache.recover(account.owner, identity, plan, at);
+				if (
+					restored.every((row) => row.nextReset <= reset + ANCHOR_TOLERANCE_MS)
+				) {
+					state.rollovers = [...restored, ...state.rollovers].slice(
+						-MAX_TRANSITIONS_PER_ACCOUNT,
+					);
+					state.recovery = "done";
+				}
+			}
 			const list = aliases.get(identity) ?? [];
 			list.push(account.id);
 			aliases.set(identity, list);
@@ -133,30 +195,24 @@ export class ResetObservations {
 			const state = states.get(account.id);
 			const identity = state?.latest.identity;
 			if (!state || !identity) return [];
-			return state.rollovers.flatMap(({ before, after }) => {
-				if (
-					before.at < account.created_at ||
-					before.reset == null ||
-					after.reset == null ||
-					!notices.some(
-						({ from, until }) => after.at >= from && after.at <= until,
-					)
+			return state.rollovers
+				.filter(
+					(row) =>
+						row.previousAt >= account.created_at &&
+						now - row.at <= HISTORY_MS &&
+						notices.some(
+							({ from, until }) => row.at >= from && row.at <= until,
+						),
 				)
-					return [];
-				return [
-					{
-						accountId: account.id,
-						identity,
-						aliases: aliases.get(identity) ?? [],
-						at: after.at,
-						previousAt: before.at,
-						previousReset: before.reset,
-						nextReset: after.reset,
-						previousPlan: before.plan,
-						plan: after.plan,
-					},
-				];
-			});
+				.map((row) => ({
+					...row,
+					accountId: account.id,
+					createdAt: account.created_at,
+					owner: account.owner,
+					identity,
+					aliases: aliases.get(identity) ?? [],
+					plan: state.latest.plan,
+				}));
 		});
 		const evidence = await repo.readWeeklyRolloverEvidence(
 			pairs,
@@ -172,7 +228,18 @@ export class ResetObservations {
 		>();
 		for (const { index, grantType, redemption } of evidence) {
 			const pair = pairs[index];
-			if (!pair) continue;
+			if (
+				!pair ||
+				this.polls.get(pair.accountId)?.continuity !==
+					states.get(pair.accountId)?.continuity
+			)
+				continue;
+			if (pair.hadCreditEvidence && !redemption) continue;
+			if (pair.plan)
+				this.cache.remember(pair.owner, pair.identity, pair.plan, {
+					...pair,
+					hadCreditEvidence: redemption,
+				});
 			const matches = byAccount.get(pair.accountId) ?? [];
 			matches.push({
 				pair,
@@ -185,6 +252,7 @@ export class ResetObservations {
 			});
 			byAccount.set(pair.accountId, matches);
 		}
+		await this.cache.flush();
 		return notices.flatMap(({ item, from, until, plans }) =>
 			eligible.flatMap(({ id, created_at }) => {
 				const state = states.get(id);
@@ -211,11 +279,7 @@ export class ResetObservations {
 					({ pair }) =>
 						pair.at >= from &&
 						pair.at <= until &&
-						(!plans ||
-							(pair.plan &&
-								pair.previousPlan &&
-								plans.includes(pair.plan) &&
-								plans.includes(pair.previousPlan))),
+						(!plans || (pair.plan && plans.includes(pair.plan))),
 				);
 				const rollover =
 					matches.find(({ status }) => status === "early") ??

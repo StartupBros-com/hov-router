@@ -645,6 +645,7 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 	async readWeeklyRolloverEvidence(
 		pairs: readonly {
 			accountId: string;
+			createdAt: number;
 			identity: string;
 			aliases: readonly string[];
 			at: number;
@@ -669,6 +670,7 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 		}>(
 			`WITH pairs AS (
 			   SELECT key AS idx, value ->> 'accountId' AS account_id,
+			          value ->> 'createdAt' AS created_at,
 			          value ->> 'identity' AS identity, value -> 'aliases' AS aliases,
 			          value ->> 'at' AS at, value ->> 'previousAt' AS previous_at,
 			          value ->> 'previousReset' AS previous_reset,
@@ -704,6 +706,7 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 			          )
 			        ) ELSE 0 END AS redemption
 			 FROM pairs q
+			 JOIN accounts a ON a.id = q.account_id AND a.created_at = q.created_at AND a.provider = 'codex'
 			 JOIN usage_windows p ON p.account_id = q.account_id AND p.window_key = 'seven_day'
 			  AND p.closed_at = q.at AND p.started_at <= q.previous_at
 			  AND p.resets_at BETWEEN q.previous_reset - ?3 AND q.previous_reset + ?3

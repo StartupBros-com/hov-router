@@ -1255,7 +1255,7 @@ export function startUsagePollingWithRefresh(
 									? payload.data.plan_type
 									: null;
 							resetObservations.recordPoll(
-								accountId,
+								{ accountId, createdAt: lease.createdAt },
 								now,
 								payload.codexAccountHash ?? null,
 								idle ? null : (weekly?.resetsAtMs ?? null),
