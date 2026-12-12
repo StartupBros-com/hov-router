@@ -258,12 +258,20 @@ export function CodexAutoRedeemControl({
 				checked={account.codexAutoRedeemEnabled ?? false}
 				aria-label={`Use banked resets automatically for ${account.name}`}
 				onCheckedChange={() => onToggle(account)}
-				title={`Lets ${PRODUCT_NAME} spend one banked reset when this account's weekly limit is full and its own reset is more than an hour away.`}
+				title={`Lets ${PRODUCT_NAME} spend one banked reset when this account qualifies, subject to the selected timing.`}
 			/>
 			<p className="basis-full text-xs text-muted-foreground">
-				{account.codexAutoRedeemWaitForRefill
-					? "Waits for announced refills before spending. Turn off and back on to change timing."
-					: "Spends one banked reset when the weekly limit is full. A spent reset cannot be given back."}
+				{!account.codexAutoRedeemEnabled
+					? "Allow automatic spending when the weekly limit is full. A spent reset cannot be given back."
+					: account.codexAutoRedeemOnDemand
+						? "On demand: waits for an eligible request blocked by quota."
+						: account.codexAutoRedeemWaitForRefill
+							? "Waits for announced refills before spending."
+							: "Uses a reset as soon as the account qualifies."}
+				{account.codexAutoRedeemEnabled &&
+					(account.codexAutoRedeemWaitForRefill !== undefined ||
+						account.codexAutoRedeemOnDemand !== undefined) &&
+					" Turn off and back on to change timing."}
 			</p>
 		</div>
 	);

@@ -62,6 +62,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
 				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
 				codex_auto_redeem_wait_for_refill,
+				codex_auto_redeem_on_demand,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
@@ -100,6 +101,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
 				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
 				codex_auto_redeem_wait_for_refill,
+				codex_auto_redeem_on_demand,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
@@ -822,10 +824,19 @@ export class AccountRepository extends BaseRepository<Account> {
 		accountId: string,
 		enabled: boolean,
 		waitForRefill = false,
+		onDemand = false,
 	): Promise<void> {
+		if (enabled && waitForRefill && onDemand) {
+			throw new Error("waitForRefill and onDemand are mutually exclusive");
+		}
 		await this.run(
-			`UPDATE accounts SET codex_auto_redeem_enabled = ?, codex_auto_redeem_wait_for_refill = ? WHERE id = ?`,
-			[enabled ? 1 : 0, enabled && waitForRefill ? 1 : 0, accountId],
+			`UPDATE accounts SET codex_auto_redeem_enabled = ?, codex_auto_redeem_wait_for_refill = ?, codex_auto_redeem_on_demand = ? WHERE id = ?`,
+			[
+				enabled ? 1 : 0,
+				enabled && waitForRefill ? 1 : 0,
+				enabled && onDemand ? 1 : 0,
+				accountId,
+			],
 		);
 	}
 

@@ -1,9 +1,9 @@
 import {
 	AUTOMATIC_POLL_BUFFER,
-	RESET_LOOKAHEAD as HOUR,
+	CREDIT_EXPIRY_MARGIN,
 	matchesResetPlan,
-	RESET_RECHECK as RECHECK,
 	refillTarget,
+	rolloutEnd,
 } from "@hov-router/core/reset-timing";
 import type {
 	AccountResponse,
@@ -86,7 +86,10 @@ export function compareResetTiming(
 		(automatic && held.doesNotExpire ? Infinity : null);
 	if (expiry == null || !(expiry > now)) return null;
 	const expiring =
-		expiry <= expected + RECHECK + (automatic ? AUTOMATIC_POLL_BUFFER : 0);
+		expiry <=
+		Math.max(expected, now) +
+			CREDIT_EXPIRY_MARGIN +
+			(automatic ? AUTOMATIC_POLL_BUFFER : 0);
 	return {
 		item,
 		expected,
@@ -98,7 +101,7 @@ export function compareResetTiming(
 			Date.parse(item.expiresAt),
 			held.observedAt + COUNT_FRESHNESS,
 			expiry,
-			expected + RECHECK,
+			rolloutEnd(item),
 		),
 	};
 }
@@ -110,7 +113,7 @@ function nearest(
 ) {
 	if (!context) return null;
 	const items = context.bulletin.advisories
-		.filter((item) => Date.parse(item.expectedAt) <= now + HOUR)
+		.slice()
 		.sort((a, b) => Date.parse(a.expectedAt) - Date.parse(b.expectedAt));
 	for (const item of items) {
 		const result = compareResetTiming(context, item, now, automatic);
@@ -162,9 +165,7 @@ export function ResetTimingHint({
 				`Your banked reset expires ${localResetTime.format(expiring)}. `}
 			{armed && "Automatic use is on. Closing this won't pause it."}
 			{hint.canWait &&
-				(elapsed
-					? "Check usage again in a few minutes."
-					: "Waiting could save one reset.")}
+				(elapsed ? "Rollout can take hours." : "Waiting could save one reset.")}
 		</p>
 	);
 }

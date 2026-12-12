@@ -195,7 +195,7 @@ describe("Reset timing at the point of use", () => {
 			{ validUntil: iso(0) },
 			{ advisories: [] },
 			{ advisories: [{ ...announcement, expiresAt: iso(0) }] },
-			{ advisories: [{ ...announcement, expectedAt: iso(61) }] },
+			{ issuedAt: iso(1) },
 			{ advisories: [{ ...announcement, plans: ["Plus"] }] },
 			{ advisories: [{ ...announcement, windows: ["five_hour" as const] }] },
 			{
@@ -250,7 +250,7 @@ describe("Reset timing at the point of use", () => {
 		).not.toContain("Wait for now");
 	});
 
-	it("covers a delayed reading briefly, not indefinitely, and honors the earliest matching change", () => {
+	it("recognizes multi-hour propagation and honors the earliest matching change", () => {
 		const out = (offset: number) =>
 			text(
 				render(flow("confirm"), {
@@ -265,7 +265,10 @@ describe("Reset timing at the point of use", () => {
 			);
 		expect(out(-1)).toContain("Codex reset was expected by");
 		expect(out(0)).toContain("Wait for now");
-		expect(out(-5)).not.toContain("Wait for now");
+		expect(out(61)).toContain("Wait for now");
+		expect(out(-5)).toContain("Wait for now");
+		expect(out(-345)).toContain("can take hours");
+		expect(out(-1440)).not.toContain("Wait for now");
 		const html = render(flow("confirm"), {
 			timing: {
 				account: timingAccount,

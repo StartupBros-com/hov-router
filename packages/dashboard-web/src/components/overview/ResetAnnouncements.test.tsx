@@ -137,7 +137,7 @@ describe("Codex reset evidence", () => {
 		expect(html).toContain("Eligibility unconfirmed");
 		expect(html).toContain("Weekly readings");
 		const summary = html.split("</summary>")[0];
-		expect(summary).toContain("1 early reset");
+		expect(summary).toContain("Local progress · 1 of 3 refilled");
 		expect(summary).not.toContain("account");
 		const rows = html.split("</li>").map((row) => row.replace(/<[^>]+>/g, " "));
 		expect(rows[0]).toContain("North account  Early reset");
@@ -149,6 +149,83 @@ describe("Codex reset evidence", () => {
 		expect(html.split("North account")).toHaveLength(2);
 		expect(html).not.toContain("private-");
 		expect(html).not.toContain("hidden-id");
+	});
+
+	it("tracks visible plan-matching accounts six hours after the announced time on both pages", () => {
+		const elapsed = {
+			...notice,
+			announcedAt: time(-8),
+			expectedAt: time(-6),
+			plans: ["Pro"],
+		};
+		const plusUsage = {
+			plan_type: "plus",
+			seven_day: { utilization: 30, resets_at: time(7.5) },
+		};
+		const held = account("missing", "Still waiting", 100, {
+			tracked: true,
+			availableCount: 1,
+			applicableCount: 1,
+			soonestExpiresAt: now + hour,
+			doesNotExpire: false,
+			appliesNow: true,
+			stale: false,
+			observedAt: now,
+		});
+		const visible = [
+			account("early-a", "North"),
+			account("early-b", "South"),
+			account("scheduled", "On schedule"),
+			account("redemption", "Redeemed"),
+			account("unchanged", "Unchanged"),
+			held,
+			{ ...account("plus", "Plus account"), usageData: plusUsage },
+		];
+		const input = {
+			...bulletin,
+			advisories: [elapsed],
+			observations: [
+				observation("early-a", "early", { observedAt: now - 5 * hour }),
+				observation("early-b", "early"),
+				observation("scheduled", "scheduled"),
+				observation("redemption", "possible_redemption"),
+				observation("unchanged", "unchanged"),
+				observation("plus", "early"),
+				observation("filtered-out", "early"),
+			],
+		};
+		for (const html of [
+			render(input, ...visible),
+			renderToStaticMarkup(
+				<ResetAnnouncements bulletin={input} accounts={visible} now={now} />,
+			),
+		]) {
+			const summary = html.split("</summary>")[0];
+			expect(summary).toContain("6h ago");
+			expect(summary).toContain("Local progress · 2 of 6 refilled");
+			expect(html).toContain("not proof of the announced reset");
+			expect(html).toContain("Weekly refill in 7h 30m");
+			expect(html).toContain(
+				"Waiting could save a banked reset if quota returns",
+			);
+			expect(html).not.toContain("Plus account");
+		}
+		const filtered = renderToStaticMarkup(
+			<ResetAnnouncements
+				bulletin={input}
+				accounts={visible.slice(0, 2)}
+				now={now}
+			/>,
+		);
+		expect(filtered.split("</summary>")[0]).toContain(
+			"Local progress · 2 of 2 refilled",
+		);
+		expect(filtered).not.toContain("Still waiting");
+		const scheduledOnly = render(input, visible[2]);
+		expect(scheduledOnly.split("</summary>")[0]).toContain(
+			"Scheduled refill seen",
+		);
+		expect(scheduledOnly).not.toContain("Local progress");
 	});
 
 	it("does not borrow local evidence from a different window, missing account or withdrawn notice", () => {

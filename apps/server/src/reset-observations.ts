@@ -1,3 +1,4 @@
+import { ROLLOUT_WINDOW_MS, rolloutEnd } from "@hov-router/core/reset-timing";
 import type { DatabaseOperations } from "@hov-router/database";
 import {
 	isCodexSubscriptionEndpoint,
@@ -13,8 +14,7 @@ import {
 // Match the ledger's cluster tolerance and the Codex poll evidence age limit.
 const ANCHOR_TOLERANCE_MS = 120_000;
 const POLL_FRESH_MS = 180_000;
-const OBSERVATION_TAIL_MS = 24 * 60 * 60 * 1000;
-const HISTORY_MS = 2 * OBSERVATION_TAIL_MS;
+const HISTORY_MS = 2 * ROLLOUT_WINDOW_MS;
 const MAX_TRANSITIONS_PER_ACCOUNT = 64;
 
 type Poll = {
@@ -110,11 +110,7 @@ export class ResetObservations {
 	): Promise<ResetObservation[]> {
 		const notices = items.flatMap((item) => {
 			const from = Date.parse(item.announcedAt);
-			const until = Math.min(
-				Date.parse(item.expiresAt),
-				Date.parse(item.expectedAt) + OBSERVATION_TAIL_MS,
-				now,
-			);
+			const until = Math.min(rolloutEnd(item), now);
 			if (
 				item.product !== "codex" ||
 				(item.windows && !item.windows.includes("seven_day")) ||

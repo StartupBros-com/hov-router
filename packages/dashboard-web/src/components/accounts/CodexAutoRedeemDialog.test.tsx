@@ -113,23 +113,44 @@ describe("CodexAutoRedeemPanel", () => {
 		expect(render(120, null)).toContain("Waiting could save one reset");
 	});
 
-	it("offers waiting unchecked and explains that automatic use can still spend", () => {
-		const html = renderToStaticMarkup(
+	const choices = (supportsWait?: boolean, supportsOnDemand?: boolean) =>
+		renderToStaticMarkup(
 			<Dialog open={false}>
 				<CodexAutoRedeemPanel
 					accountName="North"
 					weeklyFull
-					supportsWait
+					supportsWait={supportsWait}
+					supportsOnDemand={supportsOnDemand}
 					onConfirm={noop}
 					onClose={noop}
 				/>
 			</Dialog>,
 		);
-		expect(html).toContain('type="checkbox"');
-		expect(html).not.toContain('checked=""');
-		expect(text(html)).toContain("Wait for announced refills");
-		expect(text(html)).toContain("up to 65 minutes");
-		expect(panel(false)).not.toContain("Wait for announced refills");
+
+	it("offers mutually exclusive timing choices and defaults to immediate", () => {
+		const html = choices(true, true);
+		const out = text(html);
+		expect(html.match(/type="radio"/g)).toHaveLength(3);
+		expect(html.match(/name="codex-auto-redeem-timing"/g)).toHaveLength(3);
+		expect(html.match(/checked=""/g)).toHaveLength(1);
+		const selectedInput = html
+			.split("<input ")
+			.find((part) => part.split("/>")[0]?.includes('checked=""'));
+		expect(selectedInput?.split("/>")[0]).toContain('value="immediate"');
+		expect(out).toContain("Wait for announced refills");
+		expect(out).toContain("up to 24 hours past the expected refill time");
+		expect(out).toContain("On demand");
+		expect(out).toContain("recent eligible request was blocked by quota");
+	});
+
+	it("only shows choices the server supports", () => {
+		expect(choices()).not.toContain('type="radio"');
+		expect(text(choices(true))).toContain("Wait for announced refills");
+		expect(text(choices(true))).not.toContain("On demand");
+		expect(text(choices(false, true))).toContain("On demand");
+		expect(text(choices(false, true))).not.toContain(
+			"Wait for announced refills",
+		);
 	});
 
 	it("warns only when the weekly window already reads full", () => {

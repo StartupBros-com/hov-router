@@ -33,7 +33,7 @@ describe("automatic banked-reset switch click (#1114)", () => {
 		const toggles = createRoutingSettingToggles(client, async () => {});
 		let dialog: Account | null = null;
 		const autoRedeem = createCodexAutoRedeemSwitch({
-			write: (account, wait) => toggles.codexAutoRedeem(account, wait),
+			write: toggles.codexAutoRedeem,
 			openDialog: (account) => {
 				dialog = account;
 			},
@@ -50,20 +50,35 @@ describe("automatic banked-reset switch click (#1114)", () => {
 		const h = harness();
 		await h.autoRedeem.click(account(true));
 		expect(h.calls).toEqual([
-			["updateAccountCodexAutoRedeem", "acct-1", false],
+			["updateAccountCodexAutoRedeem", "acct-1", false, false, false],
 		]);
 		expect(h.dialog()).toBeNull();
 	});
 
-	it("sends the wait choice only after the operator confirms", async () => {
-		const h = harness();
-		await h.autoRedeem.click(account(false));
-		expect(h.calls).toEqual([]);
-		await h.autoRedeem.confirm(h.dialog() as Account, true);
-		expect(h.calls).toEqual([
-			["updateAccountCodexAutoRedeem", "acct-1", true, true],
-		]);
-	});
+	for (const [mode, waitForRefill, onDemand] of [
+		["wait", true, false],
+		["demand", false, true],
+	] as const) {
+		it(`sends ${mode} timing only after the operator confirms`, async () => {
+			const h = harness();
+			await h.autoRedeem.click(account(false));
+			expect(h.calls).toEqual([]);
+			await h.autoRedeem.confirm(
+				h.dialog() as Account,
+				waitForRefill,
+				onDemand,
+			);
+			expect(h.calls).toEqual([
+				[
+					"updateAccountCodexAutoRedeem",
+					"acct-1",
+					true,
+					waitForRefill,
+					onDemand,
+				],
+			]);
+		});
+	}
 
 	it("asks before turning it on, and writes nothing until confirmed", async () => {
 		const h = harness();
@@ -78,7 +93,9 @@ describe("automatic banked-reset switch click (#1114)", () => {
 		const opened = h.dialog();
 		expect(opened).not.toBeNull();
 		await h.autoRedeem.confirm(opened as Account);
-		expect(h.calls).toEqual([["updateAccountCodexAutoRedeem", "acct-1", true]]);
+		expect(h.calls).toEqual([
+			["updateAccountCodexAutoRedeem", "acct-1", true, false, false],
+		]);
 		expect(h.dialog()).toBeNull();
 	});
 });
@@ -130,7 +147,12 @@ describe("routing setting toggles (#866)", () => {
 			await toggles[toggle]({ id: "acct-1", [field]: false } as never);
 
 			expect(calls).toEqual([
-				[method, "acct-1", true],
+				[
+					method,
+					"acct-1",
+					true,
+					...(toggle === "codexAutoRedeem" ? [false, false] : []),
+				],
 				["invalidate", ACCOUNT_ROUTING_INVALIDATION],
 			]);
 		});

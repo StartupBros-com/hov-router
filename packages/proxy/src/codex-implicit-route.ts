@@ -154,6 +154,32 @@ export function getCodexPassthroughPhysicalModel(
 		: null;
 }
 
+function accountMappingProvesCodexModel(account: Account, id: string): boolean {
+	// Parse account-owned mappings once, including exact Claude-id keys and bare
+	// families. Global environment mappings and provider defaults are not proof.
+	const mappings = getAccountOwnedModelMappings(account);
+	for (const [logicalModel, configured] of Object.entries(mappings)) {
+		if (getModelFamily(logicalModel) === null) continue;
+		const candidates = Array.isArray(configured) ? configured : [configured];
+		if (candidates.some((candidate) => candidate.trim() === id)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Non-probing account-local proof; a loaded catalog supersedes its mappings. */
+export function hasKnownCodexPhysicalModel(
+	account: Account,
+	id: string,
+): boolean {
+	if (account.provider !== "codex") return false;
+	const known = getKnownCodexModels(account.id);
+	return known
+		? known.models.some((model) => model.id === id)
+		: accountMappingProvesCodexModel(account, id);
+}
+
 /** Account-local capability proof; provider-wide derived defaults are advisory. */
 export async function accountServesPhysicalModel(
 	account: Account,
@@ -187,16 +213,7 @@ export async function accountServesPhysicalModel(
 		);
 	}
 
-	// Parse account-owned mappings once, including exact Claude-id keys and bare
-	// families. Global environment mappings and provider defaults are not proof.
-	const mappings = getAccountOwnedModelMappings(account);
-	for (const [logicalModel, configured] of Object.entries(mappings)) {
-		if (getModelFamily(logicalModel) === null) continue;
-		const candidates = Array.isArray(configured) ? configured : [configured];
-		if (candidates.some((candidate) => candidate.trim() === id)) {
-			return true;
-		}
-	}
+	if (accountMappingProvesCodexModel(account, id)) return true;
 	if (
 		options.prime === false ||
 		!options.ctx ||

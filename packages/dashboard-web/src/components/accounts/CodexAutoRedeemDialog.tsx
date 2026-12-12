@@ -1,5 +1,5 @@
 import type { AnthropicUsageData } from "@hov-router/types";
-import { useState } from "react";
+import { type Ref, useRef, useState } from "react";
 import type { Account } from "../../api";
 import { Button } from "../ui/button";
 import {
@@ -28,23 +28,42 @@ export function weeklyWindowReadsFull(account: Account): boolean {
 	return typeof utilization === "number" && utilization >= 100;
 }
 
+const timingChoices = [
+	["immediate", "Immediate", "Use a reset as soon as the account qualifies."],
+	[
+		"wait",
+		"Wait for announced refills",
+		"Wait up to 24 hours past the expected refill time. Stop earlier for credit expiry or withdrawal.",
+	],
+	[
+		"demand",
+		"On demand",
+		"Only after a recent eligible request was blocked by quota, even during a rollout.",
+	],
+] as const;
+
 /** The confirmation's header, body and footer, without the portal. */
 export function CodexAutoRedeemPanel({
 	accountName,
 	weeklyFull,
 	supportsWait,
+	supportsOnDemand,
 	timing,
 	onConfirm,
 	onClose,
+	cancelRef,
 }: {
 	accountName: string;
 	weeklyFull: boolean;
 	supportsWait?: boolean;
+	supportsOnDemand?: boolean;
 	timing?: ResetTimingContext;
-	onConfirm: (waitForRefill: boolean) => void;
+	onConfirm: (waitForRefill: boolean, onDemand: boolean) => void;
 	onClose: () => void;
+	cancelRef?: Ref<HTMLButtonElement>;
 }) {
-	const [waitForRefill, setWaitForRefill] = useState(false);
+	const [choice, setChoice] =
+		useState<(typeof timingChoices)[number][0]>("immediate");
 	const hint = useResetTiming(timing, Date.now(), true);
 	return (
 		<>
@@ -54,40 +73,55 @@ export function CodexAutoRedeemPanel({
 					A spent reset cannot be given back.
 				</DialogDescription>
 			</DialogHeader>
-			<div className="min-h-24 space-y-3 overflow-y-auto overscroll-contain text-sm">
+			<div className="min-h-24 space-y-2 overflow-y-auto overscroll-contain text-sm">
+				{(supportsWait || supportsOnDemand) && (
+					<fieldset className="min-w-0">
+						<legend className="sr-only">Automatic use timing</legend>
+						{timingChoices.map(([value, label, description]) => {
+							if (value === "wait" && !supportsWait) return null;
+							if (value === "demand" && !supportsOnDemand) return null;
+							return (
+								<label
+									key={value}
+									className="flex min-h-11 cursor-pointer items-start gap-2 py-1"
+								>
+									<input
+										type="radio"
+										name="codex-auto-redeem-timing"
+										value={value}
+										className="mt-0.5 size-4 shrink-0"
+										checked={choice === value}
+										onChange={() => setChoice(value)}
+									/>
+									<span>
+										<strong className="font-medium">{label}</strong>
+										<span
+											className={
+												choice === value && value !== "immediate"
+													? "block text-xs text-muted-foreground"
+													: "sr-only"
+											}
+										>
+											{description}
+										</span>
+									</span>
+								</label>
+							);
+						})}
+					</fieldset>
+				)}
+				{weeklyFull && (
+					<p data-testid="auto-redeem-weekly-full" className="font-medium">
+						Already at 100% weekly usage.
+						{choice === "immediate" &&
+							" A reset may be spent within the next couple of minutes."}
+					</p>
+				)}
+				{hint && <ResetTimingHint hint={hint} />}
 				<p>
 					Spend one banked reset when weekly usage reaches 100% and the
 					scheduled refill is at least an hour away.
 				</p>
-				{weeklyFull && (
-					<p data-testid="auto-redeem-weekly-full" className="font-medium">
-						Already at 100% weekly usage. A reset may be spent within the next
-						couple of minutes.
-					</p>
-				)}
-				{supportsWait && (
-					<label className="flex cursor-pointer items-start gap-2 py-1">
-						<input
-							type="checkbox"
-							className="mt-0.5 size-4 shrink-0"
-							checked={waitForRefill}
-							onChange={(event) =>
-								setWaitForRefill(event.currentTarget.checked)
-							}
-						/>
-						<span>
-							<strong className="font-medium">
-								Wait for announced refills
-							</strong>
-							<span className="block text-xs text-muted-foreground">
-								Wait up to 65 minutes if a refill is due within an hour. Without
-								a matching notice or enough time before expiry, use a reset as
-								usual.
-							</span>
-						</span>
-					</label>
-				)}
-				{hint && <ResetTimingHint hint={hint} />}
 				<p className="text-xs text-muted-foreground">
 					Another reset requires a usage check showing room first.
 				</p>
@@ -96,7 +130,7 @@ export function CodexAutoRedeemPanel({
 				<Button
 					size="touch"
 					variant={hint?.canWait ? "default" : "outline"}
-					autoFocus
+					ref={cancelRef}
 					onClick={onClose}
 				>
 					{hint?.canWait ? "Keep off for now" : "No, go back"}
@@ -104,7 +138,7 @@ export function CodexAutoRedeemPanel({
 				<Button
 					size="touch"
 					variant={hint?.canWait ? "outline" : "default"}
-					onClick={() => onConfirm(waitForRefill)}
+					onClick={() => onConfirm(choice === "wait", choice === "demand")}
 				>
 					Turn on
 				</Button>
@@ -122,9 +156,10 @@ export function CodexAutoRedeemDialog({
 }: {
 	account: Account;
 	timing?: ResetTimingContext;
-	onConfirm: (waitForRefill: boolean) => void;
+	onConfirm: (waitForRefill: boolean, onDemand: boolean) => void;
 	onClose: () => void;
 }) {
+	const cancelRef = useRef<HTMLButtonElement>(null);
 	return (
 		<Dialog
 			open
@@ -132,10 +167,19 @@ export function CodexAutoRedeemDialog({
 				if (!open) onClose();
 			}}
 		>
-			<DialogContent className="max-h-[95dvh] max-w-md grid-rows-[auto_minmax(6rem,1fr)_auto] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]">
+			<DialogContent
+				className="max-h-[95dvh] max-w-md grid-rows-[auto_minmax(6rem,1fr)_auto] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]"
+				onOpenAutoFocus={(event) => {
+					if (!cancelRef.current) return;
+					event.preventDefault();
+					cancelRef.current.focus();
+				}}
+			>
 				<CodexAutoRedeemPanel
 					accountName={account.name}
+					cancelRef={cancelRef}
 					supportsWait={account.codexAutoRedeemWaitForRefill !== undefined}
+					supportsOnDemand={account.codexAutoRedeemOnDemand !== undefined}
 					timing={timing}
 					weeklyFull={weeklyWindowReadsFull(timing?.account ?? account)}
 					onConfirm={onConfirm}

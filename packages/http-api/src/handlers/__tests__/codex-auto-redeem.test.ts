@@ -182,6 +182,54 @@ describe("GET /api/accounts: automatic use of banked resets", () => {
 		});
 	});
 
+	it("stores on-demand timing without opting in other accounts and preserves legacy POST behavior", async () => {
+		await insertAccount("c1", "codex");
+		await insertAccount("c2", "codex");
+		const handler = createAccountCodexAutoRedeemHandler(dbOps);
+		const set = (body: unknown) => handler(post(body), "c1");
+
+		for (const body of [
+			{ enabled: 1, onDemand: 2 },
+			{ enabled: 1, onDemand: "1" },
+			{ enabled: 0, onDemand: 1 },
+			{ enabled: 1, waitForRefill: 1, onDemand: 1 },
+		]) {
+			expect((await set(body)).status).toBe(400);
+		}
+		expect(await readFlag("c1")).toBe(0);
+
+		const response = await set({ enabled: 1, waitForRefill: 0, onDemand: 1 });
+		expect(response.status).toBe(200);
+		const demandTiming = {
+			codexAutoRedeemEnabled: true,
+			codexAutoRedeemWaitForRefill: false,
+			codexAutoRedeemOnDemand: true,
+		};
+		expect(await response.json()).toMatchObject(demandTiming);
+		expect(await listAccount("c1")).toMatchObject(demandTiming);
+		expect((await listAccount("c2")).codexAutoRedeemOnDemand).toBe(false);
+
+		await set({ enabled: 1, waitForRefill: 1, onDemand: 0 });
+		expect(await listAccount("c1")).toMatchObject({
+			codexAutoRedeemWaitForRefill: true,
+			codexAutoRedeemOnDemand: false,
+		});
+		await set({ enabled: 1, onDemand: 1 });
+		await set({ enabled: 0 });
+		expect(await listAccount("c1")).toMatchObject({
+			codexAutoRedeemEnabled: false,
+			codexAutoRedeemWaitForRefill: false,
+			codexAutoRedeemOnDemand: false,
+		});
+		await set({ enabled: 1, onDemand: 1 });
+		await set({ enabled: 1 });
+		expect(await listAccount("c1")).toMatchObject({
+			codexAutoRedeemEnabled: true,
+			codexAutoRedeemWaitForRefill: false,
+			codexAutoRedeemOnDemand: false,
+		});
+	});
+
 	it("reports the latest automatic request, including one still open", async () => {
 		await insertAccount("c5", "codex");
 		await dbOps.setCodexAutoRedeemEnabled("c5", true);

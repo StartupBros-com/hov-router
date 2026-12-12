@@ -37,6 +37,7 @@ const SETTLED_OUTCOMES: ReadonlySet<string> = new Set<RedeemResetOutcome>([
 interface PollAuthorization {
 	owner: string | null;
 	waitForRefill: boolean;
+	onDemand: boolean;
 }
 
 export interface CodexResetRedemptionDeps {
@@ -287,6 +288,7 @@ export class CodexResetRedemptionService {
 						automatic: true,
 						observedAt,
 						expectedWaitForRefill: poll?.waitForRefill,
+						expectedOnDemand: poll?.onDemand,
 					}),
 		});
 		switch (inserted.result) {

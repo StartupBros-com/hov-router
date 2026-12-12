@@ -70,6 +70,40 @@ describe("codex_auto_redeem_enabled data layer", () => {
 		expect((await repo.findById("a1"))?.codex_auto_redeem_enabled).toBe(false);
 	});
 
+	it("round-trips demand timing, clears it on disable, and keeps other accounts immediate", async () => {
+		insertAccount(db, "a1");
+		insertAccount(db, "a2");
+		await repo.setCodexAutoRedeemEnabled("a2", true);
+		await repo.setCodexAutoRedeemEnabled("a1", true, true);
+		await repo.setCodexAutoRedeemEnabled("a1", true, false, true);
+
+		await expect(
+			repo.setCodexAutoRedeemEnabled("a1", true, true, true),
+		).rejects.toThrow("mutually exclusive");
+		const account = await repo.findById("a1");
+		if (!account) throw new Error("account missing");
+		expect(account).toMatchObject({
+			codex_auto_redeem_enabled: true,
+			codex_auto_redeem_wait_for_refill: false,
+			codex_auto_redeem_on_demand: true,
+		});
+		expect(toAccountResponse(account).codexAutoRedeemOnDemand).toBe(true);
+		const all = await repo.findAll();
+		expect(all.find((a) => a.id === "a1")?.codex_auto_redeem_on_demand).toBe(
+			true,
+		);
+		expect(all.find((a) => a.id === "a2")?.codex_auto_redeem_on_demand).toBe(
+			false,
+		);
+
+		await repo.setCodexAutoRedeemEnabled("a1", false, true, true);
+		expect(await repo.findById("a1")).toMatchObject({
+			codex_auto_redeem_enabled: false,
+			codex_auto_redeem_wait_for_refill: false,
+			codex_auto_redeem_on_demand: false,
+		});
+	});
+
 	it("is independent of the purchased-credits switch", async () => {
 		insertAccount(db, "a1");
 		await repo.setCodexCreditDrainEnabled("a1", true);
@@ -154,6 +188,13 @@ describe("codex_auto_redeem_enabled migrations", () => {
 			expect(col?.notnull).toBe(1);
 			expect(col?.dflt_value).toBe("0");
 			expect(readSwitch(db, "c1")).toBe(0);
+			expect(
+				db
+					.prepare(
+						"SELECT codex_auto_redeem_on_demand AS demand FROM accounts WHERE id = 'c1'",
+					)
+					.get(),
+			).toEqual({ demand: 0 });
 
 			expect(() => runMigrations(db)).not.toThrow();
 		} finally {
@@ -218,11 +259,12 @@ describe("codex_auto_redeem_enabled migrations", () => {
 						request_count INTEGER DEFAULT 0,
 						total_requests INTEGER DEFAULT 0,
 						priority INTEGER DEFAULT 0,
-						codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0
+						codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
+						codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0
 					)
 				`);
 				db.prepare(
-					"INSERT INTO accounts (id, name, provider, refresh_token, created_at, codex_auto_redeem_enabled) VALUES ('c1','c1','codex',?,1,1)",
+					"INSERT INTO accounts (id, name, provider, refresh_token, created_at, codex_auto_redeem_enabled, codex_auto_redeem_on_demand) VALUES ('c1','c1','codex',?,1,1,1)",
 				).run(refreshToken);
 
 				runMigrations(db);
@@ -235,14 +277,22 @@ describe("codex_auto_redeem_enabled migrations", () => {
 				).map((c) => c.name);
 				expect(cols).not.toContain("account_tier");
 				expect(readSwitch(db, "c1")).toBe(1);
-				// An existing automatic spender must not silently opt into waiting.
+				// The selected timing survives without silently opting into waiting.
 				expect(
 					db
 						.prepare(
-							"SELECT codex_auto_redeem_wait_for_refill AS wait FROM accounts WHERE id = 'c1'",
+							"SELECT codex_auto_redeem_wait_for_refill AS wait, codex_auto_redeem_on_demand AS demand FROM accounts WHERE id = 'c1'",
 						)
 						.get(),
-				).toEqual({ wait: 0 });
+				).toEqual({ wait: 0, demand: 1 });
+				insertAccount(db, "c2");
+				expect(
+					db
+						.prepare(
+							"SELECT codex_auto_redeem_on_demand AS demand FROM accounts WHERE id = 'c2'",
+						)
+						.get(),
+				).toEqual({ demand: 0 });
 			} finally {
 				db.close();
 			}
