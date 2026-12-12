@@ -47,7 +47,7 @@ const FIXTURES: ReadonlyArray<{
 	label: string;
 	body: Body;
 	headers?: Record<string, string>;
-	expected: "served" | "helper" | "agent";
+	expected: "served" | "helper" | "compact" | "agent";
 	expectedKind:
 		| "main_turn"
 		| "title"
@@ -172,7 +172,7 @@ const FIXTURES: ReadonlyArray<{
 				"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation",
 			),
 		},
-		expected: "helper",
+		expected: "compact",
 		expectedKind: "fork_compact",
 		adapterLocalFallback: true,
 	},
@@ -302,13 +302,18 @@ describe("classifyRouteSideRequest", () => {
 			expect(parts.length > 0 || resume !== null).toBe(true);
 		} else if (routerClass === "helper") {
 			expect(isSubagent(h, body)).toBe(false);
-			// Locally-handled helpers (title, fork_recap, fork_compact) stay admitted by agy-adapter as fallbacks
+			// Locally-handled helpers (title, fork_recap) stay admitted by agy-adapter as fallbacks
 			// when sideRequests is unset; pure tool-less helpers are refused by agy-adapter.
 			expect(adapterAdmits).toBe(adapterLocalFallback);
 			if (adapterLocalFallback && !isTitle(body)) {
 				const { parts } = newestHuman(body.messages as unknown[]);
-				expect(isRecap(parts) || isCompaction(parts)).toBe(true);
+				expect(isRecap(parts)).toBe(true);
 			}
+		} else if (routerClass === "compact") {
+			expect(isSubagent(h, body)).toBe(false);
+			expect(adapterAdmits).toBe(true);
+			const { parts } = newestHuman(body.messages as unknown[]);
+			expect(isCompaction(parts)).toBe(true);
 		} else if (routerClass === "agent") {
 			expect(adapterAdmits).toBe(false);
 			const tools = body.tools;

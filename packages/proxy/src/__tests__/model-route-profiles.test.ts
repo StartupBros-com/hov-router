@@ -7,11 +7,13 @@ import {
 	LATEST_SONNET_MODEL,
 } from "@hov-router/core";
 import {
+	clipPickerText,
 	describeModelRouteProfileFlow,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	ModelRouteSessionRegistry,
 	modelRouteProfileModelIds,
 	parseModelRouteProfiles,
+	resolveSideRequestModel,
 } from "../model-route-profiles";
 
 const PROFILE_JSON = JSON.stringify([
@@ -189,7 +191,7 @@ describe("sideRequests profile policy", () => {
 		).toEqual({ model: LATEST_OPUS_MODEL });
 	});
 
-	it("accepts split helperModel and agentModel and resolves bare family aliases", () => {
+	it("accepts split helperModel, agentModel, and optional compactModel (defaulting compact to agentModel)", () => {
 		const configured = parse({
 			...exclusive,
 			sideRequests: { helperModel: "haiku", agentModel: "sonnet" },
@@ -199,8 +201,37 @@ describe("sideRequests profile policy", () => {
 			agentModel: LATEST_SONNET_MODEL,
 		});
 		expect(Object.isFrozen(configured.sideRequests)).toBe(true);
+		if (!configured.sideRequests) throw new Error("Expected sideRequests");
+		expect(resolveSideRequestModel(configured.sideRequests, "compact")).toBe(
+			LATEST_SONNET_MODEL,
+		);
 		expect(describeModelRouteProfileFlow(configured, "agy-neon")).toBe(
 			`inference on agy-neon · helpers use ${LATEST_HAIKU_MODEL} · subagents use ${LATEST_SONNET_MODEL}`,
+		);
+
+		const withCompact = parse({
+			...exclusive,
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: "opus",
+			},
+		});
+		expect(withCompact.sideRequests).toEqual({
+			helperModel: LATEST_HAIKU_MODEL,
+			agentModel: LATEST_SONNET_MODEL,
+			compactModel: LATEST_OPUS_MODEL,
+		});
+		expect(Object.isFrozen(withCompact.sideRequests)).toBe(true);
+		if (!withCompact.sideRequests) throw new Error("Expected sideRequests");
+		expect(resolveSideRequestModel(withCompact.sideRequests, "compact")).toBe(
+			LATEST_OPUS_MODEL,
+		);
+		expect(describeModelRouteProfileFlow(withCompact, "agy-neon")).toBe(
+			clipPickerText(
+				`inference on agy-neon · helpers use ${LATEST_HAIKU_MODEL} · compact uses ${LATEST_OPUS_MODEL} · subagents use ${LATEST_SONNET_MODEL}`,
+				100,
+			),
 		);
 
 		const sameModel = parse({
@@ -225,6 +256,8 @@ describe("sideRequests profile policy", () => {
 		{ sideRequests: { model: "claude-opus-5-5", extra: true } },
 		{ sideRequests: { helperModel: "haiku" } },
 		{ sideRequests: { agentModel: "sonnet" } },
+		{ sideRequests: { compactModel: "opus" } },
+		{ sideRequests: { model: "sonnet", compactModel: "opus" } },
 		{
 			sideRequests: {
 				model: "opus",
@@ -234,6 +267,20 @@ describe("sideRequests profile policy", () => {
 		},
 		{ sideRequests: { helperModel: "", agentModel: "sonnet" } },
 		{ sideRequests: { helperModel: "haiku", agentModel: "   " } },
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: "",
+			},
+		},
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: 123,
+			},
+		},
 		{
 			sideRequests: {
 				helperModel: "haiku",
@@ -266,6 +313,16 @@ describe("sideRequests profile policy", () => {
 				parse({
 					...exclusive,
 					sideRequests: { helperModel: "haiku", agentModel: model },
+				}),
+			).toThrow("sideRequests");
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: {
+						helperModel: "haiku",
+						agentModel: "sonnet",
+						compactModel: model,
+					},
 				}),
 			).toThrow("sideRequests");
 		}
