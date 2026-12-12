@@ -51,6 +51,7 @@ import {
 	savePublicValue,
 	togglePublicValue,
 } from "./accounts/public-value-actions";
+import { liveResetTiming } from "./accounts/reset-timing";
 import { PageLoading, RoutePageHeader } from "./page-shell";
 import { Button } from "./ui/button";
 import { Card, CardContent } from "./ui/card";
@@ -352,6 +353,8 @@ export function AccountsTab() {
 	const { data: routingOverview } = useAccountRoutingOverview();
 	const { data: bankedResets } = useBankedResets();
 	const advisories = useResetAdvisories();
+	const currentBulletin =
+		error || advisories.isError ? undefined : advisories.data;
 	const routingByAccountId = buildRoutingByAccountId(
 		accounts?.map((account) => account.id) ?? [],
 		routingOverview,
@@ -1128,6 +1131,7 @@ export function AccountsTab() {
 				<CodexAutoRedeemDialog
 					key={autoRedeemAccount.id}
 					account={autoRedeemAccount}
+					timing={liveResetTiming(autoRedeemAccount, accounts, currentBulletin)}
 					onConfirm={() => {
 						void codexAutoRedeemSwitch.confirm(autoRedeemAccount);
 					}}
@@ -1139,6 +1143,7 @@ export function AccountsTab() {
 				<UseResetDialog
 					key={useResetAccount.id}
 					account={useResetAccount}
+					timing={liveResetTiming(useResetAccount, accounts, currentBulletin)}
 					redeem={(accountId, requestId) =>
 						redeemReset.mutateAsync({ accountId, requestId })
 					}
