@@ -1,6 +1,6 @@
 # Codex reset announcements
 
-**Overview → Pool capacity** can show an announcement beside the scheduled refill. The announcement does not confirm eligibility or capacity. Router never changes account selection, cooldowns, forecasts, provider polling, banked-reset actions or outgoing notices based on it.
+**Overview → Pool capacity** and **Accounts** show one expandable reset notice. It highlights the next announced time or, if none is upcoming, the most recent past time. Expand it for sources, scope, other announcements and weekly readings. Accounts follows the current filter and hides the notice if no Codex accounts match. The announcement does not confirm eligibility or capacity. Router never changes account selection, cooldowns, forecasts, provider polling, banked-reset actions or outgoing notices based on it.
 
 Off by default. Choose a local file or a signed HTTPS source, not both. Settings are server-only. Environment values override the corresponding JSON settings, including empty strings. Restart after changing them. An incomplete or conflicting source shows as unavailable without affecting routing.
 
@@ -8,7 +8,7 @@ Off by default. Choose a local file or a signed HTTPS source, not both. Settings
 
 1. Prepare a complete JSON bulletin on the server. Use a trusted local directory. Router does not authenticate the publisher. The example below is synthetic: replace the URL and times with the actual source and current dates.
 2. Set `HOV_ROUTER_RESET_ADVISORIES_FILE=/absolute/path/codex.json` or set `reset_advisories_file` in `hov-router.json`. The environment takes precedence. Restart Router after changing the path. [Docker instructions](docker.md#build-and-run-with-plain-docker).
-3. Replace the file atomically to update it. The server checks at startup and every 30 seconds. Overview refreshes independently every 30 seconds while open. Inspect the [current snapshot](api-http.md#get-apireset-advisories) to distinguish disabled, unavailable, stale and empty.
+3. Replace the file atomically to update it. The server checks at startup and every 30 seconds. Overview and Accounts refresh the notice every 30 seconds while open. Inspect the [current snapshot](api-http.md#get-apireset-advisories) to distinguish disabled, unavailable, stale and empty.
 
 File mode needs no service, account or internet connection. In either mode, the dashboard contacts its own server only. Opening the original source link is optional.
 

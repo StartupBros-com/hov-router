@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { queryKeys } from "../lib/query-keys";
@@ -31,6 +31,71 @@ describe("Accounts page header", () => {
 		expect(html).toContain(H1 + DESCRIPTION);
 		expect(html.indexOf(H1)).toBeLessThan(html.indexOf('role="status"'));
 		expect(html).not.toContain("Add Account");
+	});
+
+	afterEach(() => setSystemTime());
+	it("shows one reset disclosure above Codex accounts without changing the controls", () => {
+		// The existing weekly pace markers also depend on the render timestamp.
+		setSystemTime(new Date("2030-01-15T12:00:00Z"));
+		const now = Date.now();
+		const time = (hours: number) =>
+			new Date(now + hours * 3600000).toISOString();
+		const rows = ["North", "South"].map((name) => ({
+			id: name,
+			name,
+			provider: "codex",
+			tokenStatus: "valid",
+			priority: 0,
+			usageData: { seven_day: { utilization: 100, resets_at: time(6) } },
+		}));
+		const bulletin = {
+			status: "current",
+			issuedAt: time(-1),
+			validUntil: time(2),
+			advisories: [
+				{
+					id: "notice",
+					product: "codex",
+					kind: "reset_announced",
+					timing: "around",
+					sourceZone: "+00:00",
+					sourceUrl: "https://example.org/notice",
+					plans: null,
+					windows: null,
+					announcedAt: time(-1),
+					expectedAt: time(1),
+					expiresAt: time(3),
+				},
+			],
+			observations: [
+				{
+					advisoryId: "notice",
+					accountId: "North",
+					status: "early",
+					observedAt: now,
+				},
+			],
+		};
+		const page = (data: unknown, accounts = rows) =>
+			render((client) => {
+				client.setQueryData(queryKeys.accounts(), accounts);
+				client.setQueryData(queryKeys.resetAdvisories(), data);
+			});
+		const html = page(bulletin);
+		expect(html.match(/Codex reset announced/g)).toHaveLength(1);
+		expect(html.indexOf("Codex reset announced")).toBeLessThan(
+			html.indexOf("Search accounts"),
+		);
+		expect(html).toContain("Expected around");
+		expect(html).toContain("1 early reset");
+		expect(html).toContain('href="https://example.org/notice"');
+		const disabled = page({ status: "disabled", advisories: [] });
+		expect(html.replace(/<aside[^>]*>.*?<\/aside>/s, "")).toBe(disabled);
+		expect(page({ ...bulletin, advisories: [] })).toBe(disabled);
+		expect(page({ ...bulletin, validUntil: time(-1) })).toBe(disabled);
+		expect(
+			page(bulletin, [{ ...rows[0], provider: "anthropic" }]),
+		).not.toContain("Codex reset announced");
 	});
 
 	it("renders a load error below the header", () => {

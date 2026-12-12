@@ -56,8 +56,11 @@ describe("Codex announcements in Overview", () => {
 	};
 	it("shows a qualified source and unknown eligibility even without a chart", () => {
 		const html = render("empty", [], bulletin);
-		expect(html.includes("Codex reset announced")).toBe(true);
-		expect(html).toContain("Expected by");
+		const summary = html.split("<aside")[1].split("</summary>")[0];
+		expect(summary).toContain("<summary");
+		expect(summary).toContain("Codex reset announced");
+		expect(summary).toContain("Expected by");
+		expect(summary).not.toContain("Plans and windows unspecified");
 		expect(html).toContain("UTC-08:00");
 		expect(html).toContain("Plans and windows unspecified");
 		expect(html).toContain('href="https://example.org/news/1"');

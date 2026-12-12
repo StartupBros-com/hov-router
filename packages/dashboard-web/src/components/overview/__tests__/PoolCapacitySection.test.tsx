@@ -264,9 +264,12 @@ describe("runway card", () => {
 				validUntil: time(180),
 				advisories: [{ ...notice, ...patch }],
 			});
-			expect(html).toContain(
-				patch.expectedAt === time(-1) ? "Announced time passed" : "Expected at",
-			);
+			const summary = html.split("<aside")[1].split("</summary>")[0];
+			if (patch.expectedAt === time(-1)) {
+				expect(summary).toContain("1m ago");
+				expect(summary).toContain("Unconfirmed");
+				expect(summary).toContain("Was expected at");
+			} else expect(summary).toContain("Expected at");
 			if (comparison) expect(html).toContain(comparison);
 			else expect(html).not.toContain("full weekly window");
 			expect(html.replace(/<aside[^>]*>.*?<\/aside>/s, "")).toBe(plain);
