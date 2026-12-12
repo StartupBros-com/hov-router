@@ -38,11 +38,11 @@ describe("CodexAutoRedeemPanel", () => {
 		const out = panel(false);
 		expect(out).toContain("Use banked resets automatically on pro-primary?");
 		expect(out).toContain(
-			"spend one banked reset by itself when this account's weekly limit is full and its own reset is more than an hour away",
+			"Spend one banked reset when weekly usage reaches 100% and the scheduled refill is at least an hour away.",
 		);
 		expect(out).toContain("A spent reset cannot be given back.");
 		expect(out).toContain(
-			"waits for a usage check to show room in the weekly limit before it can spend another",
+			"Another reset requires a usage check showing room first.",
 		);
 		expect(out).toContain("No, go back");
 		expect(out).toContain("Turn on");
@@ -51,7 +51,7 @@ describe("CodexAutoRedeemPanel", () => {
 	it("offers to leave the switch off only when enabling could spend before a possible refill", () => {
 		const now = Date.now();
 		const time = (min: number) => new Date(now + min * 60_000).toISOString();
-		const render = (minutes: number) =>
+		const render = (minutes: number, expiryMinutes: number | null = 120) =>
 			text(
 				renderToStaticMarkup(
 					<Dialog open={false}>
@@ -66,8 +66,11 @@ describe("CodexAutoRedeemPanel", () => {
 										tracked: true,
 										availableCount: 1,
 										applicableCount: null,
-										soonestExpiresAt: now + 7200000,
-										doesNotExpire: false,
+										soonestExpiresAt:
+											expiryMinutes == null
+												? null
+												: now + expiryMinutes * 60_000,
+										doesNotExpire: expiryMinutes == null,
 										appliesNow: false,
 										observedAt: now - 1000,
 										stale: false,
@@ -105,12 +108,34 @@ describe("CodexAutoRedeemPanel", () => {
 		expect(render(120)).toContain("Keep off for now");
 		expect(render(120)).toContain("Turn on");
 		expect(render(59)).not.toContain("Keep off for now");
+		expect(render(120, 26)).toContain("Your banked reset expires");
+		expect(render(120, 26)).not.toContain("Waiting could save one reset");
+		expect(render(120, null)).toContain("Waiting could save one reset");
+	});
+
+	it("offers waiting unchecked and explains that automatic use can still spend", () => {
+		const html = renderToStaticMarkup(
+			<Dialog open={false}>
+				<CodexAutoRedeemPanel
+					accountName="North"
+					weeklyFull
+					supportsWait
+					onConfirm={noop}
+					onClose={noop}
+				/>
+			</Dialog>,
+		);
+		expect(html).toContain('type="checkbox"');
+		expect(html).not.toContain('checked=""');
+		expect(text(html)).toContain("Wait for announced refills");
+		expect(text(html)).toContain("up to 65 minutes");
+		expect(panel(false)).not.toContain("Wait for announced refills");
 	});
 
 	it("warns only when the weekly window already reads full", () => {
 		expect(panel(false)).not.toContain("within the next couple of minutes");
 		expect(panel(true)).toContain(
-			"weekly usage already reads 100% or more. The router may spend a banked reset within the next couple of minutes.",
+			"Already at 100% weekly usage. A reset may be spent within the next couple of minutes.",
 		);
 	});
 });

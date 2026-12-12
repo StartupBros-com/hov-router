@@ -47,6 +47,24 @@ function inline(html: string): string {
 	return html.replace(/<[^>]+>/g, "");
 }
 
+it("shows an active automatic wait without taking away manual use", () => {
+	const view = (until: number) =>
+		text(
+			renderToStaticMarkup(
+				<BankedResetsStatus
+					resets={{ ...held, automaticWaitUntil: until }}
+					accountName="North"
+					now={NOW}
+					onUseReset={() => {}}
+					autoRedeemEnabled
+				/>,
+			),
+		);
+	expect(view(NOW + 60000)).toContain("Waiting for an announced refill until");
+	expect(view(NOW + 60000)).toContain("Use reset");
+	expect(view(NOW)).not.toContain("Waiting for an announced refill");
+});
+
 describe("BankedResetsStatus expiry wrapping", () => {
 	it("keeps the date and the countdown each on one line, but lets the chunk wrap", () => {
 		const html = render(held);

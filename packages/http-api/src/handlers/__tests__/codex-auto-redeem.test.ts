@@ -155,6 +155,33 @@ describe("GET /api/accounts: automatic use of banked resets", () => {
 		expect(account.bankedResets?.lastAutomaticUse).toBeNull();
 	});
 
+	it("opts in per account, rejects an invalid wait choice and clears it on disable", async () => {
+		await insertAccount("c1", "codex");
+		await insertAccount("c2", "codex");
+		const handler = createAccountCodexAutoRedeemHandler(dbOps);
+		const set = (body: unknown) => handler(post(body), "c1");
+		expect((await set({ enabled: 1, waitForRefill: "yes" })).status).toBe(400);
+		expect((await set({ enabled: 0, waitForRefill: 1 })).status).toBe(400);
+		expect(await readFlag("c1")).toBe(0);
+		const response = await set({ enabled: 1, waitForRefill: 1 });
+		expect(await response.json()).toMatchObject({
+			codexAutoRedeemEnabled: true,
+			codexAutoRedeemWaitForRefill: true,
+		});
+		expect(
+			(await dbOps.getAccount("c1"))?.codex_auto_redeem_wait_for_refill,
+		).toBe(true);
+		expect((await listAccount("c1")).codexAutoRedeemWaitForRefill).toBe(true);
+		expect((await listAccount("c2")).codexAutoRedeemWaitForRefill).toBe(false);
+		await set({ enabled: 0 });
+		expect((await listAccount("c1")).codexAutoRedeemWaitForRefill).toBe(false);
+		await set({ enabled: 1 });
+		expect(await listAccount("c1")).toMatchObject({
+			codexAutoRedeemEnabled: true,
+			codexAutoRedeemWaitForRefill: false,
+		});
+	});
+
 	it("reports the latest automatic request, including one still open", async () => {
 		await insertAccount("c5", "codex");
 		await dbOps.setCodexAutoRedeemEnabled("c5", true);

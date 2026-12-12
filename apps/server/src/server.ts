@@ -2080,12 +2080,16 @@ export default async function startServer(options?: {
 		}
 	}
 
+	const getResetAdvisories = advisoryConfig
+		? () =>
+				advisories?.snapshot() ?? {
+					status: "unavailable" as const,
+					advisories: [] as [],
+				}
+		: undefined;
 	const apiRouter = new APIRouter(
 		{
-			getResetAdvisories: advisoryConfig
-				? () =>
-						advisories?.snapshot() ?? { status: "unavailable", advisories: [] }
-				: undefined,
+			getResetAdvisories,
 			db,
 			config,
 			dbOps,
@@ -2386,7 +2390,11 @@ export default async function startServer(options?: {
 	);
 	// After each Codex poll: reset tracking, then automatic use of a banked
 	// reset on accounts whose switch is on (#1114).
-	const codexPollFollowUp = createCodexPollFollowUp(dbOps, codexResetCredits);
+	const codexPollFollowUp = createCodexPollFollowUp(
+		dbOps,
+		codexResetCredits,
+		getResetAdvisories,
+	);
 
 	// This concrete owner is captured by account-removal callbacks below. Do not
 	// read the module-level variable from those callbacks: a later server start

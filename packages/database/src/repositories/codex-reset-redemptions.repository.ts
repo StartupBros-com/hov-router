@@ -157,8 +157,14 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 		automatic?: boolean;
 		/** Automatic only: when the full reading behind it was fetched. */
 		observedAt?: number;
+		/** Recheck the poll's authorization and any intervening room reading at insert. */
+		expectedWaitForRefill?: boolean;
 	}): Promise<InsertPendingResult> {
 		const observedAt = input.observedAt;
+		const waitMode =
+			input.expectedWaitForRefill === undefined
+				? null
+				: Number(input.expectedWaitForRefill);
 		if (input.automatic && observedAt === undefined) {
 			throw new Error(
 				"An automatic redemption needs the fetch time of the full reading behind it",
@@ -185,12 +191,28 @@ export class CodexResetRedemptionsRepository extends BaseRepository<never> {
 						WHERE ${SAME_LOGIN_SQL}
 						  AND ${HOLDS_AUTOMATIC_SQL}
 					)
+					AND (? IS NULL OR EXISTS (
+						SELECT 1 FROM accounts a JOIN codex_reset_credit_state c ON c.account_id = a.id
+						WHERE a.id = ? AND a.codex_auto_redeem_enabled = 1 AND COALESCE(a.paused, 0) = 0
+						  AND a.codex_auto_redeem_wait_for_refill = ? AND c.chatgpt_account_hash IS ?
+						  AND (a.codex_auto_redeem_wait_for_refill = 0 OR (
+							(c.refill_wait_poll_at IS NULL OR c.refill_wait_poll_at < ? OR c.refill_wait_until = ?)
+							AND (c.refill_wait_until IS NULL OR c.refill_wait_until <= ?)
+						  ))
+					))
 					ON CONFLICT DO NOTHING`,
 					[
 						...values,
 						input.chatgptAccountHash,
 						input.accountId,
 						input.chatgptAccountHash,
+						observedAt,
+						observedAt,
+						waitMode,
+						input.accountId,
+						waitMode,
+						input.chatgptAccountHash,
+						observedAt,
 						observedAt,
 						observedAt,
 					],

@@ -235,6 +235,14 @@ describe("codex_auto_redeem_enabled migrations", () => {
 				).map((c) => c.name);
 				expect(cols).not.toContain("account_tier");
 				expect(readSwitch(db, "c1")).toBe(1);
+				// An existing automatic spender must not silently opt into waiting.
+				expect(
+					db
+						.prepare(
+							"SELECT codex_auto_redeem_wait_for_refill AS wait FROM accounts WHERE id = 'c1'",
+						)
+						.get(),
+				).toEqual({ wait: 0 });
 			} finally {
 				db.close();
 			}

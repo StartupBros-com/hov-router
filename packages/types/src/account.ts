@@ -326,6 +326,7 @@ export interface AccountRow {
 	peak_hours_pause_enabled?: boolean | number | null;
 	codex_credit_drain_enabled?: boolean | number | null;
 	codex_auto_redeem_enabled?: boolean | number | null;
+	codex_auto_redeem_wait_for_refill?: boolean | number | null;
 	public_value_enabled?: boolean | number | null;
 	public_value_label?: string | null;
 	public_value_id?: string | null;
@@ -380,6 +381,7 @@ export interface Account {
 	 * window is full. Optional like the drain flag: absent = off.
 	 */
 	codex_auto_redeem_enabled?: boolean;
+	codex_auto_redeem_wait_for_refill?: boolean;
 	/**
 	 * Public subscription value feed (#536). Optional like the drain flag so
 	 * existing fixtures need no edit: absent = not published. toAccount always
@@ -470,6 +472,8 @@ export interface BankedResets {
 	 * null when it never made one. The account list always sets it.
 	 */
 	lastAutomaticUse?: BankedResetsAutomaticUse | null;
+	/** Deadline of the last poll's active wait, not a scheduled spend. */
+	automaticWaitUntil?: number;
 }
 
 /** One request made by an account's automatic-use switch (#1114). */
@@ -636,6 +640,7 @@ export interface AccountResponse {
 	codexCreditDrainEnabled?: boolean;
 	/** Codex only: use one banked reset by itself once the weekly window is full (#1114). */
 	codexAutoRedeemEnabled?: boolean;
+	codexAutoRedeemWaitForRefill?: boolean;
 	/** Published on the public subscription value feed (#536). */
 	publicValueEnabled?: boolean;
 	/** Public label; kept while unpublished so a re-publish reuses it. */
@@ -801,6 +806,7 @@ export function toAccount(row: AccountRow): Account {
 		peak_hours_pause_enabled: !!row.peak_hours_pause_enabled,
 		codex_credit_drain_enabled: !!row.codex_credit_drain_enabled,
 		codex_auto_redeem_enabled: !!row.codex_auto_redeem_enabled,
+		codex_auto_redeem_wait_for_refill: !!row.codex_auto_redeem_wait_for_refill,
 		public_value_enabled: !!row.public_value_enabled,
 		public_value_label: row.public_value_label ?? null,
 		public_value_id: row.public_value_id ?? null,
@@ -879,6 +885,7 @@ export function toAccountResponse(account: Account): AccountResponse {
 		peakHoursPauseEnabled: account.peak_hours_pause_enabled,
 		codexCreditDrainEnabled: !!account.codex_credit_drain_enabled,
 		codexAutoRedeemEnabled: !!account.codex_auto_redeem_enabled,
+		codexAutoRedeemWaitForRefill: !!account.codex_auto_redeem_wait_for_refill,
 		publicValueEnabled: !!account.public_value_enabled,
 		publicValueLabel: account.public_value_label ?? null,
 		publicValuePlan: account.public_value_plan ?? null,

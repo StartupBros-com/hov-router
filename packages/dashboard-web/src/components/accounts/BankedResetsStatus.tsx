@@ -10,6 +10,7 @@ import {
 	formatBankedResetObserved,
 } from "./BankedResetsSummary";
 import { cardResetAction, outcomeSentence } from "./reset-redemption-flow";
+import { localResetTime } from "./reset-timing";
 
 export type BankedResetsRowKind = "not_tracked" | "unknown" | "none" | "held";
 
@@ -169,7 +170,13 @@ export function BankedResetsStatus({
 			data-testid="auto-redeem-status"
 			className="text-xs text-muted-foreground"
 		>
-			{automatic.join(" ")}
+			{autoRedeemEnabled &&
+			resets.automaticWaitUntil != null &&
+			resets.automaticWaitUntil > now &&
+			!stale &&
+			holdsResets
+				? `Waiting for an announced refill until ${localResetTime.format(resets.automaticWaitUntil)}.`
+				: automatic.join(" ")}
 		</p>
 	);
 

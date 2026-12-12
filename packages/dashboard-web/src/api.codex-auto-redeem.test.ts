@@ -43,6 +43,13 @@ afterEach(() => {
 });
 
 describe("api.updateAccountCodexAutoRedeem", () => {
+	test("sends the explicit wait choice together with spending permission", async () => {
+		await api.updateAccountCodexAutoRedeem("acct-1", true, true);
+		expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+			enabled: 1,
+			waitForRefill: 1,
+		});
+	});
 	for (const [enabled, value] of [
 		[true, 1],
 		[false, 0],

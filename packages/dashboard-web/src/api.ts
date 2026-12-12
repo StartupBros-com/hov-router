@@ -1466,11 +1466,15 @@ class API extends HttpClient {
 	async updateAccountCodexAutoRedeem(
 		accountId: string,
 		enabled: boolean,
+		waitForRefill = false,
 	): Promise<void> {
 		const url = `/api/accounts/${accountId}/codex-auto-redeem`;
 		this.logger.debug(`→ POST ${url}`, { enabled });
 		try {
-			await this.post(url, { enabled: enabled ? 1 : 0 });
+			await this.post(url, {
+				enabled: enabled ? 1 : 0,
+				...(enabled && waitForRefill ? { waitForRefill: 1 } : {}),
+			});
 		} catch (error) {
 			this.logger.error(`✗ POST ${url} - ERROR`, {
 				error: error instanceof Error ? error.message : String(error),

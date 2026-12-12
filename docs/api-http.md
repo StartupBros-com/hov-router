@@ -718,18 +718,19 @@ Turn automatic use of banked resets on or off for a Codex subscription account. 
 ```json
 { "enabled": 1 }
 ```
-`enabled` must be `0` or `1`.
+`enabled` must be `0` or `1`. Send `{"enabled": 1, "waitForRefill": 1}` to [wait for announced refills](reset-advisories.md#wait-before-automatic-use). Omitting `waitForRefill` or sending `0` selects immediate use. `waitForRefill: 1` requires `enabled: 1`. Disabling clears the choice. Invalid choices return `400` without changing either setting.
 
 **Response:**
 ```json
 {
   "success": true,
   "message": "Automatic use of banked resets turned on for account 'name'",
-  "codexAutoRedeemEnabled": true
+  "codexAutoRedeemEnabled": true,
+  "codexAutoRedeemWaitForRefill": false
 }
 ```
 
-`GET /api/accounts` returns `codexAutoRedeemEnabled` (boolean) on each Codex account, and `bankedResets.lastAutomaticUse` (see [Banked resets](#banked-resets-codex)).
+`GET /api/accounts` returns `codexAutoRedeemEnabled`, `codexAutoRedeemWaitForRefill` (booleans) and `bankedResets.lastAutomaticUse` (see [Banked resets](#banked-resets-codex)). During a wait, `bankedResets.automaticWaitUntil` is the last poll's deadline in epoch milliseconds. It is not a scheduled request. Older servers do not expose the wait preference and may ignore new fields; check support before enabling.
 
 **When it uses a reset.** After each Codex usage poll (about every 90 seconds) the router checks the account. While the switch is on and the weekly window (`seven_day`) reads 100% or more, it sends one redemption through the same path as [`redeem-reset`](#post-apiaccountsaccountidredeem-reset). A full 5-hour window alone never triggers it. The "Use purchased credits" (credit drain) switch does not block it.
 

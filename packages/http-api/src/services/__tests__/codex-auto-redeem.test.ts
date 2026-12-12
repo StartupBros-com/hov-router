@@ -9,6 +9,7 @@ import {
 	DatabaseOperations,
 } from "@hov-router/database";
 import type { CodexResetRedeemDispatch } from "@hov-router/proxy";
+import type { ResetAdvisoriesResponse } from "@hov-router/types";
 import {
 	AUTO_REDEEM_MAX_ATTEMPTS,
 	AUTO_REDEEM_MIN_RESET_LEAD_MS,
@@ -194,6 +195,261 @@ describe("CodexAutoRedeemService", () => {
 			code: "reset",
 			capacitySeenAt: null,
 		});
+	});
+
+	function bulletin(minutes: number) {
+		const time = (m: number) => new Date(START + m * MINUTE).toISOString();
+		return {
+			status: "current",
+			issuedAt: time(-1),
+			validUntil: time(120),
+			advisories: [
+				{
+					id: "first",
+					kind: "reset_announced",
+					product: "codex",
+					plans: ["Pro"],
+					windows: ["seven_day"],
+					announcedAt: time(-30),
+					expectedAt: time(minutes),
+					expiresAt: time(120),
+					timing: "by",
+					sourceZone: "+00:00",
+					sourceUrl: "https://example.org/news",
+				},
+			],
+		} satisfies ResetAdvisoriesResponse;
+	}
+
+	function restart(getResetAdvisories?: () => ResetAdvisoriesResponse) {
+		service = new CodexAutoRedeemService({
+			dbOps,
+			redemption,
+			getResetAdvisories,
+			readChatGptAccountHash: async (id) => hashes[id] ?? null,
+			newRequestId: () => `auto-${++minted}`,
+			now: () => clock,
+		});
+	}
+	const exhausted = () => ({
+		...usage(100, START + 3 * DAY),
+		plan_type: "pro",
+	});
+
+	it("bounds a wait across corrections and restarts; only a fresh full poll after the cutoff can spend", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		restart(() => bulletin(20));
+		expect(await poll(A, exhausted())).toMatchObject({
+			action: "skipped",
+			reason: "announced_refill",
+		});
+		expect(await redemptions().listLatestAutomatic()).toEqual([]);
+		expect(minted).toBe(0);
+		clock += 22 * MINUTE;
+		await refreshCounts(A);
+		restart(() => bulletin(55));
+		expect(await poll(A, exhausted())).toMatchObject({
+			reason: "announced_refill",
+		});
+		clock += 3 * MINUTE;
+		await refreshCounts(A);
+		await poll(A, exhausted(), clock - 1);
+		expect(dispatches).toHaveLength(0);
+		expect(await poll(A, exhausted())).toMatchObject({
+			action: "asked",
+			resend: false,
+		});
+		expect(dispatches).toHaveLength(1);
+	});
+
+	it("keeps immediate use as the default even with a matching bulletin", async () => {
+		await seedAccount(A);
+		restart(() => bulletin(20));
+		await poll(A, exhausted());
+		expect(dispatches).toHaveLength(1);
+	});
+
+	it("cancels on room, ignores a late full reading and allows a fresh wait next time", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		restart(() => bulletin(1));
+		await poll(A, exhausted());
+		clock += 2 * MINUTE;
+		await poll(A, room());
+		const credits = dbOps.getCodexResetCreditsRepository();
+		expect((await credits.getState(A))?.refillWaitUntil).toBeNull();
+		restart(() => ({ status: "disabled", advisories: [] }));
+		expect(await poll(A, exhausted(), clock - MINUTE)).toMatchObject({
+			reason: "stale_poll",
+		});
+		clock += 10 * MINUTE;
+		await refreshCounts(A);
+		restart(() => bulletin(35));
+		await poll(A, exhausted());
+		expect((await credits.getState(A))?.refillWaitUntil).toBe(
+			START + 40 * MINUTE,
+		);
+		expect(dispatches).toHaveLength(0);
+	});
+
+	it("honors a refill seen after restarting without an announcement source", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		restart(() => bulletin(1));
+		await poll(A, exhausted());
+		clock += 2 * MINUTE;
+		restart();
+		await poll(A, room());
+		await poll(A, exhausted(), clock - MINUTE);
+		expect(dispatches).toHaveLength(0);
+		clock += 5 * MINUTE;
+		restart(() => bulletin(20));
+		expect(await poll(A, exhausted())).toMatchObject({
+			reason: "announced_refill",
+		});
+	});
+
+	it("does not spend when automatic use is turned off during the fresh poll after a wait", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		restart(() => bulletin(1));
+		await poll(A, exhausted());
+		clock += 7 * MINUTE;
+		service = new CodexAutoRedeemService({
+			dbOps,
+			redemption,
+			readChatGptAccountHash: async () => {
+				await dbOps.setCodexAutoRedeemEnabled(A, false);
+				return "hash-a";
+			},
+			newRequestId: () => `auto-${++minted}`,
+			now: () => clock,
+		});
+		await poll(A, exhausted());
+		expect(dispatches).toHaveLength(0);
+		expect(await redemptions().listLatestAutomatic()).toEqual([]);
+	});
+
+	it("does not delay manual requests or an automatic retry", async () => {
+		await seedAccount(A);
+		await seedAccount(B);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		await dbOps.setCodexAutoRedeemEnabled(B, true, true);
+		nextDispatch = async () => ({ sent: true, result: { kind: "network" } });
+		await poll(B, exhausted());
+		clock += 2 * MINUTE;
+		restart(() => bulletin(20));
+		expect(await poll(A, exhausted())).toMatchObject({
+			reason: "announced_refill",
+		});
+		expect(await redemption.redeem(A, "manual")).toMatchObject({ status: 200 });
+		expect(await poll(B, exhausted())).toMatchObject({
+			action: "asked",
+			resend: true,
+		});
+		expect(dispatches.map((d) => d.requestId)).toEqual([
+			"auto-1",
+			"manual",
+			"auto-1",
+		]);
+	});
+
+	for (const [name, patch] of [
+		["stale source", { status: "stale" }],
+		["expired source", { validUntil: new Date(START).toISOString() }],
+		["future source", { issuedAt: new Date(START + 500).toISOString() }],
+		["withdrawn", { advisories: [] }],
+		["too early", bulletin(61)],
+		["elapsed grace", bulletin(-5)],
+		[
+			"expired item",
+			{
+				advisories: [
+					{
+						...bulletin(0).advisories[0],
+						expiresAt: new Date(START).toISOString(),
+					},
+				],
+			},
+		],
+		[
+			"other plan",
+			{ advisories: [{ ...bulletin(2).advisories[0], plans: ["plus"] }] },
+		],
+		[
+			"five-hour only",
+			{
+				advisories: [{ ...bulletin(2).advisories[0], windows: ["five_hour"] }],
+			},
+		],
+		[
+			"already observed",
+			{
+				observations: [
+					{
+						accountId: A,
+						advisoryId: "first",
+						status: "early",
+						observedAt: START,
+					},
+				],
+			},
+		],
+	] as const) {
+		it(`does not defer for ${name}`, async () => {
+			await seedAccount(A);
+			await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+			restart(() => ({ ...bulletin(20), ...patch }) as ResetAdvisoriesResponse);
+			await poll(A, exhausted());
+			expect(dispatches).toHaveLength(1);
+		});
+	}
+
+	it("does not wait if the first credit can expire before the next check", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		await dbOps.getCodexResetCreditsRepository().insertCreditIfAbsent({
+			...creditRow(A, "urgent"),
+			expiresAt: START + 26 * MINUTE,
+		});
+		restart(() => bulletin(20));
+		await poll(A, exhausted());
+		expect(dispatches[0]?.creditId).toBe("urgent");
+	});
+
+	it("waits for an explicitly non-expiring credit, not for an unknown expiry", async () => {
+		const credits = dbOps.getCodexResetCreditsRepository();
+		for (const id of [A, B]) {
+			await seedAccount(id);
+			await dbOps.setCodexAutoRedeemEnabled(id, true, true);
+			await credits.markVanished(id, [`${id}-credit`], START, "expired");
+		}
+		await credits.insertCreditIfAbsent({
+			...creditRow(A, "never"),
+			expiresAt: null,
+		});
+		restart(() => bulletin(20));
+		expect(await poll(A, exhausted())).toMatchObject({
+			reason: "announced_refill",
+		});
+		await poll(B, exhausted());
+		expect(dispatches).toEqual([
+			{ accountId: B, requestId: "auto-1", creditId: null },
+		]);
+	});
+
+	it("ignores a full reading from the prior login even if the current login has credits", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		restart(() => ({ status: "unavailable", advisories: [] }));
+		await service.observePoll({
+			accountId: A,
+			fetchStartedAt: clock,
+			data: exhausted(),
+			codexAccountHash: "previous",
+		});
+		expect(dispatches).toHaveLength(0);
 	});
 
 	it("uses the injected clock for new IDs and never retargets a retry after expiry", async () => {

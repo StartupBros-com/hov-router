@@ -17,6 +17,7 @@ import {
 import type {
 	RedeemResetErrorBody,
 	RedeemResetErrorReason,
+	ResetAdvisoriesResponse,
 } from "@hov-router/types";
 import {
 	CodexAutoRedeemService,
@@ -111,11 +112,13 @@ export function defaultRedemptionDeps(
 export function createCodexPollFollowUp(
 	dbOps: DatabaseOperations,
 	credits: Pick<CodexResetCreditObserver, "observeSnapshot">,
+	getResetAdvisories?: () => ResetAdvisoriesResponse,
 ): CodexPollFollowUp {
 	const deps = defaultRedemptionDeps(dbOps);
 	return new CodexPollFollowUp(
 		credits,
 		new CodexAutoRedeemService({
+			getResetAdvisories,
 			dbOps,
 			redemption: new CodexResetRedemptionService(deps),
 			readChatGptAccountHash: deps.readChatGptAccountHash,

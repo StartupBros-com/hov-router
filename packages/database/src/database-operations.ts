@@ -1790,8 +1790,13 @@ OAuth tokens will need to be re-authenticated.
 	async setCodexAutoRedeemEnabled(
 		accountId: string,
 		enabled: boolean,
+		waitForRefill = false,
 	): Promise<void> {
-		await this.accounts.setCodexAutoRedeemEnabled(accountId, enabled);
+		await this.accounts.setCodexAutoRedeemEnabled(
+			accountId,
+			enabled,
+			waitForRefill,
+		);
 	}
 
 	async listPublishedPublicValue(

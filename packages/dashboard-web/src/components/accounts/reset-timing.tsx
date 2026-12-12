@@ -1,6 +1,12 @@
+import {
+	AUTOMATIC_POLL_BUFFER,
+	RESET_LOOKAHEAD as HOUR,
+	matchesResetPlan,
+	RESET_RECHECK as RECHECK,
+	refillTarget,
+} from "@hov-router/core/reset-timing";
 import type {
 	AccountResponse,
-	AnthropicUsageData,
 	ResetAdvisoriesResponse,
 	ResetAdvisory,
 } from "@hov-router/types";
@@ -10,9 +16,6 @@ import {
 	resetActionAvailability,
 } from "./reset-redemption-flow";
 
-const HOUR = 60 * 60_000;
-// Leave time for the next usage checks. A target is not proof of a refill.
-const RECHECK = 5 * 60_000;
 const COUNT_FRESHNESS = 10 * 60_000;
 
 export interface ResetTimingContext {
@@ -37,15 +40,7 @@ export function liveResetTiming(
 }
 
 export function matchesPlan(item: ResetAdvisory, account?: AccountResponse) {
-	if (!item.plans) return true;
-	const usage = account?.usageData;
-	const plan = usage && "plan_type" in usage ? usage.plan_type : null;
-	return (
-		typeof plan === "string" &&
-		item.plans.some(
-			(name) => name.trim().toLowerCase() === plan.trim().toLowerCase(),
-		)
-	);
+	return matchesResetPlan(item, account?.usageData);
 }
 
 export const localResetTime = new Intl.DateTimeFormat(undefined, {
@@ -56,32 +51,6 @@ export const localResetTime = new Intl.DateTimeFormat(undefined, {
 	timeZoneName: "short",
 });
 
-/** The announcement must come before relief and not exclude a still-full window. */
-function coversFullWindows(
-	account: AccountResponse,
-	item: ResetAdvisory,
-	now: number,
-	automatic: boolean,
-) {
-	const usage = account.usageData as AnthropicUsageData | null;
-	const expected = Date.parse(item.expectedAt);
-	let later = false;
-	for (const key of ["seven_day", "five_hour"] as const) {
-		const window = usage?.[key];
-		const full =
-			typeof window?.utilization === "number" && window.utilization >= 100;
-		const refill = Date.parse(window?.resets_at ?? "");
-		if (automatic && key === "seven_day" && (!full || refill - now < HOUR))
-			return false;
-		if (!full) continue;
-		if (!(refill > now)) return false;
-		if (refill <= expected) continue;
-		if (item.windows && !item.windows.includes(key)) return false;
-		later = true;
-	}
-	return later;
-}
-
 export function compareResetTiming(
 	{ account, bulletin }: ResetTimingContext,
 	item: ResetAdvisory,
@@ -89,12 +58,17 @@ export function compareResetTiming(
 	automatic = false,
 ) {
 	const held = account.bankedResets;
-	const expected = Date.parse(item.expectedAt);
+	const expected = refillTarget(
+		bulletin,
+		item,
+		account.id,
+		account.usageData,
+		now,
+		automatic,
+	);
 	if (
 		bulletin.status !== "current" ||
-		!(Date.parse(bulletin.validUntil) > now) ||
-		!(Date.parse(item.expiresAt) > now) ||
-		!(expected + RECHECK > now) ||
+		expected == null ||
 		account.provider !== "codex" ||
 		account.paused ||
 		account.requiresReauth ||
@@ -104,25 +78,15 @@ export function compareResetTiming(
 		openAutomaticRequestId(held) ||
 		held.observedAt == null ||
 		held.observedAt > now ||
-		now - held.observedAt >= COUNT_FRESHNESS ||
-		!matchesPlan(item, account) ||
-		!coversFullWindows(account, item, now, automatic)
+		now - held.observedAt >= COUNT_FRESHNESS
 	)
 		return null;
-	if (
-		bulletin.observations?.some(
-			(row) =>
-				row.accountId === account.id &&
-				row.advisoryId === item.id &&
-				(row.status === "early" ||
-					row.status === "scheduled" ||
-					row.status === "possible_redemption"),
-		)
-	)
-		return null;
-	const expiry = held.soonestExpiresAt;
+	const expiry =
+		held.soonestExpiresAt ??
+		(automatic && held.doesNotExpire ? Infinity : null);
 	if (expiry == null || !(expiry > now)) return null;
-	const expiring = expiry <= expected + RECHECK;
+	const expiring =
+		expiry <= expected + RECHECK + (automatic ? AUTOMATIC_POLL_BUFFER : 0);
 	return {
 		item,
 		expected,

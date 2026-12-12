@@ -11,7 +11,8 @@
 		"./model-mappings": "./src/model-mappings.ts",
 		"./models": "./src/models.ts",
 		"./product-identity": "./src/product-identity.ts",
-		"./reauth-instructions": "./src/reauth-instructions.ts"
+		"./reauth-instructions": "./src/reauth-instructions.ts",
+		"./reset-timing": "./src/reset-timing.ts"
 	},
 	"scripts": {
 		"typecheck": "bunx tsc --noEmit"
