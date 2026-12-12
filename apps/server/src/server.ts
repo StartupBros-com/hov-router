@@ -75,6 +75,7 @@ import {
 	CODEX_DEFAULT_ENDPOINT,
 	CODEX_PING_MODEL,
 	type CodexSubscriptionFacts,
+	chatGptAccountHashOf,
 	consumeCodexResetCredit,
 	extractChatGptAccountId,
 	extractWeeklyResetTime,
@@ -374,7 +375,11 @@ export async function refreshCodexUsageFromMetadata(
 		usageCache.set(accountId, freeResult.data);
 		if (resetCredits) {
 			void resetCredits
-				.observeUsageData(accountId, freeResult.data)
+				.observeUsageData(
+					accountId,
+					freeResult.data,
+					chatGptAccountHashOf(accessToken),
+				)
 				.catch((error) => {
 					log.warn(
 						`Codex usage refresh: reset credit tracking failed for ${account.name}: ${error instanceof Error ? error.message : String(error)}`,

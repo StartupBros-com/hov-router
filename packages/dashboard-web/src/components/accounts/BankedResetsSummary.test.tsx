@@ -236,6 +236,20 @@ describe("BankedResetsSummary", () => {
 		expect(visible).not.toMatch(BANNED);
 	});
 
+	it("does not show a last known zero when no account has reported a balance", () => {
+		const header = render(
+			summary({
+				totalAvailable: 0,
+				soonestExpiresAt: null,
+				anyStale: true,
+				hasKnownBalance: false,
+			}),
+		).split("</summary>")[0];
+		expect(header).toContain("not read yet");
+		expect(header).not.toContain(">0<");
+		expect(header).not.toContain("none held");
+	});
+
 	it("distinguishes untracked accounts and unknown summary from fresh zero", () => {
 		expect(
 			render(summary({ trackedAccounts: 0, totalAvailable: 0 })),

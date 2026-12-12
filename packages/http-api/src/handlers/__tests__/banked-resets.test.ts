@@ -1,8 +1,21 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	setSystemTime,
+	spyOn,
+} from "bun:test";
 import type { Config } from "@hov-router/config";
 import { DatabaseOperations } from "@hov-router/database";
+import {
+	hashChatGptAccountId,
+	mapWhamUsageResponse,
+} from "@hov-router/providers";
 import type { AccountResponse, BankedResetsSummary } from "@hov-router/types";
 import { APIRouter } from "../../router";
+import { CodexResetCreditObserver } from "../../services/codex-reset-credits";
 import type { APIContext } from "../../types";
 import { createAccountsListHandler } from "../accounts";
 import { createBankedResetsSummaryHandler } from "../banked-resets";
@@ -14,8 +27,23 @@ const CONFIG = {
 const HOUR = 3_600_000;
 const NOV_30 = Date.UTC(2026, 10, 30);
 const DEC_05 = Date.UTC(2026, 11, 5);
-const SHARED_HASH = "hash-of-shared-chatgpt-account";
-const OTHER_HASH = "hash-of-other-chatgpt-account";
+const SHARED_HASH = hashChatGptAccountId("shared");
+const OTHER_HASH = hashChatGptAccountId("other");
+
+async function signIn(id: string, owner: string) {
+	const payload = Buffer.from(
+		JSON.stringify({
+			"https://api.openai.com/auth": { chatgpt_account_id: owner },
+		}),
+	).toString("base64url");
+	await dbOps
+		.getAdapter()
+		.run("UPDATE accounts SET access_token = ? WHERE id = ?", [
+			`header.${payload}.signature`,
+			id,
+		]);
+	return payload;
+}
 
 let dbOps: DatabaseOperations;
 
@@ -51,6 +79,8 @@ async function observe(
 		observedAt?: number;
 	},
 ) {
+	if (opts.hash === SHARED_HASH) await signIn(accountId, "shared");
+	if (opts.hash === OTHER_HASH) await signIn(accountId, "other");
 	const repo = dbOps.getCodexResetCreditsRepository();
 	const at = opts.observedAt ?? Date.now();
 	await repo.recordCounts(accountId, {
@@ -108,14 +138,85 @@ async function summary(): Promise<{
 }
 
 beforeEach(() => {
+	// The Nov 30 and Dec 5 fixtures must be future expiries.
+	setSystemTime(new Date(Date.UTC(2026, 10, 3)));
 	dbOps = new DatabaseOperations(":memory:", { walMode: false });
 });
 
 afterEach(async () => {
+	setSystemTime();
 	await dbOps.close();
 });
 
 describe("bankedResets on the accounts list", () => {
+	it("hides the previous login's balance even before the next poll", async () => {
+		await insertAccount("switched", "codex");
+		await observe("switched", {
+			available: 2,
+			applicable: 1,
+			expiries: [NOV_30],
+			hash: SHARED_HASH,
+		});
+		expect((await summary()).body.totalAvailable).toBe(2);
+		await dbOps
+			.getAdapter()
+			.run("UPDATE accounts SET access_token = NULL WHERE id = ?", [
+				"switched",
+			]);
+		expect((await summary()).body).toMatchObject({
+			totalAvailable: 2,
+			anyStale: true,
+		});
+		expect(
+			(await listAccounts()).rows.get("switched")?.bankedResets,
+		).toMatchObject({ availableCount: 2, stale: true });
+		const payload = await signIn("switched", "replacement");
+		const account = await listAccounts();
+		expect(account.rows.get("switched")?.bankedResets).toMatchObject({
+			availableCount: null,
+			observedAt: null,
+			soonestExpiresAt: null,
+			stale: true,
+		});
+		const fleet = await summary();
+		expect(fleet.body).toMatchObject({
+			hasKnownBalance: false,
+			anyStale: true,
+			appliesNow: [],
+		});
+		expect(account.text).not.toContain(payload);
+		expect(fleet.text).not.toContain(payload);
+	});
+
+	it("reports only unexpired dates from the same login readings used in the fleet count", async () => {
+		await insertAccount("older", "codex");
+		await insertAccount("current", "codex");
+		await observe("older", {
+			available: 1,
+			applicable: 0,
+			expiries: [NOV_30],
+			hash: SHARED_HASH,
+			observedAt: Date.now() - 1000,
+		});
+		await observe("current", {
+			available: 2,
+			applicable: 0,
+			expiries: [Date.now() - 1, Date.now(), null, DEC_05],
+			hash: SHARED_HASH,
+		});
+		expect(
+			(await listAccounts()).rows.get("current")?.bankedResets,
+		).toMatchObject({
+			availableCount: 2,
+			soonestExpiresAt: DEC_05,
+			doesNotExpire: false,
+		});
+		expect((await summary()).body).toMatchObject({
+			totalAvailable: 2,
+			soonestExpiresAt: DEC_05,
+		});
+	});
+
 	it("shows an account whose resets apply now with its soonest expiry", async () => {
 		await insertAccount("ae1", "codex");
 		await observe("ae1", {
@@ -250,6 +351,103 @@ describe("bankedResets on the accounts list", () => {
 });
 
 describe("GET /api/banked-resets fleet summary", () => {
+	it("retains the last good balance as stale, but accepts a reported zero (#1239)", async () => {
+		await insertAccount("balance", "codex");
+		await signIn("balance", "demo");
+		let at = Date.now() - 60_000;
+		let reads = 0;
+		const observer = new CodexResetCreditObserver(
+			dbOps,
+			async () => {
+				reads++;
+				return {
+					ok: true,
+					credits: [],
+					availableCount: 0,
+					chatgptAccountId: "demo",
+				};
+			},
+			() => at,
+		);
+		const poll = async (
+			credits?: {
+				available_count?: unknown;
+				applicable_available_count?: unknown;
+			} | null,
+		) => {
+			at += 1000;
+			const data = mapWhamUsageResponse({
+				rate_limit: { primary_window: { used_percent: 30 } },
+				rate_limit_reset_credits: credits,
+			});
+			await observer.observeSnapshot({
+				accountId: "balance",
+				provider: "codex",
+				data,
+			});
+			return (await listAccounts()).rows.get("balance")?.bankedResets;
+		};
+
+		expect(await poll({})).toMatchObject({
+			availableCount: null,
+			stale: true,
+			observedAt: null,
+		});
+		expect((await summary()).body).toMatchObject({
+			anyStale: true,
+			hasKnownBalance: false,
+		});
+		expect(reads).toBe(0);
+		expect(await poll({ available_count: 2 })).toMatchObject({
+			availableCount: 2,
+			applicableCount: null,
+			stale: false,
+			observedAt: at,
+		});
+		const countedAt = at;
+		for (const missing of [
+			{},
+			undefined,
+			null,
+			{ available_count: null },
+			{ available_count: "2" },
+			{ available_count: -1 },
+			{ available_count: 1.5 },
+			{ applicable_available_count: 2 },
+		]) {
+			expect(await poll(missing)).toMatchObject({
+				availableCount: 2,
+				applicableCount: null,
+				stale: true,
+				observedAt: countedAt,
+			});
+			expect((await summary()).body).toMatchObject({
+				totalAvailable: 2,
+				anyStale: true,
+			});
+		}
+		expect(await poll({ available_count: 2 })).toMatchObject({
+			stale: false,
+			observedAt: at,
+		});
+		expect(reads).toBe(1);
+		expect(await poll({ available_count: 0 })).toMatchObject({
+			availableCount: 0,
+			stale: false,
+			observedAt: at,
+		});
+		expect((await summary()).body).toMatchObject({
+			totalAvailable: 0,
+			anyStale: false,
+		});
+		expect(await poll({})).toMatchObject({ availableCount: 0, stale: true });
+		expect((await summary()).body).toMatchObject({
+			totalAvailable: 0,
+			anyStale: true,
+		});
+		expect(reads).toBe(2);
+	});
+
 	it("counts one ChatGPT account once however many router accounts share it", async () => {
 		await insertAccount("shared-a", "codex");
 		await insertAccount("shared-b", "codex");

@@ -42,14 +42,16 @@ export interface ObservedCounts {
 export function readResetCreditCounts(data: unknown): ObservedCounts {
 	const record =
 		data && typeof data === "object" ? (data as Record<string, unknown>) : {};
-	if (record.reset_credits_present !== true) {
+	// The provider's presence flag describes the container, not its balance.
+	const availableCount = nonNegativeIntegerOrNull(
+		record.reset_credits_available_count,
+	);
+	if (record.reset_credits_present !== true || availableCount === null) {
 		return { present: false, availableCount: null, applicableCount: null };
 	}
 	return {
 		present: true,
-		availableCount: nonNegativeIntegerOrNull(
-			record.reset_credits_available_count,
-		),
+		availableCount,
 		applicableCount: nonNegativeIntegerOrNull(
 			record.reset_credits_applicable_count,
 		),
@@ -60,21 +62,26 @@ function codexWaveId(at: number): string {
 	return `codex:${new Date(at).toISOString().slice(0, 16)}Z`;
 }
 
-/** Soonest expiry among available credits, optionally only those after `after`. */
-function soonestAvailableExpiry(
+/** The first usable credit at a point in time, with non-expiring credits last. */
+export function nextAvailableCredit(
 	credits: CodexResetCreditRow[],
-	after: number | null = null,
-): number | null {
-	let soonest: number | null = null;
+	at: number,
+): CodexResetCreditRow | null {
+	let best: CodexResetCreditRow | null = null;
 	for (const credit of credits) {
 		if (credit.vanishedAt != null || credit.status !== "available") continue;
-		if (credit.expiresAt == null) continue;
-		if (after !== null && credit.expiresAt <= after) continue;
-		if (soonest === null || credit.expiresAt < soonest) {
-			soonest = credit.expiresAt;
+		const expiry = credit.expiresAt ?? Infinity;
+		if (expiry <= at) continue;
+		const bestExpiry = best?.expiresAt ?? Infinity;
+		if (
+			!best ||
+			expiry < bestExpiry ||
+			(expiry === bestExpiry && credit.creditId < best.creditId)
+		) {
+			best = credit;
 		}
 	}
-	return soonest;
+	return best;
 }
 
 export interface BankedResetsAssessment {
@@ -95,11 +102,11 @@ export function assessBankedResets(
 	credits: CodexResetCreditRow[],
 	now: number,
 ): BankedResetsAssessment {
-	const available = credits.filter(
-		(c) => c.vanishedAt == null && c.status === "available",
-	);
-	const soonestExpiresAt = soonestAvailableExpiry(available);
+	// Older snapshots can have countsPresent set for an empty object.
+	const availableCount = nonNegativeIntegerOrNull(state.availableCount);
+	const next = availableCount ? nextAvailableCredit(credits, now) : null;
 	const countsStale =
+		availableCount === null ||
 		!state.countsPresent ||
 		state.countsObservedAt == null ||
 		now - state.countsObservedAt > RESET_COUNTS_STALE_AFTER_MS;
@@ -107,13 +114,13 @@ export function assessBankedResets(
 		state.listFailingSince != null &&
 		now - state.listFailingSince > RESET_LIST_STALE_AFTER_MS;
 	return {
-		availableCount: state.availableCount,
+		availableCount,
 		applicableCount: state.applicableCount,
-		soonestExpiresAt,
-		doesNotExpire: available.length > 0 && soonestExpiresAt === null,
+		soonestExpiresAt: next?.expiresAt ?? null,
+		doesNotExpire: next?.expiresAt === null,
 		appliesNow: (state.applicableCount ?? 0) > 0,
 		stale: countsStale || listStale,
-		observedAt: state.countsObservedAt,
+		observedAt: availableCount == null ? null : state.countsObservedAt,
 	};
 }
 
@@ -134,7 +141,8 @@ function shouldReadList(
 			now - previous.lastListAttemptAt >= LIST_RETRY_AFTER_MS
 		);
 	}
-	if (previous?.lastListSuccessAt == null) return true;
+	if (previous?.lastListSuccessAt == null || previous.baselineAt == null)
+		return true;
 	if (
 		previous.listedAvailableCount !== counts.availableCount ||
 		previous.listedApplicableCount !== counts.applicableCount
@@ -144,8 +152,11 @@ function shouldReadList(
 	if (now - previous.lastListSuccessAt >= LIST_REFRESH_AFTER_MS) return true;
 	// Only an expiry that passed since the last read triggers one: a credit
 	// OpenAI still lists after its expiry must not make every poll re-read.
-	const soonest = soonestAvailableExpiry(live, previous.lastListSuccessAt);
-	return soonest !== null && soonest <= now;
+	const soonest = nextAvailableCredit(
+		live,
+		previous.lastListSuccessAt,
+	)?.expiresAt;
+	return soonest != null && soonest <= now;
 }
 
 /**
@@ -173,84 +184,87 @@ export class CodexResetCreditObserver {
 		accountId: string;
 		provider: string;
 		data: unknown;
+		codexAccountHash?: string | null;
 	}): Promise<void> {
 		if (payload.provider !== "codex") return;
-		await this.observeUsageData(payload.accountId, payload.data);
+		await this.observeUsageData(
+			payload.accountId,
+			payload.data,
+			payload.codexAccountHash,
+		);
 	}
 
-	async observeUsageData(accountId: string, data: unknown): Promise<void> {
-		const counts = readResetCreditCounts(data);
+	async observeUsageData(
+		accountId: string,
+		data: unknown,
+		fetchedFor?: string | null,
+	): Promise<void> {
 		const at = this.now();
 		const previous = await this.repo.getState(accountId);
+		const current = await this.credentialHash(accountId);
+		const owner = current ?? fetchedFor;
+		const changed =
+			previous != null &&
+			owner != null &&
+			owner !== previous.chatgptAccountHash;
+		// An explicitly unnamed fetch (null) cannot refresh a named balance.
+		// Only legacy callers omit the fetch identity altogether.
+		const expected = owner ?? previous?.chatgptAccountHash ?? null;
+		const counts = readResetCreditCounts(
+			fetchedFor !== undefined && fetchedFor !== expected ? null : data,
+		);
+		const retained = !counts.present && !changed ? previous : null;
+		await this.repo.recordCounts(accountId, {
+			availableCount: counts.availableCount ?? retained?.availableCount ?? null,
+			applicableCount:
+				counts.applicableCount ?? retained?.applicableCount ?? null,
+			countsPresent: counts.present,
+			observedAt: retained?.countsObservedAt ?? at,
+			chatgptAccountHash: owner,
+		});
+		if (!counts.present && !changed) return;
 		const live = await this.repo.listCredits(accountId, {
 			includeVanished: false,
 		});
-		if (counts.present || !previous) {
-			await this.repo.recordCounts(accountId, {
-				availableCount: counts.availableCount,
-				applicableCount: counts.applicableCount,
-				countsPresent: counts.present,
-				observedAt: at,
-			});
-		} else {
-			await this.repo.recordCounts(accountId, {
-				availableCount: previous.availableCount,
-				applicableCount: previous.applicableCount,
-				countsPresent: false,
-				observedAt: previous.countsObservedAt ?? at,
-			});
+		if (changed) {
+			await this.repo.markVanished(
+				accountId,
+				live.map((c) => c.creditId),
+				at,
+				"account_changed",
+			);
 		}
-
-		const listDue = shouldReadList(previous, counts, live, at);
-		const accountChanged =
-			!listDue &&
-			(await this.credentialAccountChanged(accountId, previous, counts));
+		const forceBaseline = changed && previous.listFailingSince == null;
+		if (
+			!counts.present ||
+			(!forceBaseline && !shouldReadList(previous, counts, live, at))
+		)
+			return;
 		// No await between the check and the claim: one read per account.
 		if (this.inFlight.has(accountId)) return;
-		if (!listDue && !accountChanged) return;
 		this.inFlight.add(accountId);
 		try {
-			await this.readAndApply(accountId, counts);
+			await this.readAndApply(accountId, counts, owner);
 		} finally {
 			this.inFlight.delete(accountId);
 		}
 	}
 
-	/**
-	 * True when the stored credential now names a different ChatGPT account
-	 * than the last list read did, as after a reauthentication with unchanged
-	 * counts. A failing list keeps its retry floor instead.
-	 */
-	private async credentialAccountChanged(
-		accountId: string,
-		previous: CodexResetCreditState | null,
-		counts: ObservedCounts,
-	): Promise<boolean> {
-		if (!this.readIdentity || !counts.present) return false;
-		if (
-			previous?.chatgptAccountHash == null ||
-			previous.listFailingSince != null
-		) {
-			return false;
-		}
-		let chatgptAccountId: string | null;
+	private async credentialHash(accountId: string): Promise<string | null> {
+		if (!this.readIdentity) return null;
 		try {
-			chatgptAccountId = await this.readIdentity(accountId);
-		} catch (error) {
-			log.warn(
-				`Could not read the ChatGPT account for account ${accountId}: ${error instanceof Error ? error.message : String(error)}`,
-			);
-			return false;
+			const id = await this.readIdentity(accountId);
+			return id == null ? null : hashChatGptAccountId(id);
+		} catch {
+			log.warn(`Could not read the ChatGPT account for account ${accountId}`);
+			return null;
 		}
-		return (
-			chatgptAccountId != null &&
-			hashChatGptAccountId(chatgptAccountId) !== previous.chatgptAccountHash
-		);
 	}
 
 	private async readAndApply(
 		accountId: string,
 		counts: ObservedCounts,
+		owner: string | null | undefined,
 	): Promise<void> {
 		let result: CodexResetCreditListResult;
 		try {
@@ -276,6 +290,19 @@ export class CodexResetCreditObserver {
 			result.chatgptAccountId == null
 				? null
 				: hashChatGptAccountId(result.chatgptAccountId);
+		// Neither a late list nor an old login may produce a grant notice.
+		if (
+			!state?.countsPresent ||
+			state.countsObservedAt == null ||
+			at - state.countsObservedAt > RESET_COUNTS_STALE_AFTER_MS ||
+			state.availableCount !== counts.availableCount ||
+			(owner != null &&
+				(state.chatgptAccountHash !== owner ||
+					(hash != null && hash !== owner) ||
+					(this.readIdentity &&
+						(await this.credentialHash(accountId)) !== owner)))
+		)
+			return;
 		const stored = await this.repo.listCredits(accountId, {
 			includeVanished: true,
 		});
@@ -295,7 +322,7 @@ export class CodexResetCreditObserver {
 			);
 			live = [];
 			baselineAt = at;
-		} else if (state?.baselineAt == null) {
+		} else if (state.lastListSuccessAt == null || state.baselineAt == null) {
 			baselineAt = at;
 		}
 

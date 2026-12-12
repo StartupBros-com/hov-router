@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { usageCache } from "@hov-router/providers";
+import { hashChatGptAccountId, usageCache } from "@hov-router/providers";
 import type { Account } from "@hov-router/types";
 import {
 	formatUsageWindowDisplay,
@@ -243,22 +243,32 @@ describe("manual Codex metadata refresh (fake transport)", () => {
 					applicable_available_count: 1,
 				},
 			})) as typeof fetch;
-		const seen: { accountId: string; data: unknown }[] = [];
+		const seen: {
+			accountId: string;
+			data: unknown;
+			fetchedFor?: string | null;
+		}[] = [];
+		const payload = Buffer.from(
+			JSON.stringify({
+				"https://api.openai.com/auth": { chatgpt_account_id: "synthetic" },
+			}),
+		).toString("base64url");
 		const result = await refreshCodexUsageFromMetadata(
 			account,
-			"fake-token",
+			`header.${payload}.signature`,
 			{ getAccount: async () => account },
 			{ run: async () => {} },
 			{ info: () => {}, warn: () => {} },
 			{
-				observeUsageData: async (accountId, data) => {
-					seen.push({ accountId, data });
+				observeUsageData: async (accountId, data, fetchedFor) => {
+					seen.push({ accountId, data, fetchedFor });
 				},
 			},
 		);
 		expect(result?.success).toBe(true);
 		expect(seen).toHaveLength(1);
 		expect(seen[0].accountId).toBe(account.id);
+		expect(seen[0].fetchedFor).toBe(hashChatGptAccountId("synthetic"));
 		expect(seen[0].data).toMatchObject({
 			reset_credits_available_count: 2,
 			reset_credits_applicable_count: 1,

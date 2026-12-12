@@ -71,7 +71,8 @@ export function BankedResetsSummary({
 	summary: BankedResetsSummaryData | undefined;
 	now?: number;
 }) {
-	if (!summary || summary.trackedAccounts === 0)
+	const untracked = summary?.trackedAccounts === 0;
+	if (!summary || untracked || summary.hasKnownBalance === false)
 		return (
 			<details
 				aria-label="Banked resets"
@@ -84,14 +85,14 @@ export function BankedResetsSummary({
 					)}
 				>
 					<span>Banked resets</span>
-					<span>{summary ? "Not tracked" : "not read yet"}</span>
+					<span>{untracked ? "Not tracked" : "not read yet"}</span>
 					<ChevronDown
 						aria-hidden="true"
 						className="h-4 w-4 shrink-0 group-open:rotate-180"
 					/>
 				</summary>
 				<p className="max-w-prose pb-3">
-					{summary
+					{untracked
 						? "No accounts currently report banked resets."
 						: "Waiting for banked reset data. Missing data is not a zero balance."}{" "}
 					A banked reset restores usage limits early. Using one is optional,

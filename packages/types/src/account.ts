@@ -497,6 +497,8 @@ export interface BankedResetsAppliesNowEntry {
  */
 export interface BankedResetsSummary {
 	totalAvailable: number;
+	/** False until any tracked login has reported a valid count. Older servers omit this. */
+	hasKnownBalance?: boolean;
 	soonestExpiresAt: number | null;
 	appliesNow: BankedResetsAppliesNowEntry[];
 	anyStale: boolean;

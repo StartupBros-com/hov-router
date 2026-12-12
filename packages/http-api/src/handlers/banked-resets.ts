@@ -4,6 +4,7 @@ import type {
 } from "@hov-router/database";
 import { jsonResponse } from "@hov-router/http-common";
 import {
+	chatGptAccountHashOf,
 	isCodexSubscriptionEndpoint,
 	resolveCodexEndpoint,
 } from "@hov-router/providers";
@@ -20,6 +21,7 @@ export interface BankedResetsAccount {
 	name: string;
 	provider: string | null;
 	custom_endpoint: string | null;
+	access_token?: string | null;
 }
 
 interface AssessedAccount {
@@ -70,14 +72,27 @@ async function assessCodexAccounts(
 			return { account, resets: emptyResets(false), chatgptAccountHash: null };
 		}
 		const state = stateById.get(account.id);
-		if (!state) {
+		// A login can change between the last usage poll and this dashboard read.
+		const owner = account.access_token
+			? chatGptAccountHashOf(account.access_token)
+			: null;
+		if (
+			!state ||
+			(account.access_token && owner !== state.chatgptAccountHash)
+		) {
 			return { account, resets: emptyResets(true), chatgptAccountHash: null };
 		}
+		const assessment = assessBankedResets(
+			state,
+			creditsById.get(account.id) ?? [],
+			now,
+		);
 		return {
 			account,
 			resets: {
 				tracked: true,
-				...assessBankedResets(state, creditsById.get(account.id) ?? [], now),
+				...assessment,
+				stale: assessment.stale || account.access_token === null,
 			},
 			chatgptAccountHash: state.chatgptAccountHash,
 		};
@@ -134,12 +149,6 @@ function summarizeBankedResets(
 		if (!held || (resets.observedAt ?? -1) > (held.observedAt ?? -1)) {
 			freshestByChatGptAccount.set(key, resets);
 		}
-		if (
-			resets.soonestExpiresAt !== null &&
-			(soonestExpiresAt === null || resets.soonestExpiresAt < soonestExpiresAt)
-		) {
-			soonestExpiresAt = resets.soonestExpiresAt;
-		}
 		if (resets.appliesNow) {
 			appliesNow.push({
 				accountId: account.id,
@@ -150,11 +159,21 @@ function summarizeBankedResets(
 		}
 	}
 	let totalAvailable = 0;
+	let hasKnownBalance = false;
 	for (const resets of freshestByChatGptAccount.values()) {
-		totalAvailable += resets.availableCount ?? 0;
+		if (resets.availableCount === null) continue;
+		hasKnownBalance = true;
+		totalAvailable += resets.availableCount;
+		if (
+			resets.soonestExpiresAt !== null &&
+			(soonestExpiresAt === null || resets.soonestExpiresAt < soonestExpiresAt)
+		) {
+			soonestExpiresAt = resets.soonestExpiresAt;
+		}
 	}
 	return {
 		totalAvailable,
+		hasKnownBalance,
 		soonestExpiresAt,
 		appliesNow,
 		anyStale: tracked.some((entry) => entry.resets.stale),
@@ -165,7 +184,7 @@ function summarizeBankedResets(
 export function createBankedResetsSummaryHandler(dbOps: DatabaseOperations) {
 	return async (): Promise<Response> => {
 		const accounts = await dbOps.getAdapter().queryMain<BankedResetsAccount>(
-			`SELECT id, name, provider, custom_endpoint FROM accounts
+			`SELECT id, name, provider, custom_endpoint, access_token FROM accounts
 				 WHERE provider = ? ORDER BY name, id`,
 			["codex"],
 		);

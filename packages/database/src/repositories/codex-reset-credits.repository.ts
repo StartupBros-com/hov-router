@@ -120,7 +120,7 @@ export class CodexResetCreditsRepository extends BaseRepository<never> {
 		return rows.map(toState);
 	}
 
-	/** Upsert touching only the counts group; other fields stay as they were. */
+	/** Bind the reading even if the first list fetch fails. A different login needs a new baseline. */
 	async recordCounts(
 		accountId: string,
 		input: {
@@ -128,26 +128,33 @@ export class CodexResetCreditsRepository extends BaseRepository<never> {
 			applicableCount: number | null;
 			countsPresent: boolean;
 			observedAt: number;
+			chatgptAccountHash?: string | null;
 		},
 	): Promise<number> {
 		return this.runWithChanges(
 			`INSERT INTO codex_reset_credit_state (
 				account_id, available_count, applicable_available_count,
-				counts_present, counts_observed_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?)
+				counts_present, counts_observed_at, updated_at, chatgpt_account_hash
+			) VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (account_id) DO UPDATE SET
 				available_count = excluded.available_count,
 				applicable_available_count = excluded.applicable_available_count,
 				counts_present = excluded.counts_present,
 				counts_observed_at = excluded.counts_observed_at,
+				baseline_at = CASE WHEN excluded.chatgpt_account_hash IS NOT NULL AND excluded.chatgpt_account_hash IS NOT chatgpt_account_hash
+					THEN excluded.updated_at ELSE baseline_at END,
+				last_list_success_at = CASE WHEN excluded.chatgpt_account_hash IS NOT NULL AND excluded.chatgpt_account_hash IS NOT chatgpt_account_hash
+					THEN NULL ELSE last_list_success_at END,
+				chatgpt_account_hash = COALESCE(excluded.chatgpt_account_hash, chatgpt_account_hash),
 				updated_at = excluded.updated_at`,
 			[
 				accountId,
 				input.availableCount,
 				input.applicableCount,
-				input.countsPresent ? 1 : 0,
+				input.countsPresent && input.availableCount != null ? 1 : 0,
+				input.availableCount == null ? null : input.observedAt,
 				input.observedAt,
-				input.observedAt,
+				input.chatgptAccountHash ?? null,
 			],
 		);
 	}
