@@ -243,6 +243,57 @@ describe("claude-code-wire", () => {
 				expectedSide: "compact" as const,
 				adapterAdmits: true,
 			},
+			...[
+				{
+					label: "missing tools",
+					fields: {},
+					kind: "fork_compact",
+					side: "compact",
+				},
+				{
+					label: "empty tools and effort only",
+					fields: { tools: [], output_config: { effort: "high" } },
+					kind: "fork_compact",
+					side: "compact",
+				},
+				{
+					label: "structured output",
+					fields: { output_config: otherFormat },
+					kind: "helper",
+					side: "helper",
+				},
+				{
+					label: "subagent",
+					fields: { tools: [] },
+					headers: { "x-claude-code-agent-id": "sub-compact" },
+					kind: "agent",
+					side: "agent",
+				},
+				{
+					label: "quoted prompt",
+					fields: {},
+					text: `> ${COMPACT_SUMMARY_TEXT}`,
+					kind: "helper",
+					side: "helper",
+				},
+				{
+					label: "away recap without tools",
+					fields: {},
+					text: RECAP_TEXT,
+					kind: "helper",
+					side: "helper",
+				},
+			].map(({ label, fields, headers, text, kind, side }) => ({
+				label,
+				body: {
+					...fields,
+					messages: [{ role: "user", content: text ?? COMPACT_SUMMARY_TEXT }],
+				},
+				headers,
+				expectedKind: kind,
+				expectedSide: side,
+				adapterAdmits: false,
+			})),
 			{
 				label: "tool-less helper without format",
 				body: { tools: [], messages: [] },

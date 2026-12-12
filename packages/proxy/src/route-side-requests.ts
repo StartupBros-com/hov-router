@@ -1,6 +1,6 @@
 /**
- * Which Claude Code requests an adapter-backed route answers itself vs routes
- * to `sideRequests` (#1178, #1198, #1216, #1223).
+ * Which Claude Code requests a profile can send to ordinary routing through
+ * `sideRequests`. A standalone `compactModel` opts in only compaction forks.
  *
  * Delegates directly to `@hov-router/core`'s shared 2-layer classifier so
  * Router and `@hov-router/agy-adapter` share a single source of truth:

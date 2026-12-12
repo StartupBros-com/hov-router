@@ -108,9 +108,8 @@ export interface ModelRouteProfile {
 	/** Explicit native search exception; ordinary inference keeps the exact route. */
 	readonly webSearchHelper?: WebSearchHelperPolicy;
 	/**
-	 * Where the Claude Code requests an adapter route refuses go instead (#1178):
-	 * tool-less helpers and subagents take ordinary routing with this model.
-	 * Only on an exact profile that reserves its account (route-side-requests.ts).
+	 * Stock-model routing for Claude Code compaction, or for all side requests
+	 * on an exact profile that reserves its account.
 	 */
 	readonly sideRequests?: SideRequestPolicy;
 }
@@ -131,12 +130,21 @@ export type SideRequestPolicy =
 			 * when omitted so compaction never degrades to micro-helper tiers.
 			 */
 			readonly compactModel?: string;
-	  };
+	  }
+	| { readonly compactModel: string };
+
+export function isCompactOnlySideRequestPolicy(
+	policy: SideRequestPolicy,
+): policy is { readonly compactModel: string } {
+	return !("model" in policy) && !("helperModel" in policy);
+}
 
 export function resolveSideRequestModel(
 	policy: SideRequestPolicy,
 	kind: "helper" | "compact" | "agent",
-): string {
+): string | null {
+	if (isCompactOnlySideRequestPolicy(policy))
+		return kind === "compact" ? policy.compactModel : null;
 	if ("model" in policy) return policy.model;
 	if (kind === "helper") return policy.helperModel;
 	if (kind === "compact") return policy.compactModel ?? policy.agentModel;
@@ -215,9 +223,20 @@ function describePlacement(
 }
 
 function describeFlow(profile: ModelRouteProfile): string {
+	const routeFlow = describeInferenceFlow(profile);
+	const policy = profile.sideRequests;
+	return policy && isCompactOnlySideRequestPolicy(policy)
+		? `compact uses ${policy.compactModel} · ${routeFlow}`
+		: routeFlow;
+}
+
+function describeInferenceFlow(profile: ModelRouteProfile): string {
 	if (profile.selection === "capability")
 		return "subagents try the pool first · no fallback";
-	if (profile.sideRequests) {
+	if (
+		profile.sideRequests &&
+		!isCompactOnlySideRequestPolicy(profile.sideRequests)
+	) {
 		const helper = resolveSideRequestModel(profile.sideRequests, "helper");
 		const compact = resolveSideRequestModel(profile.sideRequests, "compact");
 		const agent = resolveSideRequestModel(profile.sideRequests, "agent");
@@ -323,12 +342,20 @@ function parseSideRequestPolicy(
 	policy: unknown,
 	index: number,
 ): SideRequestPolicy {
-	if (!isPlainObject(policy)) {
-		throw configError(
-			`profile ${index} sideRequests requires either { model } or { helperModel, agentModel, compactModel? }`,
+	const invalidPolicy = () =>
+		configError(
+			`profile ${index} sideRequests requires { compactModel }, { model }, or { helperModel, agentModel, compactModel? }`,
 		);
-	}
+	if (!isPlainObject(policy)) throw invalidPolicy();
 	const keys = Object.keys(policy);
+	if (keys.length === 1 && "compactModel" in policy) {
+		const compactModel = parseSideRequestModel(
+			policy.compactModel,
+			"compactModel",
+			index,
+		);
+		return Object.freeze({ compactModel });
+	}
 	if (keys.length === 1 && "model" in policy) {
 		const model = parseSideRequestModel(policy.model, "model", index);
 		return Object.freeze({ model });
@@ -363,9 +390,7 @@ function parseSideRequestPolicy(
 		}
 		return Object.freeze({ helperModel, agentModel });
 	}
-	throw configError(
-		`profile ${index} sideRequests requires either { model } or { helperModel, agentModel, compactModel? }`,
-	);
+	throw invalidPolicy();
 }
 
 function requiredString(
@@ -661,18 +686,17 @@ export function parseModelRouteProfiles(
 
 		let sideRequests: ModelRouteProfile["sideRequests"];
 		if ("sideRequests" in candidate) {
-			// Side requests leave the profile for ordinary routing; only a reserved
-			// account keeps that routing from choosing the adapter's account again.
+			sideRequests = parseSideRequestPolicy(candidate.sideRequests, index);
+			// The all-tier policies are for adapters whose reserved account must not
+			// be selected again by ordinary routing. Compact-only policies need no reservation.
 			if (
-				selection !== undefined ||
-				accountId === undefined ||
+				!isCompactOnlySideRequestPolicy(sideRequests) &&
 				exclusiveAccount !== true
 			) {
 				throw configError(
 					`profile ${index} sideRequests requires an exact profile with exclusiveAccount true`,
 				);
 			}
-			sideRequests = parseSideRequestPolicy(candidate.sideRequests, index);
 		}
 
 		const expectedProvider = optionalString(

@@ -253,10 +253,9 @@ export function isClaudeCodeCompactionRequest(body: unknown): boolean {
 }
 
 /**
- * A Claude Code main-thread-shaped request: non-empty tools, no structured
- * output format, and no subagent markers. Includes `main_turn`, `fork_recap`,
- * and `fork_compact` so `agy-adapter` continues to admit and answer the fork
- * kinds locally when `sideRequests` is unset.
+ * The adapter's main-thread admission shape: non-empty tools, no structured
+ * output format, and no subagent markers. Tool-bearing recap and compaction
+ * forks pass it; classifying tool-less compaction for Router does not relax it.
  */
 export function isClaudeCodeMainThreadRequest(
 	body: unknown,
@@ -282,11 +281,11 @@ export function classifyClaudeCodeRequest(
 	if (!isPlainObject(body)) return "main_turn";
 	if (isClaudeCodeTitleRequest(body)) return "title";
 	if (isClaudeCodeSubagentRequest(headers, body)) return "agent";
-	if (!hasAnthropicToolList(body)) return "helper";
-	if (getAnthropicOutputFormat(body)) return "agent";
-	if (isClaudeCodeRecapRequest(body)) return "fork_recap";
+	const hasTools = hasAnthropicToolList(body);
+	if (getAnthropicOutputFormat(body)) return hasTools ? "agent" : "helper";
+	if (hasTools && isClaudeCodeRecapRequest(body)) return "fork_recap";
 	if (isClaudeCodeCompactionRequest(body)) return "fork_compact";
-	return "main_turn";
+	return hasTools ? "main_turn" : "helper";
 }
 
 /** Map a detailed request kind to the 4-way `sideRequests` routing tier. */

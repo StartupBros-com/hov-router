@@ -269,6 +269,85 @@ describe("distillClaudeCodeForkRequest", () => {
 		}
 	});
 
+	for (const tail of [
+		[],
+		[
+			{ role: "user", content: "Review status" },
+			{ role: "assistant", content: "Checking" },
+		],
+	]) {
+		it(`delivers counted excerpts without a founding user anchor (tail ${tail.length})`, () => {
+			const last = { role: "user", content: "Summarize this session." };
+			const body = {
+				messages: [
+					{ role: "assistant", content: "Ready" },
+					{ role: "user", content: "Do not edit ORCHID_DOCUMENT." },
+					{ role: "assistant", content: "x".repeat(30_000) },
+					...tail,
+					last,
+				],
+			};
+			const stats = distillClaudeCodeForkRequest(body, "fork_compact", {
+				maxChars: 6000,
+			});
+			expect(stats.preservedOmittedUserDirectives).toBe(1);
+			expect(JSON.stringify(body.messages)).toContain("ORCHID_DOCUMENT");
+			expect(body.messages[0].role).toBe("user");
+			expect(body.messages.at(-1)).toEqual(last);
+		});
+	}
+
+	it("omits pasted and nonhuman records from the excerpt digest and preserves a late correction", () => {
+		const body = {
+			messages: [
+				{ role: "user", content: "Goal" },
+				{ role: "user", isMeta: true, content: "META_BAIT" },
+				{ role: "user", origin: { kind: "agent" }, content: "AGENT_BAIT" },
+				{
+					role: "user",
+					content:
+						'Review this <pasted_content id="abc">PASTE_BAIT</pasted_content> instead',
+				},
+				{
+					role: "user",
+					content: `${"Details. ".repeat(80)}Never publish LATEST_VETO.`,
+				},
+				{ role: "assistant", content: "x".repeat(30_000) },
+				{ role: "user", content: "Summarize." },
+			],
+		};
+		const stats = distillClaudeCodeForkRequest(body, "fork_compact", {
+			maxChars: 12_000,
+		});
+		const sent = JSON.stringify(body.messages);
+		expect(sent).not.toContain("_BAIT");
+		expect(sent).toContain("LATEST_VETO");
+		expect(sent).not.toContain("Verbatim human");
+		expect(stats.preservedOmittedUserDirectives).toBeGreaterThan(0);
+	});
+
+	it("fits serialized UTF-8 messages to an input budget without truncating the final instruction", () => {
+		const last = { role: "user", content: "Preserve this verbatim." };
+		const body = {
+			messages: [
+				{ role: "user", content: "First" },
+				{ role: "assistant", content: "界".repeat(3500) },
+				{ role: "user", content: "Latest" },
+				{ role: "assistant", content: "Status" },
+				last,
+			],
+		};
+		const stats = distillClaudeCodeForkRequest(body, "fork_compact", {
+			maxMessageBytes: 6000,
+		});
+		expect(
+			Buffer.byteLength(JSON.stringify(body.messages)),
+		).toBeLessThanOrEqual(6000);
+		expect(stats.omittedMessages).toBeGreaterThan(0);
+		expect(body.messages.at(-1)).toEqual(last);
+		expect(JSON.stringify(body.messages)).toContain("Latest");
+	});
+
 	it("uses recency-aware tiered tool limits and preserves structured file:line ranges on fork_compact", () => {
 		const messages: Array<{ role: string; content: unknown }> = [];
 		// Older turn (well before the 16-message recent working set)

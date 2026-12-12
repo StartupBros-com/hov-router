@@ -247,6 +247,38 @@ describe("sideRequests profile policy", () => {
 	});
 
 	it.each([
+		[{}, "inference on route-account"],
+		[
+			{
+				selection: "capability",
+				accountId: undefined,
+				expectedProvider: "codex",
+				expectedPhysicalModel: undefined,
+				physicalModelPolicy: "line",
+				line: "gpt-astra",
+			},
+			"codex pool",
+		],
+	] as const)("accepts compact-only policy on %j", (fields, placement) => {
+		const configured = parse({
+			...fields,
+			sideRequests: { compactModel: " sonnet " },
+		});
+		const policy = configured.sideRequests;
+		if (!policy) throw new Error("Expected sideRequests");
+		expect(policy).toEqual({ compactModel: LATEST_SONNET_MODEL });
+		expect(Object.isFrozen(policy)).toBe(true);
+		expect(resolveSideRequestModel(policy, "compact")).toBe(
+			LATEST_SONNET_MODEL,
+		);
+		expect(resolveSideRequestModel(policy, "helper")).toBeNull();
+		expect(resolveSideRequestModel(policy, "agent")).toBeNull();
+		expect(
+			describeModelRouteProfileFlow(configured, "route-account"),
+		).toStartWith(`${placement} · compact uses ${LATEST_SONNET_MODEL}`);
+	});
+
+	it.each([
 		{ sideRequests: null },
 		{ sideRequests: {} },
 		{ sideRequests: { model: "" } },
@@ -256,7 +288,9 @@ describe("sideRequests profile policy", () => {
 		{ sideRequests: { model: "claude-opus-5-5", extra: true } },
 		{ sideRequests: { helperModel: "haiku" } },
 		{ sideRequests: { agentModel: "sonnet" } },
-		{ sideRequests: { compactModel: "opus" } },
+		{ sideRequests: { compactModel: "" } },
+		{ sideRequests: { compactModel: 123 } },
+		{ sideRequests: { compactModel: "sonnet", helperModel: "haiku" } },
 		{ sideRequests: { model: "sonnet", compactModel: "opus" } },
 		{
 			sideRequests: {
