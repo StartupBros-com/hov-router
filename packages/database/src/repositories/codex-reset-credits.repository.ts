@@ -136,9 +136,9 @@ export class CodexResetCreditsRepository extends BaseRepository<never> {
 			`UPDATE codex_reset_credit_state SET refill_wait_until = ?, refill_wait_poll_at = ?
 			 WHERE account_id = ? AND chatgpt_account_hash IS ?
 			 AND (refill_wait_poll_at IS NULL OR refill_wait_poll_at < ?)
-			 AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND codex_auto_redeem_enabled = 1
-			 AND codex_auto_redeem_wait_for_refill = 1)`,
-			[until, fetchedAt, accountId, owner, fetchedAt, accountId],
+			 AND (? IS NULL OR EXISTS (SELECT 1 FROM accounts WHERE id = ? AND codex_auto_redeem_enabled = 1
+			 AND codex_auto_redeem_wait_for_refill = 1))`,
+			[until, fetchedAt, accountId, owner, fetchedAt, until, accountId],
 		);
 	}
 

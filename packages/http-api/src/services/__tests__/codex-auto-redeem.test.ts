@@ -293,6 +293,26 @@ describe("CodexAutoRedeemService", () => {
 		expect(dispatches).toHaveLength(0);
 	});
 
+	it("starts a new wait after a refill observed while automatic use was off", async () => {
+		await seedAccount(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		restart(() => bulletin(1));
+		expect(await poll(A, exhausted())).toMatchObject({
+			reason: "announced_refill",
+		});
+		await dbOps.setCodexAutoRedeemEnabled(A, false);
+		clock += 2 * MINUTE;
+		await poll(A, room());
+		clock += 10 * MINUTE;
+		await refreshCounts(A);
+		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
+		restart(() => bulletin(30));
+		expect(await poll(A, exhausted())).toMatchObject({
+			reason: "announced_refill",
+		});
+		expect(dispatches).toHaveLength(0);
+	});
+
 	it("honors a refill seen after restarting without an announcement source", async () => {
 		await seedAccount(A);
 		await dbOps.setCodexAutoRedeemEnabled(A, true, true);
