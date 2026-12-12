@@ -624,6 +624,102 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 		}));
 	}
 
+	async listCodexResetObservationAccounts(): Promise<
+		Array<{
+			id: string;
+			name: string;
+			custom_endpoint: string | null;
+			created_at: number;
+		}>
+	> {
+		return this.queryOffThread(
+			`SELECT id, name, custom_endpoint, created_at FROM accounts
+			 WHERE provider = 'codex' ORDER BY id`,
+			[],
+			"bulk",
+		);
+	}
+
+	/** Point lookups on the ledger's close and anchor indexes. Never use the
+	 * successor's backdated start as the time the rollover was observed. */
+	async readWeeklyRolloverEvidence(
+		pairs: readonly {
+			accountId: string;
+			identity: string;
+			aliases: readonly string[];
+			at: number;
+			previousAt: number;
+			previousReset: number;
+			nextReset: number;
+		}[],
+		now: number,
+		anchorTolerance: number,
+	): Promise<
+		Array<{
+			index: number;
+			grantType: "early_reset" | "natural";
+			redemption: boolean;
+		}>
+	> {
+		if (!pairs.length) return [];
+		const rows = await this.queryOffThread<{
+			idx: number;
+			grant_type: "early_reset" | "natural";
+			redemption: number;
+		}>(
+			`WITH pairs AS (
+			   SELECT key AS idx, value ->> 'accountId' AS account_id,
+			          value ->> 'identity' AS identity, value -> 'aliases' AS aliases,
+			          value ->> 'at' AS at, value ->> 'previousAt' AS previous_at,
+			          value ->> 'previousReset' AS previous_reset,
+			          value ->> 'nextReset' AS next_reset
+			   FROM json_each(?1)
+			 )
+			 SELECT q.idx, n.grant_type,
+			        CASE WHEN n.grant_type = 'early_reset' THEN (
+			          EXISTS (
+			            SELECT 1 FROM codex_reset_redemptions r
+			            LEFT JOIN codex_reset_credit_state s ON s.account_id = r.account_id
+			            WHERE r.state <> 'refused'
+			              AND (r.requested_at BETWEEN p.started_at AND q.at
+			                   OR r.attempted_at BETWEEN p.started_at AND q.at)
+			              AND (r.chatgpt_account_hash = q.identity OR (
+			                r.chatgpt_account_hash IS NULL
+			                AND (s.baseline_at IS NULL OR r.requested_at >= s.baseline_at)
+			                AND (s.chatgpt_account_hash = q.identity OR (
+			                  s.chatgpt_account_hash IS NULL AND r.account_id IN (SELECT value FROM json_each(q.aliases))
+			                ))
+			              ))
+			          ) OR EXISTS (
+			            SELECT 1 FROM codex_reset_credits c
+			            LEFT JOIN codex_reset_credit_state s ON s.account_id = c.account_id
+			            WHERE c.vanish_reason IN ('redeemed_elsewhere', 'redeemed_by_router')
+			              AND c.vanished_at BETWEEN p.started_at AND ?2
+			              AND c.last_seen_at <= q.at
+			              -- Vanished rows survive re-login; require evidence from this login's baseline.
+			              AND (s.baseline_at IS NULL OR c.last_seen_at >= s.baseline_at)
+			              AND (s.chatgpt_account_hash = q.identity OR (
+			                s.chatgpt_account_hash IS NULL AND c.account_id IN (SELECT value FROM json_each(q.aliases))
+			              ))
+			          )
+			        ) ELSE 0 END AS redemption
+			 FROM pairs q
+			 JOIN usage_windows p ON p.account_id = q.account_id AND p.window_key = 'seven_day'
+			  AND p.closed_at = q.at AND p.started_at <= q.previous_at
+			  AND p.resets_at BETWEEN q.previous_reset - ?3 AND q.previous_reset + ?3
+			 JOIN usage_windows n ON n.account_id = q.account_id AND n.window_key = p.window_key
+			  AND n.resets_at = q.next_reset AND n.started_at > p.started_at AND n.started_at <= q.at
+			 WHERE n.grant_type IN ('natural', 'early_reset')`,
+			[JSON.stringify(pairs), now, anchorTolerance],
+			"bulk",
+		);
+		return rows.map((row) => ({
+			index: row.idx,
+			grantType: row.grant_type,
+			redemption: row.redemption !== 0,
+		}));
+	}
+
 	async listWindows(options: ListWindowsOptions = {}): Promise<UsageWindow[]> {
 		const clauses: string[] = [];
 		const params: unknown[] = [];

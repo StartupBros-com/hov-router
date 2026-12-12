@@ -128,6 +128,23 @@ const CLUSTER_TOLERANCE_MS = 120_000;
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Idle accounts can report 0% with a sliding poll time + 7 days instead of a real anchor. */
+export function isAnchoredWeeklyWindow(
+	window: CanonicalUsageWindow,
+	timestampMs: number,
+): window is CanonicalUsageWindow & { resetsAtMs: number } {
+	return (
+		window.windowKey === LEDGER_WINDOW_KEY &&
+		window.active &&
+		window.resetsAtMs != null &&
+		!(
+			window.utilization === 0 &&
+			Math.abs(window.resetsAtMs - (timestampMs + SEVEN_DAYS_MS)) <=
+				CLUSTER_TOLERANCE_MS
+		)
+	);
+}
+
 /**
  * Tracks the value of each account's rolling 'seven_day' usage window: opens
  * a ledger row the first time a window is observed, keeps it updated as
@@ -276,28 +293,7 @@ export class UsageWindowLedger {
 		expectedCreatedAt?: number,
 	): Promise<void> {
 		for (const window of windows) {
-			if (window.windowKey !== LEDGER_WINDOW_KEY) continue;
-			// `normalizeProviderUsageWindows` preserves inactive limits[] rows
-			// rather than dropping them, leaving the filter to consumers. An
-			// inactive row describes no currently consumable capacity, so its
-			// resets_at must never close the live window or open a new cluster.
-			if (!window.active) continue;
-			if (window.resetsAtMs == null) continue;
-			// A freshly reset account that hasn't been used yet reports a SLIDING
-			// placeholder: utilization 0 with resets_at = poll_time + 7d exactly,
-			// moving forward on every poll until first usage anchors the real
-			// window (observed live on all three codex Pro accounts, 2026-08-24;
-			// pro-secondary idled that way from 00:44 to 20:39 UTC). The window
-			// does not exist yet — processing these would churn a close+open
-			// every ~2-3 polls as the slide drifts past CLUSTER_TOLERANCE_MS,
-			// poisoning the value-drop alert's priors with junk $0 windows.
-			if (
-				window.utilization === 0 &&
-				Math.abs(window.resetsAtMs - (timestampMs + SEVEN_DAYS_MS)) <=
-					CLUSTER_TOLERANCE_MS
-			) {
-				continue;
-			}
+			if (!isAnchoredWeeklyWindow(window, timestampMs)) continue;
 			try {
 				await this.observeWindow(
 					accountId,

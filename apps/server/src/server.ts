@@ -54,6 +54,7 @@ import {
 	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
 	IncidentService,
+	isAnchoredWeeklyWindow,
 	isApiNamespace,
 	memberNoticeStartupWarning,
 	runMemberNoticePass,
@@ -174,6 +175,7 @@ import {
 } from "./managed-ingress";
 import { warnIfOpenBind } from "./open-bind-warning";
 import { LocalResetAdvisories } from "./reset-advisories";
+import { ResetObservations } from "./reset-observations";
 import {
 	describeRetentionSweepStop,
 	type RetentionSweepPacer,
@@ -184,6 +186,7 @@ import {
 	buildServerRuntimeConfig,
 	createModelRouteSessionRegistry,
 } from "./runtime-config";
+import { SignedResetSource } from "./signed-reset-source";
 import {
 	createStartReserveKeeper,
 	START_RESERVE_ARM_INTERVAL_MS,
@@ -1096,6 +1099,7 @@ export function startUsagePollingWithRefresh(
 	startupDelayMs: number = 0,
 	intervalMs: number = 90000,
 	codexPollFollowUp?: Pick<CodexPollFollowUp, "observeSnapshot">,
+	resetObservations?: Pick<ResetObservations, "recordPoll">,
 ): Promise<void> {
 	const logger = new Logger("UsagePolling");
 	const MAX_RETRY_ATTEMPTS = 10;
@@ -1216,6 +1220,7 @@ export function startUsagePollingWithRefresh(
 							return;
 						const { accountId, windows } = payload;
 						const now = Date.now();
+						let saved = false;
 						try {
 							await proxyContext.dbOps.recordUsageSnapshot(
 								accountId,
@@ -1223,12 +1228,41 @@ export function startUsagePollingWithRefresh(
 								now,
 								lease.createdAt,
 							);
+							saved = true;
 						} catch (err) {
 							logger.warn(
 								`Failed to record usage snapshot for account ${accountId}: ${err}`,
 							);
 						}
 						if (!(await isCurrent())) return;
+
+						if (resetObservations && payload.provider === "codex") {
+							const weekly =
+								saved &&
+								payload.fetchStartedAt != null &&
+								payload.fetchStartedAt <= now &&
+								now - payload.fetchStartedAt <= 180_000
+									? windows.find(
+											(window) =>
+												window.windowKey === "seven_day" &&
+												window.active &&
+												window.resetsAtMs != null,
+										)
+									: undefined;
+							const idle = weekly && !isAnchoredWeeklyWindow(weekly, now);
+							const plan =
+								payload.data && "plan_type" in payload.data
+									? payload.data.plan_type
+									: null;
+							resetObservations.recordPoll(
+								accountId,
+								now,
+								payload.codexAccountHash ?? null,
+								idle ? null : (weekly?.resetsAtMs ?? null),
+								typeof plan === "string" ? plan : null,
+								idle === true,
+							);
+						}
 
 						if (codexPollFollowUp && payload.provider === "codex") {
 							// Not awaited: a credit list read or a banked reset request
@@ -2013,19 +2047,40 @@ export default async function startServer(options?: {
 	});
 	stopDataCleanupJob = unregisterDataCleanup;
 
-	const advisoryFile = config.getResetAdvisoriesFile();
-	const advisories = advisoryFile
-		? new LocalResetAdvisories(advisoryFile, dirname(resolveConfigPath()))
-		: undefined;
-	if (advisories) {
-		void advisories.start();
-		stopResetAdvisories = () => advisories.stop();
-		registerDisposable({ dispose: stopResetAdvisories });
+	const advisoryConfig = config.getResetAdvisoriesSource();
+	let resetObservations: ResetObservations | undefined;
+	let advisories: LocalResetAdvisories | undefined;
+	if (advisoryConfig) {
+		try {
+			if (advisoryConfig === "invalid") throw new Error("Invalid source");
+			const source =
+				"file" in advisoryConfig
+					? advisoryConfig.file
+					: new SignedResetSource(advisoryConfig);
+			resetObservations = new ResetObservations(dbOps);
+			const reader = new LocalResetAdvisories(
+				source,
+				dirname(resolveConfigPath()),
+				Date.now,
+				resetObservations,
+			);
+			advisories = reader;
+			void reader.start();
+			stopResetAdvisories = () => reader.stop();
+			registerDisposable({ dispose: stopResetAdvisories });
+		} catch {
+			log.warn(
+				"Reset announcements unavailable: configure a file or an HTTPS URL with a pinned Ed25519 key, not both.",
+			);
+		}
 	}
 
 	const apiRouter = new APIRouter(
 		{
-			getResetAdvisories: advisories ? () => advisories.snapshot() : undefined,
+			getResetAdvisories: advisoryConfig
+				? () =>
+						advisories?.snapshot() ?? { status: "unavailable", advisories: [] }
+				: undefined,
 			db,
 			config,
 			dbOps,
@@ -2389,6 +2444,7 @@ export default async function startServer(options?: {
 			0,
 			config.getUsagePollIntervalMs(),
 			codexPollFollowUp,
+			resetObservations,
 		);
 		return true;
 	});
@@ -3010,6 +3066,7 @@ Available endpoints:
 					startupDelayMs,
 					config.getUsagePollIntervalMs(),
 					codexPollFollowUp,
+					resetObservations,
 				);
 				log.info(
 					`Started usage polling for ${account.provider} account ${account.name}${startupDelayMs > 0 ? ` (delayed ${startupDelayMs / 1000}s)` : ""}`,

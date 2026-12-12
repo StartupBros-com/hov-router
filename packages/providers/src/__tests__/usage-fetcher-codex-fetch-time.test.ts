@@ -17,6 +17,40 @@ afterEach(() => {
 });
 
 describe("Codex usage snapshot fetch time", () => {
+	it("binds a Codex poll to the identity that supplied the reading without exposing the token or raw ID", async () => {
+		const claim = "fixture-identity";
+		const token = `fixture.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: claim } })).toString("base64url")}.fixture`;
+		globalThis.fetch = (async () =>
+			Response.json({
+				rate_limit: {
+					allowed: true,
+					limit_reached: false,
+					primary_window: {
+						used_percent: 4,
+						reset_at: Math.floor(Date.now() / 1000) + 3600,
+						limit_window_seconds: 604800,
+					},
+					secondary_window: null,
+				},
+			})) as typeof fetch;
+		const payload = await new Promise<UsageSnapshotPayload>((resolve) =>
+			usageCache.startPolling(
+				accountId,
+				token,
+				"codex",
+				60000,
+				undefined,
+				undefined,
+				undefined,
+				resolve,
+			),
+		);
+		expect(payload.codexAccountHash).toBe(
+			new Bun.CryptoHasher("sha256").update(claim).digest("hex"),
+		);
+		expect(JSON.stringify(payload)).not.toContain(claim);
+		expect(JSON.stringify(payload)).not.toContain(token);
+	});
 	it("is taken before the request goes out, not when the answer lands", async () => {
 		let requestedAt = 0;
 		globalThis.fetch = (async () => {

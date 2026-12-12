@@ -966,6 +966,8 @@ export interface ConfigData {
 	member_notice_webhook_url?: string;
 	/** Absolute path to an operator-managed local announcement file. */
 	reset_advisories_file?: string;
+	reset_advisories_url?: string;
+	reset_advisories_public_key?: string;
 	/** The secret member notice requests are signed with; BroBot holds the
 	 * same value. Set only by this key or MEMBER_NOTICE_SIGNING_SECRET; never
 	 * returned by getAllSettings or any API. */
@@ -2341,6 +2343,27 @@ export class Config extends EventEmitter {
 		return typeof path === "string" ? path : "";
 	}
 
+	getResetAdvisoriesSource():
+		| { file: string }
+		| { url: string; publicKey: string }
+		| "invalid"
+		| null {
+		const file = this.getResetAdvisoriesFile();
+		const url =
+			process.env.HOV_ROUTER_RESET_ADVISORIES_URL ??
+			this.data.reset_advisories_url ??
+			"";
+		const publicKey =
+			process.env.HOV_ROUTER_RESET_ADVISORIES_PUBLIC_KEY ??
+			this.data.reset_advisories_public_key ??
+			"";
+		if (typeof url !== "string" || typeof publicKey !== "string")
+			return "invalid";
+		if (!url && !publicKey) return file ? { file } : null;
+		if (file || !url || !publicKey) return "invalid";
+		return { url, publicKey };
+	}
+
 	/** The member notice address; "" = member notices off. No setter: the
 	 * operator sets it by environment or config file only. */
 	getMemberNoticeWebhookUrl(): string {
@@ -2450,6 +2473,8 @@ export class Config extends EventEmitter {
 			alert_webhook_types: _retiredAlertWebhookTypes,
 			alert_rule_overrides: _rawAlertRuleOverrides,
 			reset_advisories_file: _resetAdvisoriesFile,
+			reset_advisories_url: _resetAdvisoriesUrl,
+			reset_advisories_public_key: _resetAdvisoriesPublicKey,
 			member_notice_webhook_url: _memberNoticeWebhookUrl,
 			member_notice_signing_secret: _memberNoticeSigningSecret,
 			...settings

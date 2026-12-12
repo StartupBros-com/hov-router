@@ -47,7 +47,10 @@ export {
 	createForwardedHostReader,
 	createTailscaleDashboardVerifier,
 } from "./services/tailscale-dashboard-auth";
-export { UsageWindowLedger } from "./services/usage-window-ledger";
+export {
+	isAnchoredWeeklyWindow,
+	UsageWindowLedger,
+} from "./services/usage-window-ledger";
 // Export types
 export * from "./types";
 // Export utilities

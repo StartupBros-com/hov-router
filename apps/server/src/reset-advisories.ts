@@ -2,7 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open, rename, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, normalize } from "node:path";
-import type { ResetAdvisoriesResponse, ResetAdvisory } from "@hov-router/types";
+import type {
+	ResetAdvisoriesResponse,
+	ResetAdvisory,
+	ResetObservation,
+} from "@hov-router/types";
+import type { SignedResetSource } from "./signed-reset-source";
 
 const DAY = 86_400_000;
 const MAX_BYTES = 64 * 1024;
@@ -82,7 +87,11 @@ function validNotice(item: ResetAdvisory, issuedAt: number) {
 	);
 }
 
-function parseBulletin(bytes: Buffer, now: number): Bulletin {
+function parseBulletin(
+	bytes: Buffer,
+	now: number,
+	maxLifetime: number,
+): Bulletin {
 	const data: Bulletin = JSON.parse(
 		new TextDecoder("utf-8", { fatal: true }).decode(bytes),
 	);
@@ -95,7 +104,7 @@ function parseBulletin(bytes: Buffer, now: number): Bulletin {
 		data.sequence < 1 ||
 		issued > now ||
 		until <= now ||
-		until - issued > 7 * DAY ||
+		until - issued > maxLifetime ||
 		!Array.isArray(data.advisories) ||
 		data.advisories.length > 32 ||
 		!data.advisories.every((item) => validNotice(item, issued)) ||
@@ -176,47 +185,80 @@ export class LocalResetAdvisories {
 	private stale = false;
 	private timer?: ReturnType<typeof setInterval>;
 	private pending?: Promise<void>;
+	private nextPull = 0;
+	private observations: ResetObservation[] = [];
+	private readonly state: string;
 
 	constructor(
-		private readonly path: string,
-		private readonly directory: string,
+		private readonly source: string | SignedResetSource,
+		directory: string,
 		private readonly now = Date.now,
-	) {}
+		private readonly evidence?: {
+			collect(
+				items: readonly ResetAdvisory[],
+				now: number,
+			): Promise<ResetObservation[]>;
+		},
+	) {
+		const key =
+			typeof source === "string" ? normalize(source) : source.stateKey;
+		this.state = join(directory, `reset-advisories-${digest(key)}.json`);
+	}
 
 	start() {
-		this.timer ??= setInterval(() => void this.refresh(), POLL_MS);
+		this.timer ??= setInterval(() => void this.refresh(false), POLL_MS);
 		return this.refresh();
 	}
 
 	async stop() {
 		clearInterval(this.timer);
 		this.timer = undefined;
+		if (typeof this.source !== "string") this.source.abort();
 		await this.pending;
 	}
 
-	refresh() {
-		this.pending ??= this.load().finally(() => {
+	refresh(force = true) {
+		this.pending ??= this.update(force).finally(() => {
 			this.pending = undefined;
 		});
 		return this.pending;
 	}
 
+	private async update(force: boolean) {
+		if (force || this.now() >= this.nextPull) await this.load();
+		const items = this.snapshot().advisories;
+		this.observations =
+			this.evidence && items.length
+				? await this.evidence.collect(items, this.now()).catch(() => [])
+				: [];
+	}
+
 	private async load() {
-		if (!isAbsolute(this.path)) return;
+		const source = this.source;
+		const file = typeof source === "string";
+		if (file && !isAbsolute(source)) return;
 		try {
-			const bytes = await readBounded(this.path);
-			const next = parseBulletin(bytes, this.now());
-			const state = join(
-				this.directory,
-				`reset-advisories-${digest(normalize(this.path))}.json`,
+			const bytes = file
+				? await readBounded(source)
+				: await source.read(this.now);
+			const next = parseBulletin(
+				bytes,
+				this.now(),
+				file ? 7 * DAY : 30 * 60_000,
 			);
-			await acceptRevision(state, next.sequence, digest(bytes));
+			await acceptRevision(this.state, next.sequence, digest(bytes));
+			if (this.bulletin?.sequence !== next.sequence) this.observations = [];
 			this.bulletin = next;
 			this.stale = false;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT")
+			if (file && (error as NodeJS.ErrnoException).code === "ENOENT")
 				this.bulletin = undefined;
 			this.stale = true;
+		}
+		if (!file) {
+			source.recordResult(!this.stale);
+			const now = this.now();
+			this.nextPull = now + source.nextPollMs(now);
 		}
 	}
 
@@ -225,12 +267,20 @@ export class LocalResetAdvisories {
 		if (!this.bulletin || Date.parse(this.bulletin.validUntil) <= now) {
 			return { status: "unavailable", advisories: [] };
 		}
-		const { issuedAt, validUntil, advisories } = this.bulletin;
+		const { issuedAt, validUntil } = this.bulletin;
+		const advisories = this.bulletin.advisories.filter(
+			(item) => Date.parse(item.expiresAt) > now,
+		);
+		const active = new Set(advisories.map((item) => item.id));
 		return {
 			status: this.stale ? "stale" : "current",
+			source: typeof this.source === "string" ? "file" : "signed",
 			issuedAt,
 			validUntil,
-			advisories: advisories.filter((item) => Date.parse(item.expiresAt) > now),
+			advisories,
+			observations: this.observations.filter((row) =>
+				active.has(row.advisoryId),
+			),
 		};
 	}
 }

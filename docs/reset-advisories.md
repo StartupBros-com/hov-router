@@ -1,12 +1,30 @@
-# Local Codex reset announcements
+# Codex reset announcements
 
-An operator can display an announced reset in **Overview → Pool capacity** before the provider changes the scheduled refill. The announcement does not confirm eligibility or capacity. Router never changes account selection, cooldowns, forecasts, polling, banked-reset actions or outgoing notices based on this file.
+**Overview → Pool capacity** can show an announcement beside the scheduled refill. The announcement does not confirm eligibility or capacity. Router never changes account selection, cooldowns, forecasts, provider polling, banked-reset actions or outgoing notices based on it.
+
+Off by default. Choose a local file or a signed HTTPS source, not both. Settings are server-only. Environment values override the corresponding JSON settings, including empty strings. Restart after changing them. An incomplete or conflicting source shows as unavailable without affecting routing.
+
+## Local file
 
 1. Prepare a complete JSON bulletin on the server. Use a trusted local directory. Router does not authenticate the publisher. The example below is synthetic: replace the URL and times with the actual source and current dates.
 2. Set `HOV_ROUTER_RESET_ADVISORIES_FILE=/absolute/path/codex.json` or set `reset_advisories_file` in `hov-router.json`. The environment takes precedence. Restart Router after changing the path. [Docker instructions](docker.md#build-and-run-with-plain-docker).
 3. Replace the file atomically to update it. The server checks at startup and every 30 seconds. Overview refreshes independently every 30 seconds while open. Inspect the [current snapshot](api-http.md#get-apireset-advisories) to distinguish disabled, unavailable, stale and empty.
 
-Unset both settings or set the environment value to an empty string to turn it off. No service, account or internet connection is needed for this feature. The dashboard contacts its own server only. Opening the original source link is optional.
+File mode needs no service, account or internet connection. In either mode, the dashboard contacts its own server only. Opening the original source link is optional.
+
+## Signed HTTPS
+
+Set `HOV_ROUTER_RESET_ADVISORIES_URL` to a fixed HTTPS URL without credentials, query or fragment. Set `HOV_ROUTER_RESET_ADVISORIES_PUBLIC_KEY` to the publisher's Ed25519 public key in SPKI DER, encoded as unpadded base64url. Obtain this pin independently of the download. The corresponding JSON keys are `reset_advisories_url` and `reset_advisories_public_key`. Never install a private key on Router.
+
+The server checks at startup and approximately every five minutes with jitter, backs off on failures and honors `Retry-After` on 429/503. A GET has a five-second deadline, follows no redirects and sends no account data, installation ID, cookies or cache validators. The host can see the requesting IP address and timing. The publisher cannot change routing, spend credits or access local observations. A signature establishes who published the bulletin, not whether a provider will honor it.
+
+Publish a static JSON object with exactly two fields: `payload` and `signature`, both unpadded base64url. `payload` encodes the exact UTF-8 bytes of the version 1 document below, with `validUntil` at most **30 minutes** after `issuedAt`. Sign the UTF-8 string `hov-router/reset-advisories/v1` followed by one LF byte (`0x0a`) followed by the raw payload bytes using Ed25519. Do not reserialize before verification. The entire envelope must fit in 64 KiB. Refresh it before expiry, even if the set hasn't changed. Use a separate public key pin for a different publisher.
+
+## Local weekly observations
+
+Router compares announcements with existing Codex subscription usage polls and its weekly ledger. It refreshes this local comparison every 30 seconds, without requesting extra readings. A scheduled refill is separate from an early change to a weekly window. A known redemption attempt or a redeemed credit disappearing, including on another login for the same account, can mark an early change as a **possible banked-reset redemption**. Late evidence can update that label. No label establishes the cause of a reset.
+
+The comparison requires fresh, continuous readings with the same login identity. A lower usage percentage, request headers alone, or a moving idle-zero reset time cannot prove a rollover. After a restart Router cannot reconstruct poll continuity from historical rows alone. Unknown means insufficient evidence; unchanged means the same anchor was seen across the announcement. Explicit plan or window restrictions limit comparisons. A full account with a usable banked reset may show how its expiry and scheduled refill compare with the announcement. The operator remains in control.
 
 ## Version 1
 
@@ -46,4 +64,4 @@ Use exactly the fields above. Maximum 64 KiB of UTF-8 JSON, 32 entries. A single
 
 Publish a higher sequence with the same event ID and revised facts to correct a notice. Omit the ID to withdraw it, or use `"advisories": []` to withdraw everything. Removing the file clears the display on the next read. A malformed update leaves the previous notice marked stale until its original expiry. An offline copy cannot learn of a withdrawal until it receives the update.
 
-Router keeps a revision number and digest per input path in `reset-advisories-<path digest>.json` beside its configuration. Keep that directory writable and persistent. A restart with the same path and state rejects an earlier revision even after withdrawal. A new installation or a new input path has no prior revision. No announcement history or account data goes into this sidecar.
+Router keeps a revision number and payload digest per input path or URL/key pair in `reset-advisories-<source digest>.json` beside its configuration. Keep that directory writable and persistent. A restart with the same source and state rejects an earlier revision even after withdrawal. A new installation, input path, URL or pin has no prior revision. No announcement history or account data goes into this sidecar. If a remote refresh fails, the last accepted set is marked stale only until its original expiry. Restarting requires a fresh successful read.
