@@ -319,7 +319,7 @@ provider's own early reset (shown as a "bonus reset") unless the redemption is r
 
 ### Reset advisory
 
-A sourced announcement of a possible future Codex reset, supplied by the operator through a [local file](docs/reset-advisories.md). It appears alongside pool capacity without changing the scheduled refill, availability or use of a banked reset. Unlike a member notice, it is read locally and never sent.
+A sourced announcement of a possible future Codex reset, supplied by the operator through a [local file or signed HTTPS bulletin](docs/reset-advisories.md). It appears alongside pool capacity without changing the scheduled refill, availability or use of a banked reset. Router compares it with local weekly readings but never sends those readings to the publisher.
 
 ### Member notice
 

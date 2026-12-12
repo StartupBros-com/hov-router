@@ -685,10 +685,11 @@ OpenAI grants ChatGPT accounts banked rate-limit resets that can be redeemed lat
 
 #### GET /api/reset-advisories
 
-Read-only, same access rules as `/api/accounts`, `Cache-Control: no-store`. Returns the cached [local Codex announcements](reset-advisories.md). No file path, account data, provider calls or refresh on request.
+Read-only, same access rules as `/api/accounts`, `Cache-Control: no-store`. Returns cached [Codex announcements](reset-advisories.md) and local weekly observations. Requests never trigger a refresh, a file read or a provider call. The configured path, publisher URL, pin and login hashes are not returned.
 
 - `{"status":"disabled","advisories":[]}` is the default. `unavailable` means no usable snapshot (including missing input or expired data).
-- `current` and `stale` include `issuedAt`, `validUntil` and the unexpired `advisories` from the last accepted file. `stale` means a refresh failed. An empty current set is a successful withdrawal. Clients must honor both `validUntil` and each `expiresAt`, even offline. Never treat `expectedAt` as an account refill.
+- `current` and `stale` include `source` (`file` or `signed`), `issuedAt`, `validUntil` and the unexpired `advisories` from the last accepted snapshot. `stale` means a refresh failed. An empty current set is a successful withdrawal. Clients must honor both `validUntil` and each `expiresAt`, even offline. Never treat `expectedAt` as an account refill.
+- `observations` is local only. Each row has `advisoryId`, `accountId`, `observedAt` (epoch milliseconds or `null`) and `status` (`early`, `possible_redemption`, `scheduled`, `unchanged`, or `unknown`). Missing rows are not evidence of a reset or of unchanged usage. Earlier servers omit `source` and `observations`.
 
 #### GET /api/banked-resets
 

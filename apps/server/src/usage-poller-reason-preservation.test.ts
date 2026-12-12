@@ -528,6 +528,100 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 		}
 	});
 
+	it("passes only saved, anchored Codex polls to local evidence with the ledger timestamp", async () => {
+		const account = makeAccount({ created_at: 100, provider: "codex" });
+		let emit: ((payload: unknown) => void) | undefined;
+		let failed = false;
+		const calls: unknown[][] = [];
+		const persisted: number[] = [];
+		const startPolling = spyOn(usageCache, "startPolling").mockImplementation(
+			(...args) => {
+				emit = args[7] as typeof emit;
+			},
+		);
+		const lifecycle = new UsagePollingLifecycle<NodeJS.Timeout>({
+			schedule: setTimeout,
+			cancel: clearTimeout,
+		});
+		try {
+			await startUsagePollingWithRefresh(
+				account,
+				{
+					dbOps: {
+						getAccount: async () => account,
+						recordUsageSnapshot: async () => {
+							if (failed) throw new Error("fixture storage failure");
+						},
+					},
+				} as never,
+				undefined,
+				{
+					observeSnapshot: async (
+						_id: string,
+						_windows: unknown,
+						time: number,
+					) => {
+						persisted.push(time);
+					},
+				} as never,
+				lifecycle,
+				0,
+				90000,
+				undefined,
+				{
+					recordPoll: (...args) => {
+						calls.push(args);
+					},
+				},
+			);
+			const anchor = Date.now() + 86400000;
+			const sample = {
+				accountId: account.id,
+				provider: "codex",
+				codexAccountHash: "hash",
+				fetchStartedAt: Date.now(),
+				data: { plan_type: "pro" },
+				windows: [
+					{
+						windowKey: "seven_day",
+						active: true,
+						resetsAtMs: anchor,
+						utilization: 10,
+					},
+				],
+			};
+			async function send(value: unknown) {
+				emit?.(value);
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+			await send(sample);
+			expect(calls).toEqual([
+				[account.id, persisted[0], "hash", anchor, "pro", false],
+			]);
+			await send({
+				...sample,
+				windows: [
+					{
+						...sample.windows[0],
+						utilization: 0,
+						resetsAtMs: Date.now() + 7 * 86400000,
+					},
+				],
+			});
+			expect(calls[1]?.[3]).toBeNull();
+			expect(calls[1]?.[5]).toBe(true);
+			failed = true;
+			await send(sample);
+			expect(calls[2]?.[3]).toBeNull();
+			await send({ ...sample, provider: "anthropic" });
+			lifecycle.retire(account.id);
+			await send(sample);
+			expect(calls).toHaveLength(3);
+		} finally {
+			startPolling.mockRestore();
+		}
+	});
+
 	it("lets the Codex follow-up ask whether this poll registration is still current (#1114)", async () => {
 		const account = makeAccount({ created_at: 100 });
 		let snapshotCallback: ((payload: unknown) => void) | undefined;

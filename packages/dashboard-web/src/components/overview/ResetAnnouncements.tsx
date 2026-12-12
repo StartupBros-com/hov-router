@@ -1,6 +1,35 @@
-import type { ResetAdvisoriesResponse, ResetAdvisory } from "@hov-router/types";
+import type {
+	AccountResponse,
+	ResetAdvisoriesResponse,
+	ResetAdvisory,
+	ResetObservation,
+} from "@hov-router/types";
 import { CalendarClock, ExternalLink } from "lucide-react";
-import type { PoolGroup } from "../../lib/pool-forecast";
+import { formatDuration, type PoolGroup } from "../../lib/pool-forecast";
+
+const observationLabel: Record<ResetObservation["status"], string> = {
+	early: "Weekly reset observed before the scheduled refill",
+	possible_redemption: "Possible banked-reset redemption",
+	scheduled: "Weekly reset observed at the scheduled refill",
+	unchanged: "No reset seen in local readings",
+	unknown: "Not enough local data",
+};
+
+function matchesPlan(item: ResetAdvisory, account?: AccountResponse) {
+	if (!item.plans) return true;
+	const usage = account?.usageData;
+	const plan = usage && "plan_type" in usage ? usage.plan_type : null;
+	return (
+		typeof plan === "string" &&
+		item.plans.some(
+			(name) => name.trim().toLowerCase() === plan.trim().toLowerCase(),
+		)
+	);
+}
+
+function weeklyInScope(item: ResetAdvisory) {
+	return !item.windows || item.windows.includes("seven_day");
+}
 
 const localTime = new Intl.DateTimeFormat(undefined, {
 	month: "short",
@@ -37,8 +66,8 @@ export function ResetAnnouncements({
 	if (bulletin.status === "unavailable")
 		return (
 			<p className="mb-3 text-xs text-muted-foreground">
-				Local reset announcements unavailable. Check the bulletin file and its
-				expiry.
+				Reset announcements unavailable. Check the configured bulletin source
+				and its expiry.
 			</p>
 		);
 	if (!("validUntil" in bulletin) || Date.parse(bulletin.validUntil) <= now)
@@ -46,26 +75,60 @@ export function ResetAnnouncements({
 	const weekly = groups.find(
 		(g) => g.provider === "codex" && g.kind === "weekly",
 	);
+	const members = new Map(
+		groups
+			.filter((group) => group.provider === "codex")
+			.flatMap((group) =>
+				group.members.map((account) => [account.id, account] as const),
+			),
+	);
+	const seen = new Set<string>();
 	return bulletin.advisories.map((item) => {
 		if (Date.parse(item.expiresAt) <= now) return null;
 		const expected = Date.parse(item.expectedAt);
 		const passed = expected <= now;
-		let later = 0;
-		if (
-			weekly &&
-			!passed &&
-			!item.plans &&
-			(!item.windows || item.windows.includes("seven_day"))
-		) {
-			for (const account of weekly.accounts) {
-				if (
-					account.state === "out" &&
-					account.resetMs != null &&
-					account.resetMs > expected
+		const weeklyScope = weeklyInScope(item);
+		const visible = weeklyScope
+			? bulletin.observations?.filter(
+					(row) => row.advisoryId === item.id && members.has(row.accountId),
 				)
-					later++;
-			}
-		}
+			: undefined;
+		const observations = visible?.filter((row) => {
+			const key = JSON.stringify([row.accountId, row.status, row.observedAt]);
+			if (seen.has(key)) return false;
+			seen.add(key);
+			return true;
+		});
+		const later =
+			weekly && weeklyScope && !passed && bulletin.status === "current"
+				? weekly.accounts.filter(
+						(account) =>
+							account.state === "out" &&
+							account.resetMs != null &&
+							account.resetMs > expected &&
+							matchesPlan(item, members.get(account.id)),
+					)
+				: [];
+		const held = later.flatMap((account) => {
+			const resets = members.get(account.id)?.bankedResets;
+			if (
+				account.resetMs == null ||
+				!resets?.tracked ||
+				resets.stale ||
+				!resets.appliesNow ||
+				(resets.availableCount ?? 0) <= 0 ||
+				(resets.soonestExpiresAt != null && resets.soonestExpiresAt <= now)
+			)
+				return [];
+			return [
+				{
+					name: account.name,
+					id: account.id,
+					refill: account.resetMs,
+					expires: resets.soonestExpiresAt,
+				},
+			];
+		});
 		return (
 			<aside
 				key={item.id}
@@ -91,7 +154,9 @@ export function ResetAnnouncements({
 					</div>
 					<p className="text-xs text-muted-foreground">
 						{bulletin.status === "stale" && "Last known announcement · "}
-						{scope(item)} · Eligibility unconfirmed ·{" "}
+						{bulletin.source === "signed" && "Signed bulletin · "}
+						{bulletin.source === "file" && "Local bulletin file · "}
+						{scope(item)} · Eligibility unconfirmed · Announcement link:{" "}
 						<a
 							className="underline underline-offset-2"
 							href={item.sourceUrl}
@@ -102,9 +167,59 @@ export function ResetAnnouncements({
 							<ExternalLink className="ml-1 inline size-3" aria-hidden="true" />
 						</a>
 					</p>
-					{later > 0 && (
-						<p className="text-xs">{`${later} full weekly window${later === 1 ? " is" : "s are"} scheduled to reset later. Forecast unchanged.`}</p>
+					{later.length > 0 && (
+						<div className="pt-1 text-xs">
+							<p>{`${later.length} full weekly window${later.length === 1 ? " is" : "s are"} scheduled to reset later. Forecast unchanged.`}</p>
+							{held.length > 0 && (
+								<ul className="mt-1 space-y-1">
+									{held.map(({ name, id, refill, expires }) => (
+										<li key={id}>
+											{`${name} holds a banked reset: announced ${item.timing === "by" ? "deadline" : "time"} in ${formatDuration(expected - now)}; scheduled weekly refill in ${formatDuration(refill - now)} (${formatDuration(refill - expected)} later). `}
+											{expires != null && expires <= expected
+												? `A held reset expires in ${formatDuration(expires - now)}, by the announced time.`
+												: "Waiting could save a banked reset if quota returns, but the announcement does not guarantee a refill."}
+										</li>
+									))}
+								</ul>
+							)}
+						</div>
 					)}
+					{observations &&
+						(observations.length > 0 || visible?.length === 0) && (
+							<div className="space-y-1 pt-2 text-xs">
+								<p className="font-medium">Local observations</p>
+								{observations.length === 0 ? (
+									<p>No local observations for visible Codex accounts.</p>
+								) : (
+									<>
+										<p className="text-muted-foreground">
+											Account readings only. They do not establish what caused a
+											reset or change the forecast.
+										</p>
+										<ul className="space-y-1">
+											{observations.map(({ accountId, status, observedAt }) => (
+												<li
+													key={JSON.stringify([accountId, status, observedAt])}
+												>
+													{`${members.get(accountId)?.name}: ${observationLabel[status]}`}
+													{observedAt != null && (
+														<>
+															{" "}
+															·{" "}
+															<time
+																dateTime={new Date(observedAt).toISOString()}
+															>
+																{localTime.format(observedAt)}
+															</time>
+														</>
+													)}
+												</li>
+											))}
+										</ul>
+									</>
+								)}
+							</div>
+						)}
 				</div>
 			</aside>
 		);

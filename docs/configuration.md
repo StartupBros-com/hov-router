@@ -977,7 +977,12 @@ Every webhook `POST` or `PATCH` carries `User-Agent: hov-router-alerts/1.0`, ret
 
 ### Local reset announcements
 
-Set `HOV_ROUTER_RESET_ADVISORIES_FILE` or `reset_advisories_file` in `hov-router.json` to an absolute path on the server. The environment wins, including an empty value to disable the reader. Restart after changing the setting. Off by default; no publisher, account or external request is needed. See [file format, corrections and withdrawal](reset-advisories.md).
+Off by default. Choose one source in the server environment or `hov-router.json`:
+
+- Offline: `HOV_ROUTER_RESET_ADVISORIES_FILE` (`reset_advisories_file`), an absolute path on the server.
+- Signed HTTPS: `HOV_ROUTER_RESET_ADVISORIES_URL` (`reset_advisories_url`) and `HOV_ROUTER_RESET_ADVISORIES_PUBLIC_KEY` (`reset_advisories_public_key`), an independently obtained Ed25519 public key. There is no default publisher.
+
+Environment values override each setting, including an empty string to clear it. Clear all three to turn the feature off. Restart after changes. See [format, privacy, observations and withdrawal](reset-advisories.md).
 
 ### Member notices
 

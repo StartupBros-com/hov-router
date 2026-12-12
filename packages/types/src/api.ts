@@ -28,10 +28,25 @@ export interface ResetAdvisory {
 	expiresAt: string;
 }
 
+/** Local dashboard evidence only. Never part of a publisher's bulletin. */
+export interface ResetObservation {
+	advisoryId: string;
+	accountId: string;
+	status:
+		| "early"
+		| "possible_redemption"
+		| "scheduled"
+		| "unchanged"
+		| "unknown";
+	observedAt: number | null;
+}
+
 export type ResetAdvisoriesResponse =
 	| { status: "disabled" | "unavailable"; advisories: [] }
 	| {
 			status: "current" | "stale";
+			source?: "file" | "signed";
+			observations?: ResetObservation[];
 			issuedAt: string;
 			validUntil: string;
 			advisories: ResetAdvisory[];
