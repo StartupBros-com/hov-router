@@ -6,6 +6,7 @@ import {
 	CodexAutoRedeemPanel,
 	weeklyWindowReadsFull,
 } from "./CodexAutoRedeemDialog";
+import { resetAccount } from "./reset-account-fixture";
 
 const noop = () => {};
 
@@ -45,6 +46,65 @@ describe("CodexAutoRedeemPanel", () => {
 		);
 		expect(out).toContain("No, go back");
 		expect(out).toContain("Turn on");
+	});
+
+	it("offers to leave the switch off only when enabling could spend before a possible refill", () => {
+		const now = Date.now();
+		const time = (min: number) => new Date(now + min * 60_000).toISOString();
+		const render = (minutes: number) =>
+			text(
+				renderToStaticMarkup(
+					<Dialog open={false}>
+						<CodexAutoRedeemPanel
+							accountName="North"
+							weeklyFull
+							onConfirm={noop}
+							onClose={noop}
+							timing={{
+								account: {
+									...resetAccount(now, "north", "North", 100, {
+										tracked: true,
+										availableCount: 1,
+										applicableCount: null,
+										soonestExpiresAt: now + 7200000,
+										doesNotExpire: false,
+										appliesNow: false,
+										observedAt: now - 1000,
+										stale: false,
+									}),
+									usageData: {
+										seven_day: { utilization: 100, resets_at: time(minutes) },
+									},
+								},
+								bulletin: {
+									status: "current",
+									issuedAt: time(-2),
+									validUntil: time(10),
+									advisories: [
+										{
+											id: "a",
+											kind: "reset_announced",
+											product: "codex",
+											sourceUrl: "https://example.org",
+											announcedAt: time(-60),
+											expectedAt: time(20),
+											expiresAt: time(50),
+											timing: "at",
+											sourceZone: "+00:00",
+											windows: ["seven_day"],
+											plans: null,
+										},
+									],
+								},
+							}}
+						/>
+					</Dialog>,
+				),
+			);
+		expect(render(120)).toContain("Codex reset expected at");
+		expect(render(120)).toContain("Keep off for now");
+		expect(render(120)).toContain("Turn on");
+		expect(render(59)).not.toContain("Keep off for now");
 	});
 
 	it("warns only when the weekly window already reads full", () => {

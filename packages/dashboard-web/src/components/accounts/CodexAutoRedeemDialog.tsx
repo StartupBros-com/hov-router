@@ -9,6 +9,11 @@ import {
 	DialogHeader,
 	DialogTitle,
 } from "../ui/dialog";
+import {
+	type ResetTimingContext,
+	ResetTimingHint,
+	useResetTiming,
+} from "./reset-timing";
 
 /**
  * Whether the usage the dashboard already holds shows the account's weekly
@@ -26,23 +31,27 @@ export function weeklyWindowReadsFull(account: Account): boolean {
 export function CodexAutoRedeemPanel({
 	accountName,
 	weeklyFull,
+	timing,
 	onConfirm,
 	onClose,
 }: {
 	accountName: string;
 	weeklyFull: boolean;
+	timing?: ResetTimingContext;
 	onConfirm: () => void;
 	onClose: () => void;
 }) {
+	const hint = useResetTiming(timing, Date.now(), true);
 	return (
 		<>
 			<DialogHeader>
-				<DialogTitle>{`Use banked resets automatically on ${accountName}?`}</DialogTitle>
+				<DialogTitle className="px-6 leading-tight sm:ps-0">{`Use banked resets automatically on ${accountName}?`}</DialogTitle>
 				<DialogDescription>
 					A spent reset cannot be given back.
 				</DialogDescription>
 			</DialogHeader>
-			<div className="space-y-3 text-sm">
+			<div className="min-h-24 space-y-3 overflow-y-auto overscroll-contain text-sm">
+				{hint && <ResetTimingHint hint={hint} />}
 				<p>
 					The router will spend one banked reset by itself when this account's
 					weekly limit is full and its own reset is more than an hour away.
@@ -59,11 +68,20 @@ export function CodexAutoRedeemPanel({
 					</p>
 				)}
 			</div>
-			<DialogFooter>
-				<Button size="touch" variant="outline" autoFocus onClick={onClose}>
-					No, go back
+			<DialogFooter className="gap-y-2">
+				<Button
+					size="touch"
+					variant={hint?.canWait ? "default" : "outline"}
+					autoFocus
+					onClick={onClose}
+				>
+					{hint?.canWait ? "Keep off for now" : "No, go back"}
 				</Button>
-				<Button size="touch" onClick={onConfirm}>
+				<Button
+					size="touch"
+					variant={hint?.canWait ? "outline" : "default"}
+					onClick={onConfirm}
+				>
 					Turn on
 				</Button>
 			</DialogFooter>
@@ -74,10 +92,12 @@ export function CodexAutoRedeemPanel({
 /** Asks before the automatic-use switch goes on. Turning it off needs no dialog. */
 export function CodexAutoRedeemDialog({
 	account,
+	timing,
 	onConfirm,
 	onClose,
 }: {
 	account: Account;
+	timing?: ResetTimingContext;
 	onConfirm: () => void;
 	onClose: () => void;
 }) {
@@ -88,10 +108,11 @@ export function CodexAutoRedeemDialog({
 				if (!open) onClose();
 			}}
 		>
-			<DialogContent className="max-w-md">
+			<DialogContent className="max-h-[95dvh] max-w-md grid-rows-[auto_minmax(6rem,1fr)_auto] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]">
 				<CodexAutoRedeemPanel
 					accountName={account.name}
-					weeklyFull={weeklyWindowReadsFull(account)}
+					timing={timing}
+					weeklyFull={weeklyWindowReadsFull(timing?.account ?? account)}
 					onConfirm={onConfirm}
 					onClose={onClose}
 				/>

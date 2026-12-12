@@ -18,6 +18,7 @@ import {
 } from "../hooks/queries";
 import { useApiError } from "../hooks/useApiError";
 import { buildPoolGroups } from "../lib/pool-forecast";
+import { liveResetTiming } from "./accounts/reset-timing";
 import { UseResetDialog } from "./accounts/UseResetDialog";
 import { ChartsSection } from "./overview/ChartsSection";
 import { MetricCard } from "./overview/MetricCard";
@@ -375,6 +376,11 @@ export const OverviewTab = React.memo(() => {
 				<UseResetDialog
 					key={useResetAccount.id}
 					account={useResetAccount}
+					timing={liveResetTiming(
+						useResetAccount,
+						accounts,
+						accountsFailed || advisories.isError ? undefined : advisories.data,
+					)}
 					redeem={(accountId, requestId) =>
 						redeemReset.mutateAsync({ accountId, requestId })
 					}

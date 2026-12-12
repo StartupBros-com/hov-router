@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Account } from "../../api";
 import type { RedeemResetAnswer } from "../../lib/redeem-reset";
 import { Dialog } from "../ui/dialog";
+import { resetAccount } from "./reset-account-fixture";
 import type { ResetFlowState } from "./reset-redemption-flow";
 import { UseResetDialog, UseResetPanel } from "./UseResetDialog";
 
@@ -93,6 +94,220 @@ function buttons(html: string): Array<{ tag: string; label: string }> {
 		(match) => ({ tag: match[1], label: text(match[2]) }),
 	);
 }
+
+const minute = 60_000;
+const iso = (minutes: number) => new Date(NOW + minutes * minute).toISOString();
+const timingAccount = resetAccount(NOW, "acc-1", "codex-pro-1", 100, {
+	...resets,
+	appliesNow: false,
+	applicableCount: 0,
+});
+const announcement = {
+	id: "refill",
+	kind: "reset_announced",
+	product: "codex",
+	sourceUrl: "https://example.org/reset",
+	sourceZone: "+00:00",
+	announcedAt: iso(-90),
+	expectedAt: iso(20),
+	expiresAt: iso(90),
+	timing: "by",
+	plans: null,
+	windows: null,
+} as const;
+const bulletin = {
+	status: "current" as const,
+	issuedAt: iso(-1),
+	validUntil: iso(25),
+	advisories: [announcement],
+};
+
+describe("Reset timing at the point of use", () => {
+	it("offers waiting before an unconfirmed refill without blocking manual use or relying on the applicable count", () => {
+		const html = render(flow("confirm"), {
+			resets: timingAccount.bankedResets,
+			timing: { account: timingAccount, bulletin },
+		});
+		expect(text(html)).toContain("Codex reset expected by");
+		expect(html).toContain(announcement.expectedAt);
+		expect(text(html)).toContain("Eligibility unconfirmed");
+		expect(buttons(html).map((b) => b.label)).toEqual([
+			"Wait for now",
+			"Use 1 reset",
+		]);
+		expect(buttons(html)[0].tag).toContain("autofocus");
+		expect(buttons(html)[1].tag).not.toMatch(/\sdisabled(?:\s|=|>)/);
+	});
+
+	it("warns instead of suggesting a wait through expiry or while automatic use is on", () => {
+		for (const minutes of [10, 20, 25]) {
+			const credit = { ...resets, soonestExpiresAt: NOW + minutes * minute };
+			const out = text(
+				render(flow("confirm"), {
+					resets: credit,
+					timing: {
+						account: { ...timingAccount, bankedResets: credit },
+						bulletin,
+					},
+				}),
+			);
+			expect(out).toContain("Your banked reset expires");
+			expect(out).not.toContain("Wait for now");
+			expect(out).toContain("Use 1 reset");
+		}
+		const armed = text(
+			render(flow("confirm"), {
+				timing: {
+					account: { ...timingAccount, codexAutoRedeemEnabled: true },
+					bulletin,
+				},
+			}),
+		);
+		expect(armed).toContain("Automatic use is on");
+		expect(armed).not.toContain("Wait for now");
+	});
+
+	it("ignores stale or missing evidence, unrelated scopes, open requests and no longer exhausted accounts", () => {
+		for (const credit of [
+			{ ...resets, stale: true },
+			{ ...resets, tracked: false },
+			{ ...resets, availableCount: null },
+			{ ...resets, availableCount: 0 },
+			{ ...resets, observedAt: NOW - 11 * minute },
+			{ ...resets, observedAt: null },
+			{ ...resets, soonestExpiresAt: null },
+			{ ...resets, soonestExpiresAt: NOW },
+			{ ...resets, lastAutomaticUse: unanswered.lastAutomaticUse },
+		]) {
+			expect(
+				text(
+					render(flow("confirm"), {
+						timing: {
+							account: { ...timingAccount, bankedResets: credit },
+							bulletin,
+						},
+					}),
+				),
+			).not.toContain("Codex reset expected");
+		}
+		for (const changed of [
+			{ status: "stale" as const },
+			{ validUntil: iso(0) },
+			{ advisories: [] },
+			{ advisories: [{ ...announcement, expiresAt: iso(0) }] },
+			{ advisories: [{ ...announcement, expectedAt: iso(61) }] },
+			{ advisories: [{ ...announcement, plans: ["Plus"] }] },
+			{ advisories: [{ ...announcement, windows: ["five_hour" as const] }] },
+			{
+				observations: [
+					{
+						accountId: "acc-1",
+						advisoryId: announcement.id,
+						status: "early" as const,
+						observedAt: NOW,
+					},
+				],
+			},
+		]) {
+			expect(
+				text(
+					render(flow("confirm"), {
+						timing: {
+							account: timingAccount,
+							bulletin: { ...bulletin, ...changed },
+						},
+					}),
+				),
+			).not.toContain("Wait for now");
+		}
+		for (const weekly of [
+			{ utilization: 99, resets_at: iso(120) },
+			{ utilization: 100, resets_at: iso(20) },
+			{ utilization: 100, resets_at: null },
+		]) {
+			const account = {
+				...timingAccount,
+				usageData: { seven_day: weekly },
+			} as Account;
+			expect(
+				text(render(flow("confirm"), { timing: { account, bulletin } })),
+			).not.toContain("Wait for now");
+		}
+		const timing = { account: timingAccount, bulletin };
+		expect(text(render(flow("sending"), { timing }))).not.toContain(
+			"Wait for now",
+		);
+		expect(
+			text(render(flow("answered", response()), { timing })),
+		).not.toContain("Wait for now");
+		expect(
+			text(
+				render(
+					{ ...flow("confirm"), requestId: OPEN_AUTO_ID },
+					{ resets: unanswered, timing },
+				),
+			),
+		).not.toContain("Wait for now");
+	});
+
+	it("covers a delayed reading briefly, not indefinitely, and honors the earliest matching change", () => {
+		const out = (offset: number) =>
+			text(
+				render(flow("confirm"), {
+					timing: {
+						account: timingAccount,
+						bulletin: {
+							...bulletin,
+							advisories: [{ ...announcement, expectedAt: iso(offset) }],
+						},
+					},
+				}),
+			);
+		expect(out(-1)).toContain("Codex reset was expected by");
+		expect(out(0)).toContain("Wait for now");
+		expect(out(-5)).not.toContain("Wait for now");
+		const html = render(flow("confirm"), {
+			timing: {
+				account: timingAccount,
+				bulletin: {
+					...bulletin,
+					advisories: [
+						announcement,
+						{
+							...announcement,
+							plans: [" PRO "],
+							expectedAt: iso(10),
+							timing: "around",
+						},
+						{ ...announcement, expectedAt: iso(3), plans: ["Plus"] },
+					],
+				},
+			},
+		});
+		expect(text(html)).toContain("Codex reset expected around");
+		expect(html).toContain(iso(10));
+	});
+
+	it("compares the full five-hour window too, without assuming a weekly announcement clears it", () => {
+		const five_hour = { utilization: 100, resets_at: iso(100) };
+		const account = { ...timingAccount, usageData: { five_hour } } as Account;
+		const timing = {
+			account,
+			bulletin: {
+				...bulletin,
+				advisories: [{ ...announcement, windows: ["five_hour" as const] }],
+			},
+		};
+		expect(text(render(flow("confirm"), { timing }))).toContain("Wait for now");
+		const both = {
+			...account,
+			usageData: { ...timingAccount.usageData, five_hour },
+		} as Account;
+		expect(
+			text(render(flow("confirm"), { timing: { ...timing, account: both } })),
+		).not.toContain("Wait for now");
+	});
+});
 
 describe("UseResetDialog return focus", () => {
 	for (const connected of [true, false]) {

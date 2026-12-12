@@ -4,6 +4,14 @@
 
 Off by default. Choose a local file or a signed HTTPS source, not both. Settings are server-only. Environment values override the corresponding JSON settings, including empty strings. Restart after changing them. An incomplete or conflicting source shows as unavailable without affecting routing.
 
+## Before using a banked reset
+
+When you choose **Use reset** on Overview or Accounts, Router compares the full windows on that account with the next relevant Codex announcement. It shows the announced time up to an hour ahead and for five minutes afterward, since usage readings can lag. The announcement must precede the ordinary refill. A named plan must match. Unspecified plans or windows do not confirm eligibility.
+
+**Wait for now** closes the dialog without sending or scheduling anything. **Use 1 reset** still works immediately. If automatic use is already on, closing the dialog does not pause it. When turning it on could spend a reset, **Keep off for now** leaves the switch off.
+
+Router warns instead of suggesting a wait if the credit expires by the announced time or within five minutes afterward. It skips the comparison for stale data, unknown expiry, an unanswered automatic request or a rollover already seen for that account. No additional provider check runs.
+
 ## Local file
 
 1. Prepare a complete JSON bulletin on the server. Use a trusted local directory. Router does not authenticate the publisher. The example below is synthetic: replace the URL and times with the actual source and current dates.

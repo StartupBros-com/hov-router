@@ -8,6 +8,7 @@ import type {
 } from "@hov-router/types";
 import { renderToStaticMarkup } from "react-dom/server";
 import { buildPoolGroups } from "../../lib/pool-forecast";
+import { resetAccount } from "../accounts/reset-account-fixture";
 import { ResetAnnouncements } from "./ResetAnnouncements";
 
 const now = Date.parse("2030-01-15T12:00:00Z");
@@ -39,53 +40,7 @@ const bulletin = {
 	advisories: ResetAdvisory[];
 };
 
-function account(
-	id: string,
-	name: string,
-	used = 30,
-	bankedResets?: BankedResets,
-): AccountResponse {
-	const usageData = {
-		plan_type: "pro",
-		five_hour: { utilization: 20, resets_at: time(1) },
-		seven_day: { utilization: used, resets_at: time(7.5) },
-	};
-	return {
-		id,
-		name,
-		provider: "codex",
-		requestCount: 0,
-		totalRequests: 0,
-		lastUsed: null,
-		created: time(-24),
-		paused: false,
-		requiresReauth: false,
-		pauseReason: null,
-		tokenStatus: "valid",
-		tokenExpiresAt: null,
-		rateLimitStatus: "allowed",
-		rateLimitReset: null,
-		rateLimitRemaining: null,
-		rateLimitedUntil: null,
-		rateLimitedReason: null,
-		rateLimitedAt: null,
-		sessionInfo: "",
-		priority: 0,
-		autoFallbackEnabled: false,
-		customEndpoint: null,
-		modelMappings: null,
-		usageUtilization: null,
-		usageWindow: null,
-		usageData,
-		usageRateLimitedUntil: null,
-		usageThrottledUntil: null,
-		usageThrottledWindows: [],
-		hasRefreshToken: true,
-		sessionStats: null,
-		isPrimary: false,
-		bankedResets,
-	};
-}
+const account = resetAccount.bind(null, now);
 
 function observation(
 	accountId: string,
@@ -279,6 +234,23 @@ describe("Codex reset evidence", () => {
 			"Waiting could save a banked reset if quota returns",
 		);
 		expect(html).not.toContain("<button");
+		const zeroApplicable = {
+			...held,
+			bankedResets: { ...bankedResets, appliesNow: false, applicableCount: 0 },
+		};
+		expect(render(scoped, zeroApplicable)).toContain("Waiting could save");
+		expect(render(scoped, { ...held, codexAutoRedeemEnabled: true })).toContain(
+			"Automatic use is on",
+		);
+		expect(
+			render(scoped, { ...held, codexAutoRedeemEnabled: true }),
+		).not.toContain("Waiting could save");
+		expect(
+			render(scoped, {
+				...held,
+				bankedResets: { ...bankedResets, soonestExpiresAt: null },
+			}),
+		).not.toContain("Waiting could save");
 
 		const stale = render(
 			{

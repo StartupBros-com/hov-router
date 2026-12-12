@@ -20,25 +20,11 @@ const observationLabel: Record<ResetObservation["status"], string> = {
 	unknown: "Not enough local data",
 };
 
-function matchesPlan(item: ResetAdvisory, account?: AccountResponse) {
-	if (!item.plans) return true;
-	const usage = account?.usageData;
-	const plan = usage && "plan_type" in usage ? usage.plan_type : null;
-	return (
-		typeof plan === "string" &&
-		item.plans.some(
-			(name) => name.trim().toLowerCase() === plan.trim().toLowerCase(),
-		)
-	);
-}
-
-const localTime = new Intl.DateTimeFormat(undefined, {
-	month: "short",
-	day: "numeric",
-	hour: "numeric",
-	minute: "2-digit",
-	timeZoneName: "short",
-});
+import {
+	compareResetTiming,
+	localResetTime as localTime,
+	matchesPlan,
+} from "../accounts/reset-timing";
 
 function scope(item: ResetAdvisory) {
 	if (!item.plans && !item.windows) return "Plans and windows unspecified";
@@ -190,26 +176,21 @@ export function ResetAnnouncements({
 							matchesPlan(item, members.get(account.id)),
 					)
 				: [];
-		const held = later.flatMap((account) => {
-			const resets = members.get(account.id)?.bankedResets;
-			if (
-				account.resetMs == null ||
-				!resets?.tracked ||
-				resets.stale ||
-				!resets.appliesNow ||
-				(resets.availableCount ?? 0) <= 0 ||
-				(resets.soonestExpiresAt != null && resets.soonestExpiresAt <= now)
-			)
-				return [];
-			const expires = resets.soonestExpiresAt;
-			return [
-				{
-					name: account.name,
-					id: account.id,
-					refill: account.resetMs,
-					expiresFirst: expires != null && expires <= expected ? expires : null,
-				},
-			];
+		const held = later.flatMap(({ id, name, resetMs }) => {
+			const account = members.get(id);
+			if (!account || resetMs == null) return [];
+			const hint = compareResetTiming({ account, bulletin }, item, now);
+			return hint
+				? [
+						{
+							id,
+							name,
+							refill: resetMs,
+							expiresFirst: hint.expiring,
+							armed: hint.armed,
+						},
+					]
+				: [];
 		});
 		return {
 			item,
@@ -301,13 +282,15 @@ export function ResetAnnouncements({
 								)}
 								{held.length > 0 && (
 									<ul className="space-y-1">
-										{held.map(({ name, id, refill, expiresFirst }) => (
+										{held.map(({ name, id, refill, expiresFirst, armed }) => (
 											<li key={id}>
 												<strong className="font-medium">{name}</strong>
 												{` · Weekly refill in ${interval(refill - now)} (${interval(refill - expected)} later) · `}
 												{expiresFirst != null
-													? `Banked reset expires in ${interval(expiresFirst - now)}, by the announced time.`
-													: "Waiting could save a banked reset if quota returns."}
+													? `Banked reset expires in ${interval(expiresFirst - now)}, ${expiresFirst <= expected ? "by the announced time" : "just after the announced time"}.`
+													: armed
+														? "Automatic use is on. It may spend a reset before then."
+														: "Waiting could save a banked reset if quota returns."}
 											</li>
 										))}
 									</ul>
