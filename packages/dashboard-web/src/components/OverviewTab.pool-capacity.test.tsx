@@ -13,8 +13,13 @@ const analyticsKey = queryKeys.analytics(
 	"normal",
 );
 
-function render(state: TestState, accounts: unknown[] = []) {
+function render(
+	state: TestState,
+	accounts: unknown[] = [],
+	bulletin?: unknown,
+) {
 	return renderPage(<OverviewTab />, (client) => {
+		if (bulletin) client.setQueryData(queryKeys.resetAdvisories(), bulletin);
 		client.setQueryData(analyticsKey, {
 			timeSeries: [],
 			totals: { requests: 0 },
@@ -25,6 +30,87 @@ function render(state: TestState, accounts: unknown[] = []) {
 		seedState(client, queryKeys.accounts(), state, accounts);
 	});
 }
+
+describe("Codex announcements in Overview", () => {
+	const now = Date.now();
+	const time = (hours: number) =>
+		new Date(now + hours * 3_600_000).toISOString();
+	const notice = {
+		id: "example",
+		kind: "reset_announced",
+		product: "codex",
+		timing: "by",
+		expectedAt: time(1),
+		expiresAt: time(2),
+		announcedAt: time(-2),
+		sourceZone: "-08:00",
+		sourceUrl: "https://example.org/news/1",
+		plans: null,
+		windows: null,
+	};
+	const bulletin = {
+		status: "current",
+		issuedAt: time(-1),
+		validUntil: time(3),
+		advisories: [notice],
+	};
+	it("shows a qualified source and unknown eligibility even without a chart", () => {
+		const html = render("empty", [], bulletin);
+		expect(html.includes("Codex reset announced")).toBe(true);
+		expect(html).toContain("Expected by");
+		expect(html).toContain("UTC-08:00");
+		expect(html).toContain("Plans and windows unspecified");
+		expect(html).toContain('href="https://example.org/news/1"');
+		expect(html).toContain('rel="noopener noreferrer"');
+		expect(html).toContain("No pool capacity yet.");
+	});
+	it("keeps the scheduled refill and reset controls identical, with a separate local comparison", () => {
+		const rows = [
+			{
+				id: "a",
+				name: "a",
+				provider: "codex",
+				usageData: {
+					five_hour: { utilization: 40, resets_at: time(2) },
+					seven_day: { utilization: 100, resets_at: time(6) },
+				},
+			},
+		];
+		const html = render("cached", rows, bulletin);
+		expect(
+			html.includes("1 full weekly window is scheduled to reset later"),
+		).toBe(true);
+		expect(html.replace(/<aside[^>]*>.*?<\/aside>/s, "")).toBe(
+			render("cached", rows),
+		);
+	});
+	it("shows a stale warning and explicit scope without asserting an account has recovered", () => {
+		const html = render("empty", [], {
+			...bulletin,
+			status: "stale",
+			advisories: [
+				{ ...notice, plans: ["Pro"], windows: ["five_hour"], timing: "around" },
+			],
+		});
+		expect(html.includes("Last known announcement")).toBe(true);
+		expect(html).toContain("Expected around");
+		expect(html).toContain("Pro · 5-hour");
+		expect(html).not.toContain("weekly window is scheduled");
+	});
+	it("hides empty, disabled and expired results including cached entries in open tabs", () => {
+		for (const input of [
+			{ status: "disabled", advisories: [] },
+			{ ...bulletin, advisories: [] },
+			{ ...bulletin, validUntil: time(-1) },
+			{
+				...bulletin,
+				advisories: [{ ...notice, expectedAt: time(-2), expiresAt: time(-1) }],
+			},
+		]) {
+			expect(render("empty", [], input)).not.toContain("Codex reset announced");
+		}
+	});
+});
 
 describe("Overview Pool capacity when accounts fail", () => {
 	it("says Pool capacity could not load when accounts never loaded", () => {

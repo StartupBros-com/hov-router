@@ -13,6 +13,7 @@ import {
 	useAccounts,
 	useAnalytics,
 	useRedeemReset,
+	useResetAdvisories,
 	useRoutingObservations,
 } from "../hooks/queries";
 import { useApiError } from "../hooks/useApiError";
@@ -52,6 +53,7 @@ export const OverviewTab = React.memo(() => {
 		refetch: refetchAccounts,
 	} = useAccounts();
 	const { data: routingObservationsResponse } = useRoutingObservations();
+	const advisories = useResetAdvisories();
 
 	const [now, setNow] = useState(() => Date.now());
 	useEffect(() => {
@@ -334,6 +336,7 @@ export const OverviewTab = React.memo(() => {
 					</>
 				)}
 				<PoolCapacitySection
+					advisories={advisories.isError ? undefined : advisories.data}
 					groups={groups}
 					hidden={hidden}
 					loading={accounts === undefined && !accountsFailed}

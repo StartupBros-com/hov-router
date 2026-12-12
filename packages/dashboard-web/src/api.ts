@@ -34,6 +34,7 @@ import type {
 	RecentErrorGroup,
 	RequestPayload,
 	RequestResponse,
+	ResetAdvisoriesResponse,
 	RoutingAttemptSummaryResponse,
 	RoutingAttemptSummaryWindow,
 	UsageHistoryResponse,
@@ -407,6 +408,10 @@ class API extends HttpClient {
 			});
 			throw error;
 		}
+	}
+
+	async getResetAdvisories(): Promise<ResetAdvisoriesResponse> {
+		return this.get<ResetAdvisoriesResponse>("/api/reset-advisories");
 	}
 
 	async getBankedResets(): Promise<BankedResetsSummary> {

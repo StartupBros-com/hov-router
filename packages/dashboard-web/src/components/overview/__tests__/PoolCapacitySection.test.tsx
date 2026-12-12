@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import type { ResetAdvisoriesResponse, ResetAdvisory } from "@hov-router/types";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { RoutingObservation } from "../../../api";
 import type { PoolGroup } from "../../../lib/pool-forecast";
@@ -220,6 +221,56 @@ describe("runway card", () => {
 		expect(html).not.toContain("will run out");
 		expect(html).not.toContain("observed routing never mixes");
 		expect(html).not.toContain(">next</span>");
+	});
+	it("compares only relevant schedules and never changes available or stale reset buttons", () => {
+		const time = (minutes: number) =>
+			new Date(NOW + minutes * 60_000).toISOString();
+		const notice = {
+			id: "local",
+			kind: "reset_announced",
+			product: "codex",
+			timing: "at",
+			sourceUrl: "https://example.org/announcements/1",
+			sourceZone: "-08:00",
+			announcedAt: time(-30),
+			plans: null,
+			windows: null,
+			expectedAt: time(60),
+			expiresAt: time(150),
+		} as const;
+		const render = (advisories?: ResetAdvisoriesResponse) =>
+			renderToStaticMarkup(
+				<PoolCapacitySection
+					groups={[group]}
+					hidden={[]}
+					now={NOW}
+					onUseReset={() => {}}
+					advisories={advisories}
+				/>,
+			);
+		const plain = render();
+		expect(plain.match(/Use a banked reset on/g)).toHaveLength(2);
+		expect(plain.match(/disabled=""/g)).toHaveLength(1);
+		for (const [patch, comparison] of [
+			[{}, "1 full weekly window is scheduled"],
+			[{ expectedAt: time(30) }, "2 full weekly windows are scheduled"],
+			[{ windows: ["five_hour"] }, null],
+			[{ plans: ["Pro"] }, null],
+			[{ expectedAt: time(-1) }, null],
+		] as [Partial<ResetAdvisory>, string | null][]) {
+			const html = render({
+				status: "current",
+				issuedAt: time(-10),
+				validUntil: time(180),
+				advisories: [{ ...notice, ...patch }],
+			});
+			expect(html).toContain(
+				patch.expectedAt === time(-1) ? "Announced time passed" : "Expected at",
+			);
+			if (comparison) expect(html).toContain(comparison);
+			else expect(html).not.toContain("full weekly window");
+			expect(html.replace(/<aside[^>]*>.*?<\/aside>/s, "")).toBe(plain);
+		}
 	});
 	it("offers each held reset once per card, in the first red pool", () => {
 		const html = renderToStaticMarkup(

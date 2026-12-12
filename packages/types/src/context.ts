@@ -12,7 +12,11 @@ import type {
 	AlertsListResponse,
 	AlertTestWebhookResponse,
 } from "./alerts";
-import type { AffinityOwnerSnapshot, RequestMeta } from "./api";
+import type {
+	AffinityOwnerSnapshot,
+	RequestMeta,
+	ResetAdvisoriesResponse,
+} from "./api";
 import type { ApiKey } from "./api-key";
 import type { RouteHomeAction, RoutingAffinityLaneRecord } from "./request";
 import type {
@@ -111,6 +115,7 @@ export interface APIContext {
 	getFullDiskStatus?: () => FullDiskStatus;
 	/** Restart-scoped, aggregate-only process memory and lifecycle telemetry. */
 	getMemorySnapshot?: () => MemorySnapshot;
+	getResetAdvisories?: () => ResetAdvisoriesResponse;
 	getHandoff?: () => { protocol: "quiesce-v1"; pid: number } | undefined;
 	/** Aggregate-only process-local Bun request-body admission telemetry. */
 	getBodyAdmissionHealth?: () => {

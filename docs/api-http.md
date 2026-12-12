@@ -683,6 +683,13 @@ OpenAI grants ChatGPT accounts banked rate-limit resets that can be redeemed lat
 - `stale` is true when the counts are more than 10 minutes old, when the latest poll lacked them, or when list reads have failed for more than 12 hours. A stale account keeps its last values; it never reads as zero. A Codex account with no observation yet is stale with null values.
 - `tracked` is false for a custom-endpoint Codex account, which does not report resets. Its values are null and it is never stale.
 
+#### GET /api/reset-advisories
+
+Read-only, same access rules as `/api/accounts`, `Cache-Control: no-store`. Returns the cached [local Codex announcements](reset-advisories.md). No file path, account data, provider calls or refresh on request.
+
+- `{"status":"disabled","advisories":[]}` is the default. `unavailable` means no usable snapshot (including missing input or expired data).
+- `current` and `stale` include `issuedAt`, `validUntil` and the unexpired `advisories` from the last accepted file. `stale` means a refresh failed. An empty current set is a successful withdrawal. Clients must honor both `validUntil` and each `expiresAt`, even offline. Never treat `expectedAt` as an account refill.
+
 #### GET /api/banked-resets
 
 Fleet summary of banked Codex resets. Requires the same authentication as the other `/api` routes (`401` while an API key is active and the caller is unauthenticated).

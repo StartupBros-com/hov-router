@@ -25,6 +25,7 @@ export const queryKeys = {
 			"analytics",
 			{ timeRange, filters, viewMode, modelBreakdown },
 		] as const,
+	resetAdvisories: () => [...queryKeys.all, "reset-advisories"] as const,
 	alerts: () => [...queryKeys.all, "alerts"] as const,
 	alertsConfig: () => [...queryKeys.all, "alerts", "config"] as const,
 	requests: (limit?: number) =>

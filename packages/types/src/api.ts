@@ -13,6 +13,30 @@ import type {
 	RouteRepinReason,
 } from "./request";
 
+/** Published facts, never an account's quota or scheduled refill. All times are UTC. */
+export interface ResetAdvisory {
+	id: string;
+	kind: "reset_announced";
+	product: "codex";
+	sourceUrl: string;
+	announcedAt: string;
+	plans: string[] | null;
+	windows: ("five_hour" | "seven_day")[] | null;
+	timing: "by" | "at" | "around";
+	sourceZone: string;
+	expectedAt: string;
+	expiresAt: string;
+}
+
+export type ResetAdvisoriesResponse =
+	| { status: "disabled" | "unavailable"; advisories: [] }
+	| {
+			status: "current" | "stale";
+			issuedAt: string;
+			validUntil: string;
+			advisories: ResetAdvisory[];
+	  };
+
 /** Combo slot routing info indexed exactly like the returned account array. */
 export interface ComboSlotInfo {
 	/** The combo name (null when not using combo routing) */
