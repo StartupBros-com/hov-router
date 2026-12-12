@@ -964,6 +964,8 @@ export interface ConfigData {
 	 * into reviewed member cards. Set only by this key or
 	 * MEMBER_NOTICE_WEBHOOK_URL; never returned by getAllSettings or any API. */
 	member_notice_webhook_url?: string;
+	/** Absolute path to an operator-managed local announcement file. */
+	reset_advisories_file?: string;
 	/** The secret member notice requests are signed with; BroBot holds the
 	 * same value. Set only by this key or MEMBER_NOTICE_SIGNING_SECRET; never
 	 * returned by getAllSettings or any API. */
@@ -2332,6 +2334,13 @@ export class Config extends EventEmitter {
 		return "";
 	}
 
+	getResetAdvisoriesFile(): string {
+		const path =
+			process.env.HOV_ROUTER_RESET_ADVISORIES_FILE ??
+			this.data.reset_advisories_file;
+		return typeof path === "string" ? path : "";
+	}
+
 	/** The member notice address; "" = member notices off. No setter: the
 	 * operator sets it by environment or config file only. */
 	getMemberNoticeWebhookUrl(): string {
@@ -2440,6 +2449,7 @@ export class Config extends EventEmitter {
 			alert_cooldown_minutes: _retiredAlertCooldownMinutes,
 			alert_webhook_types: _retiredAlertWebhookTypes,
 			alert_rule_overrides: _rawAlertRuleOverrides,
+			reset_advisories_file: _resetAdvisoriesFile,
 			member_notice_webhook_url: _memberNoticeWebhookUrl,
 			member_notice_signing_secret: _memberNoticeSigningSecret,
 			...settings

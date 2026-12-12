@@ -173,6 +173,7 @@ import {
 	malformedRequestUrlResponse,
 } from "./managed-ingress";
 import { warnIfOpenBind } from "./open-bind-warning";
+import { LocalResetAdvisories } from "./reset-advisories";
 import {
 	describeRetentionSweepStop,
 	type RetentionSweepPacer,
@@ -1461,6 +1462,7 @@ let retireBackendHeartbeat: (() => Promise<void>) | undefined;
 let stopAlertJob: (() => Promise<void>) | undefined;
 let stopExternalCodexJob: (() => void) | undefined;
 let stopMemberNoticeJob: (() => Promise<void>) | undefined;
+let stopResetAdvisories: (() => Promise<void>) | undefined;
 
 export default async function startServer(options?: {
 	port?: number;
@@ -2011,8 +2013,19 @@ export default async function startServer(options?: {
 	});
 	stopDataCleanupJob = unregisterDataCleanup;
 
+	const advisoryFile = config.getResetAdvisoriesFile();
+	const advisories = advisoryFile
+		? new LocalResetAdvisories(advisoryFile, dirname(resolveConfigPath()))
+		: undefined;
+	if (advisories) {
+		void advisories.start();
+		stopResetAdvisories = () => advisories.stop();
+		registerDisposable({ dispose: stopResetAdvisories });
+	}
+
 	const apiRouter = new APIRouter(
 		{
+			getResetAdvisories: advisories ? () => advisories.snapshot() : undefined,
 			db,
 			config,
 			dbOps,
@@ -3597,6 +3610,8 @@ function stopPeriodicWork(): Promise<void> {
 		stopAlertJob = undefined;
 		stopExternalCodexJob?.();
 		stopExternalCodexJob = undefined;
+		pending.push(stopResetAdvisories?.() ?? Promise.resolve());
+		stopResetAdvisories = undefined;
 		// Waits for a notice send in flight to be recorded, so a notice the
 		// webhook accepted is not posted again after restart.
 		pending.push(stopMemberNoticeJob?.() ?? Promise.resolve());

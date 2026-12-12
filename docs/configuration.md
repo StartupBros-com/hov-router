@@ -975,6 +975,10 @@ Every webhook `POST` or `PATCH` carries `User-Agent: hov-router-alerts/1.0`, ret
 - **Generic webhooks:** receive structured JSON payloads `{ "type": "incident", "event": "opened" | "updated" | "resolved", "incident": { ... } }`.
 - **Test delivery:** `POST /api/alerts/test` (or **Send test alert** in `/alerts` → **Rules**) sends a synthetic test embed/payload and returns HTTP status and error details without opening a real incident.
 
+### Local reset announcements
+
+Set `HOV_ROUTER_RESET_ADVISORIES_FILE` or `reset_advisories_file` in `hov-router.json` to an absolute path on the server. The environment wins, including an empty value to disable the reader. Restart after changing the setting. Off by default; no publisher, account or external request is needed. See [file format, corrections and withdrawal](reset-advisories.md).
+
 ### Member notices
 
 Member notices are reset events for HoV members: new banked resets, a wave of banked resets about to expire, and weekly limits that appear to have reset early. The router detects them and sends each one, signed, to a receiver you run. House of Vibe's receiver stores the event, holds it for an operator's review, and then posts the member message with the vendor's help link. The router never posts to Discord itself. An event names only its kind, the provider (`codex` or `claude`), when it was detected, the wave's expiry and the lead time. It never names an account, an email, a count or an address.

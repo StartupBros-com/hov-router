@@ -42,6 +42,8 @@ docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t hov-router:local .
 
 Pass settings with `-e NAME=value` or `--env-file .env`. The container runs `--serve --port 8080`; append other flags after the image name, for example `hov-router:local --serve --port 8080 --help`. `hov-router` is on the container's `PATH`.
 
+For optional [local reset announcements](reset-advisories.md), add `-v /absolute/host/bulletins:/bulletins:ro` and `-e HOV_ROUTER_RESET_ADVISORIES_FILE=/bulletins/codex.json` before the image name. Mount the directory rather than a single file so replacements are visible. Keep `/data` writable and persistent for the last accepted revision.
+
 ## Stopping the container
 
 On `docker compose stop`, `docker stop` or an upgrade, the server stops taking new requests and finishes the responses already in flight. It waits up to 60 seconds for them, then takes up to 15 seconds more to flush the database before it exits. Docker kills a container 10 seconds after asking it to stop unless told otherwise, which would cut most long model responses off mid-stream. So the compose file sets `stop_grace_period: 90s`, and the `docker run` example passes `--stop-timeout 90`.

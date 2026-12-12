@@ -368,6 +368,15 @@ export class APIRouter {
 		);
 		this.handlers.set("GET:/api/accounts", () => accountsHandler());
 		this.handlers.set("GET:/api/banked-resets", () => bankedResetsHandler());
+		this.handlers.set("GET:/api/reset-advisories", () =>
+			Response.json(
+				this.context.getResetAdvisories?.() ?? {
+					status: "disabled",
+					advisories: [],
+				},
+				{ headers: { "Cache-Control": "no-store" } },
+			),
+		);
 		this.handlers.set("POST:/api/accounts", (req) => accountAddHandler(req));
 		this.handlers.set("POST:/api/accounts/zai", (req) =>
 			zaiAccountAddHandler(req),

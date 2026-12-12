@@ -556,6 +556,16 @@ export const useRestoreAccountToFamily = () => {
 	return useMutation(getRestoreAccountToFamilyMutationOptions(queryClient));
 };
 
+export const useResetAdvisories = () =>
+	useQuery({
+		queryKey: queryKeys.resetAdvisories(),
+		queryFn: () => api.getResetAdvisories(),
+		retry: false,
+		refetchInterval: (query) =>
+			query.state.data?.status === "disabled" ? false : 30_000,
+		refetchIntervalInBackground: false,
+	});
+
 export const useRoutingObservations = () => {
 	return useQuery({
 		queryKey: queryKeys.routingObservations(),
