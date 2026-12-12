@@ -1423,12 +1423,27 @@ describe("effective systemd policy validation", () => {
 			"export HOV_ROUTER_TEST_ENVIRONMENT='KEEP=1 GUARD_MAX_REQUEST_BODY_BYTES=33554432 GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES=268435456 HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES=268435456 HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE=500 GUARD_TOTAL_DEADLINE_MS=600000 GUARD_RETRY_ATTEMPT_HEADROOM_MS=30000 GUARD_MAX_RECOVERY_SLEEP_MS=120000 GUARD_MAX_RECOVERY_WAITS=12 GUARD_SHUTDOWN_GRACE_MS=600000 RUNNER_RSS_THRESHOLD_BYTES=4294967296 RUNNER_RSS_POLL_INTERVAL_MS=60000 RUNNER_RSS_MIN_UPTIME_MS=1800000 RUNNER_RSS_CONSECUTIVE_SAMPLES=5 RUNNER_RSS_RECYCLE_COOLDOWN_MS=3600000 RUNNER_RSS_MAX_RECYCLES=8 RUNNER_RSS_RECYCLE_WINDOW_MS=86400000'",
 			`source ${shellQuote(helperScriptForShell)}`,
 		];
+		const calls = join(dir, "environment-parses");
 		const good = bash(
-			[...base, "validate_effective_systemd_policy hov-router.service"].join(
-				"\n",
-			),
+			[
+				...base,
+				`node() { if [[ $1 == - && $2 == *KEEP=1* ]]; then printf x >> ${shellQuote(shellPath(calls))}; fi; command node "$@"; }`,
+				`export HOV_ROUTER_TEST_ENVIRONMENT='GUARD_MAX_RECOVERY_WAITS=0 '"$HOV_ROUTER_TEST_ENVIRONMENT"' "NOTE=not GUARD_MAX_RECOVERY_WAITS=1"'`,
+				"validate_effective_systemd_policy hov-router.service",
+			].join("\n"),
 		);
 		expect(good.exitCode).toBe(0);
+		expect(readFileSync(calls, "utf8")).toBe("x");
+		for (const failure of [
+			`export HOV_ROUTER_TEST_ENVIRONMENT="$HOV_ROUTER_TEST_ENVIRONMENT GUARD_ACCEPTED_CAP_MS="`,
+			`export HOV_ROUTER_TEST_ENVIRONMENT="$HOV_ROUTER_TEST_ENVIRONMENT"' "unterminated'`,
+			`node() { command node "$@"; return 9; }`,
+		]) {
+			const rejected = bash(
+				[...base, failure, "validate_effective_systemd_policy hov-router.service"].join("\n"),
+			);
+			expect(rejected.exitCode).not.toBe(0);
+		}
 		expect(capturedOutput(good.stdout, "stdout")).toContain(
 			"guard_max_recovery_sleep_ms=120000",
 		);
