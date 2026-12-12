@@ -1,8 +1,10 @@
 import { registerUIRefresh } from "@hov-router/core";
+import type { ResetAdvisoriesResponse } from "@hov-router/types";
 import { AlertCircle, ChevronDown, Search, X } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import type { Account } from "../../api";
 import { cn } from "../../lib/utils";
+import { ResetAnnouncements } from "../overview/ResetAnnouncements";
 import { touchTargetClass } from "../ui/button";
 import { AccountListItem } from "./AccountListItem";
 import {
@@ -15,6 +17,7 @@ import {
 import type { AccountFamilyRoutingState } from "./account-routing";
 
 interface AccountListProps {
+	advisories?: ResetAdvisoriesResponse;
 	settingsErrors?: Readonly<Record<string, string | null>>;
 	onClearSettingsError?: (accountId: string) => void;
 	accounts: Account[] | undefined;
@@ -43,7 +46,7 @@ interface AccountListProps {
 	onUseReset?: (account: Account) => void;
 }
 
-export function AccountList(props: AccountListProps) {
+export function AccountList({ advisories, ...props }: AccountListProps) {
 	const { accounts, routingByAccountId } = props;
 	const [now, setNow] = useState(Date.now);
 	const clockId = useId();
@@ -90,8 +93,15 @@ export function AccountList(props: AccountListProps) {
 		);
 	}
 
+	const codex =
+		advisories && advisories.status !== "disabled"
+			? view.accounts.filter((account) => account.provider === "codex")
+			: [];
 	return (
 		<div className="min-w-0 space-y-3">
+			{codex.length > 0 && (
+				<ResetAnnouncements bulletin={advisories} accounts={codex} now={now} />
+			)}
 			{view.counts.attention > 0 && (
 				<AccountAttentionSummary
 					count={view.counts.attention}

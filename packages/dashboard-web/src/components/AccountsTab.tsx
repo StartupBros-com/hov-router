@@ -18,6 +18,7 @@ import {
 	useRefreshUsage,
 	useRemoveAccount,
 	useRenameAccount,
+	useResetAdvisories,
 	useResumeAccount,
 	useUpdateAccountBillingType,
 	useUpdateAccountCustomEndpoint,
@@ -350,6 +351,7 @@ export function AccountsTab() {
 	} = useAccounts();
 	const { data: routingOverview } = useAccountRoutingOverview();
 	const { data: bankedResets } = useBankedResets();
+	const advisories = useResetAdvisories();
 	const routingByAccountId = buildRoutingByAccountId(
 		accounts?.map((account) => account.id) ?? [],
 		routingOverview,
@@ -944,6 +946,7 @@ export function AccountsTab() {
 
 					{(accounts || !error) && (
 						<AccountList
+							advisories={advisories.isError ? undefined : advisories.data}
 							settingsErrors={settingsErrors}
 							onClearSettingsError={clearSettingsError}
 							accounts={accounts}

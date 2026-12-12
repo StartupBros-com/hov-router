@@ -115,6 +115,51 @@ function render(
 }
 
 describe("Codex reset evidence", () => {
+	it("keeps only the next time and a short status visible, with earlier notices inside", () => {
+		const past = {
+			...notice,
+			id: "yesterday",
+			expectedAt: time(-1),
+			sourceUrl: "https://example.org/old",
+		};
+		const html = render({ ...bulletin, advisories: [past, notice] });
+		expect(html.match(/<details\b/g)).toHaveLength(1);
+		expect(html).not.toMatch(/<details[^>]* open/);
+		const summary = html.split("</summary>")[0];
+		expect(summary).toContain("Expected by");
+		expect(summary).toContain(notice.expectedAt);
+		expect(summary).toContain("in 2h");
+		expect(summary).toContain("+1 more");
+		expect(summary).not.toContain(past.expectedAt);
+		expect(summary).not.toContain("Signed bulletin");
+		expect(summary).not.toContain("href=");
+		expect(html).toContain(past.sourceUrl);
+		expect(html).toContain(past.expectedAt);
+	});
+
+	it("reports elapsed time without claiming a reset or repeating missing data for each account", () => {
+		const html = render(
+			{
+				...bulletin,
+				advisories: [{ ...notice, expectedAt: time(-1) }],
+				observations: ["a", "b"].map((id) =>
+					observation(id, "unknown", { observedAt: null }),
+				),
+			},
+			account("a", "North"),
+			account("b", "South"),
+		);
+		const summary = html.split("</summary>")[0];
+		expect(summary).toContain("1h ago");
+		expect(summary).toContain("Unconfirmed");
+		expect(summary).not.toContain("Expected by");
+		expect(summary).toContain("Was expected by");
+		expect(html.match(/<time\b/g)).toHaveLength(1);
+		expect(html.match(/Not enough local data/g)).toHaveLength(1);
+		expect(html).toContain("2 accounts");
+		expect(html).not.toContain("early reset");
+	});
+
 	it("shows local account evidence beside the announcement without treating redemption as an early reset", () => {
 		const html = render(
 			{
@@ -133,14 +178,18 @@ describe("Codex reset evidence", () => {
 			account("private-c", "West account"),
 		);
 		expect(html).toContain("Signed bulletin");
-		expect(html).toContain("Announcement link:");
+		expect(html).toContain("Source: example.org");
 		expect(html).toContain("Eligibility unconfirmed");
-		expect(html).toContain("Local observations");
-		expect(html).toContain(
-			"North account: Weekly reset observed before the scheduled refill",
+		expect(html).toContain("Weekly readings");
+		const summary = html.split("</summary>")[0];
+		expect(summary).toContain("1 early reset");
+		expect(summary).not.toContain("account");
+		const rows = html.split("</li>").map((row) => row.replace(/<[^>]+>/g, " "));
+		expect(rows[0]).toContain("North account  Early reset");
+		expect(rows[1]).toContain(
+			"South account  Possible banked-reset redemption",
 		);
-		expect(html).toContain("South account: Possible banked-reset redemption");
-		expect(html).toContain("West account: Not enough local data");
+		expect(rows[2]).toContain("West account  Not enough local data");
 		expect(html.toLowerCase()).toContain('datetime="2030-01-15t11:00:00.000z"');
 		expect(html.split("North account")).toHaveLength(2);
 		expect(html).not.toContain("private-");
@@ -202,14 +251,29 @@ describe("Codex reset evidence", () => {
 				soonestExpiresAt: now + hour,
 			},
 		});
+		expect(expiring.split("</summary>")[0]).toContain(
+			"Banked reset expires in 1h",
+		);
+		const simultaneous = render(scoped, {
+			...held,
+			bankedResets: {
+				...bankedResets,
+				soonestExpiresAt: Date.parse(notice.expectedAt),
+			},
+		});
+		expect(simultaneous.split("</summary>")[0]).toContain(
+			"Banked reset expires in 2h",
+		);
+		expect(simultaneous).not.toContain("Waiting could save");
 		expect(expiring).toContain(
-			"A held reset expires in 1h, by the announced time.",
+			"Banked reset expires in 1h, by the announced time.",
 		);
 		expect(expiring).not.toContain("Waiting could save");
 		const html = render(scoped, held);
-		expect(html).toContain("North account holds a banked reset");
-		expect(html).toContain("announced deadline in 2h");
-		expect(html).toContain("scheduled weekly refill in 7h 30m");
+		expect(html).toContain("North account");
+		expect(html.split("</summary>")[0]).toContain("Expected by");
+		expect(html.split("</summary>")[0]).toContain("in 2h");
+		expect(html).toContain("Weekly refill in 7h 30m");
 		expect(html).toContain("5h 30m later");
 		expect(html).toContain(
 			"Waiting could save a banked reset if quota returns",
@@ -225,7 +289,9 @@ describe("Codex reset evidence", () => {
 			held,
 		);
 		expect(stale).toContain("Last known announcement");
-		expect(stale).toContain("North account: No reset seen in local readings");
+		expect(stale.split("</summary>")[0]).toContain("Last known announcement");
+		expect(stale).toContain("North account");
+		expect(stale).toContain("No change seen");
 		expect(stale).not.toContain("Waiting could save");
 		expect(
 			render({ ...scoped, advisories: [{ ...notice, plans: ["Plus"] }] }, held),
