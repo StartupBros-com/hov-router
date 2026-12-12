@@ -1068,8 +1068,14 @@ systemd_environment_text_value() {
 	if [[ "$#" -ne 2 || ! "$2" =~ ^[A-Z_][A-Z0-9_]*$ ]]; then
 		return 2
 	fi
-	node - "$1" "$2" <<'NODE'
-const [input, key] = process.argv.slice(2);
+	_systemd_environment_lookup "$1" "$2"
+}
+
+# Keep the single-key interface for deploy callers. For a batch, emit only
+# requested assignments, NUL-delimited so quoted spaces and newlines survive.
+_systemd_environment_lookup() {
+	node - "$@" <<'NODE'
+const [input, ...keys] = process.argv.slice(2);
 const words = [];
 let word = "";
 let quote = null;
@@ -1104,13 +1110,19 @@ for (let i = 0; i < input.length; i += 1) {
 }
 if (quote !== null) process.exit(2);
 if (started) words.push(word);
-let value;
+const values = new Map();
 for (const item of words) {
 	const equals = item.indexOf("=");
-	if (item.slice(0, equals) === key) value = item.slice(equals + 1);
+	values.set(item.slice(0, equals), item.slice(equals + 1));
 }
-if (value === undefined) process.exit(1);
-process.stdout.write(value);
+if (keys.length === 1) {
+	if (!values.has(keys[0])) process.exit(1);
+	process.stdout.write(values.get(keys[0]));
+} else {
+	for (const key of keys) {
+		if (values.has(key)) process.stdout.write(`${key}=${values.get(key)}\0`);
+	}
+}
 NODE
 }
 
@@ -1138,6 +1150,20 @@ validate_effective_systemd_policy() {
 	start_limit_burst="$(systemctl show "$service" --property=StartLimitBurst --value)" || return 1
 
 	effective_environment="$(systemctl show "$service" --property=Environment --value)" || return 1
+	local -A policy=()
+	local field rss_entry local_name env_name
+	while IFS= read -r -d '' field; do
+		policy[${field%%=*}]="${field#*=}"
+	done < <(_systemd_environment_lookup "$effective_environment" \
+		RUNNER_RSS_THRESHOLD_BYTES RUNNER_RSS_POLL_INTERVAL_MS RUNNER_RSS_MIN_UPTIME_MS \
+		RUNNER_RSS_CONSECUTIVE_SAMPLES RUNNER_RSS_RECYCLE_COOLDOWN_MS RUNNER_RSS_MAX_RECYCLES RUNNER_RSS_RECYCLE_WINDOW_MS \
+		HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE \
+		GUARD_MAX_REQUEST_BODY_BYTES GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES GUARD_TOTAL_DEADLINE_MS \
+		GUARD_RETRY_ATTEMPT_HEADROOM_MS GUARD_MAX_RECOVERY_SLEEP_MS GUARD_MAX_RECOVERY_WAITS \
+		GUARD_SHUTDOWN_GRACE_MS RUNNER_FAILURE_STOP_BUDGET_MS HOV_ROUTER_SERVER_DRAIN_MS \
+		GUARD_SHUTDOWN_CUSHION_MS GUARD_ACCEPTED_CAP_MS)
+	# Reject partial output if the parser failed, even after the last required key.
+	wait "$!" || { echo "could not parse effective systemd environment" >&2; return 1; }
 	for rss_entry in \
 		"rss_threshold:RUNNER_RSS_THRESHOLD_BYTES" \
 		"rss_poll:RUNNER_RSS_POLL_INTERVAL_MS" \
@@ -1147,8 +1173,8 @@ validate_effective_systemd_policy() {
 		"rss_max_recycles:RUNNER_RSS_MAX_RECYCLES" \
 		"rss_window:RUNNER_RSS_RECYCLE_WINDOW_MS"; do
 		local_name="${rss_entry%%:*}"; env_name="${rss_entry#*:}"
-		if value="$(systemd_environment_text_value "$effective_environment" "$env_name")"; then
-			printf -v "$local_name" '%s' "$value"; ((rss_present += 1))
+		if [[ ${policy[$env_name]+set} ]]; then
+			printf -v "$local_name" '%s' "${policy[$env_name]}"; ((rss_present += 1))
 		fi
 	done
 	if ((rss_present != 7)); then
@@ -1157,16 +1183,8 @@ validate_effective_systemd_policy() {
 	else
 		validate_production_rss_policy_values "$rss_threshold" "$rss_poll" "$rss_min_uptime" "$rss_samples" "$rss_cooldown" "$rss_max_recycles" "$rss_window" "effective " || return 1
 	fi
-	if ! effective_body_admission_budget_bytes="$(
-		systemd_environment_text_value "$effective_environment" HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES
-	)"; then
-		effective_body_admission_budget_bytes=""
-	fi
-	if ! effective_body_admission_queue_limit="$(
-		systemd_environment_text_value "$effective_environment" HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE
-	)"; then
-		effective_body_admission_queue_limit=""
-	fi
+	effective_body_admission_budget_bytes="${policy[HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES]-}"
+	effective_body_admission_queue_limit="${policy[HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE]-}"
 	if [[ -z "$effective_body_admission_budget_bytes" || -z "$effective_body_admission_queue_limit" ]]; then
 		echo "effective systemd environment is missing a HOV_ROUTER body-admission setting" >&2
 		return 1
@@ -1176,16 +1194,8 @@ validate_effective_systemd_policy() {
 			"$effective_body_admission_queue_limit" \
 			"effective " || return 1
 	fi
-	if ! effective_max_request_body_bytes="$(
-		systemd_environment_text_value "$effective_environment" GUARD_MAX_REQUEST_BODY_BYTES
-	)"; then
-		effective_max_request_body_bytes=""
-	fi
-	if ! effective_max_buffered_request_body_bytes="$(
-		systemd_environment_text_value "$effective_environment" GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES
-	)"; then
-		effective_max_buffered_request_body_bytes=""
-	fi
+	effective_max_request_body_bytes="${policy[GUARD_MAX_REQUEST_BODY_BYTES]-}"
+	effective_max_buffered_request_body_bytes="${policy[GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES]-}"
 	if [[ -z "$effective_max_request_body_bytes" ]]; then
 		echo "effective systemd environment is missing GUARD_MAX_REQUEST_BODY_BYTES" >&2
 		return 1
@@ -1198,42 +1208,19 @@ validate_effective_systemd_policy() {
 			"$effective_max_buffered_request_body_bytes" \
 			"effective " || return 1
 	fi
-	effective_deadline_ms="$(
-		systemd_environment_text_value "$effective_environment" GUARD_TOTAL_DEADLINE_MS
-	)" || {
-		echo "effective systemd environment is missing GUARD_TOTAL_DEADLINE_MS" >&2
-		return 1
-	}
-	if ! effective_retry_attempt_headroom_ms="$(
-		systemd_environment_text_value "$effective_environment" GUARD_RETRY_ATTEMPT_HEADROOM_MS
-	)"; then
-		echo "effective systemd environment is missing GUARD_RETRY_ATTEMPT_HEADROOM_MS" >&2
-		return 1
-	fi
-	if ! effective_max_recovery_sleep_ms="$(
-		systemd_environment_text_value "$effective_environment" GUARD_MAX_RECOVERY_SLEEP_MS
-	)"; then
-		echo "effective systemd environment is missing GUARD_MAX_RECOVERY_SLEEP_MS" >&2
-		return 1
-	fi
-	if ! effective_max_recovery_waits="$(
-		systemd_environment_text_value "$effective_environment" GUARD_MAX_RECOVERY_WAITS
-	)"; then
-		echo "effective systemd environment is missing GUARD_MAX_RECOVERY_WAITS" >&2
-		return 1
-	fi
-	effective_shutdown_grace_ms="$(
-		systemd_environment_text_value "$effective_environment" GUARD_SHUTDOWN_GRACE_MS
-	)" || {
-		echo "effective systemd environment is missing GUARD_SHUTDOWN_GRACE_MS" >&2
-		return 1
-	}
-	if ! effective_failure_stop_budget_ms="$(
-		systemd_environment_text_value "$effective_environment" RUNNER_FAILURE_STOP_BUDGET_MS
-	)"; then
-		echo "effective systemd environment is missing RUNNER_FAILURE_STOP_BUDGET_MS" >&2
-		return 1
-	fi
+	for env_name in GUARD_TOTAL_DEADLINE_MS GUARD_RETRY_ATTEMPT_HEADROOM_MS \
+		GUARD_MAX_RECOVERY_SLEEP_MS GUARD_MAX_RECOVERY_WAITS GUARD_SHUTDOWN_GRACE_MS RUNNER_FAILURE_STOP_BUDGET_MS; do
+		if [[ ! ${policy[$env_name]+set} ]]; then
+			echo "effective systemd environment is missing $env_name" >&2
+			return 1
+		fi
+	done
+	effective_deadline_ms="${policy[GUARD_TOTAL_DEADLINE_MS]}"
+	effective_retry_attempt_headroom_ms="${policy[GUARD_RETRY_ATTEMPT_HEADROOM_MS]}"
+	effective_max_recovery_sleep_ms="${policy[GUARD_MAX_RECOVERY_SLEEP_MS]}"
+	effective_max_recovery_waits="${policy[GUARD_MAX_RECOVERY_WAITS]}"
+	effective_shutdown_grace_ms="${policy[GUARD_SHUTDOWN_GRACE_MS]}"
+	effective_failure_stop_budget_ms="${policy[RUNNER_FAILURE_STOP_BUDGET_MS]}"
 	if [[ ! "$effective_failure_stop_budget_ms" =~ ^[1-9][0-9]{0,5}$ ]] \
 		|| ((effective_failure_stop_budget_ms > 120000)); then
 		echo "unsafe effective RUNNER_FAILURE_STOP_BUDGET_MS=${effective_failure_stop_budget_ms}; expected 1..120000ms" >&2
@@ -1287,9 +1274,9 @@ validate_effective_systemd_policy() {
 		return 1
 	}
 	local app_drain_ms cushion_ms stop_reserve_ms accepted_cap_ms
- app_drain_ms="$(systemd_environment_text_value "$effective_environment" HOV_ROUTER_SERVER_DRAIN_MS 2>/dev/null || printf 60000)"
- cushion_ms="$(systemd_environment_text_value "$effective_environment" GUARD_SHUTDOWN_CUSHION_MS 2>/dev/null || printf 5000)"
- accepted_cap_ms="$(systemd_environment_text_value "$effective_environment" GUARD_ACCEPTED_CAP_MS 2>/dev/null || printf 1470000)"
+	app_drain_ms="${policy[HOV_ROUTER_SERVER_DRAIN_MS]-60000}"
+	cushion_ms="${policy[GUARD_SHUTDOWN_CUSHION_MS]-5000}"
+	accepted_cap_ms="${policy[GUARD_ACCEPTED_CAP_MS]-1470000}"
  if [[ ! "$app_drain_ms" =~ ^(0|[1-9][0-9]{0,9})$ || ! "$cushion_ms" =~ ^(0|[1-9][0-9]{0,4})$ || ! "$accepted_cap_ms" =~ ^[1-9][0-9]{0,6}$ ]] || ((app_drain_ms > 2147403647 || cushion_ms > 60000 || accepted_cap_ms > 1470000)); then echo "invalid effective retirement or accepted timing policy" >&2; return 1; fi
  stop_reserve_ms=$((app_drain_ms + 20000 + cushion_ms + 5000))
  ((stop_reserve_ms < 120000)) && stop_reserve_ms=120000
