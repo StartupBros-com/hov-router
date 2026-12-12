@@ -193,12 +193,14 @@ describe("distillClaudeCodeForkRequest", () => {
 		});
 	});
 
-	it("applies recency + goal-anchored budget when history exceeds threshold while keeping alternating roles and verbatim final prompt", () => {
+	it("applies recency + goal-anchored budget when history exceeds threshold while keeping alternating roles, omitted human directives, and verbatim final prompt", () => {
 		expect(FORK_RECAP_MAX_CHARS).toBe(60_000);
-		expect(FORK_COMPACT_MAX_CHARS).toBe(240_000);
+		expect(FORK_COMPACT_MAX_CHARS).toBe(520_000);
 
 		const preCompactInstructions =
 			"Preserve these verbatim:\n- UNIQUE_PRECOMPACT_INSTRUCTION_999";
+		const midConstraint =
+			"CONSTRAINT_MID_TURN: never modify packages/billing/ and always run pnpm typecheck.";
 		const messages: Array<{ role: string; content: unknown }> = [
 			{
 				role: "user",
@@ -208,7 +210,7 @@ describe("distillClaudeCodeForkRequest", () => {
 			{ role: "assistant", content: `EARLY_FILLER_0 ${"a".repeat(25_000)}` },
 			{ role: "user", content: `MIDDLE_FILLER_1 ${"b".repeat(25_000)}` },
 			{ role: "assistant", content: `MIDDLE_FILLER_2 ${"c".repeat(25_000)}` },
-			{ role: "user", content: `MIDDLE_FILLER_3 ${"d".repeat(25_000)}` },
+			{ role: "user", content: midConstraint },
 			{ role: "assistant", content: `MIDDLE_FILLER_4 ${"e".repeat(25_000)}` },
 			{ role: "user", content: "RECENT_USER_TURN: verify retry backoff test" },
 			{
@@ -236,6 +238,7 @@ describe("distillClaudeCodeForkRequest", () => {
 			maxChars: 12_000,
 		});
 		expect(stats.omittedMessages).toBeGreaterThan(0);
+		expect(stats.preservedOmittedUserDirectives).toBe(1);
 
 		const distilled = body.messages as Array<{
 			role: string;
@@ -245,10 +248,12 @@ describe("distillClaudeCodeForkRequest", () => {
 		expect(serialized.length).toBeLessThanOrEqual(12_000);
 		// Opening goal anchored
 		expect(serialized).toContain("OPENING_GOAL_ANCHOR");
+		// Concise mid-session user directive survived omission!
+		expect(serialized).toContain("CONSTRAINT_MID_TURN");
 		// Recent turns preserved
 		expect(serialized).toContain("RECENT_USER_TURN");
 		expect(serialized).toContain("RECENT_ASSISTANT_TURN");
-		// Middle filler dropped
+		// Huge middle filler dropped
 		expect(serialized).not.toContain("MIDDLE_FILLER_1");
 		expect(serialized).not.toContain("MIDDLE_FILLER_2");
 		// PreCompact instructions preserved verbatim in the final user turn
@@ -262,5 +267,89 @@ describe("distillClaudeCodeForkRequest", () => {
 		for (let i = 1; i < distilled.length; i++) {
 			expect(distilled[i].role).not.toBe(distilled[i - 1].role);
 		}
+	});
+
+	it("uses recency-aware tiered tool limits and preserves structured file:line ranges on fork_compact", () => {
+		const messages: Array<{ role: string; content: unknown }> = [];
+		// Older turn (well before the 16-message recent working set)
+		messages.push(
+			{ role: "user", content: "Inspect legacy module" },
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "tu_old",
+						name: "Read",
+						input: { file_path: "src/old.ts", offset: 10, limit: 50 },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "tu_old",
+						content: `OLD_HEAD ${"x".repeat(1_200)} OLD_TAIL`,
+					},
+				],
+			},
+		);
+		// Push enough filler turns so tu_old falls outside the 16-message recent window
+		for (let i = 0; i < 10; i++) {
+			messages.push(
+				{ role: "assistant", content: `Step ${i}` },
+				{ role: "user", content: `Ack ${i}` },
+			);
+		}
+		// Recent turn inside active working set
+		const recentBody = `RECENT_HEAD ${"y".repeat(1_600)} RECENT_TAIL`;
+		messages.push(
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "tool_use",
+						id: "tu_recent",
+						name: "Grep",
+						input: { path: "packages/proxy/src", pattern: "compactModel" },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "tu_recent",
+						content: recentBody,
+					},
+				],
+			},
+			{
+				role: "user",
+				content:
+					"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation.",
+			},
+		);
+
+		const body: Record<string, unknown> = {
+			system: BILLING_SYSTEM,
+			tools: TOOLS,
+			messages,
+		};
+		distillClaudeCodeForkRequest(body, "fork_compact");
+		const serialized = JSON.stringify(body.messages);
+		// Older tool output truncated past 800 chars, while structured Read range is kept
+		expect(serialized).toContain("Read(src/old.ts:10-59)");
+		expect(serialized).toContain("OLD_HEAD");
+		expect(serialized).not.toContain("OLD_TAIL");
+		// Recent tool output (1,624 chars < 2,400 recent limit) kept intact with Grep path + pattern
+		expect(serialized).toContain(
+			'Grep(packages/proxy/src pattern=\\"compactModel\\")',
+		);
+		expect(serialized).toContain("RECENT_HEAD");
+		expect(serialized).toContain("RECENT_TAIL");
 	});
 });

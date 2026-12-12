@@ -240,7 +240,7 @@ describe("claude-code-wire", () => {
 					messages: [{ role: "user", content: COMPACT_CRITICAL_TEXT }],
 				},
 				expectedKind: "fork_compact" as const,
-				expectedSide: "helper" as const,
+				expectedSide: "compact" as const,
 				adapterAdmits: true,
 			},
 			{

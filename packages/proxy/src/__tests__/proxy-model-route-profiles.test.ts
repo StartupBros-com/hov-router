@@ -5059,9 +5059,10 @@ describe("adapter route side requests (#1178)", () => {
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
 	});
 
-	it("routes session title, fork_recap, and fork_compact to helperModel with safe fork distillation", async () => {
+	it("routes session title and fork_recap to helperModel, and fork_compact to agentModel by default or compactModel when configured, with safe fork distillation", async () => {
 		const HELPER_MODEL = "claude-haiku-5-5";
 		const AGENT_MODEL = "claude-sonnet-5-5";
+		const COMPACT_MODEL = "claude-opus-5-5";
 		const { harness, registry, requests } = setup(
 			makeRegistry({
 				exclusiveAccount: true,
@@ -5170,7 +5171,7 @@ describe("adapter route side requests (#1178)", () => {
 			),
 		).toBe(200);
 
-		// 3. Main-thread fork_compact -> helperModel, distilled with PreCompact preserved verbatim
+		// 3. Main-thread fork_compact -> agentModel by default (when compactModel omitted), distilled with PreCompact preserved verbatim
 		const preCompactNote =
 			"Preserve these in the summary, verbatim: PR #1216 branch agy-taxonomy";
 		expect(
@@ -5226,7 +5227,7 @@ describe("adapter route side requests (#1178)", () => {
 		expect(recapMessagesStr).toContain("Read(src/auth.ts)");
 
 		const compactBody = await fetchedJson(requests[3]);
-		expect(compactBody.model).toBe(HELPER_MODEL);
+		expect(compactBody.model).toBe(AGENT_MODEL);
 		expect(compactBody.system).toEqual(billingSystem);
 		expect(compactBody.tools).toBeUndefined();
 		expect(compactBody.tool_choice).toBeUndefined();
@@ -5235,6 +5236,47 @@ describe("adapter route side requests (#1178)", () => {
 		expect(compactBody.context_management).toBeUndefined();
 		expect(JSON.stringify(compactBody.messages)).toContain(preCompactNote);
 		expect(bound(registry, "s-forks")).toBe("pro-primary-sol");
+
+		// 4. Dedicated compactModel overrides agentModel specifically for fork_compact
+		const explicit = setup(
+			makeRegistry({
+				exclusiveAccount: true,
+				sideRequests: {
+					helperModel: HELPER_MODEL,
+					agentModel: AGENT_MODEL,
+					compactModel: COMPACT_MODEL,
+				},
+			}),
+		);
+		expect(
+			await send(
+				explicit.harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL],
+					messages: [
+						{ role: "user", content: "Build parity" },
+						{ role: "assistant", content: "Working on it." },
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation.",
+								},
+								{ type: "text", text: preCompactNote },
+							],
+						},
+					],
+				}),
+			),
+		).toBe(200);
+		const explicitCompactBody = await fetchedJson(explicit.requests[0]);
+		expect(explicitCompactBody.model).toBe(COMPACT_MODEL);
+		expect(explicitCompactBody.tools).toBeUndefined();
+		expect(JSON.stringify(explicitCompactBody.messages)).toContain(
+			preCompactNote,
+		);
 	});
 
 	it("routes tool-less helpers to helperModel and subagents or structured-output tool runs to agentModel", async () => {

@@ -1489,7 +1489,9 @@ async function handleProxyCoreImpl(
 		sideRequestKind !== null ? sideRequestClassForKind(sideRequestKind) : null;
 	const sideRequestModel =
 		sideRequestProfile?.sideRequests !== undefined &&
-		(sideRequestClass === "helper" || sideRequestClass === "agent")
+		(sideRequestClass === "helper" ||
+			sideRequestClass === "compact" ||
+			sideRequestClass === "agent")
 			? resolveSideRequestModel(
 					sideRequestProfile.sideRequests,
 					sideRequestClass,

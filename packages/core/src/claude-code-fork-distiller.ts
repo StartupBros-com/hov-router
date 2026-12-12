@@ -1,27 +1,58 @@
 /**
  * Safe request distiller for Claude Code main-thread stateless forks
- * (`fork_recap` and `fork_compact`) when Router's `sideRequests.helperModel`
- * reroutes them away from an adapter-backed route (#1216).
+ * (`fork_recap` and `fork_compact`) when Router's `sideRequests` policy
+ * reroutes them away from an adapter-backed route (#1216, #1223).
  *
  * Keeps `system` billing header + Claude Code identity intact, strips `tools`
  * and `tool_choice`, flattens historical tool blocks into concise plain-text
  * receipts so Anthropic/Codex/OpenAI upstreams never 400 on tool blocks
  * without `tools`, strips `clear_thinking_*` edits, `thinking`, and
- * `output_config.effort` on both `fork_recap` and `fork_compact` (keeping
- * helper summaries fast and safe across Haiku/Codex upstreams), applies a
- * recency + goal-anchored character budget, and preserves `PreCompact` hook
- * instructions verbatim.
+ * `output_config.effort` on both `fork_recap` and `fork_compact` (preventing
+ * cross-provider 400s and thinking-budget starvation of compaction outputs),
+ * applies recency-aware tiered tool limits for `fork_compact`, preserves
+ * omitted mid-session human directives when budgeting long histories, and
+ * preserves `PreCompact` hook instructions verbatim.
  */
+
+import { stripSystemReminders } from "./claude-code-wire";
 
 export type DistillableForkKind = "fork_recap" | "fork_compact";
 
 export const FORK_RECAP_MAX_CHARS = 60_000;
-export const FORK_COMPACT_MAX_CHARS = 240_000;
+export const FORK_COMPACT_MAX_CHARS = 520_000;
+export const FORK_COMPACT_RECENT_MESSAGES = 16;
 
-const TOOL_INPUT_MAX_CHARS = 180;
-const TOOL_OUTPUT_MAX_CHARS = 400;
-const TOOL_ERROR_MAX_CHARS = 800;
+interface ToolDistillLimits {
+	readonly inputMax: number;
+	readonly outputMax: number;
+	readonly errorMax: number;
+}
+
+const RECAP_TOOL_LIMITS: ToolDistillLimits = {
+	inputMax: 180,
+	outputMax: 400,
+	errorMax: 800,
+};
+
+const COMPACT_OLDER_TOOL_LIMITS: ToolDistillLimits = {
+	inputMax: 300,
+	outputMax: 800,
+	errorMax: 1_600,
+};
+
+const COMPACT_RECENT_TOOL_LIMITS: ToolDistillLimits = {
+	inputMax: 600,
+	outputMax: 2_400,
+	errorMax: 3_200,
+};
+
 const GOAL_ANCHOR_MAX_CHARS = 4_000;
+const OMITTED_DIRECTIVES_MAX_CHARS = 16_000;
+const OMITTED_DIRECTIVE_SOURCE_MAX_CHARS = 4_000;
+const OMITTED_DIRECTIVE_ITEM_MAX_CHARS = 400;
+
+const WRAPPER_PREFIX_RE =
+	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input|task-notification)>/;
 
 type JsonObject = Record<string, unknown>;
 
@@ -30,8 +61,14 @@ interface DistilledMessage {
 	content: unknown;
 }
 
+interface AnnotatedDistilledMessage {
+	message: DistilledMessage;
+	/** Non-empty genuine human user text (excluding flattened tool results and system wrappers). */
+	humanText: string;
+}
+
 export interface ForkDistillOptions {
-	/** Override character budget (defaults to 60K for fork_recap, 240K for fork_compact). */
+	/** Override character budget (defaults to 60K for fork_recap, 520K for fork_compact). */
 	maxChars?: number;
 }
 
@@ -40,6 +77,7 @@ export interface ForkDistillResult {
 	flattenedToolBlocks: number;
 	strippedThinkingBlocks: number;
 	omittedMessages: number;
+	preservedOmittedUserDirectives: number;
 	finalChars: number;
 }
 
@@ -54,12 +92,41 @@ function truncateText(text: string, max: number): string {
 	return `${text.slice(0, keep)}${suffix}`;
 }
 
-function summarizeToolInput(input: unknown): string {
+function positiveIntField(
+	obj: JsonObject,
+	keys: readonly string[],
+): number | null {
+	for (const key of keys) {
+		const v = obj[key];
+		if (typeof v === "number" && Number.isInteger(v) && v >= 0) return v;
+	}
+	return null;
+}
+
+function summarizeToolInput(input: unknown, maxChars: number): string {
 	if (!isPlainObject(input)) return "";
+	for (const pathKey of ["file_path", "path", "Path"] as const) {
+		const rawPath = input[pathKey];
+		if (typeof rawPath === "string" && rawPath.trim()) {
+			let detail = rawPath.replace(/\s+/g, " ").trim();
+			const startLine = positiveIntField(input, ["StartLine", "offset"]);
+			const endLine = positiveIntField(input, ["EndLine"]);
+			const limit = positiveIntField(input, ["limit"]);
+			if (startLine !== null && endLine !== null && endLine >= startLine) {
+				detail = `${detail}:${startLine}-${endLine}`;
+			} else if (startLine !== null && limit !== null && limit > 0) {
+				detail = `${detail}:${startLine}-${startLine + limit - 1}`;
+			} else if (startLine !== null) {
+				detail = `${detail}:${startLine}`;
+			}
+			const pattern = input.pattern ?? input.query;
+			if (typeof pattern === "string" && pattern.trim()) {
+				detail = `${detail} pattern=${JSON.stringify(pattern.replace(/\s+/g, " ").trim())}`;
+			}
+			return truncateText(detail, maxChars);
+		}
+	}
 	for (const key of [
-		"file_path",
-		"path",
-		"Path",
 		"command",
 		"CommandLine",
 		"pattern",
@@ -69,20 +136,24 @@ function summarizeToolInput(input: unknown): string {
 	]) {
 		const v = input[key];
 		if (typeof v === "string" && v.trim()) {
-			return truncateText(v.replace(/\s+/g, " ").trim(), TOOL_INPUT_MAX_CHARS);
+			return truncateText(v.replace(/\s+/g, " ").trim(), maxChars);
 		}
 	}
 	try {
 		const raw = JSON.stringify(input);
 		if (!raw || raw === "{}") return "";
-		return truncateText(raw, TOOL_INPUT_MAX_CHARS);
+		return truncateText(raw, maxChars);
 	} catch {
 		return "";
 	}
 }
 
-function extractToolResultSummary(content: unknown, isError: boolean): string {
-	const limit = isError ? TOOL_ERROR_MAX_CHARS : TOOL_OUTPUT_MAX_CHARS;
+function extractToolResultSummary(
+	content: unknown,
+	isError: boolean,
+	limits: ToolDistillLimits,
+): string {
+	const limit = isError ? limits.errorMax : limits.outputMax;
 	if (typeof content === "string") {
 		const trimmed = content.trim();
 		return trimmed ? truncateText(trimmed, limit) : "(empty output)";
@@ -129,6 +200,15 @@ const TOOL_RESULT_TYPES = new Set([
 	"mcp_tool_result",
 ]);
 
+function cleanHumanTextCandidate(raw: string): string {
+	const stripped = stripSystemReminders(raw).trim();
+	if (!stripped || WRAPPER_PREFIX_RE.test(stripped)) return "";
+	if (stripped.startsWith("This session is being continued from a previous")) {
+		return "";
+	}
+	return stripped;
+}
+
 function flattenMessageBlocks(
 	msg: JsonObject,
 	toolNames: Map<string, string>,
@@ -136,20 +216,23 @@ function flattenMessageBlocks(
 		isFinalPrompt: boolean;
 		stripAllThinking: boolean;
 		omitImages: boolean;
+		toolLimits: ToolDistillLimits;
 	},
 	counters: { flattenedToolBlocks: number; strippedThinkingBlocks: number },
-): DistilledMessage {
+): AnnotatedDistilledMessage {
 	const role = typeof msg.role === "string" ? msg.role : "user";
 	const content = msg.content;
 	if (typeof content === "string") {
-		return { role, content };
+		const humanText = role === "user" ? cleanHumanTextCandidate(content) : "";
+		return { message: { role, content }, humanText };
 	}
 	if (!Array.isArray(content)) {
-		return { role, content: "" };
+		return { message: { role, content: "" }, humanText: "" };
 	}
 
 	let touched = false;
 	const nextBlocks: unknown[] = [];
+	const humanParts: string[] = [];
 
 	for (const block of content) {
 		if (!isPlainObject(block)) {
@@ -163,7 +246,7 @@ function flattenMessageBlocks(
 			counters.flattenedToolBlocks += 1;
 			const name = typeof block.name === "string" ? block.name : btype;
 			if (typeof block.id === "string") toolNames.set(block.id, name);
-			const target = summarizeToolInput(block.input);
+			const target = summarizeToolInput(block.input, opts.toolLimits.inputMax);
 			nextBlocks.push({
 				type: "text",
 				text: target ? `[Tool: ${name}(${target})]` : `[Tool: ${name}()]`,
@@ -179,7 +262,11 @@ function flattenMessageBlocks(
 			const name = toolNames.get(toolId) ?? btype;
 			const isError = Boolean(block.is_error);
 			const errTag = isError ? " error" : "";
-			const summary = extractToolResultSummary(block.content, isError);
+			const summary = extractToolResultSummary(
+				block.content,
+				isError,
+				opts.toolLimits,
+			);
 			nextBlocks.push({
 				type: "text",
 				text: `[Tool result (${name}${errTag}): ${summary}]`,
@@ -209,19 +296,28 @@ function flattenMessageBlocks(
 			continue;
 		}
 
+		if (role === "user" && btype === "text" && typeof block.text === "string") {
+			const candidate = cleanHumanTextCandidate(block.text);
+			if (candidate) humanParts.push(candidate);
+		}
+
 		nextBlocks.push(block);
 	}
 
+	const humanText = humanParts.join("\n").trim();
 	if (!touched) {
-		return { role, content };
+		return { message: { role, content }, humanText };
 	}
 	if (nextBlocks.length === 0) {
 		return {
-			role,
-			content: [{ type: "text", text: "(omitted)" }],
+			message: {
+				role,
+				content: [{ type: "text", text: "(omitted)" }],
+			},
+			humanText,
 		};
 	}
-	return { role, content: nextBlocks };
+	return { message: { role, content: nextBlocks }, humanText };
 }
 
 function messageTextView(msg: DistilledMessage): string {
@@ -313,41 +409,119 @@ function normalizeAlternation(
 	return [...merged, finalPrompt];
 }
 
-function budgetMessages(
-	messages: DistilledMessage[],
-	maxChars: number,
-): { messages: DistilledMessage[]; omittedMessages: number } {
-	if (messages.length === 0) return { messages, omittedMessages: 0 };
-	if (JSON.stringify(messages).length <= maxChars) {
-		return { messages, omittedMessages: 0 };
+/**
+ * Extract concise human user messages from omitted middle turns so mid-session
+ * instructions, approvals, and constraints are never silently dropped when a
+ * long session exceeds the character budget. Huge pasted dumps (>4K chars) are
+ * skipped so they never displace recent working context.
+ */
+function buildOmittedUserDirectivesDigest(
+	omittedEntries: readonly AnnotatedDistilledMessage[],
+	budgetChars: number,
+): { text: string; count: number } {
+	if (budgetChars < 256 || omittedEntries.length === 0) {
+		return { text: "", count: 0 };
 	}
-	if (messages.length === 1) {
+	const candidates: string[] = [];
+	for (const entry of omittedEntries) {
+		if (entry.message.role !== "user") continue;
+		const text = entry.humanText;
+		if (!text || text.length > OMITTED_DIRECTIVE_SOURCE_MAX_CHARS) continue;
+		const normalized = truncateText(
+			text.replace(/\s+/g, " ").trim(),
+			OMITTED_DIRECTIVE_ITEM_MAX_CHARS,
+		);
+		if (
+			normalized &&
+			(candidates.length === 0 ||
+				candidates[candidates.length - 1] !== normalized)
+		) {
+			candidates.push(normalized);
+		}
+	}
+	if (candidates.length === 0) return { text: "", count: 0 };
+
+	const header =
+		"[Verbatim human user directives from omitted middle turns (preserved out of budget):]";
+	const kept: string[] = [];
+	let used = header.length + 1;
+	// Prefer newest directives first if over digest budget, then restore chronological order.
+	for (let i = candidates.length - 1; i >= 0; i--) {
+		const line = `- ${candidates[i]}`;
+		if (used + line.length + 1 > budgetChars && kept.length > 0) break;
+		if (used + line.length + 1 > budgetChars) continue;
+		kept.push(line);
+		used += line.length + 1;
+	}
+	if (kept.length === 0) return { text: "", count: 0 };
+	kept.reverse();
+	return { text: `${header}\n${kept.join("\n")}`, count: kept.length };
+}
+
+function budgetMessages(
+	entries: AnnotatedDistilledMessage[],
+	maxChars: number,
+	preserveOmittedUserDirectives: boolean,
+): {
+	messages: DistilledMessage[];
+	omittedMessages: number;
+	preservedOmittedUserDirectives: number;
+} {
+	if (entries.length === 0) {
+		return {
+			messages: [],
+			omittedMessages: 0,
+			preservedOmittedUserDirectives: 0,
+		};
+	}
+	const rawMessages = entries.map((e) => e.message);
+	if (JSON.stringify(rawMessages).length <= maxChars) {
+		return {
+			messages: rawMessages,
+			omittedMessages: 0,
+			preservedOmittedUserDirectives: 0,
+		};
+	}
+	if (entries.length === 1) {
 		// Single message is the fork prompt itself: preserve verbatim.
-		return { messages, omittedMessages: 0 };
+		return {
+			messages: rawMessages,
+			omittedMessages: 0,
+			preservedOmittedUserDirectives: 0,
+		};
 	}
 
-	const finalPrompt = messages[messages.length - 1];
-	const prior = messages.slice(0, -1);
+	const finalPrompt = entries[entries.length - 1].message;
+	const prior = entries.slice(0, -1);
 	const finalLen = JSON.stringify(finalPrompt).length;
 	const available = maxChars - finalLen - 256;
 
 	if (available <= 128) {
-		return { messages: [finalPrompt], omittedMessages: prior.length };
+		return {
+			messages: [finalPrompt],
+			omittedMessages: prior.length,
+			preservedOmittedUserDirectives: 0,
+		};
 	}
 
-	const hasAnchor = prior[0]?.role === "user";
+	const hasAnchor = prior[0]?.message.role === "user";
 	const anchorCap = Math.min(
 		GOAL_ANCHOR_MAX_CHARS,
 		Math.max(256, Math.floor(available * 0.25)),
 	);
-	const anchor = hasAnchor ? truncateMessage(prior[0], anchorCap) : null;
+	const anchor = hasAnchor
+		? truncateMessage(prior[0].message, anchorCap)
+		: null;
 	const anchorLen = anchor ? JSON.stringify(anchor).length + 2 : 0;
 	const startIdx = hasAnchor ? 1 : 0;
+	const directivesBudget = preserveOmittedUserDirectives
+		? Math.min(OMITTED_DIRECTIVES_MAX_CHARS, Math.floor(available * 0.15))
+		: 0;
 
-	const keptTail: DistilledMessage[] = [];
+	const keptTail: AnnotatedDistilledMessage[] = [];
 	let tailLen = 0;
 	for (let i = prior.length - 1; i >= startIdx; i--) {
-		const len = JSON.stringify(prior[i]).length + 2;
+		const len = JSON.stringify(prior[i].message).length + 2;
 		if (anchorLen + tailLen + len <= available) {
 			keptTail.push(prior[i]);
 			tailLen += len;
@@ -357,13 +531,27 @@ function budgetMessages(
 	}
 	keptTail.reverse();
 
-	const assemble = (tail: DistilledMessage[]) => {
-		const omitted = prior.length - (anchor ? 1 : 0) - tail.length;
+	const assemble = (tail: AnnotatedDistilledMessage[]) => {
+		const omittedEnd = prior.length - tail.length;
+		const omittedSlice = prior.slice(startIdx, omittedEnd);
+		const omitted = omittedSlice.length;
 		const assembledPrior: DistilledMessage[] = [];
-		const marker = `[... ${omitted} earlier message(s) omitted to fit helper context budget ...]`;
+		const baseMarker = `[... ${omitted} earlier message(s) omitted to fit fork context budget ...]`;
+		const directives =
+			omitted > 0 && preserveOmittedUserDirectives
+				? buildOmittedUserDirectivesDigest(omittedSlice, directivesBudget)
+				: { text: "", count: 0 };
+		const marker = directives.text
+			? `${baseMarker}\n\n${directives.text}`
+			: baseMarker;
 
+		const tailMsgs = tail.map((e) => e.message);
 		if (anchor) {
-			if (omitted > 0 && tail.length > 0 && tail[0].role === "assistant") {
+			if (
+				omitted > 0 &&
+				tailMsgs.length > 0 &&
+				tailMsgs[0].role === "assistant"
+			) {
 				assembledPrior.push(appendTextToMessage(anchor, marker));
 			} else {
 				assembledPrior.push(anchor);
@@ -371,29 +559,38 @@ function budgetMessages(
 					assembledPrior.push({ role: "assistant", content: marker });
 				}
 			}
-		} else if (omitted > 0 && tail.length > 0 && tail[0].role === "assistant") {
+		} else if (
+			omitted > 0 &&
+			tailMsgs.length > 0 &&
+			tailMsgs[0].role === "assistant"
+		) {
 			assembledPrior.push({ role: "user", content: marker });
 		}
 
-		assembledPrior.push(...tail);
+		assembledPrior.push(...tailMsgs);
 		return {
 			result: normalizeAlternation(assembledPrior, finalPrompt),
 			omitted,
+			preservedDirectives: directives.count,
 		};
 	};
 
-	let { result, omitted } = assemble(keptTail);
+	let { result, omitted, preservedDirectives } = assemble(keptTail);
 	while (keptTail.length > 0 && JSON.stringify(result).length > maxChars) {
 		keptTail.shift();
-		({ result, omitted } = assemble(keptTail));
+		({ result, omitted, preservedDirectives } = assemble(keptTail));
 	}
-	return { messages: result, omittedMessages: omitted };
+	return {
+		messages: result,
+		omittedMessages: omitted,
+		preservedOmittedUserDirectives: preservedDirectives,
+	};
 }
 
 /**
  * Mutate a parsed Anthropic Messages request body in-place to make a
  * main-thread stateless fork (`fork_recap` or `fork_compact`) safe and fast on
- * any `sideRequests.helperModel` upstream (Anthropic, Codex, OpenAI-compatible).
+ * any `sideRequests` upstream (Anthropic, Codex, OpenAI-compatible).
  */
 export function distillClaudeCodeForkRequest(
 	body: JsonObject,
@@ -406,8 +603,8 @@ export function distillClaudeCodeForkRequest(
 
 	stripClearThinkingEdits(body);
 
-	// Both fork_recap and fork_compact run on `sideRequests.helperModel` (e.g. Haiku / fast lane):
-	// strip main-thread thinking/effort so summaries stay fast and never 400 on upstreams without adaptive/xhigh.
+	// Strip main-thread thinking/effort so forks never 400 on upstreams without
+	// adaptive/xhigh and compaction outputs are never starved by thinking budgets.
 	delete body.thinking;
 	if (isPlainObject(body.output_config)) {
 		const nextOutputConfig: JsonObject = { ...body.output_config };
@@ -429,29 +626,45 @@ export function distillClaudeCodeForkRequest(
 	};
 
 	let omittedMessages = 0;
+	let preservedOmittedUserDirectives = 0;
 	if (Array.isArray(body.messages)) {
 		const rawMessages = body.messages;
 		const toolNames = new Map<string, string>();
-		const flattened: DistilledMessage[] = [];
+		const flattened: AnnotatedDistilledMessage[] = [];
+		const priorCount = Math.max(0, rawMessages.length - 1);
+		const recentStart = Math.max(0, priorCount - FORK_COMPACT_RECENT_MESSAGES);
 		for (let i = 0; i < rawMessages.length; i++) {
 			const m = rawMessages[i];
 			if (!isPlainObject(m)) continue;
+			const isFinalPrompt = i === rawMessages.length - 1;
+			const toolLimits =
+				kind === "fork_recap"
+					? RECAP_TOOL_LIMITS
+					: i >= recentStart
+						? COMPACT_RECENT_TOOL_LIMITS
+						: COMPACT_OLDER_TOOL_LIMITS;
 			flattened.push(
 				flattenMessageBlocks(
 					m,
 					toolNames,
 					{
-						isFinalPrompt: i === rawMessages.length - 1,
+						isFinalPrompt,
 						stripAllThinking: true,
 						omitImages: kind === "fork_recap",
+						toolLimits,
 					},
 					counters,
 				),
 			);
 		}
-		const budgeted = budgetMessages(flattened, maxChars);
+		const budgeted = budgetMessages(
+			flattened,
+			maxChars,
+			kind === "fork_compact",
+		);
 		body.messages = budgeted.messages;
 		omittedMessages = budgeted.omittedMessages;
+		preservedOmittedUserDirectives = budgeted.preservedOmittedUserDirectives;
 	}
 
 	const finalChars = Array.isArray(body.messages)
@@ -463,6 +676,7 @@ export function distillClaudeCodeForkRequest(
 		flattenedToolBlocks: counters.flattenedToolBlocks,
 		strippedThinkingBlocks: counters.strippedThinkingBlocks,
 		omittedMessages,
+		preservedOmittedUserDirectives,
 		finalChars,
 	};
 }

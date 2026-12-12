@@ -22,19 +22,24 @@ const WRAPPER_RE =
 	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
 /**
- * Coarse 3-way partition used by Router's `sideRequests` policy (preserving
- * the existing `{ model } | { helperModel, agentModel }` profile schema):
+ * Coarse 4-way partition used by Router's `sideRequests` policy (preserving
+ * backwards compatibility with `{ model }` and `{ helperModel, agentModel }`
+ * while allowing an optional dedicated `compactModel`):
  *
  * - `served`: an actual main-thread turn (`main_turn`) that must reach the
  *   adapter's agent backend.
  * - `helper`: stateless tool-less helper, session `title`, or anchored
- *   main-thread stateless fork (`fork_recap`, `fork_compact`); routed to
+ *   main-thread away-recap fork (`fork_recap`); routed to
  *   `sideRequests.helperModel` (or `.model`) when configured.
+ * - `compact`: anchored main-thread compaction fork (`fork_compact`); routed to
+ *   `sideRequests.compactModel`, defaulting to `sideRequests.agentModel` (or
+ *   `.model`) so high-stakes context compaction never degrades to micro-helper
+ *   tiers.
  * - `agent`: non-main tool-bearing or subagent request (any subagent, or a
  *   tool-bearing request with `output_config.format`); routed to
  *   `sideRequests.agentModel` (or `.model`).
  */
-export type RouteSideRequestClass = "served" | "helper" | "agent";
+export type RouteSideRequestClass = "served" | "helper" | "compact" | "agent";
 
 /**
  * Rich 2-layer taxonomy of Claude Code Anthropic Messages requests:
@@ -284,7 +289,7 @@ export function classifyClaudeCodeRequest(
 	return "main_turn";
 }
 
-/** Map a detailed request kind to the 3-way `sideRequests` routing tier. */
+/** Map a detailed request kind to the 4-way `sideRequests` routing tier. */
 export function sideRequestClassForKind(
 	kind: ClaudeCodeRequestKind,
 ): RouteSideRequestClass {
@@ -294,8 +299,9 @@ export function sideRequestClassForKind(
 		case "title":
 		case "helper":
 		case "fork_recap":
-		case "fork_compact":
 			return "helper";
+		case "fork_compact":
+			return "compact";
 		case "agent":
 			return "agent";
 	}
@@ -303,12 +309,14 @@ export function sideRequestClassForKind(
 
 /**
  * Exhaustively partition a request hitting an adapter-backed route into
- * `"served"`, `"helper"`, or `"agent"`.
+ * `"served"`, `"helper"`, `"compact"`, or `"agent"`.
  *
  * When `sideRequests` is configured on an exclusive profile:
  * - `"served"` (`main_turn`) stays on the adapter route.
- * - `"helper"` (`title`, `helper`, `fork_recap`, `fork_compact`) routes to
+ * - `"helper"` (`title`, `helper`, `fork_recap`) routes to
  *   `sideRequests.helperModel` (or `.model`).
+ * - `"compact"` (`fork_compact`) routes to `sideRequests.compactModel`,
+ *   defaulting to `sideRequests.agentModel` (or `.model`).
  * - `"agent"` (subagents, structured-output tool runs) routes to
  *   `sideRequests.agentModel` (or `.model`).
  */

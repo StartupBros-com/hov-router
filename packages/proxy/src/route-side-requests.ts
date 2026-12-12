@@ -1,15 +1,18 @@
 /**
  * Which Claude Code requests an adapter-backed route answers itself vs routes
- * to `sideRequests` (#1178, #1198, #1216).
+ * to `sideRequests` (#1178, #1198, #1216, #1223).
  *
  * Delegates directly to `@hov-router/core`'s shared 2-layer classifier so
  * Router and `@hov-router/agy-adapter` share a single source of truth:
  *
  * - `served`: actual main-thread turn (`main_turn`); stays on the adapter route.
  * - `helper`: stateless tool-less helper, session `title`, or anchored
- *   main-thread stateless fork (`fork_recap`, `fork_compact`); routed to
+ *   main-thread away-recap fork (`fork_recap`); routed to
  *   `sideRequests.helperModel` (or `.model`) when configured (with safe fork
- *   distillation for `fork_recap` / `fork_compact`).
+ *   distillation for `fork_recap`).
+ * - `compact`: anchored main-thread compaction fork (`fork_compact`); routed to
+ *   `sideRequests.compactModel`, defaulting to `sideRequests.agentModel` (or
+ *   `.model`) with recency-aware fork distillation.
  * - `agent`: non-main tool-bearing or subagent request (subagent markers, or
  *   `tools` with `output_config.format`); routed to `sideRequests.agentModel`
  *   (or `.model`, preserving an explicit stock model requested by a subagent).

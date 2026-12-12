@@ -117,22 +117,30 @@ export interface ModelRouteProfile {
 
 export type SideRequestPolicy =
 	| {
-			/** Stock model id applied to both helpers and agents; never a picker id. */
+			/** Stock model id applied to helpers, compactions, and agents; never a picker id. */
 			readonly model: string;
 	  }
 	| {
-			/** Stock model id for stateless tool-less helpers (e.g. `haiku`). */
+			/** Stock model id for stateless tool-less helpers, titles, and recaps (e.g. `haiku`). */
 			readonly helperModel: string;
 			/** Stock model id for subagents and structured-output tool runs (e.g. `sonnet`). */
 			readonly agentModel: string;
+			/**
+			 * Optional dedicated stock model id for main-thread compaction forks
+			 * (`fork_compact`, e.g. `opus` or `sonnet`). Defaults to `agentModel`
+			 * when omitted so compaction never degrades to micro-helper tiers.
+			 */
+			readonly compactModel?: string;
 	  };
 
 export function resolveSideRequestModel(
 	policy: SideRequestPolicy,
-	kind: "helper" | "agent",
+	kind: "helper" | "compact" | "agent",
 ): string {
 	if ("model" in policy) return policy.model;
-	return kind === "helper" ? policy.helperModel : policy.agentModel;
+	if (kind === "helper") return policy.helperModel;
+	if (kind === "compact") return policy.compactModel ?? policy.agentModel;
+	return policy.agentModel;
 }
 
 /** Any first-party Anthropic OAuth account, in the load balancer's order. */
@@ -211,10 +219,15 @@ function describeFlow(profile: ModelRouteProfile): string {
 		return "subagents try the pool first · no fallback";
 	if (profile.sideRequests) {
 		const helper = resolveSideRequestModel(profile.sideRequests, "helper");
+		const compact = resolveSideRequestModel(profile.sideRequests, "compact");
 		const agent = resolveSideRequestModel(profile.sideRequests, "agent");
-		return helper === agent
-			? `subagents and helpers use ${helper}`
-			: `helpers use ${helper} · subagents use ${agent}`;
+		if (helper === agent && compact === agent) {
+			return `subagents and helpers use ${helper}`;
+		}
+		if (compact === agent) {
+			return `helpers use ${helper} · subagents use ${agent}`;
+		}
+		return `helpers use ${helper} · compact uses ${compact} · subagents use ${agent}`;
 	}
 	if (isBoundedModelRouteProfile(profile))
 		return "size-capped · subagents too · no fallback";
@@ -312,7 +325,7 @@ function parseSideRequestPolicy(
 ): SideRequestPolicy {
 	if (!isPlainObject(policy)) {
 		throw configError(
-			`profile ${index} sideRequests requires either { model } or { helperModel, agentModel }`,
+			`profile ${index} sideRequests requires either { model } or { helperModel, agentModel, compactModel? }`,
 		);
 	}
 	const keys = Object.keys(policy);
@@ -320,7 +333,16 @@ function parseSideRequestPolicy(
 		const model = parseSideRequestModel(policy.model, "model", index);
 		return Object.freeze({ model });
 	}
-	if (keys.length === 2 && "helperModel" in policy && "agentModel" in policy) {
+	const allowedSplitKeys = new Set([
+		"helperModel",
+		"agentModel",
+		"compactModel",
+	]);
+	if (
+		"helperModel" in policy &&
+		"agentModel" in policy &&
+		keys.every((key) => allowedSplitKeys.has(key))
+	) {
 		const helperModel = parseSideRequestModel(
 			policy.helperModel,
 			"helperModel",
@@ -331,10 +353,18 @@ function parseSideRequestPolicy(
 			"agentModel",
 			index,
 		);
+		if ("compactModel" in policy) {
+			const compactModel = parseSideRequestModel(
+				policy.compactModel,
+				"compactModel",
+				index,
+			);
+			return Object.freeze({ helperModel, agentModel, compactModel });
+		}
 		return Object.freeze({ helperModel, agentModel });
 	}
 	throw configError(
-		`profile ${index} sideRequests requires either { model } or { helperModel, agentModel }`,
+		`profile ${index} sideRequests requires either { model } or { helperModel, agentModel, compactModel? }`,
 	);
 }
 
