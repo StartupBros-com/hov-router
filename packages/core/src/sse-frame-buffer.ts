@@ -6,14 +6,11 @@
  * from either a single oversized frame or a delimiter that never arrives.
  */
 
-/** Frame boundary: copied verbatim from the proven pattern in
- * packages/proxy/src/anthropic-terminal-recovery.ts. No intentional
- * divergence: a lone CR (without a following LF) is not treated as a line
- * ending, matching upstream. Only \n and \r\n line endings are recognized,
- * so the delimiter is an optional \r before each of two newlines. */
-const FRAME_DELIMITER = /\r?\n\r?\n/;
-
-const encoder = new TextEncoder();
+// Frame boundary semantics match /\r?\n\r?\n/: a lone CR (without a following
+// LF) is not treated as a line ending, matching upstream. Only \n and \r\n line
+// endings are recognized, so the delimiter is an optional \r before each of two
+// newlines. Scanned via String.prototype.indexOf("\n") without regex or suffix
+// slicing so multi-frame chunks stay O(n) with zero intermediate allocations.
 
 /**
  * Discriminant for every kind of stream resource limit this codebase
@@ -141,21 +138,47 @@ export class SseFrameBuffer {
 	 */
 	push(chunk: Uint8Array): string[] {
 		const decoded = this.decoder.decode(chunk, { stream: true });
-		this.tailBytes += encoder.encode(decoded).length;
+		if (decoded.length > 0) {
+			this.tailBytes += Buffer.byteLength(decoded, "utf8");
+		}
 
 		// Bounded to at most 3 carried-over characters plus this chunk's
 		// length, never the whole accumulated buffer.
-		const searchText = this.carry + decoded;
 		const carryLength = this.carry.length;
+		const searchText = carryLength === 0 ? decoded : this.carry + decoded;
+		const searchLen = searchText.length;
 
 		const frames: string[] = [];
 		let searchOffset = 0;
 		let decodedConsumed = 0;
+		let cursor = 0;
 
-		let match = FRAME_DELIMITER.exec(searchText.slice(searchOffset));
-		while (match) {
-			const absIndex = searchOffset + match.index;
-			const delimiterLength = match[0].length;
+		while (cursor < searchLen) {
+			const lf = searchText.indexOf("\n", cursor);
+			if (lf === -1) break;
+			const after = lf + 1;
+			if (after >= searchLen) break;
+
+			const next = searchText.charCodeAt(after);
+			let delimEnd: number;
+			if (next === 0x0a) {
+				delimEnd = after + 1;
+			} else if (
+				next === 0x0d &&
+				after + 1 < searchLen &&
+				searchText.charCodeAt(after + 1) === 0x0a
+			) {
+				delimEnd = after + 2;
+			} else {
+				cursor = after;
+				continue;
+			}
+
+			const absIndex =
+				lf > searchOffset && searchText.charCodeAt(lf - 1) === 0x0d
+					? lf - 1
+					: lf;
+			const delimiterLength = delimEnd - absIndex;
 			const decodedFrameEnd = absIndex - carryLength;
 
 			let frame: string;
@@ -181,7 +204,13 @@ export class SseFrameBuffer {
 			// oversized frame that arrived intact within a single push()
 			// call, since after extracting it the remaining tail can be
 			// small or empty.
-			const frameBytes = encoder.encode(frame).length;
+			// When the delimiter ends at the exact end of `searchText`, all
+			// currently tracked `tailBytes` belong to `frame + delimiter`,
+			// avoiding a second UTF-8 byte-length scan.
+			const frameBytes =
+				delimEnd === searchLen
+					? this.tailBytes - delimiterLength
+					: Buffer.byteLength(frame, "utf8");
 			if (frameBytes > this.maxFrameBytes) {
 				throw new SseLimitError(
 					`SSE frame of ${frameBytes} bytes exceeds the ${this.maxFrameBytes} byte cap`,
@@ -198,12 +227,17 @@ export class SseFrameBuffer {
 			frames.push(frame);
 			this.parts = [];
 
-			decodedConsumed = absIndex + delimiterLength - carryLength;
-			searchOffset = absIndex + delimiterLength;
-			match = FRAME_DELIMITER.exec(searchText.slice(searchOffset));
+			decodedConsumed = delimEnd - carryLength;
+			searchOffset = delimEnd;
+			cursor = delimEnd;
 		}
 
-		const remainder = decoded.slice(decodedConsumed);
+		const remainder =
+			decodedConsumed === 0
+				? decoded
+				: decodedConsumed === decoded.length
+					? ""
+					: decoded.slice(decodedConsumed);
 		if (remainder.length > 0) {
 			this.parts.push(remainder);
 		}
@@ -245,7 +279,7 @@ export class SseFrameBuffer {
 	flush(): string {
 		const tail = this.decoder.decode();
 		if (tail.length > 0) {
-			this.tailBytes += encoder.encode(tail).length;
+			this.tailBytes += Buffer.byteLength(tail, "utf8");
 			this.parts.push(tail);
 		}
 
