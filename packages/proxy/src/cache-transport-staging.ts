@@ -1,3 +1,4 @@
+import { getRequestBodyMetadata } from "@hov-router/core";
 import { cacheBodyStore, hasCacheControlHint } from "./cache-body-store";
 
 export const CACHE_REPLAY_MODEL_HEADER = "x-hov-router-cache-replay-model";
@@ -161,8 +162,20 @@ export async function stageCacheBodyForTransportAttempt(
 		(input.isSyntheticProviderTransport
 			? Boolean(input.replayBody && hasCacheControlHint(input.replayBody))
 			: undefined);
-	const cacheIdentityBody =
+	const transportMeta =
 		cacheIdentityHasCacheControl === undefined
+			? getRequestBodyMetadata(input.transportRequest)
+			: undefined;
+	const resolvedCacheIdentityHasCacheControl =
+		cacheIdentityHasCacheControl !== undefined
+			? cacheIdentityHasCacheControl
+			: transportMeta?.text !== undefined
+				? hasCacheControlHintInJsonText(transportMeta.text)
+				: transportMeta?.buffer !== undefined
+					? hasCacheControlHint(transportMeta.buffer)
+					: undefined;
+	const cacheIdentityBody =
+		resolvedCacheIdentityHasCacheControl === undefined
 			? await input.transportRequest.clone().arrayBuffer()
 			: null;
 	cacheBodyStore.stageRequest(
@@ -172,7 +185,7 @@ export async function stageCacheBodyForTransportAttempt(
 		input.clientHeaders,
 		input.path,
 		cacheIdentityBody,
-		cacheIdentityHasCacheControl,
+		resolvedCacheIdentityHasCacheControl,
 		input.resolvedModel,
 		{
 			automaticPrefixCache: providerUsesAutomaticPrefixCache(

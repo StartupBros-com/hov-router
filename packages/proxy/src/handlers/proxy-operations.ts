@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import {
 	type AccountUsageSnapshot,
+	attachRequestBodyMetadata,
 	coveringExtraUsageHolds,
 	getConfiguredModelMapping,
 	getInPlaceRetryDrainTimeoutMs,
 	getModelFamily,
 	getModelList,
 	getOverloadRetryConfig,
+	getRequestBodyMetadata,
 	isFirstPartyAnthropicAccount,
 	isOfficialXaiEndpoint,
 	isUsageExhausted,
@@ -114,6 +116,7 @@ import {
 	isProtocolIdleExemptProvider,
 	isTranslatedSseProvider,
 } from "../anthropic-semantic-preflight";
+import { hasCacheControlHint } from "../cache-body-store";
 import {
 	CACHE_REPLAY_MODEL_HEADER,
 	hasCacheControlHintInJsonText,
@@ -1437,11 +1440,19 @@ export async function forceModelInTransformedRequest(
 		const body = await readRequestJson<Record<string, unknown>>(request);
 		if (body.model === model) return request;
 		body.model = model;
-		return new Request(request.url, {
-			method: request.method,
-			headers: new Headers(request.headers),
-			body: JSON.stringify(body),
-		});
+		const serialized = JSON.stringify(body);
+		return attachRequestBodyMetadata(
+			new Request(request.url, {
+				method: request.method,
+				headers: new Headers(request.headers),
+				body: serialized,
+			}),
+			{
+				text: serialized,
+				parsed: body,
+				parsedMutable: false,
+			},
+		);
 	} catch {
 		return request;
 	}
@@ -4393,12 +4404,20 @@ export async function proxyWithAccount(
 			// The inbound content-length describes the original body, not this one.
 			const headers = new Headers(transportRequest.headers);
 			headers.delete("content-length");
-			return new Request(transportRequest.url, {
-				method: transportRequest.method,
-				headers,
-				body: JSON.stringify(body),
-				signal: transportRequest.signal,
-			});
+			const serialized = JSON.stringify(body);
+			return attachRequestBodyMetadata(
+				new Request(transportRequest.url, {
+					method: transportRequest.method,
+					headers,
+					body: serialized,
+					signal: transportRequest.signal,
+				}),
+				{
+					text: serialized,
+					parsed: body,
+					parsedMutable: false,
+				},
+			);
 		};
 		const executeCacheAwareProviderAttempt = async (
 			transportRequest: Request,
@@ -4591,6 +4610,12 @@ export async function proxyWithAccount(
 				const httpTransportRequest = hostedAttempt
 					? new Request(transportRequest, { redirect: "manual" })
 					: transportRequest;
+				if (hostedAttempt) {
+					const transportMeta = getRequestBodyMetadata(transportRequest);
+					if (transportMeta) {
+						attachRequestBodyMetadata(httpTransportRequest, transportMeta);
+					}
+				}
 				const response = await makeAttemptRequest(
 					provider,
 					httpTransportRequest,
@@ -4628,6 +4653,17 @@ export async function proxyWithAccount(
 		}
 
 		const providerRequest = new Request(targetUrl, requestInit);
+		if (effectiveBodyBuffer) {
+			const effectiveParsed = effectiveBodyContext.getParsedJson();
+			attachRequestBodyMetadata(providerRequest, {
+				buffer: effectiveBodyBuffer,
+				text: effectiveBodyContext.getSerializedText() ?? undefined,
+				parsed: effectiveParsed
+					? (effectiveParsed as Record<string, unknown>)
+					: undefined,
+				parsedMutable: false,
+			});
+		}
 		// Keep server-derived correlation/experiment metadata on the reusable
 		// transform headers: model fallback transforms need the same request ID and
 		// cohort attribution. Strip only the concrete transport request below,
@@ -4662,21 +4698,53 @@ export async function proxyWithAccount(
 		// Pre-strip cache_control for (account, model) pairs known to reject it
 		// Synthetic transports (notably Bedrock) contain the upstream RESPONSE:
 		// never clone/buffer that response as though it were an outbound body.
-		// Consume the one inspection clone now, then reconstruct an independent
-		// retry body from its text below. Keeping an unread Request clone as a
-		// retry template leaves a tee branch retaining the native request buffer.
-		let retryBodyText = isSyntheticResponse
-			? ""
-			: await transformedRequest.clone().text();
-		let currentCacheIdentityHasCacheControl: boolean | undefined =
-			isSyntheticResponse
-				? undefined
-				: hasCacheControlHintInJsonText(retryBodyText);
+		// Reuse attached RequestBodyMetadata when available so hot paths avoid
+		// both the Request.clone() tee buffer and redundant UTF-8 decode / JSON.parse.
+		const transformedMeta = isSyntheticResponse
+			? undefined
+			: getRequestBodyMetadata(transformedRequest);
+		let retryBodyText = "";
+		let retryBodyBuffer: ArrayBuffer | null = null;
+		let currentCacheIdentityHasCacheControl: boolean | undefined;
 		let transformedBodyJson: Record<string, unknown> | null = null;
-		try {
-			transformedBodyJson = JSON.parse(retryBodyText);
-		} catch {
-			// ignore
+		if (!isSyntheticResponse) {
+			if (transformedMeta?.text !== undefined) {
+				retryBodyText = transformedMeta.text;
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHintInJsonText(retryBodyText);
+				if (transformedMeta.parsed !== undefined) {
+					transformedBodyJson = transformedMeta.parsed;
+				} else {
+					try {
+						transformedBodyJson = JSON.parse(retryBodyText);
+					} catch {
+						// ignore
+					}
+				}
+			} else if (transformedMeta?.buffer !== undefined) {
+				retryBodyBuffer = transformedMeta.buffer;
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHint(retryBodyBuffer);
+				if (transformedMeta.parsed !== undefined) {
+					transformedBodyJson = transformedMeta.parsed;
+				} else {
+					retryBodyText = new TextDecoder().decode(retryBodyBuffer);
+					try {
+						transformedBodyJson = JSON.parse(retryBodyText);
+					} catch {
+						// ignore
+					}
+				}
+			} else {
+				retryBodyText = await transformedRequest.clone().text();
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHintInJsonText(retryBodyText);
+				try {
+					transformedBodyJson = JSON.parse(retryBodyText);
+				} catch {
+					// ignore
+				}
+			}
 		}
 		const transformedModel =
 			(transformedBodyJson?.model as string | undefined) ??
@@ -5129,23 +5197,33 @@ export async function proxyWithAccount(
 			) &&
 			transformedBodyJson
 		) {
+			const strippedJson = structuredClone(transformedBodyJson);
 			stripCacheControlFromOpenAIRequest(
-				transformedBodyJson as unknown as Parameters<
+				strippedJson as unknown as Parameters<
 					typeof stripCacheControlFromOpenAIRequest
 				>[0],
 			);
-			const strippedBodyText = JSON.stringify(transformedBodyJson);
-			transformedRequest = new Request(transformedRequest.url, {
-				method: transformedRequest.method,
-				headers: transformedRequest.headers,
-				body: strippedBodyText,
-				// A URL-based rebuild drops the signal — carry it over. Belt-and-
-				// braces: executeCacheAwareProviderAttempt below also threads an
-				// explicit AbortSignal into every physical transport, but a rebuilt
-				// Request should never silently lose the one it started with.
-				signal: req.signal,
-			});
+			transformedBodyJson = strippedJson;
+			const strippedBodyText = JSON.stringify(strippedJson);
+			transformedRequest = attachRequestBodyMetadata(
+				new Request(transformedRequest.url, {
+					method: transformedRequest.method,
+					headers: transformedRequest.headers,
+					body: strippedBodyText,
+					// A URL-based rebuild drops the signal — carry it over. Belt-and-
+					// braces: executeCacheAwareProviderAttempt below also threads an
+					// explicit AbortSignal into every physical transport, but a rebuilt
+					// Request should never silently lose the one it started with.
+					signal: req.signal,
+				}),
+				{
+					text: strippedBodyText,
+					parsed: strippedJson,
+					parsedMutable: false,
+				},
+			);
 			retryBodyText = strippedBodyText;
+			retryBodyBuffer = null;
 			currentCacheIdentityHasCacheControl =
 				hasCacheControlHintInJsonText(retryBodyText);
 			log.debug(
@@ -5156,14 +5234,24 @@ export async function proxyWithAccount(
 		// The 529 in-place retry must resend the CURRENT physical transport, not
 		// the original request: thinking/cache-control retries and model fallback
 		// all replace the outbound body, and reverting silently changes the model.
-		// Rebuild its body from consumed retry text rather than holding an unread
-		// clone of the transformed request, which would retain a tee branch.
+		// Rebuild its body from consumed retry text/buffer rather than holding an
+		// unread clone of the transformed request, which would retain a tee branch.
 		const retryRequest = new Request(transformedRequest.url, {
 			method: transformedRequest.method,
 			headers: transformedRequest.headers,
-			body: retryBodyText || undefined,
+			body: retryBodyBuffer
+				? new Uint8Array(retryBodyBuffer)
+				: retryBodyText || undefined,
 			signal: req.signal,
 		});
+		if (retryBodyBuffer || retryBodyText || transformedBodyJson) {
+			attachRequestBodyMetadata(retryRequest, {
+				buffer: retryBodyBuffer ?? undefined,
+				text: retryBodyText || undefined,
+				parsed: transformedBodyJson ?? undefined,
+				parsedMutable: false,
+			});
+		}
 		let retrySourceRequest = providerRequest;
 		let retryTransformedTemplate = retryRequest;
 
@@ -5455,7 +5543,15 @@ export async function proxyWithAccount(
 			}
 
 			try {
-				const retryBodyJson = JSON.parse(retryBodyText);
+				const retryBodyJson =
+					retryBodyText !== ""
+						? JSON.parse(retryBodyText)
+						: retryBodyBuffer
+							? JSON.parse(new TextDecoder().decode(retryBodyBuffer))
+							: null;
+				if (!retryBodyJson) {
+					throw new Error("Missing retry body for cache_control strip");
+				}
 				stripCacheControlFromOpenAIRequest(retryBodyJson);
 				let retryRequest: Request;
 				if (attemptPlan.providerName === "codex") {
