@@ -4653,7 +4653,7 @@ export async function proxyWithAccount(
 		}
 
 		const providerRequest = new Request(targetUrl, requestInit);
-		if (effectiveBodyBuffer) {
+		if (effectiveBodyBuffer && effectiveBodyBuffer.byteLength > 0) {
 			const effectiveParsed = effectiveBodyContext.getParsedJson();
 			attachRequestBodyMetadata(providerRequest, {
 				buffer: effectiveBodyBuffer,
@@ -5239,9 +5239,10 @@ export async function proxyWithAccount(
 		const retryRequest = new Request(transformedRequest.url, {
 			method: transformedRequest.method,
 			headers: transformedRequest.headers,
-			body: retryBodyBuffer
-				? new Uint8Array(retryBodyBuffer)
-				: retryBodyText || undefined,
+			body:
+				retryBodyBuffer && retryBodyBuffer.byteLength > 0
+					? new Uint8Array(retryBodyBuffer)
+					: retryBodyText || undefined,
 			signal: req.signal,
 		});
 		if (retryBodyBuffer || retryBodyText || transformedBodyJson) {
