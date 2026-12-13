@@ -324,8 +324,12 @@ export class IncidentEngine {
 			});
 			if (tier === "page" && !suppressInitialPageForFlap) {
 				await this.dispatchWebhook("opened", created, nowMs);
+				return {
+					kind: "opened",
+					incident: (await this.getById(id)) ?? created,
+				};
 			}
-			return { kind: "opened", incident: (await this.getById(id)) ?? created };
+			return { kind: "opened", incident: created };
 		}
 
 		const prev = toIncident(existingRow);
@@ -380,11 +384,12 @@ export class IncidentEngine {
 			});
 			if (tier === "page" && !isSnoozed(updated, nowMs)) {
 				await this.dispatchWebhook("opened", updated, nowMs);
+				return {
+					kind: "opened",
+					incident: (await this.getById(prev.id)) ?? updated,
+				};
 			}
-			return {
-				kind: "opened",
-				incident: (await this.getById(prev.id)) ?? updated,
-			};
+			return { kind: "opened", incident: updated };
 		}
 		if (nextStatus === "pending") {
 			return { kind: "pending", incident: updated };
@@ -398,11 +403,16 @@ export class IncidentEngine {
 			if (tier === "page" && !isSnoozed(updated, nowMs)) {
 				const event = updated.notifiedAt === null ? "opened" : "updated";
 				await this.dispatchWebhook(event, updated, nowMs);
+				return {
+					kind: "updated",
+					incident: (await this.getById(prev.id)) ?? updated,
+					escalated,
+				};
 			}
 		}
 		return {
 			kind: "updated",
-			incident: (await this.getById(prev.id)) ?? updated,
+			incident: updated,
 			escalated,
 		};
 	}
@@ -456,8 +466,9 @@ export class IncidentEngine {
 		});
 		if (resolved.notifiedAt !== null && resolved.resolvedNotifiedAt === null) {
 			await this.dispatchWebhook("resolved", resolved, nowMs);
+			return (await this.getById(row.id)) ?? resolved;
 		}
-		return (await this.getById(row.id)) ?? resolved;
+		return resolved;
 	}
 
 	/**

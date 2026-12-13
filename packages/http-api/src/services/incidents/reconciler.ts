@@ -262,6 +262,15 @@ export class IncidentReconciler {
 	private readonly probes: RuntimeHealthProbes;
 	private startedAtMs: number;
 	private readonly poolResolveGraceMs: number;
+	/**
+	 * Tracks accounts/pools that currently have an active fault or exhausted pool
+	 * incident so 2xx request summaries only poke immediate reconciliation when
+	 * that specific account's success can actually resolve an active incident.
+	 */
+	private accountsReconciledOnce = false;
+	private knownAccountIds = new Set<string>();
+	private recoverableAccountIds = new Set<string>();
+	private activeExhaustedPoolProviders = new Set<string>();
 
 	constructor(
 		db: BunSqlAdapter,
@@ -279,6 +288,34 @@ export class IncidentReconciler {
 
 	setStartedAt(startedAtMs: number): void {
 		this.startedAtMs = startedAtMs;
+	}
+
+	/**
+	 * Record that an account just emitted an auth failure or org refusal so a
+	 * subsequent 2xx on it triggers immediate recovery reconciliation even if
+	 * the async reconcile hasn't finished yet.
+	 */
+	markAccountPotentiallyFaulted(accountId: string): void {
+		this.recoverableAccountIds.add(accountId);
+	}
+
+	/**
+	 * Whether a 2xx response on `accountId` could immediately resolve an open or
+	 * pending account/pool incident. Returns `true` conservatively until the
+	 * first account reconciliation snapshot completes.
+	 */
+	mayRecoverOnAccountSuccess(accountId: string): boolean {
+		if (!this.accountsReconciledOnce) return true;
+		if (this.recoverableAccountIds.has(accountId)) return true;
+		// A newly added account not yet seen in the last snapshot might belong to
+		// an exhausted provider pool; allow immediate reconciliation once.
+		if (
+			this.activeExhaustedPoolProviders.size > 0 &&
+			!this.knownAccountIds.has(accountId)
+		) {
+			return true;
+		}
+		return false;
 	}
 
 	async reconcileAll(nowMs: number = Date.now()): Promise<void> {
@@ -725,6 +762,36 @@ export class IncidentReconciler {
 			nowMs,
 			deferredPoolResolves,
 		);
+
+		const nextKnownIds = new Set<string>();
+		const nextRecoverableIds = new Set<string>();
+		const nextExhaustedProviders = new Set<string>();
+		for (const signal of poolExhaustedSignals) {
+			if (signal.provider) nextExhaustedProviders.add(signal.provider);
+		}
+		for (const fingerprint of deferredPoolResolves) {
+			const provider = fingerprint.slice("pool.exhausted:".length);
+			if (provider) nextExhaustedProviders.add(provider);
+		}
+		for (const signal of authSignals) {
+			if (signal.accountId) nextRecoverableIds.add(signal.accountId);
+		}
+		for (const signal of orgRefusedSignals) {
+			if (signal.accountId) nextRecoverableIds.add(signal.accountId);
+		}
+		for (const signal of paymentSignals) {
+			if (signal.accountId) nextRecoverableIds.add(signal.accountId);
+		}
+		for (const row of rows) {
+			nextKnownIds.add(row.id);
+			if (nextExhaustedProviders.has(row.provider)) {
+				nextRecoverableIds.add(row.id);
+			}
+		}
+		this.knownAccountIds = nextKnownIds;
+		this.recoverableAccountIds = nextRecoverableIds;
+		this.activeExhaustedPoolProviders = nextExhaustedProviders;
+		this.accountsReconciledOnce = true;
 	}
 
 	/**

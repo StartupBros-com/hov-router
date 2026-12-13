@@ -1,11 +1,16 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "@hov-router/config";
+import { requestEvents } from "@hov-router/core";
 import { BunSqlAdapter, runMigrations } from "@hov-router/database";
-import { IncidentEngine, IncidentService } from "../incidents";
+import {
+	IncidentEngine,
+	IncidentEventBridge,
+	IncidentService,
+} from "../incidents";
 
 const DISCORD_URL = "https://discord.com/api/webhooks/123456/secret-token-abc";
 
@@ -411,5 +416,157 @@ describe("IncidentEngine stateful lifecycle (#1202)", () => {
 		await h.engine.syncRuleTiers(t0 + 4 * 60_000);
 		list = await h.engine.list(50, t0 + 4 * 60_000);
 		expect(list.counts.active).toBe(0);
+	});
+
+	it("skips per-request account reconciliation and account-name lookups on healthy traffic, while still recovering faulted accounts immediately", async () => {
+		const h = setupHarness();
+		cleanups.push(h.cleanup);
+		const t0 = 1_800_000_000_000;
+
+		// Seed 1 faulted Anthropic account (auth_required + pool.exhausted) and 1 healthy Codex account.
+		h.rawDb
+			.prepare(
+				`INSERT INTO accounts (id, name, provider, refresh_token, created_at, paused, pause_reason, requires_reauth)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				"00000000-0000-4000-8000-000000000001",
+				"max-primary",
+				"anthropic",
+				"rt-dead",
+				t0,
+				1,
+				"oauth_invalid_grant",
+				1,
+			);
+		h.rawDb
+			.prepare(
+				`INSERT INTO accounts (id, name, provider, refresh_token, created_at, paused, pause_reason, requires_reauth)
+				 VALUES (?, ?, ?, ?, ?, 0, NULL, 0)`,
+			)
+			.run(
+				"00000000-0000-4000-8000-000000000002",
+				"pro-primary",
+				"codex",
+				"rt-ok",
+				t0,
+			);
+
+		const service = new IncidentService(h.db, h.config, {
+			fetchImpl: h.fetchImpl,
+			sleep: async () => {},
+			getDashboardOrigin: () => "https://router.example.ts.net",
+			awaitDeliveries: true,
+			reconcileIntervalMs: 60 * 60_000,
+		});
+		service.start();
+		cleanups.push(() => {
+			void service.stop();
+		});
+		// Wait for initial startup reconciliation to settle.
+		await service.reconcileNow(t0);
+		await new Promise((r) => setTimeout(r, 15));
+
+		const beforeList = await service.list(50, t0);
+		const authBefore = beforeList.incidents.find(
+			(i) =>
+				i.fingerprint ===
+				"account.auth_required:00000000-0000-4000-8000-000000000001",
+		);
+		expect(authBefore?.status).toBe("open");
+		const occurrencesBefore = authBefore?.occurrences ?? 0;
+
+		// Spy on DB calls during 50 healthy Codex 2xx request summaries.
+		const getMainSpy = spyOn(h.db, "getMain");
+		const queryMainSpy = spyOn(h.db, "queryMain");
+		const runSpy = spyOn(h.db, "run");
+
+		for (let i = 0; i < 50; i++) {
+			requestEvents.emit("event", {
+				type: "summary",
+				payload: {
+					id: `healthy-codex-${i}`,
+					timestamp: new Date(t0 + 1_000 + i).toISOString(),
+					method: "POST",
+					path: "/v1/messages",
+					accountUsed: "00000000-0000-4000-8000-000000000002",
+					statusCode: 200,
+					success: true,
+					model: "gpt-5.6-sol",
+					originalModel: "claude-opus-4-6",
+				},
+			});
+		}
+		await new Promise((r) => setTimeout(r, 20));
+
+		// Healthy traffic on an unrelated healthy pool must execute ZERO SQLite reads/writes
+		// and must NOT inflate occurrences on the unrelated Anthropic incident.
+		expect(getMainSpy).toHaveBeenCalledTimes(0);
+		expect(queryMainSpy).toHaveBeenCalledTimes(0);
+		expect(runSpy).toHaveBeenCalledTimes(0);
+		getMainSpy.mockRestore();
+		queryMainSpy.mockRestore();
+		runSpy.mockRestore();
+
+		const midList = await service.list(50, t0 + 2_000);
+		const authMid = midList.incidents.find(
+			(i) =>
+				i.fingerprint ===
+				"account.auth_required:00000000-0000-4000-8000-000000000001",
+		);
+		expect(authMid?.occurrences).toBe(occurrencesBefore);
+
+		// Now fix the Anthropic account in DB and emit a 2xx summary on IT:
+		// recovery reconciliation MUST fire immediately and resolve the incident!
+		h.rawDb
+			.prepare(
+				`UPDATE accounts SET requires_reauth = 0, paused = 0, pause_reason = NULL WHERE id = ?`,
+			)
+			.run("00000000-0000-4000-8000-000000000001");
+		requestEvents.emit("event", {
+			type: "summary",
+			payload: {
+				id: "recovered-anthropic-1",
+				timestamp: new Date(t0 + 3_000).toISOString(),
+				method: "POST",
+				path: "/v1/messages",
+				accountUsed: "00000000-0000-4000-8000-000000000001",
+				statusCode: 200,
+				success: true,
+				model: "claude-opus-4-6",
+				originalModel: "claude-opus-4-6",
+			},
+		});
+		await new Promise((r) => setTimeout(r, 25));
+
+		const afterList = await service.list(50, t0 + 4_000);
+		expect(afterList.counts.active).toBe(0);
+		expect(
+			afterList.incidents.find(
+				(i) =>
+					i.fingerprint ===
+					"account.auth_required:00000000-0000-4000-8000-000000000001",
+			)?.status,
+		).toBe("resolved");
+
+		// Verify lazy lookupAccountName still populates accountName when a request rule DOES fire.
+		const bridge = new IncidentEventBridge(h.db, h.config, h.engine);
+		await bridge.evaluateRequest({
+			id: "unknown-model-req",
+			timestamp: new Date(t0 + 5_000).toISOString(),
+			method: "POST",
+			path: "/v1/messages",
+			accountUsed: "00000000-0000-4000-8000-000000000001",
+			statusCode: 200,
+			success: true,
+			model: "claude-future-9-9",
+			originalModel: "claude-future-9-9",
+		});
+		const afterUnknown = await service.list(50, t0 + 6_000);
+		const unknownInc = afterUnknown.incidents.find(
+			(i) => i.fingerprint === "catalog.unknown_model:claude-future-9-9",
+		);
+		expect(unknownInc?.accountName).toBe("max-primary");
+		await service.stop();
 	});
 });
