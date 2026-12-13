@@ -189,39 +189,76 @@ export function classifyAnthropicSseFrame(
 	rawFrame: string,
 ): AnthropicSseFrameClassification {
 	let eventType: string | undefined;
-	const dataLines: string[] = [];
+	let firstDataLine: string | undefined;
+	let extraDataLines: string[] | undefined;
 	let hasProtocolField = false;
+	let keepaliveOnly = true;
 
-	for (const line of rawFrame.split(/\r?\n/)) {
-		if (line.length === 0 || line.startsWith(":")) continue;
+	// Scan lines in a single pass with indexOf("\n") instead of rawFrame.split(/\r?\n/)
+	// and a dataLines array; 99.9%+ of Anthropic SSE frames have one `event:` and
+	// one `data:` line, so this avoids RegExp, array, and join() allocations.
+	const len = rawFrame.length;
+	let lineStart = 0;
+	while (lineStart <= len) {
+		const nl = rawFrame.indexOf("\n", lineStart);
+		const lineEnd = nl === -1 ? len : nl;
+		// Only strip \r immediately preceding \n (matching /\r?\n/), never a
+		// lone trailing \r at EOF.
+		const contentEnd =
+			nl !== -1 &&
+			lineEnd > lineStart &&
+			rawFrame.charCodeAt(lineEnd - 1) === 0x0d
+				? lineEnd - 1
+				: lineEnd;
+		const lineLen = contentEnd - lineStart;
 
-		const colon = line.indexOf(":");
-		const field = colon === -1 ? line : line.slice(0, colon);
-		let value = colon === -1 ? "" : line.slice(colon + 1);
-		if (value.startsWith(" ")) value = value.slice(1);
+		if (lineLen > 0 && rawFrame.charCodeAt(lineStart) !== 0x3a) {
+			keepaliveOnly = false;
+			const colonRaw = rawFrame.indexOf(":", lineStart);
+			const colon = colonRaw === -1 || colonRaw >= contentEnd ? -1 : colonRaw;
+			const fieldEnd = colon === -1 ? contentEnd : colon;
+			const fieldLen = fieldEnd - lineStart;
 
-		if (field === "event") {
-			hasProtocolField = true;
-			eventType = value;
-		} else if (field === "data") {
-			hasProtocolField = true;
-			dataLines.push(value);
+			if (fieldLen === 5 && rawFrame.startsWith("event", lineStart)) {
+				hasProtocolField = true;
+				let valStart = colon === -1 ? contentEnd : colon + 1;
+				if (valStart < contentEnd && rawFrame.charCodeAt(valStart) === 0x20) {
+					valStart++;
+				}
+				eventType = rawFrame.slice(valStart, contentEnd);
+			} else if (fieldLen === 4 && rawFrame.startsWith("data", lineStart)) {
+				hasProtocolField = true;
+				let valStart = colon === -1 ? contentEnd : colon + 1;
+				if (valStart < contentEnd && rawFrame.charCodeAt(valStart) === 0x20) {
+					valStart++;
+				}
+				const value = rawFrame.slice(valStart, contentEnd);
+				if (firstDataLine === undefined) {
+					firstDataLine = value;
+				} else if (extraDataLines === undefined) {
+					extraDataLines = [firstDataLine, value];
+				} else {
+					extraDataLines.push(value);
+				}
+			}
 		}
+
+		if (nl === -1) break;
+		lineStart = nl + 1;
 	}
 
 	if (!hasProtocolField) {
-		const keepaliveOnly = rawFrame
-			.split(/\r?\n/)
-			.every((line) => line.length === 0 || line.startsWith(":"));
 		return { kind: keepaliveOnly ? "keepalive" : "malformed" };
 	}
-	if (dataLines.length === 0) {
+	if (firstDataLine === undefined) {
 		return { kind: "malformed" };
 	}
 
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(dataLines.join("\n")) as unknown;
+		parsed = JSON.parse(
+			extraDataLines ? extraDataLines.join("\n") : firstDataLine,
+		) as unknown;
 	} catch {
 		return { kind: "malformed" };
 	}

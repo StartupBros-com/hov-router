@@ -149,4 +149,100 @@ describe("classifyAnthropicSseFrame protocol activity", () => {
 		});
 		expect(JSON.stringify(classification)).not.toContain(privateMessage);
 	});
+
+	it("matches split(/\\r?\\n/) reference parsing across LF, CRLF, lone CR, comments, multi-line data, and malformed frames", () => {
+		const parseReferenceLines = (rawFrame: string) => {
+			let eventType: string | undefined;
+			const dataLines: string[] = [];
+			let hasProtocolField = false;
+			for (const line of rawFrame.split(/\r?\n/)) {
+				if (line.length === 0 || line.startsWith(":")) continue;
+				const colon = line.indexOf(":");
+				const field = colon === -1 ? line : line.slice(0, colon);
+				let value = colon === -1 ? "" : line.slice(colon + 1);
+				if (value.startsWith(" ")) value = value.slice(1);
+				if (field === "event") {
+					hasProtocolField = true;
+					eventType = value;
+				} else if (field === "data") {
+					hasProtocolField = true;
+					dataLines.push(value);
+				}
+			}
+			if (!hasProtocolField) {
+				const keepaliveOnly = rawFrame
+					.split(/\r?\n/)
+					.every((line) => line.length === 0 || line.startsWith(":"));
+				return {
+					earlyKind: keepaliveOnly ? "keepalive" : "malformed",
+				} as const;
+			}
+			if (dataLines.length === 0) {
+				return { earlyKind: "malformed" } as const;
+			}
+			return { eventType, jsonText: dataLines.join("\n") } as const;
+		};
+
+		const frames = [
+			"",
+			"\n",
+			"\r\n",
+			": comment",
+			": c1\r\n: c2\r\n",
+			"id: 42",
+			"retry: 1000\n: comment",
+			"event",
+			"data",
+			"event:\ndata: {}",
+			'event: ping\ndata: {"type":"ping"}',
+			'event: ping\r\ndata: {"type":"ping"}',
+			'event: ping\r\ndata: {"type":"ping"}\r\n',
+			'event: ping\ndata: {"type":"ping"}\r',
+			'event: ping\rdata: {"type":"ping"}',
+			'event:ping\ndata:{"type":"ping"}',
+			'event:  ping\ndata: {"type":"ping"}',
+			'event: wrong\nevent: ping\ndata: {"type":"ping"}',
+			'event: ping\ndata: {\ndata: "type": "ping"\ndata: }',
+			'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}',
+			'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}',
+			'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}',
+			'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"a\\":1}"}}',
+			'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","stop_reason":null}}',
+			'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","stop_reason":"end_turn"}}',
+			'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}',
+			'event: message_stop\ndata: {"type":"message_stop"}',
+			'event: future_event\ndata: {"type":"future_event"}',
+			'event: ping\ndata: {"type":"other"}',
+			'event: ping\ndata: "not-an-object"',
+			"event: ping\ndata: {broken",
+		];
+
+		for (const frame of frames) {
+			const ref = parseReferenceLines(frame);
+			const actual = classifyAnthropicSseFrame(frame);
+			if ("earlyKind" in ref) {
+				expect(actual).toEqual({ kind: ref.earlyKind });
+			} else {
+				let expectedMalformed = false;
+				try {
+					const parsed = JSON.parse(ref.jsonText);
+					if (
+						typeof parsed !== "object" ||
+						parsed === null ||
+						typeof parsed.type !== "string" ||
+						(ref.eventType !== undefined && ref.eventType !== parsed.type)
+					) {
+						expectedMalformed = true;
+					}
+				} catch {
+					expectedMalformed = true;
+				}
+				if (expectedMalformed) {
+					expect(actual).toEqual({ kind: "malformed" });
+				} else {
+					expect(actual.validProtocolActivity).toBeTrue();
+				}
+			}
+		}
+	});
 });
