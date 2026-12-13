@@ -48,12 +48,38 @@ export function createManagedGuard(options = {}) {
 			.split(") ")[1]
 			.split(" ")[19],
 	});
+	const ownerProcessProof = processProof(process.pid);
+	let cachedSecret = null;
+	let cachedSecretHash = null;
+	const secretHash = () => {
+		if (cachedSecret !== secret) {
+			cachedSecret = secret;
+			cachedSecretHash = createHash("sha256").update(secret).digest("hex");
+		}
+		return cachedSecretHash;
+	};
 	const bindingIdentity = () => ({
 		generation: backend.generation,
 		nonce: backend.candidateNonce,
 		sourceSha: backend.backendSourceSha,
-		secretHash: createHash("sha256").update(secret).digest("hex"),
+		secretHash: secretHash(),
 	});
+	const sameFair = (a, b) => {
+		if (a === b) return true;
+		if (!a || !b || typeof a !== "object" || typeof b !== "object")
+			return false;
+		if (a.kind !== b.kind || a.value !== b.value) return false;
+		let countA = 0;
+		for (const key in a) if (Object.hasOwn(a, key)) countA += 1;
+		let countB = 0;
+		for (const key in b) if (Object.hasOwn(b, key)) countB += 1;
+		return countA === 2 && countB === 2;
+	};
+	const workerProcessProof = (worker) => {
+		if (worker.exited) return null;
+		worker.processProof ??= processProof(worker.child.pid);
+		return worker.processProof;
+	};
 	const configHash = createHash("sha256")
 		.update(
 			JSON.stringify({
@@ -123,7 +149,7 @@ export function createManagedGuard(options = {}) {
 					context.deadlineAt === message.deadlineAt &&
 					context.workDeadlineAt === message.workDeadlineAt &&
 					context.cleanupDeadlineAt === message.cleanupDeadlineAt &&
-					JSON.stringify(context.fair) === JSON.stringify(message.fair),
+					sameFair(context.fair, message.fair),
 			);
 		},
 		eligibleActive: (record) =>
@@ -215,7 +241,100 @@ export function createManagedGuard(options = {}) {
 			admission.scheduler.drainBodyReaderQueue();
 		},
 	});
-	const snapshot = () => ({
+	let cachedIdentity = null;
+	let cachedIdentitySelected = null;
+	let cachedIdentitySelectedExited = false;
+	let cachedIdentityRetiring = null;
+	let cachedIdentityRetiringExited = false;
+	let cachedIdentityCandidatePid = null;
+	let cachedIdentityGeneration = null;
+	let cachedIdentityNonce = null;
+	let cachedIdentitySourceSha = null;
+	let cachedIdentitySecret = null;
+
+	const buildIdentity = (freshFileIdentity) => {
+		const candidatePid = candidate?.child?.pid ?? null;
+		const selectedExited = selected ? Boolean(selected.exited) : false;
+		const retiringExited = retiring ? Boolean(retiring.exited) : false;
+		if (
+			!freshFileIdentity &&
+			cachedIdentity !== null &&
+			cachedIdentitySelected === (selected ?? null) &&
+			cachedIdentitySelectedExited === selectedExited &&
+			cachedIdentityRetiring === (retiring ?? null) &&
+			cachedIdentityRetiringExited === retiringExited &&
+			cachedIdentityCandidatePid === candidatePid &&
+			cachedIdentityGeneration === backend.generation &&
+			cachedIdentityNonce === backend.candidateNonce &&
+			cachedIdentitySourceSha === backend.backendSourceSha &&
+			cachedIdentitySecret === secret
+		) {
+			return cachedIdentity;
+		}
+		const selectedArtifact = selected
+			? freshFileIdentity
+				? (selected.fileIdentity = fileIdentity(selected.path))
+				: (selected.fileIdentity ??= fileIdentity(selected.path))
+			: null;
+		const retiringArtifact = retiring
+			? freshFileIdentity
+				? (retiring.fileIdentity = fileIdentity(retiring.path))
+				: (retiring.fileIdentity ??= fileIdentity(retiring.path))
+			: null;
+		const identity = {
+			owner: {
+				...ownerIdentity,
+				process: ownerProcessProof,
+				binding: bindingIdentity(),
+				configHash,
+				protocol: CHANNEL,
+			},
+			candidate: candidate?.child
+				? { id: candidate.id, pid: candidate.child.pid }
+				: null,
+			selected: selected
+				? {
+						id: selected.id,
+						pid: selected.child.pid,
+						artifact: selectedArtifact,
+						sourceId:
+							selected.artifact.sourceSha ||
+							selected.artifact.sourceId ||
+							sourceId,
+						process: workerProcessProof(selected),
+						bundle: selected.artifact,
+					}
+				: null,
+			retiring: retiring
+				? {
+						id: retiring.id,
+						pid: retiring.child.pid,
+						process: workerProcessProof(retiring),
+						artifact: retiringArtifact,
+						sourceId:
+							retiring.artifact.sourceSha ||
+							retiring.artifact.sourceId ||
+							sourceId,
+					}
+				: null,
+			backend: {
+				sourceId: backend.backendSourceSha,
+				generation: backend.generation,
+			},
+		};
+		cachedIdentity = identity;
+		cachedIdentitySelected = selected ?? null;
+		cachedIdentitySelectedExited = selectedExited;
+		cachedIdentityRetiring = retiring ?? null;
+		cachedIdentityRetiringExited = retiringExited;
+		cachedIdentityCandidatePid = candidatePid;
+		cachedIdentityGeneration = backend.generation;
+		cachedIdentityNonce = backend.candidateNonce;
+		cachedIdentitySourceSha = backend.backendSourceSha;
+		cachedIdentitySecret = secret;
+		return identity;
+	};
+	const snapshot = ({ freshFileIdentity = true } = {}) => ({
 		state: backend.lifecycle,
 		generation: backend.generation,
 		epoch,
@@ -235,47 +354,7 @@ export function createManagedGuard(options = {}) {
 			peakBodyReaders: admission.scheduler.state.peakBodyReaders,
 			peakRecoveryWaits: admission.scheduler.state.peakRecoveryWaits,
 		},
-		identity: {
-			owner: {
-				...ownerIdentity,
-				process: processProof(process.pid),
-				binding: bindingIdentity(),
-				configHash,
-				protocol: CHANNEL,
-			},
-			candidate: candidate?.child
-				? { id: candidate.id, pid: candidate.child.pid }
-				: null,
-			selected: selected
-				? {
-						id: selected.id,
-						pid: selected.child.pid,
-						artifact: fileIdentity(selected.path),
-						sourceId:
-							selected.artifact.sourceSha ||
-							selected.artifact.sourceId ||
-							sourceId,
-						process: processProof(selected.child.pid),
-						bundle: selected.artifact,
-					}
-				: null,
-			retiring: retiring
-				? {
-						id: retiring.id,
-						pid: retiring.child.pid,
-						process: retiring.exited ? null : processProof(retiring.child.pid),
-						artifact: fileIdentity(retiring.path),
-						sourceId:
-							retiring.artifact.sourceSha ||
-							retiring.artifact.sourceId ||
-							sourceId,
-					}
-				: null,
-			backend: {
-				sourceId: backend.backendSourceSha,
-				generation: backend.generation,
-			},
-		},
+		identity: buildIdentity(freshFileIdentity),
 	});
 	const keyFor = (worker, id) => `${worker.id}/${id}`;
 	const completedCounters = {};
@@ -454,7 +533,7 @@ export function createManagedGuard(options = {}) {
 				context.deadlineAt !== message.deadlineAt ||
 				context.workDeadlineAt !== message.workDeadlineAt ||
 				context.cleanupDeadlineAt !== message.cleanupDeadlineAt ||
-				JSON.stringify(context.fair) !== JSON.stringify(message.fair)
+				!sameFair(context.fair, message.fair)
 			)
 				throw failure("GUARD_IPC_IDENTITY");
 			if (context.pending) throw failure("GUARD_IPC_BUSY");
@@ -483,7 +562,7 @@ export function createManagedGuard(options = {}) {
 				token: context.token,
 				generation: context.generation ?? backend.generation,
 				epoch,
-				binding: snapshot(),
+				binding: snapshot({ freshFileIdentity: false }),
 			});
 		} catch (error) {
 			if (worker.child.connected) worker.peer.reply(message, null, error);
@@ -537,6 +616,8 @@ export function createManagedGuard(options = {}) {
 			id,
 			child,
 			path,
+			fileIdentity: identity,
+			processProof: null,
 			artifact: { ...artifact, sha256: identity?.sha256 },
 			exited: false,
 			transfers: 0,
@@ -894,7 +975,13 @@ export function createManagedGuard(options = {}) {
 				socket.destroy();
 			});
 	};
-	const server = net.createServer({ pauseOnConnect: true }, transfer("public"));
+	// Match http.createServer's default TCP_NODELAY so transferred keep-alive
+	// sockets do not hit Linux's 40ms Nagle + delayed-ACK stall between headers
+	// and streamed body chunks.
+	const server = net.createServer(
+		{ pauseOnConnect: true, noDelay: true },
+		transfer("public"),
+	);
 	const privatePath =
 		options.privateSocketPath || env.HOV_ROUTER_TAILSCALE_SOCKET;
 	const privateServer = privatePath

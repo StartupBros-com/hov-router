@@ -116,7 +116,12 @@ const EMPTY_REQUEST_BODY = Buffer.alloc(0);
 // only fixed classification tokens, bounded counters, and a strictly validated
 // error-type token.
 const MAX_SSE_OUTCOME_EVENT_BYTES = 16 * 1_024;
+const MAX_SSE_OUTCOME_SAFE_UTF16_UNITS = Math.floor(
+	MAX_SSE_OUTCOME_EVENT_BYTES / 3,
+);
 const MAX_SSE_COMPATIBILITY_ALIAS_COUNT = 255;
+const GUARD_NODE_BODY = Symbol("guard-node-body");
+const GUARD_TELEMETRY_SOURCE = Symbol("guard-telemetry-source");
 const SAFE_SSE_ERROR_TYPES = new Set([
 	"api_error",
 	"authentication_error",
@@ -736,16 +741,12 @@ function isEventStreamResponse(response) {
 	);
 }
 
-function semanticErrorTypeFromData(data) {
-	try {
-		const payload = JSON.parse(data);
-		const candidate = payload?.error?.type ?? payload?.type;
-		return typeof candidate === "string" && SAFE_SSE_ERROR_TYPES.has(candidate)
-			? candidate
-			: "unknown_error";
-	} catch {
-		return "unknown_error";
-	}
+function semanticErrorTypeFromPayload(payload) {
+	if (typeof payload !== "object" || payload === null) return "unknown_error";
+	const candidate = payload.error?.type ?? payload.type;
+	return typeof candidate === "string" && SAFE_SSE_ERROR_TYPES.has(candidate)
+		? candidate
+		: "unknown_error";
 }
 
 /**
@@ -759,7 +760,9 @@ function createSseOutcomeObserver({ requireMessageStop = false } = {}) {
 	let pendingLine = "";
 	let eventName = "";
 	let eventData = "";
-	let eventBytes = 0;
+	let eventBytesExact = null;
+	let eventBytesUpper = 0;
+	let eventFieldCount = 0;
 	let dataLineSeen = false;
 	let parserDisabled = false;
 	let malformedSeen = false;
@@ -785,7 +788,9 @@ function createSseOutcomeObserver({ requireMessageStop = false } = {}) {
 	const resetEvent = () => {
 		eventName = "";
 		eventData = "";
-		eventBytes = 0;
+		eventBytesExact = null;
+		eventBytesUpper = 0;
+		eventFieldCount = 0;
 		dataLineSeen = false;
 	};
 
@@ -831,7 +836,7 @@ function createSseOutcomeObserver({ requireMessageStop = false } = {}) {
 
 		if (eventName === "error") {
 			if (eventTypeMismatch) markMalformed("event_type_mismatch");
-			errorType ??= semanticErrorTypeFromData(eventData);
+			errorType ??= semanticErrorTypeFromPayload(payload);
 		} else if (resolvedType === "message_stop") {
 			const validMessageStop =
 				dataLineSeen &&
@@ -849,72 +854,132 @@ function createSseOutcomeObserver({ requireMessageStop = false } = {}) {
 		resetEvent();
 	};
 
-	const consumeLine = (rawLine) => {
-		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-		if (line === "") {
+	const ensureExactEventBytes = () => {
+		if (eventBytesExact === null) {
+			eventBytesExact =
+				(eventName !== "" ? Buffer.byteLength(eventName) : 0) +
+				(dataLineSeen ? Buffer.byteLength(eventData) : 0);
+		}
+	};
+
+	const consumeSlice = (src, start, end) => {
+		if (end > start && src.charCodeAt(end - 1) === 13) end -= 1;
+		if (end === start) {
 			dispatchEvent();
 			return;
 		}
-		if (line.startsWith(":")) return;
+		if (src.charCodeAt(start) === 58) return;
 
-		const colon = line.indexOf(":");
-		const field = colon === -1 ? line : line.slice(0, colon);
-		let value = colon === -1 ? "" : line.slice(colon + 1);
-		if (value.startsWith(" ")) value = value.slice(1);
-		if (field === "event") {
+		const rawColon = src.indexOf(":", start);
+		const hasColon = rawColon !== -1 && rawColon < end;
+		const fieldEnd = hasColon ? rawColon : end;
+		const fieldLen = fieldEnd - start;
+		let isEvent = false;
+		if (fieldLen === 5 && src.startsWith("event", start)) {
+			isEvent = true;
+		} else if (!(fieldLen === 4 && src.startsWith("data", start))) {
+			return;
+		}
+
+		let valueStart = hasColon ? rawColon + 1 : end;
+		if (valueStart < end && src.charCodeAt(valueStart) === 32) {
+			valueStart += 1;
+		}
+		const value = valueStart === end ? "" : src.slice(valueStart, end);
+
+		if (isEvent) {
+			const valueUpper = value.length * 3;
+			if (
+				eventFieldCount === 0 &&
+				eventBytesExact === null &&
+				eventBytesUpper + valueUpper <= MAX_SSE_OUTCOME_EVENT_BYTES
+			) {
+				eventName = value;
+				eventFieldCount = 1;
+				eventBytesUpper += valueUpper;
+				return;
+			}
+			ensureExactEventBytes();
 			const valueBytes = Buffer.byteLength(value);
-			if (eventBytes + valueBytes > MAX_SSE_OUTCOME_EVENT_BYTES) {
+			if (eventBytesExact + valueBytes > MAX_SSE_OUTCOME_EVENT_BYTES) {
 				disableParserForLimit();
 				return;
 			}
 			eventName = value;
-			eventBytes += valueBytes;
+			eventFieldCount += 1;
+			eventBytesExact += valueBytes;
 			return;
 		}
-		if (field !== "data") return;
 
+		if (
+			!dataLineSeen &&
+			eventBytesExact === null &&
+			eventBytesUpper + value.length * 3 <= MAX_SSE_OUTCOME_EVENT_BYTES
+		) {
+			eventData = value;
+			dataLineSeen = true;
+			eventBytesUpper += value.length * 3;
+			return;
+		}
+		ensureExactEventBytes();
 		const separatorBytes = dataLineSeen ? 1 : 0;
 		const valueBytes = Buffer.byteLength(value);
 		if (
-			eventBytes + separatorBytes + valueBytes >
+			eventBytesExact + separatorBytes + valueBytes >
 			MAX_SSE_OUTCOME_EVENT_BYTES
 		) {
 			disableParserForLimit();
 			return;
 		}
-		eventData += `${dataLineSeen ? "\n" : ""}${value}`;
+		eventData = dataLineSeen ? `${eventData}\n${value}` : value;
 		dataLineSeen = true;
-		eventBytes += separatorBytes + valueBytes;
+		eventBytesExact += separatorBytes + valueBytes;
 	};
 
 	const consumeText = (text) => {
-		if (parserDisabled) return;
+		if (parserDisabled || text.length === 0) return;
 		let start = 0;
 		while (true) {
 			const newline = text.indexOf("\n", start);
 			if (newline === -1) break;
-			const fragment = text.slice(start, newline);
-			const completeLine = pendingLine + fragment;
-			pendingLine = "";
-			if (Buffer.byteLength(completeLine) > MAX_SSE_OUTCOME_EVENT_BYTES) {
-				disableParserForLimit();
-				return;
+			if (pendingLine === "") {
+				const lineLen = newline - start;
+				if (
+					lineLen > MAX_SSE_OUTCOME_SAFE_UTF16_UNITS &&
+					Buffer.byteLength(text.slice(start, newline)) >
+						MAX_SSE_OUTCOME_EVENT_BYTES
+				) {
+					disableParserForLimit();
+					return;
+				}
+				consumeSlice(text, start, newline);
+			} else {
+				const completeLine = pendingLine + text.slice(start, newline);
+				pendingLine = "";
+				if (
+					completeLine.length > MAX_SSE_OUTCOME_SAFE_UTF16_UNITS &&
+					Buffer.byteLength(completeLine) > MAX_SSE_OUTCOME_EVENT_BYTES
+				) {
+					disableParserForLimit();
+					return;
+				}
+				consumeSlice(completeLine, 0, completeLine.length);
 			}
-			consumeLine(completeLine);
 			if (parserDisabled) return;
 			start = newline + 1;
 		}
 
-		const tail = text.slice(start);
-		if (tail === "") return;
+		if (start >= text.length) return;
+		const tail = start === 0 ? text : text.slice(start);
 		if (
+			pendingLine.length + tail.length > MAX_SSE_OUTCOME_SAFE_UTF16_UNITS &&
 			Buffer.byteLength(pendingLine) + Buffer.byteLength(tail) >
-			MAX_SSE_OUTCOME_EVENT_BYTES
+				MAX_SSE_OUTCOME_EVENT_BYTES
 		) {
 			disableParserForLimit();
 			return;
 		}
-		pendingLine += tail;
+		pendingLine = pendingLine === "" ? tail : pendingLine + tail;
 	};
 
 	return {
@@ -1051,38 +1116,91 @@ function withRawResponseTelemetry(response, telemetry, options = {}) {
 	if (isEventStreamResponse(response)) {
 		telemetry.enableSseOutcomeObservation(options);
 	}
-	if (!response.body) {
+	const nodeHolder = response[GUARD_NODE_BODY];
+	const hasBody = nodeHolder ? true : Boolean(response.body);
+	if (!hasBody) {
 		telemetry.finish();
 		return response;
 	}
-	const body = response.body.pipeThrough(
-		new TransformStream({
-			transform(chunk, controller) {
-				telemetry.record(chunk);
-				controller.enqueue(chunk);
-			},
-			flush() {
-				telemetry.finish();
-			},
-		}),
-	);
-	return new Response(body, {
+	let materializedWebBody = null;
+	let takenByPipeline = false;
+	return {
 		status: response.status,
 		statusText: response.statusText,
 		headers: response.headers,
-	});
+		[GUARD_TELEMETRY_SOURCE]: {
+			hasBody: true,
+			takeForPipeline() {
+				if (materializedWebBody !== null || takenByPipeline) return null;
+				takenByPipeline = true;
+				if (nodeHolder && !nodeHolder.consumed) {
+					nodeHolder.consumed = true;
+					return {
+						nodeStream: nodeHolder.nodeStream,
+						preAttachError: nodeHolder.preAttachError,
+						detachPreAttach: nodeHolder.detachPreAttach,
+						telemetry,
+					};
+				}
+				return {
+					nodeStream: Readable.fromWeb(response.body),
+					preAttachError: null,
+					detachPreAttach: null,
+					telemetry,
+				};
+			},
+			cancelDirect() {
+				if (materializedWebBody !== null) {
+					return materializedWebBody.cancel();
+				}
+				if (nodeHolder && !nodeHolder.consumed) {
+					nodeHolder.consumed = true;
+					nodeHolder.nodeStream.destroy();
+					return Promise.resolve();
+				}
+				return response.body?.cancel();
+			},
+		},
+		get body() {
+			if (materializedWebBody === null) {
+				const rawWebBody = response.body;
+				materializedWebBody = rawWebBody
+					? rawWebBody.pipeThrough(
+							new TransformStream({
+								transform(chunk, controller) {
+									telemetry.record(chunk);
+									controller.enqueue(chunk);
+								},
+								flush() {
+									telemetry.finish();
+								},
+							}),
+						)
+					: null;
+			}
+			return materializedWebBody;
+		},
+	};
 }
 
 function rawResponseTelemetryFields(telemetry) {
 	return telemetry ? telemetry.snapshot() : {};
 }
 
-function responseBodyIdleWatchdog(timeoutMs, onTimeout) {
+function responseBodyIdleWatchdog(timeoutMs, onTimeout, telemetry = null) {
 	let timer = null;
+	let lastActivityAt = performance.now();
+	let destroyed = false;
 	let watchdog;
-	const arm = () => {
-		if (timer) clearTimeout(timer);
+	const schedule = (delayMs) => {
 		timer = setTimeout(() => {
+			timer = null;
+			if (destroyed) return;
+			const remainingMs = timeoutMs - (performance.now() - lastActivityAt);
+			if (remainingMs > 0) {
+				schedule(Math.ceil(remainingMs));
+				return;
+			}
 			const error = responseBodyIdleTimeoutError();
 			try {
 				Promise.resolve(onTimeout?.(error)).catch(() => {});
@@ -1090,22 +1208,28 @@ function responseBodyIdleWatchdog(timeoutMs, onTimeout) {
 				// Preserve the idle-timeout error if cancellation itself fails.
 			}
 			watchdog.destroy(error);
-		}, timeoutMs);
+		}, delayMs);
 		timer.unref?.();
 	};
 
 	watchdog = new Transform({
 		transform(chunk, _encoding, callback) {
-			arm();
+			lastActivityAt = performance.now();
+			telemetry?.record(chunk);
 			callback(null, chunk);
 		},
+		flush(callback) {
+			telemetry?.finish();
+			callback();
+		},
 		destroy(error, callback) {
+			destroyed = true;
 			if (timer) clearTimeout(timer);
 			timer = null;
 			callback(error);
 		},
 	});
-	arm();
+	schedule(timeoutMs);
 	return watchdog;
 }
 
@@ -1115,18 +1239,25 @@ async function pipelineResponseBody(
 	responseIdleTimeoutMs,
 	onTimeout,
 	onSourceFailure,
+	telemetry = null,
+	detachPreAttach = null,
 ) {
 	const observeSourceFailure = (error) => onSourceFailure?.(error);
 	source.on("error", observeSourceFailure);
+	detachPreAttach?.();
 	try {
 		await pipeline(
 			source,
-			responseBodyIdleWatchdog(responseIdleTimeoutMs, (error) => {
-				// Freeze the watchdog owner before cancelling readers/tearing down the
-				// downstream response, whose close event is derivative here.
-				onSourceFailure?.(error);
-				return onTimeout?.(error);
-			}),
+			responseBodyIdleWatchdog(
+				responseIdleTimeoutMs,
+				(error) => {
+					// Freeze the watchdog owner before cancelling readers/tearing down the
+					// downstream response, whose close event is derivative here.
+					onSourceFailure?.(error);
+					return onTimeout?.(error);
+				},
+				telemetry,
+			),
 			res,
 		);
 	} finally {
@@ -1146,6 +1277,25 @@ async function sendFinalResponse(
 		upstreamResponse.status,
 		responseHeaders(upstreamResponse.headers),
 	);
+	const carrier = upstreamResponse[GUARD_TELEMETRY_SOURCE];
+	const direct = carrier?.takeForPipeline();
+	if (direct) {
+		if (direct.preAttachError) {
+			direct.detachPreAttach?.();
+			onSourceFailure?.(direct.preAttachError);
+			throw direct.preAttachError;
+		}
+		await pipelineResponseBody(
+			direct.nodeStream,
+			res,
+			responseIdleTimeoutMs,
+			undefined,
+			onSourceFailure,
+			direct.telemetry,
+			direct.detachPreAttach,
+		);
+		return;
+	}
 	if (!upstreamResponse.body) {
 		res.end();
 		return;
@@ -1191,7 +1341,9 @@ async function readResponseForInspection(
 	signal,
 	softSignal,
 ) {
-	if (!response.body) {
+	const hasBody =
+		response[GUARD_TELEMETRY_SOURCE]?.hasBody ?? Boolean(response.body);
+	if (!hasBody) {
 		return { oversized: false, buffer: Buffer.alloc(0) };
 	}
 
@@ -1313,7 +1465,11 @@ async function cancelInspectedResponse(response, inspection) {
 		return;
 	}
 	try {
-		await response.body?.cancel();
+		if (response[GUARD_TELEMETRY_SOURCE]) {
+			await response[GUARD_TELEMETRY_SOURCE].cancelDirect();
+		} else {
+			await response.body?.cancel();
+		}
 	} catch {
 		// Best-effort: a completed or concurrently cancelled body needs no cleanup.
 	}
@@ -1496,7 +1652,7 @@ function toWebByteStream(source) {
 	});
 }
 
-function upstreamResponseBody(incoming, headers) {
+function upstreamNodeBody(incoming, headers) {
 	const encodings = (headers.get("content-encoding") || "")
 		.toLowerCase()
 		.split(",")
@@ -1515,18 +1671,60 @@ function upstreamResponseBody(incoming, headers) {
 		encodings.length > 5 ||
 		encodings.some((value) => !Object.hasOwn(decoderFactories, value))
 	) {
-		return toWebByteStream(incoming);
+		return incoming;
 	}
 	const decoders = encodings
 		.reverse()
 		.map((value) => decoderFactories[value]());
-	const body = toWebByteStream(decoders[decoders.length - 1]);
 	// The pipeline owns every decoder and the socket: cancellation or a decode
 	// error must destroy the complete chain, not leave the upstream running.
 	pipelineStreams(incoming, ...decoders, () => {});
 	headers.delete("content-encoding");
 	headers.delete("content-length");
-	return body;
+	return decoders[decoders.length - 1];
+}
+
+function createNodeBackedResponse(status, statusText, headers, nodeStream) {
+	if (!nodeStream) {
+		return { status, statusText, headers, body: null };
+	}
+	const holder = {
+		nodeStream,
+		webBody: null,
+		preAttachError: null,
+		consumed: false,
+		detachPreAttach() {
+			nodeStream.off("error", onPreAttachError);
+		},
+	};
+	const onPreAttachError = (error) => {
+		holder.preAttachError = error;
+	};
+	nodeStream.on("error", onPreAttachError);
+	return {
+		status,
+		statusText,
+		headers,
+		[GUARD_NODE_BODY]: holder,
+		get body() {
+			if (!holder.webBody) {
+				if (holder.preAttachError) {
+					const err = holder.preAttachError;
+					holder.webBody = new ReadableStream({
+						start(controller) {
+							controller.error(err);
+						},
+					});
+					holder.detachPreAttach();
+				} else {
+					holder.webBody = toWebByteStream(nodeStream);
+					holder.detachPreAttach();
+				}
+				holder.consumed = true;
+			}
+			return holder.webBody;
+		},
+	};
 }
 
 // The guard owns the pre-response deadline and post-response idle watchdog.
@@ -1537,7 +1735,12 @@ function upstreamResponseBody(incoming, headers) {
 // redirects or retry network failures. Supported compression is decoded before
 // semantic inspection, with matching response headers.
 function createUpstreamTransport() {
-	const agentOptions = { keepAlive: true, maxFreeSockets: 16, timeout: 0 };
+	const agentOptions = {
+		keepAlive: true,
+		maxFreeSockets: 16,
+		timeout: 0,
+		noDelay: true,
+	};
 	let httpAgent = new http.Agent(agentOptions);
 	let httpsAgent = new https.Agent(agentOptions);
 	const retiredAgents = new Set();
@@ -1576,14 +1779,11 @@ function createUpstreamTransport() {
 							const status = incoming.statusCode;
 							const hasBody =
 								init.method !== "HEAD" && ![204, 205, 304].includes(status);
-							const response = new Response(
-								hasBody
-									? upstreamResponseBody(incoming, responseHeaders)
-									: null,
-								{
-									status,
-									headers: responseHeaders,
-								},
+							const response = createNodeBackedResponse(
+								status,
+								incoming.statusMessage || "",
+								responseHeaders,
+								hasBody ? upstreamNodeBody(incoming, responseHeaders) : null,
 							);
 							if (!hasBody) incoming.resume();
 							resolve(response);

@@ -211,7 +211,6 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 			envelope,
 			binding,
 			options.secret ?? new Uint8Array(),
-			monotonicNowNs(),
 		);
 		if (!timing || !claimManagedTiming(claims, timing, binding))
 			return Response.json(
