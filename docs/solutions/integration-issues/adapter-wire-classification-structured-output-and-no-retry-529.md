@@ -1,6 +1,7 @@
 ---
 title: Adapter side-request routing needs one shared wire classifier, structured-output translation, and no-retry 529 handling
 date: 2026-12-10
+last_updated: 2026-12-12
 category: integration-issues
 module: agy-adapter
 problem_type: integration_issue
@@ -52,11 +53,10 @@ Running unmodified Claude Code against an Antigravity adapter route (`hov-router
 
 ## Solution
 
-1. **One canonical wire-protocol classifier (`#1200`, `1b2c757f`):**
-   - Added `packages/core/src/claude-code-wire.ts` using structural wire fields only (no prompt-text regexes) and shared it between `packages/proxy/src/claude-code-request.ts`, `packages/proxy/src/route-side-requests.ts`, and `packages/agy-adapter/src/request.ts`.
-   - Exhaustively partitioned adapter-route requests into `"served"` (title or main thread), `"helper"` (stateless tool-less requests), and `"agent"` (subagents and tool-bearing `output_config.format` requests).
-   - Extended `sideRequests` on exact-account route profiles to accept `{ helperModel, agentModel }` alongside backwards-compatible `{ model }`, letting operators map helpers and subagents to separate logical family buckets (`haiku`, `sonnet`, etc.) managed by combos.
-   - Kept away-summary recaps local (`recapText()` hardened in `#1195`, 12–33 ms offline) instead of adding prompt-text recap matching to `claude-code-wire.ts`.
+1. **Classify once, then route by purpose** (#1200, #1218, #1226, #1252):
+   - The original three-way split kept recaps local. That avoided a model call but could display fragments of the last exchange instead of a summary. Classifying every tool-less request as a helper also sent compaction to a short-answer model, even though its output becomes the next turn’s working history.
+   - `classifyClaudeCodeRequest` and `sideRequestClassForKind` in `packages/core/src/claude-code-wire.ts` now distinguish `served`, `helper`, `agent` and `compact`. The shared classifier recognizes anchored recap and compaction prompts. A compaction can lack tools; a subagent or structured-output request still takes precedence. Quoting the prompt mid-sentence must not reroute a human turn.
+   - On a split profile, titles and recaps use `helperModel`. `resolveSideRequestModel` in `packages/proxy/src/model-route-profiles.ts` uses `compactModel ?? agentModel` for compaction. `{ model }` still covers all side requests. For an otherwise unchanged exact or capability profile, `{ compactModel: "sonnet" }` moves only compaction. See [route side requests](../../routing-architecture.md#claude-code-route-side-requests) for eligibility, binding and budget rules.
 
 2. **Structured-output schema translation (`#1199`, `5b7a1698`):**
    - Added `translateAnthropicOutputFormat` and recursive `isOpenAIStrictJsonSchema` in `packages/openai-formats/src/utils.ts`.
@@ -71,7 +71,8 @@ Running unmodified Claude Code against an Antigravity adapter route (`hov-router
 
 ## Prevention
 
-- **Never duplicate Claude Code request classification across packages:** extend `packages/core/src/claude-code-wire.ts` and keep prompt-text regexes out of routing decisions. Callers that need a different quality tier (such as `outside-read`) should declare their own `--model` rather than relying on prompt sniffing in Router.
+- **Use the shared classifier, not free-text matching.** Test both a real fork and a human quoting its prompt. An independent caller such as `outside-read` should declare its own `--model` instead of relying on Router to infer intent.
+- **Verify both sides of a compaction.** Score what the agent does after resuming. A convincing summary or an unchanged client model label cannot establish that the compactor changed, or that the main model stayed put. In [#1249](https://github.com/StartupBros-com/hov-router/issues/1249), distinct router records identified the compactor and resumed model. The six synthetic tasks passed with and without the hook; that does not establish superiority.
 - **Any local upstream that has already waited out a bounded queue must emit `x-should-retry: false`**, and proxy retry loops must honor that header on both initial and subsequent attempts.
 - **Always run a real-binary rollback check with new profile/config fields populated** before cutting a release; strict allowlists (`PROFILE_KEYS`) turn additive profile keys into startup failures on the previous binary.
 - **Verification boundary:** OpenAI-compatible `response_format` (`200` strict JSON), `sideRequests` live split (`0` `refused-unknown` after deploy), and `x-should-retry: false` unit/integration tests were verified; Codex `text.format` translation is unit-tested (308/308) and awaits the first live Codex call after quota reset.

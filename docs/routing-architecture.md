@@ -139,6 +139,8 @@ Recaps keep a 60K-character limit. For routed compactions, the proxy estimates i
 
 A subagent that names another lane's picker keeps the existing conflict refusal. A token count and an actual main-thread turn (`main_turn`) stay on the profile. Without the field, nothing changes.
 
+Use the [paired continuation check](compaction-pilot.md) to verify which model wrote the summary, which model resumed, and whether the next answer respected the latest correction.
+
 ### Hosted WebSearch routing contract
 
 Hosted WebSearch is admitted and routed as a provider-owned capability, not as an ordinary client function or a post-selection model adaptation. The request must contain exactly one valid `web_search_20250305` declaration. Tool choice may be the admitted automatic shape, or the exact forced `{ "type": "tool", "name": "web_search" }` shape when no client functions are present; unsupported fields or choice shapes fail locally. Claude Code's exact `/v1/messages?beta=true` endpoint is a semantic alias for capability admission and attempt planning, while any other query-bearing route remains distinct and must carry its own exact proof.
