@@ -230,9 +230,11 @@ export function createAnthropicSemanticLivenessStream(
 		const meaningfulProgressExpiresFirst =
 			remainingMeaningfulProgressMs !== null &&
 			remainingMeaningfulProgressMs <= remainingProtocolIdleMs;
-		const nextRemainingMs = meaningfulProgressExpiresFirst
-			? remainingMeaningfulProgressMs
-			: remainingProtocolIdleMs;
+		const nextRemainingMs =
+			remainingMeaningfulProgressMs !== null &&
+			remainingMeaningfulProgressMs <= remainingProtocolIdleMs
+				? remainingMeaningfulProgressMs
+				: remainingProtocolIdleMs;
 
 		if (nextRemainingMs > 0) {
 			// Protocol/meaningful activity pushed the deadline forward since this
