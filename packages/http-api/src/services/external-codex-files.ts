@@ -67,17 +67,18 @@ export async function discoverCodexFiles(
 			})),
 		);
 
-		for (const group of groups)
+		for (const group of groups) {
+			const fileSet = new Set(group.files);
 			for (const path of group.files) {
 				const rel = relative(group.sourceDir, path);
 				const logical = rel.replace(/\.zst$/, "");
-				if (path.endsWith(".zst") && group.files.includes(path.slice(0, -4)))
-					continue;
+				if (path.endsWith(".zst") && fileSet.has(path.slice(0, -4))) continue;
 				const key = `${home}\0${logical}`;
 				if (seen.has(key)) continue;
 				seen.add(key);
 				out.push({ path, sourceDir: group.sourceDir, home });
 			}
+		}
 	}
 	return out;
 }
@@ -95,15 +96,20 @@ export async function* streamCodexLines(path: string): AsyncGenerator<string> {
 	try {
 		for await (const chunk of input) {
 			pending += String(chunk);
-			let newline = pending.indexOf("\n");
+			let start = 0;
+			let newline = pending.indexOf("\n", start);
 			while (newline >= 0) {
-				const line = pending.slice(0, newline);
-				pending = pending.slice(newline + 1);
-				yield line.endsWith("\r") ? line.slice(0, -1) : line;
+				const end =
+					newline > start && pending.charCodeAt(newline - 1) === 13
+						? newline - 1
+						: newline;
+				yield pending.slice(start, end);
+				start = newline + 1;
 				if (++count % 256 === 0)
 					await new Promise<void>((resolve) => setImmediate(resolve));
-				newline = pending.indexOf("\n");
+				newline = pending.indexOf("\n", start);
 			}
+			if (start > 0) pending = pending.slice(start);
 		}
 		if (pending) yield pending;
 	} finally {

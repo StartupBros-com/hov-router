@@ -54,6 +54,7 @@ import {
 import { api } from "../api";
 import {
 	getAccountTokenHealthQueryOptions,
+	getAllTokenHealthQueryOptions,
 	resolveAccountTokenHealth,
 } from "../hooks/queries";
 import { queryKeys } from "../lib/query-keys";
@@ -172,5 +173,73 @@ it("renders the token mark from the shared query cache", () => {
 		expect(html).toContain("OAuth token expired - Refresh token expired");
 	} finally {
 		queryClient.clear();
+	}
+});
+
+it("uses pre-fetched batch tokenHealth prop without issuing per-account fetches", () => {
+	const accountHealthSpy = spyOn(api, "getAccountTokenHealth");
+	const queryClient = new QueryClient();
+	try {
+		const html = renderToStaticMarkup(
+			<QueryClientProvider client={queryClient}>
+				<OAuthTokenStatus
+					accountName="test-account"
+					hasRefreshToken
+					provider="anthropic"
+					tokenHealth={{ status: "warning", message: "Expires in 2h" }}
+				/>
+			</QueryClientProvider>,
+		);
+		expect(html).toContain("OAuth token expiring soon - Expires in 2h");
+		expect(accountHealthSpy).not.toHaveBeenCalled();
+	} finally {
+		queryClient.clear();
+		accountHealthSpy.mockRestore();
+	}
+});
+
+it("batches fleet token health into one GET /api/token-health call and invalidates with accounts", async () => {
+	let status = "expired";
+	const globalHealthSpy = spyOn(api, "getTokenHealth").mockImplementation(
+		async () =>
+			({
+				success: true,
+				data: {
+					accounts: [
+						{
+							accountName: "acct-a",
+							status,
+							message: status === "expired" ? "Expired" : "Healthy",
+						},
+					],
+				},
+			}) as Awaited<ReturnType<typeof api.getTokenHealth>>,
+	);
+	const queryClient = new QueryClient({
+		defaultOptions: { queries: { retry: false } },
+	});
+	const observer = new QueryObserver(
+		queryClient,
+		getAllTokenHealthQueryOptions(),
+	);
+	const unsubscribe = observer.subscribe(() => {});
+	try {
+		await queryClient.refetchQueries({ queryKey: queryKeys.tokenHealthAll() });
+		expect(observer.getCurrentResult().data?.["acct-a"]).toEqual({
+			status: "expired",
+			message: "Expired",
+		});
+
+		status = "healthy";
+		await queryClient.invalidateQueries({ queryKey: queryKeys.accounts() });
+		expect(observer.getCurrentResult().data?.["acct-a"]).toEqual({
+			status: "healthy",
+			message: "Healthy",
+		});
+		expect(globalHealthSpy).toHaveBeenCalledTimes(2);
+	} finally {
+		unsubscribe();
+		queryClient.clear();
+		globalHealthSpy.mockRestore();
 	}
 });

@@ -296,4 +296,25 @@ describe("public subscription value feed under a slow reader", () => {
 		expect(old.status).toBe(503);
 		expect(await old.json()).toEqual({ error: "Unavailable" });
 	});
+
+	it("stops background pre-warming after IDLE_CUTOFF_MS with no requests and resumes on the next request", async () => {
+		const { handler, clock, state, timers } = setup();
+		const IDLE_CUTOFF_MS = constants.IDLE_CUTOFF_MS as number;
+		expect((await handler()).status).toBe(200);
+		expect(timers.rebuildDelays()).toEqual([REBUILD_AHEAD_MS]);
+		const callsAfterInitial = state.calls;
+
+		// Advance past the idle cutoff without any incoming request; firing the
+		// scheduled timer does not run a database valuation or re-arm itself.
+		clock.t = T0 + IDLE_CUTOFF_MS;
+		await timers.fireRebuild();
+		expect(state.calls).toBe(callsAfterInitial);
+		expect(timers.rebuildDelays()).toEqual([]);
+
+		// A fresh request restarts caching and background pre-warming.
+		const resumed = await handler();
+		expect(resumed.status).toBe(200);
+		expect(state.calls).toBeGreaterThan(callsAfterInitial);
+		expect(timers.rebuildDelays()).toEqual([REBUILD_AHEAD_MS]);
+	});
 });

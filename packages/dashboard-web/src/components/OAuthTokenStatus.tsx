@@ -9,9 +9,15 @@ interface OAuthTokenStatusProps {
 	hasRefreshToken: boolean;
 	/** Picks the re-login path the tooltip names. */
 	provider?: string;
+	/**
+	 * Pre-fetched token health from the parent fleet query (GET /api/token-health).
+	 * When supplied, suppresses the per-account useQuery so the accounts list
+	 * avoids N+1 HTTP calls.
+	 */
+	tokenHealth?: { status: TokenStatus; message: string };
 }
 
-type TokenStatus =
+export type TokenStatus =
 	| "healthy"
 	| "warning"
 	| "critical"
@@ -25,17 +31,20 @@ export function OAuthTokenStatus({
 	accountName,
 	hasRefreshToken,
 	provider,
+	tokenHealth,
 }: OAuthTokenStatusProps) {
 	// A shared query rather than a one-shot fetch: it re-checks whenever the
 	// accounts data is invalidated, so a re-login clears the mark (#866).
+	// Skipped when the parent already fetched fleet token health in one request.
 	const { data } = useQuery({
 		...getAccountTokenHealthQueryOptions(accountName),
-		enabled: hasRefreshToken,
+		enabled: hasRefreshToken && tokenHealth === undefined,
 	});
+	const resolved = tokenHealth ?? data;
 	const status: TokenStatus = !hasRefreshToken
 		? "no-refresh-token"
-		: (data?.status ?? "loading");
-	const message = data?.message ?? "Loading...";
+		: (resolved?.status ?? "loading");
+	const message = resolved?.message ?? "Loading...";
 
 	return (
 		<OAuthTokenStatusView

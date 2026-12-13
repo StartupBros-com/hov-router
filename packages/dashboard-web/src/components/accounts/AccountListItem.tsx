@@ -28,7 +28,10 @@ import {
 	providerSupportsAutoFeatures,
 	providerSupportsCustomBilling,
 } from "../../utils/provider-utils";
-import { OAuthTokenStatusWithBoundary } from "../OAuthTokenStatus";
+import {
+	OAuthTokenStatusWithBoundary,
+	type TokenStatus,
+} from "../OAuthTokenStatus";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -174,6 +177,7 @@ interface AccountListItemProps {
 	onClearSettingsError?: (accountId: string) => void;
 	account: Account;
 	routingStates?: readonly AccountFamilyRoutingState[];
+	tokenHealth?: { status: TokenStatus; message: string };
 	isPrimary?: boolean;
 	onPauseToggle: (account: Account) => void;
 	onForceResetRateLimit: (account: Account) => void;
@@ -370,6 +374,7 @@ export function AccountListItem({
 	onClearSettingsError,
 	account,
 	routingStates = [],
+	tokenHealth,
 	isPrimary = false,
 	onPauseToggle,
 	onForceResetRateLimit,
@@ -606,6 +611,7 @@ export function AccountListItem({
 							accountName={account.name}
 							hasRefreshToken={account.hasRefreshToken}
 							provider={account.provider}
+							tokenHealth={tokenHealth}
 						/>
 					</div>
 					{/* No bullet separators: they strand at line ends when this wraps.
