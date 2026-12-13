@@ -74,6 +74,18 @@ process.on("message", async (message, socket) => {
 					fair: context.fair,
 				};
 			};
+			let cachedSecret = null;
+			let cachedTimingSecret = null;
+			let cachedCorrelationSigner = null;
+			const refreshSecretCaches = () => {
+				if (cachedSecret !== binding.secret) {
+					cachedSecret = binding.secret;
+					cachedTimingSecret = Buffer.from(binding.secret, "base64url");
+					cachedCorrelationSigner = createGuardCorrelationSigner(
+						binding.secret,
+					);
+				}
+			};
 			guard = createGuard({
 				...config.options,
 				env: process.env,
@@ -93,7 +105,8 @@ process.on("message", async (message, socket) => {
 							return binding.backendSourceSha;
 						},
 						get timingSecret() {
-							return Buffer.from(binding.secret, "base64url");
+							refreshSecretCaches();
+							return cachedTimingSecret;
 						},
 						get replacementIdentity() {
 							return binding.replacementIdentity;
@@ -182,8 +195,10 @@ process.on("message", async (message, socket) => {
 								token: permission.token,
 							});
 						},
-						signCorrelation: (...args) =>
-							createGuardCorrelationSigner(binding.secret)(...args),
+						signCorrelation: (...args) => {
+							refreshSecretCaches();
+							return cachedCorrelationSigner(...args);
+						},
 						disposeContext(context) {
 							contexts.delete(context.id);
 							peer.send({
@@ -262,6 +277,7 @@ process.on("message", async (message, socket) => {
 				throw failure();
 			}
 			sockets.add(socket);
+			if (message.origin === "public") socket.setNoDelay?.(true);
 			socket.on("error", () => {});
 			socket.once("close", () => {
 				sockets.delete(socket);
