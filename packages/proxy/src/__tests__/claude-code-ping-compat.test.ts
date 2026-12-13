@@ -582,4 +582,71 @@ describe("Claude Code compatibility for translated keepalive pings", () => {
 		).toHaveLength(2);
 		expect(yielded.at(-1)).toEqual({ type: "message_stop" });
 	});
+
+	it("matches byte-for-byte rewrite semantics across multi-frame chunks, multiple event fields, and randomized splits", async () => {
+		const corpus = [
+			'event: message_start\ndata: {"type":"message_start","message":{"id":"m1"}}\n\n',
+			'event: ping\ndata: {"type":"ping"}\n\n',
+			'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}\n\n',
+			'event: ping\nevent: content_block_delta\ndata: {"type":"ping"}\n\n',
+			'event: content_block_delta\nevent: ping\ndata: {"type":"ping"}\n\n',
+			'event: ping\r\ndata: {"type":"ping"}\r\n\r\n',
+			'event: ping\nevent:\ndata: {"type":"ping"}\n\n',
+			": comment line\n\n",
+			'event: ping\ndata: {"type":"not_ping"}\n\n',
+			'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+		];
+		const expected = [
+			'event: message_start\ndata: {"type":"message_start","message":{"id":"m1"}}\n\n',
+			'event: message\ndata: {"type":"ping"}\n\n',
+			'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}\n\n',
+			'event: ping\nevent: content_block_delta\ndata: {"type":"ping"}\n\n',
+			'event: content_block_delta\nevent: message\ndata: {"type":"ping"}\n\n',
+			'event: message\r\ndata: {"type":"ping"}\r\n\r\n',
+			'event: ping\nevent:\ndata: {"type":"ping"}\n\n',
+			": comment line\n\n",
+			'event: ping\ndata: {"type":"not_ping"}\n\n',
+			'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+		].join("");
+
+		const fullBytes = encoder.encode(corpus.join(""));
+
+		// Whole-buffer single chunk (exercises direct zero-copy multi-frame coalescing)
+		const singleRes = adaptAnthropicSsePingsForClaudeCode(
+			claudeRequest(),
+			new URL("http://localhost:8788/v1/messages"),
+			sseResponse(chunkedStream([fullBytes])),
+		);
+		expect(await singleRes.text()).toBe(expected);
+
+		// One frame per chunk (exercises zero-copy passthrough on non-ping chunks)
+		const perFrameRes = adaptAnthropicSsePingsForClaudeCode(
+			claudeRequest(),
+			new URL("http://localhost:8788/v1/messages"),
+			sseResponse(chunkedStream(corpus.map((f) => encoder.encode(f)))),
+		);
+		expect(await perFrameRes.text()).toBe(expected);
+
+		// Randomized chunk splits (exercises mixed direct + buffered carry paths)
+		let seed = 0x1234abcd;
+		const nextRand = () => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return seed;
+		};
+		for (let trial = 0; trial < 30; trial++) {
+			const chunks: Uint8Array[] = [];
+			let offset = 0;
+			while (offset < fullBytes.byteLength) {
+				const size = 1 + (nextRand() % 41);
+				chunks.push(fullBytes.subarray(offset, offset + size));
+				offset += size;
+			}
+			const res = adaptAnthropicSsePingsForClaudeCode(
+				claudeRequest(),
+				new URL("http://localhost:8788/v1/messages"),
+				sseResponse(chunkedStream(chunks)),
+			);
+			expect(await res.text()).toBe(expected);
+		}
+	});
 });

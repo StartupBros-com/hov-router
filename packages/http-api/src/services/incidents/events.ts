@@ -87,9 +87,17 @@ export class IncidentEventBridge {
 
 	async evaluateRequest(request: RequestResponse): Promise<void> {
 		const nowMs = parseTimestamp(request.timestamp);
-		const accountName = request.accountUsed
-			? await this.lookupAccountName(request.accountUsed)
-			: null;
+		let accountNameLoaded = false;
+		let cachedAccountName: string | null = null;
+		const getAccountName = async (): Promise<string | null> => {
+			if (!accountNameLoaded) {
+				accountNameLoaded = true;
+				cachedAccountName = request.accountUsed
+					? await this.lookupAccountName(request.accountUsed)
+					: null;
+			}
+			return cachedAccountName;
+		};
 
 		// 1. Stale combo override downgrading latest model within same family
 		const override = request.comboModelOverride;
@@ -107,7 +115,7 @@ export class IncidentEventBridge {
 						severity: "warning",
 						summary: `${family} combo routing rewrites ${override.from} -> ${override.to} while ${override.from} is the canonical latest model. Update the combo to the '${family}' alias if it should follow latest, or dismiss/snooze if this pin is deliberate.`,
 						accountId: request.accountUsed,
-						accountName,
+						accountName: await getAccountName(),
 						model: override.to,
 						evidence: {
 							family,
@@ -151,7 +159,7 @@ export class IncidentEventBridge {
 					title: `Uncatalogued Claude model ${source}: ${model}`,
 					summary: `Traffic ${source === "requested" ? "requested" : source === "served" ? "served" : "invoked advisor"} ${model} (missing from CLAUDE_MODEL_IDS). ${passthroughNote} Register it in packages/core/src/models.ts; this advisory auto-resolves on deploy.`,
 					accountId: request.accountUsed,
-					accountName,
+					accountName: await getAccountName(),
 					provider: "anthropic",
 					model,
 					evidence: {
@@ -175,7 +183,7 @@ export class IncidentEventBridge {
 						severity: "warning",
 						summary: `Request ${request.id} used ${total.toLocaleString("en-US")} tokens, meeting the configured ${requestTokenThreshold.toLocaleString("en-US")} token limit.`,
 						accountId: request.accountUsed,
-						accountName,
+						accountName: await getAccountName(),
 						model: request.model ?? null,
 						evidence: {
 							tokens: total,

@@ -44,6 +44,37 @@ const ANTHROPIC_SHAPE_PROVIDERS = new Set(["anthropic", "claude-oauth"]);
 
 const MAX_BUFFER_BYTES = 16 * 1024;
 
+// Line-anchored: require `event: error` at start of buffer or after a line
+// boundary before matching the JSON type field in the subsequent ≤500 bytes.
+// match[1] = line-anchor group, match[2] = captured error type.
+const RATE_LIMIT_MARKER_ANTHROPIC =
+	/(^|\r?\n)event:\s*error[\s\S]{0,500}?"type"\s*:\s*"(rate_limit_error|overloaded_error)"/;
+const RATE_LIMIT_MARKER_GENERIC =
+	/(^|\r?\n)event:\s*error[\s\S]{0,500}?"type"\s*:\s*"(rate_limit_error)"/;
+
+// Keeps active-buffer mode armed while an `event: error` candidate remains in
+// the rolling window or an `event:` line ends with trailing whitespace at EOF.
+const ACTIVE_RETAIN_PATTERN = /(^|\r?\n)event:\s*(?:error|\s*$)/;
+
+// Byte-level idle DFA states for `(^|\r?\n)event:\s*error`.
+// Normal SSE traffic (`event: content_block_delta`, `data: ...`) stays in this
+// zero-allocation byte scanner using native `Uint8Array.indexOf(0x0a)` jumps
+// and only allocates a TextDecoder + rolling regex buffer when an `event: error`
+// (or ambiguous `event:` + newline/non-ASCII whitespace or leading UTF-8 BOM)
+// candidate is actually encountered.
+const STATE_SKIP_LINE = 0;
+const STATE_E = 1;
+const STATE_V = 2;
+const STATE_E2 = 3;
+const STATE_N = 4;
+const STATE_T = 5;
+const STATE_COLON = 6;
+const STATE_WS = 7;
+const STATE_ERR_R1 = 8;
+const STATE_ERR_R2 = 9;
+const STATE_ERR_O = 10;
+const STATE_ERR_R3 = 11;
+
 export interface SseRateLimitSniffer {
 	/**
 	 * Feed an outgoing stream chunk. Returns `true` exactly once — on the
@@ -76,29 +107,20 @@ export interface SseRateLimitSnifferOptions {
 export function createSseRateLimitSniffer(
 	opts: SseRateLimitSnifferOptions,
 ): SseRateLimitSniffer {
-	const isAnthropicShape = ANTHROPIC_SHAPE_PROVIDERS.has(opts.provider);
-	const typePattern = isAnthropicShape
-		? "rate_limit_error|overloaded_error"
-		: "rate_limit_error";
+	const markerRegex = ANTHROPIC_SHAPE_PROVIDERS.has(opts.provider)
+		? RATE_LIMIT_MARKER_ANTHROPIC
+		: RATE_LIMIT_MARKER_GENERIC;
 
-	// Line-anchored: require `event: error` at start of buffer or after a line
-	// boundary before matching the JSON type field in the subsequent ≤500 bytes.
-	// match[1] = line-anchor group, match[2] = captured error type.
-	const RATE_LIMIT_MARKER = new RegExp(
-		`(^|\\r?\\n)event:\\s*error[\\s\\S]{0,500}?"type"\\s*:\\s*"(${typePattern})"`,
-	);
-
-	const decoder = new TextDecoder("utf-8", { fatal: false });
+	let decoder: TextDecoder | null = null;
 	let buffer = "";
 	let fired = false;
+	let active = false;
+	let atStreamStart = true;
+	let state = STATE_E;
 
-	const sniffer: SseRateLimitSniffer = {
-		firedReason: null,
-
-		feed(chunk: Uint8Array): boolean {
-			if (fired) return false;
-
-			buffer += decoder.decode(chunk, { stream: true });
+	const feedActive = (slice: Uint8Array, lastChunkByte: number): boolean => {
+		if (slice.byteLength > 0) {
+			buffer += decoder?.decode(slice, { stream: true }) ?? "";
 
 			// Keep the buffer bounded. We trim from the front to preserve
 			// the most recent bytes, which is where an in-progress error
@@ -108,18 +130,146 @@ export function createSseRateLimitSniffer(
 			if (buffer.length > MAX_BUFFER_BYTES) {
 				buffer = `\n${buffer.slice(buffer.length - MAX_BUFFER_BYTES)}`;
 			}
+		}
 
-			const match = RATE_LIMIT_MARKER.exec(buffer);
-			if (match) {
-				fired = true;
-				// match[2] is the first capture group inside the typePattern alternation
-				// (match[1] is the line-anchor group).
-				sniffer.firedReason = match[2] as
-					| "rate_limit_error"
-					| "overloaded_error";
-				// Release the buffer; we won't need it again.
-				buffer = "";
-				return true;
+		const match = markerRegex.exec(buffer);
+		if (match) {
+			fired = true;
+			// match[2] is the first capture group inside the typePattern alternation
+			// (match[1] is the line-anchor group).
+			sniffer.firedReason = match[2] as "rate_limit_error" | "overloaded_error";
+			// Release the buffer; we won't need it again.
+			buffer = "";
+			decoder = null;
+			active = false;
+			return true;
+		}
+
+		// When the chunk ended on an ASCII newline, the UTF-8 decoder has no
+		// buffered continuation state and the next chunk starts at a fresh line.
+		// If no `event: error` or dangling `event:\s*` remains in the rolling
+		// buffer, drop back to the zero-allocation byte scanner.
+		if (lastChunkByte === 0x0a && !ACTIVE_RETAIN_PATTERN.test(buffer)) {
+			active = false;
+			buffer = "";
+			decoder = null;
+			state = STATE_E;
+		}
+
+		return false;
+	};
+
+	const activate = (
+		prefix: string,
+		chunk: Uint8Array,
+		offset: number,
+	): boolean => {
+		active = true;
+		buffer = prefix;
+		decoder = new TextDecoder("utf-8", { fatal: false });
+		return feedActive(
+			offset === 0 ? chunk : chunk.subarray(offset),
+			chunk[chunk.byteLength - 1] ?? -1,
+		);
+	};
+
+	const sniffer: SseRateLimitSniffer = {
+		firedReason: null,
+
+		feed(chunk: Uint8Array): boolean {
+			const len = chunk.byteLength;
+			if (fired || len === 0) return false;
+
+			if (active) {
+				return feedActive(chunk, chunk[len - 1] ?? -1);
+			}
+
+			if (atStreamStart) {
+				atStreamStart = false;
+				// Leading UTF-8 BOM (0xEF 0xBB 0xBF) is stripped by TextDecoder,
+				// so `event: error` immediately after a BOM matches `^`.
+				if (chunk[0] === 0xef) {
+					return activate("", chunk, 0);
+				}
+			}
+
+			let i = 0;
+			while (i < len) {
+				if (state === STATE_SKIP_LINE) {
+					const nl = chunk.indexOf(0x0a, i);
+					if (nl === -1) return false;
+					state = STATE_E;
+					i = nl + 1;
+					continue;
+				}
+
+				const b = chunk[i];
+				if (state === STATE_WS) {
+					if (
+						b === 0x20 ||
+						b === 0x09 ||
+						b === 0x0d ||
+						b === 0x0b ||
+						b === 0x0c
+					) {
+						i++;
+						continue;
+					}
+					if (b === 0x65) {
+						state = STATE_ERR_R1;
+						i++;
+						continue;
+					}
+					if (b === 0x0a || (b !== undefined && b >= 0x80)) {
+						return activate("\nevent: ", chunk, i);
+					}
+					state = STATE_SKIP_LINE;
+					i++;
+					continue;
+				}
+
+				if (b === 0x0a) {
+					state = STATE_E;
+					i++;
+					continue;
+				}
+
+				switch (state) {
+					case STATE_E:
+						state = b === 0x65 ? STATE_V : STATE_SKIP_LINE;
+						break;
+					case STATE_V:
+						state = b === 0x76 ? STATE_E2 : STATE_SKIP_LINE;
+						break;
+					case STATE_E2:
+						state = b === 0x65 ? STATE_N : STATE_SKIP_LINE;
+						break;
+					case STATE_N:
+						state = b === 0x6e ? STATE_T : STATE_SKIP_LINE;
+						break;
+					case STATE_T:
+						state = b === 0x74 ? STATE_COLON : STATE_SKIP_LINE;
+						break;
+					case STATE_COLON:
+						state = b === 0x3a ? STATE_WS : STATE_SKIP_LINE;
+						break;
+					case STATE_ERR_R1:
+						state = b === 0x72 ? STATE_ERR_R2 : STATE_SKIP_LINE;
+						break;
+					case STATE_ERR_R2:
+						state = b === 0x72 ? STATE_ERR_O : STATE_SKIP_LINE;
+						break;
+					case STATE_ERR_O:
+						state = b === 0x6f ? STATE_ERR_R3 : STATE_SKIP_LINE;
+						break;
+					case STATE_ERR_R3:
+						if (b === 0x72) {
+							return activate("\nevent: error", chunk, i + 1);
+						}
+						state = STATE_SKIP_LINE;
+						break;
+				}
+				i++;
 			}
 
 			return false;

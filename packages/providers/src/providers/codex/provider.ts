@@ -127,6 +127,7 @@ import {
 	CODEX_STREAM_EVENT_CATEGORIES,
 	type CodexStreamDiagnostics,
 	type CodexStreamEventCategory,
+	isCodexTraceEnabled,
 	summarizeCodexResponse,
 	type ToolCallSummary,
 	writeCodexAbortedAttemptTrace,
@@ -2882,60 +2883,62 @@ export class CodexProvider extends BaseProvider {
 				preserveClientSessionIdentity: nativeResponses,
 			});
 			// Best-effort, env-gated observability (no-op unless HOV_ROUTER_CODEX_TRACE_DIR set).
-			writeCodexTrace({
-				requestId: requestId ?? undefined,
-				attemptId: attemptId ?? undefined,
-				attemptOrdinal: Number.isFinite(attemptOrdinal)
-					? attemptOrdinal
-					: undefined,
-				attemptCause: attemptCause ?? undefined,
-				account: account?.name,
-				modelIn: body.model,
-				modelOut: codexBody.model,
-				logicalReasoningEffortRequested: reasoningEffortRequested,
-				logicalReasoningEffortSource: reasoningEffortSource,
-				physicalReasoningEffortApplied: codexBody.reasoning?.effort,
-				messageCount: body.messages.length,
-				sessionKeyHash: this.hashSessionKey(body),
-				promptCacheKeySet: Boolean(codexBody.prompt_cache_key),
-				promptCacheKeyId: codexBody.prompt_cache_key
-					? codexBody.prompt_cache_key.slice(-16)
-					: null,
-				affinitySessionIdentity: affinityDecision.sessionIdentity,
-				affinityRoutingHint: affinityDecision.routingHint,
-				cacheKeyMode: cacheKeyDecision.effectiveMode,
-				conversationId:
-					cacheKeyDecision.conversationIdentity?.slice(0, 16) ?? null,
-				cacheKeyContinuityBasis: cacheKeyDecision.continuityBasis,
-				cacheKeyContinuityApplied: cacheKeyDecision.continuityApplied,
-				continuityEvidenceId:
-					cacheKeyDecision.effectiveMode === "conversation"
-						? (cacheKeyDecision.canonicalConversationIdentity?.slice(0, 16) ??
+			if (isCodexTraceEnabled()) {
+				writeCodexTrace({
+					requestId: requestId ?? undefined,
+					attemptId: attemptId ?? undefined,
+					attemptOrdinal: Number.isFinite(attemptOrdinal)
+						? attemptOrdinal
+						: undefined,
+					attemptCause: attemptCause ?? undefined,
+					account: account?.name,
+					modelIn: body.model,
+					modelOut: codexBody.model,
+					logicalReasoningEffortRequested: reasoningEffortRequested,
+					logicalReasoningEffortSource: reasoningEffortSource,
+					physicalReasoningEffortApplied: codexBody.reasoning?.effort,
+					messageCount: body.messages.length,
+					sessionKeyHash: this.hashSessionKey(body),
+					promptCacheKeySet: Boolean(codexBody.prompt_cache_key),
+					promptCacheKeyId: codexBody.prompt_cache_key
+						? codexBody.prompt_cache_key.slice(-16)
+						: null,
+					affinitySessionIdentity: affinityDecision.sessionIdentity,
+					affinityRoutingHint: affinityDecision.routingHint,
+					cacheKeyMode: cacheKeyDecision.effectiveMode,
+					conversationId:
+						cacheKeyDecision.conversationIdentity?.slice(0, 16) ?? null,
+					cacheKeyContinuityBasis: cacheKeyDecision.continuityBasis,
+					cacheKeyContinuityApplied: cacheKeyDecision.continuityApplied,
+					continuityEvidenceId:
+						cacheKeyDecision.effectiveMode === "conversation"
+							? (cacheKeyDecision.canonicalConversationIdentity?.slice(0, 16) ??
+								null)
+							: null,
+					canonicalConversationId: cacheKeyDecision.continuityApplied
+						? (cacheKeyDecision.selectedConversationIdentity?.slice(0, 16) ??
 							null)
 						: null,
-				canonicalConversationId: cacheKeyDecision.continuityApplied
-					? (cacheKeyDecision.selectedConversationIdentity?.slice(0, 16) ??
-						null)
-					: null,
-				pacingCohortId: request.headers.get("x-hov-router-pacing-cohort-id"),
-				pacingRole: request.headers.get("x-hov-router-pacing-role"),
-				pacingWaitMs: request.headers.get("x-hov-router-pacing-wait-ms"),
-				pacingReleaseReason: request.headers.get(
-					"x-hov-router-pacing-release-reason",
-				),
-				isDescendant: isAttributedAgent,
-				orchestrationAdmission,
-				orchestrationBasis,
-				orchestrationDemotionObserved,
-				elapsedMsSinceRoot,
-				toolsBeforeCount: body.tools?.length ?? 0,
-				filteredToolNames,
-				instructions: codexBody.instructions,
-				tools: codexBody.tools,
-				codexInput: codexBody.input,
-				anthropicRequest: body,
-				codexRequest: codexBody,
-			});
+					pacingCohortId: request.headers.get("x-hov-router-pacing-cohort-id"),
+					pacingRole: request.headers.get("x-hov-router-pacing-role"),
+					pacingWaitMs: request.headers.get("x-hov-router-pacing-wait-ms"),
+					pacingReleaseReason: request.headers.get(
+						"x-hov-router-pacing-release-reason",
+					),
+					isDescendant: isAttributedAgent,
+					orchestrationAdmission,
+					orchestrationBasis,
+					orchestrationDemotionObserved,
+					elapsedMsSinceRoot,
+					toolsBeforeCount: body.tools?.length ?? 0,
+					filteredToolNames,
+					instructions: codexBody.instructions,
+					tools: codexBody.tools,
+					codexInput: codexBody.input,
+					anthropicRequest: body,
+					codexRequest: codexBody,
+				});
+			}
 
 			// hasCustomTools was already computed above (before any response-id
 			// input truncation) so processResponse's buffering-skip decision and
