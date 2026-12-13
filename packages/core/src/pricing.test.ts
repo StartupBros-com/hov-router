@@ -1302,4 +1302,32 @@ describe("long-context tier pricing", () => {
 		const expected = 250_000 * (6 / 1_000_000) + 10_000 * (3.75 / 1_000_000);
 		expect(cost).toBeCloseTo(expected, 10);
 	});
+
+	it("backs off after a failed NanoGPT fetch instead of retrying on every pricing estimate", async () => {
+		let nanogptAttempts = 0;
+		global.fetch = vi.fn((input: string | URL | Request) => {
+			if (String(input) === "https://models.dev/api.json") {
+				return Promise.resolve({
+					ok: true,
+					json: async () => tieredCatalogue(),
+				} as Response);
+			}
+			nanogptAttempts++;
+			return Promise.reject(new Error("nanogpt down"));
+		}) as typeof global.fetch;
+
+		const tokens = {
+			inputTokens: 10_000,
+			outputTokens: 1_000,
+			cacheReadInputTokens: 5_000,
+			cacheCreationInputTokens: 2_000,
+		};
+		const c1 = await estimateCostUSD(TIERED_MODEL_ID, tokens);
+		const c2 = await estimateCostUSD(TIERED_MODEL_ID, tokens);
+		const c3 = await estimateCostUSD(TIERED_MODEL_ID, tokens);
+
+		expect(c1).toBeCloseTo(c2, 12);
+		expect(c2).toBeCloseTo(c3, 12);
+		expect(nanogptAttempts).toBe(1);
+	});
 });
