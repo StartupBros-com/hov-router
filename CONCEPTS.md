@@ -35,6 +35,12 @@ is still unknown.
 A profile can keep former names that still resolve to it, so a client that saved one keeps
 working after a rename. Only the current name is offered to the client and recorded on requests.
 
+### Compaction fork
+
+A request to summarize a conversation for subsequent turns, distinct from a recap shown to a returning user.
+
+A **Route profile** can send this request to a different model without changing where the next ordinary turn runs. The model that writes the summary and the model that resumes the conversation are separate observations.
+
 ### Force route
 
 A request's demand that one exact account serve it, carried by the account header or by a

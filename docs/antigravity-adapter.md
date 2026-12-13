@@ -60,7 +60,8 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    Environment=HOV_ROUTER_LOG_DIR=%h/.local/state/hov-router/agy-adapter/logs
    # Opt-in, see "Disclosed limits": HOV_AGY_BYPASS=allow lets agy retry a failed command outside its sandbox.
    # Environment=HOV_AGY_BYPASS=allow
-   # Opt-in fleet mode (rely on dcg + agy-guard hooks instead of agy's sandbox and permission cards):
+   # Independent opt-ins: omit the OS sandbox, or trust hooks for ordinary ACP requests.
+   # Hooks do not confine writes to one workspace.
    # Environment=HOV_ROUTER_AGY_ADAPTER_NO_SANDBOX=1
    # Environment=HOV_ROUTER_AGY_ADAPTER_TRUST_HOOKS=1
 
@@ -162,7 +163,9 @@ The shared Router has no caller restriction, so another machine's Claude Code co
 
 It checks the file and the commands, not agy's behaviour; the hooks' behaviour is covered by the Unit 1 hooks results. `--hooks-file` points at a different file.
 
-The adapter launches `agy` with `HOV_AGY_ADAPTER=1` (the guard then denies instead of asking, and confines writes to the workspace, the private temporary folder and agy's artifact folder), a private `TMPDIR` under the state folder (off the workspace, so `default` mode keeps asking before edits), and only a small environment allowlist. `HOV_AGY_BYPASS` passes through when set.
+The adapter launches `agy` with `HOV_AGY_ADAPTER=1`, a private `TMPDIR` under the state folder, and a small environment allowlist. `HOV_AGY_BYPASS` passes through when set.
+
+**The workspace binds the conversation; it is not a filesystem boundary.** In adapter mode the host guard denies rather than asking. Since [hov-stack #1241](https://github.com/StartupBros-com/hov-stack/pull/1241), the guard permits ordinary writes to sibling worktrees and other repositories. It still protects hook and configuration files and checks commands. A particular write may still be denied by the sandbox or by [ACP permission policy](#permissions-and-agys-own-tools). Checking that the hook commands exist does not verify the installed guard's behavior.
 
 ## Process owner and queue
 
@@ -178,13 +181,14 @@ The adapter launches `agy` with `HOV_AGY_ADAPTER=1` (the guard then denies inste
 
 ## Permissions and `agy`'s own tools
 
-`agy` asks for permission through ACP. The adapter decides per request:
+The adapter decides only the permission requests `agy` sends over ACP. `--policy-file` maps a tool kind to `allow-in-workspace`, `allow`, `ask` or `deny`. Without `--trust-hooks`:
 
-- **Allowed by policy**, when the tool kind is `read`, `search`, `think` or `edit` and every path it names resolves inside the workspace (or when a tool kind is set to `allow` in `--policy-file`). Override with `--policy-file` (a JSON object mapping a tool kind to `allow-in-workspace`, `allow`, `ask` or `deny`).
-- **Denied** when a path leaves the workspace, or the tool is on the deny list.
+- **Workspace checks** apply to `allow-in-workspace` (the default for `read`, `search`, `think` and `edit`). A matching request must name at least one path, or the adapter asks. Every path must resolve inside the workspace after following symlinks. Only `read` also accepts paths in the process's private temporary folder, for example a handoff file.
+- **Denied** if a required path check fails or the tool is on the deny list. An explicit `allow` policy skips the path check, not the deny list.
 - **Asked** otherwise (commands, fetches, deletes, a request with no earlier `tool_call` for its id, a kind that disagrees). The card is streamed as text and the turn ends. The user answers in the next message with the option number or name; any other message cancels the request and is sent to `agy` as a new prompt. The card expires after 10 minutes. `allow_always` is never offered.
 - **`BypassSandbox`.** `agy` retries a command that failed in its sandbox (typically for lack of network) with `BypassSandbox: true`; title, kind and options are identical to the first request. The card says `BYPASS SANDBOX` in capitals, also when only the earlier `tool_call` carried the field, and such a request always asks (unless `--trust-hooks` is set).
-- **Hook-guarded fleet mode (`--no-sandbox`, `--trust-hooks`).** By default the adapter launches `agy acp --disable-telemetry --sandbox` and asks via text cards whenever `agy` escalates a command to ACP. On a host that relies on `dcg` and `agy-guard.sh` (already required at startup) instead of `agy`'s OS sandbox, pass `--no-sandbox` (`HOV_ROUTER_AGY_ADAPTER_NO_SANDBOX=1`) to omit `--sandbox` and `--trust-hooks` (`HOV_ROUTER_AGY_ADAPTER_TRUST_HOOKS=1`) to answer ACP permission requests that already passed the hooks with `allow_once` instead of pausing for a text card. Under `--trust-hooks`, `denyTools`, explicit `deny` entries in `--policy-file`, and `question` requests are still enforced, and `allow_always` is still never selected.
+
+**Hook-guarded fleet mode.** The two opt-ins are independent. `--no-sandbox` (`HOV_ROUTER_AGY_ADAPTER_NO_SANDBOX=1`) omits `--sandbox` from the default `agy acp --disable-telemetry --sandbox` launch. `--trust-hooks` (`HOV_ROUTER_AGY_ADAPTER_TRUST_HOOKS=1`) answers ordinary ACP permission requests with `allow_once` without the workspace path check. It still enforces `denyTools` and explicit `deny` policies, asks on `question`, and never selects `allow_always`. Hooks do not provide OS isolation.
 
 ### `schedule`, `swarm`, `run_workflow`
 
@@ -228,7 +232,7 @@ In headless use, nobody is there to answer a permission card. A turn whose `agy`
 Does not work, by design:
 
 - **No Claude Code tools, MCP servers or hooks** reach `agy`. It uses its own tools and its own skills; Claude Code's typed skills are plain text to it.
-- **No network from `agy`'s commands** unless `HOV_AGY_BYPASS=allow` (the guard's default is to deny `BypassSandbox` retries).
+- **Network access depends on the sandbox.** In the tested sandbox, commands had no network. The host guard denies `BypassSandbox` retries unless `HOV_AGY_BYPASS=allow`. That retry rule does not restrict unsandboxed network access.
 - **No non-base64 images, standalone tool results or non-streaming requests.** Base64 `image` blocks (`image/png`, `image/jpeg`, `image/gif`, `image/webp`) in the newest user message are forwarded as native ACP image blocks when `agy` advertises `promptCapabilities.image` (live-checked on `agy` 1.5.27, 2026-12-09), subject to `--max-image-bytes` (default 160,000 bytes, safely below the unverified ~192 KB truncation report). A standalone `tool_result`-only user turn is refused with 409; when a user switches `/model` into Antigravity after another model errored mid-tool-loop and Claude Code merges the new human text into the unanswered `tool_result` message, those `tool_result` blocks are folded into the one-time `TMPDIR` handoff digest. Subagents started by Claude Code's `Task` tool and side queries are refused, unless the profile's `sideRequests` sends them to ordinary routing.
 - **One folder per conversation**, under the project roots, on the adapter's host.
 
@@ -244,9 +248,9 @@ A continuation with no turn waiting (after an adapter restart, or when `agy` its
 
 From the [Unit 1 report](reports/2026-12-08-antigravity-unit1-evidence.md):
 
-- `agy` reads, edits and runs commands in the workspace by its own rules; `auto` mode runs commands in its sandbox without asking, and the guard, not the adapter, is what confines writes. Without the hooks it would be unconfined, which is why start-up refuses.
-- `--sandbox` blocks network inside agy's commands. A failed network command makes agy ask again with `BypassSandbox`.
-- In `default` mode edits and reads were not asked in Unit 1; the adapter's own policy therefore decides them, and a private `TMPDIR` is what keeps agy's temporary-folder allowance from becoming an unasked write outside the workspace.
+- In the tested `auto` mode, `agy` ran sandboxed commands without asking. The startup hook requirement is independent of the sandbox and does not guarantee workspace-only writes.
+- In Unit 1, `--sandbox` blocked network inside commands. A failed network command led to a `BypassSandbox` request.
+- The tested `default` mode did not ask about every read and edit. ACP policy cannot reject a call it never sees. The private `TMPDIR` keeps temporary files apart from the workspace, not the process confined to either folder.
 - A new `agy` process starts with agy's default model, thinking level and mode; the adapter re-applies them every time.
 - `agy` updates itself; frames recorded against 1.5.25 and 1.5.26 may change.
 - Google can suspend an account for a Terms-of-Service violation, and a repeat may be permanent. The adapter drives only the unmodified `agy`, with telemetry off, and latches on the first sign of a suspension.
