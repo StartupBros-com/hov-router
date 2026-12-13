@@ -211,8 +211,10 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 				: null;
 		// The bucket expression is computed ONCE in a subquery and grouped by
 		// its alias rather than repeating `timestamp / ?` in SELECT and GROUP BY.
+		// Runs on the bulk off-thread reader so multi-day range scans never stall
+		// live proxy streams on the main event loop.
 		const rows = bucketMs
-			? await this.queryMain<SnapshotDbRow>(
+			? await this.queryOffThread<SnapshotDbRow>(
 					`SELECT account_id, bucket * ? AS timestamp, window_key,
 					        AVG(utilization) AS utilization, MAX(resets_at) AS resets_at
 					 FROM (
@@ -223,13 +225,15 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 					 GROUP BY account_id, window_key, bucket
 					 ORDER BY timestamp ASC`,
 					[bucketMs, bucketMs, ...whereParams],
+					"bulk",
 				)
-			: await this.queryMain<SnapshotDbRow>(
+			: await this.queryOffThread<SnapshotDbRow>(
 					`SELECT account_id, timestamp, window_key, utilization, resets_at
 					 FROM usage_snapshots
 					 WHERE ${clauses.join(" AND ")}
 					 ORDER BY timestamp ASC, append_order ASC`,
 					whereParams,
+					"bulk",
 				);
 		return rows.map((r) => ({
 			accountId: r.account_id,
@@ -353,19 +357,19 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 		const requestedWindowOrderSql = requestedWindowPlaceholder
 			? `CASE WHEN window_key = CAST(${requestedWindowPlaceholder} AS TEXT) THEN 0 ELSE 1 END ASC,`
 			: "";
-		const commonCtes = `WITH requested_accounts(account_id) AS (
-				${requestedAccountsSql}
-			),
-			series_stats AS (
-				SELECT snapshots.account_id, snapshots.window_key,
-				       ${seriesPointStats}
-				FROM usage_snapshots snapshots
-				JOIN requested_accounts requested
-				  ON requested.account_id = snapshots.account_id
-				${filteredWhere}
-				GROUP BY snapshots.account_id, snapshots.window_key
-			),
-			ordered_series AS (
+		// When querying all windows over a bounded time window (`since` set,
+		// no specific `windowKey`), joining directly on `snapshots.account_id`
+		// steers SQLite onto `idx_usage_snapshots_acct_win_time_append_order`
+		// with no `window_key` constraint, scanning every historical row for
+		// each account across all months. Breaking that leading-column match
+		// via `snapshots.account_id || ''` lets SQLite range-scan
+		// `idx_usage_snapshots_ts` (`timestamp >= ?`) instead, cutting 24h
+		// fleet queries from full multi-month history scans to the target range.
+		const snapshotJoinCondition =
+			!requestedWindowPlaceholder && opts.since != null
+				? "requested.account_id = snapshots.account_id || ''"
+				: "requested.account_id = snapshots.account_id";
+		const rankingCtes = `ordered_series AS (
 				SELECT account_id, window_key, point_count, last_ts,
 				       ROW_NUMBER() OVER (
 				         ORDER BY ${requestedWindowOrderSql}
@@ -397,44 +401,66 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 				  (SELECT COUNT(DISTINCT account_id) FROM selected_series) AS selected_account_count
 			)`;
 
-		// Selection happens before the final row-producing SELECT. The adapter
-		// therefore receives only the strict prefix admitted by the fleet point
-		// budget instead of materializing every candidate series and discarding
-		// the tail in JavaScript. A JSON array keeps the bind count constant as
-		// the requested fleet grows; positional placeholders safely reuse the
-		// same values in every CTE on both adapters.
+		// Selection happens before the final row-producing SELECT. In bucketed
+		// mode, `bucketed_all AS MATERIALIZED` scans `usage_snapshots` once and
+		// feeds both `series_stats` and the final budgeted output instead of
+		// scanning the table twice. A JSON array keeps the bind count constant
+		// as the requested fleet grows.
 		const fleetSql = bucketMs
-			? `${commonCtes},
-				selected_bucket_rows AS (
-					SELECT snapshots.account_id,
-					       ${bucketExpression} AS bucket,
-					       snapshots.window_key,
-					       snapshots.utilization,
-					       snapshots.resets_at
-					FROM usage_snapshots snapshots
-					JOIN selected_series selected
-					  ON selected.account_id = snapshots.account_id
-					 AND selected.window_key = snapshots.window_key
-					${filteredWhere}
-				)
+			? `WITH requested_accounts(account_id) AS (
+				${requestedAccountsSql}
+			),
+			bucketed_all AS MATERIALIZED (
+				SELECT snapshots.account_id,
+				       snapshots.window_key,
+				       ${bucketExpression} AS bucket,
+				       AVG(snapshots.utilization) AS utilization,
+				       MAX(snapshots.resets_at) AS resets_at
+				FROM usage_snapshots snapshots
+				JOIN requested_accounts requested
+				  ON ${snapshotJoinCondition}
+				${filteredWhere}
+				GROUP BY snapshots.account_id, snapshots.window_key, ${bucketExpression}
+			),
+			series_stats AS MATERIALIZED (
+				SELECT account_id,
+				       window_key,
+				       COUNT(*) AS point_count,
+				       MAX(bucket) AS last_ts
+				FROM bucketed_all
+				GROUP BY account_id, window_key
+			),
+			${rankingCtes}
 				SELECT bucketed.account_id,
 				       bucketed.bucket * CAST(${bucketPlaceholder} AS BIGINT) AS timestamp,
 				       bucketed.window_key,
-				       AVG(bucketed.utilization) AS utilization,
-				       MAX(bucketed.resets_at) AS resets_at,
+				       bucketed.utilization,
+				       bucketed.resets_at,
 				       summary.total_series_count,
 				       summary.total_account_count,
 				       summary.selected_series_count,
 				       summary.selected_account_count
-				FROM selected_bucket_rows bucketed
+				FROM bucketed_all bucketed
+				JOIN selected_series selected
+				  ON selected.account_id = bucketed.account_id
+				 AND selected.window_key = bucketed.window_key
 				CROSS JOIN fleet_summary summary
-				GROUP BY bucketed.account_id, bucketed.window_key, bucketed.bucket,
-				         summary.total_series_count, summary.total_account_count,
-				         summary.selected_series_count, summary.selected_account_count
 				ORDER BY bucketed.account_id ${bytewiseCollationSql} ASC,
 				         bucketed.window_key ${bytewiseCollationSql} ASC,
 				         timestamp ASC`
-			: `${commonCtes}
+			: `WITH requested_accounts(account_id) AS (
+				${requestedAccountsSql}
+			),
+			series_stats AS MATERIALIZED (
+				SELECT snapshots.account_id, snapshots.window_key,
+				       ${seriesPointStats}
+				FROM usage_snapshots snapshots
+				JOIN requested_accounts requested
+				  ON ${snapshotJoinCondition}
+				${filteredWhere}
+				GROUP BY snapshots.account_id, snapshots.window_key
+			),
+			${rankingCtes}
 				SELECT snapshots.account_id,
 				       snapshots.timestamp,
 				       snapshots.window_key,
@@ -454,7 +480,11 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 				         snapshots.window_key ${bytewiseCollationSql} ASC,
 				         snapshots.timestamp ASC,
 				         snapshots.append_order ASC`;
-		const dbRows = await this.queryMain<FleetSnapshotDbRow>(fleetSql, params);
+		const dbRows = await this.queryOffThread<FleetSnapshotDbRow>(
+			fleetSql,
+			params,
+			"bulk",
+		);
 		const rows = dbRows.map((r) => ({
 			accountId: r.account_id,
 			timestamp: Number(r.timestamp),

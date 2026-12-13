@@ -640,6 +640,44 @@ describe("UsageHistoryRepository", () => {
 		expect(latestSql).not.toContain("ctid");
 	});
 
+	it("runs getSeries and getFleetUsageHistory on the bulk off-thread reader", async () => {
+		const lanes: string[] = [];
+		const sqls: string[] = [];
+		const stubAdapter = {
+			queryOffThread: async <R>(
+				sql: string,
+				_params: unknown[],
+				lane: string,
+			): Promise<R[]> => {
+				lanes.push(lane);
+				sqls.push(sql);
+				return [] as R[];
+			},
+			queryMain: async (): Promise<never[]> => {
+				throw new Error("should not query main thread");
+			},
+		} as unknown as BunSqlAdapter;
+		const repo = new UsageHistoryRepository(stubAdapter);
+
+		await repo.getSeries({ accountId: "acc1", since: 1_000, bucketMs: 60_000 });
+		await repo.getSeries({ accountId: "acc1", since: 1_000 });
+		await repo.getFleetUsageHistory({
+			accountIds: ["acc1"],
+			since: 1_000,
+			bucketMs: 60_000,
+		});
+		await repo.getFleetUsageHistory({
+			accountIds: ["acc1"],
+			since: 1_000,
+		});
+
+		expect(lanes).toEqual(["bulk", "bulk", "bulk", "bulk"]);
+		expect(sqls[2]).toContain("bucketed_all AS MATERIALIZED");
+		expect(sqls[2]).toContain(
+			"requested.account_id = snapshots.account_id || ''",
+		);
+	});
+
 	it("uses append_order rather than physical row locations for cleanup", async () => {
 		let cleanupSql = "";
 		const stubAdapter = {
