@@ -110,8 +110,8 @@ export function createAnthropicSemanticLivenessStream(
 	let remainingMeaningfulProgressMs: number | null =
 		meaningfulProgressTimeoutMs;
 	let observationStartedAt: number | null = null;
-	let scheduledTimeoutReason: AnthropicLivenessTimeoutReason | null = null;
 	let livenessTimer: ReturnType<typeof setTimeout> | null = null;
+	let livenessTimerDeadlineAt: number | null = null;
 	let downstreamController:
 		| ReadableStreamDefaultController<Uint8Array>
 		| undefined;
@@ -121,10 +121,16 @@ export function createAnthropicSemanticLivenessStream(
 		if (livenessTimer === null) return;
 		clearTimeout(livenessTimer);
 		livenessTimer = null;
+		livenessTimerDeadlineAt = null;
+	};
+
+	const armLivenessTimer = (now: number, remainingMs: number): void => {
+		const delayMs = Math.max(0, Math.ceil(remainingMs));
+		livenessTimerDeadlineAt = now + delayMs;
+		livenessTimer = setTimeout(handleLivenessTimeout, delayMs);
 	};
 
 	const pauseActiveObservation = (): void => {
-		clearLivenessTimer();
 		if (observationStartedAt === null) return;
 		const elapsedMs = performance.now() - observationStartedAt;
 		remainingProtocolIdleMs = Math.max(0, remainingProtocolIdleMs - elapsedMs);
@@ -135,7 +141,11 @@ export function createAnthropicSemanticLivenessStream(
 			);
 		}
 		observationStartedAt = null;
-		scheduledTimeoutReason = null;
+	};
+
+	const stopActiveObservation = (): void => {
+		pauseActiveObservation();
+		clearLivenessTimer();
 	};
 
 	const cancelOnce = (reason: unknown): Promise<void> => {
@@ -197,6 +207,7 @@ export function createAnthropicSemanticLivenessStream(
 
 	const handleLivenessTimeout = (): void => {
 		livenessTimer = null;
+		livenessTimerDeadlineAt = null;
 		if (
 			finalized ||
 			!semanticCommitted ||
@@ -207,7 +218,8 @@ export function createAnthropicSemanticLivenessStream(
 			return;
 		}
 
-		const elapsedMs = performance.now() - observationStartedAt;
+		const now = performance.now();
+		const elapsedMs = now - observationStartedAt;
 		remainingProtocolIdleMs = Math.max(0, remainingProtocolIdleMs - elapsedMs);
 		if (remainingMeaningfulProgressMs !== null) {
 			remainingMeaningfulProgressMs = Math.max(
@@ -215,14 +227,29 @@ export function createAnthropicSemanticLivenessStream(
 				remainingMeaningfulProgressMs - elapsedMs,
 			);
 		}
-		observationStartedAt = null;
-		const timeoutReason =
-			scheduledTimeoutReason ??
-			(remainingMeaningfulProgressMs !== null &&
+		const meaningfulProgressExpiresFirst =
+			remainingMeaningfulProgressMs !== null &&
+			remainingMeaningfulProgressMs <= remainingProtocolIdleMs;
+		const nextRemainingMs =
+			remainingMeaningfulProgressMs !== null &&
 			remainingMeaningfulProgressMs <= remainingProtocolIdleMs
+				? remainingMeaningfulProgressMs
+				: remainingProtocolIdleMs;
+
+		if (nextRemainingMs > 0) {
+			// Protocol/meaningful activity pushed the deadline forward since this
+			// timer was armed (or the timer woke slightly early). Re-arm once for
+			// the exact remaining budget instead of timing out.
+			observationStartedAt = now;
+			armLivenessTimer(now, nextRemainingMs);
+			return;
+		}
+
+		observationStartedAt = null;
+		const timeoutReason: AnthropicLivenessTimeoutReason =
+			meaningfulProgressExpiresFirst
 				? "meaningful_progress_timeout"
-				: "protocol_idle_timeout");
-		scheduledTimeoutReason = null;
+				: "protocol_idle_timeout";
 		finalized = true;
 		const timeoutError = new Error(
 			timeoutReason === "meaningful_progress_timeout"
@@ -244,38 +271,42 @@ export function createAnthropicSemanticLivenessStream(
 		) {
 			return;
 		}
-		observationStartedAt = performance.now();
-		clearLivenessTimer();
-		const meaningfulProgressExpiresFirst =
+		const now = performance.now();
+		observationStartedAt = now;
+		const remainingMs =
 			remainingMeaningfulProgressMs !== null &&
-			remainingMeaningfulProgressMs <= remainingProtocolIdleMs;
-		scheduledTimeoutReason = meaningfulProgressExpiresFirst
-			? "meaningful_progress_timeout"
-			: "protocol_idle_timeout";
-		livenessTimer = setTimeout(
-			handleLivenessTimeout,
-			Math.max(
-				0,
-				Math.ceil(
-					remainingMeaningfulProgressMs !== null &&
-						remainingMeaningfulProgressMs <= remainingProtocolIdleMs
-						? remainingMeaningfulProgressMs
-						: remainingProtocolIdleMs,
-				),
-			),
-		);
+			remainingMeaningfulProgressMs <= remainingProtocolIdleMs
+				? remainingMeaningfulProgressMs
+				: remainingProtocolIdleMs;
+		const desiredDeadline = now + Math.max(0, Math.ceil(remainingMs));
+
+		// Reuse an already-armed timer whenever it will wake at or before the
+		// current deadline: handleLivenessTimeout re-checks remaining budgets
+		// and re-arms if activity extended the window. This avoids per-chunk
+		// clearTimeout/setTimeout churn on healthy streams.
+		if (
+			livenessTimer !== null &&
+			livenessTimerDeadlineAt !== null &&
+			livenessTimerDeadlineAt <= desiredDeadline
+		) {
+			return;
+		}
+		clearLivenessTimer();
+		armLivenessTimer(now, remainingMs);
 	};
 
 	const inspectFrame = (frame: string): void => {
 		const classification = classifyAnthropicSseFrame(frame);
 		framesSeen = Math.min(Number.MAX_SAFE_INTEGER, framesSeen + 1);
 		incrementAnthropicSseFrameKindCount(frameKindCounts, classification.kind);
+		let activityNow: number | null = null;
 		if (classification.validProtocolActivity) {
 			validProtocolFramesSeen = Math.min(
 				Number.MAX_SAFE_INTEGER,
 				validProtocolFramesSeen + 1,
 			);
-			lastValidProtocolActivityAt = performance.now();
+			activityNow = performance.now();
+			lastValidProtocolActivityAt = activityNow;
 		}
 		if (classification.kind === "malformed") protocolClean = false;
 		if (classification.kind === "error") {
@@ -284,7 +315,7 @@ export function createAnthropicSemanticLivenessStream(
 			}
 			errorBoundarySeen = true;
 			semanticMonitoringEnded = true;
-			pauseActiveObservation();
+			stopActiveObservation();
 			return;
 		}
 		if (classification.kind === "message_stop") {
@@ -293,7 +324,7 @@ export function createAnthropicSemanticLivenessStream(
 			// message_stop can later qualify a clean EOF as route success.
 			messageStopSeen = true;
 			semanticMonitoringEnded = true;
-			pauseActiveObservation();
+			stopActiveObservation();
 			return;
 		}
 		if (semanticMonitoringEnded) return;
@@ -306,13 +337,13 @@ export function createAnthropicSemanticLivenessStream(
 				if (meaningfulProgressTimeoutMs !== null) {
 					remainingMeaningfulProgressMs = meaningfulProgressTimeoutMs;
 				}
-				lastMeaningfulProgressAt = performance.now();
+				lastMeaningfulProgressAt = activityNow ?? performance.now();
 				return;
 			case "terminal_delta":
 				// Terminal recovery and upstream terminal events own these paths.
 				// They must never be misreported as a semantic-liveness failure.
 				semanticMonitoringEnded = true;
-				pauseActiveObservation();
+				stopActiveObservation();
 				return;
 			case "keepalive":
 			case "structural":
@@ -336,7 +367,7 @@ export function createAnthropicSemanticLivenessStream(
 			parserDisabled = true;
 			protocolClean = false;
 			semanticMonitoringEnded = true;
-			pauseActiveObservation();
+			stopActiveObservation();
 		}
 	};
 
@@ -354,6 +385,7 @@ export function createAnthropicSemanticLivenessStream(
 				if (finalized) return;
 				if (done) {
 					finalized = true;
+					clearLivenessTimer();
 					if (
 						messageStopSeen &&
 						!errorBoundarySeen &&
@@ -370,6 +402,7 @@ export function createAnthropicSemanticLivenessStream(
 				inspectChunk(value);
 				if (errorBoundarySeen) {
 					finalized = true;
+					clearLivenessTimer();
 					controller.close();
 					const terminalError = new Error(
 						"Anthropic stream emitted a terminal SSE error event",
@@ -377,7 +410,7 @@ export function createAnthropicSemanticLivenessStream(
 					void cancelOnce(terminalError).catch(reportCancelError);
 				}
 			} catch (error) {
-				pauseActiveObservation();
+				stopActiveObservation();
 				if (finalized) return;
 				finalized = true;
 				controller.error(error);
@@ -387,7 +420,7 @@ export function createAnthropicSemanticLivenessStream(
 		cancel(reason) {
 			if (finalized) return;
 			finalized = true;
-			pauseActiveObservation();
+			stopActiveObservation();
 			return cancelOnce(reason);
 		},
 	});

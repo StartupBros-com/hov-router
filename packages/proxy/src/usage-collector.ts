@@ -323,9 +323,10 @@ function shouldParseSSEData(data: string, eventType: string): boolean {
 		case "message_start":
 		case "message_delta":
 		case "content_block_start":
-		case "content_block_delta":
 			return true;
 		default:
+			// content_block_delta no longer uses per-delta tiktoken counting;
+			// fall through so it is only parsed if a provider embeds usage/model metadata.
 			return (
 				data.includes("usage") ||
 				data.includes("message") ||
@@ -335,18 +336,31 @@ function shouldParseSSEData(data: string, eventType: string): boolean {
 }
 
 function processSSELine(line: string, state: RequestState): void {
+	if (line.length === 0) return;
 	const trimmed = line.trim();
 	if (!trimmed) return;
 
-	const parsed = parseSSELine(trimmed);
-	if (parsed.event) {
-		state.currentEvent = parsed.event;
-	} else if (
-		parsed.data &&
-		state.currentEvent &&
-		shouldParseSSEData(parsed.data, state.currentEvent)
-	) {
-		extractUsageFromData(parsed.data, state.currentEvent, state);
+	if (trimmed.startsWith("event:")) {
+		const event = (
+			trimmed.charCodeAt(6) === 0x20 ? trimmed.slice(7) : trimmed.slice(6)
+		).trim();
+		if (event) {
+			state.currentEvent = event;
+		}
+		return;
+	}
+
+	if (trimmed.startsWith("data:")) {
+		const data = (
+			trimmed.charCodeAt(5) === 0x20 ? trimmed.slice(6) : trimmed.slice(5)
+		).trim();
+		if (
+			data &&
+			state.currentEvent &&
+			shouldParseSSEData(data, state.currentEvent)
+		) {
+			extractUsageFromData(data, state.currentEvent, state);
+		}
 	}
 }
 
@@ -1039,8 +1053,14 @@ function processStreamChunk(
 			state.buffer += text.slice(lineStart);
 			return;
 		} else {
-			processSSELine(state.buffer + text.slice(lineStart, lineEnd), state);
+			const line =
+				state.buffer.length === 0
+					? text.slice(lineStart, lineEnd)
+					: state.buffer + text.slice(lineStart, lineEnd);
 			state.buffer = "";
+			if (line.length > 0) {
+				processSSELine(line, state);
+			}
 		}
 
 		lineStart = lineEnd + 1;

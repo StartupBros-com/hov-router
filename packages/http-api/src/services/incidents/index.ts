@@ -137,6 +137,8 @@ export class IncidentService {
 
 	private reconcileTimer: ReturnType<typeof setInterval> | null = null;
 	private reconcileFlight: Promise<void> | null = null;
+	private accountReconcileFlight: Promise<void> | null = null;
+	private accountReconcileQueued = false;
 	private pricingCatalogFlight: Promise<void> = Promise.resolve();
 	private pricingCatalogWarm: Promise<void> = Promise.resolve();
 	private pricingCatalogUnsubscribe: (() => void) | null = null;
@@ -167,20 +169,26 @@ export class IncidentService {
 					`Incident request evaluation failed for ${event.payload.id}: ${(error as Error).message}`,
 				);
 			});
-			// A successful request on a previously refused account can recover it;
-			// poke account reconciliation so recovery reflects quickly.
+			// A successful request on a previously faulted account (or an account in
+			// an exhausted provider pool) can recover it; poke account reconciliation
+			// only when this account can actually resolve an active incident so
+			// healthy traffic does not hammer SQLite on every 2xx response.
 			if (
 				event.payload.accountUsed &&
 				event.payload.success &&
 				event.payload.statusCode !== null &&
 				event.payload.statusCode >= 200 &&
-				event.payload.statusCode < 300
+				event.payload.statusCode < 300 &&
+				this.reconciler.mayRecoverOnAccountSuccess(event.payload.accountUsed)
 			) {
 				void this.reconcileAccountsSoon();
 			}
 		};
 
-		this.authFailureListener = (_event) => {
+		this.authFailureListener = (event) => {
+			if (event.accountId) {
+				this.reconciler.markAccountPotentiallyFaulted(event.accountId);
+			}
 			void this.reconcileAccountsSoon();
 		};
 
@@ -249,6 +257,7 @@ export class IncidentService {
 		this.engine.abortDeliveries();
 		await Promise.allSettled([
 			this.reconcileFlight ?? Promise.resolve(),
+			this.accountReconcileFlight ?? Promise.resolve(),
 			this.pricingCatalogFlight,
 			this.engine.drainDeliveries(),
 		]);
@@ -291,16 +300,35 @@ export class IncidentService {
 	}
 
 	private reconcileAccountsSoon(): Promise<void> {
-		return this.reconciler.reconcileAccountsAndPools().catch((error) => {
-			log.warn(
-				`Account incident reconciliation failed: ${(error as Error).message}`,
-			);
+		if (this.accountReconcileFlight) {
+			this.accountReconcileQueued = true;
+			return this.accountReconcileFlight;
+		}
+		const run = async (): Promise<void> => {
+			do {
+				this.accountReconcileQueued = false;
+				try {
+					await this.reconciler.reconcileAccountsAndPools();
+				} catch (error) {
+					log.warn(
+						`Account incident reconciliation failed: ${(error as Error).message}`,
+					);
+				}
+			} while (this.accountReconcileQueued && this.started);
+		};
+		const flight = run().finally(() => {
+			if (this.accountReconcileFlight === flight) {
+				this.accountReconcileFlight = null;
+			}
 		});
+		this.accountReconcileFlight = flight;
+		return flight;
 	}
 
 	private async handleOrgPermissionDenied(
 		event: OrgPermissionDeniedEvt,
 	): Promise<void> {
+		this.reconciler.markAccountPotentiallyFaulted(event.accountId);
 		try {
 			await this.engine.observe(
 				{
