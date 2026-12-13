@@ -67,6 +67,7 @@ export {
 export * from "./org-permission-denied-events";
 export * from "./public-value-plans";
 export * from "./reauth-instructions";
+export * from "./request-body-metadata";
 
 // Export types for model mappings - defined inline in model-mappings.ts
 export type ModelMapping = { [anthropicModel: string]: string | string[] };
