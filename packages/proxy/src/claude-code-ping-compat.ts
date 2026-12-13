@@ -4,6 +4,7 @@ import { classifyAnthropicSseFrame } from "./anthropic-sse-frame-classifier";
 
 const EVENT_PING_PREFIX = new TextEncoder().encode("event: ");
 const EVENT_FIELD_PREFIX = new TextEncoder().encode("event:");
+const EVENT_PING_LINE = new TextEncoder().encode("event: ping");
 const PING_VALUE = new TextEncoder().encode("ping");
 const MESSAGE_VALUE = new TextEncoder().encode("message");
 const MAX_FRAME_DELIMITER_BYTES = 4;
@@ -27,33 +28,28 @@ function findFrameDelimiter(
 	length: number,
 	from: number,
 ): FrameDelimiter | null {
-	for (let index = from; index < length; index++) {
-		let afterFirstLine: number;
-		if (bytes[index] === 0x0a) {
-			afterFirstLine = index + 1;
-		} else if (
-			bytes[index] === 0x0d &&
-			index + 1 < length &&
-			bytes[index + 1] === 0x0a
-		) {
-			afterFirstLine = index + 2;
-		} else {
-			continue;
-		}
-		// The buffer is reused across frames, so bytes at or past `length` are
-		// stale leftovers of earlier, longer frames — never delimiter evidence.
-		if (afterFirstLine >= length) continue;
+	// The buffer is reused across frames, so bound the search view to `length`
+	// to ensure bytes at or past `length` are never scanned as delimiter evidence.
+	const view = length === bytes.byteLength ? bytes : bytes.subarray(0, length);
+	let cursor = from;
+	while (cursor < length) {
+		const lf = view.indexOf(0x0a, cursor);
+		if (lf === -1) return null;
+		const afterFirstLine = lf + 1;
+		if (afterFirstLine >= length) return null;
 
-		if (bytes[afterFirstLine] === 0x0a) {
-			return { start: index, end: afterFirstLine + 1 };
+		const start = lf > from && view[lf - 1] === 0x0d ? lf - 1 : lf;
+		if (view[afterFirstLine] === 0x0a) {
+			return { start, end: afterFirstLine + 1 };
 		}
 		if (
-			bytes[afterFirstLine] === 0x0d &&
+			view[afterFirstLine] === 0x0d &&
 			afterFirstLine + 1 < length &&
-			bytes[afterFirstLine + 1] === 0x0a
+			view[afterFirstLine + 1] === 0x0a
 		) {
-			return { start: index, end: afterFirstLine + 2 };
+			return { start, end: afterFirstLine + 2 };
 		}
+		cursor = afterFirstLine;
 	}
 	return null;
 }
@@ -72,33 +68,45 @@ function startsWithAt(
 
 function findEffectiveExactPingValue(frame: Uint8Array): number | null {
 	let effectiveEventValue: number | null = null;
+	const len = frame.byteLength;
 	let lineStart = 0;
-	while (lineStart <= frame.byteLength) {
-		let lineEnd = lineStart;
-		while (lineEnd < frame.byteLength && frame[lineEnd] !== 0x0a) lineEnd++;
+	while (lineStart <= len) {
+		const nl = frame.indexOf(0x0a, lineStart);
+		const lineEnd = nl === -1 ? len : nl;
 		const contentEnd =
 			lineEnd > lineStart && frame[lineEnd - 1] === 0x0d
 				? lineEnd - 1
 				: lineEnd;
+		const lineLen = contentEnd - lineStart;
 		if (
-			contentEnd - lineStart ===
-				EVENT_PING_PREFIX.byteLength + PING_VALUE.byteLength &&
-			startsWithAt(frame, EVENT_PING_PREFIX, lineStart) &&
-			startsWithAt(frame, PING_VALUE, lineStart + EVENT_PING_PREFIX.byteLength)
+			lineLen === EVENT_PING_LINE.byteLength &&
+			frame[lineStart] === 0x65 &&
+			startsWithAt(frame, EVENT_PING_LINE, lineStart)
 		) {
 			effectiveEventValue = lineStart + EVENT_PING_PREFIX.byteLength;
-		} else if (startsWithAt(frame, EVENT_FIELD_PREFIX, lineStart)) {
+		} else if (
+			effectiveEventValue !== null &&
+			lineLen >= EVENT_FIELD_PREFIX.byteLength &&
+			frame[lineStart] === 0x65 &&
+			startsWithAt(frame, EVENT_FIELD_PREFIX, lineStart)
+		) {
 			// The last event field wins under SSE dispatch semantics. A later event
 			// line must invalidate an earlier exact `event: ping` candidate.
 			effectiveEventValue = null;
 		}
-		if (lineEnd >= frame.byteLength) break;
-		lineStart = lineEnd + 1;
+		if (nl === -1) break;
+		lineStart = nl + 1;
 	}
 	return effectiveEventValue;
 }
 
 function rewritePingFrame(frame: Uint8Array): Uint8Array | null {
+	// Check raw bytes for an effective exact `event: ping` line BEFORE
+	// UTF-8 decoding and JSON classification: 99.9%+ of SSE frames are not
+	// pings and bail out immediately without allocating or parsing JSON.
+	const pingValueOffset = findEffectiveExactPingValue(frame);
+	if (pingValueOffset === null) return null;
+
 	let decoded: string;
 	try {
 		decoded = fatalDecoder.decode(frame);
@@ -113,8 +121,6 @@ function rewritePingFrame(frame: Uint8Array): Uint8Array | null {
 		return null;
 	}
 
-	const pingValueOffset = findEffectiveExactPingValue(frame);
-	if (pingValueOffset === null) return null;
 	const rewritten = new Uint8Array(
 		frame.byteLength - PING_VALUE.byteLength + MESSAGE_VALUE.byteLength,
 	);
@@ -135,6 +141,9 @@ class ClaudeCodePingFrameRewriter {
 
 	push(chunk: Uint8Array): Uint8Array[] {
 		if (this.disabled || chunk.byteLength === 0) return [chunk];
+		if (this.length === 0) {
+			return this.pushDirect(chunk);
+		}
 		const output: Uint8Array[] = [];
 		let chunkOffset = 0;
 		while (chunkOffset < chunk.byteLength) {
@@ -173,8 +182,76 @@ class ClaudeCodePingFrameRewriter {
 		return output;
 	}
 
+	private pushDirect(chunk: Uint8Array): Uint8Array[] {
+		const len = chunk.byteLength;
+		let frameStart = 0;
+		let unchangedStart = 0;
+		let output: Uint8Array[] | null = null;
+		let delimiter = findFrameDelimiter(chunk, len, 0);
+
+		while (delimiter) {
+			const frameLength = delimiter.start - frameStart;
+			if (frameLength > BUFFER_SIZES.SSE_TRANSPORT_FRAME_MAX_BYTES) {
+				this.reset(true);
+				if (!output) return [chunk];
+				output.push(chunk.subarray(unchangedStart));
+				return output;
+			}
+
+			const frame = chunk.subarray(frameStart, delimiter.start);
+			const rewritten = rewritePingFrame(frame);
+			if (rewritten) {
+				if (!output) output = [];
+				if (unchangedStart < frameStart) {
+					output.push(chunk.subarray(unchangedStart, frameStart));
+				}
+				const complete = new Uint8Array(
+					rewritten.byteLength + delimiter.end - delimiter.start,
+				);
+				complete.set(rewritten, 0);
+				complete.set(
+					chunk.subarray(delimiter.start, delimiter.end),
+					rewritten.byteLength,
+				);
+				output.push(complete);
+				unchangedStart = delimiter.end;
+			}
+
+			frameStart = delimiter.end;
+			delimiter = findFrameDelimiter(chunk, len, frameStart);
+		}
+
+		// Entire chunk held bounded unchanged complete frames — zero-copy passthrough.
+		if (!output && frameStart === len) {
+			return [chunk];
+		}
+
+		if (unchangedStart < frameStart) {
+			if (!output) output = [];
+			output.push(chunk.subarray(unchangedStart, frameStart));
+		}
+
+		const remaining = len - frameStart;
+		if (remaining > 0) {
+			if (
+				remaining > BUFFER_SIZES.SSE_TRANSPORT_TAIL_MAX_BYTES &&
+				remaining >= MAX_PARSER_WINDOW_BYTES
+			) {
+				this.reset(true);
+				if (!output) return [chunk];
+				output.push(chunk.subarray(frameStart));
+				return output;
+			}
+			this.append(chunk.subarray(frameStart));
+			this.scanOffset = Math.max(0, this.length - 3);
+		}
+
+		return output ?? [];
+	}
+
 	private drainCompleteFrames(output: Uint8Array[]): void {
 		let frameStart = 0;
+		let unchangedStart = 0;
 		let delimiter = findFrameDelimiter(
 			this.bytes,
 			this.length,
@@ -183,7 +260,7 @@ class ClaudeCodePingFrameRewriter {
 		while (delimiter) {
 			const frameLength = delimiter.start - frameStart;
 			if (frameLength > BUFFER_SIZES.SSE_TRANSPORT_FRAME_MAX_BYTES) {
-				output.push(this.bytes.slice(frameStart, this.length));
+				output.push(this.bytes.slice(unchangedStart, this.length));
 				this.reset(true);
 				return;
 			}
@@ -191,6 +268,9 @@ class ClaudeCodePingFrameRewriter {
 			const frame = this.bytes.subarray(frameStart, delimiter.start);
 			const rewritten = rewritePingFrame(frame);
 			if (rewritten) {
+				if (unchangedStart < frameStart) {
+					output.push(this.bytes.slice(unchangedStart, frameStart));
+				}
 				const complete = new Uint8Array(
 					rewritten.byteLength + delimiter.end - delimiter.start,
 				);
@@ -200,14 +280,16 @@ class ClaudeCodePingFrameRewriter {
 					rewritten.byteLength,
 				);
 				output.push(complete);
-			} else {
-				output.push(this.bytes.slice(frameStart, delimiter.end));
+				unchangedStart = delimiter.end;
 			}
 
 			frameStart = delimiter.end;
 			delimiter = findFrameDelimiter(this.bytes, this.length, frameStart);
 		}
 
+		if (unchangedStart < frameStart) {
+			output.push(this.bytes.slice(unchangedStart, frameStart));
+		}
 		if (frameStart > 0) this.compact(frameStart);
 		this.scanOffset = Math.max(0, this.length - 3);
 	}
@@ -288,26 +370,45 @@ export function adaptAnthropicSsePingsForClaudeCode(
 		return response;
 	}
 
+	const body = response.body;
+	if (!body) return response;
+
 	const rewriter = new ClaudeCodePingFrameRewriter();
-	const transformed = response.body?.pipeThrough(
-		new TransformStream<Uint8Array, Uint8Array>({
-			transform(chunk, controller) {
+	const reader = body.getReader();
+	const transformed = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) {
+					const tail = rewriter.flush();
+					if (tail) controller.enqueue(tail);
+					controller.close();
+					return;
+				}
+				let outputs: Uint8Array[];
 				try {
-					for (const output of rewriter.push(chunk)) {
-						controller.enqueue(output);
-					}
+					outputs = rewriter.push(value);
 				} catch {
 					const pending = rewriter.failOpen();
-					if (pending) controller.enqueue(pending);
+					if (pending) {
+						controller.enqueue(pending);
+						return;
+					}
+					continue;
 				}
-			},
-			flush(controller) {
-				const tail = rewriter.flush();
-				if (tail) controller.enqueue(tail);
-			},
-		}),
-	);
-	if (!transformed) return response;
+				if (outputs.length > 0) {
+					for (let i = 0; i < outputs.length; i++) {
+						const out = outputs[i];
+						if (out) controller.enqueue(out);
+					}
+					return;
+				}
+			}
+		},
+		cancel(reason) {
+			return reader.cancel(reason);
+		},
+	});
 
 	const headers = new Headers(response.headers);
 	headers.delete("content-length");
