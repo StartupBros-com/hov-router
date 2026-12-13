@@ -2103,14 +2103,24 @@ describe("source-controlled guard", () => {
 		const { baseUrl, waitForEvent } = await startProductionNodeGuard(
 			upstreamBase,
 			{},
-			`const streams = await import("node:stream");
-			const nativeFromWeb = streams.Readable.fromWeb;
-			streams.Readable.fromWeb = function(...args) {
-				const source = nativeFromWeb.apply(this, args);
-				source.once("data", () => setTimeout(() => source.destroy(Object.assign(
-					new Error("fixture source failure"), { name: ${JSON.stringify(errorName)} }
-				)), 20));
-				return source;
+			`const httpMod = await import("node:http");
+			const nativeRequest = httpMod.default.request;
+			httpMod.default.request = function(...args) {
+				const req = nativeRequest.apply(this, args);
+				req.once("response", (incoming) => {
+					const origPush = incoming.push;
+					let armed = false;
+					incoming.push = function(chunk, ...rest) {
+						if (!armed && chunk) {
+							armed = true;
+							setTimeout(() => incoming.destroy(Object.assign(
+								new Error("fixture source failure"), { name: ${JSON.stringify(errorName)} }
+							)), 20);
+						}
+						return origPush.call(this, chunk, ...rest);
+					};
+				});
+				return req;
 			};`,
 		);
 		const response = await fetch(`${baseUrl}/v1/messages`, {
