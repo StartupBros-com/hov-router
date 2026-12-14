@@ -402,6 +402,46 @@ export const getAccountTokenHealthQueryOptions = (accountName: string) => ({
 	refetchIntervalInBackground: false,
 });
 
+/**
+ * Fleet-wide OAuth token health keyed by account name. Fetching GET
+ * /api/token-health once at the AccountsTab level avoids N+1 per-row HTTP
+ * requests on every mount and 60s poll.
+ */
+export async function resolveAllTokenHealth(): Promise<
+	Record<string, AccountTokenHealth>
+> {
+	try {
+		const response = await api.getTokenHealth();
+		if (response?.success && Array.isArray(response.data?.accounts)) {
+			const byName: Record<string, AccountTokenHealth> = {};
+			for (const row of response.data.accounts) {
+				byName[row.accountName] = {
+					status: row.status,
+					message: row.message,
+				};
+			}
+			return byName;
+		}
+	} catch (error) {
+		console.error("Failed to fetch global health:", error);
+	}
+	return {};
+}
+
+export const getAllTokenHealthQueryOptions = () => ({
+	queryKey: queryKeys.tokenHealthAll(),
+	queryFn: resolveAllTokenHealth,
+	staleTime: 20000,
+	refetchInterval: 60000,
+	refetchIntervalInBackground: false,
+});
+
+export const useAllTokenHealth = (enabled: boolean) =>
+	useQuery({
+		...getAllTokenHealthQueryOptions(),
+		enabled,
+	});
+
 const ACTIVE_DEVICE_SETUP_STATUSES = new Set<DeviceSetupJobStatus>([
 	"awaiting_authorization",
 	"account_committed",

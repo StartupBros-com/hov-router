@@ -23,6 +23,7 @@ export type OffThreadReadLane = "bulk" | "interactive";
 /** The off-thread writer as the adapter sees it (see OffThreadWriter). */
 export interface SqlWriter {
 	run(sql: string, params: unknown[]): Promise<number>;
+	runVoid?(sql: string, params: unknown[]): Promise<void>;
 	runGet<R>(sql: string, params: unknown[]): Promise<R | null>;
 	batch(statements: BatchStatement[]): Promise<number[]>;
 	close(): Promise<void>;
@@ -259,9 +260,13 @@ export class BunSqlAdapter {
 	 */
 	async run(sqlStr: string, params: unknown[] = []): Promise<void> {
 		const db = this.sqliteDb;
-		// run() resolves to void, so the two paths' results are not compared.
+		// run() resolves to void, so skip the trailing SELECT changes() round-trip
+		// on the worker when runVoid is available.
 		await this.viaWriter<unknown>(
-			(writer) => writer.run(sqlStr, params),
+			(writer) =>
+				writer.runVoid
+					? writer.runVoid(sqlStr, params)
+					: writer.run(sqlStr, params),
 			// biome-ignore lint/suspicious/noExplicitAny: SQLite params can be any binding type
 			() => this.withBusyRetry(() => db.run(sqlStr, params as any[])),
 		);

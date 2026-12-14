@@ -107,6 +107,8 @@ type Lease = {
 	/** Terminated while its thread still ran; counted in orphans until it exits. */
 	orphanedAt?: number;
 	orphanTimer?: ReturnType<typeof setTimeout>;
+	/** Worker supports `write-group` optimistic group-commit batches. */
+	supportsGroupRun?: boolean;
 };
 type ErrorDetail = {
 	message: string;
@@ -281,7 +283,7 @@ export class OffThreadReader {
 	 * the spawn budget they fail as unavailable, as new reads do until the
 	 * cool-down ends. No read moves to the main thread (#921).
 	 */
-	private resume(): void {
+	protected resume(): void {
 		if (this.closed || this.waiting.length === 0) return;
 		if (this.faults >= this.maxSpawns) {
 			this.rejectWaiting(
@@ -454,6 +456,7 @@ export class OffThreadReader {
 		if (this.closed) return;
 		if (message.kind === "ready") {
 			clearTimeout(lease.readyTimer);
+			lease.supportsGroupRun = message.groupRun === true;
 			lease.resolveReady();
 			for (const warning of (message.warnings as string[] | undefined) ?? [])
 				this.warn(`off-thread ${this.label} setting not applied: ${warning}`);
@@ -469,6 +472,10 @@ export class OffThreadReader {
 			this.fault("open-failed", message.error, lease);
 			return;
 		}
+		if (message.kind === "group-result") {
+			this.handleGroupResult(lease, message);
+			return;
+		}
 		if (message.kind !== "result") return;
 		const request = this.pending.get(message.id as number);
 		if (!request) return;
@@ -480,6 +487,11 @@ export class OffThreadReader {
 			);
 		this.settle(lease, request, message);
 	}
+
+	protected handleGroupResult(
+		_lease: Lease,
+		_message: Record<string, unknown>,
+	): void {}
 
 	protected settle(
 		lease: Lease,
@@ -624,10 +636,27 @@ export interface OffThreadWriterOptions
 	closeDrainMs?: number;
 }
 
+const MAX_GROUP_COMMIT_SIZE = 64;
+const GROUPABLE_DML_RE = /^\s*(?:INSERT|UPDATE|DELETE)\b/i;
+
+type QueuedWrite = {
+	mode: "run" | "get" | "batch";
+	sql: string;
+	params: unknown[];
+	statements?: BatchStatement[];
+	needChanges: boolean;
+	resolve: (result: unknown) => void;
+	reject: (error: Error) => void;
+};
+
 /**
  * The single writer connection, on its own thread (#676). Writes are posted in
  * call order and the worker runs them one at a time, so they commit in that
- * order. A write the worker never received rejects with
+ * order. When a burst of DML writes arrives while the worker is busy, queued
+ * consecutive `INSERT`/`UPDATE`/`DELETE` statements are coalesced into one
+ * optimistic `BEGIN IMMEDIATE ... COMMIT` group transaction (sharing a single
+ * fsync under `PRAGMA synchronous = FULL`) with per-statement fallback on
+ * error. A write the worker never received rejects with
  * OffThreadReaderUnavailableError and is safe to run elsewhere; once posted,
  * a fault rejects it with OffThreadWriteOutcomeUnknownError instead.
  */
@@ -637,6 +666,7 @@ export class OffThreadWriter extends OffThreadReader {
 	private readonly writeTimeoutMs: number;
 	private readonly closeDrainMs: number;
 	private closeRequested = false;
+	private readonly queued: QueuedWrite[] = [];
 
 	constructor(private readonly writerOptions: OffThreadWriterOptions) {
 		super(writerOptions);
@@ -660,13 +690,17 @@ export class OffThreadWriter extends OffThreadReader {
 		return this.served;
 	}
 
+	/** Run one statement without querying changes(); used by BunSqlAdapter.run(). */
+	async runVoid(sql: string, params: unknown[] = []): Promise<void> {
+		await this.write("run", sql, params, undefined, false);
+	}
 	/** Run one statement; resolves with the outer statement's changes(). */
 	run(sql: string, params: unknown[] = []): Promise<number> {
-		return this.write("run", sql, params) as Promise<number>;
+		return this.write("run", sql, params, undefined, true) as Promise<number>;
 	}
 	/** Run one statement and return its first row (INSERT ... RETURNING). */
 	runGet<R>(sql: string, params: unknown[] = []): Promise<R | null> {
-		return this.write("get", sql, params) as Promise<R | null>;
+		return this.write("get", sql, params, undefined, true) as Promise<R | null>;
 	}
 	/** Run statements in one transaction; resolves with each one's changes(). */
 	batch(statements: BatchStatement[]): Promise<number[]> {
@@ -675,6 +709,7 @@ export class OffThreadWriter extends OffThreadReader {
 			statements[0]?.sql ?? "",
 			[],
 			statements,
+			true,
 		) as Promise<number[]>;
 	}
 
@@ -691,7 +726,8 @@ export class OffThreadWriter extends OffThreadReader {
 		mode: "run" | "get" | "batch",
 		sql: string,
 		params: unknown[],
-		statements?: BatchStatement[],
+		statements: BatchStatement[] | undefined,
+		needChanges: boolean,
 	): Promise<unknown> {
 		while (true) {
 			if (this.closeRequested) {
@@ -713,36 +749,158 @@ export class OffThreadWriter extends OffThreadReader {
 				continue;
 			}
 			if (this.closeRequested || this.lease !== lease) continue;
-			return this.post(lease, mode, sql, params, statements);
+			return this.submit(lease, mode, sql, params, statements, needChanges);
 		}
 	}
 
-	private post(
+	private submit(
 		lease: Lease,
 		mode: "run" | "get" | "batch",
 		sql: string,
 		params: unknown[],
-		statements?: BatchStatement[],
+		statements: BatchStatement[] | undefined,
+		needChanges: boolean,
 	): Promise<unknown> {
 		return new Promise((resolve, reject) => {
-			const id = ++this.nextId;
-			try {
-				lease.worker.postMessage({
-					kind: "write",
-					id,
-					mode,
-					sql,
-					params,
-					...(statements ? { statements } : {}),
-				});
-			} catch (error) {
-				// Not cloneable, so the worker never saw it: fail only this request.
-				reject(error instanceof Error ? error : new Error(String(error)));
+			const item: QueuedWrite = {
+				mode,
+				sql,
+				params,
+				statements,
+				needChanges,
+				resolve,
+				reject,
+			};
+			if (
+				!lease.supportsGroupRun ||
+				(this.pending.size === 0 && this.queued.length === 0)
+			) {
+				this.dispatchSingle(lease, item);
 				return;
 			}
-			this.pending.set(id, { mode, sql, resolve, reject });
-			if (!this.watchdog) this.armWatchdog(lease);
+			this.queued.push(item);
 		});
+	}
+
+	private dispatchSingle(lease: Lease, item: QueuedWrite): boolean {
+		const id = ++this.nextId;
+		try {
+			lease.worker.postMessage({
+				kind: "write",
+				id,
+				mode: item.mode,
+				sql: item.sql,
+				params: item.params,
+				...(item.statements ? { statements: item.statements } : {}),
+				...(item.mode === "run" && !item.needChanges
+					? { needChanges: false }
+					: {}),
+			});
+		} catch (error) {
+			// Not cloneable, so the worker never saw it: fail only this request.
+			item.reject(error instanceof Error ? error : new Error(String(error)));
+			return false;
+		}
+		this.pending.set(id, {
+			mode: item.mode,
+			sql: item.sql,
+			resolve: item.resolve,
+			reject: item.reject,
+		});
+		if (!this.watchdog) this.armWatchdog(lease);
+		return true;
+	}
+
+	private flushQueue(lease: Lease): void {
+		while (
+			!this.closed &&
+			this.lease === lease &&
+			this.pending.size === 0 &&
+			this.queued.length > 0
+		) {
+			const head = this.queued[0];
+			if (!head) break;
+			if (head.mode === "run" && GROUPABLE_DML_RE.test(head.sql)) {
+				let count = 1;
+				while (count < MAX_GROUP_COMMIT_SIZE && count < this.queued.length) {
+					const next = this.queued[count];
+					if (!next || next.mode !== "run" || !GROUPABLE_DML_RE.test(next.sql))
+						break;
+					count++;
+				}
+				if (count >= 2) {
+					const group = this.queued.splice(0, count);
+					const ids = group.map(() => ++this.nextId);
+					const items = group.map((entry, idx) => ({
+						id: ids[idx] as number,
+						sql: entry.sql,
+						params: entry.params,
+						needChanges: entry.needChanges,
+					}));
+					try {
+						lease.worker.postMessage({ kind: "write-group", items });
+					} catch {
+						// At least one item is not structured-cloneable. Restore the tail
+						// in submission order and dispatch the head alone so only the bad
+						// item rejects.
+						this.queued.unshift(...group.slice(1));
+						const first = group[0];
+						if (first && this.dispatchSingle(lease, first)) return;
+						continue;
+					}
+					for (let idx = 0; idx < group.length; idx++) {
+						const entry = group[idx];
+						const id = ids[idx];
+						if (entry && id !== undefined) {
+							this.pending.set(id, {
+								mode: entry.mode,
+								sql: entry.sql,
+								resolve: entry.resolve,
+								reject: entry.reject,
+							});
+						}
+					}
+					if (!this.watchdog) this.armWatchdog(lease);
+					return;
+				}
+			}
+			const single = this.queued.shift();
+			if (single && this.dispatchSingle(lease, single)) return;
+		}
+	}
+
+	private rejectQueued(error: Error): void {
+		for (const item of this.queued.splice(0)) {
+			item.reject(error);
+		}
+		this.notifyIdle();
+	}
+
+	protected override resume(): void {
+		if (this.queued.length === 0) return;
+		if (this.closeRequested || this.closed || this.faults >= this.maxSpawns) {
+			this.rejectQueued(
+				new OffThreadReaderUnavailableError(
+					this.closeRequested || this.closed
+						? "off-thread writer closed"
+						: "off-thread writer spawn budget exhausted",
+				),
+			);
+			return;
+		}
+		let lease: Lease;
+		try {
+			lease = this.lease ?? this.spawn();
+		} catch {
+			this.resume();
+			return;
+		}
+		lease.ready.then(
+			() => {
+				if (this.lease === lease) this.flushQueue(lease);
+			},
+			() => {},
+		);
 	}
 
 	private armWatchdog(lease: Lease): void {
@@ -762,6 +920,59 @@ export class OffThreadWriter extends OffThreadReader {
 		this.watchdog = undefined;
 	}
 
+	protected override handleGroupResult(
+		lease: Lease,
+		message: Record<string, unknown>,
+	): void {
+		const rawResults =
+			(message.results as Array<{
+				id: number;
+				ok: boolean;
+				value?: unknown;
+				error?: ErrorDetail;
+			}>) ?? [];
+		const matched: Array<{
+			request: PendingRequest;
+			result: { id: number; ok: boolean; value?: unknown; error?: ErrorDetail };
+		}> = [];
+		let firstSql = "";
+		for (const result of rawResults) {
+			const request = this.pending.get(result.id);
+			if (!request) continue;
+			if (!firstSql) firstSql = request.sql;
+			this.pending.delete(result.id);
+			clearTimeout(request.timer);
+			matched.push({ request, result });
+		}
+		if (matched.length === 0) return;
+		if (Number(message.ms) >= SLOW_SQL_STATEMENT_MS) {
+			this.warn(
+				`Slow off-thread SQL: ${Math.round(Number(message.ms))}ms group-run (${matched.length} writes, first=${fingerprintSql(firstSql)})`,
+			);
+		}
+		// Progress: a live worker earns back its spawn budget.
+		this.faults = 0;
+		for (const { request, result } of matched) {
+			if (result.ok) {
+				this.served++;
+				request.resolve(result.value ?? null);
+			} else {
+				request.reject(rehydrate(result.error as ErrorDetail));
+			}
+		}
+		if (
+			lease.supportsGroupRun &&
+			this.lease === lease &&
+			this.pending.size === 0 &&
+			this.queued.length > 0
+		) {
+			this.flushQueue(lease);
+		}
+		if (this.pending.size > 0) this.armWatchdog(lease);
+		else this.clearWatchdog();
+		this.notifyIdle();
+	}
+
 	protected override settle(
 		lease: Lease,
 		request: PendingRequest,
@@ -769,14 +980,22 @@ export class OffThreadWriter extends OffThreadReader {
 	): void {
 		// Progress: a live worker earns back its spawn budget.
 		this.faults = 0;
-		if (this.pending.size > 0) this.armWatchdog(lease);
-		else this.clearWatchdog();
 		if (message.ok) {
 			this.served++;
 			request.resolve(message.value ?? null);
 		} else {
 			request.reject(rehydrate(message.error as ErrorDetail));
 		}
+		if (
+			lease.supportsGroupRun &&
+			this.lease === lease &&
+			this.pending.size === 0 &&
+			this.queued.length > 0
+		) {
+			this.flushQueue(lease);
+		}
+		if (this.pending.size > 0) this.armWatchdog(lease);
+		else this.clearWatchdog();
 		this.notifyIdle();
 	}
 
@@ -792,7 +1011,8 @@ export class OffThreadWriter extends OffThreadReader {
 
 	private idle?: { promise: Promise<void>; resolve: () => void };
 	private whenIdle(): Promise<void> {
-		if (this.pending.size === 0) return Promise.resolve();
+		if (this.pending.size === 0 && this.queued.length === 0)
+			return Promise.resolve();
 		if (!this.idle) {
 			let resolve!: () => void;
 			const promise = new Promise<void>((done) => {
@@ -803,7 +1023,7 @@ export class OffThreadWriter extends OffThreadReader {
 		return this.idle.promise;
 	}
 	private notifyIdle(): void {
-		if (this.pending.size > 0 || !this.idle) return;
+		if (this.pending.size > 0 || this.queued.length > 0 || !this.idle) return;
 		this.idle.resolve();
 		this.idle = undefined;
 	}
@@ -817,6 +1037,9 @@ export class OffThreadWriter extends OffThreadReader {
 			this.rejectPending(
 				new OffThreadWriteOutcomeUnknownError("writer closed during drain"),
 			);
+			this.rejectQueued(
+				new OffThreadReaderUnavailableError("off-thread writer closed"),
+			);
 			return this.retire(
 				new OffThreadReaderUnavailableError("off-thread writer closed"),
 			);
@@ -826,7 +1049,7 @@ export class OffThreadWriter extends OffThreadReader {
 
 	private async drain(): Promise<void> {
 		const lease = this.lease;
-		if (!lease || this.pending.size === 0) return;
+		if (!lease || (this.pending.size === 0 && this.queued.length === 0)) return;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const timedOut = new Promise<boolean>((resolve) => {
 			timer = setTimeout(() => resolve(true), this.closeDrainMs);
@@ -839,7 +1062,7 @@ export class OffThreadWriter extends OffThreadReader {
 		if (expired)
 			this.fault(
 				"close drain timeout",
-				`${this.pending.size} write(s) still pending after ${this.closeDrainMs}ms`,
+				`${this.pending.size + this.queued.length} write(s) still pending after ${this.closeDrainMs}ms`,
 				lease,
 			);
 	}

@@ -3,6 +3,7 @@ import type { ResetAdvisoriesResponse } from "@hov-router/types";
 import { AlertCircle, ChevronDown, Search, X } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import type { Account } from "../../api";
+import type { AccountTokenHealth } from "../../hooks/queries";
 import { cn } from "../../lib/utils";
 import { ResetAnnouncements } from "../overview/ResetAnnouncements";
 import { touchTargetClass } from "../ui/button";
@@ -24,6 +25,10 @@ interface AccountListProps {
 	routingByAccountId?: Readonly<
 		Record<string, readonly AccountFamilyRoutingState[]>
 	>;
+	/** Fleet token health map fetched once by AccountsTab (eliminates per-row N+1). */
+	tokenHealthByAccountName?: Readonly<Record<string, AccountTokenHealth>>;
+	/** True while the parent's fleet token health fetch is still in flight. */
+	tokenHealthPending?: boolean;
 	onPauseToggle: (account: Account) => void;
 	onForceResetRateLimit: (account: Account) => void;
 	onRefreshUsage: (account: Account) => Promise<string | null>;
@@ -298,25 +303,40 @@ export function accountListItems(
 		settingsErrors,
 		accounts,
 		routingByAccountId,
+		tokenHealthByAccountName,
+		tokenHealthPending,
 		...handlers
 	}: AccountListProps,
 	sort: AccountListSort = "priority",
 	now = Date.now(),
 ) {
-	const rows = (accounts ?? []).map((account) => (
-		<AccountListItem
-			key={account.id}
-			account={account}
-			now={now}
-			sortReset={
-				sort === "next-reset" ? accountNextReset(account, now) : undefined
-			}
-			settingsError={settingsErrors?.[account.id]}
-			routingStates={routingByAccountId?.[account.id]}
-			isPrimary={account.isPrimary}
-			{...handlers}
-		/>
-	));
+	const batchHealthActive =
+		tokenHealthByAccountName !== undefined || tokenHealthPending === true;
+	const rows = (accounts ?? []).map((account) => {
+		const tokenHealth = !batchHealthActive
+			? undefined
+			: tokenHealthPending && tokenHealthByAccountName === undefined
+				? ({ status: "loading", message: "Loading..." } as const)
+				: (tokenHealthByAccountName?.[account.name] ?? {
+						status: "unknown" as const,
+						message: "OAuth token status unavailable",
+					});
+		return (
+			<AccountListItem
+				key={account.id}
+				account={account}
+				now={now}
+				sortReset={
+					sort === "next-reset" ? accountNextReset(account, now) : undefined
+				}
+				settingsError={settingsErrors?.[account.id]}
+				routingStates={routingByAccountId?.[account.id]}
+				tokenHealth={tokenHealth}
+				isPrimary={account.isPrimary}
+				{...handlers}
+			/>
+		);
+	});
 	if (sort !== "priority") return rows;
 	const counts = {
 		active: (accounts ?? []).filter((account) => !account.paused).length,

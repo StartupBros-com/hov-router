@@ -2644,3 +2644,36 @@ describe("Database Migrations - published label unique index", () => {
 		}
 	});
 });
+
+describe("external_usage_events(source_kind, session_id) index migration", () => {
+	const INDEX = "idx_external_usage_source_session";
+	const hasIndex = (db: Database) =>
+		db
+			.prepare(
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+			)
+			.get(INDEX);
+
+	it("creates the index on fresh schema and restores it on existing databases via runMigrations", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			expect(hasIndex(db)).not.toBeNull();
+
+			db.exec(`DROP INDEX ${INDEX}`);
+			expect(hasIndex(db)).toBeNull();
+
+			runMigrations(db);
+			expect(hasIndex(db)).not.toBeNull();
+
+			const plan = db
+				.prepare(
+					"EXPLAIN QUERY PLAN SELECT id FROM external_usage_events WHERE source_kind = 'rollout' AND session_id = 'sess-1'",
+				)
+				.all() as Array<{ detail: string }>;
+			expect(plan.some((row) => row.detail.includes(INDEX))).toBe(true);
+		} finally {
+			db.close();
+		}
+	});
+});

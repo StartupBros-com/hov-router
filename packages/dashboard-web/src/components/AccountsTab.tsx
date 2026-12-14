@@ -10,6 +10,7 @@ import {
 	type ManagedRoutingInvalidationOptions,
 	useAccountRoutingOverview,
 	useAccounts,
+	useAllTokenHealth,
 	useBankedResets,
 	useForceResetRateLimit,
 	useManagedRoutingInvalidation,
@@ -366,6 +367,10 @@ export function AccountsTab() {
 	} = useAccounts();
 	const { data: routingOverview } = useAccountRoutingOverview();
 	const { data: bankedResets } = useBankedResets();
+	const hasOAuthAccounts = Boolean(
+		accounts?.some((account) => account.hasRefreshToken),
+	);
+	const tokenHealthQuery = useAllTokenHealth(hasOAuthAccounts);
 	const advisories = useResetAdvisories();
 	const currentBulletin =
 		error || advisories.isError ? undefined : advisories.data;
@@ -970,6 +975,10 @@ export function AccountsTab() {
 							onClearSettingsError={clearSettingsError}
 							accounts={accounts}
 							routingByAccountId={routingByAccountId}
+							tokenHealthByAccountName={tokenHealthQuery.data}
+							tokenHealthPending={
+								hasOAuthAccounts && tokenHealthQuery.isPending
+							}
 							onPauseToggle={handlePauseToggle}
 							onForceResetRateLimit={handleForceResetRateLimit}
 							onRefreshUsage={handleRefreshUsage}

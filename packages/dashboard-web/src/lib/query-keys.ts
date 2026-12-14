@@ -7,6 +7,7 @@ export const queryKeys = {
 	bankedResets: () => [...queryKeys.accounts(), "banked-resets"] as const,
 	// Also under accounts: a re-login or usage refresh renews the token and
 	// invalidates accounts, which must re-check the row's token mark.
+	tokenHealthAll: () => [...queryKeys.accounts(), "token-health-all"] as const,
 	accountTokenHealth: (accountName: string) =>
 		[...queryKeys.accounts(), "token-health", accountName] as const,
 	agents: () => [...queryKeys.all, "agents"] as const,

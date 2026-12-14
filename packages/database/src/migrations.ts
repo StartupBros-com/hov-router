@@ -1172,6 +1172,9 @@ export function ensureSchema(db: Database): void {
 		`CREATE INDEX IF NOT EXISTS idx_external_usage_account_time ON external_usage_events(account_id, event_ts)`,
 	);
 	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_external_usage_source_session ON external_usage_events(source_kind, session_id)`,
+	);
+	db.run(
 		`CREATE TABLE IF NOT EXISTS external_usage_scan_lease (id TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL)`,
 	);
 	db.run(`CREATE TABLE IF NOT EXISTS external_usage_sources (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL,
@@ -3497,6 +3500,15 @@ export function runMigrations(db: Database, dbPath?: string): void {
 		// Must follow every accounts-table rebuild above (they drop and recreate
 		// the table with a fixed index list), so it runs on every startup.
 		ensurePublicValueLabelUniqueIndex(db);
+
+		// Accelerate session-level lookups and deletes on external_usage_events
+		// (WHERE source_kind = ? AND session_id = ?).
+		if (tableHasColumn(db, "external_usage_events", "session_id")) {
+			db.prepare(
+				`CREATE INDEX IF NOT EXISTS idx_external_usage_source_session
+				 ON external_usage_events(source_kind, session_id)`,
+			).run();
+		}
 
 		// Last, so every covering index already exists: ensureSchema creates
 		// idx_requests_account_timestamp, addPerformanceIndexes creates

@@ -1,5 +1,5 @@
 import { Pause, Play, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type LogEntry } from "../api";
 import { useLogHistory } from "../hooks/queries";
 import { useApiError } from "../hooks/useApiError";
@@ -28,8 +28,11 @@ const LEVEL_TEXT: Record<StatusTone, string> = {
 	neutral: "text-muted-foreground",
 };
 
+type KeyedLogEntry = { seq: number; entry: LogEntry };
+
 export function LogsTab() {
-	const [liveLogs, setLogs] = useState<LogEntry[] | null>(null);
+	const [liveLogs, setLogs] = useState<KeyedLogEntry[] | null>(null);
+	const nextSeqRef = useRef(0);
 	const [paused, setPaused] = useState(false);
 	const [autoScroll, setAutoScroll] = useState(true);
 	const eventSourceRef = useRef<EventSource | null>(null);
@@ -65,7 +68,8 @@ export function LogsTab() {
 			streamingRef.current && generationRef.current === generation;
 		api
 			.streamLogs((log: LogEntry) => {
-				setLogs((prev) => [...(prev ?? []).slice(-999), log]); // Keep last 1000 logs
+				const keyed: KeyedLogEntry = { seq: ++nextSeqRef.current, entry: log };
+				setLogs((prev) => [...(prev ?? []).slice(-999), keyed]); // Keep last 1000 logs
 				if (autoScroll && logsEndRef.current) {
 					// Clear any pending scroll timeout to prevent accumulation
 					if (scrollTimeoutRef.current) {
@@ -136,11 +140,17 @@ export function LogsTab() {
 		refetch,
 	} = useLogHistory();
 	const { formatError } = useApiError();
-	const logs = liveLogs ?? history ?? [];
+	const historyEntries = useMemo<KeyedLogEntry[]>(
+		() =>
+			history ? history.map((entry, idx) => ({ seq: idx + 1, entry })) : [],
+		[history],
+	);
+	const logs = liveLogs ?? historyEntries;
 
 	useEffect(() => {
 		if (history) {
-			setLogs(history);
+			nextSeqRef.current = Math.max(nextSeqRef.current, historyEntries.length);
+			setLogs(historyEntries);
 			if (autoScroll && logsEndRef.current) {
 				if (scrollTimeoutRef.current) {
 					clearTimeout(scrollTimeoutRef.current);
@@ -151,7 +161,7 @@ export function LogsTab() {
 				}, 0);
 			}
 		}
-	}, [history, autoScroll]);
+	}, [history, historyEntries, autoScroll]);
 
 	useEffect(() => {
 		if (!paused && !loading) {
@@ -237,12 +247,9 @@ export function LogsTab() {
 						) : logs.length === 0 ? (
 							<EmptyState size="inline" title="No logs yet" />
 						) : (
-							logs.map((log, i) => (
+							logs.map(({ seq, entry: log }) => (
 								<div
-									key={
-										// biome-ignore lint/suspicious/noArrayIndexKey: append-only log buffer; LogEvent has no per-event id and ts is not unique across same-ms bursts
-										`${log.ts}-${i}`
-									}
+									key={seq}
 									className="flex flex-wrap items-baseline gap-x-2 font-mono"
 								>
 									<EventTime
