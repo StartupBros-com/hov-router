@@ -46,6 +46,47 @@ describe("setAccountSubscriptionActiveUntilIfTokenHolds", () => {
 		expect(await stored()).toBe(PERIOD_END);
 	});
 
+	it("matches the row a refresh's own token write just stored", async () => {
+		await expect(
+			db.updateAccountTokensIfRefreshTokenMatches(
+				ID,
+				"refreshed-refresh",
+				"rotated-access",
+				Date.now() + 3_600_000,
+				"rotated-refresh",
+				CREATED_AT,
+			),
+		).resolves.toBe(true);
+		await expect(
+			db.setAccountSubscriptionActiveUntilIfTokenHolds(
+				ID,
+				CREATED_AT,
+				"rotated-access",
+				PERIOD_END,
+			),
+		).resolves.toBe(true);
+		expect(await stored()).toBe(PERIOD_END);
+
+		// A later rotation leaves the earlier refresh's write nothing to match.
+		await db.updateAccountTokensIfRefreshTokenMatches(
+			ID,
+			"rotated-refresh",
+			"newer-access",
+			Date.now() + 3_600_000,
+			"newer-refresh",
+			CREATED_AT,
+		);
+		await expect(
+			db.setAccountSubscriptionActiveUntilIfTokenHolds(
+				ID,
+				CREATED_AT,
+				"rotated-access",
+				PERIOD_END + 1,
+			),
+		).resolves.toBe(false);
+		expect(await stored()).toBe(PERIOD_END);
+	});
+
 	it("leaves the row alone after a re-auth wrote another access token", async () => {
 		await expect(
 			db.setAccountSubscriptionActiveUntilIfTokenHolds(
