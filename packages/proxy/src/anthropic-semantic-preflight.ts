@@ -416,6 +416,39 @@ function boundedAgeMs(timestamp: number | null): number | null {
 	return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Date.now() - timestamp));
 }
 
+export interface ReleasedStreamSource {
+	readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+	readonly bufferedChunks: Uint8Array[];
+	readonly onUpstreamValueRead: () => void;
+}
+
+interface ReleasedStreamEntry {
+	readonly source: ReleasedStreamSource;
+	used: boolean;
+}
+
+const releasedStreamSources = new WeakMap<
+	ReadableStream<Uint8Array>,
+	ReleasedStreamEntry
+>();
+
+/**
+ * Claim the underlying reader and pre-buffered chunks from a preflight
+ * released stream before any consumer reads from it, allowing the downstream
+ * SSE pipeline to read directly from the upstream fetch reader with zero
+ * intermediate `ReadableStream` hop.
+ */
+export function claimReleasedStreamSource(
+	stream: ReadableStream<Uint8Array>,
+): ReleasedStreamSource | null {
+	if (stream.locked) return null;
+	const entry = releasedStreamSources.get(stream);
+	if (!entry || entry.used) return null;
+	entry.used = true;
+	releasedStreamSources.delete(stream);
+	return entry.source;
+}
+
 function createReleasedStream(
 	reader: ReadableStreamDefaultReader<Uint8Array>,
 	bufferedChunks: Uint8Array[],
@@ -424,6 +457,10 @@ function createReleasedStream(
 	let bufferedIndex = 0;
 	let finalized = false;
 	let cancelPromise: Promise<void> | null = null;
+	const entry: ReleasedStreamEntry = {
+		source: { reader, bufferedChunks, onUpstreamValueRead },
+		used: false,
+	};
 
 	const cancelOnce = (reason: unknown): Promise<void> => {
 		if (cancelPromise) return cancelPromise;
@@ -435,37 +472,44 @@ function createReleasedStream(
 		return cancelPromise;
 	};
 
-	return new ReadableStream<Uint8Array>({
-		async pull(controller) {
-			if (finalized) return;
-			if (bufferedIndex < bufferedChunks.length) {
-				controller.enqueue(bufferedChunks[bufferedIndex++]);
-				return;
-			}
-
-			try {
-				const { value, done } = await reader.read();
+	const stream = new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				entry.used = true;
 				if (finalized) return;
-				if (done) {
-					finalized = true;
-					controller.close();
+				if (bufferedIndex < bufferedChunks.length) {
+					controller.enqueue(bufferedChunks[bufferedIndex++]);
 					return;
 				}
-				onUpstreamValueRead();
-				controller.enqueue(value);
-			} catch (error) {
+
+				try {
+					const { value, done } = await reader.read();
+					if (finalized) return;
+					if (done) {
+						finalized = true;
+						controller.close();
+						return;
+					}
+					onUpstreamValueRead();
+					controller.enqueue(value);
+				} catch (error) {
+					if (finalized) return;
+					finalized = true;
+					controller.error(error);
+				}
+			},
+
+			cancel(reason) {
+				entry.used = true;
 				if (finalized) return;
 				finalized = true;
-				controller.error(error);
-			}
+				return cancelOnce(reason);
+			},
 		},
-
-		cancel(reason) {
-			if (finalized) return;
-			finalized = true;
-			return cancelOnce(reason);
-		},
-	});
+		{ highWaterMark: 0 },
+	);
+	releasedStreamSources.set(stream, entry);
+	return stream;
 }
 
 function readBefore(

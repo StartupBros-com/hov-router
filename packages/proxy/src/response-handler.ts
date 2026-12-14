@@ -24,13 +24,21 @@ import {
 } from "@hov-router/types";
 import { sanitizeQualityDecision } from "@hov-router/types/request";
 import type { AnthropicDegradedResponseLifecycle } from "./anthropic-degraded-response-lifecycle";
-import { createAnthropicSemanticLivenessStream } from "./anthropic-semantic-liveness";
+import {
+	type AnthropicSemanticLivenessOptions,
+	createAnthropicSemanticLivenessStream,
+} from "./anthropic-semantic-liveness";
 import {
 	getAnthropicStreamRuntimeConfig,
 	isDownstreamAnthropicMessagesSse,
 } from "./anthropic-semantic-preflight";
-import { AnthropicStreamOutcomeTracker } from "./anthropic-stream-outcome";
+import { createUnifiedAnthropicSseStream } from "./anthropic-sse-pipeline";
 import {
+	type AnthropicStreamOutcome,
+	AnthropicStreamOutcomeTracker,
+} from "./anthropic-stream-outcome";
+import {
+	type AnthropicTerminalRecoveryOptions,
 	type AnthropicTerminalState,
 	createAnthropicTerminalRecoveryStream,
 } from "./anthropic-terminal-recovery";
@@ -1078,9 +1086,9 @@ export async function forwardToClient(
 			? getAnthropicStreamRuntimeConfig()
 			: null;
 		let anthropicCleanTerminalSuccessSeen = false;
-		const semanticallyBoundedBody =
+		const livenessOptions: AnthropicSemanticLivenessOptions | null =
 			isDownstreamAnthropicMessagesStream && anthropicStreamConfig
-				? createAnthropicSemanticLivenessStream(response.body, {
+				? {
 						semanticTimeoutMs: anthropicStreamConfig.semanticTimeoutMs,
 						meaningfulProgressTimeoutMs:
 							anthropicStreamConfig.postCommitMeaningfulProgressTimeoutMs,
@@ -1151,8 +1159,8 @@ export async function forwardToClient(
 								errorType: error instanceof Error ? error.name : typeof error,
 							});
 						},
-					})
-				: response.body;
+					}
+				: null;
 		// Anthropic-Messages-shaped SSE response detection for the
 		// terminal-recovery wrapper (missing message_stop synthesis) and the
 		// outcome tracker below. Deliberately broader than
@@ -1180,57 +1188,46 @@ export async function forwardToClient(
 				.includes("text/event-stream") ??
 				false);
 		let streamTerminalState: AnthropicTerminalState | null = null;
-		const terminalRecoveredBody = isAnthropicMessagesSseResponse
-			? createAnthropicTerminalRecoveryStream(semanticallyBoundedBody, {
-					drainAbort,
+		const terminalRecoveryOptions: AnthropicTerminalRecoveryOptions = {
+			drainAbort,
+			gracePeriodMs: anthropicStreamConfig?.terminalGraceMs,
+			onRecovery(reason) {
+				log.warn("anthropic_terminal_message_stop_recovered", {
+					requestId,
+					accountId: account?.id ?? null,
+					provider: ctx.provider.name,
+					reason,
 					gracePeriodMs: anthropicStreamConfig?.terminalGraceMs,
-					onRecovery(reason) {
-						log.warn("anthropic_terminal_message_stop_recovered", {
-							requestId,
-							accountId: account?.id ?? null,
-							provider: ctx.provider.name,
-							reason,
-							gracePeriodMs: anthropicStreamConfig?.terminalGraceMs,
-						});
-					},
-					onCancelError(error, reason) {
-						log.warn("anthropic_terminal_upstream_cancel_failed", {
-							requestId,
-							accountId: account?.id ?? null,
-							provider: ctx.provider.name,
-							reason,
-							errorType: error instanceof Error ? error.name : typeof error,
-						});
-					},
-					onTerminalState(state) {
-						streamTerminalState = state;
-						if (state === "truncated") {
-							log.warn("anthropic_stream_truncated_mid_content", {
-								requestId,
-								accountId: account?.id ?? null,
-								provider: ctx.provider.name,
-								statusCode: response.status,
-							});
-						} else if (state === "error") {
-							log.warn("anthropic_stream_in_band_error", {
-								requestId,
-								accountId: account?.id ?? null,
-								provider: ctx.provider.name,
-								statusCode: response.status,
-							});
-						}
-					},
-				})
-			: semanticallyBoundedBody;
-		// Observe the recovered stream so a safely synthesized message_stop is
-		// terminal evidence just like the real upstream event it replaces.
-		// Gated on the same broadened isAnthropicMessagesSseResponse as the
-		// terminal-recovery wrapper above, so success/error derivation below
-		// (which is authoritative over streamTerminalState) covers exactly
-		// the same set of requests the wrapper can synthesize/classify for.
-		const anthropicOutcomeTracker = isAnthropicMessagesSseResponse
-			? new AnthropicStreamOutcomeTracker()
-			: null;
+				});
+			},
+			onCancelError(error, reason) {
+				log.warn("anthropic_terminal_upstream_cancel_failed", {
+					requestId,
+					accountId: account?.id ?? null,
+					provider: ctx.provider.name,
+					reason,
+					errorType: error instanceof Error ? error.name : typeof error,
+				});
+			},
+			onTerminalState(state) {
+				streamTerminalState = state;
+				if (state === "truncated") {
+					log.warn("anthropic_stream_truncated_mid_content", {
+						requestId,
+						accountId: account?.id ?? null,
+						provider: ctx.provider.name,
+						statusCode: response.status,
+					});
+				} else if (state === "error") {
+					log.warn("anthropic_stream_in_band_error", {
+						requestId,
+						accountId: account?.id ?? null,
+						provider: ctx.provider.name,
+						statusCode: response.status,
+					});
+				}
+			},
+		};
 		const normalizedAttemptedModel = attemptedModel?.trim() ?? "";
 		const shouldNormalizeOpenRouterModel =
 			ctx.provider.name === "openrouter" &&
@@ -1244,21 +1241,8 @@ export async function forwardToClient(
 				false) &&
 			normalizedAttemptedModel.length > 0 &&
 			normalizedAttemptedModel.toLowerCase() !== "unknown";
-		// Normalize after terminal recovery so outcome tracking, the client, and
-		// the usage collector consume the same bytes.
-		const responseBody = shouldNormalizeOpenRouterModel
-			? createOpenRouterModelNormalizationStream(
-					terminalRecoveredBody,
-					normalizedAttemptedModel,
-				)
-			: terminalRecoveredBody;
 
-		const onChunk = (value: Uint8Array): void => {
-			anthropicOutcomeTracker?.push(value);
-			if (shouldProcessRequest) {
-				getUsageCollector().handleChunk(requestId, value);
-			}
-
+		const feedRateLimitSniffer = (value: Uint8Array): void => {
 			// Mid-stream rate-limit detection. The sniffer
 			// fires exactly once; after that feed() is a no-op.
 			if (account && rateLimitSniffer?.feed(value)) {
@@ -1304,11 +1288,10 @@ export async function forwardToClient(
 				| { kind: "close" }
 				| { kind: "error"; error: Error }
 				| { kind: "cancel" },
+			anthropicOutcome: AnthropicStreamOutcome | undefined,
 		): void => {
 			if (streamTerminalHandled) return;
 			streamTerminalHandled = true;
-
-			const anthropicOutcome = anthropicOutcomeTracker?.finish();
 			if (anthropicDegradedLifecycle) {
 				if (response.status === 529) {
 					anthropicDegradedLifecycle.settle(
@@ -1433,37 +1416,120 @@ export async function forwardToClient(
 			}
 		};
 
-		const onClose = (): void => {
-			finishStream({ kind: "close" });
-		};
+		let passthroughBody: ReadableStream<Uint8Array>;
+		if (isAnthropicMessagesSseResponse && !shouldNormalizeOpenRouterModel) {
+			const usageCollector = shouldProcessRequest ? getUsageCollector() : null;
+			const fastDeltaUsageHandler =
+				usageCollector &&
+				typeof usageCollector.createFastAnthropicDeltaHandler === "function"
+					? usageCollector.createFastAnthropicDeltaHandler(requestId)
+					: null;
+			const emptyParsedFrames: readonly [] = [];
+			// Single-pass unified Anthropic SSE pipeline: collapses liveness,
+			// terminal recovery, outcome tracking, usage collection, and
+			// rate-limit sniffing onto one ReadableStream, one SseFrameBuffer,
+			// and one JSON.parse per frame (and adopts preflight's reader), with
+			// a strict zero-alloc fast path for plain ASCII content_block_delta chunks.
+			passthroughBody = createUnifiedAnthropicSseStream(response.body, {
+				liveness: livenessOptions,
+				terminalRecovery: terminalRecoveryOptions,
+				onFastMeaningfulDeltaChunk(value) {
+					if (fastDeltaUsageHandler) {
+						fastDeltaUsageHandler(value);
+					} else if (usageCollector) {
+						usageCollector.handleChunk(requestId, value, emptyParsedFrames);
+					}
+					if (account && rateLimitSniffer) {
+						if (rateLimitSniffer.isActive) {
+							feedRateLimitSniffer(value);
+						} else {
+							rateLimitSniffer.noteCleanLineTerminatedChunk?.();
+						}
+					}
+				},
+				onParsedChunk(value, parsedFrames) {
+					if (usageCollector) {
+						usageCollector.handleChunk(requestId, value, parsedFrames);
+					}
+					feedRateLimitSniffer(value);
+				},
+				onRawChunkFallback(value) {
+					if (usageCollector) {
+						usageCollector.handleChunk(requestId, value);
+					}
+					feedRateLimitSniffer(value);
+				},
+				onTailLinesFallback(tailText) {
+					if (
+						usageCollector &&
+						typeof usageCollector.handleAnthropicTailLines === "function"
+					) {
+						usageCollector.handleAnthropicTailLines(requestId, tailText);
+					}
+				},
+				onClose(outcome) {
+					finishStream({ kind: "close" }, outcome);
+				},
+				onError(err, outcome) {
+					finishStream({ kind: "error", error: err }, outcome);
+				},
+				onCancel(_reason, outcome) {
+					finishStream({ kind: "cancel" }, outcome);
+				},
+			});
+		} else {
+			const semanticallyBoundedBody = livenessOptions
+				? createAnthropicSemanticLivenessStream(response.body, livenessOptions)
+				: response.body;
+			const terminalRecoveredBody = isAnthropicMessagesSseResponse
+				? createAnthropicTerminalRecoveryStream(
+						semanticallyBoundedBody,
+						terminalRecoveryOptions,
+					)
+				: semanticallyBoundedBody;
+			// Observe the recovered stream so a safely synthesized message_stop is
+			// terminal evidence just like the real upstream event it replaces.
+			const anthropicOutcomeTracker = isAnthropicMessagesSseResponse
+				? new AnthropicStreamOutcomeTracker()
+				: null;
+			// Normalize after terminal recovery so outcome tracking, the client, and
+			// the usage collector consume the same bytes.
+			const responseBody = shouldNormalizeOpenRouterModel
+				? createOpenRouterModelNormalizationStream(
+						terminalRecoveredBody,
+						normalizedAttemptedModel,
+					)
+				: terminalRecoveredBody;
 
-		const onError = (err: Error): void => {
-			finishStream({ kind: "error", error: err });
-		};
+			const onChunk = (value: Uint8Array): void => {
+				anthropicOutcomeTracker?.push(value);
+				if (shouldProcessRequest) {
+					getUsageCollector().handleChunk(requestId, value);
+				}
+				feedRateLimitSniffer(value);
+			};
 
-		const onCancel = (_reason: unknown): void => {
-			// stream-tee.ts's teeStream() invokes this onCancel callback
-			// synchronously BEFORE it propagates the cancel to the wrapped
-			// stream via reader.cancel(reason) (see its cancel() handler).
-			// createAnthropicTerminalRecoveryStream's own cancel() handler
-			// — which sets streamTerminalState to "client_cancelled" via
-			// fireTerminalState()/onTerminalState — only runs as part of
-			// that later reader.cancel() call. Reading streamTerminalState
-			// synchronously here would always observe it as still null.
-			// Defer to the next microtask: by then the synchronous portion
-			// of the underlying stream's cancel() handler (which runs
-			// synchronously within reader.cancel(), before any microtask
-			// can execute) has already set streamTerminalState.
-			queueMicrotask(() => finishStream({ kind: "cancel" }));
-		};
-
-		const passthroughBody = teeStream(responseBody, {
-			collect: false,
-			onChunk,
-			onClose,
-			onError,
-			onCancel,
-		});
+			passthroughBody = teeStream(responseBody, {
+				collect: false,
+				onChunk,
+				onClose: () => {
+					finishStream({ kind: "close" }, anthropicOutcomeTracker?.finish());
+				},
+				onError: (err: Error) => {
+					finishStream(
+						{ kind: "error", error: err },
+						anthropicOutcomeTracker?.finish(),
+					);
+				},
+				onCancel: () => {
+					// Defer one microtask so underlying terminal-recovery cancel()
+					// sets streamTerminalState before finishStream reads it.
+					queueMicrotask(() =>
+						finishStream({ kind: "cancel" }, anthropicOutcomeTracker?.finish()),
+					);
+				},
+			});
+		}
 
 		const clientResponse = new Response(passthroughBody, {
 			status: response.status,

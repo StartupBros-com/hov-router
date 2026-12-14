@@ -31,8 +31,10 @@ interface RouteProfileConfigRow {
  */
 export class RouteProfileConfigRepository extends BaseRepository<StoredRouteProfileConfig> {
 	async read(): Promise<StoredRouteProfileConfig | null> {
-		const row = await this.getMain<RouteProfileConfigRow>(
+		const row = await this.getOffThread<RouteProfileConfigRow>(
 			"SELECT profiles_json, revision, updated_at, source FROM route_profile_config WHERE scope = 'global'",
+			[],
+			"interactive",
 		);
 		if (!row) return null;
 		return {
@@ -44,8 +46,10 @@ export class RouteProfileConfigRepository extends BaseRepository<StoredRouteProf
 	}
 
 	async readRevision(): Promise<number | null> {
-		const row = await this.getMain<{ revision: number }>(
+		const row = await this.getOffThread<{ revision: number }>(
 			"SELECT revision FROM route_profile_config WHERE scope = 'global'",
+			[],
+			"interactive",
 		);
 		return row ? Number(row.revision) : null;
 	}

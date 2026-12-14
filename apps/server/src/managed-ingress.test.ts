@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
+	createStreamLifecycleController,
+	registerStreamLifecycle,
+} from "@hov-router/core";
+import {
 	bootIdentity,
 	createAcceptedTiming,
 	monotonicNowNs,
@@ -386,4 +390,38 @@ test("a Host-less request is answered 400 and never reaches the handler when unm
 	});
 	expect(response.status).toBe(400);
 	expect(calls).toBe(0);
+});
+test("managed ingress preserves StreamLifecycleHandle response.body without wrapping and still terminates on expiry", async () => {
+	const f = fixture("40");
+	let cancelled = false;
+	const lifecycle = createStreamLifecycleController(() => {
+		cancelled = true;
+	});
+	const stream = registerStreamLifecycle(
+		new ReadableStream<Uint8Array>(
+			{
+				start(c) {
+					lifecycle.bindController(c);
+				},
+				pull() {
+					// Hang until managed-ingress deadline expires.
+				},
+				cancel(r) {
+					return lifecycle.cancel(r);
+				},
+			},
+			{ highWaterMark: 0 },
+		),
+		lifecycle.handle,
+	);
+	const innerResponse = new Response(stream, {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+	const res = await f.ingress(f.req, async () => innerResponse);
+	expect(res).toBe(innerResponse);
+	expect(res.body).toBe(stream);
+	const bodyText = await res.text();
+	expect(bodyText).toContain("accepted_request_deadline");
+	expect(cancelled).toBe(true);
 });

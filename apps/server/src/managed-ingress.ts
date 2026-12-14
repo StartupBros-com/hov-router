@@ -1,7 +1,9 @@
 import {
 	BUFFER_SIZES,
+	getStreamLifecycleHandle,
 	parseRequestUrl,
 	SseFrameBuffer,
+	type StreamLifecycleHandle,
 } from "@hov-router/core";
 import {
 	bindManagedRequest,
@@ -244,6 +246,7 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 			settled = false,
 			output: ReadableStreamDefaultController<Uint8Array> | null = null;
 		let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+		let managedHandle: StreamLifecycleHandle | null = null;
 		let cleanupTimer: ReturnType<typeof setTimeout> | null = null;
 		let resolveExpiry: (response: Response) => void = () => {};
 		const expiry = new Promise<Response>((resolve) => {
@@ -307,7 +310,21 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 			);
 			controller.abort(error);
 			resolveExpiry(Response.json(expiryBody, { status: 504 }));
-			if (output) {
+			if (managedHandle) {
+				const handle = managedHandle;
+				managedHandle = null;
+				const terminalBytes = isSse
+					? new TextEncoder().encode(protocol.terminal())
+					: null;
+				cancelOwned(() =>
+					isSse
+						? handle.forceCloseWithChunk(
+								terminalBytes,
+								"accepted_request_deadline",
+							)
+						: handle.forceError(error, "accepted_request_deadline"),
+				);
+			} else if (output) {
 				try {
 					if (isSse)
 						output.enqueue(new TextEncoder().encode(protocol.terminal()));
@@ -316,8 +333,10 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 				} catch {
 					/* already closed */
 				}
+				cancelReader();
+			} else {
+				cancelReader();
 			}
-			cancelReader();
 			dispose();
 		};
 		let isSse = false;
@@ -358,6 +377,31 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 				.get("content-type")
 				?.toLowerCase()
 				.includes("text/event-stream") === true;
+		const lifecycleHandle = !response.body.locked
+			? getStreamLifecycleHandle(response.body)
+			: undefined;
+		if (lifecycleHandle) {
+			if (lifecycleHandle.settled) {
+				dispose();
+				return response;
+			}
+			managedHandle = lifecycleHandle;
+			lifecycleHandle.addCancelWrapper((inner) => cancelOwned(inner));
+			if (
+				isSse &&
+				(url.pathname === "/v1/responses" ||
+					url.pathname === "/v1/responses/compact")
+			) {
+				lifecycleHandle.onChunk((chunk) => {
+					if (!expired && !settled) protocol.observe(chunk);
+				});
+			}
+			lifecycleHandle.onSettle(() => {
+				managedHandle = null;
+				dispose();
+			});
+			return response;
+		}
 		const ownedReader = response.body.getReader();
 		reader = ownedReader;
 		const body = new ReadableStream<Uint8Array>({

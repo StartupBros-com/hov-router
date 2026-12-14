@@ -17,6 +17,7 @@ import {
 import {
 	CACHE,
 	DEFAULT_STRATEGY,
+	getStreamLifecycleHandle,
 	getVersion,
 	HTTP_STATUS,
 	initializeNanoGPTPricingIfAccountsExist,
@@ -3339,7 +3340,6 @@ const inflightStreams = new Set<TrackedInflightStream>();
 export function trackStreamForShutdown(response: Response): Response {
 	const body = response.body;
 	if (!body) return response;
-	const reader = body.getReader();
 	let tracked: TrackedInflightStream | null = null;
 	let settle!: () => void;
 	const settled = new Promise<void>((resolve) => {
@@ -3351,6 +3351,22 @@ export function trackStreamForShutdown(response: Response): Response {
 		tracked = null;
 		settle();
 	};
+	const lifecycleHandle = !body.locked
+		? getStreamLifecycleHandle(body)
+		: undefined;
+	if (lifecycleHandle) {
+		if (lifecycleHandle.settled) return response;
+		const abort = () => {
+			void lifecycleHandle
+				.forceError(new Error("server shutdown: drain deadline"))
+				.finally(() => finish());
+		};
+		tracked = { abort, settled };
+		inflightStreams.add(tracked);
+		lifecycleHandle.onSettle(() => finish(), { waitForCancel: true });
+		return response;
+	}
+	const reader = body.getReader();
 	const stream = new ReadableStream<Uint8Array>({
 		start(controller) {
 			const abort = () => {

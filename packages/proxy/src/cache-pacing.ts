@@ -12,6 +12,7 @@
  * changing coordination behavior.
  */
 import { createHash } from "node:crypto";
+import { getStreamLifecycleHandle } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import { opaqueRuntimeId } from "./opaque-runtime-id";
 
@@ -289,12 +290,35 @@ export async function observeCachePacing(opts: {
 				finish();
 				return response;
 			}
-			const reader = response.body.getReader();
 			const releaseOnCancelOrError = () => {
 				if (released) return;
 				increment("leadersReleasedOnCancelOrError");
 				finish();
 			};
+			const lifecycleHandle = !response.body.locked
+				? getStreamLifecycleHandle(response.body)
+				: undefined;
+			if (lifecycleHandle) {
+				if (lifecycleHandle.settled) {
+					finish();
+					return response;
+				}
+				lifecycleHandle.onChunk(() => {
+					finish();
+				});
+				lifecycleHandle.onSettle(
+					(outcome) => {
+						if (outcome === "close") {
+							finish();
+						} else {
+							releaseOnCancelOrError();
+						}
+					},
+					{ waitForCancel: true },
+				);
+				return response;
+			}
+			const reader = response.body.getReader();
 			const stream = new ReadableStream<Uint8Array>({
 				async pull(controller) {
 					try {
