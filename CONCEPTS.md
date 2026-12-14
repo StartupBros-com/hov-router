@@ -615,6 +615,21 @@ an older store that wrote a new file for every save, which a full disk refused; 
 it are still read at start and removed once a slot holds the account's current rotation. The
 slots are encrypted with a key derived from the *Local-control secret*.
 
+### Account generation
+
+One lifetime of an account, from the moment it is added until it is removed. Token rotations
+and re-authentication happen inside a generation. A generation is told apart by when its
+account was added, so a row recreated under an old identity is a different generation.
+
+Credential work belongs to the generation that started it, and stops without serving a token
+or changing the account once that generation is gone. A token refresh checks after its last
+wait on storage, just before it serves the new token. The quarantine that follows a refused
+refresh, and a rotation queued for a *Rotation slot*, check before they change anything, and
+the quarantine's own writes apply only to the same generation. Account details a refresh
+learns, such as the end of the paid period, are stored only while the account still holds the
+access token that refresh wrote, so an older refresh never overwrites a later rotation or
+re-authentication.
+
 ## Process supervision
 
 ### Memory recycle
