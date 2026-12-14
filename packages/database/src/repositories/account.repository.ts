@@ -643,16 +643,12 @@ export class AccountRepository extends BaseRepository<Account> {
 	}
 
 	/**
-	 * Records the paid-period end a provider sign-in token reported. Only a
-	 * real value is ever written, so a token without the claim never erases
-	 * one already stored.
-	 */
-	/**
 	 * Store the paid-period end a token refresh reported (#1274), only while
 	 * the row still holds that refresh's credentials: the same account
 	 * generation and the access token the refresh just wrote. A re-auth, a
-	 * newer rotation or a replacement account leaves the row alone. Returns
-	 * whether the row was written.
+	 * newer rotation or a replacement account leaves the row alone. Only a
+	 * positive, finite value is written, so a token without the claim never
+	 * erases one already stored. Returns whether the row was written.
 	 */
 	async setSubscriptionActiveUntilIfTokenHolds(
 		accountId: string,
