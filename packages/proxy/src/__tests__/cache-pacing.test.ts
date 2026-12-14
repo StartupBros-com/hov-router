@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+	createStreamLifecycleController,
+	registerStreamLifecycle,
+} from "@hov-router/core";
+import {
 	CACHE_PACING_MS_ENV,
 	derivePacingCohortKey,
 	finishPacing,
@@ -508,5 +512,96 @@ describe("getCachePacingStats", () => {
 		resetCachePacing();
 		expect(getCachePacingStats()).toEqual({});
 		expect(getCachePacingRouteStats()).toEqual({});
+	});
+
+	test("attaches to StreamLifecycleHandle without adding a ReadableStream wrapper and preserves release semantics", async () => {
+		process.env[CACHE_PACING_MS_ENV] = "5000";
+		const encoder = new TextEncoder();
+
+		// 1. Normal chunk release: same body reference, follower released on chunk 1
+		const leader1 = await observeCachePacing({
+			sessionKey: "lifecycle-ok",
+			model: "claude-sonnet-4-6",
+		});
+		const follower1 = observeCachePacing({
+			sessionKey: "lifecycle-ok",
+			model: "claude-sonnet-4-6",
+		});
+		let pullCount = 0;
+		const lc1 = createStreamLifecycleController(() => {});
+		const body1 = registerStreamLifecycle(
+			new ReadableStream<Uint8Array>(
+				{
+					start(c) {
+						lc1.bindController(c);
+					},
+					pull() {
+						if (pullCount++ === 0) {
+							lc1.emitChunk(encoder.encode("event: a\n\n"));
+						} else {
+							lc1.close();
+						}
+					},
+					cancel(r) {
+						return lc1.cancel(r);
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			lc1.handle,
+		);
+		const resp1 = new Response(body1, {
+			status: 200,
+			headers: { "content-type": "text/event-stream" },
+		});
+		const wrapped1 = finishPacing(leader1?.slot ?? null, resp1);
+		expect(wrapped1).toBe(resp1);
+		expect(wrapped1.body).toBe(body1);
+		expect(await wrapped1.text()).toBe("event: a\n\n");
+		const f1 = await follower1;
+		expect(f1?.releaseReason).toBe("leader");
+		expect(getCachePacingStats().anthropic.leadersReleasedOnCancelOrError).toBe(
+			0,
+		);
+
+		// 2. Cancel before first chunk increments leadersReleasedOnCancelOrError
+		const leader2 = await observeCachePacing({
+			sessionKey: "lifecycle-cancel",
+			model: "claude-sonnet-4-6",
+		});
+		const follower2 = observeCachePacing({
+			sessionKey: "lifecycle-cancel",
+			model: "claude-sonnet-4-6",
+		});
+		let cancelled = false;
+		const lc2 = createStreamLifecycleController(() => {
+			cancelled = true;
+		});
+		const body2 = registerStreamLifecycle(
+			new ReadableStream<Uint8Array>(
+				{
+					start(c) {
+						lc2.bindController(c);
+					},
+					cancel(r) {
+						return lc2.cancel(r);
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			lc2.handle,
+		);
+		const wrapped2 = finishPacing(
+			leader2?.slot ?? null,
+			new Response(body2, { status: 200 }),
+		);
+		expect(wrapped2.body).toBe(body2);
+		await wrapped2.body?.cancel("client gone");
+		expect(cancelled).toBe(true);
+		const f2 = await follower2;
+		expect(f2?.releaseReason).toBe("leader");
+		expect(getCachePacingStats().anthropic.leadersReleasedOnCancelOrError).toBe(
+			1,
+		);
 	});
 });

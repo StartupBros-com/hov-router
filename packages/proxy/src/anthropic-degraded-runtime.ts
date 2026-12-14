@@ -1,3 +1,4 @@
+import { getStreamLifecycleHandle } from "@hov-router/core";
 import type { AnthropicDegradedRuntimeHealth } from "@hov-router/types";
 import type {
 	AnthropicDegradedModeCoordinator,
@@ -212,6 +213,22 @@ export function trackDegradedResponseTerminal(
 	const outcome = responseOutcome(response);
 	if (response.body === null) {
 		finish(outcome);
+		return response;
+	}
+
+	const lifecycleHandle = !response.body.locked
+		? getStreamLifecycleHandle(response.body)
+		: undefined;
+	if (lifecycleHandle) {
+		lifecycleHandle.onSettle((settledOutcome) => {
+			finish(
+				settledOutcome === "close"
+					? outcome
+					: settledOutcome === "cancel"
+						? "cancelled"
+						: "failure",
+			);
+		});
 		return response;
 	}
 

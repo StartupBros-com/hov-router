@@ -123,10 +123,24 @@ export class SseFrameBuffer {
 	 * length of each frame plus its delimiter once extracted.
 	 */
 	private tailBytes = 0;
+	private decoderMayHavePending = false;
 
 	constructor(options: SseFrameBufferOptions) {
 		this.maxFrameBytes = options.maxFrameBytes;
 		this.maxBufferBytes = options.maxBufferBytes;
+	}
+
+	/**
+	 * True when the buffer holds no partial frame, no carry bytes, and no
+	 * incomplete trailing UTF-8 sequence in its streaming TextDecoder.
+	 */
+	get isClean(): boolean {
+		return (
+			this.tailBytes === 0 &&
+			this.carry.length === 0 &&
+			this.parts.length === 0 &&
+			!this.decoderMayHavePending
+		);
 	}
 
 	/**
@@ -137,6 +151,12 @@ export class SseFrameBuffer {
 	 * the remaining unterminated tail exceeds maxBufferBytes.
 	 */
 	push(chunk: Uint8Array): string[] {
+		const chunkLen = chunk.byteLength;
+		if (chunkLen > 0) {
+			// Any trailing ASCII byte (< 0x80) flushes incomplete UTF-8 sequences
+			// inside TextDecoder immediately.
+			this.decoderMayHavePending = (chunk[chunkLen - 1] ?? 0) >= 0x80;
+		}
 		const decoded = this.decoder.decode(chunk, { stream: true });
 		if (decoded.length > 0) {
 			this.tailBytes += Buffer.byteLength(decoded, "utf8");

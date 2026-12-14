@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from "bun:test";
-import { BUFFER_SIZES } from "@hov-router/core";
+import { BUFFER_SIZES, getStreamLifecycleHandle } from "@hov-router/core";
 import {
 	DEFAULT_KEEPALIVE_INTERVAL_MS,
 	transformStreamingResponse,
@@ -646,6 +646,44 @@ describe("Claude Code compatibility for translated keepalive pings", () => {
 				new URL("http://localhost:8788/v1/messages"),
 				sseResponse(chunkedStream(chunks)),
 			);
+			expect(await res.text()).toBe(expected);
+		}
+	});
+
+	it("handles ambiguous trailing newline boundaries without missing a following ping and registers a StreamLifecycleHandle on fallback streams", async () => {
+		const boundaryCases: Array<{ chunks: string[]; expected: string }> = [
+			{
+				chunks: [
+					'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}\n\n\n',
+					'\nevent: ping\ndata: {"type":"ping"}\n\n',
+				],
+				expected:
+					'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}\n\n\n\nevent: message\ndata: {"type":"ping"}\n\n',
+			},
+			{
+				chunks: [
+					'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"b"}}\r\n\r\n\n',
+					'\nevent: ping\ndata: {"type":"ping"}\n\n',
+				],
+				expected:
+					'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"b"}}\r\n\r\n\n\nevent: message\ndata: {"type":"ping"}\n\n',
+			},
+			{
+				chunks: [
+					'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"literal event: ping in json"}}\n\nevent: ping\ndata: {"type":"ping"}\n\n',
+				],
+				expected:
+					'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"literal event: ping in json"}}\n\nevent: message\ndata: {"type":"ping"}\n\n',
+			},
+		];
+
+		for (const { chunks, expected } of boundaryCases) {
+			const res = adaptAnthropicSsePingsForClaudeCode(
+				claudeRequest(),
+				new URL("http://localhost:8788/v1/messages"),
+				sseResponse(chunkedStream(chunks.map((c) => encoder.encode(c)))),
+			);
+			expect(getStreamLifecycleHandle(res.body)).toBeDefined();
 			expect(await res.text()).toBe(expected);
 		}
 	});

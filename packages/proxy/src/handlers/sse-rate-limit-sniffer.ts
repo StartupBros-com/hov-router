@@ -84,6 +84,18 @@ export interface SseRateLimitSniffer {
 	feed(chunk: Uint8Array): boolean;
 
 	/**
+	 * True while the sniffer is buffering a potential `event: error` sequence
+	 * across chunk boundaries.
+	 */
+	readonly isActive?: boolean;
+
+	/**
+	 * Advance idle stream-start state for a clean line-terminated chunk already
+	 * proven by the caller to contain no `event: error` lines and no leading BOM.
+	 */
+	noteCleanLineTerminatedChunk?(): void;
+
+	/**
 	 * The error type that caused the sniffer to fire. Set to the matched
 	 * error type string on the first `feed()` call that returns `true`.
 	 * Remains `null` if the sniffer has not fired yet.
@@ -175,6 +187,16 @@ export function createSseRateLimitSniffer(
 
 	const sniffer: SseRateLimitSniffer = {
 		firedReason: null,
+
+		get isActive(): boolean {
+			return active;
+		},
+
+		noteCleanLineTerminatedChunk(): void {
+			if (fired || active) return;
+			atStreamStart = false;
+			state = STATE_E;
+		},
 
 		feed(chunk: Uint8Array): boolean {
 			const len = chunk.byteLength;
