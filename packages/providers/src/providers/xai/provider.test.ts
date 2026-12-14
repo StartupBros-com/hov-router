@@ -666,3 +666,51 @@ describe("xAI evidenced legacy Responses path", () => {
 		});
 	});
 });
+
+describe("xAI RequestBodyMetadata reuse (#1268)", () => {
+	it("reuses attached metadata and attaches transformed metadata with cache-native off and on", async () => {
+		const { attachRequestBodyMetadata, getRequestBodyMetadata } = await import(
+			"@hov-router/core"
+		);
+		const prevEnv = process.env.HOV_ROUTER_XAI_CACHE_NATIVE;
+		const provider = new XaiProvider();
+		const xaiAccount = account({ custom_endpoint: XAI_DEFAULT_ENDPOINT });
+
+		try {
+			for (const cacheNative of ["0", "1"]) {
+				process.env.HOV_ROUTER_XAI_CACHE_NATIVE = cacheNative;
+				const parsed = {
+					model: "claude-sonnet-4-5",
+					max_tokens: 64,
+					stream: true,
+					metadata: { user_id: "session-xai-meta-test" },
+					messages: [{ role: "user", content: "Ping" }],
+				};
+				const text = JSON.stringify(parsed);
+				const req = attachRequestBodyMetadata(
+					new Request("https://proxy.local/v1/messages", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: text,
+					}),
+					{ text, parsed, parsedMutable: false },
+				);
+
+				const transformed = await provider.transformRequestBody(
+					req,
+					xaiAccount,
+				);
+				const outMeta = getRequestBodyMetadata(transformed);
+				expect(outMeta).toBeDefined();
+				expect(outMeta?.parsed?.stream).toBe(true);
+				expect(outMeta?.text).toBe(await transformed.text());
+			}
+		} finally {
+			if (prevEnv === undefined) {
+				delete process.env.HOV_ROUTER_XAI_CACHE_NATIVE;
+			} else {
+				process.env.HOV_ROUTER_XAI_CACHE_NATIVE = prevEnv;
+			}
+		}
+	});
+});

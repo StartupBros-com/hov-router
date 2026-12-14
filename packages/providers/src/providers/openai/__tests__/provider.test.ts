@@ -986,5 +986,41 @@ describe("OpenAICompatibleProvider", () => {
 				},
 			});
 		});
+
+		it("reuses attached RequestBodyMetadata without re-reading request.json() and attaches metadata to the transformed request (#1268)", async () => {
+			const { attachRequestBodyMetadata, getRequestBodyMetadata } =
+				await import("@hov-router/core");
+			const parsed = {
+				model: "claude-sonnet-4-5",
+				max_tokens: 128,
+				messages: [{ role: "user", content: "Hello metadata" }],
+			};
+			const text = JSON.stringify(parsed);
+			const request = attachRequestBodyMetadata(
+				new Request("https://example.com/v1/messages", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: text,
+				}),
+				{ text, parsed, parsedMutable: false },
+			);
+			let jsonCalls = 0;
+			request.json = () => {
+				jsonCalls += 1;
+				throw new Error("should not call request.json() when metadata exists");
+			};
+
+			const transformed = await provider.transformRequestBody(
+				request,
+				mockAccount,
+			);
+			expect(jsonCalls).toBe(0);
+			const outMeta = getRequestBodyMetadata(transformed);
+			expect(outMeta).toBeDefined();
+			expect(outMeta?.parsed?.model).toBe("claude-sonnet-4-5");
+			expect(outMeta?.text).toBe(await transformed.text());
+			// Shared input metadata object was not mutated in place
+			expect(parsed.model).toBe("claude-sonnet-4-5");
+		});
 	});
 });

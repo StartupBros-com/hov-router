@@ -204,9 +204,17 @@ export interface TransformStreamContext {
 	cacheReadInputTokens?: number;
 	cacheCreationInputTokens?: number;
 	encounteredToolCall: boolean;
+	/** Explicit upstream choice finish_reason observed on this stream, if any. */
+	finishReason?: string;
+	/** Whether the explicit SSE `[DONE]` sentinel has been observed. */
+	doneSeen: boolean;
+	/** Whether any terminal Anthropic event (`message_stop` or `error`) was emitted. */
+	terminalEmitted: boolean;
 	/** A provider error terminal was emitted; no synthetic success may follow. */
 	terminalErrorSeen: boolean;
 	toolCallAccumulators: Record<number, string>;
+	/** Tool-call slots whose cumulative arguments exceeded maxToolCallLength. */
+	toolCallOverflowed: Record<number, boolean>;
 	/**
 	 * Monotonic counter for Anthropic content_block indices.
 	 * Each new content block (text, thinking, tool_use) gets the next value.

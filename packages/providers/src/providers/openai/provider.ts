@@ -1,11 +1,14 @@
 import { getChatTemplateReasoningAccountIds } from "@hov-router/config";
 import {
 	AuthError,
+	attachRequestBodyMetadata,
+	getRequestBodyMetadata,
 	resolveCompatibleEndpoint,
 	ValidationError,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import {
+	type AnthropicRequest,
 	convertAnthropicPathToOpenAI,
 	convertAnthropicRequestToOpenAI,
 	convertOpenAIResponseToAnthropic,
@@ -274,7 +277,13 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		}
 
 		try {
-			const rawBody = await request.json();
+			const requestMeta = getRequestBodyMetadata(request);
+			const rawBody =
+				requestMeta?.parsed !== undefined
+					? { ...requestMeta.parsed }
+					: requestMeta?.text !== undefined
+						? (JSON.parse(requestMeta.text) as Record<string, unknown>)
+						: ((await request.json()) as Record<string, unknown>);
 			const body = applySkillElision(
 				this.name,
 				rawBody,
@@ -304,7 +313,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			const gemini = isGeminiOpenAIEndpoint(endpoint);
 			const effectiveAccount = this.beforeConvert(body, account);
 			const openaiBody = convertAnthropicRequestToOpenAI(
-				body,
+				body as unknown as AnthropicRequest,
 				effectiveAccount,
 				{ geminiThoughtSignatures: gemini },
 			);
@@ -323,11 +332,19 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			newHeaders.set("content-type", "application/json");
 			newHeaders.delete("content-length");
 
-			return new Request(request.url, {
-				method: request.method,
-				headers: newHeaders,
-				body: JSON.stringify(openaiBody),
-			});
+			const serializedBody = JSON.stringify(openaiBody);
+			return attachRequestBodyMetadata(
+				new Request(request.url, {
+					method: request.method,
+					headers: newHeaders,
+					body: serializedBody,
+				}),
+				{
+					text: serializedBody,
+					parsed: openaiBody as unknown as Record<string, unknown>,
+					parsedMutable: false,
+				},
+			);
 		} catch (error) {
 			if (error instanceof ValidationError) {
 				throw error;
