@@ -155,6 +155,8 @@ ${formatModeHelpBreakdown()}
   --resume <name>      Resume an account
   --force-reset-rate-limit <name> Force-clear stale rate-limit lock for an account
   --set-priority <name> <priority>  Set account priority
+  --set-renewal <name> <YYYY-MM-DD|none> [monthly|yearly]
+                       Set or clear the date an account's subscription renews (display only)
 
 ${getManagedRoutingHelpText()}
 
@@ -259,6 +261,7 @@ interface ParsedArgs {
 	pause: string | null;
 	resume: string | null;
 	setPriority: [string, number] | null;
+	setRenewal: [string, string, string | null] | null;
 	reauthenticate: string | null;
 	analyze: boolean;
 	buildIndexes: boolean;
@@ -620,6 +623,7 @@ function parseArgs(args: string[]): ParsedArgs {
 		pause: null,
 		resume: null,
 		setPriority: null,
+		setRenewal: null,
 		reauthenticate: null,
 		analyze: false,
 		buildIndexes: false,
@@ -837,6 +841,26 @@ function parseArgs(args: string[]): ParsedArgs {
 				const name = args[++i];
 				const priority = parseInt(args[++i], 10);
 				parsed.setPriority = [name, priority];
+				break;
+			}
+			case "--set-renewal": {
+				if (
+					i + 2 >= args.length ||
+					args[i + 1].startsWith("--") ||
+					args[i + 2].startsWith("--")
+				) {
+					console.error(
+						"❌ --set-renewal requires an account name and a date (YYYY-MM-DD, or none)",
+					);
+					fastExit(1);
+				}
+				const name = args[++i];
+				const date = args[++i];
+				const interval =
+					i + 1 < args.length && !args[i + 1].startsWith("--")
+						? args[++i]
+						: null;
+				parsed.setRenewal = [name, date, interval];
 				break;
 			}
 			case "--scan-external-codex":
@@ -1592,6 +1616,8 @@ async function main() {
 		resumeAccount,
 		runDoctor,
 		setAccountPriority,
+		setAccountRenewal,
+		describeAccountRenewal,
 		stdPromptAdapter,
 	} = await import("@hov-router/cli-commands");
 	const { parseBedrockConfig } = await import("@hov-router/providers");
@@ -1824,8 +1850,9 @@ async function main() {
 						return;
 					}
 				}
+				const renewal = describeAccountRenewal(acc, Date.now());
 				console.log(
-					`  - ${acc.name} (${acc.mode} mode, priority ${acc.priority})`,
+					`  - ${acc.name} (${acc.mode} mode, priority ${acc.priority})${renewal ? ` · ${renewal}` : ""}`,
 				);
 			});
 		}
@@ -1943,6 +1970,13 @@ async function main() {
 			await exitGracefully(1);
 		}
 		await exitGracefully(0);
+	}
+
+	if (parsed.setRenewal) {
+		const [name, date, interval] = parsed.setRenewal;
+		const result = await setAccountRenewal(dbOps, name, date, interval);
+		console.log(result.message);
+		await exitGracefully(result.success ? 0 : 1);
 	}
 
 	if (claudeCodeSetup) {

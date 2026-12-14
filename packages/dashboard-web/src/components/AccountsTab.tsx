@@ -1,7 +1,8 @@
+import { calendarDateOf, formatCalendarDate } from "@hov-router/core";
 import type { AccountRoutingOverview } from "@hov-router/types";
 import { formatClockTime } from "@hov-router/ui-common";
 import { Plus } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { type Account, api } from "../api";
 import {
 	ACCOUNT_REAUTH_INVALIDATION,
@@ -33,6 +34,7 @@ import {
 	AccountList,
 	AccountModelMappingsDialog,
 	AccountPriorityDialog,
+	AccountRenewalDialog,
 	AnthropicReauthDialog,
 	BankedResetsSummary,
 	CodexAutoRedeemDialog,
@@ -52,6 +54,7 @@ import {
 	savePublicValue,
 	togglePublicValue,
 } from "./accounts/public-value-actions";
+import { saveRenewalForDialog } from "./accounts/renewal-save";
 import { liveResetTiming } from "./accounts/reset-timing";
 import { PageLoading, RoutePageHeader } from "./page-shell";
 import { Button } from "./ui/button";
@@ -415,6 +418,14 @@ export function AccountsTab() {
 		error: string | null;
 		isSaving: boolean;
 	}>({ account: null, error: null, isSaving: false });
+	const [renewalDialog, setRenewalDialog] = useState<{
+		account: Account | null;
+		error: string | null;
+		isSaving: boolean;
+	}>({ account: null, error: null, isSaving: false });
+	// Bumped on every open and close, so a save that finishes after its dialog
+	// was dismissed cannot close or mark another dialog (#1274).
+	const renewalDialogGeneration = useRef(0);
 	const [priorityDialog, setPriorityDialog] = useState<{
 		isOpen: boolean;
 		account: Account | null;
@@ -827,6 +838,41 @@ export function AccountsTab() {
 		}
 	};
 
+	const handleRenewalChange = (account: Account) => {
+		renewalDialogGeneration.current += 1;
+		setRenewalDialog({ account, error: null, isSaving: false });
+	};
+
+	const closeRenewalDialog = () => {
+		renewalDialogGeneration.current += 1;
+		setRenewalDialog({ account: null, error: null, isSaving: false });
+	};
+
+	const handleRenewalSave = async (
+		date: string | null,
+		interval: "monthly" | "yearly",
+	) => {
+		const account = renewalDialog.account;
+		if (!account) return;
+		const generation = renewalDialogGeneration.current;
+		await saveRenewalForDialog({
+			account,
+			date,
+			interval,
+			isCurrent: () => renewalDialogGeneration.current === generation,
+			save: (accountId, renewalDate, renewalInterval) =>
+				api.setAccountRenewal(accountId, renewalDate, renewalInterval),
+			setSaving: () =>
+				setRenewalDialog((s) => ({ ...s, error: null, isSaving: true })),
+			showDialogError: (message) =>
+				setRenewalDialog((s) => ({ ...s, error: message, isSaving: false })),
+			closeDialog: closeRenewalDialog,
+			reload: loadAccounts,
+			showPageError: setActionError,
+			formatError,
+		});
+	};
+
 	const handleCustomEndpointChange = (account: Account) => {
 		setCustomEndpointDialog({ isOpen: true, account });
 	};
@@ -985,6 +1031,7 @@ export function AccountsTab() {
 							onRemove={handleRemoveAccount}
 							onRename={handleRename}
 							onPriorityChange={handlePriorityChange}
+							onRenewalChange={handleRenewalChange}
 							onAutoFallbackToggle={handleAutoFallbackToggle}
 							onBillingTypeToggle={handleBillingTypeToggle}
 							onAutoPauseOnOverageToggle={handleAutoPauseOnOverageToggle}
@@ -1062,6 +1109,26 @@ export function AccountsTab() {
 						})
 					}
 					onSave={handlePublicValueSave}
+				/>
+			)}
+
+			{renewalDialog.account && (
+				<AccountRenewalDialog
+					isOpen
+					accountName={renewalDialog.account.name}
+					initialDate={renewalDialog.account.renewalDate ?? null}
+					initialInterval={renewalDialog.account.renewalInterval ?? null}
+					syncedPeriodEnd={
+						typeof renewalDialog.account.subscriptionActiveUntil === "number"
+							? formatCalendarDate(
+									calendarDateOf(renewalDialog.account.subscriptionActiveUntil),
+								)
+							: null
+					}
+					error={renewalDialog.error}
+					isLoading={renewalDialog.isSaving}
+					onClose={closeRenewalDialog}
+					onSave={handleRenewalSave}
 				/>
 			)}
 

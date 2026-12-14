@@ -17,6 +17,7 @@ import {
 	isApiNamespace,
 } from "./api-namespace";
 import { createAccountPublicValueHandler } from "./handlers/account-public-value";
+import { createAccountRenewalHandler } from "./handlers/account-renewal";
 import {
 	createAccountAddHandler,
 	createAccountAutoFallbackHandler,
@@ -972,6 +973,15 @@ export class APIRouter {
 				return await this.wrapHandler((req) =>
 					redeemResetHandler(req, accountId),
 				)(req, url);
+			}
+
+			// Account renewal date, set by hand (display-only; #1274)
+			if (path.endsWith("/renewal") && method === "POST") {
+				const renewalHandler = createAccountRenewalHandler(this.context.dbOps);
+				return await this.wrapHandler((req) => renewalHandler(req, accountId))(
+					req,
+					url,
+				);
 			}
 
 			// Account public-value feed publication (admin only; #536)

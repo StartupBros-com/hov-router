@@ -32,6 +32,7 @@ export const KNOWN_FLAGS = [
 	"--pause",
 	"--resume",
 	"--set-priority",
+	"--set-renewal",
 	"--scan-external-codex",
 	"--analyze",
 	"--build-indexes",

@@ -91,7 +91,10 @@ import {
 	transferResponseDrainTransport,
 } from "../../utils/stream-drain";
 import { applyCodexAffinityHeaders } from "./affinity-headers";
-import { extractChatGptAccountId } from "./api-usage";
+import {
+	extractChatGptAccountId,
+	extractChatGptSubscriptionActiveUntil,
+} from "./api-usage";
 import {
 	CODEX_CACHE_DIAGNOSTICS_ENV,
 	CodexCacheDiagnostics,
@@ -2489,6 +2492,7 @@ export class CodexProvider extends BaseProvider {
 			access_token: string;
 			refresh_token: string;
 			expires_in: number;
+			id_token?: string;
 		};
 		try {
 			json = JSON.parse(bounded.text) as typeof json;
@@ -2513,6 +2517,10 @@ export class CodexProvider extends BaseProvider {
 			// OpenAI issues a new refresh token on each refresh (rotating)
 			refreshToken: json.refresh_token,
 			expiresAt: Date.now() + json.expires_in * 1000,
+			// The reissued id_token repeats the sign-in's subscription claims.
+			subscriptionActiveUntil: extractChatGptSubscriptionActiveUntil(
+				json.id_token,
+			),
 		};
 	}
 

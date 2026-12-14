@@ -122,6 +122,9 @@ The `accounts` table stores OAuth account information and usage statistics for l
 | `rate_limit_reset_at` | INTEGER | NULL* | Unix timestamp when `rate_limit_reset` was last written; guards the compare-and-set stale-reset clear described in [session-drain-soonest](routing-architecture.md#session-drain-soonest-sessiondrainsooneststrategy) |
 | `rate_limit_status` | TEXT | NULL* | Current rate limit status message |
 | `rate_limit_remaining` | INTEGER | NULL* | Remaining requests in current window |
+| `renewal_date` | TEXT | NULL* | A `YYYY-MM-DD` date the subscription renews, set by hand; display only |
+| `renewal_interval` | TEXT | NULL* | `monthly` or `yearly` for `renewal_date`; NULL reads as monthly and is cleared with the date |
+| `subscription_active_until` | INTEGER | NULL* | Paid-period end (Unix ms) from the ChatGPT sign-in token of a Codex account, written at sign-in and refresh; never erased by a token without it; display only |
 
 *Note: Columns marked with * are added via migrations and may not exist in databases created before the migration was introduced.
 

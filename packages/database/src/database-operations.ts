@@ -1730,6 +1730,28 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.updatePriority(accountId, priority);
 	}
 
+	async setAccountRenewal(
+		accountId: string,
+		renewalDate: string | null,
+		renewalInterval: string | null,
+	): Promise<void> {
+		await this.accounts.setRenewal(accountId, renewalDate, renewalInterval);
+	}
+
+	async setAccountSubscriptionActiveUntilIfTokenHolds(
+		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
+		activeUntil: number,
+	): Promise<boolean> {
+		return this.accounts.setSubscriptionActiveUntilIfTokenHolds(
+			accountId,
+			expectedCreatedAt,
+			expectedAccessToken,
+			activeUntil,
+		);
+	}
+
 	async setAutoFallbackEnabled(
 		accountId: string,
 		enabled: boolean,

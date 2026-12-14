@@ -884,6 +884,25 @@ Errors: `404` unknown account; `400` for malformed JSON or body, a non-boolean `
 
 `GET /api/accounts` returns `publicValueEnabled`, `publicValueLabel` and `publicValuePlan` (the stored plan key or `null`) for every account.
 
+#### POST /api/accounts/:accountId/renewal
+
+Set or clear the date an account's subscription renews, for display (for example, to cancel a subscription before it renews). Routing never reads it. Requires admin authentication like other account routes.
+
+**Request Body:**
+```json
+{ "date": "2026-08-18", "interval": "monthly" }
+```
+`date` is required: a real calendar date written `YYYY-MM-DD`, past or future, or `null` to clear the date and its interval. `interval` is optional, `monthly` or `yearly`; when absent the stored interval is kept, or `monthly` when none is stored. The date repeats every interval: the dashboard and `--list` show the next renewal on or after today, in the viewer's time zone, keeping the original day of the month where it exists (a renewal on the 31st falls on the last day of shorter months).
+
+**Response:**
+```json
+{ "success": true, "renewalDate": "2026-08-18", "renewalInterval": "monthly" }
+```
+
+Errors: `404` unknown account; `400` for malformed JSON or body, a missing `date`, a date that is not a real `YYYY-MM-DD` date (a bare day such as `"18"`, `2026-02-30`, or a timestamp), or an unknown `interval`. A refused request changes nothing.
+
+`GET /api/accounts` returns `renewalDate`, `renewalInterval` and `subscriptionActiveUntil` for every account. `subscriptionActiveUntil` is the paid-period end (Unix ms) that a Codex account's ChatGPT sign-in token reported. It is captured at sign-in and on each token refresh, but the claim is fixed when the account signs in, so once it passes the dashboard rolls it forward monthly and marks it as estimated. A hand-set `renewalDate` always takes precedence. Anthropic and other providers report no renewal date, so theirs is set by hand.
+
 #### Creating an account paused
 
 Every API-key account-create route (`POST /api/accounts/<provider>` for `zai`, `openai-compatible`, `vertex-ai`, `minimax`, `deepseek`, `nanogpt`, `anthropic-compatible`, `meta`, `ollama`, `ollama-cloud`, `bedrock`, `kilo`, `alibaba-coding-plan` and `openrouter`) accepts an optional boolean `paused`. With `"paused": true` the row is inserted already paused (`paused = 1`, `pause_reason = 'manual'`), so it takes no pool request before you resume it or mark its route profile exclusive. Omitted means unpaused. A value that is not a boolean (`"maybe"`) is rejected with 400; as elsewhere, the strings `"true"`, `"1"`, `"yes"`, `"false"`, `"0"` and `"no"` are read as booleans. The OAuth add flow (`POST /api/accounts`) does not take this field.

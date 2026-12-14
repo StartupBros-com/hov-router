@@ -5,6 +5,7 @@ import {
 	formatClockTime,
 } from "@hov-router/ui-common";
 import {
+	CalendarDays,
 	ChevronDown,
 	CircleCheck,
 	CirclePause,
@@ -63,6 +64,7 @@ import {
 	formatRateLimitStatus,
 	formatUsagePercent,
 } from "./rate-limit-helpers";
+import { renewalLabel } from "./renewal-label";
 import { openAutomaticRequestId } from "./reset-redemption-flow";
 import { STATUS_PILL_TONE } from "./status-tones";
 
@@ -186,6 +188,8 @@ interface AccountListItemProps {
 	onRemove: (account: Account) => void;
 	onRename: (account: Account) => void;
 	onPriorityChange: (account: Account) => void;
+	/** Opens the renewal-date dialog (#1274); the menu item hides without it. */
+	onRenewalChange?: (account: Account) => void;
 	onAutoFallbackToggle: (account: Account) => void;
 	onBillingTypeToggle: (account: Account) => void;
 	onAutoPauseOnOverageToggle?: (account: Account) => void;
@@ -382,6 +386,7 @@ export function AccountListItem({
 	onRemove,
 	onRename,
 	onPriorityChange,
+	onRenewalChange,
 	onAutoFallbackToggle,
 	onBillingTypeToggle,
 	onAutoPauseOnOverageToggle,
@@ -443,6 +448,7 @@ export function AccountListItem({
 		typeof account.usageUtilization === "number" &&
 		account.usageUtilization < 100;
 	const codexUsageExtras = getCodexUsageExtras(account);
+	const renewal = renewalLabel(account, now);
 	const codexCreditsBalance =
 		typeof codexUsageExtras?.credits_balance === "number" &&
 		codexUsageExtras.credits_balance > 0
@@ -630,6 +636,15 @@ export function AccountListItem({
 						<span className="whitespace-nowrap tabular-nums">
 							Priority {account.priority}
 						</span>
+						{renewal && (
+							<span
+								className="whitespace-nowrap tabular-nums"
+								data-test="account-renewal"
+								title={renewal.title}
+							>
+								{renewal.text}
+							</span>
+						)}
 						{isPrimary && (
 							<StatusPill
 								tone="primary"
@@ -722,6 +737,15 @@ export function AccountListItem({
 								<Zap className="h-4 w-4" />
 								Change priority…
 							</DropdownMenuItem>
+							{onRenewalChange && (
+								<DropdownMenuItem
+									className="min-h-11 gap-2"
+									onSelect={() => onRenewalChange(account)}
+								>
+									<CalendarDays className="h-4 w-4" />
+									Renewal date…
+								</DropdownMenuItem>
+							)}
 							{onCustomEndpointChange && (
 								<DropdownMenuItem
 									className="min-h-11 gap-2"

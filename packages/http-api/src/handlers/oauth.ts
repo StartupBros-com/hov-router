@@ -408,17 +408,21 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
 						180,
 					);
 
+					// A sign-in token without the subscription claim keeps the
+					// stored period end (#1274).
 					await dbOps.getAdapter().run(
 						`UPDATE accounts SET
 							refresh_token = ?,
 							access_token = ?,
 							expires_at = ?,
-							requires_reauth = 0
+							requires_reauth = 0,
+							subscription_active_until = COALESCE(?, subscription_active_until)
 						WHERE id = ?`,
 						[
 							tokens.refresh_token,
 							tokens.access_token,
 							Date.now() + tokens.expires_in * 1000,
+							tokens.subscription_active_until ?? null,
 							account.id,
 						],
 					);

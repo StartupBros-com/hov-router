@@ -97,6 +97,8 @@ Options:
   --pause <name>       Pause an account
   --resume <name>      Resume an account
   --set-priority <name> <priority> Set account priority (0-100)
+  --set-renewal <name> <YYYY-MM-DD|none> [monthly|yearly]
+                       Set or clear the date an account's subscription renews (display only)
   --analyze            Analyze database performance
   --build-indexes      Build the request indexes startup skips on a large database
   --repair-db          Check and repair database integrity
@@ -255,6 +257,29 @@ bun run cli --set-priority development-account 50
 # Set account to low priority (high number)
 bun run cli --set-priority backup-account 90
 ```
+
+#### `--set-renewal <name> <YYYY-MM-DD|none> [monthly|yearly]`
+
+Record the date an account's subscription renews, so `--list` and the dashboard show when it next renews (for example, to cancel it before then). Routing never reads it. Like `--set-priority`, this command writes the database at `HOV_ROUTER_DB_PATH`, or the [default location](#database-location) when that is unset; on a live server, `POST /api/accounts/:accountId/renewal` does the same thing.
+
+**Parameters:**
+- `name`: Account name to update
+- `YYYY-MM-DD`: any past or future date the subscription renews on, or `none` to clear the date. A bare day such as `18` is refused.
+- `monthly|yearly`: optional; when omitted the stored interval is kept, or `monthly` when none is stored
+
+**Example:**
+```bash
+# Renews on the 18th of every month
+bun run cli --set-renewal pro-tertiary 2026-08-18
+
+# Renews every year on March 1
+bun run cli --set-renewal annual-account 2026-03-01 yearly
+
+# Clear it
+bun run cli --set-renewal pro-tertiary none
+```
+
+`--list` then shows the next renewal after the account, for example `pro-tertiary (codex mode, priority 0) · renews 2026-12-18 (in 4 days)`. A Codex account with no date set by hand shows the paid-period end its ChatGPT sign-in reported, marked `estimated` once that date has passed and been rolled forward monthly.
 
 ### Managed Routing (Live Server)
 

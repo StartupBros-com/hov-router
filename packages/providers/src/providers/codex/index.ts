@@ -3,6 +3,7 @@ export {
 	CODEX_WHAM_USAGE_FALLBACK_ENDPOINT,
 	chatGptAccountHashOf,
 	extractChatGptAccountId,
+	extractChatGptSubscriptionActiveUntil,
 	fetchCodexUsageData,
 	hashChatGptAccountId,
 	mapWhamUsageResponse,
