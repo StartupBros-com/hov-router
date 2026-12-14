@@ -645,7 +645,10 @@ export function ensureSchema(db: Database): void {
 			overage_billed_family TEXT,
 			codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
 			codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
-			codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0
+			codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
+			renewal_date TEXT,
+			renewal_interval TEXT,
+			subscription_active_until INTEGER
 		)
 	`);
 

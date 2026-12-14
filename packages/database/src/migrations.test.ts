@@ -2551,6 +2551,27 @@ describe("Database Migrations - subscription renewal columns", () => {
 			)
 			.all();
 
+	it("creates the columns on a fresh database from ensureSchema alone", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			const columns = columnsByName(db);
+			for (const [name, type] of RENEWAL_COLUMNS) {
+				expect(columns.get(name)?.type).toBe(type);
+				expect(columns.get(name)?.notnull).toBe(0);
+				expect(columns.get(name)?.dflt_value).toBeNull();
+			}
+			runMigrations(db);
+			expect(
+				[...columnsByName(db).keys()].filter((name) =>
+					RENEWAL_COLUMNS.some(([renewal]) => renewal === name),
+				),
+			).toHaveLength(RENEWAL_COLUMNS.length);
+		} finally {
+			db.close();
+		}
+	});
+
 	it("adds nullable columns with no default to a database that predates them", () => {
 		const db = new Database(":memory:");
 		try {
