@@ -64,20 +64,29 @@ function makeContext(
 		persistWins?: boolean;
 		winner?: Partial<Account>;
 		subscriptionWriteFails?: boolean;
+		/** false: the row no longer holds this refresh's token, so nothing is written. */
+		subscriptionWriteHolds?: boolean;
+		/** Runs while the metadata write is in flight, as a concurrent writer would. */
+		duringSubscriptionWrite?: () => void;
 	} = {},
 ) {
 	let current: Account = { ...stored };
+	let deleted = false;
 	const flagCalls: Array<[string, string, number]> = [];
 	const pauseCalls: unknown[][] = [];
 	const persistCalls: unknown[][] = [];
 	const subscriptionCalls: unknown[][] = [];
 	const dbOps = {
-		setAccountSubscriptionActiveUntil: mock(async (...args: unknown[]) => {
-			subscriptionCalls.push(args);
-			if (options.subscriptionWriteFails) throw new Error("disk I/O error");
-		}),
+		setAccountSubscriptionActiveUntilIfTokenHolds: mock(
+			async (...args: unknown[]) => {
+				subscriptionCalls.push(args);
+				options.duringSubscriptionWrite?.();
+				if (options.subscriptionWriteFails) throw new Error("disk I/O error");
+				return options.subscriptionWriteHolds ?? true;
+			},
+		),
 		getAccount: mock(async (accountId: string) =>
-			accountId === current.id ? { ...current } : null,
+			!deleted && accountId === current.id ? { ...current } : null,
 		),
 		updateAccountTokensIfRefreshTokenMatches: mock(
 			async (...args: unknown[]) => {
@@ -120,6 +129,10 @@ function makeContext(
 		/** Overwrite the durable row, as another consumer's rotation would. */
 		store: (patch: Partial<Account>) => {
 			current = { ...current, ...patch };
+		},
+		/** Delete the durable row, as an operator removing the account would. */
+		remove: () => {
+			deleted = true;
 		},
 	};
 }
@@ -214,8 +227,39 @@ describe("Codex refresh stores the sign-in token's subscription period end (#127
 		await expect(getValidAccessToken(account, ctx as never)).resolves.toBe(
 			"fresh-access",
 		);
-		expect(subscriptionCalls).toEqual([[account.id, ACTIVE_UNTIL]]);
+		expect(subscriptionCalls).toEqual([
+			[account.id, CREATED_AT, "fresh-access", ACTIVE_UNTIL],
+		]);
 		expect(account.subscription_active_until).toBe(ACTIVE_UNTIL);
+	});
+
+	it("refuses the refreshed token when the account is deleted during the write", async () => {
+		const account = makeAccount("codex-sub-deleted", "codex");
+		const harness = makeContext(account, {
+			duringSubscriptionWrite: () => harness.remove(),
+		});
+		mockTokenEndpoint(tokenBody({ id_token: idToken }));
+
+		await expect(
+			getValidAccessToken(account, harness.ctx as never),
+		).rejects.toThrow(/no longer current/);
+		expect(harness.subscriptionCalls).toHaveLength(1);
+		expect(account.access_token).not.toBe("fresh-access");
+		expect(account.subscription_active_until).toBeUndefined();
+	});
+
+	it("keeps the in-memory value when the row no longer holds this refresh's token", async () => {
+		const account = makeAccount("codex-sub-moved-on", "codex");
+		const { ctx, subscriptionCalls } = makeContext(account, {
+			subscriptionWriteHolds: false,
+		});
+		mockTokenEndpoint(tokenBody({ id_token: idToken }));
+
+		await expect(getValidAccessToken(account, ctx as never)).resolves.toBe(
+			"fresh-access",
+		);
+		expect(subscriptionCalls).toHaveLength(1);
+		expect(account.subscription_active_until).toBeUndefined();
 	});
 
 	it("skips the write when the value is already stored", async () => {

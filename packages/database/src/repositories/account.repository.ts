@@ -647,15 +647,31 @@ export class AccountRepository extends BaseRepository<Account> {
 	 * real value is ever written, so a token without the claim never erases
 	 * one already stored.
 	 */
-	async setSubscriptionActiveUntil(
+	/**
+	 * Store the paid-period end a token refresh reported (#1274), only while
+	 * the row still holds that refresh's credentials: the same account
+	 * generation and the access token the refresh just wrote. A re-auth, a
+	 * newer rotation or a replacement account leaves the row alone. Returns
+	 * whether the row was written.
+	 */
+	async setSubscriptionActiveUntilIfTokenHolds(
 		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
 		activeUntil: number,
-	): Promise<void> {
-		if (!Number.isFinite(activeUntil) || activeUntil <= 0) return;
-		await this.run(
-			`UPDATE accounts SET subscription_active_until = ? WHERE id = ?`,
-			[Math.trunc(activeUntil), accountId],
+	): Promise<boolean> {
+		if (!Number.isFinite(activeUntil) || activeUntil <= 0) return false;
+		const changes = await this.runWithChanges(
+			`UPDATE accounts SET subscription_active_until = ?
+			 WHERE id = ? AND created_at = ? AND access_token = ?`,
+			[
+				Math.trunc(activeUntil),
+				accountId,
+				expectedCreatedAt,
+				expectedAccessToken,
+			],
 		);
+		return changes > 0;
 	}
 
 	async setAutoFallbackEnabled(

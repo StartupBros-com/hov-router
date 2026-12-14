@@ -110,10 +110,12 @@ describe("--list renewal suffix", () => {
 	});
 
 	it("marks a rolled-forward ChatGPT period end as estimated", async () => {
-		await db.setAccountSubscriptionActiveUntil(
-			ID,
-			Date.UTC(2026, 9, 13, 0, 4, 9),
-		);
+		await db
+			.getAdapter()
+			.run("UPDATE accounts SET subscription_active_until = ? WHERE id = ?", [
+				Date.UTC(2026, 9, 13, 0, 4, 9),
+				ID,
+			]);
 		const [item] = await getAccountsList(db);
 		expect(describeAccountRenewal(item ?? {}, NOW, "America/New_York")).toBe(
 			"renews 2027-01-12 (in 29 days, estimated from ChatGPT sign-in)",

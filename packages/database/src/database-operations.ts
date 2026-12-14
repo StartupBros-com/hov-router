@@ -1738,11 +1738,18 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.setRenewal(accountId, renewalDate, renewalInterval);
 	}
 
-	async setAccountSubscriptionActiveUntil(
+	async setAccountSubscriptionActiveUntilIfTokenHolds(
 		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
 		activeUntil: number,
-	): Promise<void> {
-		await this.accounts.setSubscriptionActiveUntil(accountId, activeUntil);
+	): Promise<boolean> {
+		return this.accounts.setSubscriptionActiveUntilIfTokenHolds(
+			accountId,
+			expectedCreatedAt,
+			expectedAccessToken,
+			activeUntil,
+		);
 	}
 
 	async setAutoFallbackEnabled(

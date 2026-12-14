@@ -2,7 +2,7 @@ import { calendarDateOf, formatCalendarDate } from "@hov-router/core";
 import type { AccountRoutingOverview } from "@hov-router/types";
 import { formatClockTime } from "@hov-router/ui-common";
 import { Plus } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { type Account, api } from "../api";
 import {
 	ACCOUNT_REAUTH_INVALIDATION,
@@ -54,6 +54,7 @@ import {
 	savePublicValue,
 	togglePublicValue,
 } from "./accounts/public-value-actions";
+import { saveRenewalForDialog } from "./accounts/renewal-save";
 import { liveResetTiming } from "./accounts/reset-timing";
 import { PageLoading, RoutePageHeader } from "./page-shell";
 import { Button } from "./ui/button";
@@ -422,6 +423,9 @@ export function AccountsTab() {
 		error: string | null;
 		isSaving: boolean;
 	}>({ account: null, error: null, isSaving: false });
+	// Bumped on every open and close, so a save that finishes after its dialog
+	// was dismissed cannot close or mark another dialog (#1274).
+	const renewalDialogGeneration = useRef(0);
 	const [priorityDialog, setPriorityDialog] = useState<{
 		isOpen: boolean;
 		account: Account | null;
@@ -835,7 +839,13 @@ export function AccountsTab() {
 	};
 
 	const handleRenewalChange = (account: Account) => {
+		renewalDialogGeneration.current += 1;
 		setRenewalDialog({ account, error: null, isSaving: false });
+	};
+
+	const closeRenewalDialog = () => {
+		renewalDialogGeneration.current += 1;
+		setRenewalDialog({ account: null, error: null, isSaving: false });
 	};
 
 	const handleRenewalSave = async (
@@ -844,25 +854,23 @@ export function AccountsTab() {
 	) => {
 		const account = renewalDialog.account;
 		if (!account) return;
-		setRenewalDialog((s) => ({ ...s, error: null, isSaving: true }));
-		try {
-			await api.setAccountRenewal(account.id, date, interval);
-		} catch (err) {
-			setRenewalDialog((s) => ({
-				...s,
-				error: formatError(err),
-				isSaving: false,
-			}));
-			return;
-		}
-		// The write succeeded; close the dialog even if the reload fails.
-		setRenewalDialog({ account: null, error: null, isSaving: false });
-		try {
-			await loadAccounts();
-			setActionError(null);
-		} catch (err) {
-			setActionError(formatError(err));
-		}
+		const generation = renewalDialogGeneration.current;
+		await saveRenewalForDialog({
+			account,
+			date,
+			interval,
+			isCurrent: () => renewalDialogGeneration.current === generation,
+			save: (accountId, renewalDate, renewalInterval) =>
+				api.setAccountRenewal(accountId, renewalDate, renewalInterval),
+			setSaving: () =>
+				setRenewalDialog((s) => ({ ...s, error: null, isSaving: true })),
+			showDialogError: (message) =>
+				setRenewalDialog((s) => ({ ...s, error: message, isSaving: false })),
+			closeDialog: closeRenewalDialog,
+			reload: loadAccounts,
+			showPageError: setActionError,
+			formatError,
+		});
 	};
 
 	const handleCustomEndpointChange = (account: Account) => {
@@ -1119,9 +1127,7 @@ export function AccountsTab() {
 					}
 					error={renewalDialog.error}
 					isLoading={renewalDialog.isSaving}
-					onClose={() =>
-						setRenewalDialog({ account: null, error: null, isSaving: false })
-					}
+					onClose={closeRenewalDialog}
 					onSave={handleRenewalSave}
 				/>
 			)}

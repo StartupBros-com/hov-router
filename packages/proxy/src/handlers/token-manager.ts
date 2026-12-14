@@ -89,32 +89,45 @@ async function requireCurrentAccountGeneration(
 }
 
 /**
- * Stores the paid-period end a refresh's sign-in token reported (#1274). The
- * value is display-only, so it is written only when present and changed, and
- * a failed write is logged without failing the refresh. It stays out of the
- * token CAS and the pending-rotation outbox on purpose: a lost write is
- * recovered by the next refresh.
+ * Stores the paid-period end a refresh's sign-in token reported (#1274), only
+ * while the row still holds the access token this refresh just wrote for this
+ * account generation. The value is display-only, so it is written only when
+ * present and changed, and a failed write is logged without failing the
+ * refresh. It stays out of the token CAS and the pending-rotation outbox on
+ * purpose: a lost write is recovered by the next refresh.
+ *
+ * Returns the stored value, or null when nothing was written. It never touches
+ * the in-memory account: the caller applies the value after its final
+ * generation check, which must come after this await.
  */
 export async function storeSubscriptionActiveUntil(
 	account: Account,
+	refreshedAccessToken: string,
 	activeUntil: number | null | undefined,
 	ctx: Pick<ProxyContext, "dbOps">,
-): Promise<void> {
+): Promise<number | null> {
 	if (
 		typeof activeUntil !== "number" ||
 		!Number.isFinite(activeUntil) ||
 		activeUntil <= 0 ||
 		activeUntil === account.subscription_active_until
 	)
-		return;
+		return null;
 	try {
-		await ctx.dbOps.setAccountSubscriptionActiveUntil(account.id, activeUntil);
-		account.subscription_active_until = activeUntil;
+		const stored =
+			await ctx.dbOps.setAccountSubscriptionActiveUntilIfTokenHolds(
+				account.id,
+				account.created_at,
+				refreshedAccessToken,
+				activeUntil,
+			);
+		return stored ? activeUntil : null;
 	} catch (error) {
 		log.warn(
 			`Could not store the subscription period end for ${account.name}`,
 			error,
 		);
+		return null;
 	}
 }
 
@@ -992,8 +1005,21 @@ export async function refreshAccessTokenSafe(
 					);
 				}
 
-				// Every branch above awaited either persistence or outbox I/O. Verify
-				// once more before exposing a token or mutating this stale snapshot.
+				// Display-only paid-period end (#1274), stored only behind this
+				// refresh's own token write. It awaits the database, so it runs
+				// before the final generation check below, never after it.
+				const storedSubscriptionEnd = persistedHere
+					? await storeSubscriptionActiveUntil(
+							account,
+							result.accessToken,
+							result.subscriptionActiveUntil,
+							ctx,
+						)
+					: null;
+
+				// Every branch above awaited persistence, outbox or metadata I/O.
+				// Verify once more before exposing a token or mutating this stale
+				// snapshot.
 				await requireCurrentAccountGeneration(account, ctx);
 
 				// Update the live in-memory account object immediately
@@ -1008,12 +1034,8 @@ export async function refreshAccessTokenSafe(
 						account.refresh_token = result.refreshToken;
 					}
 				}
-				if (persistedHere) {
-					await storeSubscriptionActiveUntil(
-						account,
-						result.subscriptionActiveUntil,
-						ctx,
-					);
+				if (storedSubscriptionEnd !== null) {
+					account.subscription_active_until = storedSubscriptionEnd;
 				}
 				account.last_used = Date.now();
 

@@ -126,7 +126,12 @@ describe("POST /api/accounts/:id/renewal", () => {
 describe("GET /api/accounts renewal fields", () => {
 	it("returns the stored date, interval and synced period end", async () => {
 		await post({ date: "2026-08-18", interval: "monthly" });
-		await db.setAccountSubscriptionActiveUntil(ACCOUNT_ID, 1_791_850_000_000);
+		await db
+			.getAdapter()
+			.run("UPDATE accounts SET subscription_active_until = ? WHERE id = ?", [
+				1_791_850_000_000,
+				ACCOUNT_ID,
+			]);
 		const list = await createAccountsListHandler(db, config)();
 		expect(list.status).toBe(200);
 		const accounts = (await list.json()) as Array<Record<string, unknown>>;
