@@ -680,3 +680,166 @@ test("a counted rollout that later shows a custom provider loses its rows (#782)
 	expect(await total()).toBe(0);
 	db.close();
 });
+
+test("recent mode skips stat on old dated rollouts while resolving historical parents and tolerating deleted historical parents", async () => {
+	const { db, repo } = await realRepository();
+	const home = await mkdtemp(join(tmpdir(), "recent-scan-"));
+	dirs.push(home);
+	const oldDir = join(home, "sessions/2026/09/15");
+	const parentDir = join(home, "sessions/2026/10/01");
+	const recentDir = join(home, "sessions/2026/12/13");
+	await mkdir(oldDir, { recursive: true });
+	await mkdir(parentDir, { recursive: true });
+	await mkdir(recentDir, { recursive: true });
+
+	const oldPaths: string[] = [];
+	for (let i = 0; i < 15; i++) {
+		const p = join(oldDir, `rollout-old-${i}.jsonl`);
+		oldPaths.push(p);
+		await writeFile(p, fixture(`old-${i}`, undefined, 50 + i));
+	}
+	const parentPath = join(parentDir, "rollout-parent.jsonl");
+	await writeFile(
+		parentPath,
+		[
+			rolloutLine("session_meta", "2026-10-01T00:00:00Z", {
+				id: "hist-parent",
+			}),
+			rolloutLine("event_msg", "2026-10-01T00:00:01Z", {
+				type: "token_count",
+				info: {
+					last_token_usage: {
+						input_tokens: 100,
+						output_tokens: 0,
+						total_tokens: 100,
+					},
+				},
+			}),
+			rolloutLine("event_msg", "2026-10-01T00:00:04Z", {
+				type: "token_count",
+				info: {
+					last_token_usage: {
+						input_tokens: 200,
+						output_tokens: 0,
+						total_tokens: 200,
+					},
+				},
+			}),
+		].join("\n"),
+	);
+
+	const scanner = new ExternalCodexScanner(repo);
+	const total = async () =>
+		(await repo.report()).reduce((sum, row) => sum + row.totalTokens, 0);
+
+	// Initial full scan indexes every old file and the historical parent.
+	const full = await scanner.scan({ homes: [home], cloudRoots: [] });
+	expect(full.filesScanned).toBe(16);
+	const baselineTokens = await total();
+
+	// Add a recent child forked from the historical parent, replaying parent events
+	// at new timestamps (so only parent replay suppression—not SQL dedupe—removes them)
+	// plus 25 own tokens.
+	const childPath = join(recentDir, "rollout-child.jsonl");
+	await writeFile(
+		childPath,
+		[
+			rolloutLine("session_meta", "2026-12-13T00:01:00Z", {
+				id: "recent-child",
+				forked_from_id: "hist-parent",
+			}),
+			rolloutLine("event_msg", "2026-12-13T00:02:00Z", {
+				type: "token_count",
+				info: {
+					last_token_usage: {
+						input_tokens: 100,
+						output_tokens: 0,
+						total_tokens: 100,
+					},
+				},
+			}),
+			rolloutLine("event_msg", "2026-12-13T00:02:03Z", {
+				type: "token_count",
+				info: {
+					last_token_usage: {
+						input_tokens: 200,
+						output_tokens: 0,
+						total_tokens: 200,
+					},
+				},
+			}),
+			rolloutLine("event_msg", "2026-12-13T00:02:06Z", {
+				type: "token_count",
+				info: {
+					last_token_usage: {
+						input_tokens: 25,
+						output_tokens: 0,
+						total_tokens: 25,
+					},
+				},
+			}),
+		].join("\n"),
+	);
+
+	const statSpy = spyOn(fs, "stat");
+	try {
+		const recent = await scanner.scan({ homes: [home], cloudRoots: [] }, [], {
+			mode: "recent",
+			recentDays: 7,
+			nowMs: Date.parse("2026-12-14T00:00:00Z"),
+		});
+		expect(recent.filesScanned).toBe(1);
+		expect(recent.filesDeferred).toBe(0);
+		// Parent replay (100+200 tokens) was suppressed via persisted metadata; only the 25 new tokens added.
+		expect(await total()).toBe(baselineTokens + 25);
+		// None of the untouched 2026/09/15 files were stat'd during the recent pass.
+		const statted = new Set(statSpy.mock.calls.map(([p]) => String(p)));
+		for (const oldPath of oldPaths) {
+			expect(statted.has(oldPath)).toBe(false);
+		}
+	} finally {
+		statSpy.mockRestore();
+	}
+
+	// If the historical parent is later deleted from disk, recent mode treats ENOENT
+	// as absent (matching full-scan discovery) instead of deferring a new child.
+	await rm(parentPath);
+	const child2Path = join(recentDir, "rollout-child-2.jsonl");
+	await writeFile(
+		child2Path,
+		[
+			JSON.stringify({
+				type: "session_meta",
+				timestamp: "2026-12-13T10:00:00Z",
+				payload: { id: "recent-child-2", forked_from_id: "hist-parent" },
+			}),
+			JSON.stringify({
+				type: "event_msg",
+				timestamp: "2026-12-13T10:01:00Z",
+				payload: {
+					type: "token_count",
+					info: {
+						last_token_usage: {
+							input_tokens: 33,
+							output_tokens: 0,
+							total_tokens: 33,
+						},
+					},
+				},
+			}),
+		].join("\n"),
+	);
+	const afterDelete = await scanner.scan(
+		{ homes: [home], cloudRoots: [] },
+		[],
+		{
+			mode: "recent",
+			recentDays: 7,
+			nowMs: Date.parse("2026-12-14T00:00:00Z"),
+		},
+	);
+	expect(afterDelete.filesScanned).toBe(1);
+	expect(afterDelete.filesDeferred).toBe(0);
+	expect(await total()).toBe(baselineTokens + 25 + 33);
+	db.close();
+});

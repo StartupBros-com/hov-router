@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -100,5 +101,35 @@ test("unreadable subdirectory is reported without losing readable files", async 
 		expect(skipped).toEqual([locked]);
 	} finally {
 		await chmod(locked, 0o700);
+	}
+});
+
+test("minDate prunes older YYYY/MM/DD directories without calling readdir on them while keeping boundary, root, year-rollover, and non-date paths", async () => {
+	const root = await home();
+	await put(root, "sessions/2025/12/31/old-year.jsonl");
+	await put(root, "sessions/2026/11/30/old-month.jsonl");
+	await put(root, "sessions/2026/12/05/old-day.jsonl");
+	const boundary = await put(root, "sessions/2026/12/06/boundary-day.jsonl");
+	const recent = await put(root, "sessions/2026/12/13/recent-day.jsonl");
+	const nextYear = await put(root, "sessions/2027/01/02/next-year.jsonl");
+	const atRoot = await put(root, "sessions/root-rollout.jsonl");
+	const nonDate = await put(root, "sessions/custom/2025/01/01/non-date.jsonl");
+
+	const readdirSpy = spyOn(fs, "readdir");
+	try {
+		const files = await discoverCodexFiles([root], {
+			minDate: { year: 2026, month: 12, day: 6 },
+		});
+		expect(files.map((f) => f.path).sort()).toEqual(
+			[boundary, recent, nextYear, atRoot, nonDate].sort(),
+		);
+		const readDirs = readdirSpy.mock.calls.map(([dir]) => String(dir));
+		expect(readDirs.some((d) => d.endsWith("/sessions/2025"))).toBe(false);
+		expect(readDirs.some((d) => d.endsWith("/sessions/2026/11"))).toBe(false);
+		expect(readDirs.some((d) => d.endsWith("/sessions/2026/12/05"))).toBe(
+			false,
+		);
+	} finally {
+		readdirSpy.mockRestore();
 	}
 });

@@ -19,7 +19,7 @@
  * releases before dispose() runs.
  */
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { AsyncDbWriter } from "../async-writer";
 
 const ONE_MB = 1024 * 1024;
@@ -396,5 +396,30 @@ describe("AsyncDbWriter", () => {
 		const h = writer.getHealth();
 		expect(h.payloadBytesPending).toBe(0);
 		expect(h.payloadQueuedJobs).toBe(0);
+	});
+
+	test("does not arm a 100ms polling interval while idle, yet resumes budgeted drain via timer", async () => {
+		const intervalSpy = spyOn(globalThis, "setInterval");
+		try {
+			writer = new AsyncDbWriter();
+			// Only the 30s health interval is registered at startup; no 100ms idle poll.
+			const pollIntervals = intervalSpy.mock.calls.filter(
+				([, delay]) => delay === 100,
+			);
+			expect(pollIntervals).toHaveLength(0);
+		} finally {
+			intervalSpy.mockRestore();
+		}
+
+		// Exceeding MAX_JOBS_PER_TICK (50) arms the demand-driven resume timer and drains all 75 jobs.
+		let ran = 0;
+		for (let i = 0; i < 75; i++) {
+			writer.enqueue(() => {
+				ran++;
+			});
+		}
+		await sleep(250);
+		expect(ran).toBe(75);
+		expect(writer.getHealth().queuedJobs).toBe(0);
 	});
 });

@@ -1825,6 +1825,9 @@ export default async function startServer(options?: {
 		cloudRoots: config.getExternalCodexCloudRoots(),
 		invalidCloudRoots: config.getInvalidExternalCodexCloudRoots(),
 	});
+	const EXTERNAL_CODEX_FULL_SCAN_INTERVAL_MS = 60 * 60_000;
+	let lastFullExternalCodexScanAt = 0;
+	let lastFullExternalCodexSourcesKey = "";
 	const stopExternalScanner = startExternalCodexScheduler(
 		() => {
 			const sources = externalSources();
@@ -1834,8 +1837,26 @@ export default async function startServer(options?: {
 				sources.invalidCloudRoots.length > 0
 			);
 		},
-		async () =>
-			externalScanner.scan(externalSources(), await dbOps.getAllAccounts()),
+		async () => {
+			const sources = externalSources();
+			const nowMs = Date.now();
+			const sourcesKey = JSON.stringify([sources.homes, sources.cloudRoots]);
+			const isFullScan =
+				lastFullExternalCodexScanAt === 0 ||
+				sourcesKey !== lastFullExternalCodexSourcesKey ||
+				nowMs - lastFullExternalCodexScanAt >=
+					EXTERNAL_CODEX_FULL_SCAN_INTERVAL_MS;
+			const summary = await externalScanner.scan(
+				sources,
+				await dbOps.getAllAccounts(),
+				{ mode: isFullScan ? "full" : "recent", nowMs },
+			);
+			if (isFullScan) {
+				lastFullExternalCodexScanAt = nowMs;
+				lastFullExternalCodexSourcesKey = sourcesKey;
+			}
+			return summary;
+		},
 	);
 	stopExternalCodexJob = stopExternalScanner;
 	registerDisposable({ dispose: stopExternalScanner });

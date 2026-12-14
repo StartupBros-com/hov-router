@@ -12,7 +12,13 @@ export interface RequestAccountingContext {
 export function isNativeCacheHealthRoute(
 	provider: string,
 	officialXai: boolean,
+	path?: string,
 ): boolean {
+	// Token-counting endpoints only return an input_tokens estimate and never
+	// carry prompt-cache telemetry or a response model.
+	if (path === "/v1/messages/count_tokens") {
+		return false;
+	}
 	return (
 		provider === "anthropic" ||
 		provider === "codex" ||

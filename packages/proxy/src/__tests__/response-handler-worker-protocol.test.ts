@@ -442,6 +442,58 @@ describe("forwardToClient usage-collector protocol", () => {
 		expect(serializedReceipt).not.toContain("raw-route-candidate-final");
 	});
 
+	it("marks /v1/messages/count_tokens as nativeCache: false on anthropic while keeping /v1/messages true", async () => {
+		const { starts } = createMockCollector();
+		const ctx = createCtx(false);
+		ctx.provider.name = "anthropic";
+		const account: Account = {
+			...makeXaiAccount(),
+			provider: "anthropic",
+			custom_endpoint: null,
+		};
+
+		await forwardToClient(
+			{
+				requestId: "req-anthropic-count-tokens",
+				method: "POST",
+				path: "/v1/messages/count_tokens",
+				account,
+				requestHeaders: new Headers(),
+				requestBody: null,
+				response: new Response(JSON.stringify({ input_tokens: 42 }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+				timestamp: Date.now(),
+				retryAttempt: 0,
+				failoverAttempts: 0,
+			},
+			ctx,
+		);
+		await forwardToClient(
+			{
+				requestId: "req-anthropic-messages",
+				method: "POST",
+				path: "/v1/messages",
+				account,
+				requestHeaders: new Headers(),
+				requestBody: null,
+				response: new Response(JSON.stringify({ id: "msg_1" }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+				timestamp: Date.now(),
+				retryAttempt: 0,
+				failoverAttempts: 0,
+			},
+			ctx,
+		);
+
+		expect(starts).toHaveLength(2);
+		expect(starts[0]?.accounting?.nativeCache).toBe(false);
+		expect(starts[1]?.accounting?.nativeCache).toBe(true);
+	});
+
 	it("omits the receipt and does not call the seal service for request-ineligible xAI metadata", async () => {
 		const { starts } = createMockCollector();
 		const ctx = createCtx(false);

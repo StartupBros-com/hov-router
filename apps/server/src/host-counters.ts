@@ -50,8 +50,11 @@ function fields(text: string, minimum: number): number[] {
 	return values;
 }
 
+const SOME_TOTAL_RE = /^some .*\btotal=(\d+)/m;
+const FULL_TOTAL_RE = /^full .*\btotal=(\d+)/m;
+
 function pressureTotalMs(text: string, kind: "some" | "full"): number {
-	const match = new RegExp(`^${kind} .*\\btotal=(\\d+)`, "m").exec(text);
+	const match = (kind === "some" ? SOME_TOTAL_RE : FULL_TOTAL_RE).exec(text);
 	if (!match) throw new Error(`no ${kind} line`);
 	return Number(match[1]) / 1000;
 }
@@ -91,15 +94,19 @@ const SOURCES: readonly CounterSource[] = [
 	{
 		path: "/proc/pressure/memory",
 		parse: (text, into) => {
-			into.memorySomeMs = pressureTotalMs(text, "some");
-			into.memoryFullMs = pressureTotalMs(text, "full");
+			const someMs = pressureTotalMs(text, "some");
+			const fullMs = pressureTotalMs(text, "full");
+			into.memorySomeMs = someMs;
+			into.memoryFullMs = fullMs;
 		},
 	},
 	{
 		path: "/proc/pressure/io",
 		parse: (text, into) => {
-			into.ioSomeMs = pressureTotalMs(text, "some");
-			into.ioFullMs = pressureTotalMs(text, "full");
+			const someMs = pressureTotalMs(text, "some");
+			const fullMs = pressureTotalMs(text, "full");
+			into.ioSomeMs = someMs;
+			into.ioFullMs = fullMs;
 		},
 	},
 ];
@@ -118,10 +125,8 @@ export function createHostCounterReader(
 		const counters: HostCounters = {};
 		const failed: CounterSource[] = [];
 		for (const source of live) {
-			const partial: HostCounters = {};
 			try {
-				source.parse(readText(source.path), partial);
-				Object.assign(counters, partial);
+				source.parse(readText(source.path), counters);
 			} catch {
 				failed.push(source);
 			}
