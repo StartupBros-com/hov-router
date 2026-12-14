@@ -1,8 +1,10 @@
 import {
+	attachRequestBodyMetadata,
 	getEndpointUrl,
 	getExactOAuthErrorCode,
 	getModelFamily,
 	getOAuthErrorCode,
+	getRequestBodyMetadata,
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	OAuthRefreshTokenError,
 	readBoundedOAuthResponseText,
@@ -23,6 +25,7 @@ import type {
 	RateLimitInfo,
 	TokenRefreshResult,
 } from "../../types";
+import { readRequestJson } from "../../utils/request-json";
 import { OpenAICompatibleProvider } from "../openai/provider";
 import {
 	applyXaiConvIdHeader,
@@ -322,11 +325,15 @@ export class XaiProvider extends OpenAICompatibleProvider {
 		request: Request,
 		account?: Account,
 	): Promise<Request> {
+		const requestMeta = getRequestBodyMetadata(request);
 		const sanitizedHeaders = new Headers(request.headers);
 		applyXaiConvIdHeader(sanitizedHeaders, this.name, account, null);
 		const sanitizedRequest = new Request(request, {
 			headers: sanitizedHeaders,
 		});
+		if (requestMeta) {
+			attachRequestBodyMetadata(sanitizedRequest, requestMeta);
+		}
 		if (!isXaiCacheNativeEnabled() || !isOfficialXaiEndpoint(account)) {
 			return super.transformRequestBody(sanitizedRequest, account);
 		}
@@ -335,8 +342,8 @@ export class XaiProvider extends OpenAICompatibleProvider {
 		try {
 			const contentType = sanitizedRequest.headers.get("content-type");
 			if (contentType?.includes("application/json")) {
-				const clone = sanitizedRequest.clone();
-				originalBody = (await clone.json()) as Record<string, unknown>;
+				originalBody =
+					await readRequestJson<Record<string, unknown>>(sanitizedRequest);
 			}
 		} catch {
 			originalBody = null;
@@ -368,10 +375,14 @@ export class XaiProvider extends OpenAICompatibleProvider {
 			);
 		}
 
-		return new Request(transformed.url, {
+		const transformedMeta = getRequestBodyMetadata(transformed);
+		const finalRequest = new Request(transformed.url, {
 			method: transformed.method,
 			headers,
-			body: transformed.body,
+			body: transformedMeta?.text ?? transformed.body,
 		});
+		return transformedMeta
+			? attachRequestBodyMetadata(finalRequest, transformedMeta)
+			: finalRequest;
 	}
 }
