@@ -586,25 +586,32 @@ export function hasDeferredCustomTool(body: unknown): boolean {
 
 export function estimateAnthropicAdmissionTokens(
 	body: unknown,
+	precomputedByteLength?: number,
 ): AnthropicRequestTokenEstimate {
-	let serialized: string;
-	try {
-		serialized = JSON.stringify(body) ?? "";
-	} catch {
-		serialized = String(body ?? "");
+	let byteLength: number;
+	if (
+		typeof precomputedByteLength === "number" &&
+		Number.isFinite(precomputedByteLength) &&
+		precomputedByteLength >= 0
+	) {
+		byteLength = precomputedByteLength;
+	} else {
+		let serialized: string;
+		try {
+			serialized = JSON.stringify(body) ?? "";
+		} catch {
+			serialized = String(body ?? "");
+		}
+		byteLength = Buffer.byteLength(serialized, "utf8");
 	}
-
-	const byteLength = new TextEncoder().encode(serialized).byteLength;
 	// Admission is safety-critical, unlike the advisory count endpoint. Counting
 	// the complete JSON envelope captures roles, block types, schemas, and framing.
 	// The bytes/2 floor is deliberately conservative for Unicode and code-heavy
 	// payloads while avoiding the severe inflation of treating every byte as a token.
+	// Note: for every JS string, UTF-16 code-unit length <= UTF-8 byte length, so
+	// ceil(length / 3) <= ceil(byteLength / 2) always holds.
 	return {
-		tokens: Math.max(
-			1,
-			Math.ceil(serialized.length / 3),
-			Math.ceil(byteLength / 2),
-		),
+		tokens: Math.max(1, Math.ceil(byteLength / 2)),
 		method: "request-envelope-bytes",
 		confidence: "low",
 	};

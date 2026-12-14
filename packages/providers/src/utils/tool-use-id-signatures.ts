@@ -1,8 +1,14 @@
 import {
+	attachRequestBodyMetadata,
+	getRequestBodyMetadata,
+} from "@hov-router/core";
+import {
 	isGeminiOpenAIEndpoint,
 	stripToolUseIdSignatures,
 	TOOL_USE_ID_SIGNATURE_MARKER,
 } from "@hov-router/openai-formats";
+
+const textDecoder = new TextDecoder();
 
 /**
  * The client request as an upstream at `targetUrl` should see it. Router packs
@@ -24,18 +30,40 @@ export async function withoutForeignToolUseIdSignatures(
 		return request;
 	}
 	try {
-		// clone().text(), not clone().json(): see request-json.ts (#382).
-		const text = await request.clone().text();
-		if (!text.includes(TOOL_USE_ID_SIGNATURE_MARKER)) return request;
+		const meta = getRequestBodyMetadata(request);
+		let text: string;
+		if (meta?.text !== undefined) {
+			if (!meta.text.includes(TOOL_USE_ID_SIGNATURE_MARKER)) return request;
+			text = meta.text;
+		} else if (meta?.buffer !== undefined) {
+			if (!Buffer.from(meta.buffer).includes(TOOL_USE_ID_SIGNATURE_MARKER)) {
+				return request;
+			}
+			text = textDecoder.decode(meta.buffer);
+		} else {
+			// clone().text(), not clone().json(): see request-json.ts (#382).
+			text = await request.clone().text();
+			if (!text.includes(TOOL_USE_ID_SIGNATURE_MARKER)) return request;
+		}
 		const body: unknown = JSON.parse(text);
 		if (!stripToolUseIdSignatures(body)) return request;
+		const serialized = JSON.stringify(body);
 		const headers = new Headers(request.headers);
 		headers.delete("content-length");
-		return new Request(request.url, {
+		const rebuilt = new Request(request.url, {
 			method: request.method,
 			headers,
-			body: JSON.stringify(body),
+			body: serialized,
+			signal: request.signal,
 		});
+		if (body && typeof body === "object" && !Array.isArray(body)) {
+			attachRequestBodyMetadata(rebuilt, {
+				text: serialized,
+				parsed: body as Record<string, unknown>,
+				parsedMutable: false,
+			});
+		}
+		return rebuilt;
 	} catch {
 		return request;
 	}

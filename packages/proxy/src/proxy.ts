@@ -1307,8 +1307,11 @@ async function handleProxyCoreImpl(
 			// must account for the actual request, independently of preservation checks.
 			const normalizedBody = requestBodyContext.getParsedJson();
 			if (normalizedBody) {
+				const compactBytes = requestBodyContext.getCompactByteLength();
 				contextAdmissionTracker = createContextAdmissionTracker(
-					estimateAnthropicAdmissionTokens(normalizedBody),
+					compactBytes !== undefined
+						? estimateAnthropicAdmissionTokens(normalizedBody, compactBytes)
+						: estimateAnthropicAdmissionTokens(normalizedBody),
 					normalizedBody.max_tokens,
 					requestMeta.id,
 				);
@@ -1319,11 +1322,11 @@ async function handleProxyCoreImpl(
 	// 4. Intercept and modify request for agent model preferences
 	let agentInterception: AgentInterceptResult;
 	try {
-		// Isolate the interceptor's mutable body context. If its dependencies settle
-		// after our fail-open deadline, they cannot rewrite the request now routing.
-		const interceptionBodyContext = new RequestBodyContext(
-			requestBodyContext.getBuffer(),
-		);
+		// Isolate the interceptor's mutable body context copy-on-write so it
+		// reuses the parsed body without re-parsing, while late mutations after a
+		// fail-open deadline cannot rewrite the request now routing.
+		const interceptionBodyContext =
+			requestBodyContext.forkForReadMostlyMutation();
 		agentInterception = await runWithPreTransportDeadline({
 			phase: "agent_interception",
 			timeoutMs: preTransportDeadlines.agentInterceptionTimeoutMs,
@@ -1972,7 +1975,16 @@ async function handleProxyCoreImpl(
 						? new Uint8Array(finalBodyBuffer)
 						: new Uint8Array(0),
 					estimateInputTokens: finalParsedBody
-						? () => estimateAnthropicAdmissionTokens(finalParsedBody)
+						? () => {
+								const compactBytes =
+									finalRequestBodyContext.getCompactByteLength();
+								return compactBytes !== undefined
+									? estimateAnthropicAdmissionTokens(
+											finalParsedBody,
+											compactBytes,
+										)
+									: estimateAnthropicAdmissionTokens(finalParsedBody);
+							}
 						: undefined,
 					config: anthropicDegradedMode.config,
 				})

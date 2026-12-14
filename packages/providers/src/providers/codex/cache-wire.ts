@@ -1,3 +1,4 @@
+import { getBufferParsedJson, getRequestBodyMetadata } from "@hov-router/core";
 import type {
 	UpstreamObservation,
 	UpstreamObservationContext,
@@ -54,27 +55,48 @@ export async function observeCodexWire(
 		context.sourceBody &&
 		context.sourceBody.byteLength <= MAX_CAPTURE_BYTES
 	) {
-		try {
-			const parsed = JSON.parse(new TextDecoder().decode(context.sourceBody));
-			if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-				source = parsed;
-		} catch {
-			/* explicit source gap below */
+		const cachedSource = getBufferParsedJson(context.sourceBody);
+		if (cachedSource && !Array.isArray(cachedSource)) {
+			source = cachedSource;
+		} else {
+			try {
+				const parsed = JSON.parse(new TextDecoder().decode(context.sourceBody));
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+					source = parsed;
+			} catch {
+				/* explicit source gap below */
+			}
 		}
 	}
 	let body: Record<string, unknown> = {},
 		gap: string | null = null;
-	try {
-		const text = await boundedRequestText(request);
-		if (text === null) gap = "byte_limit";
-		else {
-			const parsed = JSON.parse(text);
-			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-				gap = "invalid_json";
-			else body = parsed;
+	const wireMeta = getRequestBodyMetadata(request);
+	if (wireMeta?.parsed !== undefined) {
+		const wireBytes =
+			wireMeta.buffer?.byteLength ??
+			(wireMeta.text !== undefined
+				? Buffer.byteLength(wireMeta.text, "utf8")
+				: undefined);
+		if (wireBytes !== undefined && wireBytes > MAX_CAPTURE_BYTES) {
+			gap = "byte_limit";
+		} else if (!Array.isArray(wireMeta.parsed)) {
+			body = wireMeta.parsed;
+		} else {
+			gap = "invalid_json";
 		}
-	} catch {
-		gap = "invalid_json";
+	} else {
+		try {
+			const text = await boundedRequestText(request);
+			if (text === null) gap = "byte_limit";
+			else {
+				const parsed = JSON.parse(text);
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+					gap = "invalid_json";
+				else body = parsed;
+			}
+		} catch {
+			gap = "invalid_json";
+		}
 	}
 	const observation: CacheObservationContext = {
 		path: context.nativeResponses ? "native" : "legacy",

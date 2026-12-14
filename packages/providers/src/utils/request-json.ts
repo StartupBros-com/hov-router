@@ -1,3 +1,5 @@
+import { getRequestBodyMetadata } from "@hov-router/core";
+
 /**
  * Read a Request's JSON body without consuming the Request.
  *
@@ -16,5 +18,14 @@
 export async function readRequestJson<T = unknown>(
 	request: Request,
 ): Promise<T> {
+	const meta = getRequestBodyMetadata(request);
+	if (meta?.parsed !== undefined) {
+		// Return a shallow copy so callers that rewrite top-level fields (such as
+		// `model` or `tool_choice`) never alias back into the shared parsed cache.
+		return { ...meta.parsed } as T;
+	}
+	if (meta?.text !== undefined) {
+		return JSON.parse(meta.text) as T;
+	}
 	return JSON.parse(await request.clone().text()) as T;
 }

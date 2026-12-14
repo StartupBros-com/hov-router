@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { getCodexReasoningRetention } from "@hov-router/config";
 import {
+	attachRequestBodyMetadata,
 	BUFFER_SIZES,
 	getExactOAuthErrorCode,
 	getGitSha,
 	getModelFamily,
 	getOAuthErrorCode,
 	getOAuthErrorCodeLabel,
+	getRequestBodyMetadata,
 	isForceAccountModelEnabled,
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	mapModelName,
@@ -2721,13 +2723,25 @@ export class CodexProvider extends BaseProvider {
 		try {
 			this.sweepRequestStreamById();
 			this.sweepRequestToolSchemasById();
-			const rawBody = (await request.json()) as AnthropicRequest;
-			const passthrough = rawBody.__hov_router_codex_passthrough as
+			const requestMeta = getRequestBodyMetadata(request);
+			const parsedRaw =
+				requestMeta?.parsed !== undefined
+					? (requestMeta.parsed as AnthropicRequest)
+					: ((await request.json()) as AnthropicRequest);
+			const passthrough = parsedRaw.__hov_router_codex_passthrough as
 				| Record<string, unknown>
 				| undefined;
 			// This carrier is private proxy metadata, never part of the upstream
-			// Responses schema. Consume it before serializing the Codex request.
-			delete rawBody.__hov_router_codex_passthrough;
+			// Responses schema. Consume it before serializing the Codex request
+			// without mutating any shared parsed body cache in place.
+			let rawBody: AnthropicRequest = parsedRaw;
+			if ("__hov_router_codex_passthrough" in parsedRaw) {
+				const {
+					__hov_router_codex_passthrough: _dropped,
+					...withoutPassthrough
+				} = parsedRaw;
+				rawBody = withoutPassthrough as AnthropicRequest;
+			}
 			const body = applySkillElision(
 				this.name,
 				rawBody,
@@ -2965,11 +2979,18 @@ export class CodexProvider extends BaseProvider {
 
 			const serializedBody = JSON.stringify(codexBody);
 
-			return new Request(request.url, {
-				method: request.method,
-				headers: newHeaders,
-				body: serializedBody,
-			});
+			return attachRequestBodyMetadata(
+				new Request(request.url, {
+					method: request.method,
+					headers: newHeaders,
+					body: serializedBody,
+				}),
+				{
+					text: serializedBody,
+					parsed: codexBody as unknown as Record<string, unknown>,
+					parsedMutable: false,
+				},
+			);
 		} catch (error) {
 			if (error instanceof ValidationError) {
 				throw error;
