@@ -1532,7 +1532,22 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 		   rate_limited_reason = COALESCE(rate_limited_reason, ${freshest("rate_limited_reason")}),
 		   model_mappings = COALESCE(model_mappings, ${freshest("model_mappings")}),
 		   cross_region_mode = COALESCE(cross_region_mode, ${freshest("cross_region_mode")}),
-		   billing_type = COALESCE(billing_type, ${freshest("billing_type")})
+		   billing_type = COALESCE(billing_type, ${freshest("billing_type")}),
+		   -- renewal_date and renewal_interval travel as a pair: a survivor
+		   -- without a date takes both from the freshest row that has one, so a
+		   -- date is never combined with another row's interval. SET expressions
+		   -- read the pre-update row, so both see the survivor's own date.
+		   renewal_date = COALESCE(renewal_date, ${freshest("renewal_date")}),
+		   renewal_interval = CASE WHEN renewal_date IS NULL
+		     THEN (SELECT renewal_interval FROM accounts ${groupScope}
+		             AND renewal_date IS NOT NULL
+		             ORDER BY COALESCE(refresh_token_issued_at, 0) DESC, created_at DESC, id ASC
+		             LIMIT 1)
+		     ELSE renewal_interval END,
+		   -- The latest period end any duplicate's sign-in reported; NULL stays
+		   -- NULL (MAX ignores NULLs), never 0.
+		   subscription_active_until = (SELECT MAX(subscription_active_until)
+		                                FROM accounts ${groupScope})
 		 WHERE id = $survivor_id`,
 	);
 
@@ -2749,6 +2764,25 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Added public_value_plan column to accounts table");
 		}
 
+		// Subscription renewal (issue #1274), display-only. renewal_date
+		// ('YYYY-MM-DD') and renewal_interval ('monthly' | 'yearly') are set by
+		// the operator; subscription_active_until (epoch ms) is the period end a
+		// ChatGPT sign-in token reported. All stay NULL until known.
+		if (!initialAccountsColumnNames.includes("renewal_date")) {
+			db.prepare("ALTER TABLE accounts ADD COLUMN renewal_date TEXT").run();
+			log.info("Added renewal_date column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("renewal_interval")) {
+			db.prepare("ALTER TABLE accounts ADD COLUMN renewal_interval TEXT").run();
+			log.info("Added renewal_interval column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("subscription_active_until")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN subscription_active_until INTEGER",
+			).run();
+			log.info("Added subscription_active_until column to accounts table");
+		}
+
 		// Extra-usage holds on Claude logins. extra_usage_holds is JSON: the time
 		// of the usage reading that last changed it plus one entry per spent limit
 		// held. overage_billed_at / overage_billed_family describe the billed
@@ -2886,7 +2920,10 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					overage_billed_family TEXT,
 					codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
 					codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
-					codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0
+					codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
+					renewal_date TEXT,
+					renewal_interval TEXT,
+					subscription_active_until INTEGER
 				)
 			`).run();
 
@@ -2908,7 +2945,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					public_value_plan,
 					extra_usage_holds, overage_billed_at, overage_billed_family,
 					codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
-					codex_auto_redeem_on_demand
+					codex_auto_redeem_on_demand,
+					renewal_date, renewal_interval, subscription_active_until
 				FROM accounts
 			`).run();
 
@@ -3248,6 +3286,7 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			       pause_reason, requires_reauth, codex_credit_drain_enabled,
 			       public_value_enabled, public_value_label, public_value_id,
 			       public_value_plan,
+			       renewal_date, renewal_interval, subscription_active_until,
 			       extra_usage_holds, overage_billed_at, overage_billed_family,
 			       codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
 			       codex_auto_redeem_on_demand AS saved_on_demand

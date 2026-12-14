@@ -67,6 +67,9 @@ export class AccountRepository extends BaseRepository<Account> {
 				public_value_label,
 				public_value_id,
 				public_value_plan,
+				renewal_date,
+				renewal_interval,
+				subscription_active_until,
 				custom_endpoint,
 				model_mappings,
 				cross_region_mode,
@@ -106,6 +109,9 @@ export class AccountRepository extends BaseRepository<Account> {
 				public_value_label,
 				public_value_id,
 				public_value_plan,
+				renewal_date,
+				renewal_interval,
+				subscription_active_until,
 				custom_endpoint,
 				model_mappings,
 				cross_region_mode,
@@ -619,6 +625,37 @@ export class AccountRepository extends BaseRepository<Account> {
 			priority,
 			accountId,
 		]);
+	}
+
+	/**
+	 * Sets or clears the operator's renewal date. Callers validate the date
+	 * (`YYYY-MM-DD`) and interval; a null date clears both.
+	 */
+	async setRenewal(
+		accountId: string,
+		renewalDate: string | null,
+		renewalInterval: string | null,
+	): Promise<void> {
+		await this.run(
+			`UPDATE accounts SET renewal_date = ?, renewal_interval = ? WHERE id = ?`,
+			[renewalDate, renewalDate === null ? null : renewalInterval, accountId],
+		);
+	}
+
+	/**
+	 * Records the paid-period end a provider sign-in token reported. Only a
+	 * real value is ever written, so a token without the claim never erases
+	 * one already stored.
+	 */
+	async setSubscriptionActiveUntil(
+		accountId: string,
+		activeUntil: number,
+	): Promise<void> {
+		if (!Number.isFinite(activeUntil) || activeUntil <= 0) return;
+		await this.run(
+			`UPDATE accounts SET subscription_active_until = ? WHERE id = ?`,
+			[Math.trunc(activeUntil), accountId],
+		);
 	}
 
 	async setAutoFallbackEnabled(

@@ -1,3 +1,4 @@
+import { calendarDateOf, formatCalendarDate } from "@hov-router/core";
 import type { AccountRoutingOverview } from "@hov-router/types";
 import { formatClockTime } from "@hov-router/ui-common";
 import { Plus } from "lucide-react";
@@ -33,6 +34,7 @@ import {
 	AccountList,
 	AccountModelMappingsDialog,
 	AccountPriorityDialog,
+	AccountRenewalDialog,
 	AnthropicReauthDialog,
 	BankedResetsSummary,
 	CodexAutoRedeemDialog,
@@ -411,6 +413,11 @@ export function AccountsTab() {
 		account: null,
 	});
 	const [publicValueDialog, setPublicValueDialog] = useState<{
+		account: Account | null;
+		error: string | null;
+		isSaving: boolean;
+	}>({ account: null, error: null, isSaving: false });
+	const [renewalDialog, setRenewalDialog] = useState<{
 		account: Account | null;
 		error: string | null;
 		isSaving: boolean;
@@ -827,6 +834,37 @@ export function AccountsTab() {
 		}
 	};
 
+	const handleRenewalChange = (account: Account) => {
+		setRenewalDialog({ account, error: null, isSaving: false });
+	};
+
+	const handleRenewalSave = async (
+		date: string | null,
+		interval: "monthly" | "yearly",
+	) => {
+		const account = renewalDialog.account;
+		if (!account) return;
+		setRenewalDialog((s) => ({ ...s, error: null, isSaving: true }));
+		try {
+			await api.setAccountRenewal(account.id, date, interval);
+		} catch (err) {
+			setRenewalDialog((s) => ({
+				...s,
+				error: formatError(err),
+				isSaving: false,
+			}));
+			return;
+		}
+		// The write succeeded; close the dialog even if the reload fails.
+		setRenewalDialog({ account: null, error: null, isSaving: false });
+		try {
+			await loadAccounts();
+			setActionError(null);
+		} catch (err) {
+			setActionError(formatError(err));
+		}
+	};
+
 	const handleCustomEndpointChange = (account: Account) => {
 		setCustomEndpointDialog({ isOpen: true, account });
 	};
@@ -985,6 +1023,7 @@ export function AccountsTab() {
 							onRemove={handleRemoveAccount}
 							onRename={handleRename}
 							onPriorityChange={handlePriorityChange}
+							onRenewalChange={handleRenewalChange}
 							onAutoFallbackToggle={handleAutoFallbackToggle}
 							onBillingTypeToggle={handleBillingTypeToggle}
 							onAutoPauseOnOverageToggle={handleAutoPauseOnOverageToggle}
@@ -1062,6 +1101,28 @@ export function AccountsTab() {
 						})
 					}
 					onSave={handlePublicValueSave}
+				/>
+			)}
+
+			{renewalDialog.account && (
+				<AccountRenewalDialog
+					isOpen
+					accountName={renewalDialog.account.name}
+					initialDate={renewalDialog.account.renewalDate ?? null}
+					initialInterval={renewalDialog.account.renewalInterval ?? null}
+					syncedPeriodEnd={
+						typeof renewalDialog.account.subscriptionActiveUntil === "number"
+							? formatCalendarDate(
+									calendarDateOf(renewalDialog.account.subscriptionActiveUntil),
+								)
+							: null
+					}
+					error={renewalDialog.error}
+					isLoading={renewalDialog.isSaving}
+					onClose={() =>
+						setRenewalDialog({ account: null, error: null, isSaving: false })
+					}
+					onSave={handleRenewalSave}
 				/>
 			)}
 

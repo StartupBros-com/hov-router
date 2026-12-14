@@ -183,3 +183,66 @@ describe("CodexProvider.refreshToken — invalid_grant detection", () => {
 		}
 	});
 });
+
+describe("CodexProvider.refreshToken — subscription period end (#1274)", () => {
+	const jwt = (claims: Record<string, unknown>) =>
+		[
+			Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url"),
+			Buffer.from(JSON.stringify(claims)).toString("base64url"),
+			"sig",
+		].join(".");
+
+	it("returns the id_token's chatgpt_subscription_active_until as epoch ms", async () => {
+		const restore = mockFetchOnce({
+			ok: true,
+			status: 200,
+			statusText: "OK",
+			json: async () => ({
+				access_token: "at-new",
+				refresh_token: "rt-new",
+				expires_in: 3600,
+				id_token: jwt({
+					"https://api.openai.com/auth": {
+						chatgpt_subscription_active_until: "2026-10-13T00:04:09+00:00",
+					},
+				}),
+			}),
+		});
+		try {
+			const result = await new CodexProvider().refreshToken(
+				makeAccount(),
+				"test-client",
+			);
+			expect(result.accessToken).toBe("at-new");
+			expect(result.refreshToken).toBe("rt-new");
+			expect(result.subscriptionActiveUntil).toBe(
+				Date.UTC(2026, 9, 13, 0, 4, 9),
+			);
+		} finally {
+			restore();
+		}
+	});
+
+	it("returns null when the response has no id_token", async () => {
+		const restore = mockFetchOnce({
+			ok: true,
+			status: 200,
+			statusText: "OK",
+			json: async () => ({
+				access_token: "at-new",
+				refresh_token: "rt-new",
+				expires_in: 3600,
+			}),
+		});
+		try {
+			const result = await new CodexProvider().refreshToken(
+				makeAccount(),
+				"test-client",
+			);
+			expect(result.accessToken).toBe("at-new");
+			expect(result.subscriptionActiveUntil).toBeNull();
+		} finally {
+			restore();
+		}
+	});
+});

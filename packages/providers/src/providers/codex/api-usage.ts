@@ -281,29 +281,50 @@ export function getCodexSubscriptionFacts(
  * yield null and the request proceeds without the header.
  */
 export function extractChatGptAccountId(accessToken: string): string | null {
+	const chatgptAccountId =
+		decodeOpenAiAuthClaim(accessToken)?.chatgpt_account_id;
+	return typeof chatgptAccountId === "string" &&
+		/^[\x21-\x7e]+$/.test(chatgptAccountId)
+		? chatgptAccountId
+		: null;
+}
+
+/**
+ * The paid-period end (epoch ms) in a ChatGPT `id_token`'s
+ * `chatgpt_subscription_active_until` claim, an ISO 8601 string such as
+ * `2026-10-13T00:04:09+00:00`. Access tokens do not carry it. The claim is
+ * frozen at sign-in: an `id_token` reissued on refresh repeats the sign-in's
+ * value. Never throws; any other shape yields null.
+ */
+export function extractChatGptSubscriptionActiveUntil(
+	idToken: string | null | undefined,
+): number | null {
+	if (typeof idToken !== "string") return null;
+	const activeUntil =
+		decodeOpenAiAuthClaim(idToken)?.chatgpt_subscription_active_until;
+	if (typeof activeUntil !== "string") return null;
+	const ms = Date.parse(activeUntil);
+	return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/**
+ * The `https://api.openai.com/auth` claim object of a ChatGPT JWT, decoded
+ * without verifying the signature, or null. Never throws.
+ */
+function decodeOpenAiAuthClaim(token: string): Record<string, unknown> | null {
 	try {
-		const segments = accessToken.split(".");
+		const segments = token.split(".");
 		if (segments.length !== 3) return null;
 		const payloadSegment = segments[1];
 		if (!payloadSegment) return null;
 		const json = Buffer.from(payloadSegment, "base64url").toString("utf8");
 		const payload = JSON.parse(json) as Record<string, unknown>;
 		const authClaim = payload["https://api.openai.com/auth"];
-		if (
-			authClaim &&
+		return authClaim &&
 			typeof authClaim === "object" &&
 			!Array.isArray(authClaim)
-		) {
-			const chatgptAccountId = (authClaim as Record<string, unknown>)
-				.chatgpt_account_id;
-			if (
-				typeof chatgptAccountId === "string" &&
-				/^[\x21-\x7e]+$/.test(chatgptAccountId)
-			) {
-				return chatgptAccountId;
-			}
-		}
-		return null;
+			? (authClaim as Record<string, unknown>)
+			: null;
 	} catch {
 		return null;
 	}

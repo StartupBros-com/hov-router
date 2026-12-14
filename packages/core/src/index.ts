@@ -176,6 +176,7 @@ export {
 } from "./sse-frame-buffer";
 export { errorKind, isStorageFullError } from "./storage-full";
 export * from "./strategy";
+export * from "./subscription-renewal";
 export {
 	computeWindowStartMs,
 	FIXED_WINDOW_DURATION_MS,

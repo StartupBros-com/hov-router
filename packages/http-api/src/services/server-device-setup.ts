@@ -30,6 +30,20 @@ function authorizationFailure(error: unknown): Error & { code: string } {
 	return Object.assign(new Error("Device authorization failed"), { code });
 }
 
+/**
+ * The paid-period end a Codex sign-in reported (#1274), or null. A display
+ * value, so an odd one is dropped rather than failing the authorization.
+ */
+function subscriptionActiveUntilOf(credential: unknown): number | null {
+	const value =
+		credential && typeof credential === "object"
+			? (credential as Record<string, unknown>).subscription_active_until
+			: undefined;
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.trunc(value)
+		: null;
+}
+
 function requireDeviceCredential(value: unknown): {
 	access_token: string;
 	refresh_token: string;
@@ -150,8 +164,8 @@ export function createServerDeviceSetupCoordinator(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
 					expires_at, created_at, request_count, total_requests, priority,
-					custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+					custom_endpoint, model_mappings, subscription_active_until
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -164,6 +178,7 @@ export function createServerDeviceSetupCoordinator(
 					priority,
 					customEndpoint,
 					null,
+					provider === "codex" ? subscriptionActiveUntilOf(credential) : null,
 				],
 			);
 		},

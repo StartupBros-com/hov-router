@@ -3046,3 +3046,37 @@ it("names pause controls by account and distinguishes the paused pill icon", () 
 		}
 	}
 });
+
+describe("renewal date on the account row (#1274)", () => {
+	const now = Date.UTC(2026, 11, 14, 19);
+
+	it("shows the next renewal of a hand-set date with its source in the tooltip", () => {
+		const html = renderClosedMarkup(
+			<AccountListItem
+				account={makeAccount({
+					provider: "codex",
+					renewalDate: "2026-08-18",
+					renewalInterval: "monthly",
+				})}
+				now={now}
+				{...requiredHandlers}
+			/>,
+		);
+		const span = html.match(
+			/<span[^>]*data-test="account-renewal"[^>]*>[^<]*</,
+		)?.[0];
+		expect(span).toContain(">Renews Dec 18 (in 4 days)<");
+		expect(span).toContain("Set by hand.");
+	});
+
+	it("shows nothing when no renewal is known", () => {
+		const html = renderClosedMarkup(
+			<AccountListItem
+				account={makeAccount()}
+				now={now}
+				{...requiredHandlers}
+			/>,
+		);
+		expect(html).not.toContain('data-test="account-renewal"');
+	});
+});

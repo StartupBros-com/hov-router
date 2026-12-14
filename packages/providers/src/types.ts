@@ -17,6 +17,12 @@ export interface TokenRefreshResult {
 	accessToken: string;
 	expiresAt: number;
 	refreshToken: string; // Always required - either new token or existing one
+	/**
+	 * Paid-period end (epoch ms) the refresh's sign-in token reported, for the
+	 * account's renewal date (#1274). Only Codex sets it; null or absent leaves
+	 * the stored value alone.
+	 */
+	subscriptionActiveUntil?: number | null;
 }
 
 export interface RateLimitInfo {
@@ -447,4 +453,6 @@ export interface TokenResult {
 	refreshToken: string;
 	accessToken: string;
 	expiresAt: number;
+	/** Paid-period end (epoch ms) from the sign-in token; Codex only (#1274). */
+	subscriptionActiveUntil?: number | null;
 }

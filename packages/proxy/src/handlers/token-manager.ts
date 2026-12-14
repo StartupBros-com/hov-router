@@ -88,6 +88,36 @@ async function requireCurrentAccountGeneration(
 	return current;
 }
 
+/**
+ * Stores the paid-period end a refresh's sign-in token reported (#1274). The
+ * value is display-only, so it is written only when present and changed, and
+ * a failed write is logged without failing the refresh. It stays out of the
+ * token CAS and the pending-rotation outbox on purpose: a lost write is
+ * recovered by the next refresh.
+ */
+export async function storeSubscriptionActiveUntil(
+	account: Account,
+	activeUntil: number | null | undefined,
+	ctx: Pick<ProxyContext, "dbOps">,
+): Promise<void> {
+	if (
+		typeof activeUntil !== "number" ||
+		!Number.isFinite(activeUntil) ||
+		activeUntil <= 0 ||
+		activeUntil === account.subscription_active_until
+	)
+		return;
+	try {
+		await ctx.dbOps.setAccountSubscriptionActiveUntil(account.id, activeUntil);
+		account.subscription_active_until = activeUntil;
+	} catch (error) {
+		log.warn(
+			`Could not store the subscription period end for ${account.name}`,
+			error,
+		);
+	}
+}
+
 /** Mark an account whose credentials were just re-read by a polling caller. */
 export function markAccountTokensFresh(account: Account): void {
 	freshlyLoadedAccounts.add(account);
@@ -843,6 +873,8 @@ export async function refreshAccessTokenSafe(
 				// the general in-memory update further down so the live
 				// `account` object never installs the losing credentials.
 				let adoptAuthoritative = false;
+				// True only when this refresh's own credentials reached the row.
+				let persistedHere = false;
 				// Token this call resolves with — defaults to the just-minted
 				// (possibly losing) refresh result; overwritten below if the
 				// adopted DB row's access token is itself servable, since the
@@ -901,6 +933,7 @@ export async function refreshAccessTokenSafe(
 					}
 					if (persisted) {
 						clearPendingRotation(account.id, account.created_at);
+						persistedHere = true;
 					} else {
 						log.warn(
 							`Skipped persisting refreshed tokens for ${account.name}: refresh token changed underneath (superseded by a newer rotation or manual re-auth) — adopting the authoritative DB credentials instead`,
@@ -974,6 +1007,13 @@ export async function refreshAccessTokenSafe(
 					if (result.refreshToken) {
 						account.refresh_token = result.refreshToken;
 					}
+				}
+				if (persistedHere) {
+					await storeSubscriptionActiveUntil(
+						account,
+						result.subscriptionActiveUntil,
+						ctx,
+					);
 				}
 				account.last_used = Date.now();
 

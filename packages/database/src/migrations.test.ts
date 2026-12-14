@@ -2527,6 +2527,122 @@ describe("Database Migrations - public_value_plan column", () => {
 	}
 });
 
+describe("Database Migrations - subscription renewal columns", () => {
+	const RENEWAL_COLUMNS = [
+		["renewal_date", "TEXT"],
+		["renewal_interval", "TEXT"],
+		["subscription_active_until", "INTEGER"],
+	] as const;
+	const columnsByName = (db: Database) =>
+		new Map(
+			(
+				db.prepare("PRAGMA table_info(accounts)").all() as Array<{
+					name: string;
+					notnull: number;
+					dflt_value: string | null;
+					type: string;
+				}>
+			).map((c) => [c.name, c]),
+		);
+	const renewalState = (db: Database) =>
+		db
+			.prepare(
+				"SELECT id, renewal_date d, renewal_interval i, subscription_active_until u FROM accounts ORDER BY id",
+			)
+			.all();
+
+	it("adds nullable columns with no default to a database that predates them", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			for (const [name] of RENEWAL_COLUMNS)
+				db.exec(`ALTER TABLE accounts DROP COLUMN ${name}`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, priority) VALUES ('a','a','codex',1,7)",
+			).run();
+			for (const [name] of RENEWAL_COLUMNS)
+				expect(columnsByName(db).get(name)).toBeUndefined();
+			runMigrations(db);
+			const columns = columnsByName(db);
+			for (const [name, type] of RENEWAL_COLUMNS) {
+				expect(columns.get(name)?.type).toBe(type);
+				expect(columns.get(name)?.notnull).toBe(0);
+				expect(columns.get(name)?.dflt_value).toBeNull();
+			}
+			expect(renewalState(db)).toEqual([
+				{ id: "a", d: null, i: null, u: null },
+			]);
+			expect(
+				db.prepare("SELECT priority FROM accounts WHERE id = 'a'").get(),
+			).toEqual({ priority: 7 });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("changes nothing when the migrations run twice", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, renewal_date, renewal_interval, subscription_active_until) VALUES ('a','a','codex',1,'2026-08-12','monthly',1792195449000)",
+			).run();
+			const columns = db.prepare("PRAGMA table_info(accounts)").all();
+			const state = renewalState(db);
+			runMigrations(db);
+			expect(db.prepare("PRAGMA table_info(accounts)").all()).toEqual(columns);
+			expect(renewalState(db)).toEqual(state);
+			expect(state).toEqual([
+				{ id: "a", d: "2026-08-12", i: "monthly", u: 1792195449000 },
+			]);
+		} finally {
+			db.close();
+		}
+	});
+
+	for (const [name, refreshTokenType, extra] of [
+		["nullable-refresh_token", "TEXT NOT NULL", ""],
+		["account_tier", "TEXT", ", account_tier TEXT DEFAULT 'free'"],
+	] as const) {
+		it(`keeps stored renewal values through the legacy ${name} rebuild`, () => {
+			const db = new Database(":memory:");
+			try {
+				db.exec(`
+					CREATE TABLE accounts (
+						id TEXT PRIMARY KEY,
+						name TEXT NOT NULL,
+						provider TEXT DEFAULT 'anthropic',
+						api_key TEXT,
+						refresh_token ${refreshTokenType},
+						access_token TEXT,
+						expires_at INTEGER,
+						created_at INTEGER NOT NULL,
+						last_used INTEGER,
+						request_count INTEGER DEFAULT 0,
+						total_requests INTEGER DEFAULT 0,
+						priority INTEGER DEFAULT 0,
+						billing_type TEXT DEFAULT NULL,
+						renewal_date TEXT,
+						renewal_interval TEXT,
+						subscription_active_until INTEGER${extra}
+					)
+				`);
+				db.prepare(
+					"INSERT INTO accounts (id, name, provider, refresh_token, created_at, renewal_date, renewal_interval, subscription_active_until) VALUES ('c1','c1','codex','rt',1,'2026-08-18','yearly',1792195449000)",
+				).run();
+				runMigrations(db);
+				expect(renewalState(db)).toEqual([
+					{ id: "c1", d: "2026-08-18", i: "yearly", u: 1792195449000 },
+				]);
+			} finally {
+				db.close();
+			}
+		});
+	}
+});
+
 describe("Database Migrations - published label unique index", () => {
 	const INDEX = "idx_accounts_public_value_label_unique";
 	const hasIndex = (db: Database) =>

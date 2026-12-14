@@ -1523,6 +1523,33 @@ class API extends HttpClient {
 		}
 	}
 
+	/** Sets the account's renewal date (`YYYY-MM-DD`), or clears it with null. */
+	async setAccountRenewal(
+		accountId: string,
+		date: string | null,
+		interval?: "monthly" | "yearly",
+	): Promise<{ renewalDate: string | null; renewalInterval: string | null }> {
+		const url = `/api/accounts/${accountId}/renewal`;
+		this.logger.debug(`→ POST ${url}`, { date, interval });
+		try {
+			const body: { date: string | null; interval?: string } = { date };
+			if (interval !== undefined) body.interval = interval;
+			return await this.post<{
+				success: boolean;
+				renewalDate: string | null;
+				renewalInterval: string | null;
+			}>(url, body);
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
 	async updateAccountCustomEndpoint(
 		accountId: string,
 		customEndpoint: string | null,

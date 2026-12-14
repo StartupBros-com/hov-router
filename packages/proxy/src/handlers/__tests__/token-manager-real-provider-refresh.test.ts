@@ -60,13 +60,22 @@ function makeAccount(id: string, provider: string): Account {
  */
 function makeContext(
 	stored: Account,
-	options: { persistWins?: boolean; winner?: Partial<Account> } = {},
+	options: {
+		persistWins?: boolean;
+		winner?: Partial<Account>;
+		subscriptionWriteFails?: boolean;
+	} = {},
 ) {
 	let current: Account = { ...stored };
 	const flagCalls: Array<[string, string, number]> = [];
 	const pauseCalls: unknown[][] = [];
 	const persistCalls: unknown[][] = [];
+	const subscriptionCalls: unknown[][] = [];
 	const dbOps = {
+		setAccountSubscriptionActiveUntil: mock(async (...args: unknown[]) => {
+			subscriptionCalls.push(args);
+			if (options.subscriptionWriteFails) throw new Error("disk I/O error");
+		}),
 		getAccount: mock(async (accountId: string) =>
 			accountId === current.id ? { ...current } : null,
 		),
@@ -107,6 +116,7 @@ function makeContext(
 		flagCalls,
 		pauseCalls,
 		persistCalls,
+		subscriptionCalls,
 		/** Overwrite the durable row, as another consumer's rotation would. */
 		store: (patch: Partial<Account>) => {
 			current = { ...current, ...patch };
@@ -173,6 +183,91 @@ describe("getValidAccessToken refreshes an expired token before the send", () =>
 			"still-valid",
 		);
 		expect(fetchMock).not.toHaveBeenCalled();
+	});
+});
+
+describe("Codex refresh stores the sign-in token's subscription period end (#1274)", () => {
+	const ACTIVE_UNTIL = Date.UTC(2026, 9, 13, 0, 4, 9);
+	const idToken = [
+		Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url"),
+		Buffer.from(
+			JSON.stringify({
+				"https://api.openai.com/auth": {
+					chatgpt_subscription_active_until: "2026-10-13T00:04:09+00:00",
+				},
+			}),
+		).toString("base64url"),
+		"sig",
+	].join(".");
+	const tokenBody = (extra: Record<string, unknown> = {}) => ({
+		access_token: "fresh-access",
+		refresh_token: "fresh-refresh",
+		expires_in: 3600,
+		...extra,
+	});
+
+	it("writes it after the rotation persists", async () => {
+		const account = makeAccount("codex-sub", "codex");
+		const { ctx, subscriptionCalls } = makeContext(account);
+		mockTokenEndpoint(tokenBody({ id_token: idToken }));
+
+		await expect(getValidAccessToken(account, ctx as never)).resolves.toBe(
+			"fresh-access",
+		);
+		expect(subscriptionCalls).toEqual([[account.id, ACTIVE_UNTIL]]);
+		expect(account.subscription_active_until).toBe(ACTIVE_UNTIL);
+	});
+
+	it("skips the write when the value is already stored", async () => {
+		const account = makeAccount("codex-sub-same", "codex");
+		account.subscription_active_until = ACTIVE_UNTIL;
+		const { ctx, subscriptionCalls } = makeContext(account);
+		mockTokenEndpoint(tokenBody({ id_token: idToken }));
+
+		await getValidAccessToken(account, ctx as never);
+		expect(subscriptionCalls).toEqual([]);
+	});
+
+	it("writes nothing without an id_token, so a stored value survives", async () => {
+		const account = makeAccount("codex-sub-none", "codex");
+		account.subscription_active_until = ACTIVE_UNTIL - 1;
+		const { ctx, subscriptionCalls } = makeContext(account);
+		mockTokenEndpoint(tokenBody());
+
+		await getValidAccessToken(account, ctx as never);
+		expect(subscriptionCalls).toEqual([]);
+		expect(account.subscription_active_until).toBe(ACTIVE_UNTIL - 1);
+	});
+
+	it("writes nothing when the rotation CAS loses", async () => {
+		const account = makeAccount("codex-sub-loser", "codex");
+		const { ctx, subscriptionCalls } = makeContext(account, {
+			persistWins: false,
+			winner: {
+				refresh_token: "winner-refresh",
+				access_token: "authoritative-access",
+				expires_at: Date.now() + 3_600_000,
+			},
+		});
+		mockTokenEndpoint(tokenBody({ id_token: idToken }));
+
+		await getValidAccessToken(account, ctx as never);
+		expect(subscriptionCalls).toEqual([]);
+	});
+
+	it("still serves the fresh token when the write fails, persisting the rotation once", async () => {
+		const account = makeAccount("codex-sub-fail", "codex");
+		const { ctx, persistCalls, subscriptionCalls } = makeContext(account, {
+			subscriptionWriteFails: true,
+		});
+		mockTokenEndpoint(tokenBody({ id_token: idToken }));
+
+		await expect(getValidAccessToken(account, ctx as never)).resolves.toBe(
+			"fresh-access",
+		);
+		expect(subscriptionCalls).toHaveLength(1);
+		expect(persistCalls).toHaveLength(1);
+		expect(account.subscription_active_until).toBeUndefined();
 	});
 });
 

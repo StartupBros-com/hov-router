@@ -262,14 +262,23 @@ const mockInitiateCodexDeviceFlow = mock(async () => ({
 // WHOLE module globally — see the @hov-router/proxy mock comment above).
 const actualCodex = await import("@hov-router/providers/codex");
 
-mock.module("@hov-router/providers/codex", () => ({
-	...actualCodex,
-	initiateCodexDeviceFlow: mockInitiateCodexDeviceFlow,
-	pollCodexForToken: mock(async () => ({
+const mockPollCodexForToken = mock(
+	async (): Promise<{
+		access_token: string;
+		refresh_token: string;
+		expires_in: number;
+		subscription_active_until?: number | null;
+	}> => ({
 		access_token: "at",
 		refresh_token: "rt",
 		expires_in: 3600,
-	})),
+	}),
+);
+
+mock.module("@hov-router/providers/codex", () => ({
+	...actualCodex,
+	initiateCodexDeviceFlow: mockInitiateCodexDeviceFlow,
+	pollCodexForToken: mockPollCodexForToken,
 }));
 
 // Mock initiateQwenDeviceFlow/pollForToken so tests never hit the network.
@@ -465,6 +474,73 @@ describe("createCodexReauthHandler", () => {
 		expect(status).toBe("complete");
 
 		expect(mockClearAccountRefreshCache).toHaveBeenCalledWith(accountId);
+	});
+
+	describe("subscription period end (#1274)", () => {
+		const STORED = 1_780_000_000_000;
+		const signIn = async (
+			accountId: string,
+			subscriptionActiveUntil: number | undefined,
+		) => {
+			const now = Date.now();
+			await dbOps.getAdapter().run(
+				`INSERT INTO accounts (id, name, provider, api_key, refresh_token, access_token,
+				expires_at, created_at, request_count, total_requests, priority,
+				custom_endpoint, model_mappings, subscription_active_until)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, NULL, ?)`,
+				[
+					accountId,
+					`codex-${accountId.slice(-2)}`,
+					"codex",
+					null,
+					"old-rt",
+					"old-at",
+					now + 3600000,
+					now,
+					STORED,
+				],
+			);
+			mockPollCodexForToken.mockImplementationOnce(async () => ({
+				access_token: "at",
+				refresh_token: "rt",
+				expires_in: 3600,
+				...(subscriptionActiveUntil === undefined
+					? {}
+					: { subscription_active_until: subscriptionActiveUntil }),
+			}));
+			const res = await handler(
+				new Request("http://localhost/api/oauth/reauth/codex", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ accountId }),
+				}),
+			);
+			const data = await res.json();
+			const status = await waitForSessionComplete(
+				createCodexDeviceFlowStatusHandler(),
+				data.sessionId,
+			);
+			expect(status).toBe("complete");
+			const row = await dbOps
+				.getAdapter()
+				.getMain<{ subscription_active_until: number | null }>(
+					"SELECT subscription_active_until FROM accounts WHERE id = ?",
+					[accountId],
+				);
+			return row?.subscription_active_until;
+		};
+
+		it("stores the period end the new sign-in reported", async () => {
+			expect(
+				await signIn("bbbbbbbb-0000-0000-0000-000000000010", 1_791_850_000_000),
+			).toBe(1_791_850_000_000);
+		});
+
+		it("keeps the stored period end when the sign-in reported none", async () => {
+			expect(
+				await signIn("bbbbbbbb-0000-0000-0000-000000000011", undefined),
+			).toBe(STORED);
+		});
 	});
 });
 

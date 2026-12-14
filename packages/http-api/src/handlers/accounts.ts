@@ -679,6 +679,9 @@ export function createAccountsListHandler(
 			public_value_enabled: 0 | 1;
 			public_value_label: string | null;
 			public_value_plan: string | null;
+			renewal_date: string | null;
+			renewal_interval: string | null;
+			subscription_active_until: number | null;
 			custom_endpoint: string | null;
 			model_mappings: string | null;
 			cross_region_mode: string | null;
@@ -721,6 +724,9 @@ export function createAccountsListHandler(
 					COALESCE(public_value_enabled, 0) as public_value_enabled,
 					public_value_label,
 					public_value_plan,
+					renewal_date,
+					renewal_interval,
+					subscription_active_until,
 
 					model_mappings,
 					cross_region_mode,
@@ -1118,6 +1124,12 @@ export function createAccountsListHandler(
 					publicValueEnabled: Number(account.public_value_enabled) === 1,
 					publicValueLabel: account.public_value_label ?? null,
 					publicValuePlan: account.public_value_plan ?? null,
+					renewalDate: account.renewal_date ?? null,
+					renewalInterval: account.renewal_interval ?? null,
+					subscriptionActiveUntil:
+						account.subscription_active_until == null
+							? null
+							: Number(account.subscription_active_until),
 					codexCreditDrainActive: creditDrainActive,
 					codexCreditDrainServing: creditDrainServing,
 					...(bankedResetsById.has(account.id)
