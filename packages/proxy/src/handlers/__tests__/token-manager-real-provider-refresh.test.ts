@@ -313,6 +313,80 @@ describe("Codex refresh stores the sign-in token's subscription period end (#127
 		expect(persistCalls).toHaveLength(1);
 		expect(account.subscription_active_until).toBeUndefined();
 	});
+
+	/**
+	 * Records each `ctx.dbOps` call the refresh makes after its own rotation
+	 * write wins, and deletes the account during the one named `deleteDuring`.
+	 * A call the harness does not define gets a stand-in, so a write added there
+	 * later is covered without editing these tests. The generation check's own
+	 * read is left alone: it is what has to see the deletion.
+	 *
+	 * It sees only that path and only `ctx.dbOps` methods: not the lost-CAS or
+	 * failed-write branches, the pending-rotation store, `getAdapter()` queries
+	 * or awaits that are not database calls. It proves the token is refused,
+	 * not where a write landed; an id-only write still needs its own test
+	 * against a real database.
+	 */
+	function watchCallsAfterCommit(
+		harness: ReturnType<typeof makeContext>,
+		deleteDuring?: string,
+	): string[] {
+		const calls: string[] = [];
+		let committed = false;
+		const dbOps = harness.dbOps as unknown as Record<string, unknown>;
+		harness.ctx.dbOps = new Proxy(dbOps, {
+			get(target, name, receiver) {
+				const real = Reflect.get(target, name, receiver);
+				if (typeof name !== "string" || name === "getAccount") return real;
+				if (typeof real !== "function" && !committed) return real;
+				return (...args: unknown[]) => {
+					if (committed) {
+						calls.push(name);
+						if (name === deleteDuring) harness.remove();
+					}
+					const result =
+						typeof real === "function"
+							? real.apply(target, args)
+							: Promise.resolve(true);
+					if (name !== "updateAccountTokensIfRefreshTokenMatches")
+						return result;
+					return Promise.resolve(result).then((won) => {
+						if (won === true) committed = true;
+						return won;
+					});
+				};
+			},
+		}) as unknown as typeof harness.dbOps;
+		return calls;
+	}
+
+	it("refuses the refreshed token when the account is deleted during a database call after its rotation write wins", async () => {
+		// Every await between the token commit and serving the token has to
+		// come before the final generation check, or a deletion during it is
+		// missed. PR #1275 first put the period-end write after that check.
+		const discovered = makeAccount("codex-after-commit", "codex");
+		const discovery = makeContext(discovered);
+		const callsAfterCommit = watchCallsAfterCommit(discovery);
+		mockTokenEndpoint(tokenBody({ id_token: idToken }));
+		await expect(
+			getValidAccessToken(discovered, discovery.ctx as never),
+		).resolves.toBe("fresh-access");
+		expect(callsAfterCommit).toContain(
+			"setAccountSubscriptionActiveUntilIfTokenHolds",
+		);
+
+		for (const call of callsAfterCommit) {
+			const account = makeAccount(`codex-deleted-during-${call}`, "codex");
+			const harness = makeContext(account);
+			watchCallsAfterCommit(harness, call);
+			mockTokenEndpoint(tokenBody({ id_token: idToken }));
+
+			await expect(
+				getValidAccessToken(account, harness.ctx as never),
+			).rejects.toThrow(/no longer current/);
+			expect(account.access_token).not.toBe("fresh-access");
+		}
+	});
 });
 
 describe("getValidAccessToken when the rotation write loses its CAS", () => {
