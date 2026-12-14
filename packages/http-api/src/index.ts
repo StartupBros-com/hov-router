@@ -30,7 +30,10 @@ export {
 	type DeviceSetupCoordinator,
 	type DeviceSetupCoordinatorDependencies,
 } from "./services/device-setup-jobs";
-export { ExternalCodexScanner } from "./services/external-codex-scanner";
+export {
+	ExternalCodexScanner,
+	type ExternalCodexScanOptions,
+} from "./services/external-codex-scanner";
 export {
 	collectRoutingReviewItems,
 	IncidentService,

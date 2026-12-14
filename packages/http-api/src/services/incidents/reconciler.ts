@@ -129,6 +129,7 @@ interface TelemetryCoverageRow {
 }
 
 const TELEMETRY_GAP_WINDOW_MS = 30 * 60_000;
+const TELEMETRY_GAP_RECONCILE_INTERVAL_MS = 5 * 60_000;
 const TELEMETRY_BASELINE_WINDOW_MS = 24 * 60 * 60_000;
 const TELEMETRY_MIN_REQUESTS = 15;
 const TELEMETRY_GAP_MAX_COVERAGE = 0.8;
@@ -271,6 +272,7 @@ export class IncidentReconciler {
 	private knownAccountIds = new Set<string>();
 	private recoverableAccountIds = new Set<string>();
 	private activeExhaustedPoolProviders = new Set<string>();
+	private lastCacheTelemetryReconcileAtMs: number | null = null;
 
 	constructor(
 		db: BunSqlAdapter,
@@ -323,7 +325,14 @@ export class IncidentReconciler {
 		// `upstream.unreachable` inhibits cascading per-account pages in the same pass.
 		await this.reconcileRuntimeHealth(nowMs);
 		await this.reconcileAccountsAndPools(nowMs);
-		await this.reconcileCacheTelemetryGap(nowMs);
+		if (
+			this.lastCacheTelemetryReconcileAtMs === null ||
+			nowMs < this.lastCacheTelemetryReconcileAtMs ||
+			nowMs - this.lastCacheTelemetryReconcileAtMs >=
+				TELEMETRY_GAP_RECONCILE_INTERVAL_MS
+		) {
+			await this.reconcileCacheTelemetryGap(nowMs);
+		}
 		await this.reconcileRoutingReviews(nowMs);
 		// Quiet event-only route failures auto-resolve after 2 hours of clean routing.
 		await this.engine.resolveStaleForRule(
@@ -816,27 +825,46 @@ export class IncidentReconciler {
 			   AND r.success = 1
 			   AND COALESCE(r.internal_origin, 0) = 0
 			   AND r.cache_health_native = 1
+			   AND COALESCE(r.path, '') != '/v1/messages/count_tokens'
 			 GROUP BY a.provider, COALESCE(r.model, 'unknown')
 			 HAVING COUNT(*) >= ?`,
 			[recentStart, nowMs, TELEMETRY_MIN_REQUESTS],
 			"bulk",
 		);
 
-		const signals: IncidentSignal[] = [];
+		const candidates: Array<{
+			provider: string;
+			model: string;
+			eligible: number;
+			measured: number;
+			coverage: number;
+		}> = [];
 		for (const row of recentRows) {
 			const eligible = Number(row.eligible) || 0;
 			const measured = Number(row.measured) || 0;
 			if (eligible < TELEMETRY_MIN_REQUESTS) continue;
 			const coverage = measured / eligible;
 			if (coverage >= TELEMETRY_GAP_MAX_COVERAGE) continue;
+			candidates.push({
+				provider: row.provider,
+				model: row.model,
+				eligible,
+				measured,
+				coverage,
+			});
+		}
 
-			// Confirm this (provider, model) previously reported healthy cache telemetry
-			// in the prior 24h so a route that never emits cache counters never false-alarms.
-			const baseline = await this.db.getOffThread<{
-				eligible: number;
-				measured: number;
-			}>(
-				`SELECT COUNT(*) AS eligible,
+		const signals: IncidentSignal[] = [];
+		if (candidates.length > 0) {
+			// Confirm each candidate (provider, model) previously reported healthy
+			// cache telemetry in the prior 24h in one grouped scan instead of N+1
+			// full-window queries.
+			const providers = [...new Set(candidates.map((c) => c.provider))];
+			const placeholders = providers.map(() => "?").join(", ");
+			const baselineRows = await this.db.queryOffThread<TelemetryCoverageRow>(
+				`SELECT a.provider AS provider,
+				        COALESCE(r.model, 'unknown') AS model,
+				        COUNT(*) AS eligible,
 				        SUM(CASE
 				          WHEN r.input_tokens IS NOT NULL
 				           AND r.cache_read_input_tokens IS NOT NULL
@@ -848,42 +876,49 @@ export class IncidentReconciler {
 				   AND r.success = 1
 				   AND COALESCE(r.internal_origin, 0) = 0
 				   AND r.cache_health_native = 1
-				   AND a.provider = ?
-				   AND COALESCE(r.model, 'unknown') = ?`,
-				[
-					nowMs - TELEMETRY_BASELINE_WINDOW_MS,
-					recentStart,
-					row.provider,
-					row.model,
-				],
+				   AND COALESCE(r.path, '') != '/v1/messages/count_tokens'
+				   AND a.provider IN (${placeholders})
+				 GROUP BY a.provider, COALESCE(r.model, 'unknown')`,
+				[nowMs - TELEMETRY_BASELINE_WINDOW_MS, recentStart, ...providers],
 				"bulk",
 			);
-			const baseEligible = Number(baseline?.eligible) || 0;
-			const baseMeasured = Number(baseline?.measured) || 0;
-			if (
-				baseEligible < TELEMETRY_MIN_REQUESTS ||
-				baseMeasured / baseEligible < TELEMETRY_BASELINE_MIN_COVERAGE
-			) {
-				continue;
+			const baselineByKey = new Map<string, TelemetryCoverageRow>();
+			for (const baseRow of baselineRows) {
+				baselineByKey.set(`${baseRow.provider}\0${baseRow.model}`, baseRow);
 			}
 
-			const pct = (coverage * 100).toFixed(1);
-			signals.push({
-				ruleId: "telemetry.cache_gap",
-				fingerprint: `telemetry.cache_gap:${row.provider}:${row.model}`,
-				severity: "warning",
-				summary: `Only ${measured} of ${eligible} recent ${row.provider} (${row.model}) requests recorded cache usage (${pct}% coverage, below 80%). Check upstream response usage fields and usage collection.`,
-				provider: row.provider,
-				model: row.model,
-				evidence: {
-					eligible,
-					measured,
-					coveragePercent: Number(pct),
-				},
-			});
+			for (const candidate of candidates) {
+				const baseline = baselineByKey.get(
+					`${candidate.provider}\0${candidate.model}`,
+				);
+				const baseEligible = Number(baseline?.eligible) || 0;
+				const baseMeasured = Number(baseline?.measured) || 0;
+				if (
+					baseEligible < TELEMETRY_MIN_REQUESTS ||
+					baseMeasured / baseEligible < TELEMETRY_BASELINE_MIN_COVERAGE
+				) {
+					continue;
+				}
+
+				const pct = (candidate.coverage * 100).toFixed(1);
+				signals.push({
+					ruleId: "telemetry.cache_gap",
+					fingerprint: `telemetry.cache_gap:${candidate.provider}:${candidate.model}`,
+					severity: "warning",
+					summary: `Only ${candidate.measured} of ${candidate.eligible} recent ${candidate.provider} (${candidate.model}) requests recorded cache usage (${pct}% coverage, below 80%). Check upstream response usage fields and usage collection.`,
+					provider: candidate.provider,
+					model: candidate.model,
+					evidence: {
+						eligible: candidate.eligible,
+						measured: candidate.measured,
+						coveragePercent: Number(pct),
+					},
+				});
+			}
 		}
 
 		await this.engine.reconcileRule("telemetry.cache_gap", signals, nowMs);
+		this.lastCacheTelemetryReconcileAtMs = nowMs;
 	}
 
 	async reconcileRoutingReviews(nowMs: number = Date.now()): Promise<void> {

@@ -946,6 +946,7 @@ export async function forwardToClient(
 				nativeCache: isNativeCacheHealthRoute(
 					ctx.provider.name,
 					isOfficialXaiEndpoint(account),
+					path,
 				),
 				internal: isInternalProbe(requestHeaders, ctx),
 			},

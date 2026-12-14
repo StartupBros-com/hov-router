@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -482,6 +482,106 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 		const list = await h.engine.list(50, now);
 		expect(list.counts.active).toBe(1);
 		expect(list.incidents[0]?.ruleId).toBe("telemetry.cache_gap");
+	});
+
+	it("excludes /v1/messages/count_tokens without running a 24h baseline scan and coalesces multi-model baselines into one query", async () => {
+		const now = 1_800_000_000_000;
+		const h = createReconcilerHarness();
+		h.rawDb
+			.prepare(
+				`INSERT INTO accounts (id, name, provider, refresh_token, created_at) VALUES (?, ?, 'anthropic', 'rt', ?)`,
+			)
+			.run("00000000-0000-4000-8000-000000000001", "max-primary", now);
+
+		const insertReq = h.rawDb.prepare(`
+			INSERT INTO requests (id, timestamp, method, path, account_used, status_code, success, model, input_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_health_native, internal_origin)
+			VALUES (?, ?, 'POST', ?, '00000000-0000-4000-8000-000000000001', 200, 1, ?, ?, ?, 0, 1, 0)
+		`);
+
+		// Legacy /v1/messages/count_tokens rows with cache_health_native = 1 and NULL
+		// model/usage must never trigger a 24h baseline table scan or an incident.
+		for (let i = 0; i < 25; i++) {
+			insertReq.run(
+				`ct-base-${i}`,
+				now - 2 * 3_600_000 + i * 1_000,
+				"/v1/messages/count_tokens",
+				null,
+				null,
+				null,
+			);
+			insertReq.run(
+				`ct-recent-${i}`,
+				now - 10 * 60_000 + i * 1_000,
+				"/v1/messages/count_tokens",
+				null,
+				null,
+				null,
+			);
+		}
+
+		const querySpy = spyOn(h.db, "queryOffThread");
+		const requestQueries = () =>
+			querySpy.mock.calls.filter(([sql]) =>
+				String(sql).includes("FROM requests r"),
+			);
+		try {
+			await h.reconciler.reconcileCacheTelemetryGap(now);
+			expect((await h.engine.list(50, now)).counts.active).toBe(0);
+			// Only the 30-minute recent query runs against `requests`; zero 24-hour baseline scan.
+			expect(requestQueries()).toHaveLength(1);
+
+			// Two real models drop measurement simultaneously: baseline runs ONCE
+			// (grouped), not once per model.
+			for (const model of ["claude-sonnet-5-5", "claude-opus-5-5"]) {
+				for (let i = 0; i < 20; i++) {
+					insertReq.run(
+						`base-${model}-${i}`,
+						now - 2 * 3_600_000 + i * 1_000,
+						"/v1/messages",
+						model,
+						1000,
+						9000,
+					);
+					insertReq.run(
+						`gap-${model}-${i}`,
+						now - 5 * 60_000 + i * 1_000,
+						"/v1/messages",
+						model,
+						null,
+						null,
+					);
+				}
+			}
+			querySpy.mockClear();
+			await h.reconciler.reconcileCacheTelemetryGap(now);
+			const list = await h.engine.list(50, now);
+			expect(list.counts.active).toBe(2);
+			expect(requestQueries()).toHaveLength(2);
+		} finally {
+			querySpy.mockRestore();
+		}
+	});
+
+	it("throttles reconcileCacheTelemetryGap inside reconcileAll to 5-minute intervals while keeping direct calls immediate", async () => {
+		const now = 1_800_000_000_000;
+		const h = createReconcilerHarness();
+		const gapSpy = spyOn(h.reconciler, "reconcileCacheTelemetryGap");
+		try {
+			await h.reconciler.reconcileAll(now);
+			expect(gapSpy).toHaveBeenCalledTimes(1);
+
+			await h.reconciler.reconcileAll(now + 30_000);
+			await h.reconciler.reconcileAll(now + 4 * 60_000);
+			expect(gapSpy).toHaveBeenCalledTimes(1);
+
+			await h.reconciler.reconcileAll(now + 5 * 60_000);
+			expect(gapSpy).toHaveBeenCalledTimes(2);
+
+			await h.reconciler.reconcileCacheTelemetryGap(now + 5 * 60_000 + 1_000);
+			expect(gapSpy).toHaveBeenCalledTimes(3);
+		} finally {
+			gapSpy.mockRestore();
+		}
 	});
 
 	it("keeps catalog advisories off Discord, filters healthcare variants, and deduplicates unknown_model per ID", async () => {

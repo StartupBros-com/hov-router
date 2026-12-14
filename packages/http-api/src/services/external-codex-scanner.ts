@@ -10,7 +10,11 @@ import type {
 } from "@hov-router/database";
 import { Logger } from "@hov-router/logger";
 import { MODEL_ROUTE_PROFILE_MODEL_PREFIX } from "@hov-router/proxy";
-import { discoverCodexFiles, streamCodexLines } from "./external-codex-files";
+import {
+	type CodexDiscoveryOptions,
+	discoverCodexFiles,
+	streamCodexLines,
+} from "./external-codex-files";
 import {
 	type ParsedCodexSession,
 	parseCodexLines,
@@ -51,6 +55,19 @@ export interface ExternalCodexScanSummary {
 	rowsCloudConflict: number;
 	malformedLines: number;
 }
+export interface ExternalCodexScanOptions {
+	/**
+	 * "full" walks every rollout directory (default).
+	 * "recent" skips dated YYYY/MM/DD directories strictly older than
+	 * `recentDays` while keeping parent/replay resolution intact via persisted
+	 * source metadata.
+	 */
+	mode?: "full" | "recent";
+	/** Lookback window in days when `mode === "recent"` (default 7). */
+	recentDays?: number;
+	/** Clock override for deterministic recent-window tests. */
+	nowMs?: number;
+}
 /** Retains metadata only. Files are reparsed whole when changed; SQL is the global dedupe authority. */
 export class ExternalCodexScanner {
 	private running = false;
@@ -65,6 +82,7 @@ export class ExternalCodexScanner {
 	async scan(
 		sources: ExternalCodexSources,
 		accounts: readonly { id: string; name: string; provider: string }[] = [],
+		options: ExternalCodexScanOptions = {},
 	): Promise<ExternalCodexScanSummary> {
 		if (this.running) throw new Error("External Codex scan already running");
 		this.running = true;
@@ -116,7 +134,8 @@ export class ExternalCodexScanner {
 				sourceKind: "rollout" | "cloud";
 				accountId: string | null;
 			}> = [];
-			const discoveryOptions = {
+			const isRecentMode = options.mode === "recent";
+			const discoveryOptions: CodexDiscoveryOptions = {
 				onUnreadable: (dir: string, error: unknown) => {
 					summary.directoriesSkipped++;
 					log.warn(
@@ -124,6 +143,19 @@ export class ExternalCodexScanner {
 					);
 				},
 			};
+			if (isRecentMode) {
+				const recentDays = Math.max(0, options.recentDays ?? 7);
+				// Add 1 full day of slack so local-time vs UTC YYYY/MM/DD boundaries
+				// are never clipped.
+				const cutoff = new Date(
+					(options.nowMs ?? Date.now()) - (recentDays + 1) * 86_400_000,
+				);
+				discoveryOptions.minDate = {
+					year: cutoff.getUTCFullYear(),
+					month: cutoff.getUTCMonth() + 1,
+					day: cutoff.getUTCDate(),
+				};
+			}
 			for (const raw of sources.invalidCloudRoots ?? []) {
 				summary.skippedCloudRoots.push({ accountName: raw, reason: "invalid" });
 				log.warn(`External Codex cloud root is invalid: ${raw}`);
@@ -206,6 +238,22 @@ export class ExternalCodexScanner {
 				await new Promise<void>((resolve) => setImmediate(resolve));
 			}
 
+			const discoveredPaths = new Set(files.map((file) => file.path));
+			// In recent mode, older date directories were skipped during discovery;
+			// seed sessionPaths from persisted non-retired metadata so newly forked
+			// sessions still locate historical parents for replay suppression.
+			if (isRecentMode) {
+				for (const [path, old] of previous) {
+					if (
+						old.size !== -1 &&
+						old.sessionId &&
+						!sessionPaths.has(old.sessionId)
+					) {
+						sessionPaths.set(old.sessionId, path);
+					}
+				}
+			}
+
 			// A newly found or rewritten parent changes replay suppression even when a child is byte-identical.
 			const changedSessionIds = new Set(
 				[...parsed.values()].map((session) => session.sessionId),
@@ -260,6 +308,16 @@ export class ExternalCodexScanner {
 						}),
 					);
 				} catch (error) {
+					// In recent mode, a parent path seeded only from persisted metadata
+					// may have been deleted since the last full scan; treat ENOENT as
+					// absent (matching full-scan discovery) rather than deferring children.
+					if (
+						isRecentMode &&
+						!discoveredPaths.has(parentPath) &&
+						(error as NodeJS.ErrnoException).code === "ENOENT"
+					) {
+						continue;
+					}
 					failed.add(parentPath);
 					healthy.delete(parentPath);
 					log.warn(
@@ -322,30 +380,46 @@ export class ExternalCodexScanner {
 			}
 
 			// Retire only copies superseded by discovery precedence. Removed roots retain historical usage.
-			const selectedPaths = new Set(files.map((file) => file.path));
+			const selectedPaths = discoveredPaths;
 			const retired = new Set<string>();
-			for (const file of files) {
-				if (!healthy.has(file.path) || failed.has(file.path)) continue;
-				const logical = relative(file.sourceDir, file.path).replace(
-					/\.zst$/,
-					"",
-				);
-				for (const dir of new Set([
-					file.sourceDir,
-					join(file.home, "sessions"),
-					join(file.home, "archived_sessions"),
-				])) {
-					for (const suffix of ["", ".zst"]) {
-						const candidate = join(dir, logical + suffix);
-						if (
-							previous.has(candidate) &&
-							previous.get(candidate)?.size !== -1 &&
-							!selectedPaths.has(candidate) &&
-							!retired.has(candidate)
-						) {
-							retired.add(candidate);
-							replacements.push({ path: candidate, events: [] });
-						}
+			const potentialRetirees = new Set<string>();
+			for (const [path, source] of previous) {
+				if (source.size !== -1 && !selectedPaths.has(path)) {
+					potentialRetirees.add(path);
+				}
+			}
+			if (potentialRetirees.size > 0) {
+				const homeDirs = new Map<string, readonly [string, string]>();
+				const checkCandidate = (candidate: string) => {
+					if (potentialRetirees.has(candidate) && !retired.has(candidate)) {
+						retired.add(candidate);
+						replacements.push({ path: candidate, events: [] });
+					}
+				};
+				for (const file of files) {
+					if (!healthy.has(file.path) || failed.has(file.path)) continue;
+					let dirs = homeDirs.get(file.home);
+					if (!dirs) {
+						dirs = [
+							join(file.home, "sessions"),
+							join(file.home, "archived_sessions"),
+						];
+						homeDirs.set(file.home, dirs);
+					}
+					const logical = relative(file.sourceDir, file.path).replace(
+						/\.zst$/,
+						"",
+					);
+					const logicalZst = `${logical}.zst`;
+					checkCandidate(join(file.sourceDir, logical));
+					checkCandidate(join(file.sourceDir, logicalZst));
+					if (dirs[0] !== file.sourceDir) {
+						checkCandidate(join(dirs[0], logical));
+						checkCandidate(join(dirs[0], logicalZst));
+					}
+					if (dirs[1] !== file.sourceDir && dirs[1] !== dirs[0]) {
+						checkCandidate(join(dirs[1], logical));
+						checkCandidate(join(dirs[1], logicalZst));
 					}
 				}
 			}
