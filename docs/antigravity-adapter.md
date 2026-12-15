@@ -54,8 +54,11 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    RestartSec=5
    # 78 is a failed precondition (hooks, agy, no usable binary) and 2 a usage error; restarting fixes neither.
    RestartPreventExitStatus=78 2
-   # agy's commands get this PATH: put the runtimes your projects need on it (bun, mise shims).
-   Environment=PATH=%h/.local/bin:%h/.bun/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+   # agy's commands get this PATH, after agy's own bin directory: put the runtimes your projects need on it
+   # (bun, mise shims). Claude Code's CLAUDE_ENV_FILE never runs in agy's shell, so a tool directory it adds
+   # belongs here too. hov-stack's account stand-ins (bin/accounts) come first: gws, gcloud and aws then name
+   # the other signed-in accounts. A directory that does not exist is skipped.
+   Environment=PATH=%h/.claude/bin/accounts:%h/.local/bin:%h/.bun/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
    # The CLI opens a log file when it loads; keep the adapter's apart from the Router's.
    Environment=HOV_ROUTER_LOG_DIR=%h/.local/state/hov-router/agy-adapter/logs
    # Opt-in, see "Disclosed limits": HOV_AGY_BYPASS=allow lets agy retry a failed command outside its sandbox.
