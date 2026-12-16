@@ -1657,6 +1657,12 @@ export default async function startServer(options?: {
 		}),
 	);
 
+	// Bare family aliases ("opus") follow the newest active model in the live
+	// catalog, else models.dev, else the compiled constants. Registered before
+	// anything parses a route profile or otherwise resolves an alias; the
+	// resolver reads its sources lazily, so it works before they finish loading.
+	registerAnthropicLatestModelResolver();
+
 	DatabaseFactory.initialize(undefined, runtime);
 	// A start on a full disk can fail to open the database. The factory then
 	// releases the start reserve and opens once more (#827). The callback runs
@@ -3304,10 +3310,6 @@ Available endpoints:
 
 	// Initialize NanoGPT pricing refresh if there are NanoGPT accounts (non-blocking)
 	void initializeNanoGPTPricingIfAccountsExist(dbOps, pricingLogger);
-
-	// Bare family aliases ("opus") follow the newest active model in the live
-	// catalog, else models.dev, else the compiled constants.
-	registerAnthropicLatestModelResolver();
 
 	// Initialize the live Anthropic model catalog refresh scheduler (weekly by
 	// default, configurable via HOV_ROUTER_MODELS_REFRESH_HOURS; a

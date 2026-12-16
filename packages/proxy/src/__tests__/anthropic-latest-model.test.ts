@@ -4,17 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	type CatalogModelSummary,
+	getCatalogModelSummaries,
 	LATEST_MODEL_BY_FAMILY,
 	latestModelForFamily,
 	registerLatestModelResolver,
 } from "@hov-router/core";
 import type { Account } from "@hov-router/types";
 import {
+	LIVE_CATALOG_MAX_AGE_MS,
 	newestFromLiveCatalog,
 	newestFromModelsDev,
 	registerAnthropicLatestModelResolver,
+	resolveNewestAnthropicModel,
 } from "../anthropic-latest-model";
 import {
+	getLiveModelCatalogSync,
 	ingestModelsListing,
 	type ModelCatalogEntry,
 	resetModelCatalogForTest,
@@ -141,6 +145,46 @@ describe("newestFromModelsDev", () => {
 		);
 	});
 
+	it("accepts only entries with no status or a generally-available one", () => {
+		const models = [
+			dev("claude-opus-5-5", "2026-09-21"),
+			dev("claude-opus-5-6", "2026-11-01", { status: "preview" }),
+			dev("claude-opus-5-7", "2026-11-02", { status: "retired" }),
+			dev("claude-opus-5-8", "2026-11-03", { status: "" }),
+		];
+		expect(newestFromModelsDev(models, "opus", NOW)).toBe("claude-opus-5-8");
+		expect(
+			newestFromModelsDev(
+				[
+					dev("claude-opus-5-5", "2026-09-21"),
+					dev("claude-opus-5-6", "2026-11-01", { status: "Active" }),
+				],
+				"opus",
+				NOW,
+			),
+		).toBe("claude-opus-5-6");
+		expect(
+			newestFromModelsDev(
+				[
+					dev("claude-opus-5-5", "2026-09-21"),
+					dev("claude-opus-5-6", "2026-11-01", { status: "preview" }),
+				],
+				"opus",
+				NOW,
+			),
+		).toBe("claude-opus-5-5");
+	});
+
+	it("accepts an entry that declares no family when its id is of the family", () => {
+		expect(
+			newestFromModelsDev(
+				[dev("claude-opus-5-5", "2026-09-21", { family: undefined })],
+				"opus",
+				NOW,
+			),
+		).toBe("claude-opus-5-5");
+	});
+
 	it("returns null with no models", () => {
 		expect(newestFromModelsDev([], "opus", NOW)).toBeNull();
 	});
@@ -173,6 +217,61 @@ describe("registered resolver", () => {
 		for (const family of ["fable", "opus", "sonnet", "haiku"] as const) {
 			expect(latestModelForFamily(family)).toBe(LATEST_MODEL_BY_FAMILY[family]);
 		}
+	});
+
+	async function captureLive(fetchedAtOffsetMs: number | "missing") {
+		const account = {
+			provider: "claude-console-api",
+			custom_endpoint: null,
+		} as unknown as Account;
+		await ingestModelsListing(
+			JSON.stringify({
+				data: [
+					{
+						id: "claude-opus-5-6",
+						display_name: "Opus 5.6",
+						created_at: "2026-10-30T00:00:00Z",
+						line: "opus",
+						lifecycle: "active",
+					},
+				],
+				has_more: false,
+			}),
+			account,
+		);
+		const live = getLiveModelCatalogSync();
+		if (!live) throw new Error("live catalog was not captured");
+		if (fetchedAtOffsetMs === "missing") {
+			(live as { fetchedAt?: number }).fetchedAt = undefined;
+		} else {
+			live.fetchedAt = Date.now() - fetchedAtOffsetMs;
+		}
+	}
+
+	const fromModelsDev = () =>
+		newestFromModelsDev(getCatalogModelSummaries("anthropic"), "opus");
+
+	it("trusts a live catalog fetched within the max age", async () => {
+		await captureLive(LIVE_CATALOG_MAX_AGE_MS - 60_000);
+		expect(latestModelForFamily("opus")).toBe("claude-opus-5-6");
+	});
+
+	it("treats a live catalog older than the max age as unavailable", async () => {
+		await captureLive(LIVE_CATALOG_MAX_AGE_MS + 60_000);
+		expect(resolveNewestAnthropicModel("opus")).toBe(fromModelsDev());
+	});
+
+	it("treats a live catalog with no fetchedAt as unavailable", async () => {
+		await captureLive("missing");
+		expect(resolveNewestAnthropicModel("opus")).toBe(fromModelsDev());
+	});
+
+	it("recomputes when the live catalog is replaced", async () => {
+		await captureLive(LIVE_CATALOG_MAX_AGE_MS + 60_000);
+		const stale = resolveNewestAnthropicModel("opus");
+		expect(stale).toBe(fromModelsDev());
+		await captureLive(0);
+		expect(resolveNewestAnthropicModel("opus")).toBe("claude-opus-5-6");
 	});
 
 	it("follows a live catalog the proxy captured, skipping a deprecated newer entry", async () => {

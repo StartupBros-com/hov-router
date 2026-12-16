@@ -1,4 +1,5 @@
 import type { ComboFamily } from "@hov-router/types";
+import { CONCRETE_CLAUDE_MODEL_ID_PATTERN } from "./model-mappings";
 import { LATEST_MODEL_BY_FAMILY } from "./models";
 
 /**
@@ -20,7 +21,7 @@ export function registerLatestModelResolver(
  * The model a bare family alias ("opus") means right now: the registered
  * resolver's answer, or the compiled `LATEST_MODEL_BY_FAMILY` constant when
  * there is no resolver, it has no answer, it throws, or its answer is not a
- * concrete id of that family.
+ * well-formed concrete id of that family.
  */
 export function latestModelForFamily(family: ComboFamily): string {
 	if (resolver) {
@@ -28,6 +29,7 @@ export function latestModelForFamily(family: ComboFamily): string {
 			const resolved = resolver(family);
 			if (
 				typeof resolved === "string" &&
+				CONCRETE_CLAUDE_MODEL_ID_PATTERN.test(resolved) &&
 				resolved.toLowerCase().startsWith(`claude-${family}-`)
 			) {
 				return resolved;

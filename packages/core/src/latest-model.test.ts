@@ -38,6 +38,25 @@ describe("latestModelForFamily", () => {
 	});
 });
 
+describe("latestModelForFamily guard", () => {
+	it("falls back to the constant when the resolver answers with a malformed id", () => {
+		for (const bad of [
+			"claude-opus-latest",
+			"claude-opus-",
+			"claude-opus-5-5 ",
+			"claude-opus-preview-xyz",
+		]) {
+			registerLatestModelResolver(() => bad);
+			expect(latestModelForFamily("opus")).toBe(LATEST_MODEL_BY_FAMILY.opus);
+		}
+	});
+
+	it("accepts dated and multi-part concrete ids", () => {
+		registerLatestModelResolver(() => "claude-opus-5-5-20260921");
+		expect(latestModelForFamily("opus")).toBe("claude-opus-5-5-20260921");
+	});
+});
+
 describe("readers follow the resolver", () => {
 	it("resolveFamilyAliasModel resolves a bare alias to the resolver's model", () => {
 		registerLatestModelResolver(() => "claude-opus-9-9");

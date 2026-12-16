@@ -1336,7 +1336,7 @@ export interface CatalogModelSummary {
 	toolCall?: boolean;
 	/** models.dev `family` (e.g. "claude-opus"), when published. */
 	family?: string;
-	/** models.dev `status` ("alpha", "beta" or "deprecated"), when set. */
+	/** models.dev `status` ("alpha", "beta", "deprecated", ...), when set. */
 	status?: string;
 	cost?: ModelCost;
 }
