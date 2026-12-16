@@ -1,2 +1,10 @@
 [test]
 preload = ["./scripts/test-preload.ts"]
+
+[install]
+# 2026-12-15: the main lockfile is configVersion 0, which hoists workspace packages into
+# the root node_modules. A lock-file refresh by Bun 1.4.2 rewrites it as configVersion 1,
+# whose default is the isolated linker; packages/types imports @hov-router/core/models
+# without declaring it, so every build failed with "Could not resolve". Pin the layout
+# the code was written against instead of depending on the lockfile's configVersion.
+linker = "hoisted"

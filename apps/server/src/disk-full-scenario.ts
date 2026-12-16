@@ -583,7 +583,7 @@ async function drain(
 
 interface ExitInfo {
 	exitCode: number | null;
-	signal: string | null;
+	signal: NodeJS.Signals | number | null;
 }
 
 class RouterProcess {
