@@ -1411,27 +1411,134 @@ describe("translateRequestToAnthropic", () => {
 		]);
 	});
 
-	test("system and developer messages after conversation content are rejected instead of hoisted", () => {
-		for (const conversationRole of ["user", "assistant"] as const) {
-			for (const instructionRole of ["system", "developer"] as const) {
-				const req: ResponsesRequest = {
-					model: "claude-3-5-sonnet-20241022",
-					input: [
+	describe("late system/developer messages are carried forward as wrapped user text", () => {
+		const wrapped = (role: string, text: string) => ({
+			type: "text",
+			text: `<${role}-instructions>\n${text}\n</${role}-instructions>`,
+		});
+		const run = (input: unknown[]) =>
+			translateRequestToAnthropic({
+				model: "claude-3-5-sonnet-20241022",
+				input,
+				tools: [
+					{
+						type: "function",
+						name: "shell",
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			} as unknown as ResponsesRequest & { input: ResponseItem[] });
+
+		test("after a user message, merged into that user turn in order", () => {
+			for (const role of ["system", "developer"] as const) {
+				const result = run([
+					{ type: "message", role: "user", content: "first" },
+					{ type: "message", role, content: "late policy" },
+					{ type: "message", role: "user", content: "second" },
+				]);
+				expect(result.system).toBeUndefined();
+				expect(result.messages).toEqual([
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "first" },
+							wrapped(role, "late policy"),
+							{ type: "text", text: "second" },
+						],
+					},
+				]);
+			}
+		});
+
+		test("after an assistant text reply, becomes its own user turn", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "hi" },
+				{ type: "message", role: "assistant", content: "hello" },
+				{ type: "message", role: "developer", content: "late policy" },
+			]);
+			expect(result.messages).toEqual([
+				{ role: "user", content: [{ type: "text", text: "hi" }] },
+				{ role: "assistant", content: [{ type: "text", text: "hello" }] },
+				{ role: "user", content: [wrapped("developer", "late policy")] },
+			]);
+		});
+
+		test("between a function_call and its output, the tool_result stays first", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "go" },
+				{
+					type: "function_call",
+					call_id: "call_1",
+					name: "shell",
+					arguments: "{}",
+				},
+				{ type: "message", role: "developer", content: "late policy" },
+				{ type: "function_call_output", call_id: "call_1", output: "done" },
+			]);
+			expect(result.messages).toHaveLength(3);
+			expect(result.messages[1]?.role).toBe("assistant");
+			expect(result.messages[2]).toEqual({
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "call_1", content: "done" },
+					wrapped("developer", "late policy"),
+				],
+			});
+		});
+
+		test("between parallel calls, every result precedes the instruction", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "go" },
+				{ type: "function_call", call_id: "a", name: "shell", arguments: "{}" },
+				{ type: "message", role: "developer", content: "late policy" },
+				{ type: "function_call", call_id: "b", name: "shell", arguments: "{}" },
+				{ type: "function_call_output", call_id: "a", output: "ra" },
+				{ type: "function_call_output", call_id: "b", output: "rb" },
+			]);
+			expect(result.messages).toHaveLength(3);
+			const last = result.messages[2];
+			expect(last?.role).toBe("user");
+			expect(last?.content.map((block) => block.type)).toEqual([
+				"tool_result",
+				"tool_result",
+				"text",
+			]);
+		});
+
+		test("between a local_shell_call and its output, the pair stays intact", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "go" },
+				{
+					type: "local_shell_call",
+					call_id: "sh_1",
+					action: { type: "exec", command: ["ls"] },
+				},
+				{ type: "message", role: "system", content: "late policy" },
+				{ type: "local_shell_call_output", call_id: "sh_1", output: "ok" },
+			]);
+			expect(result.messages[2]).toEqual({
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "sh_1", content: "ok" },
+					wrapped("system", "late policy"),
+				],
+			});
+		});
+
+		test("late instruction with non-text content still fails closed", () => {
+			for (const role of ["system", "developer"] as const) {
+				expect(() =>
+					run([
+						{ type: "message", role: "user", content: "conversation" },
 						{
 							type: "message",
-							role: conversationRole,
-							content: "conversation content",
+							role,
+							content: [{ type: "input_file", file_id: "file_policy" }],
 						},
-						{ type: "message", role: instructionRole, content: "late policy" },
-						{ type: "message", role: "user", content: "next user" },
-					],
-				};
-
-				expect(() => translateRequestToAnthropic(req)).toThrow(
-					`${instructionRole} message must appear before conversation content`,
-				);
+					]),
+				).toThrow(`${role} message content must be text-only`);
 			}
-		}
+		});
 	});
 
 	test("developer message with string content → merged into system, no messages entry", () => {
@@ -1498,27 +1605,6 @@ describe("translateRequestToAnthropic", () => {
 					`${role} message content must be text-only`,
 				);
 			}
-		}
-	});
-
-	test("late system and developer instructions are rejected before invalid content can be filtered", () => {
-		for (const role of ["system", "developer"] as const) {
-			const req: ResponsesRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				input: [
-					{ type: "message", role: "user", content: "conversation" },
-					{
-						type: "message",
-						role,
-						// biome-ignore lint/suspicious/noExplicitAny: exercising an unsupported Responses input part
-						content: [{ type: "input_file", file_id: "file_policy" }] as any,
-					},
-				],
-			};
-
-			expect(() => translateRequestToAnthropic(req)).toThrow(
-				`${role} message must appear before conversation content`,
-			);
 		}
 	});
 

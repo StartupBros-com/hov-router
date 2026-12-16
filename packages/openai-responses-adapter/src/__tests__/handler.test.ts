@@ -1647,7 +1647,7 @@ describe("Responses request body admission", () => {
 			});
 		});
 
-		test("rejects late unsupported system and developer instructions before proxying", async () => {
+		test("rejects late non-text system and developer instructions before proxying", async () => {
 			for (const role of ["system", "developer"]) {
 				const [proxy, calls] = countingProxy();
 				const req = request({
@@ -1675,14 +1675,20 @@ describe("Responses request body admission", () => {
 					type: "error",
 					error: {
 						type: "invalid_request_error",
-						message: `${role} message must appear before conversation content`,
+						message: `${role} message content must be text-only`,
 					},
 				});
 			}
 		});
 
-		test("rejects a system message after conversation content before proxying", async () => {
-			const [proxy, calls] = countingProxy();
+		test("forwards a system message after conversation content as wrapped user text", async () => {
+			let forwarded: { messages?: unknown; system?: unknown } | undefined;
+			const proxy: HandleProxyFn = async (proxyRequest) => {
+				forwarded = (await proxyRequest.json()) as typeof forwarded;
+				return new Response(ANTHROPIC_MESSAGE_BODY, {
+					headers: { "content-type": "application/json" },
+				});
+			};
 			const req = request({
 				model: "claude-haiku-4-5",
 				input: [
@@ -1699,15 +1705,11 @@ describe("Responses request body admission", () => {
 				{},
 			);
 
-			expect(response.status).toBe(400);
-			expect(calls()).toBe(0);
-			expect(await response.json()).toEqual({
-				type: "error",
-				error: {
-					type: "invalid_request_error",
-					message: "system message must appear before conversation content",
-				},
-			});
+			expect(response.status).toBe(200);
+			expect(forwarded?.system).toBeUndefined();
+			expect(JSON.stringify(forwarded?.messages)).toContain(
+				"<system-instructions>\\nlate policy\\n</system-instructions>",
+			);
 		});
 
 		test("drops a hostile non-string message role without throwing", async () => {
