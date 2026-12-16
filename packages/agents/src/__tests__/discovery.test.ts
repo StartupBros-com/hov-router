@@ -7,6 +7,7 @@ import {
 	LATEST_HAIKU_MODEL,
 	LATEST_OPUS_MODEL,
 	LATEST_SONNET_MODEL,
+	registerLatestModelResolver,
 } from "@hov-router/core";
 import { AgentRegistry } from "../discovery";
 import { WorkspacePersistence } from "../workspace-persistence";
@@ -59,6 +60,23 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 		if (!agent) throw new Error(`Agent ${id} not found among loaded agents`);
 		return agent;
 	}
+
+	describe("model shorthand aliases follow the latest-model resolver", () => {
+		afterEach(() => registerLatestModelResolver(null));
+
+		for (const shorthand of ["sonnet", "opus", "fable", "haiku"] as const) {
+			it(`model: ${shorthand} resolves to the resolver's model`, async () => {
+				registerLatestModelResolver((family) => `claude-${family}-9-9`);
+				writeAgent(
+					`agent-resolved-${shorthand}.md`,
+					`name: Agent ${shorthand}\ndescription: test agent\nmodel: ${shorthand}`,
+					"You are a test agent.",
+				);
+				const agent = await findAgentById(`agent-resolved-${shorthand}`);
+				expect(agent.model).toBe(`claude-${shorthand}-9-9`);
+			});
+		}
+	});
 
 	describe("model shorthand aliases resolve to LATEST_* constants", () => {
 		const cases: Array<{ shorthand: string; expected: string }> = [

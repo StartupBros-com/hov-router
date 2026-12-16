@@ -1989,7 +1989,7 @@ HoV Router can be configured using the following environment variables:
 - `RETRY_BACKOFF` - Exponential backoff multiplier for retries (default: 2)
 - `HOV_ROUTER_MODELS_REFRESH_HOURS` - Hours between scheduled model catalog refreshes, 0 disables scheduled refresh (default: 168 / 7 days). See [Model Catalog](configuration.md#model-catalog).
 - `HOV_ROUTER_MODELS_OFFLINE` - Disable scheduled/manual model catalog refresh and passive `/v1/models` capture (default: unset)
-- `HOV_ROUTER_MODELS_CACHE_DIR` - Directory for the persisted model catalog cache file (default: platform config dir)
+- `HOV_ROUTER_MODELS_CACHE_DIR` - Directory for the persisted model catalog cache (`anthropic-models.json`) and the models.dev pricing cache (`models.dev.json`) (default: the router config directory)
 - `HOV_ROUTER_MODELS_OAUTH_REFRESH` - Allow OAuth accounts as a fallback source for scheduled model catalog refreshes (default: unset / console-only). Manual refreshes allow the fallback regardless of this setting.
 
 ### Configuration File

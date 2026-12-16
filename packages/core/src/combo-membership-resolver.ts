@@ -10,13 +10,13 @@ import type {
 	EffectiveComboMember,
 	LogicalModelCapability,
 } from "@hov-router/types";
+import { latestModelForFamily } from "./latest-model";
 import {
 	getModelFamily,
 	isFamilyAliasModel,
 	resolveFamilyAliasModel,
 	resolveStoredPolicyAliasModel,
 } from "./model-mappings";
-import { LATEST_MODEL_BY_FAMILY } from "./models";
 
 export interface ComboResolverDependencies {
 	deriveRouteClass(account: Account): ComboRouteClass | null;
@@ -177,7 +177,7 @@ function resolveManagedModel(
 ): string | null {
 	const raw =
 		snapshot.assignment.managed_model ??
-		LATEST_MODEL_BY_FAMILY[snapshot.assignment.family];
+		latestModelForFamily(snapshot.assignment.family);
 	const model = resolveFamilyAliasModel(
 		raw,
 		snapshot.assignment.family,

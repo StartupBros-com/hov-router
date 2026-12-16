@@ -3,6 +3,7 @@ import {
 	getStrictClaudeModelFamily,
 	isFamilyAliasModel,
 	LATEST_MODEL_BY_FAMILY,
+	latestModelForFamily,
 } from "@hov-router/core";
 import {
 	type Combo,
@@ -723,7 +724,7 @@ export class ComboRepository extends BaseRepository<Combo> {
 				family: assignment.family,
 				current_value: assignment.managed_model,
 				alias: assignment.family,
-				latest_target: LATEST_MODEL_BY_FAMILY[assignment.family],
+				latest_target: latestModelForFamily(assignment.family),
 			};
 			if (assignment.managed_model === value.latest_target) {
 				candidates.push(value);
@@ -747,7 +748,7 @@ export class ComboRepository extends BaseRepository<Combo> {
 					family,
 					current_value: slot.model,
 					alias: family,
-					latest_target: LATEST_MODEL_BY_FAMILY[family],
+					latest_target: latestModelForFamily(family),
 				};
 				if (slot.model === value.latest_target) {
 					includeCandidate(value, false);
@@ -810,7 +811,7 @@ export class ComboRepository extends BaseRepository<Combo> {
 			) {
 				throw new Error("invalid policy selection family");
 			}
-			const latest = LATEST_MODEL_BY_FAMILY[selection.family];
+			const latest = latestModelForFamily(selection.family);
 			const isLatestConcrete = selection.expected_old_value === latest;
 			const isAlias = selection.expected_old_value === selection.family;
 			const isIncludedStalePin =

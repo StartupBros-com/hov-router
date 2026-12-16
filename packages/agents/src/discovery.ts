@@ -2,13 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import {
-	isValidClaudeModel,
-	LATEST_FABLE_MODEL,
-	LATEST_HAIKU_MODEL,
-	LATEST_OPUS_MODEL,
-	LATEST_SONNET_MODEL,
-} from "@hov-router/core";
+import { isValidClaudeModel, latestModelForFamily } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import { validatePathOrThrow } from "@hov-router/security";
 import type {
@@ -198,13 +192,13 @@ export class AgentRegistry {
 				if (modelLower === "inherit") {
 					model = null;
 				} else if (modelLower === "fable") {
-					model = LATEST_FABLE_MODEL;
+					model = latestModelForFamily("fable") as AllowedModel;
 				} else if (modelLower === "opus") {
-					model = LATEST_OPUS_MODEL;
+					model = latestModelForFamily("opus") as AllowedModel;
 				} else if (modelLower === "sonnet") {
-					model = LATEST_SONNET_MODEL;
+					model = latestModelForFamily("sonnet") as AllowedModel;
 				} else if (modelLower === "haiku") {
-					model = LATEST_HAIKU_MODEL;
+					model = latestModelForFamily("haiku") as AllowedModel;
 				} else if (this.isValidModel(data.model)) {
 					model = data.model as AllowedModel;
 				} else {

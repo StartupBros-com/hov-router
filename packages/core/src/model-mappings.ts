@@ -1,10 +1,8 @@
 import { Logger } from "@hov-router/logger";
 import type { Account, ComboFamily } from "@hov-router/types";
 import { isForceAccountModelEnabled } from "./force-account-model";
-import {
-	LATEST_MODEL_BY_FAMILY,
-	LATEST_ROUTE_ONLY_MODEL_BY_FAMILY,
-} from "./models";
+import { latestModelForFamily } from "./latest-model";
+import { LATEST_ROUTE_ONLY_MODEL_BY_FAMILY } from "./models";
 import {
 	safeJsonParse,
 	validateEndpointUrl,
@@ -109,7 +107,7 @@ export function resolveFamilyAliasModel(
 		) {
 			return requestedModel;
 		}
-		return LATEST_MODEL_BY_FAMILY[family];
+		return latestModelForFamily(family);
 	}
 	return trimmed;
 }

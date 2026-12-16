@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getRouterCacheDir } from "./cache-dir";
 import { CLAUDE_MODEL_IDS } from "./models";
 import {
 	estimateCostUSD,
@@ -22,12 +23,12 @@ import {
 
 /**
  * The pricing catalogue's on-disk cache is a fixed, shared path
- * (`{tmpdir()}/hov-router/models.dev.json`) rather than a per-test
+ * (`{getRouterCacheDir()}/models.dev.json`) rather than a per-test
  * scratch file, because it is also the real runtime cache for this machine.
  * Tests that need to control what the synchronous disk-cache fallback sees
  * must save/restore whatever was already there instead of clobbering it.
  */
-const DISK_CACHE_PATH = join(tmpdir(), "hov-router", "models.dev.json");
+const DISK_CACHE_PATH = join(getRouterCacheDir(), "models.dev.json");
 
 async function withDiskCache<T>(
 	content: unknown | null,
@@ -44,7 +45,7 @@ async function withDiskCache<T>(
 		if (content === null) {
 			await rm(DISK_CACHE_PATH, { force: true });
 		} else {
-			await mkdir(join(tmpdir(), "hov-router"), { recursive: true });
+			await mkdir(getRouterCacheDir(), { recursive: true });
 			await writeFile(DISK_CACHE_PATH, JSON.stringify(content));
 		}
 		return await fn();
@@ -1043,6 +1044,71 @@ describe("catalog metadata retention and synchronous accessors", () => {
 		expect(legacy?.contextWindow).toBeUndefined();
 		expect(legacy?.releaseDate).toBeUndefined();
 		expect(legacy?.toolCall).toBeUndefined();
+	});
+
+	it("getCatalogModelSummaries retains family and status", async () => {
+		global.fetch = mockModelsDevFetch({
+			anthropic: {
+				models: {
+					"claude-opus-5-5": {
+						id: "claude-opus-5-5",
+						name: "Claude Opus 5.5",
+						cost: { input: 1, output: 1 },
+						family: "claude-opus",
+						release_date: "2026-09-21",
+					},
+					"claude-opus-5-6": {
+						id: "claude-opus-5-6",
+						name: "Claude Opus 5.6",
+						cost: { input: 1, output: 1 },
+						family: "claude-opus",
+						status: "beta",
+					},
+				},
+			},
+		}) as typeof global.fetch;
+
+		await estimateCostUSD("claude-opus-5-5", { inputTokens: 1 });
+		const summaries = getCatalogModelSummaries("anthropic");
+
+		expect(summaries.find((e) => e.id === "claude-opus-5-5")).toMatchObject({
+			family: "claude-opus",
+			releaseDate: "2026-09-21",
+			status: undefined,
+		});
+		expect(summaries.find((e) => e.id === "claude-opus-5-6")).toMatchObject({
+			family: "claude-opus",
+			status: "beta",
+		});
+	});
+
+	it("reads the models.dev disk cache from the router config directory when no override is set", async () => {
+		const savedOverride = process.env.HOV_ROUTER_MODELS_CACHE_DIR;
+		const savedXdg = process.env.XDG_CONFIG_HOME;
+		const configHome = await mkdtemp(join(tmpdir(), "hov-router-pricing-"));
+		delete process.env.HOV_ROUTER_MODELS_CACHE_DIR;
+		process.env.XDG_CONFIG_HOME = configHome;
+		try {
+			await mkdir(join(configHome, "hov-router"), { recursive: true });
+			await writeFile(
+				join(configHome, "hov-router", "models.dev.json"),
+				JSON.stringify({
+					xai: { models: { "grok-cfg": { id: "grok-cfg", name: "Grok Cfg" } } },
+				}),
+			);
+			resetNanoGPTPricingCacheForTest();
+			const snapshot = getPricingCatalogSnapshotSync();
+			expect(snapshot.source).toBe("disk");
+			expect(snapshot.data.xai?.models?.["grok-cfg"]).toBeTruthy();
+		} finally {
+			if (savedOverride === undefined)
+				delete process.env.HOV_ROUTER_MODELS_CACHE_DIR;
+			else process.env.HOV_ROUTER_MODELS_CACHE_DIR = savedOverride;
+			if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = savedXdg;
+			await rm(configHome, { recursive: true, force: true });
+			resetNanoGPTPricingCacheForTest();
+		}
 	});
 
 	it("getCatalogModelSummaries returns [] for an unknown or absent provider section", async () => {

@@ -8,8 +8,8 @@ import {
 	isModelPriced,
 	isValidModelId,
 	isWellFormedConcreteClaudeModelId,
-	LATEST_MODEL_BY_FAMILY,
 	LIST_PRICE_ERAS,
+	latestModelForFamily,
 	selectListPriceEra,
 	VALUE_PRICING_VERSION,
 } from "@hov-router/core";
@@ -106,7 +106,7 @@ export class IncidentEventBridge {
 			if (
 				family &&
 				getModelFamily(override.to) === family &&
-				LATEST_MODEL_BY_FAMILY[family] === override.from
+				latestModelForFamily(family) === override.from
 			) {
 				await this.engine.observe(
 					{

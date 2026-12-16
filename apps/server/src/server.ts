@@ -131,6 +131,7 @@ import {
 	refreshModelCatalog,
 	refreshTokenAfterRejectedRedemption,
 	registerAccountRemovalTrackingClearer,
+	registerAnthropicLatestModelResolver,
 	registerCodexResetRedeemer,
 	registerCodexUsageRefresher,
 	registerPollingRestarter,
@@ -1655,6 +1656,12 @@ export default async function startServer(options?: {
 			secret: localControlSecret,
 		}),
 	);
+
+	// Bare family aliases ("opus") follow the newest active model in the live
+	// catalog, else models.dev, else the compiled constants. Registered before
+	// anything parses a route profile or otherwise resolves an alias; the
+	// resolver reads its sources lazily, so it works before they finish loading.
+	registerAnthropicLatestModelResolver();
 
 	DatabaseFactory.initialize(undefined, runtime);
 	// A start on a full disk can fail to open the database. The factory then
