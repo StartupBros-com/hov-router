@@ -127,7 +127,10 @@ import {
 	attributionSourceIdentifiesAgent,
 	isClaudeCodeSubagent,
 } from "../claude-code-request";
-import { ensureCodexModelDefaults } from "../codex-model-catalog";
+import {
+	ensureCodexModelDefaults,
+	getCodexCatalogLineTarget,
+} from "../codex-model-catalog";
 import { readForcedAccountHeader } from "../force-account-header";
 
 export type {
@@ -3126,8 +3129,28 @@ export async function proxyWithAccount(
 				? (requestMeta.routeCatalogRoleTargetByAccountId?.get(account.id) ??
 					null)
 				: null;
-		const concreteCodexModels = catalogRoleAttemptTarget
-			? [catalogRoleAttemptTarget]
+		// A sonnet request on a line profile whose own line serves another family
+		// (a subagent or compaction on the Astra pool) follows the Sol line rather
+		// than the catalog's sonnet slot, which a priority reorder can hand to an
+		// older frontier model: on 2026-12-15 OpenAI put gpt-6.2-astra ahead of
+		// gpt-6.2-sol. Only when this rung itself is not model-bound, so the
+		// attempt never contradicts a line constraint. An account whose own
+		// catalog lists no Sol keeps the slot.
+		const crossFamilyLineTarget =
+			catalogRoleAttemptTarget === null &&
+			account.provider === "codex" &&
+			requestMeta.routeProfileId != null &&
+			requestMeta.routeProfilePhysicalModelPolicy === "line" &&
+			requestMeta.routePhysicalModelPolicy !== "line" &&
+			requestMeta.routePhysicalModelPolicy !== "catalog-role" &&
+			routeCandidateMetadata?.routeConstraintMode !== "ordinary" &&
+			requestedRoleFamily === "sonnet" &&
+			getModelFamily(requestMeta.routeProfileLogicalModel ?? "") !== "sonnet"
+				? getCodexCatalogLineTarget(account.id, "gpt-sol")
+				: null;
+		const attemptBoundModel = catalogRoleAttemptTarget ?? crossFamilyLineTarget;
+		const concreteCodexModels = attemptBoundModel
+			? [attemptBoundModel]
 			: account.provider === "codex" && requestedModelBeforeAdmission
 				? getConcreteCodexModelList(account, requestedModelBeforeAdmission)
 				: [];
@@ -3241,8 +3264,8 @@ export async function proxyWithAccount(
 		}
 		const admittedRequestModel =
 			admission.model ?? requestedModelBeforeAdmission ?? null;
-		const preEnsureConcreteAttemptModel = catalogRoleAttemptTarget
-			? catalogRoleAttemptTarget
+		const preEnsureConcreteAttemptModel = attemptBoundModel
+			? attemptBoundModel
 			: account.provider === "codex" && admittedRequestModel
 				? resolveCodexRequestModel(admittedRequestModel, account)
 				: admittedRequestModel
