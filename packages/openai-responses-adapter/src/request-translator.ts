@@ -355,6 +355,16 @@ function mergeConsecutiveSameRole(
 			merged.push({ role: msg.role, content: [...msg.content] });
 		}
 	}
+	// Anthropic requires a user turn that answers tool_use blocks to open with
+	// the matching tool_result blocks, so keep results ahead of any other text
+	// merged into the same turn (for example a late instruction).
+	for (const msg of merged) {
+		if (msg.role !== "user") continue;
+		msg.content = [
+			...msg.content.filter((block) => block.type === "tool_result"),
+			...msg.content.filter((block) => block.type !== "tool_result"),
+		];
+	}
 	return merged;
 }
 
@@ -396,6 +406,28 @@ export function translateRequestToAnthropic(
 		if (warnCount <= MAX_REQUEST_WARNS) logger.warn(msg);
 	};
 
+	// Late system/developer text waiting for a safe place in the history. A user
+	// message directly after an assistant tool_use must open with its
+	// tool_results, so while results are still owed the instruction waits and is
+	// appended after the next user-role message instead of splitting the pair.
+	const pendingLateInstructions: AnthropicContent[] = [];
+	const flushLateInstructions = () => {
+		if (pendingLateInstructions.length === 0) return;
+		const last = messages[messages.length - 1];
+		if (
+			last?.role === "assistant" &&
+			last.content.some((block) => block.type === "tool_use")
+		) {
+			return;
+		}
+		messages.push({ role: "user", content: [...pendingLateInstructions] });
+		pendingLateInstructions.length = 0;
+	};
+	const pushUserMessage = (message: AnthropicMessage) => {
+		messages.push(message);
+		flushLateInstructions();
+	};
+
 	for (const rawItem of req.input as unknown[]) {
 		if (
 			rawItem === null ||
@@ -431,13 +463,11 @@ export function translateRequestToAnthropic(
 			// shape fails closed for instructions, but ordinary messages keep the
 			// existing drop-with-warn behavior.
 			const isInstruction = role === "system" || role === "developer";
-			// Check position before content filtering so an unsupported late
-			// instruction cannot silently disappear from the conversation.
-			if (isInstruction && messages.length > 0) {
-				throw new InvalidInstructionError(
-					`${role} message must appear before conversation content`,
-				);
-			}
+			// A system/developer message after conversation content cannot go to
+			// the top-level system prompt without reordering it, so it is carried
+			// forward as wrapped user text at its position (below). Content
+			// validation still fails closed for it, so it never silently vanishes.
+			const isLateInstruction = isInstruction && messages.length > 0;
 
 			let parts: unknown[];
 			if (typeof item.content === "string") {
@@ -457,7 +487,16 @@ export function translateRequestToAnthropic(
 			}
 
 			if (isInstruction) {
-				instructionBlocks.push(...translateInstructionContent(role, parts));
+				const texts = translateInstructionContent(role, parts);
+				if (isLateInstruction) {
+					pendingLateInstructions.push({
+						type: "text",
+						text: `<${role}-instructions>\n${texts.join("\n\n")}\n</${role}-instructions>`,
+					});
+					flushLateInstructions();
+				} else {
+					instructionBlocks.push(...texts);
+				}
 				continue;
 			}
 
@@ -508,7 +547,8 @@ export function translateRequestToAnthropic(
 				continue;
 			}
 
-			messages.push({ role, content });
+			if (role === "user") pushUserMessage({ role, content });
+			else messages.push({ role, content });
 			continue;
 		}
 
@@ -577,7 +617,7 @@ export function translateRequestToAnthropic(
 				continue;
 			}
 			consumedResultIds.add(toolUseId);
-			messages.push({
+			pushUserMessage({
 				role: "user",
 				content: [
 					{
@@ -648,7 +688,7 @@ export function translateRequestToAnthropic(
 				continue;
 			}
 			consumedResultIds.add(toolUseId);
-			messages.push({
+			pushUserMessage({
 				role: "user",
 				content: [
 					{
@@ -725,13 +765,13 @@ export function translateRequestToAnthropic(
 			}
 			if (textParts.length > 0) {
 				const text = `[agent message from ${item.author} to ${item.recipient}]: ${textParts.join("\n\n")}`;
-				messages.push({ role: "user", content: [{ type: "text", text }] });
+				pushUserMessage({ role: "user", content: [{ type: "text", text }] });
 				continue;
 			}
 			if (encryptedCount > 0) {
 				// A real encrypted part was present but undecodable — surface that
 				// something was received rather than dropping it silently.
-				messages.push({
+				pushUserMessage({
 					role: "user",
 					content: [{ type: "text", text: "(sub-agent message received)" }],
 				});
@@ -780,6 +820,10 @@ export function translateRequestToAnthropic(
 		);
 	}
 
+	if (pendingLateInstructions.length > 0) {
+		// No user turn followed the owed tool results; emit what is left.
+		messages.push({ role: "user", content: [...pendingLateInstructions] });
+	}
 	const mergedMessages = mergeConsecutiveSameRole(messages);
 
 	const translatedTools =
