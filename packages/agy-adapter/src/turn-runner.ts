@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
 	agyNotice,
@@ -13,6 +14,7 @@ import {
 	SUSPENDED_MESSAGE,
 } from "./agy-errors";
 import type { HttpError } from "./errors";
+import { guardProblem, protectedPaths } from "./guard-check";
 import {
 	filterUndelivered,
 	planTurnHistory,
@@ -186,14 +188,28 @@ export class TurnRunner {
 				req.toolCall.title ?? req.toolCall.toolCallId,
 			);
 		const seen = task.tools.get(req.toolCall.toolCallId);
+		// --trust-hooks rests on agy's hooks having judged the call. They fail open, so once they are no longer in
+		// place the request is judged by the policy instead.
+		let trustHooks = cfg.trustHooks;
+		if (trustHooks) {
+			const problem = guardProblem(cfg.hooksFile);
+			if (problem) {
+				trustHooks = false;
+				this.log("trust-hooks-suspended", { why: problem.slice(0, 300) });
+			}
+		}
 		const { decision, why } = decide(
 			req.toolCall,
 			seen,
 			this.workspace,
 			cfg.policy,
 			cfg.denyTools,
-			cfg.trustHooks,
+			trustHooks,
 			[this.supervisor.privateTmpDir()],
+			{
+				home: process.env.HOME ?? homedir(),
+				protect: protectedPaths(cfg.hooksFile, cfg.stateDir),
+			},
 		);
 		this.log("permission", {
 			toolCallId: req.toolCall.toolCallId,

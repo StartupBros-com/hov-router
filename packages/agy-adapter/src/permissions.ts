@@ -1,7 +1,8 @@
 import type * as acp from "@agentclientprotocol/sdk";
 import type { Decision } from "./config";
+import type { ProtectedPaths } from "./guard-check";
 import { asWritten, fencedCode, inlineCode } from "./tool-lines";
-import { canonicalPath, isInside } from "./workspace";
+import { canonicalPath, isInside, pathReadings } from "./workspace";
 
 export interface ToolSeen {
 	kinds: Set<string>;
@@ -72,10 +73,50 @@ export function rememberTool(tools: Map<string, ToolSeen>, u: Frame) {
 export const wantsBypass = (tc: Frame, seen: ToolSeen | undefined): boolean =>
 	tc.rawInput?.BypassSandbox === true || seen?.rawInput?.BypassSandbox === true;
 
+/** What a permission decision knows about the host beyond the workspace. */
+export interface GuardSurface {
+	/** The home folder agy runs with, for paths spelled with `~`. */
+	home?: string;
+	/** The guard's own files; see protectedPaths() in guard-check.ts. */
+	protect?: ProtectedPaths;
+}
+
+// Kinds whose paths change nothing on disk. A command (execute) names its working folder, and its text is judged by
+// the dcg and agy-guard hooks, so its paths are not matched against the guard's files.
+const PASSIVE_KINDS = new Set([
+	"read",
+	"search",
+	"think",
+	"fetch",
+	"execute",
+	"question",
+	"switch_mode",
+]);
+
+function touchesProtected(
+	readings: string[],
+	protect: ProtectedPaths,
+	removes: boolean,
+): boolean {
+	const targets = [...protect.files, ...protect.dirs];
+	return readings.some((r) => {
+		if (protect.except.some((x) => isInside(r, x))) return false;
+		if (protect.files.includes(r)) return true;
+		if (protect.dirs.some((d) => isInside(r, d))) return true;
+		// Removing or moving a folder takes what is under it along.
+		return removes && targets.some((t) => isInside(t, r));
+	});
+}
+
 /**
  * Decides on everything agy said about this tool id, not on the request alone: real requests can carry only the
  * id, kind and title (agy #2079). With no earlier tool_call for the id, or kinds that disagree, it asks.
  * A BypassSandbox retry always asks (and the card says so) whatever the policy.
+ *
+ * Two checks hold in every mode. A tool that changes files is refused when a path it names is one of the guard's
+ * own files. And a path counts as inside the workspace only when every place a tool could put it is inside
+ * (pathReadings): a path through a symlink and then '..' is written by the operating system somewhere other than
+ * where it reads at a glance.
  */
 export function decide(
 	tc: acp.ToolCallUpdate,
@@ -85,6 +126,7 @@ export function decide(
 	denyTools: string[],
 	trustHooks = false,
 	allowedReadDirs: string[] = [],
+	guard: GuardSurface = {},
 ): { decision: Decision; why: string } {
 	const denied = denyToolIn(
 		[...(seen?.names ?? []), ...frameToolNames(tc)],
@@ -94,6 +136,22 @@ export function decide(
 		return { decision: "deny", why: `tool ${denied} is refused on this route` };
 	const kinds = new Set(seen?.kinds ?? []);
 	if (tc.kind) kinds.add(tc.kind);
+	const paths = [...new Set([...(seen?.paths ?? []), ...toolPaths(tc)])];
+	const { protect } = guard;
+	const passive =
+		kinds.size > 0 && [...kinds].every((k) => PASSIVE_KINDS.has(k));
+	if (protect && paths.length > 0 && !passive) {
+		const removes = kinds.has("delete") || kinds.has("move");
+		const hit = paths.filter((p) => {
+			const readings = pathReadings(p, workspace, guard.home);
+			return readings === null || touchesProtected(readings, protect, removes);
+		});
+		if (hit.length)
+			return {
+				decision: "deny",
+				why: `the guard's own files are not changed on this route: ${hit.join(", ")}`,
+			};
+	}
 	if (trustHooks) {
 		if (kinds.has("question"))
 			return { decision: "ask", why: "question requires user input" };
@@ -122,7 +180,6 @@ export function decide(
 	if (d === "allow") return { decision: "allow", why: `policy ${kind}=allow` };
 	if (d !== "allow-in-workspace")
 		return { decision: d, why: `policy ${kind}=${d}` };
-	const paths = [...new Set([...seen.paths, ...toolPaths(tc)])];
 	if (paths.length === 0)
 		return {
 			decision: "ask",
@@ -138,8 +195,11 @@ export function decide(
 				]
 			: [workspace];
 	const outside = paths.filter((p) => {
-		const c = canonicalPath(p, workspace);
-		return c === null || !readRoots.some((root) => isInside(c, root));
+		const readings = pathReadings(p, workspace, guard.home);
+		return (
+			readings === null ||
+			!readings.every((c) => readRoots.some((root) => isInside(c, root)))
+		);
 	});
 	if (outside.length)
 		return {

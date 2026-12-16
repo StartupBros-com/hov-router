@@ -418,6 +418,9 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 	// synthetic: session/prompt rejected before any text
 	if (text.includes("PROMPTFAIL"))
 		throw new Error("prompt rejected by fixture");
+	// PAUSE<ms>: wait before the tool call, so a test can change the host between dispatch and the permission request.
+	const pause = /\bPAUSE(\d+)\b/.exec(text);
+	if (pause && (await waitCancellable(s, Number(pause[1])))) return "cancelled";
 	const create = /CREATE (\S+)/.exec(text);
 	if (create)
 		return createFile(s, create[1], {

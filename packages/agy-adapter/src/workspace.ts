@@ -2,13 +2,16 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
+	lstatSync,
 	openSync,
 	readdirSync,
+	readlinkSync,
 	readSync,
 	realpathSync,
 	statSync,
 } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { refusal } from "./agy-errors";
 
 /**
@@ -35,6 +38,83 @@ export function canonicalPath(p: string, base: string): string | null {
 
 export function isInside(path: string, folder: string): boolean {
 	return path === folder || path.startsWith(folder + sep);
+}
+
+/** Linux follows at most 40 symlinks in one lookup; past that the path is refused, as the kernel refuses it. */
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Where the operating system puts a path: it follows each symlink before it applies a later '..', so
+ * `link/../x` lands beside the link's target, not beside the link. {@link canonicalPath} drops the '..' first.
+ * A symlink whose target does not exist resolves to that target, where a write would create the file. Parts that
+ * do not exist yet stay as written. Returns null when a part cannot be examined or the links loop.
+ */
+export function walkedPath(p: string, base: string): string | null {
+	const raw = isAbsolute(p) ? p : `${resolve(base)}${sep}${p}`;
+	const parts = (s: string) => s.split(sep).filter((x) => x && x !== ".");
+	const todo = parts(raw);
+	let cur: string = sep;
+	let hops = 0;
+	while (todo.length) {
+		const part = todo.shift() as string;
+		if (part === "..") {
+			cur = dirname(cur);
+			continue;
+		}
+		const next = join(cur, part);
+		let target: string | null = null;
+		try {
+			if (lstatSync(next).isSymbolicLink()) target = readlinkSync(next);
+		} catch (e) {
+			const code = (e as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+		}
+		if (target === null) {
+			cur = next;
+			continue;
+		}
+		if (++hops > MAX_LINK_HOPS) return null;
+		if (isAbsolute(target)) cur = sep;
+		todo.unshift(...parts(target));
+	}
+	return cur;
+}
+
+/**
+ * Every place a tool could put the file a path names. The adapter sees the path a tool reports, not what the tool
+ * does with it, so it works out each reading and the caller must be satisfied by all of them:
+ * - a tool that tidies the path first lands where {@link canonicalPath} says, and one that hands it to the
+ *   operating system lands where {@link walkedPath} says; the two differ only for a symlink followed by '..';
+ * - `~` and `~/x` are also read from the home folder, in case the tool expands them;
+ * - a `file://` address is read as the path it holds.
+ * Returns null when a reading cannot be worked out.
+ */
+export function pathReadings(
+	p: string,
+	base: string,
+	home?: string,
+): string[] | null {
+	if (p.includes("\0")) return null;
+	const spellings = [p];
+	if (p.startsWith("file://")) {
+		try {
+			spellings[0] = fileURLToPath(p);
+		} catch {
+			return null;
+		}
+	} else if (p === "~" || p.startsWith("~/")) {
+		if (!home) return null;
+		spellings.push(join(home, p.slice(1)));
+	}
+	const out = new Set<string>();
+	for (const s of spellings) {
+		const tidied = canonicalPath(s, base);
+		const walked = walkedPath(s, base);
+		if (tidied === null || walked === null) return null;
+		out.add(tidied);
+		out.add(walked);
+	}
+	return [...out];
 }
 
 /**

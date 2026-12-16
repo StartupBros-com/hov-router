@@ -199,7 +199,8 @@ Usage: hov-router agy-adapter [options]
   --claude-config-dir <dir>   Claude Code config dir to find session transcripts in (repeatable; default ~/.claude)
   --host-binding <mode>       transcript (default) or off
   --transcript-wait-ms <n>    How long to wait for the transcript before the first turn (default 2000)
-  --hooks-file <file>         agy user hooks file (default ~/.gemini/config/hooks.json)
+  --hooks-file <file>         agy user hooks file (default ~/.gemini/config/hooks.json; name it when
+                              GEMINI_HOME moves where agy looks for its files)
   --agy-bin <path>            The agy binary (default: agy on PATH)
   --mode <id>                 ACP session mode (default auto; default, accept-edits, plan are also valid)
   --no-sandbox                Launch agy acp without --sandbox (rely on dcg and agy-guard hooks instead)
