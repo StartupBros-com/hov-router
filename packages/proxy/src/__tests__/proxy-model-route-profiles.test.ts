@@ -4373,6 +4373,183 @@ describe("catalog-role Codex route profiles", () => {
 			]);
 		});
 
+		describe("a child of another family on a line pool", () => {
+			// OpenAI's 2026-12-15 order: the previous Astra moved into the sonnet
+			// slot (index 1) ahead of the newest Sol.
+			const ASTRA_REORDERED = [
+				"gpt-6.3-astra",
+				"gpt-6.2-astra",
+				"gpt-6.2-sol",
+			] as const;
+			const ASTRA_PICKER = "claude-bccf-route-codex-pool-astra";
+
+			function makeAstraLineContext(accounts: Account[]) {
+				const registry = new ModelRouteSessionRegistry(
+					parseModelRouteProfiles(
+						JSON.stringify([
+							{
+								id: "codex-pool-astra",
+								displayName: "Astra pool",
+								selection: "capability",
+								logicalModel: "claude-opus-5",
+								expectedProvider: "codex",
+								physicalModelPolicy: "line",
+								line: "gpt-astra",
+							},
+						]),
+					),
+				);
+				const harness = makeContext(registry, { accounts });
+				harness.strategySelect.mockImplementation(
+					(candidates: Account[]) => candidates,
+				);
+				harness.ctx.dbOps.getAccount = mock(
+					async (id: string) =>
+						accounts.find((account) => account.id === id) ?? null,
+				);
+				return harness;
+			}
+
+			async function sendRootThenChild(
+				lineage: string,
+				catalog: readonly string[],
+				childModel: string,
+			) {
+				const account = makeRoleAccount(lineage);
+				const harness = makeAstraLineContext([account]);
+				const upstream = installCodexRoleUpstream();
+				await publish(upstream, account, harness.ctx, catalog);
+				const session = { "x-claude-code-session-id": lineage };
+
+				const root = await send(harness.ctx, ASTRA_PICKER, session);
+				expect(root.response.status, root.text).toBe(200);
+				const child = await send(harness.ctx, childModel, {
+					...session,
+					"x-claude-code-agent-id": `${lineage}-child`,
+				});
+				expect(child.response.status, child.text).toBe(200);
+				return { account, models: await upstreamModels(upstream.responses) };
+			}
+
+			it("sends a sonnet child the newest Sol, not the reordered sonnet slot", async () => {
+				const { account, models } = await sendRootThenChild(
+					"astra-line-sonnet-child",
+					ASTRA_REORDERED,
+					CHILD_MODEL,
+				);
+				expect(
+					codexModelCatalogModule.getCodexCatalogRoleTarget(
+						account.id,
+						"sonnet",
+					),
+				).toBe("gpt-6.2-astra");
+				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-sol"]);
+			});
+
+			it("falls back to the sonnet slot when the account lists no Sol", async () => {
+				const { models } = await sendRootThenChild(
+					"astra-line-sonnet-child-no-sol",
+					["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-luna"],
+					CHILD_MODEL,
+				);
+				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-astra"]);
+			});
+
+			it("leaves a haiku child on the haiku slot", async () => {
+				const { models } = await sendRootThenChild(
+					"astra-line-haiku-child",
+					["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-luna", "gpt-6.2-sol"],
+					"claude-haiku-4-5",
+				);
+				expect(models).toEqual(["gpt-6.3-astra", "gpt-6-luna"]);
+			});
+
+			it("binds Sol for a sonnet child that lands on an account whose catalog was not loaded", async () => {
+				const warm = makeRoleAccount("astra-line-warm");
+				const cold = makeRoleAccount("astra-line-cold");
+				cold.access_token = "codex-test-token-cold";
+				const harness = makeAstraLineContext([warm, cold]);
+				const upstream = installCodexRoleUpstream(ASTRA_REORDERED);
+				await publish(upstream, warm, harness.ctx, ASTRA_REORDERED);
+				expect(codexModelCatalogModule.getKnownCodexModels(cold.id)).toBe(null);
+				const session = { "x-claude-code-session-id": "astra-line-cold" };
+
+				harness.strategySelect.mockImplementation((candidates: Account[]) =>
+					candidates.filter((account) => account.id === warm.id),
+				);
+				const root = await send(harness.ctx, ASTRA_PICKER, session);
+				expect(root.response.status, root.text).toBe(200);
+				harness.strategySelect.mockImplementation((candidates: Account[]) =>
+					candidates.filter((account) => account.id === cold.id),
+				);
+				const child = await send(harness.ctx, CHILD_MODEL, {
+					...session,
+					"x-claude-code-agent-id": "astra-line-cold-child",
+				});
+				expect(child.response.status, child.text).toBe(200);
+
+				expect(await upstreamModels(upstream.responses)).toEqual([
+					"gpt-6.3-astra",
+					"gpt-6.2-sol",
+				]);
+				expect(upstream.responses[1]?.headers.get("authorization")).toContain(
+					"codex-test-token-cold",
+				);
+			});
+
+			it("keeps Sol when Codex replays a sonnet child after rejecting retained reasoning", async () => {
+				const account = makeRoleAccount("astra-line-child-replay");
+				const harness = makeAstraLineContext([account]);
+				const upstream = installCodexRoleUpstream(ASTRA_REORDERED, (attempt) =>
+					attempt === 2
+						? Response.json(
+								{
+									error: {
+										message:
+											"The encrypted content for item rs_bound could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
+									},
+								},
+								{ status: 400 },
+							)
+						: undefined,
+				);
+				await publish(upstream, account, harness.ctx, ASTRA_REORDERED);
+				const session = { "x-claude-code-session-id": "astra-line-replay" };
+
+				const root = await send(harness.ctx, ASTRA_PICKER, session);
+				expect(root.response.status, root.text).toBe(200);
+				const child = await send(
+					harness.ctx,
+					CHILD_MODEL,
+					{ ...session, "x-claude-code-agent-id": "astra-line-replay-child" },
+					{
+						messages: [
+							{ role: "user", content: "initial" },
+							{
+								role: "assistant",
+								content: [
+									{ type: "text", text: "before" },
+									{
+										type: "redacted_thinking",
+										data: "bccfr1.rs_bound.encrypted-payload",
+									},
+									{ type: "text", text: "after" },
+								],
+							},
+							{ role: "user", content: "continue" },
+						],
+					},
+				);
+				expect(child.response.status, child.text).toBe(200);
+
+				expect(await upstreamModels(upstream.responses)).toEqual([
+					"gpt-6.3-astra",
+					"gpt-6.2-sol",
+					"gpt-6.2-sol",
+				]);
+			});
+		});
+
 		it("keeps the line's model when Codex replays after rejecting retained reasoning", async () => {
 			// The replay runs the provider transform again, which on its own maps
 			// the request to the account's sonnet slot (Astra). The replay must still
