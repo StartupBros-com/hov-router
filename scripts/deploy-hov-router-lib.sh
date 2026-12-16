@@ -1633,6 +1633,73 @@ immutable_binary_name() {
  printf 'hov-router-v%s-%s-%s\n' "$1" "$2" "$3"
 }
 
+# The Antigravity adapter (docs/antigravity-adapter.md) is a user unit that runs
+# the build the Router's pin named when it started, so a deploy leaves it on the
+# old build. Its code is packages/agy-adapter plus the Claude Code request
+# classifiers it imports from packages/core.
+AGY_ADAPTER_UNIT=hov-router-agy-adapter.service
+AGY_ADAPTER_SOURCE_PATHS=(packages/agy-adapter packages/core)
+
+# The binary the running adapter executes, or nothing when it is not running.
+agy_adapter_running_exe() {
+ local pid
+ [[ "$(systemctl --user is-active "$AGY_ADAPTER_UNIT" 2>/dev/null)" == active ]] || return 0
+ pid="$(systemctl --user show "$AGY_ADAPTER_UNIT" --property MainPID --value 2>/dev/null)" || return 0
+ [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+ readlink "/proc/$pid/exe" 2>/dev/null || true
+}
+
+# What a deploy of TARGET means for the adapter running EXE. Prints one line:
+#   not-running | current | restart <sha> | unchanged <sha> | unknown <reason>
+# restart: the adapter's source changed between the build it runs (<sha>) and TARGET.
+agy_adapter_follow_verdict() {
+ local exe="$1" target="$2" repo="$3" name old status=0
+ [[ -n "$exe" ]] || { echo "not-running"; return 0; }
+ # Step 8 prunes binaries older than the pin backup's; a process still running
+ # one shows its path with this suffix.
+ exe="${exe% (deleted)}"
+ name="${exe##*/}"
+ if [[ ! "$name" =~ ^hov-router-v.+-([0-9a-f]{7,40})-[0-9a-f]{64}$ ]]; then
+  echo "unknown it runs $exe, which is not a deployed build"
+  return 0
+ fi
+ old="${BASH_REMATCH[1]}"
+ if [[ "$target" == "$old"* ]]; then echo "current"; return 0; fi
+ if ! git -C "$repo" cat-file -e "$old^{commit}" 2>/dev/null; then
+  echo "unknown its build $old is not in $repo"
+  return 0
+ fi
+ git -C "$repo" diff --quiet "$old" "$target" -- "${AGY_ADAPTER_SOURCE_PATHS[@]}" || status=$?
+ case "$status" in
+  0) echo "unchanged $old" ;;
+  1) echo "restart $old" ;;
+  *) echo "unknown git could not compare $old with $target" ;;
+ esac
+}
+
+# MODE plan prints what a deploy of TARGET would do to the adapter; MODE apply
+# restarts it when its source changed. --no-block returns at once: the adapter
+# drains running turns for up to 10 minutes, and conversations resume after it.
+follow_agy_adapter() {
+ local mode="$1" target="$2" repo="$3" verdict
+ verdict="$(agy_adapter_follow_verdict "$(agy_adapter_running_exe)" "$target" "$repo")"
+ case "$verdict" in
+  not-running) echo "agy adapter: not running" ;;
+  current) echo "agy adapter: already on this build" ;;
+  "unchanged "*) echo "agy adapter: stays on ${verdict#unchanged } (its source is unchanged since)" ;;
+  "restart "*)
+   if [[ "$mode" == plan ]]; then
+    echo "agy adapter: restart (on ${verdict#restart }; its source changed since)"
+   elif systemctl --user restart --no-block "$AGY_ADAPTER_UNIT"; then
+    echo "agy adapter: restarting (was ${verdict#restart }); running turns drain for up to 10 minutes"
+   else
+    echo "agy adapter: restart FAILED; run: systemctl --user restart --no-block $AGY_ADAPTER_UNIT" >&2
+   fi
+   ;;
+  *) echo "agy adapter: ${verdict#unknown }; check it by hand (docs/antigravity-adapter.md)" ;;
+ esac
+}
+
 verify_process_start_identity() {
 	if [[ "$#" -lt 2 || "$#" -gt 3 ]]; then
 		echo "verify_process_start_identity requires: pid expected-runner [proc-root]" >&2
