@@ -279,12 +279,18 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		const effort = body.output_config?.effort ?? null;
 		// A continuation carries the same substituted text every time, often at index 0 after a compaction. What tells
 		// two apart, and stays the same when Claude Code retries one, is the compaction summary and the reply it follows.
+		// A typed message needs the summary too: positions restart after a compaction, so the same text at the same
+		// position as an answered message from before it is a new turn (#1288). Before any compaction the fingerprint
+		// is the plain one, so turns recorded before this change still match.
+		const continuedFrom = compactionContinuationText(body.messages);
 		const fp = fingerprint(
 			key,
 			idx,
 			resume
-				? `${human}\u0000resume:${sha(compactionContinuationText(body.messages) ?? "")}:${sha(prevAssistant)}`
-				: human,
+				? `${human}\u0000resume:${sha(continuedFrom ?? "")}:${sha(prevAssistant)}`
+				: continuedFrom !== null
+					? `${human}\u0000after:${sha(continuedFrom)}`
+					: human,
 			images,
 		);
 		const imageBytes = images.reduce((sum, img) => sum + img.data.length, 0);
