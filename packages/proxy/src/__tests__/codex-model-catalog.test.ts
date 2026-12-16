@@ -1963,6 +1963,21 @@ describe("Codex family defaults pick by line, not catalog slot", () => {
 		expect(event.slotFallbackFamilies).toEqual([]);
 	});
 
+	it("reports no role change for any family when a reorder leaves its line target unchanged", async () => {
+		const ctx = makeCtx(makeAccount());
+		serve(listing(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4-mini"]));
+		await getCodexModels("acc-codex", ctx);
+		collected.events.length = 0;
+
+		serve(listing(["gpt-5.4-mini", "gpt-6.2-sol", "gpt-6.3-astra"]));
+		await getCodexModels("acc-codex", ctx);
+
+		const published = collected.of("own_catalog_published");
+		expect(published).toHaveLength(1);
+		expect(published[0].roleTargets.sonnet).toBe("gpt-6.2-sol");
+		expect(collected.of("role_target_changed")).toEqual([]);
+	});
+
 	it("gives the same defaults for every catalog order", async () => {
 		const ids = [
 			"gpt-6.3-astra",

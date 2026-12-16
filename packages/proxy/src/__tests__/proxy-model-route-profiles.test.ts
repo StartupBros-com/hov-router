@@ -3650,7 +3650,7 @@ describe("catalog-role Codex route profiles", () => {
 			harness.ctx.dbOps.getAccount = mock(async (id: string) =>
 				id === account.id ? account : null,
 			);
-			const upstream = installCodexRoleUpstream(NEXT_GENERATION);
+			const upstream = installCodexRoleUpstream(REORDERED);
 			expect(codexModelCatalogModule.getKnownCodexModels(account.id)).toBe(
 				null,
 			);
@@ -3663,8 +3663,8 @@ describe("catalog-role Codex route profiles", () => {
 			const first = await send(harness.ctx, "claude-sonnet-4-5");
 			expect(first.response.status, first.text).toBe(200);
 
-			// deriveFamilyDefaults maps sonnet to the catalog's second entry
-			// (priority order: gpt-7-sol), never the compiled DEFAULT_MODEL_MAP
+			// deriveFamilyDefaults maps sonnet to the catalog's newest Sol
+			// (gpt-7-sol), never the compiled DEFAULT_MODEL_MAP
 			// fallback ("gpt-5.3-codex"), proving hasExactPreAdmissionModelIdentity
 			// correctly awaited ensureCodexModelDefaults before admission bound the
 			// attempt's physical model on this, the account's first request.

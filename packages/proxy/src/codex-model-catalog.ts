@@ -643,6 +643,18 @@ const FAMILY_FALLBACK_SLOTS = {
  * rather than staying unmapped: an unmapped family falls through to the Claude
  * name and the provider answers 400.
  */
+function deriveFamilyDefault(
+	family: CodexCatalogFamily,
+	ids: readonly string[],
+): { model: string; slotFallback: boolean } {
+	const byLine = newestCodexLineModel(FAMILY_LINES[family], ids);
+	if (byLine) return { model: byLine, slotFallback: false };
+	return {
+		model: ids[Math.min(FAMILY_FALLBACK_SLOTS[family], ids.length - 1)],
+		slotFallback: true,
+	};
+}
+
 function deriveFamilyDefaultsWithFallbacks(models: CodexModelEntry[]): {
 	defaults: Record<string, string>;
 	slotFallbackFamilies: CodexCatalogFamily[];
@@ -652,14 +664,9 @@ function deriveFamilyDefaultsWithFallbacks(models: CodexModelEntry[]): {
 	const defaults: Record<string, string> = {};
 	const slotFallbackFamilies: CodexCatalogFamily[] = [];
 	for (const family of CODEX_CATALOG_FAMILIES) {
-		const byLine = newestCodexLineModel(FAMILY_LINES[family], ids);
-		if (byLine) {
-			defaults[family] = byLine;
-			continue;
-		}
-		defaults[family] =
-			ids[Math.min(FAMILY_FALLBACK_SLOTS[family], ids.length - 1)];
-		slotFallbackFamilies.push(family);
+		const { model, slotFallback } = deriveFamilyDefault(family, ids);
+		defaults[family] = model;
+		if (slotFallback) slotFallbackFamilies.push(family);
 	}
 	return { defaults, slotFallbackFamilies };
 }
@@ -735,8 +742,13 @@ export function getCodexCatalogRoleTarget(
 ): string | null {
 	const own = getKnownCodexModels(accountId);
 	if (!own) return null;
-	const defaults = deriveFamilyDefaults(own.models);
-	return Object.hasOwn(defaults, family) ? (defaults[family] ?? null) : null;
+	if (own.models.length === 0 || !CODEX_CATALOG_FAMILIES.includes(family)) {
+		return null;
+	}
+	return deriveFamilyDefault(
+		family,
+		own.models.map((model) => model.id),
+	).model;
 }
 
 /**

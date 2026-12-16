@@ -498,10 +498,13 @@ HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
 ]'
 ```
 
-- **The role comes from `logicalModel`.** Its Claude family picks a position in
-  the account's catalog, which the provider already orders frontier first:
-  `fable` and `opus` take the first model, `sonnet` the second, and `haiku` the
-  third. A shorter catalog falls back to its last model. There is no separate
+- **The role comes from `logicalModel`.** Its Claude family follows a model
+  line in the account's own catalog and takes the newest model of that line by
+  version number: `fable` and `opus` the newest Astra, `sonnet` and `haiku` the
+  newest Sol. Catalog order plays no part. A family whose line the catalog lacks
+  falls back to a catalog slot (`fable` and `opus` the first model, `sonnet` the
+  second, `haiku` the third, clamped to the last model) and raises a
+  `codex.family_line_missing` incident until the line returns. There is no separate
   role field that could disagree with `logicalModel`, and a `logicalModel`
   outside those four families is rejected at startup.
 - **Only the account's own catalog counts.** An account qualifies only when it
@@ -544,10 +547,11 @@ Two failure reasons are specific to this policy. Both follow the existing
 
 ### Line Codex profiles
 
-A catalog-role pool follows a position in the catalog, and OpenAI's ordering
-can put a different model line in that position. A reorder that listed Sol
-first moved Astra into the sonnet slot, so a sonnet catalog-role pool built to
-serve Sol started serving Astra with no config change. Set
+A catalog-role pool takes its family's default, which follows a model line
+(Astra for `fable` and `opus`, Sol for `sonnet` and `haiku`), so a reorder of
+OpenAI's listing does not move it. Only a family whose line is missing from the
+catalog falls back to a catalog slot, and a reorder can then change what that
+family serves. A `line` pool is independent of the family default. Set
 `physicalModelPolicy: "line"` and a `line` to follow a named model line
 instead:
 
