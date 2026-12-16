@@ -32,9 +32,9 @@ import {
 	makeEnv,
 	makeProject,
 	post,
-	sleep,
 	startIn,
 	user,
+	waitFor,
 	writeHooksFile,
 } from "./fixtures/harness";
 
@@ -365,15 +365,18 @@ describe("agy's hooks are checked when a turn starts, not only when the adapter 
 		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(0);
 	}, 20000);
 
-	test("--trust-hooks stops answering for the hooks once they are gone mid-turn: the request is judged by the policy", async () => {
-		const run = async (removeHooks: boolean) => {
+	test("--trust-hooks stops answering for the hooks once they are gone or broken mid-turn: the request is judged by the policy", async () => {
+		const run = async (change: ((file: string) => void) | null) => {
 			const env = makeEnv({ trustHooks: true });
 			envs.push(env);
-			const id = `surface-t${removeHooks ? 1 : 0}-0123456789abcdef`;
+			const id = `surface-t${envs.length}-0123456789abcdef`;
 			const ws = makeProject(env, "t", id);
 			const turn = post(env, id, mainBody(ws, [user("PAUSE700 RUN echo hi")]));
-			await sleep(300);
-			if (removeHooks) rmSync(env.cfg.hooksFile);
+			// The prompt has reached the agent, which now pauses before it asks to run the command.
+			expect(
+				await waitFor(() => fakeLog(env).some((e) => e.ev === "prompt")),
+			).toBe(true);
+			change?.(env.cfg.hooksFile);
 			await turn;
 			return {
 				ran: fakeLog(env).filter((e) => e.ev === "command-ran").length,
@@ -383,17 +386,54 @@ describe("agy's hooks are checked when a turn starts, not only when the adapter 
 				),
 			};
 		};
-		expect(await run(false)).toEqual({
+		expect(await run(null)).toEqual({
 			ran: 1,
 			decision: "allow",
 			suspended: false,
 		});
-		expect(await run(true)).toEqual({
-			ran: 0,
-			decision: "ask",
-			suspended: true,
-		});
-	}, 30000);
+		const stopped = { ran: 0, decision: "ask", suspended: true };
+		expect(await run((f) => rmSync(f))).toEqual(stopped);
+		expect(
+			await run((f) => writeFileSync(f, '{"hooks":{"PreToolUse":[')),
+		).toEqual(stopped);
+		// A shape the check cannot read through is a problem to report, not a crash that leaves the request unanswered.
+		expect(
+			await run((f) =>
+				writeFileSync(f, '{"hooks":{"PreToolUse":[{"hooks":5}]}}'),
+			),
+		).toEqual(stopped);
+	}, 60000);
+
+	test("a hooks file that exists but cannot be read through is a problem with a message, never a throw", async () => {
+		const root = tmp();
+		const file = join(root, "hooks.json");
+		for (const body of [
+			'{"hooks":{"PreToolUse":[',
+			"null",
+			"42",
+			'{"hooks":{"PreToolUse":[{"hooks":5}]}}',
+			'{"hooks":{"PreToolUse":[null,7,{"matcher":3,"hooks":[null,{"command":9}]}]}}',
+		]) {
+			writeFileSync(file, body);
+			expect([body, typeof guardProblem(file)]).toEqual([body, "string"]);
+			expect(() => protectedPaths(file, join(root, "state"))).not.toThrow();
+		}
+		const asFolder = join(root, "folder.json");
+		mkdirSync(asFolder);
+		expect(typeof guardProblem(asFolder)).toBe("string");
+		expect(() => protectedPaths(asFolder, join(root, "state"))).not.toThrow();
+
+		// End to end: a turn against such a hooks file is the same 409, not a 500.
+		const env = makeEnv({});
+		envs.push(env);
+		const id = "surface-c3-0123456789abcdef";
+		const ws = makeProject(env, "c3", id);
+		writeFileSync(env.cfg.hooksFile, '{"hooks":{"PreToolUse":[{"hooks":5}]}}');
+		const r = await post(env, id, mainBody(ws, [user("hello")]));
+		expect(r.status).toBe(409);
+		expect(r.error?.message).toContain("Nothing was sent to Antigravity");
+		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(0);
+	}, 20000);
 });
 
 describe("GEMINI_HOME", () => {

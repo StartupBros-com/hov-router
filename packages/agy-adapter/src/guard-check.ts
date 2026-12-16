@@ -167,7 +167,9 @@ export function guardProblem(
 		return null;
 	} catch (e) {
 		if (e instanceof PreconditionError) return e.message;
-		throw e;
+		// A hooks file the check cannot even read through (an odd shape, say) leaves the hooks unproven. This runs
+		// on every turn and permission request, so that is an answer to give, not an error to throw.
+		return `agy hooks file ${hooksFile} could not be checked: ${String(e).slice(0, 160)}`;
 	}
 }
 
