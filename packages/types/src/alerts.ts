@@ -43,6 +43,7 @@ export type IncidentRuleId =
 	| "runtime.writer_unhealthy"
 	| "integration.member_notice_failed"
 	| "codex.pin_unavailable"
+	| "codex.family_line_missing"
 	| "codex.catalog_stale"
 	| "codex.identity_stale"
 	| "telemetry.cache_gap"
@@ -71,6 +72,7 @@ export const INCIDENT_RULE_IDS: readonly IncidentRuleId[] = Object.freeze([
 	"runtime.writer_unhealthy",
 	"integration.member_notice_failed",
 	"codex.pin_unavailable",
+	"codex.family_line_missing",
 	"codex.catalog_stale",
 	"codex.identity_stale",
 	"telemetry.cache_gap",

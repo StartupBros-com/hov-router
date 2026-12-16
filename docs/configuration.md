@@ -956,6 +956,7 @@ Every rule belongs to one of three tiers (customizable per rule in `/alerts` →
 | `runtime.writer_unhealthy` | `page` | `1m` | Yes | Async database writer or usage worker reported an unhealthy/error state |
 | `integration.member_notice_failed` | `page` | `0` | Yes | Member notice receiver refused a signed notice (for example `401` signature mismatch); resolves automatically on the next successful delivery |
 | `codex.pin_unavailable` | `page` | `0` | Yes | A Codex account pins a family to a model absent from its own fresh catalog |
+| `codex.family_line_missing` | `page` | `0` | Yes | A Codex account's own catalog lacks the model line a Claude family follows, so that family takes a catalog slot |
 | `codex.catalog_stale` | `page` | `0` | Yes | A Codex account's own catalog is past freshness (4 refresh intervals) and its latest refresh failed |
 | `codex.identity_stale` | `page` | `0` | Yes | `HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE` is stale (>30d), missing, or unreadable (ignored when `HOV_ROUTER_CODEX_CLIENT_VERSION` is set) |
 | `telemetry.cache_gap` | `page` | `0` | Yes | Native-cache requests dropped below 80% recorded usage coverage on ≥15 recent requests after healthy prior reporting (monitoring blindness only, never low cache reuse) |

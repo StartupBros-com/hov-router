@@ -270,6 +270,7 @@ export class IncidentEventBridge {
 					nowMs,
 				);
 				await this.reconcileCodexPins(event, nowMs);
+				await this.reconcileCodexLineFallbacks(event, nowMs);
 				return;
 			}
 
@@ -348,6 +349,39 @@ export class IncidentEventBridge {
 				return;
 			}
 		}
+	}
+
+	/**
+	 * One incident per account and family while its catalog lacks the family's
+	 * line. The fingerprint is stable, so repeated publications of the same gap
+	 * update one row instead of raising another, and a catalog that regains the
+	 * line closes it.
+	 */
+	private async reconcileCodexLineFallbacks(
+		event: CodexOwnCatalogPublishedEvt,
+		nowMs: number,
+	): Promise<void> {
+		const signals: IncidentSignal[] = event.slotFallbackFamilies.map(
+			(family) => ({
+				ruleId: "codex.family_line_missing",
+				fingerprint: `codex.family_line_missing:${event.accountId}:${family}`,
+				severity: "warning",
+				summary: `Codex account ${event.accountName}'s own catalog has no model in the line ${family} follows, so ${family} takes a catalog slot (${event.roleTargets[family] ?? "none"}) instead of the newest model of its line.`,
+				accountId: event.accountId,
+				accountName: event.accountName,
+				provider: "codex",
+				evidence: {
+					family,
+					slotTarget: event.roleTargets[family] ?? null,
+				},
+			}),
+		);
+		await this.engine.reconcileRulePrefix(
+			"codex.family_line_missing",
+			`codex.family_line_missing:${event.accountId}:`,
+			signals,
+			nowMs,
+		);
 	}
 
 	private async reconcileCodexPins(
