@@ -800,9 +800,10 @@ export function parseModelRouteProfiles(
 			MAX_MODEL_ID_LENGTH,
 		);
 		// A bare family name ("opus", "mythos") on a profile that does not follow a
-		// catalog means "this family's current model". Resolve it once, here,
-		// through the router's per-release table, so every reader of logicalModel
-		// sees a concrete id and no bare alias is ever sent upstream. A
+		// catalog means "this family's current model". Resolve it here, so every
+		// reader of logicalModel sees a concrete id and no bare alias is ever sent
+		// upstream; ModelRouteProfileController parses the same text again when
+		// a family's newest model changes, so the lane follows the release. A
 		// catalog-following profile keeps its value: there it only names the role
 		// or line the catalog fills in.
 		const logicalModel = followsCatalog
