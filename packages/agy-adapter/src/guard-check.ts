@@ -1,5 +1,11 @@
-import { accessSync, constants, existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import {
+	accessSync,
+	constants,
+	existsSync,
+	readFileSync,
+	realpathSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { PreconditionError } from "./errors";
 
 interface HookCommand {
@@ -149,4 +155,92 @@ export function checkGuardPrecondition(
 			`agy hooks file ${hooksFile} does not confine an adapter run: ${problems.join("; ")}`,
 		);
 	return { hooksFile, commands: [...dcg, ...guard].map((h) => h.command) };
+}
+
+/** Why agy's hooks no longer confine an adapter run, or null while they do. */
+export function guardProblem(
+	hooksFile: string,
+	pathEnv: string = process.env.PATH ?? "",
+): string | null {
+	try {
+		checkGuardPrecondition(hooksFile, pathEnv);
+		return null;
+	} catch (e) {
+		if (e instanceof PreconditionError) return e.message;
+		// A hooks file the check cannot even read through (an odd shape, say) leaves the hooks unproven. This runs
+		// on every turn and permission request, so that is an answer to give, not an error to throw.
+		return `agy hooks file ${hooksFile} could not be checked: ${String(e).slice(0, 160)}`;
+	}
+}
+
+/**
+ * A note for the log when GEMINI_HOME points agy at a folder the checked hooks file is not in. GEMINI_HOME passes
+ * through to agy and moves where it looks for its files (acp-process.ts). Whether that moves the hooks file too was
+ * not measured, so the adapter does not refuse to start; it says which file it checked and how to name another.
+ */
+export function geminiHomeNote(
+	hooksFile: string,
+	geminiHome: string | undefined,
+): string | null {
+	if (!geminiHome) return null;
+	const home = resolve(geminiHome);
+	if (resolve(hooksFile).startsWith(`${home}/`)) return null;
+	return `GEMINI_HOME is ${home}, and the hooks check reads ${hooksFile}, which is outside it. If agy reads its hooks from another file, the check says nothing about them: pass --hooks-file.`;
+}
+
+export interface ProtectedPaths {
+	/** Files no agent tool may change. */
+	files: string[];
+	/** Folders no agent tool may change anything under. */
+	dirs: string[];
+	/** Folders under a protected one that stay writable: the agents' private temporary folders. */
+	except: string[];
+}
+
+/** A path as written and with its symlinks resolved, so a match holds whichever way a tool names it. */
+function bothForms(p: string): string[] {
+	const abs = resolve(p);
+	try {
+		return [...new Set([abs, realpathSync(abs)])];
+	} catch {
+		return [abs];
+	}
+}
+
+/**
+ * What an agent tool must not change, in either permission mode: agy's hooks file, the programs and scripts its
+ * PreToolUse hooks run, the folder that holds the agy guard script (a script loads its neighbours), and the adapter's
+ * state folder apart from the agents' temporary folders. A turn that could rewrite these would be switching off its
+ * own confinement. Never throws: with an unreadable hooks file the file itself and the state folder stay protected.
+ */
+export function protectedPaths(
+	hooksFile: string,
+	stateDir: string,
+	pathEnv: string = process.env.PATH ?? "",
+): ProtectedPaths {
+	const files = new Set(bothForms(hooksFile));
+	const dirs = new Set(bothForms(stateDir));
+	let hooks: HookCommand[] = [];
+	try {
+		hooks = collectPreToolUse(JSON.parse(readFileSync(hooksFile, "utf8")));
+	} catch {
+		// Unreadable or not JSON: guardProblem() reports it; nothing more to list here.
+	}
+	for (const h of hooks) {
+		const tokens = h.command.trim().split(/\s+/).filter(Boolean);
+		if (tokens.length === 0) continue;
+		const exe = resolveOnPath(tokens[0], pathEnv);
+		const script = INTERPRETERS.has(basename(tokens[0]))
+			? tokens.slice(1).find((t) => !t.startsWith("-"))
+			: undefined;
+		for (const f of [exe, script])
+			if (f) for (const form of bothForms(f)) files.add(form);
+		const guard = isGuardCommand(h.command) ? (script ?? exe) : null;
+		if (guard) for (const form of bothForms(guard)) dirs.add(dirname(form));
+	}
+	return {
+		files: [...files],
+		dirs: [...dirs],
+		except: bothForms(join(stateDir, "tmp")),
+	};
 }

@@ -17,7 +17,11 @@ import {
 	jsonError,
 	PreconditionError,
 } from "./errors";
-import { checkGuardPrecondition } from "./guard-check";
+import {
+	checkGuardPrecondition,
+	geminiHomeNote,
+	guardProblem,
+} from "./guard-check";
 import { buildHandoffDigest } from "./handoff";
 import { HostPool } from "./pool";
 import {
@@ -80,6 +84,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		maxProcesses: cfg.maxProcesses,
 		hostBinding: cfg.hostBinding,
 	});
+	const hooksNote = geminiHomeNote(cfg.hooksFile, process.env.GEMINI_HOME);
+	if (hooksNote) {
+		state.log("hooks-file-note", { note: hooksNote });
+		console.error(`agy-adapter: ${hooksNote}`);
+	}
 	const trace = makeTrace(
 		cfg.trace ? join(cfg.stateDir, "acp-trace.ndjson") : null,
 	);
@@ -444,6 +453,20 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				if (held) {
 					state.log("refused-held", { sessionKey: key.slice(0, 8), model });
 					return errorResponse(held);
+				}
+			}
+			// agy's hooks fail open, so a new prompt goes out only while they are still in place (they were at start).
+			// A permission answer continues a turn agy already has; that turn's requests are judged in onPermission.
+			if (!live?.awaitingAnswer(key)) {
+				const problem = guardProblem(cfg.hooksFile);
+				if (problem) {
+					state.log("refused-guard", {
+						sessionKey: key.slice(0, 8),
+						why: problem.slice(0, 300),
+					});
+					return refusalResponse(
+						`The adapter is not sending prompts: ${problem}. Nothing was sent to Antigravity; put the hooks back and send the message again.`,
+					);
 				}
 			}
 			// Bind on the first accepted turn; later turns must name the same folder.
