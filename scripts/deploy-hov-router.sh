@@ -72,6 +72,9 @@
 #      names, plus this deploy's own: what is running and what rollback
 #      restores. Never removes the artifacts that are newly deployed or
 #      currently pinned.
+#   9. After the summary, restart the Antigravity adapter (a user unit, with
+#      --no-block) when packages/agy-adapter or packages/core changed since
+#      the build it runs. --check reports whether a deploy would.
 #
 # REQUIRES: git, node, bun, curl, systemctl, systemd-analyze, and sudo
 # (for the systemd pin + restart). Without ss (iproute2), a full restart
@@ -525,6 +528,7 @@ fi
 if [[ "$CHECK_ONLY" == "1" ]]; then
 	if [[ "$MAIN_SOURCE_OK" == "1" && "$ANCESTRY_OK" == "1" && "$TREE_OK" == "1" && "$VERSION_OK" == "1" ]]; then
 		report_deploy_plan
+		follow_agy_adapter plan "$HEAD_SHA" "$REPO_ROOT"
 		exit 0
 	fi
 	exit 1
@@ -1197,3 +1201,4 @@ echo "policy id:     $GUARD_POLICY_ID"
 echo "sha256:        binary=$DEST_BIN_SHA256 runner=$RUNNER_SHA256 guard=$GUARD_SHA256 policy=$POLICY_SHA256"
 echo "health:        VERIFIED"
 report_route_profiles "$PROXY_HEALTH_JSON"
+follow_agy_adapter apply "$HEAD_SHA" "$REPO_ROOT"
