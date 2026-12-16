@@ -2139,7 +2139,7 @@ describe("selectAccountsForRequest — catalog-role route profile", () => {
 		expect(getCodexCatalogRoleTarget(account.id, "opus")).toBe("gpt-7-nova");
 		expect(getCodexCatalogRoleTarget(account.id, "fable")).toBe("gpt-7-nova");
 		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-7-sol");
-		expect(getCodexCatalogRoleTarget(account.id, "haiku")).toBe("gpt-7-luna");
+		expect(getCodexCatalogRoleTarget(account.id, "haiku")).toBe("gpt-7-sol");
 	});
 
 	it("never takes a role target from a borrowed provider-wide listing", async () => {
@@ -2555,6 +2555,7 @@ describe("selectAccountsForRequest — line route profile", () => {
 	// Real identities: a line follows only the curated supported models, so
 	// these cannot be fictitious. Sol tops the listing, which puts Astra in the
 	// sonnet slot — the reorder that made a sonnet catalog-role pool serve Astra.
+	// The sonnet family default now follows the Sol line instead of that slot.
 	const SOL_FIRST = ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-mini"] as const;
 	const LOGICAL_SONNET = "claude-sonnet-5";
 
@@ -2614,11 +2615,11 @@ describe("selectAccountsForRequest — line route profile", () => {
 		});
 	}
 
-	it("admits the line's model even when the family slot holds another line", async () => {
+	it("admits the line's model, which the sonnet family default now also names despite the Astra slot", async () => {
 		const account = codexAccount("line-sol-first");
 		const ctx = lineCtx([account]);
 		await publishOwnCatalog(account, ctx);
-		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-6-astra");
+		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-6.1-sol");
 		const meta = linePoolMeta();
 
 		await expect(

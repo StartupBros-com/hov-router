@@ -23,6 +23,7 @@ import {
 	evaluateCodexCatalogStaleness,
 	evaluateCodexClientIdentityRecord,
 	getCodexCatalogLineTarget,
+	getCodexCatalogRoleTarget,
 	getCodexModels,
 	getKnownCodexModels,
 	initCodexModelCatalogRefresh,
@@ -1536,9 +1537,11 @@ describe("Codex catalog alert events", () => {
 				roleTargets: {
 					fable: "gpt-5.6-sol",
 					opus: "gpt-5.6-sol",
-					sonnet: "gpt-5.4-mini",
-					haiku: "gpt-5.4-mini",
+					sonnet: "gpt-5.6-sol",
+					haiku: "gpt-5.6-sol",
 				},
+				// No Astra model is listed, so fable and opus took slot 0.
+				slotFallbackFamilies: ["fable", "opus"],
 			},
 		]);
 	});
@@ -1553,8 +1556,6 @@ describe("Codex catalog alert events", () => {
 		const changes = [
 			{ family: "fable", from: "gpt-5.6-sol", to: "gpt-6-codex" },
 			{ family: "opus", from: "gpt-5.6-sol", to: "gpt-6-codex" },
-			{ family: "sonnet", from: "gpt-5.4-mini", to: "gpt-5.6-sol" },
-			{ family: "haiku", from: "gpt-5.4-mini", to: "gpt-5.6-sol" },
 		] as const;
 		const expected = changes.map(
 			(change): CatalogEventOf<"role_target_changed"> => ({
@@ -1911,5 +1912,138 @@ describe("Codex catalog alert events", () => {
 			);
 			expect(collected.events).toEqual([]);
 		});
+	});
+});
+
+describe("Codex family defaults pick by line, not catalog slot", () => {
+	let collected: ReturnType<typeof collectCatalogEvents>;
+
+	beforeEach(() => {
+		collected = collectCatalogEvents();
+	});
+
+	afterEach(() => {
+		collected.stop();
+	});
+
+	/** A listing whose provider priority follows the order of `ids`. */
+	function listing(ids: readonly string[]) {
+		return {
+			models: ids.map((slug, index) => ({
+				slug,
+				display_name: slug,
+				visibility: "list",
+				priority: index + 1,
+			})),
+		};
+	}
+
+	async function publish(ids: readonly string[]) {
+		serve(listing(ids));
+		clearCodexModelCacheForAccount("acc-codex");
+		collected.events.length = 0;
+		await getCodexModels("acc-codex", makeCtx(makeAccount()));
+		const published = collected.of("own_catalog_published");
+		expect(published).toHaveLength(1);
+		return published[0];
+	}
+
+	it("keeps sonnet on the newest Sol when a reorder puts an older Astra in slot 1", async () => {
+		const event = await publish([
+			"gpt-6.3-astra",
+			"gpt-6.2-astra",
+			"gpt-6.2-sol",
+		]);
+		expect(event.roleTargets).toEqual({
+			fable: "gpt-6.3-astra",
+			opus: "gpt-6.3-astra",
+			sonnet: "gpt-6.2-sol",
+			haiku: "gpt-6.2-sol",
+		});
+		expect(event.slotFallbackFamilies).toEqual([]);
+	});
+
+	it("reports no role change for any family when a reorder leaves its line target unchanged", async () => {
+		const ctx = makeCtx(makeAccount());
+		serve(listing(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4-mini"]));
+		await getCodexModels("acc-codex", ctx);
+		collected.events.length = 0;
+
+		serve(listing(["gpt-5.4-mini", "gpt-6.2-sol", "gpt-6.3-astra"]));
+		await getCodexModels("acc-codex", ctx);
+
+		const published = collected.of("own_catalog_published");
+		expect(published).toHaveLength(1);
+		expect(published[0].roleTargets.sonnet).toBe("gpt-6.2-sol");
+		expect(collected.of("role_target_changed")).toEqual([]);
+	});
+
+	it("gives the same defaults for every catalog order", async () => {
+		const ids = [
+			"gpt-6.3-astra",
+			"gpt-6.2-astra",
+			"gpt-6.2-sol",
+			"gpt-6.10-sol",
+			"gpt-5.4-mini",
+		];
+		const expected = {
+			fable: "gpt-6.3-astra",
+			opus: "gpt-6.3-astra",
+			sonnet: "gpt-6.10-sol",
+			haiku: "gpt-6.10-sol",
+		};
+		const orders = [
+			ids,
+			[...ids].reverse(),
+			[ids[2], ids[4], ids[0], ids[3], ids[1]],
+			[ids[1], ids[3], ids[4], ids[2], ids[0]],
+			[ids[4], ids[1], ids[0], ids[2], ids[3]],
+		];
+		for (const order of orders) {
+			expect((await publish(order)).roleTargets).toEqual(expected);
+		}
+	});
+
+	it("ranks gpt-6.10-sol above gpt-6.2-sol by version, not by text", async () => {
+		const event = await publish([
+			"gpt-6.2-sol",
+			"gpt-6.10-sol",
+			"gpt-6.9-astra",
+		]);
+		expect(event.roleTargets.sonnet).toBe("gpt-6.10-sol");
+	});
+
+	it("keeps today's slot pick for a family whose line is absent, and reports it", async () => {
+		const event = await publish([
+			"gpt-6.3-astra",
+			"gpt-6.2-astra",
+			"gpt-5.4-mini",
+		]);
+		expect(event.roleTargets).toEqual({
+			fable: "gpt-6.3-astra",
+			opus: "gpt-6.3-astra",
+			sonnet: "gpt-6.2-astra",
+			haiku: "gpt-5.4-mini",
+		});
+		expect(event.slotFallbackFamilies).toEqual(["sonnet", "haiku"]);
+	});
+
+	it("derives the same Sonnet id as the line-lane child path for the same catalog", async () => {
+		const ids = [
+			"gpt-6.3-astra",
+			"gpt-6.2-astra",
+			"gpt-6.10-sol",
+			"gpt-6.2-sol",
+		];
+		const event = await publish(ids);
+		expect(getCodexCatalogLineTarget("acc-codex", "gpt-sol")).toBe(
+			event.roleTargets.sonnet ?? null,
+		);
+		expect(getCodexCatalogRoleTarget("acc-codex", "sonnet")).toBe(
+			getCodexCatalogLineTarget("acc-codex", "gpt-sol"),
+		);
+		expect(getCodexCatalogRoleTarget("acc-codex", "opus")).toBe(
+			getCodexCatalogLineTarget("acc-codex", "gpt-astra"),
+		);
 	});
 });

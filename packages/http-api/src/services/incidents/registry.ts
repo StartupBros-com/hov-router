@@ -207,6 +207,20 @@ export const INCIDENT_RULES: Readonly<
 		inhibitedByUpstreamUnreachable: true,
 		defaultAction: { label: "Update account model mapping", href: "/accounts" },
 	},
+	"codex.family_line_missing": {
+		id: "codex.family_line_missing",
+		category: "routing",
+		title: "Codex model line missing from catalog",
+		description:
+			"A Codex account's own catalog lacks the model line a Claude family follows, so that family takes a catalog slot instead.",
+		defaultTier: "page",
+		defaultSeverity: "warning",
+		holdDownMs: 0,
+		reopenGraceMs: DEFAULT_REOPEN_GRACE_MS,
+		autoResolves: true,
+		inhibitedByUpstreamUnreachable: true,
+		defaultAction: { label: "Inspect Codex account", href: "/accounts" },
+	},
 	"codex.catalog_stale": {
 		id: "codex.catalog_stale",
 		category: "routing",

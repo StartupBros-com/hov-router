@@ -3650,7 +3650,7 @@ describe("catalog-role Codex route profiles", () => {
 			harness.ctx.dbOps.getAccount = mock(async (id: string) =>
 				id === account.id ? account : null,
 			);
-			const upstream = installCodexRoleUpstream(NEXT_GENERATION);
+			const upstream = installCodexRoleUpstream(REORDERED);
 			expect(codexModelCatalogModule.getKnownCodexModels(account.id)).toBe(
 				null,
 			);
@@ -3663,8 +3663,8 @@ describe("catalog-role Codex route profiles", () => {
 			const first = await send(harness.ctx, "claude-sonnet-4-5");
 			expect(first.response.status, first.text).toBe(200);
 
-			// deriveFamilyDefaults maps sonnet to the catalog's second entry
-			// (priority order: gpt-7-sol), never the compiled DEFAULT_MODEL_MAP
+			// deriveFamilyDefaults maps sonnet to the catalog's newest Sol
+			// (gpt-7-sol), never the compiled DEFAULT_MODEL_MAP
 			// fallback ("gpt-5.3-codex"), proving hasExactPreAdmissionModelIdentity
 			// correctly awaited ensureCodexModelDefaults before admission bound the
 			// attempt's physical model on this, the account's first request.
@@ -3943,8 +3943,8 @@ describe("catalog-role Codex route profiles", () => {
 			);
 			expect(await upstreamModels(upstream.responses)).toEqual([
 				"gpt-7-nova",
-				// Sonnet's role in the live catalog, never the carried opus target.
-				"gpt-7-luna",
+				// Haiku's role in the live catalog (the Sol line), never the carried opus target.
+				"gpt-7-sol",
 			]);
 		});
 
@@ -4271,7 +4271,8 @@ describe("catalog-role Codex route profiles", () => {
 
 	describe("line pools", () => {
 		// A future release is eligible on this account. Sol tops
-		// the listing, so the sonnet slot (index 1) holds Astra.
+		// the listing, so the sonnet slot (index 1) holds Astra; the sonnet
+		// family default follows the Sol line and no longer reads that slot.
 		const SOL_FIRST = ["gpt-7.2-sol", "gpt-6-astra", "gpt-5.6-mini"] as const;
 		const LINE_PICKER = "claude-bccf-route-pro-primary-sol";
 
@@ -4321,7 +4322,7 @@ describe("catalog-role Codex route profiles", () => {
 						account.id,
 						"sonnet",
 					),
-				).toBe("gpt-6-astra");
+				).toBe("gpt-7.2-sol");
 
 				const routed = await send(harness.ctx, LINE_PICKER);
 
@@ -4431,7 +4432,7 @@ describe("catalog-role Codex route profiles", () => {
 				return { account, models: await upstreamModels(upstream.responses) };
 			}
 
-			it("sends a sonnet child the newest Sol, not the reordered sonnet slot", async () => {
+			it("sends a sonnet child the newest Sol, which the sonnet family default now also names", async () => {
 				const { account, models } = await sendRootThenChild(
 					"astra-line-sonnet-child",
 					ASTRA_REORDERED,
@@ -4442,7 +4443,7 @@ describe("catalog-role Codex route profiles", () => {
 						account.id,
 						"sonnet",
 					),
-				).toBe("gpt-6.2-astra");
+				).toBe("gpt-6.2-sol");
 				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-sol"]);
 			});
 
@@ -4455,13 +4456,13 @@ describe("catalog-role Codex route profiles", () => {
 				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-astra"]);
 			});
 
-			it("leaves a haiku child on the haiku slot", async () => {
+			it("sends a haiku child the newest Sol, the line haiku follows", async () => {
 				const { models } = await sendRootThenChild(
 					"astra-line-haiku-child",
 					["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-luna", "gpt-6.2-sol"],
 					"claude-haiku-4-5",
 				);
-				expect(models).toEqual(["gpt-6.3-astra", "gpt-6-luna"]);
+				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-sol"]);
 			});
 
 			it("binds Sol for a sonnet child that lands on an account whose catalog was not loaded", async () => {

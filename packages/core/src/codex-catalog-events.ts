@@ -40,6 +40,8 @@ export interface CodexOwnCatalogPublishedEvt {
 	models: readonly string[];
 	/** The role target per family, derived exactly as routing derives it. */
 	roleTargets: Readonly<Partial<Record<CodexCatalogFamily, string>>>;
+	/** Families whose model line the catalog lacks, so they took a catalog slot. */
+	slotFallbackFamilies: readonly CodexCatalogFamily[];
 }
 
 /** The last successful own fetch is old and the latest attempt failed. */

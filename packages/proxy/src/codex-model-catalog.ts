@@ -613,30 +613,68 @@ export function revalidateUnknownCodexModel(
 }
 
 /**
- * The family -> model map an account's own listing implies.
+ * The model line each Claude family follows. A constant in code on purpose:
+ * the values reach the derived map as concrete model ids, so no line word is
+ * ever stored where a request can read it.
+ */
+const FAMILY_LINES = {
+	fable: "gpt-astra",
+	opus: "gpt-astra",
+	sonnet: "gpt-sol",
+	haiku: "gpt-sol",
+} as const satisfies Record<CodexCatalogFamily, QualityApprovedLine>;
+
+/** The slot a family takes when its line is absent from the catalog. */
+const FAMILY_FALLBACK_SLOTS = {
+	fable: 0,
+	opus: 0,
+	sonnet: 1,
+	haiku: 2,
+} as const satisfies Record<CodexCatalogFamily, number>;
+
+/**
+ * The family -> model map an account's own listing implies, plus the families
+ * whose line the listing does not carry.
  *
- * The listing arrives ordered by the provider's `priority`, so position IS
- * the tier and there is no table of ours to keep current: whatever OpenAI
- * promotes to the top becomes the frontier default by itself.
- *
- * `opus` and `fable` take the frontier model, `sonnet` the next one and
- * `haiku` the one after — matching what each Anthropic family is for. A
- * shorter list degrades to the last available model rather than leaving a
- * family unmapped, because an unmapped family falls through to the Claude
+ * Each family takes the newest model of its line by version number, so a
+ * priority reorder or an older sibling listed first cannot move it. A family
+ * whose line is missing keeps the provider-ordered slot (opus and fable the
+ * first model, sonnet the next, haiku the one after, clamped to the last)
+ * rather than staying unmapped: an unmapped family falls through to the Claude
  * name and the provider answers 400.
  */
+function deriveFamilyDefault(
+	family: CodexCatalogFamily,
+	ids: readonly string[],
+): { model: string; slotFallback: boolean } {
+	const byLine = newestCodexLineModel(FAMILY_LINES[family], ids);
+	if (byLine) return { model: byLine, slotFallback: false };
+	return {
+		model: ids[Math.min(FAMILY_FALLBACK_SLOTS[family], ids.length - 1)],
+		slotFallback: true,
+	};
+}
+
+function deriveFamilyDefaultsWithFallbacks(models: CodexModelEntry[]): {
+	defaults: Record<string, string>;
+	slotFallbackFamilies: CodexCatalogFamily[];
+} {
+	if (models.length === 0) return { defaults: {}, slotFallbackFamilies: [] };
+	const ids = models.map((model) => model.id);
+	const defaults: Record<string, string> = {};
+	const slotFallbackFamilies: CodexCatalogFamily[] = [];
+	for (const family of CODEX_CATALOG_FAMILIES) {
+		const { model, slotFallback } = deriveFamilyDefault(family, ids);
+		defaults[family] = model;
+		if (slotFallback) slotFallbackFamilies.push(family);
+	}
+	return { defaults, slotFallbackFamilies };
+}
+
 export function deriveFamilyDefaults(
 	models: CodexModelEntry[],
 ): Record<string, string> {
-	if (models.length === 0) return {};
-	const at = (index: number): string =>
-		models[Math.min(index, models.length - 1)].id;
-	return {
-		fable: at(0),
-		opus: at(0),
-		sonnet: at(1),
-		haiku: at(2),
-	};
+	return deriveFamilyDefaultsWithFallbacks(models).defaults;
 }
 
 /**
@@ -654,6 +692,7 @@ function reportOwnCatalogPublication(
 	previous: CodexModelListing | null,
 	models: CodexModelEntry[],
 	families: Record<string, string>,
+	slotFallbackFamilies: readonly CodexCatalogFamily[],
 ): void {
 	const roleTargets: Partial<Record<CodexCatalogFamily, string>> = {};
 	for (const family of CODEX_CATALOG_FAMILIES) {
@@ -683,6 +722,7 @@ function reportOwnCatalogPublication(
 		accountName: account.name,
 		models: models.map((model) => model.id),
 		roleTargets,
+		slotFallbackFamilies,
 	});
 }
 
@@ -702,8 +742,13 @@ export function getCodexCatalogRoleTarget(
 ): string | null {
 	const own = getKnownCodexModels(accountId);
 	if (!own) return null;
-	const defaults = deriveFamilyDefaults(own.models);
-	return Object.hasOwn(defaults, family) ? (defaults[family] ?? null) : null;
+	if (own.models.length === 0 || !CODEX_CATALOG_FAMILIES.includes(family)) {
+		return null;
+	}
+	return deriveFamilyDefault(
+		family,
+		own.models.map((model) => model.id),
+	).model;
 }
 
 /**
@@ -771,7 +816,8 @@ export async function getCodexModels(
 			fetchedAt: Date.now(),
 			source: "live",
 		};
-		const families = deriveFamilyDefaults(models);
+		const { defaults: families, slotFallbackFamilies } =
+			deriveFamilyDefaultsWithFallbacks(models);
 		const previousOwn = lastGood.get(accountId);
 		const publishedAccountGeneration = previousOwn?.generation;
 		let publishedOwn = false;
@@ -806,6 +852,7 @@ export async function getCodexModels(
 				previousOwn?.listing ?? null,
 				models,
 				families,
+				slotFallbackFamilies,
 			);
 		}
 		return listing;

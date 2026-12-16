@@ -646,6 +646,50 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 		expect(h.webhookCalls).toHaveLength(0);
 	});
 
+	it("raises one incident per account and family for a missing Codex line, and closes it when the line returns", async () => {
+		const now = 1_800_000_000_000;
+		const h = createReconcilerHarness();
+		const accountId = "00000000-0000-4000-8000-000000000003";
+		h.rawDb
+			.prepare(
+				`INSERT INTO accounts (id, name, provider, refresh_token, created_at) VALUES (?, 'pro-primary', 'codex', 'rt', ?)`,
+			)
+			.run(accountId, now);
+		const published = (
+			slotFallbackFamilies: Array<"sonnet" | "haiku">,
+			at: number,
+		) =>
+			h.events.evaluateCodexCatalogEvent(
+				{
+					type: "own_catalog_published",
+					accountId,
+					accountName: "pro-primary",
+					models: ["gpt-6.2-astra"],
+					roleTargets: { sonnet: "gpt-6.2-astra", haiku: "gpt-6.2-astra" },
+					slotFallbackFamilies,
+				},
+				at,
+			);
+		const active = async (at: number) =>
+			(await h.engine.list(50, at)).incidents.filter(
+				(i) => i.ruleId === "codex.family_line_missing",
+			);
+
+		await published(["sonnet", "haiku"], now);
+		await published(["sonnet", "haiku"], now + 60_000);
+		await published(["sonnet", "haiku"], now + 120_000);
+		expect(await active(now + 120_000)).toHaveLength(2);
+
+		await published(["haiku"], now + 180_000);
+		const afterPartial = await active(now + 180_000);
+		expect(afterPartial.filter((i) => i.status !== "resolved")).toHaveLength(1);
+
+		await published([], now + 240_000);
+		expect(
+			(await active(now + 240_000)).filter((i) => i.status !== "resolved"),
+		).toHaveLength(0);
+	});
+
 	it("ignores routine Codex role_target_changed and auto-resolves member notice & stale catalog failures", async () => {
 		const now = 1_800_000_000_000;
 		const h = createReconcilerHarness();
@@ -688,6 +732,7 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 				accountName: "pro-primary",
 				models: ["gpt-6.2-astra"],
 				roleTargets: { sonnet: "gpt-6.2-astra" },
+				slotFallbackFamilies: [],
 			},
 			now + 60_000,
 		);
