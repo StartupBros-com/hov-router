@@ -8,12 +8,12 @@
  * `CLAUDE_MODEL_IDS` list — if a live fetch is unavailable.
  */
 import { promises as fs } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	BUNDLED_MODELS_AS_OF,
 	CLAUDE_MODEL_IDS,
 	getModelDisplayName,
+	getRouterCacheDir,
 	registerHeartbeat,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
@@ -33,6 +33,10 @@ export interface ModelCatalogEntry {
 	id: string;
 	displayName: string;
 	createdAt: string | null;
+	/** Anthropic's model line (e.g. "opus"), when the API reports one. */
+	line?: string;
+	/** Anthropic's lifecycle state ("active", "deprecated", ...), when reported. */
+	lifecycle?: string;
 }
 
 export interface ModelCatalog {
@@ -59,6 +63,8 @@ interface AnthropicModelsPageResponse {
 		id: string;
 		display_name?: string;
 		created_at?: string;
+		line?: unknown;
+		lifecycle?: unknown;
 		max_input_tokens?: unknown;
 		max_tokens?: unknown;
 		capabilities?: unknown;
@@ -75,6 +81,8 @@ function nativeEntry(
 		id: raw.id,
 		displayName: raw.display_name || raw.id,
 		createdAt: raw.created_at ?? null,
+		...(typeof raw.line === "string" ? { line: raw.line } : {}),
+		...(typeof raw.lifecycle === "string" ? { lifecycle: raw.lifecycle } : {}),
 		...(Object.hasOwn(raw, "max_input_tokens") ||
 		Object.hasOwn(raw, "max_tokens") ||
 		Object.hasOwn(raw, "capabilities")
@@ -110,9 +118,7 @@ const MAX_INITIAL_DELAY_MS = 120_000;
 const DEFAULT_TICK_SECONDS = 15 * 60;
 
 function getCacheDir(): string {
-	return (
-		process.env.HOV_ROUTER_MODELS_CACHE_DIR || join(tmpdir(), "hov-router")
-	);
+	return getRouterCacheDir();
 }
 
 function getCachePath(): string {
@@ -351,6 +357,15 @@ export async function getModelCatalog(): Promise<ModelCatalog> {
 	}
 
 	return fallbackCatalog();
+}
+
+/**
+ * The live catalog if one is already in memory, else null. Never does I/O, so
+ * request-path code can call it; a catalog still on disk is not visible until
+ * `getModelCatalog()` has loaded it once.
+ */
+export function getLiveModelCatalogSync(): ModelCatalog | null {
+	return memoryCatalog?.source === "live" ? memoryCatalog : null;
 }
 
 /**

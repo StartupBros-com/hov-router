@@ -50,6 +50,7 @@ export {
 	createAnthropicDegradedRuntimeHealth,
 	trackDegradedResponseTerminal,
 } from "./anthropic-degraded-runtime";
+export { registerAnthropicLatestModelResolver } from "./anthropic-latest-model";
 export { CacheAffinityOrderer } from "./cache-affinity-orderer";
 export {
 	COHORT_SEAL_CONTRACT_VERSION,

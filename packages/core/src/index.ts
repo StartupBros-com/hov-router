@@ -75,6 +75,7 @@ export type ModelMapping = { [anthropicModel: string]: string | string[] };
 export * from "./alert-events";
 export * from "./auth-failure-events";
 export * from "./build-provenance";
+export { getRouterCacheDir } from "./cache-dir";
 export * from "./cache-flight-cohort-seal";
 export * from "./cache-flight-recorder";
 export * from "./cache-metrics";
@@ -88,6 +89,11 @@ export {
 	registerHeartbeat,
 	registerUIRefresh,
 } from "./interval-manager";
+export {
+	type LatestModelResolver,
+	latestModelForFamily,
+	registerLatestModelResolver,
+} from "./latest-model";
 export {
 	CONCRETE_CLAUDE_MODEL_ID_PATTERN,
 	getAccountOwnedModelMappings,

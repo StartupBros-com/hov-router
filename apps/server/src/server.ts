@@ -131,6 +131,7 @@ import {
 	refreshModelCatalog,
 	refreshTokenAfterRejectedRedemption,
 	registerAccountRemovalTrackingClearer,
+	registerAnthropicLatestModelResolver,
 	registerCodexResetRedeemer,
 	registerCodexUsageRefresher,
 	registerPollingRestarter,
@@ -3303,6 +3304,10 @@ Available endpoints:
 
 	// Initialize NanoGPT pricing refresh if there are NanoGPT accounts (non-blocking)
 	void initializeNanoGPTPricingIfAccountsExist(dbOps, pricingLogger);
+
+	// Bare family aliases ("opus") follow the newest active model in the live
+	// catalog, else models.dev, else the compiled constants.
+	registerAnthropicLatestModelResolver();
 
 	// Initialize the live Anthropic model catalog refresh scheduler (weekly by
 	// default, configurable via HOV_ROUTER_MODELS_REFRESH_HOURS; a

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	LATEST_MODEL_BY_FAMILY,
+	registerLatestModelResolver,
 	resolveFamilyAliasModel,
 } from "@hov-router/core";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
@@ -65,6 +66,36 @@ describe("ComboRepository family alias policy conversion", () => {
 		expect(
 			preview.candidates.some((candidate) => candidate.family === "sonnet"),
 		).toBeFalse();
+	});
+
+	it("previews the resolver's latest model as the alias target", async () => {
+		registerLatestModelResolver((family) =>
+			family === "opus" ? "claude-opus-9-9" : null,
+		);
+		try {
+			await repo.updateFamilyPolicy("opus", {
+				managed_model: "claude-opus-9-9",
+			});
+			const preview = await repo.previewFamilyAliasPolicy();
+			const candidate = preview.candidates.find(
+				(item) => item.identity.kind === "family_assignment",
+			);
+			expect(candidate).toMatchObject({
+				family: "opus",
+				current_value: "claude-opus-9-9",
+				latest_target: "claude-opus-9-9",
+			});
+			// The compiled constant is no longer the latest, so a slot pinned to it is not offered.
+			expect(
+				preview.candidates.some(
+					(item) =>
+						item.identity.kind === "combo_slot" &&
+						item.identity.slot_id === "slot-opus",
+				),
+			).toBeFalse();
+		} finally {
+			registerLatestModelResolver(null);
+		}
 	});
 
 	it("converts a selected subset atomically and advances revision once", async () => {

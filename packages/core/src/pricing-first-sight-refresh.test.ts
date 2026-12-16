@@ -14,8 +14,8 @@ import {
 	setSystemTime,
 } from "bun:test";
 import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getRouterCacheDir } from "./cache-dir";
 import {
 	estimateCostUSD,
 	isModelPriced,
@@ -24,7 +24,7 @@ import {
 	warmPricingCatalog,
 } from "./pricing";
 
-const DISK_CACHE_PATH = join(tmpdir(), "hov-router", "models.dev.json");
+const DISK_CACHE_PATH = join(getRouterCacheDir(), "models.dev.json");
 const MODELS_DEV_URL = "https://models.dev/api.json";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;

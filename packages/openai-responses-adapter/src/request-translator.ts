@@ -1,8 +1,6 @@
 import {
 	CLAUDE_MODEL_IDS,
-	LATEST_HAIKU_MODEL,
-	LATEST_OPUS_MODEL,
-	LATEST_SONNET_MODEL,
+	latestModelForFamily,
 	supportsForcedToolChoice,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
@@ -45,14 +43,14 @@ function mapGptModelToClaudeFamily(
 	if (!lower.startsWith("gpt-")) return model;
 	if (lower.endsWith("-pro"))
 		return forcedToolCompatible(
-			LATEST_OPUS_MODEL,
+			latestModelForFamily("opus"),
 			CLAUDE_MODEL_IDS.OPUS_5,
 			forcedToolChoice,
 		);
 	if (lower.endsWith("-mini") || lower.endsWith("-nano"))
-		return LATEST_HAIKU_MODEL;
+		return latestModelForFamily("haiku");
 	return forcedToolCompatible(
-		LATEST_SONNET_MODEL,
+		latestModelForFamily("sonnet"),
 		CLAUDE_MODEL_IDS.SONNET_5,
 		forcedToolChoice,
 	);

@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
 	CLAUDE_MODEL_IDS,
 	LATEST_HAIKU_MODEL,
 	LATEST_OPUS_MODEL,
 	LATEST_SONNET_MODEL,
+	registerLatestModelResolver,
 } from "@hov-router/core";
 import { logBus } from "@hov-router/logger";
 import type { LogEvent } from "@hov-router/types";
@@ -730,6 +731,19 @@ describe("translateRequestToAnthropic", () => {
 					tool_choice: "required",
 				}).model,
 			).toBe(CLAUDE_MODEL_IDS.SONNET_5_5);
+		});
+	});
+
+	describe("gpt-5 model mapping follows the latest-model resolver", () => {
+		afterEach(() => registerLatestModelResolver(null));
+
+		test("each family maps to the resolver's model", () => {
+			registerLatestModelResolver((family) => `claude-${family}-9-9`);
+			const model = (name: string) =>
+				translateRequestToAnthropic({ model: name, input: [] }).model;
+			expect(model("gpt-5.5-pro")).toBe("claude-opus-9-9");
+			expect(model("gpt-5.4-mini")).toBe("claude-haiku-9-9");
+			expect(model("gpt-5.5")).toBe("claude-sonnet-9-9");
 		});
 	});
 

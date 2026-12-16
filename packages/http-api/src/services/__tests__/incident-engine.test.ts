@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "@hov-router/config";
-import { requestEvents } from "@hov-router/core";
+import { registerLatestModelResolver, requestEvents } from "@hov-router/core";
 import { BunSqlAdapter, runMigrations } from "@hov-router/database";
 import {
 	IncidentEngine,
@@ -568,5 +568,47 @@ describe("IncidentEngine stateful lifecycle (#1202)", () => {
 		);
 		expect(unknownInc?.accountName).toBe("max-primary");
 		await service.stop();
+	});
+});
+
+describe("stale combo override incident follows the latest-model resolver", () => {
+	afterEach(() => registerLatestModelResolver(null));
+
+	async function observeDowngrade(): Promise<string[]> {
+		const h = setupHarness();
+		cleanups.push(h.cleanup);
+		const bridge = new IncidentEventBridge(h.db, h.config, h.engine);
+		await bridge.evaluateRequest({
+			id: "downgrade-req",
+			timestamp: new Date(1_800_000_000_000).toISOString(),
+			method: "POST",
+			path: "/v1/messages",
+			accountUsed: "00000000-0000-4000-8000-000000000001",
+			statusCode: 200,
+			success: true,
+			model: "claude-opus-5-5",
+			originalModel: "claude-opus-5-6",
+			comboModelOverride: {
+				from: "claude-opus-5-6",
+				to: "claude-opus-5-5",
+			},
+		} as Parameters<typeof bridge.evaluateRequest>[0]);
+		const list = await h.engine.list(50, 1_800_000_001_000);
+		return list.incidents.map((i) => i.fingerprint);
+	}
+
+	it("fires when the overridden model is the resolver's latest", async () => {
+		registerLatestModelResolver((family) =>
+			family === "opus" ? "claude-opus-5-6" : null,
+		);
+		expect(await observeDowngrade()).toContain(
+			"route.silent_downgrade:opus:claude-opus-5-5",
+		);
+	});
+
+	it("stays quiet when the overridden model is not the latest the resolver knows", async () => {
+		expect(await observeDowngrade()).not.toContain(
+			"route.silent_downgrade:opus:claude-opus-5-5",
+		);
 	});
 });

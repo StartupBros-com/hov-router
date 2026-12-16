@@ -1,6 +1,6 @@
 import { promises as fs, readFileSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getRouterCacheDir } from "./cache-dir";
 import { catalogSectionForModel } from "./catalog-diff";
 import { TIME_CONSTANTS } from "./constants";
 import {
@@ -65,6 +65,10 @@ export interface ModelDef {
 	limit?: { context?: number; input?: number; output?: number };
 	/** ISO date (YYYY-MM or YYYY-MM-DD) the model was released, when known. */
 	release_date?: string;
+	/** models.dev model line (e.g. "claude-opus"), when published. */
+	family?: string;
+	/** models.dev lifecycle marker ("alpha", "beta" or "deprecated"), when set. */
+	status?: string;
 	/** Whether the model supports tool calling, when the catalogue declares it. */
 	tool_call?: boolean;
 }
@@ -565,7 +569,7 @@ class PriceCatalogue {
 	}
 
 	private getCacheDir(): string {
-		return join(tmpdir(), "hov-router");
+		return getRouterCacheDir();
 	}
 
 	private getCachePath(): string {
@@ -1330,6 +1334,10 @@ export interface CatalogModelSummary {
 	releaseDate?: string;
 	/** models.dev `tool_call`, when the catalogue declares it. */
 	toolCall?: boolean;
+	/** models.dev `family` (e.g. "claude-opus"), when published. */
+	family?: string;
+	/** models.dev `status` ("alpha", "beta" or "deprecated"), when set. */
+	status?: string;
 	cost?: ModelCost;
 }
 
@@ -1353,6 +1361,8 @@ export function getCatalogModelSummaries(
 				typeof def?.limit?.context === "number" ? def.limit.context : undefined,
 			releaseDate: def?.release_date,
 			toolCall: def?.tool_call,
+			family: typeof def?.family === "string" ? def.family : undefined,
+			status: typeof def?.status === "string" ? def.status : undefined,
 			cost: def?.cost,
 		}));
 	} catch {

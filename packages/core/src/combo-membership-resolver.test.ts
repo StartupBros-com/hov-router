@@ -16,6 +16,7 @@ import {
 	resolveComboProposalPolicyModel,
 	resolveEffectiveComboMembership,
 } from "./combo-membership-resolver";
+import { registerLatestModelResolver } from "./latest-model";
 import { CLAUDE_MODEL_IDS, LATEST_MODEL_BY_FAMILY } from "./models";
 
 function account(overrides: Partial<Account> = {}): Account {
@@ -514,6 +515,26 @@ describe("resolveEffectiveComboMembership", () => {
 			logical_model: LATEST_MODEL_BY_FAMILY.opus,
 			source: "managed",
 		});
+	});
+
+	it("resolves a bare family alias on the managed_model policy through the latest-model resolver", () => {
+		registerLatestModelResolver(() => "claude-opus-9-9");
+		try {
+			const policy = snapshot("opus", {
+				assignment: { ...snapshot().assignment, managed_model: "opus" },
+			});
+			const result = resolveEffectiveComboMembership(
+				policy,
+				[account()],
+				dependencies(),
+			);
+			expect(result.members[0]).toMatchObject({
+				logical_model: "claude-opus-9-9",
+				source: "managed",
+			});
+		} finally {
+			registerLatestModelResolver(null);
+		}
 	});
 
 	it("does not resolve a family alias that belongs to a different family and reports ambiguous", () => {

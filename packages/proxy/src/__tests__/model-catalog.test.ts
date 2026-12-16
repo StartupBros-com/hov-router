@@ -1244,4 +1244,57 @@ describe("model-catalog", () => {
 			expect(catalog.models[0]?.id).toBe("claude-sonnet-5");
 		});
 	});
+
+	describe("line, lifecycle and cache location", () => {
+		const listing = JSON.stringify({
+			data: [
+				{
+					id: "claude-opus-5-5",
+					display_name: "Claude Opus 5.5",
+					created_at: "2026-09-21T00:00:00Z",
+					line: "opus",
+					lifecycle: "active",
+				},
+				{ id: "claude-legacy", display_name: "No line", line: 7 },
+			],
+			has_more: false,
+		});
+
+		it("keeps line and lifecycle from the API and reloads them from disk", async () => {
+			await ingestModelsListing(listing, makeAccount(), null);
+			resetModelCatalogForTest();
+			const catalog = await getModelCatalog();
+			expect(catalog.models).toEqual([
+				{
+					id: "claude-opus-5-5",
+					displayName: "Claude Opus 5.5",
+					createdAt: "2026-09-21T00:00:00Z",
+					line: "opus",
+					lifecycle: "active",
+				},
+				{ id: "claude-legacy", displayName: "No line", createdAt: null },
+			]);
+		});
+
+		it("writes anthropic-models.json to the router config directory, not the temp directory, without an override", async () => {
+			const savedXdg = process.env.XDG_CONFIG_HOME;
+			const configHome = join(tmpdir(), "hov-router-test-model-catalog-xdg");
+			delete process.env.HOV_ROUTER_MODELS_CACHE_DIR;
+			process.env.XDG_CONFIG_HOME = configHome;
+			try {
+				await ingestModelsListing(listing, makeAccount(), null);
+				const written = JSON.parse(
+					await fs.readFile(
+						join(configHome, "hov-router", "anthropic-models.json"),
+						"utf-8",
+					),
+				);
+				expect(written.models[0].id).toBe("claude-opus-5-5");
+			} finally {
+				if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+				else process.env.XDG_CONFIG_HOME = savedXdg;
+				await fs.rm(configHome, { recursive: true, force: true });
+			}
+		});
+	});
 });
