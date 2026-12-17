@@ -3,7 +3,7 @@
  * mentions the tag by name (#1294).
  */
 import { afterAll, expect, test } from "bun:test";
-import { stripReminders } from "../request";
+import { humanParts, stripReminders } from "../request";
 import {
 	type Env,
 	fakeLog,
@@ -55,6 +55,21 @@ test("an injected block whose own text names the tag is removed whole", () => {
 	expect(stripReminders(NAMING_BLOCK)).toBe("");
 	expect(stripReminders(`fix the bug\n${NAMING_BLOCK}`)).toBe("fix the bug\n");
 	expect(stripReminders(`${NAMING_BLOCK}\n${MENTION}`).trim()).toBe(MENTION);
+});
+
+test("a wrapper that follows an injected block in the same text is still dropped", () => {
+	const wrappers = [
+		"<command-name>/foo</command-name>\n<command-args>x</command-args>",
+		"<local-command-caveat>Caveat: ignore</local-command-caveat>",
+	];
+	for (const wrapper of wrappers) {
+		const text = `<system-reminder>\nctx\n</system-reminder>\n${wrapper}`;
+		const { parts } = humanParts([
+			{ type: "text", text },
+			{ type: "text", text: "fix the bug" },
+		]);
+		expect(parts).toEqual(["fix the bug"]);
+	}
 });
 
 test("the agent gets none of an injected block that names the tag, as its own text block or beside typed text", async () => {

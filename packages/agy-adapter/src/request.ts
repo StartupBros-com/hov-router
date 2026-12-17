@@ -18,8 +18,9 @@ const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
 const WRAPPER_RE =
 	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
-// The same wrappers without `system-reminder`, for a text that is stripped of reminder blocks right after this test:
-// one block that carries a reminder and typed text keeps the typed text, and a typed mention of the tag survives.
+// The same wrappers without `system-reminder`, for a text whose reminder blocks are already stripped: a text that
+// carries a reminder and typed words keeps the typed words, a typed mention of the tag survives, and another wrapper
+// behind a reminder block is still seen at the start of what is left.
 const NON_REMINDER_WRAPPER_RE = new RegExp(
 	WRAPPER_RE.source.replace("system-reminder|", ""),
 );
@@ -118,13 +119,13 @@ export function humanParts(
 				dropped++;
 				return false;
 			})
+			.map((t) => stripReminders(t).trim())
 			.filter(
 				(t) =>
-					!NON_REMINDER_WRAPPER_RE.test(t.trimStart()) &&
-					!INTERRUPT_RE.test(t.trim()),
-			)
-			.map((t) => stripReminders(t).trim())
-			.filter(Boolean);
+					Boolean(t) &&
+					!NON_REMINDER_WRAPPER_RE.test(t) &&
+					!INTERRUPT_RE.test(t),
+			);
 		return { parts, dropped };
 	};
 

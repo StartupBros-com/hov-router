@@ -74,9 +74,17 @@ function aloneOnLine(text: string, at: number, tag: string): boolean {
 	);
 }
 
+/** Where the line holding `at` ends: the offset of its line break, or the end of the text. */
+function lineEnd(text: string, at: number): number {
+	const feed = text.indexOf("\n", at);
+	if (feed < 0) return text.length;
+	return feed > at && text[feed - 1] === "\r" ? feed - 1 : feed;
+}
+
 /**
- * Remove the blocks Claude Code writes: each tag alone on its own line. Only tags in that position count here, so a
- * tag the block's own text names mid-line neither ends the block early nor splits it. Inner blocks pair before outer.
+ * Remove the blocks Claude Code writes: each tag alone on its own line, or the whole block on one line that starts
+ * with the opening tag and ends with the closing one. Only tags in those positions count here, so a tag the block's
+ * own text names mid-line neither ends the block early nor splits it. Inner blocks pair before outer.
  */
 function stripWrittenBlocks(text: string): string {
 	const spans: Array<[number, number]> = [];
@@ -87,8 +95,18 @@ function stripWrittenBlocks(text: string): string {
 		if (close < 0) break;
 		const next = text.indexOf(REMINDER_OPEN, at);
 		if (next >= 0 && next < close) {
-			if (aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
 			at = next + REMINDER_OPEN.length;
+			if (aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
+			else if (next === 0 || text[next - 1] === "\n") {
+				const end = lineEnd(text, next);
+				if (
+					end - REMINDER_CLOSE.length >= at &&
+					text.endsWith(REMINDER_CLOSE, end)
+				) {
+					spans.push([next, end]);
+					at = end;
+				}
+			}
 			continue;
 		}
 		at = close + REMINDER_CLOSE.length;
@@ -113,7 +131,9 @@ function stripWrittenBlocks(text: string): string {
  *
  * Blocks in the shape Claude Code writes go first (see `stripWrittenBlocks`). A closing tag still left then pairs
  * with the nearest opening tag before it, so a block written inside a line is removed too. A tag that nothing pairs
- * with is kept as text: typed words may mention either tag by name (#1294).
+ * with is kept as text: typed words may mention either tag by name (#1294). That holds at the start of the text as
+ * well, so a block cut off before its closing tag passes as typed text; the other choice drops typed words that
+ * begin with the tag.
  */
 export function stripSystemReminders(text: string): string {
 	if (!text.includes(REMINDER_CLOSE)) return text;

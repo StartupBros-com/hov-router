@@ -45,7 +45,7 @@ describe("stripSystemReminders", () => {
 		expect(stripSystemReminders(`${two}\nfix it`)).toBe("\nfix it");
 	});
 
-	it("removes a whole block whose own text names the closing tag or holds a one-line block", () => {
+	it("removes a whole block whose own text names the closing tag mid-line or holds a one-line block", () => {
 		const closing = block(
 			"A block ends with </system-reminder> on a line of its own.\nMORE_CONTEXT",
 		);
@@ -54,6 +54,18 @@ describe("stripSystemReminders", () => {
 			"Example: <system-reminder>x</system-reminder> is a block.\nMORE_CONTEXT",
 		);
 		expect(stripSystemReminders(`${example}\nfix it`)).toBe("\nfix it");
+	});
+
+	it("removes a whole one-line block whose own text names the opening tag", () => {
+		const oneLine =
+			"<system-reminder>note mentions <system-reminder> tag</system-reminder>";
+		expect(stripSystemReminders(`${oneLine}\nfix`)).toBe("\nfix");
+		expect(stripSystemReminders(`fix\r\n${oneLine}\r\nit`)).toBe(
+			"fix\r\n\r\nit",
+		);
+		// A typed line that only starts with the tag is not a block.
+		const typed = "<system-reminder> is the tag my hook prints";
+		expect(stripSystemReminders(`${typed}\n${oneLine}`)).toBe(`${typed}\n`);
 	});
 
 	it("removes a block inside a block, and two blocks in a row", () => {
