@@ -373,6 +373,34 @@ describe("the suspension latch", () => {
 		expect(existsSync(join(env.stateDir, "BANNED"))).toBe(false);
 	});
 
+	test("the sentence on the closing line of a reply, in the same chunk as its text, does not latch", async () => {
+		const { env, id, ws } = setup("ban-lastline");
+		const r = await post(env, id, mainBody(ws, [user("BANLASTLINE")]));
+		expect(r.error).toBeNull();
+		expect(r.text).toContain("Quoting the notice");
+		expect(existsSync(join(env.stateDir, "BANNED"))).toBe(false);
+		const next = await post(
+			env,
+			id,
+			mainBody(ws, [user("BANLASTLINE"), assistant("x"), user("again")]),
+		);
+		expect(next.status).toBe(200);
+		expect(promptsWith(env, "again")).toBe(1);
+	});
+
+	test("the notice and its appeal link in two chunks still latches", async () => {
+		const { env, id, ws } = setup("ban-split");
+		await post(env, id, mainBody(ws, [user("BANSPLIT")]));
+		expect(existsSync(join(env.stateDir, "BANNED"))).toBe(true);
+	});
+
+	test("a model chunk that is one warning line quoting the sentence does not latch", async () => {
+		const { env, id, ws } = setup("ban-modelchunk");
+		const r = await post(env, id, mainBody(ws, [user("BANMODELCHUNK")]));
+		expect(r.error).toBeNull();
+		expect(existsSync(join(env.stateDir, "BANNED"))).toBe(false);
+	});
+
 	test("the notice latches also when the turn ends as a refusal or the process exits", async () => {
 		const a = setup("ban-refusal");
 		const r = await post(a.env, a.id, mainBody(a.ws, [user("BANREFUSAL")]));

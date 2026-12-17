@@ -7,6 +7,7 @@ import {
 	classifyRpcError,
 	type Fault,
 	finalNotice,
+	isLinkOnly,
 	quotaMessage,
 	refusal,
 	refusalFor,
@@ -359,8 +360,10 @@ export class TurnRunner {
 				const text = String(u.content.text);
 				// Failure and suspension notices are read from the end of this tail when the turn ends (finish).
 				task.tail = (task.tail + text).slice(-1000);
-				if (text.trim() !== "") task.lastChunk = text;
-				if (task.replyHead.length < 600 && !agyNotice(text)) {
+				// A link-only chunk after the notice (its appeal link) leaves the notice as the last chunk.
+				const linkOnly = isLinkOnly(text);
+				if (text.trim() !== "" && !linkOnly) task.lastChunk = text;
+				if (task.replyHead.length < 600 && !agyNotice(text) && !linkOnly) {
 					const candidate =
 						task.replyHead.length === 0 ? text.trimStart() : text;
 					if (candidate) {
@@ -471,7 +474,14 @@ export class TurnRunner {
 		if (terminal(task)) return;
 		let endState = state;
 		let endEv = ev;
-		const notice = finalNotice(task.tail);
+		// Only agy's own notice latches: a chunk of its own, as the completion path reads it. A closing line the model
+		// writes arrives with the rest of its text, so it does not suspend every other conversation.
+		const own = agyNotice(task.lastChunk);
+		// A model that streams a lone warning line after its own text is not agy: nothing the model said came before it.
+		const notice =
+			own && own === finalNotice(task.tail) && task.replyHead === ""
+				? own
+				: null;
 		if (
 			notice &&
 			classifyNotice(notice)?.kind === "suspended" &&

@@ -65,8 +65,23 @@ export function rememberTool(tools: Map<string, ToolSeen>, u: Frame) {
 	if (typeof u.kind === "string") t.kinds.add(u.kind);
 	for (const p of toolPaths(u)) t.paths.add(p);
 	for (const n of frameToolNames(u)) t.names.add(n);
-	if (u.rawInput && typeof u.rawInput === "object" && !t.rawInput)
-		t.rawInput = u.rawInput;
+	if (
+		u.rawInput &&
+		typeof u.rawInput === "object" &&
+		!Array.isArray(u.rawInput)
+	) {
+		// A later frame fills in what an earlier one lacked or left empty or partial: the latest non-empty value of a
+		// key wins, so the card shows what will run, and an empty later value never erases a real one. A BypassSandbox
+		// flag once seen is never dropped or cleared: where the frames disagree, the user is asked.
+		const bypass =
+			t.rawInput?.BypassSandbox === true || u.rawInput.BypassSandbox === true;
+		const next = { ...t.rawInput };
+		for (const [k, v] of Object.entries(u.rawInput))
+			if (v !== "" && v !== null && v !== undefined) next[k] = v;
+			else if (!(k in next)) next[k] = v;
+		if (bypass) next.BypassSandbox = true;
+		t.rawInput = next;
+	}
 	tools.set(id, t);
 }
 

@@ -74,6 +74,14 @@ export function finalNotice(tail: string): string | null {
 	return NOTICE_RE.test(line) || TERMINATED_RE.test(line) ? line : null;
 }
 
+/** A chunk of nothing but blank and link lines: the appeal link agy may send after its notice as a chunk of its own. */
+export const isLinkOnly = (chunk: string): boolean =>
+	chunk.trim() !== "" &&
+	chunk
+		.split("\n")
+		.map((l) => l.trim())
+		.every((l) => l === "" || LINK_LINE_RE.test(l));
+
 /**
  * agy's own failure notice: a chunk holding nothing but one ⚠ line (agy writes "\n⚠ %s\n" as a chunk of its own),
  * plus blank and link lines. A ⚠ line the model writes to close its reply streams in with the rest of its text, so it
