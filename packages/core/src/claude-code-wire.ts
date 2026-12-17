@@ -83,7 +83,7 @@ function lineEnd(text: string, at: number): number {
 
 /**
  * Remove the blocks Claude Code writes: each tag alone on its own line, or the whole block on one line that starts
- * with the opening tag and ends with the closing one. Only tags in those positions count here, so a tag the block's
+ * with the opening tag and ends with the only closing tag on it. Only tags in those positions count here, so a tag the block's
  * own text names mid-line neither ends the block early nor splits it. Inner blocks pair before outer.
  */
 function stripWrittenBlocks(text: string): string {
@@ -99,10 +99,9 @@ function stripWrittenBlocks(text: string): string {
 			if (aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
 			else if (next === 0 || text[next - 1] === "\n") {
 				const end = lineEnd(text, next);
-				if (
-					end - REMINDER_CLOSE.length >= at &&
-					text.endsWith(REMINDER_CLOSE, end)
-				) {
+				// One closing tag, at the line's end: with another before it the line holds blocks and typed
+				// words between them, which pass 2 takes apart.
+				if (close === end - REMINDER_CLOSE.length) {
 					spans.push([next, end]);
 					at = end;
 				}

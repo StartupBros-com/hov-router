@@ -63,6 +63,12 @@ describe("stripSystemReminders", () => {
 		expect(stripSystemReminders(`fix\r\n${oneLine}\r\nit`)).toBe(
 			"fix\r\n\r\nit",
 		);
+		// Two one-line blocks with typed words between them: the words stay.
+		expect(
+			stripSystemReminders(
+				"<system-reminder>a</system-reminder> keep <system-reminder>b</system-reminder>",
+			),
+		).toBe(" keep ");
 		// A typed line that only starts with the tag is not a block.
 		const typed = "<system-reminder> is the tag my hook prints";
 		expect(stripSystemReminders(`${typed}\n${oneLine}`)).toBe(`${typed}\n`);
