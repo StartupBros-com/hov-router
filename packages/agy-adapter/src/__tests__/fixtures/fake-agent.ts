@@ -390,6 +390,9 @@ async function runPrompt(s: Sess, text: string): Promise<string> {
 		return end(s, [
 			"Done. The log showed one failure.\n⚠ Note: Individual quota reached. Resets in 2h0m0s.\n",
 		]);
+	// the model closing its own reply on a warning line that quotes the suspension sentence, in the same chunk as its text
+	if (text.includes("BANLASTLINE"))
+		return end(s, [`Done. Quoting the notice:\n⚠ ${TOS_SENTENCE}\n`]);
 	// the model quoting the sentence in the middle of an ordinary reply
 	if (text.includes("QUOTEBAN"))
 		return end(s, [

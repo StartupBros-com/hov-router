@@ -65,8 +65,14 @@ export function rememberTool(tools: Map<string, ToolSeen>, u: Frame) {
 	if (typeof u.kind === "string") t.kinds.add(u.kind);
 	for (const p of toolPaths(u)) t.paths.add(p);
 	for (const n of frameToolNames(u)) t.names.add(n);
-	if (u.rawInput && typeof u.rawInput === "object" && !t.rawInput)
-		t.rawInput = u.rawInput;
+	if (u.rawInput && typeof u.rawInput === "object") {
+		// A later frame may fill in what an earlier one lacked. Earlier values stay, except that a BypassSandbox flag
+		// once seen is never dropped or cleared: where the frames disagree, the user is asked.
+		const bypass =
+			t.rawInput?.BypassSandbox === true || u.rawInput.BypassSandbox === true;
+		t.rawInput = { ...u.rawInput, ...t.rawInput };
+		if (bypass) t.rawInput.BypassSandbox = true;
+	}
 	tools.set(id, t);
 }
 

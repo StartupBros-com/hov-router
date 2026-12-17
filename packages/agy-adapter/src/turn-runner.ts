@@ -471,7 +471,10 @@ export class TurnRunner {
 		if (terminal(task)) return;
 		let endState = state;
 		let endEv = ev;
-		const notice = finalNotice(task.tail);
+		// Only agy's own notice latches: a chunk of its own, as the completion path reads it. A closing line the model
+		// writes arrives with the rest of its text, so it does not suspend every other conversation.
+		const own = agyNotice(task.lastChunk);
+		const notice = own && own === finalNotice(task.tail) ? own : null;
 		if (
 			notice &&
 			classifyNotice(notice)?.kind === "suspended" &&
