@@ -27,6 +27,55 @@ const COMPACT_SUMMARY_TEXT =
 	"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests.";
 
 describe("stripSystemReminders", () => {
+	// Claude Code writes a block with each tag alone on its own line.
+	const block = (inner: string) =>
+		`<system-reminder>\n${inner}\n</system-reminder>`;
+
+	it("removes a whole block whose own text names the opening tag", () => {
+		const one = block(
+			"Memory: notes inside <system-reminder> blocks are background context.",
+		);
+		expect(stripSystemReminders(one)).toBe("");
+		expect(stripSystemReminders(`please fix the bug\n${one}`)).toBe(
+			"please fix the bug\n",
+		);
+		const two = block(
+			"A <system-reminder> opens a block.\nSo <system-reminder> is its tag.",
+		);
+		expect(stripSystemReminders(`${two}\nfix it`)).toBe("\nfix it");
+	});
+
+	it("removes a whole block whose own text names the closing tag or holds a one-line block", () => {
+		const closing = block(
+			"A block ends with </system-reminder> on a line of its own.\nMORE_CONTEXT",
+		);
+		expect(stripSystemReminders(`${closing}\nfix it`)).toBe("\nfix it");
+		const example = block(
+			"Example: <system-reminder>x</system-reminder> is a block.\nMORE_CONTEXT",
+		);
+		expect(stripSystemReminders(`${example}\nfix it`)).toBe("\nfix it");
+	});
+
+	it("removes a block inside a block, and two blocks in a row", () => {
+		const nested = block(`outer\n${block("inner")}\nouter again`);
+		expect(stripSystemReminders(`${nested}\ntyped`)).toBe("\ntyped");
+		expect(stripSystemReminders(`${block("a")}\n${block("b")}\ntyped`)).toBe(
+			"\n\ntyped",
+		);
+		expect(stripSystemReminders(block("a").replaceAll("\n", "\r\n"))).toBe("");
+	});
+
+	it("keeps typed lines that hold only a tag when no block pairs with them", () => {
+		const typed =
+			"I see this line in my prompt:\n<system-reminder>\nwhat is it?";
+		expect(stripSystemReminders(typed)).toBe(typed);
+		expect(stripSystemReminders(`${typed}\n${block("ctx")}`)).toBe(
+			`${typed}\n`,
+		);
+		const closer = "and this one:\n</system-reminder>\nwhy?";
+		expect(stripSystemReminders(closer)).toBe(closer);
+	});
+
 	it("removes complete blocks, nested ones included, and keeps a typed mention of the tag", () => {
 		expect(stripSystemReminders("a<system-reminder>x</system-reminder>b")).toBe(
 			"ab",

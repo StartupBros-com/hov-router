@@ -47,6 +47,38 @@ test("an injected block and a typed mention in one message: the block goes, the 
 	expect(stripReminders(mentionFirst).trim()).toBe(MENTION);
 });
 
+// The shape Claude Code writes: each tag alone on its own line. This block's own text names the tag.
+const NAMING_BLOCK =
+	"<system-reminder>\nINJECTED_HEAD: notes inside <system-reminder> blocks are background context.\nINJECTED_TAIL\n</system-reminder>";
+
+test("an injected block whose own text names the tag is removed whole", () => {
+	expect(stripReminders(NAMING_BLOCK)).toBe("");
+	expect(stripReminders(`fix the bug\n${NAMING_BLOCK}`)).toBe("fix the bug\n");
+	expect(stripReminders(`${NAMING_BLOCK}\n${MENTION}`).trim()).toBe(MENTION);
+});
+
+test("the agent gets none of an injected block that names the tag, as its own text block or beside typed text", async () => {
+	const env = makeEnv();
+	envs.push(env);
+	const cases: Array<[string, ReturnType<typeof user>]> = [
+		["reminder-naming-own-0123456789", user(NAMING_BLOCK, "fix the bug")],
+		["reminder-naming-with-0123456789", user(`fix the bug\n${NAMING_BLOCK}`)],
+	];
+	for (const [id, message] of cases) {
+		const ws = makeProject(env, id.slice(0, 19), id);
+		await post(env, id, mainBody(ws, [message]));
+	}
+	const prompts = fakeLog(env)
+		.filter((e) => e.ev === "prompt")
+		.map((e) => e.text as string);
+	expect(prompts).toHaveLength(2);
+	for (const sent of prompts) {
+		expect(sent).toContain("fix the bug");
+		expect(sent).not.toContain("INJECTED_");
+		expect(sent).not.toContain("system-reminder");
+	}
+});
+
 test("the agent receives the whole typed prompt that mentions <system-reminder>", async () => {
 	const env = makeEnv();
 	envs.push(env);

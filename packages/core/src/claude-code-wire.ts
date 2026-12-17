@@ -65,13 +65,59 @@ function isPlainObject(value: unknown): value is JsonObject {
 const REMINDER_OPEN = "<system-reminder>";
 const REMINDER_CLOSE = "</system-reminder>";
 
+/** True when the tag at `at` is the only thing on its line. */
+function aloneOnLine(text: string, at: number, tag: string): boolean {
+	const end = at + tag.length;
+	return (
+		(at === 0 || text[at - 1] === "\n") &&
+		(end === text.length || text[end] === "\n" || text.startsWith("\r\n", end))
+	);
+}
+
 /**
- * Strip complete `<system-reminder>...</system-reminder>` blocks from text. Each closing tag pairs with the nearest
- * opening tag before it. An opening tag that no closing tag pairs with is not a block Claude Code wrote, so it and the
- * text after it are kept: typed text may mention the tag by name.
+ * Remove the blocks Claude Code writes: each tag alone on its own line. Only tags in that position count here, so a
+ * tag the block's own text names mid-line neither ends the block early nor splits it. Inner blocks pair before outer.
+ */
+function stripWrittenBlocks(text: string): string {
+	const spans: Array<[number, number]> = [];
+	const open: number[] = [];
+	let at = 0;
+	for (;;) {
+		const close = text.indexOf(REMINDER_CLOSE, at);
+		if (close < 0) break;
+		const next = text.indexOf(REMINDER_OPEN, at);
+		if (next >= 0 && next < close) {
+			if (aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
+			at = next + REMINDER_OPEN.length;
+			continue;
+		}
+		at = close + REMINDER_CLOSE.length;
+		if (!aloneOnLine(text, close, REMINDER_CLOSE)) continue;
+		const start = open.pop();
+		if (start === undefined) continue;
+		while (spans.length > 0 && spans[spans.length - 1][0] > start) spans.pop();
+		spans.push([start, at]);
+	}
+	if (spans.length === 0) return text;
+	let out = "";
+	let kept = 0;
+	for (const [start, end] of spans) {
+		out += text.slice(kept, start);
+		kept = end;
+	}
+	return out + text.slice(kept);
+}
+
+/**
+ * Strip `<system-reminder>...</system-reminder>` blocks from text.
+ *
+ * Blocks in the shape Claude Code writes go first (see `stripWrittenBlocks`). A closing tag still left then pairs
+ * with the nearest opening tag before it, so a block written inside a line is removed too. A tag that nothing pairs
+ * with is kept as text: typed words may mention either tag by name (#1294).
  */
 export function stripSystemReminders(text: string): string {
-	let out = text;
+	if (!text.includes(REMINDER_CLOSE)) return text;
+	let out = stripWrittenBlocks(text);
 	let from = 0;
 	for (;;) {
 		const end = out.indexOf(REMINDER_CLOSE, from);
