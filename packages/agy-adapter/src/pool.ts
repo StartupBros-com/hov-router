@@ -108,7 +108,17 @@ export class HostPool {
 		const deadline = Date.now() + queueWaitMs;
 		try {
 			for (;;) {
-				if (host.live) return host;
+				if (host.live) {
+					// A process that is being stopped still holds its slot until it exits. Wait, then take the cap
+					// check again: the slot may have gone to another workspace meanwhile, and a restart must not
+					// start a second process beside it.
+					if (host.stopping) {
+						await host.waitForStop();
+						host.releaseIfUnused();
+						continue;
+					}
+					return host;
+				}
 				if (this.liveCount < maxProcesses) {
 					host.reserve();
 					return host;
