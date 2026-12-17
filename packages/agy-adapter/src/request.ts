@@ -18,6 +18,12 @@ const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
 const WRAPPER_RE =
 	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
+// The same wrappers without `system-reminder`, for a text that is stripped of reminder blocks right after this test:
+// one block that carries a reminder and typed text keeps the typed text, and a typed mention of the tag survives.
+const NON_REMINDER_WRAPPER_RE = new RegExp(
+	WRAPPER_RE.source.replace("system-reminder|", ""),
+);
+
 export const stripReminders = (t: string): string => stripSystemReminders(t);
 
 // With ultracode on, Claude Code attaches its bundled workflow-authoring skill to every user turn as a separate
@@ -113,7 +119,9 @@ export function humanParts(
 				return false;
 			})
 			.filter(
-				(t) => !WRAPPER_RE.test(t.trimStart()) && !INTERRUPT_RE.test(t.trim()),
+				(t) =>
+					!NON_REMINDER_WRAPPER_RE.test(t.trimStart()) &&
+					!INTERRUPT_RE.test(t.trim()),
 			)
 			.map((t) => stripReminders(t).trim())
 			.filter(Boolean);

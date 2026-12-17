@@ -18,8 +18,10 @@ export const CLAUDE_CODE_COMPACT_SUMMARY_PREFIX =
 
 const BILLING_LINE_PREFIX = `${ANTHROPIC_BILLING_HEADER}:`;
 const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
+// `system-reminder` is not listed: reminder blocks are stripped from the text before this test, and a text that still
+// opens with the tag after that is typed text mentioning it.
 const WRAPPER_RE =
-	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
+	/^<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
 /**
  * Coarse 4-way partition used by Router's `sideRequests` policy (preserving
@@ -60,15 +62,27 @@ function isPlainObject(value: unknown): value is JsonObject {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Strip `<system-reminder>...</system-reminder>` blocks from text. */
+const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
+
+/**
+ * Strip complete `<system-reminder>...</system-reminder>` blocks from text. Each closing tag pairs with the nearest
+ * opening tag before it. An opening tag that no closing tag pairs with is not a block Claude Code wrote, so it and the
+ * text after it are kept: typed text may mention the tag by name.
+ */
 export function stripSystemReminders(text: string): string {
 	let out = text;
+	let from = 0;
 	for (;;) {
-		const start = out.indexOf("<system-reminder>");
-		if (start < 0) return out;
-		const end = out.indexOf("</system-reminder>", start);
-		if (end < 0) return out.slice(0, start);
-		out = out.slice(0, start) + out.slice(end + "</system-reminder>".length);
+		const end = out.indexOf(REMINDER_CLOSE, from);
+		if (end < 0) return out;
+		const start = out.lastIndexOf(REMINDER_OPEN, end);
+		if (start < 0) {
+			from = end + REMINDER_CLOSE.length;
+			continue;
+		}
+		out = out.slice(0, start) + out.slice(end + REMINDER_CLOSE.length);
+		from = start;
 	}
 }
 
