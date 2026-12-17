@@ -15,15 +15,24 @@ import { refusal } from "./agy-errors";
 type Body = any;
 
 const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
-const WRAPPER_RE =
-	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
+const WRAPPER_TAGS = [
+	"local-command-caveat",
+	"command-name",
+	"command-message",
+	"command-args",
+	"local-command-stdout",
+	"local-command-stderr",
+	"bash-input",
+	"bash-stdout",
+	"bash-stderr",
+	"user-memory-input",
+];
+const WRAPPER_RE = new RegExp(`^<(system-reminder|${WRAPPER_TAGS.join("|")})>`);
 
 // The same wrappers without `system-reminder`, for a text whose reminder blocks are already stripped: a text that
 // carries a reminder and typed words keeps the typed words, a typed mention of the tag survives, and another wrapper
 // behind a reminder block is still seen at the start of what is left.
-const NON_REMINDER_WRAPPER_RE = new RegExp(
-	WRAPPER_RE.source.replace("system-reminder|", ""),
-);
+const NON_REMINDER_WRAPPER_RE = new RegExp(`^<(${WRAPPER_TAGS.join("|")})>`);
 
 export const stripReminders = (t: string): string => stripSystemReminders(t);
 

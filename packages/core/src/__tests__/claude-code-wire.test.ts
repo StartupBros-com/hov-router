@@ -94,6 +94,32 @@ describe("stripSystemReminders", () => {
 		expect(stripSystemReminders(closer)).toBe(closer);
 	});
 
+	it("known limit: a block whose own text has the opening tag alone on a line keeps its first part", () => {
+		// The closing line pairs with the nearest opening line. The outer opening tag then has nothing to pair with
+		// and stays, with the text under it. Pairing the closing line with the first opening line instead would take
+		// the typed words in the test above, which is the loss #1294 reported.
+		const text =
+			"<system-reminder>\nhead\n<system-reminder>\ntail\n</system-reminder>\ntyped";
+		expect(stripSystemReminders(text)).toBe("<system-reminder>\nhead\n\ntyped");
+	});
+
+	it("removes a block even when that brings the halves of a tag together", () => {
+		const halves =
+			"<system-rem<system-reminder>x</system-reminder>inder>y</system-reminder>z";
+		expect(stripSystemReminders(halves)).toBe("z");
+	});
+
+	it("takes time that grows with the text, not with its tags times the text", () => {
+		const closers = "line of text\n</system-reminder>".repeat(16000);
+		const openers = `${"a <system-reminder> b\n".repeat(16000)}</system-reminder>`;
+		const inline = "<system-reminder>x</system-reminder>".repeat(16000);
+		const began = performance.now();
+		expect(stripSystemReminders(closers)).toBe(closers);
+		expect(stripSystemReminders(openers).length).toBeLessThan(openers.length);
+		expect(stripSystemReminders(inline)).toBe("");
+		expect(performance.now() - began).toBeLessThan(400);
+	});
+
 	it("removes complete blocks, nested ones included, and keeps a typed mention of the tag", () => {
 		expect(stripSystemReminders("a<system-reminder>x</system-reminder>b")).toBe(
 			"ab",

@@ -82,72 +82,77 @@ function lineEnd(text: string, at: number): number {
 }
 
 /**
- * Remove the blocks Claude Code writes: each tag alone on its own line, or the whole block on one line that starts
- * with the opening tag and ends with the only closing tag on it. Only tags in those positions count here, so a tag the block's
- * own text names mid-line neither ends the block early nor splits it. Inner blocks pair before outer.
+ * Remove each paired opening and closing tag and what is between them, in one forward scan. A closing tag pairs
+ * with the nearest unpaired opening tag before it, so an inner block pairs before the outer one.
+ *
+ * With `written` set only the shape Claude Code writes counts: each tag alone on its own line, or the whole block on
+ * one line that starts with the opening tag and ends with the only closing tag on it. A tag the block's own text
+ * names mid-line then neither ends the block early nor splits it.
+ *
+ * Each search starts where the last one ended, so the cost grows with the length of the text, not with the number
+ * of tags times that length.
  */
-function stripWrittenBlocks(text: string): string {
+function removePaired(text: string, written: boolean): string {
 	const spans: Array<[number, number]> = [];
 	const open: number[] = [];
 	let at = 0;
-	for (;;) {
-		const close = text.indexOf(REMINDER_CLOSE, at);
-		if (close < 0) break;
-		const next = text.indexOf(REMINDER_OPEN, at);
+	let next = text.indexOf(REMINDER_OPEN);
+	let close = text.indexOf(REMINDER_CLOSE);
+	while (close >= 0) {
 		if (next >= 0 && next < close) {
 			at = next + REMINDER_OPEN.length;
-			if (aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
+			if (!written || aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
 			else if (next === 0 || text[next - 1] === "\n") {
 				const end = lineEnd(text, next);
 				// One closing tag, at the line's end: with another before it the line holds blocks and typed
-				// words between them, which pass 2 takes apart.
+				// words between them, which the second pass takes apart.
 				if (close === end - REMINDER_CLOSE.length) {
 					spans.push([next, end]);
 					at = end;
 				}
 			}
-			continue;
+		} else {
+			at = close + REMINDER_CLOSE.length;
+			if (!written || aloneOnLine(text, close, REMINDER_CLOSE)) {
+				const start = open.pop();
+				if (start !== undefined) {
+					while (spans.length > 0 && spans[spans.length - 1][0] > start)
+						spans.pop();
+					spans.push([start, at]);
+				}
+			}
 		}
-		at = close + REMINDER_CLOSE.length;
-		if (!aloneOnLine(text, close, REMINDER_CLOSE)) continue;
-		const start = open.pop();
-		if (start === undefined) continue;
-		while (spans.length > 0 && spans[spans.length - 1][0] > start) spans.pop();
-		spans.push([start, at]);
+		if (next >= 0 && next < at) next = text.indexOf(REMINDER_OPEN, at);
+		if (close < at) close = text.indexOf(REMINDER_CLOSE, at);
 	}
 	if (spans.length === 0) return text;
-	let out = "";
-	let kept = 0;
+	const kept: string[] = [];
+	let from = 0;
 	for (const [start, end] of spans) {
-		out += text.slice(kept, start);
-		kept = end;
+		kept.push(text.slice(from, start));
+		from = end;
 	}
-	return out + text.slice(kept);
+	kept.push(text.slice(from));
+	return kept.join("");
 }
 
 /**
  * Strip `<system-reminder>...</system-reminder>` blocks from text.
  *
- * Blocks in the shape Claude Code writes go first (see `stripWrittenBlocks`). A closing tag still left then pairs
- * with the nearest opening tag before it, so a block written inside a line is removed too. A tag that nothing pairs
- * with is kept as text: typed words may mention either tag by name (#1294). That holds at the start of the text as
- * well, so a block cut off before its closing tag passes as typed text; the other choice drops typed words that
- * begin with the tag.
+ * Blocks in the shape Claude Code writes go first. A closing tag still left then pairs with the nearest opening tag
+ * before it, wherever the two stand, so a block written inside a line is removed too; that pass repeats while it
+ * removes something, because taking a block out can bring the two halves of a tag together. A tag that nothing
+ * pairs with is kept as text: typed words may mention either tag by name (#1294). That holds at the start of the
+ * text as well, so a block cut off before its closing tag passes as typed text; the other choice drops typed words
+ * that begin with the tag.
  */
 export function stripSystemReminders(text: string): string {
 	if (!text.includes(REMINDER_CLOSE)) return text;
-	let out = stripWrittenBlocks(text);
-	let from = 0;
+	let out = removePaired(text, true);
 	for (;;) {
-		const end = out.indexOf(REMINDER_CLOSE, from);
-		if (end < 0) return out;
-		const start = out.lastIndexOf(REMINDER_OPEN, end);
-		if (start < 0) {
-			from = end + REMINDER_CLOSE.length;
-			continue;
-		}
-		out = out.slice(0, start) + out.slice(end + REMINDER_CLOSE.length);
-		from = start;
+		const less = removePaired(out, false);
+		if (less === out) return out;
+		out = less;
 	}
 }
 
