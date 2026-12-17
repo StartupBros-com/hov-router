@@ -326,6 +326,28 @@ describe("distillClaudeCodeForkRequest", () => {
 		expect(stats.preservedOmittedUserDirectives).toBeGreaterThan(0);
 	});
 
+	it("keeps a typed message that mentions the reminder tag in the excerpt digest, and drops the injected block", () => {
+		const mention =
+			"Our hook prints <system-reminder> into the log. Do NOT delete the log_KEEP.";
+		for (const typed of [mention, `<system-reminder> is the tag. ${mention}`]) {
+			const body = {
+				messages: [
+					{ role: "user", content: "Goal" },
+					{
+						role: "user",
+						content: `<system-reminder>INJECTED_BAIT</system-reminder>\n${typed}`,
+					},
+					{ role: "assistant", content: "x".repeat(30_000) },
+					{ role: "user", content: "Summarize." },
+				],
+			};
+			distillClaudeCodeForkRequest(body, "fork_compact", { maxChars: 12_000 });
+			const sent = JSON.stringify(body.messages);
+			expect(sent).toContain("Do NOT delete the log_KEEP");
+			expect(sent).not.toContain("INJECTED_BAIT");
+		}
+	});
+
 	it("fits serialized UTF-8 messages to an input budget without truncating the final instruction", () => {
 		const last = { role: "user", content: "Preserve this verbatim." };
 		const body = {

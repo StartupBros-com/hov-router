@@ -10,6 +10,7 @@ import {
 	isClaudeCodeRecapRequest,
 	isClaudeCodeSubagentRequest,
 	isClaudeCodeTitleRequest,
+	stripSystemReminders,
 } from "../claude-code-wire";
 
 const TOOL = {
@@ -24,6 +25,28 @@ const COMPACT_CRITICAL_TEXT =
 	"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation so far.";
 const COMPACT_SUMMARY_TEXT =
 	"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests.";
+
+describe("stripSystemReminders", () => {
+	it("removes complete blocks, nested ones included, and keeps a typed mention of the tag", () => {
+		expect(stripSystemReminders("a<system-reminder>x</system-reminder>b")).toBe(
+			"ab",
+		);
+		expect(
+			stripSystemReminders(
+				"<system-reminder>a <system-reminder>b</system-reminder> c</system-reminder>",
+			),
+		).toBe("");
+		// An unclosed tag (typed mention) is kept with its text, and a real block after it is still removed.
+		expect(
+			stripSystemReminders(
+				"mention <system-reminder> tag. real:<system-reminder>ctx</system-reminder> keep",
+			),
+		).toBe("mention <system-reminder> tag. real: keep");
+		expect(stripSystemReminders("only a mention <system-reminder> here")).toBe(
+			"only a mention <system-reminder> here",
+		);
+	});
+});
 
 describe("claude-code-wire", () => {
 	it("extracts billing fields and entrypoint from system blocks and header", () => {

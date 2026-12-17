@@ -3,15 +3,21 @@
  * fresh process: it is not handed the closing one, and sending it again is not refused (#1293).
  */
 import { afterAll, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
+	adapterLog,
+	alive,
 	assistant,
 	type Env,
+	fakeLog,
 	mainBody,
 	makeEnv,
 	makeProject,
 	post,
 	promptsWith,
 	user,
+	waitFor,
 } from "./fixtures/harness";
 
 const envs: Env[] = [];
@@ -75,4 +81,40 @@ test("a second message arriving in the same window is also delivered, once", asy
 	] as const)
 		if (n === 0) expect(r.error).toBeTruthy();
 		else expect(r.error).toBeFalsy();
+});
+
+/**
+ * The stop is held open (the fake agent lingers after its input closes) and the second message is sent only once the
+ * adapter has logged the stop, so the message is certain to arrive during it. maxProcesses stays 1 throughout: the
+ * restarted process for A waits for a slot instead of starting beside B's.
+ */
+test("a message that arrives during the stop is delivered, and the process cap holds", async () => {
+	const env = makeEnv({ queueWaitMs: 8000, maxQueue: 4 });
+	envs.push(env);
+	writeFileSync(join(env.fakeState, "flag-slow-exit"), "");
+	const a = "stop-race-4-a-0123456789";
+	const b = "stop-race-4-b-0123456789";
+	const wsA = makeProject(env, "A", a);
+	const wsB = makeProject(env, "B", b);
+	const a1 = await post(env, a, mainBody(wsA, [user("in A")]));
+	expect(a1.status).toBe(200);
+	const pb = post(env, b, mainBody(wsB, [user("in B")]));
+	expect(
+		await waitFor(
+			() => adapterLog(env).some((e) => e.ev === "agent-stop-idle"),
+			5000,
+		),
+	).toBe(true);
+	const second = await post(
+		env,
+		a,
+		mainBody(wsA, [user("in A"), assistant(a1.text), user("during the stop")]),
+	);
+	const rb = await pb;
+	expect(second.error).toBeFalsy();
+	expect(second.status).toBe(200);
+	expect(rb.status).toBe(200);
+	expect(promptsWith(env, "during the stop")).toBe(1);
+	const pids = [...new Set(fakeLog(env).map((e) => e.pid as number))];
+	expect(pids.filter(alive).length).toBeLessThanOrEqual(1);
 });
