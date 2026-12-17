@@ -33,7 +33,7 @@ const POINTER_RE =
 	/^Earlier conversation context is saved at ([^\n;]+); read it if needed to answer the request below\.\n\n/;
 
 describe("buildHandoffDigest (unit)", () => {
-	test("strips reminders, wrappers, ultracode workflow attachment, and thinking; compacts tools and marks omitted media", () => {
+	test("strips reminder blocks, wrappers, ultracode workflow attachment, and thinking; keeps a typed block that names the tags; compacts tools and marks omitted media", () => {
 		const messages = [
 			{
 				role: "user",
@@ -48,7 +48,11 @@ describe("buildHandoffDigest (unit)", () => {
 					},
 					{
 						type: "text",
-						text: "Investigate auth bug <system-reminder>secret reminder</system-reminder> in login.ts",
+						text: "Investigate auth bug <system-reminder>quoted note</system-reminder> in login.ts",
+					},
+					{
+						type: "text",
+						text: "Start with the null check\n<system-reminder>\nsecret reminder\n</system-reminder>",
 					},
 					{
 						type: "image",
@@ -91,7 +95,13 @@ describe("buildHandoffDigest (unit)", () => {
 		expect(digest?.includedMessages).toBe(4);
 		expect(digest?.omittedMessages).toBe(0);
 		const md = digest?.markdown ?? "";
-		expect(md).toContain("Investigate auth bug  in login.ts");
+		// A block that neither begins with the opening reminder tag nor ends with the closing one is taken to hold no
+		// reminder and is kept as typed (#1317); this test used to expect "Investigate auth bug  in login.ts". A reminder at the edge of a
+		// block still goes: see "secret reminder" below.
+		expect(md).toContain(
+			"Investigate auth bug <system-reminder>quoted note</system-reminder> in login.ts",
+		);
+		expect(md).toContain("Start with the null check");
 		expect(md).toContain("[image omitted: image/png]");
 		expect(md).toContain("Let me check login.ts.");
 		expect(md).toContain("Read(src/login.ts)");

@@ -3,7 +3,16 @@
  * mentions the tag by name (#1294).
  */
 import { afterAll, expect, test } from "bun:test";
-import { humanParts, stripReminders } from "../request";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { prepareHandoff } from "../history-sync";
+import {
+	compactionContinuationInMessage,
+	humanParts,
+	isRecap,
+	stripReminders,
+} from "../request";
 import {
 	type Env,
 	fakeLog,
@@ -65,6 +74,206 @@ test("a typed message that begins with the tag is kept whole", () => {
 	// begin with the tag, so it reaches the agent as text.
 	const cut = "<system-reminder>\nctx with no end";
 	expect(humanParts([{ type: "text", text: cut }]).parts).toEqual([cut]);
+});
+
+// In the requests captured so far a typed message is a text block of its own, and each reminder Claude Code writes
+// is another. A block that neither begins with the opening tag nor ends with the closing one is therefore taken to
+// hold no reminder, and is sent as typed (#1317).
+const TYPED_WITH_TAGS_INSIDE = [
+	// Mentions: two opening tags before two closing tags.
+	"alpha <system-reminder> bravo <system-reminder> charlie </system-reminder> delta </system-reminder> echo",
+	// A note pasted from a log, each tag on its own line.
+	"My log shows this:\n<system-reminder>\nPASTED_NOTE\n</system-reminder>\nIs PASTED_NOTE where the hook writes?",
+	// A pair inside a sentence.
+	"what does <system-reminder>x</system-reminder> mean in your prompt?",
+];
+
+test("a typed block with reminder tags between its other words is kept as typed", () => {
+	for (const typed of TYPED_WITH_TAGS_INSIDE) {
+		const { parts } = humanParts([
+			{ type: "text", text: NAMING_BLOCK },
+			{ type: "text", text: typed },
+			{ type: "text", text: "<system-reminder>\nINJECTED\n</system-reminder>" },
+		]);
+		expect(parts).toEqual([typed]);
+	}
+});
+
+test("a reminder at the edge of a block that also holds typed words is removed, and the typed words stay", () => {
+	const typed =
+		"Is </system-reminder> the end of what <system-reminder> starts? I saw <system-reminder> twice.";
+	// The second reminder names the opening tag in its own text: that tag is not left open for the typed
+	// closing tag after the block to close.
+	for (const reminder of [
+		"<system-reminder>\nINJECTED\n</system-reminder>",
+		NAMING_BLOCK,
+	])
+		for (const text of [`${reminder}\n${typed}`, `${typed}\n${reminder}`])
+			expect(humanParts([{ type: "text", text }]).parts).toEqual([typed]);
+});
+
+test("known limit: in a block with a tag at its edge, a typed pair goes like a reminder", () => {
+	// Nothing in the text tells whose pair it is. On a later turn Claude Code itself sends a pair typed at the start
+	// of a message as a block of its own, the shape of the reminders it writes.
+	const atStart = "<system-reminder>x</system-reminder> is in my prompt. Why?";
+	expect(humanParts([{ type: "text", text: atStart }]).parts).toEqual([
+		"is in my prompt. Why?",
+	]);
+	const atEnd =
+		"My prompt has a <system-reminder> in it, and ends with <system-reminder>x</system-reminder>";
+	expect(humanParts([{ type: "text", text: atEnd }]).parts).toEqual([
+		"My prompt has a <system-reminder> in it, and ends with",
+	]);
+	// A message typed as a whole reminder-shaped block is dropped, as it was before #1294: the request carries
+	// no mark of who wrote a block.
+	const whole = "<system-reminder>\ntyped by the person\n</system-reminder>";
+	expect(humanParts([{ type: "text", text: whole }]).parts).toEqual([]);
+});
+
+test("a compaction summary loses the reminder inside it and keeps the words around tags that do not pair", () => {
+	// A block Claude Code writes with a reminder between other text. Its prose names the tags too: an opening
+	// tag before the reminder and a closing tag after it, which are not a block and must not be paired.
+	const head =
+		"This session is being continued from a previous conversation that ran out of context.\nSUMMARY_HEAD: the tag <system-reminder> opens a block.";
+	const tail =
+		"SUMMARY_TAIL: a lone </system-reminder> closes one, and this line stays.";
+	const summary = `${head}\n<system-reminder>\nINJECTED\n</system-reminder>\n${tail}`;
+	const cleaned = compactionContinuationInMessage({
+		role: "user",
+		content: [{ type: "text", text: summary }],
+	});
+	expect(cleaned).toBe(`${head}\n\n${tail}`);
+	expect(humanParts([{ type: "text", text: summary }]).parts).toEqual([
+		`${head}\n\n${tail}`,
+	]);
+	// Known limit: an opening tag whose next tag is a closing tag is a block wherever it stands, so a summary
+	// sentence that names the two in that order loses the words between them.
+	const naming = `${head}\nThe code strips blocks between <system-reminder> and </system-reminder> tags; SUMMARY_WORDS_AFTER stay.`;
+	expect(
+		compactionContinuationInMessage({
+			role: "user",
+			content: [{ type: "text", text: naming }],
+		}),
+	).toBe(
+		`${head}\nThe code strips blocks between  tags; SUMMARY_WORDS_AFTER stay.`,
+	);
+});
+
+// Reminders in layouts Claude Code is not known to write. Each holds a whole block in its own text.
+const PAIR = "<system-reminder>x</system-reminder>";
+const OFF_LAYOUT_REMINDERS = [
+	`<system-reminder>Context line one\nSee ${PAIR} for the shape\nINJECTED\n</system-reminder>`,
+	`<system-reminder>\nNote. Example: ${PAIR} is a block.\nINJECTED\n</system-reminder> `,
+	`<system-reminder>\r\nNote. Example: ${PAIR} is a block.\r\nINJECTED\r\n</system-reminder>\r`,
+	`<system-reminder>INJECTED ${PAIR} end</system-reminder><system-reminder>second note</system-reminder>`,
+	`<system-reminder>See ${PAIR}\nINJECTED\n</system-reminder>`,
+];
+const RECAP =
+	"The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown.";
+
+test("a reminder outside the written layout is removed whole, as a block of its own or beside typed words", () => {
+	for (const reminder of OFF_LAYOUT_REMINDERS) {
+		const sent = (text: string) => humanParts([{ type: "text", text }]).parts;
+		expect(sent(reminder)).toEqual([]);
+		expect(sent(`please fix the bug\n${reminder}`)).toEqual([
+			"please fix the bug",
+		]);
+		expect(sent(`${reminder}\nplease fix the bug`)).toEqual([
+			"please fix the bug",
+		]);
+		// The recap prompt behind it in the same block is still seen as one.
+		expect(isRecap(sent(`${reminder}\n${RECAP}`))).toBe(true);
+	}
+});
+
+test("a reminder at the edge of a block is removed whatever blank lines surround it", () => {
+	const reminder = "<system-reminder>\nINJECTED\n</system-reminder>";
+	for (const text of [
+		`typed words\n${reminder}\n`,
+		`\n${reminder}\ntyped words`,
+		`typed words\r\n${reminder.replaceAll("\n", "\r\n")}\r\n`,
+	])
+		expect(humanParts([{ type: "text", text }]).parts).toEqual(["typed words"]);
+});
+
+test("typed text that begins or ends with a tag keeps the words between tags that are mentions", () => {
+	const sent = (text: string) => humanParts([{ type: "text", text }]).parts;
+	// Two opening tags before two closing tags, the text ending at the last one: "delta" stays.
+	expect(
+		sent(
+			"alpha <system-reminder> bravo <system-reminder> charlie </system-reminder> delta </system-reminder>",
+		),
+	).toEqual(["alpha <system-reminder> bravo  delta </system-reminder>"]);
+	expect(
+		sent(
+			"<system-reminder> bravo <system-reminder> charlie </system-reminder> delta </system-reminder> echo",
+		),
+	).toEqual(["<system-reminder> bravo  delta </system-reminder> echo"]);
+	// The closing tag at the start and the opening tag at the end are not a block's edges: kept as typed.
+	const backwards =
+		"</system-reminder> then a pair <system-reminder>x</system-reminder> then <system-reminder>";
+	expect(sent(backwards)).toEqual([backwards]);
+});
+
+test("known limit: a reminder between two typed parts of one block reaches the agent", () => {
+	// No captured request holds this shape: in each of them a reminder is a block of its own. A block with
+	// other text on both sides of its tags is kept as sent, so that a pasted note or a sentence naming both tags
+	// keeps its words (#1317), and a reminder in that place would be kept with it.
+	const text =
+		"first typed part\n<system-reminder>\nINJECTED\n</system-reminder>\nsecond typed part";
+	expect(humanParts([{ type: "text", text }]).parts).toEqual([text]);
+});
+
+test("the handoff digest strips a compaction summary once: words between tags the summary quotes stay", () => {
+	// The summary quotes two opening tags before two closing tags. One strip takes the inner pair and leaves the
+	// outer tags as text; a second strip would pair those and take "delta".
+	const summary =
+		'This session is being continued from a previous conversation that ran out of context.\nThe user asked about the text "alpha <system-reminder> bravo <system-reminder> charlie </system-reminder> delta </system-reminder> echo".';
+	const tmpDir = mkdtempSync(join(tmpdir(), "handoff-once-"));
+	try {
+		const out = prepareHandoff({
+			tmpDir,
+			kh: "kh",
+			key: "key",
+			acpId: "acp",
+			idx: 0,
+			sessLastUserIndex: -1,
+			justResetAfterCompaction: false,
+			compactionResetReason: "remote-compaction",
+			recoveredFromLostSession: false,
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: summary },
+						{ type: "text", text: "carry on with the fix" },
+					],
+				},
+			],
+			mergedToolResults: [],
+			handoffMaxChars: 64000,
+		});
+		const path = /saved at ([^;]+);/.exec(out.pointer ?? "")?.[1] as string;
+		expect(readFileSync(path, "utf8")).toContain(
+			"alpha <system-reminder> bravo  delta </system-reminder> echo",
+		);
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("the agent gets a typed block with tags inside it as typed, and none of the reminder sent beside it", async () => {
+	const env = makeEnv();
+	envs.push(env);
+	for (const [n, typed] of TYPED_WITH_TAGS_INSIDE.entries()) {
+		const id = `reminder-inside-${n}-0123456789`;
+		const ws = makeProject(env, `ri${n}`, id);
+		await post(env, id, mainBody(ws, [user(NAMING_BLOCK, typed)]));
+	}
+	const prompts = fakeLog(env)
+		.filter((e) => e.ev === "prompt")
+		.map((e) => e.text as string);
+	expect(prompts).toEqual(TYPED_WITH_TAGS_INSIDE);
 });
 
 test("a wrapper that follows an injected block in the same text is still dropped", () => {

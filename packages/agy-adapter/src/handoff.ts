@@ -215,8 +215,9 @@ export function hasSubstantiveUserTurn(messages: Msg[]): boolean {
 
 /**
  * Deterministically extract a clean, recency-biased Markdown handoff digest from an unseen slice of Anthropic
- * Messages history. Strips reminders, wrappers, ultracode workflow attachments and thinking blocks; compacts
- * tool_use/tool_result and marks omitted media explicitly.
+ * Messages history. Strips reminder blocks, wrappers, ultracode workflow attachments and thinking blocks (a user
+ * text block that neither begins with the opening reminder tag nor ends with the closing one is kept as sent);
+ * compacts tool_use/tool_result and marks omitted media explicitly.
  */
 export function buildHandoffDigest(
 	messages: Msg[],

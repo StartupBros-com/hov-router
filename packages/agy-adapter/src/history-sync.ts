@@ -7,7 +7,7 @@ import {
 	hasSubstantiveUserTurn,
 } from "./handoff";
 import {
-	compactionContinuationInMessage,
+	compactionContinuationBlockInMessage,
 	compactionContinuationText,
 	type PromptImage,
 } from "./request";
@@ -206,9 +206,10 @@ export function prepareHandoff(opts: {
 
 	const hasMergedTools =
 		Array.isArray(mergedToolResults) && mergedToolResults.length > 0;
+	// The summary block as it was sent: the digest strips its reminders, once, like those of any other user text.
 	const contInNewest =
 		Array.isArray(messages) && idx >= 0 && idx < messages.length
-			? compactionContinuationInMessage(messages[idx])
+			? compactionContinuationBlockInMessage(messages[idx])
 			: null;
 
 	if (

@@ -14,7 +14,7 @@
  * preserves `PreCompact` hook instructions verbatim.
  */
 
-import { stripSystemReminders } from "./claude-code-wire";
+import { stripBlockReminders } from "./claude-code-wire";
 
 export type DistillableForkKind = "fork_recap" | "fork_compact";
 
@@ -203,8 +203,8 @@ const TOOL_RESULT_TYPES = new Set([
 ]);
 
 function cleanHumanTextCandidate(raw: string): string {
-	// Complete reminder blocks are gone after this; a tag left over is typed text that mentions it, and stays (#1294).
-	const stripped = stripSystemReminders(raw).trim();
+	// The reminder blocks this finds are gone after it; a tag left over is kept, since typed text can mention it (#1294).
+	const stripped = stripBlockReminders(raw);
 	if (!stripped || WRAPPER_PREFIX_RE.test(stripped)) return "";
 	// Wire roles alone cannot distinguish a quotation from an instruction.
 	if (

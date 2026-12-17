@@ -2,11 +2,13 @@ import {
 	CLAUDE_CODE_RECAP_PREFIX,
 	claudeCodeSystemText,
 	extractClaudeCodeEntrypoint,
+	hasReminderTagAtEdge,
 	isClaudeCodeCompactionText,
 	isClaudeCodeMainThreadRequest,
 	isClaudeCodeRecapText,
 	isClaudeCodeSubagentRequest,
 	isClaudeCodeTitleRequest,
+	stripBlockReminders,
 	stripSystemReminders,
 } from "@hov-router/core";
 import { refusal } from "./agy-errors";
@@ -29,7 +31,7 @@ const WRAPPER_TAGS = [
 ];
 const WRAPPER_RE = new RegExp(`^<(system-reminder|${WRAPPER_TAGS.join("|")})>`);
 
-// The same wrappers without `system-reminder`, for a text whose reminder blocks are already stripped: a text that
+// The same wrappers without `system-reminder`, for a block that has been through `withoutReminders`: a block that
 // carries a reminder and typed words keeps the typed words, a typed mention of the tag survives, and another wrapper
 // behind a reminder block is still seen at the start of what is left.
 const NON_REMINDER_WRAPPER_RE = new RegExp(`^<(${WRAPPER_TAGS.join("|")})>`);
@@ -81,18 +83,46 @@ function rawTextBlocks(content: Body): string[] {
 }
 
 /**
+ * Returns the newest compaction continuation block inside one user message as it was sent, reminders and all,
+ * or null if the message carries no continuation block. For a caller that hands the block on to `humanParts`,
+ * which strips it: a text is stripped once, and a second strip takes words the first one kept.
+ */
+export function compactionContinuationBlockInMessage(msg: Body): string | null {
+	if (!msg || msg.role !== "user") return null;
+	const texts = rawTextBlocks(msg.content);
+	for (let i = texts.length - 1; i >= 0; i--) {
+		if (isCompactionContinuationBlock(texts[i])) return texts[i];
+	}
+	return null;
+}
+
+/**
  * Returns the cleaned text of the newest compaction continuation block inside one user message,
  * or null if the message carries no continuation block.
  */
 export function compactionContinuationInMessage(msg: Body): string | null {
-	if (!msg || msg.role !== "user") return null;
-	const texts = rawTextBlocks(msg.content);
-	for (let i = texts.length - 1; i >= 0; i--) {
-		if (isCompactionContinuationBlock(texts[i])) {
-			return stripReminders(texts[i]).trim();
-		}
-	}
-	return null;
+	const block = compactionContinuationBlockInMessage(msg);
+	return block === null ? null : stripReminders(block).trim();
+}
+
+/**
+ * One text block of a user message without the reminders Claude Code wrote into it, blank edges trimmed.
+ *
+ * In every Claude Code request captured so far (all from `claude -p`) a reminder was a text block of its own. So a
+ * block that neither begins with the opening tag nor ends with the closing one is taken to hold no reminder: what
+ * stands between its tags is a note pasted from a log, or a sentence that names both tags. It stays as sent, tags
+ * and all, because stripping it takes the words between the tags (#1317). If Claude Code ever puts a reminder
+ * between other text in one block, that reminder reaches the agent.
+ *
+ * Two kinds of block are stripped. One has a tag at an edge: it is a reminder, or a reminder next to typed words.
+ * The request does not say who wrote a block, so typed text laid out like a reminder at that edge goes like one
+ * (see `stripBlockReminders`). The other is the compaction summary, which Claude Code writes itself and which can
+ * hold a reminder between its own words.
+ */
+function withoutReminders(block: string): string {
+	if (isCompactionContinuationBlock(block)) return stripReminders(block).trim();
+	if (hasReminderTagAtEdge(block)) return stripBlockReminders(block);
+	return block.trim();
 }
 
 /** The human-typed text parts of one user message, and how many machine attachments were dropped from it. */
@@ -128,7 +158,7 @@ export function humanParts(
 				dropped++;
 				return false;
 			})
-			.map((t) => stripReminders(t).trim())
+			.map((t) => withoutReminders(t))
 			.filter(
 				(t) =>
 					Boolean(t) &&
