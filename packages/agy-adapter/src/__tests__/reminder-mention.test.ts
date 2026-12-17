@@ -57,6 +57,16 @@ test("an injected block whose own text names the tag is removed whole", () => {
 	expect(stripReminders(`${NAMING_BLOCK}\n${MENTION}`).trim()).toBe(MENTION);
 });
 
+test("a typed message that begins with the tag is kept whole", () => {
+	const typed =
+		"<system-reminder> keeps showing up in my prompt. What writes it?";
+	expect(humanParts([{ type: "text", text: typed }]).parts).toEqual([typed]);
+	// The other side of that choice: a block cut off before its closing tag cannot be told from typed words that
+	// begin with the tag, so it reaches the agent as text.
+	const cut = "<system-reminder>\nctx with no end";
+	expect(humanParts([{ type: "text", text: cut }]).parts).toEqual([cut]);
+});
+
 test("a wrapper that follows an injected block in the same text is still dropped", () => {
 	const wrappers = [
 		"<command-name>/foo</command-name>\n<command-args>x</command-args>",
