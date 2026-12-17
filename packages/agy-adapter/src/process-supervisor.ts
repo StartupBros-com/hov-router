@@ -215,7 +215,16 @@ export class ProcessSupervisor {
 		if (this.busy || !this.agent) return false;
 		this.log("agent-stop-idle", { why });
 		const a = this.agent;
-		await a.stop();
+		// Marked like a stuck stop: a request for this folder that arrives meanwhile waits in ensureAgent and starts a
+		// fresh process, instead of being handed the closing one and losing its prompt (#1293).
+		const stopping: Promise<void> = a
+			.stop()
+			.then(() => undefined)
+			.finally(() => {
+				if (this.agentStopping === stopping) this.agentStopping = null;
+			});
+		this.agentStopping = stopping;
+		await stopping;
 		return true;
 	}
 

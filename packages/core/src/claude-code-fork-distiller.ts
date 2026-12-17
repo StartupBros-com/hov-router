@@ -52,7 +52,7 @@ const OMITTED_DIRECTIVE_SOURCE_MAX_CHARS = 4_000;
 const OMITTED_DIRECTIVE_ITEM_MAX_CHARS = 400;
 
 const WRAPPER_PREFIX_RE =
-	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input|task-notification)>/;
+	/^<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input|task-notification)>/;
 
 type JsonObject = Record<string, unknown>;
 
@@ -203,11 +203,12 @@ const TOOL_RESULT_TYPES = new Set([
 ]);
 
 function cleanHumanTextCandidate(raw: string): string {
+	// Complete reminder blocks are gone after this; a tag left over is typed text that mentions it, and stays (#1294).
 	const stripped = stripSystemReminders(raw).trim();
 	if (!stripped || WRAPPER_PREFIX_RE.test(stripped)) return "";
 	// Wire roles alone cannot distinguish a quotation from an instruction.
 	if (
-		/<\/?(?:pasted_content|hov-mail|artifact-content|task-notification|system-reminder)\b/i.test(
+		/<\/?(?:pasted_content|hov-mail|artifact-content|task-notification)\b/i.test(
 			stripped,
 		)
 	)

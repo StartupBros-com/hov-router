@@ -91,6 +91,14 @@ export class AgentHost {
 		return this.supervisor.busy;
 	}
 
+	get stopping(): boolean {
+		return this.supervisor.isStopping;
+	}
+
+	waitForStop(): Promise<void> {
+		return this.supervisor.waitForStop();
+	}
+
 	get hasProcess(): boolean {
 		return this.supervisor.hasProcess;
 	}

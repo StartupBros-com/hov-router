@@ -18,8 +18,10 @@ export const CLAUDE_CODE_COMPACT_SUMMARY_PREFIX =
 
 const BILLING_LINE_PREFIX = `${ANTHROPIC_BILLING_HEADER}:`;
 const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
+// `system-reminder` is not listed: reminder blocks are stripped from the text before this test, and a text that still
+// opens with the tag after that is typed text mentioning it.
 const WRAPPER_RE =
-	/^<(system-reminder|local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
+	/^<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
 /**
  * Coarse 4-way partition used by Router's `sideRequests` policy (preserving
@@ -60,15 +62,97 @@ function isPlainObject(value: unknown): value is JsonObject {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Strip `<system-reminder>...</system-reminder>` blocks from text. */
+const REMINDER_OPEN = "<system-reminder>";
+const REMINDER_CLOSE = "</system-reminder>";
+
+/** True when the tag at `at` is the only thing on its line. */
+function aloneOnLine(text: string, at: number, tag: string): boolean {
+	const end = at + tag.length;
+	return (
+		(at === 0 || text[at - 1] === "\n") &&
+		(end === text.length || text[end] === "\n" || text.startsWith("\r\n", end))
+	);
+}
+
+/** Where the line holding `at` ends: the offset of its line break, or the end of the text. */
+function lineEnd(text: string, at: number): number {
+	const feed = text.indexOf("\n", at);
+	if (feed < 0) return text.length;
+	return feed > at && text[feed - 1] === "\r" ? feed - 1 : feed;
+}
+
+/**
+ * Remove each paired opening and closing tag and what is between them, in one forward scan. A closing tag pairs
+ * with the nearest unpaired opening tag before it, so an inner block pairs before the outer one.
+ *
+ * With `written` set only the shape Claude Code writes counts: each tag alone on its own line, or the whole block on
+ * one line that starts with the opening tag and ends with the only closing tag on it. A tag the block's own text
+ * names mid-line then neither ends the block early nor splits it.
+ *
+ * Each search starts where the last one ended, so the cost grows with the length of the text, not with the number
+ * of tags times that length.
+ */
+function removePaired(text: string, written: boolean): string {
+	const spans: Array<[number, number]> = [];
+	const open: number[] = [];
+	let at = 0;
+	let next = text.indexOf(REMINDER_OPEN);
+	let close = text.indexOf(REMINDER_CLOSE);
+	while (close >= 0) {
+		if (next >= 0 && next < close) {
+			at = next + REMINDER_OPEN.length;
+			if (!written || aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
+			else if (next === 0 || text[next - 1] === "\n") {
+				const end = lineEnd(text, next);
+				// One closing tag, at the line's end: with another before it the line holds blocks and typed
+				// words between them, which the second pass takes apart.
+				if (close === end - REMINDER_CLOSE.length) {
+					spans.push([next, end]);
+					at = end;
+				}
+			}
+		} else {
+			at = close + REMINDER_CLOSE.length;
+			if (!written || aloneOnLine(text, close, REMINDER_CLOSE)) {
+				const start = open.pop();
+				if (start !== undefined) {
+					while (spans.length > 0 && spans[spans.length - 1][0] > start)
+						spans.pop();
+					spans.push([start, at]);
+				}
+			}
+		}
+		if (next >= 0 && next < at) next = text.indexOf(REMINDER_OPEN, at);
+		if (close < at) close = text.indexOf(REMINDER_CLOSE, at);
+	}
+	if (spans.length === 0) return text;
+	const kept: string[] = [];
+	let from = 0;
+	for (const [start, end] of spans) {
+		kept.push(text.slice(from, start));
+		from = end;
+	}
+	kept.push(text.slice(from));
+	return kept.join("");
+}
+
+/**
+ * Strip `<system-reminder>...</system-reminder>` blocks from text.
+ *
+ * Blocks in the shape Claude Code writes go first. A closing tag still left then pairs with the nearest opening tag
+ * before it, wherever the two stand, so a block written inside a line is removed too; that pass repeats while it
+ * removes something, because taking a block out can bring the two halves of a tag together. A tag that nothing
+ * pairs with is kept as text: typed words may mention either tag by name (#1294). That holds at the start of the
+ * text as well, so a block cut off before its closing tag passes as typed text; the other choice drops typed words
+ * that begin with the tag.
+ */
 export function stripSystemReminders(text: string): string {
-	let out = text;
+	if (!text.includes(REMINDER_CLOSE)) return text;
+	let out = removePaired(text, true);
 	for (;;) {
-		const start = out.indexOf("<system-reminder>");
-		if (start < 0) return out;
-		const end = out.indexOf("</system-reminder>", start);
-		if (end < 0) return out.slice(0, start);
-		out = out.slice(0, start) + out.slice(end + "</system-reminder>".length);
+		const less = removePaired(out, false);
+		if (less === out) return out;
+		out = less;
 	}
 }
 

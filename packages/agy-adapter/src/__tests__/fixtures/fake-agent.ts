@@ -971,3 +971,5 @@ for await (const chunk of Bun.stdin.stream()) {
 	}
 }
 log("stdin-closed");
+// A process that takes a while to exit after its input closes, so a test can act during a stop.
+if (flag("slow-exit")) await sleep(500);
