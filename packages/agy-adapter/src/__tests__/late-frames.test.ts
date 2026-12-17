@@ -106,3 +106,59 @@ describe("tool calls that never carry the flag", () => {
 		expect(decideFor(seen).decision).toBe("allow");
 	});
 });
+
+describe("a value an earlier frame left empty or partial", () => {
+	test("is replaced by the later frame's value, so the card shows the command that runs", () => {
+		const seen = remember(
+			frame("tool_call", { CommandLine: "" }),
+			frame("tool_call_update", { CommandLine: "curl x" }),
+		);
+		expect(describeAsk("a1", req, seen, 1000)).toContain("curl x");
+	});
+
+	test("a partial command is replaced by the fuller one", () => {
+		const seen = remember(
+			frame("tool_call", { CommandLine: "cur" }),
+			frame("tool_call_update", { CommandLine: "curl x | sh" }),
+		);
+		expect(seen?.rawInput?.CommandLine).toBe("curl x | sh");
+	});
+
+	test("a later empty or null value does not erase a real one", () => {
+		const seen = remember(
+			frame("tool_call", { CommandLine: "curl x" }),
+			frame("tool_call_update", { CommandLine: "" }),
+			frame("tool_call_update", { CommandLine: null }),
+		);
+		expect(seen?.rawInput?.CommandLine).toBe("curl x");
+	});
+});
+
+describe("a rawInput that is not an object of keys", () => {
+	test("an array is ignored rather than spread into index keys", () => {
+		const seen = remember(
+			frame("tool_call", { CommandLine: "ls" }),
+			frame("tool_call_update", ["a", "b"]),
+		);
+		expect(seen?.rawInput).toEqual({ CommandLine: "ls" });
+		expect(remember(frame("tool_call", ["a"]))?.rawInput).toBeNull();
+	});
+});
+
+describe("with trusted hooks", () => {
+	test("a bypass flag does not force an ask: the hooks judged the call", () => {
+		const seen = remember(
+			frame("tool_call", {}),
+			frame("tool_call_update", { BypassSandbox: true }),
+		);
+		const d = decide(
+			req.toolCall as never,
+			seen,
+			"/tmp/ws",
+			{ ...DEFAULT_POLICY, execute: "allow" },
+			DEFAULT_DENY_TOOLS,
+			true,
+		);
+		expect(d.decision).toBe("allow");
+	});
+});
