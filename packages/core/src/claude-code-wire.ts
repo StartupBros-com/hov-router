@@ -19,7 +19,7 @@ export const CLAUDE_CODE_COMPACT_SUMMARY_PREFIX =
 const BILLING_LINE_PREFIX = `${ANTHROPIC_BILLING_HEADER}:`;
 const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
 // `system-reminder` is not listed: reminder blocks are stripped from the text before this test, and a text that still
-// opens with the tag after that is typed text mentioning it.
+// opens with the tag after that is kept, since typed text can begin with a mention of it.
 const WRAPPER_RE =
 	/^<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr|bash-input|bash-stdout|bash-stderr|user-memory-input)>/;
 
@@ -82,17 +82,83 @@ function lineEnd(text: string, at: number): number {
 }
 
 /**
- * Remove each paired opening and closing tag and what is between them, in one forward scan. A closing tag pairs
- * with the nearest unpaired opening tag before it, so an inner block pairs before the outer one.
- *
- * With `written` set only the shape Claude Code writes counts: each tag alone on its own line, or the whole block on
- * one line that starts with the opening tag and ends with the only closing tag on it. A tag the block's own text
- * names mid-line then neither ends the block early nor splits it.
- *
- * Each search starts where the last one ended, so the cost grows with the length of the text, not with the number
- * of tags times that length.
+ * True when a line that starts with the opening tag and holds more than one closing tag is one block: it ends with
+ * a closing tag, and its tags nest, the first one staying open until the last one closes it. Such a block holds a
+ * whole block in its own text. A line of two blocks with typed words between them does not nest that way.
  */
-function removePaired(text: string, written: boolean): string {
+function nestsAsOneBlock(line: string): boolean {
+	if (!line.endsWith(REMINDER_CLOSE)) return false;
+	const last = line.length - REMINDER_CLOSE.length;
+	let depth = 1;
+	let next = line.indexOf(REMINDER_OPEN, REMINDER_OPEN.length);
+	let close = line.indexOf(REMINDER_CLOSE, REMINDER_OPEN.length);
+	while (close >= 0) {
+		if (next >= 0 && next < close) {
+			depth++;
+			next = line.indexOf(REMINDER_OPEN, next + REMINDER_OPEN.length);
+		} else {
+			depth--;
+			if (close === last) return depth === 0;
+			if (depth === 0) return false;
+			close = line.indexOf(REMINDER_CLOSE, close + REMINDER_CLOSE.length);
+		}
+	}
+	return false;
+}
+
+/** How many of a line's opening tags no closing tag on the line closes. */
+function unclosedOnLine(line: string): number {
+	let unclosed = 0;
+	for (
+		let at = line.indexOf(REMINDER_OPEN);
+		at >= 0;
+		at = line.indexOf(REMINDER_OPEN, at + REMINDER_OPEN.length)
+	)
+		unclosed++;
+	for (
+		let at = line.indexOf(REMINDER_CLOSE);
+		at >= 0;
+		at = line.indexOf(REMINDER_CLOSE, at + REMINDER_CLOSE.length)
+	)
+		unclosed--;
+	return Math.max(unclosed, 0);
+}
+
+/**
+ * True when a line of the text starts with the opening tag and that line, or a later one, ends with the closing
+ * tag, blanks after it aside. A reminder is written from the start of a line to the end of a line, whatever its
+ * layout in between, so a text with no such stretch holds no reminder written that way.
+ */
+function holdsReminderStretch(text: string): boolean {
+	const start = text.startsWith(REMINDER_OPEN)
+		? 0
+		: text.indexOf(`\n${REMINDER_OPEN}`);
+	if (start < 0) return false;
+	let close = text.indexOf(REMINDER_CLOSE, start);
+	while (close >= 0) {
+		let at = close + REMINDER_CLOSE.length;
+		while (
+			at < text.length &&
+			(text[at] === " " || text[at] === "\t" || text[at] === "\r")
+		)
+			at++;
+		if (at === text.length || text[at] === "\n") return true;
+		close = text.indexOf(REMINDER_CLOSE, at);
+	}
+	return false;
+}
+
+/**
+ * Where the blocks in the shape Claude Code writes begin and end, in order: each tag alone on its own line, or a
+ * whole line that starts with the opening tag, when the next closing tag ends the line or the line's tags nest as
+ * one block. A closing tag alone on its line pairs with the nearest unpaired opening tag alone on its line before
+ * it, so a block inside a block goes with the outer one. A tag that a block with its tags on their own lines names
+ * mid-line neither ends the block early nor splits it.
+ *
+ * Each search starts where the last one ended, and a line is read once more at most, so the cost grows with the
+ * length of the text, not with the number of tags times that length.
+ */
+function writtenBlocks(text: string): Array<[number, number]> {
 	const spans: Array<[number, number]> = [];
 	const open: number[] = [];
 	let at = 0;
@@ -101,25 +167,85 @@ function removePaired(text: string, written: boolean): string {
 	while (close >= 0) {
 		if (next >= 0 && next < close) {
 			at = next + REMINDER_OPEN.length;
-			if (!written || aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
+			if (aloneOnLine(text, next, REMINDER_OPEN)) open.push(next);
 			else if (next === 0 || text[next - 1] === "\n") {
 				const end = lineEnd(text, next);
-				// One closing tag, at the line's end: with another before it the line holds blocks and typed
-				// words between them, which the second pass takes apart.
-				if (close === end - REMINDER_CLOSE.length) {
+				// One closing tag, at the line's end, or tags that nest as one block. Any other line is taken apart
+				// tag by tag: it can hold blocks with typed words between them.
+				if (
+					close === end - REMINDER_CLOSE.length ||
+					nestsAsOneBlock(text.slice(next, end))
+				) {
 					spans.push([next, end]);
 					at = end;
 				}
 			}
 		} else {
 			at = close + REMINDER_CLOSE.length;
-			if (!written || aloneOnLine(text, close, REMINDER_CLOSE)) {
+			if (aloneOnLine(text, close, REMINDER_CLOSE)) {
 				const start = open.pop();
 				if (start !== undefined) {
 					while (spans.length > 0 && spans[spans.length - 1][0] > start)
 						spans.pop();
 					spans.push([start, at]);
 				}
+			}
+		}
+		if (next >= 0 && next < at) next = text.indexOf(REMINDER_OPEN, at);
+		if (close < at) close = text.indexOf(REMINDER_CLOSE, at);
+	}
+	return spans;
+}
+
+/**
+ * Cut the reminder blocks out of a text, all found on the text as given and cut out together.
+ *
+ * A block in the shape Claude Code writes goes whole (see `writtenBlocks`). So does an opening tag whose next tag
+ * is a closing tag, with the words between. With `nested`, every closing tag pairs with the nearest unpaired
+ * opening tag before it instead, and a pair around other pairs goes with all it holds. A one-line block with more
+ * opening tags than closing ones is then still open: a closing tag further on, with no opening tag left to pair
+ * with, closes it.
+ */
+function cutReminders(text: string, nested: boolean): string {
+	if (!text.includes(REMINDER_CLOSE)) return text;
+	const blocks = writtenBlocks(text);
+	const spans: Array<[number, number]> = [];
+	let block = 0;
+	// The opening tags a closing tag can still pair with, nearest last. Unless `nested`, that is at most one: an
+	// opening tag with no tag after it yet.
+	const open: number[] = [];
+	// With `nested`, where each one-line block still open starts, once for every opening tag it leaves unclosed.
+	const unclosed: number[] = [];
+	let next = text.indexOf(REMINDER_OPEN);
+	let close = text.indexOf(REMINDER_CLOSE);
+	while (close >= 0) {
+		const opening = next >= 0 && next < close;
+		let at = opening ? next : close;
+		if (block < blocks.length && blocks[block][0] <= at) {
+			// A written block goes whole. Its tags pair with nothing outside it, and they still count as tags
+			// between an opening tag before the block and a closing tag after it.
+			const [start, end] = blocks[block];
+			spans.push(blocks[block]);
+			at = end;
+			block++;
+			if (!nested) open.length = 0;
+			else if (lineEnd(text, start) === end)
+				for (let n = unclosedOnLine(text.slice(start, end)); n > 0; n--)
+					unclosed.push(start);
+		} else if (opening) {
+			if (!nested) open.length = 0;
+			open.push(at);
+			at += REMINDER_OPEN.length;
+		} else {
+			at += REMINDER_CLOSE.length;
+			const start = open.pop() ?? unclosed.pop();
+			if (start !== undefined) {
+				// A pair around blocks already found takes their place.
+				while (spans.length > 0 && spans[spans.length - 1][0] >= start)
+					spans.pop();
+				while (unclosed.length > 0 && unclosed[unclosed.length - 1] > start)
+					unclosed.pop();
+				spans.push([start, at]);
 			}
 		}
 		if (next >= 0 && next < at) next = text.indexOf(REMINDER_OPEN, at);
@@ -139,21 +265,47 @@ function removePaired(text: string, written: boolean): string {
 /**
  * Strip `<system-reminder>...</system-reminder>` blocks from text.
  *
- * Blocks in the shape Claude Code writes go first. A closing tag still left then pairs with the nearest opening tag
- * before it, wherever the two stand, so a block written inside a line is removed too; that pass repeats while it
- * removes something, because taking a block out can bring the two halves of a tag together. A tag that nothing
- * pairs with is kept as text: typed words may mention either tag by name (#1294). That holds at the start of the
- * text as well, so a block cut off before its closing tag passes as typed text; the other choice drops typed words
- * that begin with the tag.
+ * Two kinds of block go:
+ * - a block in the shape Claude Code writes (see `writtenBlocks`), whatever tags its own text names;
+ * - an opening tag whose next tag is a closing tag, wherever the two stand, so a block written inside a line goes.
+ *
+ * Every other tag is kept as text, with the words around it: typed words may mention either tag by name (#1294),
+ * in any number and order. Pairing more than that loses typed words. With two opening tags before two closing
+ * tags, pairing the outer two takes the words between the closing tags, which is not part of any block when the
+ * tags are mentions (#1317). The cost is a block outside the written shape that holds a whole block in its own
+ * text: its outer tags stay, with the words beside the inner block. A whole text block of a user message goes
+ * through `stripBlockReminders`, which does not pay that cost.
+ *
+ * Run it once over a text: tags kept as text can stand as a pair in the result, and a second run takes them. That
+ * holds at the start of the text as well, so a block cut off before its closing tag passes as typed text; the other
+ * choice drops typed words that begin with the tag.
  */
 export function stripSystemReminders(text: string): string {
-	if (!text.includes(REMINDER_CLOSE)) return text;
-	let out = removePaired(text, true);
-	for (;;) {
-		const less = removePaired(out, false);
-		if (less === out) return out;
-		out = less;
-	}
+	return cutReminders(text, false);
+}
+
+/**
+ * True when a text block begins with the opening reminder tag or ends with the closing one, blank edges aside.
+ * In every Claude Code request captured so far a reminder was a block of its own, so any other block is taken to
+ * hold no reminder, and what its tags enclose stays. The request does not say who wrote a block.
+ */
+export function hasReminderTagAtEdge(text: string): boolean {
+	const body = text.trim();
+	return body.startsWith(REMINDER_OPEN) || body.endsWith(REMINDER_CLOSE);
+}
+
+/**
+ * Strip the reminders from one whole text block of a user message, and trim its blank edges.
+ *
+ * A block with a line that starts with the opening tag, and a closing tag ending that line or a later one, can hold
+ * a reminder in a layout `writtenBlocks` does not know. That reminder's own text can hold whole blocks, and cutting
+ * only those would leave it standing between its outer tags. So in such a block every tag pairs by nesting, and a
+ * pair goes with all it holds; words outside every pair stay. Any other block gets the plain strip, which keeps the
+ * typed words between tags that are mentions.
+ */
+export function stripBlockReminders(block: string): string {
+	const body = block.trim();
+	return cutReminders(body, holdsReminderStretch(body)).trim();
 }
 
 /** Extract cleaned, non-wrapper text blocks from the newest `user` message in `body.messages`. */
@@ -183,7 +335,7 @@ function newestUserTextBlocks(body: unknown): string[] {
 						.map((b) => String(b.text))
 				: [];
 	return rawTexts
-		.map((t) => stripSystemReminders(t).trim())
+		.map((t) => stripBlockReminders(t))
 		.filter((t) => Boolean(t) && !WRAPPER_RE.test(t) && !INTERRUPT_RE.test(t));
 }
 

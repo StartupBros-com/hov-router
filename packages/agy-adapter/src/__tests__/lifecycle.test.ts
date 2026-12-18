@@ -98,7 +98,7 @@ describe("a turn", () => {
 		expect(bad.error?.message).toContain("is not offered by Antigravity");
 	});
 
-	test("wrapper blocks, system reminders and interrupt markers never reach the agent", async () => {
+	test("wrapper blocks, reminder blocks and interrupt markers never reach the agent, and a typed block that names the tags does", async () => {
 		const { env, id, ws } = setup("strip");
 		const r = await post(
 			env,
@@ -106,7 +106,8 @@ describe("a turn", () => {
 			mainBody(ws, [
 				user(
 					"<system-reminder>secret</system-reminder>",
-					"real question <system-reminder>hidden</system-reminder>tail",
+					"real question <system-reminder>quoted</system-reminder>tail",
+					"more words\n<system-reminder>\nhidden\n</system-reminder>",
 					"<local-command-caveat>caveat text</local-command-caveat>",
 					"[Request interrupted by user]",
 				),
@@ -114,10 +115,16 @@ describe("a turn", () => {
 		);
 		expect(r.status).toBe(200);
 		const prompt = fakeLog(env).find((e) => e.ev === "prompt");
-		expect(prompt.text).toContain("real question");
 		expect(prompt.text).not.toContain("secret");
+		// In the requests captured so far a reminder is a block of its own. A block that neither begins with the
+		// opening tag nor ends with the closing one is taken to hold no reminder and is sent as typed (#1317); this
+		// test used to expect its pair removed.
+		expect(prompt.text).toContain(
+			"real question <system-reminder>quoted</system-reminder>tail",
+		);
+		// A reminder at the edge of a block that also holds typed words still goes.
+		expect(prompt.text).toContain("more words");
 		expect(prompt.text).not.toContain("hidden");
-		expect(prompt.text).toContain("tail");
 		expect(prompt.text).not.toContain("caveat text");
 		expect(prompt.text).not.toContain("interrupted");
 	});
