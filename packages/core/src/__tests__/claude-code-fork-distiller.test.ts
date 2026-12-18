@@ -356,11 +356,39 @@ describe("distillClaudeCodeForkRequest", () => {
 			`${O}\nINJECTED_HEAD_BAIT\nwrap a note with\n${O}\nmore\n${C}`,
 			`${O}\nhead\n${C}\nINJECTED_MIDDLE_BAIT\n${O}\ntail\n${C}`,
 		]) {
+			// A message whose only block is text is replayed as one string in a later request, so the reminder is
+			// read the same way in both forms.
+			for (const content of [[{ type: "text", text: injected }], injected]) {
+				const body = {
+					messages: [
+						{ role: "user", content: "Goal" },
+						{ role: "user", content: "Do NOT delete the log_KEEP." },
+						{ role: "user", content },
+						{ role: "assistant", content: "x".repeat(30_000) },
+						{ role: "user", content: "Summarize." },
+					],
+				};
+				const stats = distillClaudeCodeForkRequest(body, "fork_compact", {
+					maxChars: 12_000,
+				});
+				expect(stats.omittedMessages).toBeGreaterThan(0);
+				const sent = JSON.stringify(body.messages);
+				expect(sent).toContain("Do NOT delete the log_KEEP");
+				expect(sent).not.toContain("_BAIT");
+			}
+		}
+	});
+
+	it("the cost of that rule: a typed line between two reminders in one block or one string goes with them", () => {
+		const O = "<system-reminder>";
+		const C = "</system-reminder>";
+		const between = `${O}\nnote\n${C}\nNever touch the vault_TYPED.\n${O}\nnote\n${C}`;
+		for (const content of [[{ type: "text", text: between }], between]) {
 			const body = {
 				messages: [
 					{ role: "user", content: "Goal" },
 					{ role: "user", content: "Do NOT delete the log_KEEP." },
-					{ role: "user", content: [{ type: "text", text: injected }] },
+					{ role: "user", content },
 					{ role: "assistant", content: "x".repeat(30_000) },
 					{ role: "user", content: "Summarize." },
 				],
@@ -371,31 +399,8 @@ describe("distillClaudeCodeForkRequest", () => {
 			expect(stats.omittedMessages).toBeGreaterThan(0);
 			const sent = JSON.stringify(body.messages);
 			expect(sent).toContain("Do NOT delete the log_KEEP");
-			expect(sent).not.toContain("_BAIT");
+			expect(sent).not.toContain("vault_TYPED");
 		}
-	});
-
-	it("counts a typed line between two reminders in a message sent as one string as the human's words", () => {
-		const O = "<system-reminder>";
-		const C = "</system-reminder>";
-		const body = {
-			messages: [
-				{ role: "user", content: "Goal" },
-				{
-					role: "user",
-					content: `${O}\nnote\n${C}\nDo NOT delete the log_KEEP.\n${O}\nnote\n${C}`,
-				},
-				{ role: "assistant", content: "x".repeat(30_000) },
-				{ role: "user", content: "Summarize." },
-			],
-		};
-		const stats = distillClaudeCodeForkRequest(body, "fork_compact", {
-			maxChars: 12_000,
-		});
-		expect(stats.omittedMessages).toBeGreaterThan(0);
-		expect(JSON.stringify(body.messages)).toContain(
-			"Do NOT delete the log_KEEP",
-		);
 	});
 
 	it("counts none of an injected block that names the reminder tag as the human's words", () => {

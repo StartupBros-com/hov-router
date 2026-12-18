@@ -571,8 +571,9 @@ describe("stripMessageReminders", () => {
 	const between = (typed: string) =>
 		`${OPEN}\nnote\n${CLOSE}\n${typed}\n${OPEN}\nnote\n${CLOSE}`;
 
-	it("keeps the typed words between two reminders in a message sent as one string", () => {
-		// A string is the whole message, so its first and last lines do not mark it as one reminder.
+	it("keeps the words between two reminders in the newest message's string", () => {
+		// The classifier reads only the newest message. Its string can hold a prompt and what was added around it,
+		// so its first and last lines do not mark it as one reminder.
 		expect(stripMessageReminders(between("fix the bug"))).toBe("fix the bug");
 		expect(stripMessageReminders(`  ${between("fix the bug")}\n`)).toBe(
 			"fix the bug",

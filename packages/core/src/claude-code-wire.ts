@@ -346,12 +346,17 @@ export function stripBlockReminders(block: string): string {
 }
 
 /**
- * Strip the reminders from a user message whose content is one string, and trim its blank edges.
+ * Strip the reminders from the newest user message when its content is one string, for the request classifier, and
+ * trim its blank edges.
  *
- * A string is the whole message: the typed words and any reminder share it, so a prompt can stand between two
- * reminders, and the layout that marks one block of a list as a reminder marks nothing here. The text is taken
- * apart by its tags (see `takenApart`). No captured request held a reminder in a string; if one does, and its own
- * text holds a tag alone on a line, the text beside that tag comes through.
+ * In the one compaction request captured, the compaction prompt was the newest message and came as one string with
+ * no tag in it. Anything Claude Code adds to such a message shares the string with the prompt, so a prompt can stand
+ * between two reminders there, and the layout that marks one block of a list as a reminder would hide it. So the
+ * text is taken apart by its tags (see `takenApart`), as before this rule.
+ *
+ * The cost: a string that is one reminder whose own text holds a tag alone on a line lets the text beside that tag
+ * through to the classifier. The adapter and the fork distiller do not use this. They read a string as one block,
+ * because a message with one text block is replayed as a string in a later request (seen in the same capture).
  */
 export function stripMessageReminders(text: string): string {
 	return takenApart(text.trim());
