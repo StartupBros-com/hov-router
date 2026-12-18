@@ -73,6 +73,11 @@ interface RequestState {
 	buffer: string;
 	/** Ignore an oversized usage line until its newline arrives. */
 	discardingUsageLine: boolean;
+	/** Joined SSE data fields. Null discards the rest of an oversized event. */
+	usageData?: string | null;
+	usageDataAt?: number;
+	usageLabelBeforeDataBoundary?: string;
+	sawNamedUsageEvent?: boolean;
 	streamDecoder: TextDecoder;
 	nativeResponses?: NativeResponsesState;
 	chunks: Uint8Array[];
@@ -326,9 +331,10 @@ function shouldParseSSEData(data: string, eventType: string): boolean {
 		case "content_block_start":
 			return true;
 		default:
-			// content_block_delta no longer uses per-delta tiktoken counting;
-			// fall through so it is only parsed if a provider embeds usage/model metadata.
+			// A JSON-only block start still starts the token clock. Skip ordinary
+			// deltas unless they also carry usage or model metadata.
 			return (
+				data.includes("content_block_start") ||
 				data.includes("usage") ||
 				data.includes("message") ||
 				data.includes("model")
@@ -336,32 +342,79 @@ function shouldParseSSEData(data: string, eventType: string): boolean {
 	}
 }
 
-function processSSELine(line: string, state: RequestState): void {
-	if (line.length === 0) return;
-	const trimmed = line.trim();
-	if (!trimmed) return;
+function flushUsageEvent(state: RequestState): void {
+	// A bare stop can follow the last payload without a blank separator.
+	// It has no data of its own and must not relabel that payload.
+	const event =
+		state.currentEvent === "message_stop"
+			? (state.usageLabelBeforeDataBoundary ?? state.currentEvent)
+			: state.currentEvent;
+	const data = state.usageData?.trim();
+	const receivedAt = state.usageDataAt;
+	state.usageData = undefined;
+	state.usageDataAt = undefined;
+	state.usageLabelBeforeDataBoundary = undefined;
+	state.currentEvent = undefined;
+	if (
+		!data ||
+		(!state.sawNamedUsageEvent && state.startMessage.path !== "/v1/messages")
+	)
+		return;
+	// After a named event the next JSON type can stand alone. Do not reuse
+	// the previous event name when interpreting that payload.
+	if (shouldParseSSEData(data, event ?? "")) {
+		extractUsageFromData(data, event ?? "", state, receivedAt);
+	}
+}
 
-	if (trimmed.startsWith("event:")) {
-		const event = (
-			trimmed.charCodeAt(6) === 0x20 ? trimmed.slice(7) : trimmed.slice(6)
-		).trim();
-		if (event) {
-			state.currentEvent = event;
-		}
+function processSSELine(
+	line: string,
+	state: RequestState,
+	maxBufferSize: number,
+): void {
+	if (line === "" || line === "\r") {
+		flushUsageEvent(state);
 		return;
 	}
-
-	if (trimmed.startsWith("data:")) {
-		const data = (
-			trimmed.charCodeAt(5) === 0x20 ? trimmed.slice(6) : trimmed.slice(5)
-		).trim();
-		if (
-			data &&
-			state.currentEvent &&
-			shouldParseSSEData(data, state.currentEvent)
-		) {
-			extractUsageFromData(data, state.currentEvent, state);
+	const { event, data } = parseSSELine(line.trim());
+	if (event !== undefined) {
+		if (event) state.sawNamedUsageEvent = true;
+		if (state.usageData === null) {
+			// Only an isolated overlong line can resync at a different named event.
+			// After a combined overflow discard every field until a separator.
+			if (!event || !state.currentEvent || event === state.currentEvent) return;
+			flushUsageEvent(state);
 		}
+		// The last label wins within an event, even after the data.
+		if (state.usageData?.endsWith("}")) {
+			state.usageLabelBeforeDataBoundary ??= state.currentEvent;
+		}
+		state.currentEvent = event;
+		return;
+	}
+	if (data === undefined || state.usageData === null) return;
+	// Some senders omit blank separators. Two adjacent objects separated
+	// by a label cannot form a single JSON payload.
+	if (
+		state.usageLabelBeforeDataBoundary !== undefined &&
+		data.startsWith("{")
+	) {
+		const next = state.currentEvent;
+		state.currentEvent = state.usageLabelBeforeDataBoundary;
+		flushUsageEvent(state);
+		state.currentEvent = next;
+	}
+	state.usageLabelBeforeDataBoundary = undefined;
+	// An intervening comment or late separator must not extend the token window.
+	if (data) state.usageDataAt = state.lastActivity;
+	const previous = state.usageData;
+	if (previous === undefined) {
+		state.usageData = data;
+	} else if (previous.length + 1 + data.length <= maxBufferSize) {
+		state.usageData = `${previous}\n${data}`;
+	} else {
+		state.currentEvent = undefined;
+		state.usageData = null;
 	}
 }
 
@@ -713,10 +766,11 @@ function extractUsageFromData(
 	data: string,
 	eventType: string,
 	state: RequestState,
+	receivedAt?: number,
 ): void {
 	try {
 		const parsed = JSON.parse(data);
-		extractUsageFromParsedData(parsed, eventType, state);
+		extractUsageFromParsedData(parsed, eventType, state, receivedAt);
 	} catch {
 		// Malformed native frames cannot establish successful completion.
 		if (state.nativeResponses) state.nativeResponses.invalid = true;
@@ -765,6 +819,7 @@ function extractUsageFromParsedData(
 	rawParsed: unknown,
 	eventType: string,
 	state: RequestState,
+	receivedAt?: number,
 ): void {
 	if (!rawParsed || typeof rawParsed !== "object") {
 		if (state.nativeResponses) {
@@ -846,7 +901,7 @@ function extractUsageFromParsedData(
 		!isFallbackContentBlock &&
 		!state.firstTokenTimestamp
 	) {
-		state.firstTokenTimestamp = Date.now();
+		state.firstTokenTimestamp = receivedAt ?? Date.now();
 	}
 
 	// Real (non-fallback) content blocks carry no usage of their own —
@@ -885,7 +940,7 @@ function extractUsageFromParsedData(
 	const isMessageDelta =
 		parsed.type === "message_delta" || eventType === "message_delta";
 	if (isMessageDelta) {
-		state.lastTokenTimestamp = Date.now();
+		state.lastTokenTimestamp = receivedAt ?? Date.now();
 
 		if (parsed.usage) {
 			countUsagePayload();
@@ -927,7 +982,7 @@ function extractUsageFromParsedData(
 		eventType === "response.failed" ||
 		eventType === "response.cancelled";
 	if (isResponsesTerminal && parsed.response) {
-		state.lastTokenTimestamp = Date.now();
+		state.lastTokenTimestamp = receivedAt ?? Date.now();
 		if (parsed.response.model && !state.usage.model) {
 			state.usage.model = parsed.response.model;
 		}
@@ -1064,7 +1119,7 @@ function processNativeResponsesChunk(
 	state.lastActivity = Date.now();
 	if (!native?.frames) return;
 	try {
-		// Unlike usage's line scanner, terminal evidence requires a complete
+		// Unlike raw usage at EOF, terminal evidence requires a complete
 		// frame. Reuse the bounded parser for split/CRLF/multiline SSE data.
 		for (const frame of native.frames.push(chunk)) {
 			let eventType = "";
@@ -1082,6 +1137,18 @@ function processNativeResponsesChunk(
 		// Accounting limits must not abort or penalize the delivered stream.
 		native.invalid = true;
 		native.frames = null; // Release the oversized buffer; never grow it again.
+	}
+}
+
+// Discard only fields that could change the pending payload. A large
+// comment, id or retry field is irrelevant to usage, even across chunks.
+function discardOversizedUsageField(state: RequestState, prefix: string): void {
+	if (prefix.startsWith("event:") || prefix.startsWith("data:")) {
+		if (state.usageData !== undefined || prefix.startsWith("event:")) {
+			state.currentEvent = undefined;
+		}
+		state.usageLabelBeforeDataBoundary = undefined;
+		state.usageData = null;
 	}
 }
 
@@ -1104,8 +1171,12 @@ function processStreamChunk(
 			if (newline === -1) return;
 			state.discardingUsageLine = false;
 		} else if (state.buffer.length + lineEnd - lineStart > maxBufferSize) {
+			discardOversizedUsageField(
+				state,
+				state.buffer.slice(0, 6) +
+					text.slice(lineStart, Math.min(lineStart + 6, lineEnd)),
+			);
 			state.buffer = "";
-			state.currentEvent = undefined;
 			state.discardingUsageLine = newline === -1;
 		} else if (newline === -1) {
 			state.buffer += text.slice(lineStart);
@@ -1116,9 +1187,7 @@ function processStreamChunk(
 					? text.slice(lineStart, lineEnd)
 					: state.buffer + text.slice(lineStart, lineEnd);
 			state.buffer = "";
-			if (line.length > 0) {
-				processSSELine(line, state);
-			}
+			processSSELine(line, state, maxBufferSize);
 		}
 
 		lineStart = lineEnd + 1;
@@ -1131,6 +1200,7 @@ function freeRequestState(state: RequestState): void {
 	state.chunksBytes = 0;
 	state.buffer = "";
 	state.discardingUsageLine = false;
+	state.usageData = undefined;
 	state.nativeResponses = undefined;
 	state.usage.iterations = undefined;
 	state.usage.advisorIterations = undefined;
@@ -1483,8 +1553,10 @@ export class UsageCollector {
 			const newline = tailText.indexOf("\n", lineStart);
 			if (newline === -1) break;
 			const line = tailText.slice(lineStart, newline);
-			if (line.length > 0 && line.length <= this.maxBufferSize) {
-				processSSELine(line, state);
+			if (line.length <= this.maxBufferSize) {
+				processSSELine(line, state, this.maxBufferSize);
+			} else {
+				discardOversizedUsageField(state, line);
 			}
 			lineStart = newline + 1;
 		}
@@ -1548,9 +1620,12 @@ export class UsageCollector {
 			const lines = state.buffer.split("\n");
 			state.buffer = lines.pop() ?? "";
 			for (const line of lines) {
-				processSSELine(line, state);
+				processSSELine(line, state, this.maxBufferSize);
 			}
 		}
+
+		// Preserve newline-terminated data at EOF even without a final blank line.
+		flushUsageEvent(state);
 
 		// For non-stream responses, extract usage data from response body
 		if (!state.usage.model && msg.responseBody) {
