@@ -557,6 +557,219 @@ describe("UsageCollector request lifecycle", () => {
 			});
 		});
 
+		it.each([
+			"\n",
+			"\r\n",
+		])("joins raw SSE data fields within one event (%j)", async (eol) => {
+			const harness = createHarness();
+			collectors.push(harness.collector);
+			const requestId = "multiple-data-fields";
+			harness.collector.handleStart(makeStartMessage(requestId));
+			const stream = [
+				"event: message_start",
+				'data: {"type":"message_start","message":{"model":"test-雪",',
+				": keepalive",
+				'data:"usage":{"input_tokens":7}}}',
+				"",
+				"event: message_delta",
+				'data: {"type":"message_delta",',
+				'data: "usage":{"output_tokens":5}}',
+				"",
+				"",
+			].join(eol);
+			for (const byte of encoder.encode(stream)) {
+				harness.collector.handleChunk(requestId, new Uint8Array([byte]));
+			}
+			await harness.collector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+			});
+			await harness.collector.drain();
+			expect(harness.savedUsages.get(requestId)).toMatchObject({
+				model: "test-雪",
+				inputTokens: 7,
+				outputTokens: 5,
+			});
+		});
+
+		it.each([
+			[
+				"json-only",
+				'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n',
+			],
+			[
+				"repeated label",
+				'event: message_delta\ndata: {"type":"message_delta",\nevent: message_delta\ndata: "usage":{"output_tokens":5}}\n\n',
+			],
+			[
+				"long comment",
+				`event: message_delta\ndata: {"usage":{"output_tokens":5}}\n:${"x".repeat(bufferLimit)}\n\n`,
+			],
+			[
+				"a new named event after an oversized line without a separator",
+				`event: content_block_delta\ndata: ${"x".repeat(bufferLimit)}\nevent: message_delta\ndata: {"usage":{"output_tokens":5}}\n\n`,
+			],
+			[
+				"a final event label after complete data",
+				'event: ping\ndata: {"message":{"usage":{"input_tokens":100,"output_tokens":5}}}\nevent: message_start\n\n',
+			],
+			[
+				"newline at EOF",
+				'event: message_delta\ndata: {"type":"message_delta",\ndata: "usage":{"output_tokens":5}}\n',
+			],
+		])("keeps a raw usage update with %s", async (label, update) => {
+			const harness = createHarness();
+			collectors.push(harness.collector);
+			const requestId = `usage-${label}`;
+			harness.collector.handleStart(makeStartMessage(requestId));
+			harness.collector.handleChunk(
+				requestId,
+				encoder.encode(start() + update),
+			);
+			await harness.collector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+			});
+			await harness.collector.drain();
+			expect(harness.savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
+				outputTokens: 5,
+			});
+		});
+
+		it.each([
+			"chunk",
+			"tail",
+		])("keeps a final delta before a bare stop label in the %s", async (delivery) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `bare-stop-${delivery}`;
+			pricingImplementation = async (_model, tokens) =>
+				tokens.outputTokens ?? 0;
+			collector.handleStart(makeStartMessage(requestId));
+			collector.handleChunk(requestId, encoder.encode(start()));
+			now += 1000;
+			collector.handleChunk(
+				requestId,
+				encoder.encode(
+					frame("content_block_start", { content_block: { type: "text" } }),
+				),
+			);
+			now += 1000;
+			const update =
+				'event: message_delta\ndata: {"usage":{"output_tokens":5}}\nevent: message_stop\n';
+			if (delivery === "chunk")
+				collector.handleChunk(requestId, encoder.encode(update));
+			else collector.handleAnthropicTailLines(requestId, update);
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				outputTokens: 5,
+				costUsd: 5,
+				tokensPerSecond: 5,
+			});
+		});
+
+		it.each([
+			"named",
+			"json-only",
+		])("times %s data at arrival, not at the delayed separator", async (delivery) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `delayed-separator-${delivery}`;
+			collector.handleStart(makeStartMessage(requestId));
+			const send = (text: string) =>
+				collector.handleChunk(requestId, encoder.encode(text));
+			send(start());
+			now += 1000;
+			if (delivery === "named") send("event: content_block_start\n");
+			send(
+				'data: {"type":"content_block_start","content_block":{"type":"text"}}\n',
+			);
+			now += 500;
+			send("\n");
+			now += 500;
+			send(
+				'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n',
+			);
+			now += 2000;
+			send(": keepalive\n\n");
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				outputTokens: 5,
+				tokensPerSecond: 5,
+			});
+		});
+
+		it.each([
+			"chunk",
+			"tail",
+		])("ignores a large metadata field in the %s", async (delivery) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `long-id-${delivery}`;
+			collector.handleStart(makeStartMessage(requestId));
+			collector.handleChunk(requestId, encoder.encode(start()));
+			const update =
+				'event: message_delta\ndata: {"usage":{"output_tokens":5}}\ni';
+			const rest = `d:${"x".repeat(bufferLimit)}\n\n`;
+			if (delivery === "chunk") {
+				collector.handleChunk(requestId, encoder.encode(update));
+				collector.handleChunk(requestId, encoder.encode(rest));
+			} else collector.handleAnthropicTailLines(requestId, update + rest);
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
+				outputTokens: 5,
+			});
+		});
+
+		it("keeps an untyped start before a bare stop at EOF", async () => {
+			const { collector, savedUsages } = harness();
+			const requestId = "bare-stop-after-start";
+			collector.handleStart(makeStartMessage(requestId));
+			collector.handleChunk(
+				requestId,
+				encoder.encode(
+					'event: message_start\ndata: {"message":{"model":"test-model","usage":{"input_tokens":7}}}\nevent: message_stop\n',
+				),
+			);
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				model: "test-model",
+				inputTokens: 7,
+			});
+		});
+
+		it.each([
+			"",
+			"event: message_start\n",
+			"event: message_delta\n",
+		])("discards a combined overflow through the separator despite label %j", async (label) => {
+			const harness = createHarness();
+			collectors.push(harness.collector);
+			const requestId = "joined-data-overflow";
+			harness.collector.handleStart(makeStartMessage(requestId));
+			const padding = "x".repeat(bufferLimit / 2);
+			const over = `event: message_start\ndata: {"a":"${padding}",\ndata: "b":"${padding}"}\n${label}data: {"message":{"usage":{"input_tokens":999}},"usage":{"input_tokens":999}}\n\n`;
+			harness.collector.handleChunk(
+				requestId,
+				encoder.encode(start() + over + finish),
+			);
+			await harness.collector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+			});
+			await harness.collector.drain();
+			expect(harness.savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
+				outputTokens: 200,
+			});
+		});
+
 		it("preserves usage across split event lines and UTF-8 code points", async () => {
 			const harness = createHarness();
 			collectors.push(harness.collector);
