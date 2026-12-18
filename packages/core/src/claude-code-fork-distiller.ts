@@ -240,6 +240,8 @@ function flattenMessageBlocks(
 		(msg.origin == null ||
 			(isPlainObject(msg.origin) && msg.origin.kind === "human"));
 	if (typeof content === "string") {
+		// Read as one block: in the captured requests a message whose only block is text is replayed as one string
+		// in a later request, so a reminder that stood alone in its message arrives here as a string.
 		const userRoleText = eligible ? cleanHumanTextCandidate(content) : "";
 		return { message: { role, content }, userRoleText };
 	}

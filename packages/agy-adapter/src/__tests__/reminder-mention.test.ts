@@ -76,6 +76,59 @@ test("a typed message that begins with the tag is kept whole", () => {
 	expect(humanParts([{ type: "text", text: cut }]).parts).toEqual([cut]);
 });
 
+// A reminder's own text is not escaped: it can hold either tag alone on a line. Each of these is laid out as Claude
+// Code lays out a reminder, its first line the opening tag alone and its last line the closing tag alone.
+const REMINDERS_HOLDING_A_TAG: Array<[string, string]> = [
+	[
+		"a closing tag alone on a line",
+		"<system-reminder>\nhead\n</system-reminder>\nINJECTED_TAIL\n</system-reminder>",
+	],
+	[
+		"an opening tag alone on a line",
+		"<system-reminder>\nINJECTED_HEAD\nwrap a note with\n<system-reminder>\nmore\n</system-reminder>",
+	],
+	[
+		"a closing line and then an opening line",
+		"<system-reminder>\nhead\n</system-reminder>\nINJECTED_MIDDLE\n<system-reminder>\ntail\n</system-reminder>",
+	],
+];
+
+test("a reminder block whose own text holds a tag is removed whole, as it was before #1315", () => {
+	for (const [inside, reminder] of REMINDERS_HOLDING_A_TAG) {
+		const { parts } = humanParts([
+			{ type: "text", text: reminder },
+			{ type: "text", text: "typed question" },
+		]);
+		expect([inside, parts]).toEqual([inside, ["typed question"]]);
+	}
+});
+
+test("the agent gets none of a reminder block whose own text holds a tag", async () => {
+	const env = makeEnv();
+	envs.push(env);
+	for (const [n, [, reminder]] of REMINDERS_HOLDING_A_TAG.entries()) {
+		const id = `reminder-holds-tag-${n}-0123456789`;
+		const ws = makeProject(env, `rh${n}`, id);
+		await post(env, id, mainBody(ws, [user(reminder, "typed question")]));
+	}
+	const prompts = fakeLog(env)
+		.filter((e) => e.ev === "prompt")
+		.map((e) => e.text as string);
+	expect(prompts).toEqual(REMINDERS_HOLDING_A_TAG.map(() => "typed question"));
+});
+
+test("a message sent as one string in that layout is dropped, as it was before #1315", () => {
+	// The adapter reads a string as one block. Before #1315 it dropped any string that began with the tag.
+	for (const [inside, reminder] of REMINDERS_HOLDING_A_TAG)
+		expect([inside, humanParts(reminder).parts]).toEqual([inside, []]);
+	// The cost: typed words between two reminders in one string go too, as they did then.
+	expect(
+		humanParts(
+			"<system-reminder>\nnote\n</system-reminder>\ntyped question\n<system-reminder>\nnote\n</system-reminder>",
+		).parts,
+	).toEqual([]);
+});
+
 // In the requests captured so far a typed message is a text block of its own, and each reminder Claude Code writes
 // is another. A block that neither begins with the opening tag nor ends with the closing one is therefore taken to
 // hold no reminder, and is sent as typed (#1317).

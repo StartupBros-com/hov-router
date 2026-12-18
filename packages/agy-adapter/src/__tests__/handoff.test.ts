@@ -115,6 +115,67 @@ describe("buildHandoffDigest (unit)", () => {
 		expect(md).not.toContain("redacted");
 	});
 
+	// Covers behaviour #1315 changed and left without a test. The digest uses the plain strip, so this passes with or
+	// without the whole-block rule in `stripBlockReminders`.
+	test("leaves a reminder that follows a tool result or stands in an assistant message out of the digest, and keeps file text after a tag nothing closes", () => {
+		const reminder = (note: string) =>
+			`<system-reminder>\n${note}\n</system-reminder>`;
+		const messages = [
+			{ role: "user", content: [{ type: "text", text: "Read the config" }] },
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "text",
+						text: `Reading it now.\n${reminder("ASSISTANT_NOTE")}`,
+					},
+					{
+						type: "tool_use",
+						id: "toolu_1",
+						name: "Read",
+						input: { file_path: "config.ts" },
+					},
+					{
+						type: "tool_use",
+						id: "toolu_2",
+						name: "Read",
+						input: { file_path: "hook.md" },
+					},
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{
+						type: "tool_result",
+						tool_use_id: "toolu_1",
+						content: `port = 8080\n\n${reminder("TOOL_STRING_NOTE")}`,
+					},
+					{
+						type: "tool_result",
+						tool_use_id: "toolu_2",
+						// The file's own text names the opening tag and nothing closes it: the lines after it are
+						// file text, and they stay.
+						content: [
+							{
+								type: "text",
+								text: "The hook prints this line:\n<system-reminder>\nand the log keeps growing after it",
+							},
+							{ type: "text", text: reminder("TOOL_BLOCK_NOTE") },
+						],
+					},
+				],
+			},
+			{ role: "assistant", content: [{ type: "text", text: "Port is 8080." }] },
+		];
+		const md = buildHandoffDigest(messages, { reason: "mid-chat" })?.markdown;
+		expect(md).toContain("Reading it now.");
+		expect(md).toContain("port = 8080");
+		expect(md).toContain("and the log keeps growing after it");
+		expect(md).not.toContain("_NOTE");
+		expect(md).not.toContain("</system-reminder>");
+	});
+
 	test("truncates earliest turns first when exceeding maxChars and notes omitted count", () => {
 		const messages = [
 			user(`OLDEST_UNIQUE_TOKEN ${"a".repeat(600)}`),

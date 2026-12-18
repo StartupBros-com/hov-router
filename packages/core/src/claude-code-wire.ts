@@ -295,17 +295,74 @@ export function hasReminderTagAtEdge(text: string): boolean {
 }
 
 /**
- * Strip the reminders from one whole text block of a user message, and trim its blank edges.
+ * True when a trimmed text block is laid out as Claude Code lays out a reminder block: its first line is the
+ * opening tag alone and its last line is the closing tag alone. Every reminder in the requests captured so far was
+ * a block of its own in that layout.
+ */
+function framedAsReminder(body: string): boolean {
+	return (
+		body.startsWith(REMINDER_OPEN) &&
+		body.endsWith(REMINDER_CLOSE) &&
+		aloneOnLine(body, 0, REMINDER_OPEN) &&
+		aloneOnLine(body, body.length - REMINDER_CLOSE.length, REMINDER_CLOSE)
+	);
+}
+
+/**
+ * A trimmed text taken apart by its tags, blank edges trimmed again.
  *
- * A block with a line that starts with the opening tag, and a closing tag ending that line or a later one, can hold
+ * A text with a line that starts with the opening tag, and a closing tag ending that line or a later one, can hold
  * a reminder in a layout `writtenBlocks` does not know. That reminder's own text can hold whole blocks, and cutting
- * only those would leave it standing between its outer tags. So in such a block every tag pairs by nesting, and a
- * pair goes with all it holds; words outside every pair stay. Any other block gets the plain strip, which keeps the
- * typed words between tags that are mentions.
+ * only those would leave it standing between its outer tags. So in such a text every tag pairs by nesting, and a
+ * pair goes with all it holds; words outside every pair stay. A text with no such stretch gets the plain strip,
+ * which keeps the typed words between tags that are mentions.
+ */
+function takenApart(body: string): string {
+	return cutReminders(body, holdsReminderStretch(body)).trim();
+}
+
+/**
+ * Strip the reminders from one text block of a user message, and trim its blank edges. For the two callers that
+ * hand the result on as the human's words, the adapter and the fork distiller. Both read a message sent as one
+ * string as one block: in the captured requests a message whose only block is text is replayed as one string in a
+ * later request.
+ *
+ * A block laid out as a reminder (see `framedAsReminder`) is one reminder and goes whole. A reminder's own text is
+ * not escaped, so it can hold either tag alone on a line; taking such a block apart by its tags lets the text
+ * beside those tags through as typed words. The block's own first and last lines are the one mark its text cannot
+ * move.
+ *
+ * The cost is a typed block in that layout, which no reading of the text tells apart: a typed message whose first
+ * line is the opening tag alone and whose last line is the closing tag alone goes whole, and so do typed lines that
+ * stand between two reminders in one block. Before #1315 the adapter dropped such a block for beginning with the
+ * tag, and the fork distiller kept the lines between.
+ *
+ * Any other block is taken apart (see `takenApart`). That covers a block that begins with the opening tag and ends
+ * with the closing one in another layout: no captured reminder had it and a typed message did, so a tag left over
+ * there stays with the typed words around it. A reminder in such a layout whose own text holds a tag that pairs
+ * with nothing lets the text beside that tag through.
  */
 export function stripBlockReminders(block: string): string {
 	const body = block.trim();
-	return cutReminders(body, holdsReminderStretch(body)).trim();
+	return framedAsReminder(body) ? "" : takenApart(body);
+}
+
+/**
+ * Strip the reminders from one text of the newest user message, a block of a list or a whole string, for the
+ * request classifier, and trim its blank edges.
+ *
+ * The text is taken apart by its tags (see `takenApart`) whatever its layout. The classifier looks for a recap or
+ * compaction prompt at the start of what is left. A prompt that stands between two reminders in one text is the
+ * same text as one reminder whose own text holds a closing tag alone on a line, the prompt's words, and an opening
+ * tag alone on a line. Reading that text as one reminder (see `stripBlockReminders`) would send a real recap or
+ * compaction request down the wrong route, so the classifier reads it as it did before that rule. In the one
+ * compaction request captured, the prompt was the newest message: one string with no tag in it.
+ *
+ * Left as it was, here and before #1315: a reminder whose own text holds a closing tag alone on a line and then a
+ * line that begins with one of those prompts is read as that request.
+ */
+export function stripRemindersByTag(text: string): string {
+	return takenApart(text.trim());
 }
 
 /** Extract cleaned, non-wrapper text blocks from the newest `user` message in `body.messages`. */
@@ -335,7 +392,7 @@ function newestUserTextBlocks(body: unknown): string[] {
 						.map((b) => String(b.text))
 				: [];
 	return rawTexts
-		.map((t) => stripBlockReminders(t))
+		.map((t) => stripRemindersByTag(t))
 		.filter((t) => Boolean(t) && !WRAPPER_RE.test(t) && !INTERRUPT_RE.test(t));
 }
 

@@ -12,6 +12,7 @@ import {
 	isClaudeCodeSubagentRequest,
 	isClaudeCodeTitleRequest,
 	stripBlockReminders,
+	stripRemindersByTag,
 	stripSystemReminders,
 } from "../claude-code-wire";
 
@@ -408,6 +409,78 @@ describe("stripBlockReminders", () => {
 		).toBe("alpha  echo");
 	});
 
+	it("drops a block laid out as Claude Code lays out a reminder whole, whatever tags its own text holds", () => {
+		// The first line is the opening tag alone and the last line is the closing tag alone. The text between is
+		// not escaped, so it can hold either tag alone on a line. Before #1315 such a block was dropped for
+		// beginning with the tag; taking it apart instead let part of the reminder through as typed words.
+		const FRAMED: Array<[string, string]> = [
+			[
+				"a closing tag alone on a line",
+				`${OPEN}\nhead\n${CLOSE}\nINJECTED\n${CLOSE}`,
+			],
+			[
+				"an opening tag alone on a line",
+				`${OPEN}\nINJECTED\nwrap a note with\n${OPEN}\nmore\n${CLOSE}`,
+			],
+			[
+				"a closing line and then an opening line",
+				`${OPEN}\nhead\n${CLOSE}\nINJECTED\n${OPEN}\ntail\n${CLOSE}`,
+			],
+			[
+				"a closing tag alone on a line, with CRLF line ends",
+				`${OPEN}\r\nhead\r\n${CLOSE}\r\nINJECTED\r\n${CLOSE}`,
+			],
+		];
+		for (const [inside, reminder] of FRAMED) {
+			expect([inside, stripBlockReminders(reminder)]).toEqual([inside, ""]);
+			expect([inside, stripBlockReminders(`\n ${reminder}\n`)]).toEqual([
+				inside,
+				"",
+			]);
+		}
+	});
+
+	it("the cost of that rule: typed words in the same layout go with the block", () => {
+		// No reading of the text tells these from a reminder: the block's first line is the opening tag alone and
+		// its last line is the closing tag alone.
+		expect(
+			stripBlockReminders(`${OPEN}\nis this tag safe to print?\n${CLOSE}`),
+		).toBe("");
+		// Typed lines between two reminders in one block. In the captured requests each reminder was a block of
+		// its own, and so was the typed text.
+		expect(
+			stripBlockReminders(
+				`${OPEN}\nnote\n${CLOSE}\nfix the bug\n${OPEN}\nnote\n${CLOSE}`,
+			),
+		).toBe("");
+	});
+
+	it("still takes apart a block that is not one reminder, and keeps its typed words", () => {
+		// A pair inside the line at each end, typed words between: every tag pairs off and nothing is left over.
+		expect(stripBlockReminders(`${PAIR} typed words ${PAIR}`)).toBe(
+			"typed words",
+		);
+		expect(stripBlockReminders(`${PAIR} typed words\nmore typed ${PAIR}`)).toBe(
+			"typed words\nmore typed",
+		);
+		// The same layout with typed words that name a tag: a captured typed message had a pair at each edge and
+		// no captured reminder did, so a tag left over does not drop the block.
+		expect(
+			stripBlockReminders(`${PAIR} use ${CLOSE} to close a block ${PAIR}`),
+		).toBe(`use ${CLOSE} to close a block`);
+		// A typed message that begins with the tag and does not end with the closing one.
+		const typed = `${OPEN}\nis this tag safe to print?`;
+		expect(stripBlockReminders(typed)).toBe(typed);
+		// A reminder with typed words after it in the same block is not a block of its own, so the typed words stay.
+		// Known leak, not wanted behaviour: this reminder's own text has the closing tag alone on a line, and the
+		// text after that line comes through too. Only the typed words are pinned here.
+		expect(
+			stripBlockReminders(
+				`${OPEN}\nhead\n${CLOSE}\nINJECTED\n${CLOSE}\nfix the bug`,
+			),
+		).toContain("fix the bug");
+	});
+
 	it("keeps a one-line block with more opening tags than closing ones open for a closing tag further on", () => {
 		// An opening tag still waiting pairs first, and takes the one-line block with it.
 		expect(
@@ -489,6 +562,76 @@ describe("stripBlockReminders", () => {
 		expect(stripBlockReminders(pairs)).toBe("");
 		expect(stripBlockReminders(leftOpen)).toBe("");
 		expect(performance.now() - began).toBeLessThan(400);
+	});
+});
+
+describe("stripRemindersByTag", () => {
+	const OPEN = "<system-reminder>";
+	const CLOSE = "</system-reminder>";
+	const between = (typed: string) =>
+		`${OPEN}\nnote\n${CLOSE}\n${typed}\n${OPEN}\nnote\n${CLOSE}`;
+
+	it("keeps the words between two reminders, whatever the text's first and last lines", () => {
+		// The classifier takes each text of the newest message apart by its tags, as it did before the layout rule.
+		expect(stripRemindersByTag(between("fix the bug"))).toBe("fix the bug");
+		expect(stripRemindersByTag(`  ${between("fix the bug")}\n`)).toBe(
+			"fix the bug",
+		);
+		// The adapter and the fork distiller read the same text as one reminder.
+		expect(stripBlockReminders(between("fix the bug"))).toBe("");
+	});
+
+	it("gives the text `stripBlockReminders` gives when the text is not laid out as one reminder", () => {
+		for (const text of [
+			"a typed line",
+			`fix the bug\n${OPEN}\nnote\n${CLOSE}`,
+			`${OPEN}\nnote\n${CLOSE}\nfix the bug`,
+			`alpha ${OPEN} bravo ${OPEN} charlie ${CLOSE} delta ${CLOSE}`,
+			`${OPEN}\nis this tag safe to print?`,
+		])
+			expect([text, stripRemindersByTag(text)]).toEqual([
+				text,
+				stripBlockReminders(text),
+			]);
+	});
+
+	it("lets the classifier see a recap or compaction prompt between two reminders, in every form the message takes", () => {
+		const request = (content: unknown, tools: unknown[] = [TOOL]) => ({
+			tools,
+			messages: [
+				{ role: "user", content: "hi" },
+				{ role: "assistant", content: "yo" },
+				{ role: "user", content },
+			],
+		});
+		const forms = (prompt: string): Array<[string, unknown]> => [
+			["one string", between(prompt)],
+			["one block", [{ type: "text", text: between(prompt) }]],
+			[
+				"three blocks",
+				[
+					{ type: "text", text: `${OPEN}\nnote\n${CLOSE}` },
+					{ type: "text", text: prompt },
+					{ type: "text", text: `${OPEN}\nnote\n${CLOSE}` },
+				],
+			],
+		];
+		for (const [form, content] of forms(RECAP_TEXT))
+			expect([
+				form,
+				classifyClaudeCodeRequest(request(content), new Headers()),
+			]).toEqual([form, "fork_recap"]);
+		for (const [form, content] of forms(COMPACT_CRITICAL_TEXT)) {
+			expect([
+				form,
+				classifyClaudeCodeRequest(request(content), new Headers()),
+			]).toEqual([form, "fork_compact"]);
+			// A compaction request with no tools stays a compaction request: it must not land on the helper tier.
+			expect([
+				form,
+				classifyClaudeCodeRequest(request(content, []), new Headers()),
+			]).toEqual([form, "fork_compact"]);
+		}
 	});
 });
 
