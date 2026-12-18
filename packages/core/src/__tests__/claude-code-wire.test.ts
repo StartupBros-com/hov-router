@@ -12,7 +12,7 @@ import {
 	isClaudeCodeSubagentRequest,
 	isClaudeCodeTitleRequest,
 	stripBlockReminders,
-	stripMessageReminders,
+	stripRemindersByTag,
 	stripSystemReminders,
 } from "../claude-code-wire";
 
@@ -565,24 +565,23 @@ describe("stripBlockReminders", () => {
 	});
 });
 
-describe("stripMessageReminders", () => {
+describe("stripRemindersByTag", () => {
 	const OPEN = "<system-reminder>";
 	const CLOSE = "</system-reminder>";
 	const between = (typed: string) =>
 		`${OPEN}\nnote\n${CLOSE}\n${typed}\n${OPEN}\nnote\n${CLOSE}`;
 
-	it("keeps the words between two reminders in the newest message's string", () => {
-		// The classifier reads only the newest message. Its string can hold a prompt and what was added around it,
-		// so its first and last lines do not mark it as one reminder.
-		expect(stripMessageReminders(between("fix the bug"))).toBe("fix the bug");
-		expect(stripMessageReminders(`  ${between("fix the bug")}\n`)).toBe(
+	it("keeps the words between two reminders, whatever the text's first and last lines", () => {
+		// The classifier takes each text of the newest message apart by its tags, as it did before the layout rule.
+		expect(stripRemindersByTag(between("fix the bug"))).toBe("fix the bug");
+		expect(stripRemindersByTag(`  ${between("fix the bug")}\n`)).toBe(
 			"fix the bug",
 		);
-		// The same text as one block of a list is one reminder.
+		// The adapter and the fork distiller read the same text as one reminder.
 		expect(stripBlockReminders(between("fix the bug"))).toBe("");
 	});
 
-	it("gives a string the same text a block gets when the string is not laid out as one reminder", () => {
+	it("gives the text `stripBlockReminders` gives when the text is not laid out as one reminder", () => {
 		for (const text of [
 			"a typed line",
 			`fix the bug\n${OPEN}\nnote\n${CLOSE}`,
@@ -590,53 +589,49 @@ describe("stripMessageReminders", () => {
 			`alpha ${OPEN} bravo ${OPEN} charlie ${CLOSE} delta ${CLOSE}`,
 			`${OPEN}\nis this tag safe to print?`,
 		])
-			expect([text, stripMessageReminders(text)]).toEqual([
+			expect([text, stripRemindersByTag(text)]).toEqual([
 				text,
 				stripBlockReminders(text),
 			]);
 	});
 
-	it("lets the classifier see a recap or compaction prompt between two reminders in a string", () => {
-		const turn = (content: unknown) => ({
-			tools: [TOOL],
+	it("lets the classifier see a recap or compaction prompt between two reminders, in every form the message takes", () => {
+		const request = (content: unknown, tools: unknown[] = [TOOL]) => ({
+			tools,
 			messages: [
 				{ role: "user", content: "hi" },
 				{ role: "assistant", content: "yo" },
 				{ role: "user", content },
 			],
 		});
-		expect(
-			classifyClaudeCodeRequest(turn(between(RECAP_TEXT)), new Headers()),
-		).toBe("fork_recap");
-		expect(
-			classifyClaudeCodeRequest(
-				turn(between(COMPACT_CRITICAL_TEXT)),
-				new Headers(),
-			),
-		).toBe("fork_compact");
-		// Sent as blocks of a list, the prompt is a block of its own and is seen as before.
-		expect(
-			classifyClaudeCodeRequest(
-				turn([
+		const forms = (prompt: string): Array<[string, unknown]> => [
+			["one string", between(prompt)],
+			["one block", [{ type: "text", text: between(prompt) }]],
+			[
+				"three blocks",
+				[
 					{ type: "text", text: `${OPEN}\nnote\n${CLOSE}` },
-					{ type: "text", text: RECAP_TEXT },
+					{ type: "text", text: prompt },
 					{ type: "text", text: `${OPEN}\nnote\n${CLOSE}` },
-				]),
-				new Headers(),
-			),
-		).toBe("fork_recap");
-	});
-
-	it("does not read the text of a block laid out as one reminder as the request", () => {
-		// The block's own text holds a closing tag alone on a line and then the prompt's words.
-		const reminder = `${OPEN}\nnote\n${CLOSE}\n${RECAP_TEXT}\n${CLOSE}`;
-		expect(
-			isClaudeCodeRecapRequest({
-				messages: [
-					{ role: "user", content: [{ type: "text", text: reminder }] },
 				],
-			}),
-		).toBe(false);
+			],
+		];
+		for (const [form, content] of forms(RECAP_TEXT))
+			expect([
+				form,
+				classifyClaudeCodeRequest(request(content), new Headers()),
+			]).toEqual([form, "fork_recap"]);
+		for (const [form, content] of forms(COMPACT_CRITICAL_TEXT)) {
+			expect([
+				form,
+				classifyClaudeCodeRequest(request(content), new Headers()),
+			]).toEqual([form, "fork_compact"]);
+			// A compaction request with no tools stays a compaction request: it must not land on the helper tier.
+			expect([
+				form,
+				classifyClaudeCodeRequest(request(content, []), new Headers()),
+			]).toEqual([form, "fork_compact"]);
+		}
 	});
 });
 

@@ -322,8 +322,10 @@ function takenApart(body: string): string {
 }
 
 /**
- * Strip the reminders from one text block of a user message whose content is a list of blocks, and trim its blank
- * edges.
+ * Strip the reminders from one text block of a user message, and trim its blank edges. For the two callers that
+ * hand the result on as the human's words, the adapter and the fork distiller. Both read a message sent as one
+ * string as one block: in the captured requests a message whose only block is text is replayed as one string in a
+ * later request.
  *
  * A block laid out as a reminder (see `framedAsReminder`) is one reminder and goes whole. A reminder's own text is
  * not escaped, so it can hold either tag alone on a line; taking such a block apart by its tags lets the text
@@ -333,7 +335,7 @@ function takenApart(body: string): string {
  * The cost is a typed block in that layout, which no reading of the text tells apart: a typed message whose first
  * line is the opening tag alone and whose last line is the closing tag alone goes whole, and so do typed lines that
  * stand between two reminders in one block. Before #1315 the adapter dropped such a block for beginning with the
- * tag; the request classifier and the fork distiller kept the lines between.
+ * tag, and the fork distiller kept the lines between.
  *
  * Any other block is taken apart (see `takenApart`). That covers a block that begins with the opening tag and ends
  * with the closing one in another layout: no captured reminder had it and a typed message did, so a tag left over
@@ -346,19 +348,20 @@ export function stripBlockReminders(block: string): string {
 }
 
 /**
- * Strip the reminders from the newest user message when its content is one string, for the request classifier, and
- * trim its blank edges.
+ * Strip the reminders from one text of the newest user message, a block of a list or a whole string, for the
+ * request classifier, and trim its blank edges.
  *
- * In the one compaction request captured, the compaction prompt was the newest message and came as one string with
- * no tag in it. Anything Claude Code adds to such a message shares the string with the prompt, so a prompt can stand
- * between two reminders there, and the layout that marks one block of a list as a reminder would hide it. So the
- * text is taken apart by its tags (see `takenApart`), as before this rule.
+ * The text is taken apart by its tags (see `takenApart`) whatever its layout. The classifier looks for a recap or
+ * compaction prompt at the start of what is left. A prompt that stands between two reminders in one text is the
+ * same text as one reminder whose own text holds a closing tag alone on a line, the prompt's words, and an opening
+ * tag alone on a line. Reading that text as one reminder (see `stripBlockReminders`) would send a real recap or
+ * compaction request down the wrong route, so the classifier reads it as it did before that rule. In the one
+ * compaction request captured, the prompt was the newest message: one string with no tag in it.
  *
- * The cost: a string that is one reminder whose own text holds a tag alone on a line lets the text beside that tag
- * through to the classifier. The adapter and the fork distiller do not use this. They read a string as one block,
- * because a message with one text block is replayed as a string in a later request (seen in the same capture).
+ * Left as it was, here and before #1315: a reminder whose own text holds a closing tag alone on a line and then a
+ * line that begins with one of those prompts is read as that request.
  */
-export function stripMessageReminders(text: string): string {
+export function stripRemindersByTag(text: string): string {
 	return takenApart(text.trim());
 }
 
@@ -375,9 +378,9 @@ function newestUserTextBlocks(body: unknown): string[] {
 	}
 	if (!newestUser) return [];
 	const content = newestUser.content;
-	const cleaned: string[] =
+	const rawTexts: string[] =
 		typeof content === "string"
-			? [stripMessageReminders(content)]
+			? [content]
 			: Array.isArray(content)
 				? content
 						.filter(
@@ -386,11 +389,11 @@ function newestUserTextBlocks(body: unknown): string[] {
 								b.type === "text" &&
 								typeof b.text === "string",
 						)
-						.map((b) => stripBlockReminders(String(b.text)))
+						.map((b) => String(b.text))
 				: [];
-	return cleaned.filter(
-		(t) => Boolean(t) && !WRAPPER_RE.test(t) && !INTERRUPT_RE.test(t),
-	);
+	return rawTexts
+		.map((t) => stripRemindersByTag(t))
+		.filter((t) => Boolean(t) && !WRAPPER_RE.test(t) && !INTERRUPT_RE.test(t));
 }
 
 /** Extract concatenated text blocks from an Anthropic `system` field. */

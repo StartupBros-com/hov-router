@@ -118,9 +118,9 @@ export function compactionContinuationInMessage(msg: Body): string | null {
  * The request does not say who wrote a block, so typed text laid out like a reminder at that edge goes like one
  * (see `stripBlockReminders`). A block that is one reminder, its first line the opening tag alone and its last line
  * the closing tag alone, goes whole whatever tags its own text holds: none of it reaches the agent. A message sent
- * as one string counts as one block here, as it did before #1315, which dropped any that began with the tag. The
- * other kind is the compaction summary, which Claude Code writes itself and which can hold a reminder between its
- * own words.
+ * as one string counts as one block here, as it did before #1315, when the adapter dropped any string that began
+ * with the tag. The other kind is the compaction summary, which Claude Code writes itself and which can hold a
+ * reminder between its own words.
  */
 function withoutReminders(block: string): string {
 	if (isCompactionContinuationBlock(block)) return stripReminders(block).trim();
