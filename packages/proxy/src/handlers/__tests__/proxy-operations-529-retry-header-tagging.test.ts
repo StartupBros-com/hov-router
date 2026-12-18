@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { getProvider, registerProvider } from "@hov-router/providers";
 import type { Account, RequestMeta } from "@hov-router/types";
+import { routerTraces, startRouterTrace } from "../../router-otlp";
 import { proxyWithAccount } from "../proxy-operations";
 import type { ProxyContext } from "../proxy-types";
 
@@ -144,6 +145,7 @@ describe("proxyWithAccount — 529 in-place retry response tagging", () => {
 	const savedEnv: Record<string, string | undefined> = {};
 	const ENV_KEYS = [
 		"PRIVATE_AI_TRACE_ROUTES_JSON",
+		"HOV_ROUTER_OTLP_TRACES_ENDPOINT",
 		"HOV_ROUTER_OVERLOAD_RETRY_ENABLED",
 		"HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS",
 		"HOV_ROUTER_OVERLOAD_RETRY_BASE_MS",
@@ -170,22 +172,37 @@ describe("proxyWithAccount — 529 in-place retry response tagging", () => {
 	it("stamps fresh private spans at each actual HTTP retry with one logical UUID", async () => {
 		const accountId = "12345678-1234-4234-8234-123456789abc";
 		const requestId = "abcdef01-2345-4678-9abc-def012345678";
+		const sent: Headers[] = [];
+		const upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				sent.push(new Headers(req.headers));
+				await req.arrayBuffer();
+				return Response.json({}, { status: sent.length === 1 ? 529 : 200 });
+			},
+		});
+		const recorded = Promise.withResolvers<unknown[]>();
+		const spans: unknown[] = [];
+		const collector = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const payload = await req.json();
+				spans.push(...payload.resourceSpans[0].scopeSpans[0].spans);
+				if (spans.length >= 3) recorded.resolve(spans);
+				return Response.json({});
+			},
+		});
+		process.env.HOV_ROUTER_OTLP_TRACES_ENDPOINT = `${collector.url.origin}/v1/traces`;
 		process.env.PRIVATE_AI_TRACE_ROUTES_JSON = JSON.stringify({
-			[accountId]: "https://upstream.local",
+			[accountId]: upstream.url.origin,
 		});
 		const ctx = makeProxyContext([]);
+		ctx.provider.buildUrl = () => `${upstream.url.origin}/v1/messages`;
 		const previousProvider = getProvider("openai-compatible");
 		if (!previousProvider) throw new Error("missing compatible provider");
 		registerProvider(ctx.provider);
-		const sent: Headers[] = [];
-		globalThis.fetch = mock(async (input: unknown) => {
-			if (!(input instanceof Request)) throw new Error("expected Request");
-			sent.push(new Headers(input.headers));
-			return new Response("{}", {
-				status: sent.length === 1 ? 529 : 200,
-				headers: { "content-type": "application/json" },
-			});
-		}) as typeof fetch;
 		const body = makeRequestBody();
 		const req = new Request("https://proxy.local/v1/messages", {
 			method: "POST",
@@ -194,13 +211,16 @@ describe("proxyWithAccount — 529 in-place retry response tagging", () => {
 				traceparent: "00-11111111111111111111111111111111-2222222222222222-01",
 			},
 		});
+		const meta = makeRequestMeta({ id: requestId });
+		const trace = startRouterTrace(req.headers, req.signal);
+		if (trace) routerTraces.set(meta, trace);
 		try {
 			try {
 				await proxyWithAccount(
 					req,
 					new URL(req.url),
 					makeAccount({ id: accountId, provider: "openai-compatible" }),
-					makeRequestMeta({ id: requestId }),
+					meta,
 					body,
 					() => undefined,
 					0,
@@ -230,8 +250,34 @@ describe("proxyWithAccount — 529 in-place retry response tagging", () => {
 			expect(sent[0].get("x-private-ai-attempt-id")).not.toBe(
 				sent[1].get("x-private-ai-attempt-id"),
 			);
+			// The entry point above owns account dispatch, not the request terminal.
+			trace?.end("unknown");
+			const exported = await Promise.race([
+				recorded.promise,
+				Bun.sleep(1_500).then(() => []),
+			]);
+			expect(exported).toHaveLength(3);
+			const requestSpan = exported.find(
+				(span) => (span as { name: string }).name === "hov.router.request",
+			) as { spanId: string };
+			for (const [i, status] of [529, 200].entries()) {
+				expect(exported[i]).toMatchObject({
+					name: "hov.router.attempt",
+					spanId: sent[i].get("x-private-ai-attempt-id"),
+					parentSpanId: requestSpan.spanId,
+					attributes: expect.arrayContaining([
+						{ key: "hov.attempt", value: { intValue: String(i + 1) } },
+						{
+							key: "http.response.status_code",
+							value: { intValue: String(status) },
+						},
+					]),
+				});
+			}
 		} finally {
 			registerProvider(previousProvider);
+			collector.stop(true);
+			upstream.stop(true);
 		}
 	});
 

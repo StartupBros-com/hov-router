@@ -207,6 +207,11 @@ import {
 	sideRequestClassForKind,
 } from "./route-side-requests";
 import {
+	type RouterTrace,
+	routerTraces,
+	startRouterTrace,
+} from "./router-otlp";
+import {
 	getRequestLifecycleCoordinator,
 	recordRoutingTerminalRequest,
 } from "./routing-terminal-recorder";
@@ -712,10 +717,30 @@ export function handleProxy(
 					isResponsesAdapterRequest(req.headers, ctx),
 				)
 			: undefined;
+	const trace = startRouterTrace(req.headers, req.signal);
 	const run = () =>
-		handleProxyImpl(req, url, ctx, apiKeyId, apiKeyName, observation);
-	return forwardObservedRequest(observation, () =>
+		handleProxyImpl(req, url, ctx, apiKeyId, apiKeyName, observation, trace);
+	const response = forwardObservedRequest(observation, () =>
 		isInternalProbe(req.headers, ctx) ? runForceAccountModelExempt(run) : run(),
+	);
+	if (!trace) return response;
+	return response.then(
+		(resolved) => {
+			if (!trace.lifecycleStarted)
+				trace.end(
+					req.signal.aborted
+						? "client_cancelled"
+						: resolved.status >= 400
+							? "error"
+							: "headers",
+					resolved.status,
+				);
+			return resolved;
+		},
+		(error) => {
+			trace.end(req.signal.aborted ? "client_cancelled" : "error");
+			throw error;
+		},
 	);
 }
 
@@ -728,6 +753,7 @@ async function handleProxyImpl(
 	apiKeyId?: string | null,
 	apiKeyName?: string | null,
 	observation?: RequestObservation,
+	trace?: RouterTrace,
 ): Promise<Response> {
 	// Reserve root intent synchronously, before body buffering or agent
 	// interception can await and invert same-session request order. Discovery,
@@ -758,6 +784,7 @@ async function handleProxyImpl(
 				undefined,
 				telemetry,
 				observation,
+				trace,
 			);
 		} else {
 			const activation = createAnthropicPreCommitRescueActivation();
@@ -783,6 +810,7 @@ async function handleProxyImpl(
 				routeContext,
 				telemetry,
 				observation,
+				trace,
 			);
 			const coordinatedResponse = await coordinateAnthropicPreCommitRescue({
 				response: routedResponse,
@@ -846,6 +874,7 @@ async function handleProxyCore(
 	anthropicPreCommitRescue?: AnthropicPreCommitRescueRouteContext,
 	degradedTelemetry?: DegradedTelemetryHolder,
 	observation?: RequestObservation,
+	trace?: RouterTrace,
 ): Promise<Response> {
 	const cancellationHistory: RoutingCancellationHistory = {};
 	try {
@@ -860,6 +889,7 @@ async function handleProxyCore(
 			degradedTelemetry,
 			observation,
 			cancellationHistory,
+			trace,
 		);
 	} catch (error) {
 		if (!(error instanceof PhysicalAttemptBudgetExceededError)) throw error;
@@ -902,6 +932,7 @@ async function handleProxyCoreImpl(
 	degradedTelemetry?: DegradedTelemetryHolder,
 	observation?: RequestObservation,
 	cancellationHistory?: RoutingCancellationHistory,
+	trace?: RouterTrace,
 ): Promise<Response> {
 	// Consume the private scheduler credential before any request inspection,
 	// metadata construction, logging, cache staging, or upstream forwarding.
@@ -1013,6 +1044,7 @@ async function handleProxyCoreImpl(
 		url,
 		ctx.guardCorrelationVerifier,
 	);
+	if (trace) routerTraces.set(requestMeta, trace);
 	bindObservedRequestId(observation, requestMeta.id);
 	requestMeta.routingTrustedKeepalive = trustedInternalKeepalive;
 	requestMeta.routingRequestedLogicalModel =
