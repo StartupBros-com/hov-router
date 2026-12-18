@@ -116,8 +116,9 @@ export function compactionContinuationInMessage(msg: Body): string | null {
  *
  * Two kinds of block are stripped. One has a tag at an edge: it is a reminder, or a reminder next to typed words.
  * The request does not say who wrote a block, so typed text laid out like a reminder at that edge goes like one
- * (see `stripBlockReminders`). The other is the compaction summary, which Claude Code writes itself and which can
- * hold a reminder between its own words.
+ * (see `stripBlockReminders`). A block that is one reminder, its first line the opening tag alone and its last line
+ * the closing tag alone, goes whole whatever tags its own text holds: none of it reaches the agent. The other kind
+ * is the compaction summary, which Claude Code writes itself and which can hold a reminder between its own words.
  */
 function withoutReminders(block: string): string {
 	if (isCompactionContinuationBlock(block)) return stripReminders(block).trim();

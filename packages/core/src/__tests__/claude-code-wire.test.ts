@@ -408,6 +408,70 @@ describe("stripBlockReminders", () => {
 		).toBe("alpha  echo");
 	});
 
+	it("drops a block laid out as Claude Code lays out a reminder whole, whatever tags its own text holds", () => {
+		// The first line is the opening tag alone and the last line is the closing tag alone. The text between is
+		// not escaped, so it can hold either tag alone on a line. Before #1315 such a block was dropped for
+		// beginning with the tag; taking it apart instead let part of the reminder through as typed words.
+		const FRAMED: Array<[string, string]> = [
+			[
+				"a closing tag alone on a line",
+				`${OPEN}\nhead\n${CLOSE}\nINJECTED\n${CLOSE}`,
+			],
+			[
+				"an opening tag alone on a line",
+				`${OPEN}\nINJECTED\nwrap a note with\n${OPEN}\nmore\n${CLOSE}`,
+			],
+			[
+				"a closing line and then an opening line",
+				`${OPEN}\nhead\n${CLOSE}\nINJECTED\n${OPEN}\ntail\n${CLOSE}`,
+			],
+			[
+				"a closing tag alone on a line, with CRLF line ends",
+				`${OPEN}\r\nhead\r\n${CLOSE}\r\nINJECTED\r\n${CLOSE}`,
+			],
+		];
+		for (const [inside, reminder] of FRAMED) {
+			expect([inside, stripBlockReminders(reminder)]).toEqual([inside, ""]);
+			expect([inside, stripBlockReminders(`\n ${reminder}\n`)]).toEqual([
+				inside,
+				"",
+			]);
+		}
+	});
+
+	it("drops a block that begins with the opening tag and ends with the closing tag when a tag is left over", () => {
+		// The tags do not pair off, so the block is not taken apart: before #1315 it was dropped for beginning
+		// with the tag, and what the cut leaves can be the reminder's own text.
+		// A one-line reminder whose own text names the closing tag.
+		expect(
+			stripBlockReminders(`${OPEN}ends with ${CLOSE} INJECTED${CLOSE}`),
+		).toBe("");
+		// The opening tag shares its line, and the reminder's own text has the closing tag alone on a line.
+		expect(
+			stripBlockReminders(`${OPEN}head\n${CLOSE}\nINJECTED\n${CLOSE}`),
+		).toBe("");
+	});
+
+	it("still takes apart a block that is not one reminder, and keeps its typed words", () => {
+		// A pair inside the line at each end, typed words between: every tag pairs off and nothing is left over.
+		expect(stripBlockReminders(`${PAIR} typed words ${PAIR}`)).toBe(
+			"typed words",
+		);
+		expect(stripBlockReminders(`${PAIR} typed words\nmore typed ${PAIR}`)).toBe(
+			"typed words\nmore typed",
+		);
+		// A typed message that begins with the tag and does not end with the closing one.
+		const typed = `${OPEN}\nis this tag safe to print?`;
+		expect(stripBlockReminders(typed)).toBe(typed);
+		// Known limit, as before this change: a reminder with typed words after it in the same block is not a
+		// block of its own, so its own closing line still ends it early.
+		expect(
+			stripBlockReminders(
+				`${OPEN}\nhead\n${CLOSE}\nINJECTED\n${CLOSE}\nfix the bug`,
+			),
+		).toBe(`INJECTED\n${CLOSE}\nfix the bug`);
+	});
+
 	it("keeps a one-line block with more opening tags than closing ones open for a closing tag further on", () => {
 		// An opening tag still waiting pairs first, and takes the one-line block with it.
 		expect(
