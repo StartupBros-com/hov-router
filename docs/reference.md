@@ -373,6 +373,45 @@ this feature. Matching gates the initial destination, not redirects; existing
 redirect behavior is unchanged, so these opaque IDs can follow an upstream
 redirect to another origin.
 
+#### Optional router span export
+
+Set `HOV_ROUTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces` to send
+OTLP/HTTP JSON to a local receiver. Export is off by default. Only the literal
+loopback address, an explicit port, and `/v1/traces` are accepted; the exporter
+uses a direct connection and never follows redirects.
+
+Only requests with valid, sampled W3C `traceparent` headers are traced. Each
+proxy ingress gets a fresh `hov.router.request` span under the incoming span.
+Each provider HTTP dispatch, including retries, gets a `hov.router.attempt`
+child. Attempts end at response headers or transport failure, not at stream EOF.
+Request spans use the existing response terminal when available, otherwise
+report the observed header, error, or cancellation outcome. The exporter adds
+no upstream headers and does not change private upstream trace propagation.
+
+Besides the span IDs and timing fields, export contains only the schema version,
+terminal category, `hov.stream` on detected streams, HTTP status when known,
+and the attempt ordinal and known
+provider name for HTTP attempts. An Advisor repair also carries the rejected
+attempt's span ID in `hov.advisor_retry_of`. On private routes that already
+propagate an attempt ID, the exported span uses that same locally generated ID.
+The exporter does not read payloads or export model,
+account, session, or router request IDs. Export runs independently of responses:
+up to 256 spans can wait in memory, with one batch of up to 32 in flight and a
+one-second timeout. Full queues and unsuccessful exports drop spans without
+retry and emit rate-limited cumulative drop warnings. There is no shutdown flush.
+
+For a proof with no credentials, database, or external inference, run this
+from the repository root after building once with `bun run build`:
+
+```bash
+bun test packages/proxy/src/__tests__/router-otlp.test.ts
+bun test packages/proxy/src/handlers/__tests__/proxy-operations-529-retry-header-tagging.test.ts
+```
+
+These tests start an isolated proxy handler, synthetic upstream, and OTLP
+receiver on ephemeral loopback ports and check the exported parent-child links
+and retry statuses.
+
 #### Optional public subscription value feed
 
 `GET /api/public/subscription-value` is disabled (`404`) unless the server's

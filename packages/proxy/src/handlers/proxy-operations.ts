@@ -154,6 +154,7 @@ import {
 	handleAnthropicSseRateLimit,
 	type ResponseHandlerOptions,
 } from "../response-handler";
+import { routerTraces } from "../router-otlp";
 import { evaluateServerToolReplayEligibility } from "../server-tool-replay-eligibility";
 import {
 	type RequestPrivateServerToolReplay,
@@ -2538,6 +2539,7 @@ export async function proxyUnauthenticated(
 					// terminal recovery can later tear down a stuck response body.
 					dispatchSignal,
 					ctx.provider.name,
+					routerTraces.get(requestMeta),
 				);
 			},
 		);
@@ -2828,6 +2830,7 @@ export async function proxyWithAccount(
 		sourceBody: ArrayBuffer | null,
 		onHttpDispatch?: () => void,
 		onDispatchStarted?: () => void,
+		advisorRejection?: Response,
 	): Promise<Response> => {
 		const markDispatched = (): void => {
 			onDispatchStarted?.();
@@ -2873,7 +2876,7 @@ export async function proxyWithAccount(
 						}
 						// This attempt owns disposable transport headers. Use the original
 						// client's parent, never a previous retry's stamped child span.
-						applyPrivateAiTraceContext(
+						const privateAttemptId = applyPrivateAiTraceContext(
 							request.headers,
 							account,
 							request.url,
@@ -2930,6 +2933,9 @@ export async function proxyWithAccount(
 							undefined,
 							attemptSignal,
 							account.provider ?? "anthropic",
+							routerTraces.get(requestMeta),
+							privateAttemptId,
+							advisorRejection,
 						);
 						markObservedDispatch("http");
 						return pendingHttp;
@@ -4448,6 +4454,7 @@ export async function proxyWithAccount(
 			cacheIdentityHasCacheControl?: boolean,
 			resolvedModel?: string | null,
 			reservation?: PhysicalSendReservation,
+			advisorRejection?: Response,
 		): Promise<Response> => {
 			let dispatchStarted = false;
 			try {
@@ -4655,6 +4662,7 @@ export async function proxyWithAccount(
 						// something a later attempt should compare itself against.
 						commitCodexDispatchedRoute();
 					},
+					advisorRejection,
 				);
 				modelFallbackPolicy?.observeNativeQuotaAttempt?.(response.status);
 				observeTrustedHttpOverload(response, transportRequest, resolvedModel);
@@ -5406,6 +5414,7 @@ export async function proxyWithAccount(
 		const replaySameAccountWithBody = async (
 			body: NonNullable<typeof currentReplayBody>,
 			cause: "other_retry" | "thinking_retry" | "reasoning_retry",
+			advisorRejection?: Response,
 		): Promise<void> => {
 			const retryRequestInit: RequestInit & { duplex?: "half" } = {
 				method: req.method,
@@ -5433,6 +5442,8 @@ export async function proxyWithAccount(
 				currentReplayBody,
 				currentCacheIdentityHasCacheControl,
 				currentTransportModel,
+				undefined,
+				advisorRejection,
 			);
 		};
 
@@ -5465,7 +5476,11 @@ export async function proxyWithAccount(
 				log.info(
 					`Upstream rejected advisor tool results for account ${account.name}, retrying with ${advisorStripped?.strippedResults ?? 0} advisor result(s) removed`,
 				);
-				await replaySameAccountWithBody(strippedBodyBuffer, "other_retry");
+				await replaySameAccountWithBody(
+					strippedBodyBuffer,
+					"other_retry",
+					rawResponse,
+				);
 			} else {
 				log.warn(
 					"No advisor results to strip or filtering failed, proceeding with original error response",

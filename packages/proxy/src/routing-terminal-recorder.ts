@@ -8,6 +8,7 @@ import type {
 import { sanitizeQualityDecision } from "@hov-router/types/request";
 import type { RoutingAttemptLedger } from "./handlers/routing-attempt-ledger";
 import { captureRoutingDecision } from "./handlers/routing-selection-diagnostics";
+import { type RouterTrace, routerTraces } from "./router-otlp";
 import { getWebSearchHelperRoutingSummary } from "./websearch-helper-policy";
 import {
 	type EndMessage,
@@ -67,6 +68,8 @@ export class RequestLifecycleCoordinator {
 		recordAffinityLane?: () => RoutingAffinityLaneRecord | null;
 	};
 	private nativeStatus = 200;
+	private trace?: RouterTrace;
+	private expectStreamTerminal = false;
 
 	observeRoutingDecision(requestMeta: RequestMeta, terminalKind: string): void {
 		if (this.state !== "finalized")
@@ -95,6 +98,15 @@ export class RequestLifecycleCoordinator {
 		if (this.state !== "unclaimed") return false;
 		this.state = "started";
 		this.nativeStatus = options.message.responseStatus;
+		if (this.requestMeta) this.trace = routerTraces.get(this.requestMeta);
+		if (this.trace) {
+			this.trace.lifecycleStarted = true;
+			const mime = options.message.responseHeaders?.["content-type"];
+			this.expectStreamTerminal =
+				options.message.isStream ||
+				mime?.split(";", 1)[0].trim().toLowerCase() === "text/event-stream";
+			if (this.expectStreamTerminal) this.trace.markStream();
+		}
 		if (options.message.responseStatus < 400)
 			this.observation?.ledger.observeOutputOrigin(options.message.accountId);
 		this.collector = options.collector;
@@ -133,6 +145,7 @@ export class RequestLifecycleCoordinator {
 	private commitFinalization(message: EndMessage): Promise<void> {
 		if (this.state !== "started") return this.completion;
 		this.state = "finalized";
+		let wireStatus = this.nativeStatus;
 		try {
 			if (this.observation) {
 				let affinityLane: RoutingAffinityLaneRecord | null = null;
@@ -141,6 +154,7 @@ export class RequestLifecycleCoordinator {
 				} catch (error) {
 					reportRecorderFailure(this.onError, error);
 				}
+				wireStatus = this.observation.wireStatus(this.nativeStatus);
 				const routingAttemptSummary = this.observation.ledger.terminalSummary({
 					affinityLane,
 					success:
@@ -151,7 +165,7 @@ export class RequestLifecycleCoordinator {
 							? "client_cancelled"
 							: message.error,
 					nativeStatus: this.nativeStatus,
-					wireStatus: this.observation.wireStatus(this.nativeStatus),
+					wireStatus,
 					webSearchHelper: this.requestMeta
 						? getWebSearchHelperRoutingSummary(this.requestMeta)
 						: null,
@@ -172,6 +186,29 @@ export class RequestLifecycleCoordinator {
 			reportRecorderFailure(this.onError, error);
 		}
 
+		if (this.trace) {
+			const state = message.streamTerminalState;
+			if (
+				state === "client_cancelled" ||
+				message.error === "downstream_cancelled"
+			) {
+				this.trace.end("client_cancelled", wireStatus);
+			} else if (
+				!message.success ||
+				wireStatus >= 400 ||
+				state === "error" ||
+				state === "truncated"
+			) {
+				this.trace.end("error", wireStatus);
+			} else if (
+				state === "recovered" ||
+				(this.expectStreamTerminal && state !== "complete")
+			) {
+				this.trace.end("unknown", wireStatus);
+			} else {
+				this.trace.end("completed", wireStatus);
+			}
+		}
 		const collector = this.collector;
 		this.completion = Promise.resolve()
 			.then(() => collector?.handleEnd(message))
