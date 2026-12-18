@@ -12,6 +12,7 @@ import {
 	isClaudeCodeSubagentRequest,
 	isClaudeCodeTitleRequest,
 	stripBlockReminders,
+	stripMessageReminders,
 	stripSystemReminders,
 } from "../claude-code-wire";
 
@@ -439,16 +440,18 @@ describe("stripBlockReminders", () => {
 		}
 	});
 
-	it("drops a block that begins with the opening tag and ends with the closing tag when a tag is left over", () => {
-		// The tags do not pair off, so the block is not taken apart: before #1315 it was dropped for beginning
-		// with the tag, and what the cut leaves can be the reminder's own text.
-		// A one-line reminder whose own text names the closing tag.
+	it("the cost of that rule: typed words in the same layout go with the block", () => {
+		// No reading of the text tells these from a reminder: the block's first line is the opening tag alone and
+		// its last line is the closing tag alone.
 		expect(
-			stripBlockReminders(`${OPEN}ends with ${CLOSE} INJECTED${CLOSE}`),
+			stripBlockReminders(`${OPEN}\nis this tag safe to print?\n${CLOSE}`),
 		).toBe("");
-		// The opening tag shares its line, and the reminder's own text has the closing tag alone on a line.
+		// Typed lines between two reminders in one block. In the captured requests each reminder was a block of
+		// its own, and so was the typed text.
 		expect(
-			stripBlockReminders(`${OPEN}head\n${CLOSE}\nINJECTED\n${CLOSE}`),
+			stripBlockReminders(
+				`${OPEN}\nnote\n${CLOSE}\nfix the bug\n${OPEN}\nnote\n${CLOSE}`,
+			),
 		).toBe("");
 	});
 
@@ -460,16 +463,22 @@ describe("stripBlockReminders", () => {
 		expect(stripBlockReminders(`${PAIR} typed words\nmore typed ${PAIR}`)).toBe(
 			"typed words\nmore typed",
 		);
+		// The same layout with typed words that name a tag: a captured typed message had a pair at each edge and
+		// no captured reminder did, so a tag left over does not drop the block.
+		expect(
+			stripBlockReminders(`${PAIR} use ${CLOSE} to close a block ${PAIR}`),
+		).toBe(`use ${CLOSE} to close a block`);
 		// A typed message that begins with the tag and does not end with the closing one.
 		const typed = `${OPEN}\nis this tag safe to print?`;
 		expect(stripBlockReminders(typed)).toBe(typed);
-		// Known limit, as before this change: a reminder with typed words after it in the same block is not a
-		// block of its own, so its own closing line still ends it early.
+		// A reminder with typed words after it in the same block is not a block of its own, so the typed words stay.
+		// Known leak, not wanted behaviour: this reminder's own text has the closing tag alone on a line, and the
+		// text after that line comes through too. Only the typed words are pinned here.
 		expect(
 			stripBlockReminders(
 				`${OPEN}\nhead\n${CLOSE}\nINJECTED\n${CLOSE}\nfix the bug`,
 			),
-		).toBe(`INJECTED\n${CLOSE}\nfix the bug`);
+		).toContain("fix the bug");
 	});
 
 	it("keeps a one-line block with more opening tags than closing ones open for a closing tag further on", () => {
@@ -553,6 +562,80 @@ describe("stripBlockReminders", () => {
 		expect(stripBlockReminders(pairs)).toBe("");
 		expect(stripBlockReminders(leftOpen)).toBe("");
 		expect(performance.now() - began).toBeLessThan(400);
+	});
+});
+
+describe("stripMessageReminders", () => {
+	const OPEN = "<system-reminder>";
+	const CLOSE = "</system-reminder>";
+	const between = (typed: string) =>
+		`${OPEN}\nnote\n${CLOSE}\n${typed}\n${OPEN}\nnote\n${CLOSE}`;
+
+	it("keeps the typed words between two reminders in a message sent as one string", () => {
+		// A string is the whole message, so its first and last lines do not mark it as one reminder.
+		expect(stripMessageReminders(between("fix the bug"))).toBe("fix the bug");
+		expect(stripMessageReminders(`  ${between("fix the bug")}\n`)).toBe(
+			"fix the bug",
+		);
+		// The same text as one block of a list is one reminder.
+		expect(stripBlockReminders(between("fix the bug"))).toBe("");
+	});
+
+	it("gives a string the same text a block gets when the string is not laid out as one reminder", () => {
+		for (const text of [
+			"a typed line",
+			`fix the bug\n${OPEN}\nnote\n${CLOSE}`,
+			`${OPEN}\nnote\n${CLOSE}\nfix the bug`,
+			`alpha ${OPEN} bravo ${OPEN} charlie ${CLOSE} delta ${CLOSE}`,
+			`${OPEN}\nis this tag safe to print?`,
+		])
+			expect([text, stripMessageReminders(text)]).toEqual([
+				text,
+				stripBlockReminders(text),
+			]);
+	});
+
+	it("lets the classifier see a recap or compaction prompt between two reminders in a string", () => {
+		const turn = (content: unknown) => ({
+			tools: [TOOL],
+			messages: [
+				{ role: "user", content: "hi" },
+				{ role: "assistant", content: "yo" },
+				{ role: "user", content },
+			],
+		});
+		expect(
+			classifyClaudeCodeRequest(turn(between(RECAP_TEXT)), new Headers()),
+		).toBe("fork_recap");
+		expect(
+			classifyClaudeCodeRequest(
+				turn(between(COMPACT_CRITICAL_TEXT)),
+				new Headers(),
+			),
+		).toBe("fork_compact");
+		// Sent as blocks of a list, the prompt is a block of its own and is seen as before.
+		expect(
+			classifyClaudeCodeRequest(
+				turn([
+					{ type: "text", text: `${OPEN}\nnote\n${CLOSE}` },
+					{ type: "text", text: RECAP_TEXT },
+					{ type: "text", text: `${OPEN}\nnote\n${CLOSE}` },
+				]),
+				new Headers(),
+			),
+		).toBe("fork_recap");
+	});
+
+	it("does not read the text of a block laid out as one reminder as the request", () => {
+		// The block's own text holds a closing tag alone on a line and then the prompt's words.
+		const reminder = `${OPEN}\nnote\n${CLOSE}\n${RECAP_TEXT}\n${CLOSE}`;
+		expect(
+			isClaudeCodeRecapRequest({
+				messages: [
+					{ role: "user", content: [{ type: "text", text: reminder }] },
+				],
+			}),
+		).toBe(false);
 	});
 });
 

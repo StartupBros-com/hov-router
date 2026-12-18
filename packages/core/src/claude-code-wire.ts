@@ -309,33 +309,52 @@ function framedAsReminder(body: string): boolean {
 }
 
 /**
- * Strip the reminders from one whole text block of a user message, and trim its blank edges.
+ * A trimmed text taken apart by its tags, blank edges trimmed again.
+ *
+ * A text with a line that starts with the opening tag, and a closing tag ending that line or a later one, can hold
+ * a reminder in a layout `writtenBlocks` does not know. That reminder's own text can hold whole blocks, and cutting
+ * only those would leave it standing between its outer tags. So in such a text every tag pairs by nesting, and a
+ * pair goes with all it holds; words outside every pair stay. A text with no such stretch gets the plain strip,
+ * which keeps the typed words between tags that are mentions.
+ */
+function takenApart(body: string): string {
+	return cutReminders(body, holdsReminderStretch(body)).trim();
+}
+
+/**
+ * Strip the reminders from one text block of a user message whose content is a list of blocks, and trim its blank
+ * edges.
  *
  * A block laid out as a reminder (see `framedAsReminder`) is one reminder and goes whole. A reminder's own text is
  * not escaped, so it can hold either tag alone on a line; taking such a block apart by its tags lets the text
  * beside those tags through as typed words. The block's own first and last lines are the one mark its text cannot
- * move. The cost is a typed message laid out the same way, which no reading of the text tells apart.
+ * move.
  *
- * Any other block is taken apart. A block with a line that starts with the opening tag, and a closing tag ending
- * that line or a later one, can hold a reminder in a layout `writtenBlocks` does not know. That reminder's own text
- * can hold whole blocks, and cutting only those would leave it standing between its outer tags. So in such a block
- * every tag pairs by nesting, and a pair goes with all it holds; words outside every pair stay. A block with no
- * such stretch gets the plain strip, which keeps the typed words between tags that are mentions.
+ * The cost is a typed block in that layout, which no reading of the text tells apart: a typed message whose first
+ * line is the opening tag alone and whose last line is the closing tag alone goes whole, and so do typed lines that
+ * stand between two reminders in one block. Before #1315 the adapter dropped such a block for beginning with the
+ * tag; the request classifier and the fork distiller kept the lines between.
  *
- * A block that begins with the opening tag and ends with the closing one, and still holds a tag after that, goes
- * whole as well: its tags did not pair off, so what is left can be a reminder's own text.
+ * Any other block is taken apart (see `takenApart`). That covers a block that begins with the opening tag and ends
+ * with the closing one in another layout: no captured reminder had it and a typed message did, so a tag left over
+ * there stays with the typed words around it. A reminder in such a layout whose own text holds a tag that pairs
+ * with nothing lets the text beside that tag through.
  */
 export function stripBlockReminders(block: string): string {
 	const body = block.trim();
-	if (framedAsReminder(body)) return "";
-	const left = cutReminders(body, holdsReminderStretch(body)).trim();
-	if (
-		body.startsWith(REMINDER_OPEN) &&
-		body.endsWith(REMINDER_CLOSE) &&
-		(left.includes(REMINDER_OPEN) || left.includes(REMINDER_CLOSE))
-	)
-		return "";
-	return left;
+	return framedAsReminder(body) ? "" : takenApart(body);
+}
+
+/**
+ * Strip the reminders from a user message whose content is one string, and trim its blank edges.
+ *
+ * A string is the whole message: the typed words and any reminder share it, so a prompt can stand between two
+ * reminders, and the layout that marks one block of a list as a reminder marks nothing here. The text is taken
+ * apart by its tags (see `takenApart`). No captured request held a reminder in a string; if one does, and its own
+ * text holds a tag alone on a line, the text beside that tag comes through.
+ */
+export function stripMessageReminders(text: string): string {
+	return takenApart(text.trim());
 }
 
 /** Extract cleaned, non-wrapper text blocks from the newest `user` message in `body.messages`. */
@@ -351,9 +370,9 @@ function newestUserTextBlocks(body: unknown): string[] {
 	}
 	if (!newestUser) return [];
 	const content = newestUser.content;
-	const rawTexts: string[] =
+	const cleaned: string[] =
 		typeof content === "string"
-			? [content]
+			? [stripMessageReminders(content)]
 			: Array.isArray(content)
 				? content
 						.filter(
@@ -362,11 +381,11 @@ function newestUserTextBlocks(body: unknown): string[] {
 								b.type === "text" &&
 								typeof b.text === "string",
 						)
-						.map((b) => String(b.text))
+						.map((b) => stripBlockReminders(String(b.text)))
 				: [];
-	return rawTexts
-		.map((t) => stripBlockReminders(t))
-		.filter((t) => Boolean(t) && !WRAPPER_RE.test(t) && !INTERRUPT_RE.test(t));
+	return cleaned.filter(
+		(t) => Boolean(t) && !WRAPPER_RE.test(t) && !INTERRUPT_RE.test(t),
+	);
 }
 
 /** Extract concatenated text blocks from an Anthropic `system` field. */

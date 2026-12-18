@@ -115,6 +115,8 @@ describe("buildHandoffDigest (unit)", () => {
 		expect(md).not.toContain("redacted");
 	});
 
+	// Covers behaviour #1315 changed and left without a test. The digest uses the plain strip, so this passes with or
+	// without the whole-block rule in `stripBlockReminders`.
 	test("leaves a reminder that follows a tool result or stands in an assistant message out of the digest, and keeps file text after a tag nothing closes", () => {
 		const reminder = (note: string) =>
 			`<system-reminder>\n${note}\n</system-reminder>`;

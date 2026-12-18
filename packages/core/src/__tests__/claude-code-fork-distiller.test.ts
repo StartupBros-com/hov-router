@@ -355,7 +355,6 @@ describe("distillClaudeCodeForkRequest", () => {
 			`${O}\nhead\n${C}\nINJECTED_TAIL_BAIT\n${C}`,
 			`${O}\nINJECTED_HEAD_BAIT\nwrap a note with\n${O}\nmore\n${C}`,
 			`${O}\nhead\n${C}\nINJECTED_MIDDLE_BAIT\n${O}\ntail\n${C}`,
-			`${O}ends with ${C} INJECTED_ONE_BAIT${C}`,
 		]) {
 			const body = {
 				messages: [
@@ -374,6 +373,29 @@ describe("distillClaudeCodeForkRequest", () => {
 			expect(sent).toContain("Do NOT delete the log_KEEP");
 			expect(sent).not.toContain("_BAIT");
 		}
+	});
+
+	it("counts a typed line between two reminders in a message sent as one string as the human's words", () => {
+		const O = "<system-reminder>";
+		const C = "</system-reminder>";
+		const body = {
+			messages: [
+				{ role: "user", content: "Goal" },
+				{
+					role: "user",
+					content: `${O}\nnote\n${C}\nDo NOT delete the log_KEEP.\n${O}\nnote\n${C}`,
+				},
+				{ role: "assistant", content: "x".repeat(30_000) },
+				{ role: "user", content: "Summarize." },
+			],
+		};
+		const stats = distillClaudeCodeForkRequest(body, "fork_compact", {
+			maxChars: 12_000,
+		});
+		expect(stats.omittedMessages).toBeGreaterThan(0);
+		expect(JSON.stringify(body.messages)).toContain(
+			"Do NOT delete the log_KEEP",
+		);
 	});
 
 	it("counts none of an injected block that names the reminder tag as the human's words", () => {

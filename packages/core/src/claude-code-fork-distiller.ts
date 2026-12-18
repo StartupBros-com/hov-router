@@ -14,7 +14,7 @@
  * preserves `PreCompact` hook instructions verbatim.
  */
 
-import { stripBlockReminders } from "./claude-code-wire";
+import { stripBlockReminders, stripMessageReminders } from "./claude-code-wire";
 
 export type DistillableForkKind = "fork_recap" | "fork_compact";
 
@@ -202,9 +202,12 @@ const TOOL_RESULT_TYPES = new Set([
 	"mcp_tool_result",
 ]);
 
-function cleanHumanTextCandidate(raw: string): string {
+function cleanHumanTextCandidate(
+	raw: string,
+	strip: (text: string) => string = stripBlockReminders,
+): string {
 	// The reminder blocks this finds are gone after it; a tag left over is kept, since typed text can mention it (#1294).
-	const stripped = stripBlockReminders(raw);
+	const stripped = strip(raw);
 	if (!stripped || WRAPPER_PREFIX_RE.test(stripped)) return "";
 	// Wire roles alone cannot distinguish a quotation from an instruction.
 	if (
@@ -240,7 +243,10 @@ function flattenMessageBlocks(
 		(msg.origin == null ||
 			(isPlainObject(msg.origin) && msg.origin.kind === "human"));
 	if (typeof content === "string") {
-		const userRoleText = eligible ? cleanHumanTextCandidate(content) : "";
+		// A string is the whole message, so a typed line can stand between two reminders in it.
+		const userRoleText = eligible
+			? cleanHumanTextCandidate(content, stripMessageReminders)
+			: "";
 		return { message: { role, content }, userRoleText };
 	}
 	if (!Array.isArray(content)) {
