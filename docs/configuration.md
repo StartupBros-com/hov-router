@@ -134,7 +134,7 @@ These environment variables are not stored in the configuration file and must be
 | `HOV_ROUTER_DB_PATH` | Custom database file path | Platform-specific | `HOV_ROUTER_DB_PATH=/var/lib/hov-router/db.sqlite` |
 | `DATABASE_URL` | Not used. A value starting with `postgres://` or `postgresql://` is refused at startup (see [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed)); any other value is ignored. | - | - |
 | `CF_PRICING_REFRESH_HOURS` | Hours between pricing data refreshes | `24` | `CF_PRICING_REFRESH_HOURS=12` |
-| `CF_PRICING_OFFLINE` | Disable online pricing updates | - | `CF_PRICING_OFFLINE=1` |
+| `CF_PRICING_OFFLINE` | Disable online pricing updates, NanoGPT's price list included. Offline, a NanoGPT model is priced only if the cached or bundled catalogue lists it; otherwise its requests are recorded at zero cost | - | `CF_PRICING_OFFLINE=1` |
 | `CF_PRICING_TIMEOUT_MS` | Pricing estimate deadline in milliseconds. Accepts integers from `1` through `60000`; unset or invalid values fall back to `5000` | `5000` | `CF_PRICING_TIMEOUT_MS=10000` |
 | `HOV_ROUTER_MODELS_REFRESH_HOURS` | Hours between scheduled model catalog refreshes; `0` disables scheduled refresh entirely | `168` (7 days) | `HOV_ROUTER_MODELS_REFRESH_HOURS=48` |
 | `HOV_ROUTER_MODELS_OFFLINE` | Disable scheduled/manual model catalog refresh **and** passive `/v1/models` capture | - | `HOV_ROUTER_MODELS_OFFLINE=1` |
