@@ -2121,6 +2121,9 @@ export function runMigrations(db: Database, dbPath?: string): void {
 
 	migrateCodexResetRedemptionsAutomaticUse(db);
 	ensureIncidentsSchema(db);
+	// Incidents replaced both tables (#1202). `alerts` holds the operator's history, so
+	// it stays, unread. cache_health_state only ever held current cooldowns.
+	db.run("DROP TABLE IF EXISTS cache_health_state");
 	for (const [column, type] of [
 		["account_generation", "BIGINT"],
 		["cache_health_native", "INTEGER"],
@@ -2289,14 +2292,7 @@ export function runMigrations(db: Database, dbPath?: string): void {
 	// re-run the migration on a fresh DB) and rolls back cleanly inside the
 	// migration transaction, so it doesn't need a multi-GB file copy of the
 	// live DB ahead of every restart.
-	//
-	// The legacy alerts table is dropped below, so its history needs the backup
-	// too. cache_health_state only held current cooldowns and does not.
-	const hasLegacyAlertHistory =
-		tableHasColumn(db, "alerts", "id") &&
-		db.prepare("SELECT 1 FROM alerts LIMIT 1").get() !== null;
 	const willMutate =
-		hasLegacyAlertHistory ||
 		(refreshTokenCol && refreshTokenCol.notnull === 1) ||
 		finalAccountsColumnNames.includes("account_tier") ||
 		finalOAuthColumnNames.includes("tier") ||
@@ -2380,14 +2376,6 @@ export function runMigrations(db: Database, dbPath?: string): void {
 
 	// Wrap database operations in a transaction for atomicity
 	const migrationTx = db.transaction(() => {
-		// Clean break from legacy append-only alerts & cache-health reuse tables (#1202).
-		db.run("DROP TABLE IF EXISTS alerts");
-		db.run("DROP TABLE IF EXISTS cache_health_state");
-		if (hasLegacyAlertHistory) {
-			log.info(
-				"Removed the pre-9.0 alert history; incidents replace it. Any backup of it is logged above",
-			);
-		}
 		if (!usageSnapshotsHasActive) {
 			db.prepare(
 				"ALTER TABLE usage_snapshots ADD COLUMN active INTEGER NOT NULL DEFAULT 1",

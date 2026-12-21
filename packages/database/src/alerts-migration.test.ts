@@ -1,8 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "bun:test";
 import { ensureSchema, runMigrations } from "./migrations";
 
 describe("incidents schema migration (#1202)", () => {
@@ -80,11 +77,13 @@ describe("incidents schema migration (#1202)", () => {
 		db.close();
 	});
 
-	it("drops legacy alerts and cache_health_state tables during runMigrations", () => {
+	it("keeps legacy alert history and drops cache_health_state during runMigrations", () => {
 		const db = new Database(":memory:");
 		db.run("CREATE TABLE alerts (id TEXT PRIMARY KEY)");
+		db.run("INSERT INTO alerts (id) VALUES ('a'), ('b')");
 		db.run("CREATE TABLE cache_health_state (scope_key TEXT PRIMARY KEY)");
 
+		runMigrations(db);
 		runMigrations(db);
 
 		const tables = (
@@ -93,68 +92,11 @@ describe("incidents schema migration (#1202)", () => {
 				.all() as Array<{ name: string }>
 		).map((row) => row.name);
 		expect(tables).toContain("incidents");
-		expect(tables).not.toContain("alerts");
 		expect(tables).not.toContain("cache_health_state");
+		expect(db.prepare("SELECT id FROM alerts ORDER BY id").all()).toEqual([
+			{ id: "a" },
+			{ id: "b" },
+		]);
 		db.close();
-	});
-
-	describe("pre-migration backup", () => {
-		let dir: string;
-		beforeEach(() => {
-			dir = mkdtempSync(join(tmpdir(), "alerts-migration-"));
-		});
-		afterEach(() => {
-			rmSync(dir, { recursive: true, force: true });
-		});
-
-		function migrate(seed: (db: Database) => void) {
-			const file = join(dir, "hov-router.db");
-			const before = new Database(file, { create: true });
-			// A full migration commits hundreds of times; syncing each one takes seconds.
-			before.run("PRAGMA synchronous = OFF");
-			runMigrations(before);
-			before.run("CREATE TABLE alerts (id TEXT PRIMARY KEY)");
-			before.run(
-				"CREATE TABLE cache_health_state (scope_key TEXT PRIMARY KEY)",
-			);
-			seed(before);
-			before.close();
-
-			const db = new Database(file);
-			db.run("PRAGMA synchronous = OFF");
-			runMigrations(db, file);
-			runMigrations(db, file);
-			const alerts = db
-				.prepare("SELECT 1 FROM sqlite_master WHERE name = 'alerts'")
-				.get();
-			db.close();
-			expect(alerts).toBeNull();
-			return readdirSync(dir).filter((name) =>
-				name.startsWith("hov-router.db.backup."),
-			);
-		}
-
-		it("keeps the alert history in one backup before dropping it", () => {
-			const backups = migrate((db) =>
-				db.run("INSERT INTO alerts (id) VALUES ('a'), ('b')"),
-			);
-
-			expect(backups).toHaveLength(1);
-			const backup = new Database(join(dir, backups[0] as string), {
-				readonly: true,
-			});
-			expect(backup.prepare("SELECT id FROM alerts ORDER BY id").all()).toEqual(
-				[{ id: "a" }, { id: "b" }],
-			);
-			backup.close();
-		});
-
-		it("takes no backup when there is no alert history to lose", () => {
-			const backups = migrate((db) =>
-				db.run("INSERT INTO cache_health_state (scope_key) VALUES ('s')"),
-			);
-
-			expect(backups).toEqual([]);
-		});
 	});
 });
