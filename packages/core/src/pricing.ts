@@ -1151,6 +1151,13 @@ export async function getCachedNanoGPTPricing(
 		return cached.data;
 	}
 
+	// Offline means no pricing request at all, the same switch that keeps the
+	// catalogue off models.dev. Every catalogue load awaits this function, so a
+	// fetch here held up the first priced request of an offline Router (#1327).
+	if (process.env.CF_PRICING_OFFLINE === "1") {
+		return nanogptPricingCache;
+	}
+
 	if (nanogptPricingFetchPromise) {
 		logger?.debug("Waiting for ongoing NanoGPT pricing fetch to complete");
 		return nanogptPricingFetchPromise;
@@ -1198,6 +1205,15 @@ export async function initializeNanoGPTPricingRefresh(
 	logger: Logger | null = null,
 ): Promise<void> {
 	if (nanogptRefreshInterval) {
+		return;
+	}
+
+	// Offline never fetches, so a refresh timer would only re-arm every minute
+	// doing nothing (#1327).
+	if (process.env.CF_PRICING_OFFLINE === "1") {
+		logger?.debug(
+			"CF_PRICING_OFFLINE=1: NanoGPT pricing refresh not scheduled",
+		);
 		return;
 	}
 

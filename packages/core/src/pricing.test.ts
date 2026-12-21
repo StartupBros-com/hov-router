@@ -30,6 +30,22 @@ import {
  */
 const DISK_CACHE_PATH = join(getRouterCacheDir(), "models.dev.json");
 
+// Every test starts online whatever the shell exports; the tests that need the
+// offline switch set it themselves. docs/configuration.md suggests exporting
+// CF_PRICING_OFFLINE=1, which would otherwise fail the online pricing tests.
+let ambientPricingOffline: string | undefined;
+beforeEach(() => {
+	ambientPricingOffline = process.env.CF_PRICING_OFFLINE;
+	delete process.env.CF_PRICING_OFFLINE;
+});
+afterEach(() => {
+	if (ambientPricingOffline === undefined) {
+		delete process.env.CF_PRICING_OFFLINE;
+	} else {
+		process.env.CF_PRICING_OFFLINE = ambientPricingOffline;
+	}
+});
+
 async function withDiskCache<T>(
 	content: unknown | null,
 	fn: () => Promise<T>,
@@ -143,6 +159,27 @@ describe("models.dev pricing", () => {
 		await Promise.all(estimates);
 
 		expect(modelsDevCalls).toBe(1);
+	});
+
+	it("makes no network request when CF_PRICING_OFFLINE=1, NanoGPT included (#1327)", async () => {
+		// A cold catalogue load also merges the NanoGPT price list. When that
+		// fetch ignored the offline switch, an offline Router still waited on
+		// nano-gpt.com before pricing its first request (#1327).
+		process.env.CF_PRICING_OFFLINE = "1";
+		const fetchMock = vi.fn((input: string | URL | Request) =>
+			Promise.reject(new Error(`unexpected pricing fetch: ${String(input)}`)),
+		);
+		global.fetch = fetchMock as typeof global.fetch;
+
+		// No disk cache, so the price comes from the bundled table.
+		const cost = await withDiskCache(null, () =>
+			estimateCostUSD("claude-sonnet-4-20250514", {
+				outputTokens: 1_000_000,
+			}),
+		);
+
+		expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([]);
+		expect(cost).toBe(15);
 	});
 
 	it("passes an AbortSignal to the models.dev fetch and falls back to bundled pricing on abort", async () => {
@@ -548,6 +585,30 @@ describe("NanoGPT Pricing", () => {
 		global.fetch = originalFetch;
 	});
 
+	it("schedules no NanoGPT refresh when CF_PRICING_OFFLINE=1 (#1327)", async () => {
+		// Offline never fetches, so a scheduled refresh would only re-arm every
+		// minute doing nothing. A timer left armed also makes the next call
+		// return early, so going online afterwards must fetch at once.
+		process.env.CF_PRICING_OFFLINE = "1";
+		const offlineFetch = vi.fn(() =>
+			Promise.reject(new Error("unexpected NanoGPT pricing fetch")),
+		);
+		global.fetch = offlineFetch as typeof global.fetch;
+
+		await initializeNanoGPTPricingRefresh(mockLogger);
+		expect(offlineFetch).not.toHaveBeenCalled();
+
+		delete process.env.CF_PRICING_OFFLINE;
+		const onlineFetch = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({ object: "list", data: [] }),
+		} as Response);
+		global.fetch = onlineFetch as typeof global.fetch;
+
+		await initializeNanoGPTPricingRefresh(mockLogger);
+		expect(onlineFetch).toHaveBeenCalledTimes(1);
+	});
+
 	it("should calculate cost correctly for nanogpt models", async () => {
 		const mockResponse = {
 			object: "list",
@@ -593,6 +654,12 @@ describe("NanoGPT Pricing", () => {
 
 	it("should initialize NanoGPT pricing when NanoGPT accounts exist", async () => {
 		mockAccountRepository.hasAccountsForProvider.mockReturnValue(true);
+		// The refresh fetches at once; answer locally so the test does not wait
+		// on nano-gpt.com (#1327).
+		global.fetch = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({ object: "list", data: [] }),
+		} as Response);
 
 		const initializeRefreshSpy = vi.spyOn(
 			await import("./pricing"),

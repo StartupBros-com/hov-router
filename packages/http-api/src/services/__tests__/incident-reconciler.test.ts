@@ -1,5 +1,13 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	it,
+	spyOn,
+} from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +27,20 @@ import {
 
 const DISCORD_URL = "https://discord.com/api/webhooks/999/secret-tok";
 const cleanups: Array<() => void> = [];
+
+// Keep pricing offline, so warming the pricing catalogue never waits on
+// outside pricing hosts (#1327).
+const ambientPricingOffline = process.env.CF_PRICING_OFFLINE;
+beforeAll(() => {
+	process.env.CF_PRICING_OFFLINE = "1";
+});
+afterAll(() => {
+	if (ambientPricingOffline === undefined) {
+		delete process.env.CF_PRICING_OFFLINE;
+	} else {
+		process.env.CF_PRICING_OFFLINE = ambientPricingOffline;
+	}
+});
 
 afterEach(() => {
 	for (const fn of cleanups.splice(0)) fn();

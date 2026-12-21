@@ -557,6 +557,9 @@ describe("compiled-Router loopback OpenAI-compatible terminal contract (#1234)",
 				HOV_ROUTER_CONFIG_PATH: join(scratchDir, "config.json"),
 				HOV_ROUTER_PORT: String(routerPort),
 				HOV_ROUTER_SHUTDOWN_DRAIN_MS: "500",
+				// Keep pricing offline. Online, the first request's row waited
+				// on outside pricing hosts and missed the 5 s deadline (#1327).
+				CF_PRICING_OFFLINE: "1",
 			},
 			stdout: "pipe",
 			stderr: "pipe",

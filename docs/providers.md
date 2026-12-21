@@ -103,7 +103,7 @@ The HoV Router providers system is a modular architecture designed to support mu
 3. **NanoGPT Provider** - Provides access to:
    - **NanoGPT API** - High-performance GPT models with competitive pricing
    - Supports GLM-4.5, GLM-4.5-Air, GLM-4.6, and GLM-4.6-Air models
-   - Dynamic pricing fetch with 24-hour cache from nano-gpt.com API
+   - Dynamic pricing fetch with 24-hour cache from nano-gpt.com API (skipped when `CF_PRICING_OFFLINE=1`)
    - API key authentication
    - Full Anthropic-compatible API format
 
