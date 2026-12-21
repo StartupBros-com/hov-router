@@ -3,6 +3,7 @@ import { request } from "node:http";
 import { Logger } from "@hov-router/logger";
 import type { RequestMeta } from "@hov-router/types";
 import { isKnownProvider } from "@hov-router/types";
+import type { ForceRouteUnavailableReason } from "./handlers/account-selector";
 
 const log = new Logger("RouterOTLP");
 const MAX_PENDING = 256;
@@ -18,6 +19,23 @@ export type TraceTerminal =
 	| "client_cancelled"
 	| "unknown"
 	| "headers";
+
+// Exhaustive by type: only these values are ever exported.
+const REFUSAL_REASONS: Record<ForceRouteUnavailableReason, true> = {
+	account_capacity_exhausted: true,
+	catalog_role_mismatch: true,
+	catalog_role_unavailable: true,
+	conflicting_force_route: true,
+	helper_admission_unavailable: true,
+	lookup_failed: true,
+	model_capacity_exhausted: true,
+	model_mapping_mismatch: true,
+	not_found: true,
+	paused: true,
+	provider_excluded: true,
+	provider_mismatch: true,
+	rate_limited_or_unavailable: true,
+};
 
 type Attribute = {
 	key: string;
@@ -176,10 +194,14 @@ function makeSpan(
 	const start = now();
 	let ended = false;
 	let stream = false;
+	let refusalReason: ForceRouteUnavailableReason | undefined;
 	return {
 		spanId,
 		markStream() {
 			stream = true;
+		},
+		markRefusal(reason: ForceRouteUnavailableReason) {
+			if (Object.hasOwn(REFUSAL_REASONS, reason)) refusalReason = reason;
 		},
 		end(
 			terminal: TraceTerminal,
@@ -216,6 +238,11 @@ function makeSpan(
 					});
 				if (stream)
 					attributes.push({ key: "hov.stream", value: { boolValue: true } });
+				if (refusalReason)
+					attributes.push({
+						key: "hov.refusal_reason",
+						value: { stringValue: refusalReason },
+					});
 				if (advisorRetryOf)
 					attributes.push({
 						key: "hov.advisor_retry_of",
@@ -291,6 +318,7 @@ export function startRouterTrace(headers: Headers, clientSignal: AbortSignal) {
 			lifecycleStarted: false,
 			end: ingress.end,
 			markStream: ingress.markStream,
+			markRefusal: ingress.markRefusal,
 			startAttempt(
 				provider?: string,
 				privateAttemptId?: string,
