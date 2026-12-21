@@ -1,8 +1,27 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+	chmodSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { writeHooksFile } from "../../../../packages/agy-adapter/src/__tests__/fixtures/harness";
+import {
+	API_KEY,
+	adapterLog,
+	FAKE_AGENT,
+	fakeLog,
+	mainBody,
+	makeEnv,
+	makeProject,
+	post,
+	user,
+	waitFor,
+	writeHooksFile,
+} from "../../../../packages/agy-adapter/src/__tests__/fixtures/harness";
 
 const MAIN_PATH = join(import.meta.dir, "..", "main.ts");
 const roots: string[] = [];
@@ -124,4 +143,77 @@ describe("hov-router agy-adapter", () => {
 			await child.exited;
 		}
 	});
+
+	// The adapter's own drain tests call drain() directly; only the real command also runs startCli()'s signal handlers.
+	test("SIGTERM lets a running turn finish before the process exits", async () => {
+		const env = makeEnv({}, false);
+		const agy = join(env.root, "agy");
+		writeFileSync(
+			agy,
+			`#!/bin/sh\nFAKE_LOG='${env.logFile}' FAKE_STATE='${env.fakeState}' exec '${process.execPath}' '${FAKE_AGENT}' "$@"\n`,
+		);
+		chmodSync(agy, 0o755);
+		const key = join(env.root, "key");
+		writeFileSync(key, API_KEY, { mode: 0o600 });
+		const port = 30000 + Math.floor(Math.random() * 20000);
+		env.url = `http://127.0.0.1:${port}`;
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"run",
+				MAIN_PATH,
+				"agy-adapter",
+				...["--port", String(port)],
+				...["--state-dir", env.stateDir],
+				...["--key-file", key],
+				...["--project-root", env.home],
+				...["--claude-config-dir", env.claudeDir],
+				...["--hooks-file", env.hooksFile],
+				...["--agy-bin", agy],
+			],
+			{
+				env: {
+					PATH: process.env.PATH ?? "",
+					HOME: env.home,
+					HOV_ROUTER_LOG_DIR: join(env.root, "logs"),
+				},
+				stdout: "ignore",
+				stderr: "ignore",
+			},
+		);
+		try {
+			let up = false;
+			for (let i = 0; i < 100 && !up; i++) {
+				up = await fetch(env.url).then(
+					() => true,
+					() => false,
+				);
+				if (!up) await Bun.sleep(100);
+			}
+			expect(up).toBe(true);
+			const sid = "sigterm-0000-0000-0000-000000000001";
+			const ws = makeProject(env, "sigterm", sid);
+			const turn = post(env, sid, mainBody(ws, [user("DRIP15")])).catch(
+				(e) => `response cut: ${e}`,
+			);
+			expect(
+				await waitFor(() => fakeLog(env).some((e) => e.ev === "prompt"), 5000),
+			).toBe(true);
+			child.kill("SIGTERM");
+			expect(await turn).toMatchObject({ status: 200, stop: "end_turn" });
+			expect(await child.exited).toBe(0);
+			expect(
+				adapterLog(env)
+					.filter((e) => e.ev.startsWith("drain-"))
+					.map((e) => [e.ev, e.activeTurns]),
+			).toEqual([
+				["drain-start", 1],
+				["drain-end", 0],
+			]);
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+			await env.cleanup();
+		}
+	}, 30_000);
 });

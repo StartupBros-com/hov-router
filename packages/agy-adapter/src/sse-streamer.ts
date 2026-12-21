@@ -1,6 +1,7 @@
 import type { AdapterConfig } from "./config";
 import {
 	MAX_AUTO_RESUMES,
+	push,
 	type ResponseCtx,
 	type Segment,
 	type Task,
@@ -23,12 +24,16 @@ export const YIELD_LINE =
 /** How the line that ends an end_turn yield starts, after Claude Code's automatic continuations are spent. */
 export const YIELD_WAIT_PREFIX =
 	"› Antigravity is still working. Reply `continue`";
-const span = (ms: number) =>
-	ms >= 60_000
-		? `${Math.round(ms / 60_000)} min`
-		: `${Math.round(ms / 1000)} s`;
+const span = (ms: number) => {
+	if (ms >= 2 * 3_600_000) return `${Math.round(ms / 3_600_000)} hours`;
+	if (ms >= 60_000) return `${Math.round(ms / 60_000)} min`;
+	return `${Math.round(ms / 1000)} s`;
+};
 export const yieldWaitLine = (waitMs: number) =>
 	`${YIELD_WAIT_PREFIX} within ${span(waitMs)} to keep watching; any other message, or none, stops it.\n`;
+/** Pushed when the wait runs out, so the `continue` that comes too late shows it after what the turn wrote meanwhile. */
+export const yieldStoppedLine = (waitMs: number) =>
+	`\n› Antigravity was stopped: nothing continued the turn for ${span(waitMs)}. Reply \`continue\` again to pick the work up.\n`;
 /** Opens a reattached response that has nothing new yet: the Router holds a response until its first text. */
 export const RESUMED_LINE = "› Antigravity is still working\n";
 
@@ -149,9 +154,18 @@ export function streamSegment(
 				const stop =
 					task.yieldsSinceHuman < MAX_AUTO_RESUMES ? "max_tokens" : "end_turn";
 				if (stop === "max_tokens") task.yieldsSinceHuman += 1;
-				const waitMs = deps.cfg.yieldGraceMs;
+				const waitMs =
+					stop === "max_tokens"
+						? deps.cfg.yieldGraceMs
+						: deps.cfg.yieldHumanWaitMs;
 				blocks.line(stop === "max_tokens" ? YIELD_LINE : yieldWaitLine(waitMs));
-				const y: Yield = { deliveredTo: i, stop, at: now, grace: null };
+				const y: Yield = {
+					deliveredTo: i,
+					stop,
+					at: now,
+					until: now + waitMs,
+					grace: null,
+				};
 				task.yielded = y;
 				deps.log("turn-yield", {
 					fp: seg.fp.slice(0, 12),
@@ -162,16 +176,17 @@ export function streamSegment(
 				});
 				end(stop, undefined, "yield");
 				// Claude Code continues a max_tokens stop within seconds, or after a compaction it runs first; an end_turn
-				// one waits for a typed continue. Either way a client that never comes back (Esc between the responses, a
-				// closed terminal) must not leave agy working unwatched, as the disconnect grace ensured before yields.
+				// one waits much longer, for a typed continue. Either way a client that never comes back (Esc between the
+				// responses, a closed terminal) must not leave agy working unwatched for good.
 				y.grace = setTimeout(() => {
 					y.grace = null;
-					if (task.yielded === y && !terminal(task))
-						void deps.cancelTask(
-							task,
-							`no request continued the turn within ${waitMs} ms of a ${stop} yield`,
-							false,
-						);
+					if (task.yielded !== y || terminal(task)) return;
+					push(task, { k: "progress", text: yieldStoppedLine(waitMs) });
+					void deps.cancelTask(
+						task,
+						`no request continued the turn within ${waitMs} ms of a ${stop} yield`,
+						false,
+					);
 				}, waitMs);
 			};
 			try {
