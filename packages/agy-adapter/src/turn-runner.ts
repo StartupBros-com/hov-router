@@ -653,6 +653,7 @@ export class TurnRunner {
 			this.keepWarm(a.key, sess, plan, sess.lastUserIndex, a.idx);
 		if (y.grace) clearTimeout(y.grace);
 		task.yielded = null;
+		this.supervisor.lastUsed = Date.now();
 		if (a.human) task.yieldsSinceHuman = 0;
 		const seg: Segment = {
 			fp: a.fp,

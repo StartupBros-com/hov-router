@@ -104,7 +104,9 @@ export interface Yield {
 	deliveredTo: number;
 	stop: "max_tokens" | "end_turn";
 	at: number;
-	/** After a max_tokens yield: cancels the turn when no continuation attaches in time. */
+	/** When the wait for a continuation ends: a running turn is cancelled, a finished answer is no longer kept. */
+	until: number;
+	/** Cancels the turn at `until`; cleared when a continuation attaches or the turn ends. */
 	grace: ReturnType<typeof setTimeout> | null;
 }
 

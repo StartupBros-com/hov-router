@@ -123,10 +123,14 @@ export class HostPool {
 					host.reserve();
 					return host;
 				}
-				// Evict the least recently used idle process of another workspace.
+				// Evict the least recently used idle process of another workspace, one with an undelivered answer last.
 				const idle = [...this.hosts.values()]
 					.filter((h) => h.hasProcess && h !== host && !h.busy)
-					.sort((a, b) => a.lastUsed - b.lastUsed)[0];
+					.sort(
+						(a, b) =>
+							Number(a.holdsAnswer) - Number(b.holdsAnswer) ||
+							a.lastUsed - b.lastUsed,
+					)[0];
 				if (idle) {
 					await idle.stopIdle("slot needed by another workspace");
 					continue;
@@ -167,11 +171,16 @@ export class HostPool {
 		}
 	}
 
-	/** Stop processes idle longer than idleMs. */
+	/** Stop processes idle longer than idleMs, except one whose finished answer still waits for a continuation. */
 	async sweepIdle(idleMs: number) {
 		const now = Date.now();
 		for (const h of this.hosts.values())
-			if (h.hasProcess && !h.busy && now - h.lastUsed > idleMs)
+			if (
+				h.hasProcess &&
+				!h.busy &&
+				!h.holdsAnswer &&
+				now - h.lastUsed > idleMs
+			)
 				await h.stopIdle("idle timeout");
 	}
 

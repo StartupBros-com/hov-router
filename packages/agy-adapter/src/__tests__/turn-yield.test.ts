@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
-import { YIELD_LINE, YIELD_WAIT_PREFIX } from "../sse-streamer";
+import { DEFAULT_YIELD_HUMAN_WAIT_MS } from "../config";
+import { YIELD_LINE, YIELD_WAIT_PREFIX, yieldWaitLine } from "../sse-streamer";
 import { claudeProjectSlug } from "../workspace";
 import {
 	API_KEY,
@@ -218,8 +219,8 @@ describe("a turn that outlives a response", () => {
 		expect(why).toContain("of a max_tokens yield");
 	});
 
-	test("an end_turn yield keeps the turn counted while it waits, then stops it after the grace", async () => {
-		const env = mk({ yieldAfterMs: 200, yieldGraceMs: 800 });
+	test("an end_turn yield keeps the turn counted while it waits for a human, then stops it", async () => {
+		const env = mk({ yieldAfterMs: 200, yieldHumanWaitMs: 800 });
 		const sid = SID("wait");
 		const ws = makeProject(env, "wait", sid);
 		const { stops, responses } = await drive(env, sid, ws, "DRIP60", {
@@ -247,6 +248,130 @@ describe("a turn that outlives a response", () => {
 			if (turns > 0) await sleep(30);
 		}
 		expect(turns).toBe(0);
+	});
+
+	test("the wait for a human outlasts the wait for Claude Code, and the line says how long it is", async () => {
+		const env = mk({ yieldAfterMs: 200, yieldGraceMs: 400 });
+		const sid = SID("longwait");
+		const ws = makeProject(env, "longwait", sid);
+		const { stops } = await drive(env, sid, ws, "DRIP60", {
+			stopAtWait: true,
+		});
+		expect(stops.at(-1)).toBe("end_turn");
+		await sleep(1000);
+		expect(fakeLog(env).some((e) => e.ev === "cancel")).toBe(false);
+		expect(await activeTurns(env)).toBe(1);
+		expect(yieldWaitLine(DEFAULT_YIELD_HUMAN_WAIT_MS)).toContain(
+			"within 4 hours to keep watching",
+		);
+	});
+
+	test("a continue after the wait stopped the turn shows what it wrote and why it stopped; the next one goes to agy", async () => {
+		const env = mk({ yieldAfterMs: 200, yieldHumanWaitMs: 300 });
+		const sid = SID("late");
+		const ws = makeProject(env, "late", sid);
+		const { responses, history } = await drive(env, sid, ws, "DRIP60", {
+			stopAtWait: true,
+		});
+		expect(
+			await waitFor(() => fakeLog(env).some((e) => e.ev === "cancel"), 3000),
+		).toBe(true);
+		const asked = [...history, user("continue")];
+		const late = await post(env, sid, mainBody(ws, asked));
+		const seen = drips([...responses, late].map((x) => x.text).join(""));
+		expect(drips(late.text).length).toBeGreaterThan(0);
+		expect(seen).toEqual(seen.map((_, i) => `drip-${i + 1} `));
+		expect(late.text).toContain("Reply `continue` again");
+		expect(promptsWith(env, "continue")).toBe(0);
+		const r = await post(
+			env,
+			sid,
+			mainBody(ws, [...asked, assistant(late.text), user("continue")]),
+		);
+		expect(r.status).toBe(200);
+		expect(r.text).toContain("FAKE prompt #2");
+		expect(promptsWith(env, "continue")).toBe(1);
+		expect(sessionsOpened(env)).toBe(1);
+	});
+
+	test("an answer that finished while it waited survives the idle sweep and is delivered", async () => {
+		const env = mk({ yieldAfterMs: 200 });
+		const sid = SID("held");
+		const ws = makeProject(env, "held", sid);
+		const { responses, history } = await drive(env, sid, ws, "DRIP20", {
+			stopAtWait: true,
+		});
+		expect(responses.at(-1)?.text).toContain(YIELD_WAIT_PREFIX);
+		expect(
+			await waitFor(
+				() => adapterLog(env).some((e) => e.ev === "prompt-result"),
+				5000,
+			),
+		).toBe(true);
+		await sleep(60);
+		await env.adapter?.pool.sweepIdle(10);
+		const r = await post(
+			env,
+			sid,
+			mainBody(ws, [...history, user("continue")]),
+		);
+		expectEachOnce([...responses, r].map((x) => x.text).join(""), 20);
+		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(1);
+		// Delivered: the process is an ordinary idle one again.
+		await sleep(60);
+		await env.adapter?.pool.sweepIdle(10);
+		expect(env.adapter?.pool.liveCount).toBe(0);
+	});
+
+	test("another folder that needs a slot takes an ordinary idle process before one that holds an answer", async () => {
+		const env = mk({ yieldAfterMs: 200, maxProcesses: 2 });
+		const sid = SID("evict");
+		const ws = makeProject(env, "evict", sid);
+		const { responses, history } = await drive(env, sid, ws, "DRIP20", {
+			stopAtWait: true,
+		});
+		expect(
+			await waitFor(
+				() => adapterLog(env).some((e) => e.ev === "prompt-result"),
+				5000,
+			),
+		).toBe(true);
+		// Used last, so by age alone the held process would go first.
+		for (const name of ["idle", "third"]) {
+			const other = SID(name);
+			const r = await post(
+				env,
+				other,
+				mainBody(makeProject(env, name, other), [user("hello")]),
+			);
+			expect(r.status).toBe(200);
+		}
+		const r = await post(
+			env,
+			sid,
+			mainBody(ws, [...history, user("continue")]),
+		);
+		expectEachOnce([...responses, r].map((x) => x.text).join(""), 20);
+	});
+
+	test("an answer nobody comes back for is kept only until the wait ends", async () => {
+		const env = mk({ yieldAfterMs: 200, yieldHumanWaitMs: 4000 });
+		const sid = SID("unheld");
+		const ws = makeProject(env, "unheld", sid);
+		await drive(env, sid, ws, "DRIP20", { stopAtWait: true });
+		expect(
+			await waitFor(
+				() => adapterLog(env).some((e) => e.ev === "prompt-result"),
+				5000,
+			),
+		).toBe(true);
+		await sleep(60);
+		await env.adapter?.pool.sweepIdle(10);
+		expect(env.adapter?.pool.liveCount).toBe(1);
+		await sleep(4000);
+		await env.adapter?.pool.sweepIdle(10);
+		expect(env.adapter?.pool.liveCount).toBe(0);
+		expect(fakeLog(env).some((e) => e.ev === "cancel")).toBe(false);
 	});
 
 	test("never yields when yieldAfterMs is 0", async () => {

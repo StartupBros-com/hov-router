@@ -300,8 +300,8 @@ interface ParsedArgs {
 	yes: boolean;
 }
 
-// When the long-running server starts, its own SIGINT/SIGTERM handlers
-// (apps/server) own shutdown: they drain in-flight requests before exit.
+// When the long-running server or the Antigravity adapter starts, its own
+// SIGINT/SIGTERM handlers own shutdown: they drain in-flight work before exit.
 // The CLI-level handlers must then stand down; otherwise exitGracefully()
 // races the server's drain, disposes the same resources concurrently, and
 // its process.exit() severs active streams mid-response.
@@ -1359,6 +1359,7 @@ async function main() {
 	// A subcommand of its own: the Antigravity adapter is a long-running local process, not a router flag.
 	if (args[0] === "agy-adapter") {
 		const { runAgyAdapterCli } = await import("@hov-router/agy-adapter");
+		serverOwnsShutdown = true;
 		await runAgyAdapterCli(args.slice(1));
 		return;
 	}
@@ -2131,7 +2132,7 @@ export function startCli() {
 		await exitGracefully(1);
 	});
 
-	// Handle process termination. When the server is running it owns shutdown
+	// Handle process termination. A running server or adapter owns shutdown
 	// (see serverOwnsShutdown); these handlers cover short-lived CLI commands.
 	process.on("SIGINT", async () => {
 		if (serverOwnsShutdown) return;

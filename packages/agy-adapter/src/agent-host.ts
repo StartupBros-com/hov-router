@@ -91,6 +91,10 @@ export class AgentHost {
 		return this.supervisor.busy;
 	}
 
+	get holdsAnswer(): boolean {
+		return this.supervisor.holdsAnswer;
+	}
+
 	get stopping(): boolean {
 		return this.supervisor.isStopping;
 	}

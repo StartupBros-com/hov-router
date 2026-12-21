@@ -109,6 +109,15 @@ export class ProcessSupervisor {
 		return this.activeTurnCount > 0;
 	}
 
+	/** A turn finished while it waited for a continuation; its answer lives in the process's sessions until then. */
+	get holdsAnswer(): boolean {
+		const now = Date.now();
+		for (const { current } of this.cb.getSessions())
+			if (current?.yielded && terminal(current) && now < current.yielded.until)
+				return true;
+		return false;
+	}
+
 	/** Give the slot back when a reservation never produced a process (the request failed first). */
 	releaseIfUnused() {
 		if (!this.agent) {

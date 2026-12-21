@@ -57,8 +57,10 @@ export interface AdapterConfig {
 	 * Keep it under the Router guard's accepted-response cap (1 470 000 ms, of which 30 000 ms is cleanup reserve).
 	 */
 	yieldAfterMs: number;
-	/** After a yield, how long the turn waits for a continuation (Claude Code's own, or a typed `continue`) before it is cancelled. */
+	/** After a max_tokens yield, how long the turn waits for Claude Code's own continuation before it is cancelled. */
 	yieldGraceMs: number;
+	/** After an end_turn yield, how long the turn (or its finished answer) waits for a typed `continue`. */
+	yieldHumanWaitMs: number;
 	/**
 	 * On the first stop signal, how long running turns get to finish before the adapter stops anyway; new turns are
 	 * refused meanwhile with a retry-after Claude Code honours. 0 does not wait.
@@ -130,8 +132,13 @@ export const DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS = 120_000;
  * proxy to adapter lag and the adapter's own queue wait.
  */
 export const DEFAULT_YIELD_AFTER_MS = 1_320_000;
-/** A compaction can run before Claude Code's continuation (one Router helper compaction took 76 s); a human gets the same. */
+/** A compaction can run before Claude Code's continuation (one Router helper compaction took 76 s). */
 export const DEFAULT_YIELD_GRACE_MS = 300_000;
+/**
+ * A human types the next `continue`. With 5 minutes here, 14 of the 19 turns that got this far (2026-12-12 to 12-21)
+ * were cancelled while still working; the human was back within 4 hours for 11 of those 14.
+ */
+export const DEFAULT_YIELD_HUMAN_WAIT_MS = 4 * 60 * 60_000;
 /**
  * Claude Code 2.1.346 resends a refused request 10 times and waits at least the retry-after between sends when it is
  * 60 s or less (it does not resend at all after a retry-after of 120 s; measured 2026-12-11), so 10 minutes is the
@@ -393,6 +400,7 @@ export function buildConfig(
 			0,
 		),
 		yieldGraceMs: DEFAULT_YIELD_GRACE_MS,
+		yieldHumanWaitMs: DEFAULT_YIELD_HUMAN_WAIT_MS,
 		drainMs: intOpt("drain-ms", get("drain-ms"), DEFAULT_DRAIN_MS, 0),
 		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
 		runningLineMs: 10_000,

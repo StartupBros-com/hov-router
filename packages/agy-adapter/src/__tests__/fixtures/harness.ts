@@ -22,6 +22,7 @@ import {
 	DEFAULT_TOOL_IDLE_TURN_MS,
 	DEFAULT_YIELD_AFTER_MS,
 	DEFAULT_YIELD_GRACE_MS,
+	DEFAULT_YIELD_HUMAN_WAIT_MS,
 } from "../../config";
 import { DEFAULT_HANDOFF_MAX_CHARS } from "../../handoff";
 import { claudeProjectSlug } from "../../workspace";
@@ -132,6 +133,7 @@ export function makeEnv(
 		toolIdleTurnMs: DEFAULT_TOOL_IDLE_TURN_MS,
 		yieldAfterMs: DEFAULT_YIELD_AFTER_MS,
 		yieldGraceMs: DEFAULT_YIELD_GRACE_MS,
+		yieldHumanWaitMs: DEFAULT_YIELD_HUMAN_WAIT_MS,
 		drainMs: DEFAULT_DRAIN_MS,
 		quotaHoldMaxMs: 15 * 60_000,
 		maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
