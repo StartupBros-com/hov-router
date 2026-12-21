@@ -50,7 +50,7 @@ After replacing that pipeline with a stateful SQLite **Incident Engine** (PR #12
 
 ### 1. Durable Incident Engine & Three Planes (PR #1204)
 
-- **Schema (`packages/database/src/migrations.ts`):** Created `incidents` with partial unique index `idx_incidents_active_fingerprint ON incidents(fingerprint) WHERE status IN ('pending', 'open')` and dropped legacy `cache_health_state`. The old `alerts` table stays, unread, so an upgrade does not delete history. Concurrent observations and process restarts converge onto one row per standing condition.
+- **Schema (`packages/database/src/migrations.ts`):** Created `incidents` with partial unique index `idx_incidents_active_fingerprint ON incidents(fingerprint) WHERE status IN ('pending', 'open')` and dropped legacy `cache_health_state`. It dropped the old `alerts` table too; a later fix, before 9.0.0 was released, keeps that table, unread, so an upgrade does not delete history. Concurrent observations and process restarts converge onto one row per standing condition.
 - **Declarative registry (`packages/http-api/src/services/incidents/registry.ts`):** 24 rules split across three explicit tiers — **`page`** (15 urgent/actionable rules driving `/alerts` Active, the sidebar badge `counts.attention`, and Discord), **`advisory`** (6 catalog/maintenance rules shown in Advisories only, never paging Discord or incrementing the badge), and **`off`** (3 opt-in budget guards that auto-activate when configured `> 0`). Overridden sparsely via `alert_rule_overrides` / `ALERT_RULE_OVERRIDES`; retired legacy config keys stay inert on disk.
 - **Noise controls (`engine.ts`, `reconciler.ts`, `discord.ts`):**
   - Hold-down (`pending -> open`): `pool.exhausted` (5m), `upstream.unreachable` (2m), `runtime.writer_unhealthy` (1m).
