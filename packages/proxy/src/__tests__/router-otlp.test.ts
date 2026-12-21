@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import type { ProxyContext } from "../handlers";
 import { handleProxy } from "../proxy";
-import { rejectedSpans } from "../router-otlp";
+import { rejectedSpans, startRouterTrace } from "../router-otlp";
 import * as usage from "../usage-collector";
 
 const endpointVar = "HOV_ROUTER_OTLP_TRACES_ENDPOINT";
@@ -100,6 +100,8 @@ function setup(
 	const forward = (request: Request) =>
 		handleProxy(request, new URL(request.url), ctx);
 	return {
+		ctx,
+		usageSpy,
 		forward,
 		spans,
 		wire,
@@ -341,6 +343,169 @@ test("a stalled collector does not delay responses, overflow drops, and export r
 		}
 	} finally {
 		held.resolve(Response.json({}));
+		probe.close();
+	}
+});
+
+const accountId = "00000000-0000-4000-8000-000000000001";
+
+async function refusedRequestSpan(
+	probe: ReturnType<typeof setup>,
+	spanCount: number,
+) {
+	const response = await probe.request(traceparent, {
+		"x-hov-router-account-id": accountId,
+	});
+	expect(response.status).toBe(503);
+	const body = (await response.json()) as { error: { reason: string } };
+	await until(() => probe.spans.length >= spanCount);
+	expect(probe.spans).toHaveLength(spanCount);
+	expect(JSON.stringify(probe.spans)).not.toContain(accountId);
+	return {
+		reason: body.error.reason,
+		span: probe.spans.find((s) => s.name === "hov.router.request"),
+	};
+}
+
+test("names the reason when the router refuses before contacting a provider", async () => {
+	// With a usage collector the recorder ends the span; without one, ingress does.
+	for (const recorded of [true, false]) {
+		const probe = setup();
+		if (!recorded)
+			probe.usageSpy.mockImplementation(() => {
+				throw new Error("no collector");
+			});
+		try {
+			const { reason, span } = await refusedRequestSpan(probe, 1);
+			expect(reason).toBe("not_found");
+			expect(span?.attributes).toEqual([
+				{ key: "hov.schema", value: { intValue: "1" } },
+				{ key: "hov.terminal", value: { stringValue: "error" } },
+				{ key: "http.response.status_code", value: { intValue: "503" } },
+				{ key: "hov.refusal_reason", value: { stringValue: "not_found" } },
+			]);
+			expect(probe.wire).toHaveLength(0);
+		} finally {
+			probe.close();
+		}
+	}
+});
+
+test("names the reason when the router refuses a retry after an attempt", async () => {
+	const saved = Object.entries({
+		HOV_ROUTER_OVERLOAD_RETRY_ENABLED: "true",
+		HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS: "2",
+		HOV_ROUTER_OVERLOAD_RETRY_BASE_MS: "0",
+		HOV_ROUTER_OVERLOAD_RETRY_MAX_MS: "0",
+	}).map(([key, value]) => {
+		const previous = process.env[key];
+		process.env[key] = value;
+		return [key, previous] as const;
+	});
+	const probe = setup();
+	let sends = 0;
+	const overloaded = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req) {
+			await req.text();
+			sends++;
+			return Response.json({}, { status: 529 });
+		},
+	});
+	const account = {
+		id: accountId,
+		name: "held-after-attempt",
+		provider: "anthropic",
+		api_key: "test-key",
+		refresh_token: "",
+		access_token: null,
+		expires_at: null,
+		paused: false,
+		requires_reauth: false,
+		priority: 0,
+		custom_endpoint: overloaded.url.origin,
+		model_mappings: null,
+		request_count: 0,
+		total_requests: 0,
+		last_used: null,
+		created_at: Date.now(),
+		rate_limited_until: null,
+		rate_limited_reason: null,
+		rate_limited_at: null,
+		session_start: null,
+		session_request_count: 0,
+		rate_limit_reset: null,
+		rate_limit_status: null,
+		rate_limit_remaining: null,
+		auto_fallback_enabled: false,
+		auto_refresh_enabled: false,
+		auto_pause_on_overage_enabled: false,
+		peak_hours_pause_enabled: false,
+		cross_region_mode: null,
+		billing_type: null,
+		pause_reason: null,
+		refresh_token_issued_at: null,
+		consecutive_rate_limits: 0,
+	};
+	Object.assign(probe.ctx.dbOps, {
+		getAllAccounts: async () => [account],
+		getAccount: async () => account,
+		// The hold lands between the first send and its retry.
+		getExtraUsageHoldInputs: async () => ({
+			provider: "anthropic",
+			switchOn: true,
+			paused: sends > 0,
+			pauseReason: sends > 0 ? "overage" : null,
+			holds: [],
+		}),
+		markAccountRateLimited: async () => ({
+			consecutiveRateLimits: 1,
+			applied: true,
+		}),
+		saveRequest: async () => {},
+		updateAccountUsage: async () => {},
+		getAdapter: () => ({
+			run: async () => {},
+			getMain: async () => null,
+		}),
+	});
+	try {
+		const { reason, span } = await refusedRequestSpan(probe, 2);
+		expect(sends).toBe(1);
+		expect(reason).toBe("paused");
+		expect(span?.attributes).toContainEqual({
+			key: "hov.refusal_reason",
+			value: { stringValue: "paused" },
+		});
+		const attempt = probe.spans.find((s) => s.name === "hov.router.attempt");
+		expect(attempt?.attributes.map((a) => a.key)).not.toContain(
+			"hov.refusal_reason",
+		);
+	} finally {
+		probe.close();
+		overloaded.stop(true);
+		for (const [key, value] of saved) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+});
+
+test("drops a refusal reason outside the closed set", async () => {
+	const probe = setup();
+	try {
+		const trace = startRouterTrace(
+			new Headers({ traceparent }),
+			new AbortController().signal,
+		);
+		trace?.markRefusal("private free text" as never);
+		trace?.end("error", 503);
+		await until(() => probe.spans.length >= 1);
+		expect(probe.spans[0]?.attributes.map((a) => a.key)).not.toContain(
+			"hov.refusal_reason",
+		);
+	} finally {
 		probe.close();
 	}
 });

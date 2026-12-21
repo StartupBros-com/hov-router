@@ -389,8 +389,10 @@ report the observed header, error, or cancellation outcome. The exporter adds
 no upstream headers and does not change private upstream trace propagation.
 
 Besides the span IDs and timing fields, export contains only the schema version,
-terminal category, `hov.stream` on detected streams, HTTP status when known,
-and the attempt ordinal and known
+terminal category, `hov.refusal_reason` on a request span when Router itself
+refused a force-routed or route-pinned request (a fixed reason code, the same
+as the response's `reason`; no account or message text), `hov.stream` on
+detected streams, HTTP status when known, and the attempt ordinal and known
 provider name for HTTP attempts. An Advisor repair also carries the rejected
 attempt's span ID in `hov.advisor_retry_of`. On private routes that already
 propagate an attempt ID, the exported span uses that same locally generated ID.

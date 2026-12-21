@@ -1125,6 +1125,8 @@ async function handleProxyCoreImpl(
 	const createRecordedForceRouteResponse = (
 		error: ForceRouteUnavailableError,
 	): Response => {
+		// Before recording: the recorder ends the request span synchronously.
+		trace?.markRefusal(error.reason);
 		if (error.reason === "helper_admission_unavailable") {
 			return recordLocalRoutingTerminal(
 				createServerToolRoutingErrorResponse(
