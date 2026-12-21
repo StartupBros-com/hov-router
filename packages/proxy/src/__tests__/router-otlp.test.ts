@@ -101,7 +101,6 @@ function setup(
 		handleProxy(request, new URL(request.url), ctx);
 	return {
 		ctx,
-		usageSpy,
 		forward,
 		spans,
 		wire,
@@ -371,10 +370,9 @@ test("names the reason when the router refuses before contacting a provider", as
 	// With a usage collector the recorder ends the span; without one, ingress does.
 	for (const recorded of [true, false]) {
 		const probe = setup();
-		if (!recorded)
-			probe.usageSpy.mockImplementation(() => {
-				throw new Error("no collector");
-			});
+		const collectorSpy = spyOn(usage, "tryGetUsageCollector").mockReturnValue(
+			recorded ? usage.getUsageCollector() : null,
+		);
 		try {
 			const { reason, span } = await refusedRequestSpan(probe, 1);
 			expect(reason).toBe("not_found");
@@ -386,6 +384,7 @@ test("names the reason when the router refuses before contacting a provider", as
 			]);
 			expect(probe.wire).toHaveLength(0);
 		} finally {
+			collectorSpy.mockRestore();
 			probe.close();
 		}
 	}
