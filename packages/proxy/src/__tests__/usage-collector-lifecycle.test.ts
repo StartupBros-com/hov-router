@@ -76,6 +76,9 @@ afterAll(() => {
 });
 
 const { UsageCollector } = await import("../usage-collector");
+const { createUnifiedAnthropicSseStream } = await import(
+	"../anthropic-sse-pipeline"
+);
 type UsageCollectorInstance = InstanceType<typeof UsageCollector>;
 const {
 	ANTHROPIC_POST_COMMIT_MEANINGFUL_PROGRESS_TIMEOUT_ENV,
@@ -699,6 +702,91 @@ describe("UsageCollector request lifecycle", () => {
 			expect(savedUsages.get(requestId)).toMatchObject({
 				outputTokens: 5,
 				tokensPerSecond: 5,
+			});
+		});
+
+		it.each([
+			"separator",
+			"eof",
+			"recovery",
+			"later data",
+			"two events at EOF",
+			"extra newline before two events at EOF",
+			"extra CR",
+			"leading BOM",
+		])("uses the last complete data line for parsed timing: %s", async (ending) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `parsed-clock-${ending}`;
+			collector.handleStart(makeStartMessage(requestId));
+			const block = frame("content_block_start", {
+				content_block: { type: "text" },
+			});
+			const delta = frame("message_delta", {
+				...(ending === "recovery"
+					? { delta: { stop_reason: "end_turn" } }
+					: {}),
+				usage: { output_tokens: 5 },
+			});
+			const timed: [number, string][] = [];
+			if (ending === "leading BOM") {
+				timed.push(
+					[1000, `\uFEFF${block.slice(block.indexOf("data:"), -1)}`],
+					[1500, `\n${start()}`],
+				);
+			} else {
+				const extra = ending === "extra newline before two events at EOF";
+				timed.push(
+					[0, extra ? `${start()}\n` : start()],
+					[1000, block.slice(0, -1)],
+				);
+				if (!extra && ending !== "two events at EOF")
+					timed.push([1500, ": ping\n\n"]);
+			}
+			if (ending === "later data") {
+				timed.push(
+					[2000, 'event: message_delta\ndata: {"usage":\n'],
+					[4000, 'data: {"output_tokens":5}}\n\n'],
+				);
+			} else {
+				timed.push([2000, delta.slice(0, -1)]);
+				if (ending === "extra CR") timed.push([2500, "\r\r\n"]);
+				if (ending === "separator" || ending === "extra CR")
+					timed.push([4000, `: ping\r\n\r\n${frame("message_stop", {})}`]);
+			}
+			const upstream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (const [, chunk] of timed)
+						controller.enqueue(encoder.encode(chunk));
+					controller.close();
+				},
+			});
+			const reader = createUnifiedAnthropicSseStream(upstream, {
+				onParsedChunk: (bytes, frames) =>
+					collector.handleChunk(requestId, bytes, frames),
+				onTailLinesFallback: (tail) =>
+					collector.handleAnthropicTailLines(requestId, tail),
+			}).getReader();
+			const t0 = now;
+			for (const [offset, chunk] of timed) {
+				now = t0 + offset;
+				expect((await reader.read()).value).toEqual(encoder.encode(chunk));
+			}
+			now = t0 + 4000;
+			let tail = "";
+			const decoder = new TextDecoder();
+			while (true) {
+				const next = await reader.read();
+				if (next.done) break;
+				tail += decoder.decode(next.value);
+			}
+			if (ending === "recovery") expect(tail).toContain("event: message_stop");
+			else expect(tail).toBe("");
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
+				outputTokens: 5,
+				tokensPerSecond: ending === "later data" ? 5 / 3 : 5,
 			});
 		});
 

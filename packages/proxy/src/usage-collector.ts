@@ -167,6 +167,7 @@ interface RequestState {
 	billingType?: string;
 	firstTokenTimestamp?: number;
 	lastTokenTimestamp?: number;
+	partialFrameClock?: PartialFrameClock;
 	providerFinalOutputTokens?: number;
 	shouldSkipLogging?: boolean;
 	currentEvent?: string; // Track SSE event type across chunks
@@ -342,6 +343,69 @@ function shouldParseSSEData(data: string, eventType: string): boolean {
 	}
 }
 
+// Only the first frame in a chunk can contain data from an earlier read.
+// For split frames remember when the last nonempty data line ended, not
+// when a later blank line, comment or EOF made the parsed event available.
+// Keep only field prefixes and times, never another copy of the payload.
+class PartialFrameClock {
+	private prefix = "";
+	private hasValue = false;
+	private line = 0;
+	private dataAt?: number;
+	// The EOF fallback also accepts multiple named events missing their
+	// separators. Bound that extra history independently of frame size.
+	private readonly tailTimes: number[] = [];
+	private tailIndex = 0;
+
+	// Match by nonempty data field, not by line number: a separator
+	// can leave a leading blank line in the parser's EOF tail.
+	nextTailTime(): number | undefined {
+		return this.tailTimes[this.tailIndex++] ?? this.dataAt;
+	}
+
+	observe(bytes: Uint8Array, now: number): number | undefined {
+		let first: number | undefined;
+		let completed = false;
+		for (let i = 0; i < bytes.length; i++) {
+			const b = bytes[i];
+			if (b === 10) {
+				if (this.line > 0 && (this.prefix === "" || this.prefix === "\r")) {
+					if (!completed) first = this.dataAt;
+					completed = true;
+					this.line = 0;
+					this.dataAt = undefined;
+					this.tailTimes.length = 0;
+				} else {
+					if (this.hasValue) {
+						this.dataAt = now;
+						if (this.tailTimes.length < 64) this.tailTimes.push(now);
+					}
+					this.line++;
+				}
+				this.prefix = "";
+				this.hasValue = false;
+				continue;
+			}
+			if (this.prefix.length < 5) {
+				this.prefix += String.fromCharCode(b);
+				// Match the streaming decoder's removal of the initial UTF-8 BOM.
+				if (this.line === 0 && this.prefix === "\xef\xbb\xbf") this.prefix = "";
+			} else if (this.prefix === "data:" && b !== 32 && b !== 9 && b !== 13) {
+				this.hasValue = true;
+			}
+			if (
+				this.hasValue ||
+				(this.prefix.length === 5 && this.prefix !== "data:")
+			) {
+				const lf = bytes.indexOf(10, i + 1);
+				if (lf < 0) break;
+				i = lf - 1;
+			}
+		}
+		return first;
+	}
+}
+
 function flushUsageEvent(state: RequestState): void {
 	// A bare stop can follow the last payload without a blank separator.
 	// It has no data of its own and must not relabel that payload.
@@ -371,6 +435,7 @@ function processSSELine(
 	line: string,
 	state: RequestState,
 	maxBufferSize: number,
+	tailClock?: PartialFrameClock,
 ): void {
 	if (line === "" || line === "\r") {
 		flushUsageEvent(state);
@@ -406,7 +471,7 @@ function processSSELine(
 	}
 	state.usageLabelBeforeDataBoundary = undefined;
 	// An intervening comment or late separator must not extend the token window.
-	if (data) state.usageDataAt = state.lastActivity;
+	if (data) state.usageDataAt = tailClock?.nextTailTime() ?? state.lastActivity;
 	const previous = state.usageData;
 	if (previous === undefined) {
 		state.usageData = data;
@@ -1509,6 +1574,16 @@ export class UsageCollector {
 		}
 		if (parsedAnthropicFrames !== undefined) {
 			state.lastActivity = Date.now();
+			const endsAtBoundary =
+				parsedAnthropicFrames.length > 0 &&
+				data.at(-1) === 10 &&
+				(data.at(-2) === 10 || (data.at(-2) === 13 && data.at(-3) === 10));
+			let firstDataAt: number | undefined;
+			if (state.partialFrameClock || !endsAtBoundary) {
+				state.partialFrameClock ??= new PartialFrameClock();
+				firstDataAt = state.partialFrameClock.observe(data, state.lastActivity);
+				if (endsAtBoundary) state.partialFrameClock = undefined;
+			}
 			for (let i = 0; i < parsedAnthropicFrames.length; i++) {
 				const frame = parsedAnthropicFrames[i];
 				if (!frame?.dataJsonParsed || !frame.parsed) continue;
@@ -1530,7 +1605,12 @@ export class UsageCollector {
 					continue;
 				}
 				try {
-					extractUsageFromParsedData(frame.parsed, eventType, state);
+					extractUsageFromParsedData(
+						frame.parsed,
+						eventType,
+						state,
+						i === 0 ? (firstDataAt ?? state.lastActivity) : state.lastActivity,
+					);
 				} catch {
 					// Mirror extractUsageFromData's silent-fail isolation on unexpected shapes.
 				}
@@ -1554,7 +1634,12 @@ export class UsageCollector {
 			if (newline === -1) break;
 			const line = tailText.slice(lineStart, newline);
 			if (line.length <= this.maxBufferSize) {
-				processSSELine(line, state, this.maxBufferSize);
+				processSSELine(
+					line,
+					state,
+					this.maxBufferSize,
+					state.partialFrameClock,
+				);
 			} else {
 				discardOversizedUsageField(state, line);
 			}
