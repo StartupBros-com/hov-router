@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ensureSchema, runMigrations } from "./migrations";
 
 describe("incidents schema migration (#1202)", () => {
@@ -93,5 +96,65 @@ describe("incidents schema migration (#1202)", () => {
 		expect(tables).not.toContain("alerts");
 		expect(tables).not.toContain("cache_health_state");
 		db.close();
+	});
+
+	describe("pre-migration backup", () => {
+		let dir: string;
+		beforeEach(() => {
+			dir = mkdtempSync(join(tmpdir(), "alerts-migration-"));
+		});
+		afterEach(() => {
+			rmSync(dir, { recursive: true, force: true });
+		});
+
+		function migrate(seed: (db: Database) => void) {
+			const file = join(dir, "hov-router.db");
+			const before = new Database(file, { create: true });
+			// A full migration commits hundreds of times; syncing each one takes seconds.
+			before.run("PRAGMA synchronous = OFF");
+			runMigrations(before);
+			before.run("CREATE TABLE alerts (id TEXT PRIMARY KEY)");
+			before.run(
+				"CREATE TABLE cache_health_state (scope_key TEXT PRIMARY KEY)",
+			);
+			seed(before);
+			before.close();
+
+			const db = new Database(file);
+			db.run("PRAGMA synchronous = OFF");
+			runMigrations(db, file);
+			runMigrations(db, file);
+			const alerts = db
+				.prepare("SELECT 1 FROM sqlite_master WHERE name = 'alerts'")
+				.get();
+			db.close();
+			expect(alerts).toBeNull();
+			return readdirSync(dir).filter((name) =>
+				name.startsWith("hov-router.db.backup."),
+			);
+		}
+
+		it("keeps the alert history in one backup before dropping it", () => {
+			const backups = migrate((db) =>
+				db.run("INSERT INTO alerts (id) VALUES ('a'), ('b')"),
+			);
+
+			expect(backups).toHaveLength(1);
+			const backup = new Database(join(dir, backups[0] as string), {
+				readonly: true,
+			});
+			expect(backup.prepare("SELECT id FROM alerts ORDER BY id").all()).toEqual(
+				[{ id: "a" }, { id: "b" }],
+			);
+			backup.close();
+		});
+
+		it("takes no backup when there is no alert history to lose", () => {
+			const backups = migrate((db) =>
+				db.run("INSERT INTO cache_health_state (scope_key) VALUES ('s')"),
+			);
+
+			expect(backups).toEqual([]);
+		});
 	});
 });
