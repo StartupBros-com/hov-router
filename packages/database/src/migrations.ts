@@ -2121,8 +2121,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 
 	migrateCodexResetRedemptionsAutomaticUse(db);
 	ensureIncidentsSchema(db);
-	// Clean break from legacy append-only alerts & cache-health reuse tables (#1202).
-	db.run("DROP TABLE IF EXISTS alerts");
+	// Incidents replaced both tables (#1202). `alerts` holds the operator's history, so
+	// it stays, unread. cache_health_state only ever held current cooldowns.
 	db.run("DROP TABLE IF EXISTS cache_health_state");
 	for (const [column, type] of [
 		["account_generation", "BIGINT"],

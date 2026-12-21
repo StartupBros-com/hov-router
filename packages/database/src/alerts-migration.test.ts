@@ -77,11 +77,13 @@ describe("incidents schema migration (#1202)", () => {
 		db.close();
 	});
 
-	it("drops legacy alerts and cache_health_state tables during runMigrations", () => {
+	it("keeps legacy alert history and drops cache_health_state during runMigrations", () => {
 		const db = new Database(":memory:");
 		db.run("CREATE TABLE alerts (id TEXT PRIMARY KEY)");
+		db.run("INSERT INTO alerts (id) VALUES ('a'), ('b')");
 		db.run("CREATE TABLE cache_health_state (scope_key TEXT PRIMARY KEY)");
 
+		runMigrations(db);
 		runMigrations(db);
 
 		const tables = (
@@ -90,8 +92,11 @@ describe("incidents schema migration (#1202)", () => {
 				.all() as Array<{ name: string }>
 		).map((row) => row.name);
 		expect(tables).toContain("incidents");
-		expect(tables).not.toContain("alerts");
 		expect(tables).not.toContain("cache_health_state");
+		expect(db.prepare("SELECT id FROM alerts ORDER BY id").all()).toEqual([
+			{ id: "a" },
+			{ id: "b" },
+		]);
 		db.close();
 	});
 });
