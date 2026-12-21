@@ -34,8 +34,12 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 	let asyncWriter: AsyncDbWriter;
 	let collector: UsageCollector;
 	let summaries: Map<string, RequestResponse>;
+	const ambientPricingOffline = process.env.CF_PRICING_OFFLINE;
 
 	beforeAll(() => {
+		// Keep pricing offline, so finalizing a request never waits on
+		// outside pricing hosts (#1327).
+		process.env.CF_PRICING_OFFLINE = "1";
 		try {
 			if (existsSync(TEST_DB_PATH)) unlinkSync(TEST_DB_PATH);
 		} catch (error) {
@@ -63,6 +67,11 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 			if (existsSync(TEST_DB_PATH)) unlinkSync(TEST_DB_PATH);
 		} catch (error) {
 			console.warn("Failed to clean up test database:", error);
+		}
+		if (ambientPricingOffline === undefined) {
+			delete process.env.CF_PRICING_OFFLINE;
+		} else {
+			process.env.CF_PRICING_OFFLINE = ambientPricingOffline;
 		}
 	});
 
