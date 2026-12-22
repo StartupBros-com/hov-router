@@ -1881,14 +1881,13 @@ export function createGuard(options = {}) {
 	const upstreamBase =
 		options.upstreamBase ?? env.HOV_ROUTER_UPSTREAM ?? "http://127.0.0.1:8789";
 	const upstreamUrl = new URL(upstreamBase);
-	const admissionLimits = resolveAdmissionLimits(options, env);
 	const {
 		maxActive,
 		maxQueue,
 		maxBodyReaders,
 		maxRecoveryWaits,
 		maxBufferedRequestBodyBytes,
-	} = admissionLimits;
+	} = resolveAdmissionLimits(options, env);
 	// Body readers are intentionally independent from upstream permits. The
 	// default allows a small amount of inbound overlap (at least eight readers)
 	// while the hard cap keeps aggregate request buffering bounded.
@@ -2173,11 +2172,14 @@ export function createGuard(options = {}) {
 	// Managed workers draw permits from the owner, which follows the file itself.
 	const stopFollowingMaxActive = options.admissionFactory
 		? () => {}
-		: followMaxActiveFile(admissionLimits, {
-				setMaxActive: admission.setMaxActive,
+		: followMaxActiveFile(options, env, {
+				setLimits: admission.setLimits,
 				log,
 				intervalMs: options.maxActiveFileIntervalMs,
 			});
+	// The limits in force; the configured ones stay in health's runtime.limits.
+	const limitsInForce = () =>
+		admission.state.limits ?? { maxActive, maxBodyReaders, maxRecoveryWaits };
 
 	function onRequestDrainTimeout(context, res, cleanupPhase, details) {
 		counters.requestDrainTimeouts += 1;
@@ -3231,10 +3233,7 @@ export function createGuard(options = {}) {
 						listenHost,
 						listenPort,
 						upstreamBase,
-						// The limit in force now; runtime.limits keeps the configured one.
-						maxActive: admission.state.maxActive ?? maxActive,
-						maxBodyReaders,
-						maxRecoveryWaits,
+						...limitsInForce(),
 						maxAttempts,
 						totalDeadlineMs,
 						acceptedCapMs,
@@ -3298,7 +3297,7 @@ export function createGuard(options = {}) {
 						active: admission.state.active,
 						queued: queue.length,
 						bodyReaders: {
-							configured: maxBodyReaders,
+							configured: limitsInForce().maxBodyReaders,
 							queueLimit: maxQueue,
 							reservationLimitBytes: maxBufferedRequestBodyBytes,
 							reservedBytes: admission.state.reservedBodyReaderBytes,
@@ -3308,7 +3307,7 @@ export function createGuard(options = {}) {
 							peak: admission.state.peakBodyReaders,
 						},
 						recoveryWaits: {
-							configured: maxRecoveryWaits,
+							configured: limitsInForce().maxRecoveryWaits,
 							current: admission.state.activeRecoveryWaits,
 							peak: admission.state.peakRecoveryWaits,
 						},
@@ -3590,10 +3589,8 @@ export function createGuard(options = {}) {
 				listenHost,
 				listenPort: address.port,
 				upstreamBase,
-				maxActive,
+				...limitsInForce(),
 				maxQueue,
-				maxBodyReaders,
-				maxRecoveryWaits,
 				maxAttempts,
 				totalDeadlineMs,
 				retryAttemptHeadroomMs,
@@ -3701,7 +3698,7 @@ export function createGuard(options = {}) {
 			},
 			get bodyReaders() {
 				return {
-					configured: maxBodyReaders,
+					configured: limitsInForce().maxBodyReaders,
 					queueLimit: maxQueue,
 					reservationLimitBytes: maxBufferedRequestBodyBytes,
 					reservedBytes: admission.state.reservedBodyReaderBytes,
@@ -3713,7 +3710,7 @@ export function createGuard(options = {}) {
 			},
 			get recoveryWaits() {
 				return {
-					configured: maxRecoveryWaits,
+					configured: limitsInForce().maxRecoveryWaits,
 					current: admission.state.activeRecoveryWaits,
 					peak: admission.state.peakRecoveryWaits,
 				};

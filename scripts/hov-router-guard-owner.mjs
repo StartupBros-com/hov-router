@@ -166,8 +166,8 @@ export function createManagedGuard(options = {}) {
 			child.kill("SIGKILL");
 		},
 	});
-	const stopFollowingMaxActive = followMaxActiveFile(limits, {
-		setMaxActive: admission.scheduler.setMaxActive,
+	const stopFollowingMaxActive = followMaxActiveFile(options, env, {
+		setLimits: admission.scheduler.setLimits,
 		log,
 		intervalMs: options.maxActiveFileIntervalMs,
 	});
@@ -400,11 +400,11 @@ export function createManagedGuard(options = {}) {
 			managedWorkers: snapshot().identity,
 			backendSourceSha: backend.backendSourceSha,
 			lifecycle: backend.lifecycleSnapshot(),
-			maxActive: state.maxActive,
+			...state.limits,
 			active: state.active,
 			queued: admission.scheduler.queue.length,
 			bodyReaders: {
-				configured: limits.maxBodyReaders,
+				configured: state.limits.maxBodyReaders,
 				queueLimit: limits.maxQueue,
 				reservationLimitBytes: limits.maxBufferedRequestBodyBytes,
 				reservedBytes: state.reservedBodyReaderBytes,
@@ -414,7 +414,7 @@ export function createManagedGuard(options = {}) {
 				peak: state.peakBodyReaders,
 			},
 			recoveryWaits: {
-				configured: limits.maxRecoveryWaits,
+				configured: state.limits.maxRecoveryWaits,
 				current: state.activeRecoveryWaits,
 				peak: state.peakRecoveryWaits,
 			},

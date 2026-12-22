@@ -25,13 +25,14 @@ export function admissionCapacity(options) {
 	}
 	// A request may retain settled active metadata, a body reservation and a
 	// recovery phase together. Reserve four phase records per configured slot,
-	// counting the highest limit a running guard may be raised to.
+	// at the highest limits a running guard may be raised to.
+	const most = { ...options, ...options.ceiling };
 	const capacity =
 		4 *
-		(Math.max(options.maxActive, options.maxActiveCeiling ?? 0) +
-			2 * options.maxQueue +
-			options.maxBodyReaders +
-			options.maxRecoveryWaits);
+		(most.maxActive +
+			2 * most.maxQueue +
+			most.maxBodyReaders +
+			most.maxRecoveryWaits);
 	if (!Number.isSafeInteger(capacity) || capacity < 1)
 		throw new RangeError("invalid admission capacity");
 	return capacity;
@@ -684,8 +685,8 @@ export function createLocalAdmission({
 		"recoveryWaitRejectedByScope",
 	])
 		counters[key] ??= { pool: 0, model: 0, route: 0, legacy: 0 };
-	let activeLimit = maxActive,
-		active = 0,
+	let limits = { maxActive, maxBodyReaders, maxRecoveryWaits };
+	let active = 0,
 		bodyReadersActive = 0,
 		peakBodyReaders = 0,
 		reservedBodyReaderBytes = 0,
@@ -715,7 +716,7 @@ export function createLocalAdmission({
 	}
 
 	function drainQueue() {
-		while (active < activeLimit && queue.length > 0) {
+		while (active < limits.maxActive && queue.length > 0) {
 			dropSettled(queue);
 			const index = pickFairWaiter(queue, activeByKey, (entry) =>
 				eligibleActive(entry.id),
@@ -728,10 +729,11 @@ export function createLocalAdmission({
 		}
 	}
 
-	// Lowering the limit takes no permit back: requests above it finish, and
-	// nothing new is admitted until enough of them have.
-	function setMaxActive(next) {
-		activeLimit = next;
+	// Lowering a limit takes nothing back: requests above it finish, and nothing
+	// new is admitted until enough of them have.
+	function setLimits(next) {
+		limits = { ...limits, ...next };
+		drainBodyReaderQueue();
 		drainQueue();
 	}
 
@@ -764,7 +766,7 @@ export function createLocalAdmission({
 	function canAcquireBodyReader(reservationBytes, id) {
 		return (
 			eligibleBody(id) &&
-			bodyReadersActive < maxBodyReaders &&
+			bodyReadersActive < limits.maxBodyReaders &&
 			reservationBytes <= maxBufferedRequestBodyBytes - reservedBodyReaderBytes
 		);
 	}
@@ -778,7 +780,7 @@ export function createLocalAdmission({
 			if (index < 0) return;
 			const next = bodyReaderQueue[index];
 			if (!canAcquireBodyReader(next.reservationBytes, next.id)) {
-				if (bodyReadersActive < maxBodyReaders) {
+				if (bodyReadersActive < limits.maxBodyReaders) {
 					counters.bodyReaderBudgetBlocked += 1;
 				}
 				return;
@@ -853,7 +855,11 @@ export function createLocalAdmission({
 			return Promise.reject(signal.reason || abortError());
 		}
 		// Do not let a newly arriving retry jump ahead of an existing waiter.
-		if (active < activeLimit && queue.length === 0 && eligibleActive(id)) {
+		if (
+			active < limits.maxActive &&
+			queue.length === 0 &&
+			eligibleActive(id)
+		) {
 			return Promise.resolve(grantLease(0, queueKeyFor(id)));
 		}
 		if (queue.length >= maxQueue) {
@@ -911,7 +917,7 @@ export function createLocalAdmission({
 
 	function tryAcquireRecoveryWait(scope) {
 		const key = recoveryScopeKey(scope);
-		if (activeRecoveryWaits >= maxRecoveryWaits) {
+		if (activeRecoveryWaits >= limits.maxRecoveryWaits) {
 			counters.recoveryWaitCapacityFull += 1;
 			counters.recoveryWaitRejectedByScope[key] += 1;
 			return null;
@@ -936,7 +942,7 @@ export function createLocalAdmission({
 		acquireBodyReader,
 		tryAcquireRecoveryWait,
 		recordTrustedRecovery,
-		setMaxActive,
+		setLimits,
 		drainQueue,
 		drainBodyReaderQueue,
 		queue,
@@ -944,8 +950,9 @@ export function createLocalAdmission({
 		activeByKey,
 		bodyReadersByKey,
 		state: {
-			get maxActive() {
-				return activeLimit;
+			// The limits in force, which can differ from the configured ones.
+			get limits() {
+				return limits;
 			},
 			get active() {
 				return active;

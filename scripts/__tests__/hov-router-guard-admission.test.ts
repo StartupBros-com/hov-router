@@ -585,11 +585,11 @@ test("a raised permit limit admits waiters at once and a lowered one takes nothi
 	const third = scheduler.acquire("c");
 	expect(scheduler.queue.length).toBe(2);
 
-	scheduler.setMaxActive(3);
+	scheduler.setLimits({ maxActive: 3 });
 	const leases = [first, await second, await third];
-	expect(scheduler.state).toMatchObject({ maxActive: 3, active: 3 });
+	expect(scheduler.state.active).toBe(3);
 
-	scheduler.setMaxActive(1);
+	scheduler.setLimits({ maxActive: 1 });
 	expect(scheduler.state.active).toBe(3);
 	let admitted = false;
 	const fourth = scheduler.acquire("d").then((lease) => {
@@ -606,10 +606,10 @@ test("a raised permit limit admits waiters at once and a lowered one takes nothi
 });
 
 test("the owner's record ceiling covers the highest limit a running guard may be raised to", () => {
-	const limits = { ...options, maxActive: 2, maxActiveCeiling: 256 };
-	const owner = createAdmissionOwner(limits);
+	const ceiling = { maxActive: 256, maxBodyReaders: 256, maxRecoveryWaits: 256 };
+	const owner = createAdmissionOwner({ ...options, ceiling });
 	expect(owner.capacity).toBe(
-		createAdmissionOwner({ ...options, maxActive: 256 }).capacity,
+		createAdmissionOwner({ ...options, ...ceiling }).capacity,
 	);
 	expect(createAdmissionOwner(options).capacity).toBeLessThan(owner.capacity);
 });

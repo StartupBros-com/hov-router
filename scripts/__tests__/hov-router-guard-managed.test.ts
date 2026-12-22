@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import http from "node:http";
 import net from "node:net";
-import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fork, spawn } from "node:child_process";
@@ -1711,12 +1711,15 @@ for (const managed of [true, false]) {
 		const file = join(dir, "max-active");
 		const held = [];
 		const events = [];
+		const named = (event) => events.filter((entry) => entry.event === event);
 		const upstream = http.createServer((_req, res) => {
 			held.push(res);
 			res.writeHead(200);
 			res.write("held");
 		});
 		await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+		// A file already there when the guard starts sets its first limit.
+		writeFileSync(file, "2");
 		const guard = (managed ? createManagedGuard : createGuard)({
 			env: { GUARD_MAX_ACTIVE: "1", GUARD_MAX_ACTIVE_FILE: file },
 			maxActiveFileIntervalMs: 20,
@@ -1729,10 +1732,12 @@ for (const managed of [true, false]) {
 		try {
 			const address = await guard.listen();
 			const base = `http://127.0.0.1:${address.port}`;
-			const post = () =>
-				responses.push(
-					fetch(`${base}/v1/messages`, { method: "POST", body: "x" }),
-				);
+			const post = (count) => {
+				for (let i = 0; i < count; i++)
+					responses.push(
+						fetch(`${base}/v1/messages`, { method: "POST", body: "x" }),
+					);
+			};
 			const health = async () =>
 				(await fetch(`${base}/_guard/health`)).json();
 			const limitIs = async (expected) => {
@@ -1743,46 +1748,64 @@ for (const managed of [true, false]) {
 					await Bun.sleep(20);
 				}
 			};
-			expect((await health()).maxActive).toBe(1);
-			post();
-			await until(() => held.length === 1);
-			post();
-			await Bun.sleep(100);
-			expect(held.length).toBe(1);
-
-			writeFileSync(file, "2\n");
+			await limitIs(2);
+			post(12);
 			await until(() => held.length === 2);
+			await Bun.sleep(100);
+			expect(held.length).toBe(2);
+
+			// Twelve is past the eight body readers a limit of 1 starts with.
+			writeFileSync(file, "12\n");
+			await until(() => held.length === 12);
 			const raised = await health();
-			expect(raised.maxActive).toBe(2);
-			expect(raised.active).toBe(2);
-			expect(raised.runtime.limits.maxActive).toBe(1);
+			expect(raised).toMatchObject({
+				maxActive: 12,
+				active: 12,
+				maxBodyReaders: 24,
+				bodyReaders: { configured: 24 },
+				maxRecoveryWaits: 12,
+				recoveryWaits: { configured: 12 },
+				runtime: { limits: { maxActive: 1, maxBodyReaders: 8 } },
+			});
 
 			for (const bad of ["", "0", "257", "2.5", "many"]) {
-				const seen = events.length;
 				writeFileSync(file, bad);
-				await until(() =>
-					events
-						.slice(seen)
-						.some((entry) => entry.event === "guard_max_active_rejected"),
-				);
-				expect((await health()).maxActive).toBe(2);
+				await Bun.sleep(60);
+				expect((await health()).maxActive).toBe(12);
 			}
-
+			// The same refusal is logged once, not every time the file is read.
+			expect(named("guard_max_active_rejected")).toHaveLength(1);
 			await rm(file);
 			await limitIs(1);
-			expect((await health()).active).toBe(2);
+			await mkdir(file);
+			await until(() => named("guard_max_active_rejected").length === 2);
+			await rm(file, { recursive: true });
+
+			// Eleven of the twelve finish: the limit of 1 still admits nothing new.
+			post(1);
+			for (const response of held.slice(0, 11)) response.end();
+			await Bun.sleep(100);
+			expect(held.length).toBe(12);
+			held[11].end();
+			await until(() => held.length === 13);
 			expect(
-				events
-					.filter((entry) => entry.event === "guard_max_active_changed")
-					.map(({ from, to }) => [from, to]),
+				named("guard_max_active_changed").map(({ from, maxActive }) => [
+					from,
+					maxActive,
+				]),
 			).toEqual([
 				[1, 2],
-				[2, 1],
+				[2, 12],
+				[12, 1],
 			]);
 		} finally {
 			for (const response of held) response.end();
 			await Promise.all(responses.map(async (r) => (await r).text()));
 			await guard.shutdown("test");
+			const changes = named("guard_max_active_changed").length;
+			writeFileSync(file, "3");
+			await Bun.sleep(80);
+			expect(named("guard_max_active_changed")).toHaveLength(changes);
 			await new Promise((resolve) => upstream.close(resolve));
 			await rm(dir, { recursive: true, force: true });
 		}
