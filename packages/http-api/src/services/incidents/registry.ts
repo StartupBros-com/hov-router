@@ -41,7 +41,7 @@ export const INCIDENT_RULES: Readonly<
 		category: "account",
 		title: "Account needs re-authentication",
 		description:
-			"OAuth token refresh failed terminally and the account was paused until re-authenticated.",
+			"OAuth token refresh failed terminally and the account was paused until re-authenticated, or the provider keeps rejecting the account's API key.",
 		defaultTier: "page",
 		defaultSeverity: "warning",
 		holdDownMs: 0,

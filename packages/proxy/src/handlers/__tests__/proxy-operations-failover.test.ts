@@ -7,7 +7,12 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import type { CacheFlightCohortSealReceipt } from "@hov-router/core";
+import {
+	type AuthFailureEvt,
+	authFailureEvents,
+	type CacheFlightCohortSealReceipt,
+	upstreamKeyState,
+} from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import type {
 	Provider,
@@ -3684,6 +3689,112 @@ describe("proxyWithAccount — 401 failover", () => {
 
 		expect(result).toBeNull();
 		expect(pauseAccountIfActive).not.toHaveBeenCalled();
+	});
+
+	describe("a provider that keeps rejecting an account's API key (#1335)", () => {
+		const events: AuthFailureEvt[] = [];
+		const record = (event: AuthFailureEvt) => events.push(event);
+		beforeEach(() => {
+			events.length = 0;
+			authFailureEvents.on("event", record);
+		});
+		afterEach(() => {
+			authFailureEvents.off("event", record);
+		});
+
+		async function answer(
+			status: number,
+			account: Partial<Account>,
+			headers: Record<string, string> = {},
+		) {
+			globalThis.fetch = mock(async () =>
+				status === 200
+					? jsonResponse({
+							id: "chatcmpl-1",
+							object: "chat.completion",
+							model: "m",
+							choices: [
+								{
+									index: 0,
+									message: { role: "assistant", content: "ok" },
+									finish_reason: "stop",
+								},
+							],
+						})
+					: jsonResponse({ error: { type: "authentication_error" } }, status),
+			);
+			const bodyBuffer = makeRequestBody();
+			const pauseAccountIfActive = mock(async () => true);
+			const ctx = makeProxyContext();
+			Object.assign(ctx.dbOps as object, { pauseAccountIfActive });
+			await proxyWithAccount(
+				new Request("https://proxy.local/v1/messages", {
+					method: "POST",
+					body: bodyBuffer,
+					headers: { "Content-Type": "application/json", ...headers },
+				}),
+				new URL("https://proxy.local/v1/messages"),
+				makeAccount(account),
+				makeRequestMeta(),
+				bodyBuffer,
+				() => undefined,
+				0,
+				ctx,
+			).catch((error) => {
+				if (!String(error).includes("UsageCollector not initialized"))
+					throw error;
+			});
+			expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+			expect(pauseAccountIfActive).not.toHaveBeenCalled();
+		}
+
+		it("reports the third 401 in a row once, and a served request starts the count again", async () => {
+			const account = { id: "key-streak", name: "key-streak" };
+			for (const status of [401, 401, 200, 401, 401]) {
+				await answer(status, account);
+			}
+			expect(events).toHaveLength(0);
+			expect(upstreamKeyState("key-streak")).toBe("unknown");
+
+			await answer(401, account);
+			await answer(401, account);
+			expect(events).toEqual([
+				{
+					accountId: "key-streak",
+					accountName: "key-streak",
+					provider: "openai-compatible",
+					reason: "api_key_rejected",
+				},
+			]);
+			expect(upstreamKeyState("key-streak")).toBe("rejected");
+
+			await answer(200, account);
+			expect(upstreamKeyState("key-streak")).toBe("accepted");
+		});
+
+		it("ignores internal probes and accounts without an API key", async () => {
+			for (let i = 0; i < 4; i++) {
+				await answer(
+					401,
+					{ id: "key-probed", name: "key-probed" },
+					{
+						"x-hov-router-keepalive": "true",
+						"x-hov-router-internal-probe-secret": "test-secret",
+					},
+				);
+				await answer(401, {
+					id: "no-key",
+					name: "no-key",
+					provider: "anthropic",
+					api_key: null,
+					access_token: "token",
+					expires_at: Date.now() + 60 * 60 * 1000,
+				});
+			}
+			expect(events).toHaveLength(0);
+			expect(upstreamKeyState("key-probed")).toBe("unknown");
+			expect(upstreamKeyState("no-key")).toBe("unknown");
+		});
 	});
 
 	it("vetoes a stale-token retry at attempt 33 without quarantining the account", async () => {

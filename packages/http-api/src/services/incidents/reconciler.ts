@@ -8,6 +8,7 @@ import {
 	isValidModelId,
 	LIST_PRICE_ERAS,
 	type PricingCatalog,
+	upstreamKeyState,
 	VALUE_PRICING_VERSION,
 } from "@hov-router/core";
 import type { BunSqlAdapter, DatabaseOperations } from "@hov-router/database";
@@ -517,6 +518,28 @@ export class IncidentReconciler {
 			this.probes.getOrgRefusedAt ??
 			((accountId: string) => usageCache.getOrgRefusedAt(accountId));
 
+		// Accounts whose API key the provider keeps rejecting. Until an account is
+		// used after a restart its state is unknown, so an open incident stands.
+		const openKeyIncidents = await this.db.queryMain<{ account_id: string }>(
+			`SELECT account_id FROM incidents
+			 WHERE rule_id = 'account.auth_required' AND status = 'open'
+			   AND json_extract(evidence_json, '$.reason') = 'api_key_rejected'`,
+		);
+		const openKeyIncidentIds = new Set(
+			openKeyIncidents.map((incident) => incident.account_id),
+		);
+		const keyRejectedIds = new Set<string>();
+		for (const row of rows) {
+			if (row.paused) continue;
+			const state = upstreamKeyState(row.id);
+			if (
+				state === "rejected" ||
+				(state === "unknown" && openKeyIncidentIds.has(row.id))
+			) {
+				keyRejectedIds.add(row.id);
+			}
+		}
+
 		const statusByAccountId = new Map<
 			string,
 			ReturnType<typeof classifyAccountStatus>
@@ -561,10 +584,13 @@ export class IncidentReconciler {
 			startupElapsedMs < this.poolResolveGraceMs;
 
 		for (const [provider, accounts] of byProvider) {
-			// Exclude accounts stuck in lapsed 402 payment-required or org-refused
-			// states (no live cooldown) from routable/ETA math without fabricating
-			// a synthetic cooldown timestamp.
+			// Exclude accounts with a rejected API key, or stuck in lapsed 402
+			// payment-required or org-refused states (no live cooldown), from
+			// routable/ETA math without fabricating a synthetic cooldown timestamp.
 			const poolAccounts = accounts.map((account) => {
+				if (keyRejectedIds.has(account.id)) {
+					return { ...account, paused: true };
+				}
 				const status = statusByAccountId.get(account.id);
 				const hasActiveCooldown =
 					account.rate_limited_until != null &&
@@ -631,6 +657,12 @@ export class IncidentReconciler {
 				).length;
 				if (authPaused > 0) {
 					causes.push(`${authPaused} needing re-authentication`);
+				}
+				const rejectedKeys = activePoolAccounts.filter((a) =>
+					keyRejectedIds.has(a.id),
+				).length;
+				if (rejectedKeys > 0) {
+					causes.push(`${rejectedKeys} with a rejected API key`);
 				}
 				const lapsedPayment = activePoolAccounts.filter((a) => {
 					const status = statusByAccountId.get(a.id);
@@ -713,6 +745,24 @@ export class IncidentReconciler {
 					provider: row.provider,
 					evidence: {
 						reason: reasonDetail,
+						poolRoutable: poolInfo.routable,
+						poolSize: poolInfo.nonPaused,
+					},
+				});
+			} else if (keyRejectedIds.has(row.id)) {
+				authSignals.push({
+					ruleId: "account.auth_required",
+					fingerprint: `account.auth_required:${row.id}`,
+					severity,
+					title: "Provider is rejecting an account's API key",
+					summary: `Account ${row.name} (${row.provider}) keeps getting HTTP 401 from its provider. Check its API key and replace it if it was revoked. The account stays in rotation, and this resolves once it serves a request.`,
+					action: { label: "Check the key in Accounts", href: "/accounts" },
+					blastRadius,
+					accountId: row.id,
+					accountName: row.name,
+					provider: row.provider,
+					evidence: {
+						reason: "api_key_rejected",
 						poolRoutable: poolInfo.routable,
 						poolSize: poolInfo.nonPaused,
 					},

@@ -12,7 +12,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "@hov-router/config";
-import type { PricingCatalog } from "@hov-router/core";
+import {
+	KEY_REJECTION_THRESHOLD,
+	noteKeyAccepted,
+	noteKeyRejected,
+	type PricingCatalog,
+} from "@hov-router/core";
 import {
 	BunSqlAdapter,
 	runMigrations,
@@ -410,6 +415,103 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 					i.fingerprint === "pool.exhausted:anthropic" && i.status === "open",
 			),
 		).toBeUndefined();
+	});
+
+	it("pages for accounts whose API key keeps being rejected, and resolves each once it serves (#1335)", async () => {
+		const now = 1_800_000_000_000;
+		const holdDownDone = now + 5 * 60_000 + 1_000;
+		const h = createReconcilerHarness();
+		const insertAccount = h.rawDb.prepare(`
+			INSERT INTO accounts (id, name, provider, api_key, refresh_token, created_at, paused)
+			VALUES (?, ?, 'anthropic-compatible', 'k', '', ?, ?)
+		`);
+		insertAccount.run("rejected-1", "rejected-1", now, 0);
+		insertAccount.run("rejected-2", "rejected-2", now, 0);
+		insertAccount.run("rejected-paused", "rejected-paused", now, 1);
+		const reject = (id: string, times: number) => {
+			for (let i = 0; i < times; i++) noteKeyRejected(id);
+		};
+		const open = async (at: number) =>
+			(await h.engine.list(50, at)).incidents
+				.filter((i) => i.status === "open")
+				.map((i) => `${i.fingerprint} ${i.severity}`)
+				.sort();
+
+		// Planted negatives: one short of the threshold, and a paused account.
+		reject("rejected-1", KEY_REJECTION_THRESHOLD - 1);
+		reject("rejected-paused", KEY_REJECTION_THRESHOLD);
+		await h.reconciler.reconcileAccountsAndPools(now);
+		expect(await open(now)).toEqual([]);
+		expect(h.webhookCalls).toHaveLength(0);
+
+		// One dead key beside a working one is a warning.
+		reject("rejected-1", 1);
+		await h.reconciler.reconcileAccountsAndPools(now);
+		expect(await open(now)).toEqual([
+			"account.auth_required:rejected-1 warning",
+		]);
+		expect(h.webhookCalls).toHaveLength(1);
+		const page = (await h.engine.list(50, now)).incidents[0];
+		expect(page?.title).toBe("Provider is rejecting an account's API key");
+		expect(page?.summary).toContain("Account rejected-1");
+		expect(page?.summary).toContain("HTTP 401");
+		expect(h.reconciler.mayRecoverOnAccountSuccess("rejected-1")).toBe(true);
+
+		// Both keys dead: nothing can serve, so the pool pages after its hold-down.
+		reject("rejected-2", KEY_REJECTION_THRESHOLD);
+		await h.reconciler.reconcileAccountsAndPools(now);
+		await h.reconciler.reconcileAccountsAndPools(holdDownDone);
+		expect(await open(holdDownDone)).toEqual([
+			"account.auth_required:rejected-1 critical",
+			"account.auth_required:rejected-2 critical",
+			"pool.exhausted:anthropic-compatible critical",
+		]);
+		const pool = (await h.engine.list(50, holdDownDone)).incidents.find(
+			(i) => i.fingerprint === "pool.exhausted:anthropic-compatible",
+		);
+		expect(pool?.summary).toContain("2 with a rejected API key");
+
+		// One served request clears its own account and the pool, not the sibling.
+		noteKeyAccepted("rejected-1");
+		await h.reconciler.reconcileAccountsAndPools(holdDownDone);
+		expect(await open(holdDownDone)).toEqual([
+			"account.auth_required:rejected-2 warning",
+		]);
+	});
+
+	it("leaves a rejected-key incident as it is after a restart until the account is used (#1335)", async () => {
+		const now = 1_800_000_000_000;
+		const h = createReconcilerHarness();
+		h.rawDb.run(
+			`INSERT INTO accounts (id, name, provider, api_key, refresh_token, created_at)
+			 VALUES ('key-restart', 'key-restart', 'anthropic-compatible', 'k', '', ?)`,
+			[now],
+		);
+		// What the previous process left behind; this one has not used the account.
+		await h.engine.observe(
+			{
+				ruleId: "account.auth_required",
+				fingerprint: "account.auth_required:key-restart",
+				severity: "critical",
+				summary: "opened before the restart",
+				accountId: "key-restart",
+				evidence: { reason: "api_key_rejected" },
+			},
+			now,
+		);
+		const statusOf = async () =>
+			(await h.engine.list(50, now)).incidents.find(
+				(i) => i.fingerprint === "account.auth_required:key-restart",
+			)?.status;
+		expect(h.webhookCalls).toHaveLength(1);
+
+		await h.reconciler.reconcileAccountsAndPools(now);
+		expect(await statusOf()).toBe("open");
+		expect(h.webhookCalls).toHaveLength(1);
+
+		noteKeyAccepted("key-restart");
+		await h.reconciler.reconcileAccountsAndPools(now);
+		expect(await statusOf()).not.toBe("open");
 	});
 
 	it("reconciles runtime health probes (corruption, disk full, writer unhealthy, retention advisory)", async () => {
