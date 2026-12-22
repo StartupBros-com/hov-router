@@ -181,8 +181,7 @@ const documentedReleases = [
 ];
 // Guides for 3.6.2 through 3.7.1 created all three names, and the 6.4.0 and
 // 7.0.0 guides created hov-router and better-ccflare. New installs create
-// COMMAND_NAMES only; upgrades repoint an existing wstack-router or
-// better-ccflare link and never create one.
+// COMMAND_NAMES only, and upgrades repoint hov-router only.
 const earlierGuideAliases = [
 	"hov-router",
 	"wstack-router",
@@ -484,13 +483,10 @@ describe("documented binary install (synthetic downloads)", () => {
 			"router-release-install",
 			"router-release-run",
 			"router-release-path",
+			"router-release-upgrade",
 			"router-release-provenance",
 		])
 			expect(block(marker), marker).not.toMatch(/\d+\.\d+\.\d+/);
-		// Only the path of the release that lived under another name.
-		expect(block("router-release-upgrade").match(/\d+\.\d+\.\d+/g)).toEqual([
-			"3.6.2",
-		]);
 		const install = reference
 			.split("\n### Install the Linux x86_64 release\n")[1]
 			.split("\n#### Upgrade an earlier binary install\n")[0];
@@ -797,12 +793,14 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 	const toPrevious = (script: string) =>
 		script.replace(currentBinaryLine, `binary="${previousBinaryPath}"`);
 
-	it("only links, renames, and checks; it never deletes or forces", () => {
+	it("replaces only a link this guide made, and neither deletes nor moves anything", () => {
 		const commands = block("router-release-upgrade");
 		expect(commands).toContain(currentBinaryLine);
-		expect(commands).not.toMatch(/\b(rm|gh|node|bun|sudo)\b/);
-		expect(commands).not.toMatch(/\b(ln|mv) -[A-Za-z]*f/);
+		expect(commands).not.toMatch(/\b(rm|mv|gh|node|bun|sudo)\b/);
+		expect(commands.match(/\bln -\S+/g)).toEqual(["ln -sfT", "ln -sT"]);
 		expect(toHistorical(commands)).not.toBe(commands);
+		// An agent's command guard has to be able to read it (#1352).
+		expect(commands.trim().split("\n").length).toBeLessThanOrEqual(14);
 		// Every block that needs the installed binary finds it the same way.
 		for (const marker of [
 			"router-release-run",
@@ -812,18 +810,14 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 			expect(block(marker), marker).toContain(currentBinaryLine);
 	});
 
-	it("repoints 3.6.2 aliases to the verified release, keeps 3.6.2, and rolls back", () => {
+	it("repoints a 3.6.2 command to the verified release, keeps 3.6.2, and rolls back", () => {
 		const f = fixture();
 		f.installHistorical();
 		expect(f.run("router-release-install").status).toBe(0);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
 		expect(upgraded.stderr).toBe("");
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
-		expect(readdirSync(f.binDir).sort()).toEqual(
-			[...earlierGuideAliases].sort(),
-		);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
 		expect(readFileSync(f.historicalBinary, "utf8")).toBe(historicalPayload);
 		for (const profile of [".profile", ".bashrc", ".zshrc"])
 			expect(readFileSync(join(f.home, profile), "utf8")).toBe(
@@ -833,69 +827,70 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 
 		const rolledBack = f.run("router-release-upgrade", toHistorical);
 		expect(rolledBack.status, rolledBack.stderr).toBe(0);
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.historicalBinary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.historicalBinary);
 
 		expect(f.run("router-release-upgrade").status).toBe(0);
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
+		// The names only an earlier guide created stay on the release they had.
+		for (const retired of retiredAliases)
+			expect(readlinkSync(join(f.binDir, retired))).toBe(f.historicalBinary);
+		expect(reference).toContain(
+			"change those scripts and services to `hov-router`",
+		);
 		expect(readdirSync(f.binDir).sort()).toEqual(
 			[...earlierGuideAliases].sort(),
 		);
 	});
 
-	it("repoints 9.0.0 aliases to the verified release, keeps 9.0.0, and rolls back", () => {
+	it("repoints a 9.0.0 command to the verified release, keeps 9.0.0, and rolls back", () => {
 		const f = fixture();
 		f.installPrevious();
 		expect(f.run("router-release-install").status).toBe(0);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
 		expect(upgraded.stderr).toBe("");
-		// Each command's old target, which a rollback needs, and its new one.
+		// The old target, which a rollback needs, and the new one.
 		expect(upgraded.stdout).toBe(
-			previousGuideAliases
-				.map((name) => `${name}: ${f.previousBinary} -> ${f.binary}\n`)
-				.join(""),
+			`was: ${f.previousBinary}\nnow: ${f.binary}\n`,
 		);
-		for (const name of previousGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
 		expect(readdirSync(f.binDir).sort()).toEqual(
 			[...previousGuideAliases].sort(),
 		);
-		expect(() => lstatSync(join(f.binDir, "wstack-router"))).toThrow();
 		expect(readFileSync(f.previousBinary, "utf8")).toBe(previousPayload);
 		expect(existsSync(join(f.home, "executed"))).toBe(false);
 
 		const rolledBack = f.run("router-release-upgrade", toPrevious);
 		expect(rolledBack.status, rolledBack.stderr).toBe(0);
-		for (const name of previousGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.previousBinary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.previousBinary);
 		// The guide's rollback example names the path this rollback used, not
 		// that of a release before it.
 		expect(reference).toContain(`such as \`${previousBinaryPath}\` or`);
 	});
 
-	it("repoints the command but never creates a retired alias", () => {
+	it("creates hov-router when there is none, and no other name", () => {
 		const f = fixture();
-		f.installHistorical([COMMAND_NAMES[0]]);
+		f.installPrevious([]);
 		expect(f.run("router-release-install").status).toBe(0);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
+		expect(upgraded.stdout).toBe(`was: none\nnow: ${f.binary}\n`);
 		for (const name of COMMAND_NAMES)
 			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
 		expect(readdirSync(f.binDir).sort()).toEqual([...COMMAND_NAMES].sort());
-		for (const retired of retiredAliases)
-			expect(() => lstatSync(join(f.binDir, retired))).toThrow();
 	});
 
-	it("creates hov-router when an earlier install linked only better-ccflare", () => {
+	it("repoints a command whose earlier version directory is gone", () => {
 		const f = fixture();
-		f.installPrevious(["better-ccflare"]);
+		f.installPrevious([]);
 		expect(f.run("router-release-install").status).toBe(0);
+		symlinkSync(
+			join(f.home, ".local/lib/hov-router/8.4.0/hov-router"),
+			join(f.binDir, "hov-router"),
+		);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
-		for (const name of previousGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
 	});
 
 	it("refuses before the new release is installed", () => {
@@ -918,7 +913,7 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 		const switched = f.run("router-release-upgrade");
 		expect(switched.status, switched.stderr).toBe(0);
 		expect(switched.stdout).toBe(
-			`hov-router: ${f.binary} -> ${f.previousBinary}\n`,
+			`was: ${f.binary}\nnow: ${f.previousBinary}\n`,
 		);
 		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.previousBinary);
 	});
@@ -958,62 +953,43 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 		expect(existsSync(join(f.home, "executed"))).toBe(false);
 	});
 
-	it("refuses a leftover temporary link before changing any alias", () => {
+	it.each([
+		"file",
+		"directory",
+		"symlink elsewhere",
+		"broken symlink",
+	])("refuses a foreign hov-router (%s) and leaves it alone", (kind) => {
 		const f = fixture();
-		f.installHistorical();
+		f.installPrevious(["better-ccflare"]);
 		expect(f.run("router-release-install").status).toBe(0);
-		const last = COMMAND_NAMES[COMMAND_NAMES.length - 1];
-		const leftover = join(f.binDir, `.${last}.new`);
-		writeFileSync(leftover, "keep");
+		const collision = join(f.binDir, "hov-router");
+		// Ends in the command name but sits outside this guide's install roots.
+		const elsewhere = join(f.home, ".local/lib/other/3.7.1/hov-router");
+		if (kind === "file") writeFileSync(collision, "keep");
+		else if (kind === "directory") {
+			mkdirSync(collision);
+			writeFileSync(join(collision, "sentinel"), "keep");
+		} else if (kind === "symlink elsewhere") symlinkSync(elsewhere, collision);
+		else symlinkSync("missing-command", collision);
+		const before = lstatSync(collision);
 		const result = f.run("router-release-upgrade");
 		expect(result.status).not.toBe(0);
-		expect(result.stderr).toContain("Refusing leftover file:");
-		expect(readFileSync(leftover, "utf8")).toBe("keep");
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.historicalBinary);
-	});
-
-	for (const name of earlierGuideAliases) {
-		it.each([
-			"file",
-			"directory",
-			"symlink elsewhere",
-			"broken symlink",
-		])(`refuses a foreign ${name} (%s) before changing any alias`, (kind) => {
-			const f = fixture();
-			f.installHistorical(
-				earlierGuideAliases.filter((alias) => alias !== name),
+		expect(result.stdout).toBe("");
+		expect(result.stderr).toContain("File exists");
+		expect(reference).toContain("stops it with `File exists`, unchanged");
+		expect(lstatSync(collision).ino).toBe(before.ino);
+		if (kind === "file") expect(readFileSync(collision, "utf8")).toBe("keep");
+		else if (kind === "directory")
+			expect(readdirSync(collision)).toEqual(["sentinel"]);
+		else
+			expect(readlinkSync(collision)).toBe(
+				kind === "symlink elsewhere" ? elsewhere : "missing-command",
 			);
-			expect(f.run("router-release-install").status).toBe(0);
-			const collision = join(f.binDir, name);
-			// Ends in the command name but sits outside this guide's install roots.
-			const elsewhere = join(f.home, ".local/lib/other/3.7.1/hov-router");
-			if (kind === "file") writeFileSync(collision, "keep");
-			else if (kind === "directory") {
-				mkdirSync(collision);
-				writeFileSync(join(collision, "sentinel"), "keep");
-			} else if (kind === "symlink elsewhere")
-				symlinkSync(elsewhere, collision);
-			else symlinkSync("missing-command", collision);
-			const before = lstatSync(collision);
-			const result = f.run("router-release-upgrade");
-			expect(result.status).not.toBe(0);
-			expect(result.stderr).toContain("Refusing ");
-			expect(lstatSync(collision).ino).toBe(before.ino);
-			if (kind === "file") expect(readFileSync(collision, "utf8")).toBe("keep");
-			else if (kind === "directory")
-				expect(readdirSync(collision)).toEqual(["sentinel"]);
-			else
-				expect(readlinkSync(collision)).toBe(
-					kind === "symlink elsewhere" ? elsewhere : "missing-command",
-				);
-			for (const other of earlierGuideAliases.filter((alias) => alias !== name))
-				expect(readlinkSync(join(f.binDir, other))).toBe(f.historicalBinary);
-			expect(
-				readdirSync(f.binDir).filter((entry) => entry.endsWith(".new")),
-			).toEqual([]);
-		});
-	}
+		expect(readdirSync(f.binDir).sort()).toEqual([
+			"better-ccflare",
+			"hov-router",
+		]);
+	});
 });
 
 describe("documented provenance from committed bundles (synthetic policy fixture, not cryptographic proof)", () => {
