@@ -2588,6 +2588,32 @@ describe("ModelRouteSessionRegistry binding restore", () => {
 		).toEqual({ kind: "route", source: "inherited", profile: alternate });
 	});
 
+	it("never rebinds a session that switched to a native route during the restore", () => {
+		const configured = profile();
+		const registry = new ModelRouteSessionRegistry([configured], {
+			now: makeClock(10_000).now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+		restore.openGate();
+		const root = {
+			callerIdentity: "caller",
+			requestModel: "claude-sonnet-4-5",
+			sessionId: "session",
+			isSubagent: false,
+		};
+		const intent = registry.beginRootIntent(root);
+		registry.commitNative(
+			root,
+			registry.resolve(root, null, { rootIntentGeneration: intent }),
+			intent,
+		);
+
+		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
+		restore.finish();
+		expect(registry.size).toBe(0);
+	});
+
 	it("keeps the newest sessions within the entry cap, in recency order", () => {
 		const configured = profile();
 		const clock = makeClock(10_000);
@@ -2598,13 +2624,14 @@ describe("ModelRouteSessionRegistry binding restore", () => {
 		const restore = registry.beginBindingRestore();
 		if (!restore) throw new Error("Expected a restore session");
 
+		// History arrives newest first, one slice at a time.
+		expect(restore.install([record("newest", configured.id, 9_300)])).toBe(1);
 		expect(
 			restore.install([
-				record("newest", configured.id, 9_300),
 				record("oldest", configured.id, 9_100),
 				record("middle", configured.id, 9_200),
 			]),
-		).toBe(2);
+		).toBe(1);
 		restore.finish();
 		expect(
 			resolveRequest(registry, child("oldest", "claude-sonnet-4-5")),

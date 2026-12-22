@@ -430,7 +430,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 	}
 
 	beginAffinityRestore(): AffinityRestoreSession | null {
-		if (this.restoreGate !== null) return null;
+		if (this.affinityRestoreHealth?.state === "pending") return null;
 		this.affinityRestoreHealth = {
 			state: this.retainsOrdinaryOwners() ? "pending" : "skipped",
 			recordsRead: 0,
@@ -439,20 +439,24 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 			abandonReason: null,
 		};
 		if (this.affinityRestoreHealth.state === "skipped") return null;
-		let openGate!: () => void;
+		let resolveGate!: () => void;
 		this.restoreGate = new Promise<void>((resolve) => {
-			openGate = resolve;
+			resolveGate = resolve;
 		});
+		const openGate = () => {
+			this.restoreGate = null;
+			resolveGate();
+		};
 		let finished = false;
 		return {
 			ttlMs: this.affinityTtlMs,
 			install: (records) =>
 				finished ? 0 : this.installAffinityRecords(records),
+			openGate,
 			finish: (outcome) => {
 				if (finished) return;
 				finished = true;
 				this.affinityRestoreHealth = { ...outcome };
-				this.restoreGate = null;
 				openGate();
 			},
 		};

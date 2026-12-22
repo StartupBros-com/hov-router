@@ -158,37 +158,34 @@ describe("proxy startup affinity restore gate", () => {
 	}
 
 	function history() {
-		return {
-			summaries: [
-				JSON.stringify({
-					version: 1,
-					processStartedAt: Date.now() - 120_000,
-					affinityLane: {
-						digest:
-							"e87f88d87a47622ec7d24f47498002e6db31dbb942652e5c320490298a3b7924",
-						observedAt: Date.now() - 60_000,
-						owner: {
-							candidateId: "account:cancel-account",
-							accountId: "cancel-account",
-							assignedAt: Date.now() - 60_000,
-							installedBelowBestConfiguredTier: false,
-						},
+		return [
+			JSON.stringify({
+				version: 1,
+				processStartedAt: Date.now() - 120_000,
+				affinityLane: {
+					digest:
+						"e87f88d87a47622ec7d24f47498002e6db31dbb942652e5c320490298a3b7924",
+					observedAt: Date.now() - 60_000,
+					owner: {
+						candidateId: "account:cancel-account",
+						accountId: "cancel-account",
+						assignedAt: Date.now() - 60_000,
+						installedBelowBestConfiguredTier: false,
 					},
-					physicalAttemptCount: 0,
-					routeCount: 0,
-					attempts: [],
-					truncated: false,
-					completeness: "complete",
-					outputOriginOrdinal: null,
-					winnerOrdinal: null,
-					nativeStatus: 200,
-					wireStatus: 200,
-					terminalCause: null,
-					cancellationOrigin: null,
-				}),
-			],
-			capReached: false,
-		};
+				},
+				physicalAttemptCount: 0,
+				routeCount: 0,
+				attempts: [],
+				truncated: false,
+				completeness: "complete",
+				outputOriginOrdinal: null,
+				winnerOrdinal: null,
+				nativeStatus: 200,
+				wireStatus: 200,
+				terminalCause: null,
+				cancellationOrigin: null,
+			}),
+		];
 	}
 
 	beforeEach(async () => {
@@ -215,9 +212,9 @@ describe("proxy startup affinity restore gate", () => {
 		const select = spyOn(strategy, "select");
 		const gate = spyOn(strategy, "affinityRestoreGate");
 		const pendingRead = deferred<ReturnType<typeof history>>();
-		const reader = spyOn(db, "listAffinityLaneSummariesSince").mockReturnValue(
-			pendingRead.promise,
-		);
+		const reader = spyOn(db, "listAffinityLaneSummaries")
+			.mockResolvedValue([])
+			.mockReturnValueOnce(pendingRead.promise);
 		restores.push(
 			() => select.mockRestore(),
 			() => gate.mockRestore(),
@@ -255,9 +252,9 @@ describe("proxy startup affinity restore gate", () => {
 		const select = spyOn(strategy, "select");
 		const gate = spyOn(strategy, "affinityRestoreGate");
 		const pendingRead = deferred<ReturnType<typeof history>>();
-		const reader = spyOn(db, "listAffinityLaneSummariesSince").mockReturnValue(
-			pendingRead.promise,
-		);
+		const reader = spyOn(db, "listAffinityLaneSummaries")
+			.mockResolvedValue([])
+			.mockReturnValueOnce(pendingRead.promise);
 		restores.push(
 			() => select.mockRestore(),
 			() => gate.mockRestore(),
@@ -309,9 +306,9 @@ describe("proxy startup affinity restore gate", () => {
 				? new LeastUsedStrategy()
 				: new SessionAffinityStrategy();
 		strategy.initialize(store);
-		const reader = spyOn(db, "listAffinityLaneSummariesSince")
-			.mockResolvedValueOnce(history())
-			.mockImplementation(() => new Promise(() => {}));
+		const reader = spyOn(db, "listAffinityLaneSummaries")
+			.mockResolvedValue([])
+			.mockResolvedValueOnce(history());
 		const select = spyOn(strategy, "select");
 		restores.push(
 			() => reader.mockRestore(),
@@ -319,6 +316,8 @@ describe("proxy startup affinity restore gate", () => {
 		);
 		if (kind === "completed")
 			await restoreAffinityPins({ strategy, reader: db });
+		reader.mockClear();
+		reader.mockImplementation(() => new Promise(() => {}));
 		const old = new SessionAffinityStrategy();
 		const oldRestore =
 			kind === "hot-reload" ? old.beginAffinityRestore() : null;
@@ -352,7 +351,7 @@ describe("proxy startup affinity restore gate", () => {
 			}
 			expect((await response).status).toBe(200);
 			expect(select).toHaveBeenCalledTimes(1);
-			expect(reader).toHaveBeenCalledTimes(kind === "completed" ? 1 : 0);
+			expect(reader).not.toHaveBeenCalled();
 			expect((await db.getRecentRequests())[0].account_used).toBe(
 				kind === "completed" ? "cancel-account" : "fresh-account",
 			);
@@ -362,7 +361,7 @@ describe("proxy startup affinity restore gate", () => {
 				recordsRead: 0,
 				pinsRestored: 0,
 				durationMs: 0,
-				abandonReason: "budget",
+				abandonReason: "read_failed",
 			});
 		}
 	});

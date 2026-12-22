@@ -238,8 +238,11 @@ export interface APIContext {
 /** A restore belongs to the strategy instance that began it. */
 export interface AffinityRestoreSession {
 	readonly ttlMs: number;
+	/** Pins each lane that has none yet; returns how many it pinned. */
 	install(records: RoutingAffinityLaneRecord[]): number;
-	/** First call wins; installations after finish are ignored. */
+	/** Let routing go on while the restore keeps reading. */
+	openGate(): void;
+	/** Opens the gate too. First call wins; later installations are ignored. */
 	finish(
 		outcome: AffinityRestoreHealth & { state: "restored" | "abandoned" },
 	): void;

@@ -106,9 +106,24 @@ function text(
 	return JSON.stringify(summary);
 }
 
-const reader = (summaries: string[], capReached = false) => ({
-	async listAffinityLaneSummariesSince() {
-		return { summaries, capReached };
+/** History whose requests were all saved in the newest slice read. */
+const reader = (summaries: string[]) => {
+	let unread = summaries;
+	return {
+		async listAffinityLaneSummaries() {
+			const slice = unread;
+			unread = [];
+			return slice;
+		},
+	};
+};
+
+/** History whose requests were saved at the given times. */
+const savedAt = (rows: Array<[savedAt: number, summary: string]>) => ({
+	async listAffinityLaneSummaries(fromMs: number, untilMs: number) {
+		return rows
+			.filter(([at]) => at >= fromMs && at < untilMs)
+			.map(([, summary]) => summary);
 	},
 });
 
@@ -298,7 +313,7 @@ describe("affinity restore", () => {
 			strategy: instance,
 			now: () => now,
 			reader: {
-				async listAffinityLaneSummariesSince() {
+				async listAffinityLaneSummaries() {
 					throw new Error("test read failed");
 				},
 			},
@@ -316,7 +331,7 @@ describe("affinity restore", () => {
 			state: "abandoned",
 			recordsRead: 0,
 			pinsRestored: 0,
-			durationMs: 0,
+			durationMs: expect.any(Number),
 			abandonReason: "read_failed",
 		});
 		await gate;
@@ -561,151 +576,174 @@ describe("affinity restore", () => {
 		await sameTurn(live, restored, accounts, ["urgent", "owner"], pressureMeta);
 	});
 
-	it("late reader records are discarded after the real budget opens the gate", async () => {
+	it("opens the gate at the budget with the newest pins in, then adds older ones behind live traffic", async () => {
 		const instance = strategy().instance;
-		let resolveRead!: (result: {
-			summaries: string[];
-			capReached: boolean;
-		}) => void;
-		const read = new Promise<{ summaries: string[]; capReached: boolean }>(
-			(resolve) => {
-				resolveRead = resolve;
+		const recent = text(record("recent", {}, START - MINUTE));
+		const older = [
+			text(record("older", {}, START - 8 * MINUTE)),
+			text(record("moved", {}, START - 8 * MINUTE)),
+		];
+		let resolveOlder!: (summaries: string[]) => void;
+		const reads: Array<string[] | Promise<string[]>> = [
+			[recent],
+			new Promise<string[]>((resolve) => {
+				resolveOlder = resolve;
+			}),
+		];
+		const result = loadBalancer.restoreAffinityPins({
+			strategy: instance,
+			budgetMs: 25,
+			now: () => now,
+			reader: {
+				async listAffinityLaneSummaries() {
+					return (await reads.shift()) ?? [];
+				},
 			},
-		);
-		const result = loadBalancer.restoreAffinityPins({
-			strategy: instance,
-			budgetMs: 25,
-			reader: { listAffinityLaneSummariesSince: () => read },
 		});
-		const gate = instance.affinityRestoreGate();
-		expect(gate).toBeInstanceOf(Promise);
-		try {
-			const health = await result;
-			await gate;
-			expect(health).toMatchObject({
-				state: "abandoned",
-				abandonReason: "budget",
-				recordsRead: 0,
-				pinsRestored: 0,
-			});
-			expect(instance.affinityRestoreGate()).toBeNull();
-		} finally {
-			resolveRead({ summaries: [text(record())], capReached: false });
-			await read;
-			await new Promise((resolve) => setTimeout(resolve, 0));
-		}
-		expect(instance.affinityEntries).toBe(0);
-		expect(instance.getRoutingHealth().affinityRestore?.state).toBe(
-			"abandoned",
-		);
+		await instance.affinityRestoreGate();
+		expect(instance.affinityRestoreGate()).toBeNull();
+		expect(instance.getRoutingHealth().affinityRestore?.state).toBe("pending");
+		expect(instance.beginAffinityRestore()).toBeNull();
+		expect(
+			instance.exportAffinityLaneRecord(meta("recent"))?.owner?.accountId,
+		).toBe("owner");
+		expect(instance.exportAffinityLaneRecord(meta("older"))?.owner).toBeNull();
+
+		// A session that comes back before its own history is read keeps the
+		// account it was just given.
+		await instance.select([account("live")], meta("moved"));
+		resolveOlder(older);
+		expect(await result).toMatchObject({
+			state: "restored",
+			recordsRead: 3,
+			pinsRestored: 2,
+			abandonReason: null,
+		});
+		expect(
+			instance.exportAffinityLaneRecord(meta("older"))?.owner?.accountId,
+		).toBe("owner");
+		expect(
+			instance.exportAffinityLaneRecord(meta("moved"))?.owner?.accountId,
+		).toBe("live");
 	});
 
-	it("a reader that never settles during restore cannot hold the gate past the budget", async () => {
+	it("keeps the pins already restored when an older slice cannot be read", async () => {
 		const instance = strategy().instance;
-		let rejectRead!: (error: Error) => void;
-		const read = new Promise<never>((_resolve, reject) => {
-			rejectRead = reject;
-		});
-		const result = loadBalancer.restoreAffinityPins({
+		let reads = 0;
+		const health = await loadBalancer.restoreAffinityPins({
 			strategy: instance,
-			budgetMs: 25,
-			reader: { listAffinityLaneSummariesSince: () => read },
+			now: () => now,
+			reader: {
+				async listAffinityLaneSummaries() {
+					if (reads++ > 0) throw new Error("test read failed");
+					return [text(record())];
+				},
+			},
 		});
-		const gate = instance.affinityRestoreGate();
-		try {
-			await gate;
-			expect(instance.affinityRestoreGate()).toBeNull();
-			expect(await result).toMatchObject({
-				state: "abandoned",
-				abandonReason: "budget",
-				pinsRestored: 0,
-			});
-			expect(instance.affinityEntries).toBe(0);
-		} finally {
-			// Settle the otherwise hung dependency only for cleanup; its late rejection is consumed.
-			rejectRead(new Error("test cleanup after budget"));
-			await read.catch(() => {});
-		}
+		expect(health).toMatchObject({
+			state: "abandoned",
+			abandonReason: "read_failed",
+			pinsRestored: 1,
+		});
+		expect(instance.exportAffinityLaneRecord(meta())?.owner?.accountId).toBe(
+			"owner",
+		);
 	});
 
-	it("a mid-parse budget discards staged records and yields between chunks", async () => {
-		const instance = strategy().instance;
-		let yielded = false;
-		let calls = 0;
-		const turn = setTimeout(() => {
-			yielded = true;
-		}, 0);
-		try {
-			const health = await loadBalancer.restoreAffinityPins({
-				strategy: instance,
-				reader: reader([
-					text(record("first")),
-					text(record("second")),
-					text(record("third")),
-				]),
-				budgetMs: 50,
-				chunkSize: 1,
-				now: () => START + (calls++ >= 4 ? 51 : 0),
-			});
-			expect(health).toMatchObject({
-				state: "abandoned",
-				abandonReason: "budget",
-				recordsRead: 3,
-				pinsRestored: 0,
-			});
-			expect(yielded).toBe(true);
-			expect(instance.affinityEntries).toBe(0);
-			expect(instance.affinityRestoreGate()).toBeNull();
-		} finally {
-			clearTimeout(turn);
-		}
+	it("a drained process's late record waits for the process that took over", async () => {
+		const tookOver = START - 20 * MINUTE;
+		const { instance, health } = await (async () => {
+			const instance = strategy().instance;
+			return {
+				instance,
+				health: await loadBalancer.restoreAffinityPins({
+					strategy: instance,
+					now: () => now,
+					reader: savedAt([
+						// The old process finished a long request long after the handoff.
+						[
+							START - MINUTE,
+							text(
+								record(
+									"restart-session",
+									{ candidateId: "account:old-process" },
+									START - MINUTE,
+								),
+								START - TTL,
+							),
+						],
+						[
+							START - 2 * MINUTE,
+							text(record("other", {}, START - 2 * MINUTE), tookOver),
+						],
+						[
+							START - 12 * MINUTE,
+							text(
+								record(
+									"restart-session",
+									{ candidateId: "account:new-process" },
+									START - 12 * MINUTE,
+								),
+								tookOver,
+							),
+						],
+					]),
+				}),
+			};
+		})();
+		expect(health?.pinsRestored).toBe(2);
+		expect(instance.exportAffinityLaneRecord(meta())?.owner?.candidateId).toBe(
+			"account:new-process",
+		);
 	});
 
-	it("a reached row cap abandons the entire read without installing", async () => {
+	it("a deletion in a newer slice stops an older slice from restoring the owner", async () => {
 		const instance = strategy().instance;
 		const health = await loadBalancer.restoreAffinityPins({
 			strategy: instance,
-			reader: reader([text(record())], true),
 			now: () => now,
+			reader: savedAt([
+				[
+					START - MINUTE,
+					text({
+						...record("deleted", {}, START - MINUTE),
+						owner: null,
+					}),
+				],
+				[START - 30 * MINUTE, text(record("deleted", {}, START - 30 * MINUTE))],
+			]),
 		});
-		expect(health).toEqual({
-			state: "abandoned",
-			abandonReason: "row_cap",
-			recordsRead: 1,
-			pinsRestored: 0,
-			durationMs: 0,
-		});
-		expect(instance.affinityEntries).toBe(0);
-		expect(instance.affinityRestoreGate()).toBeNull();
+		expect(health).toMatchObject({ recordsRead: 2, pinsRestored: 0 });
+		expect(
+			instance.exportAffinityLaneRecord(meta("deleted"))?.owner,
+		).toBeNull();
 	});
 
-	it("uses the strategy TTL for the read window and the configured/default row caps", async () => {
-		for (const rowCap of [undefined, 7]) {
-			const instance = strategy(undefined, 12 * MINUTE).instance;
-			const calls: number[][] = [];
-			const health = await loadBalancer.restoreAffinityPins({
-				strategy: instance,
-				rowCap,
-				now: () => now,
-				reader: {
-					async listAffinityLaneSummariesSince(since, limit) {
-						calls.push([since, limit]);
-						return {
-							summaries: ["malformed JSON", "{}", text(record())],
-							capReached: false,
-						};
-					},
+	it("reads the strategy's TTL window once, newest slice first, skipping malformed rows", async () => {
+		const calls: number[][] = [];
+		const health = await loadBalancer.restoreAffinityPins({
+			strategy: strategy(undefined, 12 * MINUTE).instance,
+			now: () => now,
+			reader: {
+				async listAffinityLaneSummaries(fromMs, untilMs) {
+					calls.push([fromMs, untilMs]);
+					return calls.length === 1
+						? ["malformed JSON", "{}", text(record())]
+						: [];
 				},
-			});
-			expect(calls).toEqual([[START - 12 * MINUTE, rowCap ?? 20_000]]);
-			expect(health).toMatchObject({
-				state: "restored",
-				recordsRead: 3,
-				pinsRestored: 1,
-			});
-		}
+			},
+		});
+		expect(calls).toEqual([
+			[START - 5 * MINUTE, Number.MAX_SAFE_INTEGER],
+			[START - 10 * MINUTE, START - 5 * MINUTE],
+			[START - 12 * MINUTE, START - 10 * MINUTE],
+		]);
+		expect(health).toMatchObject({
+			state: "restored",
+			recordsRead: 3,
+			pinsRestored: 1,
+		});
 		expect(loadBalancer.AFFINITY_RESTORE_BUDGET_MS).toBe(3000);
-		expect(loadBalancer.AFFINITY_RESTORE_ROW_CAP).toBe(20_000);
 	});
 
 	it("strict mode reads nothing, keeps its gate open and reports skipped", async () => {
@@ -718,9 +756,9 @@ describe("affinity restore", () => {
 			await loadBalancer.restoreAffinityPins({
 				strategy: strict,
 				reader: {
-					async listAffinityLaneSummariesSince() {
+					async listAffinityLaneSummaries() {
 						reads++;
-						return { summaries: [text(record())], capReached: false };
+						return [text(record())];
 					},
 				},
 			}),
@@ -746,9 +784,9 @@ describe("affinity restore", () => {
 				await loadBalancer.restoreAffinityPins({
 					strategy: instance,
 					reader: {
-						async listAffinityLaneSummariesSince() {
+						async listAffinityLaneSummaries() {
 							reads++;
-							return { summaries: [], capReached: false };
+							return [];
 						},
 					},
 				}),

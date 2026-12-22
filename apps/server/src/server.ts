@@ -2350,10 +2350,10 @@ export default async function startServer(options?: {
 
 	await initProxy(() => config.getStorePayloads());
 	// Picker sessions bound by the replaced process keep their route: requests
-	// wait on the registry's restore gate (bounded by its budget) until this
-	// settles. Boot only; the registry is never rebuilt on config change.
-	// Started after the affinity restore so its read queues behind that one on
-	// the serial bulk reader and never spends the affinity restore's budget.
+	// wait on the registry's restore gate, bounded by its budget. Boot only; the
+	// registry is never rebuilt on config change. Both restores read the same
+	// slices of history and take turns on the serial bulk reader, so this one
+	// finds the pages the affinity restore has just read.
 	void restoreModelRouteBindings({
 		registry: modelRouteSessionRegistry,
 		reader: dbOps,

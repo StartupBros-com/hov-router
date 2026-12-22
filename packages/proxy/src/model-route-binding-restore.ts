@@ -1,3 +1,4 @@
+import { restoreFromHistory } from "@hov-router/core/history-restore";
 import { Logger } from "@hov-router/logger";
 import {
 	apiKeyRouteCallerIdentity,
@@ -7,35 +8,34 @@ import {
 
 export const ROUTE_BINDING_RESTORE_BUDGET_MS = 3000;
 
+interface RouteBindingHistoryRow {
+	apiKeyId: string;
+	sessionId: string;
+	/** Null when that request was native, which leaves the session unbound. */
+	routeProfileId: string | null;
+	lastStartedAt: number;
+}
+
 export interface RouteBindingHistoryReader {
-	listRouteBindingSessionsSince(
-		sinceMs: number,
-		limit: number,
-	): Promise<{
-		sessions: ReadonlyArray<{
-			apiKeyId: string;
-			sessionId: string;
-			routeProfileId: string;
-			lastStartedAt: number;
-		}>;
-		capReached: boolean;
-	}>;
+	listRouteBindingSessions(
+		fromMs: number,
+		untilMs: number,
+	): Promise<readonly RouteBindingHistoryRow[]>;
 }
 
 export interface RouteBindingRestoreOutcome {
 	state: "restored" | "abandoned";
 	sessionsRead: number;
 	bindingsRestored: number;
-	capReached: boolean;
 	durationMs: number;
-	abandonReason: "read_failed" | "budget" | null;
+	abandonReason: "read_failed" | null;
 }
 
 /**
  * Best-effort startup restore of route-profile session bindings, so a picker
  * session's subagents keep routing after the process is replaced. Requests
- * wait on the registry's gate until this settles; a failed or slow read
- * installs nothing and leaves the registry as empty as it was at boot.
+ * wait on the registry's gate no longer than the budget; a binding that
+ * arrives later never replaces one that live traffic made or cleared.
  */
 export async function restoreModelRouteBindings(options: {
 	registry: ModelRouteSessionRegistry | undefined;
@@ -51,68 +51,35 @@ export async function restoreModelRouteBindings(options: {
 	}
 	if (!session) return null;
 	const restoreSession = session;
-	const now = options.now ?? Date.now;
-	const budgetMs = options.budgetMs ?? ROUTE_BINDING_RESTORE_BUDGET_MS;
-	const log = new Logger("RouteBindingRestore");
+	const sessionsRead = new Set<string>();
+	const keyOf = (row: RouteBindingHistoryRow) =>
+		JSON.stringify([row.apiKeyId, row.sessionId]);
+	let bindingsRestored = 0;
+	let bindingsBeforeRouting: number | null = null;
 
-	return new Promise((resolve) => {
-		let finished = false;
-		let sessionsRead = 0;
-		let capReached = false;
-		let startedAt = 0;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const finish = (
-			state: RouteBindingRestoreOutcome["state"],
-			abandonReason: RouteBindingRestoreOutcome["abandonReason"],
-			bindingsRestored = 0,
-		) => {
-			if (finished) return;
-			finished = true;
-			clearTimeout(timer);
-			let durationMs = 0;
-			try {
-				durationMs = Math.max(0, now() - startedAt);
-			} catch {
-				/* A broken clock cannot leave routing gated. */
-			}
-			const outcome: RouteBindingRestoreOutcome = {
-				state,
-				sessionsRead,
-				bindingsRestored,
-				capReached,
-				durationMs,
-				abandonReason,
-			};
-			try {
-				restoreSession.finish();
-				if (state === "abandoned")
-					log.warn("Route binding restore abandoned", outcome);
-				else log.info("Route binding restore completed", outcome);
-			} catch {
-				// Logging must not reject the startup task.
-			}
-			resolve(outcome);
-		};
-		const run = async () => {
-			try {
-				startedAt = now();
-				// The timer also settles the returned promise while the read is hung.
-				timer = setTimeout(() => finish("abandoned", "budget"), budgetMs);
-				const history = await options.reader.listRouteBindingSessionsSince(
-					now() - restoreSession.ttlMs,
-					restoreSession.maxEntries,
+	const { durationMs, error } =
+		await restoreFromHistory<RouteBindingHistoryRow>({
+			ttlMs: restoreSession.ttlMs,
+			budgetMs: options.budgetMs ?? ROUTE_BINDING_RESTORE_BUDGET_MS,
+			now: options.now,
+			read: async (fromMs, untilMs) => {
+				const rows = await options.reader.listRouteBindingSessions(
+					fromMs,
+					untilMs,
 				);
-				if (finished) return;
-				sessionsRead = history.sessions.length;
-				capReached = history.capReached;
-				if (now() - startedAt >= budgetMs) {
-					finish("abandoned", "budget");
-					return;
-				}
+				for (const row of rows) sessionsRead.add(keyOf(row));
+				return rows;
+			},
+			keyOf,
+			outranks: (candidate, current) =>
+				candidate.lastStartedAt > current.lastStartedAt,
+			// A request is saved after it starts.
+			settledSince: (row) => row.lastStartedAt,
+			install: (rows) => {
 				const records: ModelRouteBindingRecord[] = [];
-				for (const row of history.sessions) {
+				for (const row of rows) {
 					const callerIdentity = apiKeyRouteCallerIdentity(row.apiKeyId);
-					if (!callerIdentity) continue;
+					if (!callerIdentity || !row.routeProfileId) continue;
 					records.push({
 						callerIdentity,
 						sessionId: row.sessionId,
@@ -120,11 +87,33 @@ export async function restoreModelRouteBindings(options: {
 						lastStartedAt: row.lastStartedAt,
 					});
 				}
-				finish("restored", null, restoreSession.install(records));
-			} catch {
-				finish("abandoned", "read_failed");
-			}
-		};
-		void run();
-	});
+				bindingsRestored += restoreSession.install(records);
+			},
+			openGate: () => {
+				bindingsBeforeRouting ??= bindingsRestored;
+				restoreSession.openGate();
+			},
+		});
+
+	const outcome: RouteBindingRestoreOutcome = {
+		state: error === null ? "restored" : "abandoned",
+		sessionsRead: sessionsRead.size,
+		bindingsRestored,
+		durationMs,
+		abandonReason: error === null ? null : "read_failed",
+	};
+	try {
+		restoreSession.finish();
+		const log = new Logger("RouteBindingRestore");
+		const details = { ...outcome, bindingsBeforeRouting };
+		if (error === null) log.info("Route binding restore completed", details);
+		else
+			log.warn("Route binding restore abandoned", {
+				...details,
+				error: String(error),
+			});
+	} catch {
+		// Logging must not reject the startup task.
+	}
+	return outcome;
 }

@@ -165,10 +165,10 @@ because the denominator grows faster. The post-#510 comparison under both readin
      rebuilds the map from the `affinityLane` block that each request writes into
      `routing_attempt_summary` (`restoreAffinityPins`,
      `packages/load-balancer/src/strategies/affinity-restore.ts`). Lanes still start fresh
-     after a restore abandoned at its 3-second budget or 20,000-record cap (`/health`
-     reports it under `routing.affinityRestore`), in strict drain-soonest mode, for
-     child-home and web-search helper lanes, and for lanes idle past the affinity
-     TTL.
+     when they return before the restore has read back to them, after a failed read
+     (`/health` reports it under `routing.affinityRestore`), in strict drain-soonest
+     mode, for child-home and web-search helper lanes, and for lanes idle past the
+     affinity TTL.
    - **The size of the effect.** In the baseline window, same-partition pairs that spanned
      an upstream start switched accounts 52% of the time (74 of 142), against about 3%
      otherwise. Remaps that followed a restart carried 12.15M of the 47.37M same-or-lower-band

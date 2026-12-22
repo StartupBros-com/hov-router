@@ -275,14 +275,12 @@ describe("health runtime payload", () => {
 		} as unknown as import("@hov-router/config").Config;
 		const strategy = new SessionAffinityStrategy();
 		let finishRead!: () => void;
-		const pending = new Promise<{ summaries: string[]; capReached: boolean }>(
-			(resolve) => {
-				finishRead = () => resolve({ summaries: [], capReached: false });
-			},
-		);
+		const pending = new Promise<string[]>((resolve) => {
+			finishRead = () => resolve([]);
+		});
 		const restoring = restoreAffinityPins({
 			strategy,
-			reader: { listAffinityLaneSummariesSince: () => pending },
+			reader: { listAffinityLaneSummaries: () => pending },
 		});
 		const providers = { getRoutingHealth: () => strategy.getRoutingHealth() };
 		const url = new URL("http://localhost/health");

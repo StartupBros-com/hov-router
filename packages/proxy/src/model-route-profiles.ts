@@ -969,13 +969,13 @@ export interface ModelRouteBindingRecord {
 
 /**
  * A boot-time restore of session bindings. Requests wait on
- * `bindingRestoreGate()` until `finish()`, and `install()` is a no-op once
- * finished, so an abandoned slow read can never install stale bindings late.
+ * `bindingRestoreGate()` until `openGate()` or `finish()`. `install()` skips a
+ * session that live traffic has bound or cleared, and does nothing once finished.
  */
 export interface ModelRouteBindingRestoreSession {
 	readonly ttlMs: number;
-	readonly maxEntries: number;
 	install(records: readonly ModelRouteBindingRecord[]): number;
+	openGate(): void;
 	finish(): void;
 }
 
@@ -1015,6 +1015,8 @@ export class ModelRouteSessionRegistry {
 	private readonly now: () => number;
 	private lastGeneration = 0;
 	private restoreGate: Promise<void> | null = null;
+	/** Sessions that chose a native route while a restore runs; null otherwise. */
+	private nativeDuringRestore: Set<string> | null = null;
 
 	constructor(
 		profiles: readonly ModelRouteProfile[],
@@ -1136,7 +1138,7 @@ export class ModelRouteSessionRegistry {
 		}));
 	}
 
-	/** Pending while a boot-time binding restore runs; null otherwise. */
+	/** Pending until a boot-time binding restore lets routing go on; null otherwise. */
 	bindingRestoreGate(): Promise<void> | null {
 		return this.restoreGate;
 	}
@@ -1146,22 +1148,27 @@ export class ModelRouteSessionRegistry {
 	 * no profiles are configured or a restore is already pending.
 	 */
 	beginBindingRestore(): ModelRouteBindingRestoreSession | null {
-		if (!this.hasProfiles || this.restoreGate !== null) return null;
-		let open: () => void = () => {};
+		if (!this.hasProfiles || this.nativeDuringRestore !== null) return null;
+		let resolveGate: () => void = () => {};
 		let finished = false;
+		this.nativeDuringRestore = new Set();
 		this.restoreGate = new Promise<void>((resolve) => {
-			open = resolve;
+			resolveGate = resolve;
 		});
+		const openGate = () => {
+			this.restoreGate = null;
+			resolveGate();
+		};
 		return {
 			ttlMs: this.ttlMs,
-			maxEntries: this.maxEntries,
 			install: (records) =>
 				finished ? 0 : this.installRestoredBindings(records),
+			openGate,
 			finish: () => {
 				if (finished) return;
 				finished = true;
-				this.restoreGate = null;
-				open();
+				this.nativeDuringRestore = null;
+				openGate();
 			},
 		};
 	}
@@ -1178,6 +1185,9 @@ export class ModelRouteSessionRegistry {
 			const profile = this.currentProfile(record.routeProfileId);
 			const key = this.bindingKey(record.callerIdentity, record.sessionId);
 			if (!profile || !key || !Number.isFinite(record.lastStartedAt)) continue;
+			// Live traffic decided after this process started; never overwrite it.
+			if (this.sessions.has(key) || this.nativeDuringRestore?.has(key))
+				continue;
 			const touchedAt = Math.min(record.lastStartedAt, now);
 			if (now - touchedAt >= this.ttlMs) continue;
 			const current = newest.get(key);
@@ -1185,20 +1195,19 @@ export class ModelRouteSessionRegistry {
 				newest.set(key, { profile, touchedAt });
 			}
 		}
-		// Oldest first, so Map insertion order matches recency and later live
-		// commits evict the least recently active restored session first.
-		const ordered = Array.from(newest)
-			.sort(([, a], [, b]) => a.touchedAt - b.touchedAt)
-			.slice(-this.maxEntries);
-		let installed = 0;
-		for (const [key, state] of ordered) {
-			// Live traffic decided after this process started; never overwrite it.
-			if (this.sessions.has(key)) continue;
-			this.evictOldestIfFull(this.sessions);
-			this.setSessionState(key, state);
-			installed += 1;
-		}
-		return installed;
+		// Map insertion order is the recency that eviction follows. History arrives
+		// newest first, so what comes now goes ahead of everything already here,
+		// oldest first, and only as far as there is room.
+		const older = Array.from(newest)
+			.sort(([, a], [, b]) => b.touchedAt - a.touchedAt)
+			.slice(0, Math.max(0, this.maxEntries - this.sessions.size))
+			.reverse();
+		if (older.length === 0) return 0;
+		const present = Array.from(this.sessions);
+		this.sessions.clear();
+		for (const [key, state] of [...older, ...present])
+			this.sessions.set(key, state);
+		return older.length;
 	}
 
 	/**
@@ -1353,6 +1362,7 @@ export class ModelRouteSessionRegistry {
 		if (!bindingKey) return;
 		if (!this.isCurrentRootIntent(bindingKey, generation, this.now())) return;
 		this.sessions.delete(bindingKey);
+		this.nativeDuringRestore?.add(bindingKey);
 		// A successful choice makes all earlier pending roots stale. This prevents
 		// an older explicit root from restoring a route after a native switch.
 		this.rootIntents.delete(bindingKey);

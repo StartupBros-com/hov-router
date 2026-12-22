@@ -1858,18 +1858,18 @@ OAuth tokens will need to be re-authenticated.
 
 	// Request operations delegated to repository
 
-	listAffinityLaneSummariesSince(
-		sinceMs: number,
-		limit: number,
-	): Promise<{ summaries: string[]; capReached: boolean }> {
-		return this.requests.listAffinityLaneSummariesSince(sinceMs, limit);
+	listAffinityLaneSummaries(
+		fromMs: number,
+		untilMs: number,
+	): Promise<string[]> {
+		return this.requests.listAffinityLaneSummaries(fromMs, untilMs);
 	}
 
-	listRouteBindingSessionsSince(
-		sinceMs: number,
-		limit: number,
-	): ReturnType<RequestRepository["listRouteBindingSessionsSince"]> {
-		return this.requests.listRouteBindingSessionsSince(sinceMs, limit);
+	listRouteBindingSessions(
+		fromMs: number,
+		untilMs: number,
+	): ReturnType<RequestRepository["listRouteBindingSessions"]> {
+		return this.requests.listRouteBindingSessions(fromMs, untilMs);
 	}
 
 	async saveRequest(
