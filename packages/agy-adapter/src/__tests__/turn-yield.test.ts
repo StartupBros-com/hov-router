@@ -7,6 +7,7 @@ import { claudeProjectSlug } from "../workspace";
 import {
 	API_KEY,
 	adapterLog,
+	addTranscript,
 	assistant,
 	type Env,
 	fakeLog,
@@ -507,7 +508,7 @@ describe("a turn whose Router stopped", () => {
 	const events = (env: Env, name: string) =>
 		adapterLog(env).filter((e) => e.ev === name);
 	const parked = (env: Env) =>
-		waitFor(() => events(env, "router-lost").length === 1, 2000);
+		waitFor(() => events(env, "router-lost").length === 1, 5000);
 	const cancelled = (env: Env) =>
 		waitFor(() => events(env, "cancel").length === 1, 3000);
 
@@ -578,35 +579,61 @@ describe("a turn whose Router stopped", () => {
 		await drain;
 	});
 
-	test("a continue that Claude Code merged into the prompt picks it up too", async () => {
+	test.each([
+		["continue"],
+		["continue", "continue"],
+	])("a continue that Claude Code merged into the prompt picks it up too (%s %s)", async (...typed) => {
 		const router = listen();
 		const env = mk({ routerPort: router.port });
 		const sid = SID("merged");
 		const ws = makeProject(env, "merged", sid);
 		const before = await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
 		expect(await parked(env)).toBe(true);
-		const r = await post(env, sid, mainBody(ws, [user("DRIP30", "continue")]));
+		const r = await post(env, sid, mainBody(ws, [user("DRIP30", ...typed)]));
 		expectRest(env, r.text, before, 30);
 	});
 
-	test("a max_tokens stop meanwhile waits as long as a dropped one", async () => {
-		const router = listen();
+	test.each([
+		["before", 300_000],
+		["just after", 1000],
+	])("a max_tokens stop %s which it stopped waits as long as a dropped one", async (when, yieldGraceMs) => {
+		// the adapter's own look at the port, when it accepts the request, is the first connection
+		const router = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data() {},
+				open() {
+					if (when === "before") router.stop();
+				},
+			},
+		});
 		const env = mk({
 			routerPort: router.port,
 			yieldAfterMs: 400,
-			yieldGraceMs: 300,
+			yieldGraceMs,
 		});
 		const sid = SID("max");
 		const ws = makeProject(env, "max", sid);
-		const first = post(env, sid, mainBody(ws, [user("DRIP60")]));
-		await waitFor(() => fakeLog(env).some((e) => e.ev === "prompt"));
-		router.stop(true);
-		const r = await first;
+		const r = await post(env, sid, mainBody(ws, [user("DRIP60")]));
 		expect(r.stop).toBe("max_tokens");
+		router.stop(true);
 		expect(await parked(env)).toBe(true);
-		await sleep(600);
 		expect(events(env, "cancel")).toHaveLength(0);
 		expect(await activeTurns(env)).toBe(1);
+	});
+
+	test("while the request still waited to start keeps running too", async () => {
+		const router = listen();
+		const env = mk({ routerPort: router.port, transcriptWaitMs: 10_000 });
+		const sid = SID("early");
+		const ws = makeProject(env, "early");
+		const dropped = drop(env, sid, mainBody(ws, [user("DRIP30")]));
+		await sleep(300);
+		router.stop(true);
+		addTranscript(env, ws, sid);
+		await dropped;
+		expect(await parked(env)).toBe(true);
 	});
 
 	test("a client that retries the same request gets the whole response, and the wait no longer stops the turn", async () => {
@@ -621,6 +648,20 @@ describe("a turn whose Router stopped", () => {
 		expect(r.stop).toBe("end_turn");
 		expectEachOnce(r.text, 40);
 		expect(events(env, "cancel")).toHaveLength(0);
+	});
+
+	test("an answer a retry has collected no longer holds up a stop", async () => {
+		const router = listen();
+		const env = mk({ routerPort: router.port });
+		const sid = SID("collected");
+		const ws = makeProject(env, "collected", sid);
+		const body = mainBody(ws, [user("DRIP12")]);
+		await drop(env, sid, body, router);
+		expect(await parked(env)).toBe(true);
+		expectEachOnce((await post(env, sid, body, { retry: "1" })).text, 12);
+		const t0 = Date.now();
+		await env.adapter?.drain(8000);
+		expect(Date.now() - t0).toBeLessThan(4000);
 	});
 
 	test("is stopped when nobody comes back", async () => {

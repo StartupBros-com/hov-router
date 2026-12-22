@@ -39,7 +39,7 @@ export const yieldStoppedLine = (waitMs: number) =>
 export const RESUMED_LINE = "› Antigravity is still working\n";
 
 /** Whether nothing listens on this port. A slow accept counts as listening, so a busy Router is never taken for a stopped one. */
-const refusesConnections = (port: number) =>
+export const refusesConnections = (port: number) =>
 	new Promise<boolean>((resolve) => {
 		const socket = connect({ host: "127.0.0.1", port });
 		const settle = (refused: boolean) => {
@@ -84,12 +84,6 @@ export function streamSegment(
 	if (task.yielded?.grace) clearTimeout(task.yielded.grace);
 	task.yielded = null;
 	const graceMs = deps.cfg.retryGraceMs;
-	const { routerPort } = deps.cfg;
-	// A port that never answered says nothing: there is no Router behind it.
-	const routerWasUp =
-		routerPort > 0
-			? refusesConnections(routerPort).then((refused) => !refused)
-			: Promise.resolve(false);
 	/** Index of the next event this response writes. */
 	let i = seg.start;
 	/** Leave the turn running with no response attached, and stop it when nothing picks it up within waitMs. */
@@ -106,8 +100,10 @@ export function streamSegment(
 		// Claude Code continues a max_tokens stop within seconds, or after a compaction it runs first; the others wait
 		// much longer, for a typed continue. Either way a client that never comes back (Esc between the responses, a
 		// closed terminal) must not leave agy working unwatched for good.
-		y.grace = setTimeout(() => {
+		y.grace = setTimeout(async () => {
 			y.grace = null;
+			// The Router can also have stopped since: its client is still trying to continue.
+			if (stop === "max_tokens") await waitForRouter(y);
 			if (task.yielded !== y || terminal(task)) return;
 			push(task, { k: "progress", text: yieldStoppedLine(waitMs) });
 			void deps.cancelTask(
@@ -120,7 +116,11 @@ export function streamSegment(
 	};
 	/** Give the turn the long wait when its response ended because, or while, the Router is down. */
 	const waitForRouter = async (ended: Yield | Segment["graceTimer"]) => {
-		if (!(await routerWasUp) || !(await refusesConnections(routerPort))) return;
+		if (
+			!(await ctx.routerWasUp) ||
+			!(await refusesConnections(deps.cfg.routerPort))
+		)
+			return;
 		// Replaced or gone: a request attached meanwhile, or the wait ran out.
 		if (
 			!ended ||

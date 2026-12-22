@@ -41,6 +41,7 @@ import {
 	titleFromRequest,
 } from "./request";
 import { localTextResponse } from "./sse";
+import { refusesConnections } from "./sse-streamer";
 import { AdapterState, keyHash, sha } from "./state";
 import {
 	findTranscript,
@@ -179,6 +180,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		body: Body,
 		acceptedAt: number,
 	): Promise<Response> {
+		// Asked before anything waits (a transcript, a free process): the Router can stop meanwhile.
+		const routerWasUp =
+			cfg.routerPort > 0
+				? refusesConnections(cfg.routerPort).then((refused) => !refused)
+				: Promise.resolve(false);
 		const model = String(body.model ?? "");
 		const stream = body.stream === true;
 		const key = req.headers.get("x-claude-code-session-id") ?? "";
@@ -415,7 +421,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			);
 		}
 
-		const ctx = { acceptedAt, requestTokens: estimateRequestTokens(body) };
+		const ctx = {
+			acceptedAt,
+			requestTokens: estimateRequestTokens(body),
+			routerWasUp,
+		};
 		return withAdmission(key, async () => {
 			const live = pool.peek(workspace);
 			const known = live?.segment(key, fp);
@@ -597,15 +607,14 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			const turns = () => pool.statusSnapshot().activeTurns;
 			state.log("drain-start", { activeTurns: turns(), drainMs: ms });
 			// A deploy restarts the adapter seconds after the Router, before the clients the Router dropped are back for
-			// what finished meanwhile.
-			const answersUntil = started + cfg.drainAnswerMs;
-			while (
-				Date.now() < drainUntil &&
-				(turns() > 0 ||
-					server.pendingRequests > 0 ||
-					(pool.holdsAnswer && Date.now() < answersUntil))
-			)
+			// what finished meanwhile or finishes during the drain.
+			let busyAt = started;
+			while (Date.now() < drainUntil) {
+				if (turns() > 0 || server.pendingRequests > 0) busyAt = Date.now();
+				else if (!pool.holdsAnswer || Date.now() >= busyAt + cfg.drainAnswerMs)
+					break;
 				await new Promise((r) => setTimeout(r, 250));
+			}
 			const left = turns();
 			state.log("drain-end", {
 				waitedMs: Date.now() - started,

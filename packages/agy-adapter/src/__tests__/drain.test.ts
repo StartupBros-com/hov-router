@@ -157,18 +157,37 @@ describe("a stop drains running turns", () => {
 		expect(await hung).toBe("closed");
 	});
 
-	test("a finished answer nobody comes back for holds the drain for drainAnswerMs only", async () => {
-		const env = mk({ yieldAfterMs: 400, drainAnswerMs: 1500 });
+	test("an answer that finishes during the drain holds it for drainAnswerMs from then, and no longer", async () => {
+		const env = mk({ yieldAfterMs: 400, drainAnswerMs: 1000 });
 		const sid = SID("held");
 		const ws = makeProject(env, "held", sid);
-		const r = await post(env, sid, mainBody(ws, [user("DRIP15")]));
+		const r = await post(env, sid, mainBody(ws, [user("DRIP40")]));
 		expect(r.stop).toBe("max_tokens");
+		const t0 = Date.now();
+		const drained = env.adapter?.drain(30_000);
 		while ((await status(env)).activeTurns > 0)
 			await new Promise((done) => setTimeout(done, 50));
-		const t0 = Date.now();
-		expect(await env.adapter?.drain(20_000)).toBe(0);
-		expect(Date.now() - t0).toBeGreaterThanOrEqual(1400);
-		expect(Date.now() - t0).toBeLessThan(4000);
+		// the turn itself outlasts drainAnswerMs
+		expect(Date.now() - t0).toBeGreaterThan(1000);
+		const finished = Date.now();
+		expect(await drained).toBe(0);
+		expect(Date.now() - finished).toBeGreaterThanOrEqual(700);
+		expect(Date.now() - finished).toBeLessThan(5000);
+	});
+
+	test("a request the adapter is still answering holds the drain", async () => {
+		const env = mk({ transcriptWaitMs: 1500 });
+		// no transcript: the adapter looks for one for transcriptWaitMs, then refuses
+		const refused = post(
+			env,
+			SID("pending"),
+			mainBody(makeProject(env, "pending"), [user("hello")]),
+		);
+		await new Promise((done) => setTimeout(done, 300));
+		await env.adapter?.drain(20_000);
+		await env.adapter?.stop();
+		env.adapter = null;
+		expect((await refused).status).toBe(409);
 	});
 
 	test("a drain with nothing running ends at once", async () => {
