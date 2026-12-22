@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Config } from "@hov-router/config";
 import {
+	KEY_REJECTION_MIN_SPAN_MS,
 	KEY_REJECTION_THRESHOLD,
 	noteKeyAccepted,
 	noteKeyRejected,
@@ -428,8 +429,12 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 		insertAccount.run("rejected-1", "rejected-1", now, 0);
 		insertAccount.run("rejected-2", "rejected-2", now, 0);
 		insertAccount.run("rejected-paused", "rejected-paused", now, 1);
+		let rejectedAt = now;
 		const reject = (id: string, times: number) => {
-			for (let i = 0; i < times; i++) noteKeyRejected(id);
+			for (let i = 0; i < times; i++) {
+				noteKeyRejected(id, rejectedAt);
+				rejectedAt += KEY_REJECTION_MIN_SPAN_MS;
+			}
 		};
 		const open = async (at: number) =>
 			(await h.engine.list(50, at)).incidents
@@ -471,8 +476,8 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 		);
 		expect(pool?.summary).toContain("2 with a rejected API key");
 
-		// One served request clears its own account and the pool, not the sibling.
-		noteKeyAccepted("rejected-1");
+		// One accepted request clears its own account and the pool, not the sibling.
+		noteKeyAccepted("rejected-1", 200);
 		await h.reconciler.reconcileAccountsAndPools(holdDownDone);
 		expect(await open(holdDownDone)).toEqual([
 			"account.auth_required:rejected-2 warning",
@@ -509,7 +514,7 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 		expect(await statusOf()).toBe("open");
 		expect(h.webhookCalls).toHaveLength(1);
 
-		noteKeyAccepted("key-restart");
+		noteKeyAccepted("key-restart", 200);
 		await h.reconciler.reconcileAccountsAndPools(now);
 		expect(await statusOf()).not.toBe("open");
 	});

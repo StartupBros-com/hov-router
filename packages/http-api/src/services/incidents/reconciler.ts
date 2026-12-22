@@ -755,7 +755,7 @@ export class IncidentReconciler {
 					fingerprint: `account.auth_required:${row.id}`,
 					severity,
 					title: "Provider is rejecting an account's API key",
-					summary: `Account ${row.name} (${row.provider}) keeps getting HTTP 401 from its provider. Check its API key and replace it if it was revoked. The account stays in rotation, and this resolves once it serves a request.`,
+					summary: `Account ${row.name} (${row.provider}) keeps getting HTTP 401 from its provider. Check its API key and replace it if it was revoked. The account stays in rotation, and this resolves once the provider accepts the key again.`,
 					action: { label: "Check the key in Accounts", href: "/accounts" },
 					blastRadius,
 					accountId: row.id,

@@ -4462,7 +4462,9 @@ export async function proxyWithAccount(
 		): Promise<Response> => {
 			let dispatchStarted = false;
 			try {
-				return await runCacheAwareProviderAttempt();
+				const response = await runCacheAwareProviderAttempt();
+				noteKeyAccepted(account.id, response.status);
+				return response;
 			} catch (error) {
 				if (dispatchStarted && !req.signal.aborted)
 					modelFallbackPolicy?.observeNativeQuotaAttempt?.(null);
@@ -4901,8 +4903,8 @@ export async function proxyWithAccount(
 		 * could be stale. If that retry cannot produce a different token, or the
 		 * retry itself returns 401, persist a credential quarantine and let the
 		 * outer account loop choose a sibling. API-key accounts skip refresh and
-		 * stay in rotation: the 401 fails over like any other, and several in a row
-		 * raise an operator alert. Protected/hosted responses remain owned by
+		 * stay in rotation: the 401 fails over like any other, and several with
+		 * none accepted between them raise an operator alert. Protected/hosted responses remain owned by
 		 * their terminal lifecycle and deliberately return `undefined` here.
 		 */
 		const handleUpstreamAuthFailure = async (
@@ -7496,7 +7498,6 @@ export async function proxyWithAccount(
 		}
 		if (response.status >= 200 && response.status < 400) {
 			clearStaleTokenRefreshState(account.id);
-			noteKeyAccepted(account.id);
 		}
 
 		// At this boundary provider.processResponse has already converted any
@@ -7897,7 +7898,6 @@ export async function proxyWithAccount(
 					}
 					if (response.status >= 200 && response.status < 400) {
 						clearStaleTokenRefreshState(account.id);
-						noteKeyAccepted(account.id);
 					}
 					continue;
 				}

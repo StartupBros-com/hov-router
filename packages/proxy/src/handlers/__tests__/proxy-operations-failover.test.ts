@@ -5,6 +5,7 @@ import {
 	expect,
 	it,
 	mock,
+	setSystemTime,
 	spyOn,
 } from "bun:test";
 import {
@@ -3700,13 +3701,17 @@ describe("proxyWithAccount — 401 failover", () => {
 		});
 		afterEach(() => {
 			authFailureEvents.off("event", record);
+			setSystemTime();
 		});
 
+		/** Send one request, 30 seconds after the last, that the provider answers with this status. */
 		async function answer(
 			status: number,
 			account: Partial<Account>,
 			headers: Record<string, string> = {},
+			secondsBetween = 30,
 		) {
+			setSystemTime(Date.now() + secondsBetween * 1000);
 			globalThis.fetch = mock(async () =>
 				status === 200
 					? jsonResponse({
@@ -3748,7 +3753,7 @@ describe("proxyWithAccount — 401 failover", () => {
 			expect(pauseAccountIfActive).not.toHaveBeenCalled();
 		}
 
-		it("reports the third 401 in a row once, and a served request starts the count again", async () => {
+		it("reports three 401s over a minute once, and a served request starts the count again", async () => {
 			const account = { id: "key-streak", name: "key-streak" };
 			for (const status of [401, 401, 200, 401, 401]) {
 				await answer(status, account);
@@ -3770,6 +3775,34 @@ describe("proxyWithAccount — 401 failover", () => {
 
 			await answer(200, account);
 			expect(upstreamKeyState("key-streak")).toBe("accepted");
+		});
+
+		it("says nothing about a burst, or a key the provider takes on other requests", async () => {
+			const burst = { id: "key-burst", name: "key-burst" };
+			for (let i = 0; i < 6; i++) await answer(401, burst, {}, 5);
+			const scoped = { id: "key-scoped", name: "key-scoped" };
+			for (let i = 0; i < 5; i++) {
+				await answer(401, scoped);
+				await answer(401, scoped);
+				await answer(200, scoped);
+			}
+			expect(events).toHaveLength(0);
+			// A minute after the first rejection the burst has become an outage.
+			await answer(401, burst, {}, 60);
+			expect(events.map((event) => event.accountId)).toEqual(["key-burst"]);
+		});
+
+		it.each([
+			402, 403, 429,
+		])("takes a %i as proof that the key works, so its own alert can show", async (status) => {
+			const account = { id: `key-${status}`, name: `key-${status}` };
+			for (let i = 0; i < 3; i++) await answer(401, account);
+			// Neither says whether the key was read.
+			await answer(400, account);
+			await answer(500, account);
+			expect(upstreamKeyState(account.id)).toBe("rejected");
+			await answer(status, account);
+			expect(upstreamKeyState(account.id)).toBe("accepted");
 		});
 
 		it("ignores internal probes and accounts without an API key", async () => {
