@@ -507,41 +507,33 @@ release tags do not replace each other's pending runs.
 ## Publishing a verified draft
 
 The automation stops at a verified draft. The operator publishes each one as it
-is cut (a standing decision since 2026-11-10), after these checks:
+is cut (a standing decision since 2026-11-10), in these steps:
 
-1. The coordinator run and the tag's artifact run both succeeded.
-2. The draft's tag is `vX.Y.Z` at the release PR's merge commit, and the tag ref
-   points at that commit.
-3. The draft holds exactly the three assets listed under
-   [Fixed inventory and provenance](#fixed-inventory-and-provenance), and the
-   binary's SHA-256 matches both `SHA256SUMS` and `release-manifest.json`.
-4. The body opens with a short summary and a `## Highlights` list (see the next
-   section), and tells upgraders what to do about any breaking change. Run every
-   step and check the body gives upgraders against real builds, in upgrade order:
-   the previous release first, then the new one. Compare what each prints with
-   what the body says it prints. The body also carries a `Verify the download` block:
-   copy the previous release's and change its tag, source commit, binary checksum and
-   bundle checksum. Nothing generates it, and this guide's table stops at 9.0.1, so
-   it is where readers of a later release find them. 6.4.0's draft told a rollback to read the
-   `profiles` array of `GET /api/route-profiles`. In the real response that is
-   `data.profiles`, and only running the step showed it.
-5. The new release's attestation bundle is on `main` as
-   `docs/provenance/vX.Y.Z.jsonl`. The [install reference](reference.md#install-the-linux-x86_64-release)
-   looks up the latest release and reads its checksum from that file, and the body's
-   verify block (in every release since 6.2.0) downloads it, so merge it in a pull
-   request of its own before publishing. Without it, every new install stops with a
-   404. Download
-   the draft's three assets with `gh release download vX.Y.Z --repo
-   StartupBros-com/hov-router`, then the bundle with `gh attestation download
-   hov-router-linux-amd64 --repo StartupBros-com/hov-router`, and confirm the
-   file holds one bundle. Once it is on `main`, run the body's verify block as
-   written in the folder holding the three assets; the block needs no login.
-   `binary-install.test.ts` checks that the bundle is signed for its own tag and that
-   the install block reads the right checksum out of it.
-
-When editing a draft's body through the API, send `tag_name` and
-`target_commitish` with the new body: a body-only update resets a draft's tag to
-`untagged-…`.
+1. Write the notes in a file. They open with a short summary and a `## Highlights`
+   list (see the next section), tell upgraders what to do about any breaking change,
+   and hold a `## Verify the download` heading with nothing under it. Run every step
+   and check they give upgraders against real builds, in upgrade order: the previous
+   release first, then the new one. Compare what each prints with what the notes say
+   it prints. 6.4.0's draft told a rollback to read the `profiles` array of
+   `GET /api/route-profiles`. In the real response that is `data.profiles`, and only
+   running the step showed it.
+2. On a branch from `main`, logged in to `gh`, run
+   `bun scripts/router-release-notes.ts vX.Y.Z NOTES.md`. It downloads the draft's
+   files and stops unless they are exactly the three listed under
+   [Fixed inventory and provenance](#fixed-inventory-and-provenance), signed for that
+   tag and its commit. Then it saves the signed record as
+   `docs/provenance/vX.Y.Z.jsonl` and fills in the notes' verify section. It runs the
+   downloaded binary once its signature is checked, and changes nothing on GitHub.
+3. Merge the record in a pull request of its own before publishing. The
+   [install reference](reference.md#install-the-linux-x86_64-release) looks up the
+   latest release and reads its checksum from that file, so without it every new
+   install stops with a 404. `binary-install.test.ts` checks that the record is signed
+   for its own tag and that the install block reads the right checksum out of it.
+4. Put the notes on the draft. Through the API, send `tag_name` and
+   `target_commitish` with the new body: a body-only update resets a draft's tag to
+   `untagged-…`. Then run the notes' verify block as written, in a folder holding the
+   draft's three files (`gh release download vX.Y.Z --repo StartupBros-com/hov-router`).
+   The block itself needs no login.
 
 Then publish the draft as a full release (`draft: false`, `make_latest: "true"`). New
 installs get it from that moment, because the install reference follows whichever release
