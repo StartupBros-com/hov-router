@@ -101,7 +101,7 @@ export const MAX_AUTO_RESUMES = 3;
  * response that attaches streams from deliveredTo.
  */
 export interface Yield {
-	/** Index of the first event the next response streams. */
+	/** Index of the first event the ended response did not deliver. */
 	deliveredTo: number;
 	stop: "max_tokens" | "end_turn" | "router-lost";
 	at: number;

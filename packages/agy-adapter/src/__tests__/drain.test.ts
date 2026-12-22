@@ -157,6 +157,20 @@ describe("a stop drains running turns", () => {
 		expect(await hung).toBe("closed");
 	});
 
+	test("a finished answer nobody comes back for holds the drain for drainAnswerMs only", async () => {
+		const env = mk({ yieldAfterMs: 400, drainAnswerMs: 1500 });
+		const sid = SID("held");
+		const ws = makeProject(env, "held", sid);
+		const r = await post(env, sid, mainBody(ws, [user("DRIP15")]));
+		expect(r.stop).toBe("max_tokens");
+		while ((await status(env)).activeTurns > 0)
+			await new Promise((done) => setTimeout(done, 50));
+		const t0 = Date.now();
+		expect(await env.adapter?.drain(20_000)).toBe(0);
+		expect(Date.now() - t0).toBeGreaterThanOrEqual(1400);
+		expect(Date.now() - t0).toBeLessThan(4000);
+	});
+
 	test("a drain with nothing running ends at once", async () => {
 		const env = mk();
 		const t0 = Date.now();

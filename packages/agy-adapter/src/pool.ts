@@ -41,6 +41,11 @@ export class HostPool {
 		return this.queued;
 	}
 
+	/** True while a finished answer waits for the user to come back for it. */
+	get holdsAnswer(): boolean {
+		return [...this.hosts.values()].some((h) => h.holdsAnswer);
+	}
+
 	/** Structured snapshot of live processes, active turns, and workspaces for /health and /status. */
 	statusSnapshot(): {
 		activeTurns: number;

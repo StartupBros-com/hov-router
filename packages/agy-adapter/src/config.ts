@@ -50,8 +50,6 @@ export interface AdapterConfig {
 	 * yield. 0 never checks.
 	 */
 	routerPort: number;
-	/** How much of a response the Router dropped is sent again: it reads on after its clients are gone. */
-	routerLostRepeatMs: number;
 	askTimeoutMs: number;
 	cancelWaitMs: number;
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
@@ -74,6 +72,8 @@ export interface AdapterConfig {
 	 * refused meanwhile with a retry-after Claude Code honours. 0 does not wait.
 	 */
 	drainMs: number;
+	/** The part of that wait a finished answer also gets when nobody has come back for it yet. */
+	drainAnswerMs: number;
 	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
 	runningLineMs: number;
 	/** Downstream SSE silence before emitting an Anthropic keepalive ping (reset on every non-ping write). */
@@ -153,6 +153,8 @@ export const DEFAULT_YIELD_HUMAN_WAIT_MS = 4 * 60 * 60_000;
  * longest drain a new message rides out by itself.
  */
 export const DEFAULT_DRAIN_MS = 600_000;
+/** Long enough for a client the Router dropped to reconnect or for its user to type `continue`. */
+export const DEFAULT_DRAIN_ANSWER_MS = 120_000;
 /** A quiet command such as a CI wait can run for an hour or more; the turn still has a bound. */
 export const DEFAULT_TOOL_IDLE_TURN_MS = 2 * 60 * 60_000;
 
@@ -271,12 +273,13 @@ function intOpt(
 	raw: string | undefined,
 	dflt: number,
 	min = 0,
+	max = Number.MAX_SAFE_INTEGER,
 ): number {
 	if (raw === undefined) return dflt;
 	const n = Number(raw);
-	if (!Number.isInteger(n) || n < min)
+	if (!Number.isInteger(n) || n < min || n > max)
 		throw new AdapterUsageError(
-			`--${name} must be an integer >= ${min}, got '${raw}'`,
+			`--${name} must be an integer >= ${min}${max < Number.MAX_SAFE_INTEGER ? ` and <= ${max}` : ""}, got '${raw}'`,
 		);
 	return n;
 }
@@ -397,10 +400,7 @@ export function buildConfig(
 		idleProcessMs: 30 * 60_000,
 		// Claude Code re-sent a dropped stream 0.57 s after the drop (2026-12-06 fixture run); 3 s covers that.
 		retryGraceMs: 3000,
-		routerPort: intOpt("router-port", get("router-port"), 8788, 0),
-		// A stopping Router server reads its streams for up to HOV_ROUTER_SHUTDOWN_DRAIN_MS (60 s) after the guard, and
-		// with it every client connection, is gone.
-		routerLostRepeatMs: 90_000,
+		routerPort: intOpt("router-port", get("router-port"), 8788, 0, 65_535),
 		askTimeoutMs: 10 * 60_000,
 		cancelWaitMs: 15_000,
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
@@ -416,6 +416,7 @@ export function buildConfig(
 		yieldGraceMs: DEFAULT_YIELD_GRACE_MS,
 		yieldHumanWaitMs: DEFAULT_YIELD_HUMAN_WAIT_MS,
 		drainMs: intOpt("drain-ms", get("drain-ms"), DEFAULT_DRAIN_MS, 0),
+		drainAnswerMs: DEFAULT_DRAIN_ANSWER_MS,
 		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
 		runningLineMs: 10_000,
 		keepalivePingMs: DEFAULT_KEEPALIVE_PING_MS,

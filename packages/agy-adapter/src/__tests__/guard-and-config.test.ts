@@ -274,6 +274,9 @@ describe("config", () => {
 		expect(() => buildConfig(["--nope"], {}, h)).toThrow(AdapterUsageError);
 		expect(() => buildConfig(["--port"], {}, h)).toThrow("requires a value");
 		expect(() => buildConfig(["--max-processes", "0"], {}, h)).toThrow(">= 1");
+		expect(() => buildConfig(["--router-port", "70000"], {}, h)).toThrow(
+			"<= 65535",
+		);
 		expect(() => buildConfig(["--host-binding", "header"], {}, h)).toThrow(
 			"'transcript' or 'off'",
 		);

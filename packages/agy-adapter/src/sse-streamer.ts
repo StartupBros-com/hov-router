@@ -35,9 +35,6 @@ export const yieldWaitLine = (waitMs: number) =>
 /** Pushed when the wait runs out, so the `continue` that comes too late shows it after what the turn wrote meanwhile. */
 export const yieldStoppedLine = (waitMs: number) =>
 	`\n› Antigravity was stopped: nothing continued the turn for ${span(waitMs)}. Reply \`continue\` again to pick the work up.\n`;
-/** Opens the response that picks a turn up after the Router stopped under the last one. */
-export const REPEAT_LINE =
-	"› The Router stopped during the last response; its last minute or so is repeated here\n";
 /** Opens a reattached response that has nothing new yet: the Router holds a response until its first text. */
 export const RESUMED_LINE = "› Antigravity is still working\n";
 
@@ -74,7 +71,7 @@ export function streamSegment(
 	model: string,
 	deps: SseStreamerDeps,
 	ctx: ResponseCtx,
-	opts: { resumed?: boolean; repeats?: boolean } = {},
+	opts: { resumed?: boolean } = {},
 ): Response {
 	const task = seg.task;
 	const id = msgId();
@@ -88,17 +85,18 @@ export function streamSegment(
 	task.yielded = null;
 	const graceMs = deps.cfg.retryGraceMs;
 	const { routerPort } = deps.cfg;
+	// A port that never answered says nothing: there is no Router behind it.
 	const routerWasUp =
 		routerPort > 0
 			? refusesConnections(routerPort).then((refused) => !refused)
 			: Promise.resolve(false);
-	/** When each event of this response was written, from seg.start on. */
-	const writtenAt: number[] = [];
+	/** Index of the next event this response writes. */
+	let i = seg.start;
 	/** Leave the turn running with no response attached, and stop it when nothing picks it up within waitMs. */
-	const park = (stop: Yield["stop"], deliveredTo: number, waitMs: number) => {
+	const park = (stop: Yield["stop"], waitMs: number) => {
 		const now = Date.now();
 		const y: Yield = {
-			deliveredTo,
+			deliveredTo: i,
 			stop,
 			at: now,
 			until: now + waitMs,
@@ -118,29 +116,23 @@ export function streamSegment(
 				false,
 			);
 		}, waitMs);
+		return y;
 	};
-	const parkIfRouterStopped = async (grace: Segment["graceTimer"]) => {
+	/** Give the turn the long wait when its response ended because, or while, the Router is down. */
+	const waitForRouter = async (ended: Yield | Segment["graceTimer"]) => {
 		if (!(await routerWasUp) || !(await refusesConnections(routerPort))) return;
-		// Another timer or none: a retry attached meanwhile, or the grace ran out.
+		// Replaced or gone: a request attached meanwhile, or the wait ran out.
 		if (
-			!grace ||
-			seg.graceTimer !== grace ||
-			terminal(task) ||
+			!ended ||
+			(seg.graceTimer !== ended && task.yielded !== ended) ||
 			task.cancelling ||
 			task.state === "awaiting-permission"
 		)
 			return;
-		clearTimeout(grace);
+		if (seg.graceTimer) clearTimeout(seg.graceTimer);
 		seg.graceTimer = null;
-		const cutoff = Date.now() - deps.cfg.routerLostRepeatMs;
-		const seen = writtenAt.findIndex((at) => at >= cutoff);
-		const deliveredTo = seg.start + (seen < 0 ? writtenAt.length : seen);
-		park("router-lost", deliveredTo, deps.cfg.yieldHumanWaitMs);
-		deps.log("router-lost", {
-			fp: seg.fp.slice(0, 12),
-			events: seg.start + writtenAt.length,
-			deliveredTo,
-		});
+		park("router-lost", deps.cfg.yieldHumanWaitMs);
+		deps.log("router-lost", { fp: seg.fp.slice(0, 12), events: i });
 	};
 	let detached = false;
 	const detach = (why: string) => {
@@ -172,7 +164,7 @@ export function streamSegment(
 					`client disconnected (${why}) and did not retry within ${graceMs} ms`,
 				);
 		}, graceMs);
-		if (routerPort > 0) void parkIfRouterStopped(seg.graceTimer);
+		void waitForRouter(seg.graceTimer);
 	};
 
 	const pingMs = deps.cfg.keepalivePingMs;
@@ -214,9 +206,7 @@ export function streamSegment(
 			};
 			write(messageStart(id, model));
 			const blocks = new BlockStream(write);
-			let i = seg.start;
-			if (opts.repeats) blocks.line(REPEAT_LINE);
-			else if (opts.resumed && i >= task.events.length && !terminal(task))
+			if (opts.resumed && i >= task.events.length && !terminal(task))
 				blocks.line(RESUMED_LINE);
 			const end = (stop: string, usage?: TurnUsage, why = "complete") => {
 				blocks.close();
@@ -241,7 +231,7 @@ export function streamSegment(
 						? deps.cfg.yieldGraceMs
 						: deps.cfg.yieldHumanWaitMs;
 				blocks.line(stop === "max_tokens" ? YIELD_LINE : yieldWaitLine(waitMs));
-				park(stop, i, waitMs);
+				const y = park(stop, waitMs);
 				deps.log("turn-yield", {
 					fp: seg.fp.slice(0, 12),
 					stop,
@@ -250,12 +240,13 @@ export function streamSegment(
 					events: i,
 				});
 				end(stop, undefined, "yield");
+				// Claude Code continues by itself but keeps being refused, for longer than yieldGraceMs in a slow restart.
+				if (stop === "max_tokens") void waitForRouter(y);
 			};
 			try {
 				for (;;) {
 					while (i < task.events.length && !closed) {
 						const ev = task.events[i++];
-						writtenAt.push(Date.now());
 						if (ev.k === "thought") blocks.thinking(ev.text);
 						if (ev.k === "text") blocks.prose(ev.text);
 						if (ev.k === "progress" || ev.k === "ask") blocks.line(ev.text);

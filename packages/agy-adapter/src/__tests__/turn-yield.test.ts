@@ -2,12 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_YIELD_HUMAN_WAIT_MS } from "../config";
-import {
-	REPEAT_LINE,
-	YIELD_LINE,
-	YIELD_WAIT_PREFIX,
-	yieldWaitLine,
-} from "../sse-streamer";
+import { YIELD_LINE, YIELD_WAIT_PREFIX, yieldWaitLine } from "../sse-streamer";
 import { claudeProjectSlug } from "../workspace";
 import {
 	API_KEY,
@@ -516,19 +511,28 @@ describe("a turn whose Router stopped", () => {
 	const cancelled = (env: Env) =>
 		waitFor(() => events(env, "cancel").length === 1, 3000);
 
-	test.each([
-		["all of a young response", 90_000],
-		["only the end of an older one", 150],
-	])("keeps running, and a typed continue repeats %s and skips nothing", async (_, repeatMs) => {
+	/** A typed continue picks the turn up where the client's text stops, and agy got one prompt in all. */
+	const expectRest = (env: Env, text: string, before: string[], n: number) => {
+		expect(text).toContain("drip done.");
+		const seen = drips(text).map((d) => Number(d.match(/\d+/)?.[0]));
+		// a drip can be on its way when the connection goes
+		expect(seen[0]).toBeGreaterThan(before.length);
+		expect(seen[0]).toBeLessThanOrEqual(before.length + 2);
+		expect(seen).toEqual(seen.map((_, i) => seen[0] + i));
+		expect(seen.at(-1)).toBe(n);
+		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(1);
+		expect(events(env, "cancel")).toHaveLength(0);
+	};
+
+	test("keeps running, and a typed continue picks it up where it stopped", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port, routerLostRepeatMs: repeatMs });
+		const env = mk({ routerPort: router.port });
 		const sid = SID("lost");
 		const ws = makeProject(env, "lost", sid);
 		const before = await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
 		expect(await parked(env)).toBe(true);
 		// past the 300 ms a dropped client gets while the Router is up
 		await sleep(600);
-		expect(events(env, "cancel")).toHaveLength(0);
 		expect(await activeTurns(env)).toBe(1);
 		const r = await post(
 			env,
@@ -540,16 +544,69 @@ describe("a turn whose Router stopped", () => {
 			]),
 		);
 		expect(r.status).toBe(200);
-		expect(r.text).toContain(REPEAT_LINE.trim());
-		expect(r.text).toContain("drip done.");
-		const seen = drips(r.text).map((d) => Number(d.match(/\d+/)?.[0]));
-		if (repeatMs === 150) {
-			expect(seen[0]).toBeGreaterThan(1);
-			expect(seen[0]).toBeLessThanOrEqual(before.length + 1);
-		} else expect(seen[0]).toBe(1);
-		expect(seen).toEqual(seen.map((_, i) => seen[0] + i));
-		expect(seen.at(-1)).toBe(30);
-		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(1);
+		expectRest(env, r.text, before, 30);
+	});
+
+	test("that finishes meanwhile keeps its answer, also while the adapter itself restarts", async () => {
+		const router = listen();
+		const env = mk({ routerPort: router.port });
+		const sid = SID("done");
+		const ws = makeProject(env, "done", sid);
+		const before = await drop(env, sid, mainBody(ws, [user("DRIP12")]), router);
+		expect(await parked(env)).toBe(true);
+		const t0 = Date.now();
+		while ((await activeTurns(env)) > 0 && Date.now() - t0 < 5000)
+			await sleep(50);
+		expect(await activeTurns(env)).toBe(0);
+		let drained = false;
+		const drain = env.adapter?.drain(20_000).then(() => {
+			drained = true;
+		});
+		await sleep(600);
+		expect(drained).toBe(false);
+		const r = await post(
+			env,
+			sid,
+			mainBody(ws, [
+				user("DRIP12"),
+				assistant(before.join("")),
+				user("continue"),
+			]),
+		);
+		expect(r.stop).toBe("end_turn");
+		expectRest(env, r.text, before, 12);
+		await drain;
+	});
+
+	test("a continue that Claude Code merged into the prompt picks it up too", async () => {
+		const router = listen();
+		const env = mk({ routerPort: router.port });
+		const sid = SID("merged");
+		const ws = makeProject(env, "merged", sid);
+		const before = await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
+		expect(await parked(env)).toBe(true);
+		const r = await post(env, sid, mainBody(ws, [user("DRIP30", "continue")]));
+		expectRest(env, r.text, before, 30);
+	});
+
+	test("a max_tokens stop meanwhile waits as long as a dropped one", async () => {
+		const router = listen();
+		const env = mk({
+			routerPort: router.port,
+			yieldAfterMs: 400,
+			yieldGraceMs: 300,
+		});
+		const sid = SID("max");
+		const ws = makeProject(env, "max", sid);
+		const first = post(env, sid, mainBody(ws, [user("DRIP60")]));
+		await waitFor(() => fakeLog(env).some((e) => e.ev === "prompt"));
+		router.stop(true);
+		const r = await first;
+		expect(r.stop).toBe("max_tokens");
+		expect(await parked(env)).toBe(true);
+		await sleep(600);
+		expect(events(env, "cancel")).toHaveLength(0);
+		expect(await activeTurns(env)).toBe(1);
 	});
 
 	test("a client that retries the same request gets the whole response, and the wait no longer stops the turn", async () => {
