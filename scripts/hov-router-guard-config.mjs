@@ -1,4 +1,10 @@
 // Stable configuration shared by the owner and versioned serving handlers.
+import { readFileSync, unwatchFile, watchFile } from "node:fs";
+
+// Highest limit GUARD_MAX_ACTIVE_FILE may set. Admission reserves its phase
+// records for this many permits when the file is configured.
+const LIVE_MAX_ACTIVE = 256;
+
 export function configuredNumber(value, fallback) {
 	if (value == null || value === "") return fallback;
 	const parsed = Number(value);
@@ -63,11 +69,57 @@ export function resolveAdmissionLimits(
 		throw new RangeError(
 			"GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES must be at least twice GUARD_MAX_REQUEST_BODY_BYTES",
 		);
+	const maxActiveFile = options.maxActiveFile ?? env.GUARD_MAX_ACTIVE_FILE;
 	return {
 		maxActive,
+		...(maxActiveFile
+			? {
+					maxActiveFile,
+					maxActiveCeiling: Math.max(maxActive, LIVE_MAX_ACTIVE),
+				}
+			: {}),
 		maxQueue,
 		maxBodyReaders,
 		maxRecoveryWaits,
 		maxBufferedRequestBodyBytes,
 	};
+}
+
+/**
+ * Keep a running guard's permit limit equal to the integer in
+ * `limits.maxActiveFile`, so it can be retuned without a restart. No file means
+ * the configured limit; an unreadable or invalid one keeps the current limit.
+ * Returns a function that stops following.
+ */
+export function followMaxActiveFile(
+	limits,
+	{ setMaxActive, log, intervalMs = 2000 },
+) {
+	const file = limits.maxActiveFile;
+	if (!file) return () => {};
+	let current = limits.maxActive;
+	const apply = () => {
+		let next = limits.maxActive;
+		try {
+			const text = readFileSync(file, "utf8").trim();
+			next = /^\d{1,7}$/.test(text) ? Number(text) : 0;
+		} catch (error) {
+			if (error.code !== "ENOENT") next = 0;
+		}
+		if (next < 1 || next > limits.maxActiveCeiling) {
+			log("guard_max_active_rejected", {
+				maxActive: current,
+				allowed: `1-${limits.maxActiveCeiling}`,
+			});
+			return;
+		}
+		if (next === current) return;
+		log("guard_max_active_changed", { from: current, to: next });
+		current = next;
+		setMaxActive(next);
+	};
+	apply();
+	// Polling sees a file created, replaced or removed after this point.
+	watchFile(file, { interval: intervalMs, persistent: false }, apply);
+	return () => unwatchFile(file, apply);
 }

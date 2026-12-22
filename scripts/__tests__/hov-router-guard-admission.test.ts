@@ -577,3 +577,39 @@ for (const variant of [
 		}
 	});
 }
+
+test("a raised permit limit admits waiters at once and a lowered one takes nothing back", async () => {
+	const scheduler = createLocalAdmission({ ...options, maxActive: 1 });
+	const first = await scheduler.acquire("a");
+	const second = scheduler.acquire("b");
+	const third = scheduler.acquire("c");
+	expect(scheduler.queue.length).toBe(2);
+
+	scheduler.setMaxActive(3);
+	const leases = [first, await second, await third];
+	expect(scheduler.state).toMatchObject({ maxActive: 3, active: 3 });
+
+	scheduler.setMaxActive(1);
+	expect(scheduler.state.active).toBe(3);
+	let admitted = false;
+	const fourth = scheduler.acquire("d").then((lease) => {
+		admitted = true;
+		return lease;
+	});
+	leases[0].release();
+	leases[1].release();
+	await Bun.sleep(0);
+	expect(admitted).toBe(false);
+	leases[2].release();
+	(await fourth).release();
+	expect(scheduler.state.active).toBe(0);
+});
+
+test("the owner's record ceiling covers the highest limit a running guard may be raised to", () => {
+	const limits = { ...options, maxActive: 2, maxActiveCeiling: 256 };
+	const owner = createAdmissionOwner(limits);
+	expect(owner.capacity).toBe(
+		createAdmissionOwner({ ...options, maxActive: 256 }).capacity,
+	);
+	expect(createAdmissionOwner(options).capacity).toBeLessThan(owner.capacity);
+});

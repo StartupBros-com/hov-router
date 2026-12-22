@@ -24,10 +24,11 @@ export function admissionCapacity(options) {
 			throw new RangeError(`invalid ${key}`);
 	}
 	// A request may retain settled active metadata, a body reservation and a
-	// recovery phase together. Reserve four phase records per configured slot.
+	// recovery phase together. Reserve four phase records per configured slot,
+	// counting the highest limit a running guard may be raised to.
 	const capacity =
 		4 *
-		(options.maxActive +
+		(Math.max(options.maxActive, options.maxActiveCeiling ?? 0) +
 			2 * options.maxQueue +
 			options.maxBodyReaders +
 			options.maxRecoveryWaits);
@@ -683,7 +684,8 @@ export function createLocalAdmission({
 		"recoveryWaitRejectedByScope",
 	])
 		counters[key] ??= { pool: 0, model: 0, route: 0, legacy: 0 };
-	let active = 0,
+	let activeLimit = maxActive,
+		active = 0,
 		bodyReadersActive = 0,
 		peakBodyReaders = 0,
 		reservedBodyReaderBytes = 0,
@@ -713,7 +715,7 @@ export function createLocalAdmission({
 	}
 
 	function drainQueue() {
-		while (active < maxActive && queue.length > 0) {
+		while (active < activeLimit && queue.length > 0) {
 			dropSettled(queue);
 			const index = pickFairWaiter(queue, activeByKey, (entry) =>
 				eligibleActive(entry.id),
@@ -724,6 +726,13 @@ export function createLocalAdmission({
 			next.signal?.removeEventListener("abort", next.abort);
 			next.resolve(grantLease(now() - next.enqueuedAt, next.key));
 		}
+	}
+
+	// Lowering the limit takes no permit back: requests above it finish, and
+	// nothing new is admitted until enough of them have.
+	function setMaxActive(next) {
+		activeLimit = next;
+		drainQueue();
 	}
 
 	function grantBodyReaderLease(queuedMs, reservationBytes, queueKey) {
@@ -844,7 +853,7 @@ export function createLocalAdmission({
 			return Promise.reject(signal.reason || abortError());
 		}
 		// Do not let a newly arriving retry jump ahead of an existing waiter.
-		if (active < maxActive && queue.length === 0 && eligibleActive(id)) {
+		if (active < activeLimit && queue.length === 0 && eligibleActive(id)) {
 			return Promise.resolve(grantLease(0, queueKeyFor(id)));
 		}
 		if (queue.length >= maxQueue) {
@@ -927,6 +936,7 @@ export function createLocalAdmission({
 		acquireBodyReader,
 		tryAcquireRecoveryWait,
 		recordTrustedRecovery,
+		setMaxActive,
 		drainQueue,
 		drainBodyReaderQueue,
 		queue,
@@ -934,6 +944,9 @@ export function createLocalAdmission({
 		activeByKey,
 		bodyReadersByKey,
 		state: {
+			get maxActive() {
+				return activeLimit;
+			},
 			get active() {
 				return active;
 			},

@@ -44,7 +44,10 @@ import {
 } from "./hov-router-managed-timing.mjs";
 
 import { createGuardLifecycle } from "./hov-router-guard-lifecycle.mjs";
-import { resolveAdmissionLimits } from "./hov-router-guard-config.mjs";
+import {
+	followMaxActiveFile,
+	resolveAdmissionLimits,
+} from "./hov-router-guard-config.mjs";
 import {
 	fileIdentity,
 	processExecutableIdentity,
@@ -1878,13 +1881,14 @@ export function createGuard(options = {}) {
 	const upstreamBase =
 		options.upstreamBase ?? env.HOV_ROUTER_UPSTREAM ?? "http://127.0.0.1:8789";
 	const upstreamUrl = new URL(upstreamBase);
+	const admissionLimits = resolveAdmissionLimits(options, env);
 	const {
 		maxActive,
 		maxQueue,
 		maxBodyReaders,
 		maxRecoveryWaits,
 		maxBufferedRequestBodyBytes,
-	} = resolveAdmissionLimits(options, env);
+	} = admissionLimits;
 	// Body readers are intentionally independent from upstream permits. The
 	// default allows a small amount of inbound overlap (at least eight readers)
 	// while the hard cap keeps aggregate request buffering bounded.
@@ -2165,6 +2169,15 @@ export function createGuard(options = {}) {
 			}),
 		);
 	}
+
+	// Managed workers draw permits from the owner, which follows the file itself.
+	const stopFollowingMaxActive = options.admissionFactory
+		? () => {}
+		: followMaxActiveFile(admissionLimits, {
+				setMaxActive: admission.setMaxActive,
+				log,
+				intervalMs: options.maxActiveFileIntervalMs,
+			});
 
 	function onRequestDrainTimeout(context, res, cleanupPhase, details) {
 		counters.requestDrainTimeouts += 1;
@@ -3218,7 +3231,8 @@ export function createGuard(options = {}) {
 						listenHost,
 						listenPort,
 						upstreamBase,
-						maxActive,
+						// The limit in force now; runtime.limits keeps the configured one.
+						maxActive: admission.state.maxActive ?? maxActive,
 						maxBodyReaders,
 						maxRecoveryWaits,
 						maxAttempts,
@@ -3618,6 +3632,7 @@ export function createGuard(options = {}) {
 				if (terminal) return;
 				terminal = true;
 				clearTimeout(timer);
+				stopFollowingMaxActive();
 				log("guard_shutdown_terminal", { signal, outcome, exitStatus });
 				resolve({ outcome, exitStatus });
 				if (exitProcess) process.exit(exitStatus);

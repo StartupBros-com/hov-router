@@ -1704,3 +1704,87 @@ test("pending physical dispatch holds ordinary drain; backend replacement works 
 		await new Promise((resolve) => upstream.close(resolve));
 	}
 }, 15000);
+
+for (const managed of [true, false]) {
+	test(`${managed ? "managed" : "standalone"} guard follows GUARD_MAX_ACTIVE_FILE while requests are open`, async () => {
+		const dir = await mkdtemp(join(tmpdir(), "hov-max-active-"));
+		const file = join(dir, "max-active");
+		const held = [];
+		const events = [];
+		const upstream = http.createServer((_req, res) => {
+			held.push(res);
+			res.writeHead(200);
+			res.write("held");
+		});
+		await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+		const guard = (managed ? createManagedGuard : createGuard)({
+			env: { GUARD_MAX_ACTIVE: "1", GUARD_MAX_ACTIVE_FILE: file },
+			maxActiveFileIntervalMs: 20,
+			listenPort: 0,
+			shutdownGraceMs: 300,
+			upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+			logger: (line) => events.push(JSON.parse(line)),
+		});
+		const responses = [];
+		try {
+			const address = await guard.listen();
+			const base = `http://127.0.0.1:${address.port}`;
+			const post = () =>
+				responses.push(
+					fetch(`${base}/v1/messages`, { method: "POST", body: "x" }),
+				);
+			const health = async () =>
+				(await fetch(`${base}/_guard/health`)).json();
+			const limitIs = async (expected) => {
+				const deadline = Date.now() + 5000;
+				while ((await health()).maxActive !== expected) {
+					if (Date.now() > deadline)
+						throw new Error(`limit never became ${expected}`);
+					await Bun.sleep(20);
+				}
+			};
+			expect((await health()).maxActive).toBe(1);
+			post();
+			await until(() => held.length === 1);
+			post();
+			await Bun.sleep(100);
+			expect(held.length).toBe(1);
+
+			writeFileSync(file, "2\n");
+			await until(() => held.length === 2);
+			const raised = await health();
+			expect(raised.maxActive).toBe(2);
+			expect(raised.active).toBe(2);
+			expect(raised.runtime.limits.maxActive).toBe(1);
+
+			for (const bad of ["", "0", "257", "2.5", "many"]) {
+				const seen = events.length;
+				writeFileSync(file, bad);
+				await until(() =>
+					events
+						.slice(seen)
+						.some((entry) => entry.event === "guard_max_active_rejected"),
+				);
+				expect((await health()).maxActive).toBe(2);
+			}
+
+			await rm(file);
+			await limitIs(1);
+			expect((await health()).active).toBe(2);
+			expect(
+				events
+					.filter((entry) => entry.event === "guard_max_active_changed")
+					.map(({ from, to }) => [from, to]),
+			).toEqual([
+				[1, 2],
+				[2, 1],
+			]);
+		} finally {
+			for (const response of held) response.end();
+			await Promise.all(responses.map(async (r) => (await r).text()));
+			await guard.shutdown("test");
+			await new Promise((resolve) => upstream.close(resolve));
+			await rm(dir, { recursive: true, force: true });
+		}
+	}, 20000);
+}
