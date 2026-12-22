@@ -555,8 +555,10 @@ posted before the pins merge sends readers to the previous release.
    then mark that pull request ready and merge it.
 3. Make the release a full one (`prerelease: false`, `make_latest: "true"`). Check that
    `releases/latest` names it, that the tag ref is unchanged, and that the
-   [announce run](#publishing-announces-the-release) succeeded. If no run starts, the
-   hourly sweep posts the card.
+   [announce run](#publishing-announces-the-release) succeeded. GitHub calls this
+   change `released`, which the workflow does not listen for, and may not also send
+   `edited`. If no run starts within a minute, save a small change to the release body:
+   that sends `edited`, and the card posts. The hourly sweep posts it otherwise.
 
 Prepare the pin pull request while the release is still a draft. It repoints the
 current-release pins in the [install reference](reference.md#install-the-linux-x86_64-release),
