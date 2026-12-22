@@ -135,7 +135,7 @@ export function assertArtifactEvent(
 
 export function attestationArguments(
 	subject: string,
-	identity: ArtifactIdentity,
+	identity: Pick<ArtifactIdentity, "repository" | "sha" | "ref">,
 	bundle?: string,
 ) {
 	return [

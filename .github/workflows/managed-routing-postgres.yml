@@ -123,8 +123,9 @@ jobs:
         run: >-
           bun x tsc --noEmit --ignoreConfig --strict --skipLibCheck
           --target esnext --module esnext --moduleResolution bundler --types bun
-          scripts/router-release.ts scripts/router-release-assets.ts
+          scripts/router-release.ts scripts/router-release-assets.ts scripts/router-release-notes.ts
           scripts/__tests__/router-release.test.ts
+          scripts/__tests__/router-release-notes.test.ts
           scripts/__tests__/router-release-workflow.test.ts
 
       - name: Run format
