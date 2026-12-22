@@ -232,7 +232,7 @@ Usage: hov-router agy-adapter [options]
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
   --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
   --handoff-max-chars <n>     Maximum characters in a TMPDIR context handoff digest (default 64000)
-  --router-port <n>           The Router's port on this host; a turn whose Router stopped waits for its client (default 8788 or ${NETWORK.DEFAULT_PORT}, whichever answers; 0 never checks)
+  --router-port <n>           The Router's port on this host; a turn whose Router stopped waits for its client (default 8788 if it answers, else ${NETWORK.DEFAULT_PORT}; 0 never checks)
   --yield-after-ms <n>        End a response this old with max_tokens and let Claude Code continue the running turn (default 1320000; 0 never)
   --drain-ms <n>              On SIGTERM, let running turns finish this long before stopping; a second signal skips the drain (default 600000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
