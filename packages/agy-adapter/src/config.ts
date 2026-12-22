@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { NETWORK } from "@hov-router/core";
 import { DEFAULT_HANDOFF_MAX_CHARS } from "./handoff";
 
 export type Decision = "allow" | "allow-in-workspace" | "ask" | "deny";
@@ -45,11 +46,11 @@ export interface AdapterConfig {
 	idleProcessMs: number;
 	retryGraceMs: number;
 	/**
-	 * The Router's port on this host. When a response drops and this port, open when the response began, refuses
-	 * connections, the Router stopped rather than the client: the turn waits for its client like after an end_turn
-	 * yield. 0 never checks.
+	 * Where the Router can listen on this host. When a request comes in, findRouter picks the one it is on. When the
+	 * response drops and that port refuses connections, the Router stopped rather than the client: the turn waits for
+	 * its client like after an end_turn yield. Empty never checks.
 	 */
-	routerPort: number;
+	routerPorts: readonly number[];
 	askTimeoutMs: number;
 	cancelWaitMs: number;
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
@@ -140,6 +141,8 @@ export const DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS = 120_000;
  * proxy to adapter lag and the adapter's own queue wait.
  */
 export const DEFAULT_YIELD_AFTER_MS = 1_320_000;
+/** The front guard's port, then the one a Router without the guard listens on by default. */
+export const DEFAULT_ROUTER_PORTS = [8788, NETWORK.DEFAULT_PORT];
 /** A compaction can run before Claude Code's continuation (one Router helper compaction took 76 s). */
 export const DEFAULT_YIELD_GRACE_MS = 300_000;
 /**
@@ -229,7 +232,7 @@ Usage: hov-router agy-adapter [options]
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
   --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
   --handoff-max-chars <n>     Maximum characters in a TMPDIR context handoff digest (default 64000)
-  --router-port <n>           The Router's port on this host; a turn whose Router stopped waits for its client (default 8788; 0 never checks)
+  --router-port <n>           The Router's port on this host; a turn whose Router stopped waits for its client (default 8788 or ${NETWORK.DEFAULT_PORT}, whichever is in use, or the Router's if both are; 0 never checks)
   --yield-after-ms <n>        End a response this old with max_tokens and let Claude Code continue the running turn (default 1320000; 0 never)
   --drain-ms <n>              On SIGTERM, let running turns finish this long before stopping; a second signal skips the drain (default 600000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
@@ -405,7 +408,12 @@ export function buildConfig(
 		idleProcessMs: 30 * 60_000,
 		// Claude Code re-sent a dropped stream 0.57 s after the drop (2026-12-06 fixture run); 3 s covers that.
 		retryGraceMs: 3000,
-		routerPort: intOpt("router-port", get("router-port"), 8788, 0, 65_535),
+		routerPorts:
+			get("router-port") === undefined
+				? DEFAULT_ROUTER_PORTS
+				: [intOpt("router-port", get("router-port"), 0, 0, 65_535)].filter(
+						Boolean,
+					),
 		askTimeoutMs: 10 * 60_000,
 		cancelWaitMs: 15_000,
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),

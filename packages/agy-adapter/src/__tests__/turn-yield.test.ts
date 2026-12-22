@@ -475,12 +475,18 @@ describe("a turn whose Router stopped", () => {
 	const listen = () =>
 		Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
 
+	const site = (answer: () => Response) =>
+		Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: answer });
+	/** Listens and answers its health page, as a Router does. */
+	const routerSite = () =>
+		site(() => Response.json({ version: "9.1.0", strategy: "session" }));
+
 	/** Start a turn and read four drips, then drop the response, closing the Router's port first when it is given. */
 	async function drop(
 		env: Env,
 		sid: string,
 		body: ReturnType<typeof mainBody>,
-		router?: ReturnType<typeof listen>,
+		router?: { stop(force: boolean): unknown },
 	) {
 		const ac = new AbortController();
 		const res = await fetch(`${env.url}/v1/messages?beta=true`, {
@@ -527,7 +533,7 @@ describe("a turn whose Router stopped", () => {
 
 	test("keeps running, and a typed continue picks it up where it stopped", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port });
+		const env = mk({ routerPorts: [router.port] });
 		const sid = SID("lost");
 		const ws = makeProject(env, "lost", sid);
 		const before = await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
@@ -548,9 +554,62 @@ describe("a turn whose Router stopped", () => {
 		expectRest(env, r.text, before, 30);
 	});
 
+	test("is found on the second port it can be on when nothing listens on the first", async () => {
+		const unused = listen();
+		const { port } = unused;
+		unused.stop(true);
+		const router = listen();
+		const env = mk({ routerPorts: [port, router.port] });
+		const sid = SID("second");
+		const ws = makeProject(env, "second", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
+		expect(await parked(env)).toBe(true);
+	});
+
+	test.each([
+		["a web site", () => site(() => new Response("<h1>my site</h1>"))],
+		["a program that never answers", listen],
+	])("is found behind %s on the first port", async (_, start) => {
+		const other = start();
+		const router = routerSite();
+		const env = mk({
+			routerPorts: [other.port, router.port],
+			retryGraceMs: 3000,
+		});
+		const sid = SID("behind");
+		const ws = makeProject(env, "behind", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
+		expect(await parked(env)).toBe(true);
+		other.stop(true);
+	});
+
+	test("whose port closes just after its connections is still seen to stop", async () => {
+		const router = listen();
+		const env = mk({ routerPorts: [router.port], retryGraceMs: 2000 });
+		const sid = SID("late");
+		const ws = makeProject(env, "late", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP30")]));
+		await waitFor(() => events(env, "http-detach").length === 1);
+		await Bun.sleep(150);
+		router.stop(true);
+		expect(await parked(env)).toBe(true);
+	});
+
+	test("is not taken for stopped when another program leaves the second port", async () => {
+		const router = routerSite();
+		const other = site(() => new Response("<h1>my site</h1>"));
+		const env = mk({ routerPorts: [router.port, other.port] });
+		const sid = SID("other");
+		const ws = makeProject(env, "other", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP60")]), other);
+		expect(await cancelled(env)).toBe(true);
+		expect(events(env, "router-lost")).toHaveLength(0);
+		router.stop(true);
+	});
+
 	test("that finishes meanwhile keeps its answer, also while the adapter itself restarts", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port });
+		const env = mk({ routerPorts: [router.port] });
 		const sid = SID("done");
 		const ws = makeProject(env, "done", sid);
 		const before = await drop(env, sid, mainBody(ws, [user("DRIP12")]), router);
@@ -584,7 +643,7 @@ describe("a turn whose Router stopped", () => {
 		["continue", "continue"],
 	])("a continue that Claude Code merged into the prompt picks it up too (%s %s)", async (...typed) => {
 		const router = listen();
-		const env = mk({ routerPort: router.port });
+		const env = mk({ routerPorts: [router.port] });
 		const sid = SID("merged");
 		const ws = makeProject(env, "merged", sid);
 		const before = await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
@@ -609,7 +668,7 @@ describe("a turn whose Router stopped", () => {
 			},
 		});
 		const env = mk({
-			routerPort: router.port,
+			routerPorts: [router.port],
 			yieldAfterMs: 400,
 			yieldGraceMs,
 		});
@@ -623,9 +682,25 @@ describe("a turn whose Router stopped", () => {
 		expect(await activeTurns(env)).toBe(1);
 	});
 
+	test("a max_tokens stop nobody continues still ends the turn while the Router is up", async () => {
+		const router = listen();
+		const env = mk({
+			routerPorts: [router.port],
+			yieldAfterMs: 400,
+			yieldGraceMs: 300,
+		});
+		const sid = SID("maxup");
+		const ws = makeProject(env, "maxup", sid);
+		const r = await post(env, sid, mainBody(ws, [user("DRIP60")]));
+		expect(r.stop).toBe("max_tokens");
+		expect(await cancelled(env)).toBe(true);
+		expect(events(env, "router-lost")).toHaveLength(0);
+		router.stop(true);
+	});
+
 	test("while the request still waited to start keeps running too", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port, transcriptWaitMs: 10_000 });
+		const env = mk({ routerPorts: [router.port], transcriptWaitMs: 10_000 });
 		const sid = SID("early");
 		const ws = makeProject(env, "early");
 		const dropped = drop(env, sid, mainBody(ws, [user("DRIP30")]));
@@ -638,7 +713,7 @@ describe("a turn whose Router stopped", () => {
 
 	test("a client that retries the same request gets the whole response, and the wait no longer stops the turn", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port, yieldHumanWaitMs: 1000 });
+		const env = mk({ routerPorts: [router.port], yieldHumanWaitMs: 1000 });
 		const sid = SID("retry");
 		const ws = makeProject(env, "retry", sid);
 		const body = mainBody(ws, [user("DRIP40")]);
@@ -652,7 +727,7 @@ describe("a turn whose Router stopped", () => {
 
 	test("an answer a retry has collected no longer holds up a stop", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port });
+		const env = mk({ routerPorts: [router.port] });
 		const sid = SID("collected");
 		const ws = makeProject(env, "collected", sid);
 		const body = mainBody(ws, [user("DRIP12")]);
@@ -666,7 +741,7 @@ describe("a turn whose Router stopped", () => {
 
 	test("is stopped when nobody comes back", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port, yieldHumanWaitMs: 500 });
+		const env = mk({ routerPorts: [router.port], yieldHumanWaitMs: 500 });
 		const sid = SID("gone");
 		const ws = makeProject(env, "gone", sid);
 		await drop(env, sid, mainBody(ws, [user("DRIP60")]), router);
@@ -676,7 +751,7 @@ describe("a turn whose Router stopped", () => {
 
 	test("a client that leaves while the Router is up still stops the turn at once", async () => {
 		const router = listen();
-		const env = mk({ routerPort: router.port });
+		const env = mk({ routerPorts: [router.port] });
 		const sid = SID("esc");
 		const ws = makeProject(env, "esc", sid);
 		await drop(env, sid, mainBody(ws, [user("DRIP60")]));
@@ -692,7 +767,7 @@ describe("a turn whose Router stopped", () => {
 		const router = listen();
 		const { port } = router;
 		router.stop(true);
-		const env = mk({ routerPort: port });
+		const env = mk({ routerPorts: [port] });
 		const sid = SID("noport");
 		const ws = makeProject(env, "noport", sid);
 		await drop(env, sid, mainBody(ws, [user("DRIP60")]));

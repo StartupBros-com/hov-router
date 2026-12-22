@@ -124,7 +124,7 @@ export function makeEnv(
 		queueWaitMs: 500,
 		idleProcessMs: 60_000,
 		retryGraceMs: 300,
-		routerPort: 0,
+		routerPorts: [],
 		runningLineMs: 400,
 		keepalivePingMs: DEFAULT_KEEPALIVE_PING_MS,
 		activeToolHeartbeatMs: DEFAULT_ACTIVE_TOOL_HEARTBEAT_MS,

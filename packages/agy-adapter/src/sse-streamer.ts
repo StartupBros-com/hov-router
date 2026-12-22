@@ -54,6 +54,33 @@ export const refusesConnections = (port: number) =>
 	});
 
 /**
+ * Whether a Router answers on this port: its health page, which needs no key, names a version and a strategy. The limit
+ * is shorter than the 3 s a dropped client has to come back, so a silent program can't hold the choice past that.
+ */
+const isRouter = async (port: number) => {
+	try {
+		const res = await fetch(`http://127.0.0.1:${port}/health`, {
+			signal: AbortSignal.timeout(2000),
+		});
+		const health = await res.json();
+		return (
+			typeof health?.version === "string" && typeof health.strategy === "string"
+		);
+	} catch {
+		return false;
+	}
+};
+
+/** The Router's port: the only one of these that something listens on, else the first where a Router answers. 0 for none. */
+export const findRouter = async (ports: readonly number[]) => {
+	const refused = await Promise.all(ports.map(refusesConnections));
+	const open = ports.filter((_, i) => !refused[i]);
+	if (open.length < 2) return open[0] ?? 0;
+	const routers = await Promise.all(open.map(isRouter));
+	return open[Math.max(routers.indexOf(true), 0)];
+};
+
+/**
  * Attach (or re-attach after a client retry) an HTTP SSE response to a dispatched turn.
  * Uses silence-gated keepalive pings (reset on every non-ping write) and a disconnect
  * retry grace timer before cancelling the underlying ACP turn.
@@ -116,11 +143,14 @@ export function streamSegment(
 	};
 	/** Give the turn the long wait when its response ended because, or while, the Router is down. */
 	const waitForRouter = async (ended: Yield | Segment["graceTimer"]) => {
-		if (
-			!(await ctx.routerWasUp) ||
-			!(await refusesConnections(deps.cfg.routerPort))
-		)
-			return;
+		const port = await ctx.routerPort;
+		if (port === 0) return;
+		// A killed Router's connections can drop just before its port closes (1 of 25 kills), so look again for as long as
+		// a dropped client has to come back.
+		while (!(await refusesConnections(port))) {
+			if (seg.graceTimer !== ended) return;
+			await Bun.sleep(100);
+		}
 		// Replaced or gone: a request attached meanwhile, or the wait ran out.
 		if (
 			!ended ||
