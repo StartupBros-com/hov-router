@@ -53,11 +53,14 @@ export const refusesConnections = (port: number) =>
 		);
 	});
 
-/** Whether a Router answers on this port: its health page, which needs no key, names a version and a strategy. */
+/**
+ * Whether a Router answers on this port: its health page, which needs no key, names a version and a strategy. The limit
+ * is shorter than the 3 s a dropped client has to come back, so a silent program can't hold the choice past that.
+ */
 const isRouter = async (port: number) => {
 	try {
 		const res = await fetch(`http://127.0.0.1:${port}/health`, {
-			signal: AbortSignal.timeout(5000),
+			signal: AbortSignal.timeout(2000),
 		});
 		const health = await res.json();
 		return (

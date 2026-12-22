@@ -475,6 +475,12 @@ describe("a turn whose Router stopped", () => {
 	const listen = () =>
 		Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
 
+	const site = (answer: () => Response) =>
+		Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: answer });
+	/** Listens and answers its health page, as a Router does. */
+	const routerSite = () =>
+		site(() => Response.json({ version: "9.1.0", strategy: "session" }));
+
 	/** Start a turn and read four drips, then drop the response, closing the Router's port first when it is given. */
 	async function drop(
 		env: Env,
@@ -560,14 +566,16 @@ describe("a turn whose Router stopped", () => {
 		expect(await parked(env)).toBe(true);
 	});
 
-	test("is found behind another program that has the first port", async () => {
-		const site = (answer: () => Response) =>
-			Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: answer });
-		const other = site(() => new Response("<h1>my site</h1>"));
-		const router = site(() =>
-			Response.json({ version: "9.1.0", strategy: "session" }),
-		);
-		const env = mk({ routerPorts: [other.port, router.port] });
+	test.each([
+		["a web site", () => site(() => new Response("<h1>my site</h1>"))],
+		["a program that never answers", listen],
+	])("is found behind %s on the first port", async (_, start) => {
+		const other = start();
+		const router = routerSite();
+		const env = mk({
+			routerPorts: [other.port, router.port],
+			retryGraceMs: 3000,
+		});
 		const sid = SID("behind");
 		const ws = makeProject(env, "behind", sid);
 		await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
@@ -588,8 +596,8 @@ describe("a turn whose Router stopped", () => {
 	});
 
 	test("is not taken for stopped when another program leaves the second port", async () => {
-		const router = listen();
-		const other = listen();
+		const router = routerSite();
+		const other = site(() => new Response("<h1>my site</h1>"));
 		const env = mk({ routerPorts: [router.port, other.port] });
 		const sid = SID("other");
 		const ws = makeProject(env, "other", sid);
