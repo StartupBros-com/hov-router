@@ -1,6 +1,6 @@
 # HoV Router release automation (draft-only)
 
-For the current published release, 9.0.1 (Linux x86_64), follow the technical
+To install the current published release (Linux x86_64), follow the technical
 reference's [consumer installation and verification instructions](reference.md#install-the-linux-x86_64-release).
 
 This is the operator guide for HoV Router release automation at
@@ -27,10 +27,12 @@ instructions above do not use the draft-only automation helpers.
 ## Optional consumer provenance verification
 
 The technical reference's [binary install](reference.md#install-the-linux-x86_64-release)
-checks the download against a SHA-256 pinned in that reference. If you also want
+checks the download against the SHA-256 in that release's signed build record,
+committed on `main`, but it does not check the signature. If you also want
 signed evidence of its origin, run the following block **after the checksum check
-and before running the binary**. It verifies the binary already downloaded; no
-manifest or additional release asset is needed.
+and before running the binary**. It verifies the newest version you have installed;
+set `binary` to another installed path to check that one. No manifest or additional
+release asset is needed.
 
 Requires `curl`, a current [GitHub CLI](https://cli.github.com/) supporting every
 flag below, and network access: the block downloads the signed attestation bundle
@@ -40,50 +42,45 @@ download, or verification step fails, stop and resolve it; do not treat an
 incomplete provenance check as successful.
 
 For each release this guide verifies, the bundle exactly as GitHub issued it is
-committed in [`docs/provenance/`](provenance/). The block downloads that bundle,
-checks it against the SHA-256 pinned here, then verifies the binary against it under
-the repository and certificate the release was signed with. Release 6.2.1 is the
-first built and signed as `StartupBros-com/hov-router`. Releases signed before the
-repository moved on 2026-11-20 keep their attestations under the former owner, and
-GitHub's lookup by this repository no longer finds them
-([#911](https://github.com/StartupBros-com/hov-router/issues/911)), so their committed
-bundles are how they still verify. The blocks for 6.2.1 and later use their bundles
-the same way, so they keep working if the repository's name changes again. You need not trust where the
-bundle came from: the pinned
-checksum and GitHub CLI's signature check decide. GitHub CLI compares the repository
-and workflow names with the ones recorded in the signing certificate when the release
-was signed, and the pinned checksums tie each block to that one build. Committed
-bundles are never deleted or rewritten, so each block's download address keeps working.
+committed in [`docs/provenance/`](provenance/). The block takes the version from the
+binary's folder, downloads that release's bundle, then verifies the binary against it
+under this repository, that release's tag and the release workflow's identity. GitHub
+CLI's signature check decides, so you need not trust where the bundle came from. The
+block works for release 6.2.1 and later, the releases built and signed as
+`StartupBros-com/hov-router`. Releases signed before the repository moved on
+2026-11-20 keep their attestations under the former owner, and GitHub's lookup by this
+repository no longer finds them
+([#911](https://github.com/StartupBros-com/hov-router/issues/911)); they verify from
+their committed bundles with [the 3.7.1](#verify-release-371) or
+[3.6.2 block](#verify-the-historical-362-release). Committed bundles are never deleted
+or rewritten, so their download addresses keep working.
 
 <!-- router-release-provenance -->
 ```bash
 (
   set -eu
-  binary="$HOME/.local/lib/hov-router/9.0.1/hov-router"
-  source_sha=903fa96cd9a5cc43be2d251d8f0dcec0fec16281
-  digest=b47029d0ad706fb7e36a8ecae3ec176ccead5671b38e0a29a45420ae242639af
-  bundle_sha=1bfafafb642b330a116766e477251da47f5ce3df2f2bc20a903da03ea3ada555
-  printf '%s  %s\n' "$digest" "$binary" | sha256sum --check --strict -
+  binary=$(printf '%s\n' "$HOME"/.local/lib/hov-router/*/hov-router | sort -V | tail -n 1)
+  tag="v$(basename "$(dirname "$binary")")"
+  repo=StartupBros-com/hov-router
   bundle_dir=$(mktemp -d "${TMPDIR:-/tmp}/router-provenance.XXXXXX")
-  bundle="$bundle_dir/v9.0.1.jsonl"
+  bundle="$bundle_dir/$tag.jsonl"
   curl -q --fail --location --proto '=https' --proto-redir '=https' \
-    --output "$bundle" https://raw.githubusercontent.com/StartupBros-com/hov-router/refs/heads/main/docs/provenance/v9.0.1.jsonl
-  printf '%s  %s\n' "$bundle_sha" "$bundle" | sha256sum --check --strict -
+    --output "$bundle" "https://raw.githubusercontent.com/$repo/refs/heads/main/docs/provenance/$tag.jsonl"
   gh attestation verify "$binary" \
-    --repo StartupBros-com/hov-router \
-    --source-digest "$source_sha" \
-    --source-ref refs/tags/v9.0.1 \
-    --cert-identity https://github.com/StartupBros-com/hov-router/.github/workflows/router-release-artifacts.yml@refs/tags/v9.0.1 \
-    --signer-digest "$source_sha" \
+    --repo "$repo" \
+    --source-ref "refs/tags/$tag" \
+    --cert-identity "https://github.com/$repo/.github/workflows/router-release-artifacts.yml@refs/tags/$tag" \
     --deny-self-hosted-runners \
     --bundle "$bundle"
+  printf 'Verified %s as %s\n' "$binary" "$tag"
 )
 ```
 <!-- /router-release-provenance -->
 
 This independently checks GitHub's signed build provenance against the expected
-repository, source commit, tag, workflow identity, signer commit, and hosted-runner
-policy. Those expectations are pinned here, not read from a downloaded manifest.
+repository, tag, workflow identity and hosted-runner policy. It does not pin the
+source commit. The `Verify the download` block in each release's notes does: it also
+names that release's exact commit, binary checksum and bundle checksum.
 Neither a checksum nor provenance proves the program is free of bugs or malicious
 behavior. After verification succeeds, return to the technical reference's separate run step.
 This procedure does not execute the binary or change its installed aliases. The
@@ -94,20 +91,10 @@ release auditing; neither is required by the consumer install above. The operato
 pipeline below still verifies the complete inventory and both attestations before
 executing release smoke checks. Its strict verification policy is unchanged.
 
-Release ID **492103395** and tag `refs/tags/v9.0.1` identify source commit
-`903fa96cd9a5cc43be2d251d8f0dcec0fec16281`. The exact certificate is
-`https://github.com/StartupBros-com/hov-router/.github/workflows/router-release-artifacts.yml@refs/tags/v9.0.1`.
-
-| 9.0.1 asset | Asset ID | Size (bytes) | SHA-256 |
-| --- | --- | --- | --- |
-| `hov-router-linux-amd64` | 918864958 | 98231776 | `b47029d0ad706fb7e36a8ecae3ec176ccead5671b38e0a29a45420ae242639af` |
-| `release-manifest.json` | 918865616 | 805 | `087f0051fab61cf0429811cbff9da06108169e76510c78e97e894d9153a290d0` |
-| `SHA256SUMS` | 918864525 | 89 | `1ba5697dbc89834a93eb7e4b2a77afeedd7d86b00b3bf1688c4ab1ef05f5a395` |
-
-For a manifest audit, download `release-manifest.json` from the v9.0.1 release,
-check its digest above, then run the same block with `binary` set to that local
-manifest and `digest` set to its SHA-256. The bundle stays the same: one signed
-statement names both the binary and the manifest. The signed manifest names repository
+For a manifest audit, download `release-manifest.json` from the release, then run the
+same block with `binary` set to that local file and `tag` set to the release's tag,
+such as `v9.0.1`. The bundle stays the same: one signed statement names both the binary
+and the manifest. The signed manifest names repository
 `StartupBros-com/hov-router`. Its distribution token is
 `v1:startupbros-hov-router-binary`, with `actionable: false` and
 `updateChannel: null`. Releases 3.6.2 through 3.7.1 carry
@@ -131,11 +118,12 @@ certificate is
 | `release-manifest.json` | 774423382 | 809 | `7f568e6a94d8b6e584a65a1417050d88767c3c1d1d5012a820bd5da749d8ae07` |
 | `SHA256SUMS` | 774422735 | 93 | `8b79b1669b6ba39c87467d41098da165cb0386fe6bc09ebe9ac5ae890db2e34e` |
 
-To install it, use the reference's install block the same way: `6.2.1` in place of
-`9.0.1` in the version directory and download URL, and the binary's digest above. Use the historical asset name `better-ccflare-linux-amd64` in place of `hov-router-linux-amd64` in the download URL.
+To install it, use the reference's install block with `release=v6.2.1` in place of the
+lookup, and the historical asset name `better-ccflare-linux-amd64` in place of
+`hov-router-linux-amd64` in both places the block uses it.
 Then verify it, before running it, with this block. It expects that install path,
 the one this guide used while 6.2.1 was the current release. For a manifest audit, set `binary`
-and `digest` as described for the current release; the bundle stays the same.
+to the downloaded manifest and `digest` to its SHA-256 above; the bundle stays the same.
 
 <!-- router-release-provenance-v6.2.1 -->
 ```bash
@@ -172,10 +160,12 @@ set to that release's binary and `source_sha`, `digest` and `bundle_sha` taken
 from its row below. Then change every `v6.2.1` in the block to that release's tag:
 the bundle's file name and download address, `--source-ref` and `--cert-identity`.
 Each release has one bundle, whose signed statement names both its binary and its
-`release-manifest.json`.
+`release-manifest.json`. The table ends at 9.0.1: later releases carry the same values in
+the `Verify the download` block of their own notes.
 
 | Release | Source commit | Binary SHA-256 | Bundle SHA-256 |
 | --- | --- | --- | --- |
+| [9.0.1](https://github.com/StartupBros-com/hov-router/releases/tag/v9.0.1) | `903fa96cd9a5cc43be2d251d8f0dcec0fec16281` | `b47029d0ad706fb7e36a8ecae3ec176ccead5671b38e0a29a45420ae242639af` | `1bfafafb642b330a116766e477251da47f5ce3df2f2bc20a903da03ea3ada555` |
 | [9.0.0](https://github.com/StartupBros-com/hov-router/releases/tag/v9.0.0) | `6aa110f2934a9e2ae856f5242d5e8673d6cf8e00` | `051e9bc1270c9e5d5081529aa0327819906109c920cf80c15c45d98fea477752` | `b179b89c9bdaadc8287a57fc3aba2b6b3e9efea624a85dd90d70487f7d795a31` |
 | [8.4.0](https://github.com/StartupBros-com/hov-router/releases/tag/v8.4.0) | `028f17f54dadf0f4b6b4bd77445b82fd487e9894` | `2926895187c4e1fd8619a0744709fddce026843ff19328b44e3341e07086d64c` | `eb11004529e91448da5b82ae3178a38be30493697590ecb03c72ab61daf824d5` |
 | [8.3.0](https://github.com/StartupBros-com/hov-router/releases/tag/v8.3.0) | `b8f7a11f0503756e27ebcad8ec90165fb81f485a` | `06fdb2f998b71cf19ba3bc135edf25604fb4d3e6890cabbc05db2d47a6973b42` | `86d407c48be778006ce575a73b5ebe5b86c288246e11f436e96b5cca60677d15` |
@@ -203,11 +193,12 @@ commit `6b88f789e30c3a86ee918d35a6673e7be12f9243`. The exact certificate is
 | `release-manifest.json` | 675765600 | 811 | `5e88ab1d8376fe783da736003c40f34a0207db4c71be5f6a5c328d1c30881d0c` |
 | `SHA256SUMS` | 675764852 | 93 | `923d6041201ba6ade61ff3dcd2ec200970475076ae7b9af261058211394545e5` |
 
-To install it, use the reference's install block the same way: `3.7.1` in place of
-`9.0.1` in the version directory and download URL, and the binary's digest above. Use the historical asset name `better-ccflare-linux-amd64` in place of `hov-router-linux-amd64` in the download URL.
+To install it, use the reference's install block with `release=v3.7.1` in place of the
+lookup, and the historical asset name `better-ccflare-linux-amd64` in place of
+`hov-router-linux-amd64` in both places the block uses it.
 Then verify it, before running it, with this block. It expects that install path,
 the one this guide used while 3.7.1 was the current release. For a manifest audit, set `binary`
-and `digest` as described for the current release; the bundle stays the same.
+to the downloaded manifest and `digest` to its SHA-256 above; the bundle stays the same.
 
 <!-- router-release-provenance-v3.7.1 -->
 ```bash
@@ -530,59 +521,49 @@ is cut (a standing decision since 2026-11-10), after these checks:
    `profiles` array of `GET /api/route-profiles`. In the real response that is
    `data.profiles`, and only running the step showed it.
 5. The new release's attestation bundle is on `main` as
-   `docs/provenance/vX.Y.Z.jsonl`. The body's verify block (in every release
-   since 6.2.0) downloads it from there, so merge it in a pull request of its own
-   before publishing, or the published notes point at a missing file. Download
+   `docs/provenance/vX.Y.Z.jsonl`. The [install reference](reference.md#install-the-linux-x86_64-release)
+   looks up the latest release and reads its checksum from that file, and the body's
+   verify block (in every release since 6.2.0) downloads it, so merge it in a pull
+   request of its own before publishing. Without it, every new install stops with a
+   404. Download
    the draft's three assets with `gh release download vX.Y.Z --repo
    StartupBros-com/hov-router`, then the bundle with `gh attestation download
    hov-router-linux-amd64 --repo StartupBros-com/hov-router`, and confirm the
    file holds one bundle. Once it is on `main`, run the body's verify block as
    written in the folder holding the three assets; the block needs no login.
-   `binary-install.test.ts` accepts this one undocumented bundle while it is
-   newer than the current block's release.
+   `binary-install.test.ts` checks that the bundle is signed for its own tag and that
+   the install block reads the right checksum out of it.
 
 When editing a draft's body through the API, send `tag_name` and
 `target_commitish` with the new body: a body-only update resets a draft's tag to
 `untagged-…`.
 
-Publish in two steps. The announcement card links to the install reference, so a card
-posted before the pins merge sends readers to the previous release.
+Then publish the draft as a full release (`draft: false`, `make_latest: "true"`). New
+installs get it from that moment, because the install reference follows whichever release
+is marked **Latest**: no guide, README or test names the current version, so there is
+nothing to update. Check that `releases/latest` names it, that the tag ref is unchanged,
+that the [announce run](#publishing-announces-the-release) succeeded, and that the install
+reference's first block works in an empty home. Publish a fix for an older release line
+with `make_latest: "false"`, or new installs would get the older line. If a release turns
+out to be broken, marking the previous one as Latest sends new installs back to it.
 
-1. Publish the draft as a **pre-release** (`draft: false`, `prerelease: true`). Its
-   files become public, no card posts, and `releases/latest` still names the previous
-   release.
-2. Run the pin pull request's edited install and provenance blocks in an empty home,
-   then mark that pull request ready and merge it.
-3. Make the release a full one (`prerelease: false`, `make_latest: "true"`). Check that
-   `releases/latest` names it, that the tag ref is unchanged, and that the
-   [announce run](#publishing-announces-the-release) succeeded. GitHub calls this
-   change `released`, which the workflow does not listen for, and may not also send
-   `edited`. If no run starts within a minute, save a small change to the release body:
-   that sends `edited`, and the card posts. The hourly sweep posts it otherwise.
+When a release has breaking changes or needs a step from upgraders, add a line for it to
+the list in the reference's
+[upgrade section](reference.md#upgrade-an-earlier-binary-install) in the pull request that
+carries its bundle. That section also tells readers to read every later release's notes, so
+a missing line hides nothing; it only costs them a click.
 
-Prepare the pin pull request while the release is still a draft. It repoints the
-current-release pins in the [install reference](reference.md#install-the-linux-x86_64-release),
-this guide, the migration guide and the README, together with
-`apps/cli/__tests__/binary-install.test.ts`, and pins the SHA-256 of the committed
-bundle as `bundle_sha`. The draft release already has the release ID, asset IDs,
-sizes and digests that the published one keeps. Open it as a draft pull request, so
-that it cannot merge early: its checks use synthetic downloads and pass while the
-real download address still fails for readers. The committed bundle lets the consumer
-block run with no login, and keeps it working if the repository moves again.
-
-The release that leaves the current block keeps a place in this guide.
-Releases signed as `StartupBros/hov-router` went to the
+Older releases keep their pinned evidence in this guide. Releases signed as
+`StartupBros/hov-router` are in the
 [table of releases from before the move](#verify-another-release-from-before-the-move),
-whose rows verify under that name. 6.2.0 was the last of them. 6.2.1 was the first
-signed as `StartupBros-com/hov-router`, so it cannot join that table; its block is
-kept under [its own heading](#verify-release-621), as the 3.7.1 block is kept.
-Later releases signed in the organization get rows, as each leaves the current
-block, in [a table of their own](#verify-another-release-signed-in-the-organization)
-that points at the 6.2.1 block, the way the pre-move table points at the 3.7.1
-block. 6.2.2 was the first of them, when 6.3.0 replaced it; 6.3.0 joined it when 6.4.0 did, and 6.4.0 when 7.0.0 did. 7.0.0 joined them when 8.0.0 replaced it, 8.0.0 when 8.1.0 did, 8.1.0 when 8.2.0 did, 8.2.0 when 8.3.0 did, 8.3.0 when 8.4.0 did, 8.4.0 when 9.0.0 did, and 9.0.0 when 9.0.1 did.
+whose rows verify under that name; 6.2.0 was the last of them. 6.2.1 was the first signed
+as `StartupBros-com/hov-router`, so its block is kept under
+[its own heading](#verify-release-621), as the 3.7.1 block is kept, and releases 6.2.2
+through 9.0.1 have rows in
+[a table of their own](#verify-another-release-signed-in-the-organization) that points at it.
 
-Never delete or rewrite a committed bundle: copies of this guide in older checkouts
-download them from `main`.
+Never delete or rewrite a committed bundle: the install reference and copies of this guide
+in older checkouts download them from `main`.
 
 ## Publishing announces the release
 
@@ -602,7 +583,9 @@ This applies from 3.7.1 on; earlier versions are never posted. A card posts only
 for a full, non-draft release on a `v<major>.<minor>.<patch>` tag whose commit is
 on `main` in this repository, once it is the repository's **Latest** release.
 Editing the body of the Latest release re-runs the workflow, which updates the
-posted card in place instead of posting a new one.
+posted card in place instead of posting a new one. Turning a published pre-release into a
+full release starts no run (seen on 9.0.1): save a small change to its body, or leave the
+card to the hourly sweep.
 
 The card's "What's new" section is the first three bullets under a `## Highlights`
 heading in the release body. A body without that heading gets a card with no
