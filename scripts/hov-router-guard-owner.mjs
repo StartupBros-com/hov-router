@@ -19,6 +19,7 @@ import {
 import { CHANNEL, createPeer, failure } from "./hov-router-guard-runtime.mjs";
 import {
 	configuredNumber,
+	followMaxActiveFile,
 	resolveAdmissionLimits,
 } from "./hov-router-guard-config.mjs";
 import {
@@ -164,6 +165,11 @@ export function createManagedGuard(options = {}) {
 		onFence: (child) => {
 			child.kill("SIGKILL");
 		},
+	});
+	const stopFollowingMaxActive = followMaxActiveFile(options, env, {
+		setLimits: admission.scheduler.setLimits,
+		log,
+		intervalMs: options.maxActiveFileIntervalMs,
 	});
 	const backend = createGuardLifecycle({
 		options: {
@@ -394,10 +400,11 @@ export function createManagedGuard(options = {}) {
 			managedWorkers: snapshot().identity,
 			backendSourceSha: backend.backendSourceSha,
 			lifecycle: backend.lifecycleSnapshot(),
+			...state.limits,
 			active: state.active,
 			queued: admission.scheduler.queue.length,
 			bodyReaders: {
-				configured: limits.maxBodyReaders,
+				configured: state.limits.maxBodyReaders,
 				queueLimit: limits.maxQueue,
 				reservationLimitBytes: limits.maxBufferedRequestBodyBytes,
 				reservedBytes: state.reservedBodyReaderBytes,
@@ -407,7 +414,7 @@ export function createManagedGuard(options = {}) {
 				peak: state.peakBodyReaders,
 			},
 			recoveryWaits: {
-				configured: limits.maxRecoveryWaits,
+				configured: state.limits.maxRecoveryWaits,
 				current: state.activeRecoveryWaits,
 				peak: state.peakRecoveryWaits,
 			},
@@ -1103,6 +1110,7 @@ export function createManagedGuard(options = {}) {
 			}, grace);
 			await Promise.all(live.map((worker) => worker.exit));
 			clearTimeout(timer);
+			stopFollowingMaxActive();
 			forced ||= live.some((worker) => worker.exitCode !== 0);
 			log("guard_shutdown_terminal", {
 				signal,

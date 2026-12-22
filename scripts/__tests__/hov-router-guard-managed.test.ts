@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import http from "node:http";
 import net from "node:net";
-import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fork, spawn } from "node:child_process";
@@ -1704,3 +1704,110 @@ test("pending physical dispatch holds ordinary drain; backend replacement works 
 		await new Promise((resolve) => upstream.close(resolve));
 	}
 }, 15000);
+
+for (const managed of [true, false]) {
+	test(`${managed ? "managed" : "standalone"} guard follows GUARD_MAX_ACTIVE_FILE while requests are open`, async () => {
+		const dir = await mkdtemp(join(tmpdir(), "hov-max-active-"));
+		const file = join(dir, "max-active");
+		const held = [];
+		const events = [];
+		const named = (event) => events.filter((entry) => entry.event === event);
+		const upstream = http.createServer((_req, res) => {
+			held.push(res);
+			res.writeHead(200);
+			res.write("held");
+		});
+		await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+		// A file already there when the guard starts sets its first limit.
+		writeFileSync(file, "2");
+		const guard = (managed ? createManagedGuard : createGuard)({
+			env: { GUARD_MAX_ACTIVE: "1", GUARD_MAX_ACTIVE_FILE: file },
+			maxActiveFileIntervalMs: 20,
+			listenPort: 0,
+			shutdownGraceMs: 300,
+			upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+			logger: (line) => events.push(JSON.parse(line)),
+		});
+		const responses = [];
+		try {
+			const address = await guard.listen();
+			const base = `http://127.0.0.1:${address.port}`;
+			const post = (count) => {
+				for (let i = 0; i < count; i++)
+					responses.push(
+						fetch(`${base}/v1/messages`, { method: "POST", body: "x" }),
+					);
+			};
+			const health = async () =>
+				(await fetch(`${base}/_guard/health`)).json();
+			const limitIs = async (expected) => {
+				const deadline = Date.now() + 5000;
+				while ((await health()).maxActive !== expected) {
+					if (Date.now() > deadline)
+						throw new Error(`limit never became ${expected}`);
+					await Bun.sleep(20);
+				}
+			};
+			await limitIs(2);
+			post(12);
+			await until(() => held.length === 2);
+			await Bun.sleep(100);
+			expect(held.length).toBe(2);
+
+			// Twelve is past the eight body readers a limit of 1 starts with.
+			writeFileSync(file, "12\n");
+			await until(() => held.length === 12);
+			const raised = await health();
+			expect(raised).toMatchObject({
+				maxActive: 12,
+				active: 12,
+				maxBodyReaders: 24,
+				bodyReaders: { configured: 24 },
+				maxRecoveryWaits: 12,
+				recoveryWaits: { configured: 12 },
+				runtime: { limits: { maxActive: 1, maxBodyReaders: 8 } },
+			});
+
+			for (const bad of ["", "0", "257", "2.5", "many"]) {
+				writeFileSync(file, bad);
+				await Bun.sleep(60);
+				expect((await health()).maxActive).toBe(12);
+			}
+			// The same refusal is logged once, not every time the file is read.
+			expect(named("guard_max_active_rejected")).toHaveLength(1);
+			await rm(file);
+			await limitIs(1);
+			await mkdir(file);
+			await until(() => named("guard_max_active_rejected").length === 2);
+			await rm(file, { recursive: true });
+
+			// Eleven of the twelve finish: the limit of 1 still admits nothing new.
+			post(1);
+			for (const response of held.slice(0, 11)) response.end();
+			await Bun.sleep(100);
+			expect(held.length).toBe(12);
+			held[11].end();
+			await until(() => held.length === 13);
+			expect(
+				named("guard_max_active_changed").map(({ from, maxActive }) => [
+					from,
+					maxActive,
+				]),
+			).toEqual([
+				[1, 2],
+				[2, 12],
+				[12, 1],
+			]);
+		} finally {
+			for (const response of held) response.end();
+			await Promise.all(responses.map(async (r) => (await r).text()));
+			await guard.shutdown("test");
+			const changes = named("guard_max_active_changed").length;
+			writeFileSync(file, "3");
+			await Bun.sleep(80);
+			expect(named("guard_max_active_changed")).toHaveLength(changes);
+			await new Promise((resolve) => upstream.close(resolve));
+			await rm(dir, { recursive: true, force: true });
+		}
+	}, 20000);
+}

@@ -44,7 +44,10 @@ import {
 } from "./hov-router-managed-timing.mjs";
 
 import { createGuardLifecycle } from "./hov-router-guard-lifecycle.mjs";
-import { resolveAdmissionLimits } from "./hov-router-guard-config.mjs";
+import {
+	followMaxActiveFile,
+	resolveAdmissionLimits,
+} from "./hov-router-guard-config.mjs";
 import {
 	fileIdentity,
 	processExecutableIdentity,
@@ -2166,6 +2169,18 @@ export function createGuard(options = {}) {
 		);
 	}
 
+	// Managed workers draw permits from the owner, which follows the file itself.
+	const stopFollowingMaxActive = options.admissionFactory
+		? () => {}
+		: followMaxActiveFile(options, env, {
+				setLimits: admission.setLimits,
+				log,
+				intervalMs: options.maxActiveFileIntervalMs,
+			});
+	// The limits in force; the configured ones stay in health's runtime.limits.
+	const limitsInForce = () =>
+		admission.state.limits ?? { maxActive, maxBodyReaders, maxRecoveryWaits };
+
 	function onRequestDrainTimeout(context, res, cleanupPhase, details) {
 		counters.requestDrainTimeouts += 1;
 		log("guard_request_drain_timeout", {
@@ -3218,9 +3233,7 @@ export function createGuard(options = {}) {
 						listenHost,
 						listenPort,
 						upstreamBase,
-						maxActive,
-						maxBodyReaders,
-						maxRecoveryWaits,
+						...limitsInForce(),
 						maxAttempts,
 						totalDeadlineMs,
 						acceptedCapMs,
@@ -3284,7 +3297,7 @@ export function createGuard(options = {}) {
 						active: admission.state.active,
 						queued: queue.length,
 						bodyReaders: {
-							configured: maxBodyReaders,
+							configured: limitsInForce().maxBodyReaders,
 							queueLimit: maxQueue,
 							reservationLimitBytes: maxBufferedRequestBodyBytes,
 							reservedBytes: admission.state.reservedBodyReaderBytes,
@@ -3294,7 +3307,7 @@ export function createGuard(options = {}) {
 							peak: admission.state.peakBodyReaders,
 						},
 						recoveryWaits: {
-							configured: maxRecoveryWaits,
+							configured: limitsInForce().maxRecoveryWaits,
 							current: admission.state.activeRecoveryWaits,
 							peak: admission.state.peakRecoveryWaits,
 						},
@@ -3576,10 +3589,8 @@ export function createGuard(options = {}) {
 				listenHost,
 				listenPort: address.port,
 				upstreamBase,
-				maxActive,
+				...limitsInForce(),
 				maxQueue,
-				maxBodyReaders,
-				maxRecoveryWaits,
 				maxAttempts,
 				totalDeadlineMs,
 				retryAttemptHeadroomMs,
@@ -3618,6 +3629,7 @@ export function createGuard(options = {}) {
 				if (terminal) return;
 				terminal = true;
 				clearTimeout(timer);
+				stopFollowingMaxActive();
 				log("guard_shutdown_terminal", { signal, outcome, exitStatus });
 				resolve({ outcome, exitStatus });
 				if (exitProcess) process.exit(exitStatus);
@@ -3686,7 +3698,7 @@ export function createGuard(options = {}) {
 			},
 			get bodyReaders() {
 				return {
-					configured: maxBodyReaders,
+					configured: limitsInForce().maxBodyReaders,
 					queueLimit: maxQueue,
 					reservationLimitBytes: maxBufferedRequestBodyBytes,
 					reservedBytes: admission.state.reservedBodyReaderBytes,
@@ -3698,7 +3710,7 @@ export function createGuard(options = {}) {
 			},
 			get recoveryWaits() {
 				return {
-					configured: maxRecoveryWaits,
+					configured: limitsInForce().maxRecoveryWaits,
 					current: admission.state.activeRecoveryWaits,
 					peak: admission.state.peakRecoveryWaits,
 				};
