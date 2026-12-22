@@ -1,5 +1,21 @@
 # Changelog
 
+## [9.1.0](https://github.com/StartupBros-com/hov-router/compare/v9.0.1...v9.1.0) (2026-12-22)
+
+
+### Features
+
+* **alerts:** alert when a provider keeps rejecting an account's API key ([#1357](https://github.com/StartupBros-com/hov-router/issues/1357)) ([ac28144](https://github.com/StartupBros-com/hov-router/commit/ac281446ce398916b8ef3e2a280741bf2314f439))
+* **guard:** change the upstream permit limit while the guard runs ([#1348](https://github.com/StartupBros-com/hov-router/issues/1348)) ([e85d26c](https://github.com/StartupBros-com/hov-router/commit/e85d26cd17de4a72351be999de180da43f579cc7))
+
+
+### Bug Fixes
+
+* **agy-adapter:** a full Router restart no longer stops running agy turns ([#1349](https://github.com/StartupBros-com/hov-router/issues/1349)) ([e71b49f](https://github.com/StartupBros-com/hov-router/commit/e71b49fdc1623fc818edaed1a7b4cbbea6287a64))
+* **agy-adapter:** keep a turn through a restart when the Router runs on its default port ([#1359](https://github.com/StartupBros-com/hov-router/issues/1359)) ([2ef1d55](https://github.com/StartupBros-com/hov-router/commit/2ef1d550be10f71993dd333b689bb6917b3f2268))
+* **agy-adapter:** resend messages a restart catches waiting, and name a bad policy file ([#1355](https://github.com/StartupBros-com/hov-router/issues/1355)) ([722b30e](https://github.com/StartupBros-com/hov-router/commit/722b30ea7ef70fff5230a8154349f14e07c989c0))
+* **routing:** restore account pins and model routes newest first after a restart ([#1347](https://github.com/StartupBros-com/hov-router/issues/1347)) ([d15bcc7](https://github.com/StartupBros-com/hov-router/commit/d15bcc7597f7ee904d3ef049f27f9d9a0c09469f))
+
 ## [9.0.1](https://github.com/StartupBros-com/hov-router/compare/v9.0.0...v9.0.1) (2026-12-22)
 
 
