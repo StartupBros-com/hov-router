@@ -3,8 +3,8 @@
  *
  *   bun scripts/router-release-notes.ts vX.Y.Z NOTES.md
  *
- * Downloads the release's three files, checks them and their signature against
- * the tag, saves the signed record as docs/provenance/vX.Y.Z.jsonl, and writes
+ * Checks that the tag's build succeeded, downloads the release's three files,
+ * checks them and their signature against the tag, saves the signed record as docs/provenance/vX.Y.Z.jsonl, and writes
  * the "Verify the download" section of NOTES.md. It changes nothing on GitHub.
  */
 import { execFileSync } from "node:child_process";
@@ -102,6 +102,20 @@ function prepare(tag: string, notesPath: string) {
 				".object.sha",
 			),
 		};
+		// The build uploads its files before its last checks, so a failed build can
+		// leave a complete, signed draft behind.
+		const build = gh(
+			...["run", "list", "--repo", REPOSITORY],
+			...["--workflow", "router-release-artifacts.yml"],
+			...["--branch", tag, "--commit", release.sha, "--limit", "1"],
+			...["--json", "status,conclusion"],
+			...[
+				"--jq",
+				'.[0] | .conclusion // "" | if . == "" then "not finished" else . end',
+			],
+		);
+		if (build !== "success")
+			throw new Error(`The build of ${tag} did not succeed: ${build}`);
 		gh("release", "download", tag, "--repo", REPOSITORY, "--dir", files);
 		const binary = join(files, "hov-router-linux-amd64");
 		const digest = createHash("sha256")

@@ -518,8 +518,8 @@ is cut (a standing decision since 2026-11-10), in these steps:
    `GET /api/route-profiles`. In the real response that is `data.profiles`, and only
    running the step showed it.
 2. On a branch from `main`, logged in to `gh`, run
-   `bun scripts/router-release-notes.ts vX.Y.Z NOTES.md`. It downloads the draft's
-   files and stops unless they are exactly the three listed under
+   `bun scripts/router-release-notes.ts vX.Y.Z NOTES.md`. It stops unless the tag's
+   artifact run succeeded and the draft's files are exactly the three listed under
    [Fixed inventory and provenance](#fixed-inventory-and-provenance), signed for that
    tag and its commit. Then it saves the signed record as
    `docs/provenance/vX.Y.Z.jsonl` and fills in the notes' verify section. It runs the
