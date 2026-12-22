@@ -126,6 +126,31 @@ test("stop waits until the runner has started its deploy listener", async () => 
 	expect(exit.code).toBe(STOPPED_EXIT_STATUS);
 }, 30_000);
 
+// Two runners of one layout share the log of started commands. Counting the
+// first one's listener as the second's sent the second its stop on "ready",
+// which is the instant above (#927).
+test("stop waits for a second runner's own deploy listener, not the first one's", async () => {
+	const where = layout();
+	const first = await startRunner(where);
+	runners.push(first);
+	await first.waitForOutput(READY);
+	expect((await first.stop()).code).toBe(STOPPED_EXIT_STATUS);
+
+	const capture = join(where.scratch, "capture");
+	writeFileSync(join(capture, "delay-command-serve"), "2");
+	const second = await startRunner(where);
+	runners.push(second);
+	await second.waitForOutput(READY);
+	const exit = await second.stop();
+
+	const commands = readFileSync(
+		join(capture, "started-commands.log"),
+		"utf8",
+	).split("\n");
+	expect(commands.filter((command) => command === "serve")).toHaveLength(2);
+	expect(exit.code).toBe(STOPPED_EXIT_STATUS);
+}, 30_000);
+
 function stubRunner(
 	overrides: Pick<
 		RunnerFixture,
