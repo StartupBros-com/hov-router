@@ -79,7 +79,7 @@ Requires Bash on Linux x86_64, `curl`, `sed`, and GNU coreutils (`sha256sum`, `b
   repo=StartupBros-com/hov-router
   release=$(curl -q --fail --silent --show-error --head --location --proto '=https' --proto-redir '=https' \
     --output /dev/null --write-out '%{url_effective}' "https://github.com/$repo/releases/latest")
-  tag=${release##*/}
+  tag=$(basename "$release")
   [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'No release found at %s\n' "$release" >&2; exit 1; }
   digest=$(curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     "https://raw.githubusercontent.com/$repo/refs/heads/main/docs/provenance/$tag.jsonl" |
