@@ -19,7 +19,8 @@ export class HostPool {
 
 	constructor(private readonly deps: Omit<HostDeps, "onChange" | "openLock">) {}
 
-	private wake = () => {
+	/** Have every queued request check again now, instead of at the next process change. */
+	wake = () => {
 		const w = [...this.waiters];
 		this.waiters.clear();
 		for (const f of w) f();
@@ -106,7 +107,8 @@ export class HostPool {
 		return `, busy: ${shown}${extra}`;
 	}
 
-	async acquire(workspace: string): Promise<AgentHost> {
+	/** `key` is the conversation asking, for the refusal it gets when a stop is draining. */
+	async acquire(workspace: string, key: string): Promise<AgentHost> {
 		const { maxProcesses, maxQueue, queueWaitMs } = this.deps.cfg;
 		const host = this.hostFor(workspace);
 		let counted = false;
@@ -124,6 +126,10 @@ export class HostPool {
 					}
 					return host;
 				}
+				// A stop is draining, so this message goes to the restarted adapter: it must not wait out the queue, nor
+				// cost another conversation its process and the answer held there.
+				const refused = this.deps.drainRefusal(key);
+				if (refused) throw refused;
 				if (this.liveCount < maxProcesses) {
 					host.reserve();
 					return host;

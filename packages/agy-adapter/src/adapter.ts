@@ -471,7 +471,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				);
 
 			// A stop is draining: a new turn waits for the restarted adapter. A permission answer continues a running turn.
-			// The host checks again once it has a process, since the stop can begin while this message waits for one.
+			// The queue and the host check again, since the stop can begin while this message waits for a process.
 			if (drainUntil !== null && !live?.awaitingAnswer(key))
 				return errorResponse(drainRefusal(key));
 			// A quota hold refuses a new prompt before it waits for a process; the host checks again once it has one.
@@ -502,7 +502,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				state.setBinding(key, { workspace, acpId: null });
 			let host: Awaited<ReturnType<HostPool["acquire"]>>;
 			try {
-				host = await pool.acquire(workspace);
+				host = await pool.acquire(workspace, key);
 			} catch (e) {
 				if (e instanceof HttpError) rememberError(fp, e);
 				throw e;
@@ -614,6 +614,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			drainUntil = started + ms;
 			const turns = () => pool.statusSnapshot().activeTurns;
 			state.log("drain-start", { activeTurns: turns(), drainMs: ms });
+			pool.wake();
 			// A deploy restarts the adapter seconds after the Router, before the clients the Router dropped are back for
 			// what finished meanwhile or finishes during the drain.
 			let busyAt = started;
