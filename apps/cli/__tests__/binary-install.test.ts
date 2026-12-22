@@ -31,9 +31,8 @@ const migrationGuide = readFileSync(
 const readme = readFileSync(join(root, "README.md"), "utf8");
 const agentSetup = readFileSync(join(root, "docs/agent-setup.md"), "utf8");
 // The install guide looks up the latest release instead of naming one, so these
-// tests give it a made-up one. It is newer than every real release, and sorts
-// before 9.x as text, so a block that compares names instead of versions fails.
-// Publishing a real release changes nothing here.
+// tests give it a made-up one. Publishing a real release changes nothing here,
+// a real 10.0.0 included.
 const latestVersion = "10.0.0";
 const latestTag = `v${latestVersion}`;
 const latestSha = "a".repeat(40);
@@ -431,6 +430,16 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 	};
 }
 
+// What the guides say to change for a particular release.
+const installOf = (tag: string) => (script: string) => {
+	const lookup = script.match(/release=\$\([\s\S]*?\n.*\)\n/)?.[0] ?? "";
+	expect(lookup).toContain("/releases/latest");
+	expect(script.match(/hov-router-linux-amd64/g)).toHaveLength(2);
+	return script
+		.replace(lookup, `release=${tag}\n`)
+		.replaceAll("hov-router-linux-amd64", releaseAssetName(tag));
+};
+
 describe("documented binary install (synthetic downloads)", () => {
 	it("offers the signed provenance check before the first run", () => {
 		const link =
@@ -550,13 +559,16 @@ describe("documented binary install (synthetic downloads)", () => {
 		);
 		expect(readFileSync(f.binary, "utf8")).toBe(payload);
 		expect(statSync(f.binary).mode & 0o100).toBe(0o100);
+		expect(statSync(f.versionDir).mode & 0o077).toBe(0);
 		const downloads = f.downloads();
 		expect(downloads).toHaveLength(3);
 		expect(downloads[0]).toEndWith(` ${lookupUrl}`);
 		expect(downloads[1]).toEndWith(` ${bundleBase}${latestTag}.jsonl`);
 		expect(downloads[2]).toEndWith(` ${releaseUrl}`);
-		for (const download of downloads)
+		for (const download of downloads) {
 			expect(download).toContain("--proto =https --proto-redir =https");
+			expect(download).toContain("--fail ");
+		}
 		expect(existsSync(join(f.home, "executed"))).toBe(false);
 		expect(existsSync(f.binDir)).toBe(false);
 		expect(f.run("router-release-run").status).toBe(0);
@@ -597,16 +609,6 @@ describe("documented binary install (synthetic downloads)", () => {
 		expect(existsSync(join(f.home, ".local"))).toBe(false);
 		expect(f.downloads().join("\n")).not.toContain("/releases/download/");
 	});
-
-	// What the guides say to change for a particular release.
-	const installOf = (tag: string) => (script: string) => {
-		const lookup = script.match(/release=\$\([\s\S]*?\n.*\)\n/)?.[0] ?? "";
-		expect(lookup).toContain("/releases/latest");
-		expect(script.match(/hov-router-linux-amd64/g)).toHaveLength(2);
-		return script
-			.replace(lookup, `release=${tag}\n`)
-			.replaceAll("hov-router-linux-amd64", releaseAssetName(tag));
-	};
 
 	// Real committed bundles: the checksum a reader's block would really use.
 	it.each(
@@ -785,7 +787,7 @@ describe("documented binary install (synthetic downloads)", () => {
 });
 
 describe("documented upgrade of an earlier binary install (synthetic)", () => {
-	const currentBinaryLine = String.raw`binary=$(printf '%s\n' "$HOME"/.local/lib/hov-router/*/hov-router | sort -V | tail -n 1)`;
+	const currentBinaryLine = `binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)`;
 	const toHistorical = (script: string) =>
 		script.replace(
 			currentBinaryLine,
@@ -904,6 +906,43 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 			expect(readlinkSync(join(f.binDir, name))).toBe(f.historicalBinary);
 	});
 
+	it("follows the release just installed, even when a newer one is there", () => {
+		const f = fixture();
+		expect(f.run("router-release-install").status).toBe(0);
+		expect(f.run("router-release-path").status).toBe(0);
+		// 9.0.0's record, naming the synthetic binary so its checksum passes.
+		writeFileSync(join(f.home, "served/v9.0.0.jsonl"), latestBundle);
+		const named = f.run("router-release-install", installOf("v9.0.0"));
+		expect(named.status, named.stderr).toBe(0);
+		expect(named.stdout).toContain(`Installed ${f.previousBinary}\n`);
+		const switched = f.run("router-release-upgrade");
+		expect(switched.status, switched.stderr).toBe(0);
+		expect(switched.stdout).toBe(
+			`hov-router: ${f.binary} -> ${f.previousBinary}\n`,
+		);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.previousBinary);
+	});
+
+	it("links no command to a first install whose checksum failed", () => {
+		const f = fixture("corrupt");
+		expect(f.run("router-release-install").status).toBe(1);
+		for (const marker of ["router-release-path", "router-release-upgrade"])
+			expect(f.run(marker).status, marker).not.toBe(0);
+		expect(() => lstatSync(join(f.binDir, "hov-router"))).toThrow();
+	});
+
+	it("installs again once the reader deletes the failed version directory", () => {
+		const f = fixture("corrupt");
+		expect(f.run("router-release-install").status).toBe(1);
+		const blocked = f.run("router-release-install");
+		expect(blocked.stderr).toContain("File exists");
+		expect(reference).toContain("delete that one version directory");
+		rmSync(f.versionDir, { recursive: true });
+		const retried = f.run("router-release-install");
+		// The stand-in still serves corrupt bytes: it got past the directory.
+		expect(retried.stdout).toContain("hov-router: FAILED");
+	});
+
 	it("refuses a release whose checksum failed, even with an older one installed", () => {
 		const f = fixture("corrupt");
 		f.installPrevious();
@@ -978,7 +1017,7 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 });
 
 describe("documented provenance from committed bundles (synthetic policy fixture, not cryptographic proof)", () => {
-	it("verifies the newest installed binary from its committed bundle before the separate run step", () => {
+	it("verifies the binary just installed from its committed bundle before the separate run step", () => {
 		const f = fixture();
 		f.installPrevious();
 		expect(f.run("router-release-install").status).toBe(0);

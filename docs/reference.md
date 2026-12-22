@@ -67,7 +67,7 @@ The public home is `StartupBros-com/hov-router`, repository ID `1278801682` ([re
 
 **Already have an earlier binary?** Step 1 below looks up the latest release, which can be several breaking versions newer than yours. It installs beside your version and changes nothing you run. Switching to it is an upgrade: read [Upgrade an earlier binary install](#upgrade-an-earlier-binary-install) before you do.
 
-Requires Bash on Linux x86_64, `curl`, `sed`, and GNU coreutils (`sha256sum`, `base64`, `sort`, `mkdir`, `chmod`). No GitHub CLI, Node.js, or Bun is needed.
+Requires Bash on Linux x86_64, `curl`, `sed`, and GNU coreutils (`sha256sum`, `base64`, `mkdir`, `chmod`). No GitHub CLI, Node.js, or Bun is needed.
 
 **1. Download and check.** Paste the whole block into Bash. It looks up the latest release, downloads its binary into a new version directory, checks the SHA-256, and only then makes it executable. It does not run it. It ends by naming the binary it installed and that release's notes.
 
@@ -100,16 +100,16 @@ Requires Bash on Linux x86_64, `curl`, `sed`, and GNU coreutils (`sha256sum`, `b
 
 The version comes from the release this repository marks **Latest**. The expected checksum does not come from the release page: it is read from that release's signed build record, committed on `main` in [`docs/provenance/`](provenance/). A file replaced on the release page alone is therefore refused. The checksum does not independently prove who built the binary. Before the first run, you can also [verify signed build provenance](hov-router-releases.md#optional-consumer-provenance-verification). That optional check verifies the binary against the exact repository, tag, workflow identity, and hosted runner that built it. It needs `curl`, a current GitHub CLI and network access, but no GitHub login.
 
-If any command fails, stop: do not run the binary. `File exists` naming a version directory means that release is already there: if its last install finished, you have the latest release and there is nothing to do. The block refuses any existing version path, including a symlink, and leaves partial downloads for inspection rather than deleting or overwriting them. Inspect the error and existing files before retrying.
+If any command fails, stop: do not run the binary. The block leaves a failed download in its version directory for inspection, not executable, and steps 2 and later refuse it. To try again, delete that one version directory (`$HOME/.local/lib/hov-router/` and the version number) and paste the block again. The block refuses any existing version path, including a symlink, so `File exists` naming a version directory means that release is already there. If its install finished and your commands already run it, there is nothing to do. If they run another release, point them at this one as in the [rollback step](#upgrade-an-earlier-binary-install).
 
 To install a particular release instead, put its tag in place of the lookup: `release=v8.4.0`. Releases before 8.0.0 also need the older file name `better-ccflare-linux-amd64` in place of `hov-router-linux-amd64`, which the block uses twice.
 
-**2. Run.** After the checksum (and optional provenance check) succeeds, run the binary step 1 named. This picks the newest version you have installed:
+**2. Run.** After the checksum (and optional provenance check) succeeds, run the binary step 1 named. This picks the release you downloaded last:
 
 <!-- router-release-run -->
 ```bash
 (
-  binary=$(printf '%s\n' "$HOME"/.local/lib/hov-router/*/hov-router | sort -V | tail -n 1)
+  binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)
   "$binary" --help
 )
 ```
@@ -119,13 +119,13 @@ Continue at [Start the local server](#start-the-local-server), or add the option
 
 #### Optional: add commands to PATH
 
-After verification succeeds, create `hov-router` in `$HOME/.local/bin`, pointing to the newest version you have installed. This refuses an existing file, directory, or symlink, including a broken one.
+After verification succeeds, create `hov-router` in `$HOME/.local/bin`, pointing to the release you downloaded last. This refuses an existing file, directory, or symlink, including a broken one.
 
 <!-- router-release-path -->
 ```bash
 (
   set -eu
-  binary=$(printf '%s\n' "$HOME"/.local/lib/hov-router/*/hov-router | sort -V | tail -n 1)
+  binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)
   bin_dir="$HOME/.local/bin"
   test -x "$binary"
   mkdir -p "$bin_dir"
@@ -142,7 +142,7 @@ After success, use `export PATH="$HOME/.local/bin:$PATH"` in each terminal where
 
 #### Upgrade an earlier binary install
 
-**First read what changed since your version.** `hov-router --version` prints it. Then read the upgrade section in the [release notes](https://github.com/StartupBros-com/hov-router/releases) of every later release, oldest first. When the first number of the version goes up, that release has breaking changes, and the release you just installed may be newer than anything listed here. For older installs:
+**First read what changed since your version.** `hov-router --version` prints it; without the PATH command, use the binary's full path. Then read the upgrade section in the [release notes](https://github.com/StartupBros-com/hov-router/releases) of every later release, oldest first. When the first number of the version goes up, that release has breaking changes, and the release you just installed may be newer than anything listed here. For older installs:
 
 - **9.0.0 or earlier, if you run the [Antigravity adapter](antigravity-adapter.md):** its systemd service needs both `KillMode=mixed` and `TimeoutStopSec=660`, or a stop cuts off the running turn. Compare your service file with [the guide's](antigravity-adapter.md#setup). Restart the adapter while no turn is running, because the version you are leaving cuts it off anyway.
 - **8.4.0 or earlier:** 9.0.0 has breaking changes. Read "Upgrading from 8.4.0" in the [9.0.0 release notes](https://github.com/StartupBros-com/hov-router/releases/tag/v9.0.0) and [Stateful Incident Engine](hov-router-migration.md#stateful-incident-engine): the Alerts page starts empty, webhooks send different events in a new format, usage-window warnings are gone, `GET /api/alerts` answers in a new shape, and an install with no API keys now refuses a made-up one. An install from 8.1.0 to 8.4.0 then upgrades by replacing the binary and restarting the whole service.
@@ -151,13 +151,13 @@ After success, use `export PATH="$HOME/.local/bin:$PATH"` in each terminal where
 - **6.x or earlier:** read [Upgrade leftovers removed](hov-router-migration.md#upgrade-leftovers-removed), [Insights page removed](hov-router-migration.md#insights-page-removed) and [Old model mapping formats removed](hov-router-migration.md#old-model-mapping-formats-removed): 7.0.0 no longer reads pending token rotations saved before 6.0.0, moves the alert routes off `/api/insights`, and rewrites old model-mapping data on its first start. The [7.0.0 release notes](https://github.com/StartupBros-com/hov-router/releases/tag/v7.0.0) list the other breaking changes, such as the public value feed now served at schema version 2 only.
 - **If your install used PostgreSQL, had auto-refresh on, requests a `claude-bccf-quality-*` model, or runs scripts against the router's API:** the current release runs on SQLite only, sends no auto-refresh messages, has no Auto quality lane, and answers `410 Gone` for removed API endpoints. Read [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed), [Auto-refresh removed](hov-router-migration.md#auto-refresh-removed), [Removed in 5.0.0](hov-router-migration.md#removed-in-500) and [Auto quality lane removed](hov-router-migration.md#auto-quality-lane-removed).
 
-**Then switch the commands.** Each release installs into its own version directory, so step 1 leaves an earlier release in place for rollback. If you created PATH aliases for an earlier release, the PATH block above refuses them; run this block instead, after step 1 succeeds. It points `hov-router` at the newest version you have installed, plus `wstack-router` and `better-ccflare` where an earlier guide created them, and prints each command's old and new target. It accepts only a missing alias or a symlink to a binary this guide installed (3.6.2 under `wstack-router`, or a release under `hov-router`). It checks every name before changing any, and replaces each symlink with a single rename. A service that starts `hov-router` through one of these names runs the new release from its next restart, a reboot included, so finish the reading first.
+**Then switch the commands.** Each release installs into its own version directory, so step 1 leaves an earlier release in place for rollback. If you created PATH aliases for an earlier release, the PATH block above refuses them; run this block instead, after step 1 succeeds. It points `hov-router` at the release you downloaded last, plus `wstack-router` and `better-ccflare` where an earlier guide created them, and prints each command's old and new target. Keep that output: the old target is your way back. It accepts only a missing alias or a symlink to a binary this guide installed (3.6.2 under `wstack-router`, or a release under `hov-router`). It checks every name before changing any, and replaces each symlink with a single rename. A service that starts `hov-router` through one of these names runs the new release from its next restart, a reboot included, so finish the reading first.
 
 <!-- router-release-upgrade -->
 ```bash
 (
   set -eu
-  binary=$(printf '%s\n' "$HOME"/.local/lib/hov-router/*/hov-router | sort -V | tail -n 1)
+  binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)
   bin_dir="$HOME/.local/bin"
   test -x "$binary"
   mkdir -p "$bin_dir"

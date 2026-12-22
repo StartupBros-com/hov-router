@@ -30,7 +30,7 @@ The technical reference's [binary install](reference.md#install-the-linux-x86_64
 checks the download against the SHA-256 in that release's signed build record,
 committed on `main`, but it does not check the signature. If you also want
 signed evidence of its origin, run the following block **after the checksum check
-and before running the binary**. It verifies the newest version you have installed;
+and before running the binary**. It verifies the release you downloaded last;
 set `binary` to another installed path to check that one. No manifest or additional
 release asset is needed.
 
@@ -59,7 +59,7 @@ or rewritten, so their download addresses keep working.
 ```bash
 (
   set -eu
-  binary=$(printf '%s\n' "$HOME"/.local/lib/hov-router/*/hov-router | sort -V | tail -n 1)
+  binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)
   tag="v$(basename "$(dirname "$binary")")"
   repo=StartupBros-com/hov-router
   bundle_dir=$(mktemp -d "${TMPDIR:-/tmp}/router-provenance.XXXXXX")
@@ -234,7 +234,9 @@ this block keeps every historical verification expectation. GitHub CLI 2.97 bind
 `--repo` during verification to `SourceRepositoryURI`, so replacing it with the
 current repository or an owner-only policy would change the historical trust policy.
 Like every block in this guide, it verifies its committed bundle. This block expects the 3.6.2 install
-path that earlier versions of this guide used.
+path that earlier versions of this guide used. If you installed it with the reference's
+install block and `release=v3.6.2`, set `binary` to
+`$HOME/.local/lib/hov-router/3.6.2/hov-router` first.
 
 <!-- router-release-provenance-v3.6.2 -->
 ```bash
@@ -517,7 +519,10 @@ is cut (a standing decision since 2026-11-10), after these checks:
    section), and tells upgraders what to do about any breaking change. Run every
    step and check the body gives upgraders against real builds, in upgrade order:
    the previous release first, then the new one. Compare what each prints with
-   what the body says it prints. 6.4.0's draft told a rollback to read the
+   what the body says it prints. The body also carries a `Verify the download` block:
+   copy the previous release's and change its tag, source commit, binary checksum and
+   bundle checksum. Nothing generates it, and this guide's table stops at 9.0.1, so
+   it is where readers of a later release find them. 6.4.0's draft told a rollback to read the
    `profiles` array of `GET /api/route-profiles`. In the real response that is
    `data.profiles`, and only running the step showed it.
 5. The new release's attestation bundle is on `main` as
@@ -545,7 +550,9 @@ nothing to update. Check that `releases/latest` names it, that the tag ref is un
 that the [announce run](#publishing-announces-the-release) succeeded, and that the install
 reference's first block works in an empty home. Publish a fix for an older release line
 with `make_latest: "false"`, or new installs would get the older line. If a release turns
-out to be broken, marking the previous one as Latest sends new installs back to it.
+out to be broken, marking the previous one as Latest sends new installs back to it. It
+changes nothing for people who already installed the broken one: publish a fix, or tell
+them to roll back.
 
 When a release has breaking changes or needs a step from upgraders, add a line for it to
 the list in the reference's
