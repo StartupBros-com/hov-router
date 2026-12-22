@@ -480,7 +480,7 @@ describe("a turn whose Router stopped", () => {
 		env: Env,
 		sid: string,
 		body: ReturnType<typeof mainBody>,
-		router?: ReturnType<typeof listen>,
+		router?: { stop(force: boolean): unknown },
 	) {
 		const ac = new AbortController();
 		const res = await fetch(`${env.url}/v1/messages?beta=true`, {
@@ -557,6 +557,33 @@ describe("a turn whose Router stopped", () => {
 		const sid = SID("second");
 		const ws = makeProject(env, "second", sid);
 		await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
+		expect(await parked(env)).toBe(true);
+	});
+
+	test("is found behind another program that has the first port", async () => {
+		const site = (answer: () => Response) =>
+			Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: answer });
+		const other = site(() => new Response("<h1>my site</h1>"));
+		const router = site(() =>
+			Response.json({ version: "9.1.0", strategy: "session" }),
+		);
+		const env = mk({ routerPorts: [other.port, router.port] });
+		const sid = SID("behind");
+		const ws = makeProject(env, "behind", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
+		expect(await parked(env)).toBe(true);
+		other.stop(true);
+	});
+
+	test("whose port closes just after its connections is still seen to stop", async () => {
+		const router = listen();
+		const env = mk({ routerPorts: [router.port], retryGraceMs: 2000 });
+		const sid = SID("late");
+		const ws = makeProject(env, "late", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP30")]));
+		await waitFor(() => events(env, "http-detach").length === 1);
+		await Bun.sleep(150);
+		router.stop(true);
 		expect(await parked(env)).toBe(true);
 	});
 
@@ -645,6 +672,22 @@ describe("a turn whose Router stopped", () => {
 		expect(await parked(env)).toBe(true);
 		expect(events(env, "cancel")).toHaveLength(0);
 		expect(await activeTurns(env)).toBe(1);
+	});
+
+	test("a max_tokens stop nobody continues still ends the turn while the Router is up", async () => {
+		const router = listen();
+		const env = mk({
+			routerPorts: [router.port],
+			yieldAfterMs: 400,
+			yieldGraceMs: 300,
+		});
+		const sid = SID("maxup");
+		const ws = makeProject(env, "maxup", sid);
+		const r = await post(env, sid, mainBody(ws, [user("DRIP60")]));
+		expect(r.stop).toBe("max_tokens");
+		expect(await cancelled(env)).toBe(true);
+		expect(events(env, "router-lost")).toHaveLength(0);
+		router.stop(true);
 	});
 
 	test("while the request still waited to start keeps running too", async () => {

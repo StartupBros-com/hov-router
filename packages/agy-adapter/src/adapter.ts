@@ -41,7 +41,7 @@ import {
 	titleFromRequest,
 } from "./request";
 import { localTextResponse } from "./sse";
-import { firstListening } from "./sse-streamer";
+import { findRouter } from "./sse-streamer";
 import { AdapterState, keyHash, sha } from "./state";
 import {
 	findTranscript,
@@ -188,7 +188,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		acceptedAt: number,
 	): Promise<Response> {
 		// Asked before anything waits (a transcript, a free process): the Router can stop meanwhile.
-		const routerPort = firstListening(cfg.routerPorts);
+		const routerPort = findRouter(cfg.routerPorts);
 		const model = String(body.model ?? "");
 		const stream = body.stream === true;
 		const key = req.headers.get("x-claude-code-session-id") ?? "";

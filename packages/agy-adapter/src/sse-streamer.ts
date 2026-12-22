@@ -53,10 +53,28 @@ export const refusesConnections = (port: number) =>
 		);
 	});
 
-/** The first of these ports that something listens on, or 0. */
-export const firstListening = async (ports: readonly number[]) => {
-	for (const port of ports) if (!(await refusesConnections(port))) return port;
-	return 0;
+/** Whether a Router answers on this port: its health page, which needs no key, names a version and a strategy. */
+const isRouter = async (port: number) => {
+	try {
+		const res = await fetch(`http://127.0.0.1:${port}/health`, {
+			signal: AbortSignal.timeout(5000),
+		});
+		const health = await res.json();
+		return (
+			typeof health?.version === "string" && typeof health.strategy === "string"
+		);
+	} catch {
+		return false;
+	}
+};
+
+/** The Router's port: the only one of these that something listens on, else the first where a Router answers. 0 for none. */
+export const findRouter = async (ports: readonly number[]) => {
+	const refused = await Promise.all(ports.map(refusesConnections));
+	const open = ports.filter((_, i) => !refused[i]);
+	if (open.length < 2) return open[0] ?? 0;
+	const routers = await Promise.all(open.map(isRouter));
+	return open[Math.max(routers.indexOf(true), 0)];
 };
 
 /**
@@ -123,7 +141,13 @@ export function streamSegment(
 	/** Give the turn the long wait when its response ended because, or while, the Router is down. */
 	const waitForRouter = async (ended: Yield | Segment["graceTimer"]) => {
 		const port = await ctx.routerPort;
-		if (port === 0 || !(await refusesConnections(port))) return;
+		if (port === 0) return;
+		// A killed Router's connections can drop just before its port closes (1 of 25 kills), so look again for as long as
+		// a dropped client has to come back.
+		while (!(await refusesConnections(port))) {
+			if (seg.graceTimer !== ended) return;
+			await Bun.sleep(100);
+		}
 		// Replaced or gone: a request attached meanwhile, or the wait ran out.
 		if (
 			!ended ||
