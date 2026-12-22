@@ -2561,14 +2561,16 @@ describe("Claude Code gateway model route profiles", () => {
 		});
 		const { fetchMock, requests } = installJsonUpstream();
 		type History = Awaited<
-			ReturnType<RouteBindingHistoryReader["listRouteBindingSessionsSince"]>
+			ReturnType<RouteBindingHistoryReader["listRouteBindingSessions"]>
 		>;
 		let deliver!: (history: History) => void;
+		const reads = [
+			new Promise<History>((resolve) => {
+				deliver = resolve;
+			}),
+		];
 		const reader: RouteBindingHistoryReader = {
-			listRouteBindingSessionsSince: () =>
-				new Promise<History>((resolve) => {
-					deliver = resolve;
-				}),
+			listRouteBindingSessions: async () => (await reads.shift()) ?? [],
 		};
 		const restoring = restoreModelRouteBindings({ registry, reader });
 		// The same child the previous test refuses as unbound, sent by the
@@ -2588,17 +2590,14 @@ describe("Claude Code gateway model route profiles", () => {
 		expect(harness.getAllAccounts).not.toHaveBeenCalled();
 		expect(fetchMock).not.toHaveBeenCalled();
 
-		deliver({
-			sessions: [
-				{
-					apiKeyId: "key-1",
-					sessionId: "restored-session",
-					routeProfileId: "pro-primary-sol",
-					lastStartedAt: Date.now() - 60_000,
-				},
-			],
-			capReached: false,
-		});
+		deliver([
+			{
+				apiKeyId: "key-1",
+				sessionId: "restored-session",
+				routeProfileId: "pro-primary-sol",
+				lastStartedAt: Date.now() - 60_000,
+			},
+		]);
 		expect((await restoring)?.bindingsRestored).toBe(1);
 		const response = await pending;
 		expect(response.status).toBe(200);
@@ -4786,17 +4785,14 @@ describe("catalog-role Codex route profiles", () => {
 			const restored = await restoreModelRouteBindings({
 				registry,
 				reader: {
-					listRouteBindingSessionsSince: async () => ({
-						sessions: [
-							{
-								apiKeyId: "key-1",
-								sessionId,
-								routeProfileId: profileId,
-								lastStartedAt: Date.now() - 60_000,
-							},
-						],
-						capReached: false,
-					}),
+					listRouteBindingSessions: async () => [
+						{
+							apiKeyId: "key-1",
+							sessionId,
+							routeProfileId: profileId,
+							lastStartedAt: Date.now() - 60_000,
+						},
+					],
 				},
 			});
 			expect(restored?.bindingsRestored).toBe(1);

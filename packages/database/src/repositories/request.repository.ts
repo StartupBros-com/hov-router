@@ -26,7 +26,7 @@ const log = new Logger("RequestRepository");
 /** Upper bound for a stored client session id. Generous for real ids
  * (`user_<hash>_account_<hash>_session_<uuid>` is well under 200), tight
  * enough that a hostile or buggy client cannot grow every row without limit. */
-const CLIENT_SESSION_ID_MAX_LEN = 200;
+export const CLIENT_SESSION_ID_MAX_LEN = 200;
 
 /**
  * The client session id comes straight from the request body
@@ -252,90 +252,83 @@ interface TokenAggregateRow {
 }
 
 export class RequestRepository extends BaseRepository<RequestData> {
-	async listAffinityLaneSummariesSince(
-		sinceMs: number,
-		limit: number,
-	): Promise<{ summaries: string[]; capReached: boolean }> {
-		// REPLACE matches the literal, case-sensitive key on both TEXT backends.
-		// Keep malformed JSON for the restore parser rather than parsing in SQL.
+	/**
+	 * Routing summaries of requests saved in [fromMs, untilMs) that recorded an
+	 * affinity lane, for restoring session pins at startup.
+	 */
+	async listAffinityLaneSummaries(
+		fromMs: number,
+		untilMs: number,
+	): Promise<string[]> {
+		// The text goes back whole: extracting JSON here costs far more than the
+		// restore's own parser, which also handles malformed text.
 		const rows = await this.queryOffThread<{ routing_attempt_summary: string }>(
 			`SELECT routing_attempt_summary FROM requests
-			 WHERE timestamp >= ?
-			   AND REPLACE(routing_attempt_summary, '"affinityLane"', '') <> routing_attempt_summary
-			 ORDER BY timestamp DESC LIMIT ?`,
-			[sinceMs, limit + 1],
+			 WHERE timestamp >= ? AND timestamp < ?
+			   AND INSTR(routing_attempt_summary, '"affinityLane"') > 0`,
+			[fromMs, untilMs],
 			"bulk",
 		);
-		return {
-			summaries: rows.slice(0, limit).map((row) => row.routing_attempt_summary),
-			capReached: rows.length > limit,
-		};
+		return rows.map((row) => row.routing_attempt_summary);
 	}
 
 	/**
-	 * Each Claude Code session's newest committed request inside the window, for
-	 * restoring route-profile bindings at startup. "Newest" is by start time
-	 * (`timestamp` is written at completion), and only rows that selected an
-	 * account count, because only those can commit a binding. Sessions whose
-	 * newest such row carried no route profile are omitted: they were native.
-	 * SQLite returns the bare `route_profile_id` from the row holding MAX(started).
+	 * Each Claude Code session's newest committed request among those saved in
+	 * [fromMs, untilMs), for restoring route-profile bindings at startup.
+	 * "Newest" is by start time (`timestamp` is written at completion), and only
+	 * rows that selected an account count, because only those can commit a
+	 * binding. A null `routeProfileId` means that request was native.
+	 * SQLite returns the bare `route_profile_id` from the row holding MAX(...).
 	 */
-	async listRouteBindingSessionsSince(
-		sinceMs: number,
-		limit: number,
-	): Promise<{
-		sessions: Array<{
+	async listRouteBindingSessions(
+		fromMs: number,
+		untilMs: number,
+	): Promise<
+		Array<{
 			apiKeyId: string;
 			sessionId: string;
-			routeProfileId: string;
+			routeProfileId: string | null;
 			lastStartedAt: number;
-		}>;
-		capReached: boolean;
-	}> {
+		}>
+	> {
 		const rows = await this.queryOffThread<{
 			api_key_id: string;
-			session_id: string;
-			route_profile_id: string;
+			client_session_id: string;
+			route_profile_id: string | null;
 			last_started: number;
 		}>(
-			`SELECT api_key_id, session_id, route_profile_id, last_started FROM (
-				SELECT api_key_id, session_id, route_profile_id, MAX(started) AS last_started
-				FROM (
-					SELECT api_key_id,
-						CASE WHEN json_valid(client_session_id) THEN
-							CASE WHEN json_type(client_session_id, '$.session_id') = 'text'
-								THEN json_extract(client_session_id, '$.session_id') END
-						END AS session_id,
-						route_profile_id,
-						timestamp - COALESCE(response_time_ms, 0) AS started
-					FROM requests
-					WHERE timestamp >= ?
-					  -- An expression, not "api_key_id IS NOT NULL": that column test
-					  -- lets the planner read the partial api-key index for every key
-					  -- and all of history instead of the timestamp range.
-					  AND COALESCE(api_key_id, '') <> ''
-					  AND client_session_id IS NOT NULL
-					  AND account_used IS NOT NULL
-					  AND path = '/v1/messages'
-					  AND COALESCE(internal_origin, 0) = 0
-				)
-				WHERE session_id IS NOT NULL AND session_id <> ''
-				GROUP BY api_key_id, session_id
-			)
-			WHERE route_profile_id IS NOT NULL AND route_profile_id <> ''
-			ORDER BY last_started DESC LIMIT ?`,
-			[sinceMs, limit + 1],
+			`SELECT api_key_id, client_session_id, route_profile_id,
+				MAX(timestamp - COALESCE(response_time_ms, 0)) AS last_started
+			FROM requests
+			WHERE timestamp >= ? AND timestamp < ?
+			  -- An expression, not "api_key_id IS NOT NULL": that column test
+			  -- lets the planner read the partial api-key index for every key
+			  -- and all of history instead of the timestamp range.
+			  AND COALESCE(api_key_id, '') <> ''
+			  AND client_session_id IS NOT NULL
+			  AND account_used IS NOT NULL
+			  AND path = '/v1/messages'
+			  AND COALESCE(internal_origin, 0) = 0
+			GROUP BY api_key_id, client_session_id`,
+			[fromMs, untilMs],
 			"bulk",
 		);
-		return {
-			sessions: rows.slice(0, limit).map((row) => ({
-				apiKeyId: row.api_key_id,
-				sessionId: row.session_id,
-				routeProfileId: row.route_profile_id,
-				lastStartedAt: Number(row.last_started),
-			})),
-			capReached: rows.length > limit,
-		};
+		return rows.flatMap((row) => {
+			// Matched as text: CLIENT_SESSION_ID_MAX_LEN cuts most of Claude Code's
+			// JSON ids off before the closing brace, after the session id.
+			const sessionId = /"session_id":"([^"]+)"/.exec(
+				row.client_session_id,
+			)?.[1];
+			if (!sessionId) return [];
+			return [
+				{
+					apiKeyId: row.api_key_id,
+					sessionId,
+					routeProfileId: row.route_profile_id || null,
+					lastStartedAt: Number(row.last_started),
+				},
+			];
+		});
 	}
 
 	async save(data: RequestData): Promise<void> {

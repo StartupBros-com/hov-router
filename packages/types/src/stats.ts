@@ -252,7 +252,7 @@ export interface AffinityRestoreHealth {
 	recordsRead: number;
 	pinsRestored: number;
 	durationMs: number | null;
-	abandonReason: "read_failed" | "row_cap" | "budget" | null;
+	abandonReason: "read_failed" | null;
 }
 
 /** Restart-scoped routing state and monotonic transition counters. */

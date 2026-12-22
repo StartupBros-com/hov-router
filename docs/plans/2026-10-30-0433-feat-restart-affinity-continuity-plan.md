@@ -21,6 +21,7 @@ execution: code
 - **Finishing:** `ce-work` implements the units and merges the PR under AGENTS.md. Deploying is a separate backend-only run of `scripts/deploy-ccflare.sh`, and the Success Criteria are read at least 14 days after it.
 - **Open blockers:** none.
 - **Status (2026-10-31):** shipped in #661 (9193caf7) and deployed backend-only on 2026-10-30. The first restored start, at 23:40 UTC, rebuilt 30 pins in 328 ms. The Success Criteria read is #664, due no earlier than 2026-11-13 23:06 UTC, and its query spec lives there. #663 tracks attributing the post-#510 remap rise.
+- **Superseded in part (2026-12-22, #1128):** the single capped read and the empty table on a budget overrun (R8, KTD5, KTD6 and the `budget` and `row_cap` reasons in KTD11) are gone. At this history size the read outlasted the budget on every start, so no pin was restored. The restore now reads newest first in slices, opens the gate at the budget and keeps restoring behind live traffic.
 
 ---
 

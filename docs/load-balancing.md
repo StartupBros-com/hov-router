@@ -250,7 +250,7 @@ When an existing sticky-drain owner is outclassed only by a higher pace band in 
 
 Better-tier/rung recovery, unavailable or excluded owners, and strict mode are not protected by that warm-cache hold. Route-circuit and explicit owner-retention decisions remain authoritative.
 
-Client/lane affinity lives in a bounded process-local map, separate from account counters. Active lanes refresh an idle TTL (five hours by default). Routing records allow best-effort restoration after a backend restart; `/health` reports `routing.affinityRestore`. Restoration covers ordinary and route-profile lanes under affinity and sticky drain, but can stop at its three-second budget or 20,000-record cap. Helper lanes, strategy replacement, expiry, eviction, and changed lane identity can also cause new assignment. Affinity is not a durable account lock or a guarantee of upstream cache retention.
+Client/lane affinity lives in a bounded process-local map, separate from account counters. Active lanes refresh an idle TTL (five hours by default). Routing records allow best-effort restoration after a backend restart; `/health` reports `routing.affinityRestore`. Restoration covers ordinary and route-profile lanes under affinity and sticky drain. It reads history newest first: requests wait for it at most three seconds, and older lanes come back while requests are already being served, unless a live request has assigned them first. Helper lanes, strategy replacement, expiry, eviction, and changed lane identity can also cause new assignment. Affinity is not a durable account lock or a guarantee of upstream cache retention.
 
 ### Per-request spreading
 

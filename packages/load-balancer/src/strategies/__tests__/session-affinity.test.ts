@@ -161,7 +161,7 @@ describe("SessionAffinityStrategy", () => {
 			session?.finish({
 				...outcome,
 				state: "abandoned",
-				abandonReason: "budget",
+				abandonReason: "read_failed",
 			});
 			expect(session?.install([record("late", START)])).toBe(0);
 			expect(restoring.getRoutingHealth().affinityRestore).toEqual(outcome);
