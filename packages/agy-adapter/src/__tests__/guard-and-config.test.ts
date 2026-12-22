@@ -282,6 +282,14 @@ describe("config", () => {
 		);
 	});
 
+	test("--router-port replaces the ports the Router is looked for on, and 0 turns the look off", () => {
+		const h = tmp();
+		const ports = (...argv: string[]) => buildConfig(argv, {}, h).routerPorts;
+		expect(ports()).toEqual([8788, 8080]);
+		expect(ports("--router-port", "9000")).toEqual([9000]);
+		expect(ports("--router-port", "0")).toEqual([]);
+	});
+
 	test("a missing or malformed policy file is a usage error that names the file", () => {
 		const h = tmp();
 		const f = join(h, "policy.json");

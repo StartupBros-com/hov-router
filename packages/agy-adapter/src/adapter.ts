@@ -41,7 +41,7 @@ import {
 	titleFromRequest,
 } from "./request";
 import { localTextResponse } from "./sse";
-import { refusesConnections } from "./sse-streamer";
+import { firstListening } from "./sse-streamer";
 import { AdapterState, keyHash, sha } from "./state";
 import {
 	findTranscript,
@@ -188,10 +188,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		acceptedAt: number,
 	): Promise<Response> {
 		// Asked before anything waits (a transcript, a free process): the Router can stop meanwhile.
-		const routerWasUp =
-			cfg.routerPort > 0
-				? refusesConnections(cfg.routerPort).then((refused) => !refused)
-				: Promise.resolve(false);
+		const routerPort = firstListening(cfg.routerPorts);
 		const model = String(body.model ?? "");
 		const stream = body.stream === true;
 		const key = req.headers.get("x-claude-code-session-id") ?? "";
@@ -431,7 +428,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		const ctx = {
 			acceptedAt,
 			requestTokens: estimateRequestTokens(body),
-			routerWasUp,
+			routerPort,
 		};
 		return withAdmission(key, async () => {
 			const live = pool.peek(workspace);

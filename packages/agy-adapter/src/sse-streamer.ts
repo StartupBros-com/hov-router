@@ -53,6 +53,12 @@ export const refusesConnections = (port: number) =>
 		);
 	});
 
+/** The first of these ports that something listens on, or 0. */
+export const firstListening = async (ports: readonly number[]) => {
+	for (const port of ports) if (!(await refusesConnections(port))) return port;
+	return 0;
+};
+
 /**
  * Attach (or re-attach after a client retry) an HTTP SSE response to a dispatched turn.
  * Uses silence-gated keepalive pings (reset on every non-ping write) and a disconnect
@@ -116,11 +122,8 @@ export function streamSegment(
 	};
 	/** Give the turn the long wait when its response ended because, or while, the Router is down. */
 	const waitForRouter = async (ended: Yield | Segment["graceTimer"]) => {
-		if (
-			!(await ctx.routerWasUp) ||
-			!(await refusesConnections(deps.cfg.routerPort))
-		)
-			return;
+		const port = await ctx.routerPort;
+		if (port === 0 || !(await refusesConnections(port))) return;
 		// Replaced or gone: a request attached meanwhile, or the wait ran out.
 		if (
 			!ended ||

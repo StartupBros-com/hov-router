@@ -117,8 +117,8 @@ export interface ResponseCtx {
 	acceptedAt: number;
 	/** The request's own size in tokens (estimated), reported to Claude Code as input_tokens. */
 	requestTokens: number;
-	/** Whether the Router's port answered when the request came in; a port that never does has no Router behind it. */
-	routerWasUp: Promise<boolean>;
+	/** The port the Router answered on when the request came in, or 0: a port that never does has no Router behind it. */
+	routerPort: Promise<number>;
 }
 
 export interface Segment {
