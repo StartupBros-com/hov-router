@@ -375,7 +375,7 @@ const CONTINUE_RE = new RegExp(`^(?:${CONTINUE_WORDS})[.!?]*$`, "i");
 
 /** A typed message that only says to go on ("continue", "keep going"): it attaches to a turn that is still running. */
 export const isContinuation = (parts: readonly string[]): boolean =>
-	parts.length === 1 && CONTINUE_RE.test(parts[0].trim());
+	parts.length > 0 && parts.every((p) => CONTINUE_RE.test(p.trim()));
 const SYNTHETIC_API_ERROR_RE = /^API Error:\s*\d{3}\b/i;
 
 /** The lines outside fenced code blocks: the adapter shows edits and command output in fences. */

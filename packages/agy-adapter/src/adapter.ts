@@ -41,6 +41,7 @@ import {
 	titleFromRequest,
 } from "./request";
 import { localTextResponse } from "./sse";
+import { refusesConnections } from "./sse-streamer";
 import { AdapterState, keyHash, sha } from "./state";
 import {
 	findTranscript,
@@ -152,7 +153,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		return jsonError(
 			409,
 			"api_error",
-			`The Antigravity adapter is restarting. It lets ${turns} running turn(s) finish first, for at most ${Math.ceil(left / 60_000)} more min; Claude Code sends this message again by itself.`,
+			`The Antigravity adapter is restarting. It lets running turns finish first, for at most ${Math.ceil(left / 60_000)} more min; Claude Code sends this message again by itself.`,
 			{
 				"x-should-retry": "true",
 				"retry-after": String(Math.min(60, Math.ceil(left / 1000) + 2)),
@@ -179,6 +180,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 		body: Body,
 		acceptedAt: number,
 	): Promise<Response> {
+		// Asked before anything waits (a transcript, a free process): the Router can stop meanwhile.
+		const routerWasUp =
+			cfg.routerPort > 0
+				? refusesConnections(cfg.routerPort).then((refused) => !refused)
+				: Promise.resolve(false);
 		const model = String(body.model ?? "");
 		const stream = body.stream === true;
 		const key = req.headers.get("x-claude-code-session-id") ?? "";
@@ -415,7 +421,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			);
 		}
 
-		const ctx = { acceptedAt, requestTokens: estimateRequestTokens(body) };
+		const ctx = {
+			acceptedAt,
+			requestTokens: estimateRequestTokens(body),
+			routerWasUp,
+		};
 		return withAdmission(key, async () => {
 			const live = pool.peek(workspace);
 			const known = live?.segment(key, fp);
@@ -431,7 +441,11 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			}
 			// Claude Code continuing after a yield, or a typed "continue": the turn is still running (or finished
 			// meanwhile); attach to it instead of sending anything to Antigravity.
-			if (live && (resume || isContinuation(parts))) {
+			// Claude Code merges a message typed after a response that dropped before its first text into the one before it.
+			if (
+				live &&
+				(resume || isContinuation(parts) || isContinuation(freshParts))
+			) {
 				const attached = await live.attachYielded({
 					key,
 					fp,
@@ -592,8 +606,15 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			drainUntil = started + ms;
 			const turns = () => pool.statusSnapshot().activeTurns;
 			state.log("drain-start", { activeTurns: turns(), drainMs: ms });
-			while (turns() > 0 && Date.now() < drainUntil)
+			// A deploy restarts the adapter seconds after the Router, before the clients the Router dropped are back for
+			// what finished meanwhile or finishes during the drain.
+			let busyAt = started;
+			while (Date.now() < drainUntil) {
+				if (turns() > 0 || server.pendingRequests > 0) busyAt = Date.now();
+				else if (!pool.holdsAnswer || Date.now() >= busyAt + cfg.drainAnswerMs)
+					break;
 				await new Promise((r) => setTimeout(r, 250));
+			}
 			const left = turns();
 			state.log("drain-end", {
 				waitedMs: Date.now() - started,

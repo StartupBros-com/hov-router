@@ -1,3 +1,4 @@
+import { connect } from "node:net";
 import type { AdapterConfig } from "./config";
 import {
 	MAX_AUTO_RESUMES,
@@ -37,6 +38,21 @@ export const yieldStoppedLine = (waitMs: number) =>
 /** Opens a reattached response that has nothing new yet: the Router holds a response until its first text. */
 export const RESUMED_LINE = "› Antigravity is still working\n";
 
+/** Whether nothing listens on this port. A slow accept counts as listening, so a busy Router is never taken for a stopped one. */
+export const refusesConnections = (port: number) =>
+	new Promise<boolean>((resolve) => {
+		const socket = connect({ host: "127.0.0.1", port });
+		const settle = (refused: boolean) => {
+			socket.destroy();
+			resolve(refused);
+		};
+		socket.setTimeout(1000, () => settle(false));
+		socket.once("connect", () => settle(false));
+		socket.once("error", (e: NodeJS.ErrnoException) =>
+			settle(e.code === "ECONNREFUSED"),
+		);
+	});
+
 /**
  * Attach (or re-attach after a client retry) an HTTP SSE response to a dispatched turn.
  * Uses silence-gated keepalive pings (reset on every non-ping write) and a disconnect
@@ -46,6 +62,9 @@ export const RESUMED_LINE = "› Antigravity is still working\n";
  * response at a fixed age, and a cut looks like Esc. The yield ends with max_tokens, which Claude Code answers by
  * continuing at once, or with end_turn once MAX_AUTO_RESUMES continuations followed the last human message. The next
  * request that attaches (turn-runner attachYielded) streams from where this one stopped.
+ *
+ * A response dropped because the Router stopped leaves the turn running the same way: its client cannot come back until
+ * the Router does, and then either retries the request or, in an open chat, waits for a typed "continue".
  */
 export function streamSegment(
 	seg: Segment,
@@ -61,7 +80,60 @@ export function streamSegment(
 		clearTimeout(seg.graceTimer);
 		seg.graceTimer = null;
 	}
+	// This response is the one the turn was waiting for, also when it is a retry of the request that was dropped.
+	if (task.yielded?.grace) clearTimeout(task.yielded.grace);
+	task.yielded = null;
 	const graceMs = deps.cfg.retryGraceMs;
+	/** Index of the next event this response writes. */
+	let i = seg.start;
+	/** Leave the turn running with no response attached, and stop it when nothing picks it up within waitMs. */
+	const park = (stop: Yield["stop"], waitMs: number) => {
+		const now = Date.now();
+		const y: Yield = {
+			deliveredTo: i,
+			stop,
+			at: now,
+			until: now + waitMs,
+			grace: null,
+		};
+		task.yielded = y;
+		// Claude Code continues a max_tokens stop within seconds, or after a compaction it runs first; the others wait
+		// much longer, for a typed continue. Either way a client that never comes back (Esc between the responses, a
+		// closed terminal) must not leave agy working unwatched for good.
+		y.grace = setTimeout(async () => {
+			y.grace = null;
+			// The Router can also have stopped since: its client is still trying to continue.
+			if (stop === "max_tokens") await waitForRouter(y);
+			if (task.yielded !== y || terminal(task)) return;
+			push(task, { k: "progress", text: yieldStoppedLine(waitMs) });
+			void deps.cancelTask(
+				task,
+				`no request continued the turn within ${waitMs} ms of a ${stop} yield`,
+				false,
+			);
+		}, waitMs);
+		return y;
+	};
+	/** Give the turn the long wait when its response ended because, or while, the Router is down. */
+	const waitForRouter = async (ended: Yield | Segment["graceTimer"]) => {
+		if (
+			!(await ctx.routerWasUp) ||
+			!(await refusesConnections(deps.cfg.routerPort))
+		)
+			return;
+		// Replaced or gone: a request attached meanwhile, or the wait ran out.
+		if (
+			!ended ||
+			(seg.graceTimer !== ended && task.yielded !== ended) ||
+			task.cancelling ||
+			task.state === "awaiting-permission"
+		)
+			return;
+		if (seg.graceTimer) clearTimeout(seg.graceTimer);
+		seg.graceTimer = null;
+		park("router-lost", deps.cfg.yieldHumanWaitMs);
+		deps.log("router-lost", { fp: seg.fp.slice(0, 12), events: i });
+	};
 	let detached = false;
 	const detach = (why: string) => {
 		if (detached) return;
@@ -92,6 +164,7 @@ export function streamSegment(
 					`client disconnected (${why}) and did not retry within ${graceMs} ms`,
 				);
 		}, graceMs);
+		void waitForRouter(seg.graceTimer);
 	};
 
 	const pingMs = deps.cfg.keepalivePingMs;
@@ -133,7 +206,6 @@ export function streamSegment(
 			};
 			write(messageStart(id, model));
 			const blocks = new BlockStream(write);
-			let i = seg.start;
 			if (opts.resumed && i >= task.events.length && !terminal(task))
 				blocks.line(RESUMED_LINE);
 			const end = (stop: string, usage?: TurnUsage, why = "complete") => {
@@ -159,14 +231,7 @@ export function streamSegment(
 						? deps.cfg.yieldGraceMs
 						: deps.cfg.yieldHumanWaitMs;
 				blocks.line(stop === "max_tokens" ? YIELD_LINE : yieldWaitLine(waitMs));
-				const y: Yield = {
-					deliveredTo: i,
-					stop,
-					at: now,
-					until: now + waitMs,
-					grace: null,
-				};
-				task.yielded = y;
+				const y = park(stop, waitMs);
 				deps.log("turn-yield", {
 					fp: seg.fp.slice(0, 12),
 					stop,
@@ -175,19 +240,8 @@ export function streamSegment(
 					events: i,
 				});
 				end(stop, undefined, "yield");
-				// Claude Code continues a max_tokens stop within seconds, or after a compaction it runs first; an end_turn
-				// one waits much longer, for a typed continue. Either way a client that never comes back (Esc between the
-				// responses, a closed terminal) must not leave agy working unwatched for good.
-				y.grace = setTimeout(() => {
-					y.grace = null;
-					if (task.yielded !== y || terminal(task)) return;
-					push(task, { k: "progress", text: yieldStoppedLine(waitMs) });
-					void deps.cancelTask(
-						task,
-						`no request continued the turn within ${waitMs} ms of a ${stop} yield`,
-						false,
-					);
-				}, waitMs);
+				// Claude Code continues by itself but keeps being refused, for longer than yieldGraceMs in a slow restart.
+				if (stop === "max_tokens") void waitForRouter(y);
 			};
 			try {
 				for (;;) {

@@ -44,6 +44,12 @@ export interface AdapterConfig {
 	queueWaitMs: number;
 	idleProcessMs: number;
 	retryGraceMs: number;
+	/**
+	 * The Router's port on this host. When a response drops and this port, open when the response began, refuses
+	 * connections, the Router stopped rather than the client: the turn waits for its client like after an end_turn
+	 * yield. 0 never checks.
+	 */
+	routerPort: number;
 	askTimeoutMs: number;
 	cancelWaitMs: number;
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
@@ -66,6 +72,8 @@ export interface AdapterConfig {
 	 * refused meanwhile with a retry-after Claude Code honours. 0 does not wait.
 	 */
 	drainMs: number;
+	/** The part of that wait a finished answer also gets when nobody has come back for it yet. */
+	drainAnswerMs: number;
 	/** How long a command runs before it gets a "Running" line; shorter commands get only their finished line. */
 	runningLineMs: number;
 	/** Downstream SSE silence before emitting an Anthropic keepalive ping (reset on every non-ping write). */
@@ -145,6 +153,8 @@ export const DEFAULT_YIELD_HUMAN_WAIT_MS = 4 * 60 * 60_000;
  * longest drain a new message rides out by itself.
  */
 export const DEFAULT_DRAIN_MS = 600_000;
+/** Long enough for a client the Router dropped to reconnect or for its user to type `continue`. */
+export const DEFAULT_DRAIN_ANSWER_MS = 120_000;
 /** A quiet command such as a CI wait can run for an hour or more; the turn still has a bound. */
 export const DEFAULT_TOOL_IDLE_TURN_MS = 2 * 60 * 60_000;
 
@@ -182,6 +192,7 @@ const VALUE_FLAGS = new Set([
 	"max-image-bytes",
 	"handoff-max-chars",
 	"yield-after-ms",
+	"router-port",
 	"drain-ms",
 	"policy-file",
 	"deny-tool",
@@ -218,6 +229,7 @@ Usage: hov-router agy-adapter [options]
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
   --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
   --handoff-max-chars <n>     Maximum characters in a TMPDIR context handoff digest (default 64000)
+  --router-port <n>           The Router's port on this host; a turn whose Router stopped waits for its client (default 8788; 0 never checks)
   --yield-after-ms <n>        End a response this old with max_tokens and let Claude Code continue the running turn (default 1320000; 0 never)
   --drain-ms <n>              On SIGTERM, let running turns finish this long before stopping; a second signal skips the drain (default 600000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
@@ -261,12 +273,13 @@ function intOpt(
 	raw: string | undefined,
 	dflt: number,
 	min = 0,
+	max = Number.MAX_SAFE_INTEGER,
 ): number {
 	if (raw === undefined) return dflt;
 	const n = Number(raw);
-	if (!Number.isInteger(n) || n < min)
+	if (!Number.isInteger(n) || n < min || n > max)
 		throw new AdapterUsageError(
-			`--${name} must be an integer >= ${min}, got '${raw}'`,
+			`--${name} must be an integer >= ${min}${max < Number.MAX_SAFE_INTEGER ? ` and <= ${max}` : ""}, got '${raw}'`,
 		);
 	return n;
 }
@@ -387,6 +400,7 @@ export function buildConfig(
 		idleProcessMs: 30 * 60_000,
 		// Claude Code re-sent a dropped stream 0.57 s after the drop (2026-12-06 fixture run); 3 s covers that.
 		retryGraceMs: 3000,
+		routerPort: intOpt("router-port", get("router-port"), 8788, 0, 65_535),
 		askTimeoutMs: 10 * 60_000,
 		cancelWaitMs: 15_000,
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),
@@ -402,6 +416,7 @@ export function buildConfig(
 		yieldGraceMs: DEFAULT_YIELD_GRACE_MS,
 		yieldHumanWaitMs: DEFAULT_YIELD_HUMAN_WAIT_MS,
 		drainMs: intOpt("drain-ms", get("drain-ms"), DEFAULT_DRAIN_MS, 0),
+		drainAnswerMs: DEFAULT_DRAIN_ANSWER_MS,
 		// The Router holds a response until its first text or thinking; a command that opens a turn shows it is alive.
 		runningLineMs: 10_000,
 		keepalivePingMs: DEFAULT_KEEPALIVE_PING_MS,
