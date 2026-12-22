@@ -138,7 +138,7 @@ After verification succeeds, create `hov-router` in `$HOME/.local/bin`, pointing
 ```
 <!-- /router-release-path -->
 
-After success, use `export PATH="$HOME/.local/bin:$PATH"` in each terminal where you want the short commands. Check that `command -v hov-router` resolves there. Earlier versions of this guide also created `wstack-router` and `better-ccflare`; this block leaves those names alone, and the upgrade block below keeps an existing one pointed at the new release. To keep this PATH setting, add it to your shell configuration yourself. Nothing here edits shell profiles or uses `sudo`. Existing commands elsewhere remain untouched; PATH order determines which runs. If alias creation fails, inspect the error and any link already created rather than forcing replacement.
+After success, use `export PATH="$HOME/.local/bin:$PATH"` in each terminal where you want the short commands. Check that `command -v hov-router` resolves there. Earlier versions of this guide also created `wstack-router` and `better-ccflare`; neither this block nor the upgrade block below touches those names. To keep this PATH setting, add it to your shell configuration yourself. Nothing here edits shell profiles or uses `sudo`. Existing commands elsewhere remain untouched; PATH order determines which runs. If alias creation fails, inspect the error and any link already created rather than forcing replacement.
 
 #### Upgrade an earlier binary install
 
@@ -151,48 +151,30 @@ After success, use `export PATH="$HOME/.local/bin:$PATH"` in each terminal where
 - **6.x or earlier:** read [Upgrade leftovers removed](hov-router-migration.md#upgrade-leftovers-removed), [Insights page removed](hov-router-migration.md#insights-page-removed) and [Old model mapping formats removed](hov-router-migration.md#old-model-mapping-formats-removed): 7.0.0 no longer reads pending token rotations saved before 6.0.0, moves the alert routes off `/api/insights`, and rewrites old model-mapping data on its first start. The [7.0.0 release notes](https://github.com/StartupBros-com/hov-router/releases/tag/v7.0.0) list the other breaking changes, such as the public value feed now served at schema version 2 only.
 - **If your install used PostgreSQL, had auto-refresh on, requests a `claude-bccf-quality-*` model, or runs scripts against the router's API:** the current release runs on SQLite only, sends no auto-refresh messages, has no Auto quality lane, and answers `410 Gone` for removed API endpoints. Read [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed), [Auto-refresh removed](hov-router-migration.md#auto-refresh-removed), [Removed in 5.0.0](hov-router-migration.md#removed-in-500) and [Auto quality lane removed](hov-router-migration.md#auto-quality-lane-removed).
 
-**Then switch the commands.** Each release installs into its own version directory, so step 1 leaves an earlier release in place for rollback. If you created PATH aliases for an earlier release, the PATH block above refuses them; run this block instead, after step 1 succeeds. It points `hov-router` at the release you downloaded last, plus `wstack-router` and `better-ccflare` where an earlier guide created them, and prints each command's old and new target. Keep that output: the old target is your way back. It accepts only a missing alias or a symlink to a binary this guide installed (3.6.2 under `wstack-router`, or a release under `hov-router`). It checks every name before changing any, and replaces each symlink with a single rename. A service that starts `hov-router` through one of these names runs the new release from its next restart, a reboot included, so finish the reading first.
+**Then switch the command.** Each release installs into its own version directory, so step 1 leaves an earlier release in place for rollback. If you created the `hov-router` command for an earlier release, the PATH block above refuses it; run this block instead, after step 1 succeeds. It points `hov-router` at the release you downloaded last and prints the old and the new target. Keep that output: the old target is your way back. It replaces only a link to a binary this guide installed, and creates the command if you have none. Anything else under that name stops it with `File exists`, unchanged. A service that starts the Router through this command runs the new release from its next restart, a reboot included, so finish the reading first.
+
+**If `ls -l ~/.local/bin` shows `wstack-router` or `better-ccflare`,** an earlier version of this guide created them. The block leaves them on the release they point at, so a script or service that uses one keeps running that version even when `hov-router --version` prints the new one. Change those scripts, and the `ExecStart` line of a systemd service, to `hov-router`, then remove the old names, as [Renamed in 8.0.0](hov-router-migration.md#renamed-in-800) describes.
 
 <!-- router-release-upgrade -->
 ```bash
 (
   set -eu
   binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)
-  bin_dir="$HOME/.local/bin"
-  test -x "$binary"
-  mkdir -p "$bin_dir"
-  names="hov-router"
-  for earlier in wstack-router better-ccflare; do
-    if [ -e "$bin_dir/$earlier" ] || [ -L "$bin_dir/$earlier" ]; then
-      names="$names $earlier"
-    fi
-  done
-  for name in $names; do
-    link="$bin_dir/$name"
-    if [ -L "$link" ]; then
-      case "$(readlink "$link")" in
-        "$HOME/.local/lib/wstack-router/3.6.2/wstack-router" | "$HOME/.local/lib/hov-router/"*/hov-router) ;;
-        *) printf 'Refusing unrecognized command: %s\n' "$link" >&2; exit 1 ;;
-      esac
-    elif [ -e "$link" ]; then
-      printf 'Refusing existing command: %s\n' "$link" >&2
-      exit 1
-    fi
-    if [ -e "$bin_dir/.$name.new" ] || [ -L "$bin_dir/.$name.new" ]; then
-      printf 'Refusing leftover file: %s\n' "$bin_dir/.$name.new" >&2
-      exit 1
-    fi
-  done
-  for name in $names; do
-    printf '%s: %s -> %s\n' "$name" "$(readlink "$bin_dir/$name" || printf none)" "$binary"
-    ln -sT "$binary" "$bin_dir/.$name.new"
-    mv -T "$bin_dir/.$name.new" "$bin_dir/$name"
-  done
+  link="$HOME/.local/bin/hov-router"
+  [[ -x $binary ]]
+  mkdir -p "$HOME/.local/bin"
+  was=$(readlink "$link" || true)
+  if [[ $was == "$HOME"/.local/lib/hov-router/*/hov-router || $was == "$HOME"/.local/lib/wstack-router/*/wstack-router ]]; then
+    ln -sfT "$binary" "$link"
+  else
+    ln -sT "$binary" "$link"
+  fi
+  printf 'was: %s\nnow: %s\n' "${was:-none}" "$binary"
 )
 ```
 <!-- /router-release-upgrade -->
 
-Then `hov-router --version` should print the version step 1 installed. The block does not delete the earlier version directory or change a running service: restart yours when you are ready. To roll back, set `binary` to the old target the block printed, such as `$HOME/.local/lib/hov-router/9.0.0/hov-router` or `$HOME/.local/lib/wstack-router/3.6.2/wstack-router`, and run the block again. Going back from 9.0.1 to 9.0.0 needs nothing else; for a later release, read its notes. Going back further, if any route lane has `sideRequests`, first clean it up while the newer release is still running, or the earlier release can exit at startup. 8.4.0 refuses only `compactModel`, and the 9.0.0 [release notes](https://github.com/StartupBros-com/hov-router/releases/tag/v9.0.0) have the commands that remove it. 8.3.0 and earlier refuse the whole setting, so remove `sideRequests` from every lane. Before starting a pre-8.0.0 server, reverse the [storage, variable and header migration](hov-router-migration.md#renamed-in-800); changing the executable alias alone does not roll back those names.
+Then `hov-router --version` should print the version step 1 installed. The block does not delete the earlier version directory or change a running service: restart yours when you are ready. To roll back, set `binary` to the old target the block printed after `was:`, such as `$HOME/.local/lib/hov-router/9.0.0/hov-router` or `$HOME/.local/lib/wstack-router/3.6.2/wstack-router`, and run the block again. Going back from 9.0.1 to 9.0.0 needs nothing else; for a later release, read its notes. Going back further, if any route lane has `sideRequests`, first clean it up while the newer release is still running, or the earlier release can exit at startup. 8.4.0 refuses only `compactModel`, and the 9.0.0 [release notes](https://github.com/StartupBros-com/hov-router/releases/tag/v9.0.0) have the commands that remove it. 8.3.0 and earlier refuse the whole setting, so remove `sideRequests` from every lane. Before starting a pre-8.0.0 server, reverse the [storage, variable and header migration](hov-router-migration.md#renamed-in-800); changing the executable alias alone does not roll back those names.
 
 ### Install from source
 
