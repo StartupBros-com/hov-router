@@ -57,6 +57,8 @@ export async function restoreFromHistory<T>(options: {
 			}
 			options.install(ready);
 			untilMs = fromMs;
+			// Reads can run on this thread; give the gate timer and live streams a turn.
+			await new Promise<void>((resume) => setTimeout(resume, 0));
 		}
 	} catch (cause) {
 		error = cause ?? new Error("History read failed");

@@ -272,6 +272,12 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 	private nextRouteFailureGcAt = Number.NEGATIVE_INFINITY;
 	private routeFailureGcSweepCount = 0;
 	private restoreGate: Promise<void> | null = null;
+	/**
+	 * Lanes routed by live requests while a restore runs; null otherwise. Some
+	 * requests pin their account only once it has answered, so until then the
+	 * lane looks free to the restore.
+	 */
+	private routedDuringRestore: Set<string> | null = null;
 	private affinityRestoreHealth?: AffinityRestoreHealth;
 
 	constructor(
@@ -439,6 +445,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 			abandonReason: null,
 		};
 		if (this.affinityRestoreHealth.state === "skipped") return null;
+		this.routedDuringRestore = new Set();
 		let resolveGate!: () => void;
 		this.restoreGate = new Promise<void>((resolve) => {
 			resolveGate = resolve;
@@ -456,6 +463,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 			finish: (outcome) => {
 				if (finished) return;
 				finished = true;
+				this.routedDuringRestore = null;
 				this.affinityRestoreHealth = { ...outcome };
 				openGate();
 			},
@@ -508,7 +516,8 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 		let installed = 0;
 		for (const { digest, entry } of entries) {
 			if (this.affinity.size >= this.maxAffinityEntries) break;
-			if (this.affinity.has(digest)) continue;
+			if (this.affinity.has(digest) || this.routedDuringRestore?.has(digest))
+				continue;
 			this.affinity.set(digest, entry);
 			installed++;
 		}
@@ -1118,6 +1127,8 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 		if (otherwiseAvailable.length === 0) {
 			return commitStrategyCandidateOrder([], meta);
 		}
+		if (routeCircuitKey !== null)
+			this.routedDuringRestore?.add(routeCircuitKey);
 
 		// GC before any directive-aware return so a retained overlay cannot keep
 		// unrelated expired mappings alive.

@@ -33,6 +33,27 @@ function run(options: {
 }
 
 describe("restoreFromHistory", () => {
+	it("opens the gate on time when reads never leave this thread", async () => {
+		let slices = 0;
+		let slicesAtGate: number | null = null;
+		const { result } = run({
+			ttlMs: 60 * MINUTE,
+			budgetMs: 1,
+			read: async () => {
+				slices++;
+				const until = performance.now() + 5;
+				while (performance.now() < until);
+				return [];
+			},
+			onGate: () => {
+				slicesAtGate ??= slices;
+			},
+		});
+		await result;
+		expect(slices).toBe(12);
+		expect(slicesAtGate).toBeLessThan(12);
+	});
+
 	it("reads contiguous slices newest first and leaves the newest one open-ended", async () => {
 		const slices: Array<[number, number]> = [];
 		const { result } = run({

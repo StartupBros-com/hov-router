@@ -627,6 +627,66 @@ describe("affinity restore", () => {
 		).toBe("live");
 	});
 
+	it("a pin found late does not replace the account a subagent request is already using", async () => {
+		const { instance } = strategy();
+		const session = instance.beginAffinityRestore();
+		if (!session) throw new Error("no restore session");
+		session.openGate();
+		const request = {
+			...meta(),
+			routeLineage: { kind: "descendant", childHomeKey: "child" },
+		} as RequestMeta;
+		await instance.select([account("live")], request);
+		// A subagent request pins its account only once it has answered.
+		const lane = instance.exportAffinityLaneRecord(request);
+		expect(lane?.owner).toBeNull();
+		const stored = record("restart-session", {}, START - MINUTE);
+		expect(
+			session.install([{ ...stored, digest: lane?.digest as string }]),
+		).toBe(0);
+		instance.commitDescendantAffinityOwner(request, {
+			candidateId: "account:live",
+			accountId: "live",
+		});
+		expect(instance.exportAffinityLaneRecord(request)?.owner?.accountId).toBe(
+			"live",
+		);
+	});
+
+	it("gives live requests a turn while a large slice is parsed", async () => {
+		const { instance } = strategy();
+		let turns = 0;
+		let turnsAtInstall = -1;
+		const begin = instance.beginAffinityRestore.bind(instance);
+		instance.beginAffinityRestore = () => {
+			const session = begin();
+			return (
+				session && {
+					...session,
+					install: (records) => {
+						turnsAtInstall = Math.max(turnsAtInstall, turns);
+						return session.install(records);
+					},
+				}
+			);
+		};
+		const timer = setInterval(() => turns++, 0);
+		await loadBalancer.restoreAffinityPins({
+			strategy: instance,
+			reader: {
+				// One slice only, so the turn cannot come from between two slices.
+				listAffinityLaneSummaries: async (fromMs) => {
+					if (fromMs < START - 5 * MINUTE) return [];
+					turns = 0;
+					return Array.from({ length: 600 }, () => text(record("lane")));
+				},
+			},
+			now: () => START,
+		});
+		clearInterval(timer);
+		expect(turnsAtInstall).toBeGreaterThan(0);
+	});
+
 	it("keeps the pins already restored when an older slice cannot be read", async () => {
 		const instance = strategy().instance;
 		let reads = 0;
