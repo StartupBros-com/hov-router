@@ -1,3 +1,4 @@
+import { connect } from "node:net";
 import type { AdapterConfig } from "./config";
 import {
 	MAX_AUTO_RESUMES,
@@ -34,8 +35,26 @@ export const yieldWaitLine = (waitMs: number) =>
 /** Pushed when the wait runs out, so the `continue` that comes too late shows it after what the turn wrote meanwhile. */
 export const yieldStoppedLine = (waitMs: number) =>
 	`\n› Antigravity was stopped: nothing continued the turn for ${span(waitMs)}. Reply \`continue\` again to pick the work up.\n`;
+/** Opens the response that picks a turn up after the Router stopped under the last one. */
+export const REPEAT_LINE =
+	"› The Router stopped during the last response; its last minute or so is repeated here\n";
 /** Opens a reattached response that has nothing new yet: the Router holds a response until its first text. */
 export const RESUMED_LINE = "› Antigravity is still working\n";
+
+/** Whether nothing listens on this port. A slow accept counts as listening, so a busy Router is never taken for a stopped one. */
+const refusesConnections = (port: number) =>
+	new Promise<boolean>((resolve) => {
+		const socket = connect({ host: "127.0.0.1", port });
+		const settle = (refused: boolean) => {
+			socket.destroy();
+			resolve(refused);
+		};
+		socket.setTimeout(1000, () => settle(false));
+		socket.once("connect", () => settle(false));
+		socket.once("error", (e: NodeJS.ErrnoException) =>
+			settle(e.code === "ECONNREFUSED"),
+		);
+	});
 
 /**
  * Attach (or re-attach after a client retry) an HTTP SSE response to a dispatched turn.
@@ -46,13 +65,16 @@ export const RESUMED_LINE = "› Antigravity is still working\n";
  * response at a fixed age, and a cut looks like Esc. The yield ends with max_tokens, which Claude Code answers by
  * continuing at once, or with end_turn once MAX_AUTO_RESUMES continuations followed the last human message. The next
  * request that attaches (turn-runner attachYielded) streams from where this one stopped.
+ *
+ * A response dropped because the Router stopped leaves the turn running the same way: its client cannot come back until
+ * the Router does, and then either retries the request or, in an open chat, waits for a typed "continue".
  */
 export function streamSegment(
 	seg: Segment,
 	model: string,
 	deps: SseStreamerDeps,
 	ctx: ResponseCtx,
-	opts: { resumed?: boolean } = {},
+	opts: { resumed?: boolean; repeats?: boolean } = {},
 ): Response {
 	const task = seg.task;
 	const id = msgId();
@@ -61,7 +83,65 @@ export function streamSegment(
 		clearTimeout(seg.graceTimer);
 		seg.graceTimer = null;
 	}
+	// This response is the one the turn was waiting for, also when it is a retry of the request that was dropped.
+	if (task.yielded?.grace) clearTimeout(task.yielded.grace);
+	task.yielded = null;
 	const graceMs = deps.cfg.retryGraceMs;
+	const { routerPort } = deps.cfg;
+	const routerWasUp =
+		routerPort > 0
+			? refusesConnections(routerPort).then((refused) => !refused)
+			: Promise.resolve(false);
+	/** When each event of this response was written, from seg.start on. */
+	const writtenAt: number[] = [];
+	/** Leave the turn running with no response attached, and stop it when nothing picks it up within waitMs. */
+	const park = (stop: Yield["stop"], deliveredTo: number, waitMs: number) => {
+		const now = Date.now();
+		const y: Yield = {
+			deliveredTo,
+			stop,
+			at: now,
+			until: now + waitMs,
+			grace: null,
+		};
+		task.yielded = y;
+		// Claude Code continues a max_tokens stop within seconds, or after a compaction it runs first; the others wait
+		// much longer, for a typed continue. Either way a client that never comes back (Esc between the responses, a
+		// closed terminal) must not leave agy working unwatched for good.
+		y.grace = setTimeout(() => {
+			y.grace = null;
+			if (task.yielded !== y || terminal(task)) return;
+			push(task, { k: "progress", text: yieldStoppedLine(waitMs) });
+			void deps.cancelTask(
+				task,
+				`no request continued the turn within ${waitMs} ms of a ${stop} yield`,
+				false,
+			);
+		}, waitMs);
+	};
+	const parkIfRouterStopped = async (grace: Segment["graceTimer"]) => {
+		if (!(await routerWasUp) || !(await refusesConnections(routerPort))) return;
+		// Another timer or none: a retry attached meanwhile, or the grace ran out.
+		if (
+			!grace ||
+			seg.graceTimer !== grace ||
+			terminal(task) ||
+			task.cancelling ||
+			task.state === "awaiting-permission"
+		)
+			return;
+		clearTimeout(grace);
+		seg.graceTimer = null;
+		const cutoff = Date.now() - deps.cfg.routerLostRepeatMs;
+		const seen = writtenAt.findIndex((at) => at >= cutoff);
+		const deliveredTo = seg.start + (seen < 0 ? writtenAt.length : seen);
+		park("router-lost", deliveredTo, deps.cfg.yieldHumanWaitMs);
+		deps.log("router-lost", {
+			fp: seg.fp.slice(0, 12),
+			events: seg.start + writtenAt.length,
+			deliveredTo,
+		});
+	};
 	let detached = false;
 	const detach = (why: string) => {
 		if (detached) return;
@@ -92,6 +172,7 @@ export function streamSegment(
 					`client disconnected (${why}) and did not retry within ${graceMs} ms`,
 				);
 		}, graceMs);
+		if (routerPort > 0) void parkIfRouterStopped(seg.graceTimer);
 	};
 
 	const pingMs = deps.cfg.keepalivePingMs;
@@ -134,7 +215,8 @@ export function streamSegment(
 			write(messageStart(id, model));
 			const blocks = new BlockStream(write);
 			let i = seg.start;
-			if (opts.resumed && i >= task.events.length && !terminal(task))
+			if (opts.repeats) blocks.line(REPEAT_LINE);
+			else if (opts.resumed && i >= task.events.length && !terminal(task))
 				blocks.line(RESUMED_LINE);
 			const end = (stop: string, usage?: TurnUsage, why = "complete") => {
 				blocks.close();
@@ -159,14 +241,7 @@ export function streamSegment(
 						? deps.cfg.yieldGraceMs
 						: deps.cfg.yieldHumanWaitMs;
 				blocks.line(stop === "max_tokens" ? YIELD_LINE : yieldWaitLine(waitMs));
-				const y: Yield = {
-					deliveredTo: i,
-					stop,
-					at: now,
-					until: now + waitMs,
-					grace: null,
-				};
-				task.yielded = y;
+				park(stop, i, waitMs);
 				deps.log("turn-yield", {
 					fp: seg.fp.slice(0, 12),
 					stop,
@@ -175,24 +250,12 @@ export function streamSegment(
 					events: i,
 				});
 				end(stop, undefined, "yield");
-				// Claude Code continues a max_tokens stop within seconds, or after a compaction it runs first; an end_turn
-				// one waits much longer, for a typed continue. Either way a client that never comes back (Esc between the
-				// responses, a closed terminal) must not leave agy working unwatched for good.
-				y.grace = setTimeout(() => {
-					y.grace = null;
-					if (task.yielded !== y || terminal(task)) return;
-					push(task, { k: "progress", text: yieldStoppedLine(waitMs) });
-					void deps.cancelTask(
-						task,
-						`no request continued the turn within ${waitMs} ms of a ${stop} yield`,
-						false,
-					);
-				}, waitMs);
 			};
 			try {
 				for (;;) {
 					while (i < task.events.length && !closed) {
 						const ev = task.events[i++];
+						writtenAt.push(Date.now());
 						if (ev.k === "thought") blocks.thinking(ev.text);
 						if (ev.k === "text") blocks.prose(ev.text);
 						if (ev.k === "progress" || ev.k === "ask") blocks.line(ev.text);

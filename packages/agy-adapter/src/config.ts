@@ -44,6 +44,14 @@ export interface AdapterConfig {
 	queueWaitMs: number;
 	idleProcessMs: number;
 	retryGraceMs: number;
+	/**
+	 * The Router's port on this host. When a response drops and this port, open when the response began, refuses
+	 * connections, the Router stopped rather than the client: the turn waits for its client like after an end_turn
+	 * yield. 0 never checks.
+	 */
+	routerPort: number;
+	/** How much of a response the Router dropped is sent again: it reads on after its clients are gone. */
+	routerLostRepeatMs: number;
 	askTimeoutMs: number;
 	cancelWaitMs: number;
 	/** Longest wait for the agent's answer to initialize or a session request before its process is stopped. */
@@ -182,6 +190,7 @@ const VALUE_FLAGS = new Set([
 	"max-image-bytes",
 	"handoff-max-chars",
 	"yield-after-ms",
+	"router-port",
 	"drain-ms",
 	"policy-file",
 	"deny-tool",
@@ -218,6 +227,7 @@ Usage: hov-router agy-adapter [options]
   --queue-wait-ms <n>         How long a request may wait in the queue (default 120000)
   --max-image-bytes <n>       Maximum serialized bytes for a prompt with images (default 160000)
   --handoff-max-chars <n>     Maximum characters in a TMPDIR context handoff digest (default 64000)
+  --router-port <n>           The Router's port on this host; a turn whose Router stopped waits for its client (default 8788; 0 never checks)
   --yield-after-ms <n>        End a response this old with max_tokens and let Claude Code continue the running turn (default 1320000; 0 never)
   --drain-ms <n>              On SIGTERM, let running turns finish this long before stopping; a second signal skips the drain (default 600000)
   --policy-file <file>        JSON object mapping tool kind to allow-in-workspace, allow, ask or deny
@@ -387,6 +397,10 @@ export function buildConfig(
 		idleProcessMs: 30 * 60_000,
 		// Claude Code re-sent a dropped stream 0.57 s after the drop (2026-12-06 fixture run); 3 s covers that.
 		retryGraceMs: 3000,
+		routerPort: intOpt("router-port", get("router-port"), 8788, 0),
+		// A stopping Router server reads its streams for up to HOV_ROUTER_SHUTDOWN_DRAIN_MS (60 s) after the guard, and
+		// with it every client connection, is gone.
+		routerLostRepeatMs: 90_000,
 		askTimeoutMs: 10 * 60_000,
 		cancelWaitMs: 15_000,
 		acpRequestMs: intOpt("acp-request-ms", get("acp-request-ms"), 30_000, 1),

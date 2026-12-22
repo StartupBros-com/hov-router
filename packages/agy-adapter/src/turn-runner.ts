@@ -566,7 +566,7 @@ export class TurnRunner {
 		seg: Segment,
 		model: string,
 		ctx: ResponseCtx,
-		opts: { resumed?: boolean } = {},
+		opts: { resumed?: boolean; repeats?: boolean } = {},
 	): Response {
 		return streamSseSegment(
 			seg,
@@ -687,7 +687,10 @@ export class TurnRunner {
 			gapMs: Date.now() - y.at,
 			depth: task.yieldsSinceHuman,
 		});
-		return this.streamSegment(seg, a.model, a.ctx, { resumed: true });
+		return this.streamSegment(seg, a.model, a.ctx, {
+			resumed: true,
+			repeats: y.stop === "router-lost",
+		});
 	}
 
 	/**

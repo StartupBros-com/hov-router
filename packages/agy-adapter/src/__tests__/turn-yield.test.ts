@@ -2,7 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_YIELD_HUMAN_WAIT_MS } from "../config";
-import { YIELD_LINE, YIELD_WAIT_PREFIX, yieldWaitLine } from "../sse-streamer";
+import {
+	REPEAT_LINE,
+	YIELD_LINE,
+	YIELD_WAIT_PREFIX,
+	yieldWaitLine,
+} from "../sse-streamer";
 import { claudeProjectSlug } from "../workspace";
 import {
 	API_KEY,
@@ -339,12 +344,8 @@ describe("a turn that outlives a response", () => {
 		// Used last, so by age alone the held process would go first.
 		for (const name of ["idle", "third"]) {
 			const other = SID(name);
-			const r = await post(
-				env,
-				other,
-				mainBody(makeProject(env, name, other), [user("hello")]),
-			);
-			expect(r.status).toBe(200);
+			// To its end: a slow start can make this turn yield too, and then it holds an answer of its own.
+			await drive(env, other, makeProject(env, name, other), "hello");
 		}
 		const r = await post(
 			env,
@@ -372,7 +373,7 @@ describe("a turn that outlives a response", () => {
 		await env.adapter?.pool.sweepIdle(10);
 		expect(env.adapter?.pool.liveCount).toBe(0);
 		expect(fakeLog(env).some((e) => e.ev === "cancel")).toBe(false);
-	});
+	}, 15_000);
 
 	test("never yields when yieldAfterMs is 0", async () => {
 		const env = mk({ yieldAfterMs: 0 });
@@ -469,5 +470,135 @@ describe("a continuation with no yielded turn", () => {
 		expect(b.status).not.toBe(200);
 		expect((await a).status).toBe(200);
 		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(1);
+	});
+});
+
+// A deploy closes the Router's port, then ends the streams still open. The two turns running at a restart on 2026-12-22
+// were cancelled 3 s later, and both chats came back 30 s after that with a typed "continue".
+describe("a turn whose Router stopped", () => {
+	const listen = () =>
+		Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+
+	/** Start a turn and read four drips, then drop the response, closing the Router's port first when it is given. */
+	async function drop(
+		env: Env,
+		sid: string,
+		body: ReturnType<typeof mainBody>,
+		router?: ReturnType<typeof listen>,
+	) {
+		const ac = new AbortController();
+		const res = await fetch(`${env.url}/v1/messages?beta=true`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"x-api-key": API_KEY,
+				"x-claude-code-session-id": sid,
+			},
+			body: JSON.stringify(body),
+			signal: ac.signal,
+		});
+		const reader = res.body?.getReader();
+		const decoder = new TextDecoder();
+		let raw = "";
+		while (reader && drips(raw).length < 4) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			raw += decoder.decode(value, { stream: true });
+		}
+		router?.stop(true);
+		ac.abort();
+		return drips(raw);
+	}
+	const events = (env: Env, name: string) =>
+		adapterLog(env).filter((e) => e.ev === name);
+	const parked = (env: Env) =>
+		waitFor(() => events(env, "router-lost").length === 1, 2000);
+	const cancelled = (env: Env) =>
+		waitFor(() => events(env, "cancel").length === 1, 3000);
+
+	test.each([
+		["all of a young response", 90_000],
+		["only the end of an older one", 150],
+	])("keeps running, and a typed continue repeats %s and skips nothing", async (_, repeatMs) => {
+		const router = listen();
+		const env = mk({ routerPort: router.port, routerLostRepeatMs: repeatMs });
+		const sid = SID("lost");
+		const ws = makeProject(env, "lost", sid);
+		const before = await drop(env, sid, mainBody(ws, [user("DRIP30")]), router);
+		expect(await parked(env)).toBe(true);
+		// past the 300 ms a dropped client gets while the Router is up
+		await sleep(600);
+		expect(events(env, "cancel")).toHaveLength(0);
+		expect(await activeTurns(env)).toBe(1);
+		const r = await post(
+			env,
+			sid,
+			mainBody(ws, [
+				user("DRIP30"),
+				assistant(before.join("")),
+				user("continue"),
+			]),
+		);
+		expect(r.status).toBe(200);
+		expect(r.text).toContain(REPEAT_LINE.trim());
+		expect(r.text).toContain("drip done.");
+		const seen = drips(r.text).map((d) => Number(d.match(/\d+/)?.[0]));
+		if (repeatMs === 150) {
+			expect(seen[0]).toBeGreaterThan(1);
+			expect(seen[0]).toBeLessThanOrEqual(before.length + 1);
+		} else expect(seen[0]).toBe(1);
+		expect(seen).toEqual(seen.map((_, i) => seen[0] + i));
+		expect(seen.at(-1)).toBe(30);
+		expect(fakeLog(env).filter((e) => e.ev === "prompt")).toHaveLength(1);
+	});
+
+	test("a client that retries the same request gets the whole response, and the wait no longer stops the turn", async () => {
+		const router = listen();
+		const env = mk({ routerPort: router.port, yieldHumanWaitMs: 1000 });
+		const sid = SID("retry");
+		const ws = makeProject(env, "retry", sid);
+		const body = mainBody(ws, [user("DRIP40")]);
+		await drop(env, sid, body, router);
+		expect(await parked(env)).toBe(true);
+		const r = await post(env, sid, body, { retry: "3" });
+		expect(r.stop).toBe("end_turn");
+		expectEachOnce(r.text, 40);
+		expect(events(env, "cancel")).toHaveLength(0);
+	});
+
+	test("is stopped when nobody comes back", async () => {
+		const router = listen();
+		const env = mk({ routerPort: router.port, yieldHumanWaitMs: 500 });
+		const sid = SID("gone");
+		const ws = makeProject(env, "gone", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP60")]), router);
+		expect(await cancelled(env)).toBe(true);
+		expect(events(env, "cancel")[0]?.why).toContain("of a router-lost yield");
+	});
+
+	test("a client that leaves while the Router is up still stops the turn at once", async () => {
+		const router = listen();
+		const env = mk({ routerPort: router.port });
+		const sid = SID("esc");
+		const ws = makeProject(env, "esc", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP60")]));
+		expect(await cancelled(env)).toBe(true);
+		expect(events(env, "cancel")[0]?.why).toContain(
+			"did not retry within 300 ms",
+		);
+		expect(events(env, "router-lost")).toHaveLength(0);
+		router.stop(true);
+	});
+
+	test("a port already closed when the response began says nothing about the Router", async () => {
+		const router = listen();
+		const { port } = router;
+		router.stop(true);
+		const env = mk({ routerPort: port });
+		const sid = SID("noport");
+		const ws = makeProject(env, "noport", sid);
+		await drop(env, sid, mainBody(ws, [user("DRIP60")]));
+		expect(await cancelled(env)).toBe(true);
+		expect(events(env, "router-lost")).toHaveLength(0);
 	});
 });

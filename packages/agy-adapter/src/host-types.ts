@@ -95,14 +95,15 @@ export interface Task {
 export const MAX_AUTO_RESUMES = 3;
 
 /**
- * A response the adapter ended before the turn did, so the Router guard's fixed response cap never cuts it: max_tokens
- * asks Claude Code to continue at once, end_turn (after MAX_AUTO_RESUMES) waits for the human. The turn keeps running;
- * the next response that attaches streams from deliveredTo.
+ * A response that ended before the turn did. The adapter ends one so the Router guard's fixed response cap never cuts
+ * it: max_tokens asks Claude Code to continue at once, end_turn (after MAX_AUTO_RESUMES) waits for the human. One that
+ * dropped because the Router stopped is router-lost, and waits for the human too. The turn keeps running; the next
+ * response that attaches streams from deliveredTo.
  */
 export interface Yield {
-	/** Index of the first event the ended response did not deliver. */
+	/** Index of the first event the next response streams. */
 	deliveredTo: number;
-	stop: "max_tokens" | "end_turn";
+	stop: "max_tokens" | "end_turn" | "router-lost";
 	at: number;
 	/** When the wait for a continuation ends: a running turn is cancelled, a finished answer is no longer kept. */
 	until: number;
