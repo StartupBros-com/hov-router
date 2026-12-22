@@ -69,6 +69,7 @@ export * from "./public-value-plans";
 export * from "./reauth-instructions";
 export * from "./request-body-metadata";
 export * from "./stream-lifecycle";
+export * from "./upstream-key-rejections";
 
 // Export types for model mappings - defined inline in model-mappings.ts
 export type ModelMapping = { [anthropicModel: string]: string | string[] };

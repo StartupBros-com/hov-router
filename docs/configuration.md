@@ -952,7 +952,7 @@ Every rule belongs to one of three tiers (customizable per rule in `/alerts` →
 
 | Rule ID | Default tier | Hold-down | Auto-resolves | Condition |
 |---------|--------------|-----------|---------------|-----------|
-| `account.auth_required` | `page` | `0` | Yes | OAuth refresh failed terminally (`requires_reauth = 1`). Escalates to `critical` if it removes the last routable account in the pool |
+| `account.auth_required` | `page` | `0` | Yes | OAuth refresh failed terminally (`requires_reauth = 1`), or the provider answered an account's API key with `401` at least three times over at least a minute and accepted it on no request in between; the account stays in rotation, and the next request on which the key is accepted resolves it. Escalates to `critical` if it removes the last routable account in the pool |
 | `account.org_refused` | `page` | `0` | Yes | Anthropic returned `403 permission_error` (`oauth_not_allowed_for_organization`) on traffic or usage poll |
 | `account.payment_required` | `page` | `0` | Yes | Upstream rejected requests with HTTP `402 Payment Required` |
 | `pool.exhausted` | `page` | `5m` | Yes | Every non-paused account in an active provider pool is unavailable (exhausted, cooling down, or broken) |

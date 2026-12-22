@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	type AccountUsageSnapshot,
 	attachRequestBodyMetadata,
+	authFailureEvents,
 	coveringExtraUsageHolds,
 	getConfiguredModelMapping,
 	getInPlaceRetryDrainTimeoutMs,
@@ -13,6 +14,8 @@ import {
 	isOfficialXaiEndpoint,
 	isUsageExhausted,
 	logError,
+	noteKeyAccepted,
+	noteKeyRejected,
 	orgPermissionDeniedEvents,
 	ProviderError,
 	supportsForcedToolChoice,
@@ -311,8 +314,9 @@ export function wrapAnthropicPrecommitGatedResponse(
 
 /**
  * A provider-issued 401 gets one bounded same-account OAuth refresh/retry.  A
- * second 401 (or an API-key 401) is a credential failure, not a capacity
- * signal; the account is quarantined and the request fails over once.
+ * second 401 is a credential failure, not a capacity signal; the account is
+ * quarantined and the request fails over once.  An API-key 401 fails over
+ * without a retry or a quarantine.
  */
 const STALE_TOKEN_MAX_RETRY = 1;
 
@@ -4458,7 +4462,9 @@ export async function proxyWithAccount(
 		): Promise<Response> => {
 			let dispatchStarted = false;
 			try {
-				return await runCacheAwareProviderAttempt();
+				const response = await runCacheAwareProviderAttempt();
+				noteKeyAccepted(account.id, response.status);
+				return response;
 			} catch (error) {
 				if (dispatchStarted && !req.signal.aborted)
 					modelFallbackPolicy?.observeNativeQuotaAttempt?.(null);
@@ -4897,7 +4903,8 @@ export async function proxyWithAccount(
 		 * could be stale. If that retry cannot produce a different token, or the
 		 * retry itself returns 401, persist a credential quarantine and let the
 		 * outer account loop choose a sibling. API-key accounts skip refresh and
-		 * are quarantined immediately. Protected/hosted responses remain owned by
+		 * stay in rotation: the 401 fails over like any other, and several with
+		 * none accepted between them raise an operator alert. Protected/hosted responses remain owned by
 		 * their terminal lifecycle and deliberately return `undefined` here.
 		 */
 		const handleUpstreamAuthFailure = async (
@@ -5020,6 +5027,14 @@ export async function proxyWithAccount(
 			// failures are quarantined by the token manager itself. Every other
 			// 401 remains request-local so one bad route cannot DoS the account.
 			if (!refreshEligible || staleTokenRetryAttempt === 0) {
+				if (account.api_key?.trim() && noteKeyRejected(account.id)) {
+					authFailureEvents.emit("event", {
+						accountId: account.id,
+						accountName: account.name,
+						provider: account.provider,
+						reason: "api_key_rejected",
+					});
+				}
 				routingAttemptLedger?.blockAccount(account.id);
 				await discardUnusedResponse(failedResponse, discardReason);
 				return null;
@@ -7236,8 +7251,8 @@ export async function proxyWithAccount(
 		}
 
 		// A provider-issued 401 is either repaired by one bounded same-account
-		// OAuth refresh/retry or quarantined and failed over. Protected/hosted
-		// lifecycles remain terminal and are intentionally untouched.
+		// OAuth refresh/retry or failed over. Protected/hosted lifecycles remain
+		// terminal and are intentionally untouched.
 		if (response.status === 401 && !irreversibleSearchDispatchCommitted()) {
 			const authResult = await handleUpstreamAuthFailure(
 				response,
