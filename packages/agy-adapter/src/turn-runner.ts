@@ -938,8 +938,9 @@ export class TurnRunner {
 			this.deps.onChange();
 			throw e;
 		}
-		// The session open can wait on another turn; that turn may have hit the quota meanwhile.
-		const refused = refusalFor(state, model);
+		// The wait for a process and the session open can outlast the start of a stop, or a turn that hit the quota.
+		// The message is not marked delivered yet, so the restarted adapter still sends it.
+		const refused = this.deps.drainRefusal(key) ?? refusalFor(state, model);
 		if (refused) {
 			this.supervisor.opening -= 1;
 			this.deps.onChange();

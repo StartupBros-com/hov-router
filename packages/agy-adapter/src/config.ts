@@ -336,11 +336,16 @@ export function buildConfig(
 	const policy = { ...DEFAULT_POLICY };
 	const policyFile = get("policy-file");
 	if (policyFile) {
-		const raw = JSON.parse(readFileSync(policyFile, "utf8")) as Record<
-			string,
-			string
-		>;
-		for (const [k, v] of Object.entries(raw)) {
+		let entries: [string, string][];
+		try {
+			entries = Object.entries(JSON.parse(readFileSync(policyFile, "utf8")));
+		} catch (e) {
+			throw new AdapterUsageError(
+				`cannot read --policy-file ${policyFile}: ${(e as Error).message}`,
+				{ cause: e },
+			);
+		}
+		for (const [k, v] of entries) {
 			if (
 				v !== "allow-in-workspace" &&
 				v !== "allow" &&

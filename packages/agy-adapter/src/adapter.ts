@@ -93,7 +93,12 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 	const trace = makeTrace(
 		cfg.trace ? join(cfg.stateDir, "acp-trace.ndjson") : null,
 	);
-	const pool = new HostPool({ cfg, state, trace });
+	const pool = new HostPool({
+		cfg,
+		state,
+		trace,
+		drainRefusal: (key) => (drainUntil === null ? null : drainRefusal(key)),
+	});
 	const KEY = Buffer.from(cfg.apiKey);
 
 	// One admission at a time per conversation, from the retry/attach lookup until the turn is dispatched, so a
@@ -142,7 +147,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 	let drainUntil: number | null = null;
 	// Claude Code 2.1.346 resends a 409 by itself (10 times) and waits at least its retry-after when that is 60 s or
 	// less, so a message sent during a drain of up to 10 minutes reaches the restarted adapter without anyone retyping it.
-	function drainRefusal(key: string): Response {
+	function drainRefusal(key: string): HttpError {
 		const left = Math.max(0, (drainUntil ?? 0) - Date.now());
 		const turns = pool.statusSnapshot().activeTurns;
 		state.log("refused-draining", {
@@ -150,13 +155,15 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			turns,
 			leftMs: left,
 		});
-		return jsonError(
+		return new HttpError(
 			409,
 			"api_error",
 			`The Antigravity adapter is restarting. It lets running turns finish first, for at most ${Math.ceil(left / 60_000)} more min; Claude Code sends this message again by itself.`,
 			{
-				"x-should-retry": "true",
-				"retry-after": String(Math.min(60, Math.ceil(left / 1000) + 2)),
+				headers: {
+					"x-should-retry": "true",
+					"retry-after": String(Math.min(60, Math.ceil(left / 1000) + 2)),
+				},
 			},
 		);
 	}
@@ -464,8 +471,9 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				);
 
 			// A stop is draining: a new turn waits for the restarted adapter. A permission answer continues a running turn.
+			// The queue and the host check again, since the stop can begin while this message waits for a process.
 			if (drainUntil !== null && !live?.awaitingAnswer(key))
-				return drainRefusal(key);
+				return errorResponse(drainRefusal(key));
 			// A quota hold refuses a new prompt before it waits for a process; the host checks again once it has one.
 			// A reattach (above) or a permission answer continues a turn agy already has, so neither is refused.
 			if (!live?.awaitingAnswer(key)) {
@@ -494,7 +502,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 				state.setBinding(key, { workspace, acpId: null });
 			let host: Awaited<ReturnType<HostPool["acquire"]>>;
 			try {
-				host = await pool.acquire(workspace);
+				host = await pool.acquire(workspace, key);
 			} catch (e) {
 				if (e instanceof HttpError) rememberError(fp, e);
 				throw e;
@@ -606,6 +614,7 @@ export function startAdapter(cfg: AdapterConfig): RunningAdapter {
 			drainUntil = started + ms;
 			const turns = () => pool.statusSnapshot().activeTurns;
 			state.log("drain-start", { activeTurns: turns(), drainMs: ms });
+			pool.wake();
 			// A deploy restarts the adapter seconds after the Router, before the clients the Router dropped are back for
 			// what finished meanwhile or finishes during the drain.
 			let busyAt = started;

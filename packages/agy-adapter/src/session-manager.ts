@@ -219,11 +219,14 @@ export class SessionManager {
 		const wait = this.deps.cfg.queueWaitMs;
 		const release = await this.deps.openLock.acquire(wait);
 		if (!release)
-			throw new HttpError(
-				529,
-				"overloaded_error",
-				`another Antigravity session was still opening after ${Math.round(wait / 1000)} s; try again later`,
-				{ headers: noRetryHeaders() },
+			throw (
+				this.deps.drainRefusal(key) ??
+				new HttpError(
+					529,
+					"overloaded_error",
+					`another Antigravity session was still opening after ${Math.round(wait / 1000)} s; try again later`,
+					{ headers: noRetryHeaders() },
+				)
 			);
 		try {
 			return await this.prepareSession(key, model, effort);

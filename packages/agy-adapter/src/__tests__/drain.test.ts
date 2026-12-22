@@ -1,4 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { stopOnSignal } from "../cli";
 import {
 	API_KEY,
@@ -12,6 +14,8 @@ import {
 	makeProject,
 	post,
 	promptsWith,
+	type Res,
+	startIn,
 	user,
 	waitFor,
 } from "./fixtures/harness";
@@ -85,6 +89,129 @@ describe("a stop drains running turns", () => {
 		expect(
 			adapterLog(env).filter((e) => e.ev === "refused-draining"),
 		).toHaveLength(1);
+	});
+
+	const expectResendable = (r: Res) => {
+		expect(r.status).toBe(409);
+		expect(r.headers["x-should-retry"]).toBe("true");
+		expect(Number(r.headers["retry-after"])).toBeGreaterThan(0);
+		expect(Number(r.headers["retry-after"])).toBeLessThanOrEqual(60);
+		expect(r.error?.message).toContain("restarting");
+	};
+
+	test("new turns already waiting for a process when the drain starts never reach agy, and run once after the restart", async () => {
+		const env = mk({ maxProcesses: 1, maxQueue: 2, queueWaitMs: 20_000 });
+		const a = SID("slot");
+		const wsA = makeProject(env, "slot", a);
+		const waiting = ["q-one", "q-two"].map((n) => {
+			const sid = SID(n);
+			return {
+				sid,
+				text: `question ${n}`,
+				body: mainBody(makeProject(env, n, sid), [user(`question ${n}`)]),
+			};
+		});
+		const running = post(env, a, mainBody(wsA, [user("DRIP15")]));
+		await waitFor(() => prompted(env) === 1);
+		const queued = waiting.map((w) => post(env, w.sid, w.body));
+		await waitFor(() => env.adapter?.pool.queueLength === 2);
+		expect(env.adapter?.pool.queueLength).toBe(2);
+		expect((await status(env)).activeTurns).toBe(1);
+		const drained = env.adapter?.drain(20_000);
+		for (const r of await Promise.all(queued)) expectResendable(r);
+		// Told at once, not when the running turn ends: a long one would outlast their queue wait.
+		expect((await status(env)).activeTurns).toBe(1);
+		expect((await running).text).toContain("drip done.");
+		expect(await drained).toBe(0);
+		expect(env.adapter?.pool.queueLength).toBe(0);
+		expect(env.adapter?.pool.statusSnapshot().activeTurns).toBe(0);
+		expect(prompted(env)).toBe(1);
+
+		await env.adapter?.stop();
+		startIn(env);
+		for (const w of waiting) {
+			const r = await post(env, w.sid, w.body);
+			expect(r.status).toBe(200);
+			expect(promptsWith(env, w.text)).toBe(1);
+		}
+	});
+
+	test("a message waiting for a process does not cost another chat the answer held for it", async () => {
+		const env = mk({
+			maxProcesses: 1,
+			maxQueue: 1,
+			queueWaitMs: 20_000,
+			yieldAfterMs: 400,
+		});
+		const a = SID("keeps");
+		const wsA = makeProject(env, "keeps", a);
+		const first = user("DRIP15");
+		const r1 = await post(env, a, mainBody(wsA, [first]));
+		expect(r1.stop).toBe("max_tokens");
+		const b = SID("waits");
+		const queued = post(
+			env,
+			b,
+			mainBody(makeProject(env, "waits", b), [user("waits its turn")]),
+		);
+		await waitFor(() => env.adapter?.pool.queueLength === 1);
+		expect(env.adapter?.pool.queueLength).toBe(1);
+		const drained = env.adapter?.drain(20_000);
+		expectResendable(await queued);
+		await waitFor(
+			() => env.adapter?.pool.statusSnapshot().activeTurns === 0,
+			10_000,
+		);
+		const r2 = await post(
+			env,
+			a,
+			mainBody(wsA, [first, assistant(r1.text), user(OUTPUT_LIMIT)]),
+		);
+		expect(r2.status).toBe(200);
+		expect(r1.text + r2.text).toContain("drip done.");
+		expect(await drained).toBe(0);
+		expect(prompted(env)).toBe(1);
+		expect(adapterLog(env).some((e) => e.ev === "agent-stop-idle")).toBe(false);
+	});
+
+	test("a message whose turn to open a session does not come during the drain is resent", async () => {
+		const env = mk({ maxProcesses: 2, queueWaitMs: 300 });
+		const flag = join(env.fakeState, "flag-slow-new");
+		writeFileSync(flag, "");
+		const ask = (n: string) => {
+			const sid = SID(n);
+			return post(
+				env,
+				sid,
+				mainBody(makeProject(env, n, sid), [user(`ask ${n}`)]),
+			);
+		};
+		const slow = ask("slowopen");
+		await waitFor(() => adapterLog(env).some((e) => e.ev === "agent-start"));
+		const behind = ask("behind");
+		await waitFor(() => env.adapter?.pool.liveCount === 2);
+		expect(env.adapter?.pool.liveCount).toBe(2);
+		const drained = env.adapter?.drain(20_000);
+		expectResendable(await behind);
+		expectResendable(await slow);
+		expect(await drained).toBe(0);
+		expect(prompted(env)).toBe(0);
+		rmSync(flag, { force: true });
+	});
+
+	test("a drain that starts while a new turn's session is opening refuses that turn", async () => {
+		const env = mk();
+		const flag = join(env.fakeState, "flag-slow-new");
+		writeFileSync(flag, "");
+		const sid = SID("opening");
+		const ws = makeProject(env, "opening", sid);
+		const opening = post(env, sid, mainBody(ws, [user("asked too late")]));
+		await waitFor(() => adapterLog(env).some((e) => e.ev === "agent-start"));
+		const drained = env.adapter?.drain(20_000);
+		expectResendable(await opening);
+		expect(await drained).toBe(0);
+		expect(promptsWith(env, "asked too late")).toBe(0);
+		rmSync(flag, { force: true });
 	});
 
 	test("Claude Code's continuation of a yielded turn is served during the drain", async () => {
