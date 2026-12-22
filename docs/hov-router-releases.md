@@ -544,19 +544,22 @@ When editing a draft's body through the API, send `tag_name` and
 `target_commitish` with the new body: a body-only update resets a draft's tag to
 `untagged-…`. After publishing, check that `releases/latest` names the new
 release, that the tag ref is unchanged, and that the
-[announce run](#publishing-announces-the-release) succeeded. Then repoint the
+[announce run](#publishing-announces-the-release) succeeded. Then merge the pin pull
+request.
+
+Prepare the pin pull request before publishing, while the release is still a draft.
+The announcement card links to the install reference, so until the pins merge, a
+reader who follows it installs the previous release. The pull request repoints the
 current-release pins in the [install reference](reference.md#install-the-linux-x86_64-release),
 this guide, the migration guide and the README, together with
-`apps/cli/__tests__/binary-install.test.ts`, and pin the SHA-256 of the bundle
-merged before publishing as `bundle_sha`. The committed bundle lets the consumer
-block run with no login, and keeps it working if the repository moves again.
-
-Open that pin pull request while the release is still a draft, and merge it right
-after publishing. The draft already has the release ID, asset IDs, sizes and digests
-that the published release keeps. The announcement links to the install reference as
-soon as the release is public, so until the pins merge, a reader who follows it
-installs the previous release. Do not merge the pins before publishing: a draft's
-download address does not work for readers.
+`apps/cli/__tests__/binary-install.test.ts`, and pins the SHA-256 of the committed
+bundle as `bundle_sha`. The draft release already has the release ID, asset IDs,
+sizes and digests that the published one keeps. Open it as a draft pull request, so
+that it cannot merge early: its checks use synthetic downloads and pass while the
+real download address still fails for readers. Once the release is public, run the
+edited install and provenance blocks in an empty home, then mark the pull request
+ready and merge it. The committed bundle lets the consumer block run with no login,
+and keeps it working if the repository moves again.
 
 The release that leaves the current block keeps a place in this guide.
 Releases signed as `StartupBros/hov-router` went to the

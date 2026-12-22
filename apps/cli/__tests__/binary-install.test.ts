@@ -320,7 +320,7 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 				symlinkSync(historicalBinary, join(binDir, name));
 		},
 		// Plant the layout that the 8.4.0 version of this guide produced, the same
-		// as 8.0.0's and 8.1.0's, on an install upgraded from 7.0.0.
+		// as 8.0.0's through 8.3.0's, on an install upgraded from 7.0.0.
 		installPrevious(aliases: readonly string[] = previousGuideAliases) {
 			mkdirSync(dirname(previousBinary), { recursive: true });
 			writeFileSync(previousBinary, previousPayload, { mode: 0o755 });
