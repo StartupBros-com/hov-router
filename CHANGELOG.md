@@ -1,5 +1,13 @@
 # Changelog
 
+## [9.0.1](https://github.com/StartupBros-com/hov-router/compare/v9.0.0...v9.0.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **agy-adapter:** let a restart drain running turns, and give a typed continue 4 hours ([#1337](https://github.com/StartupBros-com/hov-router/issues/1337)) ([59776df](https://github.com/StartupBros-com/hov-router/commit/59776df6ab6e6bc7a495edf10c2aa7c1379f03a9))
+* **proxy:** exclude late event separators from generation time ([#1336](https://github.com/StartupBros-com/hov-router/issues/1336)) ([26a1f49](https://github.com/StartupBros-com/hov-router/commit/26a1f49cb66ab99c014496ff5bf51567057e68f2)), refs [#1332](https://github.com/StartupBros-com/hov-router/issues/1332)
+
 ## [9.0.0](https://github.com/StartupBros-com/hov-router/compare/v8.4.0...v9.0.0) (2026-12-21)
 
 
