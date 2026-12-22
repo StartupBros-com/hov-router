@@ -390,6 +390,17 @@ process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(o
 		...extraEnv,
 	};
 
+	const listenersLogged = () => {
+		const path = join(capture, "started-commands.log");
+		if (!existsSync(path)) return 0;
+		return readFileSync(path, "utf8")
+			.split("\n")
+			.filter((command) => command === "serve").length;
+	};
+	// An earlier runner of this layout wrote to the same log (#927).
+	const listenersBefore = listenersLogged();
+	const listenersStarted = () => listenersLogged() - listenersBefore;
+
 	const child = spawn(
 		"bash",
 		[extraEnv.FIXTURE_RUNNER_SCRIPT || runnerScript],
@@ -507,13 +518,6 @@ process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(o
 				`the runner did not exit in ${timeoutMs} ms:\n${output.slice(-4000)}`,
 			);
 		return result;
-	};
-	const listenersStarted = () => {
-		const path = join(capture, "started-commands.log");
-		if (!existsSync(path)) return 0;
-		return readFileSync(path, "utf8")
-			.split("\n")
-			.filter((command) => command === "serve").length;
 	};
 	// Right after "ready" the runner builds what its deploy listener serves in
 	// a command substitution, then starts the listener and waits on its
