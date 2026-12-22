@@ -153,7 +153,7 @@ After success, use `export PATH="$HOME/.local/bin:$PATH"` in each terminal where
 
 **Then switch the command.** Each release installs into its own version directory, so step 1 leaves an earlier release in place for rollback. If you created the `hov-router` command for an earlier release, the PATH block above refuses it; run this block instead, after step 1 succeeds. It points `hov-router` at the release you downloaded last and prints the old and the new target. Keep that output: the old target is your way back. It replaces only a link to a binary this guide installed, and creates the command if you have none. Anything else under that name stops it with `File exists`, unchanged. A service that starts the Router through this command runs the new release from its next restart, a reboot included, so finish the reading first.
 
-**If you still use `wstack-router` or `better-ccflare`,** which earlier versions of this guide also created, change those scripts and services to `hov-router`. The block leaves the old names on the release they point at, so whatever uses them keeps running that version.
+**If `ls -l ~/.local/bin` shows `wstack-router` or `better-ccflare`,** an earlier version of this guide created them. The block leaves them on the release they point at, so a script or service that uses one keeps running that version even when `hov-router --version` prints the new one. Change those scripts, and the `ExecStart` line of a systemd service, to `hov-router`, then remove the old names, as [Renamed in 8.0.0](hov-router-migration.md#renamed-in-800) describes.
 
 <!-- router-release-upgrade -->
 ```bash
@@ -161,10 +161,10 @@ After success, use `export PATH="$HOME/.local/bin:$PATH"` in each terminal where
   set -eu
   binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)
   link="$HOME/.local/bin/hov-router"
-  test -x "$binary"
+  [[ -x $binary ]]
   mkdir -p "$HOME/.local/bin"
   was=$(readlink "$link" || true)
-  if [[ $was == "$HOME"/.local/lib/hov-router/* || $was == "$HOME"/.local/lib/wstack-router/* ]]; then
+  if [[ $was == "$HOME"/.local/lib/hov-router/*/hov-router || $was == "$HOME"/.local/lib/wstack-router/*/wstack-router ]]; then
     ln -sfT "$binary" "$link"
   else
     ln -sT "$binary" "$link"

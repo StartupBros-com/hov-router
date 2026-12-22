@@ -398,16 +398,16 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 			marker: string,
 			rewrite = (script: string) => script,
 			then: string | false = false,
+			shell = "/bin/bash",
 		) {
 			let script = block(marker);
 			for (const release of provenanceReleases)
 				script = script.replaceAll(release.digest, release.fixtureDigest);
 			script = rewrite(script);
 			return spawnSync(
-				"/bin/bash",
+				shell,
 				[
-					"--noprofile",
-					"--norc",
+					...(shell === "/bin/bash" ? ["--noprofile", "--norc"] : []),
 					"-eu",
 					"-c",
 					script + (then ? `\n${then}` : ""),
@@ -835,7 +835,7 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 		for (const retired of retiredAliases)
 			expect(readlinkSync(join(f.binDir, retired))).toBe(f.historicalBinary);
 		expect(reference).toContain(
-			"change those scripts and services to `hov-router`",
+			"Change those scripts, and the `ExecStart` line of a systemd service, to `hov-router`",
 		);
 		expect(readdirSync(f.binDir).sort()).toEqual(
 			[...earlierGuideAliases].sort(),
@@ -957,20 +957,38 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 		"file",
 		"directory",
 		"symlink elsewhere",
+		"symlink to a wrapper kept beside the releases",
+		"symlink to a patched copy of a release",
+		"symlink to a wrapper kept beside 3.6.2",
 		"broken symlink",
 	])("refuses a foreign hov-router (%s) and leaves it alone", (kind) => {
 		const f = fixture();
 		f.installPrevious(["better-ccflare"]);
 		expect(f.run("router-release-install").status).toBe(0);
 		const collision = join(f.binDir, "hov-router");
-		// Ends in the command name but sits outside this guide's install roots.
-		const elsewhere = join(f.home, ".local/lib/other/3.7.1/hov-router");
+		const target = {
+			// Ends in the command name but sits outside this guide's install roots.
+			"symlink elsewhere": join(f.home, ".local/lib/other/3.7.1/hov-router"),
+			// Inside them, but not a binary this guide installs.
+			"symlink to a wrapper kept beside the releases": join(
+				f.home,
+				".local/lib/hov-router/custom/wrapper",
+			),
+			"symlink to a patched copy of a release": join(
+				f.home,
+				".local/lib/hov-router/8.4.0/hov-router.patched",
+			),
+			"symlink to a wrapper kept beside 3.6.2": join(
+				f.home,
+				".local/lib/wstack-router/my-shim.sh",
+			),
+			"broken symlink": "missing-command",
+		}[kind];
 		if (kind === "file") writeFileSync(collision, "keep");
 		else if (kind === "directory") {
 			mkdirSync(collision);
 			writeFileSync(join(collision, "sentinel"), "keep");
-		} else if (kind === "symlink elsewhere") symlinkSync(elsewhere, collision);
-		else symlinkSync("missing-command", collision);
+		} else symlinkSync(target ?? "", collision);
 		const before = lstatSync(collision);
 		const result = f.run("router-release-upgrade");
 		expect(result.status).not.toBe(0);
@@ -981,14 +999,29 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 		if (kind === "file") expect(readFileSync(collision, "utf8")).toBe("keep");
 		else if (kind === "directory")
 			expect(readdirSync(collision)).toEqual(["sentinel"]);
-		else
-			expect(readlinkSync(collision)).toBe(
-				kind === "symlink elsewhere" ? elsewhere : "missing-command",
-			);
+		else expect(readlinkSync(collision)).toBe(target ?? "");
 		expect(readdirSync(f.binDir).sort()).toEqual([
 			"better-ccflare",
 			"hov-router",
 		]);
+	});
+
+	it("changes nothing and runs nothing when pasted into sh", () => {
+		const f = fixture();
+		f.installPrevious([]);
+		expect(f.run("router-release-install").status).toBe(0);
+		const link = join(f.binDir, "hov-router");
+		// `sh` reads a bash `||` inside [[ ]] as "or run this command".
+		const foreign = join(f.home, "my-tool");
+		writeFileSync(foreign, '#!/bin/sh\nprintf ran > "$HOME/executed"\n', {
+			mode: 0o700,
+		});
+		symlinkSync(foreign, link);
+		const result = f.run("router-release-upgrade", undefined, false, "/bin/sh");
+		expect(result.status).not.toBe(0);
+		expect(result.stdout).toBe("");
+		expect(readlinkSync(link)).toBe(foreign);
+		expect(existsSync(join(f.home, "executed"))).toBe(false);
 	});
 });
 
