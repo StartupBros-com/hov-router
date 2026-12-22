@@ -46,9 +46,9 @@ export interface AdapterConfig {
 	idleProcessMs: number;
 	retryGraceMs: number;
 	/**
-	 * Where the Router can listen on this host: the first of these ports that answers when a request comes in is taken
-	 * for it. When a response drops and that port refuses connections, the Router stopped rather than the client: the
-	 * turn waits for its client like after an end_turn yield. Empty never checks.
+	 * Where the Router can listen on this host. When a request comes in, findRouter picks the one it is on. When the
+	 * response drops and that port refuses connections, the Router stopped rather than the client: the turn waits for
+	 * its client like after an end_turn yield. Empty never checks.
 	 */
 	routerPorts: readonly number[];
 	askTimeoutMs: number;
