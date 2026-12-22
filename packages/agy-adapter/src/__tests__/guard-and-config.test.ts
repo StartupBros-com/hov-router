@@ -282,6 +282,19 @@ describe("config", () => {
 		);
 	});
 
+	test("a missing or malformed policy file is a usage error that names the file", () => {
+		const h = tmp();
+		const f = join(h, "policy.json");
+		const load = () => buildConfig(["--policy-file", f], {}, h);
+		expect(load).toThrow(AdapterUsageError);
+		expect(load).toThrow(f);
+		for (const content of ["{not json", "null"]) {
+			writeFileSync(f, content);
+			expect(load).toThrow(AdapterUsageError);
+			expect(load).toThrow(f);
+		}
+	});
+
 	test("a policy file overrides single kinds and rejects unknown decisions", () => {
 		const h = home();
 		const f = join(h, "policy.json");

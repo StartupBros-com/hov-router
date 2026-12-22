@@ -192,6 +192,8 @@ export interface HostDeps {
 	cfg: AdapterConfig;
 	state: AdapterState;
 	trace: Trace;
+	/** The retryable 409 for a new prompt while a stop is draining, else null. */
+	drainRefusal: (key: string) => HttpError | null;
 	/** A slot or task changed: the pool re-checks its queue. */
 	onChange: () => void;
 	/** Shared by the pool's hosts: one agy start or session open at a time. */
