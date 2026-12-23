@@ -78,8 +78,8 @@ jobs:
 		// The image is pinned to the production host's Ubuntu release so the suite
 		// runs production's bash and coreutils. ubuntu-latest moved to 26.04 on
 		// 2026-11-17 (bash 5.3, uutils date; #880). Move the pin with production.
-		expect(workflow.jobs["managed-routing-foundation"]["runs-on"]).toBe(
-			"ubuntu-24.04",
+		expect(Object.values(workflow.jobs).map((job) => job["runs-on"])).toEqual(
+			["tests", "checks", "gate"].map(() => "ubuntu-24.04"),
 		);
 	});
 
