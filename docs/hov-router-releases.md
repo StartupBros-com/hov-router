@@ -627,8 +627,10 @@ through `--version` and `--git-sha`.
 - A `pull-requests` job that fails with `Stale or non-ancestor source SHA` was
   started for a commit that is no longer the head of `main`. It is not a release
   failure: the `drafts` job of the same run still tags any pending release whose
-  own gate is green, and the head's gate run reconciles the release PR. A release
-  whose gate is still running is skipped with a warning until that gate's run.
+  own gate is green, and a later gate run reconciles the release PR. A release whose
+  own gate is not green yet is skipped with a warning, and until it is green
+  `pull-requests` fails with `Foundation CI has not succeeded`. If that gate failed,
+  rerun it.
 - A failed draft/coordinator step: run the coordinator by `workflow_dispatch` with
   `source_sha` (the release PR merge commit) and `version`. It re-validates and
   re-dispatches the artifact run; each write is preceded by re-validation.

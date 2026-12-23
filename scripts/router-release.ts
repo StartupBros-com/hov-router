@@ -582,8 +582,12 @@ export async function githubTransport(
 	};
 }
 
-if (import.meta.main) {
-	const [command, repository, sha, version, ref] = process.argv.slice(2);
+/** The command line, given a transport: what the release workflow runs. */
+export async function runCommand(
+	args: string[],
+	connect: (repository: string) => Promise<ReleaseTransport>,
+) {
+	const [command, repository, sha, version, ref] = args;
 	if (
 		!["candidates", "reconcile-pr", "draft", "validate-draft"].includes(
 			command,
@@ -595,32 +599,37 @@ if (import.meta.main) {
 		throw new Error(
 			"Usage: router-release.ts candidates|reconcile-pr REPOSITORY SHA; draft|validate-draft REPOSITORY SHA VERSION REF",
 		);
-	const token = process.env.GITHUB_TOKEN;
-	if (!token)
-		throw new Error(
-			"GITHUB_TOKEN required; supply a token with permissions for the requested release operation",
-		);
-	const transport = await githubTransport(token, repository);
+	const transport = await connect(repository);
 	const expected = { repository, sha };
-	const output =
-		command === "draft"
-			? await reconcileDraft(transport, { ...expected, version, ref })
-			: command === "validate-draft"
-				? await validateDraft(transport, { ...expected, version, ref })
-				: command === "reconcile-pr"
-					? await reconcilePullRequests(transport, expected)
-					: await buildDraftCandidates(transport, expected).then(
-							({ pullRequests, releases }) => ({
-								pullRequests: pullRequests.map((pr) => ({
-									title: pr.title.toString(),
-									version: pr.version?.toString(),
-								})),
-								releases: releases.map((release) => ({
-									version: release.tag.version.toString(),
-									sha: release.sha,
-									ref: `refs/tags/${release.tag}`,
-								})),
-							}),
-						);
+	return command === "draft"
+		? await reconcileDraft(transport, { ...expected, version, ref })
+		: command === "validate-draft"
+			? await validateDraft(transport, { ...expected, version, ref })
+			: command === "reconcile-pr"
+				? await reconcilePullRequests(transport, expected)
+				: await buildDraftCandidates(transport, expected).then(
+						({ pullRequests, releases }) => ({
+							pullRequests: pullRequests.map((pr) => ({
+								title: pr.title.toString(),
+								version: pr.version?.toString(),
+							})),
+							releases: releases.map((release) => ({
+								version: release.tag.version.toString(),
+								sha: release.sha,
+								ref: `refs/tags/${release.tag}`,
+							})),
+						}),
+					);
+}
+
+if (import.meta.main) {
+	const output = await runCommand(process.argv.slice(2), (repository) => {
+		const token = process.env.GITHUB_TOKEN;
+		if (!token)
+			throw new Error(
+				"GITHUB_TOKEN required; supply a token with permissions for the requested release operation",
+			);
+		return githubTransport(token, repository);
+	});
 	console.log(JSON.stringify(output));
 }

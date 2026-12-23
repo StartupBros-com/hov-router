@@ -13,13 +13,13 @@ import type { Scm } from "release-please/build/src/scm";
 import ts from "typescript";
 import {
 	buildCandidates,
-	buildDraftCandidates,
 	createRouterManifest,
 	githubTransport,
 	POST_CREATE_READBACK_DELAYS_MS,
 	type ReleaseTransport,
 	reconcileDraft,
 	reconcilePullRequests,
+	runCommand,
 	setBunLockCliVersion,
 	validateDraft,
 } from "../router-release";
@@ -475,16 +475,17 @@ test("drafts selection tolerates a moved main and waits for the release's own ga
 	let releaseGreen = false;
 	f.transport.checkFoundation = async (source) =>
 		source === trigger || releaseGreen;
-	const select = async () =>
-		(
-			await buildDraftCandidates(f.transport, {
-				repository: expected.repository,
-				sha: trigger,
-			})
-		).releases.map((release) => release.sha);
-	expect(await select()).toEqual([]);
+	// The command the release workflow runs, not the function behind it.
+	const select = () =>
+		runCommand(
+			["candidates", expected.repository, trigger],
+			async () => f.transport,
+		);
+	expect(await select()).toMatchObject({ releases: [] });
 	releaseGreen = true;
-	expect(await select()).toEqual([sha]);
+	expect(await select()).toMatchObject({
+		releases: [{ version: expected.version, sha, ref: expected.ref }],
+	});
 	// Only a missing green gate is skipped; a release off main still stops the run.
 	f.transport.isAncestor = async (source) => source === trigger;
 	await expect(select()).rejects.toThrow("non-ancestor");
