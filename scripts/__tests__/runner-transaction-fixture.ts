@@ -174,7 +174,8 @@ export interface RunnerFixture {
 	ownedProcesses(): number[];
 }
 
-async function allocatePorts(count: number): Promise<number[]> {
+/** Holds every listener open until all are read, so the ports are distinct. */
+export async function allocatePorts(count: number): Promise<number[]> {
 	const servers = Array.from({ length: count }, () => createServer());
 	await Promise.all(
 		servers.map(

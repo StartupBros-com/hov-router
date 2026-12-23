@@ -232,6 +232,18 @@ async function startRoutingServer(): Promise<{
 	};
 }
 
+// A pid-derived port collides with other listeners and ephemeral connections.
+async function freePort(): Promise<number> {
+	const server = createServer();
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	if (!address || typeof address === "string") {
+		throw new Error("failed to allocate a test port");
+	}
+	await new Promise<void>((resolve) => server.close(() => resolve()));
+	return address.port;
+}
+
 describe("CLI Integration Tests", () => {
 	let tempDir: string;
 	let tempSslKeyPath: string;
@@ -626,7 +638,7 @@ describe("CLI Integration Tests", () => {
 		it("opens the database with the server's runtime config", async () => {
 			const dir = mkdtempSync(join(tmpdir(), "hov-router-cli-serve-"));
 			const dbPath = join(dir, "serve.db");
-			const port = 20000 + (process.pid % 20000);
+			const port = await freePort();
 			const proc = spawn(
 				"bun",
 				["run", CLI_PATH, "--serve", "--port", `${port}`],
@@ -682,7 +694,7 @@ describe("CLI Integration Tests", () => {
 		it("starts the SQLite writer thread by default (#676)", async () => {
 			const dir = mkdtempSync(join(tmpdir(), "hov-router-cli-serve-writer-"));
 			const dbPath = join(dir, "serve.db");
-			const port = 40000 + (process.pid % 20000);
+			const port = await freePort();
 			const env: Record<string, string | undefined> = {
 				...process.env,
 				NODE_ENV: "test",

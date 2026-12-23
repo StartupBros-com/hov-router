@@ -18,6 +18,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveNodeExecutable } from "./node-runtime";
+import { allocatePorts } from "./runner-transaction-fixture";
 
 const repoRoot = join(import.meta.dir, "..", "..");
 const runnerScript = join(repoRoot, "scripts", "run-hov-router.sh");
@@ -36,20 +37,6 @@ function tempDir(prefix: string): string {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
 	tempDirs.push(dir);
 	return dir;
-}
-
-async function allocatePort(): Promise<number> {
-	const server = createServer();
-	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(0, "127.0.0.1", resolve);
-	});
-	const address = server.address();
-	if (!address || typeof address === "string") {
-		throw new Error("failed to allocate fixture port");
-	}
-	await new Promise<void>((resolve) => server.close(() => resolve()));
-	return address.port;
 }
 
 function writeFixturePrograms(dir: string): {
@@ -91,7 +78,7 @@ function writeFixturePrograms(dir: string): {
 			"appendFileSync(`${process.env.CAPTURE_DIR}/lifecycle.log`, `upstream-start ${process.pid}\\n`);",
 			"const server = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });",
 			"server.listen(port, '127.0.0.1');",
-			"process.on('SIGTERM', () => { if (rssTimer) clearInterval(rssTimer); appendFileSync(`${process.env.CAPTURE_DIR}/lifecycle.log`, `upstream-term ${process.pid}\\n`); server.close(() => process.exit(0)); });",
+			"process.on('SIGTERM', () => { if (rssTimer) clearInterval(rssTimer); appendFileSync(`${process.env.CAPTURE_DIR}/lifecycle.log`, `upstream-term ${process.pid}\\n`); server.close(() => process.exit(0)); server.closeAllConnections(); });",
 		].join("\n"),
 	);
 	writeFileSync(
@@ -236,6 +223,7 @@ function writeOptionalTunnelFixture(dir: string): string {
 type SpawnedRunnerFixture = {
 	child: ReturnType<typeof spawn>;
 	captureDir: string;
+	guardPort: number;
 	getOutput: () => { stdout: string; stderr: string };
 };
 
@@ -246,9 +234,7 @@ async function spawnRunnerFixture(
 ): Promise<SpawnedRunnerFixture> {
 	const captureDir = tempDir("hov-router-capture-");
 	mkdirSync(captureDir, { recursive: true });
-	const upstreamPort = await allocatePort();
-	const guardPort = await allocatePort();
-	const tunnelPort = await allocatePort();
+	const [upstreamPort, guardPort, tunnelPort] = await allocatePorts(3);
 	const child = spawn("bash", [runnerScript], {
 		cwd: repoRoot,
 		env: {
@@ -285,6 +271,7 @@ async function spawnRunnerFixture(
 	return {
 		child,
 		captureDir,
+		guardPort,
 		getOutput: () => ({ stdout, stderr }),
 	};
 }
@@ -1523,7 +1510,6 @@ describe("persistent guard memory replacement (real Node guard, mock upstream on
 			"const server = http.createServer((_req, res) => { appendFileSync(`${process.env.CAPTURE_DIR}/arrivals.jsonl`, JSON.stringify({pid:process.pid,url:_req.url,method:_req.method})+'\\n'); if (_req.url === '/v1/messages' && _req.headers['x-fixture-recovery']) { res.writeHead(503, {'content-type':'application/json','retry-after':'1','x-hov-router-pool-status':'exhausted'}); res.end('{\"type\":\"error\",\"error\":{\"type\":\"service_unavailable\",\"code\":\"model_pool_exhausted\"}}'); return; } if(_req.url === '/hold') { res.writeHead(200); res.write('first'); const release = setInterval(() => { if (existsSync(`${process.env.CAPTURE_DIR}/release-hold`)) { clearInterval(release); res.end('last'); } }, 5); res.on('close', () => clearInterval(release)); return; }",
 		);
 		writeFileSync(programs.upstream, source);
-		const guardPort = await allocatePort();
 		const runner = await spawnRunner(
 			{
 				upstream: programs.upstream,
@@ -1540,7 +1526,6 @@ describe("persistent guard memory replacement (real Node guard, mock upstream on
 				...(guardStartupDelayMs > 0
 					? { NODE_OPTIONS: `--import=${startupDelayModule}` }
 					: {}),
-				GUARD_PORT: String(guardPort),
 				GUARD_SOURCE_ID: "0123456789abcdef0123456789abcdef01234567",
 				GUARD_TOTAL_DEADLINE_MS: "2000",
 				GUARD_SHUTDOWN_GRACE_MS: "2000",
@@ -1568,7 +1553,7 @@ describe("persistent guard memory replacement (real Node guard, mock upstream on
 				expect(existsSync(`/proc/${match[1]}`)).toBe(false);
 			throw error;
 		}
-		return { runner, base: `http://127.0.0.1:${guardPort}` };
+		return { runner, base: `http://127.0.0.1:${runner.guardPort}` };
 	}
 	test("managed owner retains backend through selected worker death and terminally reaps workers", async () => {
 		const { runner, base } = await start({
