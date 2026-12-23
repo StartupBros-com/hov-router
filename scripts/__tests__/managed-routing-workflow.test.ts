@@ -4,7 +4,11 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "../..");
-type Step = { name: string; run?: string; env?: Record<string, string> };
+type Step = {
+	name: string;
+	run?: string;
+	env?: Record<string, string | number>;
+};
 const workflow = Bun.YAML.parse(
 	await Bun.file(
 		`${root}/.github/workflows/managed-routing-postgres.yml`,
@@ -61,18 +65,48 @@ test("the required check fails unless every other job succeeded", () => {
 	}
 });
 
-test("the parts together run every test file once, each in its own Bun process", () => {
+test("nothing in the gate can be skipped or forgiven", () => {
+	for (const job of Object.values(workflow.jobs))
+		for (const part of [job, ...job.steps])
+			expect(part).not.toHaveProperty("continue-on-error");
+	for (const step of Object.values(workflow.jobs).flatMap((job) => job.steps))
+		expect(step).not.toHaveProperty("if");
+	expect([tests.if, checks.if]).toEqual([undefined, undefined]);
+	expect(Object.keys(tests.strategy?.matrix ?? {})).toEqual(["part"]);
+});
+
+const run = tests.steps.find((s) => s.name === suite)?.run ?? "";
+const [prefix, loop] = run.split(/(?=echo "Running)/);
+
+test("a part runs each file in its own Bun process and fails if any file fails", () => {
+	const part = (failing: string) =>
+		spawnSync(
+			"bash",
+			[
+				"-e",
+				"-c",
+				`bun() { echo "bun $*"; [[ "$4" != "${failing}" ]]; }
+				found=3; test_files=(a.test.ts b.test.ts c.test.ts)
+				${loop}`,
+			],
+			{ encoding: "utf8" },
+		);
+	for (const failing of ["none", "a.test.ts", "b.test.ts", "c.test.ts"]) {
+		const { status, stdout } = part(failing);
+		expect(stdout.split("\n").filter((l) => l.startsWith("bun "))).toEqual(
+			["a", "b", "c"].map((f) => `bun test --timeout 15000 ${f}.test.ts`),
+		);
+		expect({ failing, passed: status === 0 }).toEqual({
+			failing,
+			passed: failing === "none",
+		});
+	}
+});
+
+test("the parts together run every test file once", () => {
 	const step = tests.steps.find((s) => s.name === suite);
-	const run = step?.run ?? "";
-	expect(run).toContain('bun test --timeout 15000 "$test_file"');
-	expect(run).toContain('failures+=("$test_file")');
-	// The number of parts comes from the matrix, so the two cannot disagree.
-	expect(step?.env).toEqual({
-		PART: "${{ strategy.job-index }}",
-		PARTS: "${{ strategy.job-total }}",
-	});
+	expect(step?.env?.PART).toBe("${{ matrix.part }}");
 	// Execute the workflow's discovery prefix, stopping before any tests run.
-	const prefix = run.split('echo "Running')[0];
 	const select = (part: number, parts: number) => {
 		const result = spawnSync(
 			"bash",
@@ -88,11 +122,11 @@ test("the parts together run every test file once, each in its own Bun process",
 		return result.stdout.trim().split("\n");
 	};
 	// Every file is in exactly one part.
-	const parts = tests.strategy?.matrix.part.length ?? 0;
-	const selected = Array.from({ length: parts }, (_, part) =>
-		select(part, parts),
-	).flat();
-	expect(parts).toBeGreaterThan(1);
+	const parts = tests.strategy?.matrix.part ?? [];
+	const selected = parts.flatMap((part) =>
+		select(part, Number(step?.env?.PARTS)),
+	);
+	expect(parts.length).toBeGreaterThan(1);
 	expect(selected.toSorted()).toEqual(select(0, 1).toSorted());
 	for (const name of [
 		"hov-router-guard-managed",

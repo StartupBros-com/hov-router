@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8]
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
     # The production host's Ubuntu release, so the suite runs production's bash
     # (5.2.21) and GNU coreutils. ubuntu-latest moved to 26.04 under this gate on
     # 2026-11-17, bringing bash 5.3 and uutils date, and the runner's clock read
@@ -61,8 +61,8 @@ jobs:
 
       - name: Run this part of the test suite
         env:
-          PART: ${{ strategy.job-index }}
-          PARTS: ${{ strategy.job-total }}
+          PART: ${{ matrix.part }}
+          PARTS: 8
         run: |
           for root in apps packages scripts tests; do
             if [[ ! -d "$root" ]]; then
