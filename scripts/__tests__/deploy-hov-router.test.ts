@@ -19,6 +19,7 @@ import {
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { allocatePorts } from "./runner-transaction-fixture";
 
 const repoRoot = join(import.meta.dir, "..", "..");
 const deployScript = join(repoRoot, "scripts", "deploy-hov-router.sh");
@@ -235,20 +236,6 @@ function bashChildEnv(overrides: Record<string, string>): NodeJS.ProcessEnv {
 	return env;
 }
 
-async function allocatePort(): Promise<number> {
-	const server = createServer();
-	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(0, "127.0.0.1", () => resolve());
-	});
-	const address = server.address();
-	if (!address || typeof address === "string") {
-		throw new Error("failed to allocate a fixture port");
-	}
-	await new Promise<void>((resolve) => server.close(() => resolve()));
-	return address.port;
-}
-
 async function startGatewayFixture(rawResponse: string): Promise<{
 	port: number;
 	close: () => Promise<void>;
@@ -300,8 +287,7 @@ async function runRunnerGatewayProbe(
 	port: number,
 	required = true,
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
-	const upstreamPort = await allocatePort();
-	const guardPort = await allocatePort();
+	const [upstreamPort, guardPort] = await allocatePorts(2);
 	const child = spawn(
 		"bash",
 		["-c", `exec bash ${shellQuote(shellPath(runnerScript))}`],
@@ -2775,7 +2761,7 @@ describe("source-controlled stack runner", () => {
 			}
 		}
 
-		const closedPort = await allocatePort();
+		const [closedPort] = await allocatePorts(1);
 		const connectionFailure = await runRunnerGatewayProbe(closedPort);
 		expect(connectionFailure.stdout).toContain(
 			"ai-gateway tunnel is required; exiting",
@@ -2839,8 +2825,7 @@ process.on("SIGTERM", () => {
 		);
 		chmodSync(fixture, 0o755);
 
-		const upstreamPort = await allocatePort();
-		const guardPort = await allocatePort();
+		const [upstreamPort, guardPort] = await allocatePorts(2);
 		const runner = spawn(
 			"bash",
 			[
@@ -3013,6 +2998,7 @@ process.on("SIGTERM", () => {
 		);
 		chmodSync(fixture, 0o755);
 
+		const [upstreamPort, guardPort] = await allocatePorts(2);
 		const runner = spawn("bash", [runnerScript], {
 			cwd: repoRoot,
 			detached: true,
@@ -3022,8 +3008,8 @@ process.on("SIGTERM", () => {
 				HOV_ROUTER_BIN: fixture,
 				GUARD_SCRIPT: fixture,
 				NODE_BIN: nodeBin,
-				HOV_ROUTER_UPSTREAM_PORT: String(await allocatePort()),
-				GUARD_PORT: String(await allocatePort()),
+				HOV_ROUTER_UPSTREAM_PORT: String(upstreamPort),
+				GUARD_PORT: String(guardPort),
 				AI_GATEWAY_TUNNEL_ENABLED: "0",
 				AI_GATEWAY_TUNNEL_REQUIRED: "0",
 				GUARD_TOTAL_DEADLINE_MS: "240",
