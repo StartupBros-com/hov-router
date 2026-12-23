@@ -19,7 +19,8 @@ workflow skips every job. Historical release evidence below intentionally keeps
 the repository and signer identity each release was signed with.
 The automation stages a verified **draft** GitHub release. It never publishes a
 release, publishes npm packages or images, announces, installs, restarts services,
-or deploys. The operator publishes each verified draft as it is cut, after the
+or deploys. A maintainer, or an agent session working for the operator, publishes each
+verified draft as it is cut, after the
 [pre-publish checks](#publishing-a-verified-draft), and publishing posts a
 [tool-drops announcement](#publishing-announces-the-release); the consumer
 instructions above do not use the draft-only automation helpers.
@@ -506,8 +507,10 @@ release tags do not replace each other's pending runs.
 
 ## Publishing a verified draft
 
-The automation stops at a verified draft. The operator publishes each one as it
-is cut (a standing decision since 2026-11-10), in these steps:
+The automation stops at a verified draft. A session publishes each one as it is cut,
+without asking (the operator's standing decision, 2026-11-10 and 2026-12-22), once every
+step below has passed. If a step fails, the draft stays a draft. A new major version
+(10.0.0) still needs the operator's go for that release:
 
 1. Write the notes in a file. They open with a short summary and a `## Highlights`
    list (see the next section), tell upgraders what to do about any breaking change,
@@ -637,8 +640,11 @@ through `--version` and `--git-sha`.
   any other readback mismatch fails at once ([#784](https://github.com/StartupBros-com/hov-router/issues/784)).
 - The auto-rerun workflow excludes both new workflows.
 
-GitHub immutable releases are currently disabled on the platform. The no-clobber
-behavior is enforced by this pipeline only; do not describe it as platform immutability.
+GitHub [immutable releases](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases)
+have been on since 2026-12-23 (UTC). From the moment a release is published, nobody can replace
+or delete its files or move its tag, so a bad file means a new version. The title, notes,
+pre-release mark and Latest mark stay editable. Releases up to 9.1.0 were published before
+that and are not locked; for them, and for drafts, only this pipeline refuses to overwrite.
 
 ## Pull request CI approval
 
