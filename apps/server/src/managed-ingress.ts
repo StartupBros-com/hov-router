@@ -25,6 +25,13 @@ interface ManagedIngressOptions {
 	sourceSha: string;
 	onSecondary?: (cause: "cleanup_timeout") => void;
 }
+/**
+ * Claims stay until their cleanup deadline (24.5 minutes by default) so a
+ * replay is refused after its request finished. The cap therefore bounds the
+ * accepted request rate, not concurrency: 4,096 refused everything past about
+ * 167 requests a minute with a 503.
+ */
+const MAX_CLAIMS = 65_536;
 const expiryBody = {
 	type: "error",
 	error: {
@@ -214,7 +221,10 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 			binding,
 			options.secret ?? new Uint8Array(),
 		);
-		if (!timing || !claimManagedTiming(claims, timing, binding))
+		if (
+			!timing ||
+			!claimManagedTiming(claims, timing, binding, undefined, MAX_CLAIMS)
+		)
 			return Response.json(
 				{
 					type: "error",

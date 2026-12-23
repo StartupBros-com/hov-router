@@ -50,8 +50,31 @@ function fixture(
 		sourceSha: source,
 		onSecondary,
 	});
-	return { req, ingress };
+	return { req, ingress, binding };
 }
+test("a busy window of finished requests does not refuse the next one", async () => {
+	const { ingress, binding } = fixture();
+	const timing = createAcceptedTiming(monotonicNowNs(), undefined);
+	const refused: number[] = [];
+	for (let attemptOrdinal = 1; attemptOrdinal <= 5_000; attemptOrdinal++) {
+		const response = await ingress(
+			new Request("http://localhost/v1/messages", {
+				method: "POST",
+				headers: {
+					"x-hov-router-managed-timing": signManagedTiming(
+						timing,
+						{ ...binding, attemptOrdinal },
+						secret,
+					),
+				},
+			}),
+			async () => new Response("done"),
+		);
+		await response.text();
+		if (response.status !== 200) refused.push(attemptOrdinal);
+	}
+	expect(refused).toEqual([]);
+});
 test("managed rejection precedes auth/body/provider and replay sends zero work", async () => {
 	const f = fixture("1000");
 	let calls = 0;
