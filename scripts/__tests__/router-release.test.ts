@@ -19,6 +19,7 @@ import {
 	type ReleaseTransport,
 	reconcileDraft,
 	reconcilePullRequests,
+	runCommand,
 	setBunLockCliVersion,
 	validateDraft,
 } from "../router-release";
@@ -462,6 +463,34 @@ test("main B CI cannot authorize ancestor A with failed CI", async () => {
 			sha: main,
 		}),
 	).rejects.toThrow("Foundation CI");
+	expect(f.writes).toEqual([]);
+});
+
+test("drafts selection tolerates a moved main and waits for the release's own gate", async () => {
+	const f = await draftFixture();
+	const trigger = "c".repeat(40);
+	const main = "e".repeat(40);
+	f.transport.getHeadSha = async () => main;
+	f.transport.isAncestor = async () => true;
+	let releaseGreen = false;
+	f.transport.checkFoundation = async (source) =>
+		source === trigger || releaseGreen;
+	// The command the release workflow runs, not the function behind it.
+	const select = () =>
+		runCommand(
+			["candidates", expected.repository, trigger],
+			async () => f.transport,
+		);
+	expect(await select()).toMatchObject({ releases: [] });
+	releaseGreen = true;
+	expect(await select()).toMatchObject({
+		releases: [{ version: expected.version, sha, ref: expected.ref }],
+	});
+	// Only a missing green gate is skipped; a release off main still stops the run.
+	f.transport.isAncestor = async (source) => source === trigger;
+	await expect(select()).rejects.toThrow("non-ancestor");
+	f.transport.checkFoundation = async () => false;
+	await expect(select()).rejects.toThrow("Foundation CI");
 	expect(f.writes).toEqual([]);
 });
 
