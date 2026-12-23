@@ -146,6 +146,8 @@ export const POST_CREATE_READBACK_DELAYS_MS = [
 ] as const;
 const sleep = (ms: number) =>
 	new Promise<void>((resolve) => setTimeout(resolve, ms));
+const FOUNDATION_NOT_GREEN =
+	"Foundation CI has not succeeded for exact source SHA";
 async function assertSource(
 	transport: ReleaseTransport,
 	expected: SourceIdentity,
@@ -167,7 +169,7 @@ async function assertSource(
 	)
 		throw new Error("Stale or non-ancestor source SHA");
 	if (!(await transport.checkFoundation(expected.sha)))
-		throw new Error("Foundation CI has not succeeded for exact source SHA");
+		throw new Error(FOUNDATION_NOT_GREEN);
 }
 
 async function releaseCandidatesAtSource(
@@ -212,6 +214,38 @@ export async function buildCandidates(
 		);
 	await assertSource(transport, expected);
 	return { manifest, pullRequests, releases };
+}
+
+/**
+ * What the drafts job selects. Main may already be past both the trigger and a
+ * pending release, so each only has to be a green ancestor of main. A release
+ * whose own gate is not green yet waits for that gate's run.
+ */
+export async function buildDraftCandidates(
+	transport: ReleaseTransport,
+	expected: SourceIdentity,
+) {
+	await assertSource(transport, expected, true);
+	const manifest = await createRouterManifest(transport.scm);
+	const pullRequests = await manifest.buildPullRequests();
+	const releases = [];
+	for (const release of await manifest.buildReleases()) {
+		try {
+			await assertSource(
+				transport,
+				{ repository: expected.repository, sha: release.sha },
+				true,
+			);
+			releases.push(release);
+		} catch (error) {
+			if (!(error instanceof Error) || error.message !== FOUNDATION_NOT_GREEN)
+				throw error;
+			console.error(
+				`::warning::Skipping ${release.tag}: ${FOUNDATION_NOT_GREEN} ${release.sha}`,
+			);
+		}
+	}
+	return { pullRequests, releases };
 }
 
 export async function reconcilePullRequests(
@@ -575,7 +609,7 @@ if (import.meta.main) {
 				? await validateDraft(transport, { ...expected, version, ref })
 				: command === "reconcile-pr"
 					? await reconcilePullRequests(transport, expected)
-					: await buildCandidates(transport, expected).then(
+					: await buildDraftCandidates(transport, expected).then(
 							({ pullRequests, releases }) => ({
 								pullRequests: pullRequests.map((pr) => ({
 									title: pr.title.toString(),

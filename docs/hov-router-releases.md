@@ -624,11 +624,11 @@ through `--version` and `--git-sha`.
   unexpected asset, a moved tag, a published release or mismatched metadata stops with
   the offending identity. Nothing is deleted, clobbered, replaced or published, and
   a human must resolve it.
-- A coordinator run that fails with `Stale or non-ancestor source SHA` before any
-  write was started by the foundation gate of an earlier commit that finished
-  after the release commit reached `main`. It is not a release failure: the
-  release commit's own gate run starts the coordinator again. Wait for that run
-  (6.2.2 took one).
+- A `pull-requests` job that fails with `Stale or non-ancestor source SHA` was
+  started for a commit that is no longer the head of `main`. It is not a release
+  failure: the `drafts` job of the same run still tags any pending release whose
+  own gate is green, and the head's gate run reconciles the release PR. A release
+  whose gate is still running is skipped with a warning until that gate's run.
 - A failed draft/coordinator step: run the coordinator by `workflow_dispatch` with
   `source_sha` (the release PR merge commit) and `version`. It re-validates and
   re-dispatches the artifact run; each write is preceded by re-validation.
