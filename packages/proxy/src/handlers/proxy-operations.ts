@@ -169,6 +169,7 @@ import {
 	sessionIdForObservation,
 } from "../session-account-observer";
 import { combineChunks } from "../stream-tee";
+import { isUpstreamEvidenceHeader } from "../upstream-evidence-headers";
 import {
 	claimWebSearchHelperDispatch,
 	createWebSearchHelperCandidateMeta,
@@ -580,27 +581,6 @@ const MAX_UPSTREAM_EVIDENCE_HEADERS = 12;
 const MAX_UPSTREAM_EVIDENCE_HEADER_VALUE_CHARS = 128;
 // Diagnostics must never make a failover wait on a stalled upstream body.
 const UPSTREAM_EVIDENCE_BODY_CAPTURE_DEADLINE_MS = 50;
-const UPSTREAM_EVIDENCE_HEADER_NAMES = new Set([
-	"retry-after",
-	"x-should-retry",
-	"request-id",
-	"cf-ray",
-	"content-type",
-]);
-const UPSTREAM_EVIDENCE_HEADER_PREFIXES = [
-	"anthropic-ratelimit-",
-	"x-ratelimit-",
-] as const;
-const UPSTREAM_EVIDENCE_SENSITIVE_HEADER_PARTS = [
-	"authorization",
-	"cookie",
-	"token",
-	"secret",
-	"key",
-	"credential",
-	"session",
-	"password",
-] as const;
 let upstreamEvidencePayloadSuppressionLogged = false;
 
 function stripTrailingUnpairedHighSurrogate(value: string): string {
@@ -612,18 +592,6 @@ function stripTrailingUnpairedHighSurrogate(value: string): string {
 
 function truncateEvidenceText(value: string, maxChars: number): string {
 	return stripTrailingUnpairedHighSurrogate(value.slice(0, maxChars));
-}
-
-export function isUpstreamEvidenceHeader(name: string): boolean {
-	if (
-		UPSTREAM_EVIDENCE_SENSITIVE_HEADER_PARTS.some((part) => name.includes(part))
-	) {
-		return false;
-	}
-	return (
-		UPSTREAM_EVIDENCE_HEADER_NAMES.has(name) ||
-		UPSTREAM_EVIDENCE_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix))
-	);
 }
 
 function serializeUpstreamEvidence(

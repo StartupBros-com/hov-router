@@ -2,7 +2,10 @@ import { Logger } from "@hov-router/logger";
 import type { Account, ComboFamily } from "@hov-router/types";
 import { isForceAccountModelEnabled } from "./force-account-model";
 import { latestModelForFamily } from "./latest-model";
-import { LATEST_ROUTE_ONLY_MODEL_BY_FAMILY } from "./models";
+import {
+	CONCRETE_CLAUDE_MODEL_ID_PATTERN,
+	LATEST_ROUTE_ONLY_MODEL_BY_FAMILY,
+} from "./models";
 import {
 	safeJsonParse,
 	validateEndpointUrl,
@@ -47,19 +50,6 @@ export function getStrictClaudeModelFamily(
 	const match = /^claude-(fable|opus|haiku|sonnet)(?:-|$)/i.exec(modelId);
 	return (match?.[1]?.toLowerCase() as ComboFamily | undefined) ?? null;
 }
-
-/**
- * A well-formed concrete Claude model id: `claude-<family>-<digits>[-<digits>...][-<YYYYMMDD>]`.
- * Matches ids Claude Code actually sends (e.g. claude-opus-5-5, claude-fable-5-1,
- * claude-sonnet-4-5-20250929) while rejecting bare family aliases and
- * malformed/preview-style ids like "claude-opus-preview-xyz" or bare "claude-opus".
- * Deliberately does NOT check membership in CLAUDE_MODEL_IDS/any catalog — a
- * model released today must still shape-match so same-family pass-through
- * routing (see combo-membership-resolver.ts) doesn't silently downgrade it to
- * LATEST_MODEL_BY_FAMILY just because the bundled catalog hasn't caught up yet.
- */
-export const CONCRETE_CLAUDE_MODEL_ID_PATTERN =
-	/^claude-(?:fable|opus|sonnet|haiku)-\d+(?:-\d+)*(?:-\d{8})?$/i;
 
 export function isWellFormedConcreteClaudeModelId(value: string): boolean {
 	return CONCRETE_CLAUDE_MODEL_ID_PATTERN.test(value.trim());

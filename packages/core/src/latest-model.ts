@@ -1,6 +1,8 @@
 import type { ComboFamily } from "@hov-router/types";
-import { CONCRETE_CLAUDE_MODEL_ID_PATTERN } from "./model-mappings";
-import { LATEST_MODEL_BY_FAMILY } from "./models";
+import {
+	CONCRETE_CLAUDE_MODEL_ID_PATTERN,
+	LATEST_MODEL_BY_FAMILY,
+} from "./models";
 
 /**
  * A source of the newest model in a family, registered once at startup by the

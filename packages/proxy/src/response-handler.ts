@@ -42,7 +42,7 @@ import {
 	type AnthropicTerminalState,
 	createAnthropicTerminalRecoveryStream,
 } from "./anthropic-terminal-recovery";
-import { isInternalProbe, type ProxyContext } from "./handlers";
+import { isInternalProbe, type ProxyContext } from "./handlers/proxy-types";
 import { applyRateLimitCooldown } from "./handlers/rate-limit-cooldown";
 import {
 	boundedAccountHoldReset,

@@ -8,6 +8,7 @@
 		"./help": "./src/commands/help.ts",
 		"./managed-routing": "./src/commands/managed-routing.ts",
 		"./managed-routing-client": "./src/commands/managed-routing-client.ts",
+		"./rebuild-windows": "./src/commands/rebuild-windows.ts",
 		"./runner": "./src/runner.ts"
 	},
 	"scripts": {
