@@ -3560,6 +3560,10 @@ describe("deploy --check report", () => {
 			join(repoRoot, "scripts/hov-router-deployment-transaction.mjs"),
 			fixture.files.transaction,
 		);
+		copyFileSync(
+			join(repoRoot, "scripts/hov-router-deploy-classify.mjs"),
+			join(fixture.source, "scripts/hov-router-deploy-classify.mjs"),
+		);
 		if (statSync(fixture.runtime).isFile())
 			fixture.writeRuntime({
 				...fixture.base,
@@ -4634,19 +4638,23 @@ describe("deployment flow safety contracts", () => {
 
 	test("the restart decision has one implementation, shared by the deploy and --check", () => {
 		const source = readFileSync(deployScript, "utf8");
-		expect(
-			source.match(/classify "\$HANDOFF_DIR\/runtime\.json"/g),
-		).toHaveLength(2);
+		expect(source.match(/ "\$HANDOFF_DIR\/runtime\.json" "\$REPO_ROOT"/g)).toHaveLength(2);
+		expect(source).not.toContain('deployment-transaction.mjs" classify');
+		expect(source).toContain(
+			'SOURCE_CLASSIFIER="$BUILD_SOURCE_ROOT/scripts/hov-router-deploy-classify.mjs"',
+		);
 		// --check evaluates as the invoking user; the deploy reads the root-owned
 		// handoff state through sudo.
 		const report = source.slice(
 			source.indexOf("report_deploy_plan() {"),
 			source.indexOf("rollback_on_failure() {"),
 		);
-		expect(report).toContain('classify "$HANDOFF_DIR/runtime.json"');
+		expect(report).toContain(
+			'node "$REPO_ROOT/scripts/hov-router-deploy-classify.mjs" "$HANDOFF_DIR/runtime.json"',
+		);
 		expect(report).not.toContain("sudo");
 		expect(source).toContain(
-			'HANDOFF_REASON="$(sudo node "$SOURCE_TRANSACTION" classify "$HANDOFF_DIR/runtime.json"',
+			'HANDOFF_REASON="$(sudo node "$SOURCE_CLASSIFIER" "$HANDOFF_DIR/runtime.json"',
 		);
 		// The runtime.json comparison and the schema formula live only in the
 		// library (the script still writes and health-checks schemaDigest).

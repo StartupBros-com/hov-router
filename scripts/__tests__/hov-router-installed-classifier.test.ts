@@ -40,6 +40,7 @@ test("installed classifier uses source-consistent artifacts and refreshes a rest
 			"hov-router-guard-owner.mjs",
 			"hov-router-deployment-transaction.mjs",
 			"run-hov-router.sh",
+			"deploy-hov-router.sh",
 		]),
 	];
 	for (const name of modules) {
@@ -100,7 +101,8 @@ test("installed classifier uses source-consistent artifacts and refreshes a rest
 				runtime.schemaDigest,
 			);
 		expect(classify().kind).toBe("none");
-		for (const [path, kind] of [
+		// `status` is the deploy's own answer where it differs from this one.
+		for (const [path, kind, status] of [
 			["scripts/hov-router-guard-owner.mjs", "full"],
 			["scripts/run-hov-router.sh", "full"],
 			["scripts/hov-router-guard-config.mjs", "full"],
@@ -116,7 +118,10 @@ test("installed classifier uses source-consistent artifacts and refreshes a rest
 			["bun.lock", "backend"],
 			["package.json", "backend"],
 			[".bun-version", "backend"],
-			["unknown-build-input", "full"],
+			["unknown-build-input", "full", 0],
+			["Dockerfile", "full", 0],
+			["CONCEPTS.md", "full", 4],
+			["scripts/deploy-hov-router.sh", "full", 1],
 		]) {
 			git("checkout", "--detach", source);
 			mkdirSync(join(repo, path, ".."), { recursive: true });
@@ -131,6 +136,28 @@ test("installed classifier uses source-consistent artifacts and refreshes a rest
 			expect({ path, kind: classify(git("rev-parse", "HEAD")).kind }).toEqual({
 				path,
 				kind,
+			});
+			// The command the deploy and --check run, against this live ingress.
+			const decision = spawnSync(
+				resolveNodeExecutable(),
+				[
+					join(repoRoot, "scripts/hov-router-deploy-classify.mjs"),
+					runtimePath,
+					repo,
+					git("rev-parse", "HEAD"),
+					runtime.schemaDigest,
+					`http://127.0.0.1:${runner.guardPort}/_guard/health`,
+				],
+				{ encoding: "utf8", timeout: 10000 },
+			);
+			expect({
+				path,
+				status: decision.status,
+				stderr: decision.stderr,
+			}).toEqual({
+				path,
+				status: status ?? { backend: 0, full: 1, worker: 3 }[kind],
+				stderr: "",
 			});
 		}
 		git("checkout", "--detach", source);

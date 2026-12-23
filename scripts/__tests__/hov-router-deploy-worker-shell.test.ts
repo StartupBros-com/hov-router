@@ -70,6 +70,11 @@ test.each([
 			name.endsWith(".sh") || name === "hov-router-guard.mjs" ? 0o555 : 0o444,
 		);
 	}
+	// Only the deploy runs this one, so it is never part of the bundle.
+	copyFileSync(
+		join(repoRoot, "scripts/hov-router-deploy-classify.mjs"),
+		join(repo, "scripts/hov-router-deploy-classify.mjs"),
+	);
 	writeFileSync(
 		join(repo, "packages/database/src/migrations.ts"),
 		"export const fixtureSchema = 1;\n",
