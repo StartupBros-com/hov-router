@@ -46,7 +46,9 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
 
    [Service]
    ExecStart=%h/.local/bin/hov-router-agy-adapter --port 8793
-   Restart=on-failure
+   # always, not on-failure: a SIGTERM sent straight to the process ends it with exit 0, which on-failure leaves
+   # down without calling OnFailure=. `systemctl stop` still keeps it down.
+   Restart=always
    # A stop lets running turns finish for up to 10 minutes (--drain-ms): the signal goes to the adapter alone, which
    # stops its agy processes itself; systemd kills what is left once it exits, or after TimeoutStopSec.
    KillMode=mixed
