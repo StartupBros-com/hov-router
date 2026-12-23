@@ -41,6 +41,10 @@ const ENV_ALLOW = [
 	"XDG_STATE_HOME",
 	"XDG_CACHE_HOME",
 	"HOV_AGY_BYPASS",
+	// "on" makes hov-stack's agy guard check commands with hov-guard; DCG_BYPASS=1 makes dcg allow every call.
+	// A service that sets the second without the first leaves agy's commands checked by neither.
+	"HOV_GUARD_COMMANDS",
+	"DCG_BYPASS",
 ];
 
 export function childEnv(

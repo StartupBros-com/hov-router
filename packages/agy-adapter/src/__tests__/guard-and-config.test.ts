@@ -434,25 +434,36 @@ describe("claude transcript lookup", () => {
 });
 
 describe("agent environment", () => {
-	test("HOV_AGY_BYPASS passes through only when set; unrelated secrets never do", () => {
-		const keep = {
-			b: process.env.HOV_AGY_BYPASS,
-			s: process.env.SOME_SECRET_TOKEN,
-		};
+	test("the guards' own switches pass through only when set; unrelated secrets never do", () => {
+		const names = [
+			"HOV_AGY_BYPASS",
+			"HOV_GUARD_COMMANDS",
+			"DCG_BYPASS",
+			"SOME_SECRET_TOKEN",
+		];
+		const keep = names.map((n) => process.env[n]);
 		try {
 			process.env.SOME_SECRET_TOKEN = "x";
 			process.env.HOV_AGY_BYPASS = "allow";
+			process.env.HOV_GUARD_COMMANDS = "on";
+			process.env.DCG_BYPASS = "1";
 			const e = childEnv({ TMPDIR: "/t" });
 			expect(e.HOV_AGY_BYPASS).toBe("allow");
+			expect(e.HOV_GUARD_COMMANDS).toBe("on");
+			expect(e.DCG_BYPASS).toBe("1");
 			expect(e.SOME_SECRET_TOKEN).toBeUndefined();
 			expect(e.TMPDIR).toBe("/t");
 			delete process.env.HOV_AGY_BYPASS;
+			delete process.env.HOV_GUARD_COMMANDS;
+			delete process.env.DCG_BYPASS;
 			expect(childEnv({}).HOV_AGY_BYPASS).toBeUndefined();
+			expect(childEnv({}).HOV_GUARD_COMMANDS).toBeUndefined();
+			expect(childEnv({}).DCG_BYPASS).toBeUndefined();
 		} finally {
-			if (keep.b === undefined) delete process.env.HOV_AGY_BYPASS;
-			else process.env.HOV_AGY_BYPASS = keep.b;
-			if (keep.s === undefined) delete process.env.SOME_SECRET_TOKEN;
-			else process.env.SOME_SECRET_TOKEN = keep.s;
+			names.forEach((n, i) => {
+				if (keep[i] === undefined) delete process.env[n];
+				else process.env[n] = keep[i];
+			});
 		}
 	});
 });
