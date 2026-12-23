@@ -41,6 +41,8 @@ const ENV_ALLOW = [
 	"XDG_STATE_HOME",
 	"XDG_CACHE_HOME",
 	"HOV_AGY_BYPASS",
+	// dcg allows every call when this is 1. Set it on the adapter's service, for a host whose agy guard checks commands.
+	"DCG_BYPASS",
 ];
 
 export function childEnv(
