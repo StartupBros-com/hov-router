@@ -90,6 +90,7 @@ test("only a file the running ingress uses forces a full restart", () => {
 		["packages/core/src/prompt.md", "backend"],
 		["CONCEPTS.md", "none"],
 		["AGENTS.md", "none"],
+		[".release-please-manifest.json", "none"],
 		["docs/deployment.md", "none"],
 		[".github/workflows/managed-routing-postgres.yml", "none"],
 		["scripts/__tests__/deploy-hov-router.test.ts", "none"],

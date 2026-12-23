@@ -36,7 +36,8 @@ const WORKER_FILES = new Set(
 		"hov-router-guard-policy.mjs",
 	].map(inScripts),
 );
-const NOT_BUILT = /^(docs|\.claude|\.github)\/|(^|\/)__tests__\/|\.md$/;
+const NOT_BUILT =
+	/^(docs|\.claude|\.github)\/|(^|\/)__tests__\/|\.md$|^\.release-please-manifest\.json$/;
 
 /** Judge each file against the commit the part that uses it was built from. */
 export function classifyByUse(repo, runtime, target) {
