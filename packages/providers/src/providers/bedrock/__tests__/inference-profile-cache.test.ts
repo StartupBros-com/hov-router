@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterAll, beforeEach, describe, expect, it, mock } from "bun:test";
 import type { Account } from "@hov-router/types";
 import {
 	canUseInferenceProfile,
@@ -25,7 +25,10 @@ mock.module("@aws-sdk/client-bedrock", () => ({
 }));
 
 // Mock credentials and config parsers
-mock.module("../index", () => ({
+const originalCredentials = { ...(await import("../credentials")) };
+afterAll(() => mock.module("../credentials", () => originalCredentials));
+mock.module("../credentials", () => ({
+	...originalCredentials,
 	createBedrockCredentialChain: mock(() => ({})),
 	parseBedrockConfig: mock((endpoint: string) => {
 		if (endpoint?.startsWith("bedrock:")) {

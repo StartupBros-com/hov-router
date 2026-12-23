@@ -27,6 +27,19 @@ export const CLAUDE_MODEL_IDS = {
 	FABLE_5_2: "claude-fable-5-2",
 } as const;
 
+/**
+ * A well-formed concrete Claude model id: `claude-<family>-<digits>[-<digits>...][-<YYYYMMDD>]`.
+ * Matches ids Claude Code actually sends (e.g. claude-opus-5-5, claude-fable-5-1,
+ * claude-sonnet-4-5-20250929) while rejecting bare family aliases and
+ * malformed/preview-style ids like "claude-opus-preview-xyz" or bare "claude-opus".
+ * Deliberately does NOT check membership in CLAUDE_MODEL_IDS/any catalog — a
+ * model released today must still shape-match so same-family pass-through
+ * routing (see combo-membership-resolver.ts) doesn't silently downgrade it to
+ * LATEST_MODEL_BY_FAMILY just because the bundled catalog hasn't caught up yet.
+ */
+export const CONCRETE_CLAUDE_MODEL_ID_PATTERN =
+	/^claude-(?:fable|opus|sonnet|haiku)-\d+(?:-\d+)*(?:-\d{8})?$/i;
+
 // Snapshot date for the bundled model list above — bump this alongside
 // CLAUDE_MODEL_IDS whenever a model is added/removed. Used as the
 // `fetchedAt` for the fallback catalog (packages/proxy/src/model-catalog.ts)

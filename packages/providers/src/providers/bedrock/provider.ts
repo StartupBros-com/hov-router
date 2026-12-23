@@ -14,8 +14,8 @@ import type { Provider, RateLimitInfo, TokenRefreshResult } from "../../types";
 import {
 	createBedrockCredentialChain,
 	parseBedrockConfig,
-	translateBedrockError,
-} from "./index";
+} from "./credentials";
+import { translateBedrockError } from "./error-handler";
 import {
 	canUseInferenceProfile,
 	getFallbackMode,

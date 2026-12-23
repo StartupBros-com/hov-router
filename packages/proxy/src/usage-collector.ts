@@ -39,12 +39,12 @@ import {
 } from "./advisor-result-ownership";
 import type { ParsedAnthropicSseFrame } from "./anthropic-sse-frame-classifier";
 import { cacheBodyStore } from "./cache-body-store";
-import { isUpstreamEvidenceHeader } from "./handlers/proxy-operations";
 import {
 	extractProjectAttributionFromParts,
 	sanitizeProjectName,
 } from "./project-attribution";
 import { combineChunks } from "./stream-tee";
+import { isUpstreamEvidenceHeader } from "./upstream-evidence-headers";
 import {
 	type EndMessage,
 	isModelRewrite,

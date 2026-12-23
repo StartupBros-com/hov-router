@@ -96,7 +96,6 @@ export {
 	registerLatestModelResolver,
 } from "./latest-model";
 export {
-	CONCRETE_CLAUDE_MODEL_ID_PATTERN,
 	getAccountOwnedModelMappings,
 	getAllowedModelsMessage,
 	getConfiguredModelMapping,

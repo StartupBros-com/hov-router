@@ -36,6 +36,9 @@
 		"enabled": true,
 		"rules": {
 			"recommended": true,
+			"suspicious": {
+				"noImportCycles": "error"
+			},
 			"nursery": {
 				"useErrorCause": {
 					"level": "error",

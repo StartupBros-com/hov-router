@@ -1603,7 +1603,6 @@ async function main() {
 		formatClearRequestHistoryResult,
 		formatApiKeyForDisplay,
 		formatApiKeyGenerationResult,
-		formatRebuildWindowsReport,
 		generateApiKey,
 		getAccountsList,
 		getApiKeyStats,
@@ -1611,7 +1610,6 @@ async function main() {
 		listApiKeys,
 		pauseAccount,
 		reauthenticateAccount,
-		rebuildWindows: runRebuildWindows,
 		removeAccount,
 		resetAllStats,
 		resumeAccount,
@@ -2109,7 +2107,10 @@ async function main() {
 	}
 
 	if (parsed.rebuildWindows) {
-		const result = await runRebuildWindows(dbOps, {
+		const { formatRebuildWindowsReport, rebuildWindows } = await import(
+			"@hov-router/cli-commands/rebuild-windows"
+		);
+		const result = await rebuildWindows(dbOps, {
 			sinceMs: parsed.rebuildWindowsSince ?? undefined,
 			dryRun: parsed.rebuildWindowsDryRun,
 		});
