@@ -34,7 +34,7 @@ Requirements: `agy` installed and signed in (sign in with `agy` itself; Claude C
    hov-router-agy-adapter --port 8793
    ```
 
-   It prints the binary it chose and the state folder, and exits 78 with the reason if a precondition is missing. The first start creates `~/.local/state/hov-router/agy-adapter/adapter-key` (mode 0600). The key authenticates Router to the adapter; it is not an Anthropic or Google credential. Stop it with Ctrl-C.
+   It prints the binary it chose and the state folder, and exits 78 with the reason if a precondition is missing. If its check of the binary is killed, as in a memory storm, it exits 75 and the service tries again. The first start creates `~/.local/state/hov-router/agy-adapter/adapter-key` (mode 0600). The key authenticates Router to the adapter; it is not an Anthropic or Google credential. Stop it with Ctrl-C.
 
 3. **Run it as a user service.** `~/.config/systemd/user/hov-router-agy-adapter.service`:
 
