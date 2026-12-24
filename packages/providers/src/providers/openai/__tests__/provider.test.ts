@@ -1,18 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { AuthError } from "@hov-router/core";
 import type { Account } from "@hov-router/types";
 import { OpenAICompatibleProvider } from "../provider";
-
-const SKILL_MARKER = "Base directory for this skill: ";
-
-/** Build marker-bearing text of exactly `totalLength` characters. */
-function makeSkillText(dir: string, totalLength: number): string {
-	const header = `${SKILL_MARKER}${dir}\n`;
-	const body = "x".repeat(Math.max(0, totalLength - header.length));
-	return header + body;
-}
 
 describe("OpenAICompatibleProvider", () => {
 	let provider: OpenAICompatibleProvider;
@@ -538,84 +526,6 @@ describe("OpenAICompatibleProvider", () => {
 			const body = await transformed.json();
 
 			expect(body.messages[0].content).toBe("Helloworld!");
-		});
-	});
-
-	describe("skill elision", () => {
-		let tmpDir: string;
-		const originalConfigPath = process.env.HOV_ROUTER_CONFIG_PATH;
-		const originalBlocked = process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-
-		beforeEach(() => {
-			tmpDir = mkdtempSync(join(tmpdir(), "hov-router-skill-elision-openai-"));
-			process.env.HOV_ROUTER_CONFIG_PATH = join(tmpDir, "config.json");
-		});
-
-		afterEach(() => {
-			rmSync(tmpDir, { recursive: true, force: true });
-			if (originalConfigPath === undefined) {
-				delete process.env.HOV_ROUTER_CONFIG_PATH;
-			} else {
-				process.env.HOV_ROUTER_CONFIG_PATH = originalConfigPath;
-			}
-			if (originalBlocked === undefined) {
-				delete process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-			} else {
-				process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = originalBlocked;
-			}
-		});
-
-		it("elides a blocked skill bundle before translating to OpenAI format", async () => {
-			process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = "some-skill";
-			const bundleText = makeSkillText("some-skill", 12_000);
-			const anthropicRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				max_tokens: 1000,
-				messages: [
-					{ role: "user", content: [{ type: "text", text: bundleText }] },
-				],
-			};
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(anthropicRequest),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				mockAccount,
-			);
-			const body = await transformed.json();
-			const content = body.messages[0].content as string;
-
-			expect(content).toContain("[hov-router]");
-			expect(content).not.toContain(bundleText);
-			expect(content.length).toBeLessThan(200);
-		});
-
-		it("leaves a bundle for a skill not in the blocklist unchanged", async () => {
-			process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = "other-skill";
-			const bundleText = makeSkillText("some-skill", 12_000);
-			const anthropicRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				max_tokens: 1000,
-				messages: [
-					{ role: "user", content: [{ type: "text", text: bundleText }] },
-				],
-			};
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(anthropicRequest),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				mockAccount,
-			);
-			const body = await transformed.json();
-
-			expect(body.messages[0].content).toBe(bundleText);
 		});
 	});
 

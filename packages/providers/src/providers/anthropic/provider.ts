@@ -386,17 +386,12 @@ export class AnthropicProvider extends BaseProvider {
 		request: Request,
 		account?: Account,
 	): Promise<Request> {
-		return transformRequestBodyModel(
-			request,
-			account,
-			(model, acc) => {
-				if (acc) {
-					return mapModelName(model, acc);
-				}
-				return model;
-			},
-			this.name,
-		);
+		return transformRequestBodyModel(request, account, (model, acc) => {
+			if (acc) {
+				return mapModelName(model, acc);
+			}
+			return model;
+		});
 	}
 
 	buildUrl(path: string, query: string, account?: Account): string {

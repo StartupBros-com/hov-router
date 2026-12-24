@@ -82,10 +82,6 @@ import type {
 } from "../../types";
 import { CODEX_REASONING_RETENTION_PREFIX } from "../../utils/codex-reasoning-retention";
 import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "../../utils/skill-elision";
-import {
 	drainReaderWithDeadline,
 	getResponseDrainTransport,
 	transferResponseDrainTransport,
@@ -2742,19 +2738,14 @@ export class CodexProvider extends BaseProvider {
 			// This carrier is private proxy metadata, never part of the upstream
 			// Responses schema. Consume it before serializing the Codex request
 			// without mutating any shared parsed body cache in place.
-			let rawBody: AnthropicRequest = parsedRaw;
+			let body: AnthropicRequest = parsedRaw;
 			if ("__hov_router_codex_passthrough" in parsedRaw) {
 				const {
 					__hov_router_codex_passthrough: _dropped,
 					...withoutPassthrough
 				} = parsedRaw;
-				rawBody = withoutPassthrough as AnthropicRequest;
+				body = withoutPassthrough as AnthropicRequest;
 			}
-			const body = applySkillElision(
-				this.name,
-				rawBody,
-				resolveSkillElisionBlockedSkills(),
-			);
 			const logicalModelFamily =
 				trustedLogicalModelFamily ?? getModelFamily(body.model);
 			if (isSyntheticCountTokens) {

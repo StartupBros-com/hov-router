@@ -6,10 +6,6 @@ import {
 import { Logger } from "@hov-router/logger";
 import type { Account } from "@hov-router/types";
 import { stripCodexReasoningRetention } from "./codex-reasoning-retention";
-import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "./skill-elision";
 
 const log = new Logger("ModelMappingUtils");
 const bodyDecoder = new TextDecoder();
@@ -83,7 +79,7 @@ async function readBodyForTransform(request: Request): Promise<{
 	// longer abort the upstream fetch for every caller of this helper.
 	// The inbound content-length must not ride along either: every transform
 	// that reaches rebuild() changed the body's byte length (model rename,
-	// reasoning strip, skill elision), and a Request constructed with an
+	// reasoning strip), and a Request constructed with an
 	// explicit content-length keeps it verbatim rather than recomputing, so
 	// the upstream fetch would see wrong framing. Deleting it lets the length
 	// be derived from the actual bytes (same fix muse-spark applies locally).
@@ -122,7 +118,6 @@ export async function transformRequestBodyModel<T extends TransformRequestBody>(
 	request: Request,
 	account?: Account | undefined,
 	providerSpecificMapping?: (model: string, account?: Account) => string,
-	providerName?: string,
 ): Promise<Request> {
 	// Only JSON bodies carry a model to map; anything else passes through
 	// untouched (and is left un-consumed so identity is preserved), matching the
@@ -173,7 +168,7 @@ export async function transformRequestBodyModel<T extends TransformRequestBody>(
 		// The Responses adapter's Codex carrier belongs solely to Codex. A later
 		// provider failover must not forward private adapter metadata upstream.
 		const carrierStripped = "__hov_router_codex_passthrough" in rawParsedBody;
-		let carrierSafeBody: T = rawParsedBody;
+		let parsedBody: T = rawParsedBody;
 		if (carrierStripped) {
 			const {
 				__hov_router_codex_passthrough: _codexPassthrough,
@@ -181,18 +176,9 @@ export async function transformRequestBodyModel<T extends TransformRequestBody>(
 			} = rawParsedBody as T & {
 				__hov_router_codex_passthrough?: unknown;
 			};
-			carrierSafeBody = withoutCodexPassthrough as T;
+			parsedBody = withoutCodexPassthrough as T;
 			sharedParsed = false;
 		}
-		const parsedBody: T = providerName
-			? applySkillElision(
-					providerName,
-					carrierSafeBody,
-					resolveSkillElisionBlockedSkills(),
-				)
-			: carrierSafeBody;
-		const bodyChangedByElision = parsedBody !== rawParsedBody;
-		if (parsedBody !== carrierSafeBody) sharedParsed = false;
 		const { body: strippedBody, strippedCount } =
 			stripCodexReasoningRetention(parsedBody);
 		let body = strippedBody;
@@ -221,7 +207,7 @@ export async function transformRequestBodyModel<T extends TransformRequestBody>(
 			}
 		}
 
-		if (modelChanged || strippedCount > 0 || bodyChangedByElision) {
+		if (modelChanged || strippedCount > 0 || carrierStripped) {
 			const serialized = JSON.stringify(body);
 			const out = rebuild(serialized);
 			attachRequestBodyMetadata(out, {
@@ -232,7 +218,7 @@ export async function transformRequestBodyModel<T extends TransformRequestBody>(
 			return out;
 		}
 
-		// No model, elision, carrier, or reasoning change.
+		// No model, carrier, or reasoning change.
 		if (meta?.parsed !== undefined) {
 			if (!request.headers.has("content-length")) {
 				return request;
