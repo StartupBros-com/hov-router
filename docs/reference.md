@@ -422,6 +422,55 @@ These tests start an isolated proxy handler, synthetic upstream, and OTLP
 receiver on ephemeral loopback ports and check the exported parent-child links
 and retry statuses.
 
+#### Find what a trace used
+
+While span export is on, Router also saves each traced request's trace ID, its
+own span ID and the caller's span ID in its database, under `trace` in
+`requests.routing_attempt_summary`. That is the exact link between a trace and
+Router's token and cost records. The exported spans do not change, and requests
+recorded before this was added have no `trace`.
+
+This query lists every request in one trace, failures and retries included. Bind
+`:trace` to the 32-digit trace ID and `:since` to a time before the trace began,
+in epoch milliseconds. `:since` only keeps the query off older rows; the trace ID
+does the matching.
+
+```sql
+SELECT
+  json_extract(routing_attempt_summary, '$.trace.parentSpanId') AS call_span_id,
+  json_extract(routing_attempt_summary, '$.trace.spanId') AS request_span_id,
+  id AS request_id,
+  status_code,
+  success,
+  json_extract(routing_attempt_summary, '$.physicalAttemptCount') AS provider_attempts,
+  billing_type,
+  CASE WHEN cost_usd > 0 THEN cost_usd END AS cost_usd,
+  CASE
+    WHEN COALESCE(cost_usd, 0) <= 0 THEN 'unknown'
+    WHEN success = 1 AND advisor_usage IS NULL THEN 'priced'
+    ELSE 'partial'
+  END AS cost_evidence
+FROM requests
+WHERE timestamp >= :since
+  AND json_extract(routing_attempt_summary, '$.trace.traceId') = :trace
+ORDER BY timestamp;
+```
+
+- `call_span_id` is the model call that sent the request; in a Claude Code trace,
+  a `claude_code.llm_request` span. A client that retries sends several requests
+  under one call. A call with no row here did not reach Router, went to another
+  provider directly, or was not recorded: its cost is unknown, not zero.
+- `cost_evidence` is `unknown`, with no `cost_usd`, when a request reported no
+  usage or ran on a model Router has no price for. It is `partial` when the
+  request failed after some usage was seen, or when an advisor model also ran,
+  since an advisor without a price is left out. Count both beside any total.
+- With `provider_attempts` above 1, the cost covers the reply that was used, not
+  the attempts before it.
+- When `billing_type` is `plan`, `cost_usd` is what the tokens would cost at list
+  price. It is not money spent.
+- Router may save one row for a request that was replayed after a restart. The
+  row keeps the first `request_span_id`, so the replay's span has no row.
+
 #### Optional public subscription value feed
 
 `GET /api/public/subscription-value` is disabled (`404`) unless the server's

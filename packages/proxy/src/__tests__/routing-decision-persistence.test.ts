@@ -594,6 +594,33 @@ it("rejects malformed enum evidence and drops arbitrary content", () => {
 	expect(JSON.stringify(result)).not.toContain("do-not-retain");
 });
 
+it("keeps only a well-formed trace identity and never loses the summary over a bad one", () => {
+	const trace = {
+		traceId: "12345678123456781234567812345678",
+		spanId: "1234567812345678",
+		parentSpanId: "8765432187654321",
+	};
+	const sanitize = (value: unknown) =>
+		sanitizeRequestRoutingAttemptSummary({
+			version: 1,
+			physicalAttemptCount: 0,
+			routeCount: 0,
+			attempts: [],
+			trace: value,
+		});
+	expect(sanitize({ ...trace, prompt: "do-not-retain" })?.trace).toEqual(trace);
+	for (const bad of [
+		"do-not-retain",
+		{ ...trace, traceId: "do-not-retain" },
+		{ ...trace, spanId: "0".repeat(16) },
+		{ ...trace, parentSpanId: undefined },
+	]) {
+		const result = sanitize(bad);
+		expect(result?.version).toBe(1);
+		expect(result).not.toHaveProperty("trace");
+	}
+});
+
 it("freezes declared profile constraints before authorized fallback mutates working route metadata", () => {
 	const m = meta();
 	m.routeProfileId = "declared-profile";
