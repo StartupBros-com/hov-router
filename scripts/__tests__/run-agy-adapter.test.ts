@@ -128,14 +128,18 @@ describe("run-agy-adapter.sh", () => {
 	});
 
 	test("a probe killed from outside exits 75, so the service tries again instead of staying down", () => {
-		for (const signal of ["TERM", "KILL"]) {
+		for (const [signal, status] of [
+			["TERM", 75],
+			["KILL", 75],
+			// A build that crashes by itself does so every time: the service stops.
+			["ILL", 78],
+		] as const) {
 			const killed = join(root, "deploy", `killed-${signal}`);
 			writeFileSync(killed, `#!/bin/sh\nkill -${signal} $$\n`);
 			chmodSync(killed, 0o755);
 			const r = run({ HOV_ROUTER_AGY_ADAPTER_BIN: killed });
-			expect(r.status).toBe(75);
+			expect(r.status).toBe(status);
 			expect(r.stdout).toBe("");
-			expect(r.stderr).toContain("was killed");
 		}
 	});
 

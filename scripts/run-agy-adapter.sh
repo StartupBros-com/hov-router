@@ -9,7 +9,7 @@
 #   3. hov-router on PATH.
 # A later source is never tried. The chosen binary must exist and answer `agy-adapter --help` (a build without the
 # command, such as 8.2.0, exits 1 with "unknown argument"). Otherwise this exits 78, which the unit's
-# RestartPreventExitStatus stops on, instead of restarting the service every few seconds. A probe killed by a signal
+# RestartPreventExitStatus stops on, instead of restarting the service every few seconds. A probe killed from outside
 # (earlyoom in a memory storm) says nothing about the build: that exits 75, and the service tries again.
 set -eu
 
@@ -35,7 +35,8 @@ if [ ! -x "$bin" ]; then
 fi
 status=0
 probe=$("$bin" agy-adapter --help 2>&1 >/dev/null) || status=$?
-if [ "$status" -gt 128 ]; then
+# 137 is SIGKILL and 143 SIGTERM. Any other signal is the build crashing by itself, which a retry does not fix.
+if [ "$status" -eq 137 ] || [ "$status" -eq 143 ]; then
 	echo "run-agy-adapter: the check of $bin (from $from) was killed (status $status); trying again" >&2
 	exit 75
 fi
