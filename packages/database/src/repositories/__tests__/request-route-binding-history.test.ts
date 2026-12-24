@@ -4,10 +4,7 @@ import "@hov-router/core";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
 import { DatabaseOperations } from "../../database-operations";
 import { ensureSchema, runMigrations } from "../../migrations";
-import {
-	CLIENT_SESSION_ID_MAX_LEN,
-	RequestRepository,
-} from "../request.repository";
+import { RequestRepository } from "../request.repository";
 
 const LATER = Number.MAX_SAFE_INTEGER;
 
@@ -142,7 +139,7 @@ describe("route binding history", () => {
 		});
 	});
 
-	test("reads a session id the stored-length limit cut off after it", async () => {
+	test("reads a session id from a row the old 200-character limit cut", async () => {
 		await withRepository(async (repo, adapter) => {
 			const sessionId = "0f4e1c52-7f0b-4f0e-9a51-6f2f1f4f6a10";
 			const stored = JSON.stringify({
@@ -150,7 +147,7 @@ describe("route binding history", () => {
 				account_uuid: "11111111-2222-3333-4444-555555555555",
 				session_id: sessionId,
 				cc_entrypoint: "a-later-field-the-limit-cuts-through",
-			}).slice(0, CLIENT_SESSION_ID_MAX_LEN);
+			}).slice(0, 200);
 			expect(() => JSON.parse(stored)).toThrow();
 			expect(stored).toContain(`"session_id":"${sessionId}"`);
 			await insertRow(adapter, {

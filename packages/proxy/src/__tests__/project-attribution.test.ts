@@ -23,7 +23,6 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	extractProjectAttributionFromParts,
 	extractProjectAttributionFromRequest,
-	extractSystemPromptFromBase64,
 	isLowRiskPathSegment,
 	isLowRiskProjectSlug,
 } from "../project-attribution";
@@ -268,6 +267,183 @@ describe("extractProjectAttributionFromRequest", () => {
 				expect(result.projectAttributionSource).toBe("path_project");
 			});
 		}
+	});
+
+	describe("the project folder Claude Code reports", () => {
+		const env = (dir: string) =>
+			`# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${dir}\n - Is a git repository: true`;
+		const from = (body: Record<string, unknown>) =>
+			extractProjectAttributionFromRequest(new Headers(), body);
+		const inSystemMessage = (dir: string) =>
+			from({
+				system: [{ type: "text", text: "You are Claude Code." }],
+				messages: [
+					{ role: "user", content: "hi" },
+					{ role: "system", content: env(dir) },
+				],
+			}).project;
+
+		// Captured from Claude Code 2.1.358 on 2026-12-23: the folder is in a
+		// role "system" message, and in the first user message on its retry.
+		it("is read from a system message, a system prompt or the first user message", () => {
+			const dir = env("/home/u/SITES/hov-router");
+			const reminder = `<system-reminder>\n${dir}\n</system-reminder>`;
+			for (const body of [
+				{
+					messages: [
+						{ role: "user", content: "hi" },
+						{ role: "system", content: dir },
+					],
+				},
+				{
+					messages: [
+						{ role: "system", content: [{ type: "text", text: dir }] },
+					],
+				},
+				{ system: dir, messages: [] },
+				{ system: [{ type: "text", text: dir }], messages: [] },
+				{
+					messages: [
+						{
+							role: "user",
+							content: [
+								{ type: "text", text: "hi" },
+								{ type: "text", text: reminder },
+							],
+						},
+					],
+				},
+			]) {
+				expect(from(body)).toEqual({
+					project: "hov-router",
+					projectAttributionSource: "path_project",
+				});
+			}
+		});
+
+		it("names the repository, not the worktree, subfolder or branch", () => {
+			for (const [dir, project] of [
+				["/home/u/SITES/hov-stack", "hov-stack"],
+				["/home/u/SITES/hov-stack/", "hov-stack"],
+				["/home/u/SITES/hov-stack/plugins/guard", "hov-stack"],
+				["/home/u/SITES/hov-stack/.claude/worktrees/fix-1", "hov-stack"],
+				[
+					"/home/u/SITES/hov-stack/.claude/worktrees/fix-1/plugins",
+					"hov-stack",
+				],
+				["/Users/u/code/my.app", "my.app"],
+				["/root/projects/api", "api"],
+				["/home/u/dotfiles", "dotfiles"],
+				["/home/u/dotfiles/.claude/worktrees/x", "dotfiles"],
+				["/srv/work/site/.claude/worktrees/x", "site"],
+				["C:\\Users\\u\\repos\\site\\src", "site"],
+				["/mnt/c/Users/u/repos/site", "site"],
+				["/home/u/Documents/GitHub/api", "api"],
+			])
+				expect([dir, inSystemMessage(dir)]).toEqual([dir, project]);
+		});
+
+		it("gives no project for a folder that names none", () => {
+			for (const dir of [
+				"/home/u",
+				"/home/u/SITES",
+				"/home/u/.cache/runs/ws",
+				"/tmp/run-1/work",
+				"/",
+				"/home/u/SITES/two words",
+				`/home/u/SITES/${"a1".repeat(12)}`,
+			])
+				expect([dir, inSystemMessage(dir)]).toEqual([dir, null]);
+		});
+
+		it("wins over a path elsewhere in the prompt and loses to the header", () => {
+			const body = {
+				system: "notes in /home/u/projects/other/file.md",
+				messages: [{ role: "system", content: env("/home/u/SITES/real") }],
+			};
+			expect(from(body).project).toBe("real");
+			expect(
+				extractProjectAttributionFromRequest(
+					new Headers({ "x-hov-router-project": "named" }),
+					body,
+				).project,
+			).toBe("named");
+			// A folder that names no project says so; it is not a reason to guess.
+			expect(
+				from({
+					...body,
+					messages: [{ role: "system", content: env("/tmp/run-1") }],
+				}).project,
+			).toBeNull();
+		});
+
+		it("ignores the line in what a person or a tool wrote", () => {
+			const line = env("/home/u/SITES/quoted");
+			expect(
+				from({
+					messages: [
+						{ role: "user", content: line },
+						{ role: "assistant", content: line },
+						{ role: "user", content: [{ type: "tool_result", content: line }] },
+						{
+							role: "user",
+							content: `<system-reminder>${line}</system-reminder>`,
+						},
+					],
+				}).project,
+			).toBeNull();
+		});
+
+		it("ignores a line that only looks like the environment section", () => {
+			const real = { role: "system", content: env("/home/u/SITES/real") };
+			for (const lookalike of [
+				"Working directory: /home/u/SITES/quoted",
+				" - Primary working directory: /home/u/SITES/quoted",
+			]) {
+				const reminder = `<system-reminder>\n# claudeMd\n${lookalike}\n</system-reminder>`;
+				for (const body of [
+					{ messages: [{ role: "user", content: reminder }, real] },
+					{ system: lookalike, messages: [real] },
+					{ messages: [{ role: "system", content: lookalike }, real] },
+				])
+					expect(from(body).project).toBe("real");
+			}
+			// Not a folder, so the path in the prompt still counts.
+			expect(
+				from({
+					system: `${env("the folder you run in")}\nsee /home/u/projects/acme/x.ts`,
+				}).project,
+			).toBe("acme");
+		});
+
+		it("survives messages of any shape", () => {
+			for (const messages of [
+				null,
+				"x",
+				[
+					null,
+					1,
+					{},
+					{ role: "system" },
+					{ role: "system", content: [null, {}] },
+				],
+			])
+				expect(from({ messages }).project).toBeNull();
+		});
+
+		it("is read the same way from a stored base64 body", () => {
+			const body = {
+				messages: [
+					{ role: "system", content: env("/home/u/SITES/hov-router") },
+				],
+			};
+			expect(
+				extractProjectAttributionFromParts(
+					null,
+					Buffer.from(JSON.stringify(body)).toString("base64"),
+				).project,
+			).toBe("hov-router");
+		});
 	});
 
 	it("returns none for an H1 heading when heading attribution is disabled (default, #413)", () => {
@@ -689,9 +865,9 @@ describe("isLowRiskPathSegment", () => {
 	});
 });
 
-describe("extractSystemPromptFromBase64", () => {
-	it("tolerates a null element in a system array without throwing (parity with the parsed-body path)", () => {
-		const requestBodyBase64 = Buffer.from(
+describe("a stored base64 body", () => {
+	it("tolerates a null element in a system array (parity with the parsed-body path)", () => {
+		const body = Buffer.from(
 			JSON.stringify({
 				system: [
 					null,
@@ -700,11 +876,13 @@ describe("extractSystemPromptFromBase64", () => {
 			}),
 		).toString("base64");
 
-		let result: string | null = null;
-		expect(() => {
-			result = extractSystemPromptFromBase64(requestBodyBase64);
-		}).not.toThrow();
-		expect(result).toContain("/home/u/projects/acme/x.ts");
+		expect(extractProjectAttributionFromParts(null, body).project).toBe("acme");
+	});
+
+	it("gives no project when it cannot be decoded", () => {
+		expect(
+			extractProjectAttributionFromParts(null, "not json").project,
+		).toBeNull();
 	});
 });
 

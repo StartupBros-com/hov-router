@@ -54,26 +54,85 @@ export function extractSystemPromptFromJson(
 	return null;
 }
 
-export function extractSystemPromptFromBase64(
-	requestBody: string | null,
-): string | null {
+function decodeBase64Body(requestBody: string | null): RequestJsonBody | null {
 	if (!requestBody) return null;
-
 	try {
-		// Decode base64 request body, then reuse the SAME extraction as the
-		// parsed-body path so the legacy/direct fallback never diverges (R7) —
-		// e.g. `system: [null, {type:"text", text:"..."}]` is tolerated here
-		// exactly as extractSystemPromptFromJson tolerates it, not thrown on.
-		const decodedBody = Buffer.from(requestBody, "base64").toString("utf-8");
-		const parsed = JSON.parse(decodedBody) as RequestJsonBody;
-		return extractSystemPromptFromJson(parsed);
+		return JSON.parse(
+			Buffer.from(requestBody, "base64").toString("utf-8"),
+		) as RequestJsonBody;
 	} catch (error) {
-		// Malformed/undecodable body — treat as no system prompt, but keep it
-		// diagnosable on the legacy usage-collector recompute path.
-		log.debug("Failed to extract system prompt from request body:", error);
+		// Malformed/undecodable body — treat as no body, but keep it diagnosable
+		// on the legacy usage-collector recompute path.
+		log.debug("Failed to decode request body:", error);
+		return null;
 	}
+}
 
+// Claude Code's environment section. The line alone is not enough: project
+// instructions and hook text quote it.
+const PROJECT_FOLDER_RE =
+	/^You have been invoked in the following environment:[ \t]*\n[ \t]*- Primary working directory: ((?:\/|[A-Za-z]:[\\/]).*)$/m;
+
+/** The text of a message's content, whatever shape a client sent. */
+function* contentTexts(content: unknown): Generator<string> {
+	if (typeof content === "string") yield content;
+	if (!Array.isArray(content)) return;
+	for (const block of content) {
+		if (block?.type === "text" && typeof block.text === "string")
+			yield block.text;
+	}
+}
+
+/**
+ * The folder Claude Code says it runs in, from the environment section it
+ * writes itself: in the system prompt, in a message with role "system", or in a
+ * `<system-reminder>` block of the first message. Never from other user text or
+ * tool output, where the same line can be a quotation.
+ */
+function extractProjectFolder(body: RequestJsonBody | null): string | null {
+	if (!body) return null;
+	const find = (text: string) => PROJECT_FOLDER_RE.exec(text)?.[1].trim();
+	const inPrompt = find(extractSystemPromptFromJson(body) ?? "");
+	if (inPrompt) return inPrompt;
+	const messages: unknown = body.messages;
+	if (!Array.isArray(messages)) return null;
+	for (const [index, message] of messages.entries()) {
+		const isSystem = message?.role === "system";
+		if (!isSystem && index > 0) continue;
+		for (const text of contentTexts(message?.content)) {
+			if (!isSystem && !text.startsWith("<system-reminder>")) continue;
+			const folder = find(text);
+			if (folder) return folder;
+		}
+	}
 	return null;
+}
+
+const HOME_RE =
+	/^(?:[A-Za-z]:|\/mnt\/[a-z])?\/(?:(?:Users|home)\/[^/]+|root)(?:\/(.*))?$/;
+// Folders people keep their projects in, so the project is the next level down.
+const PROJECTS_PARENT_RE =
+	/^(?:code|desktop|dev|documents|git|github|projects|repos|sites|src|work|workspace)$/i;
+
+/**
+ * The project a folder belongs to: the repository's folder name, also from a
+ * subfolder or one of its worktrees. Null for a home folder, a hidden or
+ * temporary folder, and anything that does not read as a plain folder name.
+ */
+function projectOfFolder(folder: string): string | null {
+	const path = folder.replaceAll("\\", "/").replace(/\/+$/, "");
+	const [root, inWorktree] = path.split(/\/\.(?:claude\/)?worktrees\//, 2);
+	const home = HOME_RE.exec(root);
+	let name: string | undefined;
+	if (home) {
+		const levels = (home[1] ?? "").split("/");
+		while (PROJECTS_PARENT_RE.test(levels[0])) levels.shift();
+		name = levels[0];
+	} else if (inWorktree !== undefined) {
+		name = root.split("/").at(-1);
+	}
+	if (!name || name.startsWith(".") || !isLowRiskPathSegment(name)) return null;
+	return sanitizeProjectName(name);
 }
 
 // Matches bearer/API-key-ish tokens such as sk-..., pk_..., rk-..., ak_...
@@ -335,16 +394,18 @@ function isHeadingProjectAttributionEnabled(): boolean {
  *
  * Precedence:
  *  1. `x-hov-router-project` header.
- *  2. Workspace path embedded in the system prompt.
- *  3. First eligible non-Claude, low-risk-slug H1 heading in the system
+ *  2. The folder Claude Code reports. When there is one, it decides: a folder
+ *     that names no project gives none, rather than a guess from the text.
+ *  3. Workspace path embedded in the system prompt.
+ *  4. First eligible non-Claude, low-risk-slug H1 heading in the system
  *     prompt — only when `HOV_ROUTER_ENABLE_HEADING_PROJECT_ATTRIBUTION` is set
  *     (off by default, #413: this source is prompt boilerplate far more
  *     often than a real project name).
- *  4. No project.
+ *  5. No project.
  */
 export function extractProjectAttribution(
 	getHeader: (name: string) => string | null | undefined,
-	systemPrompt: string | null,
+	body: RequestJsonBody | null,
 ): ProjectExtractionResult {
 	// Validate the FULL raw header value, then length-cap only after it passes
 	// — same reject-wholesale-before-truncating rule as the H1 heading path
@@ -362,6 +423,16 @@ export function extractProjectAttribution(
 		}
 	}
 
+	const folder = extractProjectFolder(body);
+	if (folder) {
+		const project = projectOfFolder(folder);
+		return {
+			project,
+			projectAttributionSource: project ? "path_project" : "none",
+		};
+	}
+
+	const systemPrompt = extractSystemPromptFromJson(body);
 	if (systemPrompt) {
 		// Validate the FULL captured path segment, then length-cap only after it
 		// passes — same reject-wholesale-before-truncating rule as the header and
@@ -419,8 +490,7 @@ export function extractProjectAttributionFromRequest(
 	headers: Headers,
 	body: RequestJsonBody | null,
 ): ProjectExtractionResult {
-	const systemPrompt = extractSystemPromptFromJson(body);
-	return extractProjectAttribution((n) => headers.get(n), systemPrompt);
+	return extractProjectAttribution((n) => headers.get(n), body);
 }
 
 /**
@@ -438,9 +508,8 @@ export function extractProjectAttributionFromParts(
 			headerMap[key.toLowerCase()] = value;
 		}
 	}
-	const systemPrompt = extractSystemPromptFromBase64(requestBodyBase64);
 	return extractProjectAttribution(
 		(n) => headerMap[n.toLowerCase()],
-		systemPrompt,
+		decodeBase64Body(requestBodyBase64),
 	);
 }
