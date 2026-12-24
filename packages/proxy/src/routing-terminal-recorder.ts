@@ -157,6 +157,7 @@ export class RequestLifecycleCoordinator {
 				wireStatus = this.observation.wireStatus(this.nativeStatus);
 				const routingAttemptSummary = this.observation.ledger.terminalSummary({
 					affinityLane,
+					trace: this.trace?.identity,
 					success:
 						message.success &&
 						message.streamTerminalState !== "client_cancelled",

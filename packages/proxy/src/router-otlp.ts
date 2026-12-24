@@ -316,6 +316,7 @@ export function startRouterTrace(headers: Headers, clientSignal: AbortSignal) {
 		let ordinal = 0;
 		return {
 			lifecycleStarted: false,
+			identity: { traceId, spanId: ingress.spanId, parentSpanId },
 			end: ingress.end,
 			markStream: ingress.markStream,
 			markRefusal: ingress.markRefusal,

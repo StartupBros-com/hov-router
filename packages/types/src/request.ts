@@ -399,7 +399,18 @@ export interface RoutingAffinityLaneRecord {
 	readonly owner: RoutingAffinityLaneOwner | null;
 }
 
+/** W3C IDs that tie a request row to the caller's trace. */
+interface RequestTraceIdentity {
+	readonly traceId: string;
+	/** Router's own `hov.router.request` span. */
+	readonly spanId: string;
+	/** The caller's span, for example one model call. */
+	readonly parentSpanId: string;
+}
+
 export interface RequestRoutingAttemptSummary {
+	/** Absent unless span export was on and the request carried a sampled trace. */
+	readonly trace?: RequestTraceIdentity;
 	readonly webSearchHelper?: WebSearchHelperRoutingSummary | null;
 	/** Epoch ms the serving process started; absent on rows written before it was recorded. */
 	readonly processStartedAt?: number | null;
@@ -568,6 +579,21 @@ export function sanitizeWebSearchHelperRoutingSummary(
 	};
 }
 
+function sanitizeRequestTraceIdentity(
+	value: unknown,
+): RequestTraceIdentity | null {
+	if (!value || typeof value !== "object") return null;
+	const { traceId, spanId, parentSpanId } = value as Record<string, unknown>;
+	const hex = (id: unknown, length: number): id is string =>
+		typeof id === "string" &&
+		id.length === length &&
+		/^[0-9a-f]+$/.test(id) &&
+		/[^0]/.test(id);
+	return hex(traceId, 32) && hex(spanId, 16) && hex(parentSpanId, 16)
+		? { traceId, spanId, parentSpanId }
+		: null;
+}
+
 /** Reject arbitrary fields/events/content at both persistence and read boundaries. */
 export function sanitizeRequestRoutingAttemptSummary(
 	value: unknown,
@@ -649,7 +675,9 @@ export function sanitizeRequestRoutingAttemptSummary(
 			? source.decisionGap
 			: null);
 	const affinityLane = sanitizeRoutingAffinityLaneRecord(source.affinityLane);
+	const trace = sanitizeRequestTraceIdentity(source.trace);
 	const result: RequestRoutingAttemptSummary = {
+		...(trace === null ? {} : { trace }),
 		...(source.webSearchHelper === undefined
 			? {}
 			: {
