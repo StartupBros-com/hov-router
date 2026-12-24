@@ -30,9 +30,9 @@ export const CLAUDE_CODE_PRECOMMIT_WATCHDOG_MS = 180_000;
 export const CLAUDE_CODE_SEMANTIC_WATCHDOG_HEADROOM_MS = 30_000;
 export const ANTHROPIC_PRECOMMIT_RESCUE_COMMITMENT_DEADLINE_MS =
 	CLAUDE_CODE_PRECOMMIT_WATCHDOG_MS - CLAUDE_CODE_SEMANTIC_WATCHDOG_HEADROOM_MS;
-// PR #70 makes rescue pings visible to Claude Code's stream iterator, so its
-// local 180s watchdog stays satisfied by the 25s rescue-ping cadence once
-// activated at 135s; the client's real ceiling is its API_TIMEOUT_MS of 900s.
+// Claude Code 2.1.222 and later count gateway pings as stream activity, so the
+// 25s rescue-ping cadence, once activated at 135s, keeps its stream watchdog
+// satisfied; the client's real ceiling is its API_TIMEOUT_MS of 900s.
 // Issue #356 (2026-09-20: 374 frames, 0 meaningful, aborted at 480070ms) showed
 // an 8-minute budget aborts a legitimate long non-interactive thinking phase
 // well before that ceiling. Set the budget to 14 minutes, 60s of headroom
