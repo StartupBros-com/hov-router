@@ -23,10 +23,10 @@ import { BaseRepository } from "./base.repository";
 
 const log = new Logger("RequestRepository");
 
-/** Upper bound for a stored client session id. Generous for real ids
- * (`user_<hash>_account_<hash>_session_<uuid>` is well under 200), tight
- * enough that a hostile or buggy client cannot grow every row without limit. */
-export const CLIENT_SESSION_ID_MAX_LEN = 200;
+/** Upper bound for a stored client session id. Generous for real ids (Claude
+ * Code sends about 220 characters of JSON), tight enough that a hostile or
+ * buggy client cannot grow every row without limit. */
+export const CLIENT_SESSION_ID_MAX_LEN = 400;
 
 /**
  * The client session id comes straight from the request body
@@ -314,8 +314,9 @@ export class RequestRepository extends BaseRepository<RequestData> {
 			"bulk",
 		);
 		return rows.flatMap((row) => {
-			// Matched as text: CLIENT_SESSION_ID_MAX_LEN cuts most of Claude Code's
-			// JSON ids off before the closing brace, after the session id.
+			// Matched as text: rows written while CLIENT_SESSION_ID_MAX_LEN was 200
+			// hold Claude Code's JSON cut off before the closing brace, after the
+			// session id.
 			const sessionId = /"session_id":"([^"]+)"/.exec(
 				row.client_session_id,
 			)?.[1];
