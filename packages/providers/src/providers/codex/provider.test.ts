@@ -8293,21 +8293,35 @@ describe("CodexProvider.transformRequestBody", () => {
 		);
 	});
 
+	// One finished tool call, so an unmatched conversation is rejected for sharing
+	// no call id with the root, not for having none.
+	const orchestrationTurn = (opening: string, callId: string) => [
+		{ role: "user", content: opening },
+		{
+			role: "assistant",
+			content: [{ type: "tool_use", id: callId, name: "Read", input: {} }],
+		},
+		{
+			role: "user",
+			content: [{ type: "tool_result", tool_use_id: callId, content: "ok" }],
+		},
+	];
+
 	it.each([
 		{
 			change: "a client update rewrote the instructions",
 			system: "client v2",
-			messages: [{ role: "user", content: "start the task" }],
+			messages: orchestrationTurn("start the task", "call_first"),
 		},
 		{
 			change: "compaction left no tool call in common",
 			system: "client v1",
-			messages: [{ role: "user", content: "summary of the work so far" }],
+			messages: orchestrationTurn("summary of the work so far", "call_later"),
 		},
 		{
 			change: "both changed at once",
 			system: "client v2",
-			messages: [{ role: "user", content: "summary of the work so far" }],
+			messages: orchestrationTurn("summary of the work so far", "call_later"),
 		},
 	])("keeps Agent/Task for a main conversation after $change", async (next) => {
 		const provider = new CodexProvider();
@@ -8344,7 +8358,7 @@ describe("CodexProvider.transformRequestBody", () => {
 		};
 		const first = {
 			system: "client v1",
-			messages: [{ role: "user", content: "start the task" }],
+			messages: orchestrationTurn("start the task", "call_first"),
 		};
 
 		const traceDir = mkdtempSync(join(tmpdir(), "codex-trace-"));
