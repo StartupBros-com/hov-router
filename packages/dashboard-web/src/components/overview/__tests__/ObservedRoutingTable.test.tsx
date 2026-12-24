@@ -153,12 +153,10 @@ describe("formatShortDuration", () => {
 	});
 
 	it("stays in the minutes-only branch once rounded to >= 1 minute", () => {
-		// 3 minutes exactly.
 		expect(formatShortDuration(180_000)).toBe("3m");
 	});
 
 	it("formats hours + minutes for durations >= 1 hour", () => {
-		// 2h 5m.
 		expect(formatShortDuration(2 * 60 * 60 * 1000 + 5 * 60 * 1000)).toBe(
 			"2h 5m",
 		);

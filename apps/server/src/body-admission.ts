@@ -1,4 +1,7 @@
-import { MAX_REQUEST_BODY_BYTES } from "@hov-router/core";
+import {
+	getStreamLifecycleHandle,
+	MAX_REQUEST_BODY_BYTES,
+} from "@hov-router/core";
 
 export const DEFAULT_BODY_ADMISSION_BUDGET_BYTES = 256 * 1024 * 1024;
 export const BODY_ADMISSION_RESERVATION_MULTIPLIER = 8;
@@ -296,13 +299,20 @@ export function holdBodyAdmissionLease(
 		lease.release();
 		return response;
 	}
-	const reader = response.body.getReader();
 	let released = false;
 	const release = () => {
 		if (released) return;
 		released = true;
 		lease.release();
 	};
+	const lifecycleHandle = !response.body.locked
+		? getStreamLifecycleHandle(response.body)
+		: undefined;
+	if (lifecycleHandle) {
+		lifecycleHandle.onSettle(release);
+		return response;
+	}
+	const reader = response.body.getReader();
 	const body = new ReadableStream<Uint8Array>({
 		async pull(controller) {
 			try {

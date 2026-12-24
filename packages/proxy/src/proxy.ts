@@ -1,4 +1,5 @@
 import {
+	distillClaudeCodeForkRequest,
 	extractClaudeVersion,
 	formatXaiCacheCanary,
 	getModelFamily,
@@ -9,7 +10,6 @@ import {
 	PAUSE_REASON_NEEDS_REAUTH,
 	RequestBodyTooLargeError,
 	requestEvents,
-	resolveBuildProvenance,
 	runForceAccountModelExempt,
 	ServiceUnavailableError,
 } from "@hov-router/core";
@@ -70,7 +70,6 @@ import {
 	applyClaudeCodeBackgroundMergePolicy,
 	backgroundMergePolicyIncompatibilityResponse,
 } from "./claude-code-background-merge-policy";
-import { adaptAnthropicSsePingsForClaudeCode } from "./claude-code-ping-compat";
 import {
 	deriveClaudeCodeRouteLineage,
 	isClaudeCodeSubagent,
@@ -84,6 +83,13 @@ import {
 	codexClientCatalogResponse,
 	reportCatalogRoleRouteFailClosed,
 } from "./codex-model-catalog";
+import {
+	discardCodexResetDemand,
+	markCodexResetDemandTerminal,
+	publishCodexResetDemand,
+	startCodexResetDemand,
+} from "./codex-reset-demand";
+import { prepareCompactFork } from "./compact-fork";
 import { readForcedAccountHeader } from "./force-account-header";
 import {
 	type AgentInterceptResult,
@@ -182,9 +188,11 @@ import { listModelRouteDiscoveryModels } from "./model-route-discovery";
 import {
 	apiKeyRouteCallerIdentity,
 	isBoundedModelRouteProfile,
+	isCompactOnlySideRequestPolicy,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	type ModelRouteProfile,
 	type ModelRouteRootIntentInput,
+	resolveSideRequestModel,
 } from "./model-route-profiles";
 import { opaqueRuntimeId } from "./opaque-runtime-id";
 import {
@@ -193,6 +201,15 @@ import {
 	runWithPreTransportDeadline,
 } from "./pre-transport-deadline";
 import { extractProjectAttributionFromRequest } from "./project-attribution";
+import {
+	classifyClaudeCodeRequest,
+	sideRequestClassForKind,
+} from "./route-side-requests";
+import {
+	type RouterTrace,
+	routerTraces,
+	startRouterTrace,
+} from "./router-otlp";
 import {
 	getRequestLifecycleCoordinator,
 	recordRoutingTerminalRequest,
@@ -711,10 +728,30 @@ export function handleProxy(
 					isResponsesAdapterRequest(req.headers, ctx),
 				)
 			: undefined;
+	const trace = startRouterTrace(req.headers, req.signal);
 	const run = () =>
-		handleProxyImpl(req, url, ctx, apiKeyId, apiKeyName, observation);
-	return forwardObservedRequest(observation, () =>
+		handleProxyImpl(req, url, ctx, apiKeyId, apiKeyName, observation, trace);
+	const response = forwardObservedRequest(observation, () =>
 		isInternalProbe(req.headers, ctx) ? runForceAccountModelExempt(run) : run(),
+	);
+	if (!trace) return response;
+	return response.then(
+		(resolved) => {
+			if (!trace.lifecycleStarted)
+				trace.end(
+					req.signal.aborted
+						? "client_cancelled"
+						: resolved.status >= 400
+							? "error"
+							: "headers",
+					resolved.status,
+				);
+			return resolved;
+		},
+		(error) => {
+			trace.end(req.signal.aborted ? "client_cancelled" : "error");
+			throw error;
+		},
 	);
 }
 
@@ -727,6 +764,7 @@ async function handleProxyImpl(
 	apiKeyId?: string | null,
 	apiKeyName?: string | null,
 	observation?: RequestObservation,
+	trace?: RouterTrace,
 ): Promise<Response> {
 	// Reserve root intent synchronously, before body buffering or agent
 	// interception can await and invert same-session request order. Discovery,
@@ -757,6 +795,7 @@ async function handleProxyImpl(
 				undefined,
 				telemetry,
 				observation,
+				trace,
 			);
 		} else {
 			const activation = createAnthropicPreCommitRescueActivation();
@@ -782,8 +821,9 @@ async function handleProxyImpl(
 				routeContext,
 				telemetry,
 				observation,
+				trace,
 			);
-			const coordinatedResponse = await coordinateAnthropicPreCommitRescue({
+			response = await coordinateAnthropicPreCommitRescue({
 				response: routedResponse,
 				activation: activation.promise,
 				config: rescueConfig,
@@ -798,12 +838,8 @@ async function handleProxyImpl(
 					}
 				},
 			});
-			response = adaptAnthropicSsePingsForClaudeCode(
-				req,
-				url,
-				coordinatedResponse,
-			);
 		}
+		publishCodexResetDemand(ctx.dbOps, response, req.signal);
 		return telemetry.tracker
 			? trackDegradedResponseTerminal(response, telemetry.tracker)
 			: response;
@@ -844,6 +880,7 @@ async function handleProxyCore(
 	anthropicPreCommitRescue?: AnthropicPreCommitRescueRouteContext,
 	degradedTelemetry?: DegradedTelemetryHolder,
 	observation?: RequestObservation,
+	trace?: RouterTrace,
 ): Promise<Response> {
 	const cancellationHistory: RoutingCancellationHistory = {};
 	try {
@@ -858,6 +895,7 @@ async function handleProxyCore(
 			degradedTelemetry,
 			observation,
 			cancellationHistory,
+			trace,
 		);
 	} catch (error) {
 		if (!(error instanceof PhysicalAttemptBudgetExceededError)) throw error;
@@ -900,6 +938,7 @@ async function handleProxyCoreImpl(
 	degradedTelemetry?: DegradedTelemetryHolder,
 	observation?: RequestObservation,
 	cancellationHistory?: RoutingCancellationHistory,
+	trace?: RouterTrace,
 ): Promise<Response> {
 	// Consume the private scheduler credential before any request inspection,
 	// metadata construction, logging, cache staging, or upstream forwarding.
@@ -918,34 +957,13 @@ async function handleProxyCoreImpl(
 	// The auto-refresh marker is trusted nowhere: delete it at ingress so it
 	// cannot suppress pacing or analytics, or reach an upstream.
 	req.headers.delete("x-hov-router-auto-refresh");
-	// The keepalive marker is meaningful only after internal authentication.
-	// Remove spoofed markers so they cannot suppress pacing or cache staging.
+	// The keepalive and session-bypass markers are meaningful only after
+	// internal authentication. Remove spoofed markers so they cannot suppress
+	// pacing, cache staging, or session tracking.
 	if (!trustedInternalKeepalive) {
 		req.headers.delete("x-hov-router-keepalive");
+		req.headers.delete("x-hov-router-bypass-session");
 		req.headers.delete(CACHE_REPLAY_MODEL_HEADER);
-	}
-
-	// 0. Silently ignore Claude Code internal endpoints (non-critical, not supported by all providers)
-	if (url.pathname === "/api/event_logging/batch") {
-		return new Response(JSON.stringify({ success: true }), {
-			status: 200,
-			headers: { "Content-Type": "application/json" },
-		});
-	}
-
-	// This compatibility endpoint bypasses APIRouter. It is intentionally a
-	// resolver-only subset: no installation inference and no remote lookup.
-	if (url.pathname === "/api/system/package-manager") {
-		const provenance = resolveBuildProvenance();
-		return Response.json({
-			provenance: {
-				identity: provenance.identity,
-				producer: provenance.producer,
-				artifactMode: provenance.artifactMode,
-				proven: provenance.proven,
-				reason: provenance.reason,
-			},
-		});
 	}
 
 	// The Codex CLI fetches its own model catalog from its provider, naming
@@ -1032,6 +1050,7 @@ async function handleProxyCoreImpl(
 		url,
 		ctx.guardCorrelationVerifier,
 	);
+	if (trace) routerTraces.set(requestMeta, trace);
 	bindObservedRequestId(observation, requestMeta.id);
 	requestMeta.routingTrustedKeepalive = trustedInternalKeepalive;
 	requestMeta.routingRequestedLogicalModel =
@@ -1112,6 +1131,8 @@ async function handleProxyCoreImpl(
 	const createRecordedForceRouteResponse = (
 		error: ForceRouteUnavailableError,
 	): Response => {
+		// Before recording: the recorder ends the request span synchronously.
+		trace?.markRefusal(error.reason);
 		if (error.reason === "helper_admission_unavailable") {
 			return recordLocalRoutingTerminal(
 				createServerToolRoutingErrorResponse(
@@ -1326,8 +1347,11 @@ async function handleProxyCoreImpl(
 			// must account for the actual request, independently of preservation checks.
 			const normalizedBody = requestBodyContext.getParsedJson();
 			if (normalizedBody) {
+				const compactBytes = requestBodyContext.getCompactByteLength();
 				contextAdmissionTracker = createContextAdmissionTracker(
-					estimateAnthropicAdmissionTokens(normalizedBody),
+					compactBytes !== undefined
+						? estimateAnthropicAdmissionTokens(normalizedBody, compactBytes)
+						: estimateAnthropicAdmissionTokens(normalizedBody),
 					normalizedBody.max_tokens,
 					requestMeta.id,
 				);
@@ -1338,11 +1362,11 @@ async function handleProxyCoreImpl(
 	// 4. Intercept and modify request for agent model preferences
 	let agentInterception: AgentInterceptResult;
 	try {
-		// Isolate the interceptor's mutable body context. If its dependencies settle
-		// after our fail-open deadline, they cannot rewrite the request now routing.
-		const interceptionBodyContext = new RequestBodyContext(
-			requestBodyContext.getBuffer(),
-		);
+		// Isolate the interceptor's mutable body context copy-on-write so it
+		// reuses the parsed body without re-parsing, while late mutations after a
+		// fail-open deadline cannot rewrite the request now routing.
+		const interceptionBodyContext =
+			requestBodyContext.forkForReadMostlyMutation();
 		agentInterception = await runWithPreTransportDeadline({
 			phase: "agent_interception",
 			timeoutMs: preTransportDeadlines.agentInterceptionTimeoutMs,
@@ -1484,11 +1508,97 @@ async function handleProxyCoreImpl(
 		sessionId: req.headers.get("x-claude-code-session-id"),
 		isSubagent: inheritsRouteProfile,
 	};
-	const modelRouteResolution = modelRouteRegistry?.resolve(
-		modelRouteResolutionInput,
-		rootIntentGeneration,
-		{ touchInheritedBinding: !finalRequestBodyContext.hasParseFailed },
-	);
+	// An adapter route sends actual main-thread turns to agy. A profile with
+	// sideRequests sends Claude Code's side traffic (stateless tool-less helpers,
+	// session titles, anchored main-thread recap/compaction forks, and non-main
+	// tool-bearing/subagent turns) to ordinary routing (#1178, #1198, #1216).
+	// The profile is peeked, not resolved, so a side request never refreshes,
+	// commits or clears the session's binding, and it withdraws its own root
+	// reservation as a server-tool helper does. The user-agent check keeps other
+	// clients on the route's own answer; it is not a trust boundary, since any
+	// key may already name a stock model.
+	const sideRequestProfile =
+		url.pathname === "/v1/messages" &&
+		!finalRequestBodyContext.hasParseFailed &&
+		extractClaudeVersion(req.headers.get("user-agent")) !== null
+			? modelRouteRegistry?.peekProfile(modelRouteResolutionInput)
+			: undefined;
+	const sideRequestPolicy = sideRequestProfile?.sideRequests;
+	const compactOnly =
+		sideRequestPolicy !== undefined &&
+		isCompactOnlySideRequestPolicy(sideRequestPolicy);
+	const sideRequestKind =
+		sideRequestProfile !== undefined &&
+		sideRequestPolicy !== undefined &&
+		// The standalone opt-in does not supersede explicit account routing.
+		(!compactOnly || readForcedAccountHeader(req.headers) === null) &&
+		// Another lane's picker keeps its own (refusing) resolution below.
+		(!configuredEffectivePicker ||
+			(effectiveModelAfterInterception !== null &&
+				modelRouteRegistry?.isPublicModelIdForProfile(
+					effectiveModelAfterInterception,
+					sideRequestProfile,
+				) === true))
+			? classifyClaudeCodeRequest(
+					finalRequestBodyContext.getParsedJson(),
+					req.headers,
+				)
+			: null;
+	const sideRequestClass =
+		sideRequestKind !== null ? sideRequestClassForKind(sideRequestKind) : null;
+	const sideRequestModel =
+		sideRequestPolicy !== undefined &&
+		sideRequestClass !== null &&
+		sideRequestClass !== "served"
+			? resolveSideRequestModel(sideRequestPolicy, sideRequestClass)
+			: null;
+	if (sideRequestModel !== null) {
+		modelRouteRegistry?.cancelRootIntent(
+			{
+				callerIdentity: routeCallerIdentity(req, apiKeyId),
+				sessionId: req.headers.get("x-claude-code-session-id"),
+				isSubagent,
+			},
+			rootIntentGeneration,
+		);
+		// Honor a stock model named by a subagent. Compact-only policy, by
+		// definition, never selects a subagent. Budget against the model we send.
+		const rewriteModel = configuredEffectivePicker || compactOnly;
+		const destination = rewriteModel
+			? sideRequestModel
+			: (effectiveModelAfterInterception ?? sideRequestModel);
+		if (
+			sideRequestKind === "fork_recap" ||
+			sideRequestKind === "fork_compact"
+		) {
+			let overflow: Response | null = null;
+			finalRequestBodyContext.mutateParsedJson((body) => {
+				if (sideRequestKind === "fork_compact")
+					overflow = prepareCompactFork(body, destination);
+				else distillClaudeCodeForkRequest(body, "fork_recap");
+			});
+			if (overflow) return overflow;
+		}
+		if (rewriteModel) {
+			finalRequestBodyContext.setModel(sideRequestModel);
+			appliedModel = sideRequestModel;
+			// Diagnostics then read as an ordinary request for this model; the
+			// picker id stays in originalModel.
+			requestMeta.requestedLogicalModel = sideRequestModel;
+		}
+		finalBodyBuffer = finalRequestBodyContext.getBuffer();
+		log.info(
+			`Route profile ${sideRequestProfile?.id}: side request (${sideRequestClass}/${sideRequestKind}) goes to ordinary routing as ${appliedModel}`,
+		);
+	}
+	const modelRouteResolution =
+		sideRequestModel !== null
+			? undefined
+			: modelRouteRegistry?.resolve(
+					modelRouteResolutionInput,
+					rootIntentGeneration,
+					{ touchInheritedBinding: !finalRequestBodyContext.hasParseFailed },
+				);
 	// A native root remains native even if an agent preference injects a reserved
 	// picker after /model selection. Resolve first so the authoritative native
 	// intent clears the binding, then fail locally before the picker can escape.
@@ -1910,7 +2020,16 @@ async function handleProxyCoreImpl(
 						? new Uint8Array(finalBodyBuffer)
 						: new Uint8Array(0),
 					estimateInputTokens: finalParsedBody
-						? () => estimateAnthropicAdmissionTokens(finalParsedBody)
+						? () => {
+								const compactBytes =
+									finalRequestBodyContext.getCompactByteLength();
+								return compactBytes !== undefined
+									? estimateAnthropicAdmissionTokens(
+											finalParsedBody,
+											compactBytes,
+										)
+									: estimateAnthropicAdmissionTokens(finalParsedBody);
+							}
 						: undefined,
 					config: anthropicDegradedMode.config,
 				})
@@ -2193,6 +2312,28 @@ async function handleProxyCoreImpl(
 		warnOnLookbackRisk(parsedBody, requestMeta.clientSessionId);
 	}
 
+	// Track only actual inference requests. Selection (including combo fallbacks)
+	// can accumulate evidence, but only an opted-in preflight terminal marks it.
+	if (
+		!syntheticProbe &&
+		req.method === "POST" &&
+		url.pathname === "/v1/messages" &&
+		!requestMeta.serverToolRequirements &&
+		!requestMeta.nativeAnthropicToolRequirement &&
+		requestMeta.routeLineage?.kind !== "helper" &&
+		requestMeta.routeLineage?.kind !== "descendant"
+	) {
+		startCodexResetDemand(ctx.dbOps, requestMeta, () => ({
+			fiveHourEnabled: ctx.config.getUsageThrottlingFiveHourEnabled(),
+			weeklyEnabled: ctx.config.getUsageThrottlingWeeklyEnabled(),
+		}));
+	}
+	const markResetDemand = (response: Response): Response => {
+		if (!routingSignal.aborted)
+			markCodexResetDemandTerminal(requestMeta, response);
+		return response;
+	};
+
 	// 6. Select after pacing.
 	try {
 		selectedAccounts = await selectAccountsWithDeadline();
@@ -2229,9 +2370,12 @@ async function handleProxyCoreImpl(
 					failClosedReason: error.reason,
 				})}`,
 			);
+			const response = createRecordedForceRouteResponse(error);
 			return finishPacing(
 				pacingObservation?.slot ?? null,
-				createRecordedForceRouteResponse(error),
+				error.reason === "account_capacity_exhausted"
+					? markResetDemand(response)
+					: response,
 			);
 		}
 		if (serverToolRequirements) {
@@ -2424,7 +2568,6 @@ async function handleProxyCoreImpl(
 				isStream: false,
 				providerName: ctx.provider.name,
 				accountBillingType: null,
-				accountAutoPauseOnOverageEnabled: 0,
 				accountName: null,
 				agentUsed: agentUsed || null,
 				clientSessionId: requestMeta.clientSessionId ?? null,
@@ -2807,7 +2950,9 @@ async function handleProxyCoreImpl(
 		if (requestMeta.comboName && isComboFallbackDisabled(ctx, requestMeta)) {
 			return finishPacing(
 				pacingSlot,
-				await returnComboSessionFallbackDisabled(requestMeta.comboName, 0),
+				markResetDemand(
+					await returnComboSessionFallbackDisabled(requestMeta.comboName, 0),
+				),
 			);
 		}
 
@@ -2928,6 +3073,7 @@ async function handleProxyCoreImpl(
 				requestMeta.nativeAnthropicToolRequirement != null,
 			);
 		} catch (error) {
+			discardCodexResetDemand(requestMeta);
 			log.error("Failed to load terminal account state", error);
 		}
 		const routingSelectionDiagnostics = getRoutingSelectionDiagnostics(
@@ -2975,7 +3121,7 @@ async function handleProxyCoreImpl(
 		});
 
 		// (Session badge already cleared at the top of this block.)
-		return finishPacing(pacingSlot, terminal.response);
+		return finishPacing(pacingSlot, markResetDemand(terminal.response));
 	}
 
 	// A helper-shaped request withdrew its reservation at classification, so the

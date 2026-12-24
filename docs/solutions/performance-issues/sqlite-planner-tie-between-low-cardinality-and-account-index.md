@@ -26,14 +26,14 @@ The mechanism is recorded where it can't drift: the comment above `planBilled` i
 ## Symptoms
 
 - `Slow off-thread SQL` lines (threshold 250 ms) for this statement: 84 between 2026-11-02 11:24Z and the fix's deploy at 2026-11-04 05:18Z, 1,029 s in total, max 82.5 s. That window includes this investigation's own read-only probes.
-- A single spot check of the public value endpoint took 26.7 s before the deploy and 1.7 s after.
+- A single spot check of the public value endpoint took 26.7 s before the deploy and 1.7 s after. Neither run recorded the host's disk state. On this host another workload's disk load can set a read's wall time by itself, so this pair says less than the read counts under Solution ([judge a read-path change by pages fetched](../workflow-issues/judge-a-read-path-change-by-pages-fetched-not-wall-time-on-a-shared-disk.md)).
 - Two other bulk-reader statements looked like heavy loads of their own (next section).
 
 ## What Didn't Work
 
 - **Reading the slow log's per-statement totals as independent loads.** In the same window the Codex scanner's usage report (`report()` in `external-usage.repository.ts`) logged 238 times (913 s in total, max 35.1 s), and the alerts snapshot query on `usage_snapshots` logged 196 times (187 s, max 20.6 s). Both were treated as recurring bulk-lane loads. Run alone, read-only and with a warm cache, the report takes 0.19 s, and the alerts query plans on its intended index under production's statistics. In the first 51 minutes after the deploy, the report logged once (1.0 s) and the alerts query not at all.
   - The logged time is one statement's execution inside the reader worker: the `performance.now()` span around the read in `packages/database/src/reader-worker.ts`. It excludes queue wait, and reads have no busy retry.
-  - So what slowed those two was most likely the 3.9 GiB refreshes competing with them for cache and disk. That is inference: their slow lines stopped at the deploy, but the mechanism was not measured.
+  - So what slowed those two was most likely the 3.9 GiB refreshes competing with them for cache and disk. That is inference: their slow lines stopped at the deploy, but the mechanism was not measured. Another workload's disk load is an explanation that window did not rule out. On 2026-11-30, when a refresh's valuation fetched only 881 pages, the same alerts query still took up to 118 s while another workload loaded the disk (#959).
 - **Treating it as scan size.** #710 was filed as "rescans each 7-day window every minute", with incremental totals or a per-window cache as the proposed fixes. The cost came from the plan, not the volume: the account index answers the same refresh in 510 MiB. After the fix, a refresh takes 0.33-0.40 s at most once a minute, and incremental totals were judged not worth building.
 - **A plan test that leaned on the statistics.** The first version of the test treated production's `sqlite_stat1` rows as what decided the plan. Review showed the old predicate misplans with no statistics at all, so the fixture alone proves nothing about the cause. The test header now says so.
 
@@ -45,7 +45,7 @@ PR #722 wraps the low-cardinality term so no index can serve it:
 const planBilled = "COALESCE(billing_type, '') = 'plan'";
 ```
 
-The two predicates select the same rows. That was checked against NULL, `''`, `'PLAN'`, `'plan '`, an integer and a blob. Both statements now plan on `idx_requests_account_timestamp`. The plan test loads production's 17 `sqlite_stat1` rows for `requests` into a migrated in-memory database, captures the SQL the repository sends, and asserts each statement's `EXPLAIN QUERY PLAN`. With the old predicate restored it fails and shows the billing_type index.
+The two predicates select the same rows. That was checked against NULL, `''`, `'PLAN'`, `'plan '`, an integer and a blob. Both statements then planned on `idx_requests_account_timestamp`. Since #1073 they plan on the covering index `idx_requests_account_valuation` where it exists. On a database that hasn't built it yet, they fall back to the account index. The plan test loads production's 2026-11-04 `sqlite_stat1` rows for `requests`, less those for indexes migrations have since dropped, into a migrated in-memory database. It captures the SQL the repository sends and asserts each statement's `EXPLAIN QUERY PLAN`, with and without the covering index. With the old predicate restored it fails and shows the billing_type index.
 
 SQLite's own ways to steer the planner, a unary `+billing_type` or `INDEXED BY`, were not used: they are SQLite syntax, and the repository's SQL also ran on PostgreSQL when the fix landed. `COALESCE` is plain SQL. #723 removed PostgreSQL support later that day, so those hints are now allowed; the `COALESCE` predicate stays because it already plans on the right index.
 
@@ -73,12 +73,12 @@ The planner chose the same way under three kinds of statistics:
 
 Production's statistics never break the tie. `PRAGMA optimize` runs ANALYZE with `analysis_limit = 400` (`ANALYZE_ANALYSIS_LIMIT` in `packages/database/src/incremental-vacuum-worker.ts`). The roughly 400-row sample saw one leading value in each index, so `sqlite_stat1` records 401 rows per value for both: `2123332 401 1` for billing_type and `2125429 401 1` for account. The account column's 11 real values make no difference, so this is not only a two-value-column problem. The leading row count is stale as well: 2,125,429 in the statistics against about 1.12 million rows counted on 2026-11-04. The comment above `ANALYZE_ANALYSIS_LIMIT` says the 400-row sample gives "near-identical planner statistics"; for these two indexes it did not.
 
-`COALESCE(billing_type, '')` is an expression that no index covers. That leaves the account index as the only one that matches, whatever the statistics say.
+`COALESCE(billing_type, '')` is an expression that no index can search on. That leaves only indexes led by `account_used` to match, whatever the statistics say: the account index, and since #1073 the covering index.
 
 ## Prevention
 
 - **Check a slow statement's plan under production's statistics.** Copy the table's `sqlite_stat1` rows from production (read-only) into a migrated in-memory database, and run `EXPLAIN QUERY PLAN` three times: with no statistics, with production's, and with full counts. If the plan changes between them, the planner is choosing on a tie. The plan test is the template.
-- **Read `N 401 1` as "the sample saw one value", not as a measurement.** Production's `sqlite_stat1` has the same shape on `idx_requests_success_timestamp`, `idx_requests_project_timestamp` and `idx_requests_account_used`, on `external_usage_events` (`226339 401 1`), and on `usage_snapshots` (`690186 401 401 1`). An equality on any of those leading columns can tie the same way.
+- **Read `N 401 1` as "the sample saw one value", not as a measurement.** Production's `sqlite_stat1` has the same shape on `idx_requests_success_timestamp` and `idx_requests_project_timestamp`, on `external_usage_events` (`226339 401 1`), and on `usage_snapshots` (`690186 401 401 1`). An equality on any of those leading columns can tie the same way.
   - Only these statements were checked: the ones that filter `requests` on `billing_type` (none other does) and the alerts snapshot query (right index). The rest were not audited.
 - **Keep a second, low-cardinality equality off the index.** When a query already has a selective equality, wrap the other term as here, or pin the plan with a test.
 - **Time a slow-log statement alone before counting it as load.** Totals per statement include time that other scans caused.

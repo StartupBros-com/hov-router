@@ -1,25 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import {
-	getSupportedLineIdentities,
-	getSupportedLines,
-	normalizeAutoModelCapabilities,
-} from "./auto-model-capabilities";
-
-describe("getSupportedLineIdentities", () => {
-	it("lists every approved line's identities, oldest to newest", () => {
-		const lines = getSupportedLineIdentities();
-		expect(Object.keys(lines).sort()).toEqual(
-			[...getSupportedLines("anthropic"), ...getSupportedLines("codex")].sort(),
-		);
-		expect(lines["gpt-sol"]).toEqual(["gpt-5.6-sol", "gpt-6.1-sol"]);
-	});
-
-	it("returns a copy the caller cannot use to widen a line", () => {
-		const first = getSupportedLineIdentities();
-		(first["gpt-sol"] as string[]).push("gpt-99-sol");
-		expect(getSupportedLineIdentities()["gpt-sol"]).not.toContain("gpt-99-sol");
-	});
-});
+import { normalizeAutoModelCapabilities } from "./auto-model-capabilities";
 
 describe("exact-model capability normalization", () => {
 	it.each(
@@ -38,7 +18,8 @@ describe("exact-model capability normalization", () => {
 			[{ effort: "HIGH" }],
 			[{ effort: " high " }],
 			[{ effort: "high" }, { effort: "unknown" }],
-			Array(7).fill({ effort: "high" }),
+			// One more entry than the seven-value effort vocabulary.
+			Array(8).fill({ effort: "high" }),
 			Object.assign(Array(2), { 0: { effort: "high" } }),
 		].map((levels) => ({ levels })),
 	)("keeps invalid reasoning support unknown ($levels)", ({ levels }) => {
@@ -47,6 +28,21 @@ describe("exact-model capability normalization", () => {
 				supported_reasoning_levels: levels,
 			}).supportedReasoningEfforts,
 		).toBeNull();
+	});
+	it("keeps reasoning support that advertises ultra", () => {
+		expect(
+			normalizeAutoModelCapabilities("codex", {
+				supported_reasoning_levels: [
+					{ effort: "low" },
+					{ effort: "xhigh" },
+					{ effort: "ultra" },
+				],
+				default_reasoning_level: "ultra",
+			}),
+		).toMatchObject({
+			supportedReasoningEfforts: ["low", "xhigh", "ultra"],
+			defaultReasoningEffort: "ultra",
+		});
 	});
 	it("captures immutable exact reasoning support and revisions support changes", () => {
 		const levels = [{ effort: "high", description: "High" }, { effort: "max" }];

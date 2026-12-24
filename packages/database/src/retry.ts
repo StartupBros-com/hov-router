@@ -45,16 +45,10 @@ function calculateDelay(
 	return Math.min(delayWithJitter, config.maxDelayMs);
 }
 
-/**
- * Sleep for the specified number of milliseconds
- */
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Synchronous sleep function
- */
 function sleepSync(ms: number): void {
 	// Synchronous sleep using Bun.sleepSync if available, otherwise Node.js fallback
 	if (typeof Bun !== "undefined" && Bun.sleepSync) {
@@ -84,9 +78,6 @@ function sleepSync(ms: number): void {
 	}
 }
 
-/**
- * Synchronous retry logic
- */
 function executeWithRetrySync<T>(
 	operation: () => T,
 	config: Required<DatabaseRetryConfig>,
@@ -98,7 +89,6 @@ function executeWithRetrySync<T>(
 		try {
 			const result = operation();
 
-			// Log successful retry if this wasn't the first attempt
 			if (attempt > 0) {
 				logger.info(`${operationName} succeeded after ${attempt + 1} attempts`);
 			}
@@ -107,7 +97,6 @@ function executeWithRetrySync<T>(
 		} catch (error) {
 			lastError = error;
 
-			// Check if this is a retryable error
 			if (!isRetryableError(error)) {
 				logger.debug(
 					`${operationName} failed with non-retryable error:`,
@@ -116,7 +105,6 @@ function executeWithRetrySync<T>(
 				throw error;
 			}
 
-			// If this was the last attempt, throw the error
 			if (attempt === config.attempts - 1) {
 				logger.error(
 					`${operationName} failed after ${config.attempts} attempts:`,
@@ -125,7 +113,6 @@ function executeWithRetrySync<T>(
 				throw error;
 			}
 
-			// Calculate delay and wait before retry
 			const delay = calculateDelay(attempt, config);
 			logger.warn(
 				`${operationName} failed (attempt ${attempt + 1}/${config.attempts}), retrying in ${delay.toFixed(0)}ms:`,
@@ -154,7 +141,6 @@ async function executeWithRetryAsync<T>(
 		try {
 			const result = await operation();
 
-			// Log successful retry if this wasn't the first attempt
 			if (attempt > 0) {
 				logger.info(`${operationName} succeeded after ${attempt + 1} attempts`);
 			}
@@ -163,7 +149,6 @@ async function executeWithRetryAsync<T>(
 		} catch (error) {
 			lastError = error;
 
-			// Check if this is a retryable error
 			if (!isRetryableError(error)) {
 				logger.debug(
 					`${operationName} failed with non-retryable error:`,
@@ -172,7 +157,6 @@ async function executeWithRetryAsync<T>(
 				throw error;
 			}
 
-			// If this was the last attempt, throw the error
 			if (attempt === config.attempts - 1) {
 				logger.error(
 					`${operationName} failed after ${config.attempts} attempts:`,
@@ -181,7 +165,6 @@ async function executeWithRetryAsync<T>(
 				throw error;
 			}
 
-			// Calculate delay and wait before retry
 			const delay = calculateDelay(attempt, config);
 			logger.warn(
 				`${operationName} failed (attempt ${attempt + 1}/${config.attempts}), retrying in ${delay.toFixed(0)}ms:`,

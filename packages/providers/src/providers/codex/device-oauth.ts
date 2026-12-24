@@ -1,5 +1,7 @@
 // Codex device code auth flow (RFC 8628 variant)
 // Matches codex-rs/login/src/device_code_auth.rs
+import { extractChatGptSubscriptionActiveUntil } from "./api-usage";
+
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH_BASE = "https://auth.openai.com";
 const USERCODE_ENDPOINT = `${AUTH_BASE}/api/accounts/deviceauth/usercode`;
@@ -19,6 +21,8 @@ export interface CodexTokenResponse {
 	access_token: string;
 	refresh_token: string;
 	expires_in: number;
+	/** Paid-period end (epoch ms) from the sign-in id_token, or null (#1274). */
+	subscription_active_until?: number | null;
 }
 
 /**
@@ -140,6 +144,7 @@ async function exchangeCodexDeviceCode(
 		access_token: string;
 		refresh_token: string;
 		expires_in: number;
+		id_token?: string;
 	};
 
 	console.log("[CodexDeviceOAuth] token exchange response:", {
@@ -152,6 +157,9 @@ async function exchangeCodexDeviceCode(
 		access_token: data.access_token,
 		refresh_token: data.refresh_token,
 		expires_in: data.expires_in,
+		subscription_active_until: extractChatGptSubscriptionActiveUntil(
+			data.id_token,
+		),
 	};
 }
 

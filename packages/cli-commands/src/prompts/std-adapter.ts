@@ -57,5 +57,4 @@ export class StdPromptAdapter implements PromptAdapter {
 	}
 }
 
-// Export singleton instance
 export const stdPromptAdapter = new StdPromptAdapter();

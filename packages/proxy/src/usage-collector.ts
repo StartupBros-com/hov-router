@@ -37,13 +37,14 @@ import {
 	getAdvisorResultOwnerKey,
 	recordAdvisorResultOwner,
 } from "./advisor-result-ownership";
+import type { ParsedAnthropicSseFrame } from "./anthropic-sse-frame-classifier";
 import { cacheBodyStore } from "./cache-body-store";
-import { isUpstreamEvidenceHeader } from "./handlers/proxy-operations";
 import {
 	extractProjectAttributionFromParts,
 	sanitizeProjectName,
 } from "./project-attribution";
 import { combineChunks } from "./stream-tee";
+import { isUpstreamEvidenceHeader } from "./upstream-evidence-headers";
 import {
 	type EndMessage,
 	isModelRewrite,
@@ -72,6 +73,11 @@ interface RequestState {
 	buffer: string;
 	/** Ignore an oversized usage line until its newline arrives. */
 	discardingUsageLine: boolean;
+	/** Joined SSE data fields. Null discards the rest of an oversized event. */
+	usageData?: string | null;
+	usageDataAt?: number;
+	usageLabelBeforeDataBoundary?: string;
+	sawNamedUsageEvent?: boolean;
 	streamDecoder: TextDecoder;
 	nativeResponses?: NativeResponsesState;
 	chunks: Uint8Array[];
@@ -161,6 +167,7 @@ interface RequestState {
 	billingType?: string;
 	firstTokenTimestamp?: number;
 	lastTokenTimestamp?: number;
+	partialFrameClock?: PartialFrameClock;
 	providerFinalOutputTokens?: number;
 	shouldSkipLogging?: boolean;
 	currentEvent?: string; // Track SSE event type across chunks
@@ -323,10 +330,12 @@ function shouldParseSSEData(data: string, eventType: string): boolean {
 		case "message_start":
 		case "message_delta":
 		case "content_block_start":
-		case "content_block_delta":
 			return true;
 		default:
+			// A JSON-only block start still starts the token clock. Skip ordinary
+			// deltas unless they also carry usage or model metadata.
 			return (
+				data.includes("content_block_start") ||
 				data.includes("usage") ||
 				data.includes("message") ||
 				data.includes("model")
@@ -334,19 +343,143 @@ function shouldParseSSEData(data: string, eventType: string): boolean {
 	}
 }
 
-function processSSELine(line: string, state: RequestState): void {
-	const trimmed = line.trim();
-	if (!trimmed) return;
+// Only the first frame in a chunk can contain data from an earlier read.
+// For split frames remember when the last nonempty data line ended, not
+// when a later blank line, comment or EOF made the parsed event available.
+// Keep only field prefixes and times, never another copy of the payload.
+class PartialFrameClock {
+	private prefix = "";
+	private hasValue = false;
+	private line = 0;
+	private dataAt?: number;
+	// The EOF fallback also accepts multiple named events missing their
+	// separators. Bound that extra history independently of frame size.
+	private readonly tailTimes: number[] = [];
+	private tailIndex = 0;
 
-	const parsed = parseSSELine(trimmed);
-	if (parsed.event) {
-		state.currentEvent = parsed.event;
-	} else if (
-		parsed.data &&
-		state.currentEvent &&
-		shouldParseSSEData(parsed.data, state.currentEvent)
+	// Match by nonempty data field, not by line number: a separator
+	// can leave a leading blank line in the parser's EOF tail.
+	nextTailTime(): number | undefined {
+		return this.tailTimes[this.tailIndex++] ?? this.dataAt;
+	}
+
+	observe(bytes: Uint8Array, now: number): number | undefined {
+		let first: number | undefined;
+		let completed = false;
+		for (let i = 0; i < bytes.length; i++) {
+			const b = bytes[i];
+			if (b === 10) {
+				if (this.line > 0 && (this.prefix === "" || this.prefix === "\r")) {
+					if (!completed) first = this.dataAt;
+					completed = true;
+					this.line = 0;
+					this.dataAt = undefined;
+					this.tailTimes.length = 0;
+				} else {
+					if (this.hasValue) {
+						this.dataAt = now;
+						if (this.tailTimes.length < 64) this.tailTimes.push(now);
+					}
+					this.line++;
+				}
+				this.prefix = "";
+				this.hasValue = false;
+				continue;
+			}
+			if (this.prefix.length < 5) {
+				this.prefix += String.fromCharCode(b);
+				// Match the streaming decoder's removal of the initial UTF-8 BOM.
+				if (this.line === 0 && this.prefix === "\xef\xbb\xbf") this.prefix = "";
+			} else if (this.prefix === "data:" && b !== 32 && b !== 9 && b !== 13) {
+				this.hasValue = true;
+			}
+			if (
+				this.hasValue ||
+				(this.prefix.length === 5 && this.prefix !== "data:")
+			) {
+				const lf = bytes.indexOf(10, i + 1);
+				if (lf < 0) break;
+				i = lf - 1;
+			}
+		}
+		return first;
+	}
+}
+
+function flushUsageEvent(state: RequestState): void {
+	// A bare stop can follow the last payload without a blank separator.
+	// It has no data of its own and must not relabel that payload.
+	const event =
+		state.currentEvent === "message_stop"
+			? (state.usageLabelBeforeDataBoundary ?? state.currentEvent)
+			: state.currentEvent;
+	const data = state.usageData?.trim();
+	const receivedAt = state.usageDataAt;
+	state.usageData = undefined;
+	state.usageDataAt = undefined;
+	state.usageLabelBeforeDataBoundary = undefined;
+	state.currentEvent = undefined;
+	if (
+		!data ||
+		(!state.sawNamedUsageEvent && state.startMessage.path !== "/v1/messages")
+	)
+		return;
+	// After a named event the next JSON type can stand alone. Do not reuse
+	// the previous event name when interpreting that payload.
+	if (shouldParseSSEData(data, event ?? "")) {
+		extractUsageFromData(data, event ?? "", state, receivedAt);
+	}
+}
+
+function processSSELine(
+	line: string,
+	state: RequestState,
+	maxBufferSize: number,
+	tailClock?: PartialFrameClock,
+): void {
+	if (line === "" || line === "\r") {
+		flushUsageEvent(state);
+		return;
+	}
+	const { event, data } = parseSSELine(line.trim());
+	if (event !== undefined) {
+		if (event) state.sawNamedUsageEvent = true;
+		if (state.usageData === null) {
+			// Only an isolated overlong line can resync at a different named event.
+			// After a combined overflow discard every field until a separator.
+			if (!event || !state.currentEvent || event === state.currentEvent) return;
+			flushUsageEvent(state);
+		}
+		// The last label wins within an event, even after the data.
+		if (state.usageData?.endsWith("}")) {
+			state.usageLabelBeforeDataBoundary ??= state.currentEvent;
+		}
+		state.currentEvent = event;
+		return;
+	}
+	if (data === undefined || state.usageData === null) return;
+	// Some senders omit blank separators. Two adjacent objects separated
+	// by a label cannot form a single JSON payload.
+	if (
+		state.usageLabelBeforeDataBoundary !== undefined &&
+		data.startsWith("{")
 	) {
-		extractUsageFromData(parsed.data, state.currentEvent, state);
+		const next = state.currentEvent;
+		state.currentEvent = state.usageLabelBeforeDataBoundary;
+		flushUsageEvent(state);
+		state.currentEvent = next;
+	}
+	state.usageLabelBeforeDataBoundary = undefined;
+	// An intervening comment or late separator must not extend the token window.
+	if (data) state.usageDataAt = tailClock?.nextTailTime() ?? state.lastActivity;
+	const previous = state.usageData;
+	if (previous === undefined) {
+		state.usageData = data;
+	} else if (previous.length + 1 + data.length <= maxBufferSize) {
+		state.usageData = `${previous}\n${data}`;
+	} else {
+		state.currentEvent = undefined;
+		state.usageData = null;
 	}
 }
 
@@ -698,216 +831,193 @@ function extractUsageFromData(
 	data: string,
 	eventType: string,
 	state: RequestState,
+	receivedAt?: number,
 ): void {
 	try {
 		const parsed = JSON.parse(data);
-		if (state.nativeResponses) {
-			observeNativeResponsesOutcome(parsed, eventType, state);
-		}
-		let usagePayloadCounted = false;
-		const countUsagePayload = () => {
-			if (usagePayloadCounted) return;
-			usagePayloadCounted = true;
-			state.usagePayloadSeq = (state.usagePayloadSeq ?? 0) + 1;
-			// Snapshot the real-content sequence at the moment this usage
-			// payload lands, so finalization can tell whether any real
-			// content streamed AFTER the last payload that could have
-			// accounted for it.
-			state.realContentBlockSeqAtLastUsagePayload =
-				state.realContentBlockSeq ?? 0;
+		extractUsageFromParsedData(parsed, eventType, state, receivedAt);
+	} catch {
+		// Malformed native frames cannot establish successful completion.
+		if (state.nativeResponses) state.nativeResponses.invalid = true;
+		// Silent fail for non-JSON lines
+	}
+}
+
+interface UsagePayloadLike {
+	type?: unknown;
+	message?: {
+		usage?: {
+			input_tokens?: number;
+			cache_read_input_tokens?: number;
+			cache_creation_input_tokens?: number;
+			output_tokens?: number;
+			iterations?: unknown;
 		};
+		model?: string;
+	};
+	content_block?: {
+		type?: unknown;
+		from?: { model?: unknown };
+		to?: { model?: unknown };
+	};
+	usage?: {
+		input_tokens?: number;
+		cache_read_input_tokens?: number;
+		cache_creation_input_tokens?: number;
+		output_tokens?: number;
+		iterations?: unknown;
+	};
+	response?: {
+		model?: string;
+		usage?: {
+			input_tokens?: number;
+			output_tokens?: number;
+			input_tokens_details?: {
+				cached_tokens?: number;
+				cache_creation_input_tokens?: number;
+			};
+		};
+	};
+}
 
-		// Handle message_start - check both parsed.type and eventType
-		// (Some providers put type in event line, Anthropic puts it in JSON)
-		const isMessageStart =
-			parsed.type === "message_start" || eventType === "message_start";
-		if (isMessageStart) {
-			if (parsed.message?.usage) {
-				const usage = parsed.message.usage;
-				countUsagePayload();
-				captureUsageIterations(usage, state);
-				if (usage.input_tokens !== undefined) {
-					state.usage.inputTokens = usage.input_tokens;
-					state.usage.inputTokensPresent = true;
-				}
-				if (usage.cache_read_input_tokens !== undefined) {
-					state.usage.cacheReadInputTokens = usage.cache_read_input_tokens;
-					state.usage.cacheReadInputTokensPresent = true;
-				}
-				if (usage.cache_creation_input_tokens !== undefined) {
-					state.usage.cacheCreationInputTokens =
-						usage.cache_creation_input_tokens;
-				}
-				state.usage.outputTokens = usage.output_tokens || 0;
-			}
-			if (parsed.message?.model) {
-				state.usage.model = parsed.message.model;
-			}
-		}
-
-		const isContentBlockStart =
-			parsed.type === "content_block_start" ||
-			eventType === "content_block_start";
-
-		const isFallbackContentBlock =
-			isContentBlockStart && parsed.content_block?.type === "fallback";
-
-		if (isContentBlockStart) {
-			observeAdvisorResultBlock(parsed.content_block, state);
-		}
-
-		// Track streaming start time on first content block. A fallback seam
-		// is itself a content_block_start/stop pair with no deltas (per
-		// Anthropic's streaming docs), so it must not start the clock — doing
-		// so deflates tokensPerSecond by counting handoff latency as
-		// generation time.
-		if (
-			isContentBlockStart &&
-			!isFallbackContentBlock &&
-			!state.firstTokenTimestamp
-		) {
-			state.firstTokenTimestamp = Date.now();
-		}
-
-		// Real (non-fallback) content blocks carry no usage of their own —
-		// content_block_delta never updates state.usage.outputTokens — so
-		// this sequence is the only signal that genuine billable content
-		// streamed at all. Compared against
-		// realContentBlockSeqAtLastUsagePayload at finalization to detect
-		// content that no usage payload has accounted for.
-		if (isContentBlockStart && !isFallbackContentBlock) {
-			state.realContentBlockSeq = (state.realContentBlockSeq ?? 0) + 1;
-		}
-
-		if (isFallbackContentBlock) {
-			state.fallbackBlockSeen = true;
-			const fromModel = normalizeNonEmptyString(
-				parsed.content_block.from?.model,
+function extractUsageFromParsedData(
+	rawParsed: unknown,
+	eventType: string,
+	state: RequestState,
+	receivedAt?: number,
+): void {
+	if (!rawParsed || typeof rawParsed !== "object") {
+		if (state.nativeResponses) {
+			observeNativeResponsesOutcome(
+				rawParsed as Record<string, unknown>,
+				eventType,
+				state,
 			);
-			const toModel = normalizeNonEmptyString(parsed.content_block.to?.model);
-			if (fromModel) state.fallbackFromModel = fromModel;
-			if (toModel) {
-				if (state.fallbackModelRewriteSeq !== state.usagePayloadSeq) {
-					// First rewrite since counters were last refreshed by a
-					// usage payload: capture the model that actually owns the
-					// CURRENT counters before it is overwritten below. A later
-					// rewrite in the same epoch (chained fallback) must not
-					// clobber this — the counters still belong to the FIRST
-					// pre-rewrite model.
-					state.countersOwnerModel = state.usage.model;
-				}
-				state.usage.model = toModel;
-				// Sequence-guard site 1 (streaming): mirror of the non-stream
-				// site above. See its comment for the pricing consequence.
-				state.fallbackModelRewriteSeq = state.usagePayloadSeq;
-			}
 		}
+		return;
+	}
+	const parsed = rawParsed as UsagePayloadLike;
+	if (state.nativeResponses) {
+		observeNativeResponsesOutcome(
+			rawParsed as Record<string, unknown>,
+			eventType,
+			state,
+		);
+	}
+	let usagePayloadCounted = false;
+	const countUsagePayload = () => {
+		if (usagePayloadCounted) return;
+		usagePayloadCounted = true;
+		state.usagePayloadSeq = (state.usagePayloadSeq ?? 0) + 1;
+		// Snapshot the real-content sequence at the moment this usage
+		// payload lands, so finalization can tell whether any real
+		// content streamed AFTER the last payload that could have
+		// accounted for it.
+		state.realContentBlockSeqAtLastUsagePayload =
+			state.realContentBlockSeq ?? 0;
+	};
 
-		// Handle message_delta - check both parsed.type and eventType
-		const isMessageDelta =
-			parsed.type === "message_delta" || eventType === "message_delta";
-		if (isMessageDelta) {
-			state.lastTokenTimestamp = Date.now();
-
-			if (parsed.usage) {
-				countUsagePayload();
-				captureUsageIterations(parsed.usage, state);
-				// Update all token counts from message_delta (authoritative for zai)
-				if (parsed.usage.output_tokens !== undefined) {
-					state.providerFinalOutputTokens = parsed.usage.output_tokens;
-					state.usage.outputTokens = parsed.usage.output_tokens;
-				}
-				if (parsed.usage.input_tokens !== undefined) {
-					state.usage.inputTokens = parsed.usage.input_tokens;
-					state.usage.inputTokensPresent = true;
-				}
-				if (parsed.usage.cache_read_input_tokens !== undefined) {
-					state.usage.cacheReadInputTokens =
-						parsed.usage.cache_read_input_tokens;
-					state.usage.cacheReadInputTokensPresent = true;
-				}
-				if (parsed.usage.cache_creation_input_tokens !== undefined) {
-					state.usage.cacheCreationInputTokens =
-						parsed.usage.cache_creation_input_tokens;
-				}
-				return; // No further processing needed
+	// Handle message_start - check both parsed.type and eventType
+	// (Some providers put type in event line, Anthropic puts it in JSON)
+	const isMessageStart =
+		parsed.type === "message_start" || eventType === "message_start";
+	if (isMessageStart) {
+		if (parsed.message?.usage) {
+			const usage = parsed.message.usage;
+			countUsagePayload();
+			captureUsageIterations(usage, state);
+			if (usage.input_tokens !== undefined) {
+				state.usage.inputTokens = usage.input_tokens;
+				state.usage.inputTokensPresent = true;
 			}
-			// Even if no usage info, we still set the timestamp for duration calculation
+			if (usage.cache_read_input_tokens !== undefined) {
+				state.usage.cacheReadInputTokens = usage.cache_read_input_tokens;
+				state.usage.cacheReadInputTokensPresent = true;
+			}
+			if (usage.cache_creation_input_tokens !== undefined) {
+				state.usage.cacheCreationInputTokens =
+					usage.cache_creation_input_tokens;
+			}
+			state.usage.outputTokens = usage.output_tokens || 0;
 		}
-
-		// Codex Responses-API passthrough streams (declared custom tools bypass
-		// the Anthropic transform) carry usage only on the terminal response.*
-		// event, nested under response.usage with OpenAI's cache-inclusive
-		// input_tokens. Normalize to Anthropic's additive semantics so input
-		// excludes cache reads instead of double-counting them.
-		const isResponsesTerminal =
-			parsed.type === "response.completed" ||
-			parsed.type === "response.incomplete" ||
-			parsed.type === "response.failed" ||
-			parsed.type === "response.cancelled" ||
-			eventType === "response.completed" ||
-			eventType === "response.incomplete" ||
-			eventType === "response.failed" ||
-			eventType === "response.cancelled";
-		if (isResponsesTerminal && parsed.response) {
-			state.lastTokenTimestamp = Date.now();
-			if (parsed.response.model && !state.usage.model) {
-				state.usage.model = parsed.response.model;
-			}
-			const usage = parsed.response.usage;
-			if (usage) {
-				const cachedTokens =
-					typeof usage.input_tokens_details?.cached_tokens === "number"
-						? usage.input_tokens_details.cached_tokens
-						: 0;
-				if (typeof usage.input_tokens === "number") {
-					state.usage.inputTokens = Math.max(
-						0,
-						usage.input_tokens - cachedTokens,
-					);
-					state.usage.inputTokensPresent = true;
-				}
-				if (typeof usage.input_tokens_details?.cached_tokens === "number") {
-					state.usage.cacheReadInputTokens =
-						usage.input_tokens_details.cached_tokens;
-					state.usage.cacheReadInputTokensPresent = true;
-				}
-				if (
-					typeof usage.input_tokens_details?.cache_creation_input_tokens ===
-					"number"
-				) {
-					state.usage.cacheCreationInputTokens =
-						usage.input_tokens_details.cache_creation_input_tokens;
-				}
-				if (typeof usage.output_tokens === "number") {
-					state.providerFinalOutputTokens = usage.output_tokens;
-					state.usage.outputTokens = usage.output_tokens;
-				}
-			}
-			// A Responses terminal without usage still represents a completed
-			// accounting lifecycle. Keep explicit zeroes distinct from nonterminal
-			// events, which must remain absent until the provider reports usage.
-			state.usage.inputTokens ??= 0;
-			state.usage.outputTokens ??= 0;
-			if (!usage && !("cacheReadInputTokens" in state.usage)) {
-				state.usage.cacheReadInputTokens = undefined;
-			}
-			return;
+		if (parsed.message?.model) {
+			state.usage.model = parsed.message.model;
 		}
+	}
 
-		// Note: tiktoken-based outputTokensComputed was removed (see refactor notes).
-		// The provider's authoritative token counts are used instead.
+	const isContentBlockStart =
+		parsed.type === "content_block_start" ||
+		eventType === "content_block_start";
 
-		// Handle any usage field in the data
+	const isFallbackContentBlock =
+		isContentBlockStart && parsed.content_block?.type === "fallback";
+
+	if (isContentBlockStart) {
+		observeAdvisorResultBlock(parsed.content_block, state);
+	}
+
+	// Track streaming start time on first content block. A fallback seam
+	// is itself a content_block_start/stop pair with no deltas (per
+	// Anthropic's streaming docs), so it must not start the clock — doing
+	// so deflates tokensPerSecond by counting handoff latency as
+	// generation time.
+	if (
+		isContentBlockStart &&
+		!isFallbackContentBlock &&
+		!state.firstTokenTimestamp
+	) {
+		state.firstTokenTimestamp = receivedAt ?? Date.now();
+	}
+
+	// Real (non-fallback) content blocks carry no usage of their own —
+	// content_block_delta never updates state.usage.outputTokens — so
+	// this sequence is the only signal that genuine billable content
+	// streamed at all. Compared against
+	// realContentBlockSeqAtLastUsagePayload at finalization to detect
+	// content that no usage payload has accounted for.
+	if (isContentBlockStart && !isFallbackContentBlock) {
+		state.realContentBlockSeq = (state.realContentBlockSeq ?? 0) + 1;
+	}
+
+	if (isFallbackContentBlock && parsed.content_block) {
+		state.fallbackBlockSeen = true;
+		const fromModel = normalizeNonEmptyString(parsed.content_block.from?.model);
+		const toModel = normalizeNonEmptyString(parsed.content_block.to?.model);
+		if (fromModel) state.fallbackFromModel = fromModel;
+		if (toModel) {
+			if (state.fallbackModelRewriteSeq !== state.usagePayloadSeq) {
+				// First rewrite since counters were last refreshed by a
+				// usage payload: capture the model that actually owns the
+				// CURRENT counters before it is overwritten below. A later
+				// rewrite in the same epoch (chained fallback) must not
+				// clobber this — the counters still belong to the FIRST
+				// pre-rewrite model.
+				state.countersOwnerModel = state.usage.model;
+			}
+			state.usage.model = toModel;
+			// Sequence-guard site 1 (streaming): mirror of the non-stream
+			// site above. See its comment for the pricing consequence.
+			state.fallbackModelRewriteSeq = state.usagePayloadSeq;
+		}
+	}
+
+	// Handle message_delta - check both parsed.type and eventType
+	const isMessageDelta =
+		parsed.type === "message_delta" || eventType === "message_delta";
+	if (isMessageDelta) {
+		state.lastTokenTimestamp = receivedAt ?? Date.now();
+
 		if (parsed.usage) {
 			countUsagePayload();
 			captureUsageIterations(parsed.usage, state);
+			// Update all token counts from message_delta (authoritative for zai)
+			if (parsed.usage.output_tokens !== undefined) {
+				state.providerFinalOutputTokens = parsed.usage.output_tokens;
+				state.usage.outputTokens = parsed.usage.output_tokens;
+			}
 			if (parsed.usage.input_tokens !== undefined) {
 				state.usage.inputTokens = parsed.usage.input_tokens;
 				state.usage.inputTokensPresent = true;
-			}
-			if (parsed.usage.output_tokens !== undefined) {
-				state.usage.outputTokens = parsed.usage.output_tokens;
 			}
 			if (parsed.usage.cache_read_input_tokens !== undefined) {
 				state.usage.cacheReadInputTokens = parsed.usage.cache_read_input_tokens;
@@ -917,11 +1027,93 @@ function extractUsageFromData(
 				state.usage.cacheCreationInputTokens =
 					parsed.usage.cache_creation_input_tokens;
 			}
+			return; // No further processing needed
 		}
-	} catch {
-		// Malformed native frames cannot establish successful completion.
-		if (state.nativeResponses) state.nativeResponses.invalid = true;
-		// Silent fail for non-JSON lines
+		// Even if no usage info, we still set the timestamp for duration calculation
+	}
+
+	// Codex Responses-API passthrough streams (declared custom tools bypass
+	// the Anthropic transform) carry usage only on the terminal response.*
+	// event, nested under response.usage with OpenAI's cache-inclusive
+	// input_tokens. Normalize to Anthropic's additive semantics so input
+	// excludes cache reads instead of double-counting them.
+	const isResponsesTerminal =
+		parsed.type === "response.completed" ||
+		parsed.type === "response.incomplete" ||
+		parsed.type === "response.failed" ||
+		parsed.type === "response.cancelled" ||
+		eventType === "response.completed" ||
+		eventType === "response.incomplete" ||
+		eventType === "response.failed" ||
+		eventType === "response.cancelled";
+	if (isResponsesTerminal && parsed.response) {
+		state.lastTokenTimestamp = receivedAt ?? Date.now();
+		if (parsed.response.model && !state.usage.model) {
+			state.usage.model = parsed.response.model;
+		}
+		const usage = parsed.response.usage;
+		if (usage) {
+			const cachedTokens =
+				typeof usage.input_tokens_details?.cached_tokens === "number"
+					? usage.input_tokens_details.cached_tokens
+					: 0;
+			if (typeof usage.input_tokens === "number") {
+				state.usage.inputTokens = Math.max(
+					0,
+					usage.input_tokens - cachedTokens,
+				);
+				state.usage.inputTokensPresent = true;
+			}
+			if (typeof usage.input_tokens_details?.cached_tokens === "number") {
+				state.usage.cacheReadInputTokens =
+					usage.input_tokens_details.cached_tokens;
+				state.usage.cacheReadInputTokensPresent = true;
+			}
+			if (
+				typeof usage.input_tokens_details?.cache_creation_input_tokens ===
+				"number"
+			) {
+				state.usage.cacheCreationInputTokens =
+					usage.input_tokens_details.cache_creation_input_tokens;
+			}
+			if (typeof usage.output_tokens === "number") {
+				state.providerFinalOutputTokens = usage.output_tokens;
+				state.usage.outputTokens = usage.output_tokens;
+			}
+		}
+		// A Responses terminal without usage still represents a completed
+		// accounting lifecycle. Keep explicit zeroes distinct from nonterminal
+		// events, which must remain absent until the provider reports usage.
+		state.usage.inputTokens ??= 0;
+		state.usage.outputTokens ??= 0;
+		if (!usage && !("cacheReadInputTokens" in state.usage)) {
+			state.usage.cacheReadInputTokens = undefined;
+		}
+		return;
+	}
+
+	// Note: tiktoken-based outputTokensComputed was removed (see refactor notes).
+	// The provider's authoritative token counts are used instead.
+
+	// Handle any usage field in the data
+	if (parsed.usage) {
+		countUsagePayload();
+		captureUsageIterations(parsed.usage, state);
+		if (parsed.usage.input_tokens !== undefined) {
+			state.usage.inputTokens = parsed.usage.input_tokens;
+			state.usage.inputTokensPresent = true;
+		}
+		if (parsed.usage.output_tokens !== undefined) {
+			state.usage.outputTokens = parsed.usage.output_tokens;
+		}
+		if (parsed.usage.cache_read_input_tokens !== undefined) {
+			state.usage.cacheReadInputTokens = parsed.usage.cache_read_input_tokens;
+			state.usage.cacheReadInputTokensPresent = true;
+		}
+		if (parsed.usage.cache_creation_input_tokens !== undefined) {
+			state.usage.cacheCreationInputTokens =
+				parsed.usage.cache_creation_input_tokens;
+		}
 	}
 }
 
@@ -992,7 +1184,7 @@ function processNativeResponsesChunk(
 	state.lastActivity = Date.now();
 	if (!native?.frames) return;
 	try {
-		// Unlike usage's line scanner, terminal evidence requires a complete
+		// Unlike raw usage at EOF, terminal evidence requires a complete
 		// frame. Reuse the bounded parser for split/CRLF/multiline SSE data.
 		for (const frame of native.frames.push(chunk)) {
 			let eventType = "";
@@ -1010,6 +1202,18 @@ function processNativeResponsesChunk(
 		// Accounting limits must not abort or penalize the delivered stream.
 		native.invalid = true;
 		native.frames = null; // Release the oversized buffer; never grow it again.
+	}
+}
+
+// Discard only fields that could change the pending payload. A large
+// comment, id or retry field is irrelevant to usage, even across chunks.
+function discardOversizedUsageField(state: RequestState, prefix: string): void {
+	if (prefix.startsWith("event:") || prefix.startsWith("data:")) {
+		if (state.usageData !== undefined || prefix.startsWith("event:")) {
+			state.currentEvent = undefined;
+		}
+		state.usageLabelBeforeDataBoundary = undefined;
+		state.usageData = null;
 	}
 }
 
@@ -1032,15 +1236,23 @@ function processStreamChunk(
 			if (newline === -1) return;
 			state.discardingUsageLine = false;
 		} else if (state.buffer.length + lineEnd - lineStart > maxBufferSize) {
+			discardOversizedUsageField(
+				state,
+				state.buffer.slice(0, 6) +
+					text.slice(lineStart, Math.min(lineStart + 6, lineEnd)),
+			);
 			state.buffer = "";
-			state.currentEvent = undefined;
 			state.discardingUsageLine = newline === -1;
 		} else if (newline === -1) {
 			state.buffer += text.slice(lineStart);
 			return;
 		} else {
-			processSSELine(state.buffer + text.slice(lineStart, lineEnd), state);
+			const line =
+				state.buffer.length === 0
+					? text.slice(lineStart, lineEnd)
+					: state.buffer + text.slice(lineStart, lineEnd);
 			state.buffer = "";
+			processSSELine(line, state, maxBufferSize);
 		}
 
 		lineStart = lineEnd + 1;
@@ -1053,6 +1265,7 @@ function freeRequestState(state: RequestState): void {
 	state.chunksBytes = 0;
 	state.buffer = "";
 	state.discardingUsageLine = false;
+	state.usageData = undefined;
 	state.nativeResponses = undefined;
 	state.usage.iterations = undefined;
 	state.usage.advisorIterations = undefined;
@@ -1248,18 +1461,24 @@ export class UsageCollector {
 			state.billingType = "overage";
 			// Extra-usage switch: hold the login on every model so later requests
 			// route elsewhere. Written straight to the database, not through the
-			// write queue, so a full queue cannot drop it; the guarded write
-			// rechecks the switch and leaves any other pause reason alone.
-			if (msg.accountAutoPauseOnOverageEnabled === 1 && msg.accountId) {
+			// write queue, so a full queue cannot drop it. The guarded write is
+			// the only gate: it rechecks the stored switch, so a switch turned on
+			// after the account was selected still holds, and it leaves any other
+			// pause reason alone.
+			if (msg.accountId && msg.accountId !== NO_ACCOUNT_ID) {
 				const accountId = msg.accountId;
 				const accountName = msg.accountName || "unknown";
 				const model = msg.accounting?.model ?? null;
 				const family = model ? getModelFamily(model) : null;
-				log.info(
-					`Holding account '${accountName}' (${accountId}): a response was billed to extra usage (extra-usage switch on)`,
-				);
 				void this.dbOps
 					.holdForBilledResponse(accountId, Date.now(), family)
+					.then((held) => {
+						if (held) {
+							log.info(
+								`Holding account '${accountName}' (${accountId}): a response was billed to extra usage (extra-usage switch on)`,
+							);
+						}
+					})
 					.catch((err) =>
 						log.warn(
 							`Failed to hold account '${accountName}' (${accountId}) after a billed response: ${err}`,
@@ -1286,43 +1505,146 @@ export class UsageCollector {
 			return;
 		}
 
-		// Update account usage if authenticated
-		if (msg.accountId && msg.accountId !== NO_ACCOUNT_ID) {
-			const accountId = msg.accountId; // Capture for closure
-			this.asyncWriter.enqueue(async () =>
-				this.dbOps.updateAccountUsage(accountId),
-			);
+		// Account usage (`request_count`, `total_requests`, `session_start`,
+		// `session_request_count`) is updated solely by
+		// `response-processor.ts#updateAccountMetadata`, which also honors the
+		// trusted keepalive `bypassSession` contract. Calling `updateAccountUsage`
+		// again here double-counted every delivered request (+2) and broke
+		// keepalive session bypass.
+	}
+
+	private appendPayloadChunk(state: RequestState, data: Uint8Array): void {
+		if (!this.getStorePayloads() || state.chunksTruncated) return;
+		if (state.chunksBytes + data.byteLength <= MAX_RESPONSE_BODY_BYTES) {
+			state.chunks.push(data);
+			state.chunksBytes += data.byteLength;
+		} else {
+			// Store partial chunk up to the limit
+			const remaining = MAX_RESPONSE_BODY_BYTES - state.chunksBytes;
+			if (remaining > 0) {
+				state.chunks.push(data.slice(0, remaining));
+				state.chunksBytes += remaining;
+			}
+			state.chunksTruncated = true;
 		}
 	}
 
-	handleChunk(requestId: string, data: Uint8Array): void {
+	/**
+	 * Bind a zero-lookup per-stream callback for pure `content_block_delta`
+	 * chunks that carry no usage/model/block-start metadata. Keeps `lastActivity`
+	 * fresh and appends payload bytes only when payload storage is enabled.
+	 */
+	createFastAnthropicDeltaHandler(
+		requestId: string,
+	): ((data: Uint8Array) => void) | null {
+		const state = this.requests.get(requestId);
+		if (!state || state.nativeResponses) return null;
+		const storePayloads = this.getStorePayloads();
+		if (!storePayloads) {
+			return () => {
+				state.lastActivity = Date.now();
+			};
+		}
+		return (data: Uint8Array) => {
+			state.lastActivity = Date.now();
+			if (!state.chunksTruncated) {
+				this.appendPayloadChunk(state, data);
+			}
+		};
+	}
+
+	handleChunk(
+		requestId: string,
+		data: Uint8Array,
+		parsedAnthropicFrames?: readonly ParsedAnthropicSseFrame[],
+	): void {
 		const state = this.requests.get(requestId);
 		if (!state) {
 			this.warnMissingState(requestId);
 			return;
 		}
 
-		const storePayloads = this.getStorePayloads();
-
 		// Store chunk for later payload saving (capped at MAX_RESPONSE_BODY_BYTES)
-		if (storePayloads && !state.chunksTruncated) {
-			if (state.chunksBytes + data.byteLength <= MAX_RESPONSE_BODY_BYTES) {
-				state.chunks.push(data);
-				state.chunksBytes += data.byteLength;
-			} else {
-				// Store partial chunk up to the limit
-				const remaining = MAX_RESPONSE_BODY_BYTES - state.chunksBytes;
-				if (remaining > 0) {
-					state.chunks.push(data.slice(0, remaining));
-					state.chunksBytes += remaining;
-				}
-				state.chunksTruncated = true;
-			}
-		}
+		this.appendPayloadChunk(state, data);
 
 		// Always process for usage extraction regardless of truncation
-		if (state.nativeResponses) processNativeResponsesChunk(data, state);
-		else processStreamChunk(data, state, this.maxBufferSize);
+		if (state.nativeResponses) {
+			processNativeResponsesChunk(data, state);
+			return;
+		}
+		if (parsedAnthropicFrames !== undefined) {
+			state.lastActivity = Date.now();
+			const endsAtBoundary =
+				parsedAnthropicFrames.length > 0 &&
+				data.at(-1) === 10 &&
+				(data.at(-2) === 10 || (data.at(-2) === 13 && data.at(-3) === 10));
+			let firstDataAt: number | undefined;
+			if (state.partialFrameClock || !endsAtBoundary) {
+				state.partialFrameClock ??= new PartialFrameClock();
+				firstDataAt = state.partialFrameClock.observe(data, state.lastActivity);
+				if (endsAtBoundary) state.partialFrameClock = undefined;
+			}
+			for (let i = 0; i < parsedAnthropicFrames.length; i++) {
+				const frame = parsedAnthropicFrames[i];
+				if (!frame?.dataJsonParsed || !frame.parsed) continue;
+				if (typeof frame.parsed !== "object") continue;
+				const payload = frame.parsed as UsagePayloadLike;
+				const eventType = frame.eventType ?? "";
+				// Fast skip for the 99% hot case: content_block_delta / ping /
+				// content_block_stop / message_stop carry no usage, model, or block start.
+				const resolvedType =
+					typeof payload.type === "string" ? payload.type : eventType;
+				if (
+					(resolvedType === "content_block_delta" ||
+						resolvedType === "ping" ||
+						resolvedType === "content_block_stop" ||
+						resolvedType === "message_stop") &&
+					payload.usage === undefined &&
+					payload.message === undefined
+				) {
+					continue;
+				}
+				try {
+					extractUsageFromParsedData(
+						frame.parsed,
+						eventType,
+						state,
+						i === 0 ? (firstDataAt ?? state.lastActivity) : state.lastActivity,
+					);
+				} catch {
+					// Mirror extractUsageFromData's silent-fail isolation on unexpected shapes.
+				}
+			}
+			return;
+		}
+		processStreamChunk(data, state, this.maxBufferSize);
+	}
+
+	/**
+	 * Process newline-terminated lines from an unterminated EOF tail without
+	 * duplicating raw bytes already captured in `state.chunks`.
+	 */
+	handleAnthropicTailLines(requestId: string, tailText: string): void {
+		const state = this.requests.get(requestId);
+		if (!state || state.nativeResponses) return;
+		state.lastActivity = Date.now();
+		let lineStart = 0;
+		while (lineStart < tailText.length) {
+			const newline = tailText.indexOf("\n", lineStart);
+			if (newline === -1) break;
+			const line = tailText.slice(lineStart, newline);
+			if (line.length <= this.maxBufferSize) {
+				processSSELine(
+					line,
+					state,
+					this.maxBufferSize,
+					state.partialFrameClock,
+				);
+			} else {
+				discardOversizedUsageField(state, line);
+			}
+			lineStart = newline + 1;
+		}
 	}
 
 	handleEnd(msg: EndMessage): Promise<void> {
@@ -1383,9 +1705,12 @@ export class UsageCollector {
 			const lines = state.buffer.split("\n");
 			state.buffer = lines.pop() ?? "";
 			for (const line of lines) {
-				processSSELine(line, state);
+				processSSELine(line, state, this.maxBufferSize);
 			}
 		}
+
+		// Preserve newline-terminated data at EOF even without a final blank line.
+		flushUsageEvent(state);
 
 		// For non-stream responses, extract usage data from response body
 		if (!state.usage.model && msg.responseBody) {

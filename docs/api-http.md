@@ -62,9 +62,12 @@ Check the health status of the HoV Router service.
     "paused": 1,
     "rate_limited": 1,
     "next_available_at": "2024-12-17T11:00:00.000Z"
-  }
+  },
+  "tailscaleDashboardOrigin": null
 }
 ```
+
+`tailscaleDashboardOrigin` is the HTTPS origin the guard serves the dashboard on over Tailscale (`HOV_ROUTER_TAILSCALE_ORIGIN`, see [Tailscale dashboard login](tailscale-dashboard.md)), or `null` when that ingress is not configured. The dashboard's API key dialog links there. Like the rest of `/health` it needs no key, so anyone who can reach `/health` can read the hostname. Tailscale already publishes that name on a public certificate ledger when it issues the HTTPS certificate ([Enabling HTTPS](https://tailscale.com/kb/1153/enabling-https)).
 
 **Status values:**
 - `ok` — runtime healthy and at least one account is routable
@@ -659,11 +662,34 @@ OpenAI grants ChatGPT accounts banked rate-limit resets that can be redeemed lat
 }
 ```
 
+`bankedResets` also carries `lastAutomaticUse`: the account's latest request that [automatic use](#post-apiaccountsaccountidcodex-auto-redeem) opened, or `null` if it never opened one. A request a person opened never appears here.
+
+```json
+{
+  "requestId": "3f2b8c1e-7a4d-4b9e-9c21-5d6e7f8a9b0c",
+  "state": "done",
+  "outcome": "reset",
+  "requestedAt": 1793660000000,
+  "completedAt": 1793660001200,
+  "attempts": 1
+}
+```
+
+`state` is `pending`, `unknown` or `retryable` while the request is open, and `done`, `refused` or `abandoned` once closed. `attempts` counts sends so far; the switch stops resending after 3.
+
 - `availableCount` is OpenAI's count of banked resets, not the length of the credit list.
 - `applicableCount` is OpenAI's `applicable_available_count`, passed through as reported, and `appliesNow` is true when it is above zero. Neither gates a redemption, and the dashboard shows neither: the Codex CLI never reads the field, and the router, like it, sends a redemption whenever a fresh count shows a reset held. On 2026-11-10 one account at its weekly limit read `applicableCount` 0, and a redemption still reset its windows.
-- `soonestExpiresAt` is the earliest expiry among available resets, in epoch milliseconds. `doesNotExpire` is true when resets are held and none of them has an expiry.
-- `stale` is true when the counts are more than 10 minutes old, when the latest poll lacked them, or when list reads have failed for more than 12 hours. A stale account keeps its last values; it never reads as zero. A Codex account with no observation yet is stale with null values.
+- `soonestExpiresAt` is the earliest future expiry among listed, available resets, in epoch milliseconds. `doesNotExpire` is true only if a positive balance has at least one eligible listed reset and none of those resets has an expiry. For new redemptions Router picks the earliest future expiry, then non-expiring credits, breaking ties by ID. If no eligible ID is listed, a fresh positive count still permits a request without a credit ID. Retries reuse the original selection.
+- `stale` is true when the count is more than 10 minutes old, when the latest poll lacked a valid `available_count`, or when list reads have failed for more than 12 hours. An incomplete poll keeps the same login's last good count and `observedAt`. Both are null before the first valid count. An explicit zero is a valid reading.
 - `tracked` is false for a custom-endpoint Codex account, which does not report resets. Its values are null and it is never stale.
+
+#### GET /api/reset-advisories
+
+Read-only, same access rules as `/api/accounts`, `Cache-Control: no-store`. Returns cached [Codex announcements](reset-advisories.md) and local weekly observations. Requests never trigger a refresh, a file read or a provider call. The configured path, publisher URL, pin and login hashes are not returned.
+
+- `{"status":"disabled","advisories":[]}` is the default. `unavailable` means no usable snapshot (including missing input or expired data).
+- `current` and `stale` include `source` (`file` or `signed`), `issuedAt`, `validUntil` and the unexpired `advisories` from the last accepted snapshot. `stale` means a refresh failed. An empty current set is a successful withdrawal. Clients must honor both `validUntil` and each `expiresAt`, even offline. Never treat `expectedAt` as an account refill.
+- `observations` is local only. Each row has `advisoryId`, `accountId`, `observedAt` (epoch milliseconds or `null`) and `status` (`early`, `possible_redemption`, `scheduled`, `unchanged`, or `unknown`). Missing rows are not evidence of a reset or of unchanged usage. Earlier servers omit `source` and `observations`.
 
 #### GET /api/banked-resets
 
@@ -672,6 +698,7 @@ Fleet summary of banked Codex resets. Requires the same authentication as the ot
 ```json
 {
   "totalAvailable": 5,
+  "hasKnownBalance": true,
   "soonestExpiresAt": 1795996800000,
   "appliesNow": [
     { "accountId": "uuid-here", "accountName": "codex-pro-1", "applicableCount": 2, "stale": false }
@@ -681,11 +708,71 @@ Fleet summary of banked Codex resets. Requires the same authentication as the ot
 }
 ```
 
-`totalAvailable` counts each ChatGPT account once, from its freshest observation, so two router accounts signed in to one ChatGPT account are not double counted. `soonestExpiresAt` is the earliest expiry across tracked accounts. `appliesNow` lists every account whose `applicableCount` is above zero; the dashboard does not show it. `anyStale` is true when any tracked account is stale, so the total may include old values. Neither route returns the ChatGPT account id or anything derived from it.
+`totalAvailable` counts each ChatGPT account once, from its freshest observation, so two router accounts signed in to one ChatGPT account are not double counted. `hasKnownBalance` is false when there is no valid count to sum, so a total of zero is not evidence that none are held. `soonestExpiresAt` is the earliest future expiry from those same observations. `appliesNow` lists every account whose `applicableCount` is above zero; the dashboard does not show it. `anyStale` is true when any tracked account is stale, so the total may include old values. Neither route returns the ChatGPT account id or anything derived from it.
+
+#### POST /api/accounts/:accountId/codex-auto-redeem
+
+Turn automatic use of banked resets on or off for a Codex subscription account. **A spent reset cannot be given back.** The default is off. Requires the same authentication as the other `/api` routes. Codex subscription accounts only: other providers and Codex accounts on a custom endpoint get `400`, unknown accounts `404`. The request must be sent as `Content-Type: application/json`; anything else gets `415`.
+
+**Request Body:**
+```json
+{ "enabled": 1 }
+```
+`enabled` must be `0` or `1`. Send `{"enabled": 1, "waitForRefill": 1}` to [wait for announced refills](reset-advisories.md#wait-before-automatic-use). Send `{"enabled": 1, "onDemand": 1}` to require an actual quota-blocked request. The two optional flags must be numeric `0` or `1`; at most one can be `1`, and only when enabled. Both absent or zero selects immediate use. Disabling clears the choice. Invalid choices return `400` without changing settings.
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "Automatic use of banked resets turned on for account 'name'",
+  "codexAutoRedeemEnabled": true,
+  "codexAutoRedeemWaitForRefill": false,
+  "codexAutoRedeemOnDemand": false
+}
+```
+
+`GET /api/accounts` returns `codexAutoRedeemEnabled`, `codexAutoRedeemWaitForRefill`, `codexAutoRedeemOnDemand` (booleans) and `bankedResets.lastAutomaticUse` (see [Banked resets](#banked-resets-codex)). During a wait, `bankedResets.automaticWaitUntil` is the last poll's deadline in epoch milliseconds. It is not a scheduled request. Check that the desired preference is present in the response before enabling. Older servers may ignore an unsupported field and enable immediate use instead.
+
+**When it uses a reset.** After each Codex usage poll (about every 90 seconds) the router checks the account. When the selected policy allows it and the weekly window (`seven_day`) reads 100% or more, it sends one redemption through the same path as [`redeem-reset`](#post-apiaccountsaccountidredeem-reset). A full 5-hour window alone never triggers it. Active purchased-credit drain bypasses waiting in the announcement policy. It does not establish unmet quota demand.
+
+**When it does not.** Nothing is sent when:
+
+- the weekly window resets on its own within one hour, or its reset time is unknown;
+- the account is paused, for any reason;
+- the account is not a Codex subscription account;
+- the counts are stale, or no banked reset is held. These are the same `counts_stale` and `none_held` checks as `redeem-reset`. Nothing is recorded; the router writes one debug log line;
+- a request a person opened is still open on the account;
+- another poll is already handling the same ChatGPT login.
+
+It also holds back under the per-login wait and the resend limit below.
+
+**One at a time per ChatGPT login.** Router accounts signed in to the same ChatGPT account share one guard. After any redemption on that login, manual or automatic, no automatic request opens until a usage poll fetched after that request shows the weekly window below 100%. OpenAI has kept reporting 100% for a while after a real reset, so a full reading alone is never taken as proof that the last reset failed. The full reading that triggers a request must itself have been fetched after the latest request on that login and after the room reading that released it, so a poll that went out before a reset the router sent and finished late cannot spend another one. The guard sees only redemptions made through the router: a reset used in the Codex CLI leaves no record, so a poll fetched before it can still read the window full afterwards. Only a reading of the same login counts as room: a room reading from a router account that has since signed in to another ChatGPT login does not release a request made on the old one. That account is then judged by its new login, and while its token names no login, every earlier request of its own holds it.
+
+**Resends.** An automatic request that has no answer yet (`pending`, `unknown` or `retryable`) is resent with the same request id on later full polls, 3 attempts in all, the first send included. A resend follows the same guard: the full poll must have been fetched after the request's last attempt, and after every other request on the login and the room reading that released it. After the third, the request stays open and automatic use on that account waits until a person resends it from the Use reset dialog (or sends `redeem-reset` with the open request id). A request a person opened is never touched by the switch.
+
+Only a full poll resends. If the next poll reads room, or the switch is off, an open automatic request waits unsent until the weekly window fills again or a person resends it. A poll that reads room is no proof the request was never applied, so the router does not resend it then. If OpenAI had in fact applied it, the later resend spends nothing (the request id is the same), and the switch then waits for room again, so that later full window gets no automatic reset. Resending an open request from Use reset settles it sooner. While an automatic request is unanswered, the dashboard keeps Use reset available on that account, even with no resets held or a stale count, and the dialog sends that same request again rather than a new one.
+
+Turning the switch off stops new automatic requests. It never undoes a request already sent.
+
+**Errors** carry `{ "error": "..." }`:
+
+| Status | Meaning |
+|---|---|
+| `400` | `enabled` is missing or not `0` or `1`, the body is not JSON, or the account is not a Codex subscription account |
+| `404` | Unknown account |
+| `415` | The body was not sent as `application/json` |
+
+**Example:**
+```bash
+curl -X POST http://localhost:8080/api/accounts/uuid-here/codex-auto-redeem \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: $API_KEY" \
+  -d '{"enabled": 1}'
+```
 
 #### POST /api/accounts/:accountId/redeem-reset
 
-Spend one banked reset on a Codex subscription account. **A spent reset cannot be given back.** The router never redeems on its own; only this request does, and the dashboard sends it only after the operator confirms. A paused account may redeem. Requires the same authentication as the other `/api` routes.
+Spend one banked reset on a Codex subscription account. **A spent reset cannot be given back.** The router redeems on its own only for an account whose [`codex-auto-redeem`](#post-apiaccountsaccountidcodex-auto-redeem) switch is on; otherwise only this request does, and the dashboard sends it only after the operator confirms. A paused account may redeem. Requires the same authentication as the other `/api` routes.
 
 The request must be sent as `Content-Type: application/json`; anything else gets `415`. A cross-site page can send that content type only after a CORS preflight, which this server never answers.
 
@@ -796,6 +883,29 @@ Publish or unpublish an account on the public subscription value feed (`GET /api
 Errors: `404` unknown account; `400` for malformed JSON or body, a non-boolean `enabled`, a `plan` that is neither a string nor `null`, an unknown plan key, a plan that belongs to another provider than the account's, a non-string or invalid `label`, a label containing the account name or ID, a missing label on publish, a duplicate label, or a 17th published account (limit 16). A refused request changes nothing, including when a concurrent writer takes the last slot or the same label between the check and the write: the database write itself enforces the cap and label uniqueness and the request fails with `400`. An unpublish takes effect on the next feed request in the process that handled the write, and within 5 seconds in any other process sharing the database (which the single-instance-per-database deployment model does not support anyway). The public `id` is generated server-side and is never returned by admin routes.
 
 `GET /api/accounts` returns `publicValueEnabled`, `publicValueLabel` and `publicValuePlan` (the stored plan key or `null`) for every account.
+
+#### POST /api/accounts/:accountId/renewal
+
+Set or clear the date an account's subscription renews, for display (for example, to cancel a subscription before it renews). Routing never reads it. Requires admin authentication like other account routes.
+
+**Request Body:**
+```json
+{ "date": "2026-08-18", "interval": "monthly" }
+```
+`date` is required: a real calendar date written `YYYY-MM-DD`, past or future, or `null` to clear the date and its interval. `interval` is optional, `monthly` or `yearly`; when absent the stored interval is kept, or `monthly` when none is stored. The date repeats every interval: the dashboard and `--list` show the next renewal on or after today, in the viewer's time zone, keeping the original day of the month where it exists (a renewal on the 31st falls on the last day of shorter months).
+
+**Response:**
+```json
+{ "success": true, "renewalDate": "2026-08-18", "renewalInterval": "monthly" }
+```
+
+Errors: `404` unknown account; `400` for malformed JSON or body, a missing `date`, a date that is not a real `YYYY-MM-DD` date (a bare day such as `"18"`, `2026-02-30`, or a timestamp), or an unknown `interval`. A refused request changes nothing.
+
+`GET /api/accounts` returns `renewalDate`, `renewalInterval` and `subscriptionActiveUntil` for every account. `subscriptionActiveUntil` is the paid-period end (Unix ms) that a Codex account's ChatGPT sign-in token reported. It is captured at sign-in and on each token refresh, but the claim is fixed when the account signs in, so once it passes the dashboard rolls it forward monthly and marks it as estimated. A hand-set `renewalDate` always takes precedence. Anthropic and other providers report no renewal date, so theirs is set by hand.
+
+#### Creating an account paused
+
+Every API-key account-create route (`POST /api/accounts/<provider>` for `zai`, `openai-compatible`, `vertex-ai`, `minimax`, `deepseek`, `nanogpt`, `anthropic-compatible`, `meta`, `ollama`, `ollama-cloud`, `bedrock`, `kilo`, `alibaba-coding-plan` and `openrouter`) accepts an optional boolean `paused`. With `"paused": true` the row is inserted already paused (`paused = 1`, `pause_reason = 'manual'`), so it takes no pool request before you resume it or mark its route profile exclusive. Omitted means unpaused. A value that is not a boolean (`"maybe"`) is rejected with 400; as elsewhere, the strings `"true"`, `"1"`, `"yes"`, `"false"`, `"0"` and `"no"` are read as booleans. The OAuth add flow (`POST /api/accounts`) does not take this field.
 
 #### POST /api/accounts/:accountId/pause
 
@@ -1698,6 +1808,90 @@ curl http://localhost:8080/api/logs/history
 
 ---
 
+### Alerts and Incidents
+
+#### GET /api/alerts
+
+List open incidents (active pages and advisories), resolved history, badge counts, per-rule effective tiers, and webhook delivery status.
+
+**Query Parameters:**
+- `limit` (optional): maximum resolved history rows to include (`1`–`500`, default `100`). All open incidents are always returned.
+
+**Response:**
+```json
+{
+  "incidents": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "fingerprint": "account.auth_required:00000000-0000-4000-8000-000000000001",
+      "ruleId": "account.auth_required",
+      "category": "account",
+      "tier": "page",
+      "severity": "warning",
+      "status": "open",
+      "title": "Account needs re-authentication",
+      "summary": "Account max-primary (anthropic) refresh failed; paused until re-authenticated.",
+      "blastRadius": "3 of 4 anthropic accounts still routable",
+      "action": { "label": "Re-authenticate in Accounts", "href": "/accounts" },
+      "accountId": "00000000-0000-4000-8000-000000000001",
+      "accountName": "max-primary",
+      "provider": "anthropic",
+      "model": null,
+      "evidence": {},
+      "occurrences": 1,
+      "flapCount": 0,
+      "firstSeenAt": 1734431445123,
+      "openedAt": 1734431445123,
+      "lastSeenAt": 1734431445123,
+      "resolvedAt": null,
+      "acknowledgedAt": null,
+      "snoozedUntil": null,
+      "notifiedAt": 1734431445456,
+      "resolvedNotifiedAt": null,
+      "discordMessageId": "1318500000000000000",
+      "deliveryError": null
+    }
+  ],
+  "counts": { "attention": 1, "active": 1, "advisories": 0, "resolved": 0 },
+  "rules": [],
+  "webhook": { "configured": true, "kind": "discord", "lastError": null }
+}
+```
+
+#### GET /api/alerts/config
+
+Read current alert configuration (`webhookUrl`, sparse `ruleOverrides`, `dailySpendUsd`, `tokensPerHour`, `requestTokens`, and read-only `memberNotices.state`).
+
+#### POST /api/alerts
+
+Update alert configuration. Accepts any subset of `{ webhookUrl, ruleOverrides, dailySpendUsd, tokensPerHour, requestTokens }`. Rejects invalid URLs, unknown rule IDs or tiers, and negative thresholds with `400`.
+
+#### POST /api/alerts/test
+
+Send a synthetic test notification to the configured webhook URL and return `{ ok, kind, status?, error? }` without opening a database incident.
+
+#### POST /api/alerts/acknowledge-all
+
+Acknowledge every currently open `page` incident. Returns `{ ok: true, acknowledged }`.
+
+#### POST /api/alerts/:id/acknowledge
+
+Acknowledge one open incident (also accepted on `POST /api/alerts/:id`). Returns `404` if the incident does not exist or is already resolved.
+
+#### POST /api/alerts/:id/snooze
+
+Snooze or unsnooze one open incident. Body accepts `{ durationMinutes: number }` (`> 0` to snooze up to 30 days, `0` to clear) or `{ until: number | null }`. Returns `{ ok: true, snoozedUntil }`.
+
+#### POST /api/alerts/:id/resolve
+
+Manually resolve/dismiss an open incident (and edit its Discord message to resolved if one was posted). Returns `404` if not found or already resolved.
+
+#### GET /api/alerts/stream
+
+Server-Sent Events (SSE) stream emitting incident lifecycle events (`incident_opened`, `incident_updated`, `incident_resolved`, `incidents_changed`). Mint a short-lived token with `POST /api/alerts/stream/token` when API-key authentication is enabled.
+
+---
+
 ## Error Handling
 
 All API errors follow a consistent format:
@@ -1795,7 +1989,7 @@ HoV Router can be configured using the following environment variables:
 - `RETRY_BACKOFF` - Exponential backoff multiplier for retries (default: 2)
 - `HOV_ROUTER_MODELS_REFRESH_HOURS` - Hours between scheduled model catalog refreshes, 0 disables scheduled refresh (default: 168 / 7 days). See [Model Catalog](configuration.md#model-catalog).
 - `HOV_ROUTER_MODELS_OFFLINE` - Disable scheduled/manual model catalog refresh and passive `/v1/models` capture (default: unset)
-- `HOV_ROUTER_MODELS_CACHE_DIR` - Directory for the persisted model catalog cache file (default: platform config dir)
+- `HOV_ROUTER_MODELS_CACHE_DIR` - Directory for the persisted model catalog cache (`anthropic-models.json`) and the models.dev pricing cache (`models.dev.json`) (default: the router config directory)
 - `HOV_ROUTER_MODELS_OAUTH_REFRESH` - Allow OAuth accounts as a fallback source for scheduled model catalog refreshes (default: unset / console-only). Manual refreshes allow the fallback regardless of this setting.
 
 ### Configuration File

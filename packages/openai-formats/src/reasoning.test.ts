@@ -87,8 +87,45 @@ describe("reasoning effort support", () => {
 			supportedTargetEfforts: ["low", "medium", "high"] as const,
 		};
 		expect(resolveReasoningEffort("xhigh", models).effort).toBe("high");
-		expect(() => resolveReasoningEffort("ultra", models)).toThrow();
+		expect(resolveReasoningEffort("ultra", models)).toEqual({
+			effort: "high",
+			downgrades: [{ model: "gpt-6-codex", from: "ultra", to: "high" }],
+		});
 		expect(resolveReasoningEffort("medium", models).effort).toBe("medium");
+	});
+
+	it("sends ultra to a model whose catalog advertises it, even one no static table names", () => {
+		for (const targetModel of ["gpt-6-astra", "gpt-7-nova"]) {
+			expect(
+				resolveReasoningEffort("ultra", {
+					targetModel,
+					supportedTargetEfforts: ["low", "medium", "high", "xhigh", "ultra"],
+				}),
+			).toEqual({ effort: "ultra", downgrades: [] });
+		}
+	});
+
+	it("ranks ultra above max, so a model without ultra gets its top level", () => {
+		expect(
+			resolveReasoningEffort("ultra", { targetModel: "claude-opus-4-6" }),
+		).toEqual({
+			effort: "max",
+			downgrades: [{ model: "claude-opus-4-6", from: "ultra", to: "max" }],
+		});
+		expect(
+			resolveReasoningEffort("max", {
+				targetModel: "gpt-6-astra",
+				supportedTargetEfforts: ["low", "high", "ultra"],
+			}).effort,
+		).toBe("high");
+	});
+
+	it("still rejects an effort outside the vocabulary, naming every accepted value", () => {
+		expect(() =>
+			resolveReasoningEffort("hyper", { targetModel: "gpt-6-astra" }),
+		).toThrow(
+			"reasoning.effort must be one of: minimal, low, medium, high, xhigh, max, ultra",
+		);
 	});
 
 	it("passes through effort unchanged when target model is unknown", () => {

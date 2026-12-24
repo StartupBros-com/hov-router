@@ -101,6 +101,56 @@ describe("computePoolStatus — usage_exhausted counter", () => {
 		expect(status.usage_exhausted).toBe(0);
 		expect(status.usage_exhausted).toBeLessThanOrEqual(status.routable);
 	});
+
+	it("sets next_available_at to the earliest future usage reset across active exhausted accounts (#1208)", () => {
+		const earlierReset = now + 2 * 3_600_000;
+		const laterReset = now + 12 * 3_600_000;
+		const pausedEarlierReset = now + 30 * 60_000;
+		const accounts = [
+			makeAccount({ id: "paused", paused: true }),
+			makeAccount({ id: "later" }),
+			makeAccount({ id: "earlier" }),
+			makeAccount({ id: "unknown" }),
+		];
+		const usageById: Record<
+			string,
+			{ utilization: number; resetMs: number | null }
+		> = {
+			paused: { utilization: 100, resetMs: pausedEarlierReset },
+			later: { utilization: 100, resetMs: laterReset },
+			earlier: { utilization: 100, resetMs: earlierReset },
+			unknown: { utilization: 100, resetMs: null },
+		};
+		const status = computePoolStatus(
+			accounts,
+			now,
+			(account) => usageById[account.id] ?? null,
+		);
+		expect(status.routable).toBe(0);
+		expect(status.usage_exhausted).toBe(3);
+		expect(status.next_available_at).toBe(new Date(earlierReset).toISOString());
+	});
+
+	it("takes the later of cooldown and usage reset for an account blocked by both, and returns null when reset is unknown (#1208)", () => {
+		const cooldownEnd = now + 5 * 60_000;
+		const usageReset = now + 6 * 3_600_000;
+		const bothBlocked = makeAccount({
+			id: "both",
+			rate_limited_until: cooldownEnd,
+		});
+		const combined = computePoolStatus([bothBlocked], now, () => ({
+			utilization: 100,
+			resetMs: usageReset,
+		}));
+		expect(combined.next_available_at).toBe(new Date(usageReset).toISOString());
+
+		const unknownUsage = computePoolStatus(
+			[makeAccount({ id: "unknown" })],
+			now,
+			() => ({ utilization: 100, resetMs: null }),
+		);
+		expect(unknownUsage.next_available_at).toBeNull();
+	});
 });
 
 describe("createHealthHandler — pool.usage_exhausted in the response", () => {

@@ -5,15 +5,22 @@ import { join } from "node:path";
 import type { Config } from "@hov-router/config";
 import type { ModelMapping } from "@hov-router/core";
 import {
+	formatCalendarDate,
 	PAUSE_REASON_NEEDS_REAUTH,
+	parseCalendarDate,
+	parseRenewalInterval,
 	REAUTHENTICATION_REQUIRED_CODE,
+	RENEWAL_INTERVALS,
 	reauthInstruction,
 	rejectRetiredModelMappingInput,
+	resolveAccountRenewal,
 	supportsCliReauthentication,
 	validateAndSanitizeModelMappings,
 	validateApiKey,
 	validateEndpointUrl,
 	validatePriority,
+	validateVertexProjectId,
+	validateVertexRegion,
 } from "@hov-router/core";
 import type { DatabaseOperations } from "@hov-router/database";
 import { createOAuthFlow } from "@hov-router/oauth-flow";
@@ -94,7 +101,6 @@ async function createConsoleAccountWithApiKey(
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 
-	// Validate inputs
 	const validatedApiKey = validateApiKey(apiKey, "Claude API key");
 	const validatedPriority = validatePriority(priority, "priority");
 
@@ -135,7 +141,6 @@ async function createMinimaxAccount(
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 
-	// Validate inputs
 	const validatedApiKey = validateApiKey(apiKey, "Minimax API key");
 	const validatedPriority = validatePriority(priority, "priority");
 
@@ -214,15 +219,12 @@ export async function createNanoGPTAccount(
 ): Promise<CreatedAccountIdentity> {
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
-	// Validate inputs
 	const validatedApiKey = validateApiKey(apiKey, "NanoGPT API key");
 	const validatedPriority = validatePriority(priority, "priority");
-	// Validate and sanitize custom endpoint if provided
 	let validatedEndpoint = null;
 	if (customEndpoint) {
 		validatedEndpoint = validateEndpointUrl(customEndpoint, "custom endpoint");
 	}
-	// Validate and sanitize model mappings if provided
 	let validatedModelMappings = null;
 	if (modelMappings && Object.keys(modelMappings).length > 0) {
 		const validatedMappings = validateAndSanitizeModelMappings(modelMappings);
@@ -404,20 +406,17 @@ async function createAnthropicCompatibleAccount(
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 
-	// Validate inputs
 	const validatedApiKey = validateApiKey(
 		apiKey,
 		"Anthropic-compatible API key",
 	);
 	const validatedPriority = validatePriority(priority, "priority");
 
-	// Validate and sanitize custom endpoint if provided
 	let validatedEndpoint = null;
 	if (customEndpoint) {
 		validatedEndpoint = validateEndpointUrl(customEndpoint, "custom endpoint");
 	}
 
-	// Validate and sanitize model mappings if provided
 	let validatedModelMappings = null;
 	if (modelMappings && Object.keys(modelMappings).length > 0) {
 		const validatedMappings = validateAndSanitizeModelMappings(modelMappings);
@@ -456,7 +455,6 @@ async function createZaiAccount(
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 
-	// Validate inputs
 	const validatedApiKey = validateApiKey(apiKey, "z.ai API key");
 	const validatedPriority = validatePriority(priority, "priority");
 	let validatedModelMappings = null;
@@ -571,19 +569,14 @@ async function createVertexAIAccount(
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 
-	// Validate inputs
-	if (!projectId || projectId.trim().length === 0) {
-		throw new Error("Project ID is required for Vertex AI account");
-	}
-	if (!region || region.trim().length === 0) {
-		throw new Error("Region is required for Vertex AI account");
-	}
+	const validatedProjectId = validateVertexProjectId(projectId, "projectId");
+	const validatedRegion = validateVertexRegion(region, "region");
 	const validatedPriority = validatePriority(priority, "priority");
 
 	// Store project ID and region in custom_endpoint as JSON
 	const vertexConfig = JSON.stringify({
-		projectId: projectId.trim(),
-		region: region.trim(),
+		projectId: validatedProjectId,
+		region: validatedRegion,
 	});
 
 	await dbOps.getAdapter().run(
@@ -679,28 +672,24 @@ async function promptModelMappings(
 	);
 	const mappings: ModelMapping = {};
 
-	// Get fable mapping
 	const fableModel = await adapter.input(
 		`Fable model (default: ${defaults.fable ?? defaults.opus}): `,
 	);
 	const fable = parseModelInput(fableModel);
 	if (fable) mappings.fable = fable;
 
-	// Get opus mapping
 	const opusModel = await adapter.input(
 		`Opus model (default: ${defaults.opus}): `,
 	);
 	const opus = parseModelInput(opusModel);
 	if (opus) mappings.opus = opus;
 
-	// Get sonnet mapping
 	const sonnetModel = await adapter.input(
 		`Sonnet model (default: ${defaults.sonnet}): `,
 	);
 	const sonnet = parseModelInput(sonnetModel);
 	if (sonnet) mappings.sonnet = sonnet;
 
-	// Get haiku mapping
 	const haikuModel = await adapter.input(
 		`Haiku model (default: ${defaults.haiku}): `,
 	);
@@ -837,16 +826,13 @@ async function createOpenAIAccount(
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 
-	// Validate inputs
 	const validatedApiKey = validateApiKey(apiKey, "API key");
 	const validatedEndpoint = validateEndpointUrl(endpoint, "endpoint");
 	const validatedPriority = validatePriority(priority, "priority");
 
-	// Validate and sanitize model mappings
 	const validatedModelMappings =
 		validateAndSanitizeModelMappings(modelMappings);
 
-	// Store model mappings in dedicated field if provided
 	const modelMappingsJson = validatedModelMappings
 		? JSON.stringify(validatedModelMappings)
 		: null;
@@ -901,7 +887,6 @@ async function createCodexOAuthAccount(
 	customEndpoint?: string,
 	modelMappings?: { [key: string]: string | string[] } | null,
 ): Promise<CreatedAccountIdentity> {
-	// Get the CodexOAuthProvider
 	const oauthProvider = getOAuthProvider("codex");
 	if (!oauthProvider) {
 		throw new Error(
@@ -983,6 +968,34 @@ async function createCodexOAuthAccount(
 	console.log("\nExchanging code for tokens...");
 	const tokens = await oauthProvider.exchangeCode(code, pkce.verifier, config);
 
+	const accountId = await insertCodexOAuthAccount(dbOps, {
+		name,
+		priority,
+		customEndpoint,
+		modelMappings,
+		tokens,
+	});
+
+	console.log(`\nAccount '${name}' added successfully!`);
+	console.log("Type: Codex (OpenAI OAuth)");
+	return toCreatedAccountIdentity({ id: accountId, name, provider: "codex" });
+}
+
+/**
+ * Store a Codex account signed in through the CLI's browser flow, with the
+ * paid-period end its sign-in token reported (#1274). Returns the new id.
+ */
+export async function insertCodexOAuthAccount(
+	dbOps: DatabaseOperations,
+	input: {
+		name: string;
+		priority: number;
+		customEndpoint?: string;
+		modelMappings?: { [key: string]: string | string[] } | null;
+		tokens: TokenResult;
+	},
+): Promise<string> {
+	const { name, priority, customEndpoint, modelMappings, tokens } = input;
 	const accountId = crypto.randomUUID();
 	const now = Date.now();
 	const validatedPriority = validatePriority(priority, "priority");
@@ -1002,8 +1015,8 @@ async function createCodexOAuthAccount(
 		`INSERT INTO accounts (
 			id, name, provider, api_key, refresh_token, access_token,
 			expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings,
-			refresh_token_issued_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+			refresh_token_issued_at, subscription_active_until
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
 		[
 			accountId,
 			name,
@@ -1017,12 +1030,10 @@ async function createCodexOAuthAccount(
 			validatedEndpoint,
 			validatedModelMappings,
 			now,
+			tokens.subscriptionActiveUntil ?? null,
 		],
 	);
-
-	console.log(`\nAccount '${name}' added successfully!`);
-	console.log("Type: Codex (OpenAI OAuth)");
-	return toCreatedAccountIdentity({ id: accountId, name, provider: "codex" });
+	return accountId;
 }
 
 async function createQwenOAuthAccount(
@@ -1208,10 +1219,8 @@ export async function addAccount(
 
 	rejectRetiredModelMappingInput(options as unknown as Record<string, unknown>);
 
-	// Create OAuth flow instance
 	const oauthFlow = await createOAuthFlow(dbOps, config);
 
-	// Prompt for mode if not provided
 	const mode =
 		providedMode ||
 		(await adapter.select("What type of account would you like to add?", [
@@ -1260,14 +1269,12 @@ export async function addAccount(
 			throw new Error("--profile flag is required for bedrock mode");
 		}
 
-		// Validate profile exists
 		if (!checkAwsProfileExists(profile)) {
 			throw new Error(
 				`Profile "${profile}" not found. Check ~/.aws/credentials or run: aws configure --profile ${profile}`,
 			);
 		}
 
-		// Read region from ~/.aws/config
 		const region = readAwsRegion(profile);
 		if (!region) {
 			throw new Error(
@@ -1275,10 +1282,8 @@ export async function addAccount(
 			);
 		}
 
-		// Get priority
 		const priority = providedPriority || 0;
 
-		// Create account
 		return createBedrockAccount(
 			dbOps,
 			name,
@@ -1295,7 +1300,6 @@ export async function addAccount(
 		console.log("  • gcloud auth application-default login");
 		console.log("  OR set GOOGLE_APPLICATION_CREDENTIALS env var\n");
 
-		// Get project ID from environment or prompt
 		const envProjectId =
 			process.env.ANTHROPIC_VERTEX_PROJECT_ID ||
 			process.env.GCLOUD_PROJECT ||
@@ -1309,7 +1313,6 @@ export async function addAccount(
 			throw new Error("Project ID is required for Vertex AI account");
 		}
 
-		// Get region from environment or prompt
 		const envRegion = process.env.CLOUD_ML_REGION;
 		const region =
 			envRegion ||
@@ -1320,7 +1323,6 @@ export async function addAccount(
 			).trim() ||
 			"global";
 
-		// Get priority
 		const priority =
 			providedPriority ??
 			(await adapter.input(
@@ -1340,7 +1342,6 @@ export async function addAccount(
 		// Handle z.ai accounts with API keys
 		const apiKey = await adapter.input("\nEnter your z.ai API key: ");
 
-		// Get model mappings
 		const finalModelMappings = await promptModelMappings(
 			adapter,
 			modelMappings,
@@ -1370,12 +1371,10 @@ export async function addAccount(
 		);
 
 		if (consoleMethod === "apikey") {
-			// Direct API key approach
 			const apiKey = await adapter.input(
 				"\nEnter your Claude API key (x-api-key): ",
 			);
 
-			// Get custom endpoint
 			let endpointForConsole = customEndpoint;
 			if (!customEndpoint) {
 				const wantsCustomEndpoint = await adapter.select(
@@ -1393,7 +1392,6 @@ export async function addAccount(
 				}
 			}
 
-			// Create console account with direct API key
 			const createdAccount = await createConsoleAccountWithApiKey(
 				dbOps,
 				name,
@@ -1407,7 +1405,7 @@ export async function addAccount(
 			if (endpointForConsole) {
 				console.log(`Endpoint: ${endpointForConsole}`);
 			}
-			return createdAccount; // Exit early for direct API key approach
+			return createdAccount;
 		}
 		return completeAnthropicOAuthAccount(
 			oauthFlow,
@@ -1421,21 +1419,18 @@ export async function addAccount(
 		// Handle OpenAI-compatible accounts with API keys
 		const apiKey = await adapter.input("\nEnter your API key: ");
 
-		// Get custom endpoint
 		const endpoint =
 			customEndpoint ||
 			(await adapter.input(
 				"\nEnter API endpoint URL (e.g., https://api.openrouter.ai/api/v1): ",
 			));
 
-		// Get priority
 		const priority =
 			providedPriority ??
 			(await adapter.input(
 				"\nEnter priority (0 = highest, lower number = higher priority, default 0): ",
 			));
 
-		// Get model mappings
 		const finalModelMappings = await promptModelMappings(
 			adapter,
 			modelMappings,
@@ -1484,20 +1479,17 @@ export async function addAccount(
 	} else if (mode === "nanogpt") {
 		// Handle NanoGPT accounts with API keys
 		const apiKey = await adapter.input("\nEnter your NanoGPT API key: ");
-		// Get custom endpoint
 		const endpoint =
 			customEndpoint ||
 			(await adapter.input(
 				"\nEnter API endpoint URL (press Enter for default https://nano-gpt.com/api): ",
 			)) ||
 			undefined;
-		// Get priority
 		const priority =
 			providedPriority ??
 			(await adapter.input(
 				"\nEnter priority (0 = highest, lower number = higher priority, default 0): ",
 			));
-		// Get model mappings
 		const finalModelMappings = await promptModelMappings(
 			adapter,
 			modelMappings,
@@ -1519,13 +1511,11 @@ export async function addAccount(
 	} else if (mode === "kilo") {
 		// Handle Kilo Gateway accounts with API keys
 		const apiKey = await adapter.input("\nEnter your Kilo API key: ");
-		// Get priority
 		const priority =
 			providedPriority ??
 			(await adapter.input(
 				"\nEnter priority (0 = highest, lower number = higher priority, default 0): ",
 			));
-		// Get model mappings
 		const finalModelMappings = await promptModelMappings(
 			adapter,
 			modelMappings,
@@ -1547,13 +1537,11 @@ export async function addAccount(
 	} else if (mode === "openrouter") {
 		// Handle OpenRouter accounts with API keys
 		const apiKey = await adapter.input("\nEnter your OpenRouter API key: ");
-		// Get priority
 		const priority =
 			providedPriority ??
 			(await adapter.input(
 				"\nEnter priority (0 = highest, lower number = higher priority, default 0): ",
 			));
-		// Get model mappings
 		const finalModelMappings = await promptModelMappings(
 			adapter,
 			modelMappings,
@@ -1577,13 +1565,11 @@ export async function addAccount(
 		const apiKey = await adapter.input(
 			"\nEnter your Alibaba Coding Plan API key: ",
 		);
-		// Get priority
 		const priority =
 			providedPriority ??
 			(await adapter.input(
 				"\nEnter priority (0 = highest, lower number = higher priority, default 0): ",
 			));
-		// Get model mappings
 		const finalModelMappings = await promptModelMappings(
 			adapter,
 			modelMappings,
@@ -1690,21 +1676,18 @@ export async function addAccount(
 			"\nEnter your Anthropic-compatible API key: ",
 		);
 
-		// Get custom endpoint
 		const endpoint =
 			customEndpoint ||
 			(await adapter.input(
 				"\nEnter API endpoint URL (e.g., https://api.anthropic-compatible.com): ",
 			));
 
-		// Get priority
 		const priority =
 			providedPriority ??
 			(await adapter.input(
 				"\nEnter priority (0 = highest, lower number = higher priority, default 0): ",
 			));
 
-		// Get model mappings
 		const finalModelMappings = await promptModelMappings(
 			adapter,
 			modelMappings,
@@ -1891,7 +1874,6 @@ export async function getAccountsList(
 			rateLimitStatus,
 			sessionInfo,
 			mode: (() => {
-				// Direct mapping: if provider matches specific account types, use same mode name
 				if (
 					account.provider === "zai" ||
 					account.provider === "minimax" ||
@@ -1912,8 +1894,50 @@ export async function getAccountsList(
 			autoFallbackEnabled: account.auto_fallback_enabled,
 			customEndpoint: account.custom_endpoint || null,
 			crossRegionMode: account.cross_region_mode || null,
+			renewalDate: account.renewal_date ?? null,
+			renewalInterval: account.renewal_interval ?? null,
+			subscriptionActiveUntil: account.subscription_active_until ?? null,
 		};
 	});
+}
+
+/**
+ * One line on when an account next renews, for `--list` (#1274), or null when
+ * no renewal is known. Dates are read in the local time zone.
+ */
+export function describeAccountRenewal(
+	account: Pick<
+		AccountListItem,
+		"renewalDate" | "renewalInterval" | "subscriptionActiveUntil"
+	>,
+	nowMs: number,
+	timeZone?: string,
+): string | null {
+	const renewal = resolveAccountRenewal(
+		{
+			renewal_date: account.renewalDate,
+			renewal_interval: account.renewalInterval,
+			subscription_active_until: account.subscriptionActiveUntil,
+		},
+		nowMs,
+		timeZone,
+	);
+	if (!renewal) return null;
+	const when =
+		renewal.daysUntil === 0
+			? "today"
+			: renewal.daysUntil === 1
+				? "tomorrow"
+				: `in ${renewal.daysUntil} days`;
+	const notes = [when];
+	if (renewal.interval === "yearly") notes.push("yearly");
+	if (renewal.source === "synced")
+		notes.push(
+			renewal.estimated
+				? "estimated from ChatGPT sign-in"
+				: "from ChatGPT sign-in",
+		);
+	return `renews ${renewal.date} (${notes.join(", ")})`;
 }
 
 /**
@@ -2012,7 +2036,6 @@ async function toggleAccountPause(
 ): Promise<{ success: boolean; message: string; code?: string }> {
 	const adapter = dbOps.getAdapter();
 
-	// Get account ID by name
 	const account = await adapter.getMain<{ id: string; paused: number }>(
 		"SELECT id, COALESCE(paused, 0) as paused FROM accounts WHERE name = ?",
 		[name],
@@ -2092,7 +2115,6 @@ export async function setAccountPriority(
 ): Promise<{ success: boolean; message: string }> {
 	const adapter = dbOps.getAdapter();
 
-	// Get account ID by name
 	const account = await adapter.getMain<{ id: string }>(
 		"SELECT id FROM accounts WHERE name = ?",
 		[name],
@@ -2105,10 +2127,8 @@ export async function setAccountPriority(
 		};
 	}
 
-	// Validate the priority before updating
 	const validatedPriority = validatePriority(priority, "priority");
 
-	// Update the account priority
 	await adapter.run("UPDATE accounts SET priority = ? WHERE id = ?", [
 		validatedPriority,
 		account.id,
@@ -2117,6 +2137,63 @@ export async function setAccountPriority(
 	return {
 		success: true,
 		message: `Account '${name}' priority set to ${validatedPriority}`,
+	};
+}
+
+/**
+ * Set or clear an account's renewal date by name (#1274). `date` is
+ * `YYYY-MM-DD` or `none`; an omitted interval keeps the stored one (monthly
+ * when none is stored). Display-only: routing never reads it.
+ */
+export async function setAccountRenewal(
+	dbOps: DatabaseOperations,
+	name: string,
+	date: string,
+	interval?: string | null,
+): Promise<{ success: boolean; message: string }> {
+	const clearing = date.toLowerCase() === "none";
+	const parsedDate = clearing ? null : parseCalendarDate(date);
+	if (!clearing && parsedDate === null) {
+		return {
+			success: false,
+			message: `Invalid renewal date '${date}': use a real date written YYYY-MM-DD, or none to clear it`,
+		};
+	}
+	const parsedInterval =
+		interval == null ? undefined : parseRenewalInterval(interval);
+	if (parsedInterval === null) {
+		return {
+			success: false,
+			message: `Invalid renewal interval '${interval}': use ${RENEWAL_INTERVALS.join(" or ")}`,
+		};
+	}
+
+	const account = await dbOps
+		.getAdapter()
+		.getMain<{ id: string; renewal_interval: string | null }>(
+			"SELECT id, renewal_interval FROM accounts WHERE name = ?",
+			[name],
+		);
+	if (!account) {
+		return { success: false, message: `Account '${name}' not found` };
+	}
+
+	if (parsedDate === null) {
+		await dbOps.setAccountRenewal(account.id, null, null);
+		return {
+			success: true,
+			message: `Account '${name}' renewal date cleared`,
+		};
+	}
+	const renewalDate = formatCalendarDate(parsedDate);
+	const renewalInterval =
+		parsedInterval ??
+		parseRenewalInterval(account.renewal_interval) ??
+		"monthly";
+	await dbOps.setAccountRenewal(account.id, renewalDate, renewalInterval);
+	return {
+		success: true,
+		message: `Account '${name}' renews ${renewalInterval} from ${renewalDate}`,
 	};
 }
 
@@ -2433,7 +2510,6 @@ export async function reauthenticateAccount(
 ): Promise<{ success: boolean; message: string }> {
 	const db = dbOps.getAdapter();
 
-	// Get account by name
 	const account = await db.getMain<{
 		id: string;
 		provider: string;
@@ -2470,7 +2546,6 @@ export async function reauthenticateAccount(
 		return reauthenticateXaiAccount(dbOps, account, name);
 	}
 
-	// Create OAuth flow instance
 	const oauthFlow = await createOAuthFlow(dbOps, config);
 
 	console.log(`\nRe-authenticating account '${name}'...`);
@@ -2491,7 +2566,6 @@ export async function reauthenticateAccount(
 	});
 	const { authUrl } = flowResult;
 
-	// Open browser and prompt for code
 	console.log(`\nOpening browser to re-authenticate...`);
 	console.log(`URL: ${authUrl}`);
 	const browserOpened = await openBrowser(authUrl);
@@ -2501,10 +2575,8 @@ export async function reauthenticateAccount(
 		);
 	}
 
-	// Import prompt adapter for code input
 	const { stdPromptAdapter } = await import("../prompts/index");
 
-	// Get authorization code
 	const code = await stdPromptAdapter.input("\nEnter the authorization code: ");
 
 	// Get OAuth provider and exchange code for tokens manually
@@ -2517,7 +2589,6 @@ export async function reauthenticateAccount(
 		};
 	}
 
-	// Validate authorization code format
 	if (!code || code.trim().length === 0) {
 		return {
 			success: false,

@@ -107,8 +107,7 @@ The OpenAI JSON drain test counted `getReader()` on that instance and read 0.
 ## Guidance
 
 **1. Await propagation; never assume ordering across a pipe.** Resolve a promise from the
-source's `cancel` hook and await it with a bounded deadline (see `settledWithin` in
-`packages/proxy/src/__tests__/claude-code-ping-compat.test.ts`). Mutation-check the test:
+source's `cancel` hook and await it with a bounded deadline. Mutation-check the test:
 passing `{ preventCancel: true }` to the pipe must make it fail with the deadline error.
 
 **2. `node:net` fixtures hang up explicitly.** `socket.end(raw, () => socket.destroy())`.
@@ -142,7 +141,6 @@ on a loaded WSL2 box against a 15s timeout on either version).
 
 ```bash
 for v in 1.3.14 1.4.0; do B=~/.local/share/mise/installs/bun/$v/bin/bun
-  $B test packages/proxy/src/__tests__/claude-code-ping-compat.test.ts
   $B test scripts/__tests__/deploy-hov-router.test.ts
   $B test packages/providers/src/providers/openai/__tests__/process-response.test.ts
   $B test packages/providers/src/server-tool-capabilities.test.ts
@@ -150,7 +148,8 @@ for v in 1.3.14 1.4.0; do B=~/.local/share/mise/installs/bun/$v/bin/bun
 done
 ```
 
-All five suites pass on both versions after PR #319. `proxy-operations-failover` had already
+All five suites (these four and the ping-rewrite test, since deleted) pass on both versions
+after PR #319. `proxy-operations-failover` had already
 been fixed for 1.4.0 by `7bcf6329` ("rebuild Codex retries from replay bytes", 2026-08-26):
 bisected with `git archive` snapshots built and run under Bun 1.4.0, the issue's last green
 main `b89c2848` fails the two 529 in-place retry cases exactly as reported and `7bcf6329`

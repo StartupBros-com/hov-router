@@ -61,20 +61,22 @@ describe("restoreModelRouteBindings", () => {
 		const outcome = await restoreModelRouteBindings({
 			registry,
 			reader: {
-				listRouteBindingSessionsSince: async (sinceMs, limit) => {
-					reads.push([sinceMs, limit]);
-					return { sessions: [bound()], capReached: false };
+				listRouteBindingSessions: async (fromMs, untilMs) => {
+					reads.push([fromMs, untilMs]);
+					// A session is read again in every slice it was active in.
+					return reads.length <= 2 ? [bound()] : [];
 				},
 			},
 			now: () => NOW,
 		});
 
-		expect(reads).toEqual([[NOW - 5 * 60 * 60 * 1000, 10_000]]);
+		expect(reads).toHaveLength(60);
+		expect(reads[0]).toEqual([NOW - 5 * 60 * 1000, Number.MAX_SAFE_INTEGER]);
+		expect(reads.at(-1)?.[0]).toBe(NOW - 5 * 60 * 60 * 1000);
 		expect(outcome).toMatchObject({
 			state: "restored",
 			sessionsRead: 1,
 			bindingsRestored: 1,
-			capReached: false,
 			abandonReason: null,
 		});
 		expect(registry.bindingRestoreGate()).toBeNull();
@@ -85,25 +87,33 @@ describe("restoreModelRouteBindings", () => {
 		});
 	});
 
-	it("installs the newest sessions it read when the cap is reached", async () => {
+	it("lets the request that started last decide, across slices and native switches", async () => {
 		const configured = profile();
 		const registry = new ModelRouteSessionRegistry([configured], {
 			now: () => NOW,
 		});
+		const minute = 60_000;
+		const slices = [
+			[
+				// Saved last, but it started before the session's native switch.
+				bound("went-native", NOW - 20 * minute),
+				{ ...bound("left-profile", NOW - minute), routeProfileId: null },
+			],
+			[
+				{ ...bound("went-native", NOW - 7 * minute), routeProfileId: null },
+				bound("left-profile", NOW - 8 * minute),
+				bound("session", NOW - 8 * minute),
+			],
+		];
 		const outcome = await restoreModelRouteBindings({
 			registry,
-			reader: {
-				listRouteBindingSessionsSince: async () => ({
-					sessions: [bound()],
-					capReached: true,
-				}),
-			},
+			reader: { listRouteBindingSessions: async () => slices.shift() ?? [] },
 			now: () => NOW,
 		});
-		expect(outcome).toMatchObject({
-			state: "restored",
-			bindingsRestored: 1,
-			capReached: true,
+		expect(outcome).toMatchObject({ sessionsRead: 3, bindingsRestored: 1 });
+		expect(childResolution(registry, configured.publicModelId)).toMatchObject({
+			kind: "route",
+			profile: configured,
 		});
 	});
 
@@ -115,7 +125,7 @@ describe("restoreModelRouteBindings", () => {
 		const outcome = await restoreModelRouteBindings({
 			registry,
 			reader: {
-				listRouteBindingSessionsSince: async () => {
+				listRouteBindingSessions: async () => {
 					throw new Error("reader unavailable");
 				},
 			},
@@ -133,36 +143,39 @@ describe("restoreModelRouteBindings", () => {
 		});
 	});
 
-	it("opens the gate at the budget and ignores a read that lands later", async () => {
+	it("opens the gate at the budget and still installs a read that lands later", async () => {
 		const configured = profile();
 		const registry = new ModelRouteSessionRegistry([configured], {
 			now: () => NOW,
 		});
-		let deliver: (value: {
-			sessions: ReturnType<typeof bound>[];
-			capReached: boolean;
-		}) => void = () => {};
-		const outcome = await restoreModelRouteBindings({
+		let deliver: (rows: ReturnType<typeof bound>[]) => void = () => {};
+		const reads = [
+			new Promise<ReturnType<typeof bound>[]>((resolve) => {
+				deliver = resolve;
+			}),
+		];
+		const restoring = restoreModelRouteBindings({
 			registry,
 			reader: {
-				listRouteBindingSessionsSince: () =>
-					new Promise((resolve) => {
-						deliver = resolve;
-					}),
+				listRouteBindingSessions: async () => (await reads.shift()) ?? [],
 			},
 			now: () => NOW,
 			budgetMs: 5,
 		});
-		expect(outcome).toMatchObject({
-			state: "abandoned",
-			abandonReason: "budget",
-			bindingsRestored: 0,
-		});
+		await registry.bindingRestoreGate();
 		expect(registry.bindingRestoreGate()).toBeNull();
-
-		deliver({ sessions: [bound()], capReached: false });
-		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(registry.beginBindingRestore()).toBeNull();
 		expect(registry.size).toBe(0);
+
+		deliver([bound()]);
+		expect(await restoring).toMatchObject({
+			state: "restored",
+			bindingsRestored: 1,
+		});
+		expect(childResolution(registry, configured.publicModelId)).toMatchObject({
+			kind: "route",
+			profile: configured,
+		});
 	});
 
 	it("does not read history when no route profiles are configured", async () => {
@@ -170,9 +183,9 @@ describe("restoreModelRouteBindings", () => {
 		const outcome = await restoreModelRouteBindings({
 			registry: new ModelRouteSessionRegistry([]),
 			reader: {
-				listRouteBindingSessionsSince: async () => {
+				listRouteBindingSessions: async () => {
 					read = true;
-					return { sessions: [], capReached: false };
+					return [];
 				},
 			},
 		});

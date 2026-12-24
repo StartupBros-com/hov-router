@@ -1,4 +1,5 @@
 export * from "./converters";
+export * from "./gemini";
 export * from "./reasoning";
 export * from "./stream";
 export * from "./types";

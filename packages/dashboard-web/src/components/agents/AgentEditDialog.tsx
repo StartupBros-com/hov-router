@@ -42,7 +42,6 @@ interface AgentEditDialogProps {
 
 type ToolPresetMode = keyof typeof TOOL_PRESETS;
 
-// Helper function to get all combinations of array elements
 function getCombinations<T>(arr: T[], size: number): T[][] {
 	if (size === 0) return [[]];
 	if (size > arr.length) return [];
@@ -173,7 +172,6 @@ export function AgentEditDialog({
 			: (agent.frontmatterModel ?? AGENT_DEFAULT_MODEL_SENTINEL);
 	const [modelValue, setModelValue] = useState(initialModelValue);
 
-	// Initialize selected modes based on current tools
 	const [selectedModes, setSelectedModes] = useState<Set<ToolPresetMode>>(
 		() => {
 			if (!agent.tools || agent.tools.length === 0) {
@@ -183,7 +181,6 @@ export function AgentEditDialog({
 			const toolsSet = new Set(agent.tools);
 			const matchingModes = new Set<ToolPresetMode>();
 
-			// First, try to find exact matches with single presets
 			for (const [mode, presetTools] of Object.entries(TOOL_PRESETS)) {
 				if (mode === "all") continue;
 				const presetSet = new Set(presetTools);
@@ -195,7 +192,6 @@ export function AgentEditDialog({
 				}
 			}
 
-			// If we found exact single preset matches, return them
 			if (matchingModes.size > 0) {
 				return matchingModes;
 			}
@@ -205,7 +201,6 @@ export function AgentEditDialog({
 				(m) => m !== "all",
 			) as ToolPresetMode[];
 
-			// Try all combinations of presets to find exact matches
 			for (let i = 1; i <= presetModes.length; i++) {
 				const combinations = getCombinations(presetModes, i);
 				for (const combo of combinations) {
@@ -213,7 +208,6 @@ export function AgentEditDialog({
 					for (const mode of combo) {
 						for (const tool of TOOL_PRESETS[mode]) comboTools.add(tool);
 					}
-					// Check if this combination exactly matches our tools
 					if (
 						comboTools.size === toolsSet.size &&
 						[...toolsSet].every((tool) => comboTools.has(tool))
@@ -245,7 +239,6 @@ export function AgentEditDialog({
 		return false;
 	});
 
-	// Compute effective tools based on selected modes
 	const effectiveTools = useMemo(() => {
 		if (isCustomMode) {
 			return customTools;
@@ -268,7 +261,6 @@ export function AgentEditDialog({
 		const newModes = new Set(selectedModes);
 
 		if (mode === "all") {
-			// If selecting "all", clear other selections
 			if (newModes.has("all")) {
 				newModes.delete("all");
 			} else {
@@ -276,19 +268,16 @@ export function AgentEditDialog({
 				newModes.add("all");
 			}
 		} else {
-			// Toggle the mode
 			if (newModes.has(mode)) {
 				newModes.delete(mode);
 			} else {
 				newModes.add(mode);
-				// Remove "all" if selecting specific modes
 				newModes.delete("all");
 			}
 		}
 
 		setSelectedModes(newModes);
 
-		// Calculate the tools from the new preset selection
 		const newToolSet = new Set<AgentTool>();
 		for (const m of newModes) {
 			if (m !== "all") {
@@ -296,7 +285,6 @@ export function AgentEditDialog({
 			}
 		}
 
-		// Check if custom tools match the new preset selection
 		const customToolSet = new Set(customTools);
 		const hasExtraTools = [...customToolSet].some(
 			(tool) => !newToolSet.has(tool),
@@ -307,10 +295,8 @@ export function AgentEditDialog({
 
 		// Only stay in custom mode if we have extra tools that aren't in the presets
 		if (isCustomMode && hasExtraTools && newModes.size > 0) {
-			// Stay in custom mode but update the selection
 			setIsCustomMode(true);
 		} else {
-			// Switch to preset mode
 			setIsCustomMode(false);
 			setCustomTools(Array.from(newToolSet));
 		}
@@ -322,10 +308,8 @@ export function AgentEditDialog({
 			setCustomTools(effectiveTools);
 			setIsCustomMode(true);
 		} else {
-			// Exiting custom mode - try to find matching presets
 			const toolSet = new Set(customTools);
 
-			// Try to find matching preset combinations
 			const presetModes = Object.keys(TOOL_PRESETS).filter(
 				(m) => m !== "all",
 			) as ToolPresetMode[];
@@ -337,12 +321,10 @@ export function AgentEditDialog({
 					for (const mode of combo) {
 						for (const tool of TOOL_PRESETS[mode]) comboTools.add(tool);
 					}
-					// Check if this combination exactly matches our tools
 					if (
 						comboTools.size === toolSet.size &&
 						[...toolSet].every((tool) => comboTools.has(tool))
 					) {
-						// Found a matching preset combination
 						setSelectedModes(new Set(combo));
 						setIsCustomMode(false);
 						return;
@@ -350,7 +332,6 @@ export function AgentEditDialog({
 				}
 			}
 
-			// If no exact match found, just exit custom mode with empty selection
 			setSelectedModes(new Set());
 			setIsCustomMode(false);
 		}
@@ -416,10 +397,8 @@ export function AgentEditDialog({
 
 		setCustomTools(newTools);
 
-		// Check if the new tool selection matches any preset combination
 		const newToolSet = new Set(newTools);
 
-		// Try to find matching preset combinations
 		const presetModes = Object.keys(TOOL_PRESETS).filter(
 			(m) => m !== "all",
 		) as ToolPresetMode[];
@@ -431,12 +410,10 @@ export function AgentEditDialog({
 				for (const mode of combo) {
 					for (const tool of TOOL_PRESETS[mode]) comboTools.add(tool);
 				}
-				// Check if this combination exactly matches our tools
 				if (
 					comboTools.size === newToolSet.size &&
 					[...newToolSet].every((tool) => comboTools.has(tool))
 				) {
-					// Found a matching preset combination
 					setSelectedModes(new Set(combo));
 					setIsCustomMode(false);
 					return;
@@ -444,7 +421,6 @@ export function AgentEditDialog({
 			}
 		}
 
-		// No matching preset combination found, stay in custom mode
 		setIsCustomMode(true);
 	};
 

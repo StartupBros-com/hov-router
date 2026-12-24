@@ -5,6 +5,7 @@ import {
 	CODEX_WHAM_USAGE_FALLBACK_ENDPOINT,
 	chatGptAccountHashOf,
 	extractChatGptAccountId,
+	extractChatGptSubscriptionActiveUntil,
 	fetchCodexUsageData,
 	hashChatGptAccountId,
 	mapWhamUsageResponse,
@@ -31,6 +32,62 @@ const ACCOUNT_TOKEN = makeAccessToken({
 	},
 });
 const NO_CLAIM_TOKEN = makeAccessToken({ sub: "user-1" });
+
+describe("extractChatGptSubscriptionActiveUntil", () => {
+	const idToken = (auth: Record<string, unknown>) =>
+		makeAccessToken({ "https://api.openai.com/auth": auth });
+
+	it("reads the ISO period end as epoch ms, as ChatGPT sign-in tokens carry it", () => {
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({
+					chatgpt_plan_type: "pro",
+					chatgpt_subscription_active_start: "2026-08-12T19:52:32+00:00",
+					chatgpt_subscription_active_until: "2026-10-13T00:04:09+00:00",
+					chatgpt_subscription_last_checked: "2026-10-03T21:50:47.738288+00:00",
+				}),
+			),
+		).toBe(Date.UTC(2026, 9, 13, 0, 4, 9));
+	});
+
+	it("returns null when the claim is missing, null or not a date", () => {
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_plan_type: "free" }),
+			),
+		).toBeNull();
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_subscription_active_until: null }),
+			),
+		).toBeNull();
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_subscription_active_until: "soon" }),
+			),
+		).toBeNull();
+		// Only the ISO shape has been seen; anything else is ignored, not guessed.
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_subscription_active_until: 1_792_195_449 }),
+			),
+		).toBeNull();
+		expect(extractChatGptSubscriptionActiveUntil(NO_CLAIM_TOKEN)).toBeNull();
+	});
+
+	it("never throws on a missing or malformed token", () => {
+		for (const token of [
+			undefined,
+			null,
+			"",
+			"not-a-jwt",
+			"a.!!!not-base64!!!.c",
+			"a.b.c.d",
+		]) {
+			expect(extractChatGptSubscriptionActiveUntil(token)).toBeNull();
+		}
+	});
+});
 
 describe("extractChatGptAccountId", () => {
 	it("extracts the chatgpt_account_id claim from a valid JWT", () => {

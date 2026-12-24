@@ -55,24 +55,50 @@ const keys = [
 	"reasoningOutputTokens",
 	"totalTokens",
 ] as const;
+function pickUnsigned(
+	v: RecordValue,
+	k1: string,
+	k2?: string,
+	k3?: string,
+): number {
+	const n1 = unsigned(v[k1]);
+	if (n1 !== null) return n1;
+	if (k2 !== undefined) {
+		const n2 = unsigned(v[k2]);
+		if (n2 !== null) return n2;
+	}
+	if (k3 !== undefined) {
+		const n3 = unsigned(v[k3]);
+		if (n3 !== null) return n3;
+	}
+	return 0;
+}
 function rawUsage(value: unknown): RawCodexUsage | null {
 	if (value === null || typeof value !== "object" || Array.isArray(value))
 		return null;
-	const v = object(value);
-	const pick = (...names: string[]) =>
-		names.map((n) => unsigned(v[n])).find((n) => n !== null) ?? 0;
-	const inputTokens = pick("input_tokens", "prompt_tokens", "input");
-	const outputTokens = pick("output_tokens", "completion_tokens", "output");
+	const v = value as RecordValue;
+	const inputTokens = pickUnsigned(v, "input_tokens", "prompt_tokens", "input");
+	const outputTokens = pickUnsigned(
+		v,
+		"output_tokens",
+		"completion_tokens",
+		"output",
+	);
 	return {
 		inputTokens,
 		outputTokens,
-		cachedInputTokens: pick(
+		cachedInputTokens: pickUnsigned(
+			v,
 			"cached_input_tokens",
 			"cache_read_input_tokens",
 			"cached_tokens",
 		),
-		reasoningOutputTokens: pick("reasoning_output_tokens", "reasoning_tokens"),
-		totalTokens: pick("total_tokens") || inputTokens + outputTokens,
+		reasoningOutputTokens: pickUnsigned(
+			v,
+			"reasoning_output_tokens",
+			"reasoning_tokens",
+		),
+		totalTokens: pickUnsigned(v, "total_tokens") || inputTokens + outputTokens,
 	};
 }
 function timestamp(value: unknown, normalize = false): string | null {
@@ -102,23 +128,28 @@ function datePart(value: string): string | null {
 		? date
 		: null;
 }
-function resultTimestamp(value: RecordValue, raw = false): string | null {
-	for (const v of [
-		value,
-		object(value.data),
-		object(value.result),
-		object(value.response),
-	]) {
-		for (const field of ["timestamp", "created_at", "createdAt"]) {
-			const candidate = v[field];
-			const resolved =
-				raw && typeof candidate === "string" && datePart(candidate.trim())
-					? candidate.trim()
-					: timestamp(candidate, true);
-			if (resolved) return resolved;
-		}
+const TIMESTAMP_FIELDS = ["timestamp", "created_at", "createdAt"] as const;
+function findTimestampOn(v: unknown, raw: boolean): string | null {
+	if (v === null || typeof v !== "object" || Array.isArray(v)) return null;
+	const rec = v as RecordValue;
+	for (const field of TIMESTAMP_FIELDS) {
+		const candidate = rec[field];
+		if (candidate === undefined || candidate === null) continue;
+		const resolved =
+			raw && typeof candidate === "string" && datePart(candidate.trim())
+				? candidate.trim()
+				: timestamp(candidate, true);
+		if (resolved) return resolved;
 	}
 	return null;
+}
+function resultTimestamp(value: RecordValue, raw = false): string | null {
+	return (
+		findTimestampOn(value, raw) ??
+		findTimestampOn(value.data, raw) ??
+		findTimestampOn(value.result, raw) ??
+		findTimestampOn(value.response, raw)
+	);
 }
 export async function parseCodexLines(
 	lines: AsyncIterable<string> | Iterable<string>,

@@ -92,7 +92,6 @@ async function record(
 		responseHeaders: { "content-type": "application/json" },
 		isStream: false,
 		accountBillingType: null,
-		accountAutoPauseOnOverageEnabled: null,
 		accountName: null,
 		agentUsed: null,
 		comboName: null,

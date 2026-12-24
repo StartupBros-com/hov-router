@@ -43,7 +43,8 @@ export function createAnalyticsHandler(context: APIContext) {
 			// Check if we need per-model time series
 			const includeModelBreakdown = params.get("modelBreakdown") === "true";
 
-			// Consolidated query to get all analytics data in a single roundtrip
+			// Single-pass aggregate over filtered requests (previously materialized a
+			// CTE and scanned it 13 times via correlated scalar subqueries).
 			const consolidatedResult = await db.getOffThread<{
 				total_requests: number;
 				success_rate: number;
@@ -60,38 +61,24 @@ export function createAnalyticsHandler(context: APIContext) {
 				output_tokens: number;
 			}>(
 				`
-				WITH filtered_requests AS (
-					SELECT
-						r.total_tokens,
-						r.cost_usd,
-						r.billing_type,
-						r.response_time_ms,
-						r.success,
-						r.output_tokens_per_second,
-						r.account_used,
-						r.input_tokens,
-						r.cache_read_input_tokens,
-						r.cache_creation_input_tokens,
-						r.output_tokens
-					FROM requests r
-					WHERE ${whereClause}
-				)
 				SELECT
-					(SELECT COUNT(*) FROM filtered_requests) as total_requests,
-					(SELECT SUM(CASE WHEN success = TRUE THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0) FROM filtered_requests) as success_rate,
-					(SELECT AVG(response_time_ms) FROM filtered_requests) as avg_response_time,
-					(SELECT SUM(COALESCE(total_tokens, 0)) FROM filtered_requests) as total_tokens,
-					(SELECT SUM(COALESCE(cost_usd, 0)) FROM filtered_requests) as total_cost_usd,
-					(SELECT SUM(CASE WHEN billing_type = 'plan' THEN COALESCE(cost_usd, 0) ELSE 0 END) FROM filtered_requests) as plan_cost_usd,
-					(SELECT SUM(CASE WHEN billing_type != 'plan' THEN COALESCE(cost_usd, 0) ELSE 0 END) FROM filtered_requests) as api_cost_usd,
-					(SELECT AVG(output_tokens_per_second) FROM filtered_requests) as avg_tokens_per_second,
-					(SELECT COUNT(DISTINCT COALESCE(account_used, ?)) FROM filtered_requests) as active_accounts,
-					(SELECT SUM(COALESCE(input_tokens, 0)) FROM filtered_requests) as input_tokens,
-					(SELECT SUM(COALESCE(cache_read_input_tokens, 0)) FROM filtered_requests) as cache_read_input_tokens,
-					(SELECT SUM(COALESCE(cache_creation_input_tokens, 0)) FROM filtered_requests) as cache_creation_input_tokens,
-					(SELECT SUM(COALESCE(output_tokens, 0)) FROM filtered_requests) as output_tokens
+					COUNT(*) as total_requests,
+					SUM(CASE WHEN r.success = TRUE THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0) as success_rate,
+					AVG(r.response_time_ms) as avg_response_time,
+					SUM(COALESCE(r.total_tokens, 0)) as total_tokens,
+					SUM(COALESCE(r.cost_usd, 0)) as total_cost_usd,
+					SUM(CASE WHEN r.billing_type = 'plan' THEN COALESCE(r.cost_usd, 0) ELSE 0 END) as plan_cost_usd,
+					SUM(CASE WHEN r.billing_type != 'plan' THEN COALESCE(r.cost_usd, 0) ELSE 0 END) as api_cost_usd,
+					AVG(r.output_tokens_per_second) as avg_tokens_per_second,
+					COUNT(DISTINCT COALESCE(r.account_used, ?)) as active_accounts,
+					SUM(COALESCE(r.input_tokens, 0)) as input_tokens,
+					SUM(COALESCE(r.cache_read_input_tokens, 0)) as cache_read_input_tokens,
+					SUM(COALESCE(r.cache_creation_input_tokens, 0)) as cache_creation_input_tokens,
+					SUM(COALESCE(r.output_tokens, 0)) as output_tokens
+				FROM requests r
+				WHERE ${whereClause}
 			`,
-				[...queryParams, NO_ACCOUNT_ID],
+				[NO_ACCOUNT_ID, ...queryParams],
 				"bulk",
 			);
 

@@ -7,7 +7,7 @@
  *
  * - `findCatalogNewModels`: a recently released first-party model (by the
  *   catalogue's own `release_date`) that is missing from CLAUDE_MODEL_IDS,
- *   from LIST_PRICE_ERAS, or from the approved line its name belongs to.
+ *   from LIST_PRICE_ERAS, or unrecognized by its Codex family's naming rule.
  * - `findEraRateMismatches`: a list-price era whose rates disagree with the
  *   model's own first-party catalogue section.
  *
@@ -17,6 +17,7 @@
  * at the top of LIST_PRICE_ERAS).
  */
 
+import { CODEX_MODEL_LINES, codexModelLine } from "./codex-model-lines";
 import { CLAUDE_MODEL_IDS } from "./models";
 import type { ApiResponse, ModelCost, ModelCostTier } from "./pricing";
 import {
@@ -73,22 +74,14 @@ export interface CatalogModelGap {
 	/** The catalogue's `release_date`, YYYY-MM-DD. */
 	releaseDate: string;
 	gap: CatalogGapKind;
-	/** `auto_line` only: the line and the identities it supports today. */
+	/** `auto_line` only: a known route family with an unrecognized ID shape. */
 	autoLine?: string;
-	autoLineModels?: readonly string[];
 }
 
 export interface FindCatalogNewModelsOptions {
 	nowMs: number;
 	/** Defaults to CATALOG_NEW_MODEL_MAX_AGE_DAYS. */
 	maxAgeDays?: number;
-	/**
-	 * Approved lines and their supported identities, oldest to newest.
-	 * A line absent from this map is not checked; the alert service passes
-	 * only the lines a route profile can pin. Passed in because the
-	 * identities live in @hov-router/providers, which core cannot import.
-	 */
-	autoLines?: Readonly<Record<string, readonly string[]>>;
 }
 
 function parseReleaseDay(value: unknown): number | null {
@@ -137,13 +130,14 @@ export function findCatalogNewModels(
 				add({ ...base, gap: "era" });
 			}
 			const line = autoLineNameForModel(modelId);
-			const lineModels = line ? options.autoLines?.[line] : undefined;
-			if (line && lineModels && !lineModels.includes(modelId)) {
+			if (
+				CODEX_MODEL_LINES.some((known) => known === line) &&
+				codexModelLine(modelId) !== line
+			) {
 				add({
 					...base,
 					gap: "auto_line",
-					autoLine: line,
-					autoLineModels: [...lineModels],
+					autoLine: line ?? undefined,
 				});
 			}
 		}

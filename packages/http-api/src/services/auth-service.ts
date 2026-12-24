@@ -8,6 +8,12 @@ import {
 } from "@hov-router/types/api-key";
 import { classifyAuthPath } from "./auth-paths";
 import { extractApiKey } from "./extract-api-key";
+import type {
+	DashboardIdentity,
+	DashboardIdentityVerifier,
+	ForwardedHostReader,
+} from "./tailscale-dashboard-auth";
+import { isCrossSiteBrowserRequest } from "./tailscale-dashboard-auth";
 
 const log = new Logger("AuthService");
 
@@ -52,6 +58,7 @@ export interface AuthenticationResult {
 	apiKeyId?: string;
 	apiKeyName?: string;
 	role?: ApiKeyRole;
+	dashboardIdentity?: DashboardIdentity;
 	error?: string;
 }
 
@@ -143,6 +150,8 @@ export class AuthService {
 		dbOps: DatabaseOperations,
 		internalProbeSecret?: string,
 		localControlSecret?: string,
+		private dashboardIdentityVerifier?: DashboardIdentityVerifier,
+		private forwardedHost?: ForwardedHostReader,
 	) {
 		this.dbOps = dbOps;
 		this.crypto = new NodeCryptoUtils();
@@ -200,11 +209,11 @@ export class AuthService {
 			};
 		}
 
-		// If no API keys are configured, authentication is disabled
+		// With zero active keys no presented API key can be valid.
 		if (!(await this.isAuthenticationEnabled())) {
 			return {
-				isAuthenticated: true,
-				error: undefined,
+				isAuthenticated: false,
+				error: "Invalid API key",
 			};
 		}
 
@@ -278,10 +287,23 @@ export class AuthService {
 	 * Authorize endpoint access based on API key role
 	 */
 	async authorizeEndpoint(
-		apiKey: ApiKey,
+		apiKey: Pick<ApiKey, "role"> & { dashboardIdentity?: DashboardIdentity },
 		path: string,
 		_method: string,
-	): Promise<{ authorized: boolean; reason?: string }> {
+	): Promise<{ authorized: boolean; reason?: string; status?: 403 }> {
+		// A heap snapshot holds every secret in the router's memory and stalls
+		// it while it is taken, so a Tailscale login, which is admin for the
+		// dashboard, cannot take one (#1084). Matched on the path, whatever the
+		// method.
+		if (apiKey.dashboardIdentity && path.startsWith("/api/debug/snapshot")) {
+			return {
+				authorized: false,
+				status: 403,
+				reason:
+					"A Tailscale login cannot take a heap snapshot. Use an admin key.",
+			};
+		}
+
 		// Admin keys have full access
 		if (apiKey.role === "admin") {
 			return { authorized: true };
@@ -499,10 +521,16 @@ export class AuthService {
 		}
 
 		// API key management: Only allow initial key creation without auth if no keys exist
-		// All other operations require authentication
+		// and no explicit API key header was supplied. An explicit credential must
+		// always validate rather than falling back to keyless bootstrap.
+		// All other operations require authentication.
 		if (path.startsWith("/api/api-keys")) {
-			// Only allow POST (key creation) without auth if no keys exist
-			if (path === "/api/api-keys" && method === "POST") {
+			if (
+				path === "/api/api-keys" &&
+				method === "POST" &&
+				!headers?.has("x-api-key") &&
+				!headers?.has("authorization")
+			) {
 				// Only exempt if no keys exist
 				return (await this.isAuthenticationEnabled()) ? null : "api-route";
 			}
@@ -612,6 +640,34 @@ export class AuthService {
 		path: string,
 		method: string,
 	): Promise<AuthenticationResult> {
+		const result = await this.authenticateRequestUnrestricted(
+			req,
+			path,
+			method,
+		);
+		// A heap snapshot holds every secret in memory and stalls the router, so
+		// it takes an explicit admin API key even when the router has none yet
+		// or the caller is otherwise let through. A Tailscale login is refused
+		// by authorizeEndpoint with its own message.
+		if (
+			result.isAuthenticated &&
+			!result.apiKey &&
+			!result.dashboardIdentity &&
+			path.startsWith("/api/debug/snapshot")
+		) {
+			return {
+				isAuthenticated: false,
+				error: "A heap snapshot requires an admin API key",
+			};
+		}
+		return result;
+	}
+
+	private async authenticateRequestUnrestricted(
+		req: Request,
+		path: string,
+		method: string,
+	): Promise<AuthenticationResult> {
 		const audience =
 			method === "GET"
 				? path === "/api/logs/stream"
@@ -628,8 +684,32 @@ export class AuthService {
 				? this.validateAndConsumeStreamToken(token, audience)
 				: null;
 
-		// If path is exempt, allow without authentication
-		const exemption = await this.exemptionFor(path, method, req.headers);
+		const hasExplicitCredential =
+			req.headers.has("x-api-key") || req.headers.has("authorization");
+
+		// Verify the short-lived proof before any database wait. Explicit keys
+		// retain their existing role and validity checks instead of being upgraded.
+		if (path.startsWith("/api/") && !hasExplicitCredential) {
+			const dashboardIdentity = this.dashboardIdentityVerifier?.(req);
+			if (dashboardIdentity) {
+				return { isAuthenticated: true, role: "admin", dashboardIdentity };
+			}
+		}
+
+		// A browser can send a request to a router on localhost or the LAN from
+		// any web page. Such a request is never let through by an exemption that
+		// stands in for a key (the first-key exemption, the local-control and
+		// probe markers) or by the router having no keys; only a key, the
+		// Tailscale identity above, or a static public route admits it.
+		const crossSite = isCrossSiteBrowserRequest(
+			req,
+			this.forwardedHost?.(req) ?? null,
+		);
+		const exemption = crossSite
+			? this.isStaticPathExempt(path, method)
+				? "api-route"
+				: null
+			: await this.exemptionFor(path, method, req.headers);
 		if (exemption) {
 			return {
 				isAuthenticated: true,
@@ -637,8 +717,27 @@ export class AuthService {
 			};
 		}
 
-		// If authentication is not enabled (no API keys), allow
+		// If authentication is not enabled (no API keys), allow — except when an
+		// explicit credential header (`x-api-key` or `authorization`) was supplied
+		// to an `/api/*` endpoint. With zero active keys no presented API key can
+		// be valid; falling through to keyless mode would let a dummy key bypass
+		// Tailscale login limits (#1084) or private-ingress allowlist checks.
+		// Proxy endpoints (/v1/*, /messages/*) keep keyless pass-through because
+		// AI SDKs routinely send a placeholder key header.
 		if (!(await this.isAuthenticationEnabled())) {
+			if (hasExplicitCredential && path.startsWith("/api/")) {
+				return {
+					isAuthenticated: false,
+					error: "Invalid API key",
+				};
+			}
+			if (crossSite) {
+				return {
+					isAuthenticated: false,
+					error:
+						"Cross-site browser requests are not accepted. Over plain HTTP, open the dashboard at the router's IP address or localhost, or create the first key on the host with hov-router --generate-api-key",
+				};
+			}
 			return {
 				isAuthenticated: true,
 			};
@@ -661,15 +760,12 @@ export class AuthService {
 		// Invalid tokens still allow normal header/Bearer authentication.
 
 		const apiKey = this.extractApiKey(req);
-		if (!apiKey) {
-			return {
-				isAuthenticated: false,
-				error:
-					"API key required. Include it in the 'x-api-key' header or Authorization: Bearer <key>",
-			};
-		}
+		if (apiKey) return await this.validateApiKey(apiKey);
 
-		// Validate the API key
-		return await this.validateApiKey(apiKey);
+		return {
+			isAuthenticated: false,
+			error:
+				"API key required. Include it in the 'x-api-key' header or Authorization: Bearer <key>",
+		};
 	}
 }

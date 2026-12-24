@@ -9,7 +9,6 @@ export const DB_FILENAME = "hov-router.db";
 /** The platform directory that holds per-application config directories. */
 export function getPlatformConfigBaseDir(): string {
 	if (platform === "win32") {
-		// Windows: Use LOCALAPPDATA or APPDATA
 		return (
 			process.env.LOCALAPPDATA ??
 			process.env.APPDATA ??

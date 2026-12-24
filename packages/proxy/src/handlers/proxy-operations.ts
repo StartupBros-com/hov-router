@@ -1,16 +1,21 @@
 import { createHash } from "node:crypto";
 import {
 	type AccountUsageSnapshot,
+	attachRequestBodyMetadata,
+	authFailureEvents,
 	coveringExtraUsageHolds,
 	getConfiguredModelMapping,
 	getInPlaceRetryDrainTimeoutMs,
 	getModelFamily,
 	getModelList,
 	getOverloadRetryConfig,
+	getRequestBodyMetadata,
 	isFirstPartyAnthropicAccount,
 	isOfficialXaiEndpoint,
 	isUsageExhausted,
 	logError,
+	noteKeyAccepted,
+	noteKeyRejected,
 	orgPermissionDeniedEvents,
 	ProviderError,
 	supportsForcedToolChoice,
@@ -57,7 +62,9 @@ import {
 	resolveModelContextCapability,
 	resolveProviderForAccount,
 	stripCodexReasoningRetention,
+	stripUnsignedThinking,
 	usageCache,
+	withoutForeignToolUseIdSignatures,
 } from "@hov-router/providers";
 import {
 	drainReader,
@@ -112,6 +119,7 @@ import {
 	isProtocolIdleExemptProvider,
 	isTranslatedSseProvider,
 } from "../anthropic-semantic-preflight";
+import { hasCacheControlHint } from "../cache-body-store";
 import {
 	CACHE_REPLAY_MODEL_HEADER,
 	hasCacheControlHintInJsonText,
@@ -122,7 +130,10 @@ import {
 	attributionSourceIdentifiesAgent,
 	isClaudeCodeSubagent,
 } from "../claude-code-request";
-import { ensureCodexModelDefaults } from "../codex-model-catalog";
+import {
+	ensureCodexModelDefaults,
+	getCodexCatalogLineTarget,
+} from "../codex-model-catalog";
 import { readForcedAccountHeader } from "../force-account-header";
 
 export type {
@@ -146,6 +157,7 @@ import {
 	handleAnthropicSseRateLimit,
 	type ResponseHandlerOptions,
 } from "../response-handler";
+import { routerTraces } from "../router-otlp";
 import { evaluateServerToolReplayEligibility } from "../server-tool-replay-eligibility";
 import {
 	type RequestPrivateServerToolReplay,
@@ -157,6 +169,7 @@ import {
 	sessionIdForObservation,
 } from "../session-account-observer";
 import { combineChunks } from "../stream-tee";
+import { isUpstreamEvidenceHeader } from "../upstream-evidence-headers";
 import {
 	claimWebSearchHelperDispatch,
 	createWebSearchHelperCandidateMeta,
@@ -302,8 +315,9 @@ export function wrapAnthropicPrecommitGatedResponse(
 
 /**
  * A provider-issued 401 gets one bounded same-account OAuth refresh/retry.  A
- * second 401 (or an API-key 401) is a credential failure, not a capacity
- * signal; the account is quarantined and the request fails over once.
+ * second 401 is a credential failure, not a capacity signal; the account is
+ * quarantined and the request fails over once.  An API-key 401 fails over
+ * without a retry or a quarantine.
  */
 const STALE_TOKEN_MAX_RETRY = 1;
 
@@ -567,27 +581,6 @@ const MAX_UPSTREAM_EVIDENCE_HEADERS = 12;
 const MAX_UPSTREAM_EVIDENCE_HEADER_VALUE_CHARS = 128;
 // Diagnostics must never make a failover wait on a stalled upstream body.
 const UPSTREAM_EVIDENCE_BODY_CAPTURE_DEADLINE_MS = 50;
-const UPSTREAM_EVIDENCE_HEADER_NAMES = new Set([
-	"retry-after",
-	"x-should-retry",
-	"request-id",
-	"cf-ray",
-	"content-type",
-]);
-const UPSTREAM_EVIDENCE_HEADER_PREFIXES = [
-	"anthropic-ratelimit-",
-	"x-ratelimit-",
-] as const;
-const UPSTREAM_EVIDENCE_SENSITIVE_HEADER_PARTS = [
-	"authorization",
-	"cookie",
-	"token",
-	"secret",
-	"key",
-	"credential",
-	"session",
-	"password",
-] as const;
 let upstreamEvidencePayloadSuppressionLogged = false;
 
 function stripTrailingUnpairedHighSurrogate(value: string): string {
@@ -599,18 +592,6 @@ function stripTrailingUnpairedHighSurrogate(value: string): string {
 
 function truncateEvidenceText(value: string, maxChars: number): string {
 	return stripTrailingUnpairedHighSurrogate(value.slice(0, maxChars));
-}
-
-export function isUpstreamEvidenceHeader(name: string): boolean {
-	if (
-		UPSTREAM_EVIDENCE_SENSITIVE_HEADER_PARTS.some((part) => name.includes(part))
-	) {
-		return false;
-	}
-	return (
-		UPSTREAM_EVIDENCE_HEADER_NAMES.has(name) ||
-		UPSTREAM_EVIDENCE_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix))
-	);
 }
 
 function serializeUpstreamEvidence(
@@ -1435,11 +1416,19 @@ export async function forceModelInTransformedRequest(
 		const body = await readRequestJson<Record<string, unknown>>(request);
 		if (body.model === model) return request;
 		body.model = model;
-		return new Request(request.url, {
-			method: request.method,
-			headers: new Headers(request.headers),
-			body: JSON.stringify(body),
-		});
+		const serialized = JSON.stringify(body);
+		return attachRequestBodyMetadata(
+			new Request(request.url, {
+				method: request.method,
+				headers: new Headers(request.headers),
+				body: serialized,
+			}),
+			{
+				text: serialized,
+				parsed: body,
+				parsedMutable: false,
+			},
+		);
 	} catch {
 		return request;
 	}
@@ -1618,7 +1607,6 @@ function filterThinkingBlocks(
 		const body = bodyContext.getParsedJson();
 		if (!body) return null;
 
-		// Only process if there are messages
 		if (!body.messages || !Array.isArray(body.messages)) {
 			return requestBodyBuffer;
 		}
@@ -1634,17 +1622,14 @@ function filterThinkingBlocks(
 				},
 				index: number,
 			) => {
-				// Only process assistant messages with array content
 				if (msg.role !== "assistant" || !Array.isArray(msg.content)) {
 					return { msg, isEmpty: false, hadThinking: false, index };
 				}
 
-				// Check if this message has thinking blocks
 				const hadThinkingBlock = msg.content.some(
 					(block: { type: string }) => block.type === "thinking",
 				);
 
-				// Filter out thinking blocks
 				const filteredContent = msg.content.filter(
 					(block: { type: string; [key: string]: unknown }) => {
 						if (block.type === "thinking") {
@@ -1655,7 +1640,6 @@ function filterThinkingBlocks(
 					},
 				);
 
-				// Check if message is now effectively empty
 				const isEmpty =
 					filteredContent.length === 0 ||
 					(filteredContent.length === 1 &&
@@ -1674,7 +1658,6 @@ function filterThinkingBlocks(
 			},
 		);
 
-		// Just filter out thinking blocks and keep all messages
 		const filteredMessages = processedMessages
 			.filter(
 				(item: {
@@ -1686,7 +1669,6 @@ function filterThinkingBlocks(
 					hadThinking: boolean;
 					index: number;
 				}) => {
-					// Remove empty messages
 					if (item.isEmpty) return false;
 					return true;
 				},
@@ -1827,11 +1809,9 @@ async function isInvalidThinkingSignatureError(
 	// Check for Claude's thinking-related errors
 	if (json?.error?.message && typeof json.error.message === "string") {
 		const message = json.error.message;
-		// Check for invalid signature error
 		if (message.includes("Invalid `signature` in `thinking` block")) {
 			return true;
 		}
-		// Check for final message must start with thinking block error
 		if (
 			message.includes(
 				"final `assistant` message must start with a thinking block",
@@ -2531,6 +2511,7 @@ export async function proxyUnauthenticated(
 					// terminal recovery can later tear down a stuck response body.
 					dispatchSignal,
 					ctx.provider.name,
+					routerTraces.get(requestMeta),
 				);
 			},
 		);
@@ -2821,6 +2802,7 @@ export async function proxyWithAccount(
 		sourceBody: ArrayBuffer | null,
 		onHttpDispatch?: () => void,
 		onDispatchStarted?: () => void,
+		advisorRejection?: Response,
 	): Promise<Response> => {
 		const markDispatched = (): void => {
 			onDispatchStarted?.();
@@ -2866,7 +2848,7 @@ export async function proxyWithAccount(
 						}
 						// This attempt owns disposable transport headers. Use the original
 						// client's parent, never a previous retry's stamped child span.
-						applyPrivateAiTraceContext(
+						const privateAttemptId = applyPrivateAiTraceContext(
 							request.headers,
 							account,
 							request.url,
@@ -2923,6 +2905,9 @@ export async function proxyWithAccount(
 							undefined,
 							attemptSignal,
 							account.provider ?? "anthropic",
+							routerTraces.get(requestMeta),
+							privateAttemptId,
+							advisorRejection,
 						);
 						markObservedDispatch("http");
 						return pendingHttp;
@@ -3122,8 +3107,28 @@ export async function proxyWithAccount(
 				? (requestMeta.routeCatalogRoleTargetByAccountId?.get(account.id) ??
 					null)
 				: null;
-		const concreteCodexModels = catalogRoleAttemptTarget
-			? [catalogRoleAttemptTarget]
+		// A sonnet request on a line profile whose own line serves another family
+		// (a subagent or compaction on the Astra pool) follows the Sol line rather
+		// than the catalog's sonnet slot, which a priority reorder can hand to an
+		// older frontier model: on 2026-12-15 OpenAI put gpt-6.2-astra ahead of
+		// gpt-6.2-sol. Only when this rung itself is not model-bound, so the
+		// attempt never contradicts a line constraint. An account whose own
+		// catalog lists no Sol keeps the slot.
+		const crossFamilyLineTarget =
+			catalogRoleAttemptTarget === null &&
+			account.provider === "codex" &&
+			requestMeta.routeProfileId != null &&
+			requestMeta.routeProfilePhysicalModelPolicy === "line" &&
+			requestMeta.routePhysicalModelPolicy !== "line" &&
+			requestMeta.routePhysicalModelPolicy !== "catalog-role" &&
+			routeCandidateMetadata?.routeConstraintMode !== "ordinary" &&
+			requestedRoleFamily === "sonnet" &&
+			getModelFamily(requestMeta.routeProfileLogicalModel ?? "") !== "sonnet"
+				? getCodexCatalogLineTarget(account.id, "gpt-sol")
+				: null;
+		const attemptBoundModel = catalogRoleAttemptTarget ?? crossFamilyLineTarget;
+		const concreteCodexModels = attemptBoundModel
+			? [attemptBoundModel]
 			: account.provider === "codex" && requestedModelBeforeAdmission
 				? getConcreteCodexModelList(account, requestedModelBeforeAdmission)
 				: [];
@@ -3237,8 +3242,8 @@ export async function proxyWithAccount(
 		}
 		const admittedRequestModel =
 			admission.model ?? requestedModelBeforeAdmission ?? null;
-		const preEnsureConcreteAttemptModel = catalogRoleAttemptTarget
-			? catalogRoleAttemptTarget
+		const preEnsureConcreteAttemptModel = attemptBoundModel
+			? attemptBoundModel
 			: account.provider === "codex" && admittedRequestModel
 				? resolveCodexRequestModel(admittedRequestModel, account)
 				: admittedRequestModel
@@ -3271,6 +3276,29 @@ export async function proxyWithAccount(
 					effectiveBodyContext = new RequestBodyContext(strippedBuffer);
 					effectiveBodyBuffer = strippedBuffer;
 				}
+			}
+		}
+
+		// Pre-send guard: thinking that Anthropic did not sign (Router's
+		// OpenAI-format converters write reasoning without a signature, and so
+		// would a non-Anthropic route showing its model's thoughts) is rejected
+		// with a 400 once Claude Code replays it to a Claude account, for example
+		// after /model. Claude allows omitting earlier turns' thinking, so drop it
+		// up front instead of paying that 400 and having the reactive retry below
+		// turn thinking off for the whole request. Runs before
+		// currentReplayBody is set, so every retry inherits it.
+		if (isClaudeProvider && effectiveBodyBuffer) {
+			const parsedBody = effectiveBodyContext.getParsedJson();
+			const unsigned = parsedBody ? stripUnsignedThinking(parsedBody) : null;
+			if (unsigned && unsigned.strippedCount > 0) {
+				log.info(
+					`Removed ${unsigned.strippedCount} unsigned thinking block(s) before sending to account ${account.name}`,
+				);
+				effectiveBodyContext = RequestBodyContext.fromParsed(
+					effectiveBodyBuffer,
+					unsigned.body,
+				);
+				effectiveBodyBuffer = effectiveBodyContext.getBuffer();
 			}
 		}
 
@@ -3562,7 +3590,11 @@ export async function proxyWithAccount(
 			physicalModel: string | null | undefined,
 		): Promise<Request> => {
 			assertAttemptPlanCapabilityIsCurrent(plan);
-			const transformed = await plan.transformRequestBody(request);
+			// Every send passes here, so this one call keeps Gemini's packed
+			// tool_use ids (#1132) away from every other upstream.
+			const transformed = await plan.transformRequestBody(
+				await withoutForeignToolUseIdSignatures(request, plan.targetUrl),
+			);
 			if (
 				!physicalModel ||
 				plan.cacheReplayModelStrategy !== "transformed-body" ||
@@ -4373,12 +4405,20 @@ export async function proxyWithAccount(
 			// The inbound content-length describes the original body, not this one.
 			const headers = new Headers(transportRequest.headers);
 			headers.delete("content-length");
-			return new Request(transportRequest.url, {
-				method: transportRequest.method,
-				headers,
-				body: JSON.stringify(body),
-				signal: transportRequest.signal,
-			});
+			const serialized = JSON.stringify(body);
+			return attachRequestBodyMetadata(
+				new Request(transportRequest.url, {
+					method: transportRequest.method,
+					headers,
+					body: serialized,
+					signal: transportRequest.signal,
+				}),
+				{
+					text: serialized,
+					parsed: body,
+					parsedMutable: false,
+				},
+			);
 		};
 		const executeCacheAwareProviderAttempt = async (
 			transportRequest: Request,
@@ -4386,10 +4426,13 @@ export async function proxyWithAccount(
 			cacheIdentityHasCacheControl?: boolean,
 			resolvedModel?: string | null,
 			reservation?: PhysicalSendReservation,
+			advisorRejection?: Response,
 		): Promise<Response> => {
 			let dispatchStarted = false;
 			try {
-				return await runCacheAwareProviderAttempt();
+				const response = await runCacheAwareProviderAttempt();
+				noteKeyAccepted(account.id, response.status);
+				return response;
 			} catch (error) {
 				if (dispatchStarted && !req.signal.aborted)
 					modelFallbackPolicy?.observeNativeQuotaAttempt?.(null);
@@ -4571,6 +4614,12 @@ export async function proxyWithAccount(
 				const httpTransportRequest = hostedAttempt
 					? new Request(transportRequest, { redirect: "manual" })
 					: transportRequest;
+				if (hostedAttempt) {
+					const transportMeta = getRequestBodyMetadata(transportRequest);
+					if (transportMeta) {
+						attachRequestBodyMetadata(httpTransportRequest, transportMeta);
+					}
+				}
 				const response = await makeAttemptRequest(
 					provider,
 					httpTransportRequest,
@@ -4587,6 +4636,7 @@ export async function proxyWithAccount(
 						// something a later attempt should compare itself against.
 						commitCodexDispatchedRoute();
 					},
+					advisorRejection,
 				);
 				modelFallbackPolicy?.observeNativeQuotaAttempt?.(response.status);
 				observeTrustedHttpOverload(response, transportRequest, resolvedModel);
@@ -4608,6 +4658,17 @@ export async function proxyWithAccount(
 		}
 
 		const providerRequest = new Request(targetUrl, requestInit);
+		if (effectiveBodyBuffer && effectiveBodyBuffer.byteLength > 0) {
+			const effectiveParsed = effectiveBodyContext.getParsedJson();
+			attachRequestBodyMetadata(providerRequest, {
+				buffer: effectiveBodyBuffer,
+				text: effectiveBodyContext.getSerializedText() ?? undefined,
+				parsed: effectiveParsed
+					? (effectiveParsed as Record<string, unknown>)
+					: undefined,
+				parsedMutable: false,
+			});
+		}
 		// Keep server-derived correlation/experiment metadata on the reusable
 		// transform headers: model fallback transforms need the same request ID and
 		// cohort attribution. Strip only the concrete transport request below,
@@ -4642,21 +4703,53 @@ export async function proxyWithAccount(
 		// Pre-strip cache_control for (account, model) pairs known to reject it
 		// Synthetic transports (notably Bedrock) contain the upstream RESPONSE:
 		// never clone/buffer that response as though it were an outbound body.
-		// Consume the one inspection clone now, then reconstruct an independent
-		// retry body from its text below. Keeping an unread Request clone as a
-		// retry template leaves a tee branch retaining the native request buffer.
-		let retryBodyText = isSyntheticResponse
-			? ""
-			: await transformedRequest.clone().text();
-		let currentCacheIdentityHasCacheControl: boolean | undefined =
-			isSyntheticResponse
-				? undefined
-				: hasCacheControlHintInJsonText(retryBodyText);
+		// Reuse attached RequestBodyMetadata when available so hot paths avoid
+		// both the Request.clone() tee buffer and redundant UTF-8 decode / JSON.parse.
+		const transformedMeta = isSyntheticResponse
+			? undefined
+			: getRequestBodyMetadata(transformedRequest);
+		let retryBodyText = "";
+		let retryBodyBuffer: ArrayBuffer | null = null;
+		let currentCacheIdentityHasCacheControl: boolean | undefined;
 		let transformedBodyJson: Record<string, unknown> | null = null;
-		try {
-			transformedBodyJson = JSON.parse(retryBodyText);
-		} catch {
-			// ignore
+		if (!isSyntheticResponse) {
+			if (transformedMeta?.text !== undefined) {
+				retryBodyText = transformedMeta.text;
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHintInJsonText(retryBodyText);
+				if (transformedMeta.parsed !== undefined) {
+					transformedBodyJson = transformedMeta.parsed;
+				} else {
+					try {
+						transformedBodyJson = JSON.parse(retryBodyText);
+					} catch {
+						// ignore
+					}
+				}
+			} else if (transformedMeta?.buffer !== undefined) {
+				retryBodyBuffer = transformedMeta.buffer;
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHint(retryBodyBuffer);
+				if (transformedMeta.parsed !== undefined) {
+					transformedBodyJson = transformedMeta.parsed;
+				} else {
+					retryBodyText = new TextDecoder().decode(retryBodyBuffer);
+					try {
+						transformedBodyJson = JSON.parse(retryBodyText);
+					} catch {
+						// ignore
+					}
+				}
+			} else {
+				retryBodyText = await transformedRequest.clone().text();
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHintInJsonText(retryBodyText);
+				try {
+					transformedBodyJson = JSON.parse(retryBodyText);
+				} catch {
+					// ignore
+				}
+			}
 		}
 		const transformedModel =
 			(transformedBodyJson?.model as string | undefined) ??
@@ -4778,7 +4871,8 @@ export async function proxyWithAccount(
 		 * could be stale. If that retry cannot produce a different token, or the
 		 * retry itself returns 401, persist a credential quarantine and let the
 		 * outer account loop choose a sibling. API-key accounts skip refresh and
-		 * are quarantined immediately. Protected/hosted responses remain owned by
+		 * stay in rotation: the 401 fails over like any other, and several with
+		 * none accepted between them raise an operator alert. Protected/hosted responses remain owned by
 		 * their terminal lifecycle and deliberately return `undefined` here.
 		 */
 		const handleUpstreamAuthFailure = async (
@@ -4901,6 +4995,14 @@ export async function proxyWithAccount(
 			// failures are quarantined by the token manager itself. Every other
 			// 401 remains request-local so one bad route cannot DoS the account.
 			if (!refreshEligible || staleTokenRetryAttempt === 0) {
+				if (account.api_key?.trim() && noteKeyRejected(account.id)) {
+					authFailureEvents.emit("event", {
+						accountId: account.id,
+						accountName: account.name,
+						provider: account.provider,
+						reason: "api_key_rejected",
+					});
+				}
 				routingAttemptLedger?.blockAccount(account.id);
 				await discardUnusedResponse(failedResponse, discardReason);
 				return null;
@@ -5109,23 +5211,33 @@ export async function proxyWithAccount(
 			) &&
 			transformedBodyJson
 		) {
+			const strippedJson = structuredClone(transformedBodyJson);
 			stripCacheControlFromOpenAIRequest(
-				transformedBodyJson as unknown as Parameters<
+				strippedJson as unknown as Parameters<
 					typeof stripCacheControlFromOpenAIRequest
 				>[0],
 			);
-			const strippedBodyText = JSON.stringify(transformedBodyJson);
-			transformedRequest = new Request(transformedRequest.url, {
-				method: transformedRequest.method,
-				headers: transformedRequest.headers,
-				body: strippedBodyText,
-				// A URL-based rebuild drops the signal — carry it over. Belt-and-
-				// braces: executeCacheAwareProviderAttempt below also threads an
-				// explicit AbortSignal into every physical transport, but a rebuilt
-				// Request should never silently lose the one it started with.
-				signal: req.signal,
-			});
+			transformedBodyJson = strippedJson;
+			const strippedBodyText = JSON.stringify(strippedJson);
+			transformedRequest = attachRequestBodyMetadata(
+				new Request(transformedRequest.url, {
+					method: transformedRequest.method,
+					headers: transformedRequest.headers,
+					body: strippedBodyText,
+					// A URL-based rebuild drops the signal — carry it over. Belt-and-
+					// braces: executeCacheAwareProviderAttempt below also threads an
+					// explicit AbortSignal into every physical transport, but a rebuilt
+					// Request should never silently lose the one it started with.
+					signal: req.signal,
+				}),
+				{
+					text: strippedBodyText,
+					parsed: strippedJson,
+					parsedMutable: false,
+				},
+			);
 			retryBodyText = strippedBodyText;
+			retryBodyBuffer = null;
 			currentCacheIdentityHasCacheControl =
 				hasCacheControlHintInJsonText(retryBodyText);
 			log.debug(
@@ -5136,14 +5248,25 @@ export async function proxyWithAccount(
 		// The 529 in-place retry must resend the CURRENT physical transport, not
 		// the original request: thinking/cache-control retries and model fallback
 		// all replace the outbound body, and reverting silently changes the model.
-		// Rebuild its body from consumed retry text rather than holding an unread
-		// clone of the transformed request, which would retain a tee branch.
+		// Rebuild its body from consumed retry text/buffer rather than holding an
+		// unread clone of the transformed request, which would retain a tee branch.
 		const retryRequest = new Request(transformedRequest.url, {
 			method: transformedRequest.method,
 			headers: transformedRequest.headers,
-			body: retryBodyText || undefined,
+			body:
+				retryBodyBuffer && retryBodyBuffer.byteLength > 0
+					? new Uint8Array(retryBodyBuffer)
+					: retryBodyText || undefined,
 			signal: req.signal,
 		});
+		if (retryBodyBuffer || retryBodyText || transformedBodyJson) {
+			attachRequestBodyMetadata(retryRequest, {
+				buffer: retryBodyBuffer ?? undefined,
+				text: retryBodyText || undefined,
+				parsed: transformedBodyJson ?? undefined,
+				parsedMutable: false,
+			});
+		}
 		let retrySourceRequest = providerRequest;
 		let retryTransformedTemplate = retryRequest;
 
@@ -5274,6 +5397,7 @@ export async function proxyWithAccount(
 		const replaySameAccountWithBody = async (
 			body: NonNullable<typeof currentReplayBody>,
 			cause: "other_retry" | "thinking_retry" | "reasoning_retry",
+			advisorRejection?: Response,
 		): Promise<void> => {
 			const retryRequestInit: RequestInit & { duplex?: "half" } = {
 				method: req.method,
@@ -5301,6 +5425,8 @@ export async function proxyWithAccount(
 				currentReplayBody,
 				currentCacheIdentityHasCacheControl,
 				currentTransportModel,
+				undefined,
+				advisorRejection,
 			);
 		};
 
@@ -5333,7 +5459,11 @@ export async function proxyWithAccount(
 				log.info(
 					`Upstream rejected advisor tool results for account ${account.name}, retrying with ${advisorStripped?.strippedResults ?? 0} advisor result(s) removed`,
 				);
-				await replaySameAccountWithBody(strippedBodyBuffer, "other_retry");
+				await replaySameAccountWithBody(
+					strippedBodyBuffer,
+					"other_retry",
+					rawResponse,
+				);
 			} else {
 				log.warn(
 					"No advisor results to strip or filtering failed, proceeding with original error response",
@@ -5435,7 +5565,15 @@ export async function proxyWithAccount(
 			}
 
 			try {
-				const retryBodyJson = JSON.parse(retryBodyText);
+				const retryBodyJson =
+					retryBodyText !== ""
+						? JSON.parse(retryBodyText)
+						: retryBodyBuffer
+							? JSON.parse(new TextDecoder().decode(retryBodyBuffer))
+							: null;
+				if (!retryBodyJson) {
+					throw new Error("Missing retry body for cache_control strip");
+				}
 				stripCacheControlFromOpenAIRequest(retryBodyJson);
 				let retryRequest: Request;
 				if (attemptPlan.providerName === "codex") {
@@ -7081,8 +7219,8 @@ export async function proxyWithAccount(
 		}
 
 		// A provider-issued 401 is either repaired by one bounded same-account
-		// OAuth refresh/retry or quarantined and failed over. Protected/hosted
-		// lifecycles remain terminal and are intentionally untouched.
+		// OAuth refresh/retry or failed over. Protected/hosted lifecycles remain
+		// terminal and are intentionally untouched.
 		if (response.status === 401 && !irreversibleSearchDispatchCommitted()) {
 			const authResult = await handleUpstreamAuthFailure(
 				response,
@@ -7094,9 +7232,14 @@ export async function proxyWithAccount(
 		// In-place retry for reset-less 529 (overloaded_error) — bounded attempts with
 		// full-jitter exponential backoff before applying account cooldown. This prevents
 		// all accounts cooling simultaneously under concurrency spikes. Skipped for
-		// synthetic (cache-keepalive) requests to avoid loop amplification.
+		// synthetic (cache-keepalive) requests to avoid loop amplification, and skipped
+		// when upstream explicitly instructs `x-should-retry: false` (e.g. a local
+		// adapter whose queue wait already elapsed).
+		const upstreamRefusedRetry = (res: Response): boolean =>
+			res.headers.get("x-should-retry")?.trim().toLowerCase() === "false";
 		if (
 			response.status === 529 &&
+			!upstreamRefusedRetry(response) &&
 			!irreversibleSearchDispatchCommitted() &&
 			!isSyntheticInternal &&
 			!wasProtectedLifecycleForLatestResponse()
@@ -7294,6 +7437,9 @@ export async function proxyWithAccount(
 						// out after a single retry and silently capped the budget
 						// at 1. Status is known to be 529 here (checked below);
 						// only a reset hint stops the loop.
+						if (upstreamRefusedRetry(retryResponse)) {
+							break;
+						}
 						const retryRlInfo = attemptPlan.parseRateLimit(retryResponse);
 						if (retryRlInfo.resetTime) {
 							// Got a reset hint on retry — stop; let processProxyResponse apply cooldown

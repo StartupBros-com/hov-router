@@ -14,15 +14,23 @@ import {
 	redeemCodexResetCreditForAccount,
 	refreshCodexUsageForAccount,
 } from "@hov-router/proxy";
+import { observeCodexResetDemand } from "@hov-router/proxy/codex-reset-demand";
 import type {
 	RedeemResetErrorBody,
 	RedeemResetErrorReason,
+	ResetAdvisoriesResponse,
 } from "@hov-router/types";
+import {
+	CodexAutoRedeemService,
+	CodexPollFollowUp,
+} from "../services/codex-auto-redeem";
+import type { CodexResetCreditObserver } from "../services/codex-reset-credits";
 import {
 	type CodexResetRedemptionDeps,
 	CodexResetRedemptionService,
 	readAvailableCountFromUsage,
 } from "../services/codex-reset-redemption";
+import { isJsonRequest } from "../utils/json-request";
 
 const log = new Logger("RedeemResetHandler");
 
@@ -36,15 +44,6 @@ function reject(
 ): Response {
 	const body: RedeemResetErrorBody = { error, reason };
 	return jsonResponse(body, status);
-}
-
-/**
- * Only `application/json` bodies are accepted (KTD8): a cross-site page can
- * send one only after a CORS preflight, which this server never answers.
- */
-function isJsonRequest(req: Request): boolean {
-	const mediaType = req.headers.get("content-type")?.split(";")[0];
-	return mediaType?.trim().toLowerCase() === "application/json";
 }
 
 async function readRequestId(req: Request): Promise<string | null> {
@@ -104,6 +103,31 @@ export function defaultRedemptionDeps(
 		},
 		now: () => Date.now(),
 	};
+}
+
+/**
+ * What the server runs after each Codex usage poll: banked-reset tracking,
+ * then automatic use for accounts whose switch is on (#1114). Requests go
+ * through the same redemption service, redeemer and gates as the dialog.
+ */
+export function createCodexPollFollowUp(
+	dbOps: DatabaseOperations,
+	credits: Pick<CodexResetCreditObserver, "observeSnapshot">,
+	getResetAdvisories?: () => ResetAdvisoriesResponse,
+): CodexPollFollowUp {
+	const deps = defaultRedemptionDeps(dbOps);
+	const automatic = new CodexAutoRedeemService({
+		getResetAdvisories,
+		dbOps,
+		redemption: new CodexResetRedemptionService(deps),
+		readChatGptAccountHash: deps.readChatGptAccountHash,
+		newRequestId: () => crypto.randomUUID(),
+		now: () => Date.now(),
+	});
+	observeCodexResetDemand(dbOps, (candidates) =>
+		automatic.noteUnmetDemand(candidates),
+	);
+	return new CodexPollFollowUp(credits, automatic);
 }
 
 /**

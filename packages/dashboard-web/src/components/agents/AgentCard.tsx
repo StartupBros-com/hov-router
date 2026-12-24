@@ -28,11 +28,9 @@ export function AgentCard({ agent }: AgentCardProps) {
 	const isPluginAgent = agent.source === "plugin";
 	const SourceIcon = isWorkspaceAgent ? Folder : Globe;
 
-	// Get clean agent name (remove workspace prefix for workspace agents)
 	const displayName =
 		isWorkspaceAgent && agent.id.includes(":") ? agent.name : agent.name;
 
-	// Get workspace name from ID if it's a workspace agent
 	const workspaceName =
 		isWorkspaceAgent && agent.id.includes(":") ? agent.id.split(":")[0] : null;
 

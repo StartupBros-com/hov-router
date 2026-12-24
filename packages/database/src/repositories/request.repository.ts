@@ -23,10 +23,10 @@ import { BaseRepository } from "./base.repository";
 
 const log = new Logger("RequestRepository");
 
-/** Upper bound for a stored client session id. Generous for real ids
- * (`user_<hash>_account_<hash>_session_<uuid>` is well under 200), tight
- * enough that a hostile or buggy client cannot grow every row without limit. */
-const CLIENT_SESSION_ID_MAX_LEN = 200;
+/** Upper bound for a stored client session id. Generous for real ids (Claude
+ * Code sends about 220 characters of JSON), tight enough that a hostile or
+ * buggy client cannot grow every row without limit. */
+export const CLIENT_SESSION_ID_MAX_LEN = 400;
 
 /**
  * The client session id comes straight from the request body
@@ -252,90 +252,84 @@ interface TokenAggregateRow {
 }
 
 export class RequestRepository extends BaseRepository<RequestData> {
-	async listAffinityLaneSummariesSince(
-		sinceMs: number,
-		limit: number,
-	): Promise<{ summaries: string[]; capReached: boolean }> {
-		// REPLACE matches the literal, case-sensitive key on both TEXT backends.
-		// Keep malformed JSON for the restore parser rather than parsing in SQL.
+	/**
+	 * Routing summaries of requests saved in [fromMs, untilMs) that recorded an
+	 * affinity lane, for restoring session pins at startup.
+	 */
+	async listAffinityLaneSummaries(
+		fromMs: number,
+		untilMs: number,
+	): Promise<string[]> {
+		// The text goes back whole: extracting JSON here costs far more than the
+		// restore's own parser, which also handles malformed text.
 		const rows = await this.queryOffThread<{ routing_attempt_summary: string }>(
 			`SELECT routing_attempt_summary FROM requests
-			 WHERE timestamp >= ?
-			   AND REPLACE(routing_attempt_summary, '"affinityLane"', '') <> routing_attempt_summary
-			 ORDER BY timestamp DESC LIMIT ?`,
-			[sinceMs, limit + 1],
+			 WHERE timestamp >= ? AND timestamp < ?
+			   AND INSTR(routing_attempt_summary, '"affinityLane"') > 0`,
+			[fromMs, untilMs],
 			"bulk",
 		);
-		return {
-			summaries: rows.slice(0, limit).map((row) => row.routing_attempt_summary),
-			capReached: rows.length > limit,
-		};
+		return rows.map((row) => row.routing_attempt_summary);
 	}
 
 	/**
-	 * Each Claude Code session's newest committed request inside the window, for
-	 * restoring route-profile bindings at startup. "Newest" is by start time
-	 * (`timestamp` is written at completion), and only rows that selected an
-	 * account count, because only those can commit a binding. Sessions whose
-	 * newest such row carried no route profile are omitted: they were native.
-	 * SQLite returns the bare `route_profile_id` from the row holding MAX(started).
+	 * Each Claude Code session's newest committed request among those saved in
+	 * [fromMs, untilMs), for restoring route-profile bindings at startup.
+	 * "Newest" is by start time (`timestamp` is written at completion), and only
+	 * rows that selected an account count, because only those can commit a
+	 * binding. A null `routeProfileId` means that request was native.
+	 * SQLite returns the bare `route_profile_id` from the row holding MAX(...).
 	 */
-	async listRouteBindingSessionsSince(
-		sinceMs: number,
-		limit: number,
-	): Promise<{
-		sessions: Array<{
+	async listRouteBindingSessions(
+		fromMs: number,
+		untilMs: number,
+	): Promise<
+		Array<{
 			apiKeyId: string;
 			sessionId: string;
-			routeProfileId: string;
+			routeProfileId: string | null;
 			lastStartedAt: number;
-		}>;
-		capReached: boolean;
-	}> {
+		}>
+	> {
 		const rows = await this.queryOffThread<{
 			api_key_id: string;
-			session_id: string;
-			route_profile_id: string;
+			client_session_id: string;
+			route_profile_id: string | null;
 			last_started: number;
 		}>(
-			`SELECT api_key_id, session_id, route_profile_id, last_started FROM (
-				SELECT api_key_id, session_id, route_profile_id, MAX(started) AS last_started
-				FROM (
-					SELECT api_key_id,
-						CASE WHEN json_valid(client_session_id) THEN
-							CASE WHEN json_type(client_session_id, '$.session_id') = 'text'
-								THEN json_extract(client_session_id, '$.session_id') END
-						END AS session_id,
-						route_profile_id,
-						timestamp - COALESCE(response_time_ms, 0) AS started
-					FROM requests
-					WHERE timestamp >= ?
-					  -- An expression, not "api_key_id IS NOT NULL": that column test
-					  -- lets the planner read the partial api-key index for every key
-					  -- and all of history instead of the timestamp range.
-					  AND COALESCE(api_key_id, '') <> ''
-					  AND client_session_id IS NOT NULL
-					  AND account_used IS NOT NULL
-					  AND path = '/v1/messages'
-					  AND COALESCE(internal_origin, 0) = 0
-				)
-				WHERE session_id IS NOT NULL AND session_id <> ''
-				GROUP BY api_key_id, session_id
-			)
-			WHERE route_profile_id IS NOT NULL AND route_profile_id <> ''
-			ORDER BY last_started DESC LIMIT ?`,
-			[sinceMs, limit + 1],
+			`SELECT api_key_id, client_session_id, route_profile_id,
+				MAX(timestamp - COALESCE(response_time_ms, 0)) AS last_started
+			FROM requests
+			WHERE timestamp >= ? AND timestamp < ?
+			  -- An expression, not "api_key_id IS NOT NULL": that column test
+			  -- lets the planner read the partial api-key index for every key
+			  -- and all of history instead of the timestamp range.
+			  AND COALESCE(api_key_id, '') <> ''
+			  AND client_session_id IS NOT NULL
+			  AND account_used IS NOT NULL
+			  AND path = '/v1/messages'
+			  AND COALESCE(internal_origin, 0) = 0
+			GROUP BY api_key_id, client_session_id`,
+			[fromMs, untilMs],
 			"bulk",
 		);
-		return {
-			sessions: rows.slice(0, limit).map((row) => ({
-				apiKeyId: row.api_key_id,
-				sessionId: row.session_id,
-				routeProfileId: row.route_profile_id,
-				lastStartedAt: Number(row.last_started),
-			})),
-			capReached: rows.length > limit,
-		};
+		return rows.flatMap((row) => {
+			// Matched as text: rows written while CLIENT_SESSION_ID_MAX_LEN was 200
+			// hold Claude Code's JSON cut off before the closing brace, after the
+			// session id.
+			const sessionId = /"session_id":"([^"]+)"/.exec(
+				row.client_session_id,
+			)?.[1];
+			if (!sessionId) return [];
+			return [
+				{
+					apiKeyId: row.api_key_id,
+					sessionId,
+					routeProfileId: row.route_profile_id || null,
+					lastStartedAt: Number(row.last_started),
+				},
+			];
+		});
 	}
 
 	async save(data: RequestData): Promise<void> {
@@ -647,16 +641,20 @@ export class RequestRepository extends BaseRepository<RequestData> {
 		const promptTokens =
 			"(COALESCE(input_tokens, 0) + COALESCE(cache_read_input_tokens, 0) + COALESCE(cache_creation_input_tokens, 0))";
 		const overThreshold = `${promptTokens} > ${LONG_CONTEXT_PROMPT_TOKENS}`;
+		// Both statements below read only columns idx_requests_account_valuation
+		// stores, so with it they never read a table row (#959). Startup leaves
+		// that index for `--build-indexes` on a large table; without it they
+		// search idx_requests_account_timestamp.
+		//
 		// Same rows as `billing_type = 'plan'`, but wrapped so no index can
-		// serve it, which keeps both statements below on
-		// idx_requests_account_timestamp. Unwrapped, the planner rates the
-		// billing_type and account indexes the same, with no statistics and with
-		// production's: PRAGMA optimize samples ~400 rows per index
-		// (analysis_limit, incremental-vacuum-worker.ts) and records 401 rows
-		// per value for both. It took the billing_type index, walked every
-		// account's plan rows in the window and read each one's table page:
-		// 3.9 GiB per public-value refresh in production on 2026-11-04, against
-		// 510 MiB on the account index (#710).
+		// seek on it. Unwrapped, the planner rated a billing_type index and the
+		// account index the same, with no statistics and with production's:
+		// PRAGMA optimize samples ~400 rows per index (analysis_limit,
+		// incremental-vacuum-worker.ts) and records 401 rows per value for
+		// both. It took the billing_type index, walked every account's plan
+		// rows in the window and read each one's table page: 3.9 GiB per
+		// public-value refresh in production on 2026-11-04, against 510 MiB on
+		// the account index (#710).
 		const planBilled = "COALESCE(billing_type, '') = 'plan'";
 		const rows = await this.queryOffThread<TokenAggregateRow>(
 			`
@@ -688,28 +686,31 @@ export class RequestRepository extends BaseRepository<RequestData> {
 		// as JSON. Each entry joins its own model's line and adds no request
 		// count. An entry with no model joins the '' line, as an executor row
 		// with no model does, so window value reports it unpriced rather than
-		// dropping it.
+		// dropping it. The valuation index holds rowid but not id, so this
+		// reads rowid and looks up ids only for malformed rows; rowid order
+		// keeps the line order the same whichever index serves it.
 		const advisorRows = await this.queryOffThread<{
-			id: string;
+			row_id: number;
 			advisor_usage: string;
 		}>(
 			`
-			SELECT id, advisor_usage
+			SELECT rowid AS row_id, advisor_usage
 			FROM requests
 			WHERE account_used = ?
 			  AND path = '/v1/messages'
 			  AND ${planBilled}
 			  AND timestamp >= ? AND timestamp < ?
 			  AND advisor_usage IS NOT NULL
+			ORDER BY rowid
 		`,
 			[accountId, fromMs, toMs],
 			"bulk",
 		);
 		const aggregates: LedgerAggregate[] = this.mapTokenAggregateRows(rows);
-		const malformedAdvisorIds: string[] = [];
+		const malformedRowIds: number[] = [];
 		for (const row of advisorRows) {
 			const { entries, malformed } = parseAdvisorUsage(row.advisor_usage);
-			if (malformed) malformedAdvisorIds.push(row.id);
+			if (malformed) malformedRowIds.push(row.row_id);
 			for (const usage of entries) {
 				const advisorModel = usage.model ?? "";
 				let target = aggregates.find((entry) => entry.model === advisorModel);
@@ -749,13 +750,19 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				}
 			}
 		}
-		if (malformedAdvisorIds.length > 0) {
+		if (malformedRowIds.length > 0) {
 			// Only save() writes advisor_usage, so these rows were altered
 			// elsewhere; whatever could not be read is missing from window value.
+			const sample = malformedRowIds.slice(0, 10);
+			const ids = await this.queryOffThread<{ id: string }>(
+				`SELECT id FROM requests WHERE rowid IN (${sample.map(() => "?").join(", ")}) ORDER BY rowid`,
+				sample,
+				"bulk",
+			);
 			log.warn("Skipped malformed advisor_usage in window aggregate", {
 				accountId,
-				count: malformedAdvisorIds.length,
-				requestIds: malformedAdvisorIds.slice(0, 10),
+				count: malformedRowIds.length,
+				requestIds: ids.map((row) => row.id),
 			});
 		}
 		return aggregates;

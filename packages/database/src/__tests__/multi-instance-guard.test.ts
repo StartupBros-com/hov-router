@@ -90,7 +90,6 @@ describe("multi-instance-guard (SQLite)", () => {
 			],
 		);
 
-		// Capture any warning emission.
 		const warnings: string[] = [];
 		const result = await runStartupGuard(adapter, {
 			now,
@@ -107,7 +106,6 @@ describe("multi-instance-guard (SQLite)", () => {
 		// forever from crashed predecessors.
 		expect(result.expired.length).toBe(0);
 
-		// No warning should have been emitted.
 		expect(warnings.length).toBe(0);
 
 		// And the stale row was purged so the table doesn't grow forever.
@@ -133,7 +131,6 @@ describe("multi-instance-guard (SQLite)", () => {
 		expect(result.expired.length).toBe(0);
 		expect(warnings.length).toBe(0);
 
-		// Our row was written.
 		const rows = adapter
 			.getSQLiteDb()
 			.query<{ instance_id: string; hostname: string }, []>(
@@ -167,7 +164,6 @@ describe("multi-instance-guard (SQLite)", () => {
 	});
 
 	it("NEGATIVE 4: refuse mode clears own heartbeat before throwing so a retry does not false-positive", async () => {
-		// Simulate a peer that is already running.
 		const now = Date.now();
 		adapter.getSQLiteDb().run(
 			`INSERT INTO instance_heartbeats
@@ -185,7 +181,6 @@ describe("multi-instance-guard (SQLite)", () => {
 			],
 		);
 
-		// Refuse: should throw.
 		await expect(
 			runStartupGuard(adapter, { now, mode: "refuse" }),
 		).rejects.toThrow(MultiInstanceRefusedError);
@@ -207,7 +202,6 @@ describe("multi-instance-guard (SQLite)", () => {
 	});
 
 	it("NEGATIVE 5: refuse-mode cleanup survives a transient DELETE failure (regression: Greptile 'phantom heartbeat' on PR #376)", async () => {
-		// Setup: a peer is already running.
 		const now = Date.now();
 		adapter.getSQLiteDb().run(
 			`INSERT INTO instance_heartbeats
@@ -290,7 +284,6 @@ describe("multi-instance-guard (SQLite)", () => {
 
 	it("clearHeartbeatWithRetry: succeeds immediately when no failure occurs", async () => {
 		await writeHeartbeat(adapter);
-		// Should resolve without retrying.
 		await clearHeartbeatWithRetry(adapter);
 		const rows = adapter
 			.getSQLiteDb()
@@ -314,7 +307,6 @@ describe("multi-instance-guard (SQLite)", () => {
 				sql.includes("DELETE FROM instance_heartbeats")
 			) {
 				attempts++;
-				// Fail the first two attempts; succeed on the third.
 				if (attempts <= 2) {
 					const e = new Error(
 						`simulated transient DELETE failure #${attempts}`,
@@ -526,7 +518,7 @@ describe("multi-instance-guard (SQLite)", () => {
 			process.env.HOV_ROUTER_MULTI_INSTANCE = "WARN";
 			expect(readMultiInstanceMode()).toBe("warn");
 			process.env.HOV_ROUTER_MULTI_INSTANCE = "unknown";
-			expect(readMultiInstanceMode()).toBe("warn"); // unknown -> warn
+			expect(readMultiInstanceMode()).toBe("warn");
 		} finally {
 			if (prev === undefined) {
 				delete process.env.HOV_ROUTER_MULTI_INSTANCE;

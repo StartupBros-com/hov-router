@@ -462,13 +462,11 @@ describe("advisor upstream error handling on a first-party account", () => {
 	});
 });
 
-// A conversation past the hosted replay scan's visit caps gets a hosted replay
-// requirement from main's scanHistoricalReplay (it fails closed on truncation),
-// and the Anthropic provider owns no hosted server-tool capability, so main
-// refuses it with server_tool_capability_unavailable on every route. That is
-// main behavior (R16). The advisor gate must not add its own refusal on top: a
-// refusal carrying the advisor history text sends Claude Code into a strip and
-// retry loop for history that does not exist.
+// The hosted replay scan is exact (#431): a long conversation with no
+// server-tool blocks derives no hosted requirement and routes normally. The
+// advisor gate must not add a refusal on top: a refusal carrying the advisor
+// history text sends Claude Code into a strip and retry loop for history that
+// does not exist.
 describe("long conversations without advisor content (R16)", () => {
 	const LONG_COUNT = 4_200;
 	const ADVISOR_PHRASES = [
@@ -508,35 +506,29 @@ describe("long conversations without advisor content (R16)", () => {
 	it("does not attach the advisor history refusal to a plain long conversation", async () => {
 		const { calls, status, text } = await send(plain());
 		for (const phrase of ADVISOR_PHRASES) expect(text).not.toContain(phrase);
-		expect(JSON.parse(text).error.code).toBe(
-			"server_tool_capability_unavailable",
-		);
-		expect(status).toBe(400);
-		expect(calls).toHaveLength(0);
+		expect(status).toBe(200);
+		expect(calls).toHaveLength(1);
 	});
 
-	it("refuses long advisor history with the recoverable text, and stripping it removes the advisor refusal", async () => {
+	it("routes long advisor history natively instead of refusing it", async () => {
+		// The old truncating scan gave this body a hosted requirement and a 400
+		// that told Claude Code to strip history it could not usefully strip.
 		const withHistory = await send([
 			...plain(),
 			...ADVISOR_HISTORY_MESSAGES.slice(1),
 		]);
-		expect(withHistory.status).toBe(400);
-		expect(withHistory.text).toContain(
-			"Advisor tool result content could not be processed",
-		);
-		expect(withHistory.calls).toHaveLength(0);
-
-		// Claude Code strips the advisor blocks and retries: the retry must not hit
-		// the advisor refusal again (it reaches main's own long-conversation
-		// behavior instead of looping).
+		expect(withHistory.status).toBe(200);
+		expect(withHistory.calls).toHaveLength(1);
+		for (const phrase of ADVISOR_PHRASES) {
+			expect(withHistory.text).not.toContain(phrase);
+		}
 		const stripped = await send([
 			...plain(),
 			{ role: "assistant", content: [{ type: "text", text: "ok" }] },
 			{ role: "user", content: "thanks, continue" },
 		]);
-		for (const phrase of ADVISOR_PHRASES) {
-			expect(stripped.text).not.toContain(phrase);
-		}
+		expect(stripped.status).toBe(200);
+		expect(stripped.calls).toHaveLength(1);
 	});
 });
 
@@ -726,6 +718,92 @@ describe("advisor result ownership across accounts", () => {
 		const retryText = serialized(calls[1]?.body.messages);
 		expect(retryText).not.toContain("advisor_tool_result");
 		expect(retryText).not.toContain("server_tool_use");
+	});
+
+	it("links only the repaired Advisor attempt among concurrent same-session calls", async () => {
+		resetAdvisorResultOwnershipForTests();
+		const { ctx } = makeContext([twoAccounts().a]);
+		const spans: Array<{
+			name: string;
+			parentSpanId: string;
+			spanId: string;
+			attributes: Array<{
+				key: string;
+				value: { stringValue?: string; intValue?: string };
+			}>;
+		}> = [];
+		const receiver = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(req) {
+				const data = await req.json();
+				spans.push(...data.resourceSpans[0].scopeSpans[0].spans);
+				return Response.json({});
+			},
+		});
+		const oldEndpoint = process.env.HOV_ROUTER_OTLP_TRACES_ENDPOINT;
+		process.env.HOV_ROUTER_OTLP_TRACES_ENDPOINT = `${receiver.url.origin}/v1/traces`;
+		try {
+			const calls = installFetch((call) =>
+				serialized(call.body).includes(blobFor(KB))
+					? Response.json(ADVISOR_ERROR_400, { status: 400 })
+					: jsonOk(),
+			);
+			const tid = "12345678123456781234567812345678";
+			const send = async (key: string, parent: string) => {
+				const { request } = requestWith(historyMessages(key));
+				request.headers.set("traceparent", `00-${tid}-${parent}-01`);
+				const response = await handleProxy(
+					request,
+					new URL(request.url),
+					ctx,
+					"key-1",
+				);
+				await response.text();
+				return response.status;
+			};
+			expect(
+				await Promise.all([
+					send(KB, "aaaaaaaaaaaaaaaa"),
+					send(KA, "bbbbbbbbbbbbbbbb"),
+				]),
+			).toEqual([200, 200]);
+			expect(calls).toHaveLength(3);
+			const deadline = performance.now() + 2000;
+			while (spans.length < 5 && performance.now() < deadline)
+				await Bun.sleep(5);
+			expect(spans).toHaveLength(5);
+			const attr = (s: (typeof spans)[number], key: string) =>
+				s.attributes.find((a) => a.key === key)?.value;
+			const requests = spans.filter((s) => s.name === "hov.router.request");
+			expect(requests).toHaveLength(2);
+			for (const request of requests) {
+				const attempts = spans.filter((s) => s.parentSpanId === request.spanId);
+				expect(attr(request, "hov.terminal")?.stringValue).toBe("completed");
+				if (request.parentSpanId === "aaaaaaaaaaaaaaaa") {
+					expect(attempts).toHaveLength(2);
+					const rejected = attempts.find(
+						(s) => attr(s, "http.response.status_code")?.intValue === "400",
+					);
+					expect(rejected).toBeDefined();
+					const retry = attempts.find(
+						(s) => attr(s, "http.response.status_code")?.intValue === "200",
+					);
+					expect(
+						retry && attr(retry, "hov.advisor_retry_of")?.stringValue,
+					).toBe(rejected?.spanId);
+				} else {
+					expect(request.parentSpanId).toBe("bbbbbbbbbbbbbbbb");
+					expect(attempts).toHaveLength(1);
+					expect(attr(attempts[0], "hov.advisor_retry_of")).toBeUndefined();
+				}
+			}
+		} finally {
+			receiver.stop(true);
+			if (oldEndpoint === undefined)
+				delete process.env.HOV_ROUTER_OTLP_TRACES_ENDPOINT;
+			else process.env.HOV_ROUTER_OTLP_TRACES_ENDPOINT = oldEndpoint;
+		}
 	});
 
 	it("surfaces a second advisor 400 unchanged after the one same-account retry", async () => {

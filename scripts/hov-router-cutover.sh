@@ -448,11 +448,27 @@ wait_for_health() {
 	return 1
 }
 
+# Both PATHs must support rename-only moves before either unit is stopped.
+# A failed rename (including EXDEV on OverlayFS siblings) must never become a
+# recursive copy followed by deletion. Return rather than exit so rollback can
+# still publish its terminal result when this check fails.
+require_rename_only_mv() {
+	mv --no-copy --version >/dev/null 2>&1 || {
+		echo "the service user's mv must support --no-copy; storage was not moved" >&2
+		return 1
+	}
+	sudo -n mv --no-copy --version >/dev/null 2>&1 || {
+		echo "sudo's mv must support --no-copy; storage was not moved" >&2
+		return 1
+	}
+}
+
 # Every check that needs no change. Stages into $1 and prints the plan.
 preflight() {
 	local stage="$1" report renames comments leftovers file count prior target
 	[[ "$(id -u)" != 0 ]] || refuse "run it as the service's user, not as root; it uses sudo where it must"
 	sudo -n true 2>/dev/null || refuse "sudo needs a password; this runs unattended, so it needs sudo -n"
+	require_rename_only_mv || refuse "rename-only storage moves are unavailable"
 	[[ -f "$OLD_UNIT_FILE" ]] || refuse "$OLD_UNIT_FILE does not exist, so this host is not on the 7.x unit"
 	[[ -n "$SERVICE_USER" ]] || refuse "$OLD_UNIT names no User="
 	[[ "$(id -un)" == "$SERVICE_USER" ]] || refuse "$OLD_UNIT runs as $SERVICE_USER; run this as that user"
@@ -564,7 +580,7 @@ start_detached() {
 		if [[ -e "$STARTED" && ! -s "$RESULT" ]]; then
 			refuse "$STATE_DIR records a cutover with no result; read $LOG, then run $SCRIPT_PATH --revert"
 		fi
-		mv -T "$STATE_DIR" "$STATE_DIR.$(date -u +%Y%m%dT%H%M%SZ)"
+		mv -T --no-copy "$STATE_DIR" "$STATE_DIR.$(date -u +%Y%m%dT%H%M%SZ)"
 	fi
 	mkdir -p "$STATE_DIR"
 	chmod 0700 "$STATE_DIR"
@@ -591,6 +607,7 @@ prebuild() {
 }
 
 write_result() {
+	# This newly written sibling must also publish preflight's unsupported-mv refusal.
 	printf '%s\n' "$*" >"$RESULT.tmp"
 	mv -f "$RESULT.tmp" "$RESULT"
 	log "result: $*"
@@ -651,26 +668,26 @@ run_apply() {
 	done
 
 	CURRENT_STEP="moving the storage"
-	mv -T "$OLD_CFG" "$NEW_CFG"
-	if [[ -d "$OLD_ETC" ]]; then sudo -n mv -T "$OLD_ETC" "$NEW_ETC"; fi
-	if [[ -e "$OLD_DOT" ]]; then mv -T "$OLD_DOT" "$NEW_DOT"; fi
+	mv -T --no-copy "$OLD_CFG" "$NEW_CFG"
+	if [[ -d "$OLD_ETC" ]]; then sudo -n mv -T --no-copy "$OLD_ETC" "$NEW_ETC"; fi
+	if [[ -e "$OLD_DOT" ]]; then mv -T --no-copy "$OLD_DOT" "$NEW_DOT"; fi
 	for file in "$NEW_CFG"/better-ccflare.*; do
 		[[ -e "$file" || -L "$file" ]] || continue
 		name="${file##*/}"
 		target="$NEW_CFG/hov-router.${name#better-ccflare.}"
 		[[ ! -e "$target" && ! -L "$target" ]]
-		mv -T "$file" "$target"
+		mv -T --no-copy "$file" "$target"
 	done
-	if [[ -e "$NEW_CFG/handoff" ]]; then mv -T "$NEW_CFG/handoff" "$NEW_CFG/handoff.pre-8.0.0"; fi
+	if [[ -e "$NEW_CFG/handoff" ]]; then mv -T --no-copy "$NEW_CFG/handoff" "$NEW_CFG/handoff.pre-8.0.0"; fi
 
 	CURRENT_STEP="renaming the keys in $NEW_ETC"
 	while IFS= read -r name; do
 		file="$NEW_ETC/$name"
 		sudo -n cp --preserve=all "$file" "$file.cutover-backup-tmp"
-		sudo -n mv -T "$file.cutover-backup-tmp" "$file$ENV_BACKUP_SUFFIX"
+		sudo -n mv -T --no-copy "$file.cutover-backup-tmp" "$file$ENV_BACKUP_SUFFIX"
 		sudo -n cp --preserve=all "$file" "$file.cutover-tmp"
 		sudo -n cat "$file" | rename_names env "${file##*/}" 2>/dev/null | sudo -n tee "$file.cutover-tmp" >/dev/null
-		sudo -n mv -f "$file.cutover-tmp" "$file"
+		sudo -n mv -f --no-copy "$file.cutover-tmp" "$file"
 	done <"$stage/env-files"
 
 	CURRENT_STEP="writing $NEW_UNIT"
@@ -725,9 +742,9 @@ move_back() {
 	[[ -e "$from" || -L "$from" ]] || return 0
 	if [[ -e "$to" || -L "$to" ]]; then
 		log "$to appeared during the cutover; setting it aside"
-		"${runner[@]}" mv -T "$to" "$to.recreated-$(date -u +%Y%m%dT%H%M%SZ)" || return 1
+		"${runner[@]}" mv -T --no-copy "$to" "$to.recreated-$(date -u +%Y%m%dT%H%M%SZ)" || return 1
 	fi
-	"${runner[@]}" mv -T "$from" "$to" || return 1
+	"${runner[@]}" mv -T --no-copy "$from" "$to" || return 1
 }
 
 # Brings the old unit back from whatever state the host is in. Each step reads
@@ -739,6 +756,7 @@ revert_host() {
 		log "$OLD_UNIT_FILE is gone; nothing to revert to"
 		return 1
 	}
+	require_rename_only_mv || return 1
 	if [[ -e "$NEW_UNIT_FILE" || -e "$NEW_DROPINS" || -e "$NEW_CONTROL" ]]; then
 		sudo -n systemctl stop "$NEW_UNIT" || true
 		sudo -n systemctl disable "$NEW_UNIT" || true
@@ -763,7 +781,7 @@ revert_host() {
 		file="$etc_dir/$name"
 		sudo -n rm -f "$file.cutover-tmp" "$file.cutover-backup-tmp" || return 1
 		if [[ -f "$file$ENV_BACKUP_SUFFIX" ]]; then
-			sudo -n mv -f "$file$ENV_BACKUP_SUFFIX" "$file" || return 1
+			sudo -n mv -f --no-copy "$file$ENV_BACKUP_SUFFIX" "$file" || return 1
 		fi
 	done <"$STATE_DIR/stage/env-files" || return 1
 
@@ -777,8 +795,8 @@ revert_host() {
 		fi
 	done
 	if [[ -e "$cfg/handoff.pre-8.0.0" ]]; then
-		if [[ -e "$cfg/handoff" ]]; then mv -T "$cfg/handoff" "$cfg/handoff.8.0.0-reverted-$stamp" || return 1; fi
-		mv -T "$cfg/handoff.pre-8.0.0" "$cfg/handoff" || return 1
+		if [[ -e "$cfg/handoff" ]]; then mv -T --no-copy "$cfg/handoff" "$cfg/handoff.8.0.0-reverted-$stamp" || return 1; fi
+		mv -T --no-copy "$cfg/handoff.pre-8.0.0" "$cfg/handoff" || return 1
 	fi
 	for file in "$cfg"/hov-router.*; do
 		[[ -e "$file" || -L "$file" ]] || continue

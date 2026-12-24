@@ -1,94 +1,25 @@
 import { describe, expect, it } from "bun:test";
-import type { AlertEvent } from "@hov-router/types";
-import {
-	ALERT_ATTENTION_WINDOW_MS,
-	alertBadgeLabel,
-	alertsNeedingAttention,
-} from "./alert-attention";
+import { alertBadgeLabel, formatElapsed } from "./alert-attention";
 
-const NOW = 1_800_000_000_000;
-const HOUR = 60 * 60 * 1000;
-
-let nextId = 0;
-function alert(overrides: Partial<AlertEvent>): AlertEvent {
-	nextId += 1;
-	return {
-		id: `alert-${nextId}`,
-		timestamp: NOW - HOUR,
-		type: "auth_failure",
-		severity: "critical",
-		title: "Synthetic alert",
-		message: "Made up for a test.",
-		value: null,
-		threshold: null,
-		account: null,
-		model: null,
-		project: null,
-		requestId: null,
-		acknowledged: false,
-		...overrides,
-	};
-}
-
-describe("alertsNeedingAttention", () => {
-	it("counts unacknowledged warning and critical alerts from the last day", () => {
-		const result = alertsNeedingAttention(
-			[
-				alert({ severity: "critical" }),
-				alert({ severity: "warning", timestamp: NOW - 23 * HOUR }),
-			],
-			NOW,
-			200,
-		);
-		expect(result).toEqual({ count: 2, truncated: false });
+describe("alertBadgeLabel (#1202)", () => {
+	it("hides the badge when attention count is zero or missing", () => {
+		expect(alertBadgeLabel(undefined)).toBeUndefined();
+		expect(alertBadgeLabel({ attention: 0 })).toBeUndefined();
 	});
 
-	it("never counts info alerts, acknowledged alerts or alerts older than a day", () => {
-		const result = alertsNeedingAttention(
-			[
-				alert({ severity: "info", type: "cache_efficiency_recovered" }),
-				alert({ acknowledged: true }),
-				alert({ timestamp: NOW - 25 * HOUR }),
-			],
-			NOW,
-			200,
-		);
-		expect(result).toEqual({ count: 0, truncated: false });
-	});
-
-	it("counts an alert exactly at the window edge", () => {
-		const result = alertsNeedingAttention(
-			[alert({ timestamp: NOW - ALERT_ATTENTION_WINDOW_MS })],
-			NOW,
-			200,
-		);
-		expect(result.count).toBe(1);
-	});
-
-	it("marks the count truncated when a full page is still inside the window", () => {
-		const page = [alert({}), alert({}), alert({ severity: "info" })];
-		expect(alertsNeedingAttention(page, NOW, 3)).toEqual({
-			count: 2,
-			truncated: true,
-		});
-	});
-
-	it("does not mark a full page truncated once it reaches past the window", () => {
-		const page = [alert({}), alert({ timestamp: NOW - 30 * HOUR })];
-		expect(alertsNeedingAttention(page, NOW, 2)).toEqual({
-			count: 1,
-			truncated: false,
-		});
+	it("renders exact counts up to 99 and caps at 99+", () => {
+		expect(alertBadgeLabel({ attention: 1 })).toBe("1");
+		expect(alertBadgeLabel({ attention: 12 })).toBe("12");
+		expect(alertBadgeLabel({ attention: 99 })).toBe("99");
+		expect(alertBadgeLabel({ attention: 100 })).toBe("99+");
 	});
 });
 
-describe("alertBadgeLabel", () => {
-	it("hides the badge when nothing needs attention", () => {
-		expect(alertBadgeLabel({ count: 0, truncated: false })).toBeUndefined();
-	});
-
-	it("shows the count, with a plus when the list was cut short", () => {
-		expect(alertBadgeLabel({ count: 3, truncated: false })).toBe("3");
-		expect(alertBadgeLabel({ count: 200, truncated: true })).toBe("200+");
+describe("formatElapsed", () => {
+	it("formats seconds, minutes, hours, and days concisely", () => {
+		expect(formatElapsed(30_000)).toBe("30s");
+		expect(formatElapsed(5 * 60_000)).toBe("5m");
+		expect(formatElapsed(95 * 60_000)).toBe("1h 35m");
+		expect(formatElapsed(26 * 3_600_000)).toBe("1d 2h");
 	});
 });

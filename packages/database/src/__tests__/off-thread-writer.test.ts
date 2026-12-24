@@ -395,6 +395,73 @@ describe("off-thread writer real protocol", () => {
 		expect(adapter.writerAttached()).toBe(false);
 		expect(db.query("PRAGMA query_only").get()).toEqual({ query_only: 0 });
 	});
+
+	it("isolates constraint failures inside a coalesced group-commit burst and preserves strict FIFO order across modes", async () => {
+		const { dbPath, db, adapter, writer } = realFixture();
+		adapter.setWriter(writer);
+		// Warm the worker so subsequent burst writes queue while the first holds the lock.
+		await adapter.run("INSERT INTO t(v) VALUES ('seed')");
+
+		const holder = new Database(dbPath);
+		cleanups.push(() => holder.close());
+		holder.exec("BEGIN IMMEDIATE");
+
+		// Queue a burst containing a duplicate ('b' twice) plus mixed run/runWithChanges/runReturningOne/batch.
+		const p0 = adapter.run("INSERT INTO t(v) VALUES (?)", ["a"]);
+		const p1 = adapter.runWithChanges("INSERT INTO t(v) VALUES (?)", ["b"]);
+		const p2 = adapter
+			.runWithChanges("INSERT INTO t(v) VALUES (?)", ["b"])
+			.catch((error) => error);
+		const p3 = adapter.run("INSERT INTO t(v) VALUES (?)", ["c"]);
+		const p4 = adapter.runReturningOne<{ v: string }>(
+			"INSERT INTO t(v) VALUES (?) RETURNING v",
+			["d"],
+		);
+		const p5 = adapter.runBatchWithChanges([
+			{ sql: "INSERT INTO t(v) VALUES (?)", params: ["e"], expectedChanges: 1 },
+			{
+				sql: "UPDATE t SET v = v || '!' WHERE v = ?",
+				params: ["e"],
+				expectedChanges: 1,
+			},
+		]);
+		const p6 = adapter.run("INSERT INTO t(v) VALUES (?)", ["f"]);
+
+		await turns();
+		holder.exec("COMMIT");
+
+		await p0;
+		expect(await p1).toBe(1);
+		const dupError = (await p2) as Error & { code?: string };
+		expect(dupError).toBeInstanceOf(Error);
+		expect(dupError.code).toBe("SQLITE_CONSTRAINT_UNIQUE");
+		await p3;
+		expect(await p4).toEqual({ v: "d" });
+		expect(await p5).toEqual([1, 1]);
+		await p6;
+
+		expect(
+			db
+				.query<{ v: string }, []>("SELECT v FROM t ORDER BY id")
+				.all()
+				.map((row) => row.v),
+		).toEqual(["seed", "a", "b", "c", "d", "e!", "f"]);
+		// seed + a + b + c + d + batch + f = 7 successful writes (duplicate 'b' rejected).
+		expect(writer.writesServed).toBe(7);
+	});
+
+	it("evicts old entries from the bounded worker statement cache cleanly", async () => {
+		const { db, adapter, writer } = realFixture();
+		adapter.setWriter(writer);
+		// Exceed MAX_CACHED_STATEMENTS (256) with distinct SQL strings to exercise LRU eviction + finalize().
+		for (let i = 0; i < 280; i++) {
+			await adapter.run(`INSERT INTO t(v) VALUES ('cache_${i}')`);
+		}
+		expect(
+			db.query<{ n: number }, []>("SELECT count(*) AS n FROM t").get(),
+		).toEqual({ n: 280 });
+		expect(writer.writesServed).toBe(280);
+	});
 });
 
 describe("off-thread writer fault lifecycle", () => {
@@ -493,6 +560,64 @@ describe("off-thread writer fault lifecycle", () => {
 		workers[0]?.answer();
 		expect(await good).toBe(1);
 		expect(workers).toHaveLength(1);
+	});
+
+	it("rejects only the non-cloneable write inside a queued group-commit burst", async () => {
+		class GroupCloningWorker extends CloningWorker {
+			override postMessage(message: Record<string, unknown>) {
+				structuredClone(message);
+				this.messages.push(message);
+				if (message.kind === "open")
+					queueMicrotask(() => this.emit({ kind: "ready", groupRun: true }));
+				if (message.kind === "retire")
+					queueMicrotask(() => this.emit({ kind: "retired" }));
+			}
+			answerGroup() {
+				const msg = this.messages.find(
+					(m) =>
+						m.kind === "write-group" &&
+						!this.answered.has((m.items as Array<{ id: number }>)[0]?.id ?? -1),
+				);
+				if (!msg) throw new Error("no unanswered write-group");
+				const items = msg.items as Array<{ id: number }>;
+				for (const item of items) this.answered.add(item.id);
+				this.emit({
+					kind: "group-result",
+					results: items.map((item) => ({ id: item.id, ok: true, value: 1 })),
+					ms: 1,
+				});
+			}
+		}
+
+		const { writer, workers } = fakeWriter(
+			{ writeTimeoutMs: 500 },
+			() => new GroupCloningWorker(),
+		);
+		const first = writer.run("INSERT INTO t(v) VALUES (?)", ["first"]);
+		const second = writer.run("INSERT INTO t(v) VALUES (?)", ["second"]);
+		const bad = writer
+			.run("INSERT INTO t(v) VALUES (?)", [() => "not cloneable"])
+			.catch((error) => error);
+		const third = writer.run("INSERT INTO t(v) VALUES (?)", ["third"]);
+		const fourth = writer.run("INSERT INTO t(v) VALUES (?)", ["fourth"]);
+
+		await turns();
+		// Answer first (sent directly); flushing the queue hits non-cloneable in group,
+		// so it falls back to posting second individually.
+		workers[0]?.answer(1);
+		expect(await first).toBe(1);
+		await turns();
+		// Answer second; flushing next rejects bad alone and groups [third, fourth].
+		workers[0]?.answer(1);
+		expect(await second).toBe(1);
+		const caught = await bad;
+		expect(caught).toBeInstanceOf(Error);
+		expect(caught).not.toBeInstanceOf(OffThreadWriteOutcomeUnknownError);
+		await turns();
+		workers[0]?.answerGroup();
+		expect(await third).toBe(1);
+		expect(await fourth).toBe(1);
+		expect(writer.writesServed).toBe(4);
 	});
 });
 

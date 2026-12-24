@@ -1,4 +1,3 @@
-// packages/http-api/src/handlers/usage-history.ts
 import {
 	errorResponse,
 	InternalServerError,

@@ -81,7 +81,6 @@ export function createAgentsListHandler(dbOps: DatabaseOperations) {
 				(a) => a.source === "plugin",
 			);
 
-			// Get workspaces
 			const workspaces = agentRegistry.getWorkspaces();
 
 			return jsonResponse({
@@ -117,7 +116,6 @@ export function createAgentPreferenceUpdateHandler(
 				throw BadRequest(`Invalid model. ${allowedModelErrorMessage()}`);
 			}
 
-			// Update preference
 			await dbOps.setAgentPreference(agentId, model);
 
 			const warning = await getLiveCatalogWarning(modelCatalog, model);
@@ -183,7 +181,6 @@ export function createBulkAgentPreferenceUpdateHandler(
 				);
 			}
 
-			// Get all agents from the registry
 			const agents = await agentRegistry.getAgents();
 			const agentIds = agents.map((agent) => agent.id);
 
@@ -191,7 +188,6 @@ export function createBulkAgentPreferenceUpdateHandler(
 				return jsonResponse({ message: "No agents found to update" });
 			}
 
-			// Update all agent preferences in bulk
 			await dbOps.setBulkAgentPreferences(agentIds, modelValidation);
 
 			log.info(

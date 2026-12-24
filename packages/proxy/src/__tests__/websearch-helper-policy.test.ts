@@ -107,21 +107,6 @@ const invalidBodies: [string, unknown][] = [
 		"duplicate declarations",
 		{ ...fresh(), tools: [...fresh().tools, ...fresh().tools] },
 	],
-	[
-		"incomplete history scan",
-		{
-			...fresh(),
-			messages: [
-				{
-					role: "user",
-					content: Array.from({ length: 16385 }, () => ({
-						type: "text",
-						text: "query",
-					})),
-				},
-			],
-		},
-	],
 	["malformed message", { ...fresh(), messages: [null] }],
 ];
 
@@ -155,6 +140,32 @@ describe("fresh standalone WebSearch policy", () => {
 	});
 	it.each(invalidBodies)("denies %s", (_name, body) => {
 		expect(isFreshWebSearchHelper(body)).toBe(false);
+	});
+	// The replay scan has no cap (#431), so a message's length neither denies a
+	// helper nor hides a non-text block placed past the old 16,384-block limit.
+	it("judges a long message by every block it holds", () => {
+		const blocks = Array.from({ length: 16385 }, () => ({
+			type: "text",
+			text: "query",
+		}));
+		const withMessage = (content: unknown[]) => ({
+			...fresh(),
+			messages: [{ role: "user", content }],
+		});
+		expect(isFreshWebSearchHelper(withMessage(blocks))).toBe(true);
+		expect(
+			isFreshWebSearchHelper(
+				withMessage([
+					...blocks,
+					{
+						type: "server_tool_use",
+						id: "srvtoolu_01",
+						name: "web_search",
+						input: { query: "query" },
+					},
+				]),
+			),
+		).toBe(false);
 	});
 	it.each([
 		"explicit",

@@ -73,6 +73,9 @@ describe("chat-template reasoning opt-in", () => {
 		["high", "high"],
 		["xhigh", "max"],
 		["max", "max"],
+		// Above the ladder's top: the nearest it has, not the server default
+		// the ignored nested field would leave.
+		["ultra", "max"],
 	];
 	for (const [from, to] of cases) {
 		it(`allowlisted account: ${from} -> chat_template_kwargs.reasoning_effort=${to}`, async () => {

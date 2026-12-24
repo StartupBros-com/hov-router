@@ -246,7 +246,6 @@ export function AccountModelMappingsDialog({
 	const initialAccount = useRef(account);
 	initialAccount.current = account;
 	const accountId = account?.id;
-	// Update form when account changes
 	useEffect(() => {
 		if (!isOpen || !accountId) return;
 		const account = initialAccount.current;

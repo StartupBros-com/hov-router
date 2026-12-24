@@ -19,6 +19,7 @@ Router releases publish a Linux x86_64 binary only. The [platform notes](referen
 - [CLI commands](cli.md) and [HTTP API](api-http.md).
 - [Configuration](configuration.md): environment variables, authentication settings, telemetry, and model controls.
 - [Provider system](providers.md) and [model mappings](models.md).
+- [Antigravity (Gemini) through Claude Code](antigravity-adapter.md): `hov-router agy-adapter`, a loopback adapter that runs the unmodified `agy` behind an `anthropic-compatible` account.
 - [Account routing architecture](routing-architecture.md), [load-balancing strategies](load-balancing.md), and [Combos](combos.md).
 - [Auto-fallback](auto-fallback.md).
 - [OAuth re-authentication](oauth-reauthentication.md): renew an expired sign-in without losing the account's settings or history.

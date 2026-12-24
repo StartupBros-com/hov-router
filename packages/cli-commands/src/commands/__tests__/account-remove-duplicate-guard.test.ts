@@ -110,7 +110,6 @@ describe("removeAccountById / removeAccount duplicate-name safety", () => {
 		expect(result.success).toBe(false);
 		expect(result.message).toMatch(/multiple/i);
 
-		// No row was deleted.
 		const stillThere = await dbOps
 			.getAdapter()
 			.queryMain<{ id: string }>(

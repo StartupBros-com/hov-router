@@ -73,3 +73,36 @@ describe("api.getHealth", () => {
 		expect(await api.getHealth()).toBeNull();
 	});
 });
+
+describe("api.getTailscaleDashboardOrigin", () => {
+	test("reads the origin from /health without a key, even from a 503", async () => {
+		stubFetch(() =>
+			json(
+				{
+					status: "degraded",
+					pool: POOL,
+					tailscaleDashboardOrigin: "https://router.example.ts.net",
+				},
+				503,
+			),
+		);
+		expect(await api.getTailscaleDashboardOrigin()).toBe(
+			"https://router.example.ts.net",
+		);
+		expect(calls).toEqual(["/health"]);
+	});
+
+	test("is null for an older router, a drain body or a failed request", async () => {
+		stubFetch(() => json({ status: "ok", pool: POOL }, 200));
+		expect(await api.getTailscaleDashboardOrigin()).toBeNull();
+		stubFetch(() =>
+			json(
+				{ error: "service_unavailable", message: "HoV Router is restarting" },
+				503,
+			),
+		);
+		expect(await api.getTailscaleDashboardOrigin()).toBeNull();
+		stubFetch(() => Promise.reject(new TypeError("Failed to fetch")));
+		expect(await api.getTailscaleDashboardOrigin()).toBeNull();
+	});
+});

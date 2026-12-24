@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Logger } from "@hov-router/logger";
-import { CACHE_HEALTH_STATE_SCHEMA } from "./cache-health-schema";
 import { restrictDbFile } from "./file-modes";
 import { foldLegacyModelMappings } from "./legacy-model-mapping-fold";
 import { addPerformanceIndexes } from "./performance-indexes";
@@ -394,6 +393,8 @@ function ensureCodexResetCreditsSchema(db: Database): void {
 			applicable_available_count INTEGER,
 			counts_present INTEGER NOT NULL DEFAULT 0,
 			counts_observed_at INTEGER,
+			refill_wait_until INTEGER,
+			refill_wait_poll_at INTEGER,
 			listed_available_count INTEGER,
 			listed_applicable_count INTEGER,
 			last_list_success_at INTEGER,
@@ -440,6 +441,11 @@ function ensureCodexResetCreditsSchema(db: Database): void {
  * The partial unique index allows one open request per account.
  * `chatgpt_account_hash` names the ChatGPT account the request was confirmed
  * for; a retry is sent only while the token still names that account.
+ * `origin` says whether a person asked for the request or the account's
+ * automatic-use switch did. `capacity_seen_at` is when a usage poll fetched
+ * after the request's latest attempt first showed the weekly window below
+ * its limit; until then no automatic request may open on the account or on
+ * any account that signs in to the same ChatGPT account.
  */
 function ensureCodexResetRedemptionsSchema(db: Database): void {
 	db.run(`
@@ -459,7 +465,9 @@ function ensureCodexResetRedemptionsSchema(db: Database): void {
 			requested_at INTEGER NOT NULL,
 			attempted_at INTEGER NOT NULL,
 			completed_at INTEGER,
-			attempts INTEGER NOT NULL DEFAULT 1
+			attempts INTEGER NOT NULL DEFAULT 1,
+			origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual', 'auto')),
+			capacity_seen_at INTEGER
 		)
 	`);
 	db.run(
@@ -498,6 +506,54 @@ function ensureMemberNoticesSchema(db: Database): void {
 	db.run(
 		`CREATE INDEX IF NOT EXISTS idx_member_notices_due
 		 ON member_notices(delivered_at, next_attempt_at)`,
+	);
+}
+
+function ensureIncidentsSchema(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS incidents (
+			id TEXT PRIMARY KEY,
+			fingerprint TEXT NOT NULL,
+			rule_id TEXT NOT NULL,
+			category TEXT NOT NULL,
+			tier TEXT NOT NULL CHECK (tier IN ('page', 'advisory')),
+			severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+			status TEXT NOT NULL CHECK (status IN ('pending', 'open', 'resolved')),
+			title TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			blast_radius TEXT,
+			action_label TEXT,
+			action_href TEXT,
+			account_id TEXT,
+			account_name TEXT,
+			provider TEXT,
+			model TEXT,
+			evidence_json TEXT NOT NULL DEFAULT '{}',
+			occurrences INTEGER NOT NULL DEFAULT 1,
+			flap_count INTEGER NOT NULL DEFAULT 0,
+			first_seen_at INTEGER NOT NULL,
+			opened_at INTEGER,
+			last_seen_at INTEGER NOT NULL,
+			resolved_at INTEGER,
+			acknowledged_at INTEGER,
+			snoozed_until INTEGER,
+			notified_at INTEGER,
+			resolved_notified_at INTEGER,
+			discord_message_id TEXT,
+			delivery_error TEXT
+		)
+	`);
+	db.run(
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_fingerprint ON incidents(fingerprint) WHERE status IN ('pending', 'open')`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_status_tier ON incidents(status, tier, last_seen_at DESC)`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_resolved_at ON incidents(resolved_at DESC) WHERE status = 'resolved'`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_fingerprint_resolved ON incidents(fingerprint, resolved_at DESC) WHERE status = 'resolved'`,
 	);
 }
 
@@ -586,7 +642,13 @@ export function ensureSchema(db: Database): void {
 			requires_reauth INTEGER DEFAULT 0,
 			extra_usage_holds TEXT,
 			overage_billed_at INTEGER,
-			overage_billed_family TEXT
+			overage_billed_family TEXT,
+			codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
+			codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
+			codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
+			renewal_date TEXT,
+			renewal_interval TEXT,
+			subscription_active_until INTEGER
 		)
 	`);
 
@@ -641,7 +703,7 @@ export function ensureSchema(db: Database): void {
 	`);
 
 	ensureRoutingAttemptsSchema(db);
-	db.run(CACHE_HEALTH_STATE_SCHEMA);
+	ensureIncidentsSchema(db);
 
 	// Create indexes for faster queries
 	db.run(
@@ -658,31 +720,6 @@ export function ensureSchema(db: Database): void {
 	// index load-bearing (#252).
 	db.run(
 		`CREATE INDEX IF NOT EXISTS idx_requests_account_timestamp ON requests(account_used, timestamp DESC)`,
-	);
-
-	// Create alerts table for threshold and anomaly alert history
-	db.run(`
-		CREATE TABLE IF NOT EXISTS alerts (
-			id TEXT PRIMARY KEY,
-			timestamp INTEGER NOT NULL,
-			type TEXT NOT NULL,
-			severity TEXT NOT NULL,
-			title TEXT NOT NULL,
-			message TEXT NOT NULL,
-			value REAL,
-			threshold REAL,
-			account TEXT,
-			model TEXT,
-			project TEXT,
-			request_id TEXT,
-			acknowledged INTEGER NOT NULL DEFAULT 0
-		)
-	`);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_alerts_timestamp ON alerts(timestamp DESC)`,
-	);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_alerts_acknowledged ON alerts(acknowledged)`,
 	);
 
 	// Create request_payloads table for storing full request/response data
@@ -1138,6 +1175,9 @@ export function ensureSchema(db: Database): void {
 		`CREATE INDEX IF NOT EXISTS idx_external_usage_account_time ON external_usage_events(account_id, event_ts)`,
 	);
 	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_external_usage_source_session ON external_usage_events(source_kind, session_id)`,
+	);
+	db.run(
 		`CREATE TABLE IF NOT EXISTS external_usage_scan_lease (id TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL)`,
 	);
 	db.run(`CREATE TABLE IF NOT EXISTS external_usage_sources (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL,
@@ -1484,6 +1524,7 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 		   auto_pause_on_overage_enabled = ${agg("MAX", "auto_pause_on_overage_enabled")},
 		   peak_hours_pause_enabled = ${agg("MAX", "peak_hours_pause_enabled")},
 		   codex_credit_drain_enabled = ${agg("MAX", "codex_credit_drain_enabled")},
+		   codex_auto_redeem_enabled = ${agg("MAX", "codex_auto_redeem_enabled")},
 		   -- public_value_* (including public_value_plan) is deliberately NOT
 		   -- merged: published state is never inherited from a deleted duplicate
 		   -- (fail closed). The survivor keeps only its own values.
@@ -1494,7 +1535,22 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 		   rate_limited_reason = COALESCE(rate_limited_reason, ${freshest("rate_limited_reason")}),
 		   model_mappings = COALESCE(model_mappings, ${freshest("model_mappings")}),
 		   cross_region_mode = COALESCE(cross_region_mode, ${freshest("cross_region_mode")}),
-		   billing_type = COALESCE(billing_type, ${freshest("billing_type")})
+		   billing_type = COALESCE(billing_type, ${freshest("billing_type")}),
+		   -- renewal_date and renewal_interval travel as a pair: a survivor
+		   -- without a date takes both from the freshest row that has one, so a
+		   -- date is never combined with another row's interval. SET expressions
+		   -- read the pre-update row, so both see the survivor's own date.
+		   renewal_date = COALESCE(renewal_date, ${freshest("renewal_date")}),
+		   renewal_interval = CASE WHEN renewal_date IS NULL
+		     THEN (SELECT renewal_interval FROM accounts ${groupScope}
+		             AND renewal_date IS NOT NULL
+		             ORDER BY COALESCE(refresh_token_issued_at, 0) DESC, created_at DESC, id ASC
+		             LIMIT 1)
+		     ELSE renewal_interval END,
+		   -- The latest period end any duplicate's sign-in reported; NULL stays
+		   -- NULL (MAX ignores NULLs), never 0.
+		   subscription_active_until = (SELECT MAX(subscription_active_until)
+		                                FROM accounts ${groupScope})
 		 WHERE id = $survivor_id`,
 	);
 
@@ -2021,11 +2077,53 @@ function dropRedundantIndexes(db: Database): void {
 	}
 }
 
+/**
+ * Automatic use of banked resets (#1114) added `origin` and
+ * `capacity_seen_at`. Rows written before it were all manual, and each
+ * closed one counts as already followed by room, so an older redemption never
+ * holds the switch back on its first use. An open row stays unmarked: it
+ * holds the switch back while open, and once it closes, a later poll must
+ * show room.
+ */
+function migrateCodexResetRedemptionsAutomaticUse(db: Database): void {
+	if (!tableHasColumn(db, "codex_reset_redemptions", "origin")) {
+		db.run(
+			`ALTER TABLE codex_reset_redemptions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual', 'auto'))`,
+		);
+	}
+	if (!tableHasColumn(db, "codex_reset_redemptions", "capacity_seen_at")) {
+		db.run(
+			`ALTER TABLE codex_reset_redemptions ADD COLUMN capacity_seen_at INTEGER`,
+		);
+		db.run(
+			`UPDATE codex_reset_redemptions
+			 SET capacity_seen_at = COALESCE(completed_at, attempted_at)
+			 WHERE capacity_seen_at IS NULL
+			   AND state NOT IN ('pending', 'unknown', 'retryable')`,
+		);
+	}
+}
+
 export function runMigrations(db: Database, dbPath?: string): void {
 	ensureQualityRouteSchema(db);
 	// Ensure base schema exists first (outside transaction as it creates tables)
 	ensureSchema(db);
-	db.run(CACHE_HEALTH_STATE_SCHEMA);
+	if (!tableHasColumn(db, "codex_reset_credit_state", "refill_wait_until")) {
+		db.run(
+			"ALTER TABLE codex_reset_credit_state ADD COLUMN refill_wait_until INTEGER",
+		);
+	}
+	if (!tableHasColumn(db, "codex_reset_credit_state", "refill_wait_poll_at")) {
+		db.run(
+			"ALTER TABLE codex_reset_credit_state ADD COLUMN refill_wait_poll_at INTEGER",
+		);
+	}
+
+	migrateCodexResetRedemptionsAutomaticUse(db);
+	ensureIncidentsSchema(db);
+	// Incidents replaced both tables (#1202). `alerts` holds the operator's history, so
+	// it stays, unread. cache_health_state only ever held current cooldowns.
+	db.run("DROP TABLE IF EXISTS cache_health_state");
 	for (const [column, type] of [
 		["account_generation", "BIGINT"],
 		["cache_health_native", "INTEGER"],
@@ -2619,6 +2717,30 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Added codex_credit_drain_enabled column to accounts table");
 		}
 
+		if (
+			!initialAccountsColumnNames.includes("codex_auto_redeem_wait_for_refill")
+		) {
+			db.run(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0",
+			);
+		}
+
+		if (!initialAccountsColumnNames.includes("codex_auto_redeem_on_demand")) {
+			db.run(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0",
+			);
+		}
+
+		// Add codex_auto_redeem_enabled column: per-account opt-in to have the
+		// router use one banked reset by itself once the account's weekly
+		// window is full (issue #1114). Default 0 = only a person spends one.
+		if (!initialAccountsColumnNames.includes("codex_auto_redeem_enabled")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0",
+			).run();
+			log.info("Added codex_auto_redeem_enabled column to accounts table");
+		}
+
 		// Public subscription value feed roster (issue #536): per-account opt-in
 		// publication plus a server-generated opaque public id. Default 0 = not
 		// published; label and id stay NULL until set.
@@ -2643,6 +2765,25 @@ export function runMigrations(db: Database, dbPath?: string): void {
 				"ALTER TABLE accounts ADD COLUMN public_value_plan TEXT",
 			).run();
 			log.info("Added public_value_plan column to accounts table");
+		}
+
+		// Subscription renewal (issue #1274), display-only. renewal_date
+		// ('YYYY-MM-DD') and renewal_interval ('monthly' | 'yearly') are set by
+		// the operator; subscription_active_until (epoch ms) is the period end a
+		// ChatGPT sign-in token reported. All stay NULL until known.
+		if (!initialAccountsColumnNames.includes("renewal_date")) {
+			db.prepare("ALTER TABLE accounts ADD COLUMN renewal_date TEXT").run();
+			log.info("Added renewal_date column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("renewal_interval")) {
+			db.prepare("ALTER TABLE accounts ADD COLUMN renewal_interval TEXT").run();
+			log.info("Added renewal_interval column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("subscription_active_until")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN subscription_active_until INTEGER",
+			).run();
+			log.info("Added subscription_active_until column to accounts table");
 		}
 
 		// Extra-usage holds on Claude logins. extra_usage_holds is JSON: the time
@@ -2779,7 +2920,13 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					public_value_plan TEXT,
 					extra_usage_holds TEXT,
 					overage_billed_at INTEGER,
-					overage_billed_family TEXT
+					overage_billed_family TEXT,
+					codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
+					codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
+					codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
+					renewal_date TEXT,
+					renewal_interval TEXT,
+					subscription_active_until INTEGER
 				)
 			`).run();
 
@@ -2799,7 +2946,10 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					codex_credit_drain_enabled,
 					public_value_enabled, public_value_label, public_value_id,
 					public_value_plan,
-					extra_usage_holds, overage_billed_at, overage_billed_family
+					extra_usage_holds, overage_billed_at, overage_billed_family,
+					codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
+					codex_auto_redeem_on_demand,
+					renewal_date, renewal_interval, subscription_active_until
 				FROM accounts
 			`).run();
 
@@ -3128,7 +3278,6 @@ export function runMigrations(db: Database, dbPath?: string): void {
 		// their ADD COLUMN guards read the pre-migration column names, so a
 		// column dropped here stays missing until the next boot.
 		if (finalAccountsColumnNames.includes("account_tier")) {
-			// SQLite doesn't support DROP COLUMN directly, so we need to recreate the table
 			db.prepare(`
 			CREATE TABLE accounts_new AS
 			SELECT id, name, provider, api_key, refresh_token, access_token, expires_at,
@@ -3140,9 +3289,21 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			       pause_reason, requires_reauth, codex_credit_drain_enabled,
 			       public_value_enabled, public_value_label, public_value_id,
 			       public_value_plan,
-			       extra_usage_holds, overage_billed_at, overage_billed_family
+			       renewal_date, renewal_interval, subscription_active_until,
+			       extra_usage_holds, overage_billed_at, overage_billed_family,
+			       codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
+			       codex_auto_redeem_on_demand AS saved_on_demand
 			FROM accounts
 		`).run();
+
+			// CREATE TABLE AS SELECT copies values but not defaults or NOT NULL.
+			db.run(
+				"ALTER TABLE accounts_new ADD COLUMN codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0",
+			);
+			db.run(
+				"UPDATE accounts_new SET codex_auto_redeem_on_demand = 1 WHERE saved_on_demand = 1",
+			);
+			db.run("ALTER TABLE accounts_new DROP COLUMN saved_on_demand");
 
 			db.prepare(`DROP TABLE accounts`).run();
 			db.prepare(`ALTER TABLE accounts_new RENAME TO accounts`).run();
@@ -3381,6 +3542,15 @@ export function runMigrations(db: Database, dbPath?: string): void {
 		// Must follow every accounts-table rebuild above (they drop and recreate
 		// the table with a fixed index list), so it runs on every startup.
 		ensurePublicValueLabelUniqueIndex(db);
+
+		// Accelerate session-level lookups and deletes on external_usage_events
+		// (WHERE source_kind = ? AND session_id = ?).
+		if (tableHasColumn(db, "external_usage_events", "session_id")) {
+			db.prepare(
+				`CREATE INDEX IF NOT EXISTS idx_external_usage_source_session
+				 ON external_usage_events(source_kind, session_id)`,
+			).run();
+		}
 
 		// Last, so every covering index already exists: ensureSchema creates
 		// idx_requests_account_timestamp, addPerformanceIndexes creates

@@ -117,7 +117,6 @@ const mockDbOps = {
 	forceResetAccountRateLimit: () => true,
 };
 
-// Mock Database instance
 const mockDatabase = {
 	query: () => mockQuery,
 	run: () => {},
@@ -160,7 +159,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 
 	describe("Proactive Usage Data Fetching", () => {
 		it("should fetch usage data for Claude CLI OAuth accounts but not API key accounts", async () => {
-			// Setup: Create accounts handler with mocked dependencies
 			const accountsHandler = createMockAccountsListHandler(
 				CACHE_FRESHNESS_THRESHOLD_MS,
 			);
@@ -211,10 +209,8 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			// Mock empty cache (no fresh data)
 			mockUsageCache.getAge = () => null;
 
-			// Track usageCache.set calls
 			const setSpy = spyOn(mockUsageCache, "set");
 
-			// Execute the handler
 			const response = await accountsHandler();
 
 			// Verify usage data was cached only for OAuth accounts (not API key account)
@@ -231,7 +227,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 				CACHE_FRESHNESS_THRESHOLD_MS,
 			);
 
-			// Mock database response with OAuth account
 			const oauthAccount = {
 				id: "oauth-account-1",
 				name: "Claude OAuth Account",
@@ -269,7 +264,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			// Mock fresh cache data (age = 30 seconds)
 			mockUsageCache.getAge = () => 30000; // 30 seconds old
 
-			// Execute the handler
 			const response = await accountsHandler();
 
 			// Verify handler still works with fresh cache
@@ -281,7 +275,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 				CACHE_FRESHNESS_THRESHOLD_MS,
 			);
 
-			// Mock database response with OAuth account
 			const oauthAccount = {
 				id: "oauth-account-1",
 				name: "Claude OAuth Account",
@@ -319,10 +312,8 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			// Mock stale cache data (age = 120 seconds)
 			mockUsageCache.getAge = () => 120000; // 120 seconds old
 
-			// Track usageCache.set calls
 			const setSpy = spyOn(mockUsageCache, "set");
 
-			// Execute the handler
 			const response = await accountsHandler();
 
 			// Verify usage data was fetched and cached
@@ -568,7 +559,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			mockUsageCache.stopPolling.mockClear();
 			mockClearAccountRemovalTrackingForAccount.mockClear();
 
-			// Execute the handler
 			const response = await reloadHandler({} as Request, "test-account-id");
 
 			// Reload intentionally clears the refresh and usage caches, but it must not
@@ -588,10 +578,8 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 				provider: "openai-compatible",
 			});
 
-			// Clear any previous calls
 			mockUsageCache.delete.calls = [];
 
-			// Execute the handler
 			const response = await reloadHandler({} as Request, "test-account-id");
 
 			// Verify response indicates error for non-Anthropic account
@@ -1071,7 +1059,6 @@ function createMockAccountsListHandler(
 		);
 
 		const response = accounts.map((account) => {
-			// Get usage data from cache
 			const usageData = mockUsageCache.get(account.id);
 			let usageUtilization: number | null = null;
 			let usageWindow: string | null = null;

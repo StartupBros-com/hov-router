@@ -1,8 +1,11 @@
 import { registerUIRefresh } from "@hov-router/core";
+import type { ResetAdvisoriesResponse } from "@hov-router/types";
 import { AlertCircle, ChevronDown, Search, X } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import type { Account } from "../../api";
+import type { AccountTokenHealth } from "../../hooks/queries";
 import { cn } from "../../lib/utils";
+import { ResetAnnouncements } from "../overview/ResetAnnouncements";
 import { touchTargetClass } from "../ui/button";
 import { AccountListItem } from "./AccountListItem";
 import {
@@ -15,22 +18,29 @@ import {
 import type { AccountFamilyRoutingState } from "./account-routing";
 
 interface AccountListProps {
+	advisories?: ResetAdvisoriesResponse;
 	settingsErrors?: Readonly<Record<string, string | null>>;
 	onClearSettingsError?: (accountId: string) => void;
 	accounts: Account[] | undefined;
 	routingByAccountId?: Readonly<
 		Record<string, readonly AccountFamilyRoutingState[]>
 	>;
+	/** Fleet token health map fetched once by AccountsTab (eliminates per-row N+1). */
+	tokenHealthByAccountName?: Readonly<Record<string, AccountTokenHealth>>;
+	/** True while the parent's fleet token health fetch is still in flight. */
+	tokenHealthPending?: boolean;
 	onPauseToggle: (account: Account) => void;
 	onForceResetRateLimit: (account: Account) => void;
 	onRefreshUsage: (account: Account) => Promise<string | null>;
 	onRemove: (account: Account) => void;
 	onRename: (account: Account) => void;
 	onPriorityChange: (account: Account) => void;
+	onRenewalChange?: (account: Account) => void;
 	onAutoFallbackToggle: (account: Account) => void;
 	onBillingTypeToggle: (account: Account) => void;
 	onAutoPauseOnOverageToggle?: (account: Account) => void;
 	onCodexCreditDrainToggle?: (account: Account) => void;
+	onCodexAutoRedeemToggle?: (account: Account) => void;
 	onPublicValueToggle?: (account: Account) => void;
 	onPublicValueEditLabel?: (account: Account) => void;
 	onPeakHoursPauseToggle?: (account: Account) => void;
@@ -42,7 +52,7 @@ interface AccountListProps {
 	onUseReset?: (account: Account) => void;
 }
 
-export function AccountList(props: AccountListProps) {
+export function AccountList({ advisories, ...props }: AccountListProps) {
 	const { accounts, routingByAccountId } = props;
 	const [now, setNow] = useState(Date.now);
 	const clockId = useId();
@@ -89,8 +99,15 @@ export function AccountList(props: AccountListProps) {
 		);
 	}
 
+	const codex =
+		advisories && advisories.status !== "disabled"
+			? view.accounts.filter((account) => account.provider === "codex")
+			: [];
 	return (
 		<div className="min-w-0 space-y-3">
+			{codex.length > 0 && (
+				<ResetAnnouncements bulletin={advisories} accounts={codex} now={now} />
+			)}
 			{view.counts.attention > 0 && (
 				<AccountAttentionSummary
 					count={view.counts.attention}
@@ -287,25 +304,40 @@ export function accountListItems(
 		settingsErrors,
 		accounts,
 		routingByAccountId,
+		tokenHealthByAccountName,
+		tokenHealthPending,
 		...handlers
 	}: AccountListProps,
 	sort: AccountListSort = "priority",
 	now = Date.now(),
 ) {
-	const rows = (accounts ?? []).map((account) => (
-		<AccountListItem
-			key={account.id}
-			account={account}
-			now={now}
-			sortReset={
-				sort === "next-reset" ? accountNextReset(account, now) : undefined
-			}
-			settingsError={settingsErrors?.[account.id]}
-			routingStates={routingByAccountId?.[account.id]}
-			isPrimary={account.isPrimary}
-			{...handlers}
-		/>
-	));
+	const batchHealthActive =
+		tokenHealthByAccountName !== undefined || tokenHealthPending === true;
+	const rows = (accounts ?? []).map((account) => {
+		const tokenHealth = !batchHealthActive
+			? undefined
+			: tokenHealthPending && tokenHealthByAccountName === undefined
+				? ({ status: "loading", message: "Loading..." } as const)
+				: (tokenHealthByAccountName?.[account.name] ?? {
+						status: "unknown" as const,
+						message: "OAuth token status unavailable",
+					});
+		return (
+			<AccountListItem
+				key={account.id}
+				account={account}
+				now={now}
+				sortReset={
+					sort === "next-reset" ? accountNextReset(account, now) : undefined
+				}
+				settingsError={settingsErrors?.[account.id]}
+				routingStates={routingByAccountId?.[account.id]}
+				tokenHealth={tokenHealth}
+				isPrimary={account.isPrimary}
+				{...handlers}
+			/>
+		);
+	});
 	if (sort !== "priority") return rows;
 	const counts = {
 		active: (accounts ?? []).filter((account) => !account.paused).length,

@@ -128,6 +128,38 @@ describe("refreshPollingAccessToken (R25: no temporary resume/restore)", () => {
 		expect(account.refresh_token).toBe("refresh-from-generation-a");
 	});
 
+	it("skips token refresh while requires_reauth is true (#1202)", async () => {
+		const account = makeAccount({
+			created_at: 100,
+			requires_reauth: true,
+			access_token: "at-expired",
+			expires_at: Date.now() - 60_000,
+		});
+		let refreshCalled = false;
+		const dbOps = {
+			getAccount: async (_id: string) => ({ ...account }),
+			...makeNeverCalledPauseSpies(),
+		};
+		const proxyContext = {
+			dbOps,
+			refreshInFlight: new Map<string, Promise<string>>(),
+			provider: {
+				refreshToken: async () => {
+					refreshCalled = true;
+					return {
+						accessToken: "unexpected",
+						expiresAt: Date.now() + 3600_000,
+					};
+				},
+			},
+		} as unknown as Parameters<typeof refreshPollingAccessToken>[1];
+
+		await expect(
+			refreshPollingAccessToken(account, proxyContext),
+		).rejects.toThrow("requires re-authentication");
+		expect(refreshCalled).toBe(false);
+	});
+
 	it("fails closed without adopting replacement credentials for the same account ID", async () => {
 		const account = makeAccount({
 			created_at: 100,
@@ -370,6 +402,7 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 		let snapshotCallback:
 			| ((payload: { accountId: string; windows: never[] }) => void)
 			| undefined;
+		const snapshotWriteCalls: unknown[][] = [];
 		const alertCalls: unknown[][] = [];
 		const ledgerCalls: unknown[][] = [];
 		const startPolling = spyOn(usageCache, "startPolling").mockImplementation(
@@ -387,11 +420,13 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 				{
 					dbOps: {
 						getAccount: async () => account,
-						recordUsageSnapshot: async () => {},
+						recordUsageSnapshot: async (...args: unknown[]) => {
+							snapshotWriteCalls.push(args);
+						},
 					},
 				} as never,
 				{
-					evaluateUsageSnapshot: async (...args: unknown[]) => {
+					notifyUsageSnapshot: async (...args: unknown[]) => {
 						alertCalls.push(args);
 					},
 				} as never,
@@ -406,7 +441,8 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 			expect(snapshotCallback).toBeDefined();
 			snapshotCallback?.({ accountId: account.id, windows: [] });
 			for (let i = 0; i < 20; i++) await Promise.resolve();
-			expect(alertCalls[0]?.[4]).toBe(account.created_at);
+			expect(snapshotWriteCalls[0]?.[3]).toBe(account.created_at);
+			expect(alertCalls).toHaveLength(1);
 			expect(ledgerCalls[0]?.[3]).toBe(account.created_at);
 		} finally {
 			startPolling.mockRestore();
@@ -446,7 +482,7 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 					},
 				} as never,
 				{
-					evaluateUsageSnapshot: async (...args: unknown[]) => {
+					notifyUsageSnapshot: async (...args: unknown[]) => {
 						alertCalls.push(args);
 					},
 				} as never,
@@ -487,6 +523,164 @@ describe("startUsagePollingWithRefresh lease ownership", () => {
 			await settle();
 			expect(observed).toHaveLength(2);
 			expect(alertCalls).toHaveLength(3);
+		} finally {
+			startPolling.mockRestore();
+		}
+	});
+
+	it("passes only saved, anchored Codex polls to local evidence with the ledger timestamp", async () => {
+		const account = makeAccount({ created_at: 100, provider: "codex" });
+		let emit: ((payload: unknown) => void) | undefined;
+		let failed = false;
+		const calls: unknown[][] = [];
+		const persisted: number[] = [];
+		const startPolling = spyOn(usageCache, "startPolling").mockImplementation(
+			(...args) => {
+				emit = args[7] as typeof emit;
+			},
+		);
+		const lifecycle = new UsagePollingLifecycle<NodeJS.Timeout>({
+			schedule: setTimeout,
+			cancel: clearTimeout,
+		});
+		try {
+			await startUsagePollingWithRefresh(
+				account,
+				{
+					dbOps: {
+						getAccount: async () => account,
+						recordUsageSnapshot: async () => {
+							if (failed) throw new Error("fixture storage failure");
+						},
+					},
+				} as never,
+				undefined,
+				{
+					observeSnapshot: async (
+						_id: string,
+						_windows: unknown,
+						time: number,
+					) => {
+						persisted.push(time);
+					},
+				} as never,
+				lifecycle,
+				0,
+				90000,
+				undefined,
+				{
+					recordPoll: (...args) => {
+						calls.push(args);
+					},
+				},
+			);
+			const anchor = Date.now() + 86400000;
+			const sample = {
+				accountId: account.id,
+				provider: "codex",
+				codexAccountHash: "hash",
+				fetchStartedAt: Date.now(),
+				data: { plan_type: "pro" },
+				windows: [
+					{
+						windowKey: "seven_day",
+						active: true,
+						resetsAtMs: anchor,
+						utilization: 10,
+					},
+				],
+			};
+			async function send(value: unknown) {
+				emit?.(value);
+				await new Promise((resolve) => setImmediate(resolve));
+			}
+			await send(sample);
+			expect(calls).toEqual([
+				[
+					{ accountId: account.id, createdAt: account.created_at },
+					persisted[0],
+					"hash",
+					anchor,
+					"pro",
+					false,
+				],
+			]);
+			await send({
+				...sample,
+				windows: [
+					{
+						...sample.windows[0],
+						utilization: 0,
+						resetsAtMs: Date.now() + 7 * 86400000,
+					},
+				],
+			});
+			expect(calls[1]?.[3]).toBeNull();
+			expect(calls[1]?.[5]).toBe(true);
+			failed = true;
+			await send(sample);
+			expect(calls[2]?.[3]).toBeNull();
+			await send({ ...sample, provider: "anthropic" });
+			lifecycle.retire(account.id);
+			await send(sample);
+			expect(calls).toHaveLength(3);
+		} finally {
+			startPolling.mockRestore();
+		}
+	});
+
+	it("lets the Codex follow-up ask whether this poll registration is still current (#1114)", async () => {
+		const account = makeAccount({ created_at: 100 });
+		let snapshotCallback: ((payload: unknown) => void) | undefined;
+		let stored: typeof account | null = account;
+		const checks: Array<() => Promise<boolean>> = [];
+		const startPolling = spyOn(usageCache, "startPolling").mockImplementation(
+			(...args) => {
+				snapshotCallback = args[7] as typeof snapshotCallback;
+			},
+		);
+		const lifecycle = new UsagePollingLifecycle<number>({
+			schedule: () => 1,
+			cancel: () => {},
+		});
+		const settle = async () => {
+			for (let i = 0; i < 20; i++) await Promise.resolve();
+		};
+		try {
+			startUsagePollingWithRefresh(
+				account,
+				{
+					dbOps: {
+						getAccount: async () => stored,
+						recordUsageSnapshot: async () => {},
+					},
+				} as never,
+				{ notifyUsageSnapshot: async () => {} } as never,
+				{ observeSnapshot: async () => {} } as never,
+				lifecycle,
+				0,
+				90_000,
+				{
+					observeSnapshot: async (_payload, isCurrent) => {
+						if (isCurrent) checks.push(isCurrent);
+					},
+				},
+			);
+			await settle();
+			snapshotCallback?.({
+				accountId: account.id,
+				provider: "codex",
+				data: {},
+				windows: [],
+				fetchStartedAt: 5,
+			});
+			await settle();
+			expect(checks).toHaveLength(1);
+			expect(await checks[0]?.()).toBe(true);
+
+			// The account was removed: the follow-up must not act for it.
+			stored = null;
+			expect(await checks[0]?.()).toBe(false);
 		} finally {
 			startPolling.mockRestore();
 		}
@@ -631,7 +825,7 @@ describe("startUsagePollingWithRefresh restart hand-off (#866)", () => {
 			await startUsagePollingWithRefresh(
 				account,
 				proxyContext,
-				{ evaluateUsageSnapshot: async () => {} } as never,
+				{ notifyUsageSnapshot: async () => {} } as never,
 				{ observeSnapshot: async () => {} } as never,
 				lifecycle,
 			);

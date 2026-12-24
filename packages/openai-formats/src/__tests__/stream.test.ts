@@ -797,14 +797,14 @@ describe("transformStreamingResponse — tool calls", () => {
 	});
 });
 
-// ── transformStreamingResponse — flush (stream truncated without [DONE]) ─────
+// ── transformStreamingResponse — flush (no [DONE]) ───────────────────────────
 
 describe("transformStreamingResponse — flush path (no [DONE])", () => {
-	it("emits stop events when stream ends without [DONE] for text content", async () => {
+	it("surfaces abrupt_stream_eof without message_stop when text ends without finish_reason or [DONE]", async () => {
 		const encoder = new TextEncoder();
 		const body = new ReadableStream<Uint8Array>({
 			start(controller) {
-				// Send a text chunk but no [DONE]
+				// Send a text chunk with finish_reason: null and close without [DONE]
 				controller.enqueue(
 					encoder.encode(
 						`data: ${JSON.stringify({
@@ -816,7 +816,7 @@ describe("transformStreamingResponse — flush path (no [DONE])", () => {
 						})}\n\n`,
 					),
 				);
-				controller.close(); // close without [DONE]
+				controller.close();
 			},
 		});
 		const upstream = new Response(body, {
@@ -826,12 +826,103 @@ describe("transformStreamingResponse — flush path (no [DONE])", () => {
 		const raw = await readStream(transformed.body);
 		const events = parseSSEEvents(raw);
 		const types = events.map((e) => e.event);
-		// Should emit message_stop and message_delta even without [DONE]
-		expect(types).toContain("message_delta");
-		expect(types).toContain("message_stop");
+		expect(types).not.toContain("message_delta");
+		expect(types).not.toContain("message_stop");
+		expect(types).toContain("error");
+		const errorEvent = events.find((e) => e.event === "error");
+		expect(parseEventData(errorEvent ?? {}).error.type).toBe(
+			"abrupt_stream_eof",
+		);
+		expect(blockLifecycleViolations(events)).toEqual([]);
 	});
 
-	it("emits buffered tool call JSON on flush without [DONE]", async () => {
+	it("emits stop events when a sentinel-free stream ends after an explicit finish_reason for text content", async () => {
+		const encoder = new TextEncoder();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(
+					encoder.encode(
+						`data: ${JSON.stringify({
+							id: "c1",
+							model: "gpt-4",
+							choices: [
+								{
+									index: 0,
+									delta: { content: "Hello" },
+									finish_reason: "stop",
+								},
+							],
+						})}\n\n`,
+					),
+				);
+				controller.close(); // sentinel-free clean EOF after explicit finish_reason
+			},
+		});
+		const upstream = new Response(body, {
+			headers: { "content-type": "text/event-stream" },
+		});
+		const transformed = transformStreamingResponse(upstream);
+		const raw = await readStream(transformed.body);
+		const events = parseSSEEvents(raw);
+		const types = events.map((e) => e.event);
+		expect(types).toContain("message_delta");
+		expect(types).toContain("message_stop");
+		const msgDelta = events.find((e) => e.event === "message_delta");
+		expect(parseEventData(msgDelta ?? {}).delta.stop_reason).toBe("end_turn");
+		expect(blockLifecycleViolations(events)).toEqual([]);
+	});
+
+	it("emits buffered tool call JSON on flush without [DONE] when explicit finish_reason arrived", async () => {
+		const encoder = new TextEncoder();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(
+					encoder.encode(
+						`data: ${JSON.stringify({
+							id: "c1",
+							model: "gpt-4",
+							choices: [
+								{
+									index: 0,
+									delta: {
+										tool_calls: [
+											{
+												index: 0,
+												id: "call_flush",
+												type: "function",
+												function: { name: "fn", arguments: '{"x":1}' },
+											},
+										],
+									},
+									finish_reason: "tool_calls",
+								},
+							],
+						})}\n\n`,
+					),
+				);
+				controller.close(); // sentinel-free stream with explicit finish_reason
+			},
+		});
+		const upstream = new Response(body, {
+			headers: { "content-type": "text/event-stream" },
+		});
+		const transformed = transformStreamingResponse(upstream);
+		const raw = await readStream(transformed.body);
+		const events = parseSSEEvents(raw);
+		const jsonDelta = events.find(
+			(e) =>
+				e.event === "content_block_delta" &&
+				parseEventData(e).delta?.type === "input_json_delta",
+		);
+		expect(jsonDelta).toBeDefined();
+		expect(parseEventData(jsonDelta ?? {}).delta.partial_json).toBe('{"x":1}');
+		const msgDelta = events.find((e) => e.event === "message_delta");
+		expect(parseEventData(msgDelta ?? {}).delta.stop_reason).toBe("tool_use");
+		expect(events.at(-1)?.event).toBe("message_stop");
+		expect(blockLifecycleViolations(events)).toEqual([]);
+	});
+
+	it("does not certify buffered tool call JSON when stream ends at EOF without finish_reason or [DONE]", async () => {
 		const encoder = new TextEncoder();
 		const body = new ReadableStream<Uint8Array>({
 			start(controller) {
@@ -859,7 +950,7 @@ describe("transformStreamingResponse — flush path (no [DONE])", () => {
 						})}\n\n`,
 					),
 				);
-				controller.close(); // truncated stream
+				controller.close(); // abrupt EOF without finish_reason or [DONE]
 			},
 		});
 		const upstream = new Response(body, {
@@ -873,7 +964,14 @@ describe("transformStreamingResponse — flush path (no [DONE])", () => {
 				e.event === "content_block_delta" &&
 				parseEventData(e).delta?.type === "input_json_delta",
 		);
-		expect(jsonDelta).toBeDefined();
+		expect(jsonDelta).toBeUndefined();
+		expect(events.some((e) => e.event === "message_delta")).toBe(false);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
+		expect(events.at(-1)?.event).toBe("error");
+		expect(parseEventData(events.at(-1) ?? {}).error.type).toBe(
+			"abrupt_stream_eof",
+		);
+		expect(blockLifecycleViolations(events)).toEqual([]);
 	});
 });
 
@@ -2275,7 +2373,7 @@ describe("transformStreamingResponse — block lifecycle across kind switches", 
 		expect(stopOrder).toEqual([0, 1, 2]);
 	});
 
-	it("pro-gate round 2 P1: replays deferred post-tool text on the flush path when the stream ends without [DONE]", async () => {
+	it("pro-gate round 2 P1: replays deferred post-tool text on the sentinel-free flush path after explicit finish_reason", async () => {
 		const events = await transformChunks([
 			glmChunk({
 				tool_calls: [
@@ -2287,7 +2385,17 @@ describe("transformStreamingResponse — block lifecycle across kind switches", 
 					},
 				],
 			}),
-			glmChunk({ content: "Partial note." }),
+			JSON.stringify({
+				id: "c1",
+				model: "glm-5.3-flash",
+				choices: [
+					{
+						index: 0,
+						delta: { content: "Partial note." },
+						finish_reason: "tool_calls",
+					},
+				],
+			}),
 		]);
 
 		expect(blockLifecycleViolations(events)).toEqual([]);
@@ -2355,7 +2463,29 @@ describe("transformStreamingResponse — block lifecycle across kind switches", 
 		]);
 	});
 
-	it("closes a reopened block on the flush path when the stream ends without [DONE]", async () => {
+	it("closes a reopened block on the sentinel-free flush path after explicit finish_reason", async () => {
+		const events = await transformChunks([
+			glmChunk({ content: "\n" }),
+			glmChunk({ reasoning_content: "Thinking." }),
+			JSON.stringify({
+				id: "c1",
+				model: "glm-5.3-flash",
+				choices: [
+					{ index: 0, delta: { content: "Answer." }, finish_reason: "stop" },
+				],
+			}),
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(collectBlocks(events).map((b) => b.type)).toEqual([
+			"text",
+			"thinking",
+			"text",
+		]);
+		expect(events.at(-1)?.event).toBe("message_stop");
+	});
+
+	it("closes a reopened block and surfaces abrupt_stream_eof when EOF arrives without finish_reason or [DONE]", async () => {
 		const events = await transformChunks([
 			glmChunk({ content: "\n" }),
 			glmChunk({ reasoning_content: "Thinking." }),
@@ -2368,7 +2498,11 @@ describe("transformStreamingResponse — block lifecycle across kind switches", 
 			"thinking",
 			"text",
 		]);
-		expect(events.at(-1)?.event).toBe("message_stop");
+		expect(events.at(-1)?.event).toBe("error");
+		expect(parseEventData(events.at(-1) ?? {}).error.type).toBe(
+			"abrupt_stream_eof",
+		);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
 	});
 
 	it("closes the open block before a provider error that follows a kind switch", async () => {
@@ -2468,5 +2602,596 @@ describe("transformStreamingResponse — text sharing a delta with tool_calls", 
 			{ type: "tool_use", content: '{"q":"x"}' },
 			{ type: "text", content: "Still calling." },
 		]);
+	});
+});
+
+// ── transformStreamingResponse — terminal evidence contract (#1234) ──────────
+
+describe("transformStreamingResponse — terminal evidence contract (#1234)", () => {
+	function makeRawChunkedStream(rawChunks: Uint8Array[]): Response {
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const chunk of rawChunks) {
+					controller.enqueue(chunk);
+				}
+				controller.close();
+			},
+		});
+		return new Response(body, {
+			headers: { "content-type": "text/event-stream" },
+		});
+	}
+
+	it("maps explicit finish_reason 'length' to stop_reason 'max_tokens' (not end_turn) with [DONE]", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-len",
+				model: "local-model",
+				choices: [
+					{
+						index: 0,
+						delta: { role: "assistant", content: "Cut short" },
+						finish_reason: null,
+					},
+				],
+			}),
+			JSON.stringify({
+				id: "chatcmpl-len",
+				model: "local-model",
+				choices: [{ index: 0, delta: {}, finish_reason: "length" }],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		const msgDelta = events.find((e) => e.event === "message_delta");
+		expect(msgDelta).toBeDefined();
+		expect(parseEventData(msgDelta ?? {}).delta.stop_reason).toBe("max_tokens");
+		expect(events.at(-1)?.event).toBe("message_stop");
+	});
+
+	it("maps finish_reason 'length' on reasoning-only streams to stop_reason 'max_tokens' and closes thinking block", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-think-len",
+				model: "deepseek-r1",
+				choices: [
+					{
+						index: 0,
+						delta: { reasoning_content: "Long thought cut off..." },
+						finish_reason: "length",
+					},
+				],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		const msgDelta = events.find((e) => e.event === "message_delta");
+		expect(parseEventData(msgDelta ?? {}).delta.stop_reason).toBe("max_tokens");
+		expect(events.filter((e) => e.event === "content_block_stop")).toHaveLength(
+			1,
+		);
+		expect(events.at(-1)?.event).toBe("message_stop");
+	});
+
+	it("maps finish_reason 'length' during a partial tool call to 'max_tokens' without fabricating repaired JSON", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-tool-len",
+				model: "local-model",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call_cut",
+									type: "function",
+									function: {
+										name: "Write",
+										arguments: '{"file_path":"/tmp/a.ts","content":"half',
+									},
+								},
+							],
+						},
+						finish_reason: "length",
+					},
+				],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		const jsonDeltas = events.filter(
+			(e) =>
+				e.event === "content_block_delta" &&
+				parseEventData(e).delta?.type === "input_json_delta",
+		);
+		expect(jsonDeltas).toHaveLength(0);
+		const msgDelta = events.find((e) => e.event === "message_delta");
+		expect(parseEventData(msgDelta ?? {}).delta.stop_reason).toBe("max_tokens");
+		expect(events.at(-1)?.event).toBe("message_stop");
+	});
+
+	it("surfaces abrupt_stream_eof when reasoning ends at EOF without finish_reason or [DONE]", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-r-eof",
+				model: "deepseek-r1",
+				choices: [
+					{
+						index: 0,
+						delta: { reasoning_content: "Interrupted thought" },
+						finish_reason: null,
+					},
+				],
+			}),
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(events.some((e) => e.event === "message_delta")).toBe(false);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
+		expect(events.at(-1)?.event).toBe("error");
+		expect(parseEventData(events.at(-1) ?? {}).error.type).toBe(
+			"abrupt_stream_eof",
+		);
+	});
+
+	it("never certifies partial/truncated tool call JSON as tool_use on EOF without finish", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-tc-eof",
+				model: "local-model",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call_partial",
+									type: "function",
+									function: {
+										name: "Write",
+										arguments: '{"file_path":"/tmp/a.ts","content":"partial',
+									},
+								},
+							],
+						},
+						finish_reason: null,
+					},
+				],
+			}),
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(
+			events.filter(
+				(e) =>
+					e.event === "content_block_delta" &&
+					parseEventData(e).delta?.type === "input_json_delta",
+			),
+		).toHaveLength(0);
+		expect(events.some((e) => e.event === "message_delta")).toBe(false);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
+		expect(events.at(-1)?.event).toBe("error");
+		expect(parseEventData(events.at(-1) ?? {}).error.type).toBe(
+			"abrupt_stream_eof",
+		);
+	});
+
+	it("rejects partial/truncated tool call JSON even when upstream sends finish_reason 'tool_calls' and [DONE]", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-tc-partial-done",
+				model: "qwen3-coder",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call_partial_done",
+									type: "function",
+									function: { name: "Write", arguments: '{"path":"src/' },
+								},
+							],
+						},
+						finish_reason: "tool_calls",
+					},
+				],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(
+			events.filter(
+				(e) =>
+					e.event === "content_block_delta" &&
+					parseEventData(e).delta?.type === "input_json_delta",
+			),
+		).toHaveLength(0);
+		expect(events.some((e) => e.event === "message_delta")).toBe(false);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
+		expect(events.at(-1)?.event).toBe("error");
+		expect(parseEventData(events.at(-1) ?? {}).error.type).toBe(
+			"incomplete_tool_call",
+		);
+	});
+
+	it("rejects partial/truncated tool call JSON when upstream sends [DONE] without finish_reason", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-tc-partial-nodone-reason",
+				model: "qwen3-coder",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call_partial_2",
+									type: "function",
+									function: { name: "Write", arguments: '{"path":' },
+								},
+							],
+						},
+						finish_reason: null,
+					},
+				],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
+		expect(events.at(-1)?.event).toBe("error");
+		expect(parseEventData(events.at(-1) ?? {}).error.type).toBe(
+			"incomplete_tool_call",
+		);
+	});
+
+	it("normalizes no-argument tool calls (empty or omitted arguments) to '{}' and completes as tool_use", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-noarg",
+				model: "qwen3-coder",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call_empty_str",
+									type: "function",
+									function: { name: "get_status", arguments: "" },
+								},
+								{
+									index: 1,
+									id: "call_omitted",
+									type: "function",
+									function: { name: "list_tabs" },
+								},
+							],
+						},
+						finish_reason: "tool_calls",
+					},
+				],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		const jsonDeltas = events.filter(
+			(e) =>
+				e.event === "content_block_delta" &&
+				parseEventData(e).delta?.type === "input_json_delta",
+		);
+		expect(jsonDeltas).toHaveLength(2);
+		expect(jsonDeltas.map((e) => parseEventData(e).delta.partial_json)).toEqual(
+			["{}", "{}"],
+		);
+		const msgDelta = events.find((e) => e.event === "message_delta");
+		expect(parseEventData(msgDelta ?? {}).delta.stop_reason).toBe("tool_use");
+		expect(events.at(-1)?.event).toBe("message_stop");
+	});
+
+	it("preserves usage chunk arriving after finish_reason both with and without [DONE]", async () => {
+		const baseChunks = [
+			JSON.stringify({
+				id: "chatcmpl-usage-after",
+				model: "grok-4",
+				choices: [
+					{ index: 0, delta: { content: "Limited" }, finish_reason: "length" },
+				],
+			}),
+			JSON.stringify({
+				id: "chatcmpl-usage-after",
+				model: "grok-4",
+				choices: [],
+				usage: {
+					prompt_tokens: 100,
+					completion_tokens: 64,
+					prompt_tokens_details: { cached_tokens: 40 },
+				},
+			}),
+		];
+
+		for (const withDone of [true, false]) {
+			const events = await transformChunks(
+				withDone ? [...baseChunks, "[DONE]"] : baseChunks,
+			);
+			expect(blockLifecycleViolations(events)).toEqual([]);
+			const msgDeltas = events.filter((e) => e.event === "message_delta");
+			expect(msgDeltas).toHaveLength(1);
+			const parsed = parseEventData(msgDeltas[0] ?? {});
+			expect(parsed.delta.stop_reason).toBe("max_tokens");
+			expect(parsed.usage).toEqual({
+				input_tokens: 60,
+				output_tokens: 64,
+				cache_read_input_tokens: 40,
+			});
+			expect(events.filter((e) => e.event === "message_stop")).toHaveLength(1);
+		}
+	});
+
+	it("handles split SSE frames and split multi-byte UTF-8 across TCP chunks without double finals", async () => {
+		const encoder = new TextEncoder();
+		const full =
+			`data: ${JSON.stringify({
+				id: "chatcmpl-split",
+				model: "qwen3-coder",
+				choices: [
+					{
+						index: 0,
+						delta: { content: "Hello 世界 🌍" },
+						finish_reason: "stop",
+					},
+				],
+			})}\n\n` +
+			`data: ${JSON.stringify({
+				id: "chatcmpl-split",
+				model: "qwen3-coder",
+				choices: [],
+				usage: { prompt_tokens: 11, completion_tokens: 4 },
+			})}\n\n` +
+			"data: [DONE]\n\n";
+		const bytes = encoder.encode(full);
+		// Slice into 5-byte chunks so JSON fields, newlines, and multi-byte UTF-8
+		// sequences are all split across chunk boundaries.
+		const parts: Uint8Array[] = [];
+		for (let i = 0; i < bytes.byteLength; i += 5) {
+			parts.push(bytes.subarray(i, Math.min(bytes.byteLength, i + 5)));
+		}
+
+		const transformed = transformStreamingResponse(makeRawChunkedStream(parts));
+		const events = parseSSEEvents(await readStream(transformed.body));
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(collectBlocks(events)).toEqual([
+			{ type: "text", content: "Hello 世界 🌍" },
+		]);
+		expect(events.filter((e) => e.event === "message_delta")).toHaveLength(1);
+		expect(events.filter((e) => e.event === "message_stop")).toHaveLength(1);
+		const msgDelta = events.find((e) => e.event === "message_delta");
+		expect(parseEventData(msgDelta ?? {}).delta.stop_reason).toBe("end_turn");
+		expect(parseEventData(msgDelta ?? {}).usage).toEqual({
+			input_tokens: 11,
+			output_tokens: 4,
+		});
+	});
+
+	it("flushes trailing non-newline-terminated data frames at EOF without double finals", async () => {
+		const encoder = new TextEncoder();
+
+		// (a) Sentinel-free finish_reason frame with no trailing newline
+		const noNewlineFinish = `data: ${JSON.stringify({
+			id: "chatcmpl-tail-a",
+			model: "local-model",
+			choices: [
+				{ index: 0, delta: { content: "Last" }, finish_reason: "length" },
+			],
+		})}`;
+		const resA = transformStreamingResponse(
+			makeRawChunkedStream([encoder.encode(noNewlineFinish)]),
+		);
+		const eventsA = parseSSEEvents(await readStream(resA.body));
+		expect(blockLifecycleViolations(eventsA)).toEqual([]);
+		expect(collectBlocks(eventsA)).toEqual([{ type: "text", content: "Last" }]);
+		expect(eventsA.filter((e) => e.event === "message_stop")).toHaveLength(1);
+		expect(
+			parseEventData(eventsA.find((e) => e.event === "message_delta") ?? {})
+				.delta.stop_reason,
+		).toBe("max_tokens");
+
+		// (b) Trailing [DONE] with no trailing newline
+		const noNewlineDone = `data: ${JSON.stringify({
+			id: "chatcmpl-tail-b",
+			model: "local-model",
+			choices: [
+				{ index: 0, delta: { content: "Done" }, finish_reason: "stop" },
+			],
+		})}\n\ndata: [DONE]`;
+		const resB = transformStreamingResponse(
+			makeRawChunkedStream([encoder.encode(noNewlineDone)]),
+		);
+		const eventsB = parseSSEEvents(await readStream(resB.body));
+		expect(blockLifecycleViolations(eventsB)).toEqual([]);
+		expect(eventsB.filter((e) => e.event === "message_delta")).toHaveLength(1);
+		expect(eventsB.filter((e) => e.event === "message_stop")).toHaveLength(1);
+
+		// (c) Trailing usage chunk with no newline after finish_reason
+		const noNewlineUsage =
+			`data: ${JSON.stringify({
+				id: "chatcmpl-tail-c",
+				model: "local-model",
+				choices: [
+					{ index: 0, delta: { content: "WithUsage" }, finish_reason: "stop" },
+				],
+			})}\n\n` +
+			`data: ${JSON.stringify({
+				id: "chatcmpl-tail-c",
+				model: "local-model",
+				choices: [],
+				usage: { prompt_tokens: 19, completion_tokens: 6 },
+			})}`;
+		const resC = transformStreamingResponse(
+			makeRawChunkedStream([encoder.encode(noNewlineUsage)]),
+		);
+		const eventsC = parseSSEEvents(await readStream(resC.body));
+		expect(blockLifecycleViolations(eventsC)).toEqual([]);
+		expect(eventsC.filter((e) => e.event === "message_stop")).toHaveLength(1);
+		expect(
+			parseEventData(eventsC.find((e) => e.event === "message_delta") ?? {})
+				.usage,
+		).toEqual({ input_tokens: 19, output_tokens: 6 });
+	});
+
+	it("surfaces finish_reason 'error_finish' as an Anthropic error without fabricating end_turn", async () => {
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-err-finish",
+				model: "qwen3-coder",
+				choices: [
+					{
+						index: 0,
+						delta: { content: "TPM quota exceeded" },
+						finish_reason: "error_finish",
+					},
+				],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(events.filter((e) => e.event === "error")).toHaveLength(1);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
+		expect(parseEventData(events.at(-1) ?? {}).error.code).toBe("error_finish");
+	});
+
+	it("enforces cumulative maxToolCallLength across streamed argument deltas and refuses to certify overflowed JSON", async () => {
+		// Each delta is 600 KB (below the 1 MB per-call limit individually),
+		// but their cumulative length (1.2 MB) exceeds maxToolCallLength (1 MB).
+		const half = "a".repeat(600_000);
+		const events = await transformChunks([
+			JSON.stringify({
+				id: "chatcmpl-overflow",
+				model: "qwen3-coder",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [
+								{
+									index: 0,
+									id: "call_big",
+									type: "function",
+									function: { name: "Write", arguments: `{"body":"${half}` },
+								},
+							],
+						},
+						finish_reason: null,
+					},
+				],
+			}),
+			JSON.stringify({
+				id: "chatcmpl-overflow",
+				model: "qwen3-coder",
+				choices: [
+					{
+						index: 0,
+						delta: {
+							tool_calls: [{ index: 0, function: { arguments: `${half}"}` } }],
+						},
+						finish_reason: "tool_calls",
+					},
+				],
+			}),
+			"[DONE]",
+		]);
+
+		expect(blockLifecycleViolations(events)).toEqual([]);
+		expect(events.some((e) => e.event === "message_stop")).toBe(false);
+		expect(events.at(-1)?.event).toBe("error");
+		expect(parseEventData(events.at(-1) ?? {}).error.type).toBe(
+			"incomplete_tool_call",
+		);
+	});
+
+	it("emits each Anthropic SSE frame as a single complete Uint8Array chunk for the unified SSE fast path", async () => {
+		const upstream = makeOpenAIStream([
+			JSON.stringify({
+				id: "chatcmpl-single-frame",
+				model: "grok-4",
+				choices: [
+					{ index: 0, delta: { content: "fast-path" }, finish_reason: "stop" },
+				],
+			}),
+			"[DONE]",
+		]);
+		const transformed = transformStreamingResponse(upstream);
+		if (!transformed.body) throw new Error("expected response body");
+		const reader = transformed.body.getReader();
+		const decoder = new TextDecoder();
+		const rawChunks: string[] = [];
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			rawChunks.push(decoder.decode(value));
+		}
+		// Every enqueued chunk must be a complete SSE frame (`event: ...\ndata: ...\n\n`)
+		expect(rawChunks.length).toBeGreaterThanOrEqual(6);
+		for (const frame of rawChunks) {
+			expect(frame.startsWith("event: ")).toBe(true);
+			expect(frame.includes("\ndata: ")).toBe(true);
+			expect(frame.endsWith("\n\n")).toBe(true);
+		}
+	});
+
+	it("handles downstream cancellation cleanly without emitting synthetic finals", async () => {
+		const encoder = new TextEncoder();
+		let upstreamController!: ReadableStreamDefaultController<Uint8Array>;
+		let upstreamCancelled = false;
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				upstreamController = controller;
+			},
+			cancel() {
+				upstreamCancelled = true;
+			},
+		});
+		const transformed = transformStreamingResponse(
+			new Response(body, { headers: { "content-type": "text/event-stream" } }),
+			{ keepaliveIntervalMs: 0 },
+		);
+		if (!transformed.body) throw new Error("expected response body");
+		const reader = transformed.body.getReader();
+
+		upstreamController.enqueue(
+			encoder.encode(
+				`data: ${JSON.stringify({
+					id: "chatcmpl-cancel",
+					model: "local-model",
+					choices: [
+						{ index: 0, delta: { content: "Partial" }, finish_reason: null },
+					],
+				})}\n\n`,
+			),
+		);
+		const first = await reader.read();
+		expect(first.done).toBe(false);
+		await reader.cancel("client aborted");
+		// pipeThrough propagates downstream cancel to the upstream ReadableStream
+		// on the next turn; verify both propagation and no subsequent read data.
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(upstreamCancelled).toBe(true);
+		const afterCancel = await reader.read();
+		expect(afterCancel.done).toBe(true);
 	});
 });

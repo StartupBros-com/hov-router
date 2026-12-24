@@ -15,17 +15,14 @@ const UNSAFE_DIR = join(tmpdir(), "unsafe-dir");
 
 describe("Path Validator - Core Security Tests", () => {
 	beforeAll(() => {
-		// Create test directories
 		mkdirSync(SAFE_DIR, { recursive: true });
 		mkdirSync(UNSAFE_DIR, { recursive: true });
 
-		// Create test files
 		writeFileSync(join(SAFE_DIR, "test.txt"), "safe content");
 		writeFileSync(join(UNSAFE_DIR, "secret.txt"), "unsafe content");
 	});
 
 	afterAll(() => {
-		// Cleanup
 		try {
 			rmSync(TEST_DIR, { recursive: true, force: true });
 			rmSync(UNSAFE_DIR, { recursive: true, force: true });
@@ -158,7 +155,7 @@ describe("Path Validator - Core Security Tests", () => {
 			// Use absolute path that won't exist but tests the logic
 			const result = validatePath("/home/user-attacker/attack.txt", {
 				description: "directory prefix attack",
-				additionalAllowedPaths: ["/home/user"], // Allow /home/user
+				additionalAllowedPaths: ["/home/user"],
 			});
 
 			expect(result.isValid).toBe(false);
@@ -190,7 +187,6 @@ describe("Path Validator - Core Security Tests", () => {
 
 	describe("validatePath - Symlink Detection", () => {
 		test("should detect and warn about symlinks when enabled", () => {
-			// Create a symlink
 			const symlinkPath = join(TEST_DIR, "test-symlink");
 			try {
 				symlinkSync(join(SAFE_DIR, "test.txt"), symlinkPath);

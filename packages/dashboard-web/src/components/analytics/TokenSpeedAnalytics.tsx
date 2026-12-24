@@ -28,7 +28,6 @@ export function TokenSpeedAnalytics({
 	loading = false,
 	timeRange,
 }: TokenSpeedAnalyticsProps) {
-	// Calculate overall statistics
 	const validSpeeds = timeSeriesData
 		.map((d) => d.avgTokensPerSecond)
 		.filter((speed) => speed > 0);
@@ -38,7 +37,6 @@ export function TokenSpeedAnalytics({
 			? validSpeeds.reduce((sum, speed) => sum + speed, 0) / validSpeeds.length
 			: 0;
 
-	// Get the true maximum speed from model performance data
 	const maxSpeed = Math.max(
 		...modelPerformance
 			.map((m) => m.maxTokensPerSecond || 0)
@@ -46,7 +44,6 @@ export function TokenSpeedAnalytics({
 		0,
 	);
 
-	// Find fastest model by peak speed
 	const fastestModel = modelPerformance
 		.filter((m) => m.maxTokensPerSecond !== null && m.maxTokensPerSecond > 0)
 		.sort(

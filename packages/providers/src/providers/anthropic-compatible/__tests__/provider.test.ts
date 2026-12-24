@@ -489,7 +489,7 @@ describe("AnthropicCompatibleProvider", () => {
 				await provider.transformRequestBody(mockRequest);
 			const body = await transformedRequest.json();
 
-			expect(body.model).toBe("claude-3-sonnet"); // Should remain unchanged
+			expect(body.model).toBe("claude-3-sonnet");
 		});
 
 		test("should handle null/undefined configuration values", () => {
@@ -498,7 +498,7 @@ describe("AnthropicCompatibleProvider", () => {
 				baseUrl: undefined,
 			});
 
-			expect(provider.name).toBe("anthropic-compatible"); // Default name
+			expect(provider.name).toBe("anthropic-compatible");
 		});
 	});
 });

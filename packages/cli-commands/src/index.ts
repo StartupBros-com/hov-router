@@ -1,14 +1,15 @@
-// Export all commands
+// Export all commands, except rebuild-windows: it imports http-api, which imports
+// this index. Import it from "@hov-router/cli-commands/rebuild-windows".
 export * from "./commands/account";
 export * from "./commands/analyze";
 export * from "./commands/api-key";
 export * from "./commands/cache-flight-recorder";
+export * from "./commands/claude-code-setup";
 export * from "./commands/database-doctor";
 export * from "./commands/database-repair";
 export * from "./commands/help";
 export * from "./commands/managed-routing";
 export * from "./commands/managed-routing-client";
-export * from "./commands/rebuild-windows";
 export * from "./commands/stats";
 
 // Export prompts

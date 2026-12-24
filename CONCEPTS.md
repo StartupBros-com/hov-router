@@ -35,6 +35,12 @@ is still unknown.
 A profile can keep former names that still resolve to it, so a client that saved one keeps
 working after a rename. Only the current name is offered to the client and recorded on requests.
 
+### Compaction fork
+
+A request to summarize a conversation for subsequent turns, distinct from a recap shown to a returning user.
+
+A **Route profile** can send this request to a different model without changing where the next ordinary turn runs. The model that writes the summary and the model that resumes the conversation are separate observations.
+
 ### Force route
 
 A request's demand that one exact account serve it, carried by the account header or by a
@@ -229,14 +235,14 @@ identifies a session, not an agent, and never confers it.
 
 ### Orchestration election
 
-The Codex provider's per-session claim of the single conversation allowed to keep its
-orchestration tools. The first eligible request in a session becomes the root; a later request
-keeps root when it continues as the same conversation the root already recognizes, or, as a new
+The Codex provider's per-session choice of the conversation whose prompt cache identity later
+turns may keep. The first eligible request in a session becomes the root; a later request keeps
+root when it continues as the same conversation the root already recognizes, or, as a new
 conversation, when it shares the root's instructions and continues its lineage; any other later
-request is admitted as non-root and loses those tools for that turn. A rejected claim never
-renews the root, so the root lapses only when it goes idle past the session TTL, after which a
-new claim can win. Attributed descendants and requests that offer no orchestration tools never
-enter the election.
+request is admitted as non-root and uses its own cache identity. The election never removes
+tools. A rejected claim never renews the root, so the root lapses only when it goes idle past the
+session TTL, after which a new claim can win. Attributed descendants and requests that offer no
+orchestration tools never enter the election.
 
 ### Trusted internal helper
 
@@ -306,8 +312,20 @@ redemption still resets it. The Codex CLI and the router's Use reset both redeem
 count alone, and the dashboard shows only that count. Credits arrive in grant waves that reach
 many accounts within minutes.
 
+Automatic use is opt-in per account and off by default. In immediate mode, the router uses one banked reset
+by itself once the account's weekly window reads full, unless that window resets on its own
+within the hour. The two other [timing choices](docs/reset-advisories.md#wait-before-automatic-use) let an account wait through an announced rollout or require unmet quota demand. Router waits for room between uses: after any redemption on a ChatGPT login, it sends
+no further automatic request until a poll fetched after that request shows the weekly window below
+full, and only on a full reading fetched after that poll. An unanswered automatic request is
+resent, only on such full polls, up to 3 attempts in all, then left for a person; Use reset stays
+available while it is unanswered and sends that same request again.
+
 A redemption rolls the windows over early, so the usage-window ledger cannot tell it from a
 provider's own early reset (shown as a "bonus reset") unless the redemption is recorded.
+
+### Reset advisory
+
+A sourced announcement of a possible future Codex reset, supplied by the operator through a [local file or signed HTTPS bulletin](docs/reset-advisories.md). It never changes scheduled refills or available capacity. Accounts that opt in can wait for an announced refill before opening a new automatic banked-reset request. An announcement cannot trigger spending. Router compares it with local weekly readings but never sends those readings to the publisher.
 
 ### Member notice
 
@@ -597,6 +615,21 @@ an older store that wrote a new file for every save, which a full disk refused; 
 it are still read at start and removed once a slot holds the account's current rotation. The
 slots are encrypted with a key derived from the *Local-control secret*.
 
+### Account generation
+
+One lifetime of an account, from the moment it is added until it is removed. Token rotations
+and re-authentication happen inside a generation. A generation is told apart by when its
+account was added, so a row recreated under an old identity is a different generation.
+
+Credential work belongs to the generation that started it, and stops without serving a token
+or changing the account once that generation is gone. A token refresh checks after its last
+wait on storage, just before it serves the new token. The quarantine that follows a refused
+refresh, and a rotation queued for a *Rotation slot*, check before they change anything, and
+the quarantine's own writes apply only to the same generation. Account details a refresh
+learns, such as the end of the paid period, are stored only while the account still holds the
+access token that refresh wrote, so an older refresh never overwrites a later rotation or
+re-authentication.
+
 ## Process supervision
 
 ### Memory recycle
@@ -713,7 +746,9 @@ shipped.
 
 ### Approved line
 
-An approved line is a named model line and the exact model identities the router supports on it (`SUPPORTED_IDENTITIES` in `packages/providers/src/auto-model-capabilities.ts`). Catalog position never adds a model to a line. A Codex route profile can follow a line (`gpt-astra` or `gpt-sol`): each account serves the newest supported model of that line in its own catalog, wherever the provider ranks it. The Claude lines were read only by the Auto quality lane, removed in #816. The catalogue-gap alert keeps that lane's id, `auto_line`, which stored alerts carry; it fires when a newly released model's name places it in a line a route profile can pin and the line does not support it.
+An approved line is a model family a route profile can follow without pinning an exact release. For Astra and Sol, the router selects the newest canonical numeric version in the selected account’s own visible catalog. Catalog rank cannot switch the route to a different family, and recognizing a version does not grant the account access to it.
+
+Older records use “approved” for the retired Auto lane’s lists of exact model IDs, including Claude models. Stored alerts retain the `auto_line` label; new alerts with that label flag unfamiliar Codex family version formats, not missing release approvals.
 
 ## Ingress policy
 
@@ -738,9 +773,11 @@ refusal message calls these instructions the *host template*.
 
 The moment the router releases a held streaming response to the client. It buffers the first
 events of an attempt and commits only when one carries content, ends the message, reports an
-error, or is of a type it does not recognize. Before commit the router can still abandon the
-attempt and try another route without the client seeing anything; after commit the client has
-output on screen and the attempt is final.
+error, or is of a type it does not recognize. An overloaded, rate-limit or generic API error
+before any content does not commit: the router treats it as a failed route and abandons the
+attempt. Before commit the router can still abandon the attempt and try another route without
+the client seeing anything; after commit the client has output on screen and the attempt is
+final.
 
 ### Protocol activity and meaningful progress
 
@@ -777,7 +814,7 @@ so a slow read never blocks the thread serving proxy traffic. There are two: the
 takes the heavy analytics and statistics scans and background reads, and the interactive lane
 takes the small reads a page waits on before it can render. Every off-thread read names its
 lane; there is no default. A read that stays on the main connection is marked as a main-thread
-read, and a test lists every such read, so a new one cannot land unnoticed.
+read.
 
 A lane runs one read at a time while the rest wait their turn, which is why the interactive
 lane exists: on a shared lane a page read waits behind whatever scan is running. A read that
@@ -854,5 +891,7 @@ simply leaves the response.
 **Terminal full-service shutdown** stops admission by closing the public listener, then drains and retires all service children. **Retained-ingress replacement** keeps the public guard/listener alive while fencing physical dispatch, draining old streams and replacing exactly one backend database/routing authority. It has a dispatch pause, bounded unread queues and original accepted deadlines; it is not a zero-pause blue/green deployment. While the old backend drains, dashboard reads (GET or HEAD outside `/v1/`, not event streams) still reach it, so only inference, writes and streams pause for the whole drain. The replacement backend inherits the environment of the runner that stays up, so a change to the service's environment takes effect only after a terminal full-service restart.
 
 A **committed backend generation** has verified executable/source, PID/start, listener, nonce, timing/compatibility identity and a durable exact pin before it receives new work. **Admission continuity** measures listener acceptance separately from dispatch availability, stream completion and forced retirement. Ingress source identity may differ from backend source identity after a compatible handoff.
+
+A **stable ingress owner** retains listeners, control, backend binding and the shared scheduler. A **selected worker** receives fresh connections; a **retiring worker** finishes accepted work with the same limits and original deadlines. A **compatible worker transaction** replaces the serving worker while retaining owner, runner and exact backend, committing the exact pin and receipt before selection. Owner, worker and backend source identities may differ. Owner death and ordinary service restart remain terminal shutdowns; mixed worker/backend changes require full restart.
 
 The **accepted request deadline** is the trusted first-header work limit shared across managed ingress and backend. It differs from response-start, stream-idle and meaningful-progress limits (see *Protocol activity and meaningful progress*). Its **cleanup reserve** bounds settlement after the primary terminal; cleanup failure is secondary evidence and cannot renew work or change the first terminal cause.

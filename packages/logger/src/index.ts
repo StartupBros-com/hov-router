@@ -82,7 +82,6 @@ export class Logger {
 	}
 
 	private getLogLevelFromEnv(): LogLevel | null {
-		// Check if we're in a Node.js environment
 		if (typeof process === "undefined" || !process.env) {
 			return null;
 		}
@@ -94,7 +93,6 @@ export class Logger {
 	}
 
 	private getFormatFromEnv(): LogFormat {
-		// Check if we're in a Node.js environment
 		if (typeof process === "undefined" || !process.env) {
 			return "pretty";
 		}
@@ -102,7 +100,6 @@ export class Logger {
 	}
 
 	private isDebugEnabled(): boolean {
-		// Check if we're in a Node.js environment
 		if (typeof process === "undefined" || !process.env) {
 			return false;
 		}
@@ -221,7 +218,6 @@ export class Logger {
 
 	setLevel(level: LogLevel): void {
 		this.level = level;
-		// Update silentConsole when level changes
 		this.silentConsole = !(
 			this.isDebugEnabled() || this.level === LogLevel.DEBUG
 		);
@@ -232,6 +228,5 @@ export class Logger {
 	}
 }
 
-// Default logger instance
 export const log = new Logger();
 export { logFileWriter } from "./file-writer";

@@ -95,6 +95,8 @@ export const ROSTER_RECHECK_MS = 5_000;
  * pass MAX_AGE_MS. Faster builds stay at info.
  */
 export const SLOW_BUILD_MS = 60_000;
+/** Stop background pre-warming if no public request has arrived for this long. */
+export const IDLE_CUTOFF_MS = 30 * 60_000;
 /** Source clocks may lead this server by at most five seconds. */
 const CLOCK_SKEW_MS = 5_000;
 const timestamp = (value: number): boolean =>
@@ -239,7 +241,17 @@ export function createPublicSubscriptionValueHandler(
 	let failures = 0;
 	/** While a failed rebuild backs off, a request does not start another. */
 	let retryNotBefore = 0;
+	/** Timestamp of the most recent incoming request; bounds background rebuilds when idle. */
+	let lastRequestAt: number | undefined;
 	let cache: FeedCacheEntry | undefined;
+
+	function isRecentlyRequested(at: number): boolean {
+		return (
+			lastRequestAt !== undefined &&
+			at >= lastRequestAt &&
+			at - lastRequestAt < IDLE_CUTOFF_MS
+		);
+	}
 
 	function logFailure(error: unknown) {
 		const reason =
@@ -514,6 +526,7 @@ export function createPublicSubscriptionValueHandler(
 	}
 
 	function armAhead(entry: FeedCacheEntry, at: number) {
+		if (!isRecentlyRequested(at)) return;
 		// A body clamped to an open window's reset is rebuilt at that reset at the
 		// latest; rebuilding earlier cannot move it.
 		armRebuild(
@@ -585,8 +598,17 @@ export function createPublicSubscriptionValueHandler(
 				},
 			);
 			const delay = noteFailure(error);
-			// Keep the feed warm when no request arrives; the delay doubles per failure.
-			if (cache) armRebuild(delay);
+			// Keep the feed warm while requests are active; stop retrying once idle.
+			let failedAt: number | undefined;
+			try {
+				const value = now();
+				if (timestamp(value)) failedAt = value;
+			} catch {
+				/* fall back to keeping retry armed when clock fails */
+			}
+			if (cache && (failedAt === undefined || isRecentlyRequested(failedAt))) {
+				armRebuild(delay);
+			}
 			throw error;
 		}
 	}
@@ -625,6 +647,8 @@ export function createPublicSubscriptionValueHandler(
 			const raw = getConfig();
 			const config = parsePublicSubscriptionsConfig(raw);
 			if (config.status === "disabled" || config.status === "invalid") return;
+			const at = now();
+			if (timestamp(at) && !isRecentlyRequested(at)) return;
 			flight = startFlight(feedTarget(raw, config));
 		} catch (error) {
 			armRebuild(noteFailure(error));
@@ -659,7 +683,9 @@ export function createPublicSubscriptionValueHandler(
 			const target = feedTarget(raw, config);
 			const at = now();
 			if (!timestamp(at)) throw new FeedUnavailable("clock");
+			lastRequestAt = at;
 			const cached = cache;
+			let checkedSignature: string | undefined;
 			let entry =
 				cached &&
 				cached.raw === target.key &&
@@ -687,13 +713,16 @@ export function createPublicSubscriptionValueHandler(
 					started.then(clear, clear);
 				}
 				const signature = await withDeadline(pendingCheck);
-				if (signature === entry.signature) entry.rosterCheckedAt = at;
-				else entry = undefined;
+				if (signature === entry.signature) {
+					entry.rosterCheckedAt = at;
+					checkedSignature = signature;
+				} else entry = undefined;
 			}
 			if (entry) {
 				// An aging body answers now; the rebuild runs behind it.
-				// The timer runs it, after this response is sent.
+				// A detached entry cannot replace the timer for a newer body.
 				if (
+					cache === entry &&
 					at - entry.body.generatedAt >= CACHE_MS &&
 					at >= retryNotBefore &&
 					!flights.has(target.key)
@@ -704,6 +733,22 @@ export function createPublicSubscriptionValueHandler(
 			}
 			const responseAt = now();
 			if (!timestamp(responseAt)) throw new FeedUnavailable("clock");
+			const warmed = cache;
+			// The roster check may outlive this entry. Only reuse a newer body
+			// for the still-current target and the roster we just verified.
+			if (
+				responseAt >= entry.expiresAt &&
+				checkedSignature !== undefined &&
+				warmed &&
+				warmed.raw === target.key &&
+				warmed.signature === checkedSignature &&
+				warmed.body.generatedAt > entry.body.generatedAt &&
+				responseAt >= warmed.body.generatedAt &&
+				responseAt < warmed.expiresAt &&
+				getConfig() === target.raw &&
+				getGeneration() === target.generation
+			)
+				entry = warmed;
 			if (responseAt < entry.body.generatedAt || responseAt >= entry.expiresAt)
 				throw new FeedUnavailable("expired");
 			return response(entry.body);

@@ -43,6 +43,77 @@ export interface RunnerLayout {
 	runtimeDirectory?: string;
 }
 
+/** Stop failure is evidence, even when emergency group cleanup succeeds. */
+export async function stopRunnerChecked(
+	runner: RunnerFixture,
+	layout: RunnerLayout,
+	options: { emergencyReapTimeoutMs?: number } = {},
+) {
+	const errors: unknown[] = [];
+	let stopFailed = false;
+	try {
+		await runner.stop();
+	} catch (error) {
+		stopFailed = true;
+		errors.push(error);
+		try {
+			runner.destroy();
+		} catch (cleanup) {
+			errors.push(cleanup);
+		}
+		try {
+			await runner.waitForExit();
+		} catch (cleanup) {
+			errors.push(cleanup);
+		}
+	}
+	const reapTimeoutMs = options.emergencyReapTimeoutMs ?? 5000;
+	let survivors = runner.ownedProcesses();
+	if (stopFailed) {
+		// Emergency destroy() just sent SIGKILL; let the kernel finish reaping
+		// child processes before recording survivors, while keeping the immediate
+		// check below when ordinary stop() reported success (#1124).
+		const deadline = Date.now() + reapTimeoutMs;
+		while (survivors.length && Date.now() < deadline) {
+			await Bun.sleep(20);
+			survivors = runner.ownedProcesses();
+		}
+		if (survivors.length) {
+			errors.push(
+				new Error(
+					`owned scratch processes survived stop: ${survivors.join(", ")}; scratch=${layout.scratch}`,
+				),
+			);
+		}
+	} else if (survivors.length) {
+		errors.push(
+			new Error(
+				`owned processes survived ordinary stop: ${survivors.join(", ")}`,
+			),
+		);
+		try {
+			runner.destroy();
+		} catch (cleanup) {
+			errors.push(cleanup);
+		}
+		const deadline = Date.now() + reapTimeoutMs;
+		while (
+			(survivors = runner.ownedProcesses()).length &&
+			Date.now() < deadline
+		)
+			await Bun.sleep(20);
+		if (survivors.length)
+			errors.push(
+				new Error(
+					`owned scratch processes survived stop: ${survivors.join(", ")}; scratch=${layout.scratch}`,
+				),
+			);
+	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length)
+		throw new AggregateError(errors, "runner stop and cleanup failed");
+}
+
 export interface RunnerFixture {
 	child: ChildProcess;
 	/** Where the stub backend and the node wrapper write what they did. */
@@ -100,9 +171,11 @@ export interface RunnerFixture {
 	recover(): { status: number | null; stdout: string; stderr: string };
 	/** Kill the runner and everything it started. For a test that failed. */
 	destroy(): void;
+	ownedProcesses(): number[];
 }
 
-async function allocatePorts(count: number): Promise<number[]> {
+/** Holds every listener open until all are read, so the ports are distinct. */
+export async function allocatePorts(count: number): Promise<number[]> {
 	const servers = Array.from({ length: count }, () => createServer());
 	await Promise.all(
 		servers.map(
@@ -128,16 +201,15 @@ async function allocatePorts(count: number): Promise<number[]> {
 }
 
 /**
- * Processes other than this one whose command line or environment names
- * `needle`. Every process of a fixture has its scratch directory in one or
- * the other.
+ * Scoped argv lookup retained for full-disk fixture callers. Never reads
+ * process environments; runner cleanup uses captured descendant identities.
  */
 export function processesNaming(needle: string): number[] {
 	const found: number[] = [];
 	for (const entry of readdirSync("/proc")) {
 		const pid = Number(entry);
 		if (!Number.isInteger(pid) || pid === process.pid) continue;
-		for (const file of ["cmdline", "environ"]) {
+		for (const file of ["cmdline"]) {
 			try {
 				if (readFileSync(`/proc/${entry}/${file}`, "utf8").includes(needle)) {
 					found.push(pid);
@@ -183,7 +255,7 @@ export async function startRunner(
 			"  setTimeout(() => process.exit(status(refusal)), 150);",
 			"} else {",
 			'  note("backend-start");',
-			"  const server = http.createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{\"status\":\"ok\"}'); });",
+			"  const server = http.createServer((_req, res) => { if (_req.url === '/held') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('first\\n'); const timer=setInterval(()=>{if(existsSync(capture+'/release-stream')) { clearInterval(timer);res.end('last\\n'); }},10);res.on('close',()=>clearInterval(timer)); return; } res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({status:'ok',git_sha:process.env.FIXTURE_DEPLOY_HEALTH === '1' ? process.env.HOV_ROUTER_SOURCE_SHA.slice(0,12) : process.env.HOV_ROUTER_SOURCE_SHA, runtime:{bodyAdmission:{budgetBytes:1073741824,queueLimit:500}},managedIngress:{generation:Number(process.env.HOV_ROUTER_MANAGED_GENERATION),candidateNonce:process.env.HOV_ROUTER_MANAGED_CANDIDATE_NONCE,schemaDigest:process.env.HOV_ROUTER_SCHEMA_DIGEST,timingContract:'v1'}})); });",
 			"  server.listen(port, '127.0.0.1');",
 			"  const crash = `${capture}/crash-backend`;",
 			"  setInterval(() => { if (!existsSync(crash)) return; const code = status(crash); try { unlinkSync(crash); } catch {} note('backend-crash'); process.exit(code); }, 20);",
@@ -192,6 +264,41 @@ export async function startRunner(
 		].join("\n"),
 	);
 	chmodSync(backend, 0o755);
+	if (extraEnv.FIXTURE_QUIESCE_BACKEND === "1") {
+		// Same compiled Bun/SQLite owner-lock/quiesce boundary as the backend
+		// overlap rehearsal; production managed ingress validates signed binding.
+		writeFileSync(
+			backend,
+			`import { Database } from "bun:sqlite";
+import { openSync, closeSync, unlinkSync, existsSync, appendFileSync } from "node:fs";
+import { createManagedIngress } from ${JSON.stringify(join(repoRoot, "apps/server/src/managed-ingress.ts"))};
+const capture=process.env.CAPTURE_DIR, lock=capture+"/db.owner", owner=openSync(lock,"wx"), db=new Database(capture+"/fixture.db");
+db.exec("CREATE TABLE IF NOT EXISTS calls(generation INTEGER,path TEXT,arrived INTEGER)");
+const generation=Number(process.env.HOV_ROUTER_MANAGED_GENERATION);
+const ingress=createManagedIngress({enabled:true,secret:Buffer.from(process.env.HOV_ROUTER_GUARD_CORRELATION_SECRET,"base64url"),generation,ingressNonce:process.env.HOV_ROUTER_MANAGED_INGRESS_NONCE,candidateNonce:process.env.HOV_ROUTER_MANAGED_CANDIDATE_NONCE,sourceSha:process.env.HOV_ROUTER_SOURCE_SHA});
+let quiesced=false;
+const server=Bun.serve({hostname:"127.0.0.1",port:Number(process.argv[process.argv.indexOf("--port")+1]),fetch:r=>ingress(r,async req=>{
+const path=new URL(req.url).pathname;
+if(path==="/health")return Response.json({status:"ok",git_sha:process.env.HOV_ROUTER_SOURCE_SHA,handoff:{protocol:"quiesce-v1",pid:process.pid}});
+db.query("INSERT INTO calls VALUES(?,?,?)").run(generation,path,Date.now());
+if(path==="/held" || path.startsWith("/held/"))return new Response(new ReadableStream({start(c){const started=Date.now();c.enqueue(new TextEncoder().encode("first\\n"));const timer=setInterval(()=>{if(process.env.FIXTURE_LONG_STREAM === "1")c.enqueue(new TextEncoder().encode("data: heartbeat\\n\\n"));if(existsSync(capture+"/release-stream") || (process.env.FIXTURE_LONG_STREAM === "1" && Date.now()-started>=61000)){clearInterval(timer);c.enqueue(new TextEncoder().encode("last\\n"));c.close();}},process.env.FIXTURE_LONG_STREAM === "1" ? 100 : 10);}}));
+return Response.json({status:"ok",generation,pid:process.pid});})});
+process.on("SIGUSR2",()=>{if(quiesced)return;quiesced=true;setInterval(()=>{},1000);closeSync(owner);unlinkSync(lock);server.stop(false);appendFileSync(capture+"/lifecycle.log","quiesce "+process.pid+"\\n");});
+process.on("SIGTERM",()=>{server.stop(true);db.close();if(!quiesced){closeSync(owner);unlinkSync(lock);}process.exit(0);});`,
+		);
+	}
+	let backendExecutable = backend;
+	if (extraEnv.FIXTURE_COMPILED_BACKEND === "1") {
+		backendExecutable = join(layout.scratch, "fake-backend");
+		const result = spawnSync(
+			"bun",
+			["build", "--compile", backend, "--outfile", backendExecutable],
+			{ encoding: "utf8" },
+		);
+		if (result.status !== 0)
+			throw new Error(`${result.stdout}\n${result.stderr}`);
+		chmodSync(backendExecutable, 0o555);
+	}
 
 	// Stands in for NODE_BIN so that a test can make one transaction command
 	// fail the way a full disk or a refused write would, or keep the runner
@@ -249,7 +356,7 @@ export async function startRunner(
 		HOME: home,
 		USER: "fixture",
 		NODE_BIN: nodeWrapper,
-		HOV_ROUTER_BIN: backend,
+		HOV_ROUTER_BIN: backendExecutable,
 		GUARD_SCRIPT: join(repoRoot, "scripts", "hov-router-guard.mjs"),
 		GUARD_SOURCE_ID: "a".repeat(40),
 		HOV_ROUTER_SOURCE_SHA: "a".repeat(40),
@@ -284,13 +391,97 @@ export async function startRunner(
 		...extraEnv,
 	};
 
-	const child = spawn("bash", [runnerScript], {
-		cwd: "/",
-		env,
-		stdio: ["ignore", "pipe", "pipe"],
-		// Its own process group, so a failed test can take all of it down.
-		detached: true,
-	});
+	const listenersLogged = () => {
+		const path = join(capture, "started-commands.log");
+		if (!existsSync(path)) return 0;
+		return readFileSync(path, "utf8")
+			.split("\n")
+			.filter((command) => command === "serve").length;
+	};
+	// An earlier runner of this layout wrote to the same log (#927).
+	const listenersBefore = listenersLogged();
+	const listenersStarted = () => listenersLogged() - listenersBefore;
+
+	const child = spawn(
+		"bash",
+		[extraEnv.FIXTURE_RUNNER_SCRIPT || runnerScript],
+		{
+			cwd: "/",
+			env,
+			stdio: ["ignore", "pipe", "pipe"],
+			// Its own process group, so a failed test can take all of it down.
+			detached: true,
+		},
+	);
+	// Capture descendants while parentage is available. The managed owner uses
+	// a separate session; retaining its group catches its workers after reparenting.
+	const owned = new Map<number, string>();
+	const groups = new Set<number>();
+	if (child.pid) groups.add(child.pid);
+	const stat = (pid: number) => {
+		try {
+			const text = readFileSync(`/proc/${pid}/stat`, "utf8");
+			const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
+			return {
+				state: fields[0],
+				parent: Number(fields[1]),
+				group: Number(fields[2]),
+				start: fields[19],
+			};
+		} catch {
+			return null;
+		}
+	};
+	const captureOwned = () => {
+		const queue = child.pid ? [child.pid] : [];
+		for (const [pid, start] of owned)
+			if (stat(pid)?.start === start) queue.push(pid);
+		const visited = new Set<number>();
+		while (queue.length) {
+			const pid = queue.pop()!;
+			if (visited.has(pid)) continue;
+			visited.add(pid);
+			const identity = stat(pid);
+			if (!identity) continue;
+			if (owned.has(pid) && owned.get(pid) !== identity.start) continue;
+			owned.set(pid, identity.start);
+			if (identity.group === pid) groups.add(pid);
+			try {
+				for (const task of readdirSync(`/proc/${pid}/task`)) {
+					const children = readFileSync(
+						`/proc/${pid}/task/${task}/children`,
+						"utf8",
+					).trim();
+					if (children) queue.push(...children.split(/\s+/).map(Number));
+				}
+			} catch {
+				/* A descendant exited during capture. */
+			}
+		}
+		for (const entry of readdirSync("/proc")) {
+			if (!/^\d+$/.test(entry)) continue;
+			const pid = Number(entry),
+				identity = stat(pid);
+			if (identity && owned.has(identity.group)) {
+				const leader = stat(identity.group);
+				if (leader && leader.start !== owned.get(identity.group)) continue;
+			}
+			if (
+				identity &&
+				groups.has(identity.group) &&
+				(!owned.has(pid) || owned.get(pid) === identity.start)
+			)
+				owned.set(pid, identity.start);
+		}
+		return [...owned]
+			.filter(([pid, start]) => {
+				const identity = stat(pid);
+				return identity?.start === start && identity.state !== "Z";
+			})
+			.map(([pid]) => pid);
+	};
+	const tracking = setInterval(captureOwned, 10);
+	captureOwned();
 	let output = "";
 	child.stdout?.on("data", (chunk) => {
 		output += chunk.toString();
@@ -305,6 +496,8 @@ export async function startRunner(
 		signal: NodeJS.Signals | null;
 	}>((resolve) => {
 		child.once("exit", (code, signal) => {
+			captureOwned();
+			clearInterval(tracking);
 			exit = { code, signal };
 			resolve(exit);
 		});
@@ -326,13 +519,6 @@ export async function startRunner(
 				`the runner did not exit in ${timeoutMs} ms:\n${output.slice(-4000)}`,
 			);
 		return result;
-	};
-	const listenersStarted = () => {
-		const path = join(capture, "started-commands.log");
-		if (!existsSync(path)) return 0;
-		return readFileSync(path, "utf8")
-			.split("\n")
-			.filter((command) => command === "serve").length;
 	};
 	// Right after "ready" the runner builds what its deploy listener serves in
 	// a command substitution, then starts the listener and waits on its
@@ -418,12 +604,15 @@ export async function startRunner(
 			};
 		},
 		destroy() {
-			if (child.pid === undefined) return;
-			try {
-				process.kill(-child.pid, "SIGKILL");
-			} catch {
-				// The group is gone already.
+			for (const pid of captureOwned()) {
+				if (stat(pid)?.start !== owned.get(pid)) continue;
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+				}
 			}
 		},
+		ownedProcesses: captureOwned,
 	};
 }

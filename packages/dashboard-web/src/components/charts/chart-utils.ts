@@ -1,25 +1,16 @@
 import { CHART_HEIGHTS, CHART_TOOLTIP_STYLE } from "../../constants";
 import type { ChartClickHandler, ChartDataPoint } from "./types";
 
-/**
- * Calculate chart height from height prop
- */
 export function getChartHeight(
 	height: keyof typeof CHART_HEIGHTS | number,
 ): number {
 	return typeof height === "number" ? height : CHART_HEIGHTS[height];
 }
 
-/**
- * Check if chart data is empty
- */
 export function isChartEmpty(data: ChartDataPoint[] | undefined): boolean {
 	return !data || data.length === 0;
 }
 
-/**
- * Get tooltip styles from prop
- */
 export function getTooltipStyles(
 	tooltipStyle: keyof typeof CHART_TOOLTIP_STYLE | object,
 ): object {
@@ -28,9 +19,6 @@ export function getTooltipStyles(
 		: tooltipStyle;
 }
 
-/**
- * Common chart axis props
- */
 export interface CommonAxisProps {
 	xAxisKey?: string;
 	xAxisAngle?: number;

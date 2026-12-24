@@ -65,32 +65,44 @@ async function seedAccount(dbOps: DatabaseOperations, id: string) {
 describe("chooseRedeemCreditId", () => {
 	it("picks the soonest-expiring available credit, no-expiry last, ties by id", () => {
 		expect(
-			chooseRedeemCreditId([
-				creditRow("never", null),
-				creditRow("later", START + 20 * DAY),
-				creditRow("b-sooner", START + 5 * DAY),
-				creditRow("a-sooner", START + 5 * DAY),
-			]),
+			chooseRedeemCreditId(
+				[
+					creditRow("expired", START - 1),
+					creditRow("boundary", START),
+					creditRow("never", null),
+					creditRow("later", START + 20 * DAY),
+					creditRow("b-sooner", START + 5 * DAY),
+					creditRow("a-sooner", START + 5 * DAY),
+				],
+				START,
+			),
 		).toBe("a-sooner");
 		expect(
-			chooseRedeemCreditId([creditRow("z", null), creditRow("y", null)]),
+			chooseRedeemCreditId([creditRow("z", null), creditRow("y", null)], START),
 		).toBe("y");
 	});
 
 	it("skips vanished and unavailable credits and returns null when none is left", () => {
 		expect(
-			chooseRedeemCreditId([
-				creditRow("gone", START + DAY, { vanishedAt: START }),
-				creditRow("used", START + DAY, { status: "redeemed" }),
-				creditRow("left", START + 9 * DAY),
-			]),
+			chooseRedeemCreditId(
+				[
+					creditRow("gone", START + DAY, { vanishedAt: START }),
+					creditRow("used", START + DAY, { status: "redeemed" }),
+					creditRow("left", START + 9 * DAY),
+				],
+				START,
+			),
 		).toBe("left");
 		expect(
-			chooseRedeemCreditId([
-				creditRow("gone", START + DAY, { vanishedAt: START }),
-			]),
+			chooseRedeemCreditId(
+				[
+					creditRow("gone", START + DAY, { vanishedAt: START }),
+					creditRow("lapses-now", START),
+				],
+				START,
+			),
 		).toBeNull();
-		expect(chooseRedeemCreditId([])).toBeNull();
+		expect(chooseRedeemCreditId([], START)).toBeNull();
 	});
 });
 
@@ -152,6 +164,7 @@ describe("CodexResetRedemptionService", () => {
 			applicableCount: applicable,
 			countsPresent: true,
 			observedAt,
+			chatgptAccountHash: tokenHash,
 		});
 	}
 
@@ -273,13 +286,15 @@ describe("CodexResetRedemptionService", () => {
 			expect(dispatches).toHaveLength(1);
 		});
 
-		it("answers none_held and sends nothing on a fresh count of zero or unknown resets", async () => {
+		it("refuses zero as none held and a missing balance as stale without sending", async () => {
 			for (const [index, available] of [0, null].entries()) {
 				const requestId = `req-none-${index}`;
 				await seedCounts(available, available === null ? null : 0);
 				const result = await service.redeem(ACCOUNT, requestId);
 				expect(result.status).toBe(409);
-				expect(result.body).toMatchObject({ reason: "none_held" });
+				expect(result.body).toMatchObject({
+					reason: available === null ? "counts_stale" : "none_held",
+				});
 				expect(await redemptions().findByRequestId(requestId)).toBeNull();
 			}
 			expect(dispatches).toHaveLength(0);
@@ -724,9 +739,19 @@ describe("CodexResetRedemptionService", () => {
 			expect(dispatchedHashes).toEqual(["hash-a", "hash-a"]);
 		});
 
-		it("binds a request to no account when the token named none", async () => {
+		it("does not use a named login's balance when the token no longer names it", async () => {
 			await seedRedeemable();
 			tokenHash = null;
+			expect(await service.redeem(ACCOUNT, "req-1")).toMatchObject({
+				status: 409,
+				body: { reason: "counts_stale" },
+			});
+			expect(dispatches).toHaveLength(0);
+		});
+
+		it("binds a request to no account when the token named none", async () => {
+			tokenHash = null;
+			await seedRedeemable();
 			await service.redeem(ACCOUNT, "req-1");
 			expect(
 				(await redemptions().findByRequestId("req-1"))?.chatgptAccountHash,

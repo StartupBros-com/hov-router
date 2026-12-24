@@ -6,6 +6,19 @@ import {
 /** Private hop-by-hop request correlation installed by hov-router-guard. */
 export const GUARD_REQUEST_ID_HEADER = "x-hov-router-guard-request-id" as const;
 
+/** Guard-signed, request-bound dashboard identity; never a client credential. */
+export const TAILSCALE_DASHBOARD_HEADER =
+	"x-hov-router-tailscale-dashboard" as const;
+
+/**
+ * The Host a browser sent to hov-router-guard, which forwards to its backend
+ * under the backend's own address. Read only on a request whose guard
+ * correlation envelope verifies (the guard replaces any client copy), and
+ * never sent on to a provider, persisted or returned.
+ */
+export const GUARD_FORWARDED_HOST_HEADER =
+	"x-hov-router-forwarded-host" as const;
+
 /**
  * Reserved defense-in-depth name for the env-only guard credential.
  * Legitimate stack components never transmit the credential over HTTP.
@@ -17,17 +30,26 @@ export const GUARD_CORRELATION_SECRET_HEADER =
 export const CODEX_LOGICAL_MODEL_FAMILY_HEADER =
 	"x-hov-router-logical-model-family" as const;
 
+function stripTailscaleIdentityHeaders(headers: Headers): void {
+	headers.delete(TAILSCALE_DASHBOARD_HEADER);
+	for (const name of [...headers.keys()]) {
+		if (name.startsWith("tailscale-")) headers.delete(name);
+	}
+}
+
 const CLIENT_FORWARDING_HEADER_EXACT_NAMES = [
 	"cookie",
 	"cdn-loop",
 	"forwarded",
 	"x-real-ip",
+	GUARD_FORWARDED_HOST_HEADER,
 ] as const;
 const CLIENT_FORWARDING_HEADER_PREFIXES = ["cf-", "x-forwarded-"] as const;
 
 /**
- * Strips a CLIENT's own Cookie, CDN-Loop, Forwarded, X-Real-IP, and any
- * header prefixed "cf-" or "x-forwarded-" before a request is dispatched to
+ * Strips a CLIENT's own Cookie, CDN-Loop, Forwarded, X-Real-IP, the guard's
+ * x-hov-router-forwarded-host, and any header prefixed "cf-" or
+ * "x-forwarded-" before a request is dispatched to
  * an upstream provider. These describe (or claim to describe) the network path the
  * request took to reach this proxy -- they are meaningless to, and none of
  * this proxy's business to relay to, the upstream API. Left unstripped they
@@ -49,6 +71,7 @@ const CLIENT_FORWARDING_HEADER_PREFIXES = ["cf-", "x-forwarded-"] as const;
  * from the original request.
  */
 export function stripClientForwardingHeaders(headers: Headers): void {
+	stripTailscaleIdentityHeaders(headers);
 	for (const name of CLIENT_FORWARDING_HEADER_EXACT_NAMES) {
 		headers.delete(name);
 	}
@@ -71,11 +94,12 @@ export function stripClientForwardingHeaders(headers: Headers): void {
  *
  * Removes: content-encoding, content-length, transfer-encoding,
  * x-hov-router-pool-status, x-hov-router-recovery-scope,
- * x-hov-router-guard-request-id,
+ * x-hov-router-guard-request-id, x-hov-router-forwarded-host,
  * x-hov-router-logical-model-family, x-codex-turn-state
  */
 export function sanitizeProxyHeaders(original: Headers): Headers {
 	const sanitized = new Headers(original);
+	stripTailscaleIdentityHeaders(sanitized);
 
 	// Remove headers that are invalidated by automatic decompression
 	sanitized.delete("content-encoding");
@@ -99,6 +123,7 @@ export function sanitizeProxyHeaders(original: Headers): Headers {
 	// a same-named value that the client or guard could mistake for internal state.
 	sanitized.delete(GUARD_REQUEST_ID_HEADER);
 	sanitized.delete(GUARD_CORRELATION_SECRET_HEADER);
+	sanitized.delete(GUARD_FORWARDED_HOST_HEADER);
 	sanitized.delete(CODEX_LOGICAL_MODEL_FAMILY_HEADER);
 
 	// The Codex CLI turn-state header must never reach clients, including raw
@@ -108,35 +133,74 @@ export function sanitizeProxyHeaders(original: Headers): Headers {
 	return sanitized;
 }
 
+// keep in sync with INTERNAL_PROBE_SECRET_HEADER, RESPONSES_ADAPTER_SECRET_HEADER,
+// INTERNAL_AUTO_REFRESH_TOKEN_HEADER, and LOCAL_CONTROL_SECRET_HEADER
+// (@hov-router/proxy and @hov-router/http-api already depend on http-common, so
+// importing those constants here would create an import cycle).
+const INTERNAL_SECRET_REQUEST_HEADERS = [
+	"x-hov-router-internal-probe-secret",
+	"x-hov-router-responses-adapter-secret",
+	"x-hov-router-internal-auto-refresh-token",
+	"x-hov-router-local-control-secret",
+] as const;
+
+const PERSISTED_REQUEST_SECRET_HEADERS = new Set<string>([
+	"authorization",
+	"x-api-key",
+	"cookie",
+	GUARD_REQUEST_ID_HEADER,
+	GUARD_CORRELATION_SECRET_HEADER,
+	GUARD_FORWARDED_HOST_HEADER,
+	CODEX_LOGICAL_MODEL_FAMILY_HEADER,
+	...INTERNAL_SECRET_REQUEST_HEADERS,
+]);
+
 /**
- * Removes hop-by-hop + compression negotiation headers and sensitive auth
- * headers from the ORIGINAL client request before it is persisted for
- * analytics.
+ * Removes hop-by-hop + compression negotiation headers and sensitive auth /
+ * internal-secret headers from the ORIGINAL client request before it is
+ * persisted for analytics.
  *
  * Removes: accept-encoding, content-encoding, transfer-encoding, content-length,
  * authorization, x-api-key, cookie, x-hov-router-guard-request-id,
- * x-hov-router-logical-model-family
+ * x-hov-router-guard-correlation-secret, x-hov-router-forwarded-host,
+ * x-hov-router-logical-model-family, x-hov-router-internal-probe-secret,
+ * x-hov-router-responses-adapter-secret, x-hov-router-internal-auto-refresh-token,
+ * x-hov-router-local-control-secret
  */
 export function sanitizeRequestHeaders(original: Headers): Headers {
 	const h = new Headers(original);
+	stripTailscaleIdentityHeaders(h);
 	h.delete("accept-encoding");
 	h.delete("content-encoding");
 	h.delete("content-length");
 	h.delete("transfer-encoding");
-	// Strip sensitive auth headers from persisted payloads
-	h.delete("authorization");
-	h.delete("x-api-key");
-	h.delete("cookie");
-	// This hop-local join key is useful in live structured logs only. Persisting it
-	// with request payload metadata would unnecessarily widen its trust boundary.
-	h.delete(GUARD_REQUEST_ID_HEADER);
-	h.delete(GUARD_CORRELATION_SECRET_HEADER);
-	h.delete(CODEX_LOGICAL_MODEL_FAMILY_HEADER);
-	// keep in sync with INTERNAL_PROBE_SECRET_HEADER
-	// (@hov-router/proxy already depends on http-common, so importing the
-	// proxy package's constant here would create an import cycle)
-	h.delete("x-hov-router-internal-probe-secret");
+	for (const name of PERSISTED_REQUEST_SECRET_HEADERS) {
+		h.delete(name);
+	}
 	return h;
+}
+
+/**
+ * Defensive read-time redaction for persisted request header records (e.g.
+ * legacy DB rows written before a secret header was added to
+ * `sanitizeRequestHeaders`). Matches header names case-insensitively and
+ * returns a fresh object without mutating the input.
+ */
+export function redactPersistedRequestHeaders<
+	T extends Record<string, unknown>,
+>(original: T): Record<string, unknown> {
+	const redacted: Record<string, unknown> = {};
+	for (const [name, value] of Object.entries(original)) {
+		const lower = name.toLowerCase();
+		if (
+			!PERSISTED_REQUEST_SECRET_HEADERS.has(lower) &&
+			lower !== TAILSCALE_DASHBOARD_HEADER &&
+			!lower.startsWith("tailscale-")
+		) {
+			redacted[name] = value;
+		}
+	}
+	return redacted;
 }
 
 const RESPONSE_SECRET_HEADERS = new Set([
@@ -163,7 +227,12 @@ export function sanitizeResponseHeaders(
 ): Record<string, string> {
 	const sanitized: Record<string, string> = {};
 	for (const [name, value] of Object.entries(original)) {
-		if (!RESPONSE_SECRET_HEADERS.has(name.toLowerCase())) {
+		const lower = name.toLowerCase();
+		if (
+			!RESPONSE_SECRET_HEADERS.has(lower) &&
+			lower !== TAILSCALE_DASHBOARD_HEADER &&
+			!lower.startsWith("tailscale-")
+		) {
 			sanitized[name] = value;
 		}
 	}

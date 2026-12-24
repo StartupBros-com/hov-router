@@ -8,7 +8,7 @@ export function applyPrivateAiTraceContext(
 	url: string,
 	requestId: string,
 	sourceHeaders: Headers,
-): void {
+): string | undefined {
 	if (account?.provider !== "openai-compatible") return;
 	try {
 		const origin = getPrivateAiTraceRoutes().get(account.id);
@@ -43,6 +43,7 @@ export function applyPrivateAiTraceContext(
 			`00-${traceId}-${attemptId}-${validParent ? parent[4] : "01"}`,
 		);
 		if (validParent) headers.set("x-private-ai-parent-span-id", parent[3]);
+		return attemptId;
 	} catch {
 		// Optional correlation must never fail inference or log config/payload values.
 	}

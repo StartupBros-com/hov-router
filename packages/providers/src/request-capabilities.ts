@@ -1,6 +1,7 @@
 import { getConfiguredModelMapping, getModelFamily } from "@hov-router/core";
 import {
 	isGpt56SolModel,
+	REASONING_EFFORT_VALUES,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 } from "@hov-router/openai-formats";
@@ -258,15 +259,8 @@ export function captureCodexModelContextSnapshot(
 }
 
 export interface CodexModelReasoningMetadata {
-	supportedEfforts: readonly (
-		| "minimal"
-		| "low"
-		| "medium"
-		| "high"
-		| "xhigh"
-		| "max"
-	)[];
-	defaultEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	supportedEfforts: readonly ReasoningEffort[];
+	defaultEffort?: ReasoningEffort;
 }
 const codexReasoningByAccount = new Map<
 	string,
@@ -320,14 +314,9 @@ export function setCodexAccountModelContextMetadata(
 ): void {
 	const entries = new Map<string, ModelContextMetadata | null>();
 	const reasoning = new Map<string, CodexModelReasoningMetadata>();
-	const validEfforts = new Set([
-		"minimal",
-		"low",
-		"medium",
-		"high",
-		"xhigh",
-		"max",
-	]);
+	// The router's one effort vocabulary. A model listing a value outside it
+	// keeps no catalog reasoning metadata and falls back to the static policy.
+	const validEfforts: ReadonlySet<string> = new Set(REASONING_EFFORT_VALUES);
 	const window = (n: number | null): n is number =>
 		typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 	for (const model of models.slice(0, 1000)) {
@@ -335,7 +324,7 @@ export function setCodexAccountModelContextMetadata(
 		if (
 			Array.isArray(supported) &&
 			supported.length > 0 &&
-			supported.length <= 6 &&
+			supported.length <= REASONING_EFFORT_VALUES.length &&
 			supported.every((effort) => validEfforts.has(effort))
 		) {
 			const levels = [
@@ -597,25 +586,32 @@ export function hasDeferredCustomTool(body: unknown): boolean {
 
 export function estimateAnthropicAdmissionTokens(
 	body: unknown,
+	precomputedByteLength?: number,
 ): AnthropicRequestTokenEstimate {
-	let serialized: string;
-	try {
-		serialized = JSON.stringify(body) ?? "";
-	} catch {
-		serialized = String(body ?? "");
+	let byteLength: number;
+	if (
+		typeof precomputedByteLength === "number" &&
+		Number.isFinite(precomputedByteLength) &&
+		precomputedByteLength >= 0
+	) {
+		byteLength = precomputedByteLength;
+	} else {
+		let serialized: string;
+		try {
+			serialized = JSON.stringify(body) ?? "";
+		} catch {
+			serialized = String(body ?? "");
+		}
+		byteLength = Buffer.byteLength(serialized, "utf8");
 	}
-
-	const byteLength = new TextEncoder().encode(serialized).byteLength;
 	// Admission is safety-critical, unlike the advisory count endpoint. Counting
 	// the complete JSON envelope captures roles, block types, schemas, and framing.
 	// The bytes/2 floor is deliberately conservative for Unicode and code-heavy
 	// payloads while avoiding the severe inflation of treating every byte as a token.
+	// Note: for every JS string, UTF-16 code-unit length <= UTF-8 byte length, so
+	// ceil(length / 3) <= ceil(byteLength / 2) always holds.
 	return {
-		tokens: Math.max(
-			1,
-			Math.ceil(serialized.length / 3),
-			Math.ceil(byteLength / 2),
-		),
+		tokens: Math.max(1, Math.ceil(byteLength / 2)),
 		method: "request-envelope-bytes",
 		confidence: "low",
 	};

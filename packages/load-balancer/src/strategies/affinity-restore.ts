@@ -1,14 +1,15 @@
+import { restoreFromHistory } from "@hov-router/core/history-restore";
 import { Logger } from "@hov-router/logger";
 import type {
 	AffinityRestoreHealth,
 	AffinityRestoreSession,
 	LoadBalancingStrategy,
-	RoutingAffinityLaneRecord,
 } from "@hov-router/types";
 import { parseRoutingAffinityLaneSummary } from "@hov-router/types/request";
 
 export const AFFINITY_RESTORE_BUDGET_MS = 3000;
-export const AFFINITY_RESTORE_ROW_CAP = 20_000;
+/** Summaries parsed before the event loop gets a turn; live streams share it. */
+const PARSE_CHUNK = 256;
 
 type ParsedLane = NonNullable<
 	ReturnType<typeof parseRoutingAffinityLaneSummary>
@@ -27,19 +28,21 @@ function outranks(candidate: ParsedLane, current: ParsedLane): boolean {
 	);
 }
 
-/** Best-effort startup restore. Neither a stalled reader nor a partial parse installs pins. */
+/**
+ * Best-effort startup restore of session pins, so a restart leaves open chats
+ * on the accounts that hold their prompt cache. Requests wait for it no longer
+ * than the budget; a pin that arrives later never replaces a live one.
+ */
 export async function restoreAffinityPins(options: {
 	strategy: LoadBalancingStrategy;
 	reader: {
-		listAffinityLaneSummariesSince(
-			sinceMs: number,
-			limit: number,
-		): Promise<{ summaries: string[]; capReached: boolean }>;
+		listAffinityLaneSummaries(
+			fromMs: number,
+			untilMs: number,
+		): Promise<string[]>;
 	};
 	now?: () => number;
 	budgetMs?: number;
-	rowCap?: number;
-	chunkSize?: number;
 }): Promise<AffinityRestoreHealth | null> {
 	let session: AffinityRestoreSession | null;
 	try {
@@ -49,96 +52,73 @@ export async function restoreAffinityPins(options: {
 	}
 	if (!session) return null;
 	const restoreSession = session;
-	const now = options.now ?? Date.now;
-	const budgetMs = options.budgetMs ?? AFFINITY_RESTORE_BUDGET_MS;
-	const rowCap = options.rowCap ?? AFFINITY_RESTORE_ROW_CAP;
-	const chunkSize = Math.max(1, options.chunkSize ?? 256);
-	const log = new Logger("AffinityRestore");
+	const processStarts = new Set<number>();
+	let recordsRead = 0;
+	let pinsRestored = 0;
+	let pinsBeforeRouting: number | null = null;
 
-	return new Promise((resolve) => {
-		let finished = false;
-		let recordsRead = 0;
-		let startedAt = 0;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const finish = (
-			state: "restored" | "abandoned",
-			abandonReason: AffinityRestoreHealth["abandonReason"],
-			pinsRestored = 0,
-		) => {
-			if (finished) return;
-			finished = true;
-			clearTimeout(timer);
-			let durationMs = 0;
-			try {
-				durationMs = Math.max(0, now() - startedAt);
-			} catch {
-				/* A broken clock cannot leave routing gated. */
+	const { durationMs, error } = await restoreFromHistory<ParsedLane>({
+		ttlMs: restoreSession.ttlMs,
+		budgetMs: options.budgetMs ?? AFFINITY_RESTORE_BUDGET_MS,
+		now: options.now,
+		read: async (fromMs, untilMs) => {
+			const summaries = await options.reader.listAffinityLaneSummaries(
+				fromMs,
+				untilMs,
+			);
+			const lanes: ParsedLane[] = [];
+			for (const [index, summary] of summaries.entries()) {
+				if (index > 0 && index % PARSE_CHUNK === 0)
+					await new Promise<void>((resume) => setTimeout(resume, 0));
+				const lane = parseRoutingAffinityLaneSummary(summary);
+				if (!lane) continue;
+				processStarts.add(lane.processStartedAt ?? -1);
+				lanes.push(lane);
 			}
-			const health = {
-				state,
-				recordsRead,
-				pinsRestored,
-				durationMs,
-				abandonReason,
-			};
-			try {
-				restoreSession.finish(health);
-				if (state === "abandoned")
-					log.warn("Affinity restore abandoned", health);
-				else log.info("Affinity restore completed", health);
-			} catch {
-				// Strategy/telemetry observers must not reject the startup task.
-			}
-			resolve(health);
-		};
-		const expired = () => {
-			if (finished) return true;
-			if (now() - startedAt < budgetMs) return false;
-			finish("abandoned", "budget");
-			return true;
-		};
-		const run = async () => {
-			try {
-				startedAt = now();
-				// The timer also settles the returned promise while the read is hung.
-				timer = setTimeout(() => finish("abandoned", "budget"), budgetMs);
-				const { summaries, capReached } =
-					await options.reader.listAffinityLaneSummariesSince(
-						now() - restoreSession.ttlMs,
-						rowCap,
-					);
-				if (finished) return;
-				recordsRead = summaries.length;
-				if (expired()) return;
-				if (capReached) {
-					finish("abandoned", "row_cap");
-					return;
-				}
-				const staged = new Map<string, ParsedLane>();
-				for (let offset = 0; offset < summaries.length; offset += chunkSize) {
-					if (expired()) return;
-					for (const summary of summaries.slice(offset, offset + chunkSize)) {
-						const parsed = parseRoutingAffinityLaneSummary(summary);
-						if (!parsed) continue;
-						const current = staged.get(parsed.record.digest);
-						if (!current || outranks(parsed, current))
-							staged.set(parsed.record.digest, parsed);
-					}
-					if (offset + chunkSize < summaries.length)
-						await new Promise<void>((resume) => setTimeout(resume, 0));
-				}
-				if (expired()) return;
-				const winners: RoutingAffinityLaneRecord[] = [];
-				// Rank tombstones too: never resurrect an older owner behind a winning deletion.
-				for (const { record } of staged.values())
-					if (record.owner) winners.push(record);
-				if (expired()) return;
-				const pinsRestored = restoreSession.install(winners);
-				finish("restored", null, pinsRestored);
-			} catch {
-				finish("abandoned", "read_failed");
-			}
-		};
-		void run();
+			recordsRead += summaries.length;
+			return lanes;
+		},
+		keyOf: (lane) => lane.record.digest,
+		outranks,
+		settledSince: ({ processStartedAt, record }) => {
+			// Its own process saved nothing later before it was observed. A process
+			// that took over while this one drained still outranks it, from its start.
+			let since = record.observedAt;
+			for (const start of processStarts)
+				if (start > (processStartedAt ?? -1)) since = Math.min(since, start);
+			return since;
+		},
+		install: (lanes) => {
+			// A lane whose latest record has no owner stays unpinned.
+			pinsRestored += restoreSession.install(
+				lanes.flatMap(({ record }) => (record.owner ? [record] : [])),
+			);
+		},
+		openGate: () => {
+			pinsBeforeRouting ??= pinsRestored;
+			restoreSession.openGate();
+		},
 	});
+
+	const health = {
+		state: error === null ? ("restored" as const) : ("abandoned" as const),
+		recordsRead,
+		pinsRestored,
+		durationMs,
+		abandonReason: error === null ? null : ("read_failed" as const),
+	};
+	try {
+		restoreSession.finish(health);
+		const log = new Logger("AffinityRestore");
+		const details = { ...health, pinsBeforeRouting };
+		if (error === null) log.info("Affinity restore completed", details);
+		else
+			log.warn("Affinity restore abandoned", {
+				...details,
+				error: String(error),
+			});
+	} catch {
+		// Strategy/telemetry observers must not reject the startup task.
+	}
+	return health;
 }

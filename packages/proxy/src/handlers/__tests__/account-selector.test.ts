@@ -1083,6 +1083,42 @@ describe("selectAccountsForRequest — x-hov-router-account-id header", () => {
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
+	// A bench whose provider-stated reset lies past the client's retry horizon
+	// cannot clear while the client retries, the rule the capacity branch below
+	// already applies (#934, #1166). A nearer reset stays retryable, and the
+	// Router's own cooldown guesses never make a route final.
+	for (const [label, hoursAway, reason, retryable] of [
+		["a reset two days away", 48, "upstream_429_with_reset", false],
+		["a reset two hours away", 2, "upstream_429_with_reset", true],
+		[
+			"a local cooldown two days long",
+			48,
+			"upstream_429_no_reset_probe_cooldown",
+			true,
+		],
+	] as const) {
+		it(`refuses a forced route benched until ${label} with retryable ${retryable}`, async () => {
+			const until = Date.now() + hoursAway * 3_600_000;
+			const benched = makeAccount({
+				id: "acc-benched",
+				rate_limited_until: until,
+				rate_limited_reason: reason,
+			});
+			const ctx = makeCtx({ accounts: [benched] });
+			const meta = makeRequestMeta({
+				headers: new Headers({ "x-hov-router-account-id": benched.id }),
+			});
+
+			await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
+				name: "ForceRouteUnavailableError",
+				accountId: benched.id,
+				reason: "rate_limited_or_unavailable",
+				retryable,
+				reopensAt: retryable ? null : until,
+			});
+		});
+	}
+
 	it("fails closed when the forced-account database lookup fails", async () => {
 		const active = makeAccount({ id: "acc-active" });
 		const ctx = makeCtx({ accounts: [active] });
@@ -1865,6 +1901,31 @@ describe("selectAccountsForRequest — server-derived route profile", () => {
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
+	it("fails a client pin to an Anthropic login with no stored credential closed", async () => {
+		const cleared = makeAccount({
+			id: "claude-cleared",
+			provider: "anthropic",
+			refresh_token: null,
+			access_token: null,
+			api_key: null,
+		});
+		const ctx = makeCtx({ accounts: [cleared] });
+		const meta = makeRequestMeta({
+			headers: new Headers({
+				"x-hov-router-account-id": cleared.id,
+				"x-hov-router-exclude-providers": "anthropic-oauth",
+			}),
+		});
+
+		await expect(
+			selectAccountsForRequest(meta, ctx, "claude-opus-5"),
+		).rejects.toMatchObject({
+			accountId: cleared.id,
+			reason: "provider_excluded",
+		});
+		expect(ctx.strategy.select).not.toHaveBeenCalled();
+	});
+
 	it("still honors a client pin to an account the exclusion does not cover", async () => {
 		const apiKeyAccount = makeAccount({
 			id: "claude-console",
@@ -2078,7 +2139,7 @@ describe("selectAccountsForRequest — catalog-role route profile", () => {
 		expect(getCodexCatalogRoleTarget(account.id, "opus")).toBe("gpt-7-nova");
 		expect(getCodexCatalogRoleTarget(account.id, "fable")).toBe("gpt-7-nova");
 		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-7-sol");
-		expect(getCodexCatalogRoleTarget(account.id, "haiku")).toBe("gpt-7-luna");
+		expect(getCodexCatalogRoleTarget(account.id, "haiku")).toBe("gpt-7-sol");
 	});
 
 	it("never takes a role target from a borrowed provider-wide listing", async () => {
@@ -2494,6 +2555,7 @@ describe("selectAccountsForRequest — line route profile", () => {
 	// Real identities: a line follows only the curated supported models, so
 	// these cannot be fictitious. Sol tops the listing, which puts Astra in the
 	// sonnet slot — the reorder that made a sonnet catalog-role pool serve Astra.
+	// The sonnet family default now follows the Sol line instead of that slot.
 	const SOL_FIRST = ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-mini"] as const;
 	const LOGICAL_SONNET = "claude-sonnet-5";
 
@@ -2553,11 +2615,11 @@ describe("selectAccountsForRequest — line route profile", () => {
 		});
 	}
 
-	it("admits the line's model even when the family slot holds another line", async () => {
+	it("admits the line's model, which the sonnet family default now also names despite the Astra slot", async () => {
 		const account = codexAccount("line-sol-first");
 		const ctx = lineCtx([account]);
 		await publishOwnCatalog(account, ctx);
-		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-6-astra");
+		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-6.1-sol");
 		const meta = linePoolMeta();
 
 		await expect(

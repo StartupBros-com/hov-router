@@ -155,11 +155,14 @@ ${formatModeHelpBreakdown()}
   --resume <name>      Resume an account
   --force-reset-rate-limit <name> Force-clear stale rate-limit lock for an account
   --set-priority <name> <priority>  Set account priority
+  --set-renewal <name> <YYYY-MM-DD|none> [monthly|yearly]
+                       Set or clear the date an account's subscription renews (display only)
 
 ${getManagedRoutingHelpText()}
 
   --scan-external-codex Scan configured Codex rollout/cloud sources once (--json supported)
   --analyze            Analyze database performance
+  --build-indexes      Build the request indexes startup skips on a large database
   --repair-db          Check and repair database integrity
   --doctor             Run database integrity check and storage diagnostics
   --doctor-full        Run exhaustive integrity check (slower)
@@ -190,6 +193,15 @@ API Key Management:
   --disable-api-key <name>   Disable an API key
   --enable-api-key <name>    Enable a disabled API key
   --delete-api-key <name>    Delete an API key permanently
+  --setup-claude-code <name> Create a key and write it into Claude Code's settings
+    --base-url <url>         The router address Claude Code should use (required
+                             unless --enroll is given)
+    --enroll <https-url>     Create an API-only key on the router at this
+                             Tailscale address, signing in with this device's login
+    --claude-settings <path> Settings file to write (default:
+                             $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)
+    --admin                  Grant admin privileges (dashboard access); not
+                             with --enroll
 
 Debugging:
   --show-config              Show all configuration variables with their sources
@@ -211,6 +223,8 @@ Examples:
   ${COMMAND_NAME} --generate-api-key "Admin Key" --admin  # Generate admin key
   ${COMMAND_NAME} --list-api-keys               # List all API keys
   ${COMMAND_NAME} --disable-api-key "My App"    # Disable an API key
+  ${COMMAND_NAME} --setup-claude-code laptop --base-url http://localhost:8080  # Connect Claude Code on this machine
+  ${COMMAND_NAME} --setup-claude-code laptop --enroll https://router.example.ts.net  # Connect from another tailnet device
 `;
 }
 
@@ -247,8 +261,10 @@ interface ParsedArgs {
 	pause: string | null;
 	resume: string | null;
 	setPriority: [string, number] | null;
+	setRenewal: [string, string, string | null] | null;
 	reauthenticate: string | null;
 	analyze: boolean;
+	buildIndexes: boolean;
 	scanExternalCodex: boolean;
 	repairDb: boolean;
 	doctor: boolean;
@@ -268,6 +284,10 @@ interface ParsedArgs {
 	disableApiKey: string | null;
 	enableApiKey: string | null;
 	deleteApiKey: string | null;
+	setupClaudeCode: string | null;
+	enroll: string | null;
+	baseUrl: string | null;
+	claudeSettings: string | null;
 	forceResetRateLimit: string | null;
 	showConfig: boolean;
 	admin: boolean;
@@ -280,16 +300,13 @@ interface ParsedArgs {
 	yes: boolean;
 }
 
-// When the long-running server starts, its own SIGINT/SIGTERM handlers
-// (apps/server) own shutdown: they drain in-flight requests before exit.
+// When the long-running server or the Antigravity adapter starts, its own
+// SIGINT/SIGTERM handlers own shutdown: they drain in-flight work before exit.
 // The CLI-level handlers must then stand down; otherwise exitGracefully()
 // races the server's drain, disposes the same resources concurrently, and
 // its process.exit() severs active streams mid-response.
 let serverOwnsShutdown = false;
 
-/**
- * Helper function to start server with unified environment variable handling
- */
 async function startServerWithConfig(args: ParsedArgs, config: Config) {
 	const { default: startServer, exitOnFailedStart } = await import(
 		"@hov-router/server"
@@ -302,7 +319,6 @@ async function startServerWithConfig(args: ParsedArgs, config: Config) {
 	const sslKeyPath = args.sslKey || process.env.SSL_KEY_PATH;
 	const sslCertPath = args.sslCert || process.env.SSL_CERT_PATH;
 
-	// Update URL display based on whether SSL is enabled
 	const protocol = sslKeyPath && sslCertPath ? "https" : "http";
 	console.log(`Server will be available at ${protocol}://localhost:${port}`);
 	console.log(
@@ -320,9 +336,6 @@ async function startServerWithConfig(args: ParsedArgs, config: Config) {
 	}).catch(exitOnFailedStart);
 }
 
-/**
- * Helper function to exit gracefully with proper cleanup
- */
 async function exitGracefully(code: 0 | 1 | 2 = 0): Promise<never> {
 	try {
 		await shutdown();
@@ -339,9 +352,6 @@ function fastExit(code: 0 | 1 | 2 = 0): never {
 	process.exit(code);
 }
 
-/**
- * Helper function to suggest similar mode values for common typos
- */
 function getModeSuggestions(
 	input: string,
 	validModes: readonly string[],
@@ -349,20 +359,17 @@ function getModeSuggestions(
 	const suggestions: string[] = [];
 
 	for (const mode of validModes) {
-		// Check for exact case-insensitive match
 		if (mode.toLowerCase() === input.toLowerCase()) {
-			continue; // Skip if it's the same (case-insensitive)
+			continue;
 		}
 
-		// Check for simple typos using edit distance
 		const distance = levenshteinDistance(input, mode);
 		if (distance <= 2) {
-			// Allow up to 2 character differences
 			suggestions.push(mode);
 		}
 	}
 
-	return suggestions.slice(0, 3); // Return up to 3 suggestions
+	return suggestions.slice(0, 3);
 }
 
 /**
@@ -616,8 +623,10 @@ function parseArgs(args: string[]): ParsedArgs {
 		pause: null,
 		resume: null,
 		setPriority: null,
+		setRenewal: null,
 		reauthenticate: null,
 		analyze: false,
+		buildIndexes: false,
 		scanExternalCodex: false,
 		repairDb: false,
 		doctor: false,
@@ -637,6 +646,10 @@ function parseArgs(args: string[]): ParsedArgs {
 		disableApiKey: null,
 		enableApiKey: null,
 		deleteApiKey: null,
+		setupClaudeCode: null,
+		enroll: null,
+		baseUrl: null,
+		claudeSettings: null,
 		forceResetRateLimit: null,
 		showConfig: false,
 		admin: false,
@@ -830,11 +843,34 @@ function parseArgs(args: string[]): ParsedArgs {
 				parsed.setPriority = [name, priority];
 				break;
 			}
+			case "--set-renewal": {
+				if (
+					i + 2 >= args.length ||
+					args[i + 1].startsWith("--") ||
+					args[i + 2].startsWith("--")
+				) {
+					console.error(
+						"❌ --set-renewal requires an account name and a date (YYYY-MM-DD, or none)",
+					);
+					fastExit(1);
+				}
+				const name = args[++i];
+				const date = args[++i];
+				const interval =
+					i + 1 < args.length && !args[i + 1].startsWith("--")
+						? args[++i]
+						: null;
+				parsed.setRenewal = [name, date, interval];
+				break;
+			}
 			case "--scan-external-codex":
 				parsed.scanExternalCodex = true;
 				break;
 			case "--analyze":
 				parsed.analyze = true;
+				break;
+			case "--build-indexes":
+				parsed.buildIndexes = true;
 				break;
 			case "--repair-db":
 				parsed.repairDb = true;
@@ -958,6 +994,34 @@ function parseArgs(args: string[]): ParsedArgs {
 					fastExit(1);
 				}
 				parsed.deleteApiKey = args[++i];
+				break;
+			case "--setup-claude-code":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --setup-claude-code requires a key name");
+					fastExit(1);
+				}
+				parsed.setupClaudeCode = args[++i];
+				break;
+			case "--enroll":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --enroll requires the router's Tailscale address");
+					fastExit(1);
+				}
+				parsed.enroll = args[++i];
+				break;
+			case "--base-url":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --base-url requires the router's address");
+					fastExit(1);
+				}
+				parsed.baseUrl = args[++i];
+				break;
+			case "--claude-settings":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --claude-settings requires a file path");
+					fastExit(1);
+				}
+				parsed.claudeSettings = args[++i];
 				break;
 			case "--reauthenticate":
 				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
@@ -1219,8 +1283,86 @@ export async function convertFamilyPolicyAliasesViaLocalControl(options: {
 	).data as FamilyAliasPolicyApplyResult;
 }
 
+/**
+ * Validates --setup-claude-code before the CLI opens the database. With
+ * --enroll it runs the whole command here and exits: it talks only to the
+ * user's own router over Tailscale, so it needs no database and must not go
+ * through the outbound proxy. Otherwise returns what the local setup needs.
+ */
+async function prepareClaudeCodeSetup(parsed: ParsedArgs): Promise<{
+	name: string;
+	admin: boolean;
+	baseUrl: string;
+	settingsPath: string;
+} | null> {
+	if (!parsed.setupClaudeCode) {
+		if (parsed.enroll || parsed.baseUrl || parsed.claudeSettings) {
+			console.error(
+				"❌ --enroll, --base-url and --claude-settings go with --setup-claude-code",
+			);
+			fastExit(1);
+		}
+		return null;
+	}
+	const {
+		defaultClaudeSettingsPath,
+		enrollClaudeCode,
+		formatClaudeCodeSetupResult,
+		parseRouterBaseUrl,
+	} = await import("@hov-router/cli-commands");
+	const { resolve } = await import("node:path");
+	const settingsPath = parsed.claudeSettings
+		? resolve(parsed.claudeSettings)
+		: defaultClaudeSettingsPath();
+	try {
+		const baseUrl = parsed.baseUrl
+			? parseRouterBaseUrl(parsed.baseUrl)
+			: undefined;
+		if (parsed.enroll) {
+			if (parsed.admin) {
+				console.error(
+					"❌ --admin does not go with --enroll: a Tailscale login can create only API-only keys. Create admin keys on the router's host with --generate-api-key <name> --admin",
+				);
+				fastExit(1);
+			}
+			const result = await enrollClaudeCode({
+				routerUrl: parsed.enroll,
+				name: parsed.setupClaudeCode,
+				baseUrl,
+				settingsPath,
+			});
+			console.log(formatClaudeCodeSetupResult(result));
+			fastExit(0);
+		}
+		if (!baseUrl) {
+			console.error(
+				"❌ --setup-claude-code needs --base-url: the address Claude Code should use for this router, such as http://localhost:8080 (on a managed install, the guard's port)",
+			);
+			fastExit(1);
+		}
+		return {
+			name: parsed.setupClaudeCode,
+			admin: parsed.admin,
+			baseUrl,
+			settingsPath,
+		};
+	} catch (error) {
+		console.error(
+			`❌ Failed to set up Claude Code: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		fastExit(1);
+	}
+}
+
 async function main() {
 	const args = process.argv.slice(2);
+	// A subcommand of its own: the Antigravity adapter is a long-running local process, not a router flag.
+	if (args[0] === "agy-adapter") {
+		const { runAgyAdapterCli } = await import("@hov-router/agy-adapter");
+		serverOwnsShutdown = true;
+		await runAgyAdapterCli(args.slice(1));
+		return;
+	}
 	// Used by Docker release verification; emit no decoration or fallback value
 	// before parsing commands or initializing any application services.
 	if (args.includes("--git-sha")) {
@@ -1446,9 +1588,12 @@ async function main() {
 		}
 	}
 
+	const claudeCodeSetup = await prepareClaudeCodeSetup(parsed);
+
 	const {
 		addAccount,
 		analyzePerformance,
+		buildIndexes,
 		clearRequestHistory,
 		compactDatabase,
 		deleteApiKey,
@@ -1458,7 +1603,6 @@ async function main() {
 		formatClearRequestHistoryResult,
 		formatApiKeyForDisplay,
 		formatApiKeyGenerationResult,
-		formatRebuildWindowsReport,
 		generateApiKey,
 		getAccountsList,
 		getApiKeyStats,
@@ -1466,12 +1610,13 @@ async function main() {
 		listApiKeys,
 		pauseAccount,
 		reauthenticateAccount,
-		rebuildWindows: runRebuildWindows,
 		removeAccount,
 		resetAllStats,
 		resumeAccount,
 		runDoctor,
 		setAccountPriority,
+		setAccountRenewal,
+		describeAccountRenewal,
 		stdPromptAdapter,
 	} = await import("@hov-router/cli-commands");
 	const { parseBedrockConfig } = await import("@hov-router/providers");
@@ -1704,8 +1849,9 @@ async function main() {
 						return;
 					}
 				}
+				const renewal = describeAccountRenewal(acc, Date.now());
 				console.log(
-					`  - ${acc.name} (${acc.mode} mode, priority ${acc.priority})`,
+					`  - ${acc.name} (${acc.mode} mode, priority ${acc.priority})${renewal ? ` · ${renewal}` : ""}`,
 				);
 			});
 		}
@@ -1825,6 +1971,29 @@ async function main() {
 		await exitGracefully(0);
 	}
 
+	if (parsed.setRenewal) {
+		const [name, date, interval] = parsed.setRenewal;
+		const result = await setAccountRenewal(dbOps, name, date, interval);
+		console.log(result.message);
+		await exitGracefully(result.success ? 0 : 1);
+	}
+
+	if (claudeCodeSetup) {
+		const { formatClaudeCodeSetupResult, setupClaudeCodeLocal } = await import(
+			"@hov-router/cli-commands"
+		);
+		try {
+			const result = await setupClaudeCodeLocal(dbOps, claudeCodeSetup);
+			console.log(formatClaudeCodeSetupResult(result));
+			await exitGracefully(0);
+		} catch (error: unknown) {
+			const errorMessage =
+				error instanceof Error ? error.message : String(error);
+			console.error(`❌ Failed to set up Claude Code: ${errorMessage}`);
+			await exitGracefully(1);
+		}
+	}
+
 	// API Key management commands
 	if (parsed.generateApiKey) {
 		try {
@@ -1907,6 +2076,18 @@ async function main() {
 		await exitGracefully(0);
 	}
 
+	if (parsed.buildIndexes) {
+		try {
+			buildIndexes(dbOps);
+			await exitGracefully(0);
+		} catch (error: unknown) {
+			const errorMessage =
+				error instanceof Error ? error.message : String(error);
+			console.error(`❌ Failed to build indexes: ${errorMessage}`);
+			await exitGracefully(1);
+		}
+	}
+
 	if (parsed.repairDb) {
 		await handleRepairCommand(dbOps);
 		await exitGracefully(0);
@@ -1926,7 +2107,10 @@ async function main() {
 	}
 
 	if (parsed.rebuildWindows) {
-		const result = await runRebuildWindows(dbOps, {
+		const { formatRebuildWindowsReport, rebuildWindows } = await import(
+			"@hov-router/cli-commands/rebuild-windows"
+		);
+		const result = await rebuildWindows(dbOps, {
 			sinceMs: parsed.rebuildWindowsSince ?? undefined,
 			dryRun: parsed.rebuildWindowsDryRun,
 		});
@@ -1944,13 +2128,12 @@ async function main() {
 }
 
 export function startCli() {
-	// Run main and handle errors
 	main().catch(async (error) => {
 		console.error("Error:", error.message);
 		await exitGracefully(1);
 	});
 
-	// Handle process termination. When the server is running it owns shutdown
+	// Handle process termination. A running server or adapter owns shutdown
 	// (see serverOwnsShutdown); these handlers cover short-lived CLI commands.
 	process.on("SIGINT", async () => {
 		if (serverOwnsShutdown) return;

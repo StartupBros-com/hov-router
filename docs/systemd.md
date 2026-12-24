@@ -60,6 +60,18 @@ WantedBy=multi-user.target
 
 ## Managed Request-Body Policies
 
+The standalone unit above runs the binary directly. The managed production tree is:
+
+```text
+systemd → shell runner → stable Node ingress owner → selected worker
+                      │                         └→ retiring worker during overlap
+                      └→ Bun backend (one admitting database/routing owner)
+```
+
+The owner holds listeners, authenticated control and shared admission limits. Workers parse HTTP and deliver responses. Worker replacement retains the backend; backend replacement retains the owner and selected worker. Terminal shutdown closes ingress and stops the whole worker family and backend. Keep existing kill/shutdown semantics: full restart still interrupts fresh-request availability.
+
+The deploy-owned pin enables `HOV_ROUTER_GUARD_MANAGED_WORKERS=1` and records `HOV_ROUTER_WORKER_PATH` and `HOV_ROUTER_WORKER_SOURCE_SHA` separately from owner/backend identity. These are managed artifact selections, not new operator settings. The runner reconciles pin and receipt before owner relaunch. First installation requires an approved full restart. Owner/scheduler, runner, schema, listener, shared protocol/timing and environment changes remain full restart, as do mixed or unknown runtime changes. Worker deployment retains the runner's environment; external drop-ins/environment files are not verified by source classification. See [classification and recovery](deployment.md#compatible-worker-classification-and-recovery).
+
 The production `hov-router.service` deployment renders its build pin at `/etc/systemd/system/hov-router.service.d/50-pinned-build.conf`. It pins the Node front guard and Bun proxy separately:
 
 ```ini
@@ -163,11 +175,11 @@ exec bun run hov-router --smol --serve
 
 ### Memory
 
-Limits and protection do different jobs. A limit (`MemoryMax`, `MemoryHigh`) bounds the router. Protection (`MemoryLow`) keeps the kernel from reclaiming the router's memory while something else on the host fills RAM. The live managed `hov-router.service` deployment sets no limit; since 2026-11-09 it sets protection, as described below.
+Limits and protection do different jobs. A limit (`MemoryMax`, `MemoryHigh`) bounds the router. Protection (`MemoryLow`) keeps the kernel from reclaiming the router's memory while something else on the host fills RAM. The live managed `hov-router.service` deployment sets no limit; since 2026-11-09 it sets protection, as described below: `MemoryLow=3G` on the service and `4G` on `system.slice`, carried across the 8.0.0 host move.
 
 #### Limits
 
-Measure before you set one. systemd logs a unit's peak when it stops (`journalctl -u hov-router | grep 'memory peak'`), and `memory.peak` in the unit's cgroup holds the peak since it started. Both include page cache. The managed deployment's unit peaked between 2.2 and 4.7 GB a run from 2026-11-04 to 2026-11-09, so no fixed number fits every deployment:
+Measure before you set one. systemd logs a unit's peak when it stops (`journalctl -u hov-router | grep 'memory peak'`), and `memory.peak` in the unit's cgroup holds the peak since it started. Both include page cache. The managed deployment's unit peaked between 2.2 and 4.87 GB a run from 2026-11-04 to 2026-11-29 (4.87 GB on the old unit, 4.67 GB on the new), so no fixed number fits every deployment:
 
 ```ini
 MemoryMax=<peak plus headroom>   # hard limit: the OOM killer ends the process above it
@@ -188,6 +200,8 @@ sudo systemctl set-property hov-router.service MemoryLow=3G
 Both are needed because the kernel caps a cgroup's protection at what its ancestors allow ([cgroup v2, `memory.low`](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)), and `system.slice` has none by default. On its own, the service's `MemoryLow` protects nothing. Set the service's value to about its working set under normal load. Set the slice's value to at least the sum of the `MemoryLow` values of the services in it. Unless cgroup2 is mounted with `memory_recursiveprot` (check `/proc/mounts`), a service in the slice without its own `MemoryLow` gets none of the slice's protection.
 
 `set-property` applies at once, with no restart, and writes a drop-in under `/etc/systemd/system.control/` that persists across reboots. To confirm it took, read `memory.low` in `/sys/fs/cgroup/system.slice/` and in the service's directory under it. The `low` line in the service's `memory.events` counts reclaims that reached protected memory anyway. A rising count means the protection was overrun, and the value is too small or the host has run out of unprotected memory.
+
+Production data from 2026-11-26 to 11-29 showed stalls continuing while the protection was never overrun: `low`, `high`, `max` and `oom` stayed at 0 in the unit's `memory.events`. The stalls are host-wide disk stalls during memory pressure, not reclaim of the router's memory. Treat `MemoryLow` as insurance against reclaim, not as a stall fix.
 
 The trade-off is deliberate. Under pressure, the other workloads are swapped or OOM-killed sooner. Protection does not bound them, and it cannot help when the whole host stalls on swap I/O. On a host shared with coding agents, builds or batch jobs, bound those too and run an OOM daemon such as earlyoom or systemd-oomd.
 
@@ -271,6 +285,9 @@ and is bounded to 1--120 seconds. It limits how long a stubborn child can delay
 the next restart or circuit decision. This budget applies only to failure
 cleanup; an intentional TERM/INT keeps the full `GUARD_SHUTDOWN_GRACE_MS` plus
 its cushion (605 seconds with the defaults) so in-flight requests can drain.
+A full-restart deploy shortens that drain from outside by cutting the old guard
+`HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default) after it stops listening; see
+[full-restart deploys](deployment.md#full-restart-deploys).
 The runner logs both budgets at startup and when the guard starts. Operators
 may override the failure budget in the service environment, but should keep it
 below the systemd `StartLimitIntervalSec` window.
@@ -367,7 +384,7 @@ Anthropic degraded mode is restart-scoped and `off` by default. Read [Configurat
 
 ### Topology gate
 
-`enforce` is supported only when all affected traffic reaches one HoV Router server process and therefore one in-memory coordinator. The standard `hov-router.service` runner starts one guard and one upstream server, which satisfies the process boundary only if no other stack, worker, pod, or replica also receives the traffic.
+`enforce` is supported only when all affected traffic reaches one HoV Router server process and therefore one in-memory coordinator. The standard `hov-router.service` runner starts one ingress owner with serving workers and one admitting upstream server, which satisfies the process boundary only if no other backend stack, pod, or replica also receives the traffic.
 
 Before enforcement:
 
@@ -490,21 +507,17 @@ Verify a new boot ID with `mode: "off"` and `diagnosticsEnabled: false`. The res
 
 ### Full-stack guard correlation
 
-Each full-stack runner invocation internally generates one ephemeral guard-correlation credential and gives it directly to both child processes. It is not operator configuration: do not add it to `.env`, a unit drop-in, command-line arguments, or logs. A full-stack restart rotates it.
+Each full-stack runner invocation internally generates one ephemeral guard-correlation credential and passes it through managed child environments/private IPC. It is not operator configuration: do not add it to `.env`, a unit drop-in, command-line arguments, or logs. A full-stack restart rotates it.
 
 If one child is replaced independently or the two children otherwise disagree, correlation authentication fails closed to local, unjoined attempt accounting. That mismatch does not grant routing authority and must not change provider selection, response bodies, 529 passthrough, or guard retry policy. Restart the full stack to restore joined guard-attempt diagnostics.
 
 ## Codex orchestration safety
 
-Codex routing allows one orchestration-capable conversation per identified Claude Code session. The first conversation that offers `Agent` or `Task` becomes the session root. Other conversation identities in that session keep their normal tools but have current `Agent` and `Task` declarations removed. The election is process-local, expires after five hours of orchestration inactivity, and resets when the service restarts. Concurrent independent orchestration roots in one Claude Code session are intentionally unsupported.
+On Codex routes, a request that Router recognizes as coming from a Claude Code subagent has its current `Agent` and `Task` declarations removed, so a recognized subagent there cannot start further subagents. It recognizes one by Claude Code's agent headers, by `x-hov-router-agent-id`, or by a system prompt that contains a registered agent's prompt; a main conversation started as a registered agent (`claude --agent <name>`) matches the last of these and loses the tools too. Every other conversation keeps both. This filter has no switch.
 
-Containment is enabled by default. For emergency rollback only:
+Claude Code sets its own limits on every route: `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` for nesting and `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` for how many run at once ([environment variables](https://code.claude.com/docs/en/env-vars)); workflow agents and agent-team teammates do not count toward the second. Router can also cap a session's requests with `HOV_ROUTER_SESSION_MAX_REQUESTS_PER_HOUR`, which is off by default.
 
-```ini
-Environment=HOV_ROUTER_CODEX_SINGLE_ORCHESTRATION_ROOT=0
-```
-
-This switch disables root election only. Trusted descendant filtering and `HOV_ROUTER_SESSION_MAX_REQUESTS_PER_HOUR` remain active. Remove the override to restore containment.
+Router also elects one root conversation per session, which decides only the prompt cache key ([Codex cache-key continuity](configuration.md#codex-cache-key-continuity)). `HOV_ROUTER_CODEX_SINGLE_ORCHESTRATION_ROOT=0` turns that election off. Before this change the election also removed `Agent` and `Task` from every conversation that did not match the root, which included a main conversation whose opening had been rewritten by a client update or by compaction.
 
 ### Codex prompt cache keys
 

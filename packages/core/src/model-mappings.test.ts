@@ -13,6 +13,7 @@ import {
 	getModelShortName,
 	getStrictClaudeModelFamily,
 	hasForcedToolChoice,
+	isAnthropicSubscriptionLogin,
 	isFamilyAliasModel,
 	isFirstPartyAnthropicAccount,
 	isValidClaudeModel,
@@ -414,7 +415,6 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Test direct pattern matching with realistic mappings
 		const result1 = mapModelName("claude-sonnet-4-5-20250929", mockAccount); // Current
 		const result2 = mapModelName("claude-haiku-4-5-20251001", mockAccount); // Current
 		const result3 = mapModelName("claude-opus-4-1-20250805", mockAccount); // Current
@@ -436,7 +436,6 @@ describe("Model Mapping", () => {
 	});
 
 	test("real database mappings work correctly", () => {
-		// Test with real mappings from the database
 		const openrouterMappings =
 			'{"opus":"z-ai/glm-4.5-air:free","sonnet":"z-ai/glm-4.5-air:free","haiku":"z-ai/glm-4.5-air:free"}';
 
@@ -456,26 +455,23 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Test real client model names
 		const sonnetRequest = "claude-sonnet-4-5-20250929";
 		const haikuRequest = "claude-haiku-4-5-20251001";
 		const opusRequest = "claude-opus-4-1-20250805";
 
-		// These should be mapped using the direct pattern matching logic
 		const sonnetMapped = mapModelName(sonnetRequest, mockAccount);
 		const haikuMapped = mapModelName(haikuRequest, mockAccount);
 		const opusMapped = mapModelName(opusRequest, mockAccount);
 
-		expect(sonnetMapped).toBe("z-ai/glm-4.5-air:free"); // matches "sonnet"
-		expect(haikuMapped).toBe("z-ai/glm-4.5-air:free"); // matches "haiku"
-		expect(opusMapped).toBe("z-ai/glm-4.5-air:free"); // matches "opus"
+		expect(sonnetMapped).toBe("z-ai/glm-4.5-air:free");
+		expect(haikuMapped).toBe("z-ai/glm-4.5-air:free");
+		expect(opusMapped).toBe("z-ai/glm-4.5-air:free");
 
-		// Test future model versions work
 		const futureSonnet = mapModelName(
 			"claude-sonnet-5-0-20251201",
 			mockAccount,
 		);
-		expect(futureSonnet).toBe("z-ai/glm-4.5-air:free"); // still matches "sonnet"
+		expect(futureSonnet).toBe("z-ai/glm-4.5-air:free");
 	});
 
 	test("mapModelName passes through original model when no mappings configured", () => {
@@ -491,11 +487,10 @@ describe("Model Mapping", () => {
 			request_count: 0,
 			total_requests: 0,
 			priority: 10,
-			model_mappings: null, // No custom mappings
+			model_mappings: null,
 			custom_endpoint: null,
 		};
 
-		// Should return the original model name unchanged
 		const result1 = mapModelName("claude-sonnet-4-5-20250929", mockAccount);
 		const result2 = mapModelName("claude-haiku-4-5-20251001", mockAccount);
 		const result3 = mapModelName("claude-opus-4-1-20250805", mockAccount);
@@ -526,7 +521,6 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Should match using case-insensitive pattern matching
 		const sonnetResult = mapModelName(
 			"claude-sonnet-4-5-20250929",
 			mockAccount,
@@ -534,7 +528,6 @@ describe("Model Mapping", () => {
 		const haikuResult = mapModelName("claude-haiku-4-5-20251001", mockAccount);
 		const opusResult = mapModelName("claude-opus-4-1-20250805", mockAccount);
 
-		// Should match the lowercase mappings due to case-insensitive pattern matching
 		expect(sonnetResult).toBe("lowercase-gpt-4");
 		expect(haikuResult).toBe("lowercase-gpt-3.5");
 		expect(opusResult).toBe("lowercase-gpt-4-turbo");
@@ -561,7 +554,6 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Sonnet should be mapped
 		expect(mapModelName("claude-sonnet-4-5", mockAccount)).toBe(
 			"claude-sonnet-4-6",
 		);
@@ -571,7 +563,6 @@ describe("Model Mapping", () => {
 			"claude-haiku-4-5",
 		);
 
-		// Opus has no mapping — must also pass through unchanged
 		expect(mapModelName("claude-opus-4-5", mockAccount)).toBe(
 			"claude-opus-4-5",
 		);
@@ -665,7 +656,6 @@ describe("Model Validation Utilities", () => {
 		} as Account;
 
 		expect(mapModelName("claude-fable-5", mockAccount)).toBe("my-fable-model");
-		// Unmapped families pass through unchanged
 		expect(mapModelName("claude-opus-4-6", mockAccount)).toBe(
 			"claude-opus-4-6",
 		);
@@ -1092,6 +1082,42 @@ describe("Vercel AI Gateway catch-all recipe (U4)", () => {
 		expect(getEndpointUrl(vercelAccount)).toBe(
 			"https://ai-gateway.vercel.sh/v1",
 		);
+	});
+});
+
+describe("isAnthropicSubscriptionLogin", () => {
+	const login = (
+		provider: string,
+		refresh_token: string | null,
+		api_key: string | null,
+	) =>
+		isAnthropicSubscriptionLogin({
+			provider,
+			refresh_token,
+			api_key,
+		} as Account);
+
+	test("an OAuth login with a refresh token", () => {
+		expect(login("anthropic", "rt", null)).toBe(true);
+	});
+	test("an OAuth row whose refresh token was cleared fails closed as a login", () => {
+		expect(login("anthropic", null, null)).toBe(true);
+		expect(login("anthropic", "", null)).toBe(true);
+		expect(login("anthropic", null, "   ")).toBe(true);
+	});
+	test("any stored refresh token wins over a stored API key", () => {
+		expect(login("anthropic", "rt", "sk-x")).toBe(true);
+		// The previous rule excluded every non-null refresh token, empty or not;
+		// this predicate only ever widens what it excludes.
+		expect(login("anthropic", "", "sk-x")).toBe(true);
+	});
+	test("a pure API-key (console) account is not a login", () => {
+		expect(login("anthropic", null, "sk-x")).toBe(false);
+	});
+	test("other providers are never Anthropic logins", () => {
+		expect(login("codex", "rt", null)).toBe(false);
+		expect(login("anthropic-compatible", null, null)).toBe(false);
+		expect(login("claude-console-api", null, null)).toBe(false);
 	});
 });
 

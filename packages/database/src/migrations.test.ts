@@ -878,7 +878,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 	let db: Database;
 
 	beforeEach(() => {
-		// Create an in-memory database for testing
 		db = new Database(":memory:");
 	});
 
@@ -901,12 +900,11 @@ describe("Database Migrations - Tier Column Removal", () => {
 			.all() as Array<{ name: string }>;
 		const columnNames = accountsColumns.map((col) => col.name);
 
-		// Verify that essential columns still exist after migration
 		expect(columnNames).toContain("id");
 		expect(columnNames).toContain("name");
 		expect(columnNames).toContain("provider");
 		expect(columnNames).toContain("priority");
-		expect(columnNames).not.toContain("account_tier"); // Should not exist initially
+		expect(columnNames).not.toContain("account_tier");
 	});
 
 	it("should remove account_tier column from accounts table if it exists", () => {
@@ -930,7 +928,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert test data with tier
 		db.prepare(`
       INSERT INTO accounts (id, name, provider, refresh_token, created_at, account_tier)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -939,7 +936,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		// Run migrations (should remove the tier column)
 		runMigrations(db);
 
-		// Check that the tier column was removed
 		const accountsColumns = db
 			.prepare("PRAGMA table_info(accounts)")
 			.all() as Array<{ name: string }>;
@@ -973,7 +969,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert test data with tier
 		db.prepare(`
       INSERT INTO oauth_sessions (id, account_name, verifier, mode, created_at, expires_at, tier)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -990,7 +985,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		// Run migrations (should remove the tier column)
 		runMigrations(db);
 
-		// Check that the tier column was removed
 		const oauthColumns = db
 			.prepare("PRAGMA table_info(oauth_sessions)")
 			.all() as Array<{ name: string }>;
@@ -1050,7 +1044,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert multiple test records
 		const stmt = db.prepare(`
       INSERT INTO accounts (id, name, provider, refresh_token, created_at, last_used, priority, account_tier)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1060,7 +1053,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		stmt.run("id2", "account2", "anthropic", "", 1001, 2001, 10, "pro");
 		stmt.run("id3", "account3", "zai", "", 1002, 2002, 20, "enterprise");
 
-		// Run migrations
 		runMigrations(db);
 
 		// Verify all accounts are preserved with correct data
@@ -1220,7 +1212,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 
 	describe("API Key Storage Migration", () => {
 		it("should migrate API keys from refresh_token to api_key field for API-key providers", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data with API keys stored in refresh_token field (old pattern)
@@ -1263,7 +1254,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				40,
 			);
 
-			// Debug: Check initial state
 			const initialZaiAccount = db
 				.prepare(
 					"SELECT id, name, provider, api_key, refresh_token FROM accounts WHERE id = ?",
@@ -1277,10 +1267,8 @@ describe("Database Migrations - Tier Column Removal", () => {
 			};
 			console.log("Initial zai account:", initialZaiAccount);
 
-			// Run migrations
 			runMigrations(db);
 
-			// Debug: Check final state
 			const finalZaiAccount = db
 				.prepare(
 					"SELECT id, name, provider, api_key, refresh_token FROM accounts WHERE id = ?",
@@ -1347,7 +1335,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should clean up duplicate API key storage", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data with duplicate API key storage
@@ -1365,7 +1352,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that duplicates were cleaned up
@@ -1382,13 +1368,12 @@ describe("Database Migrations - Tier Column Removal", () => {
 				access_token: string | null;
 			};
 
-			expect(account.api_key).toBe("sk-duplicate-key"); // Should remain
+			expect(account.api_key).toBe("sk-duplicate-key");
 			expect(account.refresh_token).toBeNull(); // Should be cleared to null
 			expect(account.access_token).toBeNull(); // Should be cleared to null
 		});
 
 		it("should detect and migrate console accounts with enhanced logic", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data for console account detection
@@ -1406,7 +1391,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that console account was detected and migrated
@@ -1429,7 +1413,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should not migrate OAuth accounts that match console detection patterns", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			const futureTime = Date.now() + 24 * 60 * 60 * 1000; // 24 hours from now
@@ -1449,7 +1432,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that OAuth account was NOT migrated (should keep refresh_token)
@@ -1467,12 +1449,11 @@ describe("Database Migrations - Tier Column Removal", () => {
 			};
 
 			expect(account.api_key).toBeNull(); // Should not have api_key
-			expect(account.refresh_token).toBe("sk-ant-api03-12345"); // Should keep refresh_token
-			expect(account.access_token).toBe("sk-ant-api03-67890"); // Should keep access_token
+			expect(account.refresh_token).toBe("sk-ant-api03-12345");
+			expect(account.access_token).toBe("sk-ant-api03-67890");
 		});
 
 		it("should handle expired OAuth tokens correctly", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			const now = Date.now();
@@ -1493,7 +1474,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that expired OAuth account was migrated to console
@@ -1516,7 +1496,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should not affect OAuth accounts with valid characteristics", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert valid OAuth account
@@ -1534,7 +1513,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that valid OAuth account was NOT migrated
@@ -1557,7 +1535,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should preserve OAuth accounts with claude-oauth provider", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert valid OAuth account with claude-oauth provider
@@ -1575,7 +1552,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that claude-oauth account was NOT migrated
@@ -2551,6 +2527,143 @@ describe("Database Migrations - public_value_plan column", () => {
 	}
 });
 
+describe("Database Migrations - subscription renewal columns", () => {
+	const RENEWAL_COLUMNS = [
+		["renewal_date", "TEXT"],
+		["renewal_interval", "TEXT"],
+		["subscription_active_until", "INTEGER"],
+	] as const;
+	const columnsByName = (db: Database) =>
+		new Map(
+			(
+				db.prepare("PRAGMA table_info(accounts)").all() as Array<{
+					name: string;
+					notnull: number;
+					dflt_value: string | null;
+					type: string;
+				}>
+			).map((c) => [c.name, c]),
+		);
+	const renewalState = (db: Database) =>
+		db
+			.prepare(
+				"SELECT id, renewal_date d, renewal_interval i, subscription_active_until u FROM accounts ORDER BY id",
+			)
+			.all();
+
+	it("creates the columns on a fresh database from ensureSchema alone", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			const columns = columnsByName(db);
+			for (const [name, type] of RENEWAL_COLUMNS) {
+				expect(columns.get(name)?.type).toBe(type);
+				expect(columns.get(name)?.notnull).toBe(0);
+				expect(columns.get(name)?.dflt_value).toBeNull();
+			}
+			runMigrations(db);
+			expect(
+				[...columnsByName(db).keys()].filter((name) =>
+					RENEWAL_COLUMNS.some(([renewal]) => renewal === name),
+				),
+			).toHaveLength(RENEWAL_COLUMNS.length);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("adds nullable columns with no default to a database that predates them", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			for (const [name] of RENEWAL_COLUMNS)
+				db.exec(`ALTER TABLE accounts DROP COLUMN ${name}`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, priority) VALUES ('a','a','codex',1,7)",
+			).run();
+			for (const [name] of RENEWAL_COLUMNS)
+				expect(columnsByName(db).get(name)).toBeUndefined();
+			runMigrations(db);
+			const columns = columnsByName(db);
+			for (const [name, type] of RENEWAL_COLUMNS) {
+				expect(columns.get(name)?.type).toBe(type);
+				expect(columns.get(name)?.notnull).toBe(0);
+				expect(columns.get(name)?.dflt_value).toBeNull();
+			}
+			expect(renewalState(db)).toEqual([
+				{ id: "a", d: null, i: null, u: null },
+			]);
+			expect(
+				db.prepare("SELECT priority FROM accounts WHERE id = 'a'").get(),
+			).toEqual({ priority: 7 });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("changes nothing when the migrations run twice", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, renewal_date, renewal_interval, subscription_active_until) VALUES ('a','a','codex',1,'2026-08-12','monthly',1792195449000)",
+			).run();
+			const columns = db.prepare("PRAGMA table_info(accounts)").all();
+			const state = renewalState(db);
+			runMigrations(db);
+			expect(db.prepare("PRAGMA table_info(accounts)").all()).toEqual(columns);
+			expect(renewalState(db)).toEqual(state);
+			expect(state).toEqual([
+				{ id: "a", d: "2026-08-12", i: "monthly", u: 1792195449000 },
+			]);
+		} finally {
+			db.close();
+		}
+	});
+
+	for (const [name, refreshTokenType, extra] of [
+		["nullable-refresh_token", "TEXT NOT NULL", ""],
+		["account_tier", "TEXT", ", account_tier TEXT DEFAULT 'free'"],
+	] as const) {
+		it(`keeps stored renewal values through the legacy ${name} rebuild`, () => {
+			const db = new Database(":memory:");
+			try {
+				db.exec(`
+					CREATE TABLE accounts (
+						id TEXT PRIMARY KEY,
+						name TEXT NOT NULL,
+						provider TEXT DEFAULT 'anthropic',
+						api_key TEXT,
+						refresh_token ${refreshTokenType},
+						access_token TEXT,
+						expires_at INTEGER,
+						created_at INTEGER NOT NULL,
+						last_used INTEGER,
+						request_count INTEGER DEFAULT 0,
+						total_requests INTEGER DEFAULT 0,
+						priority INTEGER DEFAULT 0,
+						billing_type TEXT DEFAULT NULL,
+						renewal_date TEXT,
+						renewal_interval TEXT,
+						subscription_active_until INTEGER${extra}
+					)
+				`);
+				db.prepare(
+					"INSERT INTO accounts (id, name, provider, refresh_token, created_at, renewal_date, renewal_interval, subscription_active_until) VALUES ('c1','c1','codex','rt',1,'2026-08-18','yearly',1792195449000)",
+				).run();
+				runMigrations(db);
+				expect(renewalState(db)).toEqual([
+					{ id: "c1", d: "2026-08-18", i: "yearly", u: 1792195449000 },
+				]);
+			} finally {
+				db.close();
+			}
+		});
+	}
+});
+
 describe("Database Migrations - published label unique index", () => {
 	const INDEX = "idx_accounts_public_value_label_unique";
 	const hasIndex = (db: Database) =>
@@ -2663,6 +2776,39 @@ describe("Database Migrations - published label unique index", () => {
 			);
 			expect(state).toEqual({ d1: 0, d2: 0, keep: 1, off: 0 });
 			expect(hasIndex(db)).not.toBeNull();
+		} finally {
+			db.close();
+		}
+	});
+});
+
+describe("external_usage_events(source_kind, session_id) index migration", () => {
+	const INDEX = "idx_external_usage_source_session";
+	const hasIndex = (db: Database) =>
+		db
+			.prepare(
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+			)
+			.get(INDEX);
+
+	it("creates the index on fresh schema and restores it on existing databases via runMigrations", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			expect(hasIndex(db)).not.toBeNull();
+
+			db.exec(`DROP INDEX ${INDEX}`);
+			expect(hasIndex(db)).toBeNull();
+
+			runMigrations(db);
+			expect(hasIndex(db)).not.toBeNull();
+
+			const plan = db
+				.prepare(
+					"EXPLAIN QUERY PLAN SELECT id FROM external_usage_events WHERE source_kind = 'rollout' AND session_id = 'sess-1'",
+				)
+				.all() as Array<{ detail: string }>;
+			expect(plan.some((row) => row.detail.includes(INDEX))).toBe(true);
 		} finally {
 			db.close();
 		}

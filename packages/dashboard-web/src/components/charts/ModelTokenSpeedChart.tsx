@@ -68,7 +68,6 @@ export function ModelTokenSpeedChart({
 			/>
 		);
 
-	// Filter out models without token speed data and prepare chart data
 	const chartData = data
 		.filter((d) => d.avgTokensPerSecond !== null && d.avgTokensPerSecond > 0)
 		.map((d) => ({
@@ -80,7 +79,7 @@ export function ModelTokenSpeedChart({
 			errorLower: (d.avgTokensPerSecond || 0) - (d.minTokensPerSecond || 0),
 			errorUpper: (d.maxTokensPerSecond || 0) - (d.avgTokensPerSecond || 0),
 		}))
-		.sort((a, b) => b.avgSpeed - a.avgSpeed); // Sort by average speed
+		.sort((a, b) => b.avgSpeed - a.avgSpeed);
 
 	if (chartData.length === 0) {
 		return (

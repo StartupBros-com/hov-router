@@ -1,6 +1,7 @@
 ---
 title: Read an event-loop stall line's host fields before blaming the SQL it names
 date: 2026-11-10
+last_updated: 2026-11-29
 category: performance-issues
 module: event-loop-stall-monitor
 problem_type: best_practice
@@ -50,12 +51,12 @@ Read the fields in this order:
 2. **Was it waiting for a CPU?** A large `waiting for a CPU` share means CPU contention. Look at host cpu pressure and what else was running.
 3. **Otherwise it was blocked.** When `off CPU` is close to the tick, the SQL time measures how long the thread was blocked inside the call, not what the query costs. Then check, in order:
    - **Did the whole host stall?** If io plus memory "all tasks" is a large share of the tick (25% or more in the rule below), nothing on the host was running. Protecting the router's memory does not end that; `docs/systemd.md` ("Protection on a shared host") says protection cannot help when the whole host stalls on swap I/O. Find the workload that filled memory or saturated the disk and bound it, and run an OOM daemon.
-   - **Did the router fault while the host kept running?** Many major faults without a whole-host stall mean the router's own pages were reclaimed and read back. That is the case `MemoryLow` on the service and its slice is for (`docs/systemd.md`, PR #776). In the counts below it was rare: nearly every high-fault stall also came with a whole-host stall.
+   - **Did the router fault while the host kept running?** Many major faults without a whole-host stall mean the router's own pages were reclaimed and read back. `MemoryLow` on the service and its slice is aimed at that case (`docs/systemd.md`, PR #776). In the counts below it was rare: nearly every high-fault stall also came with a whole-host stall. Production showed stalls continuing while the protection was never overrun (see "What was measured after protection" below).
    - **Neither?** Look at io `some`. A high value means some task, possibly the router, was waiting on disk, but the line doesn't say which task or what the router waited on. Then look at the statement. A point lookup or a read of a small table does not need seconds of disk reads by itself. A statement that scans can, so check its plan and how much it reads before ruling it out ([SQLite planned a per-account query on the billing_type index](sqlite-planner-tie-between-low-cardinality-and-account-index.md) is a real case: one refresh read 3.9 GiB).
 4. **Zero major faults does not clear the host.** The router maps the first 256 MB of the database by default (`mmapSize`, `packages/config/src/index.ts:2848`). A cold page inside that window comes back as a major fault. A page SQLite reads with an ordinary file read blocks on disk without counting one. The 23:41:00Z example below had 0 faults while every task on the host was stalled on io for 73% of the tick.
 5. **Don't judge one stall from a single field.** No single field says what a given stall waited on: swap, a disk read or a lock. Neither does the classifier below. Each field only rules some causes in or out.
 
-Moving SQLite work off the main thread is a separate lever. The router already did this for writes (PR #686, for issue #676) and for the accounts page's reads (PR #712). It keeps the event loop ticking while the disk is slow, but the request still waits for its data, and nothing measured here says the point lookups above should move.
+Moving SQLite work off the main thread is a separate lever. The router already did this for writes (PR #686, for issue #676) and for the accounts page's reads (PR #712). It keeps the event loop ticking while the disk is slow, but the request still waits for its data, and nothing measured here says the point lookups above should move. Later production data measured the remaining main-thread reads as victims of host-wide disk stalls, and moving them off the thread was declined (#1042).
 
 ## Why This Matters
 
@@ -87,8 +88,12 @@ Even the SQL-class stalls were mostly not slow queries. From 2026-11-04 06:35Z t
 
 Read top-down, these lines send an engineer to tune indexes on a lookup that already uses its primary key. Read from the tail, most of them point at memory and disk pressure on a shared host.
 
-What is not yet known:
-- **Protection.** `MemoryLow` was applied on the managed host on 2026-11-10, and the coding-agent tool processes there were bounded in RAM and swap the same day. No pressure episode has happened since, so neither has been seen reducing stalls.
+What was measured after protection:
+- **Protection.** `MemoryLow` was applied on the managed host on 2026-11-10, and the coding-agent tool processes there were bounded in RAM and swap the same day. `MemoryLow` stayed in place on the 7.x unit (until the 8.0.0 host move on 2026-11-28) and on `hov-router.service` (3G, with 4G on `system.slice`). From 2026-11-26 to 11-29 the unit's `memory.events` showed `low`, `high`, `max` and `oom` all at 0, while `memory.peak` reached 4.87 GB on the old unit and 4.67 GB on the new. The protection was never overrun, so the stalls did not come from reclaiming the router's memory. That does not mean `MemoryLow` did nothing. Stalls continued at about 4.07 an hour on 7.0.0 and 2.25 an hour on 8.0.0.
+- **7.0.0, over 44 h.** 181 event-loop stalls, 153 of them within 60 s of a journald "Under memory pressure" event. Io stall time exceeded memory stall time in 180 of the 181. Main-thread SQL was 22% of the event loop's lateness, and 115 of 133 slow main-thread reads fell inside pressure windows. The router read under 1% of the host disk's bytes.
+- **8.0.0, over 35.6 h.** 80 stalls, and 41 of 49 "Slow main-thread SQL" lines fell within 60 s of a pressure event.
+
+Still not known:
 - **The 6 blocked stalls with no whole-host stall.** What they waited on is unknown.
 
 ## When to Apply

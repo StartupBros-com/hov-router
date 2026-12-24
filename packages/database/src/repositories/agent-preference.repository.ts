@@ -17,9 +17,6 @@ export class AgentPreferenceRepository extends BaseRepository<AgentPreference> {
 		);
 	}
 
-	/**
-	 * Get all agent preferences
-	 */
 	async getAllPreferences(): Promise<
 		Array<{ agent_id: string; model: string }>
 	> {
@@ -39,9 +36,6 @@ export class AgentPreferenceRepository extends BaseRepository<AgentPreference> {
 		);
 	}
 
-	/**
-	 * Delete preference for an agent
-	 */
 	async deletePreference(agentId: string): Promise<boolean> {
 		const changes = await this.runWithChanges(
 			`DELETE FROM agent_preferences WHERE agent_id = ?`,

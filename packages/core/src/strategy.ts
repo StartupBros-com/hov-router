@@ -8,7 +8,6 @@ export function isValidStrategy(strategy: string): strategy is StrategyName {
 	return Object.values(StrategyName).includes(strategy as StrategyName);
 }
 
-// Default load balancing strategy
 export const DEFAULT_STRATEGY = StrategyName.Session;
 
 /**

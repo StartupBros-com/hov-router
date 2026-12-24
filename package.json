@@ -17,7 +17,6 @@
 		"test": "bun test",
 		"test:cli": "bun test apps/cli/__tests__",
 		"test:compat:claude-2.1.207": "bun test tests/compat/claude-code-2.1.207/reactive-compaction.test.ts",
-		"test:compat:claude-2.1.212-ping": "bun test tests/compat/claude-code-2.1.212/ping-watchdog.test.ts",
 		"test:compat:claude-2.1.224-structured-output": "bun test tests/compat/claude-code-2.1.224/structured-output.test.ts",
 		"test:compat:claude-2.1.243-context-window": "bun test tests/compat/claude-code-2.1.243/unknown-model-context-window.test.ts",
 		"build": "echo \"🏗️  Building hov-router v$(node -p \"require('./package.json').version\")\" && bun run build:dashboard && bun run build:cli",
@@ -37,5 +36,5 @@
 		"release-please": "17.11.2",
 		"typescript": "^6.0.3"
 	},
-	"version": "7.0.0"
+	"version": "9.1.0"
 }

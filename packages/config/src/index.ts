@@ -29,10 +29,11 @@ import {
 import { Logger } from "@hov-router/logger";
 import { validatePathOrThrow } from "@hov-router/security";
 import {
-	type AlertType,
-	CACHE_HEALTH_BUCKET_MS,
-	CACHE_HEALTH_DEFAULT_POLICY,
-	isAlertType,
+	type IncidentRuleId,
+	type IncidentRuleOverrides,
+	type IncidentTier,
+	isIncidentRuleId,
+	isIncidentTier,
 } from "@hov-router/types";
 import { resolveConfigPath } from "./paths";
 import {
@@ -922,7 +923,6 @@ export interface ConfigData {
 	implicit_fallback_mode?: string;
 	implicit_fallback_allowed_classes?: string;
 	implicit_fallback_denied_classes?: string;
-	skill_elision_blocked_skills?: string;
 	claude_code_background_merge_policy_enabled?: boolean;
 	health_detail_enabled?: boolean;
 	anthropic_degraded_mode?: AnthropicDegradedMode;
@@ -940,33 +940,37 @@ export interface ConfigData {
 	alert_daily_spend_usd?: number;
 	alert_tokens_per_hour?: number;
 	alert_request_tokens?: number;
+	alert_webhook_url?: string;
+	/** Sparse per-rule incident tier overrides (`Record<IncidentRuleId, IncidentTier>`). */
+	alert_rule_overrides?: IncidentRuleOverrides | string;
+	/** Retired in #1202 (stateful Incident Engine): ignored, left on disk, kept out of settings. */
 	alert_usage_window_threshold_percent?: number;
+	alert_usage_window_value_drop_threshold?: number;
 	alert_cache_health_enabled?: boolean;
 	alert_cache_health_threshold_percent?: number;
 	alert_cache_health_duration_minutes?: number;
 	alert_cache_health_min_requests?: number;
 	alert_cache_health_min_input_tokens?: number;
 	alert_cache_health_reminder_minutes?: number;
+	alert_cooldown_minutes?: number;
+	alert_webhook_types?: string;
 	/** Retired in 7.0.0 (#1012): ignored, left on disk, kept out of settings. */
 	alert_anomaly_enabled?: boolean;
 	alert_anomaly_interval_minutes?: number;
 	alert_anomaly_baseline_window_minutes?: number;
 	alert_anomaly_loop_min_requests?: number;
-	alert_cooldown_minutes?: number;
-	alert_webhook_url?: string;
 	/** Member notice destination: the BroBot intake that turns reset events
 	 * into reviewed member cards. Set only by this key or
 	 * MEMBER_NOTICE_WEBHOOK_URL; never returned by getAllSettings or any API. */
 	member_notice_webhook_url?: string;
+	/** Absolute path to an operator-managed local announcement file. */
+	reset_advisories_file?: string;
+	reset_advisories_url?: string;
+	reset_advisories_public_key?: string;
 	/** The secret member notice requests are signed with; BroBot holds the
 	 * same value. Set only by this key or MEMBER_NOTICE_SIGNING_SECRET; never
 	 * returned by getAllSettings or any API. */
 	member_notice_signing_secret?: string;
-	/** Comma-separated allowlist of AlertType names restricting which alert
-	 * types are delivered to the webhook; "" or unset = deliver all (see
-	 * getAlertWebhookTypes below). Only gates webhook delivery — the DB
-	 * insert and dashboard SSE emission always happen regardless. */
-	alert_webhook_types?: string;
 	combos_enabled?: boolean;
 	combo_session_fallback?: boolean;
 	outbound_proxy?: string;
@@ -993,26 +997,22 @@ export interface ConfigData {
 		| number
 		| boolean
 		| ProviderModelDefaultOverrides
+		| IncidentRuleOverrides
 		| RetiredConfigObject
 		| undefined;
 }
 
-/**
- * Validates database configuration parameters
- */
 function validateDatabaseConfig(
 	config: Partial<RuntimeConfig["database"]>,
 ): void {
 	if (!config) return;
 
-	// Validate synchronous mode
 	if (config.synchronous !== undefined) {
 		validateString(config.synchronous, "db_synchronous", {
 			allowedValues: ["OFF", "NORMAL", "FULL"],
 		});
 	}
 
-	// Validate numeric parameters with reasonable bounds
 	if (config.busyTimeoutMs !== undefined) {
 		validateNumber(config.busyTimeoutMs, "db_busy_timeout_ms", {
 			min: 0,
@@ -1037,7 +1037,6 @@ function validateDatabaseConfig(
 		});
 	}
 
-	// Validate retry configuration consistency
 	if (config.retry) {
 		const retry = config.retry;
 
@@ -1072,7 +1071,6 @@ function validateDatabaseConfig(
 			});
 		}
 
-		// Ensure maxDelayMs is greater than delayMs if both are specified
 		if (retry.delayMs !== undefined && retry.maxDelayMs !== undefined) {
 			if (retry.maxDelayMs < retry.delayMs) {
 				throw new ValidationError(
@@ -1216,100 +1214,60 @@ function parseImplicitFallbackClassList(
 	return Object.freeze(normalized);
 }
 
-const MAX_SKILL_ELISION_BLOCKED_SKILLS = 16;
+const MAX_ALERT_RULE_OVERRIDES = 64;
 
 /**
- * Parse the CSV/array config-file or env value for
- * `HOV_ROUTER_SKILL_ELISION_BLOCKED` / `skill_elision_blocked_skills` into a
- * bounded, normalized list of lowercased skill names. Fails closed to an
- * empty list (feature effectively off) on any malformed input — oversized
- * lists, non-string elements, or an unsupported input type — rather than
- * partially applying it. Never throws.
+ * Parse `ALERT_RULE_OVERRIDES` (JSON object string) or `alert_rule_overrides`
+ * (plain object or JSON string) into validated sparse per-rule tier overrides,
+ * separating valid entries from invalid keys/values so reads can warn-and-drop
+ * while writes reject strictly. Never throws.
  */
-export function parseSkillElisionBlockedSkills(
-	value: unknown,
-): readonly string[] {
-	if (value === undefined || value === null) return Object.freeze([]);
-	const rawValues = Array.isArray(value)
-		? value
-		: typeof value === "string"
-			? value.split(",")
-			: null;
-	if (rawValues === null) return Object.freeze([]);
-	if (rawValues.length > MAX_SKILL_ELISION_BLOCKED_SKILLS) {
-		return Object.freeze([]);
-	}
-
-	const seen = new Set<string>();
-	const normalized: string[] = [];
-	for (const raw of rawValues) {
-		if (typeof raw !== "string") return Object.freeze([]);
-		const candidate = raw.trim().toLowerCase();
-		if (!candidate) continue;
-		if (seen.has(candidate)) continue;
-		seen.add(candidate);
-		normalized.push(candidate);
-		// Belt-and-suspenders double-check (mirrors parseImplicitFallbackClassList):
-		// the raw-length guard above already bounds this, but re-check the
-		// de-duped count too so a future change to that guard can't silently
-		// let an oversized list through.
-		if (normalized.length > MAX_SKILL_ELISION_BLOCKED_SKILLS) {
-			return Object.freeze([]);
-		}
-	}
-	return Object.freeze(normalized);
-}
-
-const MAX_ALERT_WEBHOOK_TYPES = 64;
-
-/**
- * Parse the CSV config-file or env value for `ALERT_WEBHOOK_TYPES` /
- * `alert_webhook_types` into de-duplicated, lowercased, known `AlertType`
- * values plus whatever unrecognized names it saw. Splitting recognition from
- * rejection lets the read path (getAlertWebhookTypes) warn-and-drop while the
- * write path (setAlertWebhookTypes) throws — both from one implementation.
- * Never throws. `undefined`/`null`/`""` (nothing configured) and an
- * oversized list both resolve to `{ types: [], invalidNames: [] }` — "deliver
- * all", the same default as today.
- */
-export function parseAlertWebhookTypes(value: unknown): {
-	types: readonly AlertType[];
-	invalidNames: readonly string[];
+export function parseAlertRuleOverrides(value: unknown): {
+	overrides: IncidentRuleOverrides;
+	invalidEntries: readonly string[];
 } {
 	if (value === undefined || value === null || value === "") {
-		return { types: Object.freeze([]), invalidNames: Object.freeze([]) };
+		return { overrides: {}, invalidEntries: Object.freeze([]) };
 	}
-	const rawValues =
-		typeof value === "string"
-			? value.split(",")
-			: Array.isArray(value)
-				? value
-				: null;
-	if (rawValues === null || rawValues.length > MAX_ALERT_WEBHOOK_TYPES) {
-		return { types: Object.freeze([]), invalidNames: Object.freeze([]) };
-	}
-
-	const seenValid = new Set<AlertType>();
-	const seenInvalid = new Set<string>();
-	const types: AlertType[] = [];
-	const invalidNames: string[] = [];
-	for (const raw of rawValues) {
-		const candidate = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-		if (!candidate) continue;
-		if (isAlertType(candidate)) {
-			if (!seenValid.has(candidate)) {
-				seenValid.add(candidate);
-				types.push(candidate);
-			}
-		} else if (!seenInvalid.has(candidate)) {
-			seenInvalid.add(candidate);
-			invalidNames.push(candidate);
+	let parsed: unknown = value;
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!trimmed) return { overrides: {}, invalidEntries: Object.freeze([]) };
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			return {
+				overrides: {},
+				invalidEntries: Object.freeze(["<invalid-json>"]),
+			};
 		}
 	}
-	return {
-		types: Object.freeze(types),
-		invalidNames: Object.freeze(invalidNames),
-	};
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return {
+			overrides: {},
+			invalidEntries: Object.freeze(["<not-an-object>"]),
+		};
+	}
+	const entries = Object.entries(parsed as Record<string, unknown>);
+	if (entries.length > MAX_ALERT_RULE_OVERRIDES) {
+		return {
+			overrides: {},
+			invalidEntries: Object.freeze([`<too-many-entries:${entries.length}>`]),
+		};
+	}
+	const overrides: IncidentRuleOverrides = {};
+	const invalidEntries: string[] = [];
+	for (const [rawKey, rawTier] of entries) {
+		const key = rawKey.trim();
+		const tier =
+			typeof rawTier === "string" ? rawTier.trim().toLowerCase() : rawTier;
+		if (!isIncidentRuleId(key) || !isIncidentTier(tier)) {
+			invalidEntries.push(`${key}=${String(rawTier)}`);
+			continue;
+		}
+		overrides[key as IncidentRuleId] = tier as IncidentTier;
+	}
+	return { overrides, invalidEntries: Object.freeze(invalidEntries) };
 }
 
 /**
@@ -1430,7 +1388,6 @@ export class Config extends EventEmitter {
 	constructor(configPath?: string) {
 		super();
 		const rawPath = configPath ?? resolveConfigPath();
-		// Validate config path for security
 		this.configPath = validatePathOrThrow(rawPath, {
 			description: "config file",
 		});
@@ -1565,7 +1522,6 @@ export class Config extends EventEmitter {
 		this.data[key] = value;
 		this.saveConfig();
 
-		// Emit change event
 		this.emit("change", { key, oldValue, newValue: value });
 	}
 
@@ -1730,7 +1686,7 @@ export class Config extends EventEmitter {
 		}
 		const fromFile = this.data.store_payloads;
 		if (typeof fromFile === "boolean") return fromFile;
-		return true; // default: store payloads
+		return true;
 	}
 
 	setStorePayloads(value: boolean): void {
@@ -1985,24 +1941,6 @@ export class Config extends EventEmitter {
 			);
 		}
 		return resolved;
-	}
-
-	/**
-	 * Restart-scoped, opt-in list of Skill-tool document bundles to elide when
-	 * a request is routed to a non-Anthropic provider (see
-	 * `@hov-router/providers` skill-elision utilities). Default-off (empty
-	 * list). The environment wins over the file wholesale when set at all —
-	 * even a malformed env value fails closed to `[]` rather than falling back
-	 * to the file, matching `parseSkillElisionBlockedSkills`'s own contract.
-	 */
-	getSkillElisionBlockedSkills(): readonly string[] {
-		const fromEnv = process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-		if (fromEnv !== undefined) {
-			return parseSkillElisionBlockedSkills(fromEnv);
-		}
-		return parseSkillElisionBlockedSkills(
-			this.data.skill_elision_blocked_skills,
-		);
 	}
 
 	/**
@@ -2327,207 +2265,40 @@ export class Config extends EventEmitter {
 		this.set("alert_request_tokens", this.clamp(value, 0, 1_000_000_000));
 	}
 
-	getAlertUsageWindowThresholdPercent(): number {
-		const fromEnv = process.env.ALERT_USAGE_WINDOW_THRESHOLD_PERCENT;
-		if (fromEnv) {
-			const n = Number.parseFloat(fromEnv);
-			if (!Number.isNaN(n)) return this.clamp(n, 0, 100);
-		}
-		const fromFile = this.data.alert_usage_window_threshold_percent;
-		if (typeof fromFile === "number") return this.clamp(fromFile, 0, 100);
-		return 90;
-	}
-
-	setAlertUsageWindowThresholdPercent(value: number): void {
-		this.set("alert_usage_window_threshold_percent", this.clamp(value, 0, 100));
-	}
-
-	getAlertCacheHealthEnabled(): boolean {
-		const fromEnv = parseEnabledEnvFlag(process.env.ALERT_CACHE_HEALTH_ENABLED);
-		if (fromEnv !== undefined) return fromEnv;
-		return typeof this.data.alert_cache_health_enabled === "boolean"
-			? this.data.alert_cache_health_enabled
-			: true;
-	}
-
-	setAlertCacheHealthEnabled(value: boolean): void {
-		this.set("alert_cache_health_enabled", value === true);
-	}
-
-	/** Strict numeric parsing: malformed env values use the policy default,
-	 * never a partially parsed number or an incompatible file override. */
-	private getCacheHealthNumber(
-		key: keyof ConfigData & string,
-		fallback: number,
-	): number {
-		const env = process.env[key.toUpperCase()];
-		const raw =
-			env === undefined
-				? this.data[key]
-				: env.trim() === ""
-					? undefined
-					: Number(env);
-		return typeof raw === "number" && Number.isFinite(raw) ? raw : fallback;
-	}
-
-	private cacheHealthInteger(
-		value: number,
-		fallback: number,
-		min: number,
-		max: number,
-	): number {
-		return this.clamp(
-			Math.floor(Number.isFinite(value) ? value : fallback),
-			min,
-			max,
-		);
-	}
-
-	getAlertCacheHealthThresholdPercent(): number {
-		return this.cacheHealthInteger(
-			this.getCacheHealthNumber(
-				"alert_cache_health_threshold_percent",
-				CACHE_HEALTH_DEFAULT_POLICY.warningPercent,
-			),
-			CACHE_HEALTH_DEFAULT_POLICY.warningPercent,
-			1,
-			100,
-		);
-	}
-
-	setAlertCacheHealthThresholdPercent(value: number): void {
-		this.set(
-			"alert_cache_health_threshold_percent",
-			this.cacheHealthInteger(
-				value,
-				CACHE_HEALTH_DEFAULT_POLICY.warningPercent,
-				1,
-				100,
-			),
-		);
-	}
-
-	private cacheHealthDuration(value: number): number {
-		const bucketMinutes = CACHE_HEALTH_BUCKET_MS / 60_000;
-		const fallback = CACHE_HEALTH_DEFAULT_POLICY.warningBuckets * bucketMinutes;
-		return this.clamp(
-			Math.ceil((Number.isFinite(value) ? value : fallback) / bucketMinutes) *
-				bucketMinutes,
-			bucketMinutes,
-			1440,
-		);
-	}
-
-	getAlertCacheHealthDurationMinutes(): number {
-		return this.cacheHealthDuration(
-			this.getCacheHealthNumber(
-				"alert_cache_health_duration_minutes",
-				(CACHE_HEALTH_DEFAULT_POLICY.warningBuckets * CACHE_HEALTH_BUCKET_MS) /
-					60_000,
-			),
-		);
-	}
-
-	setAlertCacheHealthDurationMinutes(value: number): void {
-		this.set(
-			"alert_cache_health_duration_minutes",
-			this.cacheHealthDuration(value),
-		);
-	}
-
-	getAlertCacheHealthMinRequests(): number {
-		return this.cacheHealthInteger(
-			this.getCacheHealthNumber(
-				"alert_cache_health_min_requests",
-				CACHE_HEALTH_DEFAULT_POLICY.minimumRequests,
-			),
-			CACHE_HEALTH_DEFAULT_POLICY.minimumRequests,
-			1,
-			1_000_000,
-		);
-	}
-
-	setAlertCacheHealthMinRequests(value: number): void {
-		this.set(
-			"alert_cache_health_min_requests",
-			this.cacheHealthInteger(
-				value,
-				CACHE_HEALTH_DEFAULT_POLICY.minimumRequests,
-				1,
-				1_000_000,
-			),
-		);
-	}
-
-	getAlertCacheHealthMinInputTokens(): number {
-		return this.cacheHealthInteger(
-			this.getCacheHealthNumber(
-				"alert_cache_health_min_input_tokens",
-				CACHE_HEALTH_DEFAULT_POLICY.minimumInputTokens,
-			),
-			CACHE_HEALTH_DEFAULT_POLICY.minimumInputTokens,
-			1,
-			1_000_000_000,
-		);
-	}
-
-	setAlertCacheHealthMinInputTokens(value: number): void {
-		this.set(
-			"alert_cache_health_min_input_tokens",
-			this.cacheHealthInteger(
-				value,
-				CACHE_HEALTH_DEFAULT_POLICY.minimumInputTokens,
-				1,
-				1_000_000_000,
-			),
-		);
-	}
-
-	getAlertCacheHealthReminderMinutes(): number {
-		return this.cacheHealthInteger(
-			this.getCacheHealthNumber(
-				"alert_cache_health_reminder_minutes",
-				CACHE_HEALTH_DEFAULT_POLICY.reminderMs / 60_000,
-			),
-			CACHE_HEALTH_DEFAULT_POLICY.reminderMs / 60_000,
-			1,
-			43200,
-		);
-	}
-
-	setAlertCacheHealthReminderMinutes(value: number): void {
-		this.set(
-			"alert_cache_health_reminder_minutes",
-			this.cacheHealthInteger(
-				value,
-				CACHE_HEALTH_DEFAULT_POLICY.reminderMs / 60_000,
-				1,
-				43200,
-			),
-		);
-	}
-
-	getAlertCooldownMinutes(): number {
-		const fromEnv = process.env.ALERT_COOLDOWN_MINUTES;
-		if (fromEnv) {
-			const n = Number.parseInt(fromEnv, 10);
-			if (!Number.isNaN(n)) return this.clamp(n, 1, 1440);
-		}
-		const fromFile = this.data.alert_cooldown_minutes;
-		if (typeof fromFile === "number") return this.clamp(fromFile, 1, 1440);
-		return 60;
-	}
-
-	setAlertCooldownMinutes(value: number): void {
-		this.set("alert_cooldown_minutes", this.clamp(value, 1, 1440));
-	}
-
 	getAlertWebhookUrl(): string {
 		const fromEnv = process.env.ALERT_WEBHOOK_URL;
 		if (fromEnv !== undefined) return fromEnv;
 		const fromFile = this.data.alert_webhook_url;
 		if (typeof fromFile === "string") return fromFile;
 		return "";
+	}
+
+	getResetAdvisoriesFile(): string {
+		const path =
+			process.env.HOV_ROUTER_RESET_ADVISORIES_FILE ??
+			this.data.reset_advisories_file;
+		return typeof path === "string" ? path : "";
+	}
+
+	getResetAdvisoriesSource():
+		| { file: string }
+		| { url: string; publicKey: string }
+		| "invalid"
+		| null {
+		const file = this.getResetAdvisoriesFile();
+		const url =
+			process.env.HOV_ROUTER_RESET_ADVISORIES_URL ??
+			this.data.reset_advisories_url ??
+			"";
+		const publicKey =
+			process.env.HOV_ROUTER_RESET_ADVISORIES_PUBLIC_KEY ??
+			this.data.reset_advisories_public_key ??
+			"";
+		if (typeof url !== "string" || typeof publicKey !== "string")
+			return "invalid";
+		if (!url && !publicKey) return file ? { file } : null;
+		if (file || !url || !publicKey) return "invalid";
+		return { url, publicKey };
 	}
 
 	/** The member notice address; "" = member notices off. No setter: the
@@ -2573,58 +2344,52 @@ export class Config extends EventEmitter {
 	}
 
 	/**
-	 * Restart-scoped allowlist of alert types delivered to the webhook (DB
-	 * insert and SSE emission are unaffected — see AlertService.persistAndEmit
-	 * in packages/http-api/src/services/alerts.ts). Unrecognized names in the
-	 * env/file value are dropped and logged rather than rejected here (this
-	 * is a hot read path called on every alert): reject-on-write happens in
-	 * setAlertWebhookTypes instead. Empty or unset (either source) means
-	 * "deliver all types" — today's behaviour — which is also the safe
-	 * fallback for malformed input, since fail-closed here would mean
-	 * silently swallowing every alert.
+	 * Sparse per-rule incident tier overrides. Env `ALERT_RULE_OVERRIDES` (JSON
+	 * object) overrides the saved `alert_rule_overrides` map. Unrecognized entries
+	 * are dropped and logged on read; `setAlertRuleOverrides` validates strictly.
 	 */
-	getAlertWebhookTypes(): readonly AlertType[] {
-		const fromEnv = process.env.ALERT_WEBHOOK_TYPES;
-		const raw = fromEnv !== undefined ? fromEnv : this.data.alert_webhook_types;
-		const { types, invalidNames } = parseAlertWebhookTypes(raw);
-		if (invalidNames.length > 0) {
+	getAlertRuleOverrides(): IncidentRuleOverrides {
+		const fromEnv = process.env.ALERT_RULE_OVERRIDES;
+		const raw =
+			fromEnv !== undefined ? fromEnv : this.data.alert_rule_overrides;
+		const { overrides, invalidEntries } = parseAlertRuleOverrides(raw);
+		if (invalidEntries.length > 0) {
 			log.warn(
-				`Ignoring unknown alert webhook type(s) in ALERT_WEBHOOK_TYPES/alert_webhook_types: ${invalidNames.join(", ")}`,
+				`Ignoring invalid alert rule override(s) in ALERT_RULE_OVERRIDES/alert_rule_overrides: ${invalidEntries.join(", ")}`,
 			);
 		}
-		return types;
+		return overrides;
 	}
 
-	/** Throws ValidationError if `value` contains any name that isn't a known
-	 * AlertType (see @hov-router/types ALERT_TYPES), or has more entries
-	 * than MAX_ALERT_WEBHOOK_TYPES — unlike the getter, a config write is a
-	 * good moment to fail loudly. Without this explicit oversized-list check,
-	 * a write past that cap would fall through to parseAlertWebhookTypes's
-	 * fail-safe "deliver all" result (types: [], invalidNames: []), silently
-	 * accepting an invalid-name-bearing list instead of rejecting it. */
-	setAlertWebhookTypes(value: string): void {
-		if (value !== "" && value.split(",").length > MAX_ALERT_WEBHOOK_TYPES) {
+	setAlertRuleOverrides(value: IncidentRuleOverrides): void {
+		if (!value || typeof value !== "object" || Array.isArray(value)) {
 			throw new ValidationError(
-				`Too many alert types (max ${MAX_ALERT_WEBHOOK_TYPES})`,
-				"alert_webhook_types",
+				"Invalid alert rule overrides",
+				"alert_rule_overrides",
 			);
 		}
-		const { types, invalidNames } = parseAlertWebhookTypes(value);
-		if (invalidNames.length > 0) {
+		const { overrides, invalidEntries } = parseAlertRuleOverrides(value);
+		if (invalidEntries.length > 0) {
 			throw new ValidationError(
-				`Unknown alert type(s): ${invalidNames.join(", ")}`,
-				"alert_webhook_types",
+				`Invalid alert rule override(s): ${invalidEntries.join(", ")}`,
+				"alert_rule_overrides",
 			);
 		}
-		this.set("alert_webhook_types", types.join(","));
+		const oldValue = this.data.alert_rule_overrides;
+		this.data.alert_rule_overrides = overrides;
+		this.saveConfig();
+		this.emit("change", {
+			key: "alert_rule_overrides",
+			oldValue,
+			newValue: overrides,
+		});
 	}
 
 	getAllSettings(): Record<string, string | number | boolean | undefined> {
 		const anthropicDegradedMode = this.getAnthropicDegradedModeConfig();
-		// The member notice address and signing secret are removed here, not
-		// redacted, so no settings reader ever sees them. A retired quality
-		// policy is dropped: it is an object and no longer configures anything.
-		// The retired anomaly sweep settings are dropped for the same reason.
+		// Member notice credentials are stripped so no settings reader sees them.
+		// Retired quality-routing, anomaly, cache-health, usage-window, cooldown
+		// and webhook-allowlist keys stay untouched on disk and out of settings.
 		const {
 			quality_routing_policy: _retiredQualityRoutingPolicy,
 			alert_anomaly_enabled: _retiredAlertAnomalyEnabled,
@@ -2632,6 +2397,21 @@ export class Config extends EventEmitter {
 			alert_anomaly_baseline_window_minutes:
 				_retiredAlertAnomalyBaselineWindowMinutes,
 			alert_anomaly_loop_min_requests: _retiredAlertAnomalyLoopMinRequests,
+			alert_usage_window_threshold_percent: _retiredAlertUsageWindowThreshold,
+			alert_usage_window_value_drop_threshold: _retiredAlertUsageValueDrop,
+			alert_cache_health_enabled: _retiredAlertCacheHealthEnabled,
+			alert_cache_health_threshold_percent: _retiredAlertCacheHealthThreshold,
+			alert_cache_health_duration_minutes: _retiredAlertCacheHealthDuration,
+			alert_cache_health_min_requests: _retiredAlertCacheHealthMinRequests,
+			alert_cache_health_min_input_tokens:
+				_retiredAlertCacheHealthMinInputTokens,
+			alert_cache_health_reminder_minutes: _retiredAlertCacheHealthReminder,
+			alert_cooldown_minutes: _retiredAlertCooldownMinutes,
+			alert_webhook_types: _retiredAlertWebhookTypes,
+			alert_rule_overrides: _rawAlertRuleOverrides,
+			reset_advisories_file: _resetAdvisoriesFile,
+			reset_advisories_url: _resetAdvisoriesUrl,
+			reset_advisories_public_key: _resetAdvisoriesPublicKey,
 			member_notice_webhook_url: _memberNoticeWebhookUrl,
 			member_notice_signing_secret: _memberNoticeSigningSecret,
 			...settings
@@ -2685,26 +2465,12 @@ export class Config extends EventEmitter {
 			alert_daily_spend_usd: this.getAlertDailySpendUsd(),
 			alert_tokens_per_hour: this.getAlertTokensPerHour(),
 			alert_request_tokens: this.getAlertRequestTokens(),
-			alert_usage_window_threshold_percent:
-				this.getAlertUsageWindowThresholdPercent(),
-			alert_cache_health_enabled: this.getAlertCacheHealthEnabled(),
-			alert_cache_health_threshold_percent:
-				this.getAlertCacheHealthThresholdPercent(),
-			alert_cache_health_duration_minutes:
-				this.getAlertCacheHealthDurationMinutes(),
-			alert_cache_health_min_requests: this.getAlertCacheHealthMinRequests(),
-			alert_cache_health_min_input_tokens:
-				this.getAlertCacheHealthMinInputTokens(),
-			alert_cache_health_reminder_minutes:
-				this.getAlertCacheHealthReminderMinutes(),
-			alert_cooldown_minutes: this.getAlertCooldownMinutes(),
 			alert_webhook_url: this.getAlertWebhookUrl(),
-			alert_webhook_types: this.getAlertWebhookTypes().join(","),
+			alert_rule_overrides: JSON.stringify(this.getAlertRuleOverrides()),
 		};
 	}
 
 	getRuntime(): RuntimeConfig {
-		// Default values
 		const defaults: RuntimeConfig = {
 			clientId: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
 			retry: {
@@ -2807,7 +2573,6 @@ export class Config extends EventEmitter {
 			};
 		}
 
-		// Ensure retry configuration object exists
 		if (!defaults.database.retry) {
 			defaults.database.retry = {
 				attempts: 3,
@@ -2854,7 +2619,6 @@ export class Config extends EventEmitter {
 			defaults.database.retry.maxDelayMs = this.data.db_retry_max_delay_ms;
 		}
 
-		// Validate the final database configuration
 		try {
 			validateDatabaseConfig(defaults.database);
 		} catch (error) {
@@ -2869,7 +2633,6 @@ export class Config extends EventEmitter {
 	}
 }
 
-// Re-export types
 export type { StrategyName } from "@hov-router/core";
 export { resolveConfigPath } from "./paths";
 export {

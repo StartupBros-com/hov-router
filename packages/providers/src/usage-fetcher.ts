@@ -38,6 +38,7 @@ import {
 import {
 	bindCodexUsageObservation,
 	type CodexSubscriptionFacts,
+	chatGptAccountHashOf,
 	fetchCodexUsageData,
 	getCodexSubscriptionFacts,
 	readCodexCreditEvidence,
@@ -900,6 +901,13 @@ export interface UsageSnapshotPayload {
 	data: AnyUsageData;
 	provider: string;
 	windows: CanonicalUsageWindow[];
+	/**
+	 * Codex only: when the usage request went out. A reading fetched before
+	 * a banked reset was used can still show the old window (#1114).
+	 */
+	fetchStartedAt?: number;
+	/** Local evidence only: identity of the exact token used for this poll. */
+	codexAccountHash?: string | null;
 }
 
 type PollRegistration = {
@@ -1152,6 +1160,7 @@ class UsageCache {
 	private notifySnapshot(
 		registration: PollRegistration,
 		data: AnyUsageData,
+		codex?: Pick<UsageSnapshotPayload, "fetchStartedAt" | "codexAccountHash">,
 	): void {
 		if (!this.isCurrent(registration)) return;
 		// Normalize once, here, so history persistence and alert evaluation both
@@ -1163,6 +1172,7 @@ class UsageCache {
 			data,
 			provider,
 			windows: normalizeProviderUsageWindows(data, provider),
+			...codex,
 		});
 	}
 
@@ -1555,6 +1565,7 @@ class UsageCache {
 				// Codex/ChatGPT subscription usage via the free wham/usage
 				// introspection endpoint — no quota consumed, unlike the
 				// quota-consuming ping in on-demand-fetch.ts.
+				const fetchStartedAt = Date.now();
 				const result = await fetchCodexUsageData(
 					token,
 					registration.abortController.signal,
@@ -1578,7 +1589,10 @@ class UsageCache {
 						return { success: false, retryAfterMs: null };
 					}
 					this.setRegistrationCache(registration, result.data, token);
-					this.notifySnapshot(registration, result.data);
+					this.notifySnapshot(registration, result.data, {
+						fetchStartedAt,
+						codexAccountHash: chatGptAccountHashOf(token),
+					});
 					const utilization = getRepresentativeUtilization(
 						result.data as UsageData,
 					);

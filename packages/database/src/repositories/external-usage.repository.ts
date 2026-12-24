@@ -75,6 +75,8 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 	private scanOwner: string | null = null;
 	private windowFingerprint: string | null = null;
 	private evidenceChanged = false;
+	private fullResolveNeeded = false;
+	private changedSessionIds = new Set<string>();
 	async acquireScanLease(
 		owner: string,
 		now = Date.now(),
@@ -205,6 +207,9 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 		conflicts: number;
 		affected: ExternalUsageAffected[];
 	}> {
+		if (events.length === 0 && options.resolve === false) {
+			return { inserted: 0, reattributed: 0, conflicts: 0, affected: [] };
+		}
 		// Every Codex weekly window, on the bulk reader like this method's other
 		// reads: on the main connection it stopped the event loop for 5.7 s on a
 		// busy disk (#991). Each mutation batch below commits on its own, so the
@@ -334,10 +339,17 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 				const n = changes[outcome.insert];
 				const updated =
 					outcome.cloudUpdate === undefined ? 0 : changes[outcome.cloudUpdate];
+				const conflictCount =
+					outcome.cloudConflict === undefined
+						? 0
+						: changes[outcome.cloudConflict];
 				inserted += n;
 				reattributed += updated;
-				if (outcome.cloudConflict !== undefined)
-					conflicts += changes[outcome.cloudConflict];
+				conflicts += conflictCount;
+				if (n > 0) this.changedSessionIds.add(outcome.event.sessionId);
+				// Cloud claims/conflicts match by token dedupe key (not session_id)
+				// and may alter an existing rollout row belonging to another session.
+				if (updated > 0 || conflictCount > 0) this.fullResolveNeeded = true;
 				if (outcome.account && (n || updated))
 					affected.push({
 						accountId: outcome.account,
@@ -351,20 +363,46 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 		if (options.resolve !== false) {
 			const fingerprint = JSON.stringify(
 				windows
-					.map((w) => [w.account_id, Number(w.resets_at)])
-					.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+					.map((w) => [w.account_id, Number(w.resets_at)] as const)
+					.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1])),
 			);
-			if (this.evidenceChanged || this.windowFingerprint !== fingerprint) {
+			const windowsChanged = this.windowFingerprint !== fingerprint;
+			const needFullResolve = windowsChanged || this.fullResolveNeeded;
+			const needSessionResolve =
+				!needFullResolve &&
+				this.evidenceChanged &&
+				this.changedSessionIds.size > 0;
+			if (needFullResolve || needSessionResolve) {
 				if (windows.length) {
 					const bound = Math.min(...windows.map((w) => Number(w.started_at)));
-					// Both reads walk most of a large table (seconds under disk pressure), so they run
-					// on the reader thread. Every batch above has committed, and each UPDATE
-					// below re-checks the row's old attribution, so a stale row is a no-op.
-					const pending = await this.queryOffThread<Unresolved>(
-						"SELECT id,session_id,event_ts,rate_limit_resets_at,account_id,attribution_basis FROM external_usage_events WHERE source_kind='rollout' AND (account_id IS NULL OR attribution_basis='vote') AND attribution_basis IS DISTINCT FROM 'conflict' AND event_ts>=?",
-						[bound],
-						"bulk",
-					);
+					// Both reads run on the bulk reader thread so disk pressure never stalls
+					// the proxy event loop. When windows are unchanged and only rollout rows
+					// changed, restrict pending resolution to those session_ids via
+					// idx_external_usage_source_session instead of rescanning the full table.
+					let pending: Unresolved[];
+					if (needFullResolve) {
+						pending = await this.queryOffThread<Unresolved>(
+							"SELECT id,session_id,event_ts,rate_limit_resets_at,account_id,attribution_basis FROM external_usage_events WHERE source_kind='rollout' AND (account_id IS NULL OR attribution_basis='vote') AND attribution_basis IS DISTINCT FROM 'conflict' AND event_ts>=?",
+							[bound],
+							"bulk",
+						);
+					} else {
+						pending = [];
+						const targetSessions = [...this.changedSessionIds];
+						for (
+							let offset = 0;
+							offset < targetSessions.length;
+							offset += 200
+						) {
+							const batch = targetSessions.slice(offset, offset + 200);
+							const rows = await this.queryOffThread<Unresolved>(
+								`SELECT id,session_id,event_ts,rate_limit_resets_at,account_id,attribution_basis FROM external_usage_events WHERE source_kind='rollout' AND session_id IN (${batch.map(() => "?").join(",")}) AND (account_id IS NULL OR attribution_basis='vote') AND attribution_basis IS DISTINCT FROM 'conflict' AND event_ts>=?`,
+								[...batch, bound],
+								"bulk",
+							);
+							pending.push(...rows);
+						}
+					}
 					const tallies = new Map<string, Map<string, number>>();
 					const sessions = [...new Set(pending.map((row) => row.session_id))];
 					for (let offset = 0; offset < sessions.length; offset += 200) {
@@ -473,6 +511,8 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 				}
 				this.windowFingerprint = fingerprint;
 				this.evidenceChanged = false;
+				this.fullResolveNeeded = false;
+				this.changedSessionIds.clear();
 			}
 			affected.push(...(await this.pendingAffected()));
 		}
@@ -501,6 +541,9 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 	async replaceSources(
 		sources: Array<{ path: string; events: ExternalUsageEvent[] }>,
 	) {
+		if (sources.length === 0) {
+			return this.ingest([]);
+		}
 		const result = await this.ingest(
 			sources.flatMap((source) => source.events),
 			{ resolve: false },
@@ -539,8 +582,9 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 				id: string;
 				account_id: string | null;
 				event_ts: number;
+				session_id: string;
 			}>(
-				`SELECT e.id,e.account_id,e.event_ts FROM external_usage_events e JOIN external_usage_event_sources s ON s.event_id=e.id WHERE s.path=? AND s.generation<>? AND NOT EXISTS(SELECT 1 FROM external_usage_event_sources keep WHERE keep.event_id=e.id AND (keep.path<>? OR keep.generation=?))`,
+				`SELECT e.id,e.account_id,e.event_ts,e.session_id FROM external_usage_events e JOIN external_usage_event_sources s ON s.event_id=e.id WHERE s.path=? AND s.generation<>? AND NOT EXISTS(SELECT 1 FROM external_usage_event_sources keep WHERE keep.event_id=e.id AND (keep.path<>? OR keep.generation=?))`,
 				[source.path, generation, source.path, generation],
 			);
 			for (const row of stale) {
@@ -556,7 +600,10 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 					`DELETE FROM external_usage_events WHERE id=? AND NOT EXISTS(SELECT 1 FROM external_usage_event_sources keep WHERE keep.event_id=? AND (keep.path<>? OR keep.generation=?))`,
 					[row.id, row.id, source.path, generation],
 				);
-				this.evidenceChanged ||= deleted > 0;
+				if (deleted > 0) {
+					this.evidenceChanged = true;
+					this.changedSessionIds.add(row.session_id);
+				}
 			}
 			await this.run(
 				"DELETE FROM external_usage_event_sources WHERE path=? AND generation<>?",

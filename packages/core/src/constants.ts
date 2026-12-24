@@ -14,8 +14,8 @@ export const TIME_CONSTANTS = {
 	DAY: 24 * 60 * 60 * 1000,
 
 	// Session durations - specifically for Anthropic usage windows
-	ANTHROPIC_SESSION_DURATION_DEFAULT: 5 * 60 * 60 * 1000, // 5 hours - default for Anthropic provider session tracking
-	ANTHROPIC_SESSION_DURATION_FALLBACK: 1 * 60 * 60 * 1000, // 1 hour - fallback for Anthropic provider
+	ANTHROPIC_SESSION_DURATION_DEFAULT: 5 * 60 * 60 * 1000,
+	ANTHROPIC_SESSION_DURATION_FALLBACK: 1 * 60 * 60 * 1000,
 
 	// Timeouts
 	// 15 minutes. Usage state with no activity for this long is dropped as
@@ -28,7 +28,7 @@ export const TIME_CONSTANTS = {
 	STREAM_OPERATION_TIMEOUT_MS: 30000, // 30 seconds - timeout per read operation
 
 	OAUTH_STATE_TTL: 10, // 10 minutes (stored separately as minutes)
-	RETRY_DELAY_DEFAULT: 1000, // 1 second
+	RETRY_DELAY_DEFAULT: 1000,
 	PROXY_REQUEST_TIMEOUT_MS: 30 * 60 * 1000, // 30 minutes — covers long agent calls
 
 	// Cache durations
@@ -47,7 +47,7 @@ export const TIME_CONSTANTS = {
 	// header and use the precise value from the header — those flows
 	// are unaffected by this default.
 	// Override at runtime via HOV_ROUTER_DEFAULT_COOLDOWN_NO_RESET_MS.
-	DEFAULT_RATE_LIMIT_NO_RESET_COOLDOWN_MS: 60 * 1000, // 60s
+	DEFAULT_RATE_LIMIT_NO_RESET_COOLDOWN_MS: 60 * 1000,
 
 	// Adaptive rate-limit cooldown with exponential backoff.
 	// Cooldown for streak of n consecutive 429s = BASE * 2^(n-1), capped at MAX.
@@ -62,7 +62,7 @@ export const TIME_CONSTANTS = {
 	// that reset instead of re-probing every ~5min — but never longer than this,
 	// so a stale/oversized hint can't idle an account indefinitely.
 	// Override at runtime via HOV_ROUTER_RATE_LIMIT_MAX_COOLDOWN_MS.
-	RATE_LIMIT_MAX_COOLDOWN_MS: 12 * 60 * 60 * 1000, // 12h
+	RATE_LIMIT_MAX_COOLDOWN_MS: 12 * 60 * 60 * 1000,
 
 	// Anti-thrash window for session/cache affinity upgrades (matches the
 	// Anthropic prompt-cache lifetime). When a session's mapping is upgraded
@@ -71,7 +71,7 @@ export const TIME_CONSTANTS = {
 	// the remainder of the window instead of re-attempting the flapping owner
 	// on every cooldown cycle. Override at runtime via
 	// HOV_ROUTER_SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS.
-	SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS: 5 * 60 * 1000, // 5min
+	SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS: 5 * 60 * 1000,
 
 	// Fixed cooldown applied when an upstream returns 529 (overloaded_error)
 	// with NO retry-after / reset hint. A 529 is a transient upstream SERVER
@@ -103,7 +103,7 @@ export const TIME_CONSTANTS = {
 	//   value is the only thing bounding how often that ungated path
 	//   re-hits the account during an overload storm.
 	// Override at runtime via HOV_ROUTER_OVERLOAD_COOLDOWN_MS.
-	OVERLOAD_COOLDOWN_MS: 10 * 1000, // 10s
+	OVERLOAD_COOLDOWN_MS: 10 * 1000,
 
 	// Cap on a 529-with-reset cooldown duration. A 529-with-reset honors
 	// Anthropic's own retry-after value (min(resetTime, now + cap)), but that
@@ -117,7 +117,7 @@ export const TIME_CONSTANTS = {
 	// (≤ 60s) is still honored literally; only a multi-hour unified-reset
 	// value gets capped down to this bound.
 	// Override at runtime via HOV_ROUTER_OVERLOAD_WITH_RESET_MAX_MS.
-	OVERLOAD_WITH_RESET_MAX_MS: 60 * 1000, // 60s
+	OVERLOAD_WITH_RESET_MAX_MS: 60 * 1000,
 } as const;
 
 /**
@@ -340,14 +340,11 @@ export const BUFFER_SIZES = {
 	STREAM_USAGE_BUFFER_KB: 64,
 	STREAM_USAGE_BUFFER_BYTES: 64 * 1024,
 
-	// Stream body max size
 	STREAM_BODY_MAX_KB: 256,
 	STREAM_BODY_MAX_BYTES: 256 * 1024, // 256KB default
 
-	// Stream tee default max bytes
 	STREAM_TEE_MAX_BYTES: 1024 * 1024, // 1MB
 
-	// Log file size
 	LOG_FILE_MAX_SIZE: 10 * 1024 * 1024, // 10MB
 
 	// Stream resource policies. Each cap below bounds one distinct kind of

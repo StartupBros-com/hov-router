@@ -5,11 +5,15 @@
 	"main": "./src/index.ts",
 	"exports": {
 		".": "./src/index.ts",
+		"./claude-code-fork-distiller": "./src/claude-code-fork-distiller.ts",
+		"./claude-code-wire": "./src/claude-code-wire.ts",
+		"./history-restore": "./src/history-restore.ts",
 		"./managed-routing": "./src/managed-routing.ts",
 		"./model-mappings": "./src/model-mappings.ts",
 		"./models": "./src/models.ts",
 		"./product-identity": "./src/product-identity.ts",
-		"./reauth-instructions": "./src/reauth-instructions.ts"
+		"./reauth-instructions": "./src/reauth-instructions.ts",
+		"./reset-timing": "./src/reset-timing.ts"
 	},
 	"scripts": {
 		"typecheck": "bunx tsc --noEmit"

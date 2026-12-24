@@ -132,7 +132,9 @@ export function formatPredictionAnnotation(
 	if (prediction.state === "stable") {
 		return `${window}: stable — no exhaustion predicted${atReset}`;
 	}
-	// Only "rising" remains.
+	// Every label below says "rising". A state added to the union fails to compile
+	// here instead of being shown as rising.
+	prediction.state satisfies "rising";
 	if (prediction.lowConfidence) {
 		return `${window}: rising — low confidence (need >5 min of data)`;
 	}

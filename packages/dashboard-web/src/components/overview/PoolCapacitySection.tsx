@@ -1,3 +1,4 @@
+import type { ResetAdvisoriesResponse } from "@hov-router/types";
 import {
 	BarChart3,
 	Boxes,
@@ -22,6 +23,7 @@ import { Card, CardContent } from "../ui/card";
 import { EmptyState, ErrorState, LoadingState } from "../ui/state";
 import { ObservedRoutingTable } from "./ObservedRoutingTable";
 import { PoolRunway } from "./PoolRunway";
+import { ResetAnnouncements } from "./ResetAnnouncements";
 
 const STORAGE_KEY = "hov-router.poolCapacity.expanded";
 const HIDDEN_LIST = new Intl.ListFormat("en", {
@@ -217,10 +219,12 @@ export function PoolCapacitySection({
 	hidden,
 	now,
 	observations,
+	advisories,
 	loadError,
 	loading,
 	onUseReset,
 }: {
+	advisories?: ResetAdvisoriesResponse;
 	groups: PoolGroup[];
 	hidden: PoolGroup[];
 	now: number;
@@ -231,6 +235,9 @@ export function PoolCapacitySection({
 }) {
 	const { isExpanded, toggle } = usePersistedExpansion(STORAGE_KEY);
 	const resets = offeredResets(groups, now);
+	const announcements = (
+		<ResetAnnouncements bulletin={advisories} groups={groups} now={now} />
+	);
 	// A pool with no forecast is drawn as a plain list, not a chart.
 	const hasCharts = groups.some((g) => g.forecast != null);
 	if (loadError) {
@@ -238,6 +245,7 @@ export function PoolCapacitySection({
 			<Card>
 				<CardContent className="p-6">
 					<h3 className="mb-2 text-sm font-medium">Pool capacity</h3>
+					{announcements}
 					<ErrorState
 						size="inline"
 						title="Pool capacity could not load"
@@ -259,6 +267,7 @@ export function PoolCapacitySection({
 						Quota left over the next 7 days
 					</span>
 				</div>
+				{announcements}
 				{loading ? (
 					<LoadingState size="inline" label="Loading pool capacity" />
 				) : (

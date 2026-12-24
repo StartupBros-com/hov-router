@@ -1,11 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { PRODUCT_NAME } from "@hov-router/core/product-identity";
+import { parseHttpError } from "@hov-router/errors";
 import { HttpError } from "@hov-router/http-common";
 import {
 	authenticateErrorMessage,
 	isKeyRejection,
 	runStartupCheck,
 	startupRetryDelayMs,
+	TAILSCALE_LOGIN_NOT_ALLOWED,
 } from "../startup-check";
 
 const ok = async () => ({});
@@ -87,6 +89,43 @@ describe("runStartupCheck", () => {
 			kind: "auth_required",
 			message: "Unauthorized: This API key does not have dashboard access",
 		});
+	});
+
+	it("says why the guard refused a Tailscale login, keeping key entry", async () => {
+		// The exact body sendJsonError in scripts/hov-router-guard.mjs writes.
+		const refusal = await parseHttpError(
+			new Response(
+				JSON.stringify({
+					type: "error",
+					error: {
+						type: "guard_dashboard_forbidden",
+						message: "dashboard access denied",
+					},
+				}),
+				{
+					status: 403,
+					headers: {
+						"content-type": "application/json",
+						"cache-control": "no-store",
+					},
+				},
+			),
+		);
+		expect(await runStartupCheck(failWith(refusal), () => false)).toEqual({
+			kind: "auth_required",
+			message: TAILSCALE_LOGIN_NOT_ALLOWED,
+		});
+		expect(
+			await runStartupCheck(
+				failWith(
+					new HttpError(403, "Access denied", {
+						type: "authorization_error",
+						message: "Access denied",
+					}),
+				),
+				() => false,
+			),
+		).toEqual({ kind: "auth_required", message: null });
 	});
 
 	it("reports the router unreachable on a timeout instead of rendering an empty page", async () => {

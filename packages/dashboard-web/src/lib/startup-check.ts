@@ -25,6 +25,21 @@ export function isKeyRejection(error: unknown): error is HttpError {
 	);
 }
 
+/**
+ * Shown when the guard's Tailscale ingress refused the request: a login off
+ * the allowed list, or no user login at all, as from a tagged device.
+ */
+export const TAILSCALE_LOGIN_NOT_ALLOWED =
+	"This router didn't accept your Tailscale login. It lets in only the logins on its allowed list, from a device signed in as that user. Ask whoever runs it to add yours, or enter an API key.";
+
+function isTailscaleLoginRefusal(error: HttpError): boolean {
+	return (
+		error.status === 403 &&
+		(error.details as { type?: unknown } | undefined)?.type ===
+			"guard_dashboard_forbidden"
+	);
+}
+
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -40,6 +55,9 @@ export async function runStartupCheck(
 		return { kind: "ready", authRequired: sentKey };
 	} catch (error) {
 		if (isKeyRejection(error)) {
+			if (isTailscaleLoginRefusal(error)) {
+				return { kind: "auth_required", message: TAILSCALE_LOGIN_NOT_ALLOWED };
+			}
 			// Without a key, "API key required" only repeats the dialog's own text.
 			return {
 				kind: "auth_required",

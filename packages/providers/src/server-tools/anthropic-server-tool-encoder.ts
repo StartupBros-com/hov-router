@@ -12,6 +12,7 @@ import type {
 	HostedSearchResultEvent,
 	HostedSearchSource,
 } from "./hosted-search-lifecycle";
+import { hasLoneSurrogate, isScalarBoundary } from "./unicode-scalar";
 
 const WEB_SEARCH_TOOL_TYPE = "web_search_20250305" as const;
 const WEB_SEARCH_TOOL_NAME = "web_search" as const;
@@ -503,20 +504,6 @@ function optionalOwn(record: JsonRecord, key: string): unknown {
 	return descriptor.value;
 }
 
-function hasLoneSurrogate(value: string): boolean {
-	for (let index = 0; index < value.length; index += 1) {
-		const codeUnit = value.charCodeAt(index);
-		if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-			const next = value.charCodeAt(index + 1);
-			if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
-			index += 1;
-			continue;
-		}
-		if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) return true;
-	}
-	return false;
-}
-
 function boundedString(
 	value: unknown,
 	maxBytes: number,
@@ -702,18 +689,6 @@ function sameSource(left: SourceSnapshot, right: SourceSnapshot): boolean {
 		left.title === right.title &&
 		left.pageAge === right.pageAge &&
 		left.ordinal === right.ordinal
-	);
-}
-
-function isScalarBoundary(text: string, index: number): boolean {
-	if (index <= 0 || index >= text.length) return true;
-	const previous = text.charCodeAt(index - 1);
-	const current = text.charCodeAt(index);
-	return !(
-		previous >= 0xd800 &&
-		previous <= 0xdbff &&
-		current >= 0xdc00 &&
-		current <= 0xdfff
 	);
 }
 

@@ -53,7 +53,6 @@ export function processTokenUsage(
 
 	const sections: TokenUsageInfo["sections"] = {};
 
-	// Input tokens
 	if (data.inputTokens !== undefined) {
 		sections.inputTokens = {
 			label: "Input Tokens",
@@ -61,7 +60,6 @@ export function processTokenUsage(
 		};
 	}
 
-	// Output tokens
 	if (data.outputTokens !== undefined) {
 		sections.outputTokens = {
 			label: "Output Tokens",
@@ -69,7 +67,6 @@ export function processTokenUsage(
 		};
 	}
 
-	// Cache read tokens
 	if (
 		data.cacheReadInputTokens !== undefined &&
 		data.cacheReadInputTokens > 0
@@ -80,7 +77,6 @@ export function processTokenUsage(
 		};
 	}
 
-	// Cache creation tokens
 	if (
 		data.cacheCreationInputTokens !== undefined &&
 		data.cacheCreationInputTokens > 0
@@ -91,7 +87,6 @@ export function processTokenUsage(
 		};
 	}
 
-	// Total tokens
 	if (data.totalTokens !== undefined) {
 		sections.totalTokens = {
 			label: "Total Tokens",
@@ -108,7 +103,6 @@ export function processTokenUsage(
 		};
 	}
 
-	// Response time
 	if (data.responseTimeMs !== undefined) {
 		sections.responseTime = {
 			label: "Response Time",
@@ -116,7 +110,6 @@ export function processTokenUsage(
 		};
 	}
 
-	// Tokens per second
 	if (data.tokensPerSecond !== undefined && data.tokensPerSecond > 0) {
 		sections.tokensPerSecond = {
 			label: "Speed",

@@ -6,6 +6,8 @@ import { DatabaseOperations } from "../../database-operations";
 import { ensureSchema, runMigrations } from "../../migrations";
 import { RequestRepository } from "../request.repository";
 
+const LATER = Number.MAX_SAFE_INTEGER;
+
 interface Row {
 	id: string;
 	startedAt: number;
@@ -66,8 +68,12 @@ async function withRepository(
 	}
 }
 
+const byStart = (
+	rows: Awaited<ReturnType<RequestRepository["listRouteBindingSessions"]>>,
+) => rows.sort((a, b) => a.lastStartedAt - b.lastStartedAt);
+
 describe("route binding history", () => {
-	test("keeps each session's newest committed row by start time, newest session first", async () => {
+	test("keeps each session's newest committed row by start time, native ones included", async () => {
 		await withRepository(async (repo, adapter) => {
 			await insertRow(adapter, {
 				id: "early-x",
@@ -108,23 +114,57 @@ describe("route binding history", () => {
 				completedAt: 2_800,
 			});
 
-			expect(await repo.listRouteBindingSessionsSince(1_000, 10)).toEqual({
-				sessions: [
-					{
-						apiKeyId: "key-2",
-						sessionId: "switched",
-						routeProfileId: "x",
-						lastStartedAt: 2_700,
-					},
-					{
-						apiKeyId: "key-1",
-						sessionId: "switched",
-						routeProfileId: "y",
-						lastStartedAt: 2_500,
-					},
-				],
-				capReached: false,
+			expect(
+				byStart(await repo.listRouteBindingSessions(1_000, LATER)),
+			).toEqual([
+				{
+					apiKeyId: "key-1",
+					sessionId: "switched",
+					routeProfileId: "y",
+					lastStartedAt: 2_500,
+				},
+				{
+					apiKeyId: "key-2",
+					sessionId: "switched",
+					routeProfileId: "x",
+					lastStartedAt: 2_700,
+				},
+				{
+					apiKeyId: "key-1",
+					sessionId: "went-native",
+					routeProfileId: null,
+					lastStartedAt: 3_000,
+				},
+			]);
+		});
+	});
+
+	test("reads a session id from a row the old 200-character limit cut", async () => {
+		await withRepository(async (repo, adapter) => {
+			const sessionId = "0f4e1c52-7f0b-4f0e-9a51-6f2f1f4f6a10";
+			const stored = JSON.stringify({
+				device_id: "d".repeat(64),
+				account_uuid: "11111111-2222-3333-4444-555555555555",
+				session_id: sessionId,
+				cc_entrypoint: "a-later-field-the-limit-cuts-through",
+			}).slice(0, 200);
+			expect(() => JSON.parse(stored)).toThrow();
+			expect(stored).toContain(`"session_id":"${sessionId}"`);
+			await insertRow(adapter, {
+				id: "cut",
+				clientSessionId: stored,
+				routeProfileId: "x",
+				startedAt: 2_000,
+				completedAt: 2_100,
 			});
+			expect(await repo.listRouteBindingSessions(1_000, LATER)).toEqual([
+				{
+					apiKeyId: "key-1",
+					sessionId,
+					routeProfileId: "x",
+					lastStartedAt: 2_000,
+				},
+			]);
 		});
 	});
 
@@ -170,36 +210,46 @@ describe("route binding history", () => {
 					completedAt: 2_600,
 				});
 			}
-			await insertRow(adapter, {
-				id: "before-window",
-				sessionId: "stale",
-				routeProfileId: "x",
-				startedAt: 400,
-				completedAt: 999,
-			});
+			for (const [id, completedAt] of [
+				["before-slice", 999],
+				["after-slice", 5_000],
+			] as const) {
+				await insertRow(adapter, {
+					id,
+					sessionId: id,
+					routeProfileId: "x",
+					startedAt: 400,
+					completedAt,
+				});
+			}
 			await insertRow(adapter, {
 				id: "empty-profile",
 				sessionId: "blank",
 				routeProfileId: "",
-				startedAt: 2_000,
-				completedAt: 2_100,
+				startedAt: 2_100,
+				completedAt: 2_200,
 			});
 
-			expect(await repo.listRouteBindingSessionsSince(1_000, 10)).toEqual({
-				sessions: [
-					{
-						apiKeyId: "key-1",
-						sessionId: "session",
-						routeProfileId: "x",
-						lastStartedAt: 2_000,
-					},
-				],
-				capReached: false,
-			});
+			expect(
+				byStart(await repo.listRouteBindingSessions(1_000, 5_000)),
+			).toEqual([
+				{
+					apiKeyId: "key-1",
+					sessionId: "session",
+					routeProfileId: "x",
+					lastStartedAt: 2_000,
+				},
+				{
+					apiKeyId: "key-1",
+					sessionId: "blank",
+					routeProfileId: null,
+					lastStartedAt: 2_100,
+				},
+			]);
 		});
 	});
 
-	test("keeps a row that started before the window but completed inside it", async () => {
+	test("keeps a row that started before the slice but completed inside it", async () => {
 		await withRepository(async (repo, adapter) => {
 			await insertRow(adapter, {
 				id: "long",
@@ -207,45 +257,19 @@ describe("route binding history", () => {
 				startedAt: 500,
 				completedAt: 1_500,
 			});
-			expect(await repo.listRouteBindingSessionsSince(1_000, 10)).toEqual({
-				sessions: [
-					{
-						apiKeyId: "key-1",
-						sessionId: "session",
-						routeProfileId: "x",
-						lastStartedAt: 500,
-					},
-				],
-				capReached: false,
-			});
-		});
-	});
-
-	test("returns the newest sessions up to the cap and reports overflow", async () => {
-		await withRepository(async (repo, adapter) => {
-			for (const [index, sessionId] of ["one", "two", "three"].entries()) {
-				await insertRow(adapter, {
-					id: sessionId,
-					sessionId,
+			expect(await repo.listRouteBindingSessions(1_000, LATER)).toEqual([
+				{
+					apiKeyId: "key-1",
+					sessionId: "session",
 					routeProfileId: "x",
-					startedAt: 2_000 + index,
-					completedAt: 2_100 + index,
-				});
-			}
-			const capped = await repo.listRouteBindingSessionsSince(1_000, 2);
-			expect(capped.capReached).toBe(true);
-			expect(capped.sessions.map((row) => row.sessionId)).toEqual([
-				"three",
-				"two",
+					lastStartedAt: 500,
+				},
 			]);
-			const exact = await repo.listRouteBindingSessionsSince(1_000, 3);
-			expect(exact.capReached).toBe(false);
-			expect(exact.sessions).toHaveLength(3);
 		});
 	});
 });
 
-test("route binding history is one off-thread read of limit + 1 rows over a timestamp range, never a table scan", async () => {
+test("route binding history is one off-thread read over a timestamp range, never a table scan", async () => {
 	const adapter = sqliteAdapter();
 	const read = spyOn(adapter, "queryOffThread");
 	try {
@@ -255,25 +279,24 @@ test("route binding history is one off-thread read of limit + 1 rows over a time
 			startedAt: 2_000,
 			completedAt: 2_100,
 		});
-		await new RequestRepository(adapter).listRouteBindingSessionsSince(
-			1_000,
-			2,
-		);
+		await new RequestRepository(adapter).listRouteBindingSessions(1_000, 3_000);
 		expect(read).toHaveBeenCalledTimes(1);
 		const [sql, params] = read.mock.calls[0];
-		expect(params).toEqual([1_000, 3]);
+		expect(params).toEqual([1_000, 3_000]);
 		const plan = await adapter.queryMain<{ detail: string }>(
 			`EXPLAIN QUERY PLAN ${sql}`,
 			params,
 		);
 		// Either timestamp-bearing index is a bounded range read; production's
-		// planner picks the (api_key_id, timestamp) skip-scan.
+		// planner may pick the (api_key_id, timestamp) skip-scan.
 		const requestsAccess = plan
 			.map(({ detail }) => detail)
 			.filter((detail) => /\brequests\b/.test(detail));
 		expect(requestsAccess.length).toBeGreaterThan(0);
 		for (const detail of requestsAccess) {
-			expect(detail).toMatch(/^SEARCH requests USING .*INDEX .*timestamp>\?/);
+			expect(detail).toMatch(
+				/^SEARCH requests USING .*INDEX .*timestamp>\? AND timestamp<\?/,
+			);
 		}
 	} finally {
 		read.mockRestore();
@@ -290,17 +313,14 @@ test("DatabaseOperations delegates the route binding history read", async () => 
 			startedAt: 2_000,
 			completedAt: 2_100,
 		});
-		expect(await db.listRouteBindingSessionsSince(1_000, 5)).toEqual({
-			sessions: [
-				{
-					apiKeyId: "key-1",
-					sessionId: "session",
-					routeProfileId: "x",
-					lastStartedAt: 2_000,
-				},
-			],
-			capReached: false,
-		});
+		expect(await db.listRouteBindingSessions(1_000, 3_000)).toEqual([
+			{
+				apiKeyId: "key-1",
+				sessionId: "session",
+				routeProfileId: "x",
+				lastStartedAt: 2_000,
+			},
+		]);
 	} finally {
 		await db.dispose();
 	}

@@ -492,7 +492,7 @@ Use `Refs`, not `Closes` or `Fixes`: merging never deploys this project, so a cl
 4. **Documentation**: Ensure docs are updated if needed
 5. **Merge**: A maintainer merges a PR from outside the project with a merge commit, so your commits and authorship stay in history; maintainers' own PRs are squash-merged
 
-**Note**: Every pull request runs two required checks, `managed-routing-foundation` (`.github/workflows/managed-routing-postgres.yml`) and `prepare` (`.github/workflows/prepare-router-artifacts.yml`). A branch need not be up to date with `main` to merge; both checks run again on `main` after each merge. `prepare` also fails a pull request whose squash commit release-please cannot parse, and re-runs when you edit the title or description ([how to fix it](hov-router-releases.md#squash-commits-release-please-can-parse)). Run the local checks above before pushing. The repository has no PR template file; follow the template in this guide.
+**Note**: Every pull request runs two required checks, `managed-routing-foundation` (`.github/workflows/managed-routing-postgres.yml`, which splits the test files over 8 machines and passes only when every part does) and `prepare` (`.github/workflows/prepare-router-artifacts.yml`). A branch need not be up to date with `main` to merge; both checks run again on `main` after each merge. `prepare` also fails a pull request whose squash commit release-please cannot parse, and re-runs when you edit the title or description ([how to fix it](hov-router-releases.md#squash-commits-release-please-can-parse)). Run the local checks above before pushing. The repository has no PR template file; follow the template in this guide.
 
 ### After PR is Merged
 
@@ -666,7 +666,7 @@ Release-please drafts each release, and nothing publishes one automatically. Nev
 
 1. Give each commit a conventional prefix (see [Commit Message Format](#commit-message-format)). The prefix decides the next version: `fix:` gives a patch, `feat:` a minor, and `!` or a `BREAKING CHANGE` footer a major. `docs:`, `chore:`, `test:` and `style:` alone produce no release.
 2. After the foundation gate passes on `main`, release-please keeps one release pull request open with the next version and its `CHANGELOG.md` entries.
-3. Merging that pull request tags the release and stages a verified **draft** GitHub release. The operator publishes each verified draft as it is cut, after the [pre-publish checks](hov-router-releases.md#publishing-a-verified-draft).
+3. Merging that pull request tags the release and stages a verified **draft** GitHub release. Each verified draft is published as it is cut, after the [pre-publish checks](hov-router-releases.md#publishing-a-verified-draft); a new major version waits for the operator's go.
 
 The full policy is in [HoV Router release automation](hov-router-releases.md).
 

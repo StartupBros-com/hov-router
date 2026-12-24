@@ -80,7 +80,6 @@ export function ModelPerformanceComparison({
 	const modelAxisHeight = isWide ? 80 : PHONE_MODEL_AXIS_HEIGHT;
 	const modelLabelFormatter = isWide ? undefined : phoneModelLabel;
 
-	// Filter and prepare data
 	const chartData = data
 		.filter((d) => d.avgTokensPerSecond !== null && d.avgTokensPerSecond > 0)
 		.sort((a, b) => (b.avgTokensPerSecond || 0) - (a.avgTokensPerSecond || 0));

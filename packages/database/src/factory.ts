@@ -44,7 +44,6 @@ export function getInstance(): DatabaseOperations {
 		);
 	if (!instance) {
 		assertNotPostgresUrl();
-		// Extract database configuration from runtime config
 		const dbConfig: DatabaseConfig | undefined = runtimeConfig?.database
 			? {
 					...(runtimeConfig.database.walMode !== undefined && {
@@ -75,7 +74,6 @@ export function getInstance(): DatabaseOperations {
 		if (runtimeConfig) {
 			instance.setRuntimeConfig(runtimeConfig);
 		}
-		// Register with lifecycle manager
 		registerDisposable(instance);
 	}
 	return instance;

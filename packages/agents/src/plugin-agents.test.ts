@@ -147,7 +147,6 @@ describe("AgentRegistry plugin agent discovery", () => {
 	});
 
 	it("does NOT load plugin agents when env var is not set", async () => {
-		// env var not set — plugin agents should not be discovered
 		const registry = new AgentRegistry();
 		const agents = await registry.getAgents();
 		const pluginAgents = agents.filter((a) => a.source === "plugin");
@@ -162,14 +161,12 @@ describe("AgentRegistry plugin agent discovery", () => {
 		const agentsDir = path.join(installPath, "agents");
 		fs.mkdirSync(agentsDir, { recursive: true });
 
-		// Write a valid agent .md file
 		const agentFilePath = path.join(agentsDir, "my-agent.md");
 		fs.writeFileSync(
 			agentFilePath,
 			"---\nname: My Plugin Agent\ndescription: A test plugin agent\ncolor: blue\n---\n\nYou are my plugin agent.",
 		);
 
-		// Write a manifest pointing to our tmpDir install
 		const manifestPath = path.join(tmpDir, "installed_plugins.json");
 		fs.writeFileSync(
 			manifestPath,
@@ -215,11 +212,9 @@ describe("AgentRegistry plugin agent discovery", () => {
 			realPath = filePath;
 		}
 
-		// First time: not in set
 		expect(seenRealPaths.has(realPath)).toBe(false);
 		seenRealPaths.add(realPath);
 
-		// Second time: already in set (would be skipped)
 		expect(seenRealPaths.has(realPath)).toBe(true);
 	});
 

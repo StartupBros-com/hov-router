@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { MAX_REQUEST_BODY_BYTES } from "@hov-router/core";
+import {
+	createStreamLifecycleController,
+	MAX_REQUEST_BODY_BYTES,
+	registerStreamLifecycle,
+} from "@hov-router/core";
 import {
 	BODY_ADMISSION_RESERVATION_MULTIPLIER,
 	BodyAdmissionController,
@@ -7,6 +11,7 @@ import {
 	BodyAdmissionShuttingDownError,
 	bodyAdmissionReservationBytes,
 	MAX_BODY_ADMISSION_RESERVATION_BYTES,
+	withBodyAdmission,
 } from "./body-admission";
 
 const MiB = 1024 * 1024;
@@ -287,5 +292,56 @@ describe("BodyAdmissionController", () => {
 			activeLeases: 0,
 			queuedRequests: 0,
 		});
+	});
+
+	test("withBodyAdmission holds and releases lease via StreamLifecycleHandle without wrapping response.body", async () => {
+		const controller = new BodyAdmissionController({ budgetBytes: 64 * MiB });
+		const encoder = new TextEncoder();
+		let closed = false;
+		const lifecycle = createStreamLifecycleController(() => {});
+		let pulled = false;
+		const stream = registerStreamLifecycle(
+			new ReadableStream<Uint8Array>(
+				{
+					start(c) {
+						lifecycle.bindController(c);
+					},
+					pull() {
+						if (!pulled) {
+							pulled = true;
+							lifecycle.emitChunk(encoder.encode("chunk-1"));
+						} else {
+							closed = true;
+							lifecycle.close();
+						}
+					},
+					cancel(r) {
+						return lifecycle.cancel(r);
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			lifecycle.handle,
+		);
+		const innerResponse = new Response(stream, { status: 200 });
+		const req = new Request("http://localhost/v1/messages", {
+			method: "POST",
+			headers: { "content-length": "1024" },
+			body: "x".repeat(1024),
+		});
+
+		const res = await withBodyAdmission(
+			req,
+			controller,
+			async () => innerResponse,
+		);
+		expect(res).toBe(innerResponse);
+		expect(res.body).toBe(stream);
+		expect(controller.snapshot().activeLeases).toBe(1);
+
+		expect(await res.text()).toBe("chunk-1");
+		expect(closed).toBe(true);
+		expect(controller.snapshot().activeLeases).toBe(0);
+		expect(controller.snapshot().reservedBytes).toBe(0);
 	});
 });

@@ -17,6 +17,7 @@ import {
 import {
 	CACHE,
 	DEFAULT_STRATEGY,
+	getStreamLifecycleHandle,
 	getVersion,
 	HTTP_STATUS,
 	initializeNanoGPTPricingIfAccountsExist,
@@ -42,13 +43,20 @@ import {
 	initPayloadEncryption,
 } from "@hov-router/database";
 import {
-	AlertService,
 	APIRouter,
-	AuthService,
+	apiNotFoundResponse,
+	type CodexPollFollowUp,
 	CodexResetCreditObserver,
 	classifyAuthPath,
+	collectRoutingReviewItems,
+	createCodexPollFollowUp,
+	createForwardedHostReader,
 	createServerDeviceSetupCoordinator,
+	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
+	IncidentService,
+	isAnchoredWeeklyWindow,
+	isApiNamespace,
 	memberNoticeStartupWarning,
 	runMemberNoticePass,
 	startMemberNoticeScheduler,
@@ -68,6 +76,7 @@ import {
 	CODEX_DEFAULT_ENDPOINT,
 	CODEX_PING_MODEL,
 	type CodexSubscriptionFacts,
+	chatGptAccountHashOf,
 	consumeCodexResetCredit,
 	extractChatGptAccountId,
 	extractWeeklyResetTime,
@@ -122,6 +131,7 @@ import {
 	refreshModelCatalog,
 	refreshTokenAfterRejectedRedemption,
 	registerAccountRemovalTrackingClearer,
+	registerAnthropicLatestModelResolver,
 	registerCodexResetRedeemer,
 	registerCodexUsageRefresher,
 	registerPollingRestarter,
@@ -167,6 +177,8 @@ import {
 	malformedRequestUrlResponse,
 } from "./managed-ingress";
 import { warnIfOpenBind } from "./open-bind-warning";
+import { LocalResetAdvisories } from "./reset-advisories";
+import { ResetObservations } from "./reset-observations";
 import {
 	describeRetentionSweepStop,
 	type RetentionSweepPacer,
@@ -177,6 +189,7 @@ import {
 	buildServerRuntimeConfig,
 	createModelRouteSessionRegistry,
 } from "./runtime-config";
+import { SignedResetSource } from "./signed-reset-source";
 import {
 	createStartReserveKeeper,
 	START_RESERVE_ARM_INTERVAL_MS,
@@ -364,7 +377,11 @@ export async function refreshCodexUsageFromMetadata(
 		usageCache.set(accountId, freeResult.data);
 		if (resetCredits) {
 			void resetCredits
-				.observeUsageData(accountId, freeResult.data)
+				.observeUsageData(
+					accountId,
+					freeResult.data,
+					chatGptAccountHashOf(accessToken),
+				)
 				.catch((error) => {
 					log.warn(
 						`Codex usage refresh: reset credit tracking failed for ${account.name}: ${error instanceof Error ? error.message : String(error)}`,
@@ -634,7 +651,6 @@ export function bootstrapMinimaxUsagePolling(
 // Helper function to resolve dashboard assets with fallback
 function resolveDashboardAsset(assetPath: string): string | null {
 	try {
-		// Try resolving as a package first
 		return Bun.resolveSync(
 			`@hov-router/dashboard-web/dist${assetPath}`,
 			dirname(import.meta.path),
@@ -652,13 +668,11 @@ function resolveDashboardAsset(assetPath: string): string | null {
 	}
 }
 
-// Helper function to serve dashboard files with proper headers
 function serveDashboardFile(
 	assetPath: string,
 	contentType?: string,
 	cacheControl?: string,
 ): Response {
-	// Security headers for dashboard files
 	const securityHeaders: Record<string, string> = {
 		"X-Content-Type-Options": "nosniff",
 		"X-Frame-Options": "DENY",
@@ -666,7 +680,6 @@ function serveDashboardFile(
 		"Referrer-Policy": "strict-origin-when-cross-origin",
 	};
 
-	// Add Content Security Policy for HTML files
 	const isHtml = assetPath.endsWith(".html") || contentType === "text/html";
 	if (isHtml) {
 		// Strict CSP for React apps: only bundled scripts and styles from same origin
@@ -1043,6 +1056,11 @@ export async function refreshPollingAccessToken(
 			`Account ${account.id} generation is no longer current; refusing stale polling refresh`,
 		);
 	}
+	if (currentAccount.requires_reauth) {
+		throw new Error(
+			`Account ${currentAccount.name} requires re-authentication; skipping polling token refresh`,
+		);
+	}
 	account.access_token = currentAccount.access_token;
 	account.refresh_token = currentAccount.refresh_token;
 	account.expires_at = currentAccount.expires_at;
@@ -1082,12 +1100,13 @@ export async function refreshPollingAccessToken(
 export function startUsagePollingWithRefresh(
 	account: Account,
 	proxyContext: ProxyContext,
-	alertService: AlertService,
+	alertService: Pick<IncidentService, "notifyUsageSnapshot"> | undefined,
 	usageWindowLedger: UsageWindowLedger,
 	lifecycle: UsagePollingLifecycle<NodeJS.Timeout>,
 	startupDelayMs: number = 0,
 	intervalMs: number = 90000,
-	codexResetCredits?: Pick<CodexResetCreditObserver, "observeSnapshot">,
+	codexPollFollowUp?: Pick<CodexPollFollowUp, "observeSnapshot">,
+	resetObservations?: Pick<ResetObservations, "recordPoll">,
 ): Promise<void> {
 	const logger = new Logger("UsagePolling");
 	const MAX_RETRY_ATTEMPTS = 10;
@@ -1208,6 +1227,7 @@ export function startUsagePollingWithRefresh(
 							return;
 						const { accountId, windows } = payload;
 						const now = Date.now();
+						let saved = false;
 						try {
 							await proxyContext.dbOps.recordUsageSnapshot(
 								accountId,
@@ -1215,6 +1235,7 @@ export function startUsagePollingWithRefresh(
 								now,
 								lease.createdAt,
 							);
+							saved = true;
 						} catch (err) {
 							logger.warn(
 								`Failed to record usage snapshot for account ${accountId}: ${err}`,
@@ -1222,29 +1243,52 @@ export function startUsagePollingWithRefresh(
 						}
 						if (!(await isCurrent())) return;
 
-						if (codexResetCredits && payload.provider === "codex") {
-							// Not awaited: a credit list read must not delay alerts.
-							void codexResetCredits.observeSnapshot(payload).catch((err) => {
-								logger.warn(
-									`Reset credit tracking failed for account ${accountId}: ${err}`,
-								);
-							});
+						if (resetObservations && payload.provider === "codex") {
+							const weekly =
+								saved &&
+								payload.fetchStartedAt != null &&
+								payload.fetchStartedAt <= now &&
+								now - payload.fetchStartedAt <= 180_000
+									? windows.find(
+											(window) =>
+												window.windowKey === "seven_day" &&
+												window.active &&
+												window.resetsAtMs != null,
+										)
+									: undefined;
+							const idle = weekly && !isAnchoredWeeklyWindow(weekly, now);
+							const plan =
+								payload.data && "plan_type" in payload.data
+									? payload.data.plan_type
+									: null;
+							resetObservations.recordPoll(
+								{ accountId, createdAt: lease.createdAt },
+								now,
+								payload.codexAccountHash ?? null,
+								idle ? null : (weekly?.resetsAtMs ?? null),
+								typeof plan === "string" ? plan : null,
+								idle === true,
+							);
+						}
+
+						if (codexPollFollowUp && payload.provider === "codex") {
+							// Not awaited: a credit list read or a banked reset request
+							// must not delay alerts.
+							void codexPollFollowUp
+								.observeSnapshot(payload, isCurrent)
+								.catch((err) => {
+									logger.warn(
+										`Reset credit tracking failed for account ${accountId}: ${err}`,
+									);
+								});
 						}
 
 						try {
-							const currentAccount =
-								await proxyContext.dbOps.getAccount(accountId);
 							if (!(await isCurrent())) return;
-							await alertService.evaluateUsageSnapshot(
-								accountId,
-								currentAccount?.name ?? account.name,
-								windows,
-								now,
-								lease.createdAt,
-							);
+							await alertService?.notifyUsageSnapshot?.();
 						} catch (err) {
 							logger.warn(
-								`Failed to evaluate usage-window alerts for account ${accountId}: ${err}`,
+								`Failed to reconcile pool incidents for account ${accountId}: ${err}`,
 							);
 						}
 						if (!(await isCurrent())) return;
@@ -1459,6 +1503,7 @@ let retireBackendHeartbeat: (() => Promise<void>) | undefined;
 let stopAlertJob: (() => Promise<void>) | undefined;
 let stopExternalCodexJob: (() => void) | undefined;
 let stopMemberNoticeJob: (() => Promise<void>) | undefined;
+let stopResetAdvisories: (() => Promise<void>) | undefined;
 
 export default async function startServer(options?: {
 	port?: number;
@@ -1612,6 +1657,12 @@ export default async function startServer(options?: {
 		}),
 	);
 
+	// Bare family aliases ("opus") follow the newest active model in the live
+	// catalog, else models.dev, else the compiled constants. Registered before
+	// anything parses a route profile or otherwise resolves an alias; the
+	// resolver reads its sources lazily, so it works before they finish loading.
+	registerAnthropicLatestModelResolver();
+
 	DatabaseFactory.initialize(undefined, runtime);
 	// A start on a full disk can fail to open the database. The factory then
 	// releases the start reserve and opens once more (#827). The callback runs
@@ -1739,10 +1790,9 @@ export default async function startServer(options?: {
 	container.registerInstance(SERVICE_KEYS.PricingLogger, pricingLogger);
 	setPricingLogger(pricingLogger);
 
-	const alertService = new AlertService(db, config);
-	alertService.start();
-	// Diff each models.dev load against the shipped tables (#774); stop()
-	// unsubscribes.
+	const alertService = new IncidentService(db, config);
+	// Diff each models.dev load against the shipped tables (#774, #1202);
+	// stop() unsubscribes. start() runs below once runtime health probes are ready.
 	alertService.watchPricingCatalog();
 	stopAlertJob = () => alertService.stop();
 	registerDisposable({ dispose: () => alertService.stop() });
@@ -1759,6 +1809,7 @@ export default async function startServer(options?: {
 			fetch: (url, init) => fetch(url, init),
 			onDeliveryFailed: (status) =>
 				alertService.handleMemberNoticeDeliveryFailed(status),
+			onDelivered: () => alertService.handleMemberNoticeDelivered(),
 		}),
 	);
 	stopMemberNoticeJob = stopMemberNotices;
@@ -1766,7 +1817,7 @@ export default async function startServer(options?: {
 
 	// Window Value Ledger (issue #252): tracks and prices each account's
 	// rolling 'seven_day' usage window. Driven from the same poll callbacks
-	// as alertService, immediately after evaluateUsageSnapshot, on both the
+	// as alertService, immediately after notifyUsageSnapshot, on both the
 	// refresh-backed onSnapshot path below and makeSnapshotDispatch's
 	// API-key-poller path — a minimax account's 'seven_day' window would
 	// otherwise never reach the ledger. Internally resilient: see
@@ -1781,6 +1832,9 @@ export default async function startServer(options?: {
 		cloudRoots: config.getExternalCodexCloudRoots(),
 		invalidCloudRoots: config.getInvalidExternalCodexCloudRoots(),
 	});
+	const EXTERNAL_CODEX_FULL_SCAN_INTERVAL_MS = 60 * 60_000;
+	let lastFullExternalCodexScanAt = 0;
+	let lastFullExternalCodexSourcesKey = "";
 	const stopExternalScanner = startExternalCodexScheduler(
 		() => {
 			const sources = externalSources();
@@ -1790,8 +1844,26 @@ export default async function startServer(options?: {
 				sources.invalidCloudRoots.length > 0
 			);
 		},
-		async () =>
-			externalScanner.scan(externalSources(), await dbOps.getAllAccounts()),
+		async () => {
+			const sources = externalSources();
+			const nowMs = Date.now();
+			const sourcesKey = JSON.stringify([sources.homes, sources.cloudRoots]);
+			const isFullScan =
+				lastFullExternalCodexScanAt === 0 ||
+				sourcesKey !== lastFullExternalCodexSourcesKey ||
+				nowMs - lastFullExternalCodexScanAt >=
+					EXTERNAL_CODEX_FULL_SCAN_INTERVAL_MS;
+			const summary = await externalScanner.scan(
+				sources,
+				await dbOps.getAllAccounts(),
+				{ mode: isFullScan ? "full" : "recent", nowMs },
+			);
+			if (isFullScan) {
+				lastFullExternalCodexScanAt = nowMs;
+				lastFullExternalCodexSourcesKey = sourcesKey;
+			}
+			return summary;
+		},
 	);
 	stopExternalCodexJob = stopExternalScanner;
 	registerDisposable({ dispose: stopExternalScanner });
@@ -1811,12 +1883,10 @@ export default async function startServer(options?: {
 	});
 
 	// Shared successful-poll snapshot dispatch for the API-key pollers
-	// (nanogpt/zai/kilo/minimax): history persistence + usage-window alert
-	// evaluation, mirroring the refresh-backed path's onSnapshot callback.
-	// Without this these pollers were silently unwired from both surfaces
-	// (pro-gate finding). Best-effort on both calls — never fatal to polling.
+	// (nanogpt/zai/kilo/minimax): history persistence + pool incident
+	// reconciliation + window value ledger.
 	const makeSnapshotDispatch =
-		(accountName: string) => (payload: UsageSnapshotPayload) => {
+		(_accountName: string) => (payload: UsageSnapshotPayload) => {
 			const { accountId, windows } = payload;
 			const now = Date.now();
 			dbOps
@@ -1826,19 +1896,11 @@ export default async function startServer(options?: {
 						`Failed to record usage snapshot for account ${accountId}: ${err}`,
 					),
 				);
-			dbOps
-				.getAccount(accountId)
-				.then((acc) =>
-					alertService.evaluateUsageSnapshot(
-						accountId,
-						acc?.name ?? accountName,
-						windows,
-						now,
-					),
-				)
+			alertService
+				.notifyUsageSnapshot()
 				.catch((err) =>
 					log.warn(
-						`Failed to evaluate usage-window alerts for account ${accountId}: ${err}`,
+						`Failed to reconcile pool incidents for account ${accountId}: ${err}`,
 					),
 				);
 			// Window Value Ledger (issue #252). API-key pollers (nanogpt/zai/kilo/
@@ -1917,6 +1979,17 @@ export default async function startServer(options?: {
 		// Null, not zero, until the handlers are on: nothing is counting.
 		uncaughtErrors: storageFullBackstop?.status() ?? null,
 	});
+
+	alertService.setProbes({
+		getIntegrityStatus: () => dbOps.getIntegrityStatus(),
+		getFullDiskStatus,
+		getAsyncWriterHealth: () => asyncWriter.getHealth(),
+		getUsageWorkerHealth: () => getUsageCollectorHealth(),
+		getUpstreamTransportHealth: () => upstreamTransportTracker.snapshot(),
+		getRetentionStatus,
+		getRoutingReviewItems: () => collectRoutingReviewItems(dbOps),
+	});
+	alertService.start();
 
 	// apiRouter itself is constructed further below (after the
 	// data-retention-cleanup job is registered) so its getRetentionStatus and
@@ -2008,8 +2081,44 @@ export default async function startServer(options?: {
 	});
 	stopDataCleanupJob = unregisterDataCleanup;
 
+	const advisoryConfig = config.getResetAdvisoriesSource();
+	let resetObservations: ResetObservations | undefined;
+	let advisories: LocalResetAdvisories | undefined;
+	if (advisoryConfig) {
+		try {
+			if (advisoryConfig === "invalid") throw new Error("Invalid source");
+			const source =
+				"file" in advisoryConfig
+					? advisoryConfig.file
+					: new SignedResetSource(advisoryConfig);
+			resetObservations = new ResetObservations(dbOps);
+			const reader = new LocalResetAdvisories(
+				source,
+				dirname(resolveConfigPath()),
+				Date.now,
+				resetObservations,
+			);
+			advisories = reader;
+			void reader.start();
+			stopResetAdvisories = () => reader.stop();
+			registerDisposable({ dispose: stopResetAdvisories });
+		} catch {
+			log.warn(
+				"Reset announcements unavailable: configure a file or an HTTPS URL with a pinned Ed25519 key, not both.",
+			);
+		}
+	}
+
+	const getResetAdvisories = advisoryConfig
+		? () =>
+				advisories?.snapshot() ?? {
+					status: "unavailable" as const,
+					advisories: [] as [],
+				}
+		: undefined;
 	const apiRouter = new APIRouter(
 		{
+			getResetAdvisories,
 			db,
 			config,
 			dbOps,
@@ -2078,14 +2187,15 @@ export default async function startServer(options?: {
 			localControlSecret,
 			modelRouteProfileController,
 		},
-		{ deviceSetupCoordinator },
-	);
-
-	// Initialize AuthService for proxy authentication
-	const authService = new AuthService(
-		dbOps,
-		internalProbeSecret,
-		localControlSecret,
+		{
+			deviceSetupCoordinator,
+			dashboardIdentityVerifier: createTailscaleDashboardVerifier(
+				readGuardCorrelationSecret(),
+			),
+			forwardedHost: createForwardedHostReader(
+				createGuardCorrelationVerifier(readGuardCorrelationSecret()),
+			),
+		},
 	);
 
 	// Run startup maintenance once (cleanup only) - fire and forget
@@ -2240,10 +2350,10 @@ export default async function startServer(options?: {
 
 	await initProxy(() => config.getStorePayloads());
 	// Picker sessions bound by the replaced process keep their route: requests
-	// wait on the registry's restore gate (bounded by its budget) until this
-	// settles. Boot only; the registry is never rebuilt on config change.
-	// Started after the affinity restore so its read queues behind that one on
-	// the serial bulk reader and never spends the affinity restore's budget.
+	// wait on the registry's restore gate, bounded by its budget. Boot only; the
+	// registry is never rebuilt on config change. Both restores read the same
+	// slices of history and take turns on the serial bulk reader, so this one
+	// finds the pages the affinity restore has just read.
 	void restoreModelRouteBindings({
 		registry: modelRouteSessionRegistry,
 		reader: dbOps,
@@ -2307,6 +2417,13 @@ export default async function startServer(options?: {
 				: null;
 		},
 	);
+	// After each Codex poll: reset tracking, then automatic use of a banked
+	// reset on accounts whose switch is on (#1114).
+	const codexPollFollowUp = createCodexPollFollowUp(
+		dbOps,
+		codexResetCredits,
+		getResetAdvisories,
+	);
 
 	// This concrete owner is captured by account-removal callbacks below. Do not
 	// read the module-level variable from those callbacks: a later server start
@@ -2368,7 +2485,8 @@ export default async function startServer(options?: {
 			pollingLifecycle,
 			0,
 			config.getUsagePollIntervalMs(),
-			codexResetCredits,
+			codexPollFollowUp,
+			resetObservations,
 		);
 		return true;
 	});
@@ -2640,7 +2758,7 @@ export default async function startServer(options?: {
 	});
 	// Main server
 	// Build server configuration with optional TLS and hostname binding
-	const hostname = process.env.HOV_ROUTER_HOST || "0.0.0.0"; // Allow binding configuration
+	const hostname = process.env.HOV_ROUTER_HOST || "0.0.0.0";
 	try {
 		const serverConfig = {
 			port: runtime.port,
@@ -2704,57 +2822,22 @@ export default async function startServer(options?: {
 						return apiResponse;
 					}
 
+					// The /api namespace belongs to the router, which answers every
+					// /api path itself; this backstop keeps one it ever returns null for
+					// from reaching a provider account (#1054).
+					if (isApiNamespace(url.pathname)) {
+						return apiNotFoundResponse();
+					}
+
 					// All other paths go to proxy
 					// Authenticate the proxy request with error handling to prevent bypass.
 					// authenticateProxyRequest, not authenticateRequest: an exemption
 					// that opened an API route must not carry a keyless request to a
 					// provider when that route did not match.
 					try {
-						const authResult = await authService.authenticateProxyRequest(
-							req,
-							url.pathname,
-							req.method,
-						);
-						if (!authResult.isAuthenticated) {
-							return new Response(
-								JSON.stringify({
-									type: "error",
-									error: {
-										type: "authentication_error",
-										message: authResult.error || "Authentication failed",
-									},
-								}),
-								{
-									status: 401,
-									headers: { "Content-Type": "application/json" },
-								},
-							);
-						}
-
-						// Authorization check - verify API key has permission for this endpoint
-						if (authResult.apiKey) {
-							const authzResult = await authService.authorizeEndpoint(
-								authResult.apiKey,
-								url.pathname,
-								req.method,
-							);
-
-							if (!authzResult.authorized) {
-								return new Response(
-									JSON.stringify({
-										type: "error",
-										error: {
-											type: "authorization_error",
-											message: authzResult.reason || "Access denied",
-										},
-									}),
-									{
-										status: 403,
-										headers: { "Content-Type": "application/json" },
-									},
-								);
-							}
-						}
+						const proxyAuth = await apiRouter.authorizeProxyRequest(url, req);
+						if (!proxyAuth.allowed) return proxyAuth.response;
+						const authResult = proxyAuth.auth;
 
 						try {
 							// Codex CLI first tries WebSocket transport for /v1/responses.
@@ -2961,7 +3044,8 @@ Available endpoints:
 		warnIfOpenBind({
 			hostname,
 			port: serverInstance?.port ?? runtime.port,
-			isAuthenticationEnabled: () => authService.isAuthenticationEnabled(),
+			isAuthenticationEnabled: () =>
+				apiRouter.authService.isAuthenticationEnabled(),
 			warn: (message) => log.warn(message),
 		}),
 	);
@@ -3023,7 +3107,8 @@ Available endpoints:
 					pollingLifecycle,
 					startupDelayMs,
 					config.getUsagePollIntervalMs(),
-					codexResetCredits,
+					codexPollFollowUp,
+					resetObservations,
 				);
 				log.info(
 					`Started usage polling for ${account.provider} account ${account.name}${startupDelayMs > 0 ? ` (delayed ${startupDelayMs / 1000}s)` : ""}`,
@@ -3283,7 +3368,6 @@ const inflightStreams = new Set<TrackedInflightStream>();
 export function trackStreamForShutdown(response: Response): Response {
 	const body = response.body;
 	if (!body) return response;
-	const reader = body.getReader();
 	let tracked: TrackedInflightStream | null = null;
 	let settle!: () => void;
 	const settled = new Promise<void>((resolve) => {
@@ -3295,6 +3379,22 @@ export function trackStreamForShutdown(response: Response): Response {
 		tracked = null;
 		settle();
 	};
+	const lifecycleHandle = !body.locked
+		? getStreamLifecycleHandle(body)
+		: undefined;
+	if (lifecycleHandle) {
+		if (lifecycleHandle.settled) return response;
+		const abort = () => {
+			void lifecycleHandle
+				.forceError(new Error("server shutdown: drain deadline"))
+				.finally(() => finish());
+		};
+		tracked = { abort, settled };
+		inflightStreams.add(tracked);
+		lifecycleHandle.onSettle(() => finish(), { waitForCancel: true });
+		return response;
+	}
+	const reader = body.getReader();
 	const stream = new ReadableStream<Uint8Array>({
 		start(controller) {
 			const abort = () => {
@@ -3624,6 +3724,8 @@ function stopPeriodicWork(): Promise<void> {
 		stopAlertJob = undefined;
 		stopExternalCodexJob?.();
 		stopExternalCodexJob = undefined;
+		pending.push(stopResetAdvisories?.() ?? Promise.resolve());
+		stopResetAdvisories = undefined;
 		// Waits for a notice send in flight to be recorded, so a notice the
 		// webhook accepted is not posted again after restart.
 		pending.push(stopMemberNoticeJob?.() ?? Promise.resolve());
@@ -3746,7 +3848,6 @@ process.on("SIGTERM", () => {
 	handleGracefulShutdown("SIGTERM");
 });
 
-// Run server if this is the main entry point
 if (import.meta.main) {
 	refuseRetiredNames();
 	// Parse command line arguments

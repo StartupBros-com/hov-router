@@ -33,8 +33,11 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 		const headers = new Headers({
 			"x-hov-router-internal-probe-secret": "s3cr3t",
 			"x-hov-router-responses-adapter-secret": "s3cr3t",
+			"x-hov-router-internal-auto-refresh-token": "s3cr3t",
+			"x-hov-router-local-control-secret": "s3cr3t",
 			"x-hov-router-auto-refresh": "true",
 			"x-hov-router-keepalive": "true",
+			"x-hov-router-bypass-session": "true",
 			"x-hov-router-guard-request-id": "signed-envelope",
 			"x-hov-router-guard-correlation-secret": "must-never-be-http",
 			"x-hov-router-request-id": "req-1",
@@ -58,8 +61,13 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 		expect(
 			sentHeaders?.get("x-hov-router-responses-adapter-secret"),
 		).toBeNull();
+		expect(
+			sentHeaders?.get("x-hov-router-internal-auto-refresh-token"),
+		).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-local-control-secret")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-auto-refresh")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-keepalive")).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-bypass-session")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-guard-request-id")).toBeNull();
 		expect(
 			sentHeaders?.get("x-hov-router-guard-correlation-secret"),
@@ -135,7 +143,10 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 			headers: {
 				"x-hov-router-internal-probe-secret": "s3cr3t",
 				"x-hov-router-responses-adapter-secret": "s3cr3t",
+				"x-hov-router-internal-auto-refresh-token": "s3cr3t",
+				"x-hov-router-local-control-secret": "s3cr3t",
 				"x-hov-router-keepalive": "true",
+				"x-hov-router-bypass-session": "true",
 				"x-hov-router-guard-request-id": "signed-envelope",
 				"x-hov-router-guard-correlation-secret": "must-never-be-http",
 				"x-hov-router-request-id": "req-1",
@@ -148,7 +159,12 @@ describe("makeProxyRequest strips internal control headers before provider forwa
 		expect(
 			sentHeaders?.get("x-hov-router-responses-adapter-secret"),
 		).toBeNull();
+		expect(
+			sentHeaders?.get("x-hov-router-internal-auto-refresh-token"),
+		).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-local-control-secret")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-keepalive")).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-bypass-session")).toBeNull();
 		expect(sentHeaders?.get("x-hov-router-guard-request-id")).toBeNull();
 		expect(
 			sentHeaders?.get("x-hov-router-guard-correlation-secret"),
@@ -200,6 +216,8 @@ describe("makeProxyRequest strips client-supplied forwarding headers before ever
 			"cf-ipcountry": "US",
 			"x-forwarded-for": "203.0.113.9",
 			"x-forwarded-proto": "https",
+			"tailscale-user-login": "operator@example.com",
+			"x-hov-router-tailscale-dashboard": "private-dashboard-proof",
 			authorization: "Bearer token",
 			"content-type": "application/json",
 		};
@@ -221,6 +239,8 @@ describe("makeProxyRequest strips client-supplied forwarding headers before ever
 		expect(sentHeaders?.get("cf-connecting-ip")).toBeNull();
 		expect(sentHeaders?.get("cf-ipcountry")).toBeNull();
 		expect(sentHeaders?.get("x-forwarded-for")).toBeNull();
+		expect(sentHeaders?.get("tailscale-user-login")).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-tailscale-dashboard")).toBeNull();
 		expect(sentHeaders?.get("x-forwarded-proto")).toBeNull();
 		// unrelated headers still forwarded
 		expect(sentHeaders?.get("authorization")).toBe("Bearer token");
@@ -239,6 +259,8 @@ describe("makeProxyRequest strips client-supplied forwarding headers before ever
 		expect(sentHeaders?.get("cdn-loop")).toBeNull();
 		expect(sentHeaders?.get("cf-connecting-ip")).toBeNull();
 		expect(sentHeaders?.get("x-forwarded-for")).toBeNull();
+		expect(sentHeaders?.get("tailscale-user-login")).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-tailscale-dashboard")).toBeNull();
 		expect(sentHeaders?.get("authorization")).toBe("Bearer token");
 	});
 
@@ -257,6 +279,8 @@ describe("makeProxyRequest strips client-supplied forwarding headers before ever
 		expect(sentHeaders?.get("cdn-loop")).toBeNull();
 		expect(sentHeaders?.get("cf-connecting-ip")).toBeNull();
 		expect(sentHeaders?.get("x-forwarded-for")).toBeNull();
+		expect(sentHeaders?.get("tailscale-user-login")).toBeNull();
+		expect(sentHeaders?.get("x-hov-router-tailscale-dashboard")).toBeNull();
 		// unrelated headers still forwarded -- stripping must not be overbroad
 		expect(sentHeaders?.get("authorization")).toBe("Bearer token");
 		expect(sentHeaders?.get("content-type")).toBe("application/json");

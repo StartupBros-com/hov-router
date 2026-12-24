@@ -1,12 +1,13 @@
-import { getModelFamily } from "@hov-router/core";
+import { AuthError, getModelFamily } from "@hov-router/core";
 import type { OpenAIRequest } from "@hov-router/openai-formats";
 import type { Account, LogicalModelCapability } from "@hov-router/types";
 import {
 	registerProviderModelDefaultFactory,
 	resolveProviderModelDefault,
 } from "../../provider-model-defaults";
-import type { RateLimitInfo } from "../../types";
+import type { RateLimitInfo, TokenRefreshResult } from "../../types";
 import { OpenAICompatibleProvider } from "../openai/provider";
+import { refreshQwenTokens } from "./device-oauth";
 
 const QWEN_USER_AGENT = "QwenCode/sdk-typescript-v0.1.7 (darwin; arm64)";
 
@@ -348,13 +349,37 @@ export class QwenProvider extends OpenAICompatibleProvider {
 				};
 	}
 
-	/*
-	 * Override to save raw Qwen SSE to /tmp for debugging tool call chunks.
-	 * Remove once incremental argument handling is confirmed working.
-	 *
-	 * override async refreshToken(...) { ... }
-	 * override buildUrl(...) { ... }
-	 */
+	override async refreshToken(
+		account: Account,
+		clientId: string,
+	): Promise<TokenRefreshResult> {
+		// Preserve static API-key Qwen accounts if api_key is configured.
+		if (account.api_key?.trim()) {
+			return super.refreshToken(account, clientId);
+		}
+
+		const refreshToken = account.refresh_token?.trim();
+		if (!refreshToken) {
+			throw new AuthError(
+				`No Qwen refresh token available for account ${account.name}`,
+				{
+					accountId: account.id,
+					provider: account.provider,
+				},
+			);
+		}
+
+		const refreshed = await refreshQwenTokens(refreshToken, {
+			accountId: account.id,
+			accountName: account.name,
+		});
+
+		return {
+			accessToken: refreshed.accessToken,
+			refreshToken: refreshed.refreshToken,
+			expiresAt: Date.now() + refreshed.expiresIn * 1000,
+		};
+	}
 
 	override prepareHeaders(
 		_headers: Headers,

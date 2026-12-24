@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { getCodexReasoningRetention } from "@hov-router/config";
 import {
+	attachRequestBodyMetadata,
 	BUFFER_SIZES,
 	getExactOAuthErrorCode,
 	getGitSha,
 	getModelFamily,
 	getOAuthErrorCode,
 	getOAuthErrorCodeLabel,
+	getRequestBodyMetadata,
 	isForceAccountModelEnabled,
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	mapModelName,
@@ -25,9 +27,11 @@ import {
 import { Logger } from "@hov-router/logger";
 import {
 	type AnthropicReasoningEffortSource,
+	decodeToolUseId,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 	sanitizeSchemaForOpenAI,
+	translateAnthropicOutputFormat,
 } from "@hov-router/openai-formats";
 import type {
 	Account,
@@ -78,16 +82,15 @@ import type {
 } from "../../types";
 import { CODEX_REASONING_RETENTION_PREFIX } from "../../utils/codex-reasoning-retention";
 import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "../../utils/skill-elision";
-import {
 	drainReaderWithDeadline,
 	getResponseDrainTransport,
 	transferResponseDrainTransport,
 } from "../../utils/stream-drain";
 import { applyCodexAffinityHeaders } from "./affinity-headers";
-import { extractChatGptAccountId } from "./api-usage";
+import {
+	extractChatGptAccountId,
+	extractChatGptSubscriptionActiveUntil,
+} from "./api-usage";
 import {
 	CODEX_CACHE_DIAGNOSTICS_ENV,
 	CodexCacheDiagnostics,
@@ -123,6 +126,7 @@ import {
 	CODEX_STREAM_EVENT_CATEGORIES,
 	type CodexStreamDiagnostics,
 	type CodexStreamEventCategory,
+	isCodexTraceEnabled,
 	summarizeCodexResponse,
 	type ToolCallSummary,
 	writeCodexAbortedAttemptTrace,
@@ -564,6 +568,15 @@ interface CodexRequest {
 		| { type: "function"; name: string };
 	parallel_tool_calls?: boolean;
 	max_output_tokens?: number;
+	text?: {
+		format?: {
+			type: "json_schema";
+			name: string;
+			schema: Record<string, unknown>;
+			strict: boolean;
+		};
+		[key: string]: unknown;
+	};
 	/**
 	 * Only ever set internally from a digest-verified prior response id (see
 	 * `selectCodexContinuationOwner` / KTD6). Never populated from a
@@ -719,7 +732,14 @@ interface AnthropicRequest {
 	stream?: boolean;
 	tools?: AnthropicTool[];
 	tool_choice?: AnthropicToolChoice;
-	output_config?: { effort?: string };
+	output_config?: {
+		effort?: string;
+		format?: {
+			type: string;
+			schema?: Record<string, unknown>;
+			name?: string;
+		};
+	};
 	reasoning?: { effort?: string };
 	metadata?: { user_id?: string };
 	[key: string]: unknown;
@@ -2468,6 +2488,7 @@ export class CodexProvider extends BaseProvider {
 			access_token: string;
 			refresh_token: string;
 			expires_in: number;
+			id_token?: string;
 		};
 		try {
 			json = JSON.parse(bounded.text) as typeof json;
@@ -2492,6 +2513,10 @@ export class CodexProvider extends BaseProvider {
 			// OpenAI issues a new refresh token on each refresh (rotating)
 			refreshToken: json.refresh_token,
 			expiresAt: Date.now() + json.expires_in * 1000,
+			// The reissued id_token repeats the sign-in's subscription claims.
+			subscriptionActiveUntil: extractChatGptSubscriptionActiveUntil(
+				json.id_token,
+			),
 		};
 	}
 
@@ -2702,18 +2727,25 @@ export class CodexProvider extends BaseProvider {
 		try {
 			this.sweepRequestStreamById();
 			this.sweepRequestToolSchemasById();
-			const rawBody = (await request.json()) as AnthropicRequest;
-			const passthrough = rawBody.__hov_router_codex_passthrough as
+			const requestMeta = getRequestBodyMetadata(request);
+			const parsedRaw =
+				requestMeta?.parsed !== undefined
+					? (requestMeta.parsed as AnthropicRequest)
+					: ((await request.json()) as AnthropicRequest);
+			const passthrough = parsedRaw.__hov_router_codex_passthrough as
 				| Record<string, unknown>
 				| undefined;
 			// This carrier is private proxy metadata, never part of the upstream
-			// Responses schema. Consume it before serializing the Codex request.
-			delete rawBody.__hov_router_codex_passthrough;
-			const body = applySkillElision(
-				this.name,
-				rawBody,
-				resolveSkillElisionBlockedSkills(),
-			);
+			// Responses schema. Consume it before serializing the Codex request
+			// without mutating any shared parsed body cache in place.
+			let body: AnthropicRequest = parsedRaw;
+			if ("__hov_router_codex_passthrough" in parsedRaw) {
+				const {
+					__hov_router_codex_passthrough: _dropped,
+					...withoutPassthrough
+				} = parsedRaw;
+				body = withoutPassthrough as AnthropicRequest;
+			}
 			const logicalModelFamily =
 				trustedLogicalModelFamily ?? getModelFamily(body.model);
 			if (isSyntheticCountTokens) {
@@ -2850,60 +2882,62 @@ export class CodexProvider extends BaseProvider {
 				preserveClientSessionIdentity: nativeResponses,
 			});
 			// Best-effort, env-gated observability (no-op unless HOV_ROUTER_CODEX_TRACE_DIR set).
-			writeCodexTrace({
-				requestId: requestId ?? undefined,
-				attemptId: attemptId ?? undefined,
-				attemptOrdinal: Number.isFinite(attemptOrdinal)
-					? attemptOrdinal
-					: undefined,
-				attemptCause: attemptCause ?? undefined,
-				account: account?.name,
-				modelIn: body.model,
-				modelOut: codexBody.model,
-				logicalReasoningEffortRequested: reasoningEffortRequested,
-				logicalReasoningEffortSource: reasoningEffortSource,
-				physicalReasoningEffortApplied: codexBody.reasoning?.effort,
-				messageCount: body.messages.length,
-				sessionKeyHash: this.hashSessionKey(body),
-				promptCacheKeySet: Boolean(codexBody.prompt_cache_key),
-				promptCacheKeyId: codexBody.prompt_cache_key
-					? codexBody.prompt_cache_key.slice(-16)
-					: null,
-				affinitySessionIdentity: affinityDecision.sessionIdentity,
-				affinityRoutingHint: affinityDecision.routingHint,
-				cacheKeyMode: cacheKeyDecision.effectiveMode,
-				conversationId:
-					cacheKeyDecision.conversationIdentity?.slice(0, 16) ?? null,
-				cacheKeyContinuityBasis: cacheKeyDecision.continuityBasis,
-				cacheKeyContinuityApplied: cacheKeyDecision.continuityApplied,
-				continuityEvidenceId:
-					cacheKeyDecision.effectiveMode === "conversation"
-						? (cacheKeyDecision.canonicalConversationIdentity?.slice(0, 16) ??
+			if (isCodexTraceEnabled()) {
+				writeCodexTrace({
+					requestId: requestId ?? undefined,
+					attemptId: attemptId ?? undefined,
+					attemptOrdinal: Number.isFinite(attemptOrdinal)
+						? attemptOrdinal
+						: undefined,
+					attemptCause: attemptCause ?? undefined,
+					account: account?.name,
+					modelIn: body.model,
+					modelOut: codexBody.model,
+					logicalReasoningEffortRequested: reasoningEffortRequested,
+					logicalReasoningEffortSource: reasoningEffortSource,
+					physicalReasoningEffortApplied: codexBody.reasoning?.effort,
+					messageCount: body.messages.length,
+					sessionKeyHash: this.hashSessionKey(body),
+					promptCacheKeySet: Boolean(codexBody.prompt_cache_key),
+					promptCacheKeyId: codexBody.prompt_cache_key
+						? codexBody.prompt_cache_key.slice(-16)
+						: null,
+					affinitySessionIdentity: affinityDecision.sessionIdentity,
+					affinityRoutingHint: affinityDecision.routingHint,
+					cacheKeyMode: cacheKeyDecision.effectiveMode,
+					conversationId:
+						cacheKeyDecision.conversationIdentity?.slice(0, 16) ?? null,
+					cacheKeyContinuityBasis: cacheKeyDecision.continuityBasis,
+					cacheKeyContinuityApplied: cacheKeyDecision.continuityApplied,
+					continuityEvidenceId:
+						cacheKeyDecision.effectiveMode === "conversation"
+							? (cacheKeyDecision.canonicalConversationIdentity?.slice(0, 16) ??
+								null)
+							: null,
+					canonicalConversationId: cacheKeyDecision.continuityApplied
+						? (cacheKeyDecision.selectedConversationIdentity?.slice(0, 16) ??
 							null)
 						: null,
-				canonicalConversationId: cacheKeyDecision.continuityApplied
-					? (cacheKeyDecision.selectedConversationIdentity?.slice(0, 16) ??
-						null)
-					: null,
-				pacingCohortId: request.headers.get("x-hov-router-pacing-cohort-id"),
-				pacingRole: request.headers.get("x-hov-router-pacing-role"),
-				pacingWaitMs: request.headers.get("x-hov-router-pacing-wait-ms"),
-				pacingReleaseReason: request.headers.get(
-					"x-hov-router-pacing-release-reason",
-				),
-				isDescendant: isAttributedAgent,
-				orchestrationAdmission,
-				orchestrationBasis,
-				orchestrationDemotionObserved,
-				elapsedMsSinceRoot,
-				toolsBeforeCount: body.tools?.length ?? 0,
-				filteredToolNames,
-				instructions: codexBody.instructions,
-				tools: codexBody.tools,
-				codexInput: codexBody.input,
-				anthropicRequest: body,
-				codexRequest: codexBody,
-			});
+					pacingCohortId: request.headers.get("x-hov-router-pacing-cohort-id"),
+					pacingRole: request.headers.get("x-hov-router-pacing-role"),
+					pacingWaitMs: request.headers.get("x-hov-router-pacing-wait-ms"),
+					pacingReleaseReason: request.headers.get(
+						"x-hov-router-pacing-release-reason",
+					),
+					isDescendant: isAttributedAgent,
+					orchestrationAdmission,
+					orchestrationBasis,
+					orchestrationDemotionObserved,
+					elapsedMsSinceRoot,
+					toolsBeforeCount: body.tools?.length ?? 0,
+					filteredToolNames,
+					instructions: codexBody.instructions,
+					tools: codexBody.tools,
+					codexInput: codexBody.input,
+					anthropicRequest: body,
+					codexRequest: codexBody,
+				});
+			}
 
 			// hasCustomTools was already computed above (before any response-id
 			// input truncation) so processResponse's buffering-skip decision and
@@ -2944,11 +2978,18 @@ export class CodexProvider extends BaseProvider {
 
 			const serializedBody = JSON.stringify(codexBody);
 
-			return new Request(request.url, {
-				method: request.method,
-				headers: newHeaders,
-				body: serializedBody,
-			});
+			return attachRequestBodyMetadata(
+				new Request(request.url, {
+					method: request.method,
+					headers: newHeaders,
+					body: serializedBody,
+				}),
+				{
+					text: serializedBody,
+					parsed: codexBody as unknown as Record<string, unknown>,
+					parsedMutable: false,
+				},
+			);
 		} catch (error) {
 			if (error instanceof ValidationError) {
 				throw error;
@@ -3724,7 +3765,9 @@ export class CodexProvider extends BaseProvider {
 				flushText();
 				items.push({
 					type: "function_call",
-					call_id: block.id,
+					// An id from a Gemini route carries its thought signature;
+					// Codex gets the provider's own call id (see gemini.ts).
+					call_id: decodeToolUseId(block.id).id,
 					name: block.name,
 					arguments: JSON.stringify(
 						this.sanitizeToolUseInput(block.name, block.input),
@@ -3743,7 +3786,7 @@ export class CodexProvider extends BaseProvider {
 				}
 				items.push({
 					type: "function_call_output",
-					call_id: block.tool_use_id,
+					call_id: decodeToolUseId(block.tool_use_id).id,
 					output,
 					status: "completed",
 				});
@@ -4103,7 +4146,7 @@ export class CodexProvider extends BaseProvider {
 				orchestrationAdmission = "no_session";
 			} else {
 				// Captured before electOrchestrationRoot() mutates the entry, so a
-				// demotion below can still report how long the prior root was idle.
+				// rejection below can still report how long the prior root was idle.
 				const priorRootSnapshot = snapshotOrchestrationRoot(sessionId);
 				const conversationId = deriveConversationIdentity(
 					sessionId,
@@ -4127,28 +4170,22 @@ export class CodexProvider extends BaseProvider {
 							electionResult.canonicalConversationIdentity,
 					};
 					if (electionResult.admission === "non_root" && priorRootSnapshot) {
-						// This session already had an elected root, and this turn was
-						// rejected as an ordinary contender (categorical basis:
-						// "rejected"): neither its derived identity nor its call_id
-						// lineage matched. Diagnostic only, and privacy-safe: no raw
-						// session id, instructions text, or call ids are ever logged,
-						// only the request id and a domain-separated session digest.
+						// Neither the derived identity nor the call_id lineage matched the
+						// root, so this turn keeps its own cache identity. Trace only.
 						orchestrationDemotionObserved = true;
 						elapsedMsSinceRoot = Date.now() - priorRootSnapshot.lastActiveAt;
-						log.warn(
-							`orchestration demotion observed: request=${requestId ?? "unknown"} session_digest=${this.hashSessionKey(body) ?? "none"} elapsed_ms_since_root=${elapsedMsSinceRoot} isAttributedAgent=${isAttributedAgent} basis=${electionResult.basis}`,
-						);
 					}
 				}
 			}
 		}
 
-		// Descendants are always filtered. For ordinary requests, only the elected
-		// root retains current Agent and Task declarations. Historical calls and
+		// Only recognized subagents lose current Agent and Task declarations. The
+		// election decides cache identity, never tools: a main conversation stops
+		// matching its own root whenever a client update or compaction rewrites its
+		// opening, and must not lose delegation for that. Historical calls and
 		// results are already represented in input and remain untouched.
 		const shouldFilterOrchestrationTools =
-			orchestrationAdmission === "attributed_descendant" ||
-			orchestrationAdmission === "non_root";
+			orchestrationAdmission === "attributed_descendant";
 		const filteredToolNames = shouldFilterOrchestrationTools
 			? (body.tools ?? [])
 					.filter((tool) => orchestrationToolNames.has(tool.name))
@@ -4296,6 +4333,25 @@ export class CodexProvider extends BaseProvider {
 				// to the 1-token minimum the usage ping already uses instead of
 				// dropping the cap and allowing unbounded generation.
 				codexRequest.max_output_tokens = 1;
+			}
+		}
+
+		const passthroughText = passthrough?.text;
+		if (
+			passthroughText &&
+			typeof passthroughText === "object" &&
+			!Array.isArray(passthroughText)
+		) {
+			codexRequest.text = passthroughText as CodexRequest["text"];
+		} else {
+			const outputFormat = translateAnthropicOutputFormat(body.output_config);
+			if (outputFormat !== undefined) {
+				codexRequest.text = {
+					format: {
+						type: "json_schema",
+						...outputFormat,
+					},
+				};
 			}
 		}
 

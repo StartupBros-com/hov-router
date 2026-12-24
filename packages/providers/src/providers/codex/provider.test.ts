@@ -826,130 +826,6 @@ describe("CodexProvider request conversion", () => {
 		);
 	});
 
-	describe("skill elision", () => {
-		const SKILL_MARKER = "Base directory for this skill: ";
-
-		/** Build marker-bearing text of exactly `totalLength` characters. */
-		function makeSkillText(dir: string, totalLength: number): string {
-			const header = `${SKILL_MARKER}${dir}\n`;
-			const body = "x".repeat(Math.max(0, totalLength - header.length));
-			return header + body;
-		}
-
-		let tmpDir: string;
-		const originalConfigPath = process.env.HOV_ROUTER_CONFIG_PATH;
-		const originalBlocked = process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-
-		beforeEach(() => {
-			tmpDir = mkdtempSync(join(tmpdir(), "hov-router-skill-elision-codex-"));
-			process.env.HOV_ROUTER_CONFIG_PATH = join(tmpDir, "config.json");
-		});
-
-		afterEach(() => {
-			rmSync(tmpDir, { recursive: true, force: true });
-			if (originalConfigPath === undefined) {
-				delete process.env.HOV_ROUTER_CONFIG_PATH;
-			} else {
-				process.env.HOV_ROUTER_CONFIG_PATH = originalConfigPath;
-			}
-			if (originalBlocked === undefined) {
-				delete process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-			} else {
-				process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = originalBlocked;
-			}
-		});
-
-		it("elides a blocked skill bundle before Codex input conversion", async () => {
-			process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = "ce-plan";
-			const bundleText = makeSkillText("ce-plan", 12_000);
-			const provider = new CodexProvider();
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					model: "claude-3-7-sonnet",
-					max_tokens: 10,
-					messages: [
-						{
-							role: "user",
-							content: [{ type: "text", text: bundleText }],
-						},
-					],
-				}),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				undefined,
-			);
-			const body = await transformed.json();
-			const serializedInput = JSON.stringify(body.input);
-
-			expect(serializedInput).not.toContain(bundleText);
-			expect(serializedInput).toContain("[hov-router]");
-		});
-
-		it("elides the skill bundle text while still firing the Skill continuation nudge", async () => {
-			process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = "ce-plan";
-			const bundleText = makeSkillText("ce-plan", 12_000);
-			const provider = new CodexProvider();
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					model: "claude-3-7-sonnet",
-					max_tokens: 10,
-					messages: [
-						{ role: "user", content: "load /ce-plan" },
-						{
-							role: "assistant",
-							content: [
-								{
-									type: "tool_use",
-									id: "call_skill_1",
-									name: "Skill",
-									input: { skill: "ce-plan" },
-								},
-							],
-						},
-						{
-							role: "user",
-							content: [
-								{
-									type: "tool_result",
-									tool_use_id: "call_skill_1",
-									content: [
-										{ type: "text", text: "Successfully loaded skill" },
-									],
-								},
-								{ type: "text", text: bundleText },
-							],
-						},
-					],
-				}),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				undefined,
-			);
-			const body = await transformed.json();
-
-			expect(body.input).toContainEqual({
-				role: "user",
-				content: [
-					{
-						type: "input_text",
-						text: "The requested Skill tool has loaded additional instructions. Continue the user's original request now, applying those instructions. Do not wait for another user message.",
-					},
-				],
-			});
-			const serializedInput = JSON.stringify(body.input);
-			expect(serializedInput).not.toContain(bundleText);
-			expect(serializedInput).toContain("[hov-router]");
-		});
-	});
-
 	it("forwards xhigh reasoning effort to Codex unchanged", async () => {
 		const provider = new CodexProvider();
 		const request = new Request("https://example.com/v1/messages", {
@@ -1439,6 +1315,176 @@ describe("CodexProvider request conversion", () => {
 		expect(body.output_config).toBeUndefined();
 	});
 
+	it("translates Anthropic output_config.format json_schema into Responses text.format", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: {
+					effort: "low",
+					format: {
+						type: "json_schema",
+						schema: {
+							$schema: "https://json-schema.org/draft/2020-12/schema",
+							type: "object",
+							properties: {
+								status: { type: "string", enum: ["working", "done"] },
+							},
+							required: ["status"],
+							additionalProperties: false,
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Classify status" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.reasoning).toEqual({ effort: "low" });
+		expect(body.output_config).toBeUndefined();
+		expect(body.text).toEqual({
+			format: {
+				type: "json_schema",
+				name: "response",
+				strict: true,
+				schema: {
+					type: "object",
+					properties: {
+						status: { type: "string", enum: ["working", "done"] },
+					},
+					required: ["status"],
+					additionalProperties: false,
+				},
+			},
+		});
+	});
+
+	it("sets strict: false on Codex text.format when json_schema has optional fields or omits additionalProperties", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: {
+					format: {
+						type: "json_schema",
+						name: "verdict_schema",
+						schema: {
+							type: "object",
+							properties: {
+								verdict: { type: "string" },
+								detail: { type: "string" },
+							},
+							required: ["verdict"],
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Judge" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toEqual({
+			format: {
+				type: "json_schema",
+				name: "verdict_schema",
+				strict: false,
+				schema: {
+					type: "object",
+					properties: {
+						verdict: { type: "string" },
+						detail: { type: "string" },
+					},
+					required: ["verdict"],
+				},
+			},
+		});
+	});
+
+	it("omits Codex text when output_config.format is absent or non-json_schema", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: { format: { type: "text" } },
+				messages: [{ role: "user", content: "Hi" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toBeUndefined();
+	});
+
+	it("preserves explicit passthrough text over output_config.format on Codex", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				__hov_router_codex_passthrough: {
+					text: { verbosity: "low" },
+				},
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							properties: { a: { type: "string" } },
+							required: ["a"],
+							additionalProperties: false,
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Hi" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toEqual({ verbosity: "low" });
+	});
+
 	it("uses captured account-local catalog efforts without changing explicit requests after refresh", async () => {
 		const account = {
 			id: "reasoning-first",
@@ -1499,6 +1545,84 @@ describe("CodexProvider request conversion", () => {
 			);
 			expect((await automatic.clone().json()).reasoning).toEqual({
 				effort: "high",
+			});
+		} finally {
+			clearCodexAccountModelContextMetadata(account.id);
+		}
+	});
+
+	it("sends ultra where the account's catalog advertises it and clamps it where it does not", async () => {
+		const account = {
+			id: "reasoning-ultra",
+			model_mappings: null,
+		} as NonNullable<Parameters<CodexProvider["transformRequestBody"]>[1]>;
+		const noContext = {
+			contextWindow: 272_000,
+			maxContextWindow: 4_000_000,
+			effectiveContextPercent: 95,
+		};
+		setCodexAccountModelContextMetadata(account.id, [
+			{
+				id: "gpt-7-nova",
+				...noContext,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra"],
+				defaultReasoningEffort: "medium",
+			},
+			{
+				id: "gpt-7-lumen",
+				...noContext,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+				defaultReasoningEffort: "medium",
+			},
+		]);
+		try {
+			const provider = new CodexProvider();
+			const sent = async (physicalModel: string, effort: string) => {
+				const request = new Request("https://example.com/v1/messages", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-hov-router-final-model": physicalModel,
+					},
+					body: JSON.stringify({
+						model: physicalModel,
+						max_tokens: 100,
+						reasoning: { effort },
+						messages: [{ role: "user", content: "Hello" }],
+					}),
+				});
+				const body = await provider.transformRequestBody(request, account);
+				return (await body.clone().json()).reasoning;
+			};
+			expect(await sent("gpt-7-nova", "ultra")).toEqual({ effort: "ultra" });
+			// The catalog list, not a pass-through, decides: nova lists no max.
+			expect(await sent("gpt-7-nova", "max")).toEqual({ effort: "xhigh" });
+			expect(await sent("gpt-7-lumen", "ultra")).toEqual({ effort: "xhigh" });
+
+			// A /v1/responses request reaches the provider with its reasoning in
+			// the adapter's Codex passthrough rather than on the message body.
+			const responses = new Request("https://example.com/v1/messages", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-hov-router-final-model": "gpt-7-nova",
+				},
+				body: JSON.stringify({
+					model: "gpt-7-nova",
+					max_tokens: 100,
+					messages: [{ role: "user", content: "Hello" }],
+					__hov_router_codex_passthrough: {
+						model: "gpt-7-nova",
+						reasoning: { effort: "ultra" },
+					},
+				}),
+			});
+			const responsesBody = await provider.transformRequestBody(
+				responses,
+				account,
+			);
+			expect((await responsesBody.clone().json()).reasoning).toEqual({
+				effort: "ultra",
 			});
 		} finally {
 			clearCodexAccountModelContextMetadata(account.id);
@@ -8045,55 +8169,107 @@ describe("CodexProvider.transformRequestBody", () => {
 		);
 	});
 
-	it("elects one stable orchestration root per session independently of prompt caching", async () => {
+	// One finished tool call, so an unmatched conversation is rejected for sharing
+	// no call id with the root, not for having none.
+	const orchestrationTurn = (opening: string, callId: string) => [
+		{ role: "user", content: opening },
+		{
+			role: "assistant",
+			content: [{ type: "tool_use", id: callId, name: "Read", input: {} }],
+		},
+		{
+			role: "user",
+			content: [{ type: "tool_result", tool_use_id: callId, content: "ok" }],
+		},
+	];
+
+	it.each([
+		{
+			change: "a client update rewrote the instructions",
+			system: "client v2",
+			messages: orchestrationTurn("start the task", "call_first"),
+		},
+		{
+			change: "compaction left no tool call in common",
+			system: "client v1",
+			messages: orchestrationTurn("summary of the work so far", "call_later"),
+		},
+		{
+			change: "both changed at once",
+			system: "client v2",
+			messages: orchestrationTurn("summary of the work so far", "call_later"),
+		},
+	])("keeps Agent/Task for a main conversation after $change", async (next) => {
 		const provider = new CodexProvider();
-		const sessionId = "11111111-1111-4111-8111-111111111111";
-		const transform = async (content: string, includeTools = true) => {
+		const sessionId = "55555555-5555-4555-8555-555555555555";
+		const send = async (
+			requestId: string,
+			turn: { system: string; messages: unknown[] },
+		) => {
 			const transformed = await provider.transformRequestBody(
 				new Request("https://example.com/v1/messages", {
 					method: "POST",
-					headers: { "content-type": "application/json" },
+					headers: {
+						"content-type": "application/json",
+						"x-hov-router-request-id": requestId,
+					},
 					body: JSON.stringify({
 						model: "claude-opus-4-8",
 						max_tokens: 10,
 						metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-						messages: [{ role: "user", content }],
-						...(includeTools
-							? {
-									tools: ["Agent", "Task", "Read"].map((name) => ({
-										name,
-										input_schema: { type: "object" },
-									})),
-								}
-							: {}),
+						system: turn.system,
+						messages: turn.messages,
+						tools: ["Agent", "Task", "Read"].map((name) => ({
+							name,
+							input_schema: { type: "object" },
+						})),
 					}),
 				}),
 			);
-			return transformed.json();
+			const body = await transformed.json();
+			return {
+				tools: body.tools.map((tool: { name: string }) => tool.name),
+				cacheKey: body.prompt_cache_key,
+			};
+		};
+		const first = {
+			system: "client v1",
+			messages: orchestrationTurn("start the task", "call_first"),
 		};
 
-		process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "0";
-		const root = await transform("root task");
-		await transform("tool-less turn", false);
-		const sibling = await transform("sibling task");
-		const stableRoot = await transform("root task");
-		const stableSibling = await transform("sibling task");
+		const traceDir = mkdtempSync(join(tmpdir(), "codex-trace-"));
+		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
+		try {
+			const root = await send("root", first);
+			const changed = await send("changed", next);
+			const rootAgain = await send("root-again", first);
 
-		expect(root.prompt_cache_key).toBeUndefined();
-		expect(root.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Agent",
-			"Task",
-			"Read",
-		]);
-		expect(sibling.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Read",
-		]);
-		expect(stableRoot.tools.map((tool: { name: string }) => tool.name)).toEqual(
-			["Agent", "Task", "Read"],
-		);
-		expect(
-			stableSibling.tools.map((tool: { name: string }) => tool.name),
-		).toEqual(["Read"]);
+			expect(root.tools).toEqual(["Agent", "Task", "Read"]);
+			expect(changed.tools).toEqual(["Agent", "Task", "Read"]);
+			expect(rootAgain.tools).toEqual(["Agent", "Task", "Read"]);
+
+			// The election still decides cache identity: an unmatched conversation
+			// gets its own key and leaves the root's alone.
+			expect(root.cacheKey).toBeString();
+			expect(changed.cacheKey).toBeString();
+			expect(changed.cacheKey).not.toBe(root.cacheKey);
+			expect(rootAgain.cacheKey).toBe(root.cacheKey);
+
+			const record = readTraceRecords(traceDir).find(
+				(entry) => entry.phase === "request" && entry.request_id === "changed",
+			);
+			expect(record).toMatchObject({
+				orchestration_admission: "non_root",
+				orchestration_basis: "rejected",
+				orchestration_demotion_observed: true,
+				cache_key_continuity_applied: false,
+				filtered_tool_names: [],
+			});
+			expect(record?.elapsed_ms_since_root).toBeGreaterThanOrEqual(0);
+		} finally {
+			delete process.env[CODEX_TRACE_DIR_ENV];
+			rmSync(traceDir, { recursive: true, force: true });
+		}
 	});
 
 	it("keeps Agent/Task for a compaction-shaped follow-up turn via shared call_id lineage", async () => {
@@ -8210,157 +8386,60 @@ describe("CodexProvider.transformRequestBody", () => {
 		]);
 	});
 
-	it("rejects a same-session sibling turn whose call_id lineage does not overlap the elected root", async () => {
+	it("only an exact zero turns off root cache continuity", async () => {
 		const provider = new CodexProvider();
-		const sessionId = "55555555-5555-4555-8555-555555555555";
-		const tools = ["Agent", "Task", "Read"].map((name) => ({
-			name,
-			input_schema: { type: "object" },
-		}));
-		const send = async (
-			messages: unknown[],
-			headers: Record<string, string> = {},
-		) => {
-			const transformed = await provider.transformRequestBody(
-				new Request("https://example.com/v1/messages", {
-					method: "POST",
-					headers: { "content-type": "application/json", ...headers },
-					body: JSON.stringify({
-						model: "claude-opus-4-8",
-						max_tokens: 10,
-						metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-						messages,
-						tools,
-					}),
-				}),
-			);
-			return transformed.json();
-		};
-
-		const rootMessages = [
-			{ role: "user", content: "start the task" },
+		const callAndResult = [
 			{
 				role: "assistant",
-				content: [
-					{
-						type: "tool_use",
-						id: "root-call",
-						name: "Agent",
-						input: { prompt: "look into it" },
-					},
-				],
+				content: [{ type: "tool_use", id: "call-1", name: "Read", input: {} }],
 			},
 			{
 				role: "user",
 				content: [
-					{
-						type: "tool_result",
-						tool_use_id: "root-call",
-						content: "findings",
-					},
+					{ type: "tool_result", tool_use_id: "call-1", content: "file" },
 				],
 			},
 		];
-		const root = await send(rootMessages);
-		expect(root.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Agent",
-			"Task",
-			"Read",
-		]);
-
-		// A same-session sibling turn with its own, unrelated call_id: same
-		// instructions, same session, but no lineage overlap with the elected
-		// root and a different derived identity (different first input item).
-		const siblingMessages = [
-			{ role: "user", content: "spawn a sibling task" },
-			{
-				role: "assistant",
-				content: [
-					{
-						type: "tool_use",
-						id: "sibling-call",
-						name: "Agent",
-						input: { prompt: "unrelated" },
-					},
-				],
-			},
-			{
-				role: "user",
-				content: [
-					{
-						type: "tool_result",
-						tool_use_id: "sibling-call",
-						content: "unrelated findings",
-					},
-				],
-			},
-		];
-
-		const traceDir = mkdtempSync(join(tmpdir(), "codex-trace-"));
-		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
-		let sibling: { tools: Array<{ name: string }> };
-		try {
-			sibling = await send(siblingMessages, {
-				"x-hov-router-request-id": "unrelated-sibling",
-			});
-			const requestTrace = readTraceRecords(traceDir).find(
-				(record) =>
-					record.phase === "request" &&
-					record.request_id === "unrelated-sibling",
-			);
-			expect(requestTrace).toMatchObject({
-				orchestration_admission: "non_root",
-				orchestration_basis: "rejected",
-				orchestration_demotion_observed: true,
-			});
-			expect(requestTrace?.elapsed_ms_since_root).toBeTypeOf("number");
-			expect(
-				requestTrace?.elapsed_ms_since_root as number,
-			).toBeGreaterThanOrEqual(0);
-		} finally {
-			delete process.env[CODEX_TRACE_DIR_ENV];
-			rmSync(traceDir, { recursive: true, force: true });
-		}
-
-		expect(sibling.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Read",
-		]);
-	});
-
-	it("only an exact zero disables orchestration election", async () => {
-		const provider = new CodexProvider();
-		const sessionId = "22222222-2222-4222-8222-222222222222";
-		const transform = async (content: string) => {
-			const transformed = await provider.transformRequestBody(
-				new Request("https://example.com/v1/messages", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify({
-						model: "claude-opus-4-8",
-						max_tokens: 10,
-						metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-						messages: [{ role: "user", content }],
-						tools: ["Agent", "Task"].map((name) => ({
-							name,
-							input_schema: { type: "object" },
-						})),
+		// Same session and instructions, new first message, one shared call: the
+		// shape the election recognizes as the root continuing after compaction.
+		const keysFor = async (sessionId: string) => {
+			const keys: unknown[] = [];
+			for (const opening of ["start the task", "summary so far"]) {
+				const transformed = await provider.transformRequestBody(
+					new Request("https://example.com/v1/messages", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							model: "claude-opus-4-8",
+							max_tokens: 10,
+							metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
+							messages: [{ role: "user", content: opening }, ...callAndResult],
+							tools: ["Agent", "Read"].map((name) => ({
+								name,
+								input_schema: { type: "object" },
+							})),
+						}),
 					}),
-				}),
-			);
-			return transformed.json();
+				);
+				const body = await transformed.json();
+				expect(body.tools).toHaveLength(2);
+				expect(body.prompt_cache_key).toBeString();
+				keys.push(body.prompt_cache_key);
+			}
+			return keys;
 		};
 
 		process.env[CODEX_SINGLE_ORCHESTRATION_ROOT_ENV] = "0";
-		const disabledA = await transform("a");
-		const disabledB = await transform("b");
-		expect(disabledA.tools).toHaveLength(2);
-		expect(disabledB.tools).toHaveLength(2);
+		const [offBefore, offAfter] = await keysFor(
+			"22222222-2222-4222-8222-222222222222",
+		);
+		expect(offAfter).not.toBe(offBefore);
 
 		process.env[CODEX_SINGLE_ORCHESTRATION_ROOT_ENV] = "false";
-		const root = await transform("c");
-		const sibling = await transform("d");
-		expect(root.tools).toHaveLength(2);
-		expect(sibling.tools).toHaveLength(0);
+		const [onBefore, onAfter] = await keysFor(
+			"33333333-3333-4333-8333-333333333333",
+		);
+		expect(onAfter).toBe(onBefore);
 	});
 
 	it("filters current Agent and Task tools for attributed descendants only", async () => {

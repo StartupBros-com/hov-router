@@ -1,3 +1,5 @@
+import type { OpenAIUsage } from "./types";
+
 export interface NormalizedOpenAIInputUsage {
 	/** OpenAI-compatible inclusive prompt-token total. */
 	totalInputTokens: number;
@@ -62,4 +64,23 @@ export function normalizeOpenAIInputUsage(
 			? { cacheCreationInputTokens: cacheCreation }
 			: {}),
 	};
+}
+
+/**
+ * Output tokens for a usage report, counting thinking tokens hidden in
+ * total_tokens when `fromTotal` is set.
+ */
+export function resolveOpenAIOutputTokens(
+	usage: OpenAIUsage | undefined,
+	fromTotal: boolean | undefined,
+): number {
+	const completion = usage?.completion_tokens ?? 0;
+	if (
+		!fromTotal ||
+		typeof usage?.total_tokens !== "number" ||
+		typeof usage.prompt_tokens !== "number"
+	) {
+		return completion;
+	}
+	return Math.max(completion, usage.total_tokens - usage.prompt_tokens);
 }

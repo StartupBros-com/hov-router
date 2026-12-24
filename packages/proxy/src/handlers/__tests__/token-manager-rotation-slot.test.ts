@@ -384,6 +384,7 @@ describe("reserving slots at start", () => {
 		const accounts: Account[] = [
 			makeAccount("codex-a", "codex"),
 			{ ...makeAccount("key-a", "openai-compatible"), api_key: "sk-test" },
+			makeAccount("compat-a", "openai-compatible"),
 			makeAccount("anthropic-a", "anthropic"),
 			makeAccount("qwen-a", "qwen"),
 			noAccess("codex-signed-out", "codex"),
@@ -392,10 +393,11 @@ describe("reserving slots at start", () => {
 
 		await expect(
 			reservePendingRotationSlots(async () => accounts),
-		).resolves.toEqual({ reserved: 3, storageFull: 0, failed: 0 });
+		).resolves.toEqual({ reserved: 4, storageFull: 0, failed: 0 });
 		expect(store.reserve.mock.calls.map(([accountId]) => accountId)).toEqual([
 			"codex-a",
 			"anthropic-a",
+			"qwen-a",
 			"xai-a",
 		]);
 	});

@@ -19,22 +19,18 @@ function ConversationViewComponent({
 }: ConversationViewProps) {
 	const [messages, setMessages] = useState<MessageData[]>([]);
 
-	// Create stable cleanLineNumbers function
 	const cleanLineNumbersCallback = useCallback(cleanLineNumbers, []);
 
-	// Parse request body to extract conversation messages
 	const requestMessages = useMemo(
 		() => parseRequestMessages(requestBody),
 		[requestBody],
 	);
 
-	// Parse streaming response to extract assistant message
 	const assistantMessage = useMemo(
 		() => parseAssistantMessage(responseBody),
 		[responseBody],
 	);
 
-	// Combine messages
 	useEffect(() => {
 		const allMessages: MessageData[] = [...requestMessages];
 		if (assistantMessage) {

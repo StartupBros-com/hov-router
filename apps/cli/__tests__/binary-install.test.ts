@@ -29,17 +29,22 @@ const migrationGuide = readFileSync(
 	"utf8",
 );
 const readme = readFileSync(join(root, "README.md"), "utf8");
-const releaseDigest =
-	"39a4a56635918b54888e1b5caee392440c236316711f5681d93bc30d05a8b4f9";
-const releaseUrl =
-	"https://github.com/StartupBros-com/hov-router/releases/download/v7.0.0/better-ccflare-linux-amd64";
-const sourceSha = "385efd9d8ad4465bea60dfe59e82f0466c8ac48e";
+const agentSetup = readFileSync(join(root, "docs/agent-setup.md"), "utf8");
+// The install guide looks up the latest release instead of naming one, so these
+// tests give it a made-up one. Publishing a real release changes nothing here,
+// a real 10.0.0 included.
+const latestVersion = "10.0.0";
+const latestTag = `v${latestVersion}`;
+const latestSha = "a".repeat(40);
+const releasePage = "https://github.com/StartupBros-com/hov-router/releases";
+const lookupUrl = `${releasePage}/latest`;
+const releaseUrl = `${releasePage}/download/${latestTag}/hov-router-linux-amd64`;
 /** 8.0.0 renamed the release asset; a published bundle keeps its signed name. */
 function releaseAssetName(tag: string): string {
 	const major = Number(tag.slice(1).split(".")[0]);
 	return major >= 8 ? "hov-router-linux-amd64" : "better-ccflare-linux-amd64";
 }
-const release640Sha = "94500eef95863210467676080581e3781f9eed11";
+const release900Sha = "6aa110f2934a9e2ae856f5242d5e8673d6cf8e00";
 const release621Sha = "786722ba026b7095e31aef91ca62f34bda79d490";
 const historicalDigest =
 	"b01a4989323ecf4e2d0a68394b45828741430d89eb35288f7318a28c45b4c9d7";
@@ -56,25 +61,27 @@ case "$1" in
 esac
 `;
 }
-const payload = syntheticBinary("HoV Router", "7.0.0", sourceSha);
+const payload = syntheticBinary("HoV Router", latestVersion, latestSha);
 const historicalPayload = syntheticBinary(
 	"wstack Router",
 	"3.6.2",
 	historicalSha,
 );
-// The earlier HoV Router release. Its guide installed it under hov-router/6.4.0
-// and created only COMMAND_NAMES, without wstack-router. Its row in the table of
-// releases signed in the organization verifies the same path and bytes.
-const previousPayload = syntheticBinary("HoV Router", "6.4.0", release640Sha);
+// An earlier HoV Router release. Its guide installed it under hov-router/9.0.0,
+// with the same layout as 8.0.0's through 8.4.0's: a new install created hov-router, and an
+// upgrade from 7.0.0 also kept better-ccflare, without wstack-router. Its row in
+// the table of releases signed in the organization verifies the same path and bytes.
+const previousPayload = syntheticBinary("HoV Router", "9.0.0", release900Sha);
 const sha256 = (bytes: string | Buffer) =>
 	createHash("sha256").update(bytes).digest("hex");
 // Each documented block fetches the bundle committed under docs/provenance and
 // verifies it under the repository and certificate the release was signed with.
 // Releases signed before the repository moved to StartupBros-com on 2026-11-20
 // depend on that: GitHub no longer finds their attestations by repository.
-// 6.2.1 was the first release signed under the organization's name; its block is
-// kept under its own heading, and the guide verifies the later releases signed
-// there, once each leaves the current block, with that block and a table row.
+// The first block takes the version from the installed binary's folder and works
+// for every release signed under the organization's name. 6.2.1 was the first of
+// those; its pinned block is kept under its own heading, and the releases after
+// it, up to 9.0.1, have a table row that verifies with it.
 const currentHome = "StartupBros-com/hov-router";
 const signingIdentities = [
 	currentHome,
@@ -85,17 +92,6 @@ const bundleBase =
 	"https://raw.githubusercontent.com/StartupBros-com/hov-router/refs/heads/main/docs/provenance/";
 const release371Sha = "6b88f789e30c3a86ee918d35a6673e7be12f9243";
 const provenanceReleases = [
-	{
-		marker: "router-release-provenance",
-		tag: "v7.0.0",
-		signer: currentHome,
-		binary: ".local/lib/hov-router/7.0.0/hov-router",
-		sha: sourceSha,
-		digest: releaseDigest,
-		manifestDigest:
-			"dd0d18bb962c6b2eb5c3aeba04591cb949df5fa37de407f30f6c2581bd4ff91e",
-		payload,
-	},
 	{
 		marker: "router-release-provenance-v6.2.1",
 		tag: "v6.2.1",
@@ -185,8 +181,7 @@ const documentedReleases = [
 ];
 // Guides for 3.6.2 through 3.7.1 created all three names, and the 6.4.0 and
 // 7.0.0 guides created hov-router and better-ccflare. New installs create
-// COMMAND_NAMES only; upgrades repoint an existing wstack-router or
-// better-ccflare link and never create one.
+// COMMAND_NAMES only, and upgrades repoint hov-router only.
 const earlierGuideAliases = [
 	"hov-router",
 	"wstack-router",
@@ -194,6 +189,38 @@ const earlierGuideAliases = [
 ] as const;
 const previousGuideAliases = ["hov-router", "better-ccflare"] as const;
 const retiredAliases = ["wstack-router", "better-ccflare"] as const;
+const committedTags = readdirSync(join(root, "docs/provenance")).map((file) =>
+	file.replace(/\.jsonl$/, ""),
+);
+const byVersion = (a: string, b: string) => {
+	const [x, y] = [a, b].map((tag) => tag.slice(1).split(".").map(Number));
+	return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+};
+const statementOf = (tag: string) => {
+	const bundle = JSON.parse(
+		readFileSync(join(root, "docs/provenance", `${tag}.jsonl`), "utf8"),
+	);
+	return JSON.parse(
+		Buffer.from(bundle.dsseEnvelope.payload, "base64").toString("utf8"),
+	);
+};
+// The made-up release's bundle: a real committed one, byte for byte, except that
+// its statement names the made-up tag and the synthetic binary. Not a signature.
+const latestBundle = (() => {
+	const template = "v9.0.1";
+	const statement = statementOf(template);
+	statement.subject[0].digest.sha256 = sha256(payload);
+	const line = readFileSync(
+		join(root, "docs/provenance", `${template}.jsonl`),
+		"utf8",
+	);
+	return line.replace(
+		JSON.parse(line).dsseEnvelope.payload,
+		Buffer.from(
+			JSON.stringify(statement).replaceAll(template, latestTag),
+		).toString("base64"),
+	);
+})();
 const homes: string[] = [];
 afterEach(() => {
 	for (const home of homes.splice(0))
@@ -226,16 +253,18 @@ function fixture(mode = "ok") {
 			join(home, "served", `${release.tag}.jsonl`),
 			readFileSync(join(root, "docs/provenance", `${release.tag}.jsonl`)),
 		);
+	writeFileSync(join(home, "served", `${latestTag}.jsonl`), latestBundle);
 	for (const profile of [".profile", ".bashrc", ".zshrc"])
 		writeFileSync(join(home, profile), "keep profile\n");
-	// This stand-in is transport. Record every request and honor --output;
+	// This stand-in is transport. Record every request, honor --output, and answer
+	// the latest-release lookup with the page GitHub's redirect ends at;
 	// no network, provider requests, credential environment, or fake checksum pass.
 	writeFileSync(
 		join(tools, "curl"),
 		`#!/bin/bash
 set -eu
 printf '%s\\n' "$*" >> "$HOME/downloads"
-output=
+output=/dev/stdout
 url=
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -245,11 +274,20 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$url" in
+  "${lookupUrl}")
+    case "$DOWNLOAD_MODE" in
+      lookup-fail) exit 22 ;;
+      no-release) printf '${releasePage}' ;;
+      odd-tag) printf '${releasePage}/tag/${latestTag}-rc.1' ;;
+      *) printf '${releasePage}/tag/${latestTag}' ;;
+    esac
+    ;;
   "${bundleBase}"*)
     case "$DOWNLOAD_MODE" in
       bundle-fail) exit 22 ;;
       bad-bundle) printf 'corrupt\\n' > "$output" ;;
-      *) cp "$HOME/served/\${url#"${bundleBase}"}" "$output" ;;
+      other-asset) cat "$HOME/served/v7.0.0.jsonl" > "$output" ;;
+      *) cat "$HOME/served/\${url#"${bundleBase}"}" > "$output" ;;
     esac
     ;;
   *)
@@ -267,7 +305,16 @@ esac
 	// and extracted documentation run unchanged except for the fixture digests.
 	// It refuses an attestation lookup: each documented release verifies the
 	// committed bundle the block fetched, under its signer's exact identity.
-	const subjects = documentedReleases
+	const subjects = [
+		...documentedReleases,
+		{
+			tag: latestTag,
+			signer: currentHome,
+			binary: `.local/lib/hov-router/${latestVersion}/hov-router`,
+			sha: latestSha,
+			fixtureDigest: sha256(payload),
+		},
+	]
 		.map(
 			(release) =>
 				`  "$HOME/${release.binary}") tag=${release.tag} repo=${release.signer} sha=${release.sha} digest=${release.fixtureDigest} ;;`,
@@ -285,10 +332,16 @@ case "$subject" in
 ${subjects}
   *) exit 94 ;;
 esac
-expected=(attestation verify "$subject" --repo "$repo"
-  --source-digest "$sha" --source-ref "refs/tags/$tag"
-  --cert-identity "https://github.com/$repo/.github/workflows/router-release-artifacts.yml@refs/tags/$tag"
-  --signer-digest "$sha" --deny-self-hosted-runners --bundle)
+identity="https://github.com/$repo/.github/workflows/router-release-artifacts.yml@refs/tags/$tag"
+# The version-free block has no commit to pin; every kept block pins one.
+if [ "$MARKER" = router-release-provenance ]; then
+  expected=(attestation verify "$subject" --repo "$repo" --source-ref "refs/tags/$tag"
+    --cert-identity "$identity" --deny-self-hosted-runners --bundle)
+else
+  expected=(attestation verify "$subject" --repo "$repo"
+    --source-digest "$sha" --source-ref "refs/tags/$tag" --cert-identity "$identity"
+    --signer-digest "$sha" --deny-self-hosted-runners --bundle)
+fi
 [ "$#" -eq "$(( \${#expected[@]} + 1 ))" ] || exit 92
 for arg in "\${expected[@]}"; do [ "$1" = "$arg" ] || exit 92; shift; done
 case "$1" in "$TMPDIR"/router-provenance.*/"$tag.jsonl") ;; *) exit 95 ;; esac
@@ -302,11 +355,18 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 		home,
 		".local/lib/wstack-router/3.6.2/wstack-router",
 	);
-	const previousBinary = join(home, ".local/lib/hov-router/6.4.0/hov-router");
+	const previousBinary = join(home, ".local/lib/hov-router/9.0.0/hov-router");
 	return {
 		home,
-		binary: join(home, ".local/lib/hov-router/7.0.0/hov-router"),
-		versionDir: join(home, ".local/lib/hov-router/7.0.0"),
+		binary: join(home, `.local/lib/hov-router/${latestVersion}/hov-router`),
+		versionDir: join(home, `.local/lib/hov-router/${latestVersion}`),
+		/** Every request the stand-in curl received, in order. */
+		downloads() {
+			const log = join(home, "downloads");
+			return existsSync(log)
+				? readFileSync(log, "utf8").trim().split("\n")
+				: [];
+		},
 		historicalBinary,
 		previousBinary,
 		binDir,
@@ -318,7 +378,8 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 			for (const name of aliases)
 				symlinkSync(historicalBinary, join(binDir, name));
 		},
-		// Plant the layout that the 6.4.0 version of this guide produced.
+		// Plant the layout that the 9.0.0 version of this guide produced, the same
+		// as 8.0.0's through 8.4.0's, on an install upgraded from 7.0.0.
 		installPrevious(aliases: readonly string[] = previousGuideAliases) {
 			mkdirSync(dirname(previousBinary), { recursive: true });
 			writeFileSync(previousBinary, previousPayload, { mode: 0o755 });
@@ -337,16 +398,16 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 			marker: string,
 			rewrite = (script: string) => script,
 			then: string | false = false,
+			shell = "/bin/bash",
 		) {
 			let script = block(marker);
 			for (const release of provenanceReleases)
 				script = script.replaceAll(release.digest, release.fixtureDigest);
 			script = rewrite(script);
 			return spawnSync(
-				"/bin/bash",
+				shell,
 				[
-					"--noprofile",
-					"--norc",
+					...(shell === "/bin/bash" ? ["--noprofile", "--norc"] : []),
 					"-eu",
 					"-c",
 					script + (then ? `\n${then}` : ""),
@@ -358,6 +419,7 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 						TMPDIR: home,
 						PATH: `${tools}:/usr/bin:/bin`,
 						DOWNLOAD_MODE: mode,
+						MARKER: marker,
 					},
 					encoding: "utf8",
 					timeout: 10000,
@@ -367,8 +429,18 @@ printf '%s  %s\\n' "$digest" "$subject" | sha256sum --check --strict -
 	};
 }
 
+// What the guides say to change for a particular release.
+const installOf = (tag: string) => (script: string) => {
+	const lookup = script.match(/release=\$\([\s\S]*?\n.*\)\n/)?.[0] ?? "";
+	expect(lookup).toContain("/releases/latest");
+	expect(script.match(/hov-router-linux-amd64/g)).toHaveLength(2);
+	return script
+		.replace(lookup, `release=${tag}\n`)
+		.replaceAll("hov-router-linux-amd64", releaseAssetName(tag));
+};
+
 describe("documented binary install (synthetic downloads)", () => {
-	it("offers the full pinned provenance policy before the first run", () => {
+	it("offers the signed provenance check before the first run", () => {
 		const link =
 			"hov-router-releases.md#optional-consumer-provenance-verification";
 		expect(reference.indexOf(link)).toBeGreaterThan(0);
@@ -376,22 +448,6 @@ describe("documented binary install (synthetic downloads)", () => {
 			reference.indexOf("<!-- router-release-run -->"),
 		);
 		const policy = block("router-release-provenance");
-		// This checks documented policy, not live GitHub signatures or authenticity.
-		for (const pin of [
-			'binary="$HOME/.local/lib/hov-router/7.0.0/hov-router"',
-			`source_sha=${sourceSha}`,
-			`digest=${releaseDigest}`,
-			`${bundleBase}v7.0.0.jsonl`,
-			'gh attestation verify "$binary"',
-			`--repo ${currentHome}`,
-			'--source-digest "$source_sha"',
-			"--source-ref refs/tags/v7.0.0",
-			`--cert-identity https://github.com/${currentHome}/.github/workflows/router-release-artifacts.yml@refs/tags/v7.0.0`,
-			'--signer-digest "$source_sha"',
-			"--deny-self-hosted-runners",
-			'--bundle "$bundle"',
-		])
-			expect(policy).toContain(pin);
 		// The current release must not borrow a former signing identity.
 		expect(policy).not.toContain("wstack-router");
 		expect(policy).not.toContain("StartupBros/hov-router");
@@ -422,22 +478,41 @@ describe("documented binary install (synthetic downloads)", () => {
 			expect(document).toContain("hov-router-migration.md#repository-move");
 	});
 
-	it("names the current release wherever the prose points a reader at it", () => {
-		const version = releaseUrl.split("/releases/download/v")[1].split("/")[0];
-		const tagUrl = `https://github.com/${currentHome}/releases/tag/v${version}`;
-		const prose = (document: string) => document.replace(/\s+/g, " ");
-		expect(readme).toContain(`[HoV Router ${version}](${tagUrl})`);
-		expect(reference).toContain(`[Release ${version}](${tagUrl})`);
-		for (const phrase of [
-			`Router ${version} runs without Node.js or Bun`,
-			`Release ${version} prints \`HoV Router v${version}\``,
-			`install ${version} below`,
-			`${version} runs on SQLite only`,
-			`HoV Router ${version}, like the earlier`,
+	it("names no current release, so publishing one needs no edit here", () => {
+		for (const marker of [
+			"router-release-install",
+			"router-release-run",
+			"router-release-path",
+			"router-release-upgrade",
+			"router-release-provenance",
 		])
-			expect(prose(reference)).toContain(phrase);
-		expect(prose(migrationGuide)).toContain(
-			`release ${version}, displays HoV Router`,
+			expect(block(marker), marker).not.toMatch(/\d+\.\d+\.\d+/);
+		const install = reference
+			.split("\n### Install the Linux x86_64 release\n")[1]
+			.split("\n#### Upgrade an earlier binary install\n")[0];
+		for (const document of [readme, install])
+			expect(document).toContain(`[latest release](${lookupUrl})`);
+		const newest = [...committedTags].sort(byVersion).at(-1)?.slice(1) ?? "";
+		expect(newest).toMatch(/^\d+\.\d+\.\d+$/);
+		const opening = releaseGuide.split("\n## ")[0];
+		for (const document of [readme, agentSetup, install, opening])
+			expect(document).not.toContain(newest);
+	});
+
+	it("tells upgraders to read what changed before they switch", () => {
+		const upgrade = reference.split(
+			"\n#### Upgrade an earlier binary install\n",
+		)[1];
+		const reading = upgrade.indexOf("**First read what changed");
+		expect(reading).toBeGreaterThan(-1);
+		expect(reading).toBeLessThan(
+			upgrade.indexOf("<!-- router-release-upgrade -->"),
+		);
+		// Said before step 1 too, which can bring in a breaking release.
+		const warning = reference.indexOf("**Already have an earlier binary?**");
+		expect(warning).toBeGreaterThan(-1);
+		expect(warning).toBeLessThan(
+			reference.indexOf("<!-- router-release-install -->"),
 		);
 	});
 
@@ -467,25 +542,29 @@ describe("documented binary install (synthetic downloads)", () => {
 		expect(links.filter((anchor) => !anchors.has(anchor))).toEqual([]);
 	});
 
-	it("downloads one pinned binary, verifies it, and waits for a separate run step", () => {
+	it("looks up the latest release, checks its binary against the committed record, and waits for a separate run step", () => {
 		const commands = block("router-release-install");
 		expect(commands).not.toMatch(/\b(gh|node|bun)\b/);
-		expect(commands.trim().split("\n").length).toBeLessThanOrEqual(15);
-		expect(commands).toContain(releaseDigest);
-		expect(commands).toContain(releaseUrl);
+		expect(commands.trim().split("\n").length).toBeLessThanOrEqual(24);
 		const f = fixture();
 		const result = f.run("router-release-install");
-		expect(result.status).toBe(0);
+		expect(result.status, result.stderr).toBe(0);
 		expect(result.stderr).toBe("");
-		expect(result.stdout).toContain("hov-router: OK");
+		expect(result.stdout).toBe(
+			`hov-router: OK\nInstalled ${f.binary}\nRelease notes: ${releasePage}/tag/${latestTag}\n`,
+		);
 		expect(readFileSync(f.binary, "utf8")).toBe(payload);
 		expect(statSync(f.binary).mode & 0o100).toBe(0o100);
-		expect(
-			readFileSync(join(f.home, "downloads"), "utf8").trim().split("\n"),
-		).toHaveLength(1);
-		expect(readFileSync(join(f.home, "downloads"), "utf8")).toContain(
-			releaseUrl,
-		);
+		expect(statSync(f.versionDir).mode & 0o077).toBe(0);
+		const downloads = f.downloads();
+		expect(downloads).toHaveLength(3);
+		expect(downloads[0]).toEndWith(` ${lookupUrl}`);
+		expect(downloads[1]).toEndWith(` ${bundleBase}${latestTag}.jsonl`);
+		expect(downloads[2]).toEndWith(` ${releaseUrl}`);
+		for (const download of downloads) {
+			expect(download).toContain("--proto =https --proto-redir =https");
+			expect(download).toContain("--fail ");
+		}
 		expect(existsSync(join(f.home, "executed"))).toBe(false);
 		expect(existsSync(f.binDir)).toBe(false);
 		expect(f.run("router-release-run").status).toBe(0);
@@ -511,11 +590,64 @@ describe("documented binary install (synthetic downloads)", () => {
 	});
 
 	it.each([
+		["the lookup fails", "lookup-fail", 22, ""],
+		["no release is published", "no-release", 1, "No release found at"],
+		["the latest tag is not a plain version", "odd-tag", 1, "No release found"],
+		["the release has no committed record", "bundle-fail", 22, ""],
+		["the record is unreadable", "bad-bundle", 1, "No recorded checksum for"],
+		["the record names no such binary", "other-asset", 1, "No recorded"],
+	])("creates and downloads nothing when %s", (_, mode, status, message) => {
+		const f = fixture(mode);
+		const result = f.run("router-release-install");
+		expect(result.status).toBe(status);
+		expect(result.stderr).toContain(message);
+		expect(result.stdout).toBe("");
+		expect(existsSync(join(f.home, ".local"))).toBe(false);
+		expect(f.downloads().join("\n")).not.toContain("/releases/download/");
+	});
+
+	// Real committed bundles: the checksum a reader's block would really use.
+	it.each(
+		committedTags,
+	)("reads the signed checksum of %s out of its committed record", (tag) => {
+		const f = fixture();
+		const real = join(root, "docs/provenance", `${tag}.jsonl`);
+		writeFileSync(join(f.home, "served", `${tag}.jsonl`), readFileSync(real));
+		const next = '  mkdir -p "$HOME/.local/lib/hov-router"\n';
+		const result = f.run("router-release-install", (script) => {
+			expect(script).toContain(next);
+			return installOf(tag)(script).replace(
+				next,
+				"  printf '%s' \"$digest\"; exit 0\n",
+			);
+		});
+		expect(result.status, result.stderr).toBe(0);
+		const [binary] = statementOf(tag).subject;
+		expect(binary.name).toBe(releaseAssetName(tag));
+		expect(result.stdout).toBe(binary.digest.sha256);
+	});
+
+	it("fetches a named release, and its own checksum refuses other bytes", () => {
+		expect(reference).toContain("`release=v8.4.0`");
+		const f = fixture();
+		// The served binary is synthetic, so 8.4.0's real checksum refuses it.
+		const result = f.run("router-release-install", installOf("v8.4.0"));
+		expect(result.status).toBe(1);
+		expect(result.stdout).toContain("hov-router: FAILED");
+		const refused = join(f.home, ".local/lib/hov-router/8.4.0/hov-router");
+		expect(statSync(refused).mode & 0o111).toBe(0);
+		expect(f.downloads()).toHaveLength(2);
+		expect(f.downloads()[1]).toEndWith(
+			` ${releasePage}/download/v8.4.0/hov-router-linux-amd64`,
+		);
+	});
+
+	it.each([
 		"directory",
 		"symlink",
 		"broken symlink",
 		"file",
-	])("preserves an existing version path (%s) without downloading", (kind) => {
+	])("preserves an existing version path (%s) without downloading a binary", (kind) => {
 		const f = fixture();
 		mkdirSync(join(f.home, ".local/lib/hov-router"), { recursive: true });
 		const target = join(f.home, "previous-install");
@@ -545,7 +677,8 @@ describe("documented binary install (synthetic downloads)", () => {
 			);
 		expect(readFileSync(join(target, "sentinel"), "utf8")).toBe("keep");
 		expect(existsSync(join(target, "hov-router"))).toBe(false);
-		expect(existsSync(join(f.home, "downloads"))).toBe(false);
+		expect(f.downloads()).toHaveLength(2);
+		expect(f.downloads().join("\n")).not.toContain("/releases/download/");
 	});
 
 	it("leaves an earlier 3.6.2 install untouched", () => {
@@ -588,22 +721,14 @@ describe("documented binary install (synthetic downloads)", () => {
 			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
 	});
 
-	it("names the current release in the guide's first line and the previous one first among the earlier releases", () => {
-		expect(releaseGuide).toContain(
-			"For the current published release, 7.0.0 (Linux x86_64)",
-		);
-		expect(reference).toContain("HoV Router 7.0.0, like the earlier 6.4.0, ");
-	});
-
 	it("reports the release display and source SHA through the installed command (fixture)", () => {
-		expect(reference).toContain("HoV Router v7.0.0");
 		const f = fixture();
 		expect(f.run("router-release-install").status).toBe(0);
 		expect(f.run("router-release-path").status).toBe(0);
 		for (const name of COMMAND_NAMES) {
 			for (const [flag, output] of [
-				["--version", "HoV Router v7.0.0\n"],
-				["--git-sha", `${sourceSha}\n`],
+				["--version", `HoV Router ${latestTag}\n`],
+				["--git-sha", `${latestSha}\n`],
 			]) {
 				const result = spawnSync(join(f.binDir, name), [flag], {
 					cwd: f.home,
@@ -658,37 +783,41 @@ describe("documented binary install (synthetic downloads)", () => {
 });
 
 describe("documented upgrade of an earlier binary install (synthetic)", () => {
-	const currentBinaryLine =
-		'binary="$HOME/.local/lib/hov-router/7.0.0/hov-router"';
+	const currentBinaryLine = `binary=$(command ls -t "$HOME"/.local/lib/hov-router/*/hov-router | head -n 1)`;
 	const toHistorical = (script: string) =>
 		script.replace(
 			currentBinaryLine,
 			'binary="$HOME/.local/lib/wstack-router/3.6.2/wstack-router"',
 		);
-	const previousBinaryPath = "$HOME/.local/lib/hov-router/6.4.0/hov-router";
+	const previousBinaryPath = "$HOME/.local/lib/hov-router/9.0.0/hov-router";
 	const toPrevious = (script: string) =>
 		script.replace(currentBinaryLine, `binary="${previousBinaryPath}"`);
 
-	it("only links, renames, and checks; it never deletes or forces", () => {
+	it("replaces only a link this guide made, and neither deletes nor moves anything", () => {
 		const commands = block("router-release-upgrade");
 		expect(commands).toContain(currentBinaryLine);
-		expect(commands).not.toMatch(/\b(rm|gh|node|bun|sudo)\b/);
-		expect(commands).not.toMatch(/\b(ln|mv) -[A-Za-z]*f/);
+		expect(commands).not.toMatch(/\b(rm|mv|gh|node|bun|sudo)\b/);
+		expect(commands.match(/\bln -\S+/g)).toEqual(["ln -sfT", "ln -sT"]);
 		expect(toHistorical(commands)).not.toBe(commands);
+		// An agent's command guard has to be able to read it (#1352).
+		expect(commands.trim().split("\n").length).toBeLessThanOrEqual(14);
+		// Every block that needs the installed binary finds it the same way.
+		for (const marker of [
+			"router-release-run",
+			"router-release-path",
+			"router-release-provenance",
+		])
+			expect(block(marker), marker).toContain(currentBinaryLine);
 	});
 
-	it("repoints 3.6.2 aliases to the verified release, keeps 3.6.2, and rolls back", () => {
+	it("repoints a 3.6.2 command to the verified release, keeps 3.6.2, and rolls back", () => {
 		const f = fixture();
 		f.installHistorical();
 		expect(f.run("router-release-install").status).toBe(0);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
 		expect(upgraded.stderr).toBe("");
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
-		expect(readdirSync(f.binDir).sort()).toEqual(
-			[...earlierGuideAliases].sort(),
-		);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
 		expect(readFileSync(f.historicalBinary, "utf8")).toBe(historicalPayload);
 		for (const profile of [".profile", ".bashrc", ".zshrc"])
 			expect(readFileSync(join(f.home, profile), "utf8")).toBe(
@@ -698,63 +827,70 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 
 		const rolledBack = f.run("router-release-upgrade", toHistorical);
 		expect(rolledBack.status, rolledBack.stderr).toBe(0);
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.historicalBinary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.historicalBinary);
 
 		expect(f.run("router-release-upgrade").status).toBe(0);
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
+		// The names only an earlier guide created stay on the release they had.
+		for (const retired of retiredAliases)
+			expect(readlinkSync(join(f.binDir, retired))).toBe(f.historicalBinary);
+		expect(reference).toContain(
+			"Change those scripts, and the `ExecStart` line of a systemd service, to `hov-router`",
+		);
 		expect(readdirSync(f.binDir).sort()).toEqual(
 			[...earlierGuideAliases].sort(),
 		);
 	});
 
-	it("repoints 6.4.0 aliases to the verified release, keeps 6.4.0, and rolls back", () => {
+	it("repoints a 9.0.0 command to the verified release, keeps 9.0.0, and rolls back", () => {
 		const f = fixture();
 		f.installPrevious();
 		expect(f.run("router-release-install").status).toBe(0);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
 		expect(upgraded.stderr).toBe("");
-		for (const name of previousGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
+		// The old target, which a rollback needs, and the new one.
+		expect(upgraded.stdout).toBe(
+			`was: ${f.previousBinary}\nnow: ${f.binary}\n`,
+		);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
 		expect(readdirSync(f.binDir).sort()).toEqual(
 			[...previousGuideAliases].sort(),
 		);
-		expect(() => lstatSync(join(f.binDir, "wstack-router"))).toThrow();
 		expect(readFileSync(f.previousBinary, "utf8")).toBe(previousPayload);
 		expect(existsSync(join(f.home, "executed"))).toBe(false);
 
 		const rolledBack = f.run("router-release-upgrade", toPrevious);
 		expect(rolledBack.status, rolledBack.stderr).toBe(0);
-		for (const name of previousGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.previousBinary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.previousBinary);
 		// The guide's rollback example names the path this rollback used, not
 		// that of a release before it.
 		expect(reference).toContain(`such as \`${previousBinaryPath}\` or`);
 	});
 
-	it("repoints the command but never creates a retired alias", () => {
+	it("creates hov-router when there is none, and no other name", () => {
 		const f = fixture();
-		f.installHistorical([COMMAND_NAMES[0]]);
+		f.installPrevious([]);
 		expect(f.run("router-release-install").status).toBe(0);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
+		expect(upgraded.stdout).toBe(`was: none\nnow: ${f.binary}\n`);
 		for (const name of COMMAND_NAMES)
 			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
 		expect(readdirSync(f.binDir).sort()).toEqual([...COMMAND_NAMES].sort());
-		for (const retired of retiredAliases)
-			expect(() => lstatSync(join(f.binDir, retired))).toThrow();
 	});
 
-	it("creates hov-router when an earlier install linked only better-ccflare", () => {
+	it("repoints a command whose earlier version directory is gone", () => {
 		const f = fixture();
-		f.installPrevious(["better-ccflare"]);
+		f.installPrevious([]);
 		expect(f.run("router-release-install").status).toBe(0);
+		symlinkSync(
+			join(f.home, ".local/lib/hov-router/8.4.0/hov-router"),
+			join(f.binDir, "hov-router"),
+		);
 		const upgraded = f.run("router-release-upgrade");
 		expect(upgraded.status, upgraded.stderr).toBe(0);
-		for (const name of previousGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.binary);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.binary);
 	});
 
 	it("refuses before the new release is installed", () => {
@@ -765,70 +901,138 @@ describe("documented upgrade of an earlier binary install (synthetic)", () => {
 			expect(readlinkSync(join(f.binDir, name))).toBe(f.historicalBinary);
 	});
 
-	it("refuses a leftover temporary link before changing any alias", () => {
+	it("follows the release just installed, even when a newer one is there", () => {
 		const f = fixture();
-		f.installHistorical();
 		expect(f.run("router-release-install").status).toBe(0);
-		const last = COMMAND_NAMES[COMMAND_NAMES.length - 1];
-		const leftover = join(f.binDir, `.${last}.new`);
-		writeFileSync(leftover, "keep");
-		const result = f.run("router-release-upgrade");
-		expect(result.status).not.toBe(0);
-		expect(result.stderr).toContain("Refusing leftover file:");
-		expect(readFileSync(leftover, "utf8")).toBe("keep");
-		for (const name of earlierGuideAliases)
-			expect(readlinkSync(join(f.binDir, name))).toBe(f.historicalBinary);
+		expect(f.run("router-release-path").status).toBe(0);
+		// 9.0.0's record, naming the synthetic binary so its checksum passes.
+		writeFileSync(join(f.home, "served/v9.0.0.jsonl"), latestBundle);
+		const named = f.run("router-release-install", installOf("v9.0.0"));
+		expect(named.status, named.stderr).toBe(0);
+		expect(named.stdout).toContain(`Installed ${f.previousBinary}\n`);
+		const switched = f.run("router-release-upgrade");
+		expect(switched.status, switched.stderr).toBe(0);
+		expect(switched.stdout).toBe(
+			`was: ${f.binary}\nnow: ${f.previousBinary}\n`,
+		);
+		expect(readlinkSync(join(f.binDir, "hov-router"))).toBe(f.previousBinary);
 	});
 
-	for (const name of earlierGuideAliases) {
-		it.each([
-			"file",
-			"directory",
-			"symlink elsewhere",
-			"broken symlink",
-		])(`refuses a foreign ${name} (%s) before changing any alias`, (kind) => {
-			const f = fixture();
-			f.installHistorical(
-				earlierGuideAliases.filter((alias) => alias !== name),
-			);
-			expect(f.run("router-release-install").status).toBe(0);
-			const collision = join(f.binDir, name);
+	it("links no command to a first install whose checksum failed", () => {
+		const f = fixture("corrupt");
+		expect(f.run("router-release-install").status).toBe(1);
+		for (const marker of ["router-release-path", "router-release-upgrade"])
+			expect(f.run(marker).status, marker).not.toBe(0);
+		expect(() => lstatSync(join(f.binDir, "hov-router"))).toThrow();
+	});
+
+	it("installs again once the reader deletes the failed version directory", () => {
+		const f = fixture("corrupt");
+		expect(f.run("router-release-install").status).toBe(1);
+		const blocked = f.run("router-release-install");
+		expect(blocked.stderr).toContain("File exists");
+		expect(reference).toContain("delete that one version directory");
+		rmSync(f.versionDir, { recursive: true });
+		const retried = f.run("router-release-install");
+		// The stand-in still serves corrupt bytes: it got past the directory.
+		expect(retried.stdout).toContain("hov-router: FAILED");
+	});
+
+	it("refuses a release whose checksum failed, even with an older one installed", () => {
+		const f = fixture("corrupt");
+		f.installPrevious();
+		expect(f.run("router-release-install").status).toBe(1);
+		for (const marker of [
+			"router-release-run",
+			"router-release-path",
+			"router-release-upgrade",
+		])
+			expect(f.run(marker).status, marker).not.toBe(0);
+		for (const name of previousGuideAliases)
+			expect(readlinkSync(join(f.binDir, name))).toBe(f.previousBinary);
+		expect(existsSync(join(f.home, "executed"))).toBe(false);
+	});
+
+	it.each([
+		"file",
+		"directory",
+		"symlink elsewhere",
+		"symlink to a wrapper kept beside the releases",
+		"symlink to a patched copy of a release",
+		"symlink to a wrapper kept beside 3.6.2",
+		"broken symlink",
+	])("refuses a foreign hov-router (%s) and leaves it alone", (kind) => {
+		const f = fixture();
+		f.installPrevious(["better-ccflare"]);
+		expect(f.run("router-release-install").status).toBe(0);
+		const collision = join(f.binDir, "hov-router");
+		const target = {
 			// Ends in the command name but sits outside this guide's install roots.
-			const elsewhere = join(f.home, ".local/lib/other/3.7.1/hov-router");
-			if (kind === "file") writeFileSync(collision, "keep");
-			else if (kind === "directory") {
-				mkdirSync(collision);
-				writeFileSync(join(collision, "sentinel"), "keep");
-			} else if (kind === "symlink elsewhere")
-				symlinkSync(elsewhere, collision);
-			else symlinkSync("missing-command", collision);
-			const before = lstatSync(collision);
-			const result = f.run("router-release-upgrade");
-			expect(result.status).not.toBe(0);
-			expect(result.stderr).toContain("Refusing ");
-			expect(lstatSync(collision).ino).toBe(before.ino);
-			if (kind === "file") expect(readFileSync(collision, "utf8")).toBe("keep");
-			else if (kind === "directory")
-				expect(readdirSync(collision)).toEqual(["sentinel"]);
-			else
-				expect(readlinkSync(collision)).toBe(
-					kind === "symlink elsewhere" ? elsewhere : "missing-command",
-				);
-			for (const other of earlierGuideAliases.filter((alias) => alias !== name))
-				expect(readlinkSync(join(f.binDir, other))).toBe(f.historicalBinary);
-			expect(
-				readdirSync(f.binDir).filter((entry) => entry.endsWith(".new")),
-			).toEqual([]);
+			"symlink elsewhere": join(f.home, ".local/lib/other/3.7.1/hov-router"),
+			// Inside them, but not a binary this guide installs.
+			"symlink to a wrapper kept beside the releases": join(
+				f.home,
+				".local/lib/hov-router/custom/wrapper",
+			),
+			"symlink to a patched copy of a release": join(
+				f.home,
+				".local/lib/hov-router/8.4.0/hov-router.patched",
+			),
+			"symlink to a wrapper kept beside 3.6.2": join(
+				f.home,
+				".local/lib/wstack-router/my-shim.sh",
+			),
+			"broken symlink": "missing-command",
+		}[kind];
+		if (kind === "file") writeFileSync(collision, "keep");
+		else if (kind === "directory") {
+			mkdirSync(collision);
+			writeFileSync(join(collision, "sentinel"), "keep");
+		} else symlinkSync(target ?? "", collision);
+		const before = lstatSync(collision);
+		const result = f.run("router-release-upgrade");
+		expect(result.status).not.toBe(0);
+		expect(result.stdout).toBe("");
+		expect(result.stderr).toContain("File exists");
+		expect(reference).toContain("stops it with `File exists`, unchanged");
+		expect(lstatSync(collision).ino).toBe(before.ino);
+		if (kind === "file") expect(readFileSync(collision, "utf8")).toBe("keep");
+		else if (kind === "directory")
+			expect(readdirSync(collision)).toEqual(["sentinel"]);
+		else expect(readlinkSync(collision)).toBe(target ?? "");
+		expect(readdirSync(f.binDir).sort()).toEqual([
+			"better-ccflare",
+			"hov-router",
+		]);
+	});
+
+	it("changes nothing and runs nothing when pasted into sh", () => {
+		const f = fixture();
+		f.installPrevious([]);
+		expect(f.run("router-release-install").status).toBe(0);
+		const link = join(f.binDir, "hov-router");
+		// `sh` reads a bash `||` inside [[ ]] as "or run this command".
+		const foreign = join(f.home, "my-tool");
+		writeFileSync(foreign, '#!/bin/sh\nprintf ran > "$HOME/executed"\n', {
+			mode: 0o700,
 		});
-	}
+		symlinkSync(foreign, link);
+		const result = f.run("router-release-upgrade", undefined, false, "/bin/sh");
+		expect(result.status).not.toBe(0);
+		expect(result.stdout).toBe("");
+		expect(readlinkSync(link)).toBe(foreign);
+		expect(existsSync(join(f.home, "executed"))).toBe(false);
+	});
 });
 
 describe("documented provenance from committed bundles (synthetic policy fixture, not cryptographic proof)", () => {
-	it("verifies the installed 7.0.0 binary from its committed bundle before the separate run step", () => {
+	it("verifies the binary just installed from its committed bundle before the separate run step", () => {
 		const f = fixture();
+		f.installPrevious();
 		expect(f.run("router-release-install").status).toBe(0);
 		const verified = f.run("router-release-provenance");
 		expect(verified.status, verified.stderr).toBe(0);
+		expect(verified.stdout).toEndWith(`Verified ${f.binary} as ${latestTag}\n`);
 		const calls = readFileSync(join(f.home, "attestations"), "utf8")
 			.trim()
 			.split("\n");
@@ -837,24 +1041,69 @@ describe("documented provenance from committed bundles (synthetic policy fixture
 			[
 				`attestation verify ${f.binary}`,
 				`--repo ${currentHome}`,
-				`--source-digest ${sourceSha}`,
-				"--source-ref refs/tags/v7.0.0",
-				`--cert-identity https://github.com/${currentHome}/.github/workflows/router-release-artifacts.yml@refs/tags/v7.0.0`,
-				`--signer-digest ${sourceSha}`,
+				`--source-ref refs/tags/${latestTag}`,
+				`--cert-identity https://github.com/${currentHome}/.github/workflows/router-release-artifacts.yml@refs/tags/${latestTag}`,
 				"--deny-self-hosted-runners",
 				`--bundle ${f.home}/router-provenance.`,
 			].join(" "),
 		);
-		expect(calls[0]).toEndWith("/v7.0.0.jsonl");
-		const downloads = readFileSync(join(f.home, "downloads"), "utf8")
-			.trim()
-			.split("\n");
-		expect(downloads).toHaveLength(2);
-		expect(downloads[0]).toContain(releaseUrl);
-		expect(downloads[1]).toContain(`${bundleBase}v7.0.0.jsonl`);
+		expect(calls[0]).toEndWith(`/${latestTag}.jsonl`);
+		const downloads = f.downloads();
+		expect(downloads).toHaveLength(4);
+		expect(downloads[3]).toContain(`${bundleBase}${latestTag}.jsonl`);
 		expect(existsSync(join(f.home, "executed"))).toBe(false);
 		expect(f.run("router-release-run").status).toBe(0);
 		expect(readFileSync(join(f.home, "executed"), "utf8")).toBe("executed\n");
+	});
+
+	it("verifies an earlier release when the reader sets binary to it", () => {
+		const f = fixture();
+		f.installPrevious();
+		expect(f.run("router-release-install").status).toBe(0);
+		const verified = f.run("router-release-provenance", (script) =>
+			script.replace(/binary=.*/, () => `binary="${f.previousBinary}"`),
+		);
+		expect(verified.status, verified.stderr).toBe(0);
+		expect(verified.stdout).toEndWith(
+			`Verified ${f.previousBinary} as v9.0.0\n`,
+		);
+	});
+
+	it.each([
+		["the bundle is missing", "bundle-fail", 0],
+		["the attestation fails", "attestation-fail", 1],
+	])("reports nothing verified when %s", (_, mode, attempts) => {
+		const f = fixture(mode);
+		f.installPrevious();
+		const result = f.run("router-release-provenance");
+		expect(result.status).not.toBe(0);
+		expect(result.stdout).not.toContain("Verified");
+		const calls = join(f.home, "attestations");
+		expect(
+			existsSync(calls)
+				? readFileSync(calls, "utf8").trim().split("\n").length
+				: 0,
+		).toBe(attempts);
+	});
+
+	it.each([
+		["another repository", '--repo "$repo"', "--repo StartupBros/hov-router"],
+		["an owner-only policy", '--repo "$repo"', "--owner StartupBros-com"],
+		["a branch build", '"refs/tags/$tag"', "refs/heads/main"],
+		["another workflow", "router-release-artifacts.yml", "other.yml"],
+		["self-hosted runners", "--deny-self-hosted-runners", ""],
+		["a lookup without the bundle", '--bundle "$bundle"', ""],
+		["another release's bundle", "nance/$tag.jsonl", "nance/v8.4.0.jsonl"],
+	])("does not accept %s in place of its policy", (_, from, to) => {
+		const f = fixture();
+		f.installPrevious();
+		expect(f.run("router-release-provenance").status).toBe(0);
+		expect(block("router-release-provenance")).toContain(from);
+		const result = f.run("router-release-provenance", (script) =>
+			script.replace(from, to),
+		);
+		expect(result.status).not.toBe(0);
+		expect(result.stdout).not.toContain("Verified");
 	});
 
 	it("keeps a committed bundle for every documented release, one bundle per file", () => {
@@ -877,22 +1126,6 @@ describe("documented provenance from committed bundles (synthetic policy fixture
 		}
 	});
 
-	it("pins the release and asset evidence", () => {
-		for (const pin of [
-			"458917706",
-			sourceSha,
-			"refs/tags/v7.0.0",
-			"794171815",
-			"96118240",
-			releaseDigest,
-			"794172297",
-			"dd0d18bb962c6b2eb5c3aeba04591cb949df5fa37de407f30f6c2581bd4ff91e",
-			"794171477",
-			"dbab20ecf4c3991743a14d22bca3d638ef043f0598d9769aa9e53189c2c210be",
-		])
-			expect(releaseGuide).toContain(pin);
-	});
-
 	it("keeps the 6.2.1 evidence, the first release signed in the organization", () => {
 		for (const pin of [
 			"453439321",
@@ -910,17 +1143,16 @@ describe("documented provenance from committed bundles (synthetic policy fixture
 		expect(releaseGuide).toContain("[its own heading](#verify-release-621)");
 	});
 
-	it("tells a reader of each kept block what to change in the current install block", () => {
-		const current = provenanceReleases[0].tag.slice(1);
-		for (const release of provenanceReleases.filter((r) =>
-			["v6.2.1", "v3.7.1"].includes(r.tag),
-		)) {
-			const version = release.tag.slice(1);
+	it("tells a reader of each kept block what to change in the install block", () => {
+		for (const tag of ["v6.2.1", "v3.7.1"]) {
 			const section = releaseGuide
-				.split(`### Verify release ${version}\n`)[1]
-				.split(`<!-- ${release.marker} -->`)[0]
+				.split(`### Verify release ${tag.slice(1)}\n`)[1]
+				.split(`<!-- router-release-provenance-${tag} -->`)[0]
 				.replace(/\s+/g, " ");
-			expect(section).toContain(`\`${version}\` in place of \`${current}\``);
+			expect(section).toContain(`\`release=${tag}\` in place of the lookup`);
+			expect(section).toContain(
+				`\`${releaseAssetName(tag)}\` in place of \`hov-router-linux-amd64\` in both places`,
+			);
 		}
 	});
 
@@ -1155,15 +1387,6 @@ describe("documented provenance from committed bundles (synthetic policy fixture
 	}
 });
 
-const statementOf = (tag: string) => {
-	const bundle = JSON.parse(
-		readFileSync(join(root, "docs/provenance", `${tag}.jsonl`), "utf8"),
-	);
-	return JSON.parse(
-		Buffer.from(bundle.dsseEnvelope.payload, "base64").toString("utf8"),
-	);
-};
-
 // A guide table's rows verify with one kept block, changed as the table says:
 // set binary, source_sha, digest and bundle_sha from the row, then change every
 // tag of the kept block to the row's.
@@ -1267,32 +1490,19 @@ describeTable({
 	signer: tableSigner,
 	blockTag: "v3.7.1",
 	extra: () => {
-		// A release's bundle merges before the release is published, because the
-		// notes' verify block downloads it from main. Until the repin after
-		// publishing documents it, one bundle newer than the current block's release
-		// may sit here undocumented, and only one signed for its own tag here.
-		const isNewer = (tag: string, than: string) => {
-			const [a, b] = [tag, than].map((t) => t.slice(1).split(".").map(Number));
-			const at = a.findIndex((part, index) => part !== b[index]);
-			return at !== -1 && a[at] > b[at];
-		};
-
-		it("lists every committed bundle that has no block of its own, apart from the next release's", () => {
-			const current = provenanceReleases.find(
-				(release) => release.marker === "router-release-provenance",
-			)?.tag;
-			expect(current).toBeDefined();
-			const tags = readdirSync(join(root, "docs/provenance")).map((file) =>
-				file.replace(/\.jsonl$/, ""),
-			);
-			const pending = tags.filter(
-				(tag) =>
-					/^v\d+\.\d+\.\d+$/.test(tag) && isNewer(tag, current as string),
-			);
-			expect(pending.length).toBeLessThanOrEqual(1);
-			for (const tag of pending) {
+		// Releases after the last table row need no row: the version-free blocks
+		// install and verify them from their bundles, and their own notes pin the
+		// values a row would. So each of those bundles must be signed here, for its
+		// own tag, and name the binary the install block asks for.
+		it("lists every committed bundle up to the last table row, and each later one is signed for its own tag here", () => {
+			const last = documentedReleases
+				.map((release) => release.tag)
+				.sort(byVersion)
+				.at(-1) as string;
+			const later = committedTags.filter((tag) => byVersion(tag, last) > 0);
+			for (const tag of later) {
 				const statement = statementOf(tag);
-				expect(statement.subject[0].name).toBe(releaseAssetName(tag));
+				expect(statement.subject[0].name).toBe("hov-router-linux-amd64");
 				expect(
 					statement.predicate.buildDefinition.externalParameters.workflow,
 				).toEqual({
@@ -1301,9 +1511,9 @@ describeTable({
 					path: ".github/workflows/router-release-artifacts.yml",
 				});
 			}
-			expect(tags.filter((tag) => !pending.includes(tag)).sort()).toEqual(
-				documentedReleases.map((release) => release.tag).sort(),
-			);
+			expect(
+				committedTags.filter((tag) => !later.includes(tag)).sort(),
+			).toEqual(documentedReleases.map((release) => release.tag).sort());
 		});
 	},
 });

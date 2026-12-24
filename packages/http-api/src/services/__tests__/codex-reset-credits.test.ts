@@ -353,6 +353,150 @@ describe("CodexResetCreditObserver", () => {
 		expect(reads).toHaveLength(2);
 	});
 
+	it("does not carry a stale balance or credit IDs across a login change (#1239)", async () => {
+		let identity = "user-a";
+		const watched = new CodexResetCreditObserver(
+			dbOps,
+			scriptedRead,
+			() => clock,
+			async () => identity,
+		);
+		answer("acct-1", listed([credit("old", WAVE_ONE)], identity));
+		await watched.observeUsageData("acct-1", counts(2, 1));
+		clock += MINUTE;
+		identity = "user-b";
+		await watched.observeUsageData("acct-1", counts(null, 1));
+		expect(await repo().getState("acct-1")).toMatchObject({
+			countsPresent: false,
+			availableCount: null,
+			applicableCount: null,
+			countsObservedAt: null,
+		});
+		expect(await repo().listLiveCredits()).toHaveLength(0);
+		expect(reads).toHaveLength(1);
+		// The reset evidence ledger uses the baseline to ignore older redemptions.
+		expect((await repo().getState("acct-1"))?.baselineAt).toBe(clock);
+
+		clock += MINUTE;
+		answer("acct-1", FAILED);
+		await watched.observeUsageData("acct-1", counts(2, 1));
+		const countedAt = clock;
+		clock += MINUTE;
+		await watched.observeUsageData("acct-1", {});
+		expect(await repo().getState("acct-1")).toMatchObject({
+			countsPresent: false,
+			availableCount: 2,
+			countsObservedAt: countedAt,
+		});
+		expect(reads).toHaveLength(2);
+		clock += 15 * MINUTE;
+		answer("acct-1", listed([credit("new", WAVE_TWO)], identity));
+		await watched.observeUsageData("acct-1", counts(2, 1));
+		expect(await repo().listLiveCredits()).toMatchObject([
+			{ creditId: "new", isBaseline: true },
+		]);
+		expect(reads).toHaveLength(3);
+	});
+
+	it("does not refresh a named login's balance from another or unnamed fetch", async () => {
+		const watched = new CodexResetCreditObserver(
+			dbOps,
+			scriptedRead,
+			() => clock,
+			async () => "user-a",
+		);
+		answer("acct-1", listed([], "user-a"));
+		await watched.observeUsageData("acct-1", counts(2, 1));
+		for (const codexAccountHash of ["previous", null]) {
+			clock += MINUTE;
+			await watched.observeSnapshot({
+				accountId: "acct-1",
+				provider: "codex",
+				data: counts(0, 0),
+				codexAccountHash,
+			});
+			expect(await repo().getState("acct-1")).toMatchObject({
+				availableCount: 2,
+				countsObservedAt: START,
+				countsPresent: false,
+			});
+		}
+		expect(reads).toHaveLength(1);
+	});
+
+	it("never assigns an unbound balance to a newly identified login", async () => {
+		answer("acct-1", FAILED);
+		await observer.observeUsageData("acct-1", counts(2, 1));
+		clock += MINUTE;
+		await observer.observeSnapshot({
+			accountId: "acct-1",
+			provider: "codex",
+			data: {},
+			codexAccountHash: "new",
+		});
+		expect(await repo().getState("acct-1")).toMatchObject({
+			availableCount: null,
+			countsObservedAt: null,
+			countsPresent: false,
+		});
+		expect(reads).toHaveLength(1);
+	});
+
+	it("discards a list that arrives after the count has aged out or the login has changed", async () => {
+		let identity = "user-a";
+		const watched = new CodexResetCreditObserver(
+			dbOps,
+			async (id) => {
+				const result = await scriptedRead(id);
+				if (reads.length === 2) clock += 11 * MINUTE;
+				if (reads.length === 3) identity = "user-b";
+				return result;
+			},
+			() => clock,
+			async () => identity,
+		);
+		answer(
+			"acct-1",
+			listed([], identity),
+			listed([credit("aged", WAVE_ONE)], identity),
+			listed([credit("old", WAVE_TWO)], identity),
+		);
+		await watched.observeUsageData("acct-1", counts(0, 0));
+		await watched.observeUsageData("acct-1", counts(1, 0));
+		await watched.observeUsageData("acct-1", counts(2, 0));
+		expect(reads).toHaveLength(3);
+		expect(await repo().listLiveCredits()).toHaveLength(0);
+		expect(await repo().listWaveSummaries(0, 0)).toEqual([]);
+	});
+
+	it("ignores a delayed list while a newer poll lacks a balance", async () => {
+		answer("acct-1", listed([]));
+		await observer.observeUsageData("acct-1", counts(0, 0));
+		let finish!: (result: CodexResetCreditListResult) => void;
+		let started!: () => void;
+		const reading = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		const watched = new CodexResetCreditObserver(
+			dbOps,
+			() => {
+				started();
+				return new Promise((resolve) => {
+					finish = resolve;
+				});
+			},
+			() => clock,
+		);
+		const pending = watched.observeUsageData("acct-1", counts(1, 1));
+		await reading;
+		clock += MINUTE;
+		await watched.observeUsageData("acct-1", counts(null, 1));
+		finish(listed([credit("late", WAVE_TWO)]));
+		await pending;
+		expect(await repo().listWaveSummaries(0, 0)).toEqual([]);
+		expect((await repo().getState("acct-1"))?.countsPresent).toBe(false);
+	});
+
 	it("keeps the retry floor when the ChatGPT account changes while the list read is failing", async () => {
 		let identity: string | null = "user-a";
 		const watched = new CodexResetCreditObserver(
@@ -470,6 +614,7 @@ describe("CodexResetCreditObserver", () => {
 		const state = await repo().getState("acct-1");
 		expect(state?.countsPresent).toBe(false);
 		expect(state?.availableCount).toBeNull();
+		expect(state?.countsObservedAt).toBeNull();
 	});
 
 	it("keeps the last counts and marks them stale when a later poll lacks the credit fields", async () => {
@@ -607,6 +752,31 @@ describe("assessBankedResets", () => {
 		expect(view.soonestExpiresAt).toBe(now + 2 * DAY);
 		expect(view.doesNotExpire).toBe(false);
 		expect(view.stale).toBe(false);
+	});
+
+	it("distinguishes expired-only lists, remaining non-expiring credits and authoritative zero", () => {
+		const expired = [row("past", now - 1), row("boundary", now)];
+		expect(assessBankedResets(baseState, expired, now)).toMatchObject({
+			soonestExpiresAt: null,
+			doesNotExpire: false,
+		});
+		expect(
+			assessBankedResets(baseState, [...expired, row("never", null)], now),
+		).toMatchObject({ soonestExpiresAt: null, doesNotExpire: true });
+		expect(
+			assessBankedResets(
+				{ ...baseState, availableCount: 0 },
+				[row("future", now + DAY)],
+				now,
+			),
+		).toMatchObject({ soonestExpiresAt: null, doesNotExpire: false });
+		expect(
+			assessBankedResets(
+				{ ...baseState, availableCount: null },
+				[row("future", now + DAY)],
+				now,
+			),
+		).toMatchObject({ soonestExpiresAt: null, stale: true, observedAt: null });
 	});
 
 	it("says a reset does not expire when every available credit lacks an expiry", () => {

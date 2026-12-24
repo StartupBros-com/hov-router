@@ -16,12 +16,24 @@ async function exists(path: string): Promise<boolean> {
 		return false;
 	}
 }
+export interface CodexMinDate {
+	year: number;
+	month: number;
+	day: number;
+}
 export interface CodexDiscoveryOptions {
 	onUnreadable?: (dir: string, error: unknown) => void;
+	/** When set, skips descending into dated `YYYY/MM/DD` directories strictly older than this date. */
+	minDate?: CodexMinDate;
 }
+const YEAR_DIR_RE = /^\d{4}$/;
+const MONTH_DIR_RE = /^(?:0[1-9]|1[0-2])$/;
+const DAY_DIR_RE = /^(?:0[1-9]|[12]\d|3[01])$/;
+
 async function collect(
 	dir: string,
 	options: CodexDiscoveryOptions,
+	datePrefix: readonly number[] | null = [],
 ): Promise<string[]> {
 	const files: string[] = [];
 	let entries: import("node:fs").Dirent[];
@@ -32,10 +44,36 @@ async function collect(
 		options.onUnreadable?.(dir, error);
 		return files;
 	}
+	const minDate = options.minDate;
 	for (const entry of entries) {
 		const path = join(dir, entry.name);
-		if (entry.isDirectory()) files.push(...(await collect(path, options)));
-		else if (
+		if (entry.isDirectory()) {
+			let nextPrefix: readonly number[] | null = null;
+			if (minDate && datePrefix !== null) {
+				if (datePrefix.length === 0 && YEAR_DIR_RE.test(entry.name)) {
+					const year = Number(entry.name);
+					if (year < minDate.year) continue;
+					nextPrefix = [year];
+				} else if (datePrefix.length === 1 && MONTH_DIR_RE.test(entry.name)) {
+					const year = datePrefix[0];
+					const month = Number(entry.name);
+					if (year === minDate.year && month < minDate.month) continue;
+					nextPrefix = [year, month];
+				} else if (datePrefix.length === 2 && DAY_DIR_RE.test(entry.name)) {
+					const year = datePrefix[0];
+					const month = datePrefix[1];
+					const day = Number(entry.name);
+					if (
+						year === minDate.year &&
+						month === minDate.month &&
+						day < minDate.day
+					)
+						continue;
+					nextPrefix = null;
+				}
+			}
+			files.push(...(await collect(path, options, nextPrefix)));
+		} else if (
 			entry.isFile() &&
 			/\.jsonl(?:\.zst)?$/.test(basename(path)) &&
 			!/^(?:auth|credentials{0,1}|secrets{0,1})(?:[.\-_]|$)/i.test(
@@ -67,17 +105,18 @@ export async function discoverCodexFiles(
 			})),
 		);
 
-		for (const group of groups)
+		for (const group of groups) {
+			const fileSet = new Set(group.files);
 			for (const path of group.files) {
 				const rel = relative(group.sourceDir, path);
 				const logical = rel.replace(/\.zst$/, "");
-				if (path.endsWith(".zst") && group.files.includes(path.slice(0, -4)))
-					continue;
+				if (path.endsWith(".zst") && fileSet.has(path.slice(0, -4))) continue;
 				const key = `${home}\0${logical}`;
 				if (seen.has(key)) continue;
 				seen.add(key);
 				out.push({ path, sourceDir: group.sourceDir, home });
 			}
+		}
 	}
 	return out;
 }
@@ -95,15 +134,20 @@ export async function* streamCodexLines(path: string): AsyncGenerator<string> {
 	try {
 		for await (const chunk of input) {
 			pending += String(chunk);
-			let newline = pending.indexOf("\n");
+			let start = 0;
+			let newline = pending.indexOf("\n", start);
 			while (newline >= 0) {
-				const line = pending.slice(0, newline);
-				pending = pending.slice(newline + 1);
-				yield line.endsWith("\r") ? line.slice(0, -1) : line;
+				const end =
+					newline > start && pending.charCodeAt(newline - 1) === 13
+						? newline - 1
+						: newline;
+				yield pending.slice(start, end);
+				start = newline + 1;
 				if (++count % 256 === 0)
 					await new Promise<void>((resolve) => setImmediate(resolve));
-				newline = pending.indexOf("\n");
+				newline = pending.indexOf("\n", start);
 			}
+			if (start > 0) pending = pending.slice(start);
 		}
 		if (pending) yield pending;
 	} finally {

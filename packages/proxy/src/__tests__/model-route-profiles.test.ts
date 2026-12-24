@@ -7,11 +7,13 @@ import {
 	LATEST_SONNET_MODEL,
 } from "@hov-router/core";
 import {
+	clipPickerText,
 	describeModelRouteProfileFlow,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	ModelRouteSessionRegistry,
 	modelRouteProfileModelIds,
 	parseModelRouteProfiles,
+	resolveSideRequestModel,
 } from "../model-route-profiles";
 
 const PROFILE_JSON = JSON.stringify([
@@ -156,6 +158,269 @@ describe("webSearchHelper profile policy", () => {
 				);
 			}
 		}
+	});
+});
+
+describe("sideRequests profile policy", () => {
+	const exclusive = { exclusiveAccount: true };
+	const parse = (fields: Record<string, unknown>) => {
+		const configured = parseModelRouteProfiles(
+			JSON.stringify([{ ...JSON.parse(PROFILE_JSON)[0], ...fields }]),
+		)[0];
+		if (!configured) throw new Error("Expected configured profile");
+		return configured;
+	};
+
+	it("adds a frozen side model to an exclusive exact profile", () => {
+		const configured = parse({
+			...exclusive,
+			sideRequests: { model: " claude-opus-5-5 " },
+		});
+		expect(configured.sideRequests).toEqual({ model: "claude-opus-5-5" });
+		expect(Object.isFrozen(configured.sideRequests)).toBe(true);
+		expect(configured.accountId).toBe(profile().accountId);
+		expect(profile().sideRequests).toBeUndefined();
+		expect(describeModelRouteProfileFlow(configured, "agy-neon")).toBe(
+			"inference on agy-neon · subagents and helpers use claude-opus-5-5",
+		);
+	});
+
+	it("resolves a bare family name the way logicalModel does", () => {
+		expect(
+			parse({ ...exclusive, sideRequests: { model: "opus" } }).sideRequests,
+		).toEqual({ model: LATEST_OPUS_MODEL });
+	});
+
+	it("accepts split helperModel, agentModel, and optional compactModel (defaulting compact to agentModel)", () => {
+		const configured = parse({
+			...exclusive,
+			sideRequests: { helperModel: "haiku", agentModel: "sonnet" },
+		});
+		expect(configured.sideRequests).toEqual({
+			helperModel: LATEST_HAIKU_MODEL,
+			agentModel: LATEST_SONNET_MODEL,
+		});
+		expect(Object.isFrozen(configured.sideRequests)).toBe(true);
+		if (!configured.sideRequests) throw new Error("Expected sideRequests");
+		expect(resolveSideRequestModel(configured.sideRequests, "compact")).toBe(
+			LATEST_SONNET_MODEL,
+		);
+		expect(describeModelRouteProfileFlow(configured, "agy-neon")).toBe(
+			`inference on agy-neon · helpers use ${LATEST_HAIKU_MODEL} · subagents use ${LATEST_SONNET_MODEL}`,
+		);
+
+		const withCompact = parse({
+			...exclusive,
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: "opus",
+			},
+		});
+		expect(withCompact.sideRequests).toEqual({
+			helperModel: LATEST_HAIKU_MODEL,
+			agentModel: LATEST_SONNET_MODEL,
+			compactModel: LATEST_OPUS_MODEL,
+		});
+		expect(Object.isFrozen(withCompact.sideRequests)).toBe(true);
+		if (!withCompact.sideRequests) throw new Error("Expected sideRequests");
+		expect(resolveSideRequestModel(withCompact.sideRequests, "compact")).toBe(
+			LATEST_OPUS_MODEL,
+		);
+		expect(describeModelRouteProfileFlow(withCompact, "agy-neon")).toBe(
+			clipPickerText(
+				`inference on agy-neon · helpers use ${LATEST_HAIKU_MODEL} · compact uses ${LATEST_OPUS_MODEL} · subagents use ${LATEST_SONNET_MODEL}`,
+				100,
+			),
+		);
+
+		const sameModel = parse({
+			...exclusive,
+			sideRequests: {
+				helperModel: "claude-sonnet-5-5",
+				agentModel: "claude-sonnet-5-5",
+			},
+		});
+		expect(describeModelRouteProfileFlow(sameModel, "agy-neon")).toBe(
+			"inference on agy-neon · subagents and helpers use claude-sonnet-5-5",
+		);
+	});
+
+	it.each([
+		[{}, "inference on route-account"],
+		[
+			{
+				selection: "capability",
+				accountId: undefined,
+				expectedProvider: "codex",
+				expectedPhysicalModel: undefined,
+				physicalModelPolicy: "line",
+				line: "gpt-astra",
+			},
+			"codex pool",
+		],
+	] as const)("accepts compact-only policy on %j", (fields, placement) => {
+		const configured = parse({
+			...fields,
+			sideRequests: { compactModel: " sonnet " },
+		});
+		const policy = configured.sideRequests;
+		if (!policy) throw new Error("Expected sideRequests");
+		expect(policy).toEqual({ compactModel: LATEST_SONNET_MODEL });
+		expect(Object.isFrozen(policy)).toBe(true);
+		expect(resolveSideRequestModel(policy, "compact")).toBe(
+			LATEST_SONNET_MODEL,
+		);
+		expect(resolveSideRequestModel(policy, "helper")).toBeNull();
+		expect(resolveSideRequestModel(policy, "agent")).toBeNull();
+		expect(
+			describeModelRouteProfileFlow(configured, "route-account"),
+		).toStartWith(`${placement} · compact uses ${LATEST_SONNET_MODEL}`);
+	});
+
+	it.each([
+		{ sideRequests: null },
+		{ sideRequests: {} },
+		{ sideRequests: { model: "" } },
+		{ sideRequests: { model: "   " } },
+		{ sideRequests: { model: 7 } },
+		{ sideRequests: { model: "x".repeat(257) } },
+		{ sideRequests: { model: "claude-opus-5-5", extra: true } },
+		{ sideRequests: { helperModel: "haiku" } },
+		{ sideRequests: { agentModel: "sonnet" } },
+		{ sideRequests: { compactModel: "" } },
+		{ sideRequests: { compactModel: 123 } },
+		{ sideRequests: { compactModel: "sonnet", helperModel: "haiku" } },
+		{ sideRequests: { model: "sonnet", compactModel: "opus" } },
+		{
+			sideRequests: {
+				model: "opus",
+				helperModel: "haiku",
+				agentModel: "sonnet",
+			},
+		},
+		{ sideRequests: { helperModel: "", agentModel: "sonnet" } },
+		{ sideRequests: { helperModel: "haiku", agentModel: "   " } },
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: "",
+			},
+		},
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: 123,
+			},
+		},
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				extra: true,
+			},
+		},
+		{ sideRequests: ["claude-opus-5-5"] },
+	])("rejects malformed side policy $sideRequests", (fields) => {
+		expect(() => parse({ ...exclusive, ...fields })).toThrow("sideRequests");
+	});
+
+	it("rejects a picker id or a route-only model as the side model", () => {
+		for (const model of [
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}pro-primary-sol`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}other-lane`,
+			"mythos",
+			LATEST_MYTHOS_MODEL,
+		]) {
+			expect(() => parse({ ...exclusive, sideRequests: { model } })).toThrow(
+				"sideRequests",
+			);
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: { helperModel: model, agentModel: "sonnet" },
+				}),
+			).toThrow("sideRequests");
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: { helperModel: "haiku", agentModel: model },
+				}),
+			).toThrow("sideRequests");
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: {
+						helperModel: "haiku",
+						agentModel: "sonnet",
+						compactModel: model,
+					},
+				}),
+			).toThrow("sideRequests");
+		}
+	});
+
+	it("requires an exact profile that reserves its account", () => {
+		for (const fields of [
+			{},
+			{ exclusiveAccount: false },
+			{
+				selection: "capability",
+				accountId: undefined,
+				expectedPhysicalModel: "gpt-5.6-sol",
+			},
+		]) {
+			expect(() =>
+				parse({ ...fields, sideRequests: { model: "claude-opus-5-5" } }),
+			).toThrow("sideRequests");
+		}
+	});
+});
+
+describe("ModelRouteSessionRegistry.peekProfile", () => {
+	const root = (model: string) => ({
+		callerIdentity: "api-key:key-1",
+		requestModel: model,
+		sessionId: "peek-session",
+		isSubagent: false,
+	});
+	const child = {
+		callerIdentity: "api-key:key-1",
+		requestModel: "claude-sonnet-5",
+		sessionId: "peek-session",
+		isSubagent: true,
+	};
+
+	it("names the profile resolve would use, without refreshing the binding", () => {
+		const clock = makeClock();
+		const registry = new ModelRouteSessionRegistry([profile()], {
+			ttlMs: 1_000,
+			now: clock.now,
+		});
+		const picker = profile().publicModelId;
+		expect(registry.peekProfile(root(picker))?.id).toBe(profile().id);
+		expect(registry.peekProfile(root("claude-opus-5"))).toBeUndefined();
+		expect(registry.peekProfile(child)).toBeUndefined();
+
+		resolveAndCommit(registry, root(picker));
+		clock.advance(999);
+		expect(registry.peekProfile(child)?.id).toBe(profile().id);
+		clock.advance(1);
+		// The peek at 999 ms did not extend the binding, so it has expired.
+		expect(registry.peekProfile(child)).toBeUndefined();
+		expect(registry.resolve(child).kind).toBe("native");
+	});
+
+	it("leaves a pending root intent current", () => {
+		const registry = new ModelRouteSessionRegistry([profile()]);
+		const input = root(profile().publicModelId);
+		const generation = registry.beginRootIntent(input);
+		registry.peekProfile(input);
+		const resolution = registry.resolve(input, generation);
+		registry.commitExplicit(input, resolution);
+		expect(registry.peekProfile(child)?.id).toBe(profile().id);
 	});
 });
 
@@ -2323,6 +2588,32 @@ describe("ModelRouteSessionRegistry binding restore", () => {
 		).toEqual({ kind: "route", source: "inherited", profile: alternate });
 	});
 
+	it("never rebinds a session that switched to a native route during the restore", () => {
+		const configured = profile();
+		const registry = new ModelRouteSessionRegistry([configured], {
+			now: makeClock(10_000).now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+		restore.openGate();
+		const root = {
+			callerIdentity: "caller",
+			requestModel: "claude-sonnet-4-5",
+			sessionId: "session",
+			isSubagent: false,
+		};
+		const intent = registry.beginRootIntent(root);
+		registry.commitNative(
+			root,
+			registry.resolve(root, null, { rootIntentGeneration: intent }),
+			intent,
+		);
+
+		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
+		restore.finish();
+		expect(registry.size).toBe(0);
+	});
+
 	it("keeps the newest sessions within the entry cap, in recency order", () => {
 		const configured = profile();
 		const clock = makeClock(10_000);
@@ -2333,13 +2624,14 @@ describe("ModelRouteSessionRegistry binding restore", () => {
 		const restore = registry.beginBindingRestore();
 		if (!restore) throw new Error("Expected a restore session");
 
+		// History arrives newest first, one slice at a time.
+		expect(restore.install([record("newest", configured.id, 9_300)])).toBe(1);
 		expect(
 			restore.install([
-				record("newest", configured.id, 9_300),
 				record("oldest", configured.id, 9_100),
 				record("middle", configured.id, 9_200),
 			]),
-		).toBe(2);
+		).toBe(1);
 		restore.finish();
 		expect(
 			resolveRequest(registry, child("oldest", "claude-sonnet-4-5")),

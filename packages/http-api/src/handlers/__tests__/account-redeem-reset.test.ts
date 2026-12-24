@@ -172,7 +172,9 @@ async function observe(
 		available: number;
 		applicable: number;
 		credits?: number;
+		expiries?: (number | null)[];
 		observedAt?: number;
+		owner?: string;
 	},
 ) {
 	const repo = dbOps.getCodexResetCreditsRepository();
@@ -187,10 +189,10 @@ async function observe(
 		at,
 		listedAvailableCount: opts.available,
 		listedApplicableCount: opts.applicable,
-		chatgptAccountHash: null,
+		chatgptAccountHash: opts.owner ? hashChatGptAccountId(opts.owner) : null,
 		baselineAt: at,
 	});
-	const credits = opts.credits ?? opts.available;
+	const credits = opts.expiries?.length ?? opts.credits ?? opts.available;
 	for (let n = 1; n <= credits; n++) {
 		await repo.insertCreditIfAbsent({
 			accountId: id,
@@ -199,7 +201,9 @@ async function observe(
 			status: "available",
 			grantedAt: at - 2 * DAY,
 			// The last credit expires first, so the choice is not list order.
-			expiresAt: Date.now() + (10 - n) * DAY,
+			expiresAt: opts.expiries
+				? opts.expiries[n - 1]
+				: Date.now() + (10 - n) * DAY,
 			title: null,
 			description: null,
 			firstSeenAt: at,
@@ -310,6 +314,64 @@ describe("POST /api/accounts/:id/redeem-reset", () => {
 			credit_id: `${accountId}-credit-2`,
 		});
 		expect(refreshOptions).toEqual([{ awaitInFlight: true }]);
+	});
+
+	it("stores and sends the first future ID once, then replays that ID across expiry (#1240)", async () => {
+		await insertAccount(accountId);
+		const now = Date.now();
+		const future = now + HOUR;
+		await observe(accountId, {
+			available: 3,
+			applicable: 0,
+			expiries: [now - 1, now, null, future, future],
+		});
+		const requestId = crypto.randomUUID();
+		const gated = gatedReply(503, {});
+		replies.push(gated.reply);
+		const first = post(accountId, { requestId });
+		await waitFor(() => calls.length === 1);
+		const concurrent = await post(accountId, { requestId });
+		gated.release();
+		await first;
+		expect(concurrent.body.reason).toBe("in_progress");
+		expect(calls).toHaveLength(1);
+		const creditId = `${accountId}-credit-4`;
+		expect((await stored(requestId))?.creditId).toBe(creditId);
+		expect(calls[0]?.body).toEqual({
+			redeem_request_id: requestId,
+			credit_id: creditId,
+		});
+		await dbOps
+			.getCodexResetCreditsRepository()
+			.updateSeenCredit(accountId, creditId, {
+				status: "available",
+				resetType: null,
+				grantedAt: now - DAY,
+				expiresAt: now - 1,
+				title: null,
+				description: null,
+				lastSeenAt: now,
+			});
+		replies.push(reply(200, { code: "already_redeemed" }));
+		expect((await post(accountId, { requestId })).body.outcome).toBe(
+			"already_redeemed",
+		);
+		expect(calls).toHaveLength(2);
+		expect(calls[1]?.body).toEqual(calls[0]?.body);
+	});
+
+	it("omits the ID rather than naming a lapsed credit on a fresh positive count", async () => {
+		await insertAccount(accountId);
+		await observe(accountId, {
+			available: 1,
+			applicable: 0,
+			expiries: [Date.now() - 1],
+		});
+		const requestId = crypto.randomUUID();
+		replies.push(reply(200, { code: "reset" }));
+		expect((await post(accountId, { requestId })).status).toBe(200);
+		expect(calls[0]?.body).toEqual({ redeem_request_id: requestId });
+		expect((await stored(requestId))?.creditId).toBeNull();
 	});
 
 	it("sends one consume call for two requests with one id while the first is in flight (AE5)", async () => {
@@ -593,6 +655,18 @@ describe("POST /api/accounts/:id/redeem-reset", () => {
 		expect(calls).toHaveLength(0);
 	});
 
+	it("refuses a new request when the credit balance belongs to the previous login", async () => {
+		await insertAccount(accountId, { accessToken: codexToken("new") });
+		await observe(accountId, { available: 1, applicable: 0, owner: "old" });
+		const requestId = crypto.randomUUID();
+		expect(await post(accountId, { requestId })).toMatchObject({
+			status: 409,
+			body: { reason: "counts_stale" },
+		});
+		expect(calls).toHaveLength(0);
+		expect(await stored(requestId)).toBeNull();
+	});
+
 	it("answers 409 when the counts are stale", async () => {
 		await insertAccount(accountId);
 		await observe(accountId, {
@@ -775,7 +849,11 @@ describe("POST /api/accounts/:id/redeem-reset", () => {
 
 	it("stores the ChatGPT account the access token names and hands it to the redeemer", async () => {
 		await insertAccount(accountId, { accessToken: codexToken("chatgpt-1") });
-		await observe(accountId, { available: 2, applicable: 2 });
+		await observe(accountId, {
+			available: 2,
+			applicable: 2,
+			owner: "chatgpt-1",
+		});
 		const expected: unknown[] = [];
 		registerCodexResetRedeemer(SERVER, async (_id, request, expectedHash) => {
 			expected.push(expectedHash);

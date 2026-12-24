@@ -4,7 +4,7 @@ HoV Router is a House of Vibe project at [StartupBros-com/hov-router](https://gi
 
 The public repository moved from `StartupBros-com/better-ccflare` to the `StartupBros` account on 2026-10-19, was renamed `StartupBros/hov-router` on 2026-10-21, and has been `StartupBros-com/hov-router` since 2026-11-20. It is the same repository, ID `1278801682` (see [the repository move](#repository-move)). Use `StartupBros-com/hov-router` in clone, download, and support URLs. [Report Router issues here](https://github.com/StartupBros-com/hov-router/issues).
 
-The current [Linux x86_64 binary](reference.md#install-the-linux-x86_64-release), release 7.0.0, displays HoV Router, as do 3.7.0, 3.7.1, 4.0.0, 5.0.0, 5.0.1, 5.1.0, 6.0.0, 6.1.0, 6.2.0, 6.2.1, 6.2.2, 6.3.0, 6.4.0 and new source builds. The earlier 3.6.2 binary keeps its original product name, exact bytes, source SHA, tag, and signing identity, and prints that original name even through `hov-router`; a filesystem alias cannot relabel its embedded output. See [the historical 3.6.2 release](hov-router-releases.md#verify-the-historical-362-release). Router npm packages, container images, and other-platform binaries are not published.
+The current [Linux x86_64 binary](reference.md#install-the-linux-x86_64-release) displays HoV Router, as does every release since 3.7.0 and new source builds. The earlier 3.6.2 binary keeps its original product name, exact bytes, source SHA, tag, and signing identity, and prints that original name even through `hov-router`; a filesystem alias cannot relabel its embedded output. See [the historical 3.6.2 release](hov-router-releases.md#verify-the-historical-362-release). Router npm packages, container images, and other-platform binaries are not published.
 
 ## Install without replacing your current executable
 
@@ -13,6 +13,15 @@ Follow the [source quickstart](reference.md#install-from-source). It builds the 
 Record the current executable location with `command -v` and the command name you use today before changing PATH. Keep that executable. The quickstart changes only the current shell's PATH unless you explicitly make it permanent; it does not replace a global package or repoint a service. Do not run two installs as separate servers against the same database.
 
 `hov-router --show-config` reads configuration without opening the account database or contacting a provider, and tags each value it took from the config file `[Config file]`. `--help` and `--version` alone do not prove that configuration was loaded. When a config file exists, `--show-config` leaves its contents unchanged; when none exists, it creates one holding only the default load-balancing strategy.
+
+## Stateful Incident Engine
+
+**What changed.** The append-only `alerts` event log and the `cache_health_state` subsystem are replaced by a stateful Incident Engine (`incidents` table):
+
+- **Database migration (breaking schema change).** Startup creates the `incidents` table with a partial unique index enforcing at most one active (`pending` or `open`) row per `fingerprint`, and drops the legacy `cache_health_state` table. Existing alert history stays in the database's `alerts` table, but nothing reads it any more, so the Alerts page starts empty; read the old rows with `sqlite3` (`SELECT * FROM alerts`). Deploying this change requires a **full restart** of `hov-router.service` (not a backend-only handoff).
+- **HTTP API changes.** `GET /api/alerts` now returns `{ incidents, counts: { attention, active, advisories, resolved }, rules, webhook }` instead of `{ alerts, unacknowledgedCount }`. `GET /api/alerts/config` and `POST /api/alerts` replace `webhookTypes`, `cooldownMinutes`, `cacheHealth*`, and `usageWindow*` with sparse `ruleOverrides` (`Record<IncidentRuleId, "page" | "advisory" | "off">`). New routes: `POST /api/alerts/test`, `POST /api/alerts/:id/acknowledge`, `POST /api/alerts/:id/snooze`, and `POST /api/alerts/:id/resolve`.
+- **Retired settings stay inert.** Existing keys in `hov-router.json` (`alert_webhook_types`, `alert_cooldown_minutes`, `alert_cache_health_*`, `alert_usage_window_*`, `alert_anomaly_*`) and their `ALERT_*` environment variables are ignored without blocking startup; remove them from your config file at your convenience. A webhook type filter (`alert_webhook_types` or `ALERT_WEBHOOK_TYPES`) therefore stops applying: set each rule you do not want sent to `advisory` or `off`, on the Alerts page or through `ruleOverrides`.
+- **Webhook format.** Discord webhooks now use structured embeds sent with `?wait=true` and edited in place on escalation/resolution; generic webhooks receive `{ type: "incident", event, incident }`.
 
 ## Renamed in 8.0.0
 
@@ -48,7 +57,7 @@ The rename changes no database schema and no saved data, and the default port st
 
 **Upgrade a host that `scripts/deploy-hov-router.sh` manages.** From 8.0.0 the deploy script refuses a host that still runs `ccflare-stack.service`, and `--check` names the reason. Move such a host once, as the service's user, from a checkout whose `origin/main` is 8.0.0 or later:
 
-1. `scripts/hov-router-cutover.sh --check` changes nothing. It prints each variable it would rename, the directories it would move, the systemd files it would write and the live build. It stops on anything it cannot move safely: a line outside a comment that would still name ccflare (it names the file, line and directive, never a value), a database or config path set elsewhere, an `EnvironmentFile` outside `/etc/better-ccflare` that sets an old variable, a `.env` the router reads at startup that sets one, or a new path that already exists.
+1. `scripts/hov-router-cutover.sh --check` changes nothing. It requires both the service user's `mv` and `sudo`'s `mv` to support GNU `--no-copy`; apply and revert check this before stopping either service. Storage moves and rollback set-asides are rename-only: a failed rename never falls back to copying and removing the source. It prints each variable it would rename, the directories it would move, the systemd files it would write and the live build. It stops on anything it cannot move safely: a line outside a comment that would still name ccflare (it names the file, line and directive, never a value), a database or config path set elsewhere, an `EnvironmentFile` outside `/etc/better-ccflare` that sets an old variable, a `.env` the router reads at startup that sets one, or a new path that already exists.
 2. `scripts/hov-router-cutover.sh --apply` checks the host, starts a background worker, and prints the log and result paths. The worker repeats the checks and builds `origin/main` while the old unit still serves. It stops `ccflare-stack.service` and moves `~/.config/better-ccflare`, `/etc/better-ccflare` and `~/.better-ccflare` to their new names, renaming the `better-ccflare.*` files. It renames the variables in the environment files the unit loads, keeping each original as `*.pre-8.0.0`. It writes `hov-router.service` and its drop-ins from the old ones with the variables and paths renamed, disables the old unit, and runs the deploy, a full restart. The router is down from the stop until that deploy starts it, which comes after the deploy's own build.
 3. Read the first line of the result file. `ok` names the build `/health` reports after the deploy verified it. `failed` means preflight or prebuild failed before the worker stopped the old unit; read the log and retry without reverting. `reverted` means a step failed and the old unit serves the old build again; the log names the step. `revert-failed` means the log needs reading before `scripts/hov-router-cutover.sh --revert`, which can safely be run again.
 
@@ -58,7 +67,9 @@ The rename changes no database schema and no saved data, and the default port st
 
 1. Stop every router process, including a service and any server started in a terminal. On Linux, `pgrep -af 'better-ccflare|hov-router'` should then print nothing.
 2. Back up the config directory with your usual procedure.
-3. Move the directories and rename their files. These Bash recipes require GNU coreutils 9.5 or later (`mv --update=none-fail`); on macOS install GNU coreutils and replace `mv` with `gmv`. Stop all writers first and keep the directories private throughout. Check every destination, including dangling symlinks, before the first move. Each move also refuses a collision rather than silently skipping an existing database. If a move fails, inspect the remaining paths before retrying; nothing is automatically deleted:
+3. Move the directories and rename their files. These Bash recipes require GNU coreutils 9.5 or later (`mv --update=none-fail --no-copy`); on macOS install GNU coreutils and replace `mv` with `gmv`.
+
+   Keep both flags: `--update=none-fail` refuses collisions, while `--no-copy` forbids copying and removing the source when a rename fails. That includes different filesystems and an `EXDEV` refusal from OverlayFS even for sibling directories. Stop all writers first and keep the directories private throughout. Check every destination, including dangling symlinks, before the first move. A failure can leave earlier renames completed; inspect the remaining paths before retrying or reverting, rather than copying or merging directories:
 
    ```bash
    (
@@ -78,14 +89,14 @@ The rename changes no database schema and no saved data, and the default port st
          test ! -L "$dest"
        fi
      done
-     mv -T --update=none-fail "$source" "$target"
+     mv -T --update=none-fail --no-copy "$source" "$target"
      for f in "$target"/better-ccflare.*; do
        if [ -e "$f" ] || [ -L "$f" ]; then
-         mv -T --update=none-fail "$f" "$target/hov-router.${f##*/better-ccflare.}"
+         mv -T --update=none-fail --no-copy "$f" "$target/hov-router.${f##*/better-ccflare.}"
        fi
      done
      if [ -e "$HOME/.better-ccflare" ] || [ -L "$HOME/.better-ccflare" ]; then
-       mv -T --update=none-fail "$HOME/.better-ccflare" "$HOME/.hov-router"
+       mv -T --update=none-fail --no-copy "$HOME/.better-ccflare" "$HOME/.hov-router"
      fi
    )
    ```
@@ -121,14 +132,14 @@ The rename changes no database schema and no saved data, and the default port st
       test ! -L "$dest"
     fi
   done
-  mv -T --update=none-fail "$source" "$target"
+  mv -T --update=none-fail --no-copy "$source" "$target"
   for f in "$target"/hov-router.*; do
     if [ -e "$f" ] || [ -L "$f" ]; then
-      mv -T --update=none-fail "$f" "$target/better-ccflare.${f##*/hov-router.}"
+      mv -T --update=none-fail --no-copy "$f" "$target/better-ccflare.${f##*/hov-router.}"
     fi
   done
   if [ -e "$HOME/.hov-router" ] || [ -L "$HOME/.hov-router" ]; then
-    mv -T --update=none-fail "$HOME/.hov-router" "$HOME/.better-ccflare"
+    mv -T --update=none-fail --no-copy "$HOME/.hov-router" "$HOME/.better-ccflare"
   fi
 )
 ```

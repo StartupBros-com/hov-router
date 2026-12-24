@@ -38,6 +38,7 @@ import {
 	STARTUP_SLOW_NOTICE_MS,
 	startupRetryDelayMs,
 } from "./lib/startup-check";
+import { tailscaleDashboardLink } from "./lib/tailscale-link";
 import "./index.css";
 
 // The floating Debug panel captures console output for devices without
@@ -122,6 +123,7 @@ export function App() {
 	const isCheckingAuth = startup.phase !== "done";
 	const [authError, setAuthError] = useState<string | null>(null);
 	const [authRequired, setAuthRequired] = useState(false);
+	const [tailscaleOrigin, setTailscaleOrigin] = useState<string | null>(null);
 
 	// Use refs to store state setters so they can be accessed in QueryClient callbacks
 	const showAuthDialogRef = useRef(setShowAuthDialog);
@@ -129,7 +131,6 @@ export function App() {
 	const authErrorRef = useRef(setAuthError);
 	const authRequiredRef = useRef(setAuthRequired);
 
-	// Update refs when setters change
 	useEffect(() => {
 		showAuthDialogRef.current = setShowAuthDialog;
 		isAuthenticatedRef.current = setIsAuthenticated;
@@ -137,7 +138,6 @@ export function App() {
 		authRequiredRef.current = setAuthRequired;
 	}, []);
 
-	// Create QueryClient with global error handler for 401 errors
 	const queryClient = useMemo(
 		() =>
 			new QueryClient({
@@ -146,7 +146,6 @@ export function App() {
 						refetchInterval: REFRESH_INTERVALS.default,
 						staleTime: QUERY_CONFIG.staleTime,
 						retry: (failureCount, error) => {
-							// Don't retry on 401 errors
 							if (error instanceof HttpError && error.status === 401) {
 								return false;
 							}
@@ -159,11 +158,10 @@ export function App() {
 				},
 				queryCache: new QueryCache({
 					onError: (error) => {
-						// Show auth dialog on any 401 error
 						if (error instanceof HttpError && error.status === 401) {
 							console.log("[App] 401 error in query - showing auth dialog");
 							api.clearApiKey();
-							authErrorRef.current(null); // Clear any previous errors
+							authErrorRef.current(null);
 							isAuthenticatedRef.current(false);
 							authRequiredRef.current(true);
 							showAuthDialogRef.current(true);
@@ -172,11 +170,10 @@ export function App() {
 				}),
 				mutationCache: new MutationCache({
 					onError: (error) => {
-						// Show auth dialog on any 401 error
 						if (error instanceof HttpError && error.status === 401) {
 							console.log("[App] 401 error in mutation - showing auth dialog");
 							api.clearApiKey();
-							authErrorRef.current(null); // Clear any previous errors
+							authErrorRef.current(null);
 							isAuthenticatedRef.current(false);
 							authRequiredRef.current(true);
 							showAuthDialogRef.current(true);
@@ -227,7 +224,6 @@ export function App() {
 				// Auth is required only if we got here with a stored key
 				setAuthRequired(outcome.authRequired);
 			} else {
-				// Clear the rejected stored key
 				api.clearApiKey();
 				setAuthError(outcome.message);
 				setAuthRequired(true);
@@ -241,7 +237,6 @@ export function App() {
 		};
 	}, [checkRun]);
 
-	// Listen for 401 errors from API client
 	useEffect(() => {
 		const handleAuthRequired = () => {
 			api.clearApiKey();
@@ -256,13 +251,22 @@ export function App() {
 			window.removeEventListener("auth-required", handleAuthRequired);
 	}, []);
 
+	useEffect(() => {
+		if (!showAuthDialog) return;
+		let cancelled = false;
+		void api.getTailscaleDashboardOrigin().then((origin) => {
+			if (!cancelled) setTailscaleOrigin(origin);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [showAuthDialog]);
+
 	const handleAuthenticate = async (apiKey: string): Promise<boolean> => {
 		setAuthError(null);
 
-		// Store the API key
 		api.setApiKey(apiKey);
 
-		// Try to make a request to verify the key
 		try {
 			await api.checkDashboardAccess();
 			setIsAuthenticated(true);
@@ -283,7 +287,6 @@ export function App() {
 		setShowAuthDialog(true);
 	};
 
-	// Show loading state while checking authentication
 	if (startup.phase === "checking") {
 		return (
 			<QueryClientProvider client={queryClient}>
@@ -361,6 +364,11 @@ export function App() {
 					isOpen={showAuthDialog}
 					onAuthenticate={handleAuthenticate}
 					error={authError}
+					tailscaleLink={tailscaleDashboardLink(
+						tailscaleOrigin,
+						window.location.origin,
+						location.pathname,
+					)}
 				/>
 			</ThemeProvider>
 		</QueryClientProvider>

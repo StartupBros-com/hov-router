@@ -163,7 +163,6 @@ Your system prompt content here...`}
 		? workspaceAgents.filter((agent) => agent.workspace === selectedWorkspace)
 		: workspaceAgents;
 
-	// Add agent counts to workspaces
 	const workspacesWithCounts = workspaces.map((workspace) => ({
 		...workspace,
 		agentCount: workspaceAgents.filter((a) => a.workspace === workspace.path)

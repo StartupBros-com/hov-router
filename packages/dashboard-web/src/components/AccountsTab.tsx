@@ -1,7 +1,8 @@
+import { calendarDateOf, formatCalendarDate } from "@hov-router/core";
 import type { AccountRoutingOverview } from "@hov-router/types";
 import { formatClockTime } from "@hov-router/ui-common";
 import { Plus } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { type Account, api } from "../api";
 import {
 	ACCOUNT_REAUTH_INVALIDATION,
@@ -10,6 +11,7 @@ import {
 	type ManagedRoutingInvalidationOptions,
 	useAccountRoutingOverview,
 	useAccounts,
+	useAllTokenHealth,
 	useBankedResets,
 	useForceResetRateLimit,
 	useManagedRoutingInvalidation,
@@ -18,6 +20,7 @@ import {
 	useRefreshUsage,
 	useRemoveAccount,
 	useRenameAccount,
+	useResetAdvisories,
 	useResumeAccount,
 	useUpdateAccountBillingType,
 	useUpdateAccountCustomEndpoint,
@@ -31,8 +34,10 @@ import {
 	AccountList,
 	AccountModelMappingsDialog,
 	AccountPriorityDialog,
+	AccountRenewalDialog,
 	AnthropicReauthDialog,
 	BankedResetsSummary,
+	CodexAutoRedeemDialog,
 	CodexReauthDialog,
 	DeleteConfirmationDialog,
 	PublicValueDialog,
@@ -49,6 +54,8 @@ import {
 	savePublicValue,
 	togglePublicValue,
 } from "./accounts/public-value-actions";
+import { saveRenewalForDialog } from "./accounts/renewal-save";
+import { liveResetTiming } from "./accounts/reset-timing";
 import { PageLoading, RoutePageHeader } from "./page-shell";
 import { Button } from "./ui/button";
 import { Card, CardContent } from "./ui/card";
@@ -98,8 +105,41 @@ type RoutingSettingClient = Pick<
 	| "updateAccountAutoFallback"
 	| "updateAccountAutoPauseOnOverage"
 	| "updateAccountCodexCreditDrain"
+	| "updateAccountCodexAutoRedeem"
 	| "updateAccountPeakHoursPause"
 >;
+
+/**
+ * The automatic banked-reset switch's click (#1114). Turning it off writes at
+ * once; turning it on opens the confirm dialog, and only its confirm writes,
+ * because a spent reset cannot be given back. `write` flips the account's
+ * stored value, so the dialog passes back the account it opened with (off).
+ */
+export function createCodexAutoRedeemSwitch(deps: {
+	write: (
+		account: Account,
+		waitForRefill?: boolean,
+		onDemand?: boolean,
+	) => Promise<unknown>;
+	openDialog: (account: Account) => void;
+	closeDialog: () => void;
+}) {
+	return {
+		click: (account: Account): Promise<unknown> => {
+			if (account.codexAutoRedeemEnabled) return deps.write(account);
+			deps.openDialog(account);
+			return Promise.resolve();
+		},
+		confirm: (
+			account: Account,
+			waitForRefill = false,
+			onDemand = false,
+		): Promise<unknown> => {
+			deps.closeDialog();
+			return deps.write(account, waitForRefill, onDemand);
+		},
+	};
+}
 
 /**
  * The Details switches that change how routing treats an account. After each
@@ -134,6 +174,19 @@ export function createRoutingSettingToggles(
 				client.updateAccountCodexCreditDrain(
 					account.id,
 					!account.codexCreditDrainEnabled,
+				),
+			),
+		codexAutoRedeem: (
+			account: Account,
+			waitForRefill = false,
+			onDemand = false,
+		) =>
+			afterWrite(
+				client.updateAccountCodexAutoRedeem(
+					account.id,
+					!account.codexAutoRedeemEnabled,
+					waitForRefill,
+					onDemand,
 				),
 			),
 		peakHoursPause: (account: Account) =>
@@ -317,6 +370,13 @@ export function AccountsTab() {
 	} = useAccounts();
 	const { data: routingOverview } = useAccountRoutingOverview();
 	const { data: bankedResets } = useBankedResets();
+	const hasOAuthAccounts = Boolean(
+		accounts?.some((account) => account.hasRefreshToken),
+	);
+	const tokenHealthQuery = useAllTokenHealth(hasOAuthAccounts);
+	const advisories = useResetAdvisories();
+	const currentBulletin =
+		error || advisories.isError ? undefined : advisories.data;
 	const routingByAccountId = buildRoutingByAccountId(
 		accounts?.map((account) => account.id) ?? [],
 		routingOverview,
@@ -358,6 +418,14 @@ export function AccountsTab() {
 		error: string | null;
 		isSaving: boolean;
 	}>({ account: null, error: null, isSaving: false });
+	const [renewalDialog, setRenewalDialog] = useState<{
+		account: Account | null;
+		error: string | null;
+		isSaving: boolean;
+	}>({ account: null, error: null, isSaving: false });
+	// Bumped on every open and close, so a save that finishes after its dialog
+	// was dismissed cannot close or mark another dialog (#1274).
+	const renewalDialogGeneration = useRef(0);
 	const [priorityDialog, setPriorityDialog] = useState<{
 		isOpen: boolean;
 		account: Account | null;
@@ -403,6 +471,9 @@ export function AccountsTab() {
 	// The account as it was when Use reset was opened. A refetch after the
 	// answer must not unmount the dialog that is showing it.
 	const [useResetAccount, setUseResetAccount] = useState<Account | null>(null);
+	const [autoRedeemAccount, setAutoRedeemAccount] = useState<Account | null>(
+		null,
+	);
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [settingsErrors, setSettingsErrors] = useState<
 		Record<string, string | null>
@@ -712,6 +783,16 @@ export function AccountsTab() {
 	const handleCodexCreditDrainToggle = (account: Account) =>
 		runSetting(account, () => routingSettingToggles.codexCreditDrain(account));
 
+	const codexAutoRedeemSwitch = createCodexAutoRedeemSwitch({
+		write: (account, waitForRefill, onDemand) =>
+			runSetting(account, () =>
+				routingSettingToggles.codexAutoRedeem(account, waitForRefill, onDemand),
+			),
+		openDialog: setAutoRedeemAccount,
+		closeDialog: () => setAutoRedeemAccount(null),
+	});
+	const handleCodexAutoRedeemToggle = codexAutoRedeemSwitch.click;
+
 	const handlePublicValueToggle = (account: Account) =>
 		runSetting(account, async () => {
 			const outcome = await togglePublicValue(account, api);
@@ -755,6 +836,41 @@ export function AccountsTab() {
 		} catch (err) {
 			setActionError(formatError(err));
 		}
+	};
+
+	const handleRenewalChange = (account: Account) => {
+		renewalDialogGeneration.current += 1;
+		setRenewalDialog({ account, error: null, isSaving: false });
+	};
+
+	const closeRenewalDialog = () => {
+		renewalDialogGeneration.current += 1;
+		setRenewalDialog({ account: null, error: null, isSaving: false });
+	};
+
+	const handleRenewalSave = async (
+		date: string | null,
+		interval: "monthly" | "yearly",
+	) => {
+		const account = renewalDialog.account;
+		if (!account) return;
+		const generation = renewalDialogGeneration.current;
+		await saveRenewalForDialog({
+			account,
+			date,
+			interval,
+			isCurrent: () => renewalDialogGeneration.current === generation,
+			save: (accountId, renewalDate, renewalInterval) =>
+				api.setAccountRenewal(accountId, renewalDate, renewalInterval),
+			setSaving: () =>
+				setRenewalDialog((s) => ({ ...s, error: null, isSaving: true })),
+			showDialogError: (message) =>
+				setRenewalDialog((s) => ({ ...s, error: message, isSaving: false })),
+			closeDialog: closeRenewalDialog,
+			reload: loadAccounts,
+			showPageError: setActionError,
+			formatError,
+		});
 	};
 
 	const handleCustomEndpointChange = (account: Account) => {
@@ -900,20 +1016,27 @@ export function AccountsTab() {
 
 					{(accounts || !error) && (
 						<AccountList
+							advisories={advisories.isError ? undefined : advisories.data}
 							settingsErrors={settingsErrors}
 							onClearSettingsError={clearSettingsError}
 							accounts={accounts}
 							routingByAccountId={routingByAccountId}
+							tokenHealthByAccountName={tokenHealthQuery.data}
+							tokenHealthPending={
+								hasOAuthAccounts && tokenHealthQuery.isPending
+							}
 							onPauseToggle={handlePauseToggle}
 							onForceResetRateLimit={handleForceResetRateLimit}
 							onRefreshUsage={handleRefreshUsage}
 							onRemove={handleRemoveAccount}
 							onRename={handleRename}
 							onPriorityChange={handlePriorityChange}
+							onRenewalChange={handleRenewalChange}
 							onAutoFallbackToggle={handleAutoFallbackToggle}
 							onBillingTypeToggle={handleBillingTypeToggle}
 							onAutoPauseOnOverageToggle={handleAutoPauseOnOverageToggle}
 							onCodexCreditDrainToggle={handleCodexCreditDrainToggle}
+							onCodexAutoRedeemToggle={handleCodexAutoRedeemToggle}
 							onPublicValueToggle={handlePublicValueToggle}
 							onPublicValueEditLabel={handlePublicValueEditLabel}
 							onPeakHoursPauseToggle={handlePeakHoursPauseToggle}
@@ -986,6 +1109,26 @@ export function AccountsTab() {
 						})
 					}
 					onSave={handlePublicValueSave}
+				/>
+			)}
+
+			{renewalDialog.account && (
+				<AccountRenewalDialog
+					isOpen
+					accountName={renewalDialog.account.name}
+					initialDate={renewalDialog.account.renewalDate ?? null}
+					initialInterval={renewalDialog.account.renewalInterval ?? null}
+					syncedPeriodEnd={
+						typeof renewalDialog.account.subscriptionActiveUntil === "number"
+							? formatCalendarDate(
+									calendarDateOf(renewalDialog.account.subscriptionActiveUntil),
+								)
+							: null
+					}
+					error={renewalDialog.error}
+					isLoading={renewalDialog.isSaving}
+					onClose={closeRenewalDialog}
+					onSave={handleRenewalSave}
 				/>
 			)}
 
@@ -1076,11 +1219,27 @@ export function AccountsTab() {
 					)
 				}
 			/>
+			{autoRedeemAccount && (
+				<CodexAutoRedeemDialog
+					key={autoRedeemAccount.id}
+					account={autoRedeemAccount}
+					timing={liveResetTiming(autoRedeemAccount, accounts, currentBulletin)}
+					onConfirm={(waitForRefill, onDemand) => {
+						void codexAutoRedeemSwitch.confirm(
+							autoRedeemAccount,
+							waitForRefill,
+							onDemand,
+						);
+					}}
+					onClose={() => setAutoRedeemAccount(null)}
+				/>
+			)}
 			{useResetAccount && (
 				// Keyed by account: each opening mints its own request id.
 				<UseResetDialog
 					key={useResetAccount.id}
 					account={useResetAccount}
+					timing={liveResetTiming(useResetAccount, accounts, currentBulletin)}
 					redeem={(accountId, requestId) =>
 						redeemReset.mutateAsync({ accountId, requestId })
 					}

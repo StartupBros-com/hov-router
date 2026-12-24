@@ -13,7 +13,6 @@ export async function openBrowser(url: string): Promise<boolean> {
 		// Fallback – Windows quoting is critical!
 		try {
 			if (process.platform === "win32") {
-				// Use powershell -Command Start-Process 'url'
 				spawn(
 					"powershell.exe",
 					["-NoProfile", "-Command", "Start-Process", `'${url}'`],
@@ -25,7 +24,6 @@ export async function openBrowser(url: string): Promise<boolean> {
 			} else if (process.platform === "darwin") {
 				spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
 			} else {
-				// Linux generic fallback
 				spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
 			}
 			return true;

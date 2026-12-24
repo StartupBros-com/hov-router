@@ -85,9 +85,9 @@ describe("buildUsageChartData", () => {
 		// (4h) is inconsistent with its slope, so the interpolation lands below 100.
 		const expectedEta = 20 + 10 * ((4 * H - 2000) / H);
 		expect(eta.five_hour__pred).toBeCloseTo(expectedEta, 5);
-		expect(eta.five_hour).toBeNull(); // no actual point there
+		expect(eta.five_hour).toBeNull();
 		const t1 = findRowByT(rows, 1000);
-		expect(t1.seven_day).toBeNull(); // gap
+		expect(t1.seven_day).toBeNull();
 	});
 
 	it("caps the forecast at the reset when the ETA is beyond it", () => {

@@ -78,7 +78,6 @@ describe("UsageCollector - comboModelOverride summary field (real collector, end
 			isStream: false,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			originalModel: null,

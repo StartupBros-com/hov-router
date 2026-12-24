@@ -245,7 +245,6 @@ function validateSqliteConfig(config: DatabaseConfig): void {
  */
 export function connectionPragmas(config: DatabaseConfig): WorkerPragma[] {
 	const pragmas: WorkerPragma[] = [];
-	// Set busy timeout for lock handling
 	if (config.busyTimeoutMs !== undefined)
 		pragmas.push({ sql: `PRAGMA busy_timeout = ${config.busyTimeoutMs}` });
 	if (config.cacheSize !== undefined)
@@ -435,6 +434,10 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	>;
 	/** Stop function returned by the multi-instance guard's heartbeat loop. */
 	private heartbeatStop: (() => Promise<void>) | null = null;
+	/** Memoized in-flight or completed startup guard + heartbeat init promise. */
+	private initPromise?: Promise<void>;
+	/** Set when retireInstanceHeartbeat() runs so an in-flight init cannot start a new timer. */
+	private heartbeatRetired = false;
 	/**
 	 * Hourly `incrementalVacuum()` ticks that bailed because the worker
 	 * couldn't claim the writer slot (SQLITE_BUSY). Bumped on every failure,
@@ -538,7 +541,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			...dbConfig,
 		};
 
-		// Default retry configuration for database operations
 		this.retryConfig = {
 			attempts: 3,
 			delayMs: 100,
@@ -588,7 +590,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 				}
 			).auto_vacuum;
 
-			// Apply SQLite configuration
 			configureSqlite(this.sqliteDb, this.dbConfig);
 
 			ensureSchema(this.sqliteDb);
@@ -632,7 +633,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			this.adapter.setOffThreadReader(this.interactiveReader, "interactive");
 		}
 
-		// Initialize repositories
 		this.accounts = new AccountRepository(this.adapter);
 		this.requests = new RequestRepository(this.adapter);
 		this.routingAttempts = new RoutingAttemptRepository(this.adapter);
@@ -658,16 +658,35 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 
 	/**
 	 * Start the multi-instance guard and heartbeat loop. Call after construction.
+	 * Idempotent: concurrent and repeat calls share one initialization promise so
+	 * only a single heartbeat timer is ever started. Failed attempts clear the
+	 * memoized promise so callers can retry.
 	 */
-	async initializeAsync(): Promise<void> {
+	initializeAsync(): Promise<void> {
+		if (this.closing) return Promise.resolve();
+		if (this.initPromise) return this.initPromise;
+
+		const pending = this.runInitializeAsync();
+		this.initPromise = pending;
+		void pending.catch(() => {
+			if (this.initPromise === pending) {
+				this.initPromise = undefined;
+			}
+		});
+		return pending;
+	}
+
+	private async runInitializeAsync(): Promise<void> {
 		// Run the multi-instance guard after migrations so the heartbeat table
 		// exists before we probe it. SQLite migrations are synchronous so they
 		// were applied inside the constructor.
 		// Default mode is "warn" — see #351.
 		const mode = readMultiInstanceMode();
 		await runStartupGuard(this.adapter, { mode });
+		if (this.closing || this.heartbeatRetired) return;
 		// Start the heartbeat loop so this instance's row is refreshed
-		// while it lives. The stopper is invoked from close().
+		// while it lives. The stopper is invoked from close() or
+		// retireInstanceHeartbeat().
 		this.heartbeatStop = startHeartbeatLoop(this.adapter, {
 			isClosing: () => this.closing,
 		});
@@ -722,7 +741,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	setRuntimeConfig(runtime: RuntimeConfig): void {
 		this.runtime = runtime;
 
-		// Update retry config from runtime config if available
 		if (runtime.database?.retry) {
 			this.retryConfig = {
 				...this.retryConfig,
@@ -970,9 +988,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			});
 	}
 
-	/**
-	 * Get storage metrics for database health monitoring
-	 */
 	async getStorageMetrics(): Promise<{
 		dbBytes: number;
 		walBytes: number;
@@ -1715,6 +1730,28 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.updatePriority(accountId, priority);
 	}
 
+	async setAccountRenewal(
+		accountId: string,
+		renewalDate: string | null,
+		renewalInterval: string | null,
+	): Promise<void> {
+		await this.accounts.setRenewal(accountId, renewalDate, renewalInterval);
+	}
+
+	async setAccountSubscriptionActiveUntilIfTokenHolds(
+		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
+		activeUntil: number,
+	): Promise<boolean> {
+		return this.accounts.setSubscriptionActiveUntilIfTokenHolds(
+			accountId,
+			expectedCreatedAt,
+			expectedAccessToken,
+			activeUntil,
+		);
+	}
+
 	async setAutoFallbackEnabled(
 		accountId: string,
 		enabled: boolean,
@@ -1772,6 +1809,20 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.setCodexCreditDrainEnabled(accountId, enabled);
 	}
 
+	async setCodexAutoRedeemEnabled(
+		accountId: string,
+		enabled: boolean,
+		waitForRefill = false,
+		onDemand = false,
+	): Promise<void> {
+		await this.accounts.setCodexAutoRedeemEnabled(
+			accountId,
+			enabled,
+			waitForRefill,
+			onDemand,
+		);
+	}
+
 	async listPublishedPublicValue(
 		limit: number,
 	): Promise<PublishedPublicValueRow[]> {
@@ -1807,18 +1858,18 @@ OAuth tokens will need to be re-authenticated.
 
 	// Request operations delegated to repository
 
-	listAffinityLaneSummariesSince(
-		sinceMs: number,
-		limit: number,
-	): Promise<{ summaries: string[]; capReached: boolean }> {
-		return this.requests.listAffinityLaneSummariesSince(sinceMs, limit);
+	listAffinityLaneSummaries(
+		fromMs: number,
+		untilMs: number,
+	): Promise<string[]> {
+		return this.requests.listAffinityLaneSummaries(fromMs, untilMs);
 	}
 
-	listRouteBindingSessionsSince(
-		sinceMs: number,
-		limit: number,
-	): ReturnType<RequestRepository["listRouteBindingSessionsSince"]> {
-		return this.requests.listRouteBindingSessionsSince(sinceMs, limit);
+	listRouteBindingSessions(
+		fromMs: number,
+		untilMs: number,
+	): ReturnType<RequestRepository["listRouteBindingSessions"]> {
+		return this.requests.listRouteBindingSessions(fromMs, untilMs);
 	}
 
 	async saveRequest(
@@ -2218,6 +2269,7 @@ OAuth tokens will need to be re-authenticated.
 	close(): Promise<void> {
 		if (this.closePromise) return this.closePromise;
 		this.closing = true;
+		this.initPromise = undefined;
 		this.requestsDeletedListeners.clear();
 		this.invalidateTableRowCounts();
 		this.closePromise = this.closeOwnedResources();
@@ -2226,6 +2278,7 @@ OAuth tokens will need to be re-authenticated.
 
 	/** Retire only this process's heartbeat without closing the serving database. */
 	async retireInstanceHeartbeat(): Promise<void> {
+		this.heartbeatRetired = true;
 		const stop = this.heartbeatStop;
 		this.heartbeatStop = null;
 		if (!stop) return;
@@ -2782,6 +2835,22 @@ OAuth tokens will need to be re-authenticated.
 			() => this.apiKeys.disable(id),
 			this.retryConfig,
 			"disableApiKey",
+		);
+	}
+
+	async disableApiKeyKeepingOneActive(id: string): Promise<boolean> {
+		return withDatabaseRetry(
+			() => this.apiKeys.disableKeepingOneActive(id),
+			this.retryConfig,
+			"disableApiKeyKeepingOneActive",
+		);
+	}
+
+	async deleteApiKeyKeepingOneActive(id: string): Promise<boolean> {
+		return withDatabaseRetry(
+			() => this.apiKeys.deleteKeepingOneActive(id),
+			this.retryConfig,
+			"deleteApiKeyKeepingOneActive",
 		);
 	}
 

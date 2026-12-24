@@ -202,12 +202,9 @@ describe("rebuildWindows", () => {
 				accountId: ACCOUNT_ID,
 			});
 
-			// Same row count — no duplicates.
 			expect(rowsAfterSecond).toHaveLength(rowsAfterFirst.length);
-			// The closed window's aggregates are byte-identical to the first run.
 			const closedAfterSecond = rowsAfterSecond.find((w) => w.closedAt != null);
 			expect(closedAfterSecond).toEqual(closedAfterFirst);
-			// The second run created/closed nothing new.
 			expect(second.totalWindowsCreated).toBe(0);
 			expect(second.totalWindowsClosed).toBe(0);
 			expect(first.totalValueUsd).toBeCloseTo(second.totalValueUsd, 10);
@@ -248,13 +245,9 @@ describe("rebuildWindows", () => {
 				accountId: ACCOUNT_ID,
 			});
 
-			// Still exactly 2 windows: the new poll only updates the open one.
 			expect(rowsAfterSecond).toHaveLength(2);
-			// The already-closed window is untouched byte-for-byte.
 			const closedAfterSecond = rowsAfterSecond.find((w) => w.closedAt != null);
 			expect(closedAfterSecond).toEqual(closedAfterFirst);
-			// The still-open window picked up the new peak utilization and is
-			// still open (NOT prematurely closed by the replay).
 			const openAfterSecond = rowsAfterSecond.find((w) => w.closedAt == null);
 			expect(openAfterSecond?.resetsAt).toBe(newResetsAt);
 			expect(openAfterSecond?.peakUtilization).toBe(42);
@@ -336,7 +329,6 @@ describe("rebuildWindows", () => {
 			expect(result.totalWindowsCreated).toBe(2);
 			expect(result.totalValueUsd).toBeCloseTo(2.0, 10);
 
-			// The REAL database was never written to.
 			const rowsAfter = await dbOps.listUsageWindows({
 				accountId: ACCOUNT_ID,
 			});
@@ -354,7 +346,6 @@ describe("rebuildWindows", () => {
 			expect(result.accounts).toHaveLength(1);
 			expect(result.accounts[0].windows).toHaveLength(1);
 
-			// The in-memory source itself is untouched.
 			const rowsAfter = await dbOps.listUsageWindows({
 				accountId: ACCOUNT_ID,
 			});

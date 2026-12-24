@@ -325,10 +325,16 @@ export interface AccountRow {
 	auto_pause_on_overage_enabled?: boolean | number | null;
 	peak_hours_pause_enabled?: boolean | number | null;
 	codex_credit_drain_enabled?: boolean | number | null;
+	codex_auto_redeem_enabled?: boolean | number | null;
+	codex_auto_redeem_wait_for_refill?: boolean | number | null;
+	codex_auto_redeem_on_demand?: boolean | number | null;
 	public_value_enabled?: boolean | number | null;
 	public_value_label?: string | null;
 	public_value_id?: string | null;
 	public_value_plan?: string | null;
+	renewal_date?: string | null;
+	renewal_interval?: string | null;
+	subscription_active_until?: number | null;
 	custom_endpoint?: string | null;
 	model_mappings?: string | null; // JSON string for OpenAI-compatible providers
 	cross_region_mode?: string | null; // Bedrock cross-region inference mode
@@ -375,6 +381,13 @@ export interface Account {
 	 */
 	codex_credit_drain_enabled?: boolean;
 	/**
+	 * Codex only (#1114): use one banked reset by itself once the weekly
+	 * window is full. Optional like the drain flag: absent = off.
+	 */
+	codex_auto_redeem_enabled?: boolean;
+	codex_auto_redeem_wait_for_refill?: boolean;
+	codex_auto_redeem_on_demand?: boolean;
+	/**
 	 * Public subscription value feed (#536). Optional like the drain flag so
 	 * existing fixtures need no edit: absent = not published. toAccount always
 	 * sets them. The id is server-generated and only ever leaves the process
@@ -385,6 +398,16 @@ export interface Account {
 	public_value_id?: string | null;
 	/** Catalog key of the plan shown on the public feed (null = none). */
 	public_value_plan?: string | null;
+	/**
+	 * Subscription renewal (#1274), display-only. `renewal_date` is a
+	 * `YYYY-MM-DD` renewal the operator entered and `renewal_interval` is
+	 * `monthly` or `yearly`; `subscription_active_until` (epoch ms) is the paid
+	 * period end a ChatGPT sign-in token reported. `resolveAccountRenewal` in
+	 * @hov-router/core turns them into the next renewal date.
+	 */
+	renewal_date?: string | null;
+	renewal_interval?: string | null;
+	subscription_active_until?: number | null;
 	custom_endpoint: string | null;
 	model_mappings: string | null; // JSON string for OpenAI-compatible providers
 	cross_region_mode: string | null; // Bedrock cross-region inference mode
@@ -459,6 +482,25 @@ export interface BankedResets {
 	appliesNow: boolean;
 	stale: boolean;
 	observedAt: number | null;
+	/**
+	 * The latest request the account's automatic-use switch made (#1114), or
+	 * null when it never made one. The account list always sets it.
+	 */
+	lastAutomaticUse?: BankedResetsAutomaticUse | null;
+	/** Deadline of the last poll's active wait, not a scheduled spend. */
+	automaticWaitUntil?: number;
+}
+
+/** One request made by an account's automatic-use switch (#1114). */
+export interface BankedResetsAutomaticUse {
+	requestId: string;
+	/** `pending`, `unknown` and `retryable` mean the request is still open. */
+	state: CodexResetRedemptionState;
+	outcome: RedeemResetOutcome;
+	requestedAt: number;
+	completedAt: number | null;
+	/** Sends so far; the switch stops resending after three. */
+	attempts: number;
 }
 
 export interface BankedResetsAppliesNowEntry {
@@ -474,6 +516,8 @@ export interface BankedResetsAppliesNowEntry {
  */
 export interface BankedResetsSummary {
 	totalAvailable: number;
+	/** False until any tracked login has reported a valid count. Older servers omit this. */
+	hasKnownBalance?: boolean;
 	soonestExpiresAt: number | null;
 	appliesNow: BankedResetsAppliesNowEntry[];
 	anyStale: boolean;
@@ -609,12 +653,22 @@ export interface AccountResponse {
 	/** Claude logins only: the hold from a billed response, while the switch is on. */
 	extraUsageBilledHold?: AccountExtraUsageBilledHold | null;
 	codexCreditDrainEnabled?: boolean;
+	/** Codex only: use one banked reset by itself once the weekly window is full (#1114). */
+	codexAutoRedeemEnabled?: boolean;
+	codexAutoRedeemWaitForRefill?: boolean;
+	codexAutoRedeemOnDemand?: boolean;
 	/** Published on the public subscription value feed (#536). */
 	publicValueEnabled?: boolean;
 	/** Public label; kept while unpublished so a re-publish reuses it. */
 	publicValueLabel?: string | null;
 	/** Catalog key of the account's public plan; kept while unpublished. */
 	publicValuePlan?: string | null;
+	/** Operator-entered renewal date, `YYYY-MM-DD` (#1274). */
+	renewalDate?: string | null;
+	/** `monthly` or `yearly`; null means monthly. */
+	renewalInterval?: string | null;
+	/** Paid period end (epoch ms) from the last ChatGPT sign-in token. */
+	subscriptionActiveUntil?: number | null;
 	/** Enabled AND drain currently in effect (fresh credit evidence). */
 	codexCreditDrainActive?: boolean;
 	/**
@@ -726,6 +780,9 @@ export interface AccountListItem {
 	autoFallbackEnabled: boolean;
 	customEndpoint?: string | null;
 	crossRegionMode?: string | null; // Bedrock cross-region inference mode
+	renewalDate?: string | null;
+	renewalInterval?: string | null;
+	subscriptionActiveUntil?: number | null;
 }
 
 export interface AccountDeleteRequest {
@@ -773,10 +830,16 @@ export function toAccount(row: AccountRow): Account {
 		auto_pause_on_overage_enabled: !!row.auto_pause_on_overage_enabled,
 		peak_hours_pause_enabled: !!row.peak_hours_pause_enabled,
 		codex_credit_drain_enabled: !!row.codex_credit_drain_enabled,
+		codex_auto_redeem_enabled: !!row.codex_auto_redeem_enabled,
+		codex_auto_redeem_wait_for_refill: !!row.codex_auto_redeem_wait_for_refill,
+		codex_auto_redeem_on_demand: !!row.codex_auto_redeem_on_demand,
 		public_value_enabled: !!row.public_value_enabled,
 		public_value_label: row.public_value_label ?? null,
 		public_value_id: row.public_value_id ?? null,
 		public_value_plan: row.public_value_plan ?? null,
+		renewal_date: row.renewal_date ?? null,
+		renewal_interval: row.renewal_interval ?? null,
+		subscription_active_until: toNumOrNull(row.subscription_active_until),
 		custom_endpoint: row.custom_endpoint || null,
 		model_mappings: row.model_mappings || null,
 		cross_region_mode: row.cross_region_mode || null,
@@ -850,9 +913,15 @@ export function toAccountResponse(account: Account): AccountResponse {
 		autoPauseOnOverageEnabled: account.auto_pause_on_overage_enabled,
 		peakHoursPauseEnabled: account.peak_hours_pause_enabled,
 		codexCreditDrainEnabled: !!account.codex_credit_drain_enabled,
+		codexAutoRedeemEnabled: !!account.codex_auto_redeem_enabled,
+		codexAutoRedeemWaitForRefill: !!account.codex_auto_redeem_wait_for_refill,
+		codexAutoRedeemOnDemand: !!account.codex_auto_redeem_on_demand,
 		publicValueEnabled: !!account.public_value_enabled,
 		publicValueLabel: account.public_value_label ?? null,
 		publicValuePlan: account.public_value_plan ?? null,
+		renewalDate: account.renewal_date ?? null,
+		renewalInterval: account.renewal_interval ?? null,
+		subscriptionActiveUntil: account.subscription_active_until ?? null,
 		customEndpoint: account.custom_endpoint,
 		modelMappings,
 		usageUtilization: null, // Will be filled in by API handler from cache

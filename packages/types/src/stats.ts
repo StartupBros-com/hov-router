@@ -244,7 +244,7 @@ export interface PoolStatus {
 	// Surfaced separately so `routable > 0` stops masking an exhausted pool
 	// (incident 2026-07-09).
 	usage_exhausted: number;
-	next_available_at: string | null; // ISO timestamp when earliest rate-limit expires
+	next_available_at: string | null; // ISO timestamp when earliest cooldown or usage-window limit clears
 }
 
 export interface AffinityRestoreHealth {
@@ -252,7 +252,7 @@ export interface AffinityRestoreHealth {
 	recordsRead: number;
 	pinsRestored: number;
 	durationMs: number | null;
-	abandonReason: "read_failed" | "row_cap" | "budget" | null;
+	abandonReason: "read_failed" | null;
 }
 
 /** Restart-scoped routing state and monotonic transition counters. */
@@ -466,6 +466,12 @@ export interface HealthResponse {
 		reason: string;
 	};
 	pool?: PoolStatus;
+	/**
+	 * The HTTPS origin the guard serves the dashboard on over Tailscale, or
+	 * null. A dashboard opened elsewhere links to it from the API key dialog,
+	 * since an allowed Tailscale login there needs no key.
+	 */
+	tailscaleDashboardOrigin?: string | null;
 	routing?: RoutingHealth;
 	/**
 	 * Where the running backend's route profiles came from. With a file source,

@@ -8,7 +8,59 @@ import type {
 } from "@hov-router/database";
 import { Logger } from "@hov-router/logger";
 import type { MemberNoticeState } from "@hov-router/types";
-import { ALERT_WEBHOOK_USER_AGENT, getMemberNoticeDestination } from "./alerts";
+import { ALERT_WEBHOOK_USER_AGENT } from "./incidents/discord";
+
+export type MemberNoticeDestination =
+	| { state: "on"; url: string; secret: string }
+	| { state: Exclude<MemberNoticeState, "on">; url: null; secret: null };
+
+/**
+ * Where member notices go, if anywhere: BroBot's intake, which checks each
+ * request's signature before it stores the event. Notices run only with an
+ * https address and a signing secret; the address is checked first, so a
+ * mistyped address is reported as that even before a secret is set. `url`
+ * and `secret` are set only when the state is `on`.
+ */
+export function getMemberNoticeDestination(
+	config: Config,
+): MemberNoticeDestination {
+	const address = config.getMemberNoticeWebhookUrl().trim();
+	if (address === "") return { state: "off", url: null, secret: null };
+	let url: URL;
+	try {
+		url = new URL(address);
+	} catch {
+		return { state: "invalid_address", url: null, secret: null };
+	}
+	if (url.protocol !== "https:") {
+		return { state: "invalid_address", url: null, secret: null };
+	}
+	const secret = config.getMemberNoticeSigningSecret();
+	if (secret.trim() === "") {
+		return { state: "missing_secret", url: null, secret: null };
+	}
+	return { state: "on", url: address, secret };
+}
+
+const MEMBER_NOTICE_STARTUP_WARNINGS: Partial<
+	Record<MemberNoticeState, string>
+> = {
+	invalid_address:
+		"Member notices are off: the member notice address is not an https URL. Check MEMBER_NOTICE_WEBHOOK_URL or member_notice_webhook_url.",
+	missing_secret:
+		"Member notices are off: no signing secret is set. Set MEMBER_NOTICE_SIGNING_SECRET or member_notice_signing_secret to the value BroBot holds.",
+};
+
+/**
+ * The one startup warning member notices log, when an address is set but
+ * notices cannot run. It names neither the address nor the secret.
+ */
+export function memberNoticeStartupWarning(config: Config): string | null {
+	return (
+		MEMBER_NOTICE_STARTUP_WARNINGS[getMemberNoticeDestination(config).state] ??
+		null
+	);
+}
 
 /**
  * Member notices: account-free reset events for HoV members, sent to BroBot,
@@ -368,6 +420,8 @@ export interface MemberNoticePassDeps {
 	signal?: AbortSignal;
 	/** Called once per notice given up for a reason other than expiry. */
 	onDeliveryFailed: (status: string) => Promise<void> | void;
+	/** Called when a notice delivers cleanly so any open failure incident auto-resolves. */
+	onDelivered?: () => Promise<void> | void;
 }
 
 export interface MemberNoticePassResult {
@@ -429,8 +483,10 @@ export async function runMemberNoticePass(
 		) {
 			continue;
 		}
-		if (sent.outcome === "delivered") result.delivered++;
-		else if (sent.outcome === "retry") result.retried++;
+		if (sent.outcome === "delivered") {
+			result.delivered++;
+			await deps.onDelivered?.();
+		} else if (sent.outcome === "retry") result.retried++;
 		else {
 			result.gaveUp++;
 			await deps.onDeliveryFailed(sent.status);

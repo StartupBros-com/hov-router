@@ -1233,6 +1233,82 @@ describe("Database Migrations — non-destructive account dedup", () => {
 		]);
 	});
 
+	it("merges the renewal date and interval as a pair and keeps the latest synced period end", () => {
+		setupFullSchemaForDedupTest(db);
+
+		const now = Date.now();
+		const insert = db.prepare(
+			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, renewal_date, renewal_interval, subscription_active_until)
+			 VALUES (?, ?, 'codex', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+		);
+		// "rn": the survivor has nothing; the deleted duplicate has a yearly
+		// date and a synced period end.
+		insert.run(
+			"rn-1",
+			"rn",
+			"r1",
+			"a1",
+			now - 5000,
+			now,
+			now,
+			null,
+			null,
+			null,
+		);
+		insert.run(
+			"rn-2",
+			"rn",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			"2026-03-01",
+			"yearly",
+			1_790_000_000_000,
+		);
+		// "ro": the survivor has its own date with no interval (monthly); the
+		// duplicate's yearly interval must not be attached to it, and the
+		// later of the two synced period ends wins.
+		insert.run(
+			"ro-1",
+			"ro",
+			"r1",
+			"a1",
+			now - 5000,
+			now,
+			now,
+			"2026-08-12",
+			null,
+			1_780_000_000_000,
+		);
+		insert.run(
+			"ro-2",
+			"ro",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			"2026-01-05",
+			"yearly",
+			1_790_000_000_000,
+		);
+
+		runMigrations(db);
+
+		expect(
+			db
+				.prepare(
+					"SELECT id, renewal_date AS d, renewal_interval AS i, subscription_active_until AS u FROM accounts WHERE name IN ('rn','ro') ORDER BY id",
+				)
+				.all(),
+		).toEqual([
+			{ id: "rn-1", d: "2026-03-01", i: "yearly", u: 1_790_000_000_000 },
+			{ id: "ro-1", d: "2026-08-12", i: null, u: 1_790_000_000_000 },
+		]);
+	});
+
 	// Regression tests for the code-review finding "dedup silently
 	// CASCADE-deletes combo_membership_exclusions" (and the companion
 	// device_setup_jobs gap). All tests above run with SQLite's default

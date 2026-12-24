@@ -21,7 +21,6 @@ export function DebugPanel() {
 
 		const originalConsole = { ...console };
 
-		// Override console methods to capture logs
 		const logLevels: Array<"info" | "warn" | "error" | "debug"> = [
 			"info",
 			"warn",

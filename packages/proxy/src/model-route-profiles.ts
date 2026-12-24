@@ -1,9 +1,9 @@
 import {
+	CODEX_MODEL_LINES,
 	getModelFamily,
 	isRouteOnlyClaudeModelId,
 	resolveRouteProfileModelAlias,
 } from "@hov-router/core";
-import { getSupportedLines } from "@hov-router/providers";
 import type {
 	QualityApprovedLine,
 	RoutePhysicalModelPolicy,
@@ -43,8 +43,13 @@ const PROFILE_KEYS = new Set([
 	"physicalModelPolicy",
 	"line",
 	"webSearchHelper",
+	"sideRequests",
 ]);
 
+// Not the full request vocabulary: a profile default is written into requests
+// for whatever account the profile routes to, and only the Codex adapter clamps
+// effort. `ultra` is a Codex level that an Anthropic login would get verbatim
+// and reject, so a profile cannot default to it; a client may still send it.
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ModelRouteEffort = (typeof EFFORTS)[number];
@@ -102,6 +107,48 @@ export interface ModelRouteProfile {
 	readonly line?: QualityApprovedLine;
 	/** Explicit native search exception; ordinary inference keeps the exact route. */
 	readonly webSearchHelper?: WebSearchHelperPolicy;
+	/**
+	 * Stock-model routing for Claude Code compaction, or for all side requests
+	 * on an exact profile that reserves its account.
+	 */
+	readonly sideRequests?: SideRequestPolicy;
+}
+
+export type SideRequestPolicy =
+	| {
+			/** Stock model id applied to helpers, compactions, and agents; never a picker id. */
+			readonly model: string;
+	  }
+	| {
+			/** Stock model id for stateless tool-less helpers, titles, and recaps (e.g. `haiku`). */
+			readonly helperModel: string;
+			/** Stock model id for subagents and structured-output tool runs (e.g. `sonnet`). */
+			readonly agentModel: string;
+			/**
+			 * Optional dedicated stock model id for main-thread compaction forks
+			 * (`fork_compact`, e.g. `opus` or `sonnet`). Defaults to `agentModel`
+			 * when omitted so compaction never degrades to micro-helper tiers.
+			 */
+			readonly compactModel?: string;
+	  }
+	| { readonly compactModel: string };
+
+export function isCompactOnlySideRequestPolicy(
+	policy: SideRequestPolicy,
+): policy is { readonly compactModel: string } {
+	return !("model" in policy) && !("helperModel" in policy);
+}
+
+export function resolveSideRequestModel(
+	policy: SideRequestPolicy,
+	kind: "helper" | "compact" | "agent",
+): string | null {
+	if (isCompactOnlySideRequestPolicy(policy))
+		return kind === "compact" ? policy.compactModel : null;
+	if ("model" in policy) return policy.model;
+	if (kind === "helper") return policy.helperModel;
+	if (kind === "compact") return policy.compactModel ?? policy.agentModel;
+	return policy.agentModel;
 }
 
 /** Any first-party Anthropic OAuth account, in the load balancer's order. */
@@ -169,15 +216,38 @@ function describePlacement(
 	if (profile.selection === "capability")
 		return `${profile.expectedProvider ?? "account"} pool`;
 	const account = accountName?.replace(/\s+/g, " ").trim() || "one account";
-	// Search helpers may run elsewhere, so this kind never claims "only".
-	return profile.webSearchHelper
+	// Search helpers and side requests may run elsewhere, so these never claim "only".
+	return profile.webSearchHelper || profile.sideRequests
 		? `inference on ${account}`
 		: `${account} only`;
 }
 
 function describeFlow(profile: ModelRouteProfile): string {
+	const routeFlow = describeInferenceFlow(profile);
+	const policy = profile.sideRequests;
+	return policy && isCompactOnlySideRequestPolicy(policy)
+		? `compact uses ${policy.compactModel} · ${routeFlow}`
+		: routeFlow;
+}
+
+function describeInferenceFlow(profile: ModelRouteProfile): string {
 	if (profile.selection === "capability")
 		return "subagents try the pool first · no fallback";
+	if (
+		profile.sideRequests &&
+		!isCompactOnlySideRequestPolicy(profile.sideRequests)
+	) {
+		const helper = resolveSideRequestModel(profile.sideRequests, "helper");
+		const compact = resolveSideRequestModel(profile.sideRequests, "compact");
+		const agent = resolveSideRequestModel(profile.sideRequests, "agent");
+		if (helper === agent && compact === agent) {
+			return `subagents and helpers use ${helper}`;
+		}
+		if (compact === agent) {
+			return `helpers use ${helper} · subagents use ${agent}`;
+		}
+		return `helpers use ${helper} · compact uses ${compact} · subagents use ${agent}`;
+	}
 	if (isBoundedModelRouteProfile(profile))
 		return "size-capped · subagents too · no fallback";
 	if (profile.webSearchHelper)
@@ -240,6 +310,87 @@ function parseWebSearchHelperPolicy(
 		);
 	}
 	return Object.freeze({ accountIds: Object.freeze(accountIds) });
+}
+
+function parseSideRequestModel(
+	raw: unknown,
+	field: string,
+	index: number,
+): string {
+	const written = typeof raw === "string" ? raw.trim() : "";
+	if (!written || written.length > MAX_MODEL_ID_LENGTH) {
+		throw configError(
+			`profile ${index} sideRequests ${field} must be 1-${MAX_MODEL_ID_LENGTH} characters`,
+		);
+	}
+	if (written.startsWith(MODEL_ROUTE_PROFILE_MODEL_PREFIX)) {
+		throw configError(
+			`profile ${index} sideRequests ${field} must be a stock model, not a picker id`,
+		);
+	}
+	const model = resolveRouteProfileModelAlias(written);
+	// A route-only family is served only through a profile, never the pool.
+	if (isRouteOnlyClaudeModelId(model)) {
+		throw configError(
+			`profile ${index} sideRequests ${field} ${written} is route-only; ordinary routing cannot serve it`,
+		);
+	}
+	return model;
+}
+
+function parseSideRequestPolicy(
+	policy: unknown,
+	index: number,
+): SideRequestPolicy {
+	const invalidPolicy = () =>
+		configError(
+			`profile ${index} sideRequests requires { compactModel }, { model }, or { helperModel, agentModel, compactModel? }`,
+		);
+	if (!isPlainObject(policy)) throw invalidPolicy();
+	const keys = Object.keys(policy);
+	if (keys.length === 1 && "compactModel" in policy) {
+		const compactModel = parseSideRequestModel(
+			policy.compactModel,
+			"compactModel",
+			index,
+		);
+		return Object.freeze({ compactModel });
+	}
+	if (keys.length === 1 && "model" in policy) {
+		const model = parseSideRequestModel(policy.model, "model", index);
+		return Object.freeze({ model });
+	}
+	const allowedSplitKeys = new Set([
+		"helperModel",
+		"agentModel",
+		"compactModel",
+	]);
+	if (
+		"helperModel" in policy &&
+		"agentModel" in policy &&
+		keys.every((key) => allowedSplitKeys.has(key))
+	) {
+		const helperModel = parseSideRequestModel(
+			policy.helperModel,
+			"helperModel",
+			index,
+		);
+		const agentModel = parseSideRequestModel(
+			policy.agentModel,
+			"agentModel",
+			index,
+		);
+		if ("compactModel" in policy) {
+			const compactModel = parseSideRequestModel(
+				policy.compactModel,
+				"compactModel",
+				index,
+			);
+			return Object.freeze({ helperModel, agentModel, compactModel });
+		}
+		return Object.freeze({ helperModel, agentModel });
+	}
+	throw invalidPolicy();
 }
 
 function requiredString(
@@ -533,6 +684,21 @@ export function parseModelRouteProfiles(
 			);
 		}
 
+		let sideRequests: ModelRouteProfile["sideRequests"];
+		if ("sideRequests" in candidate) {
+			sideRequests = parseSideRequestPolicy(candidate.sideRequests, index);
+			// The all-tier policies are for adapters whose reserved account must not
+			// be selected again by ordinary routing. Compact-only policies need no reservation.
+			if (
+				!isCompactOnlySideRequestPolicy(sideRequests) &&
+				exclusiveAccount !== true
+			) {
+				throw configError(
+					`profile ${index} sideRequests requires an exact profile with exclusiveAccount true`,
+				);
+			}
+		}
+
 		const expectedProvider = optionalString(
 			candidate,
 			"expectedProvider",
@@ -561,7 +727,7 @@ export function parseModelRouteProfiles(
 		}
 		let line: QualityApprovedLine | undefined;
 		if (physicalModelPolicy === "line") {
-			const lines = getSupportedLines(CATALOG_ROLE_PROVIDER);
+			const lines = CODEX_MODEL_LINES;
 			line = lines.find((supported) => supported === candidate.line);
 			if (!line) {
 				throw configError(
@@ -634,9 +800,10 @@ export function parseModelRouteProfiles(
 			MAX_MODEL_ID_LENGTH,
 		);
 		// A bare family name ("opus", "mythos") on a profile that does not follow a
-		// catalog means "this family's current model". Resolve it once, here,
-		// through the router's per-release table, so every reader of logicalModel
-		// sees a concrete id and no bare alias is ever sent upstream. A
+		// catalog means "this family's current model". Resolve it here, so every
+		// reader of logicalModel sees a concrete id and no bare alias is ever sent
+		// upstream; ModelRouteProfileController parses the same text again when
+		// a family's newest model changes, so the lane follows the release. A
 		// catalog-following profile keeps its value: there it only names the role
 		// or line the catalog fills in.
 		const logicalModel = followsCatalog
@@ -690,6 +857,7 @@ export function parseModelRouteProfiles(
 			...(physicalModelPolicy === undefined ? {} : { physicalModelPolicy }),
 			...(line === undefined ? {} : { line }),
 			...(webSearchHelper === undefined ? {} : { webSearchHelper }),
+			...(sideRequests === undefined ? {} : { sideRequests }),
 		};
 		return Object.freeze(profile);
 	});
@@ -801,13 +969,13 @@ export interface ModelRouteBindingRecord {
 
 /**
  * A boot-time restore of session bindings. Requests wait on
- * `bindingRestoreGate()` until `finish()`, and `install()` is a no-op once
- * finished, so an abandoned slow read can never install stale bindings late.
+ * `bindingRestoreGate()` until `openGate()` or `finish()`. `install()` skips a
+ * session that live traffic has bound or cleared, and does nothing once finished.
  */
 export interface ModelRouteBindingRestoreSession {
 	readonly ttlMs: number;
-	readonly maxEntries: number;
 	install(records: readonly ModelRouteBindingRecord[]): number;
+	openGate(): void;
 	finish(): void;
 }
 
@@ -847,6 +1015,8 @@ export class ModelRouteSessionRegistry {
 	private readonly now: () => number;
 	private lastGeneration = 0;
 	private restoreGate: Promise<void> | null = null;
+	/** Sessions that chose a native route while a restore runs; null otherwise. */
+	private nativeDuringRestore: Set<string> | null = null;
 
 	constructor(
 		profiles: readonly ModelRouteProfile[],
@@ -968,7 +1138,7 @@ export class ModelRouteSessionRegistry {
 		}));
 	}
 
-	/** Pending while a boot-time binding restore runs; null otherwise. */
+	/** Pending until a boot-time binding restore lets routing go on; null otherwise. */
 	bindingRestoreGate(): Promise<void> | null {
 		return this.restoreGate;
 	}
@@ -978,22 +1148,27 @@ export class ModelRouteSessionRegistry {
 	 * no profiles are configured or a restore is already pending.
 	 */
 	beginBindingRestore(): ModelRouteBindingRestoreSession | null {
-		if (!this.hasProfiles || this.restoreGate !== null) return null;
-		let open: () => void = () => {};
+		if (!this.hasProfiles || this.nativeDuringRestore !== null) return null;
+		let resolveGate: () => void = () => {};
 		let finished = false;
+		this.nativeDuringRestore = new Set();
 		this.restoreGate = new Promise<void>((resolve) => {
-			open = resolve;
+			resolveGate = resolve;
 		});
+		const openGate = () => {
+			this.restoreGate = null;
+			resolveGate();
+		};
 		return {
 			ttlMs: this.ttlMs,
-			maxEntries: this.maxEntries,
 			install: (records) =>
 				finished ? 0 : this.installRestoredBindings(records),
+			openGate,
 			finish: () => {
 				if (finished) return;
 				finished = true;
-				this.restoreGate = null;
-				open();
+				this.nativeDuringRestore = null;
+				openGate();
 			},
 		};
 	}
@@ -1010,6 +1185,9 @@ export class ModelRouteSessionRegistry {
 			const profile = this.currentProfile(record.routeProfileId);
 			const key = this.bindingKey(record.callerIdentity, record.sessionId);
 			if (!profile || !key || !Number.isFinite(record.lastStartedAt)) continue;
+			// Live traffic decided after this process started; never overwrite it.
+			if (this.sessions.has(key) || this.nativeDuringRestore?.has(key))
+				continue;
 			const touchedAt = Math.min(record.lastStartedAt, now);
 			if (now - touchedAt >= this.ttlMs) continue;
 			const current = newest.get(key);
@@ -1017,20 +1195,19 @@ export class ModelRouteSessionRegistry {
 				newest.set(key, { profile, touchedAt });
 			}
 		}
-		// Oldest first, so Map insertion order matches recency and later live
-		// commits evict the least recently active restored session first.
-		const ordered = Array.from(newest)
-			.sort(([, a], [, b]) => a.touchedAt - b.touchedAt)
-			.slice(-this.maxEntries);
-		let installed = 0;
-		for (const [key, state] of ordered) {
-			// Live traffic decided after this process started; never overwrite it.
-			if (this.sessions.has(key)) continue;
-			this.evictOldestIfFull(this.sessions);
-			this.setSessionState(key, state);
-			installed += 1;
-		}
-		return installed;
+		// Map insertion order is the recency that eviction follows. History arrives
+		// newest first, so what comes now goes ahead of everything already here,
+		// oldest first, and only as far as there is room.
+		const older = Array.from(newest)
+			.sort(([, a], [, b]) => b.touchedAt - a.touchedAt)
+			.slice(0, Math.max(0, this.maxEntries - this.sessions.size))
+			.reverse();
+		if (older.length === 0) return 0;
+		const present = Array.from(this.sessions);
+		this.sessions.clear();
+		for (const [key, state] of [...older, ...present])
+			this.sessions.set(key, state);
+		return older.length;
 	}
 
 	/**
@@ -1085,6 +1262,20 @@ export class ModelRouteSessionRegistry {
 			this.rootIntents.set(key, { entries });
 		}
 		return true;
+	}
+
+	/**
+	 * The profile `resolve` would route this request to, read without
+	 * refreshing a binding or using a root intent. The proxy classifies side
+	 * requests (#1178) against it first, so a request that leaves the profile
+	 * never keeps the session's binding alive.
+	 */
+	peekProfile(input: ModelRouteResolutionInput): ModelRouteProfile | undefined {
+		if (input.isSubagent) {
+			const key = this.bindingKey(input.callerIdentity, input.sessionId);
+			return key ? this.getBinding(key, false) : undefined;
+		}
+		return this.profilesByPublicModelId.get(input.requestModel?.trim() ?? "");
 	}
 
 	resolve(
@@ -1171,6 +1362,7 @@ export class ModelRouteSessionRegistry {
 		if (!bindingKey) return;
 		if (!this.isCurrentRootIntent(bindingKey, generation, this.now())) return;
 		this.sessions.delete(bindingKey);
+		this.nativeDuringRestore?.add(bindingKey);
 		// A successful choice makes all earlier pending roots stale. This prevents
 		// an older explicit root from restoring a route after a native switch.
 		this.rootIntents.delete(bindingKey);

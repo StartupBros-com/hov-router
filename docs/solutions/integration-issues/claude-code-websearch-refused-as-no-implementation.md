@@ -112,5 +112,5 @@ GROUP BY 1,2,3 ORDER BY 1 DESC LIMIT 20;
 - #452: pricing `web_search_requests` for API-key accounts.
 - #644 (closed), PRs #645 and #646: subscription-only WebSearch helpers for exact local profiles (`accountIds` or the `anthropic-subscription` pool), and the permanent structural refusal.
 - #647 (closed): activation and the first live exact-profile helpers.
-- #431: long conversations past the replay-scan caps may be refused with `server_tool_no_implementation`; out of scope here.
+- #431: long conversations past the old replay-scan caps were refused as if they carried hosted history; the scan is now exact and uncapped.
 - #432: advisor native passthrough, the pattern this reuses. See [Claude Code /advisor was refused as an unsupported server tool](./claude-code-advisor-refused-as-unsupported-server-tool.md).

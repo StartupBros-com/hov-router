@@ -200,3 +200,124 @@ test("managed guard refuses missing ingress nonce before listening", () => {
 		}),
 	).toThrow("managed guard requires");
 });
+
+test("claimManagedTiming reclaims expired slots at capacity, across periodic sweeps, and after external map mutations", () => {
+	const claims = new Map<string, bigint>();
+	const shortTiming = createAcceptedTiming(1_000_000_000n, "100");
+	const laterTiming = createAcceptedTiming(2_000_000_000n, "1000");
+
+	// Fill to capacity = 2 with short-lived entries (cleanup at 1.1s)
+	expect(
+		claimManagedTiming(
+			claims,
+			shortTiming,
+			{ ...binding, attemptOrdinal: 1 },
+			1_000_000_000n,
+			2,
+		),
+	).toBe(true);
+	expect(
+		claimManagedTiming(
+			claims,
+			shortTiming,
+			{ ...binding, attemptOrdinal: 2 },
+			1_000_000_000n,
+			2,
+		),
+	).toBe(true);
+	// Full while unexpired -> rejects without scanning past limit
+	expect(
+		claimManagedTiming(
+			claims,
+			shortTiming,
+			{ ...binding, attemptOrdinal: 3 },
+			1_050_000_000n,
+			2,
+		),
+	).toBe(false);
+	// Once past cleanupDeadline (1.1s), capacity is reclaimed and new claim succeeds
+	expect(
+		claimManagedTiming(
+			claims,
+			laterTiming,
+			{ ...binding, attemptOrdinal: 3 },
+			2_000_000_000n,
+			2,
+		),
+	).toBe(true);
+	// Exact same key can be reclaimed once its previous cleanupDeadline has passed
+	expect(
+		claimManagedTiming(
+			claims,
+			laterTiming,
+			{ ...binding, attemptOrdinal: 1 },
+			2_000_000_000n,
+			2,
+		),
+	).toBe(true);
+
+	// External map mutation resyncs minDeadline tracking
+	const mutated = new Map<string, bigint>();
+	expect(
+		claimManagedTiming(
+			mutated,
+			laterTiming,
+			{ ...binding, attemptOrdinal: 1 },
+			2_000_000_000n,
+			2,
+		),
+	).toBe(true);
+	mutated.set("external-expired", 100n);
+	expect(
+		claimManagedTiming(
+			mutated,
+			laterTiming,
+			{ ...binding, attemptOrdinal: 2 },
+			2_000_000_000n,
+			2,
+		),
+	).toBe(true);
+	expect(mutated.has("external-expired")).toBe(false);
+
+	// Periodic sweep keeps expired entries bounded below limit
+	const bulk = new Map<string, bigint>();
+	for (let i = 1; i <= 300; i++) {
+		const t = createAcceptedTiming(BigInt(i) * 1_000_000_000n, "100");
+		expect(
+			claimManagedTiming(
+				bulk,
+				t,
+				{ ...binding, attemptOrdinal: i },
+				BigInt(i) * 1_000_000_000n,
+				4096,
+			),
+		).toBe(true);
+	}
+	expect(bulk.size).toBeLessThan(300);
+});
+
+test("canonicalTiming rejects extra or missing fields and default-now verify rejects future timings", () => {
+	expect(() =>
+		signManagedTiming(
+			{ ...accepted, extraField: 1 } as typeof accepted,
+			binding,
+			secret,
+		),
+	).toThrow("invalid managed timing envelope");
+	const missingKey = { ...accepted } as Record<string, unknown>;
+	delete missingKey.cleanupReserveMs;
+	missingKey.bogus = 30000;
+	expect(
+		claimManagedTiming(new Map(), missingKey as typeof accepted, binding, 1n),
+	).toBe(false);
+
+	// Warm the cache, verify live timing with default `now`, and confirm future timing still fails
+	const now = monotonicNowNs();
+	const liveTiming = createAcceptedTiming(now, "10000");
+	const liveEnv = signManagedTiming(liveTiming, binding, secret);
+	expect(verifyManagedTiming(liveEnv, binding, secret)).toEqual(liveTiming);
+
+	const futureTiming = createAcceptedTiming(now + 60_000_000_000n, "10000");
+	const futureEnv = signManagedTiming(futureTiming, binding, secret);
+	expect(verifyManagedTiming(futureEnv, binding, secret)).toBeNull();
+});

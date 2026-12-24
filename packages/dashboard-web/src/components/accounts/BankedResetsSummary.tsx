@@ -71,7 +71,8 @@ export function BankedResetsSummary({
 	summary: BankedResetsSummaryData | undefined;
 	now?: number;
 }) {
-	if (!summary || summary.trackedAccounts === 0)
+	const untracked = summary?.trackedAccounts === 0;
+	if (!summary || untracked || summary.hasKnownBalance === false)
 		return (
 			<details
 				aria-label="Banked resets"
@@ -84,14 +85,14 @@ export function BankedResetsSummary({
 					)}
 				>
 					<span>Banked resets</span>
-					<span>{summary ? "Not tracked" : "not read yet"}</span>
+					<span>{untracked ? "Not tracked" : "not read yet"}</span>
 					<ChevronDown
 						aria-hidden="true"
 						className="h-4 w-4 shrink-0 group-open:rotate-180"
 					/>
 				</summary>
 				<p className="max-w-prose pb-3">
-					{summary
+					{untracked
 						? "No accounts currently report banked resets."
 						: "Waiting for banked reset data. Missing data is not a zero balance."}{" "}
 					A banked reset restores usage limits early. Using one is optional,
@@ -108,8 +109,9 @@ export function BankedResetsSummary({
 	const explanation = (
 		<p className="max-w-prose text-sm text-muted-foreground">
 			A banked reset is a saved reset that restores an account's usage limits
-			ahead of schedule. Each account's limit also resets on its own timer.
-			Using a banked reset is always your choice.
+			ahead of schedule. Each account's limit also resets on its own timer. The
+			router uses one by itself only on an account where you turned on "Use
+			banked resets automatically". Otherwise using one is your choice.
 		</p>
 	);
 

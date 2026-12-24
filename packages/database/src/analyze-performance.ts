@@ -7,9 +7,6 @@ import { analyzeIndexUsage } from "./performance-indexes";
 
 const log = new Logger("PerformanceAnalysis");
 
-/**
- * Analyze query performance and index usage
- */
 function analyzeQueryPerformance(db: Database) {
 	log.info("\n=== Query Performance Analysis ===\n");
 
@@ -86,12 +83,10 @@ function analyzeQueryPerformance(db: Database) {
 		},
 	];
 
-	// Run each test query with EXPLAIN QUERY PLAN
 	for (const test of testQueries) {
 		log.info(`\n--- ${test.name} ---`);
 
 		try {
-			// Get query plan
 			const planStmt = db.prepare(`EXPLAIN QUERY PLAN ${test.query}`);
 			const plan = planStmt.all(...test.params);
 			log.info("Query Plan:");
@@ -99,7 +94,6 @@ function analyzeQueryPerformance(db: Database) {
 				log.info(`  ${JSON.stringify(row)}`);
 			}
 
-			// Time the actual query
 			const start = performance.now();
 			const stmt = db.prepare(test.query);
 			const result = stmt.all(...test.params);
@@ -119,7 +113,6 @@ function analyzeQueryPerformance(db: Database) {
 function showIndexStats(db: Database) {
 	log.info("\n=== Index Statistics ===\n");
 
-	// Get index list with size estimates
 	const indexes = db
 		.prepare(`
 			SELECT 
@@ -155,15 +148,11 @@ function showIndexStats(db: Database) {
 		}
 	}
 
-	// Run ANALYZE to update statistics
 	log.info("\nRunning ANALYZE to update statistics...");
 	db.exec("ANALYZE");
 	log.info("Statistics updated.");
 }
 
-/**
- * Main function
- */
 function main() {
 	const dbPath = resolveDbPath();
 	log.info(`Analyzing database at: ${dbPath}\n`);
@@ -171,13 +160,10 @@ function main() {
 	const db = new Database(dbPath, { readonly: true });
 
 	try {
-		// Show basic index usage analysis
 		analyzeIndexUsage(db);
 
-		// Show detailed index statistics
 		showIndexStats(db);
 
-		// Analyze query performance
 		analyzeQueryPerformance(db);
 
 		log.info("\n=== Analysis Complete ===\n");
@@ -186,7 +172,6 @@ function main() {
 	}
 }
 
-// Run if called directly
 if (import.meta.main) {
 	main();
 }

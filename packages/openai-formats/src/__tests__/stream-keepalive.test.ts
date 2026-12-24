@@ -304,13 +304,39 @@ describe("transformStreamingResponse — keepalive ping", () => {
 		).not.toThrow();
 	});
 
-	it("clears the timer when the upstream closes without [DONE]", async () => {
+	it("clears the timer and surfaces abrupt_stream_eof when the upstream closes without finish_reason or [DONE]", async () => {
 		const scheduler = manualScheduler();
 		const { upstream, downstream } = await startToolCallStream(scheduler);
 
 		upstream.close();
 		await downstream.finished;
+		expect(downstream.text()).not.toContain("event: message_stop");
+		expect(downstream.text()).toContain("event: error");
+		expect(downstream.text()).toContain('"type":"abrupt_stream_eof"');
+		expect(scheduler.activeTimers()).toBe(0);
+	});
+
+	it("clears the timer and emits message_stop for sentinel-free explicit finish_reason", async () => {
+		const scheduler = manualScheduler();
+		const { upstream, downstream } = await startToolCallStream(scheduler);
+
+		upstream.send({
+			id: "c1",
+			model: "deepseek-v4.1-flash",
+			choices: [
+				{
+					index: 0,
+					delta: {
+						tool_calls: [{ index: 0, function: { arguments: '{"ok":true}' } }],
+					},
+					finish_reason: "tool_calls",
+				},
+			],
+		});
+		upstream.close();
+		await downstream.finished;
 		expect(downstream.text()).toContain("event: message_stop");
+		expect(downstream.text()).toContain('"stop_reason":"tool_use"');
 		expect(scheduler.activeTimers()).toBe(0);
 	});
 

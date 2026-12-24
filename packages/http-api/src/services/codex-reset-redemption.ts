@@ -18,6 +18,7 @@ import type {
 } from "@hov-router/types";
 import {
 	assessBankedResets,
+	nextAvailableCredit,
 	readResetCreditCounts,
 } from "./codex-reset-credits";
 
@@ -32,6 +33,12 @@ const SETTLED_OUTCOMES: ReadonlySet<string> = new Set<RedeemResetOutcome>([
 	"nothing_to_reset",
 	"no_credit",
 ]);
+
+interface PollAuthorization {
+	owner: string | null;
+	waitForRefill: boolean;
+	onDemand: boolean;
+}
 
 export interface CodexResetRedemptionDeps {
 	dbOps: Pick<
@@ -74,6 +81,9 @@ export type RedeemResetServiceResult =
 	| { status: 200; body: RedeemResetResponse }
 	| { status: 409 | 503; body: RedeemResetErrorBody };
 
+/** The automatic guard held the request: nothing was stored or sent. */
+export type AwaitingCapacity = { status: "awaiting_capacity" };
+
 type ServiceErrorReason = Extract<
 	RedeemResetErrorReason,
 	| "in_progress"
@@ -108,22 +118,11 @@ function refuse(
  */
 export function chooseRedeemCreditId(
 	credits: CodexResetCreditRow[],
+	now: number,
 ): string | null {
-	let best: CodexResetCreditRow | null = null;
-	for (const credit of credits) {
-		if (credit.vanishedAt != null || credit.status !== "available") continue;
-		if (best === null || redeemsBefore(credit, best)) best = credit;
-	}
-	return best?.creditId ?? null;
-}
-
-function redeemsBefore(a: CodexResetCreditRow, b: CodexResetCreditRow) {
-	if (a.expiresAt !== b.expiresAt) {
-		if (a.expiresAt == null) return false;
-		if (b.expiresAt == null) return true;
-		return a.expiresAt < b.expiresAt;
-	}
-	return a.creditId < b.creditId;
+	// A fresh positive count is authoritative even without a usable listed ID.
+	// In that case the provider chooses, just as when the list is missing.
+	return nextAvailableCredit(credits, now)?.creditId ?? null;
 }
 
 /** The available count a usage read carries, or null when it carries none. */
@@ -209,8 +208,40 @@ export class CodexResetRedemptionService {
 		accountId: string,
 		requestId: string,
 	): Promise<RedeemResetServiceResult> {
+		const result = await this.open(accountId, requestId);
+		// A manual request is never guarded; the union only says so for TS.
+		return result.status === "awaiting_capacity"
+			? refuse(409, "in_progress", { requestId })
+			: result;
+	}
+
+	/**
+	 * Open and send a request for the account's automatic-use switch (#1114),
+	 * or resend its own unanswered one when `requestId` is already stored.
+	 * `observedAt` is when the full reading behind it was fetched. Same gates
+	 * as `redeem`, plus a guard in the same statement as the insert or resend
+	 * claim: while another request on this ChatGPT account is open, no poll
+	 * since has shown room, or a request or room reading came at or after
+	 * `observedAt`, nothing is stored or sent (`awaiting_capacity`).
+	 */
+	async redeemAutomatically(
+		accountId: string,
+		requestId: string,
+		observedAt: number,
+		poll?: PollAuthorization,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
+		return this.open(accountId, requestId, observedAt, poll);
+	}
+
+	/** `observedAt` set means an automatic request, guarded as above. */
+	private async open(
+		accountId: string,
+		requestId: string,
+		observedAt?: number,
+		poll?: PollAuthorization,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
 		const stored = await this.redemptions.findByRequestId(requestId);
-		if (stored) return this.answerStored(stored, accountId);
+		if (stored) return this.answerStored(stored, accountId, observedAt);
 
 		const open = await this.redemptions.findOpenForAccount(accountId);
 		if (open) {
@@ -222,8 +253,15 @@ export class CodexResetRedemptionService {
 		const live = await credits.listCredits(accountId, {
 			includeVanished: false,
 		});
-		const now = this.deps.now();
 		if (!state) return refuse(409, "counts_stale");
+		const chatgptAccountHash =
+			await this.deps.readChatGptAccountHash(accountId);
+		if (
+			state.chatgptAccountHash !== chatgptAccountHash ||
+			(poll && poll.owner !== chatgptAccountHash)
+		)
+			return refuse(409, "counts_stale");
+		const now = this.deps.now();
 		const assessment = assessBankedResets(state, live, now);
 		if (assessment.stale) return refuse(409, "counts_stale");
 		// Like OpenAI's Codex CLI, a held reset is enough to send. OpenAI's
@@ -240,10 +278,18 @@ export class CodexResetRedemptionService {
 		const inserted = await this.redemptions.insertPending({
 			requestId,
 			accountId,
-			creditId: chooseRedeemCreditId(live),
-			chatgptAccountHash: await this.deps.readChatGptAccountHash(accountId),
+			creditId: chooseRedeemCreditId(live, now),
+			chatgptAccountHash,
 			availableBefore: assessment.availableCount,
 			at: now,
+			...(observedAt === undefined
+				? {}
+				: {
+						automatic: true,
+						observedAt,
+						expectedWaitForRefill: poll?.waitForRefill,
+						expectedOnDemand: poll?.onDemand,
+					}),
 		});
 		switch (inserted.result) {
 			case "created":
@@ -258,13 +304,16 @@ export class CodexResetRedemptionService {
 							openRequestId: inserted.row.requestId,
 						})
 					: refuse(409, "in_progress", { requestId });
+			case "guarded":
+				return { status: "awaiting_capacity" };
 		}
 	}
 
 	private async answerStored(
 		row: CodexResetRedemptionRow,
 		accountId: string,
-	): Promise<RedeemResetServiceResult> {
+		observedAt?: number,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
 		if (row.accountId !== accountId) return refuse(409, "request_conflict");
 		if (isClosed(row)) return ok(row);
 		if (
@@ -275,12 +324,13 @@ export class CodexResetRedemptionService {
 		}
 		// An unclear or retryable answer, or a pending attempt that never
 		// finished: resend the same id and credit, whatever the counts say.
-		return this.resend(row);
+		return this.resend(row, observedAt);
 	}
 
 	private async resend(
 		row: CodexResetRedemptionRow,
-	): Promise<RedeemResetServiceResult> {
+		observedAt?: number,
+	): Promise<RedeemResetServiceResult | AwaitingCapacity> {
 		if (!this.deps.hasRedeemer()) {
 			return refuse(503, "not_sent", { requestId: row.requestId });
 		}
@@ -289,8 +339,22 @@ export class CodexResetRedemptionService {
 			expectedState: row.state,
 			expectedAttemptedAt: row.attemptedAt,
 			at,
+			...(observedAt === undefined ? {} : { observedAt }),
 		});
-		if (claimed === 0) return this.answerWithoutSending(row.requestId);
+		if (claimed === 0) {
+			if (observedAt !== undefined) {
+				// Unmoved by anyone else, so the automatic guard refused it.
+				const now = await this.redemptions.findByRequestId(row.requestId);
+				if (
+					now &&
+					now.state === row.state &&
+					now.attemptedAt === row.attemptedAt
+				) {
+					return { status: "awaiting_capacity" };
+				}
+			}
+			return this.answerWithoutSending(row.requestId);
+		}
 		return this.send(row, at);
 	}
 

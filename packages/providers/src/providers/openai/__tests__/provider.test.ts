@@ -1,18 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { AuthError } from "@hov-router/core";
 import type { Account } from "@hov-router/types";
 import { OpenAICompatibleProvider } from "../provider";
-
-const SKILL_MARKER = "Base directory for this skill: ";
-
-/** Build marker-bearing text of exactly `totalLength` characters. */
-function makeSkillText(dir: string, totalLength: number): string {
-	const header = `${SKILL_MARKER}${dir}\n`;
-	const body = "x".repeat(Math.max(0, totalLength - header.length));
-	return header + body;
-}
 
 describe("OpenAICompatibleProvider", () => {
 	let provider: OpenAICompatibleProvider;
@@ -541,84 +529,6 @@ describe("OpenAICompatibleProvider", () => {
 		});
 	});
 
-	describe("skill elision", () => {
-		let tmpDir: string;
-		const originalConfigPath = process.env.HOV_ROUTER_CONFIG_PATH;
-		const originalBlocked = process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-
-		beforeEach(() => {
-			tmpDir = mkdtempSync(join(tmpdir(), "hov-router-skill-elision-openai-"));
-			process.env.HOV_ROUTER_CONFIG_PATH = join(tmpDir, "config.json");
-		});
-
-		afterEach(() => {
-			rmSync(tmpDir, { recursive: true, force: true });
-			if (originalConfigPath === undefined) {
-				delete process.env.HOV_ROUTER_CONFIG_PATH;
-			} else {
-				process.env.HOV_ROUTER_CONFIG_PATH = originalConfigPath;
-			}
-			if (originalBlocked === undefined) {
-				delete process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-			} else {
-				process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = originalBlocked;
-			}
-		});
-
-		it("elides a blocked skill bundle before translating to OpenAI format", async () => {
-			process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = "some-skill";
-			const bundleText = makeSkillText("some-skill", 12_000);
-			const anthropicRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				max_tokens: 1000,
-				messages: [
-					{ role: "user", content: [{ type: "text", text: bundleText }] },
-				],
-			};
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(anthropicRequest),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				mockAccount,
-			);
-			const body = await transformed.json();
-			const content = body.messages[0].content as string;
-
-			expect(content).toContain("[hov-router]");
-			expect(content).not.toContain(bundleText);
-			expect(content.length).toBeLessThan(200);
-		});
-
-		it("leaves a bundle for a skill not in the blocklist unchanged", async () => {
-			process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = "other-skill";
-			const bundleText = makeSkillText("some-skill", 12_000);
-			const anthropicRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				max_tokens: 1000,
-				messages: [
-					{ role: "user", content: [{ type: "text", text: bundleText }] },
-				],
-			};
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(anthropicRequest),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				mockAccount,
-			);
-			const body = await transformed.json();
-
-			expect(body.messages[0].content).toBe(bundleText);
-		});
-	});
-
 	describe("DashScope physical model hooks", () => {
 		function dashscopeAccount(modelMappings?: Record<string, string>): Account {
 			return {
@@ -942,6 +852,85 @@ describe("OpenAICompatibleProvider", () => {
 			const body = await transformed.json();
 			expect(body.model).toBe("claude-3-haiku-20241022");
 			expect(body.enable_thinking).toBeUndefined();
+		});
+
+		it("forwards translated output_config.format json_schema as OpenAI response_format", async () => {
+			const request = new Request("https://example.com/v1/messages", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: "claude-haiku-5-5",
+					max_tokens: 100,
+					output_config: {
+						format: {
+							type: "json_schema",
+							schema: {
+								type: "object",
+								properties: { status: { type: "string" } },
+								required: ["status"],
+								additionalProperties: false,
+							},
+						},
+					},
+					messages: [{ role: "user", content: "Classify" }],
+				}),
+			});
+
+			const transformed = await provider.transformRequestBody(
+				request,
+				mockAccount,
+			);
+			const body = await transformed.json();
+			expect(body.output_config).toBeUndefined();
+			expect(body.response_format).toEqual({
+				type: "json_schema",
+				json_schema: {
+					name: "response",
+					strict: true,
+					schema: {
+						type: "object",
+						properties: { status: { type: "string" } },
+						required: ["status"],
+						additionalProperties: false,
+					},
+				},
+			});
+		});
+
+		it("reuses attached RequestBodyMetadata without re-reading request.json() and attaches metadata to the transformed request (#1268)", async () => {
+			const { attachRequestBodyMetadata, getRequestBodyMetadata } =
+				await import("@hov-router/core");
+			const parsed = {
+				model: "claude-sonnet-4-5",
+				max_tokens: 128,
+				messages: [{ role: "user", content: "Hello metadata" }],
+			};
+			const text = JSON.stringify(parsed);
+			const request = attachRequestBodyMetadata(
+				new Request("https://example.com/v1/messages", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: text,
+				}),
+				{ text, parsed, parsedMutable: false },
+			);
+			let jsonCalls = 0;
+			request.json = () => {
+				jsonCalls += 1;
+				throw new Error("should not call request.json() when metadata exists");
+			};
+
+			const transformed = await provider.transformRequestBody(
+				request,
+				mockAccount,
+			);
+			expect(jsonCalls).toBe(0);
+			const outMeta = getRequestBodyMetadata(transformed);
+			expect(outMeta).toBeDefined();
+			expect(outMeta?.parsed?.model).toBe("claude-sonnet-4-5");
+			expect(outMeta?.text).toBe(await transformed.text());
+			// Shared input metadata object was not mutated in place
+			expect(parsed.model).toBe("claude-sonnet-4-5");
 		});
 	});
 });

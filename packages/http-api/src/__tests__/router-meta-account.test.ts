@@ -15,10 +15,31 @@ describe("APIRouter — Meta account ingress aliases", () => {
 			getUsageThrottlingWeeklyEnabled: () => false,
 		} as unknown as Config;
 		const alertService = {
-			listAlerts: async () => [],
-			getUnacknowledgedCount: async () => 0,
-			acknowledgeAlert: async () => true,
-			acknowledgeAll: async () => {},
+			list: async () => ({
+				incidents: [],
+				counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+				rules: [],
+				webhook: { configured: false, kind: "none" as const, lastError: null },
+			}),
+			acknowledge: async () => true,
+			acknowledgeAll: async () => 0,
+			snooze: async () => true,
+			resolve: async () => true,
+			getConfig: () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			updateConfig: async () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			testWebhook: async () => ({ ok: true, kind: "none" as const }),
 		};
 		const context = {
 			db: dbOps.getAdapter(),

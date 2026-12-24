@@ -85,7 +85,7 @@ journalctl -u hov-router.service --since "2026-11-22 00:00 UTC" -o short-iso-pre
 
 ## Why This Matters
 
-#1042 stays open until production shows #1046 working, and whoever checks it next will read the same journal. Pooling the start classes made a start that tested nothing look like a 9-in-10 confirmation. Placing lines by the newest start points at a 5 s main-thread stall in a serving backend that never happened: the work belonged to a backend that had already been replaced and was shutting down. Each mistake ends as a confident, wrong sentence in an issue comment, and that is worse than writing nothing.
+#1042's step 3 was dropped, but whoever checks #1046's startup scans next will read the same journal. Pooling the start classes made a start that tested nothing look like a 9-in-10 confirmation. Placing lines by the newest start points at a 5 s main-thread stall in a serving backend that never happened: the work belonged to a backend that had already been replaced and was shutting down. Each mistake ends as a confident, wrong sentence in an issue comment, and that is worse than writing nothing.
 
 ## When to Apply
 
@@ -116,7 +116,7 @@ The first two starts on a build with #1046 were at 2026-11-26 00:01Z and 00:52Z.
 
 ## Related
 
-- #1042: the issue that made main-thread reads opt-in. It stays open on the live check for the startup scans, and its comments correct the pooled count.
+- #1042: the issue that made main-thread reads opt-in. Its step 3, moving the remaining per-request reads off the thread, was dropped, and its comments correct the pooled count.
 - #1046: the startup scans moved to the bulk reader.
 - [verify-fix-ancestry-before-citing-a-measured-rate.md](verify-fix-ancestry-before-citing-a-measured-rate.md): which build a measured production rate came from. This doc covers which starts and which process.
 - [read-event-loop-stall-host-fields-before-blaming-sql.md](../performance-issues/read-event-loop-stall-host-fields-before-blaming-sql.md): the fields on an event-loop stall line, including "began N s after process start".

@@ -45,9 +45,6 @@ export function createReauthNeededHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create account token health handler
- */
 export function createAccountTokenHealthHandler(
 	dbOps: DatabaseOperations,
 	accountName: string,
@@ -65,7 +62,6 @@ export function createAccountTokenHealthHandler(
 			);
 		}
 
-		// Find account by name from all accounts
 		const accounts = await dbOps.getAllAccounts();
 		const account = accounts.find((a) => a.name === accountName);
 

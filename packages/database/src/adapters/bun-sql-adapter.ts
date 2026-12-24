@@ -23,6 +23,7 @@ export type OffThreadReadLane = "bulk" | "interactive";
 /** The off-thread writer as the adapter sees it (see OffThreadWriter). */
 export interface SqlWriter {
 	run(sql: string, params: unknown[]): Promise<number>;
+	runVoid?(sql: string, params: unknown[]): Promise<void>;
 	runGet<R>(sql: string, params: unknown[]): Promise<R | null>;
 	batch(statements: BatchStatement[]): Promise<number[]>;
 	close(): Promise<void>;
@@ -50,10 +51,9 @@ export { BatchExpectedChangesError, type BatchStatement };
  *
  * `queryOffThread` and `getOffThread` read on a reader thread when one is
  * attached, and never move to this connection, whose thread also serves live
- * streams (#921). `queryMain` and `getMain` read on this connection; every call
- * to them is listed in `__tests__/main-thread-reads.json`, so a new one shows up
- * in review instead of in a production stall (#1042). The `run*`
- * methods write through the off-thread writer when one is attached, and on
+ * streams (#921). `queryMain` and `getMain` read on this connection, so keep
+ * them to small lookups; aggregates and scans use `queryOffThread` with a lane.
+ * The `run*` methods write through the off-thread writer when one is attached, and on
  * this connection otherwise.
  *
  * `runBatchWithChanges` is the only atomic multi-statement write. There is no
@@ -170,14 +170,12 @@ export class BunSqlAdapter {
 		if (!reader) return this.getMain<R>(sql, params);
 		return this.withBusyRetry(() => reader.get<R>(sql, params));
 	}
-	/** The underlying bun:sqlite Database */
 	private readonly sqliteDb: Database;
 
 	constructor(sqliteDb: Database) {
 		this.sqliteDb = sqliteDb;
 	}
 
-	/** Return the underlying bun:sqlite Database. */
 	getSQLiteDb(): Database {
 		return this.sqliteDb;
 	}
@@ -217,8 +215,7 @@ export class BunSqlAdapter {
 	/**
 	 * Execute a SELECT on this connection, returning every row. Its thread also
 	 * relays every live stream, so a slow read here pauses all of them. Prefer
-	 * queryOffThread; a new call here fails main-thread-reads.test.ts until it is
-	 * listed in main-thread-reads.json.
+	 * queryOffThread. Aggregates and scans must use queryOffThread with a lane.
 	 */
 	async queryMain<R>(sqlStr: string, params: unknown[] = []): Promise<R[]> {
 		const db = this.sqliteDb;
@@ -263,9 +260,13 @@ export class BunSqlAdapter {
 	 */
 	async run(sqlStr: string, params: unknown[] = []): Promise<void> {
 		const db = this.sqliteDb;
-		// run() resolves to void, so the two paths' results are not compared.
+		// run() resolves to void, so skip the trailing SELECT changes() round-trip
+		// on the worker when runVoid is available.
 		await this.viaWriter<unknown>(
-			(writer) => writer.run(sqlStr, params),
+			(writer) =>
+				writer.runVoid
+					? writer.runVoid(sqlStr, params)
+					: writer.run(sqlStr, params),
 			// biome-ignore lint/suspicious/noExplicitAny: SQLite params can be any binding type
 			() => this.withBusyRetry(() => db.run(sqlStr, params as any[])),
 		);
@@ -332,9 +333,6 @@ export class BunSqlAdapter {
 		return;
 	}
 
-	/**
-	 * Close the database connection.
-	 */
 	async close(): Promise<void> {
 		// PRAGMA wal_checkpoint is best-effort cleanup. It can fail with
 		// SQLITE_IOERR_VNODE (errno 6922) when the underlying file or its

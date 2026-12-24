@@ -823,10 +823,8 @@ describe("CacheBodyStore", () => {
 		});
 
 		it("is a no-op when the map is empty", () => {
-			// Ensure map is empty.
 			expect(cacheBodyStore.getAllCachedAccounts()).toHaveLength(0);
 
-			// Should not throw.
 			expect(() => cacheBodyStore.evictStaleEntries(5)).not.toThrow();
 
 			expect(cacheBodyStore.getAllCachedAccounts()).toHaveLength(0);

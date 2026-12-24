@@ -154,7 +154,6 @@ describe("RateLimitProgress", () => {
 		// severity critical -> red indicator; is_active -> "binding" marker.
 		expect(html).toContain("bg-(--danger-solid)");
 		expect(html).toContain("limiting");
-		// Session / Weekly group headers.
 		expect(html).toContain("Session");
 		expect(html).toContain("Weekly");
 	});
@@ -335,7 +334,6 @@ describe("RateLimitProgress", () => {
 				showWeekly
 			/>,
 		);
-		// Both windows render as clearly labelled rows.
 		expect(html).toContain("Usage (5-hour)");
 		expect(html).toContain("Usage (Weekly)");
 		// Each window's own utilization surfaces — 25% for 5h (free), 90% for 7d
@@ -370,10 +368,8 @@ describe("RateLimitProgress", () => {
 				showWeekly
 			/>,
 		);
-		// 5-hour still renders.
 		expect(html).toContain("Usage (5-hour)");
 		expect(html).toContain("25%");
-		// No "Weekly" row, no N/A placeholder.
 		expect(html).not.toContain("Usage (Weekly)");
 		expect(html).not.toContain("N/A");
 	});
@@ -683,7 +679,7 @@ describe("RateLimitProgress codex extras: code-review row + live countdowns", ()
 
 	it("ticks the five_hour window reset countdown live instead of the old static Xh Ym text", () => {
 		setSystemTime(FIXED_NOW);
-		const fiveHourReset = new Date(FIXED_NOW + 45 * 1000).toISOString(); // 45s away
+		const fiveHourReset = new Date(FIXED_NOW + 45 * 1000).toISOString();
 		const html = renderToStaticMarkup(
 			<RateLimitProgress
 				resetIso={fiveHourReset}

@@ -16,12 +16,19 @@ import {
 	accountResetWindows,
 	describeRedeemAnswer,
 	formatWindowReset,
+	openAutomaticRequestId,
 	openResetFlow,
 	type ResetFlowState,
 	type ResetWindow,
 	receiveAnswer,
 	startSending,
 } from "./reset-redemption-flow";
+
+import {
+	type ResetTimingContext,
+	ResetTimingHint,
+	useResetTiming,
+} from "./reset-timing";
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -39,10 +46,13 @@ function ConfirmBody({
 	resets,
 	windows,
 	now,
+	resend,
 }: {
 	resets: BankedResets;
 	windows: ResetWindow[];
 	now: number;
+	/** The flow holds the automatic switch's unanswered request (#1114). */
+	resend: boolean;
 }) {
 	const weekFromNow = `${formatBankedResetExpiry(now + SEVEN_DAYS_MS)} UTC`;
 	return (
@@ -57,7 +67,11 @@ function ConfirmBody({
 					</li>
 				</ul>
 			</div>
-			<p>{spendSentence(resets)}</p>
+			<p>
+				{resend
+					? "This sends the automatic request OpenAI has not answered again. It reuses that request's id, so it cannot use a second reset."
+					: spendSentence(resets)}
+			</p>
 			{windows.length > 0 ? (
 				<div>
 					<p>Without a reset, this account's windows reset:</p>
@@ -77,6 +91,7 @@ function ConfirmBody({
 }
 
 export interface UseResetPanelProps {
+	timing?: ResetTimingContext;
 	accountName: string;
 	resets: BankedResets;
 	windows: ResetWindow[];
@@ -89,9 +104,10 @@ export interface UseResetPanelProps {
 /**
  * The confirmation's header, body and footer, without the portal, so it can
  * be rendered on its own. Only "Use 1 reset" and "Try again" send anything,
- * and "No, go back" holds the initial focus.
+ * and the action that closes without sending holds the initial focus.
  */
 export function UseResetPanel({
+	timing,
 	accountName,
 	resets,
 	windows,
@@ -101,6 +117,11 @@ export function UseResetPanel({
 	onClose,
 }: UseResetPanelProps) {
 	const sending = flow.phase === "sending";
+	const resend = flow.requestId === openAutomaticRequestId(resets);
+	const hint = useResetTiming(
+		flow.phase === "confirm" && !resend ? timing : undefined,
+		now,
+	);
 	const view =
 		flow.phase === "answered" && flow.answer
 			? describeRedeemAnswer(flow.answer)
@@ -109,7 +130,7 @@ export function UseResetPanel({
 	return (
 		<>
 			<DialogHeader>
-				<DialogTitle>
+				<DialogTitle className="px-6 leading-tight sm:ps-0">
 					{view
 						? `Banked reset on ${accountName}`
 						: `Use one banked reset on ${accountName}?`}
@@ -119,24 +140,34 @@ export function UseResetPanel({
 				</DialogDescription>
 			</DialogHeader>
 
-			{!view && <ConfirmBody resets={resets} windows={windows} now={now} />}
-
-			{/* One live region for both phases, so the result is announced. */}
-			<div role="status" className="space-y-2 text-sm">
-				{sending && <p>Sending the request to OpenAI...</p>}
-				{view?.lines.map((line) => (
-					<p key={line}>{line}</p>
-				))}
-				{view?.counts && <p className="tabular-nums">{view.counts}</p>}
-				{view?.showsCliPointer && (
-					<p>
-						The Codex CLI signed in to this account can still redeem it: run{" "}
-						<code>/usage</code> and choose <code>Redeem reset</code>.
-					</p>
+			<div className="space-y-3 overflow-y-auto overscroll-contain">
+				{hint && <ResetTimingHint hint={hint} />}
+				{!view && (
+					<ConfirmBody
+						resets={resets}
+						windows={windows}
+						now={now}
+						resend={resend}
+					/>
 				)}
+
+				{/* One live region for both phases, so the result is announced. */}
+				<div role="status" className="space-y-2 text-sm">
+					{sending && <p>Sending the request to OpenAI...</p>}
+					{view?.lines.map((line) => (
+						<p key={line}>{line}</p>
+					))}
+					{view?.counts && <p className="tabular-nums">{view.counts}</p>}
+					{view?.showsCliPointer && (
+						<p>
+							The Codex CLI signed in to this account can still redeem it: run{" "}
+							<code>/usage</code> and choose <code>Redeem reset</code>.
+						</p>
+					)}
+				</div>
 			</div>
 
-			<DialogFooter>
+			<DialogFooter className="gap-y-2">
 				{view ? (
 					<>
 						{view.canRetry && (
@@ -152,15 +183,24 @@ export function UseResetPanel({
 					<>
 						<Button
 							size="touch"
-							variant="outline"
+							variant={hint?.canWait ? "default" : "outline"}
 							autoFocus
 							disabled={sending}
 							onClick={onClose}
 						>
-							No, go back
+							{hint?.canWait ? "Wait for now" : "No, go back"}
 						</Button>
-						<Button size="touch" disabled={sending} onClick={onConfirm}>
-							{sending ? "Sending..." : "Use 1 reset"}
+						<Button
+							size="touch"
+							variant={hint?.canWait ? "outline" : "default"}
+							disabled={sending}
+							onClick={onConfirm}
+						>
+							{sending
+								? "Sending..."
+								: resend
+									? "Send it again"
+									: "Use 1 reset"}
 						</Button>
 					</>
 				)}
@@ -176,14 +216,22 @@ export function UseResetPanel({
  */
 export function UseResetDialog({
 	account,
+	timing,
 	redeem,
 	onClose,
 }: {
 	account: Account;
+	timing?: ResetTimingContext;
 	redeem: (accountId: string, requestId: string) => Promise<RedeemResetAnswer>;
 	onClose: () => void;
 }) {
-	const [flow, setFlow] = useState<ResetFlowState>(() => openResetFlow());
+	// An unanswered automatic request is finished, never joined by a new one.
+	const [flow, setFlow] = useState<ResetFlowState>(() => {
+		const open = account.bankedResets
+			? openAutomaticRequestId(account.bankedResets)
+			: null;
+		return open ? openResetFlow(() => open) : openResetFlow();
+	});
 	// Controller-mounted dialogs have no Radix trigger to restore focus to.
 	const [returnFocusTo] = useState(() =>
 		typeof document !== "undefined" &&
@@ -222,7 +270,7 @@ export function UseResetDialog({
 			}}
 		>
 			<DialogContent
-				className="max-w-md"
+				className="max-h-[95dvh] max-w-md grid-rows-[auto_minmax(6rem,1fr)_auto] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]"
 				onCloseAutoFocus={(event) => {
 					if (!returnFocusTo?.isConnected) return;
 					event.preventDefault();
@@ -231,6 +279,7 @@ export function UseResetDialog({
 			>
 				<UseResetPanel
 					accountName={account.name}
+					timing={timing}
 					resets={resets}
 					// Codex usage arrives in the Anthropic window shape (RateLimitProgress).
 					windows={accountResetWindows(

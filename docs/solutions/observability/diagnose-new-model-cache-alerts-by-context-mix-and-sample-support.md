@@ -1,6 +1,7 @@
 ---
 title: Diagnose new-model cache alerts by context mix and sample support
 date: 2026-09-29
+last_updated: 2026-12-10
 category: observability
 module: cache-health
 problem_type: best_practice
@@ -18,6 +19,8 @@ tags:
 ---
 
 # Diagnose new-model cache alerts by context mix and sample support
+
+> **2026-12-10 update (PR #1204):** The automated cache-reuse alert state machine (`packages/http-api/src/services/cache-health.ts`, `packages/database/src/repositories/cache-health.repository.ts`, and `cache_health_state`) was retired in the move to the stateful [Incident Engine](stateful-incident-engine-and-level-triggered-pool-reconciliation.md), replaced by a lightweight `telemetry.cache_gap` monitoring-blindness probe. The context-mix diagnostic method below remains valid whenever investigating prompt-cache reuse directly from the `requests` table.
 
 ## Context
 

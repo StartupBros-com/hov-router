@@ -39,7 +39,6 @@ async function embedAssets() {
 		};
 	}
 
-	// Generate TypeScript module
 	const tsCode = `// Auto-generated - do not edit
 // Generated from dashboard build artifacts
 
@@ -66,7 +65,6 @@ export const dashboardManifest = ${JSON.stringify(
 	return tsCode;
 }
 
-// Run if executed directly
 if (import.meta.main) {
 	const code = await embedAssets();
 	console.log(code);

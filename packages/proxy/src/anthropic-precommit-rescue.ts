@@ -1,4 +1,8 @@
-import { extractClaudeVersion } from "@hov-router/core";
+import {
+	createStreamLifecycleController,
+	extractClaudeVersion,
+	registerStreamLifecycle,
+} from "@hov-router/core";
 import {
 	assertManagedWorkAvailable,
 	managedRemainingMs,
@@ -26,9 +30,9 @@ export const CLAUDE_CODE_PRECOMMIT_WATCHDOG_MS = 180_000;
 export const CLAUDE_CODE_SEMANTIC_WATCHDOG_HEADROOM_MS = 30_000;
 export const ANTHROPIC_PRECOMMIT_RESCUE_COMMITMENT_DEADLINE_MS =
 	CLAUDE_CODE_PRECOMMIT_WATCHDOG_MS - CLAUDE_CODE_SEMANTIC_WATCHDOG_HEADROOM_MS;
-// PR #70 makes rescue pings visible to Claude Code's stream iterator, so its
-// local 180s watchdog stays satisfied by the 25s rescue-ping cadence once
-// activated at 135s; the client's real ceiling is its API_TIMEOUT_MS of 900s.
+// Claude Code 2.1.222 and later count gateway pings as stream activity, so the
+// 25s rescue-ping cadence, once activated at 135s, keeps its stream watchdog
+// satisfied; the client's real ceiling is its API_TIMEOUT_MS of 900s.
 // Issue #356 (2026-09-20: 374 frames, 0 meaningful, aborted at 480070ms) showed
 // an 8-minute budget aborts a legitimate long non-interactive thinking phase
 // well before that ceiling. Set the budget to 14 minutes, 60s of headroom
@@ -551,113 +555,123 @@ function createRescueResponse(
 		}
 	});
 
-	const body = new ReadableStream<Uint8Array>({
-		start(controller) {
-			const enqueuePing = (): void => {
-				if (cancelled || closed) return;
-				if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-					return;
-				}
-				controller.enqueue(
-					encoder.encode(ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME),
+	const handleRescueCancel = async (reason: unknown): Promise<void> => {
+		if (cancelled) return;
+		cancelled = true;
+		stopTimers();
+		abortOnce(reason);
+		if (settledResult && settledResult !== DEADLINE_ELAPSED) {
+			if (settledResult.kind === "response") {
+				await waitForCancellationCleanup(
+					cancelResolvedResponseOnce(settledResult.response, reason),
 				);
-			};
-
-			enqueuePing();
-			pingTimer = setInterval(enqueuePing, pingIntervalMs);
-		},
-
-		async pull(controller) {
-			const closeWithSanitizedError = (
-				errorFrame = ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME,
-			): void => {
-				if (cancelled || closed) return;
-				stopTimers();
-				closed = true;
-				controller.enqueue(encoder.encode(errorFrame));
-				controller.close();
-			};
-			const result = settledResult ?? (await routedResult);
-			if (cancelled || closed) return;
-
-			if (result === DEADLINE_ELAPSED || result.kind === "error") {
-				const commitmentDeadlineElapsed =
-					result === DEADLINE_ELAPSED || Date.now() >= commitmentDeadlineAt;
-				reportRescueTerminal(
-					commitmentDeadlineElapsed
-						? "anthropic_rescue_commitment_deadline"
-						: "anthropic_rescue_routing_error",
-				);
-				closeWithSanitizedError();
-				return;
 			}
-			if (!isSuccessfulAnthropicPreCommitRescueSse(result.response)) {
-				const authoritativeContextOverflow =
-					authoritativeContextOverflowTerminals.has(result.response);
-				reportRescueTerminal(
-					authoritativeContextOverflow
-						? "context_length_exceeded"
-						: "anthropic_rescue_non_sse_response",
-				);
-				closeWithSanitizedError(
-					authoritativeContextOverflow
-						? ANTHROPIC_PRECOMMIT_RESCUE_CONTEXT_OVERFLOW_FRAME
-						: ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME,
-				);
-				void cancelResolvedResponseOnce(
-					result.response,
-					"translated delayed non-SSE response",
-				);
-				return;
-			}
-			reportResponseAccepted();
+			return;
+		}
+		await waitForCancellationCleanup(cancelLateResponse(reason));
+	};
 
-			// A queued rescue ping already satisfies downstream demand. Do not read a
-			// winner chunk until the queue has capacity again.
-			if (controller.desiredSize !== null && controller.desiredSize <= 0)
-				return;
-			const responseBody = result.response.body;
-			if (!responseBody) {
-				closeWithSanitizedError();
-				return;
-			}
-			winnerReader ??= responseBody.getReader();
-			const reader = winnerReader;
-			try {
-				const read = await reader.read();
-				if (cancelled || closed) return;
-				if (read.done) {
+	const lifecycle = createStreamLifecycleController(handleRescueCancel);
+
+	const body = registerStreamLifecycle(
+		new ReadableStream<Uint8Array>({
+			start(controller) {
+				lifecycle.bindController(controller);
+				const enqueuePing = (): void => {
+					if (cancelled || closed || lifecycle.settled) return;
+					if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+						return;
+					}
+					lifecycle.emitChunk(
+						encoder.encode(ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME),
+					);
+				};
+
+				enqueuePing();
+				pingTimer = setInterval(enqueuePing, pingIntervalMs);
+			},
+
+			async pull(controller) {
+				const closeWithSanitizedError = (
+					errorFrame = ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME,
+				): void => {
+					if (cancelled || closed || lifecycle.settled) return;
+					stopTimers();
 					closed = true;
-					controller.close();
+					lifecycle.emitChunk(encoder.encode(errorFrame));
+					lifecycle.close();
+				};
+				const result = settledResult ?? (await routedResult);
+				if (cancelled || closed || lifecycle.settled) return;
+
+				if (result === DEADLINE_ELAPSED || result.kind === "error") {
+					const commitmentDeadlineElapsed =
+						result === DEADLINE_ELAPSED || Date.now() >= commitmentDeadlineAt;
+					reportRescueTerminal(
+						commitmentDeadlineElapsed
+							? "anthropic_rescue_commitment_deadline"
+							: "anthropic_rescue_routing_error",
+					);
+					closeWithSanitizedError();
 					return;
 				}
-				controller.enqueue(read.value);
-				winnerChunkForwarded = true;
-			} catch {
-				closeWithSanitizedError(
-					winnerChunkForwarded
-						? ANTHROPIC_PRECOMMIT_RESCUE_PARTIAL_ERROR_FRAME
-						: ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME,
-				);
-			}
-		},
+				if (!isSuccessfulAnthropicPreCommitRescueSse(result.response)) {
+					const authoritativeContextOverflow =
+						authoritativeContextOverflowTerminals.has(result.response);
+					reportRescueTerminal(
+						authoritativeContextOverflow
+							? "context_length_exceeded"
+							: "anthropic_rescue_non_sse_response",
+					);
+					closeWithSanitizedError(
+						authoritativeContextOverflow
+							? ANTHROPIC_PRECOMMIT_RESCUE_CONTEXT_OVERFLOW_FRAME
+							: ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME,
+					);
+					void cancelResolvedResponseOnce(
+						result.response,
+						"translated delayed non-SSE response",
+					);
+					return;
+				}
+				reportResponseAccepted();
 
-		async cancel(reason) {
-			if (cancelled) return;
-			cancelled = true;
-			stopTimers();
-			abortOnce(reason);
-			if (settledResult && settledResult !== DEADLINE_ELAPSED) {
-				if (settledResult.kind === "response") {
-					await waitForCancellationCleanup(
-						cancelResolvedResponseOnce(settledResult.response, reason),
+				// A queued rescue ping already satisfies downstream demand. Do not read a
+				// winner chunk until the queue has capacity again.
+				if (controller.desiredSize !== null && controller.desiredSize <= 0)
+					return;
+				const responseBody = result.response.body;
+				if (!responseBody) {
+					closeWithSanitizedError();
+					return;
+				}
+				winnerReader ??= responseBody.getReader();
+				const reader = winnerReader;
+				try {
+					const read = await reader.read();
+					if (cancelled || closed || lifecycle.settled) return;
+					if (read.done) {
+						closed = true;
+						lifecycle.close();
+						return;
+					}
+					lifecycle.emitChunk(read.value);
+					winnerChunkForwarded = true;
+				} catch {
+					closeWithSanitizedError(
+						winnerChunkForwarded
+							? ANTHROPIC_PRECOMMIT_RESCUE_PARTIAL_ERROR_FRAME
+							: ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME,
 					);
 				}
-				return;
-			}
-			await waitForCancellationCleanup(cancelLateResponse(reason));
-		},
-	});
+			},
+
+			cancel(reason) {
+				return lifecycle.cancel(reason);
+			},
+		}),
+		lifecycle.handle,
+	);
 
 	return new Response(body, {
 		status: 200,

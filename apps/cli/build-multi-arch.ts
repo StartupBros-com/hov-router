@@ -18,7 +18,6 @@ export interface Platform {
 	description: string;
 }
 
-// Get project root directory (two levels up from this script)
 const projectRoot = join(import.meta.dir, "../..");
 
 const platforms: Platform[] = [
@@ -98,7 +97,6 @@ async function buildWorker() {
 		);
 	}
 
-	// Write empty inline-integrity-check-worker.ts placeholder
 	const inlineIntegrityCheckWorkerPlaceholderPath = join(
 		projectRoot,
 		"packages/database/src/inline-integrity-check-worker.ts",
@@ -110,7 +108,6 @@ async function buildWorker() {
 		);
 	}
 
-	// Write empty inline-reader-worker.ts placeholder
 	const inlineReaderWorkerPlaceholderPath = join(
 		projectRoot,
 		"packages/database/src/inline-reader-worker.ts",
@@ -140,11 +137,9 @@ async function buildWorker() {
 		{ stdio: "inherit" },
 	);
 
-	// Encode vacuum worker
 	const vacuumWorkerCode = await Bun.file("dist/vacuum-worker.js").text();
 	const vacuumEncoded = Buffer.from(vacuumWorkerCode).toString("base64");
 
-	// Write inline vacuum worker
 	const inlineVacuumWorkerPath = join(
 		projectRoot,
 		"packages/database/src/inline-vacuum-worker.ts",
@@ -160,7 +155,6 @@ async function buildWorker() {
 		{ stdio: "inherit" },
 	);
 
-	// Encode integrity-check worker
 	const integrityCheckWorkerCode = await Bun.file(
 		"dist/integrity-check-worker.js",
 	).text();
@@ -168,7 +162,6 @@ async function buildWorker() {
 		"base64",
 	);
 
-	// Write inline integrity-check worker
 	const inlineIntegrityCheckWorkerPath = join(
 		projectRoot,
 		"packages/database/src/inline-integrity-check-worker.ts",
@@ -184,11 +177,9 @@ async function buildWorker() {
 		{ stdio: "inherit" },
 	);
 
-	// Encode reader worker
 	const readerWorkerCode = await Bun.file("dist/reader-worker.js").text();
 	const readerEncoded = Buffer.from(readerWorkerCode).toString("base64");
 
-	// Write inline reader worker
 	const inlineReaderWorkerPath = join(
 		projectRoot,
 		"packages/database/src/inline-reader-worker.ts",
@@ -204,13 +195,11 @@ async function buildWorker() {
 		{ stdio: "inherit" },
 	);
 
-	// Encode incremental-vacuum worker
 	const incVacuumWorkerCode = await Bun.file(
 		"dist/incremental-vacuum-worker.js",
 	).text();
 	const incVacuumEncoded = Buffer.from(incVacuumWorkerCode).toString("base64");
 
-	// Write inline incremental-vacuum worker
 	const inlineIncVacuumWorkerPath = join(
 		projectRoot,
 		"packages/database/src/inline-incremental-vacuum-worker.ts",
@@ -275,7 +264,6 @@ async function buildPlatform(platform: Platform) {
 async function main() {
 	console.log("🚀 Starting multi-architecture build...\n");
 
-	// Create dist directory
 	mkdirSync("dist", { recursive: true });
 
 	// Build worker first

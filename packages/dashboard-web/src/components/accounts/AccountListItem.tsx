@@ -5,6 +5,7 @@ import {
 	formatClockTime,
 } from "@hov-router/ui-common";
 import {
+	CalendarDays,
 	ChevronDown,
 	CircleCheck,
 	CirclePause,
@@ -28,7 +29,10 @@ import {
 	providerSupportsAutoFeatures,
 	providerSupportsCustomBilling,
 } from "../../utils/provider-utils";
-import { OAuthTokenStatusWithBoundary } from "../OAuthTokenStatus";
+import {
+	OAuthTokenStatusWithBoundary,
+	type TokenStatus,
+} from "../OAuthTokenStatus";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -60,6 +64,8 @@ import {
 	formatRateLimitStatus,
 	formatUsagePercent,
 } from "./rate-limit-helpers";
+import { renewalLabel } from "./renewal-label";
+import { openAutomaticRequestId } from "./reset-redemption-flow";
 import { STATUS_PILL_TONE } from "./status-tones";
 
 export { BankedResetsStatus } from "./BankedResetsStatus";
@@ -173,6 +179,7 @@ interface AccountListItemProps {
 	onClearSettingsError?: (accountId: string) => void;
 	account: Account;
 	routingStates?: readonly AccountFamilyRoutingState[];
+	tokenHealth?: { status: TokenStatus; message: string };
 	isPrimary?: boolean;
 	onPauseToggle: (account: Account) => void;
 	onForceResetRateLimit: (account: Account) => void;
@@ -181,10 +188,13 @@ interface AccountListItemProps {
 	onRemove: (account: Account) => void;
 	onRename: (account: Account) => void;
 	onPriorityChange: (account: Account) => void;
+	/** Opens the renewal-date dialog (#1274); the menu item hides without it. */
+	onRenewalChange?: (account: Account) => void;
 	onAutoFallbackToggle: (account: Account) => void;
 	onBillingTypeToggle: (account: Account) => void;
 	onAutoPauseOnOverageToggle?: (account: Account) => void;
 	onCodexCreditDrainToggle?: (account: Account) => void;
+	onCodexAutoRedeemToggle?: (account: Account) => void;
 	onPublicValueToggle?: (account: Account) => void;
 	onPublicValueEditLabel?: (account: Account) => void;
 	onPeakHoursPauseToggle?: (account: Account) => void;
@@ -230,6 +240,47 @@ export function CodexCreditDrainControl({
 					on credits
 				</span>
 			)}
+		</div>
+	);
+}
+
+/**
+ * Per-account switch that lets the router spend one banked reset by itself
+ * once the weekly window is full (#1114). Hook-free so tests can call it
+ * directly. The caller asks for confirmation before it goes on.
+ */
+export function CodexAutoRedeemControl({
+	account,
+	onToggle,
+}: {
+	account: Account;
+	onToggle: (account: Account) => void;
+}) {
+	return (
+		<div className={SETTING_CLASS}>
+			<span className="text-sm font-medium">
+				Use banked resets automatically
+			</span>
+			<Switch
+				className={SETTING_SWITCH_CLASS}
+				checked={account.codexAutoRedeemEnabled ?? false}
+				aria-label={`Use banked resets automatically for ${account.name}`}
+				onCheckedChange={() => onToggle(account)}
+				title={`Lets ${PRODUCT_NAME} spend one banked reset when this account qualifies, subject to the selected timing.`}
+			/>
+			<p className="basis-full text-xs text-muted-foreground">
+				{!account.codexAutoRedeemEnabled
+					? "Allow automatic spending when the weekly limit is full. A spent reset cannot be given back."
+					: account.codexAutoRedeemOnDemand
+						? "On demand: waits for an eligible request blocked by quota."
+						: account.codexAutoRedeemWaitForRefill
+							? "Waits for announced refills before spending."
+							: "Uses a reset as soon as the account qualifies."}
+				{account.codexAutoRedeemEnabled &&
+					(account.codexAutoRedeemWaitForRefill !== undefined ||
+						account.codexAutoRedeemOnDemand !== undefined) &&
+					" Turn off and back on to change timing."}
+			</p>
 		</div>
 	);
 }
@@ -327,6 +378,7 @@ export function AccountListItem({
 	onClearSettingsError,
 	account,
 	routingStates = [],
+	tokenHealth,
 	isPrimary = false,
 	onPauseToggle,
 	onForceResetRateLimit,
@@ -334,10 +386,12 @@ export function AccountListItem({
 	onRemove,
 	onRename,
 	onPriorityChange,
+	onRenewalChange,
 	onAutoFallbackToggle,
 	onBillingTypeToggle,
 	onAutoPauseOnOverageToggle,
 	onCodexCreditDrainToggle,
+	onCodexAutoRedeemToggle,
 	onPublicValueToggle,
 	onPublicValueEditLabel,
 	onPeakHoursPauseToggle,
@@ -369,7 +423,9 @@ export function AccountListItem({
 		account.provider === "codex" &&
 		account.bankedResets?.tracked &&
 		account.bankedResets.availableCount === 0 &&
-		!account.bankedResets.stale;
+		!account.bankedResets.stale &&
+		// An unanswered automatic request waits on a person (#1114).
+		openAutomaticRequestId(account.bankedResets) === null;
 	const presenter = new AccountPresenter(account, now);
 	const status = presenter.status;
 	const extraUsage = extraUsageStatus(account, now);
@@ -392,6 +448,7 @@ export function AccountListItem({
 		typeof account.usageUtilization === "number" &&
 		account.usageUtilization < 100;
 	const codexUsageExtras = getCodexUsageExtras(account);
+	const renewal = renewalLabel(account, now);
 	const codexCreditsBalance =
 		typeof codexUsageExtras?.credits_balance === "number" &&
 		codexUsageExtras.credits_balance > 0
@@ -513,6 +570,12 @@ export function AccountListItem({
 		account.provider === "anthropic" && Boolean(onAutoPauseOnOverageToggle);
 	const showCreditDrain =
 		account.provider === "codex" && Boolean(onCodexCreditDrainToggle);
+	// The server takes the switch on Codex accounts without a custom endpoint,
+	// the same accounts whose banked resets are tracked.
+	const showAutoRedeem =
+		account.provider === "codex" &&
+		account.bankedResets?.tracked === true &&
+		Boolean(onCodexAutoRedeemToggle);
 	const showPeakHoursPause =
 		account.provider === "zai" && Boolean(onPeakHoursPauseToggle);
 	const hasSettings =
@@ -520,6 +583,7 @@ export function AccountListItem({
 		showPlanBilling ||
 		showAutoPause ||
 		showCreditDrain ||
+		showAutoRedeem ||
 		Boolean(onPublicValueToggle) ||
 		showPeakHoursPause ||
 		extraUsage !== null;
@@ -553,6 +617,7 @@ export function AccountListItem({
 							accountName={account.name}
 							hasRefreshToken={account.hasRefreshToken}
 							provider={account.provider}
+							tokenHealth={tokenHealth}
 						/>
 					</div>
 					{/* No bullet separators: they strand at line ends when this wraps.
@@ -571,6 +636,15 @@ export function AccountListItem({
 						<span className="whitespace-nowrap tabular-nums">
 							Priority {account.priority}
 						</span>
+						{renewal && (
+							<span
+								className="whitespace-nowrap tabular-nums"
+								data-test="account-renewal"
+								title={renewal.title}
+							>
+								{renewal.text}
+							</span>
+						)}
 						{isPrimary && (
 							<StatusPill
 								tone="primary"
@@ -663,6 +737,15 @@ export function AccountListItem({
 								<Zap className="h-4 w-4" />
 								Change priority…
 							</DropdownMenuItem>
+							{onRenewalChange && (
+								<DropdownMenuItem
+									className="min-h-11 gap-2"
+									onSelect={() => onRenewalChange(account)}
+								>
+									<CalendarDays className="h-4 w-4" />
+									Renewal date…
+								</DropdownMenuItem>
+							)}
 							{onCustomEndpointChange && (
 								<DropdownMenuItem
 									className="min-h-11 gap-2"
@@ -831,6 +914,7 @@ export function AccountListItem({
 							<BankedResetsStatus
 								compact
 								resets={account.bankedResets}
+								autoRedeemEnabled={account.codexAutoRedeemEnabled ?? false}
 								accountName={account.name}
 								onUseReset={onUseReset ? () => onUseReset(account) : undefined}
 							/>
@@ -955,6 +1039,7 @@ export function AccountListItem({
 							{account.provider === "codex" && account.bankedResets && (
 								<BankedResetsStatus
 									resets={account.bankedResets}
+									autoRedeemEnabled={account.codexAutoRedeemEnabled ?? false}
 									accountName={account.name}
 									onUseReset={
 										onUseReset ? () => onUseReset(account) : undefined
@@ -1248,6 +1333,12 @@ export function AccountListItem({
 										<CodexCreditDrainControl
 											account={account}
 											onToggle={onCodexCreditDrainToggle}
+										/>
+									)}
+									{showAutoRedeem && onCodexAutoRedeemToggle && (
+										<CodexAutoRedeemControl
+											account={account}
+											onToggle={onCodexAutoRedeemToggle}
 										/>
 									)}
 									{onPublicValueToggle && (

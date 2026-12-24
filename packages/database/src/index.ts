@@ -3,7 +3,6 @@ import { DatabaseOperations } from "./database-operations";
 
 export type { RuntimeConfig } from "@hov-router/config";
 export { BunSqlAdapter } from "./adapters/bun-sql-adapter";
-// Re-export other utilities
 export { AsyncDbWriter } from "./async-writer";
 export type { CleanupPacer } from "./cleanup-pacing";
 export type {
@@ -43,7 +42,11 @@ export {
 	initPayloadEncryption,
 	isEncryptionEnabled,
 } from "./payload-encryption";
-export { analyzeIndexUsage } from "./performance-indexes";
+export {
+	analyzeIndexUsage,
+	buildDeferredIndexes,
+	type DeferredIndexBuild,
+} from "./performance-indexes";
 export {
 	assertNotPostgresUrl,
 	PostgresUrlRefusedError,
@@ -59,7 +62,6 @@ export {
 	type CacheFlightRecorderTimeline,
 	type MarkIncompleteOptions,
 } from "./repositories/cache-flight-recorder.repository";
-export { CacheHealthRepository } from "./repositories/cache-health.repository";
 export {
 	type CodexResetCreditRow,
 	type CodexResetCreditState,

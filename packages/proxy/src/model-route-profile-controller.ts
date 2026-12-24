@@ -1,4 +1,6 @@
+import { LATEST_MODEL_BY_FAMILY, latestModelForFamily } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
+import type { ComboFamily } from "@hov-router/types";
 import {
 	MODEL_ROUTE_PROFILES_ENV,
 	type ModelRouteProfile,
@@ -99,6 +101,8 @@ export class ModelRouteProfileController {
 	private pendingReconcile: Promise<boolean> | null = null;
 	private rejectedRevision: number | null = null;
 	private watch: ReturnType<typeof setInterval> | null = null;
+	/** `familyResolutions()` when the lanes in force were last checked; null forces a check. */
+	private checkedResolutions: string | null = null;
 
 	private constructor(
 		private readonly store: ModelRouteProfileStore | undefined,
@@ -273,17 +277,61 @@ export class ModelRouteProfileController {
 	}
 
 	/**
-	 * Re-read the stored revision and apply a newer stored set. Returns whether
-	 * the lanes in force changed. Concurrent calls share one read.
+	 * Re-read the stored revision and apply a newer stored set; with none, let
+	 * the lanes in force follow a new release of a family they name. Returns
+	 * whether the lanes in force changed. Concurrent calls share one read.
 	 */
 	reconcile(): Promise<boolean> {
 		const store = this.store;
 		if (!store) return Promise.resolve(false);
 		if (this.pendingReconcile) return this.pendingReconcile;
-		this.pendingReconcile = this.reconcileOnce(store).finally(() => {
-			this.pendingReconcile = null;
-		});
+		this.pendingReconcile = this.reconcileOnce(store)
+			.then((changed) => changed || this.followNewReleases())
+			.finally(() => {
+				this.pendingReconcile = null;
+			});
 		return this.pendingReconcile;
+	}
+
+	/**
+	 * A lane written as a bare family name ("opus") is resolved when it is
+	 * parsed. When the newest model of a family changes (a models.dev or live
+	 * catalog refresh), parse the same text again so the lane follows it with
+	 * no restart and no lane edit. The revision and the stored text stay as
+	 * they are; only resolved ids move.
+	 */
+	private followNewReleases(): boolean {
+		const raw = this.current.raw;
+		if (raw === undefined || raw.trim() === "") return false;
+		const resolutions = familyResolutions();
+		if (resolutions === this.checkedResolutions) return false;
+		this.checkedResolutions = resolutions;
+		let next: readonly ModelRouteProfile[];
+		try {
+			next = parseModelRouteProfiles(raw);
+		} catch (error) {
+			log.warn(
+				`Route profiles in force did not parse again; keeping them: ${withoutVariablePrefix(errorText(error))}`,
+			);
+			return false;
+		}
+		const before = new Map(
+			this.current.profiles.map((p) => [p.id, JSON.stringify(p)]),
+		);
+		const moved = next.filter((p) => before.get(p.id) !== JSON.stringify(p));
+		if (moved.length === 0) return false;
+		const was = new Map(
+			this.current.profiles.map((p) => [p.id, p.logicalModel]),
+		);
+		this.current = { ...this.current, profiles: next };
+		setActiveModelRouteProfiles(next);
+		this.registry?.setProfiles(next);
+		log.info(
+			`Route lanes follow a new release: ${moved
+				.map((p) => `${p.id} ${was.get(p.id)} -> ${p.logicalModel}`)
+				.join(", ")}`,
+		);
+		return true;
 	}
 
 	/** Check the stored revision on an interval (unref'd); a no-op without a store. */
@@ -348,10 +396,18 @@ export class ModelRouteProfileController {
 			return false;
 		}
 		this.current = next;
+		this.checkedResolutions = null;
 		setActiveModelRouteProfiles(next.profiles);
 		this.registry?.setProfiles(next.profiles);
 		return true;
 	}
+}
+
+/** The model each bare family name stands for right now, as one comparable string. */
+function familyResolutions(): string {
+	return (Object.keys(LATEST_MODEL_BY_FAMILY) as ComboFamily[])
+		.map((family) => latestModelForFamily(family))
+		.join(",");
 }
 
 function configuredVariable(

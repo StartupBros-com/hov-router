@@ -73,3 +73,79 @@ test("heartbeat deletion never blocks listener handoff on a SQLite writer lock",
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("initializeAsync is idempotent across concurrent and repeat calls and leaks zero heartbeat timers", async () => {
+	const db = new DatabaseOperations(":memory:");
+	const createdTimers = new Set<ReturnType<typeof setInterval>>();
+	const clearedTimers = new Set<ReturnType<typeof setInterval>>();
+	const realSetInterval = globalThis.setInterval;
+	const realClearInterval = globalThis.clearInterval;
+	const setSpy = spyOn(globalThis, "setInterval").mockImplementation(((
+		fn: (...args: unknown[]) => void,
+		ms?: number,
+		...args: unknown[]
+	) => {
+		const handle = realSetInterval(fn, ms, ...args);
+		createdTimers.add(handle);
+		return handle;
+	}) as typeof setInterval);
+	const clearSpy = spyOn(globalThis, "clearInterval").mockImplementation(((
+		handle?: ReturnType<typeof setInterval>,
+	) => {
+		if (handle !== undefined) clearedTimers.add(handle);
+		return realClearInterval(handle);
+	}) as typeof clearInterval);
+
+	try {
+		await Promise.all([db.initializeAsync(), db.initializeAsync()]);
+		await db.initializeAsync();
+		expect(createdTimers.size).toBe(1);
+
+		await db.retireInstanceHeartbeat();
+		expect(clearedTimers.size).toBe(1);
+		for (const handle of createdTimers) {
+			expect(clearedTimers.has(handle)).toBe(true);
+		}
+
+		// Calling initializeAsync again after retirement must not resurrect a timer
+		await db.initializeAsync();
+		expect(createdTimers.size).toBe(1);
+		expect(
+			(await db.getAdapter().queryMain("SELECT * FROM instance_heartbeats"))
+				.length,
+		).toBe(0);
+	} finally {
+		setSpy.mockRestore();
+		clearSpy.mockRestore();
+		await db.close();
+	}
+});
+
+test("initializeAsync clears memoized promise on failure so a subsequent retry succeeds", async () => {
+	const previousMode = process.env.HOV_ROUTER_MULTI_INSTANCE;
+	process.env.HOV_ROUTER_MULTI_INSTANCE = "refuse";
+	const db = new DatabaseOperations(":memory:");
+	try {
+		const adapter = db.getAdapter();
+		const now = Date.now();
+		await adapter.run(
+			"INSERT INTO instance_heartbeats (instance_id, hostname, pid, started_at, last_heartbeat, node_version, db_dialect) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			["other-peer", "host", 99999, now, now, "22.0.0", "sqlite"],
+		);
+
+		await expect(db.initializeAsync()).rejects.toThrow("startup refused");
+
+		await adapter.run("DELETE FROM instance_heartbeats WHERE instance_id = ?", [
+			"other-peer",
+		]);
+		await expect(db.initializeAsync()).resolves.toBeUndefined();
+		expect(
+			(await adapter.queryMain("SELECT * FROM instance_heartbeats")).length,
+		).toBe(1);
+	} finally {
+		if (previousMode === undefined)
+			delete process.env.HOV_ROUTER_MULTI_INSTANCE;
+		else process.env.HOV_ROUTER_MULTI_INSTANCE = previousMode;
+		await db.close();
+	}
+});

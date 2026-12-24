@@ -249,7 +249,6 @@ export function useRequestStream(limit = 200) {
 	const queryClient = useQueryClient();
 	const connectionKey = `requests-stream-${limit}`;
 
-	// Safe message handler with try-catch that directly updates React Query cache
 	const handleMessage = useCallback(
 		(ev: MessageEvent) => {
 			try {
@@ -276,14 +275,12 @@ export function useRequestStream(limit = 200) {
 							current = { requests: [], detailsMap: new Map() };
 						}
 
-						// Ensure detailsMap is a Map
 						const currentDetailsMap =
 							current.detailsMap instanceof Map
 								? current.detailsMap
 								: new Map(current.detailsMap.map((s) => [s.id, s]));
 
 						if (evt.type === "start") {
-							// Look up account name from cache
 							const accounts = queryClient.getQueryData<Account[]>(
 								queryKeys.accounts(),
 							);
@@ -328,12 +325,10 @@ export function useRequestStream(limit = 200) {
 								},
 							};
 
-							// Check if this request already exists
 							const existingIndex = current.requests.findIndex(
 								(r) => r.id === evt.id,
 							);
 							if (existingIndex >= 0) {
-								// Update existing placeholder
 								const newRequests = [...current.requests];
 								newRequests[existingIndex] = placeholder;
 								return {
@@ -343,7 +338,6 @@ export function useRequestStream(limit = 200) {
 								};
 							}
 
-							// Add new placeholder at the beginning.
 							const nextRequests = [placeholder, ...current.requests].slice(
 								0,
 								limit,

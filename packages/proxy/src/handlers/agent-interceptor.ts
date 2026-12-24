@@ -101,7 +101,6 @@ export async function interceptAndModifyRequest(
 			: new RequestBodyContext(requestBody);
 	const requestBodyBuffer = bodyContext.getBuffer();
 
-	// If no body, nothing to intercept
 	if (!requestBodyBuffer) {
 		return {
 			modifiedBody: null,
@@ -122,7 +121,6 @@ export async function interceptAndModifyRequest(
 			throw new Error("Request body is not valid JSON object");
 		}
 
-		// Extract original model
 		originalModel =
 			typeof parsedBody.model === "string" ? parsedBody.model : null;
 
@@ -241,7 +239,6 @@ export async function interceptAndModifyRequest(
 		if (systemPrompt.includes("CLAUDE.md")) {
 			log.debug("System prompt contains CLAUDE.md reference");
 
-			// Look specifically for the Contents pattern
 			if (systemPrompt.includes("Contents of")) {
 				const contentsIndex = systemPrompt.indexOf("Contents of");
 				const start = contentsIndex;
@@ -250,7 +247,6 @@ export async function interceptAndModifyRequest(
 				log.debug(`Found 'Contents of' pattern: ${sample}`);
 			} else {
 				log.debug("System prompt does NOT contain 'Contents of' pattern");
-				// Show a sample of what we do have
 				const claudeIndex = systemPrompt.indexOf("CLAUDE.md");
 				const start = Math.max(0, claudeIndex - 50);
 				const end = Math.min(systemPrompt.length, claudeIndex + 50);
@@ -258,7 +254,6 @@ export async function interceptAndModifyRequest(
 				log.debug(`Sample around CLAUDE.md: ...${sample}...`);
 			}
 
-			// Count all CLAUDE.md occurrences
 			const matches = systemPrompt.match(/CLAUDE\.md/g);
 			log.debug(`Total CLAUDE.md occurrences: ${matches ? matches.length : 0}`);
 		}
@@ -300,7 +295,6 @@ export async function interceptAndModifyRequest(
 		const detectedAgent = await agentRegistry.findAgentByPrompt(systemPrompt);
 
 		if (!detectedAgent) {
-			// No agent detected
 			const fallback = sessionFallback();
 			if (fallback) return fallback;
 			return {
@@ -378,7 +372,6 @@ export async function interceptAndModifyRequest(
 			};
 		}
 
-		// Modify the request body with the preferred model
 		log.debug(`Modifying model from ${originalModel} to ${preferredModel}`);
 		bodyContext.setModel(preferredModel);
 
@@ -471,7 +464,6 @@ function extractSystemPrompt(requestBody: RequestBody): string | null {
 			`Checking messages array with ${requestBody.messages.length} messages`,
 		);
 
-		// Look for system messages
 		const systemMessage = requestBody.messages.find(
 			(msg) => msg.role === "system",
 		);

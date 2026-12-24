@@ -1,5 +1,10 @@
 // OpenAI API Requests/Response Types
 
+/** Gemini's thought signature on a tool call (see gemini.ts). */
+export interface OpenAIToolCallExtraContent {
+	google?: { thought_signature?: string };
+}
+
 export interface OpenAIToolCall {
 	id: string;
 	type: "function";
@@ -7,6 +12,7 @@ export interface OpenAIToolCall {
 		name: string;
 		arguments: string;
 	};
+	extra_content?: OpenAIToolCallExtraContent;
 }
 
 export interface OpenAIMessage {
@@ -39,6 +45,15 @@ export type OpenAIToolChoice =
 	| "required"
 	| { type: "function"; function: { name: string } };
 
+export interface OpenAIJsonSchemaResponseFormat {
+	type: "json_schema";
+	json_schema: {
+		name: string;
+		schema: Record<string, unknown>;
+		strict: boolean;
+	};
+}
+
 export interface OpenAIRequest {
 	model: string;
 	messages: OpenAIMessage[];
@@ -50,7 +65,10 @@ export interface OpenAIRequest {
 	stream_options?: { include_usage: boolean };
 	tools?: OpenAITool[];
 	tool_choice?: OpenAIToolChoice;
+	response_format?: OpenAIJsonSchemaResponseFormat;
 	reasoning?: { effort?: string };
+	/** Chat Completions' flat effort field (xAI, Gemini). */
+	reasoning_effort?: string;
 	/** Request-level chat-template kwargs (oMLX/vLLM-style servers). */
 	chat_template_kwargs?: Record<string, unknown>;
 }
@@ -123,6 +141,12 @@ export type AnthropicToolChoice =
 	| { type: "none" }
 	| { type: "tool"; name: string };
 
+export interface AnthropicOutputFormat {
+	type: string;
+	schema?: Record<string, unknown>;
+	name?: string;
+}
+
 export interface AnthropicRequest {
 	model: string;
 	max_tokens: number;
@@ -140,7 +164,10 @@ export interface AnthropicRequest {
 	stream?: boolean;
 	tools?: AnthropicTool[];
 	tool_choice?: AnthropicToolChoice;
-	output_config?: { effort?: string };
+	output_config?: {
+		effort?: string;
+		format?: AnthropicOutputFormat;
+	};
 	reasoning?: { effort?: string };
 }
 
@@ -177,9 +204,17 @@ export interface TransformStreamContext {
 	cacheReadInputTokens?: number;
 	cacheCreationInputTokens?: number;
 	encounteredToolCall: boolean;
+	/** Explicit upstream choice finish_reason observed on this stream, if any. */
+	finishReason?: string;
+	/** Whether the explicit SSE `[DONE]` sentinel has been observed. */
+	doneSeen: boolean;
+	/** Whether any terminal Anthropic event (`message_stop` or `error`) was emitted. */
+	terminalEmitted: boolean;
 	/** A provider error terminal was emitted; no synthetic success may follow. */
 	terminalErrorSeen: boolean;
 	toolCallAccumulators: Record<number, string>;
+	/** Tool-call slots whose cumulative arguments exceeded maxToolCallLength. */
+	toolCallOverflowed: Record<number, boolean>;
 	/**
 	 * Monotonic counter for Anthropic content_block indices.
 	 * Each new content block (text, thinking, tool_use) gets the next value.
@@ -189,6 +224,20 @@ export interface TransformStreamContext {
 	nextBlockIndex: number;
 	/** Maps OpenAI tool_call delta index → Anthropic content_block index. */
 	toolCallBlockIndices: Record<number, number>;
+	/** Provider tool-call id → accumulator slot. */
+	toolCallIdSlots: Record<string, number>;
+	/** Accumulator slot → the provider tool-call id that opened it. */
+	toolCallSlotIds: Record<number, string>;
+	/**
+	 * Provider index → slot, for a call moved off a provider index already
+	 * holding another complete call; later id-less deltas at that index follow.
+	 */
+	toolCallIndexRemaps: Record<number, number>;
+	/**
+	 * Count output as total_tokens - prompt_tokens when that is larger than
+	 * completion_tokens (Gemini leaves thinking tokens out of completion_tokens).
+	 */
+	outputTokensFromTotal: boolean;
 	maxToolCallLength: number;
 	maxToolCallIndex: number;
 }
@@ -197,13 +246,15 @@ export interface OpenAIStreamDelta {
 	content?: string;
 	reasoning_content?: string;
 	tool_calls?: Array<{
-		index: number;
+		/** Gemini omits it: each of its tool calls arrives whole in one delta. */
+		index?: number;
 		id?: string;
 		type?: "function";
 		function?: {
 			name?: string;
 			arguments?: string;
 		};
+		extra_content?: OpenAIToolCallExtraContent;
 	}>;
 }
 

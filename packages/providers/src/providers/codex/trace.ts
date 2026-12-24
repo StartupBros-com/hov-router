@@ -57,6 +57,13 @@ export const CODEX_FANOUT_WARN_ENV = "HOV_ROUTER_CODEX_FANOUT_WARN";
 const TRACE_SCHEMA_VERSION = 24;
 const DEFAULT_FANOUT_WARN = 8;
 const MAX_INPUT_ITEM_FINGERPRINTS = 64;
+const HAS_BUN_CRYPTO_HASHER =
+	typeof Bun !== "undefined" && typeof Bun.CryptoHasher === "function";
+
+/** Fast env check so callers can skip building trace inputs when disabled. */
+export function isCodexTraceEnabled(): boolean {
+	return Boolean(process.env[CODEX_TRACE_DIR_ENV]);
+}
 /**
  * Tool names that spawn subagents in Claude Code ("Task" historically,
  * "Agent" in current clients). Fan-out through these compounds recursively,
@@ -144,6 +151,19 @@ export interface CodexReasoningResponseMetrics {
 export function summarizeCodexTransform(
 	codexInput: readonly unknown[],
 ): CodexTransformSummary {
+	return summarizeCodexTransformWithChars(codexInput).summary;
+}
+
+function summarizeCodexTransformWithChars(codexInput: readonly unknown[]): {
+	summary: CodexTransformSummary;
+	approxInputChars: number;
+} {
+	const len = codexInput.length;
+	const lastIndex = len - 1;
+	const hasExceptLast = len > 1;
+	const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
+	const fpStart = Math.max(0, len - MAX_INPUT_ITEM_FINGERPRINTS);
+
 	let reasoning_input_item_count = 0;
 	let function_call_count = 0;
 	let function_call_output_count = 0;
@@ -152,58 +172,202 @@ export function summarizeCodexTransform(
 	const tool_use_by_name: Record<string, number> = {};
 	const tool_calls: Array<{ name: string; arg_preview: string }> = [];
 
-	for (const item of codexInput) {
-		if (!item || typeof item !== "object") continue;
-		const it = item as Record<string, unknown>;
+	// Single-pass serialization + incremental hashing over codexInput.
+	// Replaces 5 full JSON.stringify() passes (safeLength, fullInput,
+	// inputExceptLastItem, firstInputItem, prefixBoundaryFingerprints) with
+	// one JSON.stringify(item) per item while producing bit-for-bit identical
+	// byte counts, char counts, and HMAC-SHA256 digests.
+	let serializationFailed = false;
+	let fullBytes = 2; // "[" + "]"
+	let fullChars = 2;
+	let exceptLastBytes = 2;
+	let exceptLastHmac: string | null = null;
+	let firstBytes: number | null = null;
+	let firstHmac: string | null = null;
 
-		if (it.type === "reasoning") {
-			reasoning_input_item_count++;
-		} else if (it.type === "function_call") {
-			function_call_count++;
-			const name = typeof it.name === "string" ? it.name : "?";
-			tool_use_by_name[name] = (tool_use_by_name[name] ?? 0) + 1;
-			const args = typeof it.arguments === "string" ? it.arguments : "";
-			tool_calls.push({ name, arg_preview: args.slice(0, 120) });
-		} else if (it.type === "function_call_output") {
-			function_call_output_count++;
-			const output = typeof it.output === "string" ? it.output : "";
-			if (output.length === 0) empty_output_count++;
-		} else if (it.role === "user" && Array.isArray(it.content)) {
-			const hasNudge = (it.content as Array<Record<string, unknown>>).some(
-				(c) =>
-					typeof c?.text === "string" &&
-					(c.text as string).includes(CONTINUATION_NUDGE_MARKER),
-			);
-			if (hasNudge) nudge_count++;
+	const bunBaseHasher =
+		key && HAS_BUN_CRYPTO_HASHER ? getBunBaseHasher(key) : null;
+	const bunFullHasher = bunBaseHasher ? bunBaseHasher.copy() : null;
+	const fallbackFullHasher =
+		key && !bunBaseHasher ? createSha256Hmac(key) : null;
+	const fallbackExceptLastHasher =
+		key && !bunBaseHasher && hasExceptLast ? createSha256Hmac(key) : null;
+
+	bunFullHasher?.update("[");
+	fallbackFullHasher?.update("[");
+	fallbackExceptLastHasher?.update("[");
+
+	const fingerprints: CodexTransformSummary["input_item_fingerprints"] = [];
+	let chain = "";
+	let cumulativeBytes = 0;
+
+	for (let i = 0; i < len; i++) {
+		const item = codexInput[i];
+		if (item && typeof item === "object") {
+			const it = item as Record<string, unknown>;
+
+			if (it.type === "reasoning") {
+				reasoning_input_item_count++;
+			} else if (it.type === "function_call") {
+				function_call_count++;
+				const name = typeof it.name === "string" ? it.name : "?";
+				tool_use_by_name[name] = (tool_use_by_name[name] ?? 0) + 1;
+				const args = typeof it.arguments === "string" ? it.arguments : "";
+				tool_calls.push({ name, arg_preview: args.slice(0, 120) });
+			} else if (it.type === "function_call_output") {
+				function_call_output_count++;
+				const output = typeof it.output === "string" ? it.output : "";
+				if (output.length === 0) empty_output_count++;
+			} else if (it.role === "user" && Array.isArray(it.content)) {
+				const hasNudge = (it.content as Array<Record<string, unknown>>).some(
+					(c) =>
+						typeof c?.text === "string" &&
+						(c.text as string).includes(CONTINUATION_NUDGE_MARKER),
+				);
+				if (hasNudge) nudge_count++;
+			}
+		}
+
+		if (serializationFailed) continue;
+
+		let raw: string | undefined;
+		try {
+			raw = JSON.stringify(item);
+		} catch {
+			serializationFailed = true;
+			continue;
+		}
+
+		const itemSerialized = raw ?? "";
+		const itemBytes =
+			itemSerialized.length === 0
+				? 0
+				: Buffer.byteLength(itemSerialized, "utf8");
+		// Inside JSON.stringify(array), undefined/function/symbol serialize as "null".
+		const arrayPart = raw === undefined ? "null" : raw;
+		const arrayPartBytes = raw === undefined ? 4 : itemBytes;
+
+		if (i > 0) {
+			fullBytes += 1;
+			fullChars += 1;
+			bunFullHasher?.update(",");
+			fallbackFullHasher?.update(",");
+		}
+		fullBytes += arrayPartBytes;
+		fullChars += arrayPart.length;
+		bunFullHasher?.update(arrayPart);
+		fallbackFullHasher?.update(arrayPart);
+
+		if (hasExceptLast && i < lastIndex) {
+			if (i > 0) {
+				exceptLastBytes += 1;
+				fallbackExceptLastHasher?.update(",");
+			}
+			exceptLastBytes += arrayPartBytes;
+			fallbackExceptLastHasher?.update(arrayPart);
+			if (bunFullHasher && i === lastIndex - 1) {
+				// Snapshot the already-hashed [item_0,...,item_{n-2} prefix without
+				// hashing the first N-1 items a second time.
+				const snapshot = bunFullHasher.copy();
+				snapshot.update("]");
+				exceptLastHmac = snapshot.digest("hex");
+			}
+		}
+
+		if (i === 0) {
+			firstBytes = itemBytes;
+			firstHmac = bunBaseHasher
+				? bunBaseHasher.copy().update(itemSerialized).digest("hex")
+				: key
+					? hmacSha256Hex(key, itemSerialized)
+					: null;
+		}
+
+		if (key) {
+			cumulativeBytes += itemBytes;
+			if (bunBaseHasher) {
+				const h = bunBaseHasher.copy();
+				h.update(chain);
+				h.update("\0");
+				h.update(String(itemBytes));
+				h.update("\0");
+				h.update(itemSerialized);
+				chain = h.digest("hex");
+			} else {
+				chain = hmacChainStep(key, chain, itemBytes, itemSerialized);
+			}
+			if (i >= fpStart) {
+				fingerprints.push({ index: i, bytes: cumulativeBytes, hmac: chain });
+			}
 		}
 	}
 
-	const fullInput = serializedMetrics(codexInput);
-	const inputExceptLastItem =
-		codexInput.length > 1 ? serializedMetrics(codexInput.slice(0, -1)) : null;
-	const firstInputItem =
-		codexInput.length > 0 ? serializedMetrics(codexInput[0]) : null;
-	const inputItemFingerprints = prefixBoundaryFingerprints(codexInput);
+	let inputBytes: number;
+	let inputHmac: string | null;
+	let inputExceptLastBytes: number | null;
+	let inputExceptLastHmac: string | null;
+	let inputFirstBytes: number | null;
+	let inputFirstHmac: string | null;
+	let inputItemFingerprints: CodexTransformSummary["input_item_fingerprints"];
+	let approxInputChars: number;
+
+	if (!serializationFailed) {
+		bunFullHasher?.update("]");
+		fallbackFullHasher?.update("]");
+		fallbackExceptLastHasher?.update("]");
+		inputBytes = fullBytes;
+		inputHmac = bunFullHasher
+			? bunFullHasher.digest("hex")
+			: fallbackFullHasher
+				? fallbackFullHasher.digestHex()
+				: null;
+		inputExceptLastBytes = hasExceptLast ? exceptLastBytes : null;
+		inputExceptLastHmac = bunBaseHasher
+			? exceptLastHmac
+			: fallbackExceptLastHasher
+				? fallbackExceptLastHasher.digestHex()
+				: null;
+		inputFirstBytes = firstBytes;
+		inputFirstHmac = firstHmac;
+		inputItemFingerprints = fingerprints;
+		approxInputChars = fullChars;
+	} else {
+		const fullInput = serializedMetrics(codexInput);
+		const inputExceptLastItem = hasExceptLast
+			? serializedMetrics(codexInput.slice(0, -1))
+			: null;
+		const firstInputItem = len > 0 ? serializedMetrics(codexInput[0]) : null;
+		inputBytes = fullInput.bytes;
+		inputHmac = fullInput.hmac;
+		inputExceptLastBytes = inputExceptLastItem?.bytes ?? null;
+		inputExceptLastHmac = inputExceptLastItem?.hmac ?? null;
+		inputFirstBytes = firstInputItem?.bytes ?? null;
+		inputFirstHmac = firstInputItem?.hmac ?? null;
+		inputItemFingerprints = [];
+		approxInputChars = safeLength(codexInput);
+	}
 
 	return {
-		input_item_count: codexInput.length,
-		reasoning_input_item_count,
-		input_bytes: fullInput.bytes,
-		input_hmac: fullInput.hmac,
-		input_except_last_item_bytes: inputExceptLastItem?.bytes ?? null,
-		input_except_last_item_hmac: inputExceptLastItem?.hmac ?? null,
-		input_first_item_bytes: firstInputItem?.bytes ?? null,
-		input_first_item_hmac: firstInputItem?.hmac ?? null,
-		input_item_fingerprints: inputItemFingerprints,
-		input_item_total_count: codexInput.length,
-		input_item_fingerprints_truncated:
-			codexInput.length > MAX_INPUT_ITEM_FINGERPRINTS,
-		history_function_call_count: function_call_count,
-		history_function_call_output_count: function_call_output_count,
-		history_empty_output_count: empty_output_count,
-		nudge_count,
-		history_tool_use_by_name: tool_use_by_name,
-		history_tool_calls: tool_calls,
+		approxInputChars,
+		summary: {
+			input_item_count: len,
+			reasoning_input_item_count,
+			input_bytes: inputBytes,
+			input_hmac: inputHmac,
+			input_except_last_item_bytes: inputExceptLastBytes,
+			input_except_last_item_hmac: inputExceptLastHmac,
+			input_first_item_bytes: inputFirstBytes,
+			input_first_item_hmac: inputFirstHmac,
+			input_item_fingerprints: inputItemFingerprints,
+			input_item_total_count: len,
+			input_item_fingerprints_truncated: len > MAX_INPUT_ITEM_FINGERPRINTS,
+			history_function_call_count: function_call_count,
+			history_function_call_output_count: function_call_output_count,
+			history_empty_output_count: empty_output_count,
+			nudge_count,
+			history_tool_use_by_name: tool_use_by_name,
+			history_tool_calls: tool_calls,
+		},
 	};
 }
 
@@ -308,7 +472,7 @@ interface TraceInputs {
 	 */
 	orchestrationDemotionObserved?: boolean;
 	/**
-	 * Diagnostic: milliseconds since the demoted session's root was last
+	 * Diagnostic: milliseconds since the rejected session's root was last
 	 * active. Only meaningful when orchestrationDemotionObserved is true.
 	 */
 	elapsedMsSinceRoot?: number | null;
@@ -481,10 +645,14 @@ function normalizePacingReleaseReason(
  * Append one request JSONL trace record. No-op (and never throws) when disabled.
  */
 export function writeCodexTrace(inputs: TraceInputs): void {
+	if (!isCodexTraceEnabled()) return;
 	const instructionsMetrics = inputs.instructions
 		? serializedMetrics(inputs.instructions)
 		: null;
 	const toolsMetrics = inputs.tools ? serializedMetrics(inputs.tools) : null;
+	const { summary, approxInputChars } = summarizeCodexTransformWithChars(
+		inputs.codexInput,
+	);
 	const record: Record<string, unknown> = {
 		trace_schema_version: TRACE_SCHEMA_VERSION,
 		phase: "request",
@@ -536,8 +704,8 @@ export function writeCodexTrace(inputs: TraceInputs): void {
 		tool_count: inputs.tools?.length ?? 0,
 		tools_bytes: toolsMetrics?.bytes ?? null,
 		tools_hmac: toolsMetrics?.hmac ?? null,
-		approx_input_chars: safeLength(inputs.codexInput),
-		...summarizeCodexTransform(inputs.codexInput),
+		approx_input_chars: approxInputChars,
+		...summary,
 	};
 	if (process.env[CODEX_TRACE_FULL_ENV] === "1") {
 		record.anthropic_request = inputs.anthropicRequest ?? null;
@@ -562,6 +730,7 @@ export function writeCodexResponseTrace(inputs: ResponseTraceInputs): void {
 			`response ${inputs.requestId ?? "unknown"} (${inputs.modelOut ?? "unknown model"}) spawned ${inputs.summary.new_subagent_spawn_count} subagents in one turn (warn threshold ${warnThreshold}). Possible recursive fan-out.`,
 		);
 	}
+	if (!isCodexTraceEnabled()) return;
 	appendTraceRecord({
 		trace_schema_version: TRACE_SCHEMA_VERSION,
 		phase: "response",
@@ -607,7 +776,7 @@ export function writeCodexAbortedAttemptTrace(inputs: {
 	attemptId?: string | null;
 	requestId?: string | null;
 }): void {
-	if (!inputs.attemptId) return;
+	if (!inputs.attemptId || !isCodexTraceEnabled()) return;
 	appendTraceRecord({
 		trace_schema_version: TRACE_SCHEMA_VERSION,
 		phase: "attempt_aborted",
@@ -617,12 +786,68 @@ export function writeCodexAbortedAttemptTrace(inputs: {
 	});
 }
 
+interface IncrementalSha256Hmac {
+	update(chunk: string): void;
+	digestHex(): string;
+}
+
+let cachedHmacKey: string | undefined;
+let cachedBunBaseHasher: InstanceType<typeof Bun.CryptoHasher> | null = null;
+
+function getBunBaseHasher(key: string): InstanceType<typeof Bun.CryptoHasher> {
+	if (cachedHmacKey !== key || cachedBunBaseHasher === null) {
+		cachedBunBaseHasher = new Bun.CryptoHasher("sha256", key);
+		cachedHmacKey = key;
+	}
+	return cachedBunBaseHasher;
+}
+
+function createSha256Hmac(key: string): IncrementalSha256Hmac {
+	const hmac = createHmac("sha256", key);
+	return {
+		update(chunk: string) {
+			hmac.update(chunk, "utf8");
+		},
+		digestHex() {
+			return hmac.digest("hex");
+		},
+	};
+}
+
+function hmacSha256Hex(key: string, value: string): string {
+	if (HAS_BUN_CRYPTO_HASHER) {
+		return getBunBaseHasher(key).copy().update(value).digest("hex");
+	}
+	return createHmac("sha256", key).update(value, "utf8").digest("hex");
+}
+
+function hmacChainStep(
+	key: string,
+	prevChain: string,
+	itemBytes: number,
+	serialized: string,
+): string {
+	return createHmac("sha256", key)
+		.update(prevChain, "utf8")
+		.update("\0")
+		.update(String(itemBytes), "utf8")
+		.update("\0")
+		.update(serialized, "utf8")
+		.digest("hex");
+}
+
 function privacyHmac(
 	domain: "response-id",
 	value: string | null | undefined,
 ): string | null {
 	const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
 	if (!key || !value) return null;
+	if (HAS_BUN_CRYPTO_HASHER) {
+		const hasher = getBunBaseHasher(key).copy();
+		hasher.update(`hov-router/codex-trace/${domain}/v1\0`);
+		hasher.update(value);
+		return hasher.digest("hex");
+	}
 	return createHmac("sha256", key)
 		.update(`hov-router/codex-trace/${domain}/v1\0`, "utf8")
 		.update(value, "utf8")
@@ -631,8 +856,11 @@ function privacyHmac(
 
 const TRACE_FILE_PATTERN = /^codex-trace-(\d{4}-\d{2}-\d{2})\.jsonl$/;
 const DAY_MS = 86_400_000;
+const MAX_CACHED_ENSURED_DIRS = 64;
 /** Directory and UTC day of the last prune, so each day scans the directory once. */
 let lastPruneKey: string | null = null;
+/** Directories already ensured via mkdirSync, avoiding a stat/mkdir syscall per trace line. */
+const ensuredTraceDirs = new Set<string>();
 
 /**
  * Retention window in days. Unset, empty or not a whole number means the
@@ -691,12 +919,28 @@ function appendTraceRecord(record: Record<string, unknown>): void {
 	const dir = process.env[CODEX_TRACE_DIR_ENV];
 	if (!dir) return;
 	try {
-		mkdirSync(dir, { recursive: true });
+		if (!ensuredTraceDirs.has(dir)) {
+			mkdirSync(dir, { recursive: true });
+			if (ensuredTraceDirs.size >= MAX_CACHED_ENSURED_DIRS) {
+				ensuredTraceDirs.clear();
+			}
+			ensuredTraceDirs.add(dir);
+		}
 		const day = new Date().toISOString().slice(0, 10);
-		appendFileSync(
-			join(dir, `codex-trace-${day}.jsonl`),
-			`${JSON.stringify(record)}\n`,
-		);
+		const filePath = join(dir, `codex-trace-${day}.jsonl`);
+		const line = `${JSON.stringify(record)}\n`;
+		try {
+			appendFileSync(filePath, line);
+		} catch (err) {
+			// If the directory was removed after being cached, recreate it once and retry.
+			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+				mkdirSync(dir, { recursive: true });
+				ensuredTraceDirs.add(dir);
+				appendFileSync(filePath, line);
+			} else {
+				throw err;
+			}
+		}
 		const pruneKey = `${dir}\0${day}`;
 		if (lastPruneKey !== pruneKey) {
 			lastPruneKey = pruneKey;
@@ -705,39 +949,6 @@ function appendTraceRecord(record: Record<string, unknown>): void {
 	} catch {
 		// best-effort: tracing must never break the request path
 	}
-}
-
-function prefixBoundaryFingerprints(
-	items: readonly unknown[],
-): CodexTransformSummary["input_item_fingerprints"] {
-	const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
-	if (!key) return [];
-
-	const fingerprints: CodexTransformSummary["input_item_fingerprints"] = [];
-	let chain = "";
-	let cumulativeBytes = 0;
-	for (const [index, item] of items.entries()) {
-		let serialized: string;
-		try {
-			serialized = JSON.stringify(item) ?? "";
-		} catch {
-			return [];
-		}
-		const itemBytes = Buffer.byteLength(serialized, "utf8");
-		cumulativeBytes += itemBytes;
-		chain = createHmac("sha256", key)
-			.update(chain, "utf8")
-			.update("\0")
-			.update(String(itemBytes), "utf8")
-			.update("\0")
-			.update(serialized, "utf8")
-			.digest("hex");
-		fingerprints.push({ index, bytes: cumulativeBytes, hmac: chain });
-		if (fingerprints.length > MAX_INPUT_ITEM_FINGERPRINTS) {
-			fingerprints.shift();
-		}
-	}
-	return fingerprints;
 }
 
 function serializedMetrics(value: unknown): {
@@ -749,9 +960,7 @@ function serializedMetrics(value: unknown): {
 		const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
 		return {
 			bytes: Buffer.byteLength(serialized, "utf8"),
-			hmac: key
-				? createHmac("sha256", key).update(serialized, "utf8").digest("hex")
-				: null,
+			hmac: key ? hmacSha256Hex(key, serialized) : null,
 		};
 	} catch {
 		return { bytes: 0, hmac: null };

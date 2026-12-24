@@ -21,10 +21,6 @@ const CLI_PATH = join(process.cwd(), "apps/cli/src/main.ts");
 // files accumulate across repeated suite invocations under $TMPDIR.
 const createdDbPaths = new Set<string>();
 
-/**
- * Helper function to run CLI command and get output
- * Available to all test suites
- */
 function runCLI(
 	args: string[],
 	env: Record<string, string | undefined> = {},
@@ -236,23 +232,29 @@ async function startRoutingServer(): Promise<{
 	};
 }
 
-/**
- * Integration tests for the CLI
- * Tests the compiled binary to ensure all CLI commands work correctly
- */
+// A pid-derived port collides with other listeners and ephemeral connections.
+async function freePort(): Promise<number> {
+	const server = createServer();
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	if (!address || typeof address === "string") {
+		throw new Error("failed to allocate a test port");
+	}
+	await new Promise<void>((resolve) => server.close(() => resolve()));
+	return address.port;
+}
+
 describe("CLI Integration Tests", () => {
 	let tempDir: string;
 	let tempSslKeyPath: string;
 	let tempSslCertPath: string;
 
 	beforeEach(() => {
-		// Create temp directory for SSL cert tests
 		tempDir = join(tmpdir(), `hov-router-test-${Date.now()}`);
 		mkdirSync(tempDir, { recursive: true });
 		tempSslKeyPath = join(tempDir, "test.key");
 		tempSslCertPath = join(tempDir, "test.crt");
 
-		// Create dummy SSL files
 		writeFileSync(
 			tempSslKeyPath,
 			"-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
@@ -264,7 +266,6 @@ describe("CLI Integration Tests", () => {
 	});
 
 	afterEach(() => {
-		// Cleanup temp files
 		try {
 			rmSync(tempDir, { recursive: true, force: true });
 		} catch (_e) {
@@ -637,7 +638,7 @@ describe("CLI Integration Tests", () => {
 		it("opens the database with the server's runtime config", async () => {
 			const dir = mkdtempSync(join(tmpdir(), "hov-router-cli-serve-"));
 			const dbPath = join(dir, "serve.db");
-			const port = 20000 + (process.pid % 20000);
+			const port = await freePort();
 			const proc = spawn(
 				"bun",
 				["run", CLI_PATH, "--serve", "--port", `${port}`],
@@ -693,7 +694,7 @@ describe("CLI Integration Tests", () => {
 		it("starts the SQLite writer thread by default (#676)", async () => {
 			const dir = mkdtempSync(join(tmpdir(), "hov-router-cli-serve-writer-"));
 			const dbPath = join(dir, "serve.db");
-			const port = 40000 + (process.pid % 20000);
+			const port = await freePort();
 			const env: Record<string, string | undefined> = {
 				...process.env,
 				NODE_ENV: "test",
@@ -924,9 +925,6 @@ afterEach(() => {
 	createdDbPaths.clear();
 });
 
-/**
- * Unit tests for argument parsing logic
- */
 describe("CLI Argument Parsing Logic", () => {
 	// We'll test the parsing logic by simulating what parseArgs does
 
@@ -980,9 +978,6 @@ describe("CLI Argument Parsing Logic", () => {
 	});
 });
 
-/**
- * Security tests
- */
 describe("CLI Security Tests", () => {
 	it("should not expose sensitive data in help text", async () => {
 		const result = await runCLI(["--help"]);

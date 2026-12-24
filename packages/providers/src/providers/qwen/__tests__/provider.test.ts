@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock } from "bun:test";
+import { AuthError, OAuthRefreshTokenError } from "@hov-router/core";
 import type { OpenAIRequest } from "@hov-router/openai-formats";
 import type { Account } from "@hov-router/types";
 import { QwenProvider } from "../provider";
@@ -1160,5 +1161,164 @@ describe("QwenProvider endpoint resolution (inherited from the compatible lane)"
 			resolved = null;
 		}
 		expect(resolved).toBeNull();
+	});
+});
+
+describe("QwenProvider.refreshToken", () => {
+	const originalFetch = global.fetch;
+
+	afterEach(() => {
+		global.fetch = originalFetch;
+	});
+
+	it("exchanges refresh_token via Qwen OAuth endpoint instead of echoing refresh_token for 1 year", async () => {
+		let seenUrl = "";
+		let seenBody = "";
+		let seenHeaders: Headers | null = null;
+		global.fetch = mock(
+			async (input: RequestInfo | URL, init?: RequestInit) => {
+				seenUrl = String(input);
+				seenBody = String(init?.body ?? "");
+				seenHeaders = new Headers(init?.headers);
+				return new Response(
+					JSON.stringify({
+						access_token: "qwen-fresh-access",
+						refresh_token: "qwen-rotated-refresh",
+						expires_in: 3600,
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			},
+		) as unknown as typeof fetch;
+
+		const provider = new QwenProvider();
+		const oauthAccount = makeAccount({
+			api_key: null,
+			refresh_token: "qwen-original-refresh",
+			access_token: "qwen-expired-access",
+			expires_at: 1,
+		});
+
+		const before = Date.now();
+		const result = await provider.refreshToken(oauthAccount, "unused-client");
+		const after = Date.now();
+
+		expect(seenUrl).toBe("https://chat.qwen.ai/api/v1/oauth2/token");
+		expect(seenHeaders?.get("content-type")).toBe(
+			"application/x-www-form-urlencoded",
+		);
+		expect(seenHeaders?.get("accept")).toBe("application/json");
+		const params = new URLSearchParams(seenBody);
+		expect(params.get("grant_type")).toBe("refresh_token");
+		expect(params.get("refresh_token")).toBe("qwen-original-refresh");
+		expect(params.get("client_id")).toBeTruthy();
+
+		expect(result.accessToken).toBe("qwen-fresh-access");
+		expect(result.accessToken).not.toBe("qwen-original-refresh");
+		expect(result.refreshToken).toBe("qwen-rotated-refresh");
+		expect(result.expiresAt).toBeGreaterThanOrEqual(before + 3_600_000);
+		expect(result.expiresAt).toBeLessThanOrEqual(after + 3_600_000 + 1_000);
+	});
+
+	it("preserves the existing refresh_token when Qwen omits refresh_token from response", async () => {
+		global.fetch = mock(
+			async () =>
+				new Response(
+					JSON.stringify({
+						access_token: "qwen-fresh-access-2",
+						expires_in: 7200,
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				),
+		) as unknown as typeof fetch;
+
+		const provider = new QwenProvider();
+		const result = await provider.refreshToken(
+			makeAccount({ api_key: null, refresh_token: "qwen-kept-refresh" }),
+			"unused",
+		);
+
+		expect(result.accessToken).toBe("qwen-fresh-access-2");
+		expect(result.refreshToken).toBe("qwen-kept-refresh");
+	});
+
+	it("throws OAuthRefreshTokenError on terminal invalid_grant rejection", async () => {
+		global.fetch = mock(
+			async () =>
+				new Response(
+					JSON.stringify({
+						error: "invalid_grant",
+						error_description: "Refresh token expired",
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				),
+		) as unknown as typeof fetch;
+
+		const provider = new QwenProvider();
+		const account = makeAccount({
+			id: "qwen-revoked",
+			api_key: null,
+			refresh_token: "qwen-bad-refresh",
+		});
+
+		let caught: unknown;
+		try {
+			await provider.refreshToken(account, "unused");
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(OAuthRefreshTokenError);
+		expect((caught as OAuthRefreshTokenError).accountId).toBe("qwen-revoked");
+		expect((caught as OAuthRefreshTokenError).oauthErrorCode).toBe(
+			"invalid_grant",
+		);
+	});
+
+	it("throws a non-terminal Error on transient 503", async () => {
+		global.fetch = mock(
+			async () => new Response("Service Unavailable", { status: 503 }),
+		) as unknown as typeof fetch;
+
+		const provider = new QwenProvider();
+		let caught: unknown;
+		try {
+			await provider.refreshToken(
+				makeAccount({ api_key: null, refresh_token: "qwen-rt" }),
+				"unused",
+			);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect(caught).not.toBeInstanceOf(OAuthRefreshTokenError);
+	});
+
+	it("fails cleanly with AuthError when refresh_token is missing on an OAuth account", async () => {
+		const fetchMock = mock(async () => new Response("should not be called"));
+		global.fetch = fetchMock as unknown as typeof fetch;
+
+		const provider = new QwenProvider();
+		await expect(
+			provider.refreshToken(
+				makeAccount({ api_key: null, refresh_token: "" }),
+				"unused",
+			),
+		).rejects.toBeInstanceOf(AuthError);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("preserves static API-key Qwen accounts without calling the OAuth endpoint", async () => {
+		const fetchMock = mock(async () => new Response("should not be called"));
+		global.fetch = fetchMock as unknown as typeof fetch;
+
+		const provider = new QwenProvider();
+		const result = await provider.refreshToken(
+			makeAccount({ api_key: "sk-qwen-static", refresh_token: "" }),
+			"unused",
+		);
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(result.accessToken).toBe("sk-qwen-static");
+		expect(result.refreshToken).toBe("");
 	});
 });

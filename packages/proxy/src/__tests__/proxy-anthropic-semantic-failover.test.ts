@@ -4364,10 +4364,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			);
 			expect(claude.body).toContain("survived-180s");
 			expect(claude.body).not.toContain(ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME);
-			expect(claude.body).toContain(
-				'event: message\ndata: {"type":"ping"}\n\n',
-			);
-			expect(claude.body).not.toContain("event: ping");
+			expect(claude.body).toContain(ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME);
 			expect(claudeCancelCount).toBe(0);
 
 			expect(generic.response.status).toBe(200);
@@ -4390,7 +4387,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		}
 	}, 10_000);
 
-	it("adapts the outer coordinator's rescue ping for the Claude Code stream iterator", async () => {
+	it("sends Claude Code the outer coordinator's rescue ping first", async () => {
 		process.env[RESCUE_ACTIVATION_ENV] = "5";
 		process.env[RESCUE_PING_ENV] = "1000";
 		process.env[RESCUE_DEADLINE_ENV] = "100";
@@ -4414,11 +4411,11 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			"active",
 		);
 		expect(decoder.decode(first?.value)).toBe(
-			'event: message\ndata: {"type":"ping"}\n\n',
+			ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME,
 		);
 	});
 
-	it("keeps analytics on canonical pings while adapting only downstream Claude Code bytes", async () => {
+	it("gives analytics and Claude Code the same canonical pings", async () => {
 		const account = makeAccount("canonical-analytics-ping");
 		const { ctx } = makeContext([account]);
 		const canonicalPing = 'event: ping\ndata: {"type":"ping"}\n\n';
@@ -4444,10 +4441,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		const outcome = new AnthropicStreamOutcomeTracker();
 		for (const bytes of accountedChunks) outcome.push(bytes);
 
-		expect(downstreamBody).toStartWith(
-			'event: message\ndata: {"type":"ping"}\n\n',
-		);
-		expect(downstreamBody).not.toContain(canonicalPing);
+		expect(downstreamBody).toStartWith(canonicalPing);
 		expect(accountedBody).toStartWith(canonicalPing);
 		expect(outcome.finish()).toMatchObject({
 			status: "completed",

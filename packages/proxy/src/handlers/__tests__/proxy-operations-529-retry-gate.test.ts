@@ -76,13 +76,16 @@ function makeRequestBody() {
 	return new TextEncoder().encode(body).buffer;
 }
 
-function error529() {
+function error529(extraHeaders?: Record<string, string>) {
 	return new Response(
 		JSON.stringify({
 			type: "error",
 			error: { type: "overloaded_error", message: "Overloaded" },
 		}),
-		{ status: 529, headers: { "Content-Type": "application/json" } },
+		{
+			status: 529,
+			headers: { "Content-Type": "application/json", ...extraHeaders },
+		},
 	);
 }
 
@@ -242,5 +245,27 @@ describe("proxyWithAccount — reset-less 529 in-place retry gate", () => {
 			return error529();
 		});
 		expect(fetchCount).toBe(1);
+	});
+
+	it("does not retry in place when the 529 sets x-should-retry: false", async () => {
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		let fetchCount = 0;
+		await run(zaiLikeProvider(), async () => {
+			fetchCount++;
+			return error529({ "x-should-retry": "false" });
+		});
+		expect(fetchCount).toBe(1);
+	});
+
+	it("stops retrying in place if a subsequent 529 sets x-should-retry: false", async () => {
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		let fetchCount = 0;
+		await run(zaiLikeProvider(), async () => {
+			fetchCount++;
+			return fetchCount === 1
+				? error529()
+				: error529({ "x-should-retry": "false" });
+		});
+		expect(fetchCount).toBe(2);
 	});
 });

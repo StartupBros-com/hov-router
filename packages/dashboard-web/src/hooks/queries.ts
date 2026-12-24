@@ -402,6 +402,46 @@ export const getAccountTokenHealthQueryOptions = (accountName: string) => ({
 	refetchIntervalInBackground: false,
 });
 
+/**
+ * Fleet-wide OAuth token health keyed by account name. Fetching GET
+ * /api/token-health once at the AccountsTab level avoids N+1 per-row HTTP
+ * requests on every mount and 60s poll.
+ */
+export async function resolveAllTokenHealth(): Promise<
+	Record<string, AccountTokenHealth>
+> {
+	try {
+		const response = await api.getTokenHealth();
+		if (response?.success && Array.isArray(response.data?.accounts)) {
+			const byName: Record<string, AccountTokenHealth> = {};
+			for (const row of response.data.accounts) {
+				byName[row.accountName] = {
+					status: row.status,
+					message: row.message,
+				};
+			}
+			return byName;
+		}
+	} catch (error) {
+		console.error("Failed to fetch global health:", error);
+	}
+	return {};
+}
+
+export const getAllTokenHealthQueryOptions = () => ({
+	queryKey: queryKeys.tokenHealthAll(),
+	queryFn: resolveAllTokenHealth,
+	staleTime: 20000,
+	refetchInterval: 60000,
+	refetchIntervalInBackground: false,
+});
+
+export const useAllTokenHealth = (enabled: boolean) =>
+	useQuery({
+		...getAllTokenHealthQueryOptions(),
+		enabled,
+	});
+
 const ACTIVE_DEVICE_SETUP_STATUSES = new Set<DeviceSetupJobStatus>([
 	"awaiting_authorization",
 	"account_committed",
@@ -555,6 +595,16 @@ export const useRestoreAccountToFamily = () => {
 	const queryClient = useQueryClient();
 	return useMutation(getRestoreAccountToFamilyMutationOptions(queryClient));
 };
+
+export const useResetAdvisories = () =>
+	useQuery({
+		queryKey: queryKeys.resetAdvisories(),
+		queryFn: () => api.getResetAdvisories(),
+		retry: false,
+		refetchInterval: (query) =>
+			query.state.data?.status === "disabled" ? false : 30_000,
+		refetchIntervalInBackground: false,
+	});
 
 export const useRoutingObservations = () => {
 	return useQuery({
@@ -710,7 +760,7 @@ export const useAnalytics = (
 		retry: (failureCount, error) => {
 			logger.debug(`Analytics query retry attempt ${failureCount + 1}`, {
 				error: error instanceof Error ? error.message : String(error),
-				willRetry: failureCount < 3, // Retry up to 3 times
+				willRetry: failureCount < 3,
 				timestamp: new Date().toISOString(),
 			});
 			return failureCount < 3;
@@ -1383,6 +1433,35 @@ export const useAlerts = () => {
 	});
 };
 
+export const useAlertsConfig = () => {
+	return useQuery({
+		queryKey: queryKeys.alertsConfig(),
+		queryFn: () => api.getAlertsConfig(),
+		staleTime: 30_000,
+	});
+};
+
+export const useUpdateAlertsConfig = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (
+			patch: Partial<import("@hov-router/types").AlertsConfigPayload>,
+		) => api.updateAlertsConfig(patch),
+		onSuccess: () => {
+			void Promise.all([
+				queryClient.invalidateQueries({ queryKey: queryKeys.alerts() }),
+				queryClient.invalidateQueries({ queryKey: queryKeys.alertsConfig() }),
+			]);
+		},
+	});
+};
+
+export const useTestAlertWebhook = () => {
+	return useMutation({
+		mutationFn: () => api.testAlertWebhook(),
+	});
+};
+
 export const useAcknowledgeAlert = () => {
 	const queryClient = useQueryClient();
 	return useMutation({
@@ -1397,6 +1476,34 @@ export const useAcknowledgeAllAlerts = () => {
 	const queryClient = useQueryClient();
 	return useMutation({
 		mutationFn: () => api.acknowledgeAllAlerts(),
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+		},
+	});
+};
+
+export const useSnoozeAlert = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: ({
+			id,
+			durationMinutes,
+			until,
+		}: {
+			id: string;
+			durationMinutes?: number;
+			until?: number | null;
+		}) => api.snoozeAlert(id, { durationMinutes, until }),
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+		},
+	});
+};
+
+export const useResolveAlert = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (id: string) => api.resolveAlert(id),
 		onSuccess: () => {
 			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
 		},

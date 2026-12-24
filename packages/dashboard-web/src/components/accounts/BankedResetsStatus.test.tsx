@@ -47,6 +47,24 @@ function inline(html: string): string {
 	return html.replace(/<[^>]+>/g, "");
 }
 
+it("shows an active automatic wait without taking away manual use", () => {
+	const view = (until: number) =>
+		text(
+			renderToStaticMarkup(
+				<BankedResetsStatus
+					resets={{ ...held, automaticWaitUntil: until }}
+					accountName="North"
+					now={NOW}
+					onUseReset={() => {}}
+					autoRedeemEnabled
+				/>,
+			),
+		);
+	expect(view(NOW + 60000)).toContain("Waiting for an announced refill until");
+	expect(view(NOW + 60000)).toContain("Use reset");
+	expect(view(NOW)).not.toContain("Waiting for an announced refill");
+});
+
 describe("BankedResetsStatus expiry wrapping", () => {
 	it("keeps the date and the countdown each on one line, but lets the chunk wrap", () => {
 		const html = render(held);
@@ -411,4 +429,142 @@ it("compact held balance includes the exact visible expiry and countdown", () =>
 	expect(text(single.slice(0, single.indexOf("</summary>")))).toContain(
 		"1 banked expires Nov 30, 2026 UTC (in 27d 5h)",
 	);
+});
+
+describe("BankedResetsStatus automatic use (#1114)", () => {
+	const REQUESTED = Date.UTC(2026, 10, 3, 14, 5);
+	const use = (
+		overrides: Partial<NonNullable<BankedResets["lastAutomaticUse"]>> = {},
+	) => ({
+		requestId: "00000000-0000-4000-8000-000000000001",
+		state: "done" as const,
+		outcome: "reset" as const,
+		requestedAt: REQUESTED,
+		completedAt: REQUESTED + 1000,
+		attempts: 1,
+		...overrides,
+	});
+	function renderAuto(
+		enabled: boolean | undefined,
+		last: BankedResets["lastAutomaticUse"],
+		compact = false,
+	): string {
+		return text(
+			renderToStaticMarkup(
+				<BankedResetsStatus
+					resets={{ ...held, lastAutomaticUse: last }}
+					accountName="codex-pro-1"
+					now={NOW}
+					autoRedeemEnabled={enabled}
+					compact={compact}
+				/>,
+			),
+		);
+	}
+
+	it("says off, and shows nothing when the switch is unknown", () => {
+		expect(renderAuto(false, null)).toContain("Automatic use: off.");
+		expect(renderAuto(undefined, null)).not.toContain("Automatic use");
+	});
+
+	it("says on with no use yet", () => {
+		const out = renderAuto(true, null);
+		expect(out).toContain("Automatic use: on.");
+		expect(out).toContain("It has not used a reset yet.");
+	});
+
+	it("shows when the last use was requested and its outcome in dialog words", () => {
+		const out = renderAuto(true, use());
+		expect(out).toContain("Last automatic use: requested Nov 3, 14:05 UTC.");
+		expect(out).toContain("OpenAI reset this account's usage windows.");
+		expect(
+			renderAuto(true, use({ state: "refused", outcome: "refused" })),
+		).toContain("OpenAI refused the router's request.");
+	});
+
+	it("says what settles an open request with fewer than 3 attempts while the switch is on", () => {
+		for (const state of ["pending", "unknown", "retryable"] as const) {
+			const out = renderAuto(
+				true,
+				use({ state, outcome: "unclear", attempts: 2 }),
+			);
+			expect(out).toContain(
+				"OpenAI has not answered it yet. Automatic use sends it again only on a later poll that reads the weekly limit full; Use reset sends it again now.",
+			);
+			expect(out).not.toContain("Waiting for OpenAI's answer.");
+			expect(out).not.toContain("until someone resends");
+		}
+	});
+
+	it("names Use reset as the only way to settle an open request once the switch is off", () => {
+		const out = renderAuto(
+			false,
+			use({ state: "unknown", outcome: "unclear", attempts: 1 }),
+		);
+		expect(out).toContain("Automatic use: off.");
+		expect(out).toContain(
+			"OpenAI has not answered it yet. Automatic use is off, so only Use reset sends it again.",
+		);
+		expect(out).not.toContain("Automatic use sends it again");
+	});
+
+	it("keeps the Use reset its open-request lines name, even with none held or a stale count", () => {
+		const open = use({ state: "unknown", outcome: "unclear", attempts: 3 });
+		for (const compact of [false, true]) {
+			for (const resets of [
+				{ ...held, availableCount: 0, lastAutomaticUse: open },
+				{ ...held, stale: true, lastAutomaticUse: open },
+			]) {
+				const html = renderToStaticMarkup(
+					<BankedResetsStatus
+						resets={resets}
+						accountName="codex-pro-1"
+						now={NOW}
+						autoRedeemEnabled
+						compact={compact}
+						onUseReset={() => {}}
+					/>,
+				);
+				const button = html.match(/<button\b[^>]*>Use reset<\/button>/)?.[0];
+				expect(button).toBeDefined();
+				expect(button).not.toMatch(/\sdisabled=""/);
+			}
+		}
+		// Answered, at zero held, it goes as before.
+		const done = renderToStaticMarkup(
+			<BankedResetsStatus
+				resets={{ ...held, availableCount: 0, lastAutomaticUse: use() }}
+				accountName="codex-pro-1"
+				now={NOW}
+				autoRedeemEnabled
+				onUseReset={() => {}}
+			/>,
+		);
+		expect(done).not.toContain(">Use reset</button>");
+	});
+
+	it("waits for a person once an open request has 3 attempts", () => {
+		const out = renderAuto(
+			true,
+			use({ state: "retryable", outcome: "retry", attempts: 3 }),
+		);
+		expect(out).toContain(
+			"Automatic use is waiting until someone resends that request from Use reset.",
+		);
+		expect(out).not.toContain("Waiting for OpenAI's answer.");
+	});
+
+	it("shows the line in the compact view too, and not for untracked accounts", () => {
+		expect(renderAuto(true, null, true)).toContain("Automatic use: on.");
+		const untracked = text(
+			renderToStaticMarkup(
+				<BankedResetsStatus
+					resets={{ ...held, tracked: false }}
+					accountName="codex-pro-1"
+					autoRedeemEnabled
+				/>,
+			),
+		);
+		expect(untracked).not.toContain("Automatic use");
+	});
 });

@@ -36,6 +36,7 @@ function setup() {
 	const config = new Config(
 		join(mkdtempSync(join(scratch, "config-")), "config.json"),
 	);
+	let notFoundNext = false;
 	const context = {
 		dbOps: {
 			getAdapter: () => ({ queryOffThread: async () => [] }),
@@ -44,16 +45,88 @@ function setup() {
 		},
 		config,
 		alertService: {
-			listAlerts: async (limit: number) => {
-				calls.push(`list:${limit}`);
-				return [];
+			list: async (limit?: number) => {
+				calls.push(`list:${limit ?? 100}`);
+				return {
+					incidents: [],
+					counts: { attention: 2, active: 3, advisories: 1, resolved: 0 },
+					rules: [],
+					webhook: {
+						configured: false,
+						kind: "none" as const,
+						lastError: null,
+					},
+				};
 			},
-			getUnacknowledgedCount: async () => 3,
-			acknowledgeAlert: async (id: string) => {
+			acknowledge: async (id: string) => {
 				calls.push(`ack:${id}`);
+				if (notFoundNext) {
+					notFoundNext = false;
+					return false;
+				}
+				return true;
 			},
 			acknowledgeAll: async () => {
 				calls.push("ack-all");
+				return 2;
+			},
+			snooze: async (id: string, until: number | null) => {
+				calls.push(`snooze:${id}:${until === null ? "clear" : "set"}`);
+				if (notFoundNext) {
+					notFoundNext = false;
+					return false;
+				}
+				return true;
+			},
+			resolve: async (id: string) => {
+				calls.push(`resolve:${id}`);
+				if (notFoundNext) {
+					notFoundNext = false;
+					return false;
+				}
+				return true;
+			},
+			getConfig: () => ({
+				webhookUrl: config.getAlertWebhookUrl(),
+				ruleOverrides: config.getAlertRuleOverrides(),
+				dailySpendUsd: config.getAlertDailySpendUsd(),
+				tokensPerHour: config.getAlertTokensPerHour(),
+				requestTokens: config.getAlertRequestTokens(),
+			}),
+			updateConfig: async (patch: {
+				webhookUrl?: string;
+				ruleOverrides?: Record<string, "page" | "advisory" | "off">;
+				dailySpendUsd?: number;
+				tokensPerHour?: number;
+				requestTokens?: number;
+			}) => {
+				calls.push("update-config");
+				if (patch.webhookUrl !== undefined) {
+					config.setAlertWebhookUrl(patch.webhookUrl);
+				}
+				if (patch.ruleOverrides !== undefined) {
+					config.setAlertRuleOverrides(patch.ruleOverrides);
+				}
+				if (patch.dailySpendUsd !== undefined) {
+					config.setAlertDailySpendUsd(patch.dailySpendUsd);
+				}
+				if (patch.tokensPerHour !== undefined) {
+					config.setAlertTokensPerHour(patch.tokensPerHour);
+				}
+				if (patch.requestTokens !== undefined) {
+					config.setAlertRequestTokens(patch.requestTokens);
+				}
+				return {
+					webhookUrl: config.getAlertWebhookUrl(),
+					ruleOverrides: config.getAlertRuleOverrides(),
+					dailySpendUsd: config.getAlertDailySpendUsd(),
+					tokensPerHour: config.getAlertTokensPerHour(),
+					requestTokens: config.getAlertRequestTokens(),
+				};
+			},
+			testWebhook: async () => {
+				calls.push("test-webhook");
+				return { ok: true, kind: "discord" as const, status: 200 };
 			},
 		},
 	} as unknown as APIContext;
@@ -75,54 +148,135 @@ function setup() {
 		if (!response) throw new Error(`${method} ${path} fell through the router`);
 		return response;
 	};
-	return { calls, config, send };
+	return {
+		calls,
+		config,
+		send,
+		markNotFoundNext: () => {
+			notFoundNext = true;
+		},
+	};
 }
 
 describe("alert routes under /api/alerts", () => {
-	it("GET /api/alerts lists alerts with the unacknowledged count", async () => {
+	it("GET /api/alerts lists incidents with counts and webhook status", async () => {
 		const { calls, send } = setup();
 		const response = await send("GET", "/api/alerts?limit=7");
 		expect(response.status).toBe(200);
-		expect(await response.json()).toEqual({
-			alerts: [],
-			unacknowledgedCount: 3,
+		expect(await response.json()).toMatchObject({
+			incidents: [],
+			counts: { attention: 2, active: 3, advisories: 1, resolved: 0 },
+			rules: [],
+			webhook: { configured: false, kind: "none", lastError: null },
 		});
 		expect(calls).toEqual(["list:7"]);
 	});
 
 	it("GET /api/alerts/config reads the alert settings", async () => {
 		const { config, send } = setup();
-		config.setAlertCooldownMinutes(41);
+		config.setAlertDailySpendUsd(41);
+		config.setAlertRuleOverrides({ "catalog.unknown_model": "off" });
 		const response = await send("GET", "/api/alerts/config");
 		expect(response.status).toBe(200);
-		expect(await response.json()).toMatchObject({ cooldownMinutes: 41 });
+		expect(await response.json()).toMatchObject({
+			dailySpendUsd: 41,
+			ruleOverrides: { "catalog.unknown_model": "off" },
+		});
 	});
 
-	it("POST /api/alerts saves the alert settings", async () => {
+	it("POST /api/alerts saves the alert settings and rejects negative thresholds", async () => {
 		const { config, send } = setup();
 		const response = await send("POST", "/api/alerts", {
-			cooldownMinutes: 42,
+			dailySpendUsd: 42,
+			ruleOverrides: { "route.silent_downgrade": "advisory" },
 		});
 		expect(response.status).toBe(200);
-		expect(await response.json()).toMatchObject({ cooldownMinutes: 42 });
-		expect(config.getAlertCooldownMinutes()).toBe(42);
+		expect(await response.json()).toMatchObject({
+			dailySpendUsd: 42,
+			ruleOverrides: { "route.silent_downgrade": "advisory" },
+		});
+		expect(config.getAlertDailySpendUsd()).toBe(42);
+		expect(config.getAlertRuleOverrides()).toEqual({
+			"route.silent_downgrade": "advisory",
+		});
+
+		const invalid = await send("POST", "/api/alerts", { dailySpendUsd: -5 });
+		expect(invalid.status).toBe(400);
 	});
 
-	it("POST /api/alerts/acknowledge-all acknowledges every alert", async () => {
+	it("POST /api/alerts/test sends a test webhook", async () => {
+		const { calls, send } = setup();
+		const response = await send("POST", "/api/alerts/test");
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			ok: true,
+			kind: "discord",
+			status: 200,
+		});
+		expect(calls).toEqual(["test-webhook"]);
+	});
+
+	it("POST /api/alerts/acknowledge-all acknowledges every active incident", async () => {
 		const { calls, send } = setup();
 		const response = await send("POST", "/api/alerts/acknowledge-all");
 		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({ ok: true, acknowledged: 2 });
 		expect(calls).toEqual(["ack-all"]);
 	});
 
-	it("POST /api/alerts/:id acknowledges that alert, with its id decoded", async () => {
+	it("POST /api/alerts/:id and /acknowledge acknowledge that incident, with its id decoded", async () => {
 		const { calls, send } = setup();
-		const response = await send(
+		const legacy = await send(
 			"POST",
-			`/api/alerts/${encodeURIComponent("cache_health:acct/1")}`,
+			`/api/alerts/${encodeURIComponent("incident:acct/1")}`,
 		);
-		expect(response.status).toBe(200);
-		expect(calls).toEqual(["ack:cache_health:acct/1"]);
+		expect(legacy.status).toBe(200);
+		const explicit = await send(
+			"POST",
+			`/api/alerts/${encodeURIComponent("incident:acct/2")}/acknowledge`,
+		);
+		expect(explicit.status).toBe(200);
+		expect(calls).toEqual(["ack:incident:acct/1", "ack:incident:acct/2"]);
+	});
+
+	it("POST /api/alerts/:id/snooze snoozes, clears, and rejects invalid bodies", async () => {
+		const { calls, send } = setup();
+		const snooze = await send(
+			"POST",
+			`/api/alerts/${encodeURIComponent("inc/1")}/snooze`,
+			{ durationMinutes: 60 },
+		);
+		expect(snooze.status).toBe(200);
+		const clear = await send(
+			"POST",
+			`/api/alerts/${encodeURIComponent("inc/1")}/snooze`,
+			{ until: null },
+		);
+		expect(clear.status).toBe(200);
+		expect(await clear.json()).toEqual({ ok: true, snoozedUntil: null });
+		const bad = await send(
+			"POST",
+			`/api/alerts/${encodeURIComponent("inc/1")}/snooze`,
+			{},
+		);
+		expect(bad.status).toBe(400);
+		expect(calls).toEqual(["snooze:inc/1:set", "snooze:inc/1:clear"]);
+	});
+
+	it("POST /api/alerts/:id/resolve resolves an incident or returns 404 when missing", async () => {
+		const { calls, send, markNotFoundNext } = setup();
+		const ok = await send(
+			"POST",
+			`/api/alerts/${encodeURIComponent("inc/1")}/resolve`,
+		);
+		expect(ok.status).toBe(200);
+		markNotFoundNext();
+		const missing = await send(
+			"POST",
+			`/api/alerts/${encodeURIComponent("inc/2")}/resolve`,
+		);
+		expect(missing.status).toBe(404);
+		expect(calls).toEqual(["resolve:inc/1", "resolve:inc/2"]);
 	});
 });
 

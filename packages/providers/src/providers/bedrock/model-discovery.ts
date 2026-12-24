@@ -4,7 +4,10 @@ import {
 } from "@aws-sdk/client-bedrock";
 import { Logger } from "@hov-router/logger";
 import type { Account } from "@hov-router/types";
-import { createBedrockCredentialChain, parseBedrockConfig } from "./index";
+import {
+	createBedrockCredentialChain,
+	parseBedrockConfig,
+} from "./credentials";
 
 const log = new Logger("BedrockModelDiscovery");
 

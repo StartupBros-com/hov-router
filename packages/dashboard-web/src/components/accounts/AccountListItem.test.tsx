@@ -25,6 +25,7 @@ import {
 } from "./AccountList";
 import {
 	AccountListItem,
+	CodexAutoRedeemControl,
 	CodexCreditDrainControl,
 	PublicValueControl,
 } from "./AccountListItem";
@@ -1803,6 +1804,86 @@ describe("AccountListItem Codex credit drain toggle", () => {
 	});
 });
 
+describe("AccountListItem Codex automatic reset use (#1114)", () => {
+	const tracked: BankedResets = {
+		tracked: true,
+		availableCount: 1,
+		applicableCount: 1,
+		soonestExpiresAt: null,
+		doesNotExpire: true,
+		appliesNow: true,
+		stale: false,
+		observedAt: Date.now(),
+	};
+	function render(account: Account, handler?: (a: Account) => void) {
+		return renderToStaticMarkup(
+			<AccountListItem
+				account={account}
+				{...requiredHandlers}
+				onCodexAutoRedeemToggle={handler}
+			/>,
+		);
+	}
+	const LABEL = "Use banked resets automatically";
+
+	it("renders only for tracked Codex accounts with a handler", () => {
+		const on = makeAccount({ provider: "codex", bankedResets: tracked });
+		expect(render(on, noop)).toContain(`${LABEL}</span>`);
+		expect(render(on)).not.toContain(`${LABEL}</span>`);
+		expect(render(makeAccount({ provider: "codex" }), noop)).not.toContain(
+			`${LABEL}</span>`,
+		);
+		expect(
+			render(
+				makeAccount({
+					provider: "codex",
+					bankedResets: { ...tracked, tracked: false },
+				}),
+				noop,
+			),
+		).not.toContain(`${LABEL}</span>`);
+		expect(
+			render(
+				makeAccount({ provider: "anthropic", bankedResets: tracked }),
+				noop,
+			),
+		).not.toContain(`${LABEL}</span>`);
+	});
+
+	it("describes the active timing, not an inactive or unsupported policy", () => {
+		const base = {
+			provider: "codex",
+			bankedResets: tracked,
+			codexAutoRedeemOnDemand: true,
+		} as const;
+		expect(render(makeAccount(base), noop)).not.toContain("On demand:");
+		expect(
+			render(makeAccount({ ...base, codexAutoRedeemEnabled: true }), noop),
+		).toContain("On demand:");
+	});
+
+	it("reflects codexAutoRedeemEnabled and calls the handler with the account", () => {
+		const account = makeAccount({
+			provider: "codex",
+			bankedResets: tracked,
+			codexAutoRedeemEnabled: true,
+		});
+		const html = render(account, noop);
+		expect(html.slice(html.indexOf(LABEL))).toContain('aria-checked="true"');
+		const calls: Account[] = [];
+		const found = findSwitchByTitle(
+			CodexAutoRedeemControl({
+				account,
+				onToggle: (a: Account) => calls.push(a),
+			}),
+			"spend one banked reset",
+		);
+		expect(found).not.toBeNull();
+		found?.onCheckedChange?.(false);
+		expect(calls).toEqual([account]);
+	});
+});
+
 describe("AccountListItem banked resets", () => {
 	const NOV_30 = Date.UTC(2026, 10, 30);
 	const tracked: BankedResets = {
@@ -2541,6 +2622,40 @@ describe("compact hybrid list", () => {
 		expect(html).toContain("Banked resets:");
 		expect(withoutDetailsContent(html)).not.toContain("Banked resets:");
 	});
+	it("keeps an unanswered automatic request in the row, with Use reset, at zero held (#1114)", () => {
+		const html = renderToStaticMarkup(
+			<AccountListItem
+				account={makeAccount({
+					provider: "codex",
+					codexAutoRedeemEnabled: true,
+					bankedResets: {
+						tracked: true,
+						availableCount: 0,
+						applicableCount: 0,
+						soonestExpiresAt: null,
+						doesNotExpire: false,
+						appliesNow: false,
+						stale: false,
+						observedAt: Date.now(),
+						lastAutomaticUse: {
+							requestId: "00000000-0000-4000-8000-000000000001",
+							state: "unknown",
+							outcome: "unclear",
+							requestedAt: Date.now() - 60_000,
+							completedAt: null,
+							attempts: 3,
+						},
+					},
+				})}
+				{...requiredHandlers}
+				onUseReset={noop}
+			/>,
+		);
+		const row = withoutDetailsContent(html);
+		expect(row).toContain("0 banked");
+		expect(row).toContain("until someone resends that request from Use reset");
+		expect(row).toMatch(/<button\b[^>]*>Use reset<\/button>/);
+	});
 	it("offers a global review action and aligned comparison headings", () => {
 		const html = renderToStaticMarkup(
 			<AccountList
@@ -2930,4 +3045,38 @@ it("names pause controls by account and distinguishes the paused pill icon", () 
 			expect(button).toContain("lucide-play");
 		}
 	}
+});
+
+describe("renewal date on the account row (#1274)", () => {
+	const now = Date.UTC(2026, 11, 14, 19);
+
+	it("shows the next renewal of a hand-set date with its source in the tooltip", () => {
+		const html = renderClosedMarkup(
+			<AccountListItem
+				account={makeAccount({
+					provider: "codex",
+					renewalDate: "2026-08-18",
+					renewalInterval: "monthly",
+				})}
+				now={now}
+				{...requiredHandlers}
+			/>,
+		);
+		const span = html.match(
+			/<span[^>]*data-test="account-renewal"[^>]*>[^<]*</,
+		)?.[0];
+		expect(span).toContain(">Renews Dec 18 (in 4 days)<");
+		expect(span).toContain("Set by hand.");
+	});
+
+	it("shows nothing when no renewal is known", () => {
+		const html = renderClosedMarkup(
+			<AccountListItem
+				account={makeAccount()}
+				now={now}
+				{...requiredHandlers}
+			/>,
+		);
+		expect(html).not.toContain('data-test="account-renewal"');
+	});
 });

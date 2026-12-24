@@ -373,6 +373,7 @@ describe("native tagged release rehearsal", () => {
 							[
 								"package.json",
 								"bun.lock",
+								"bunfig.toml",
 								"tsconfig.json",
 								".gitignore",
 								".bun-version",

@@ -463,7 +463,7 @@ export function validatePath(
 		// - On Unix: check "/" and "\" (Windows-style attacks)
 		// - On Windows: check "\" and "/" (Unix-style attacks)
 		const nativeSep = sep; // Platform's native separator
-		const altSep = nativeSep === "/" ? "\\" : "/"; // Alternative separator
+		const altSep = nativeSep === "/" ? "\\" : "/";
 
 		if (rel === "") {
 			isWithinAllowedPaths = true;

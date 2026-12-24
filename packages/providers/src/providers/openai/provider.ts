@@ -1,16 +1,21 @@
 import { getChatTemplateReasoningAccountIds } from "@hov-router/config";
 import {
 	AuthError,
+	attachRequestBodyMetadata,
+	getRequestBodyMetadata,
 	resolveCompatibleEndpoint,
 	ValidationError,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import {
+	type AnthropicRequest,
 	convertAnthropicPathToOpenAI,
 	convertAnthropicRequestToOpenAI,
 	convertOpenAIResponseToAnthropic,
+	isGeminiOpenAIEndpoint,
 	type OpenAIRequest,
 	sanitizeHeaders,
+	toGeminiReasoningEffort,
 	transformStreamingResponse,
 } from "@hov-router/openai-formats";
 import type { Account } from "@hov-router/types";
@@ -21,23 +26,21 @@ import type {
 	TokenRefreshResult,
 } from "../../types";
 import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "../../utils/skill-elision";
-import {
 	drainReader,
 	transferResponseDrainTransport,
 } from "../../utils/stream-drain";
 
 const log = new Logger("OpenAICompatibleProvider");
 
-/** Rounds up onto the chat template's off/low/high/max ladder. */
+/** Rounds up onto the chat template's off/low/high/max ladder; `ultra`, above
+ * its top, takes `max`. */
 const CHAT_TEMPLATE_EFFORT_MAP: Readonly<Record<string, string>> = {
 	low: "low",
 	medium: "high",
 	high: "high",
 	xhigh: "max",
 	max: "max",
+	ultra: "max",
 };
 
 export class OpenAICompatibleProvider extends BaseProvider {
@@ -112,12 +115,18 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
 		// Convert Anthropic paths to OpenAI-compatible paths
 		// Anthropic: /v1/messages → OpenAI: /v1/chat/completions
+		// Google's endpoint carries its own version (`/v1beta/openai`), so it
+		// takes the path without `/v1`, like an endpoint ending in `/v1`.
+		const gemini = isGeminiOpenAIEndpoint(endpoint);
 		let openaiPath = convertAnthropicPathToOpenAI(path);
-		if (endpoint.endsWith("/v1") && openaiPath.startsWith("/v1/")) {
+		if ((endpoint.endsWith("/v1") || gemini) && openaiPath.startsWith("/v1/")) {
 			openaiPath = openaiPath.replace(/^\/v1/, "");
 		}
 
-		return `${endpoint}${openaiPath}${query}`;
+		// Google binds query parameters to request fields and answers 400 for
+		// unknown ones, such as Claude Code's `?beta=true`. Router
+		// authenticates by header, so Google's endpoint gets no query.
+		return `${endpoint}${openaiPath}${gemini ? "" : query}`;
 	}
 
 	prepareHeaders(
@@ -146,7 +155,6 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			newHeaders.set("Authorization", `Bearer ${_accessToken}`);
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		// Remove Anthropic-specific headers
@@ -193,11 +201,15 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		// Convert OpenAI response format back to Anthropic format
 		const contentType = response.headers.get("content-type");
 
+		const outputTokensFromTotal = this.isGeminiAccount(account);
+
 		if (contentType?.includes("application/json")) {
 			try {
 				const clone = response.clone();
 				const data = await clone.json();
-				const anthropicData = convertOpenAIResponseToAnthropic(data);
+				const anthropicData = convertOpenAIResponseToAnthropic(data, {
+					outputTokensFromTotal,
+				});
 
 				// Success path: callers receive the converted response, so the
 				// original is discarded here. `clone()` teed the body — leaving
@@ -231,6 +243,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			const transformed = transformStreamingResponse(response, {
 				contextWindowForModel: (model) =>
 					this.resolveStreamContextWindow(model, account),
+				outputTokensFromTotal,
 			});
 			transferResponseDrainTransport(response, transformed);
 			return transformed;
@@ -260,12 +273,13 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		}
 
 		try {
-			const rawBody = await request.json();
-			const body = applySkillElision(
-				this.name,
-				rawBody,
-				resolveSkillElisionBlockedSkills(),
-			);
+			const requestMeta = getRequestBodyMetadata(request);
+			const body =
+				requestMeta?.parsed !== undefined
+					? { ...requestMeta.parsed }
+					: requestMeta?.text !== undefined
+						? (JSON.parse(requestMeta.text) as Record<string, unknown>)
+						: ((await request.json()) as Record<string, unknown>);
 
 			// Derive endpoint + model from this request's own account/body — never
 			// from shared instance state. The provider instance is a long-lived
@@ -287,10 +301,12 @@ export class OpenAICompatibleProvider extends BaseProvider {
 					endpoint = resolution.endpoint;
 				}
 			}
+			const gemini = isGeminiOpenAIEndpoint(endpoint);
 			const effectiveAccount = this.beforeConvert(body, account);
 			const openaiBody = convertAnthropicRequestToOpenAI(
-				body,
+				body as unknown as AnthropicRequest,
 				effectiveAccount,
+				{ geminiThoughtSignatures: gemini },
 			);
 			const physicalModel = openaiBody.model;
 			this.afterConvert(openaiBody, endpoint, physicalModel);
@@ -301,15 +317,25 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			// Opt-in: route effort through the chat template for allowlisted accounts
 			this.injectChatTemplateReasoning(openaiBody, account);
 
+			if (gemini) this.applyGeminiReasoningEffort(openaiBody);
+
 			const newHeaders = new Headers(request.headers);
 			newHeaders.set("content-type", "application/json");
 			newHeaders.delete("content-length");
 
-			return new Request(request.url, {
-				method: request.method,
-				headers: newHeaders,
-				body: JSON.stringify(openaiBody),
-			});
+			const serializedBody = JSON.stringify(openaiBody);
+			return attachRequestBodyMetadata(
+				new Request(request.url, {
+					method: request.method,
+					headers: newHeaders,
+					body: serializedBody,
+				}),
+				{
+					text: serializedBody,
+					parsed: openaiBody as unknown as Record<string, unknown>,
+					parsedMutable: false,
+				},
+			);
 		} catch (error) {
 			if (error instanceof ValidationError) {
 				throw error;
@@ -320,6 +346,25 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			);
 			return request; // Return original request if transformation fails
 		}
+	}
+
+	private isGeminiAccount(account: Account | null | undefined): boolean {
+		if (!account) return false;
+		const resolution = resolveCompatibleEndpoint(account);
+		return resolution.ok && isGeminiOpenAIEndpoint(resolution.endpoint);
+	}
+
+	/**
+	 * Google's OpenAI-compatible endpoint answers the nested `reasoning` object
+	 * with HTTP 400 ("Unknown name") and reads only the flat
+	 * `reasoning_effort`, whose top value is `xhigh` (it refuses `max`).
+	 * Probed live on gemini-4-neon, 2026-12-06 (#1132).
+	 */
+	private applyGeminiReasoningEffort(openaiBody: OpenAIRequest): void {
+		const effort = openaiBody.reasoning?.effort;
+		delete openaiBody.reasoning;
+		if (effort === undefined) return;
+		openaiBody.reasoning_effort = toGeminiReasoningEffort(effort);
 	}
 
 	/**

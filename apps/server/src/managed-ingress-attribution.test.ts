@@ -110,7 +110,6 @@ test.each([
 					isStream: true,
 					providerName: "codex",
 					accountBillingType: null,
-					accountAutoPauseOnOverageEnabled: null,
 					accountName: null,
 					agentUsed: null,
 					comboName: null,

@@ -1,5 +1,215 @@
 # Changelog
 
+## [9.1.0](https://github.com/StartupBros-com/hov-router/compare/v9.0.1...v9.1.0) (2026-12-22)
+
+
+### Features
+
+* **alerts:** alert when a provider keeps rejecting an account's API key ([#1357](https://github.com/StartupBros-com/hov-router/issues/1357)) ([ac28144](https://github.com/StartupBros-com/hov-router/commit/ac281446ce398916b8ef3e2a280741bf2314f439))
+* **guard:** change the upstream permit limit while the guard runs ([#1348](https://github.com/StartupBros-com/hov-router/issues/1348)) ([e85d26c](https://github.com/StartupBros-com/hov-router/commit/e85d26cd17de4a72351be999de180da43f579cc7))
+
+
+### Bug Fixes
+
+* **agy-adapter:** a full Router restart no longer stops running agy turns ([#1349](https://github.com/StartupBros-com/hov-router/issues/1349)) ([e71b49f](https://github.com/StartupBros-com/hov-router/commit/e71b49fdc1623fc818edaed1a7b4cbbea6287a64))
+* **agy-adapter:** keep a turn through a restart when the Router runs on its default port ([#1359](https://github.com/StartupBros-com/hov-router/issues/1359)) ([2ef1d55](https://github.com/StartupBros-com/hov-router/commit/2ef1d550be10f71993dd333b689bb6917b3f2268))
+* **agy-adapter:** resend messages a restart catches waiting, and name a bad policy file ([#1355](https://github.com/StartupBros-com/hov-router/issues/1355)) ([722b30e](https://github.com/StartupBros-com/hov-router/commit/722b30ea7ef70fff5230a8154349f14e07c989c0))
+* **routing:** restore account pins and model routes newest first after a restart ([#1347](https://github.com/StartupBros-com/hov-router/issues/1347)) ([d15bcc7](https://github.com/StartupBros-com/hov-router/commit/d15bcc7597f7ee904d3ef049f27f9d9a0c09469f))
+
+## [9.0.1](https://github.com/StartupBros-com/hov-router/compare/v9.0.0...v9.0.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **agy-adapter:** let a restart drain running turns, and give a typed continue 4 hours ([#1337](https://github.com/StartupBros-com/hov-router/issues/1337)) ([59776df](https://github.com/StartupBros-com/hov-router/commit/59776df6ab6e6bc7a495edf10c2aa7c1379f03a9))
+* **proxy:** exclude late event separators from generation time ([#1336](https://github.com/StartupBros-com/hov-router/issues/1336)) ([26a1f49](https://github.com/StartupBros-com/hov-router/commit/26a1f49cb66ab99c014496ff5bf51567057e68f2)), refs [#1332](https://github.com/StartupBros-com/hov-router/issues/1332)
+
+## [9.0.0](https://github.com/StartupBros-com/hov-router/compare/v8.4.0...v9.0.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **alerts:** Replaces the `alerts` and `cache_health_state` SQLite tables with the `incidents` table, updates `GET /api/alerts` and `/api/alerts/config` payloads to the stateful incident and `ruleOverrides` contract, and changes generic non-Discord webhook payloads to `{ "type": "incident", "event": "opened" | "updated" | "resolved", "incident": { ... } }`. Legacy alert config keys remain inert on disk.
+
+### Features
+
+* **accounts:** show each account's subscription renewal date ([#1275](https://github.com/StartupBros-com/hov-router/issues/1275)) ([a768177](https://github.com/StartupBros-com/hov-router/commit/a7681774e66978bde33141f07dd8845fac1f54c4))
+* **agy-adapter:** continue long turns past the Router's response cap ([#1222](https://github.com/StartupBros-com/hov-router/issues/1222)) ([107f240](https://github.com/StartupBros-com/hov-router/commit/107f240b4444c3991a2ade4f770962116e01aee8))
+* **agy-adapter:** let running turns finish before a stop ([#1224](https://github.com/StartupBros-com/hov-router/issues/1224)) ([20dc42c](https://github.com/StartupBros-com/hov-router/commit/20dc42c0b6cf9ac9a2c3cfb2cf5243b83989ebf8))
+* **agy-adapter:** modular host refactor, -32002 self-healing, loopback /health, and runtime hygiene ([#1219](https://github.com/StartupBros-com/hov-router/issues/1219)) ([9356c03](https://github.com/StartupBros-com/hov-router/commit/9356c036f4fe9d0d2c1f61420143bd2147197505)), refs [#1216](https://github.com/StartupBros-com/hov-router/issues/1216) [#1177](https://github.com/StartupBros-com/hov-router/issues/1177)
+* **alerts:** replace event-log alerts with stateful incident engine ([#1204](https://github.com/StartupBros-com/hov-router/issues/1204)) ([a580cce](https://github.com/StartupBros-com/hov-router/commit/a580cce1907ca8e195df54ac4a5f9d0ce18bdcda))
+* **codex:** optionally wait for an announced refill before automatic reset use ([#1260](https://github.com/StartupBros-com/hov-router/issues/1260)) ([0f4f620](https://github.com/StartupBros-com/hov-router/commit/0f4f620ddd233466d8e5e84d2c4ccba6aa75cca6)), refs [#1259](https://github.com/StartupBros-com/hov-router/issues/1259)
+* **codex:** pick family defaults by model line instead of catalog slot ([#1305](https://github.com/StartupBros-com/hov-router/issues/1305)) ([330d4cd](https://github.com/StartupBros-com/hov-router/commit/330d4cda82626f4823ae729f0926db23daf8dc98))
+* **codex:** protect banked resets during staggered rollouts and support demand-only use ([#1262](https://github.com/StartupBros-com/hov-router/issues/1262)) ([a85fd33](https://github.com/StartupBros-com/hov-router/commit/a85fd334a6d00a624319a2831e9caabcd11026fb))
+* **core,proxy,agy-adapter:** unified 2-layer Claude Code taxonomy and safe fork distiller ([#1218](https://github.com/StartupBros-com/hov-router/issues/1218)) ([e9ea1bd](https://github.com/StartupBros-com/hov-router/commit/e9ea1bdfa5c4c0611993f4e00cc6b34b4b6674fe)), refs [#1216](https://github.com/StartupBros-com/hov-router/issues/1216)
+* **dashboard:** compare Codex refill timing before spending a banked reset ([#1257](https://github.com/StartupBros-com/hov-router/issues/1257)) ([1e03c82](https://github.com/StartupBros-com/hov-router/commit/1e03c82481546b7ae170ca76ca9b846cad3cbef9))
+* **dashboard:** condense Codex reset notices and show them on Accounts ([#1248](https://github.com/StartupBros-com/hov-router/issues/1248)) ([0ee65dd](https://github.com/StartupBros-com/hov-router/commit/0ee65ddc64d7a866eb9f3f5f68e96131769778c0)), refs [#1233](https://github.com/StartupBros-com/hov-router/issues/1233)
+* **dashboard:** show local Codex reset announcements beside scheduled refills ([#1227](https://github.com/StartupBros-com/hov-router/issues/1227)) ([8f54c61](https://github.com/StartupBros-com/hov-router/commit/8f54c6164414b89babe21c6f8f9ce9402d1dfc30)), refs [#1225](https://github.com/StartupBros-com/hov-router/issues/1225)
+* **dashboard:** verify signed Codex announcements and compare weekly resets ([#1230](https://github.com/StartupBros-com/hov-router/issues/1230)) ([e72cc6f](https://github.com/StartupBros-com/hov-router/commit/e72cc6f1f78cb0d6d5d8a0a4b6ef318e502b162f))
+* **proxy:** dedicated compactModel side-request lane and recency-aware fork_compact distiller ([#1226](https://github.com/StartupBros-com/hov-router/issues/1226)) ([6f03a5d](https://github.com/StartupBros-com/hov-router/commit/6f03a5d78716a0051704d7c13b710dc6c1ea44f0))
+* **proxy:** export linked request and HTTP attempt spans on loopback ([#1322](https://github.com/StartupBros-com/hov-router/issues/1322)) ([063d174](https://github.com/StartupBros-com/hov-router/commit/063d174808d0df87d445cbf50287b747fc0006fe))
+* **proxy:** resolve Anthropic family aliases to the newest active model from the live catalog or models.dev ([#1304](https://github.com/StartupBros-com/hov-router/issues/1304)) ([5e2ffc1](https://github.com/StartupBros-com/hov-router/commit/5e2ffc12696460a5164274502d656a0990df339b))
+* **proxy:** say why a pinned request was refused in its trace ([#1334](https://github.com/StartupBros-com/hov-router/issues/1334)) ([82c86a4](https://github.com/StartupBros-com/hov-router/commit/82c86a4778ab4a5605ece8f3219bb4c2dbdd2af3))
+
+
+### Bug Fixes
+
+* **agy-adapter:** handle post-compaction continuation shapes and strip fork_compact thinking/effort ([#1220](https://github.com/StartupBros-com/hov-router/issues/1220)) ([bc52540](https://github.com/StartupBros-com/hov-router/commit/bc52540b9be2807c0572cdda47fe9195c8d2adb9))
+* **agy-adapter:** judge a path by every reading and keep the guard's own files out of reach ([#1291](https://github.com/StartupBros-com/hov-router/issues/1291)) ([4b53a0b](https://github.com/StartupBros-com/hov-router/commit/4b53a0b913d4f5cfccee737c6bd0cb7bdd72c1b0))
+* **agy-adapter:** keep typed words between reminder tags that make no block ([#1319](https://github.com/StartupBros-com/hov-router/issues/1319)) ([9c44c50](https://github.com/StartupBros-com/hov-router/commit/9c44c50b636f383082d14faad425832513510eeb))
+* **agy-adapter:** keep typed words lost to an idle stop or a tag mention ([#1315](https://github.com/StartupBros-com/hov-router/issues/1315)) ([346ed3b](https://github.com/StartupBros-com/hov-router/commit/346ed3be6147fbda0425f1cf76537c723e241903))
+* **agy-adapter:** remember a late sandbox-bypass flag; latch suspension only on agy's own notice ([#1314](https://github.com/StartupBros-com/hov-router/issues/1314)) ([75bd8c3](https://github.com/StartupBros-com/hov-router/commit/75bd8c32d29fcd87425d724812bd3d25c085b059))
+* **agy-adapter:** send a repeated message as a new prompt after a compaction ([#1292](https://github.com/StartupBros-com/hov-router/issues/1292)) ([0224c20](https://github.com/StartupBros-com/hov-router/commit/0224c20412c21394e2dddfbaacf44c65c2d0ee15)), refs [#1288](https://github.com/StartupBros-com/hov-router/issues/1288)
+* **agy-adapter:** silence-gated SSE liveness, active-tool heartbeats, and transcript-based precompact origin ([#1217](https://github.com/StartupBros-com/hov-router/issues/1217)) ([02e8b8c](https://github.com/StartupBros-com/hov-router/commit/02e8b8cca52db68f02b5bf65fe967140d2495ca6)), refs [#1216](https://github.com/StartupBros-com/hov-router/issues/1216)
+* **agy-adapter:** wait for this compaction's own boundary before reading it as /compact ([#1228](https://github.com/StartupBros-com/hov-router/issues/1228)) ([8e4c7b0](https://github.com/StartupBros-com/hov-router/commit/8e4c7b0a70233329a1a02332a384eec1f7be29c4))
+* **alerts,health:** include usage-window reset ETA in pool recovery and pool.exhausted ([#1210](https://github.com/StartupBros-com/hov-router/issues/1210)) ([c7025fc](https://github.com/StartupBros-com/hov-router/commit/c7025fcf6fd7b06c8e6ff120973e00af324225d7))
+* **alerts:** prevent cold-cache pool.exhausted resolve churn after restart ([#1212](https://github.com/StartupBros-com/hov-router/issues/1212)) ([ee00a7d](https://github.com/StartupBros-com/hov-router/commit/ee00a7d0ad485d356a67e35f544473026dba966b))
+* **codex:** retain last known reset balances and skip expired credits ([#1258](https://github.com/StartupBros-com/hov-router/issues/1258)) ([a59066a](https://github.com/StartupBros-com/hov-router/commit/a59066a5a684dcd06a3eaeb3815f87a0df6a98ab))
+* **core:** drop a reminder block whole when its own text holds a reminder tag ([#1320](https://github.com/StartupBros-com/hov-router/issues/1320)) ([fc1019b](https://github.com/StartupBros-com/hov-router/commit/fc1019b312ac7c31b9965e53c21bf42eb7af6ebf))
+* **database:** keep existing alert history when upgrading to incidents ([#1333](https://github.com/StartupBros-com/hov-router/issues/1333)) ([479ef09](https://github.com/StartupBros-com/hov-router/commit/479ef0997d770e067e64d0043f083d5e1962b84d)), refs [#1202](https://github.com/StartupBros-com/hov-router/issues/1202)
+* **deploy:** restart the Antigravity adapter when a deploy changes its code ([#1306](https://github.com/StartupBros-com/hov-router/issues/1306)) ([9909558](https://github.com/StartupBros-com/hov-router/commit/99095580d7b306bddf48479531a74d20d4bb433b))
+* **openai-formats:** enforce streaming terminal evidence contract and align SSE/request fast paths ([#1276](https://github.com/StartupBros-com/hov-router/issues/1276)) ([8c5bcdc](https://github.com/StartupBros-com/hov-router/commit/8c5bcdc0eead34c927e7f79745145ec0d24f9e4a))
+* **pricing:** CF_PRICING_OFFLINE skips the NanoGPT fetch; keep tests off pricing hosts ([#1329](https://github.com/StartupBros-com/hov-router/issues/1329)) ([79c304d](https://github.com/StartupBros-com/hov-router/commit/79c304d9b1f45b64e29066a6bedfe8a44c371233))
+* **proxy:** preserve usage across multiline streamed events ([#1324](https://github.com/StartupBros-com/hov-router/issues/1324)) ([d414039](https://github.com/StartupBros-com/hov-router/commit/d414039dd78e226e265722745f5ddaf20bd81776))
+* **proxy:** route compaction by purpose and reserve destination context ([#1252](https://github.com/StartupBros-com/hov-router/issues/1252)) ([d362359](https://github.com/StartupBros-com/hov-router/commit/d3623592dd7ff05c882d6e154c40e3fe8d91e4e3))
+* **proxy:** send a Sonnet child on another family's line pool to the newest Sol ([#1299](https://github.com/StartupBros-com/hov-router/issues/1299)) ([cc4164b](https://github.com/StartupBros-com/hov-router/commit/cc4164bf440c61e4aeba721c179297e5dd062359))
+* resolve 7 verified security, provider, proxy, and database audit bugs ([#1209](https://github.com/StartupBros-com/hov-router/issues/1209)) ([c95a552](https://github.com/StartupBros-com/hov-router/commit/c95a552b4596c9c864ed88009f3369f42fb73695))
+* **responses-adapter:** carry late developer/system messages forward instead of rejecting ([#1307](https://github.com/StartupBros-com/hov-router/issues/1307)) ([2fcd97a](https://github.com/StartupBros-com/hov-router/commit/2fcd97a2b18bf66c2c4d32ed810ef38770337a99))
+* **route-profiles:** lanes written as a family name follow a new release without a restart ([#1308](https://github.com/StartupBros-com/hov-router/issues/1308)) ([40f4a0a](https://github.com/StartupBros-com/hov-router/commit/40f4a0a2d1416f89e8f7a9393d8af5e950954d7c))
+* **server:** retain verified Codex weekly resets across restarts ([#1255](https://github.com/StartupBros-com/hov-router/issues/1255)) ([2994f27](https://github.com/StartupBros-com/hov-router/commit/2994f27ef46e699d2f78b55397a84ed2444b3100)), refs [#1254](https://github.com/StartupBros-com/hov-router/issues/1254)
+
+
+### Performance Improvements
+
+* **database,api,dashboard:** optimize SQLite off-thread workers, snapshot/analytics queries, rollout scanner, and dashboard ([e1927aa](https://github.com/StartupBros-com/hov-router/commit/e1927aa3d7b7f541e3123d0f487cdee5949a34e6)), refs [#1265](https://github.com/StartupBros-com/hov-router/issues/1265)
+* **deploy:** parse the effective systemd environment once per check ([#1251](https://github.com/StartupBros-com/hov-router/issues/1251)) ([53d0b59](https://github.com/StartupBros-com/hov-router/commit/53d0b5974b0843f8b1696248d115d1e3a23605f2))
+* **deploy:** use one receipt checker per backend handoff ([#1253](https://github.com/StartupBros-com/hov-router/issues/1253)) ([40f9821](https://github.com/StartupBros-com/hov-router/commit/40f982139c5f3be3a2f16f6c93d668b69b8d43a7))
+* eliminate redundant SSE parsing, Codex trace re-serialization, pricing clones, and incident write storms ([df84ab1](https://github.com/StartupBros-com/hov-router/commit/df84ab1c2f1f2aec415f83c8a3367f0409ff7bd9)), refs [#1265](https://github.com/StartupBros-com/hov-router/issues/1265)
+* **guard:** eliminate per-request guard I/O, Nagle stalls, and Web stream bridges ([d33aab6](https://github.com/StartupBros-com/hov-router/commit/d33aab6eff46703a1a73bd28a2a387d08483b25a)), refs [#1265](https://github.com/StartupBros-com/hov-router/issues/1265)
+* **proxy,server,database:** unify Anthropic SSE pipeline onto one stream with zero-alloc delta fast path ([4ae2537](https://github.com/StartupBros-com/hov-router/commit/4ae25379698558253dbfe499e107b0b00afb5a18)), refs [#1265](https://github.com/StartupBros-com/hov-router/issues/1265)
+* **proxy:** eliminate redundant request-body parses, clones, and per-leaf bounded JSON serialization ([b6474ae](https://github.com/StartupBros-com/hov-router/commit/b6474aec75824bc7db84ab0dbae7e4940b417d84)), refs [#1265](https://github.com/StartupBros-com/hov-router/issues/1265)
+* **server:** eliminate background SQLite scans, full Codex stat sweeps, and idle writer polling ([af3f02b](https://github.com/StartupBros-com/hov-router/commit/af3f02bea8f82723cb906995622328c6d692db4f))
+
+## [8.4.0](https://github.com/StartupBros-com/hov-router/compare/v8.3.0...v8.4.0) (2026-12-10)
+
+
+### Features
+
+* **agy-adapter:** add --no-sandbox and --trust-hooks options ([#1185](https://github.com/StartupBros-com/hov-router/issues/1185)) ([b0730ca](https://github.com/StartupBros-com/hov-router/commit/b0730ca87857dc5769cf2f6a766ae28dd3b9cb11))
+* **agy-adapter:** clamp effort to the active model's offered thought levels ([#1186](https://github.com/StartupBros-com/hov-router/issues/1186)) ([6a49377](https://github.com/StartupBros-com/hov-router/commit/6a493770c5960529b7488988b549d41c2cf505ce)), refs [#1177](https://github.com/StartupBros-com/hov-router/issues/1177)
+* **agy-adapter:** forward base64 image blocks over ACP with size guard ([#1187](https://github.com/StartupBros-com/hov-router/issues/1187)) ([4afcd0b](https://github.com/StartupBros-com/hov-router/commit/4afcd0be13ad0f9706836dba0e37db074ab76d8a))
+* **agy-adapter:** hand off prior turns via TMPDIR file on mid-chat /model switch ([#1188](https://github.com/StartupBros-com/hov-router/issues/1188)) ([b83bdb9](https://github.com/StartupBros-com/hov-router/commit/b83bdb9ce5c618cb21b558c84e634f6c05f83156))
+* **agy-adapter:** remote compaction recovery, goal-anchored handoff, and richer /compact digest ([#1193](https://github.com/StartupBros-com/hov-router/issues/1193)) ([d0aebe4](https://github.com/StartupBros-com/hov-router/commit/d0aebe4fdf818853d02cfc5daef611c3442e0807))
+* **providers:** translate output_config.format json_schema for OpenAI and Codex ([#1199](https://github.com/StartupBros-com/hov-router/issues/1199)) ([5b7a169](https://github.com/StartupBros-com/hov-router/commit/5b7a1698917db9f2fbc69a8a50669f8a1f73bb52))
+* **routing:** serve an adapter route's Claude Code helper requests on a stock model ([#1179](https://github.com/StartupBros-com/hov-router/issues/1179)) ([ea73a29](https://github.com/StartupBros-com/hov-router/commit/ea73a29bffcbcdc17c84e95ed4b10f4958a2e414)), refs [#1178](https://github.com/StartupBros-com/hov-router/issues/1178) [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **routing:** split sideRequests into helperModel and agentModel with shared wire classifier ([#1200](https://github.com/StartupBros-com/hov-router/issues/1200)) ([1b2c757](https://github.com/StartupBros-com/hov-router/commit/1b2c757f02c2f79432c7253a3c5099b7ae0cbbbe))
+
+
+### Bug Fixes
+
+* **agy-adapter,proxy:** respect x-should-retry: false on reset-less 529s ([#1201](https://github.com/StartupBros-com/hov-router/issues/1201)) ([affa763](https://github.com/StartupBros-com/hov-router/commit/affa76391e0cfb768e8941f4ffb46543125b4ee5)), refs [#1196](https://github.com/StartupBros-com/hov-router/issues/1196)
+* **agy-adapter:** drop ultracode's workflow manual behind its loaded-skill block ([#1180](https://github.com/StartupBros-com/hov-router/issues/1180)) ([ccb8610](https://github.com/StartupBros-com/hov-router/commit/ccb861018da7952277114b8aa2ef6f4085fd8306))
+* **agy-adapter:** fold merged prior-model tool_result blocks into handoff on /model switch ([#1192](https://github.com/StartupBros-com/hov-router/issues/1192)) ([1f1d8fa](https://github.com/StartupBros-com/hov-router/commit/1f1d8faffe20f1fa7963c7af82bee09c640937ef))
+* **agy-adapter:** harden merged-turn recap, return-gap handoff, and concurrent permission asks ([#1190](https://github.com/StartupBros-com/hov-router/issues/1190)) ([f2005e3](https://github.com/StartupBros-com/hov-router/commit/f2005e3e64d395dfa7d0108aee458810c75a4714))
+* **agy-adapter:** replay pre-dispatch errors on non-streaming fallback and harden local recaps ([#1195](https://github.com/StartupBros-com/hov-router/issues/1195)) ([ec922c7](https://github.com/StartupBros-com/hov-router/commit/ec922c70c5b5284c2cdcfd7c6bb16caa4fc04e9d))
+
+## [8.3.0](https://github.com/StartupBros-com/hov-router/compare/v8.2.0...v8.3.0) (2026-12-09)
+
+
+### Features
+
+* **agy-adapter:** launcher that runs the adapter from the deployed build ([#1154](https://github.com/StartupBros-com/hov-router/issues/1154)) ([6c4c5fd](https://github.com/StartupBros-com/hov-router/commit/6c4c5fd5850ec45e3bc40bae5883918dc1361eb7)), refs [#1148](https://github.com/StartupBros-com/hov-router/issues/1148)
+* **agy-adapter:** report agy's real token usage ([#1161](https://github.com/StartupBros-com/hov-router/issues/1161)) ([7667ae6](https://github.com/StartupBros-com/hov-router/commit/7667ae6eef812bd49b16f95ec03ab37ac901ae10)), refs [#1160](https://github.com/StartupBros-com/hov-router/issues/1160)
+* **antigravity:** product adapter for agy behind Router ([#1149](https://github.com/StartupBros-com/hov-router/issues/1149)) ([8f9239a](https://github.com/StartupBros-com/hov-router/commit/8f9239a94e90f7d73418db55b7d66c82a21f67ec)), refs [#1148](https://github.com/StartupBros-com/hov-router/issues/1148)
+
+
+### Bug Fixes
+
+* **accounts:** honour paused at creation for every API-key provider ([#1152](https://github.com/StartupBros-com/hov-router/issues/1152)) ([d0da784](https://github.com/StartupBros-com/hov-router/commit/d0da784247d1808b42d972c98d2b25971a3dfe49))
+* **agy-adapter:** admit headless claude -p turns; refuse subagents by Claude Code's own markers ([#1158](https://github.com/StartupBros-com/hov-router/issues/1158)) ([4f46562](https://github.com/StartupBros-com/hov-router/commit/4f465623076afafaa054cf3d08425deb7d56c5f2))
+* **agy-adapter:** answer the adapter's own refusals with 409 and no retry ([#1173](https://github.com/StartupBros-com/hov-router/issues/1173)) ([5c3a89e](https://github.com/StartupBros-com/hov-router/commit/5c3a89e6e8dfc669ded152e1ff31eef743d94a7d)), refs [#1160](https://github.com/StartupBros-com/hov-router/issues/1160)
+* **agy-adapter:** answer the away recap locally and drop ultracode's workflow attachment ([#1163](https://github.com/StartupBros-com/hov-router/issues/1163)) ([3a23190](https://github.com/StartupBros-com/hov-router/commit/3a231906609a35f2771550614efe8f2bc455db1a)), refs [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **agy-adapter:** classify agy failures, hold a model on quota, stop on suspension ([#1167](https://github.com/StartupBros-com/hov-router/issues/1167)) ([4539920](https://github.com/StartupBros-com/hov-router/commit/4539920cfe3ead5acee6ebae332989e54dbea933))
+* **agy-adapter:** open agy sessions one at a time and escape typed slash commands ([#1164](https://github.com/StartupBros-com/hov-router/issues/1164)) ([f48bcc4](https://github.com/StartupBros-com/hov-router/commit/f48bcc4985fb6dfc3b019863cc45f7438368e19a))
+* **agy-adapter:** refuse manage_swarm alongside swarm ([#1157](https://github.com/StartupBros-com/hov-router/issues/1157)) ([7e1e2fd](https://github.com/StartupBros-com/hov-router/commit/7e1e2fdf5612fd5c24c19399e8149622a737f9a0)), refs [#1148](https://github.com/StartupBros-com/hov-router/issues/1148)
+* **agy-adapter:** show agy's thoughts as thinking blocks and each tool as one finished line ([#1168](https://github.com/StartupBros-com/hov-router/issues/1168)) ([9c380a4](https://github.com/StartupBros-com/hov-router/commit/9c380a454ed0c134315c37476560093375f2ad2e)), refs [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **agy-adapter:** show the permission card's command and names as written ([#1171](https://github.com/StartupBros-com/hov-router/issues/1171)) ([0b678fa](https://github.com/StartupBros-com/hov-router/commit/0b678fa96964b2c25f0ca0e2267f7852d4d6841e)), refs [#1162](https://github.com/StartupBros-com/hov-router/issues/1162)
+* **pricing:** price first-party models from their vendor's own catalogue section ([#1151](https://github.com/StartupBros-com/hov-router/issues/1151)) ([16b438a](https://github.com/StartupBros-com/hov-router/commit/16b438af51b87d186b86c4c1201471cd23136ed1)), refs [#1150](https://github.com/StartupBros-com/hov-router/issues/1150)
+* **proxy:** remove unsigned thinking before a Claude account sees it ([#1165](https://github.com/StartupBros-com/hov-router/issues/1165)) ([8c403ba](https://github.com/StartupBros-com/hov-router/commit/8c403ba9997618a8930790b383680828f6e7336f))
+* **proxy:** stop retries on a forced account benched until a far provider reset ([#1174](https://github.com/StartupBros-com/hov-router/issues/1174)) ([6a60db4](https://github.com/StartupBros-com/hov-router/commit/6a60db423148a2c4601c8c79f54a0498ee406c12)), refs [#1166](https://github.com/StartupBros-com/hov-router/issues/1166)
+
+## [8.2.0](https://github.com/StartupBros-com/hov-router/compare/v8.1.0...v8.2.0) (2026-12-08)
+
+
+### Features
+
+* **openai-compatible:** run Gemini through Google's OpenAI-compatible endpoint ([#1133](https://github.com/StartupBros-com/hov-router/issues/1133)) ([9aec4c8](https://github.com/StartupBros-com/hov-router/commit/9aec4c806d8b479e5658ebd8a6187d432a35a003)), refs [#1132](https://github.com/StartupBros-com/hov-router/issues/1132)
+
+
+### Improvements
+
+* **providers:** share the identical lone-surrogate and scalar-boundary checks ([#1137](https://github.com/StartupBros-com/hov-router/issues/1137)) ([2070355](https://github.com/StartupBros-com/hov-router/commit/2070355c860d452088240376d8baa3dda04a07aa)), refs [#1136](https://github.com/StartupBros-com/hov-router/issues/1136)
+
+## [8.1.0](https://github.com/StartupBros-com/hov-router/compare/v8.0.0...v8.1.0) (2026-12-05)
+
+
+### Features
+
+* **auth:** allow verified Tailscale dashboard access ([#1068](https://github.com/StartupBros-com/hov-router/issues/1068)) ([7d27f6d](https://github.com/StartupBros-com/hov-router/commit/7d27f6d9158c14a3c3e735019a0cf32cab78a861))
+* **banked-resets:** use a banked reset automatically once a Codex account's weekly window is full ([#1115](https://github.com/StartupBros-com/hov-router/issues/1115)) ([dd658e2](https://github.com/StartupBros-com/hov-router/commit/dd658e25bc8fd11d769906624e5220021060d33b))
+* **cli:** write a router key into Claude Code's settings ([#1081](https://github.com/StartupBros-com/hov-router/issues/1081)) ([fbadba8](https://github.com/StartupBros-com/hov-router/commit/fbadba8035e0a878e502d039d0a9635a1430809b))
+* **dashboard:** link the key dialog to the Tailscale dashboard ([#1079](https://github.com/StartupBros-com/hov-router/issues/1079)) ([cebb1b1](https://github.com/StartupBros-com/hov-router/commit/cebb1b1873899d44f97eae73a4dd91accd7dcae9))
+* **guard:** hand off compatible serving-worker upgrades ([#1107](https://github.com/StartupBros-com/hov-router/issues/1107)) ([7888735](https://github.com/StartupBros-com/hov-router/commit/7888735cf1196f650b98d41483297a13babed841)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+
+
+### Bug Fixes
+
+* **api:** answer every unmatched /api path in the router instead of proxying it ([#1090](https://github.com/StartupBros-com/hov-router/issues/1090)) ([da018cf](https://github.com/StartupBros-com/hov-router/commit/da018cf1fc49e9914862ede1c68446a11ff1f7c8)), refs [#1054](https://github.com/StartupBros-com/hov-router/issues/1054)
+* **auth:** count each proxied request once in API key usage ([#1077](https://github.com/StartupBros-com/hov-router/issues/1077)) ([65809e2](https://github.com/StartupBros-com/hov-router/commit/65809e2ee7cc36a8bb33fac22fef541e82658d02))
+* **billing:** hold on the stored switch, not a snapshot taken at selection ([#1089](https://github.com/StartupBros-com/hov-router/issues/1089)) ([e1563bf](https://github.com/StartupBros-com/hov-router/commit/e1563bfe849cb27188fa97f1381067039c192448)), refs [#895](https://github.com/StartupBros-com/hov-router/issues/895)
+* **dashboard:** fail the compile when a prediction state is added unlabelled ([#1094](https://github.com/StartupBros-com/hov-router/issues/1094)) ([73cc14a](https://github.com/StartupBros-com/hov-router/commit/73cc14a7e049058041d700d2f51aec9ece1bacaa))
+* **deploy:** count only pin backups toward the keep limit and prune each with its snapshot ([#1118](https://github.com/StartupBros-com/hov-router/issues/1118)) ([0f3d642](https://github.com/StartupBros-com/hov-router/commit/0f3d6420362c89206876ab520303adf2136ba17b)), refs [#1111](https://github.com/StartupBros-com/hov-router/issues/1111)
+* **deploy:** cut the old guard after a 300 s drain on a full-restart deploy ([#1104](https://github.com/StartupBros-com/hov-router/issues/1104)) ([6e272f5](https://github.com/StartupBros-com/hov-router/commit/6e272f5567ebb75a86a4272c1e3a4431def42cc6)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+* **deploy:** keep only the pin backup this deploy's rollback restores and remove orphaned snapshots ([#1119](https://github.com/StartupBros-com/hov-router/issues/1119)) ([41944bc](https://github.com/StartupBros-com/hov-router/commit/41944bc00e4eacd33c3282dbd1341e462ffda529)), refs [#1111](https://github.com/StartupBros-com/hov-router/issues/1111)
+* **deploy:** keep only the running build and the build its rollback restores ([#1122](https://github.com/StartupBros-com/hov-router/issues/1122)) ([0536ede](https://github.com/StartupBros-com/hov-router/commit/0536ede8e5d90f72c4faebcdda780d74e37c1279)), refs [#1111](https://github.com/StartupBros-com/hov-router/issues/1111)
+* **deploy:** restore bootstrap receipt and pin together ([18186bf](https://github.com/StartupBros-com/hov-router/commit/18186bfc30296f654a306869c111dee42fc3c9c2)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+* **deploy:** stop treating the release manifest as a runtime input ([#1123](https://github.com/StartupBros-com/hov-router/issues/1123)) ([aa6bcf6](https://github.com/StartupBros-com/hov-router/commit/aa6bcf673e2a2c2b7f0ba06efcc5f5f00536cd78))
+* **effort:** accept ultra where the routed model's catalog advertises it ([#1100](https://github.com/StartupBros-com/hov-router/issues/1100)) ([00b778d](https://github.com/StartupBros-com/hov-router/commit/00b778de18642c79088bf38075254e4d7a4b3481))
+* **guard:** send the browser's Host to the backend on a signed hop ([#1103](https://github.com/StartupBros-com/hov-router/issues/1103)) ([10e92df](https://github.com/StartupBros-com/hov-router/commit/10e92df2ca2db07d7a8d83afb7c9cc739e502d7b)), refs [#1099](https://github.com/StartupBros-com/hov-router/issues/1099)
+* **guard:** share queue slots fairly across sessions and stop mislabelling client cancels ([#1097](https://github.com/StartupBros-com/hov-router/issues/1097)) ([aea8fb5](https://github.com/StartupBros-com/hov-router/commit/aea8fb55c95c793e8e062720fa86a71e2c2ff0ba))
+* **http:** log an unhandled error's name and message instead of an empty object ([#1093](https://github.com/StartupBros-com/hov-router/issues/1093)) ([52242ff](https://github.com/StartupBros-com/hov-router/commit/52242ff9a642ecc214cde3c914442422e0893717))
+* **public-value:** serve verified timer replacement after roster wait ([#1011](https://github.com/StartupBros-com/hov-router/issues/1011)) ([8d746a9](https://github.com/StartupBros-com/hov-router/commit/8d746a9f35b8ad5317d011c31f58198489d68c03))
+* refuse storage copy fallbacks during migration ([#1071](https://github.com/StartupBros-com/hov-router/issues/1071)) ([ad8be0c](https://github.com/StartupBros-com/hov-router/commit/ad8be0cb442ae4cd85015867542faddb7836d332)), refs [#1056](https://github.com/StartupBros-com/hov-router/issues/1056)
+* **routing:** a count_tokens call answered locally is not refused on spent capacity ([#1091](https://github.com/StartupBros-com/hov-router/issues/1091)) ([1d28894](https://github.com/StartupBros-com/hov-router/commit/1d2889462f944f08eb82fb80bceaf64813045903))
+* **routing:** follow current Codex families without release lists ([b22084a](https://github.com/StartupBros-com/hov-router/commit/b22084a4d4158046cb2e2351fddb9fdd5b40c2b2)), refs [#1108](https://github.com/StartupBros-com/hov-router/issues/1108)
+* **routing:** follow current Codex families without release lists ([#1109](https://github.com/StartupBros-com/hov-router/issues/1109)) ([b22084a](https://github.com/StartupBros-com/hov-router/commit/b22084a4d4158046cb2e2351fddb9fdd5b40c2b2))
+* **routing:** keep Responses traffic off Anthropic logins with no refresh token ([#1096](https://github.com/StartupBros-com/hov-router/issues/1096)) ([ac5ee2a](https://github.com/StartupBros-com/hov-router/commit/ac5ee2a8ccb27c41a1243b7e62bbe2131d3688c1))
+* **routing:** make the hosted replay scan exact so long plain conversations are not refused ([#1088](https://github.com/StartupBros-com/hov-router/issues/1088)) ([a24c170](https://github.com/StartupBros-com/hov-router/commit/a24c17049158591731e8b60e80ff9fe0d37babd4)), refs [#431](https://github.com/StartupBros-com/hov-router/issues/431)
+
+
+### Security
+
+* a Tailscale login cannot obtain an admin key or a heap snapshot ([#1085](https://github.com/StartupBros-com/hov-router/issues/1085)) ([7689dad](https://github.com/StartupBros-com/hov-router/commit/7689dad1e9bfb1d8b47c373087287f2c47371ce4)), refs [#1084](https://github.com/StartupBros-com/hov-router/issues/1084)
+* **auth:** a plain-HTTP Origin counts as same-origin only at an IP address or localhost ([#1102](https://github.com/StartupBros-com/hov-router/issues/1102)) ([beea7bb](https://github.com/StartupBros-com/hov-router/commit/beea7bb2a21c78a87442cd4b34974a197cf6a99e)), refs [#1099](https://github.com/StartupBros-com/hov-router/issues/1099)
+* **auth:** a router with no keys refuses cross-site browser requests and heap snapshots ([#1092](https://github.com/StartupBros-com/hov-router/issues/1092)) ([7503377](https://github.com/StartupBros-com/hov-router/commit/75033779796198d45183e6c9bb30634768121da0))
+
+
+### Performance Improvements
+
+* **database:** cover usage-window valuation with an index ([#1073](https://github.com/StartupBros-com/hov-router/issues/1073)) ([8f869a5](https://github.com/StartupBros-com/hov-router/commit/8f869a5ca2f536056da1206bdd6160a5f0893385)), refs [#959](https://github.com/StartupBros-com/hov-router/issues/959)
+
+## [8.0.0](https://github.com/StartupBros-com/hov-router/compare/v7.0.0...v8.0.0) (2026-11-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* HoV Router reads only HOV_ROUTER_* variables, x-hov-router-* headers, ~/.config/hov-router and hov-router.service. An install that still uses a better-ccflare name stops at startup until it is renamed; docs/hov-router-migration.md "Renamed in 8.0.0" covers the move.
+
+### Improvements
+
+* rename internal workspaces and in-binary names to HoV Router names ([#1057](https://github.com/StartupBros-com/hov-router/issues/1057)) ([6370cc6](https://github.com/StartupBros-com/hov-router/commit/6370cc6a40147a5e7a7af23e44886e7988373b53))
+* rename the host-facing better-ccflare names to HoV Router names ([2ac73a4](https://github.com/StartupBros-com/hov-router/commit/2ac73a4ad7468f3140f6f1fad47674ef51dc8bb7))
+
 ## [7.0.0](https://github.com/StartupBros-com/hov-router/compare/v6.4.0...v7.0.0) (2026-11-26)
 
 

@@ -59,10 +59,31 @@ describe("APIRouter — GET /api/sessions/:sessionId/account (#318)", () => {
 			getUsageThrottlingWeeklyEnabled: () => false,
 		} as unknown as Config;
 		const alertService = {
-			listAlerts: async () => [],
-			getUnacknowledgedCount: async () => 0,
-			acknowledgeAlert: async () => true,
-			acknowledgeAll: async () => {},
+			list: async () => ({
+				incidents: [],
+				counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+				rules: [],
+				webhook: { configured: false, kind: "none" as const, lastError: null },
+			}),
+			acknowledge: async () => true,
+			acknowledgeAll: async () => 0,
+			snooze: async () => true,
+			resolve: async () => true,
+			getConfig: () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			updateConfig: async () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			testWebhook: async () => ({ ok: true, kind: "none" as const }),
 		};
 		const context = {
 			db: adapter,
@@ -168,10 +189,11 @@ describe("APIRouter — GET /api/sessions/:sessionId/account (#318)", () => {
 		expect(body.data.account?.profileModelId).toBeUndefined();
 	});
 
-	it("does not match a POST to the same path (falls through to 404)", async () => {
+	it("does not match a POST to the same path (local 404)", async () => {
 		const url = new URL("http://localhost/api/sessions/session-abc/account");
 		const req = new Request(url, { method: "POST" });
 		const res = await router.handleRequest(url, req);
-		expect(res).toBeNull();
+		expect(res?.status).toBe(404);
+		expect(await res?.json()).toEqual({ error: "Not found" });
 	});
 });

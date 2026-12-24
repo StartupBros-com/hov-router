@@ -78,7 +78,6 @@ describe("UsageCollector - persisted response headers drop credentials", () => {
 			isStream: false,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,

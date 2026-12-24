@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getRouterCacheDir } from "./cache-dir";
 import { CLAUDE_MODEL_IDS } from "./models";
 import {
 	estimateCostUSD,
@@ -22,12 +23,28 @@ import {
 
 /**
  * The pricing catalogue's on-disk cache is a fixed, shared path
- * (`{tmpdir()}/hov-router/models.dev.json`) rather than a per-test
+ * (`{getRouterCacheDir()}/models.dev.json`) rather than a per-test
  * scratch file, because it is also the real runtime cache for this machine.
  * Tests that need to control what the synchronous disk-cache fallback sees
  * must save/restore whatever was already there instead of clobbering it.
  */
-const DISK_CACHE_PATH = join(tmpdir(), "hov-router", "models.dev.json");
+const DISK_CACHE_PATH = join(getRouterCacheDir(), "models.dev.json");
+
+// Every test starts online whatever the shell exports; the tests that need the
+// offline switch set it themselves. docs/configuration.md suggests exporting
+// CF_PRICING_OFFLINE=1, which would otherwise fail the online pricing tests.
+let ambientPricingOffline: string | undefined;
+beforeEach(() => {
+	ambientPricingOffline = process.env.CF_PRICING_OFFLINE;
+	delete process.env.CF_PRICING_OFFLINE;
+});
+afterEach(() => {
+	if (ambientPricingOffline === undefined) {
+		delete process.env.CF_PRICING_OFFLINE;
+	} else {
+		process.env.CF_PRICING_OFFLINE = ambientPricingOffline;
+	}
+});
 
 async function withDiskCache<T>(
 	content: unknown | null,
@@ -44,7 +61,7 @@ async function withDiskCache<T>(
 		if (content === null) {
 			await rm(DISK_CACHE_PATH, { force: true });
 		} else {
-			await mkdir(join(tmpdir(), "hov-router"), { recursive: true });
+			await mkdir(getRouterCacheDir(), { recursive: true });
 			await writeFile(DISK_CACHE_PATH, JSON.stringify(content));
 		}
 		return await fn();
@@ -77,13 +94,11 @@ function mockModelsDevFetch(catalogue: Record<string, unknown>) {
 	});
 }
 
-// Mock logger for testing
 const mockLogger = {
 	warn: vi.fn(),
 	debug: vi.fn(),
 };
 
-// Mock AccountRepository for testing
 const mockAccountRepository = {
 	hasAccountsForProvider: vi.fn(),
 };
@@ -144,6 +159,27 @@ describe("models.dev pricing", () => {
 		await Promise.all(estimates);
 
 		expect(modelsDevCalls).toBe(1);
+	});
+
+	it("makes no network request when CF_PRICING_OFFLINE=1, NanoGPT included (#1327)", async () => {
+		// A cold catalogue load also merges the NanoGPT price list. When that
+		// fetch ignored the offline switch, an offline Router still waited on
+		// nano-gpt.com before pricing its first request (#1327).
+		process.env.CF_PRICING_OFFLINE = "1";
+		const fetchMock = vi.fn((input: string | URL | Request) =>
+			Promise.reject(new Error(`unexpected pricing fetch: ${String(input)}`)),
+		);
+		global.fetch = fetchMock as typeof global.fetch;
+
+		// No disk cache, so the price comes from the bundled table.
+		const cost = await withDiskCache(null, () =>
+			estimateCostUSD("claude-sonnet-4-20250514", {
+				outputTokens: 1_000_000,
+			}),
+		);
+
+		expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual([]);
+		expect(cost).toBe(15);
 	});
 
 	it("passes an AbortSignal to the models.dev fetch and falls back to bundled pricing on abort", async () => {
@@ -213,6 +249,124 @@ describe("models.dev pricing", () => {
 		});
 	});
 
+	it("prefers Google's own section for a Gemini model a reseller lists first (#1132)", async () => {
+		// Live models.dev on 2026-12-06 listed gemini-4-neon under the reseller
+		// "kenari" at $3.77/$18.86 before Google's own $3/$15 entry.
+		global.fetch = mockModelsDevFetch({
+			kenari: {
+				models: {
+					"gemini-4-neon": {
+						id: "gemini-4-neon",
+						name: "Gemini 4 Neon (reseller)",
+						cost: { input: 3.77, output: 18.86, cache_read: 0.1886 },
+					},
+				},
+			},
+			google: {
+				models: {
+					"gemini-4-neon": {
+						id: "gemini-4-neon",
+						name: "Gemini 4 Neon",
+						cost: { input: 3, output: 15, cache_read: 0.15 },
+					},
+				},
+			},
+		}) as typeof global.fetch;
+
+		const rates = await getModelRates("gemini-4-neon");
+
+		expect(rates?.input).toBe(3);
+		expect(rates?.output).toBe(15);
+		expect(rates?.cacheRead).toBe(0.15);
+	});
+
+	it("prices grok-4.7 from xAI's own section when a reseller lists it first (#1150)", async () => {
+		// Live models.dev on 2026-12-08 listed grok-4.7 under the reseller
+		// "jzstoken" at $0.3892/$1.95 before xAI's own $2/$6 entry, and every
+		// xAI request was recorded at about a tenth of list price.
+		global.fetch = mockModelsDevFetch({
+			jzstoken: {
+				models: {
+					"grok-4.7": {
+						id: "grok-4.7",
+						name: "Grok 4.7 (reseller)",
+						cost: { input: 0.3892, output: 1.95, cache_read: 0.0389 },
+					},
+				},
+			},
+			xai: {
+				models: {
+					"grok-4.7": {
+						id: "grok-4.7",
+						name: "Grok 4.7",
+						cost: { input: 2, output: 6, cache_read: 0.5 },
+					},
+				},
+			},
+		}) as typeof global.fetch;
+
+		const rates = await getModelRates("grok-4.7");
+		const cost = await estimateCostUSD("grok-4.7", {
+			inputTokens: 1_000,
+			cacheReadInputTokens: 100_000,
+			outputTokens: 1_000,
+		});
+
+		expect(rates).toMatchObject({ input: 2, output: 6, cacheRead: 0.5 });
+		// 1k input at $2 + 100k cache reads at $0.5 + 1k output at $6, per 1M.
+		expect(cost).toBeCloseTo(0.058, 10);
+	});
+
+	it("prefers every first-party vendor's own section over a reseller that sorts first", async () => {
+		// Each collision used to be fixed one vendor at a time after it had
+		// already mispriced live traffic (#254 openai, #1132 google, #1150
+		// xai). One reseller lists a model from every first-party section the
+		// router can route to; each must still price from its vendor.
+		const vendors = [
+			"xai",
+			"deepseek",
+			"moonshotai",
+			"minimax",
+			"mistral",
+			"alibaba",
+			"meta",
+		];
+		const reseller = Object.fromEntries(
+			vendors.map((vendor) => [
+				`${vendor}-model`,
+				{
+					id: `${vendor}-model`,
+					name: `${vendor} model (reseller)`,
+					cost: { input: 0.1, output: 0.2 },
+				},
+			]),
+		);
+		const catalogue: Record<string, unknown> = {
+			"aaa-reseller": { models: reseller },
+		};
+		for (const vendor of vendors) {
+			catalogue[vendor] = {
+				models: {
+					[`${vendor}-model`]: {
+						id: `${vendor}-model`,
+						name: `${vendor} model`,
+						cost: { input: 1, output: 4 },
+					},
+				},
+			};
+		}
+		global.fetch = mockModelsDevFetch(catalogue) as typeof global.fetch;
+
+		for (const vendor of vendors) {
+			const rates = await getModelRates(`${vendor}-model`);
+			expect({ vendor, input: rates?.input, output: rates?.output }).toEqual({
+				vendor,
+				input: 1,
+				output: 4,
+			});
+		}
+	});
+
 	it("still resolves a model that exists only in a non-canonical (reseller) section", async () => {
 		global.fetch = mockModelsDevFetch({
 			"ai-router": {
@@ -247,27 +401,22 @@ describe("NanoGPT Pricing", () => {
 
 	beforeEach(() => {
 		originalFetch = global.fetch;
-		// Clear any existing intervals
 		stopNanoGPTPricingRefresh();
 		// Reset the global cache state to ensure test isolation
 		resetNanoGPTPricingCacheForTest();
 
-		// Clear mocks
 		vi.clearAllMocks();
 	});
 
 	afterEach(() => {
 		global.fetch = originalFetch;
-		// Stop any intervals after each test
 		stopNanoGPTPricingRefresh();
 		// Reset the global cache state to ensure test isolation
 		resetNanoGPTPricingCacheForTest();
-		// Restore all mocks to clean up between tests
 		vi.restoreAllMocks();
 	});
 
 	it("should fetch NanoGPT pricing data successfully", async () => {
-		// Mock fetch response
 		const mockResponse = {
 			object: "list",
 			data: [
@@ -343,11 +492,9 @@ describe("NanoGPT Pricing", () => {
 			json: async () => mockResponse,
 		} as Response);
 
-		// First call should fetch
 		const result1 = await getCachedNanoGPTPricing(mockLogger);
 		expect(fetch).toHaveBeenCalledTimes(1);
 
-		// Second call should use cache (no additional fetch)
 		const result2 = await getCachedNanoGPTPricing(mockLogger);
 		expect(fetch).toHaveBeenCalledTimes(1);
 
@@ -375,7 +522,6 @@ describe("NanoGPT Pricing", () => {
 		const fetchMock = vi.fn();
 		global.fetch = fetchMock
 			.mockResolvedValueOnce({
-				// First call
 				ok: true,
 				json: async () => mockResponse,
 			} as Response)
@@ -396,7 +542,6 @@ describe("NanoGPT Pricing", () => {
 				}),
 			} as Response);
 
-		// First call should fetch
 		await getCachedNanoGPTPricing(mockLogger);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -404,11 +549,9 @@ describe("NanoGPT Pricing", () => {
 		// This tests the cache expiration behavior by clearing the cache and ensuring it fetches again
 		resetNanoGPTPricingCacheForTest();
 
-		// Second call should fetch again since cache was cleared (simulating expiration)
 		await getCachedNanoGPTPricing(mockLogger);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 
-		// Restore original functions
 		global.fetch = originalFetch;
 	});
 
@@ -429,7 +572,6 @@ describe("NanoGPT Pricing", () => {
 			],
 		};
 
-		// Mock the global fetch function
 		const originalFetch = global.fetch;
 		global.fetch = vi.fn().mockResolvedValue({
 			ok: true,
@@ -438,11 +580,33 @@ describe("NanoGPT Pricing", () => {
 
 		await initializeNanoGPTPricingRefresh(mockLogger);
 
-		// Should have fetched initially
 		expect(global.fetch).toHaveBeenCalledTimes(1);
 
-		// Restore original functions
 		global.fetch = originalFetch;
+	});
+
+	it("schedules no NanoGPT refresh when CF_PRICING_OFFLINE=1 (#1327)", async () => {
+		// Offline never fetches, so a scheduled refresh would only re-arm every
+		// minute doing nothing. A timer left armed also makes the next call
+		// return early, so going online afterwards must fetch at once.
+		process.env.CF_PRICING_OFFLINE = "1";
+		const offlineFetch = vi.fn(() =>
+			Promise.reject(new Error("unexpected NanoGPT pricing fetch")),
+		);
+		global.fetch = offlineFetch as typeof global.fetch;
+
+		await initializeNanoGPTPricingRefresh(mockLogger);
+		expect(offlineFetch).not.toHaveBeenCalled();
+
+		delete process.env.CF_PRICING_OFFLINE;
+		const onlineFetch = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({ object: "list", data: [] }),
+		} as Response);
+		global.fetch = onlineFetch as typeof global.fetch;
+
+		await initializeNanoGPTPricingRefresh(mockLogger);
+		expect(onlineFetch).toHaveBeenCalledTimes(1);
 	});
 
 	it("should calculate cost correctly for nanogpt models", async () => {
@@ -467,10 +631,8 @@ describe("NanoGPT Pricing", () => {
 			json: async () => mockResponse,
 		} as Response);
 
-		// First, ensure the cache is populated
 		await getCachedNanoGPTPricing(mockLogger);
 
-		// Now test the cost calculation with specific token counts
 		const tokenBreakdown: TokenBreakdown = {
 			inputTokens: 500000, // 0.5 million tokens
 			outputTokens: 250000, // 0.25 million tokens
@@ -487,21 +649,23 @@ describe("NanoGPT Pricing", () => {
 		// This will use the cached pricing data that includes our nanogpt model
 		const cost = await estimateCostUSD("nanogpt-test-model", tokenBreakdown);
 
-		// Use toBeCloseTo for floating point comparison
 		expect(cost).toBeCloseTo(expectedTotalCost, 10); // Allow for floating point precision
 	});
 
 	it("should initialize NanoGPT pricing when NanoGPT accounts exist", async () => {
-		// Mock that there are nanogpt accounts
 		mockAccountRepository.hasAccountsForProvider.mockReturnValue(true);
+		// The refresh fetches at once; answer locally so the test does not wait
+		// on nano-gpt.com (#1327).
+		global.fetch = vi.fn().mockResolvedValue({
+			ok: true,
+			json: async () => ({ object: "list", data: [] }),
+		} as Response);
 
-		// Spy on initializeNanoGPTPricingRefresh to verify it gets called
 		const initializeRefreshSpy = vi.spyOn(
 			await import("./pricing"),
 			"initializeNanoGPTPricingRefresh",
 		);
 
-		// Import and call the function
 		const { initializeNanoGPTPricingIfAccountsExist } = await import(
 			"./pricing"
 		);
@@ -510,7 +674,6 @@ describe("NanoGPT Pricing", () => {
 			mockLogger,
 		);
 
-		// Verify that initializeNanoGPTPricingRefresh was called
 		expect(mockAccountRepository.hasAccountsForProvider).toHaveBeenCalledWith(
 			"nanogpt",
 		);
@@ -518,16 +681,13 @@ describe("NanoGPT Pricing", () => {
 	});
 
 	it("should not initialize NanoGPT pricing when no NanoGPT accounts exist", async () => {
-		// Mock that there are no nanogpt accounts
 		mockAccountRepository.hasAccountsForProvider.mockReturnValue(false);
 
-		// Spy on initializeNanoGPTPricingRefresh to verify it doesn't get called
 		const initializeRefreshSpy = vi.spyOn(
 			await import("./pricing"),
 			"initializeNanoGPTPricingRefresh",
 		);
 
-		// Import and call the function
 		const { initializeNanoGPTPricingIfAccountsExist } = await import(
 			"./pricing"
 		);
@@ -536,7 +696,6 @@ describe("NanoGPT Pricing", () => {
 			mockLogger,
 		);
 
-		// Verify that initializeNanoGPTPricingRefresh was not called
 		expect(mockAccountRepository.hasAccountsForProvider).toHaveBeenCalledWith(
 			"nanogpt",
 		);
@@ -954,6 +1113,71 @@ describe("catalog metadata retention and synchronous accessors", () => {
 		expect(legacy?.toolCall).toBeUndefined();
 	});
 
+	it("getCatalogModelSummaries retains family and status", async () => {
+		global.fetch = mockModelsDevFetch({
+			anthropic: {
+				models: {
+					"claude-opus-5-5": {
+						id: "claude-opus-5-5",
+						name: "Claude Opus 5.5",
+						cost: { input: 1, output: 1 },
+						family: "claude-opus",
+						release_date: "2026-09-21",
+					},
+					"claude-opus-5-6": {
+						id: "claude-opus-5-6",
+						name: "Claude Opus 5.6",
+						cost: { input: 1, output: 1 },
+						family: "claude-opus",
+						status: "beta",
+					},
+				},
+			},
+		}) as typeof global.fetch;
+
+		await estimateCostUSD("claude-opus-5-5", { inputTokens: 1 });
+		const summaries = getCatalogModelSummaries("anthropic");
+
+		expect(summaries.find((e) => e.id === "claude-opus-5-5")).toMatchObject({
+			family: "claude-opus",
+			releaseDate: "2026-09-21",
+			status: undefined,
+		});
+		expect(summaries.find((e) => e.id === "claude-opus-5-6")).toMatchObject({
+			family: "claude-opus",
+			status: "beta",
+		});
+	});
+
+	it("reads the models.dev disk cache from the router config directory when no override is set", async () => {
+		const savedOverride = process.env.HOV_ROUTER_MODELS_CACHE_DIR;
+		const savedXdg = process.env.XDG_CONFIG_HOME;
+		const configHome = await mkdtemp(join(tmpdir(), "hov-router-pricing-"));
+		delete process.env.HOV_ROUTER_MODELS_CACHE_DIR;
+		process.env.XDG_CONFIG_HOME = configHome;
+		try {
+			await mkdir(join(configHome, "hov-router"), { recursive: true });
+			await writeFile(
+				join(configHome, "hov-router", "models.dev.json"),
+				JSON.stringify({
+					xai: { models: { "grok-cfg": { id: "grok-cfg", name: "Grok Cfg" } } },
+				}),
+			);
+			resetNanoGPTPricingCacheForTest();
+			const snapshot = getPricingCatalogSnapshotSync();
+			expect(snapshot.source).toBe("disk");
+			expect(snapshot.data.xai?.models?.["grok-cfg"]).toBeTruthy();
+		} finally {
+			if (savedOverride === undefined)
+				delete process.env.HOV_ROUTER_MODELS_CACHE_DIR;
+			else process.env.HOV_ROUTER_MODELS_CACHE_DIR = savedOverride;
+			if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+			else process.env.XDG_CONFIG_HOME = savedXdg;
+			await rm(configHome, { recursive: true, force: true });
+			resetNanoGPTPricingCacheForTest();
+		}
+	});
+
 	it("getCatalogModelSummaries returns [] for an unknown or absent provider section", async () => {
 		await withDiskCache(null, async () => {
 			resetNanoGPTPricingCacheForTest();
@@ -1210,5 +1434,33 @@ describe("long-context tier pricing", () => {
 		});
 		const expected = 250_000 * (6 / 1_000_000) + 10_000 * (3.75 / 1_000_000);
 		expect(cost).toBeCloseTo(expected, 10);
+	});
+
+	it("backs off after a failed NanoGPT fetch instead of retrying on every pricing estimate", async () => {
+		let nanogptAttempts = 0;
+		global.fetch = vi.fn((input: string | URL | Request) => {
+			if (String(input) === "https://models.dev/api.json") {
+				return Promise.resolve({
+					ok: true,
+					json: async () => tieredCatalogue(),
+				} as Response);
+			}
+			nanogptAttempts++;
+			return Promise.reject(new Error("nanogpt down"));
+		}) as typeof global.fetch;
+
+		const tokens = {
+			inputTokens: 10_000,
+			outputTokens: 1_000,
+			cacheReadInputTokens: 5_000,
+			cacheCreationInputTokens: 2_000,
+		};
+		const c1 = await estimateCostUSD(TIERED_MODEL_ID, tokens);
+		const c2 = await estimateCostUSD(TIERED_MODEL_ID, tokens);
+		const c3 = await estimateCostUSD(TIERED_MODEL_ID, tokens);
+
+		expect(c1).toBeCloseTo(c2, 12);
+		expect(c2).toBeCloseTo(c3, 12);
+		expect(nanogptAttempts).toBe(1);
 	});
 });

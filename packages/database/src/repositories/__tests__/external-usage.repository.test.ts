@@ -594,3 +594,67 @@ test("ingest reads the Codex weekly windows on the bulk reader, off the main thr
 	expect(bulkSql.filter(windowList)).toHaveLength(1);
 	expect(query.mock.calls.map(([sql]) => sql).filter(windowList)).toEqual([]);
 });
+
+test("incremental rollout insert scopes pending resolution to changed sessions and replaceSources([]) avoids double window reads", async () => {
+	window("a", 100);
+	const adapter = new BunSqlAdapter(db);
+	const scopedRepo = new ExternalUsageRepository(adapter);
+	const bulkSql: string[] = [];
+	adapter.setOffThreadReader({
+		all: async <R>(sql: string, params: unknown[] = []) => {
+			bulkSql.push(sql);
+			return db.query(sql).all(...(params as never[])) as R[];
+		},
+		get: async <R>(sql: string, params: unknown[] = []) =>
+			(db.query(sql).get(...(params as never[])) as R | null) ?? null,
+	});
+
+	// Seed unrelated unattributed historical sessions and establish windowFingerprint.
+	await scopedRepo.ingest(
+		Array.from({ length: 20 }, (_, i) =>
+			event({
+				timestamp: `hist-${i}`,
+				sessionId: `hist-session-${i}`,
+				rateLimitResetsAt: null,
+			}),
+		),
+	);
+	bulkSql.length = 0;
+
+	// Empty replaceSources should query usage_windows once (not twice) and run no pending scan.
+	await scopedRepo.replaceSources([]);
+	expect(
+		bulkSql.filter((sql) => sql.includes("FROM usage_windows w JOIN accounts")),
+	).toHaveLength(1);
+	expect(
+		bulkSql.filter((sql) => sql.includes("SELECT id,session_id")),
+	).toHaveLength(0);
+
+	// Ingesting a new rollout session with unchanged windows scopes the pending
+	// query to `session_id IN (?)` instead of scanning the entire table.
+	bulkSql.length = 0;
+	await scopedRepo.ingest([
+		event({
+			timestamp: "new-unattributed",
+			sessionId: "fresh-session",
+			rateLimitResetsAt: null,
+		}),
+		event({
+			timestamp: "new-direct",
+			sessionId: "fresh-session",
+			rateLimitResetsAt: 100,
+		}),
+	]);
+	const pendingQueries = bulkSql.filter((sql) =>
+		sql.includes("SELECT id,session_id"),
+	);
+	expect(pendingQueries).toHaveLength(1);
+	expect(pendingQueries[0]).toContain("session_id IN (?)");
+	expect(
+		db
+			.query(
+				"SELECT account_id, attribution_basis FROM external_usage_events WHERE timestamp='new-unattributed'",
+			)
+			.get(),
+	).toEqual({ account_id: "a", attribution_basis: "vote" });
+});

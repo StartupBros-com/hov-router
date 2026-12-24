@@ -96,6 +96,6 @@ The refusals work because Claude Code recovers from advisor errors by matching s
 
 - #425: the original report (closed after the live check). Fixed in PR #432.
 - #437: review items PR #432 deferred. Its PostgreSQL test for `advisor_usage` no longer applies, since #723 removed PostgreSQL support.
-- #431: a nearby server-tool refusal. Long conversations past the replay-scan caps may be refused with `server_tool_no_implementation`.
+- #431: a nearby server-tool refusal. Long conversations past the old replay-scan caps were refused as if they carried hosted server-tool history; the scan is now exact and uncapped.
 - [Commit-bound routing](../architecture-patterns/commit-bound-routing.md): the advisor filter applies its rule of checking which candidates are allowed before ranking them.
 - [Codex trace input tokens are cache-inclusive](../observability/codex-trace-input-tokens-are-cache-inclusive.md): another case where token fields need care before you read cache behaviour from them.

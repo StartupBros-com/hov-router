@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import {
 	mkdtempSync,
 	readdirSync,
@@ -833,6 +834,131 @@ describe("writeCodexResponseTrace protocol identity telemetry", () => {
 			expect(rawTrace).not.toContain("must-not-be-written");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("single-pass codex trace equivalence and disabled fast path", () => {
+	test("does not serialize codexInput, tools, or instructions when HOV_ROUTER_CODEX_TRACE_DIR is unset", () => {
+		let accessed = 0;
+		const trap = {
+			get type() {
+				accessed++;
+				return "message";
+			},
+			toJSON() {
+				accessed++;
+				return { ok: true };
+			},
+		};
+		writeCodexTrace({
+			instructions: "system prompt",
+			tools: [trap],
+			codexInput: [trap],
+		});
+		expect(accessed).toBe(0);
+	});
+
+	test("produces bit-for-bit identical bytes, approx_input_chars, and HMACs as multi-pass node:crypto reference", () => {
+		const refMetrics = (value: unknown, key: string | undefined) => {
+			const serialized = JSON.stringify(value) ?? "";
+			return {
+				bytes: Buffer.byteLength(serialized, "utf8"),
+				hmac: key
+					? createHmac("sha256", key).update(serialized, "utf8").digest("hex")
+					: null,
+			};
+		};
+		const refFingerprints = (
+			items: readonly unknown[],
+			key: string | undefined,
+		) => {
+			if (!key) return [];
+			const fps: Array<{ index: number; bytes: number; hmac: string }> = [];
+			let chain = "";
+			let cumulativeBytes = 0;
+			for (const [index, item] of items.entries()) {
+				const serialized = JSON.stringify(item) ?? "";
+				const itemBytes = Buffer.byteLength(serialized, "utf8");
+				cumulativeBytes += itemBytes;
+				chain = createHmac("sha256", key)
+					.update(chain, "utf8")
+					.update("\0")
+					.update(String(itemBytes), "utf8")
+					.update("\0")
+					.update(serialized, "utf8")
+					.digest("hex");
+				fps.push({ index, bytes: cumulativeBytes, hmac: chain });
+				if (fps.length > 64) fps.shift();
+			}
+			return fps;
+		};
+
+		const keys = [undefined, "short-key", "k".repeat(128)];
+		const inputs: Array<readonly unknown[]> = [
+			[],
+			[{ role: "user", content: "single 🚀 café" }],
+			[null, undefined, 42, "str", {}, { toJSON: () => undefined }],
+			Array.from({ length: 75 }, (_, i) => ({
+				role: i % 2 === 0 ? "user" : "assistant",
+				content: `turn ${i} — 日本語 🎉 ${"x".repeat(i)}`,
+			})),
+		];
+
+		for (const key of keys) {
+			if (key === undefined) delete process.env[CODEX_TRACE_HMAC_KEY_ENV];
+			else process.env[CODEX_TRACE_HMAC_KEY_ENV] = key;
+
+			for (const codexInput of inputs) {
+				const dir = mkdtempSync(join(tmpdir(), "codex-trace-equiv-"));
+				process.env[CODEX_TRACE_DIR_ENV] = dir;
+				try {
+					const summary = summarizeCodexTransform(codexInput);
+					const full = refMetrics(codexInput, key);
+					const exceptLast =
+						codexInput.length > 1
+							? refMetrics(codexInput.slice(0, -1), key)
+							: null;
+					const first =
+						codexInput.length > 0 ? refMetrics(codexInput[0], key) : null;
+					const fps = refFingerprints(codexInput, key);
+
+					expect(summary.input_bytes).toBe(full.bytes);
+					expect(summary.input_hmac).toBe(full.hmac);
+					expect(summary.input_except_last_item_bytes).toBe(
+						exceptLast?.bytes ?? null,
+					);
+					expect(summary.input_except_last_item_hmac).toBe(
+						exceptLast?.hmac ?? null,
+					);
+					expect(summary.input_first_item_bytes).toBe(first?.bytes ?? null);
+					expect(summary.input_first_item_hmac).toBe(first?.hmac ?? null);
+					expect(summary.input_item_fingerprints).toEqual(fps);
+
+					writeCodexTrace({
+						instructions: "hello 日本語",
+						tools: [{ name: "Read", description: "read files" }],
+						codexInput,
+					});
+					const file = readdirSync(dir).find((n) => n.endsWith(".jsonl"));
+					const rec = JSON.parse(
+						readFileSync(join(dir, file as string), "utf8").trim(),
+					);
+					expect(rec.approx_input_chars).toBe(
+						JSON.stringify(codexInput).length,
+					);
+					expect(rec.input_bytes).toBe(full.bytes);
+					expect(rec.input_hmac).toBe(full.hmac);
+					expect(rec.instructions_hmac).toBe(
+						refMetrics("hello 日本語", key).hmac,
+					);
+					expect(rec.tools_hmac).toBe(
+						refMetrics([{ name: "Read", description: "read files" }], key).hmac,
+					);
+				} finally {
+					rmSync(dir, { recursive: true, force: true });
+				}
+			}
 		}
 	});
 });

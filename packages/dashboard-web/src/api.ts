@@ -34,6 +34,7 @@ import type {
 	RecentErrorGroup,
 	RequestPayload,
 	RequestResponse,
+	ResetAdvisoriesResponse,
 	RoutingAttemptSummaryResponse,
 	RoutingAttemptSummaryWindow,
 	UsageHistoryResponse,
@@ -41,6 +42,7 @@ import type {
 import { API_LIMITS, API_TIMEOUT } from "./constants";
 import { type HealthVerdict, parseHealthVerdict } from "./lib/health-verdict";
 import { type RedeemResetAnswer, sendRedeemReset } from "./lib/redeem-reset";
+import { parseTailscaleDashboardOrigin } from "./lib/tailscale-link";
 
 // Re-export types with dashboard-specific aliases for backward compatibility
 export type Account = AccountResponse;
@@ -138,7 +140,6 @@ function safeAccountCreateLog(data: object): Record<string, unknown> {
 	};
 }
 
-// Re-export types directly
 export type {
 	Agent,
 	AgentWorkspace,
@@ -148,7 +149,6 @@ export type {
 	RoutingAttemptSummaryWindow,
 } from "@hov-router/types";
 
-// Agent response interface
 export interface AgentsResponse {
 	agents: Agent[];
 	globalAgents: Agent[];
@@ -320,7 +320,6 @@ class API extends HttpClient {
 
 		if (apiKey) {
 			this.logger.debug("Including API key in request to:", url);
-			// Merge API key into headers
 			const headers = {
 				...((options.headers as Record<string, string>) || {}),
 				"x-api-key": apiKey,
@@ -333,7 +332,6 @@ class API extends HttpClient {
 		try {
 			return await super.request<T>(url, options);
 		} catch (error) {
-			// If we get a 401, dispatch a custom event to trigger auth dialog
 			if (error instanceof HttpError && error.status === 401) {
 				this.logger.warn("401 Unauthorized - dispatching auth required event");
 				window.dispatchEvent(new CustomEvent("auth-required"));
@@ -378,6 +376,19 @@ class API extends HttpClient {
 		}
 	}
 
+	/** The origin the dashboard is served on over Tailscale, or null. Keyless, like getHealth. */
+	async getTailscaleDashboardOrigin(): Promise<string | null> {
+		try {
+			const response = await fetch("/health", {
+				headers: { Accept: "application/json" },
+				signal: AbortSignal.timeout(API_TIMEOUT),
+			});
+			return parseTailscaleDashboardOrigin(await response.json());
+		} catch {
+			return null;
+		}
+	}
+
 	async getAccounts(): Promise<Account[]> {
 		const startTime = Date.now();
 		const url = "/api/accounts";
@@ -397,6 +408,10 @@ class API extends HttpClient {
 			});
 			throw error;
 		}
+	}
+
+	async getResetAdvisories(): Promise<ResetAdvisoriesResponse> {
+		return this.get<ResetAdvisoriesResponse>("/api/reset-advisories");
 	}
 
 	async getBankedResets(): Promise<BankedResetsSummary> {
@@ -1133,7 +1148,6 @@ class API extends HttpClient {
 				},
 			);
 
-			// Log additional context for 401 errors
 			if (error instanceof HttpError && error.status === 401) {
 				this.logger.error(`Authentication failed for analytics request`, {
 					url,
@@ -1449,6 +1463,31 @@ class API extends HttpClient {
 		}
 	}
 
+	async updateAccountCodexAutoRedeem(
+		accountId: string,
+		enabled: boolean,
+		waitForRefill = false,
+		onDemand = false,
+	): Promise<void> {
+		const url = `/api/accounts/${accountId}/codex-auto-redeem`;
+		this.logger.debug(`→ POST ${url}`, { enabled });
+		try {
+			await this.post(url, {
+				enabled: enabled ? 1 : 0,
+				...(enabled && waitForRefill ? { waitForRefill: 1 } : {}),
+				...(enabled && onDemand ? { onDemand: 1 } : {}),
+			});
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
 	async setAccountPublicValue(
 		accountId: string,
 		enabled: boolean,
@@ -1472,6 +1511,33 @@ class API extends HttpClient {
 				publicValueEnabled: boolean;
 				publicValueLabel: string | null;
 				publicValuePlan: string | null;
+			}>(url, body);
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
+	/** Sets the account's renewal date (`YYYY-MM-DD`), or clears it with null. */
+	async setAccountRenewal(
+		accountId: string,
+		date: string | null,
+		interval?: "monthly" | "yearly",
+	): Promise<{ renewalDate: string | null; renewalInterval: string | null }> {
+		const url = `/api/accounts/${accountId}/renewal`;
+		this.logger.debug(`→ POST ${url}`, { date, interval });
+		try {
+			const body: { date: string | null; interval?: string } = { date };
+			if (interval !== undefined) body.interval = interval;
+			return await this.post<{
+				success: boolean;
+				renewalDate: string | null;
+				renewalInterval: string | null;
 			}>(url, body);
 		} catch (error) {
 			this.logger.error(`✗ POST ${url} - ERROR`, {
@@ -2066,7 +2132,6 @@ class API extends HttpClient {
 		}
 	}
 
-	// Helper method for token health API calls to reduce code duplication
 	private async tokenHealthRequest<T>(
 		url: string,
 		_description: string,
@@ -2670,15 +2735,37 @@ class API extends HttpClient {
 		}
 	}
 
-	async getAlerts(limit = 100): Promise<{
-		alerts: import("@hov-router/types").AlertEvent[];
-		unacknowledgedCount: number;
-	}> {
-		const res = await this.get<{
-			alerts: import("@hov-router/types").AlertEvent[];
-			unacknowledgedCount: number;
-		}>(`/api/alerts?limit=${Math.min(Math.max(1, limit), 500)}`);
-		return res;
+	async getAlerts(
+		limit = 100,
+	): Promise<import("@hov-router/types").AlertsListResponse> {
+		return this.get<import("@hov-router/types").AlertsListResponse>(
+			`/api/alerts?limit=${Math.min(Math.max(1, limit), 500)}`,
+		);
+	}
+
+	async getAlertsConfig(): Promise<
+		import("@hov-router/types").AlertsConfigPayload
+	> {
+		return this.get<import("@hov-router/types").AlertsConfigPayload>(
+			"/api/alerts/config",
+		);
+	}
+
+	async updateAlertsConfig(
+		patch: Partial<import("@hov-router/types").AlertsConfigPayload>,
+	): Promise<import("@hov-router/types").AlertsConfigPayload> {
+		return this.post<import("@hov-router/types").AlertsConfigPayload>(
+			"/api/alerts",
+			patch,
+		);
+	}
+
+	async testAlertWebhook(): Promise<
+		import("@hov-router/types").AlertTestWebhookResponse
+	> {
+		return this.post<import("@hov-router/types").AlertTestWebhookResponse>(
+			"/api/alerts/test",
+		);
 	}
 
 	async acknowledgeAlert(id: string): Promise<void> {
@@ -2687,6 +2774,17 @@ class API extends HttpClient {
 
 	async acknowledgeAllAlerts(): Promise<void> {
 		await this.post("/api/alerts/acknowledge-all");
+	}
+
+	async snoozeAlert(
+		id: string,
+		options: { durationMinutes?: number; until?: number | null },
+	): Promise<void> {
+		await this.post(`/api/alerts/${encodeURIComponent(id)}/snooze`, options);
+	}
+
+	async resolveAlert(id: string): Promise<void> {
+		await this.post(`/api/alerts/${encodeURIComponent(id)}/resolve`);
 	}
 }
 

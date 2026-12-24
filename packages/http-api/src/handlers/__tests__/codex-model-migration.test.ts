@@ -273,8 +273,8 @@ describe("POST /api/codex/model-migration/preview", () => {
 		});
 		expect(family(alpha, "haiku")).toMatchObject({
 			accountPin: OLD_PINS.haiku,
-			inheritedModel: "gpt-7-luna",
-			roleTarget: "gpt-7-luna",
+			inheritedModel: "gpt-7-sol",
+			roleTarget: "gpt-7-sol",
 			applicable: true,
 		});
 		expect(family(alpha, "fable")).toEqual({
@@ -610,7 +610,7 @@ describe("POST /api/codex/model-migration/apply", () => {
 			currentModel: "gpt-7-nova",
 			currentSource: "account_catalog",
 		});
-		expect(family(after, "haiku").currentModel).toBe("gpt-7-luna");
+		expect(family(after, "haiku").currentModel).toBe("gpt-7-sol");
 		expect(family(after, "sonnet").currentSource).toBe("account_mapping_pin");
 	});
 

@@ -105,7 +105,6 @@ export function createAgentUpdateHandler(
 				updates.tools = body.tools;
 			}
 
-			// Update agent using the registry
 			const updated = await agentRegistry.updateAgent(agentId, updates, {
 				deleteAgentPreference: (id: string) => dbOps.deleteAgentPreference(id),
 			});

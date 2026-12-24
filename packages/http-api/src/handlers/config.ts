@@ -32,9 +32,6 @@ import type { ConfigResponse, RetentionSetRequest } from "../types";
 
 const CODEX_FAMILIES = ["fable", "opus", "sonnet", "haiku"] as const;
 
-/**
- * Create config handlers
- */
 export function createConfigHandlers(
 	config: Config,
 	runtime?: { port: number; tlsEnabled: boolean },
@@ -223,13 +220,9 @@ export function createConfigHandlers(
 			});
 		},
 
-		/**
-		 * Update strategy
-		 */
 		setStrategy: async (req: Request): Promise<Response> => {
 			const body = await req.json();
 
-			// Validate strategy input
 			const strategyValidation = validateString(body.strategy, "strategy", {
 				required: true,
 				allowedValues: STRATEGIES,
@@ -245,9 +238,6 @@ export function createConfigHandlers(
 			return jsonResponse({ success: true, strategy });
 		},
 
-		/**
-		 * Get available strategies
-		 */
 		getStrategies: (): Response => {
 			return jsonResponse(STRATEGIES);
 		},

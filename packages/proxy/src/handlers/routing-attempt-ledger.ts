@@ -320,6 +320,7 @@ export class RoutingAttemptLedger {
 		wireStatus: number;
 		webSearchHelper?: RequestRoutingAttemptSummary["webSearchHelper"];
 		affinityLane?: RoutingAffinityLaneRecord | null;
+		trace?: RequestRoutingAttemptSummary["trace"];
 	}): RequestRoutingAttemptSummary | null {
 		const last = this.latestObservation;
 		const selectedCause =
@@ -348,6 +349,7 @@ export class RoutingAttemptLedger {
 				: {}),
 			processStartedAt: PROCESS_STARTED_AT_MS,
 			...(input.affinityLane ? { affinityLane: input.affinityLane } : {}),
+			...(input.trace ? { trace: input.trace } : {}),
 			version: 1,
 			...(this.routingDecisionObservation
 				? {

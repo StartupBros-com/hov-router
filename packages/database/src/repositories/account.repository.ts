@@ -60,10 +60,16 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
+				codex_auto_redeem_wait_for_refill,
+				codex_auto_redeem_on_demand,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
 				public_value_plan,
+				renewal_date,
+				renewal_interval,
+				subscription_active_until,
 				custom_endpoint,
 				model_mappings,
 				cross_region_mode,
@@ -96,10 +102,16 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
+				codex_auto_redeem_wait_for_refill,
+				codex_auto_redeem_on_demand,
 				COALESCE(public_value_enabled, 0) as public_value_enabled,
 				public_value_label,
 				public_value_id,
 				public_value_plan,
+				renewal_date,
+				renewal_interval,
+				subscription_active_until,
 				custom_endpoint,
 				model_mappings,
 				cross_region_mode,
@@ -221,7 +233,7 @@ export class AccountRepository extends BaseRepository<Account> {
 		const generationClause =
 			expectedCreatedAt === undefined ? "" : " AND created_at = ?";
 		const changes = await this.runWithChanges(
-			`UPDATE accounts SET requires_reauth = 1 WHERE id = ? AND refresh_token = ?${generationClause}`,
+			`UPDATE accounts SET requires_reauth = 1 WHERE id = ? AND refresh_token = ? AND COALESCE(requires_reauth, 0) = 0${generationClause}`,
 			expectedCreatedAt === undefined
 				? [accountId, expectedRefreshToken]
 				: [accountId, expectedRefreshToken, expectedCreatedAt],
@@ -615,6 +627,49 @@ export class AccountRepository extends BaseRepository<Account> {
 		]);
 	}
 
+	/**
+	 * Sets or clears the operator's renewal date. Callers validate the date
+	 * (`YYYY-MM-DD`) and interval; a null date clears both.
+	 */
+	async setRenewal(
+		accountId: string,
+		renewalDate: string | null,
+		renewalInterval: string | null,
+	): Promise<void> {
+		await this.run(
+			`UPDATE accounts SET renewal_date = ?, renewal_interval = ? WHERE id = ?`,
+			[renewalDate, renewalDate === null ? null : renewalInterval, accountId],
+		);
+	}
+
+	/**
+	 * Store the paid-period end a token refresh reported (#1274), only while
+	 * the row still holds that refresh's credentials: the same account
+	 * generation and the access token the refresh just wrote. A re-auth, a
+	 * newer rotation or a replacement account leaves the row alone. Only a
+	 * positive, finite value is written, so a token without the claim never
+	 * erases one already stored. Returns whether the row was written.
+	 */
+	async setSubscriptionActiveUntilIfTokenHolds(
+		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
+		activeUntil: number,
+	): Promise<boolean> {
+		if (!Number.isFinite(activeUntil) || activeUntil <= 0) return false;
+		const changes = await this.runWithChanges(
+			`UPDATE accounts SET subscription_active_until = ?
+			 WHERE id = ? AND created_at = ? AND access_token = ?`,
+			[
+				Math.trunc(activeUntil),
+				accountId,
+				expectedCreatedAt,
+				expectedAccessToken,
+			],
+		);
+		return changes > 0;
+	}
+
 	async setAutoFallbackEnabled(
 		accountId: string,
 		enabled: boolean,
@@ -814,6 +869,26 @@ export class AccountRepository extends BaseRepository<Account> {
 		);
 	}
 
+	async setCodexAutoRedeemEnabled(
+		accountId: string,
+		enabled: boolean,
+		waitForRefill = false,
+		onDemand = false,
+	): Promise<void> {
+		if (enabled && waitForRefill && onDemand) {
+			throw new Error("waitForRefill and onDemand are mutually exclusive");
+		}
+		await this.run(
+			`UPDATE accounts SET codex_auto_redeem_enabled = ?, codex_auto_redeem_wait_for_refill = ?, codex_auto_redeem_on_demand = ? WHERE id = ?`,
+			[
+				enabled ? 1 : 0,
+				enabled && waitForRefill ? 1 : 0,
+				enabled && onDemand ? 1 : 0,
+				accountId,
+			],
+		);
+	}
+
 	/** Published accounts for the public value feed (at most `limit`, unordered). */
 	async listPublishedPublicValue(
 		limit: number,
@@ -916,9 +991,6 @@ export class AccountRepository extends BaseRepository<Account> {
 		return cleared;
 	}
 
-	/**
-	 * Check if there are any accounts for a specific provider
-	 */
 	async hasAccountsForProvider(provider: string): Promise<boolean> {
 		const result = await this.getMain<{ count: number }>(
 			`SELECT COUNT(*) as count FROM accounts WHERE provider = ?`,

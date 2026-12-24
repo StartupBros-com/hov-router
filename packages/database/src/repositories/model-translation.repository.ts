@@ -47,7 +47,6 @@ export class ModelTranslationRepository extends BaseRepository<ModelTranslation>
 				continue;
 			}
 
-			// Substring match
 			if (targetName.includes(searchTerm) || searchTerm.includes(targetName)) {
 				results.push({
 					client_name: translation.client_name,

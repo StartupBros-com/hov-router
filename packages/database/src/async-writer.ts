@@ -41,8 +41,9 @@ export class AsyncDbWriter implements Disposable {
 	// await this so a tick that has already shift()-ed its last job (queues
 	// empty) but is still inside its job's `finally` is not abandoned.
 	private runningPromise: Promise<void> | null = null;
-	private intervalId: Timer | null = null;
+	private resumeTimer: Timer | null = null;
 	private healthInterval: Timer | null = null;
+	private disposed = false;
 
 	private readonly METADATA_QUEUE_CAP = 2000;
 	private readonly PAYLOAD_QUEUE_HARD_CAP = 1000;
@@ -55,9 +56,11 @@ export class AsyncDbWriter implements Disposable {
 
 	// Dual budget: cap by both job count and wall-clock so a few slow jobs cannot
 	// monopolize the tick and so a queue of trivial jobs cannot starve the event
-	// loop. The 100ms setInterval restart resumes drain after we yield.
+	// loop. A demand-driven 100ms timer resumes drain only when work remains
+	// after a yield, avoiding idle wakeups when both queues are empty.
 	private readonly MAX_JOBS_PER_TICK = 50;
 	private readonly MAX_DRAIN_MS_PER_TICK = 250;
+	private readonly RESUME_DELAY_MS = 100;
 
 	private metadataDropped = 0;
 	private payloadDropped = 0;
@@ -75,7 +78,6 @@ export class AsyncDbWriter implements Disposable {
 	private metadataStreak = 0;
 
 	constructor() {
-		this.intervalId = setInterval(() => void this.processQueue(), 100);
 		this.healthInterval = setInterval(() => {
 			const recentDrops =
 				this.droppedJobsSinceLastLog + this.payloadDroppedSinceLastLog;
@@ -107,7 +109,9 @@ export class AsyncDbWriter implements Disposable {
 			enqueuedAt: performance.now(),
 			run: job,
 		});
-		void this.processQueue();
+		if (!this.runningPromise && !this.resumeTimer) {
+			void this.processQueue();
+		}
 		return true;
 	}
 
@@ -166,7 +170,9 @@ export class AsyncDbWriter implements Disposable {
 			enqueuedAt: performance.now(),
 			run,
 		});
-		void this.processQueue();
+		if (!this.runningPromise && !this.resumeTimer) {
+			void this.processQueue();
+		}
 		return true;
 	}
 
@@ -217,6 +223,16 @@ export class AsyncDbWriter implements Disposable {
 		}
 	}
 
+	private scheduleResume(): void {
+		if (this.disposed || this.resumeTimer) {
+			return;
+		}
+		this.resumeTimer = setTimeout(() => {
+			this.resumeTimer = null;
+			void this.processQueue();
+		}, this.RESUME_DELAY_MS);
+	}
+
 	private async processQueue(): Promise<void> {
 		// Coalesce concurrent invocations onto the in-flight tick so callers can
 		// observe its completion. Without this dispose() can return while a
@@ -233,6 +249,9 @@ export class AsyncDbWriter implements Disposable {
 			await this.runningPromise;
 		} finally {
 			this.runningPromise = null;
+			if (this.metadataQueue.length > 0 || this.payloadQueue.length > 0) {
+				this.scheduleResume();
+			}
 		}
 	}
 
@@ -325,10 +344,11 @@ export class AsyncDbWriter implements Disposable {
 
 	async dispose(): Promise<void> {
 		logger.info("Flushing async DB writer queue...");
+		this.disposed = true;
 
-		if (this.intervalId) {
-			clearInterval(this.intervalId);
-			this.intervalId = null;
+		if (this.resumeTimer) {
+			clearTimeout(this.resumeTimer);
+			this.resumeTimer = null;
 		}
 		if (this.healthInterval) {
 			clearInterval(this.healthInterval);

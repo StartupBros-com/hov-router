@@ -75,7 +75,6 @@ describe("UsageCollector - RequestPayload.meta includes projectAttributionSource
 			isStream: false,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,

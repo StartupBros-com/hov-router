@@ -184,7 +184,6 @@ export function createQwenReauthHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Valid accountId is required"));
 			}
 
-			// Look up the account
 			const account = await dbOps.getAdapter().getMain<{
 				id: string;
 				name: string;
@@ -362,7 +361,6 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Valid accountId is required"));
 			}
 
-			// Look up the account
 			const account = await dbOps.getAdapter().getMain<{
 				id: string;
 				name: string;
@@ -410,17 +408,21 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
 						180,
 					);
 
+					// A sign-in token without the subscription claim keeps the
+					// stored period end (#1274).
 					await dbOps.getAdapter().run(
 						`UPDATE accounts SET
 							refresh_token = ?,
 							access_token = ?,
 							expires_at = ?,
-							requires_reauth = 0
+							requires_reauth = 0,
+							subscription_active_until = COALESCE(?, subscription_active_until)
 						WHERE id = ?`,
 						[
 							tokens.refresh_token,
 							tokens.access_token,
 							Date.now() + tokens.expires_in * 1000,
+							tokens.subscription_active_until ?? null,
 							account.id,
 						],
 					);
@@ -526,7 +528,6 @@ export function createAnthropicReauthInitHandler(
 				return errorResponse(BadRequest("Valid accountId is required"));
 			}
 
-			// Look up the account
 			const account = await dbOps.getAdapter().getMain<{
 				id: string;
 				name: string;
@@ -622,7 +623,6 @@ export function createAnthropicReauthCallbackHandler(
 				return errorResponse(BadRequest("Valid code is required"));
 			}
 
-			// Get stored session
 			const oauthSession = await dbOps.getOAuthSession(sessionId);
 			if (!oauthSession) {
 				return errorResponse(
@@ -708,15 +708,11 @@ export function createAnthropicReauthCallbackHandler(
 	};
 }
 
-/**
- * Create an OAuth initialization handler
- */
 export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -734,7 +730,6 @@ export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 				allowedValues: ["claude-oauth", "console"] as const,
 			}) || "claude-oauth") as "claude-oauth" | "console";
 
-			// Validate custom endpoint
 			const customEndpoint = validateString(
 				body.customEndpoint,
 				"customEndpoint",
@@ -806,9 +801,6 @@ export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an OAuth callback handler
- */
 export function createOAuthCallbackHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		// Validate HTTP method - only POST is supported
@@ -850,7 +842,6 @@ export function createOAuthCallbackHandler(dbOps: DatabaseOperations) {
 			} = oauthSession;
 
 			try {
-				// Create OAuth flow instance
 				const config = new Config();
 				const oauthFlow = await createOAuthFlow(dbOps, config);
 
@@ -889,7 +880,6 @@ export function createOAuthCallbackHandler(dbOps: DatabaseOperations) {
 					flowData,
 				);
 
-				// Clean up OAuth session from database
 				await deleteCompletedOAuthSession(dbOps, sessionId, name);
 
 				log.info(`Successfully added account '${name}' via OAuth`);

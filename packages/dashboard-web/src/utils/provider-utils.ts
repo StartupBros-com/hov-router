@@ -110,9 +110,6 @@ export function providerHasNoQuotaTracking(provider: string): boolean {
 	);
 }
 
-/**
- * Get the default endpoint for a provider
- */
 export function getDefaultEndpointForProvider(provider: string): string {
 	return getDefaultEndpoint(provider);
 }
@@ -152,7 +149,6 @@ export function isAnthropicPeakHour(ts?: number): boolean {
 		if (part.type === "weekday") weekday = part.value;
 		if (part.type === "hour") hour = Number.parseInt(part.value, 10);
 	}
-	// Weekdays only, read in Pacific time
 	if (weekday === "Sat" || weekday === "Sun") return false;
 	return hour >= 5 && hour < 11;
 }

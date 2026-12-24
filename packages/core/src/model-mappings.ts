@@ -1,8 +1,9 @@
 import { Logger } from "@hov-router/logger";
 import type { Account, ComboFamily } from "@hov-router/types";
 import { isForceAccountModelEnabled } from "./force-account-model";
+import { latestModelForFamily } from "./latest-model";
 import {
-	LATEST_MODEL_BY_FAMILY,
+	CONCRETE_CLAUDE_MODEL_ID_PATTERN,
 	LATEST_ROUTE_ONLY_MODEL_BY_FAMILY,
 } from "./models";
 import {
@@ -50,19 +51,6 @@ export function getStrictClaudeModelFamily(
 	return (match?.[1]?.toLowerCase() as ComboFamily | undefined) ?? null;
 }
 
-/**
- * A well-formed concrete Claude model id: `claude-<family>-<digits>[-<digits>...][-<YYYYMMDD>]`.
- * Matches ids Claude Code actually sends (e.g. claude-opus-5-5, claude-fable-5-1,
- * claude-sonnet-4-5-20250929) while rejecting bare family aliases and
- * malformed/preview-style ids like "claude-opus-preview-xyz" or bare "claude-opus".
- * Deliberately does NOT check membership in CLAUDE_MODEL_IDS/any catalog — a
- * model released today must still shape-match so same-family pass-through
- * routing (see combo-membership-resolver.ts) doesn't silently downgrade it to
- * LATEST_MODEL_BY_FAMILY just because the bundled catalog hasn't caught up yet.
- */
-export const CONCRETE_CLAUDE_MODEL_ID_PATTERN =
-	/^claude-(?:fable|opus|sonnet|haiku)-\d+(?:-\d+)*(?:-\d{8})?$/i;
-
 export function isWellFormedConcreteClaudeModelId(value: string): boolean {
 	return CONCRETE_CLAUDE_MODEL_ID_PATTERN.test(value.trim());
 }
@@ -109,7 +97,7 @@ export function resolveFamilyAliasModel(
 		) {
 			return requestedModel;
 		}
-		return LATEST_MODEL_BY_FAMILY[family];
+		return latestModelForFamily(family);
 	}
 	return trimmed;
 }
@@ -229,9 +217,6 @@ export function parseModelMappings(
 	}
 }
 
-/**
- * Normalise a model mapping value to an array.
- */
 function toArray(value: string | string[]): string[] {
 	return Array.isArray(value) ? value : [value];
 }
@@ -285,7 +270,6 @@ function mergeAccountModelMappings(
 	account: Account,
 	mappings: Record<string, string | string[]>,
 ): Record<string, string | string[]> {
-	// Check for account-specific mappings in model_mappings field
 	const accountMappings = parseModelMappings(account.model_mappings);
 	if (accountMappings) {
 		Object.assign(mappings, accountMappings);
@@ -322,7 +306,6 @@ export function getConfiguredModelMapping(
  */
 function hasAccountModelMappings(account: Account): boolean {
 	if (account.model_mappings) return true;
-	// Check env override
 	if (
 		typeof process !== "undefined" &&
 		process.env?.OPENAI_COMPATIBLE_MODEL_MAPPINGS
@@ -415,7 +398,6 @@ export function getEndpointUrl(
 	const customEndpointData = parseCustomEndpointData(account.custom_endpoint);
 
 	if (customEndpointData?.endpoint) {
-		// Use the parsed endpoint from JSON
 		return customEndpointData.endpoint;
 	}
 
@@ -423,12 +405,29 @@ export function getEndpointUrl(
 		account.custom_endpoint &&
 		!account.custom_endpoint.trim().startsWith("{")
 	) {
-		// Plain string URL
 		return account.custom_endpoint.trim();
 	}
 
 	// No custom endpoint — return null so callers can fail closed (R3)
 	return null;
+}
+
+/**
+ * True for an `anthropic` account that is (or may be) a Claude subscription
+ * login: anything that is not a pure API-key (console) account. This is what
+ * the `anthropic-oauth` provider exclusion covers. It is decided from the
+ * credential shape the account was stored with, failing closed: an account with
+ * any stored refresh token (even an empty one), or with no API key at all,
+ * counts as a login, so an OAuth row whose refresh token was cleared can never
+ * slip into excluded traffic. Only an account holding an API key and no refresh
+ * token is treated as an API-key account.
+ */
+export function isAnthropicSubscriptionLogin(
+	account: Pick<Account, "provider" | "refresh_token" | "api_key">,
+): boolean {
+	if (account.provider !== "anthropic") return false;
+	if (account.refresh_token != null) return true;
+	return !account.api_key?.trim();
 }
 
 /**

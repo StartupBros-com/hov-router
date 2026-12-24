@@ -27,10 +27,10 @@ describe("issue #382 — 529 in-place retry Request clone", () => {
 		expect(source).not.toMatch(/transformedRequestForRetry/);
 	});
 
-	it("rebuilds the retry Request from retryBodyText instead of a clone", () => {
+	it("rebuilds the retry Request from buffered retry body instead of a clone", () => {
 		const source = readSource();
 		expect(source).toMatch(
-			/const retryRequest = new Request\(transformedRequest\.url, \{[\s\S]*?body: retryBodyText \|\| undefined,/,
+			/const retryRequest = new Request\(transformedRequest\.url, \{[\s\S]*?body:\s*retryBodyBuffer && retryBodyBuffer\.byteLength > 0\s*\?\s*new Uint8Array\(retryBodyBuffer\)\s*:\s*retryBodyText \|\| undefined,/,
 		);
 	});
 

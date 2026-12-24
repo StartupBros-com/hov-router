@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import "@hov-router/core";
 import { attemptRequest } from "../../__tests__/route-provenance.fixture";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
@@ -7,6 +7,7 @@ import { DatabaseOperations } from "../../database-operations";
 import { ensureSchema, runMigrations } from "../../migrations";
 import { RequestRepository } from "../request.repository";
 
+const LATER = Number.MAX_SAFE_INTEGER;
 const newest = '{"affinityLane":{"digest":"newest"}}';
 const boundary = '{"affinityLane":{"digest":"boundary"}}';
 const oldest = '{"affinityLane":{"digest":"oldest"}}';
@@ -31,7 +32,6 @@ function sqliteAdapter(): BunSqlAdapter {
 }
 
 async function withRepository(
-	_backend: "SQLite",
 	verify: (repo: RequestRepository, adapter: BunSqlAdapter) => Promise<void>,
 ): Promise<void> {
 	const adapter = sqliteAdapter();
@@ -42,108 +42,87 @@ async function withRepository(
 	}
 }
 
-for (const backend of ["SQLite"] as const) {
-	describe(`${backend} affinity history`, () => {
-		test("returns only literal-key summaries inside the inclusive window, newest first", async () => {
-			await withRepository(backend, async (repo, adapter) => {
-				// Deliberately insert out of order and exercise the exact boundary.
-				await insertSummary(adapter, "boundary", 1000, boundary);
-				await insertSummary(adapter, "too-old", 999, oldest);
-				await insertSummary(adapter, "newest", 3000, newest);
-				await insertSummary(adapter, "null", 5000, null);
-				await insertSummary(adapter, "no-block", 4000, '{"version":1}');
-				await insertSummary(adapter, "unquoted", 4500, "affinityLane");
-				await insertSummary(adapter, "wrong-case", 4600, '{"affinitylane":{}}');
-				expect(await repo.listAffinityLaneSummariesSince(1000, 10)).toEqual({
-					summaries: [newest, boundary],
-					capReached: false,
-				});
-			});
-		});
-
-		test("returns exactly the cap with overflow, but reports no overflow at the exact cap or for an empty read", async () => {
-			await withRepository(backend, async (repo, adapter) => {
-				await insertSummary(adapter, "oldest", 1000, oldest);
-				await insertSummary(adapter, "boundary", 2000, boundary);
-				await insertSummary(adapter, "newest", 3000, newest);
-				expect(await repo.listAffinityLaneSummariesSince(1000, 2)).toEqual({
-					summaries: [newest, boundary],
-					capReached: true,
-				});
-				expect(await repo.listAffinityLaneSummariesSince(2000, 2)).toEqual({
-					summaries: [newest, boundary],
-					capReached: false,
-				});
-				expect(await repo.listAffinityLaneSummariesSince(4000, 2)).toEqual({
-					summaries: [],
-					capReached: false,
-				});
-			});
-		});
-
-		test("returns malformed summary text containing the literal key without parsing it", async () => {
-			await withRepository(backend, async (repo, adapter) => {
-				const malformed = '{"affinityLane":broken';
-				await insertSummary(adapter, "malformed", 2000, malformed);
-				expect(await repo.listAffinityLaneSummariesSince(1000, 10)).toEqual({
-					summaries: [malformed],
-					capReached: false,
-				});
-			});
-		});
-
-		test("includes a request started before the TTL when save refreshes its row timestamp", async () => {
-			await withRepository(backend, async (repo, adapter) => {
-				const savedAt = 1_800_000_000_000;
-				const ttl = 5 * 60 * 60 * 1000;
-				const startedAt = savedAt - ttl - 1000;
-				// U4 is independent of U2's sanitizer: seed the raw lane record,
-				// then exercise the real save/upsert that preserves it.
-				await insertSummary(adapter, attemptRequest.id, startedAt, oldest);
-				expect(
-					await repo.listAffinityLaneSummariesSince(savedAt - ttl, 10),
-				).toEqual({ summaries: [], capReached: false });
-				const clock = spyOn(Date, "now").mockReturnValue(savedAt);
-				try {
-					await repo.save({
-						...attemptRequest,
-						responseTime: savedAt - startedAt,
-					});
-				} finally {
-					clock.mockRestore();
-				}
-				expect(
-					await repo.listAffinityLaneSummariesSince(savedAt - ttl, 10),
-				).toEqual({ summaries: [oldest], capReached: false });
-			});
-		});
+test("affinity history returns only literal-key summaries saved inside the slice", async () => {
+	await withRepository(async (repo, adapter) => {
+		await insertSummary(adapter, "boundary", 1000, boundary);
+		await insertSummary(adapter, "too-old", 999, oldest);
+		await insertSummary(adapter, "newest", 3000, newest);
+		await insertSummary(adapter, "null", 5000, null);
+		await insertSummary(adapter, "no-block", 4000, '{"version":1}');
+		await insertSummary(adapter, "unquoted", 4500, "affinityLane");
+		await insertSummary(adapter, "wrong-case", 4600, '{"affinitylane":{}}');
+		expect((await repo.listAffinityLaneSummaries(1000, LATER)).sort()).toEqual([
+			boundary,
+			newest,
+		]);
+		// Neighbouring slices share a boundary; a row belongs to the later one only.
+		expect(await repo.listAffinityLaneSummaries(3000, LATER)).toEqual([newest]);
+		expect(await repo.listAffinityLaneSummaries(1000, 3000)).toEqual([
+			boundary,
+		]);
+		expect(await repo.listAffinityLaneSummaries(6000, LATER)).toEqual([]);
 	});
-}
+});
 
-test("SQLite performs one off-thread read of limit + 1 rows using idx_requests_timestamp", async () => {
+test("affinity history returns malformed summary text containing the literal key without parsing it", async () => {
+	await withRepository(async (repo, adapter) => {
+		const malformed = '{"affinityLane":broken';
+		await insertSummary(adapter, "malformed", 2000, malformed);
+		expect(await repo.listAffinityLaneSummaries(1000, LATER)).toEqual([
+			malformed,
+		]);
+	});
+});
+
+test("affinity history includes a request started before the TTL when save refreshes its row timestamp", async () => {
+	await withRepository(async (repo, adapter) => {
+		const savedAt = 1_800_000_000_000;
+		const ttl = 5 * 60 * 60 * 1000;
+		const startedAt = savedAt - ttl - 1000;
+		// Seed the raw lane record, then exercise the real save/upsert that
+		// preserves it.
+		await insertSummary(adapter, attemptRequest.id, startedAt, oldest);
+		expect(await repo.listAffinityLaneSummaries(savedAt - ttl, LATER)).toEqual(
+			[],
+		);
+		const clock = spyOn(Date, "now").mockReturnValue(savedAt);
+		try {
+			await repo.save({
+				...attemptRequest,
+				responseTime: savedAt - startedAt,
+			});
+		} finally {
+			clock.mockRestore();
+		}
+		expect(await repo.listAffinityLaneSummaries(savedAt - ttl, LATER)).toEqual([
+			oldest,
+		]);
+	});
+});
+
+test("affinity history is one off-thread timestamp range read using idx_requests_timestamp", async () => {
 	const adapter = sqliteAdapter();
 	const read = spyOn(adapter, "queryOffThread");
 	try {
 		await insertSummary(adapter, "newest", 3000, newest);
 		expect(
-			await new RequestRepository(adapter).listAffinityLaneSummariesSince(
+			await new RequestRepository(adapter).listAffinityLaneSummaries(
 				1000,
-				2,
+				4000,
 			),
-		).toEqual({ summaries: [newest], capReached: false });
+		).toEqual([newest]);
 		expect(read).toHaveBeenCalledTimes(1);
 		const [sql, params] = read.mock.calls[0];
-		expect(params).toContain(1000);
-		expect(params?.at(-1)).toBe(3);
+		expect(params).toEqual([1000, 4000]);
 		const plan = await adapter.queryMain<{ detail: string }>(
 			`EXPLAIN QUERY PLAN ${sql}`,
 			params,
 		);
-		expect(
-			plan.some(({ detail }) =>
-				/USING INDEX idx_requests_timestamp \(/.test(detail),
+		expect(plan.map(({ detail }) => detail)).toEqual([
+			expect.stringMatching(
+				/USING INDEX idx_requests_timestamp \(timestamp>\? AND timestamp<\?\)/,
 			),
-		).toBe(true);
+		]);
 		expect(sql).not.toMatch(/json_extract|::jsonb|count\(/i);
 	} finally {
 		read.mockRestore();
@@ -151,15 +130,12 @@ test("SQLite performs one off-thread read of limit + 1 rows using idx_requests_t
 	}
 });
 
-test("DatabaseOperations delegates the bounded history read", async () => {
+test("DatabaseOperations delegates the affinity history read", async () => {
 	const db = new DatabaseOperations(":memory:", { walMode: false });
 	try {
 		await insertSummary(db.getAdapter(), "oldest", 1000, oldest);
 		await insertSummary(db.getAdapter(), "newest", 3000, newest);
-		expect(await db.listAffinityLaneSummariesSince(1000, 1)).toEqual({
-			summaries: [newest],
-			capReached: true,
-		});
+		expect(await db.listAffinityLaneSummaries(1000, 3000)).toEqual([oldest]);
 	} finally {
 		await db.dispose();
 	}

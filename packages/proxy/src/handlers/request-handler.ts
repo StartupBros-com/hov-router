@@ -13,6 +13,7 @@ import type { Provider } from "@hov-router/providers";
 import { registerResponseDrainTransport } from "@hov-router/providers/stream-drain";
 import type { RequestMeta } from "@hov-router/types";
 import { chatGptCloudflareCookieJar } from "../chatgpt-cloudflare-cookies";
+import type { RouterTrace } from "../router-otlp";
 import { upstreamTransportTracker } from "../upstream-transport-health";
 import type { GuardCorrelationVerifier } from "./guard-correlation-auth";
 import {
@@ -30,8 +31,11 @@ import {
 function stripInternalControlHeaders(headers: Headers): void {
 	headers.delete(INTERNAL_PROBE_SECRET_HEADER);
 	headers.delete(RESPONSES_ADAPTER_SECRET_HEADER);
+	headers.delete("x-hov-router-internal-auto-refresh-token");
+	headers.delete("x-hov-router-local-control-secret");
 	headers.delete("x-hov-router-auto-refresh");
 	headers.delete("x-hov-router-keepalive");
+	headers.delete("x-hov-router-bypass-session");
 	headers.delete(GUARD_REQUEST_ID_HEADER);
 	headers.delete(GUARD_CORRELATION_SECRET_HEADER);
 	// The rest of this list is every other in-use x-hov-router-* internal
@@ -147,6 +151,9 @@ export async function makeProxyRequest(
 	hasBody?: boolean,
 	signal?: AbortSignal,
 	upstreamLabel?: string,
+	trace?: RouterTrace,
+	privateAttemptId?: string,
+	advisorRejection?: Response,
 ): Promise<Response> {
 	// The header-phase timeout is always armed, independent of any caller
 	// signal, but it bounds only the wait for headers: the finally below
@@ -178,6 +185,7 @@ export async function makeProxyRequest(
 	// the upstream path. Header preparation before it and the cookie jar or
 	// drain registration after it are local.
 	let phase: "prepare" | "fetch" | "answered" = "prepare";
+	let endAttempt: ReturnType<RouterTrace["startAttempt"]>;
 
 	try {
 		if (target instanceof Request) {
@@ -192,13 +200,17 @@ export async function makeProxyRequest(
 			chatGptCloudflareCookieJar.applyCookieHeader(targetUrl, mutableHeaders);
 
 			phase = "fetch";
-			const response = await fetch(
-				new Request(target, {
-					headers: mutableHeaders,
-					signal: effectiveSignal,
-				}),
-				BUN_FETCH_TIMEOUT_DISABLED,
+			const outbound = new Request(target, {
+				headers: mutableHeaders,
+				signal: effectiveSignal,
+			});
+			endAttempt = trace?.startAttempt(
+				upstreamLabel,
+				privateAttemptId,
+				advisorRejection,
 			);
+			const response = await fetch(outbound, BUN_FETCH_TIMEOUT_DISABLED);
+			endAttempt?.(response);
 			phase = "answered";
 			if (upstreamLabel) upstreamTransportTracker.recordResponse(upstreamLabel);
 			chatGptCloudflareCookieJar.captureFromResponse(targetUrl, response);
@@ -214,20 +226,31 @@ export async function makeProxyRequest(
 		chatGptCloudflareCookieJar.applyCookieHeader(target, mutableHeaders);
 
 		phase = "fetch";
-		const response = await fetch(target, {
+		const init = {
 			...BUN_FETCH_TIMEOUT_DISABLED,
 			method,
 			headers: mutableHeaders,
 			body: createBodyStream ? createBodyStream() : undefined,
 			signal: effectiveSignal,
 			...(hasBody ? ({ duplex: "half" } as RequestInit) : {}),
-		});
+		};
+		endAttempt = trace?.startAttempt(
+			upstreamLabel,
+			privateAttemptId,
+			advisorRejection,
+		);
+		const response = await fetch(target, init);
+		endAttempt?.(response);
 		phase = "answered";
 		if (upstreamLabel) upstreamTransportTracker.recordResponse(upstreamLabel);
 		chatGptCloudflareCookieJar.captureFromResponse(target, response);
 		registerResponseDrainTransport(response, responseDrainController);
 		return response;
 	} catch (error) {
+		endAttempt?.(
+			undefined,
+			effectiveSignal.aborted && !headerTimeoutController.signal.aborted,
+		);
 		// A fetch the caller aborted (client gone, routing or commitment
 		// deadline) is neither an answer nor a failure of the path.
 		if (upstreamLabel && phase === "fetch") {

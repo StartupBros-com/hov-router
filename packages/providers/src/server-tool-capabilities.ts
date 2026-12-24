@@ -54,8 +54,6 @@ const MAX_LOCATION_VALUE_LENGTH = 256;
 const MAX_SEARCH_PROFILE_LENGTH = 64;
 const MAX_ISSUE_RECORDS = 8;
 const MAX_RETAINED_TOOL_TYPE_LENGTH = 128;
-const MAX_HISTORY_MESSAGE_VISITS = 4_096;
-const MAX_HISTORY_BLOCK_VISITS = 16_384;
 const WEB_SEARCH_PROFILE_PREFIX = "web-search-20250305-v1" as const;
 const OPTION_PROFILE_PREFIX = "server-tool-option-profile-v1.sha256." as const;
 const OPTION_PROFILE_DOMAIN =
@@ -373,9 +371,6 @@ function scanHistoricalReplay(
 	let hasNativeInput = false;
 	let hasNativeOutput = false;
 	let hasProxyOpaqueOutput = false;
-	let messageVisits = 0;
-	let historyBlockVisits = 0;
-	let traversalTruncated = false;
 	const recordOpaqueReplay = (value: unknown): boolean => {
 		const replayAtom = classifyOpaqueReplayValue(value);
 		if (replayAtom === "native-Anthropic") hasNativeOutput = true;
@@ -385,20 +380,10 @@ function scanHistoricalReplay(
 
 	if (Array.isArray(messages)) {
 		for (const message of messages) {
-			if (messageVisits >= MAX_HISTORY_MESSAGE_VISITS) {
-				traversalTruncated = true;
-				break;
-			}
-			messageVisits += 1;
 			if (!isRecord(message)) continue;
 			const messageContent = message.content;
 			if (Array.isArray(messageContent)) {
 				for (const block of messageContent) {
-					if (historyBlockVisits >= MAX_HISTORY_BLOCK_VISITS) {
-						traversalTruncated = true;
-						break;
-					}
-					historyBlockVisits += 1;
 					if (!isRecord(block)) continue;
 					if (
 						block.type === "server_tool_use" &&
@@ -411,11 +396,6 @@ function scanHistoricalReplay(
 						const resultContent = block.content;
 						if (Array.isArray(resultContent)) {
 							for (const result of resultContent) {
-								if (historyBlockVisits >= MAX_HISTORY_BLOCK_VISITS) {
-									traversalTruncated = true;
-									break;
-								}
-								historyBlockVisits += 1;
 								if (!isRecord(result)) continue;
 								if (result.type === "web_search_result") {
 									classifiedOpaqueReplay =
@@ -432,11 +412,6 @@ function scanHistoricalReplay(
 					const citations = block.citations;
 					if (Array.isArray(citations)) {
 						for (const citation of citations) {
-							if (historyBlockVisits >= MAX_HISTORY_BLOCK_VISITS) {
-								traversalTruncated = true;
-								break;
-							}
-							historyBlockVisits += 1;
 							if (!isRecord(citation)) continue;
 							if (citation.type === "web_search_result_location") {
 								recordOpaqueReplay(citation.encrypted_index);
@@ -452,17 +427,8 @@ function scanHistoricalReplay(
 				if (Array.isArray(messageContent)) Object.freeze(messageContent);
 				Object.freeze(message);
 			}
-			if (traversalTruncated) break;
 		}
 		if (freezeSemanticLayers) Object.freeze(messages);
-	}
-
-	if (traversalTruncated) {
-		// An uninspected suffix may contain any replay shape. Fail closed by
-		// requiring every replay mode instead of silently under-classifying it.
-		hasNativeInput = true;
-		hasNativeOutput = true;
-		hasProxyOpaqueOutput = true;
 	}
 
 	const input = freezeReplayAtoms(hasNativeInput, false);
@@ -476,11 +442,9 @@ function scanHistoricalReplay(
  * and/or advisor blocks in history. The history walk is exact and uncapped: it
  * visits every message and every top-level content block (reading only `type`
  * and `name`) and stops at the first advisor block. The body is already fully
- * parsed and bounded by the front guard's size limit. A capped scan cannot
- * fail closed here: it would mark every long conversation advisor-bound, and
- * since scanHistoricalReplay also fails closed on truncation (a hosted
- * requirement), the advisor-beside-hosted gate would refuse that conversation
- * on every route with no recoverable history to strip.
+ * parsed and bounded by the front guard's size limit. A capped scan could
+ * not fail closed here: it would mark every long conversation advisor-bound.
+ * scanHistoricalReplay is exact and uncapped for the same reason.
  * Unknown `advisor_*` declarations are recorded, not treated as unsupported
  * server tools, so the caller can refuse them with the declaration error.
  */

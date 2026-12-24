@@ -1,5 +1,3 @@
-// Re-export only used items from each module
-
 export * from "./bounded-request-body";
 export {
 	autoLineNameForModel,
@@ -15,6 +13,8 @@ export {
 	findCatalogNewModels,
 	findEraRateMismatches,
 } from "./catalog-diff";
+export * from "./claude-code-fork-distiller";
+export * from "./claude-code-wire";
 export * from "./combo-membership-resolver";
 export {
 	BUFFER_SIZES,
@@ -67,16 +67,21 @@ export {
 export * from "./org-permission-denied-events";
 export * from "./public-value-plans";
 export * from "./reauth-instructions";
+export * from "./request-body-metadata";
+export * from "./stream-lifecycle";
+export * from "./upstream-key-rejections";
 
 // Export types for model mappings - defined inline in model-mappings.ts
 export type ModelMapping = { [anthropicModel: string]: string | string[] };
 export * from "./alert-events";
 export * from "./auth-failure-events";
 export * from "./build-provenance";
+export { getRouterCacheDir } from "./cache-dir";
 export * from "./cache-flight-cohort-seal";
 export * from "./cache-flight-recorder";
 export * from "./cache-metrics";
 export * from "./codex-catalog-events";
+export * from "./codex-model-lines";
 export * from "./extra-usage-holds";
 export {
 	type IntervalConfig,
@@ -86,7 +91,11 @@ export {
 	registerUIRefresh,
 } from "./interval-manager";
 export {
-	CONCRETE_CLAUDE_MODEL_ID_PATTERN,
+	type LatestModelResolver,
+	latestModelForFamily,
+	registerLatestModelResolver,
+} from "./latest-model";
+export {
 	getAccountOwnedModelMappings,
 	getAllowedModelsMessage,
 	getConfiguredModelMapping,
@@ -95,6 +104,7 @@ export {
 	getModelList,
 	getModelMappings,
 	getStrictClaudeModelFamily,
+	isAnthropicSubscriptionLogin,
 	isFamilyAliasModel,
 	isFirstPartyAnthropicAccount,
 	isValidClaudeModel,
@@ -172,6 +182,7 @@ export {
 } from "./sse-frame-buffer";
 export { errorKind, isStorageFullError } from "./storage-full";
 export * from "./strategy";
+export * from "./subscription-renewal";
 export {
 	computeWindowStartMs,
 	FIXED_WINDOW_DURATION_MS,
@@ -184,6 +195,9 @@ export {
 	MAX_MODEL_MAPPING_CANDIDATES,
 	patterns,
 	sanitizers,
+	VERTEX_MODEL_PATTERN,
+	VERTEX_PROJECT_ID_PATTERN,
+	VERTEX_REGION_PATTERN,
 	validateApiKey,
 	validateBoolean,
 	validateEndpointUrl,
@@ -191,6 +205,9 @@ export {
 	validateNumber,
 	validatePriority,
 	validateString,
+	validateVertexModel,
+	validateVertexProjectId,
+	validateVertexRegion,
 } from "./validation";
 export {
 	LIST_PRICE_ERAS,

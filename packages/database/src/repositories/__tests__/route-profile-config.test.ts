@@ -79,4 +79,25 @@ describe("RouteProfileConfigRepository (#971)", () => {
 			),
 		).toThrow();
 	});
+
+	it("runs read and readRevision on the interactive off-thread reader", async () => {
+		const lanes: string[] = [];
+		const stubAdapter = {
+			getOffThread: async <R>(
+				_sql: string,
+				_params: unknown[],
+				lane: string,
+			): Promise<R | null> => {
+				lanes.push(lane);
+				return null;
+			},
+			getMain: async (): Promise<never> => {
+				throw new Error("should not call getMain");
+			},
+		} as unknown as BunSqlAdapter;
+		const offThreadRepo = new RouteProfileConfigRepository(stubAdapter);
+		expect(await offThreadRepo.read()).toBeNull();
+		expect(await offThreadRepo.readRevision()).toBeNull();
+		expect(lanes).toEqual(["interactive", "interactive"]);
+	});
 });

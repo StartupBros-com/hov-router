@@ -105,7 +105,7 @@ describe("NanoGPTProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("access-token-123");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("content-type")).toBe("application/json");
 		});
 
@@ -118,7 +118,7 @@ describe("NanoGPTProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("api-key-456");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("content-type")).toBe("application/json");
 		});
 

@@ -22,21 +22,9 @@ export interface UseApiErrorReturn {
 	 * Format an error into a user-friendly message
 	 */
 	formatError: (error: unknown) => string;
-	/**
-	 * Check if an error is a network error
-	 */
 	isNetworkError: (error: unknown) => boolean;
-	/**
-	 * Check if an error is an authentication error
-	 */
 	isAuthError: (error: unknown) => boolean;
-	/**
-	 * Check if an error is a rate limit error
-	 */
 	isRateLimitError: (error: unknown) => boolean;
-	/**
-	 * Get error type
-	 */
 	getErrorType: (error: unknown) => ErrorType;
 }
 
@@ -70,7 +58,6 @@ export function useApiError(
 			...formatOptions,
 			errorMap: {
 				...formatOptions.errorMap,
-				// Override auth error message for dashboard context
 				unauthorized: "Authentication failed. Please re-add your account.",
 				401: "Authentication failed (401 Unauthorized). The server rejected the request - likely due to expired or invalid API credentials.",
 			},
@@ -85,7 +72,6 @@ export function useApiError(
 				console.error("[API Error]", error);
 			}
 
-			// Use the formatError from the errors package with custom auth message
 			return formatErrorFromPackage(error, memoizedFormatOptions);
 		},
 		[logErrors, memoizedFormatOptions],

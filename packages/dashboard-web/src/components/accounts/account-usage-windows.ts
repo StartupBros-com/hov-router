@@ -40,7 +40,6 @@ export function accountUsageWindows(
 ) {
 	const isCodex = provider === "codex";
 
-	// Determine which usage windows to display
 	const usages: UsageDisplay[] = [];
 
 	// Check if this is NanoGPT usage data (has 'active' and 'daily' properties)
@@ -177,7 +176,6 @@ export function accountUsageWindows(
 			});
 		}
 	} else if (isXaiData && showWeekly) {
-		// xAI/Grok usage data - show Grok Build credits utilization.
 		const xaiData = usageData as {
 			credits?: { utilization: number; resets_at: string | null };
 		};
@@ -229,16 +227,13 @@ export function accountUsageWindows(
 			});
 		}
 	} else if (isNanoGPTData && showWeekly) {
-		// NanoGPT usage data - show daily and monthly windows
 		const nanogptData = usageData as {
 			active: boolean;
 			daily: { percentUsed: number; resetAt: number };
 			monthly: { percentUsed: number; resetAt: number };
 		};
 
-		// Only show usage if subscription is active
 		if (nanogptData.active !== false) {
-			// Daily usage
 			if (nanogptData.daily) {
 				usages.push({
 					utilization: nanogptData.daily.percentUsed * 100, // Convert 0-1 to 0-100
@@ -247,7 +242,6 @@ export function accountUsageWindows(
 				});
 			}
 
-			// Monthly usage
 			if (nanogptData.monthly) {
 				usages.push({
 					utilization: nanogptData.monthly.percentUsed * 100, // Convert 0-1 to 0-100

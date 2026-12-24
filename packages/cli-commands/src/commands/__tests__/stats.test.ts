@@ -184,7 +184,6 @@ describe("clearRequestHistory", () => {
 			expect(dbOps.cleanupOldRequests).toHaveBeenCalledTimes(1);
 			const [payloadMs] = (dbOps.cleanupOldRequests as ReturnType<typeof mock>)
 				.mock.calls[0];
-			// 3 days in milliseconds
 			expect(payloadMs).toBe(3 * 24 * 60 * 60 * 1000);
 		});
 
@@ -197,7 +196,6 @@ describe("clearRequestHistory", () => {
 			const [, requestMs] = (
 				dbOps.cleanupOldRequests as ReturnType<typeof mock>
 			).mock.calls[0];
-			// 90 days in milliseconds
 			expect(requestMs).toBe(90 * 24 * 60 * 60 * 1000);
 		});
 
@@ -269,7 +267,6 @@ describe("clearRequestHistory", () => {
 
 			const result = await clearRequestHistory(dbOps, config);
 
-			// Confirm old shape is absent
 			expect(result).not.toHaveProperty("count");
 		});
 

@@ -3,12 +3,69 @@ import { describe, expect, test } from "bun:test";
 import {
 	CODEX_LOGICAL_MODEL_FAMILY_HEADER,
 	GUARD_CORRELATION_SECRET_HEADER,
+	GUARD_FORWARDED_HOST_HEADER,
 	GUARD_REQUEST_ID_HEADER,
+	redactPersistedRequestHeaders,
 	sanitizeProxyHeaders,
 	sanitizeRequestHeaders,
 	sanitizeResponseHeaders,
+	stripClientForwardingHeaders,
+	TAILSCALE_DASHBOARD_HEADER,
 	withSanitizedProxyHeaders,
 } from "../headers";
+
+describe("the guard's forwarded host stays inside the router", () => {
+	const values = {
+		[GUARD_FORWARDED_HOST_HEADER]: "192.168.1.10:8788",
+		"content-type": "application/json",
+	};
+
+	test("is not sent to a provider, persisted or returned", () => {
+		const outbound = new Headers(values);
+		stripClientForwardingHeaders(outbound);
+		for (const headers of [
+			outbound,
+			sanitizeRequestHeaders(new Headers(values)),
+			sanitizeProxyHeaders(new Headers(values)),
+		]) {
+			expect(Object.fromEntries(headers)).toEqual({
+				"content-type": "application/json",
+			});
+		}
+	});
+});
+
+describe("Tailscale identity privacy", () => {
+	const values = {
+		[TAILSCALE_DASHBOARD_HEADER]: "private-proof",
+		"tailscale-user-login": "operator@example.com",
+		"tailscale-user-name": "Operator",
+		"content-type": "application/json",
+	};
+
+	test("does not send identity or its proof to providers", () => {
+		const headers = new Headers(values);
+		stripClientForwardingHeaders(headers);
+		expect(Object.fromEntries(headers)).toEqual({
+			"content-type": "application/json",
+		});
+	});
+
+	test("does not persist request identity or its proof", () => {
+		expect(
+			Object.fromEntries(sanitizeRequestHeaders(new Headers(values))),
+		).toEqual({ "content-type": "application/json" });
+	});
+
+	test("does not expose or persist private identity response headers", () => {
+		expect(
+			Object.fromEntries(sanitizeProxyHeaders(new Headers(values))),
+		).toEqual({ "content-type": "application/json" });
+		expect(sanitizeResponseHeaders(values)).toEqual({
+			"content-type": "application/json",
+		});
+	});
+});
 
 // Ported from SijanC147/hov-router headers.test.ts (13115ce94519).
 describe("sanitizeResponseHeaders", () => {
@@ -161,6 +218,45 @@ describe("request analytics privacy", () => {
 
 		expect(sanitized.has(CODEX_LOGICAL_MODEL_FAMILY_HEADER)).toBe(false);
 		expect(sanitized.get("content-type")).toBe("application/json");
+	});
+
+	test("strips all internal secret headers from persisted request payloads", () => {
+		const original = new Headers({
+			"content-type": "application/json",
+			"x-hov-router-internal-probe-secret": "probe-secret",
+			"x-hov-router-responses-adapter-secret": "adapter-secret",
+			"x-hov-router-internal-auto-refresh-token": "refresh-secret",
+			"x-hov-router-local-control-secret": "control-secret",
+		});
+
+		const sanitized = sanitizeRequestHeaders(original);
+
+		expect(sanitized.has("x-hov-router-internal-probe-secret")).toBe(false);
+		expect(sanitized.has("x-hov-router-responses-adapter-secret")).toBe(false);
+		expect(sanitized.has("x-hov-router-internal-auto-refresh-token")).toBe(
+			false,
+		);
+		expect(sanitized.has("x-hov-router-local-control-secret")).toBe(false);
+		expect(sanitized.get("content-type")).toBe("application/json");
+	});
+
+	test("redactPersistedRequestHeaders strips internal secrets case-insensitively without mutating input", () => {
+		const stored = {
+			"Content-Type": "application/json",
+			"X-Hov-Router-Responses-Adapter-Secret": "leaked-probe-secret",
+			"X-Hov-Router-Internal-Probe-Secret": "leaked-probe-secret",
+			"X-Hov-Router-Internal-Auto-Refresh-Token": "leaked-refresh-token",
+			"X-Hov-Router-Local-Control-Secret": "leaked-control-secret",
+			Authorization: "Bearer secret",
+			"X-Api-Key": "sk-secret",
+		};
+
+		const redacted = redactPersistedRequestHeaders(stored);
+
+		expect(redacted).toEqual({ "Content-Type": "application/json" });
+		expect(stored["X-Hov-Router-Responses-Adapter-Secret"]).toBe(
+			"leaked-probe-secret",
+		);
 	});
 });
 

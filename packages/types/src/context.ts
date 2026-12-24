@@ -7,8 +7,16 @@ import type {
 	ModelRouteProfilesStatus,
 } from "@hov-router/proxy";
 import type { Account } from "./account";
-import type { AlertEvent } from "./alerts";
-import type { AffinityOwnerSnapshot, RequestMeta } from "./api";
+import type {
+	AlertsConfigPayload,
+	AlertsListResponse,
+	AlertTestWebhookResponse,
+} from "./alerts";
+import type {
+	AffinityOwnerSnapshot,
+	RequestMeta,
+	ResetAdvisoriesResponse,
+} from "./api";
 import type { ApiKey } from "./api-key";
 import type { RouteHomeAction, RoutingAffinityLaneRecord } from "./request";
 import type {
@@ -61,10 +69,16 @@ export interface APIContext {
 	config: Config;
 	dbOps: DatabaseOperations;
 	alertService: {
-		listAlerts(limit?: number): Promise<AlertEvent[]>;
-		getUnacknowledgedCount(): Promise<number>;
-		acknowledgeAlert(id: string): Promise<boolean>;
-		acknowledgeAll(): Promise<void>;
+		list(limit?: number): Promise<AlertsListResponse>;
+		acknowledge(id: string): Promise<boolean>;
+		acknowledgeAll(): Promise<number>;
+		snooze(id: string, until: number | null): Promise<boolean>;
+		resolve(id: string): Promise<boolean>;
+		getConfig(): AlertsConfigPayload;
+		updateConfig(
+			patch: Partial<AlertsConfigPayload>,
+		): Promise<AlertsConfigPayload>;
+		testWebhook(): Promise<AlertTestWebhookResponse>;
 	};
 	auth?: {
 		isAuthenticated: boolean;
@@ -101,6 +115,7 @@ export interface APIContext {
 	getFullDiskStatus?: () => FullDiskStatus;
 	/** Restart-scoped, aggregate-only process memory and lifecycle telemetry. */
 	getMemorySnapshot?: () => MemorySnapshot;
+	getResetAdvisories?: () => ResetAdvisoriesResponse;
 	getHandoff?: () => { protocol: "quiesce-v1"; pid: number } | undefined;
 	/** Aggregate-only process-local Bun request-body admission telemetry. */
 	getBodyAdmissionHealth?: () => {
@@ -223,8 +238,11 @@ export interface APIContext {
 /** A restore belongs to the strategy instance that began it. */
 export interface AffinityRestoreSession {
 	readonly ttlMs: number;
+	/** Pins each lane that has none yet; returns how many it pinned. */
 	install(records: RoutingAffinityLaneRecord[]): number;
-	/** First call wins; installations after finish are ignored. */
+	/** Let routing go on while the restore keeps reading. */
+	openGate(): void;
+	/** Opens the gate too. First call wins; later installations are ignored. */
 	finish(
 		outcome: AffinityRestoreHealth & { state: "restored" | "abandoned" },
 	): void;

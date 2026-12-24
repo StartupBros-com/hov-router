@@ -96,6 +96,16 @@ export type BaseAccount = Omit<
 	"emptiesAtMs" | "leftAtResetPct"
 >;
 
+// Accounts needs the same weekly quota states as Overview, not a seven-day simulation.
+export function weeklyQuotaRows(accounts: AccountResponse[], now: number) {
+	return accountsOf(
+		computePoolUsage(accounts, "seven_day", now),
+		new Map(accounts.map((account) => [account.name, account])),
+		"seven_day",
+		now,
+	);
+}
+
 function accountsOf(
 	result: PoolUsageResult,
 	byName: Map<string, AccountResponse>,

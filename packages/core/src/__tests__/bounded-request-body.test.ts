@@ -62,6 +62,42 @@ describe("serializeBoundedJson", () => {
 
 	it("preserves invalid JSON serialization errors", () => {
 		expect(() => serializeBoundedJson({ value: 1n }, 8)).toThrow(TypeError);
+		const circular: Record<string, unknown> = {};
+		circular.self = circular;
+		expect(() => serializeBoundedJson(circular, 64)).toThrow(TypeError);
+	});
+
+	it("matches exact UTF-8 byte lengths across control chars, escapes, BMP, emoji, and lone surrogates", () => {
+		const tricky = {
+			ascii: 'hello "world" \\ slash',
+			controls: "\x00\x01\x07\b\t\n\x0b\f\r\x1f",
+			utf8: "café — 日本語 🚀👨‍👩‍👧‍👦",
+			loneHigh: "a\ud800b",
+			loneLow: "a\udfffb",
+			reversedPair: "\udfff\ud800",
+			nums: [0, -0, 42, -Math.PI, 1e21, Number.NaN, Number.POSITIVE_INFINITY],
+			bools: [true, false, null],
+		};
+		const serialized = JSON.stringify(tricky);
+		const exactBytes = Buffer.byteLength(serialized, "utf8");
+		expect(serializeBoundedJson(tricky, exactBytes)).toBe(serialized);
+		expect(() => serializeBoundedJson(tricky, exactBytes - 1)).toThrow(
+			BoundedJsonTooLargeError,
+		);
+		// Exhaustively verify every BMP code point boundary (0x0000..0xFFFF)
+		for (const cp of [
+			0x00, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x1f, 0x20, 0x22, 0x5c, 0x7f,
+			0x80, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000,
+			0xffff,
+		]) {
+			const sample = String.fromCharCode(cp);
+			const expected = JSON.stringify(sample);
+			const bytes = Buffer.byteLength(expected, "utf8");
+			expect(serializeBoundedJson(sample, bytes)).toBe(expected);
+			expect(() => serializeBoundedJson(sample, bytes - 1)).toThrow(
+				BoundedJsonTooLargeError,
+			);
+		}
 	});
 });
 

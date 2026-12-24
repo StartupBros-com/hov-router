@@ -150,7 +150,6 @@ const formatJson = (str: string): string => {
 		const parsed = JSON.parse(str);
 		return JSON.stringify(parsed, null, 2);
 	} catch {
-		// If it's not valid JSON, return as-is
 		return str;
 	}
 };
