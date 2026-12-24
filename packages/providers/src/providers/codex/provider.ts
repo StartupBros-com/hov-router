@@ -4155,7 +4155,7 @@ export class CodexProvider extends BaseProvider {
 				orchestrationAdmission = "no_session";
 			} else {
 				// Captured before electOrchestrationRoot() mutates the entry, so a
-				// demotion below can still report how long the prior root was idle.
+				// rejection below can still report how long the prior root was idle.
 				const priorRootSnapshot = snapshotOrchestrationRoot(sessionId);
 				const conversationId = deriveConversationIdentity(
 					sessionId,
@@ -4179,28 +4179,22 @@ export class CodexProvider extends BaseProvider {
 							electionResult.canonicalConversationIdentity,
 					};
 					if (electionResult.admission === "non_root" && priorRootSnapshot) {
-						// This session already had an elected root, and this turn was
-						// rejected as an ordinary contender (categorical basis:
-						// "rejected"): neither its derived identity nor its call_id
-						// lineage matched. Diagnostic only, and privacy-safe: no raw
-						// session id, instructions text, or call ids are ever logged,
-						// only the request id and a domain-separated session digest.
+						// Neither the derived identity nor the call_id lineage matched the
+						// root, so this turn keeps its own cache identity. Trace only.
 						orchestrationDemotionObserved = true;
 						elapsedMsSinceRoot = Date.now() - priorRootSnapshot.lastActiveAt;
-						log.warn(
-							`orchestration demotion observed: request=${requestId ?? "unknown"} session_digest=${this.hashSessionKey(body) ?? "none"} elapsed_ms_since_root=${elapsedMsSinceRoot} isAttributedAgent=${isAttributedAgent} basis=${electionResult.basis}`,
-						);
 					}
 				}
 			}
 		}
 
-		// Descendants are always filtered. For ordinary requests, only the elected
-		// root retains current Agent and Task declarations. Historical calls and
+		// Only recognized subagents lose current Agent and Task declarations. The
+		// election decides cache identity, never tools: a main conversation stops
+		// matching its own root whenever a client update or compaction rewrites its
+		// opening, and must not lose delegation for that. Historical calls and
 		// results are already represented in input and remain untouched.
 		const shouldFilterOrchestrationTools =
-			orchestrationAdmission === "attributed_descendant" ||
-			orchestrationAdmission === "non_root";
+			orchestrationAdmission === "attributed_descendant";
 		const filteredToolNames = shouldFilterOrchestrationTools
 			? (body.tools ?? [])
 					.filter((tool) => orchestrationToolNames.has(tool.name))

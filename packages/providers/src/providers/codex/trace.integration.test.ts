@@ -504,8 +504,8 @@ describe("Codex trace wiring (integration)", () => {
 			orchestration_admission: "non_root",
 			orchestration_basis: "rejected",
 			tools_before_count: 3,
-			tools_after_count: 1,
-			filtered_tool_names: ["Agent", "Task"],
+			tools_after_count: 3,
+			filtered_tool_names: [],
 		});
 		expect(byId.get("no-session").orchestration_admission).toBe("no_session");
 		expect(byId.get("no-session").orchestration_basis).toBeNull();

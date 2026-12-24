@@ -472,7 +472,7 @@ interface TraceInputs {
 	 */
 	orchestrationDemotionObserved?: boolean;
 	/**
-	 * Diagnostic: milliseconds since the demoted session's root was last
+	 * Diagnostic: milliseconds since the rejected session's root was last
 	 * active. Only meaningful when orchestrationDemotionObserved is true.
 	 */
 	elapsedMsSinceRoot?: number | null;
