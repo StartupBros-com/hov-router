@@ -70,7 +70,6 @@ import {
 	applyClaudeCodeBackgroundMergePolicy,
 	backgroundMergePolicyIncompatibilityResponse,
 } from "./claude-code-background-merge-policy";
-import { adaptAnthropicSsePingsForClaudeCode } from "./claude-code-ping-compat";
 import {
 	deriveClaudeCodeRouteLineage,
 	isClaudeCodeSubagent,
@@ -812,7 +811,7 @@ async function handleProxyImpl(
 				observation,
 				trace,
 			);
-			const coordinatedResponse = await coordinateAnthropicPreCommitRescue({
+			response = await coordinateAnthropicPreCommitRescue({
 				response: routedResponse,
 				activation: activation.promise,
 				config: rescueConfig,
@@ -827,11 +826,6 @@ async function handleProxyImpl(
 					}
 				},
 			});
-			response = adaptAnthropicSsePingsForClaudeCode(
-				req,
-				url,
-				coordinatedResponse,
-			);
 		}
 		publishCodexResetDemand(ctx.dbOps, response, req.signal);
 		return telemetry.tracker

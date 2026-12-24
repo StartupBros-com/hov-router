@@ -1,17 +1,5 @@
 export type StreamSettleOutcome = "close" | "error" | "cancel";
 
-export interface StreamChunkTransform {
-	push(chunk: Uint8Array): Uint8Array[];
-	flush(): Uint8Array | null;
-	failOpen(): Uint8Array | null;
-	/**
-	 * When true, clean complete Anthropic SSE chunks proven to contain no
-	 * `event: ping` frames may bypass `push()` while `isIdle()` is true.
-	 */
-	readonly skipsCleanNonPingAnthropicSse?: boolean;
-	isIdle?(): boolean;
-}
-
 export interface StreamSettleOptions {
 	/**
 	 * When true, cancel/force-termination invokes the callback only after the
@@ -31,12 +19,6 @@ export interface StreamLifecycleHandle {
 	/** Register an observer called right before each emitted chunk is enqueued downstream. */
 	onChunk(callback: (chunk: Uint8Array) => void): void;
 	/**
-	 * Attach a synchronous outgoing chunk transform (e.g. Claude Code ping rewrite).
-	 * Returns false if chunks were already enqueued, a transform is already attached,
-	 * or the stream already settled.
-	 */
-	attachChunkTransform(transform: StreamChunkTransform): boolean;
-	/**
 	 * Wrap the stream's cancel teardown promise (used by managed-ingress to apply a
 	 * bounded cleanup timer without creating an extra ReadableStream wrapper).
 	 */
@@ -50,7 +32,7 @@ export interface StreamLifecycleHandle {
 	forceError(error: Error, cancelReason?: unknown): Promise<void>;
 	/**
 	 * Force-close the stream immediately, optionally enqueuing one final terminal
-	 * chunk directly downstream (bypassing transforms/observers), cancel the
+	 * chunk directly downstream (bypassing observers), cancel the
 	 * underlying source, and resolve once teardown settles.
 	 */
 	forceCloseWithChunk(
@@ -65,25 +47,11 @@ export interface StreamLifecycleController {
 	/** Bind the stream's ReadableStreamDefaultController inside `start(controller)`. */
 	bindController(controller: ReadableStreamDefaultController<Uint8Array>): void;
 	/**
-	 * Emit an upstream chunk through any attached chunk transform and chunk
-	 * observers, enqueuing resulting chunks downstream. Returns true if at least
-	 * one chunk was enqueued downstream (false when a transform buffered the whole
-	 * chunk or the stream already settled).
+	 * Notify chunk observers and enqueue a chunk downstream. Returns false when the
+	 * stream already settled.
 	 */
 	emitChunk(chunk: Uint8Array): boolean;
-	/**
-	 * Enqueue a clean complete non-ping Anthropic SSE chunk. Bypasses an
-	 * attached ping-only chunk transform when idle (zero array/scan overhead),
-	 * while still passing through any general transform or buffered ping state.
-	 */
-	emitCleanNonPingChunk(chunk: Uint8Array): boolean;
-	/**
-	 * Enqueue a chunk directly without passing through `chunkTransform` (still
-	 * notifies chunk observers and advances `enqueuedCount`). Used for synthetic
-	 * frames already produced in their final wire format (e.g. pre-adapted pings).
-	 */
-	emitPreformattedChunk(chunk: Uint8Array): boolean;
-	/** Flush any attached chunk transform, fire settle hooks, and close downstream. */
+	/** Fire settle hooks and close downstream. */
 	close(): void;
 	/** Fire settle hooks and error downstream. */
 	error(err: unknown): void;
@@ -113,7 +81,7 @@ export function getStreamLifecycleHandle(
 }
 
 /**
- * Create a lifecycle controller that lets outer wrappers (ping compat, degraded
+ * Create a lifecycle controller that lets outer wrappers (degraded
  * telemetry, body-admission lease, shutdown drain tracking, managed ingress)
  * attach hooks and force-termination handlers directly to a single
  * `ReadableStream` instead of stacking nested `ReadableStream` wrappers.
@@ -123,8 +91,6 @@ export function createStreamLifecycleController(
 ): StreamLifecycleController {
 	let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
 	let settledOutcome: StreamSettleOutcome | null = null;
-	let enqueuedCount = 0;
-	let chunkTransform: StreamChunkTransform | null = null;
 	const chunkObservers: Array<(chunk: Uint8Array) => void> = [];
 	const syncSettleCallbacks: Array<(outcome: StreamSettleOutcome) => void> = [];
 	const afterCancelSettleCallbacks: Array<
@@ -187,7 +153,6 @@ export function createStreamLifecycleController(
 			if (obs) invokeCallback(obs, chunk);
 		}
 		controller.enqueue(chunk);
-		enqueuedCount++;
 		return true;
 	};
 
@@ -216,18 +181,6 @@ export function createStreamLifecycleController(
 		onChunk(callback) {
 			if (settledOutcome !== null) return;
 			chunkObservers.push(callback);
-		},
-
-		attachChunkTransform(transform) {
-			if (
-				settledOutcome !== null ||
-				chunkTransform !== null ||
-				enqueuedCount > 0
-			) {
-				return false;
-			}
-			chunkTransform = transform;
-			return true;
 		},
 
 		addCancelWrapper(wrapper) {
@@ -262,7 +215,6 @@ export function createStreamLifecycleController(
 				try {
 					if (finalChunk && finalChunk.byteLength > 0) {
 						controller.enqueue(finalChunk);
-						enqueuedCount++;
 					}
 					controller.close();
 				} catch {
@@ -286,56 +238,10 @@ export function createStreamLifecycleController(
 			controller = c;
 		},
 
-		emitChunk(chunk) {
-			if (!controller || settledOutcome !== null) return false;
-			if (!chunkTransform) {
-				return enqueueObserved(chunk);
-			}
-			let outputs: Uint8Array[];
-			try {
-				outputs = chunkTransform.push(chunk);
-			} catch {
-				const pending = chunkTransform.failOpen();
-				return pending ? enqueueObserved(pending) : false;
-			}
-			if (outputs.length === 0) return false;
-			let emitted = false;
-			for (let i = 0; i < outputs.length; i++) {
-				const out = outputs[i];
-				if (out && enqueueObserved(out)) emitted = true;
-			}
-			return emitted;
-		},
-
-		emitCleanNonPingChunk(chunk) {
-			if (!controller || settledOutcome !== null) return false;
-			if (
-				!chunkTransform ||
-				(chunkTransform.skipsCleanNonPingAnthropicSse === true &&
-					chunkTransform.isIdle?.() === true)
-			) {
-				return enqueueObserved(chunk);
-			}
-			return this.emitChunk(chunk);
-		},
-
-		emitPreformattedChunk(chunk) {
-			return enqueueObserved(chunk);
-		},
+		emitChunk: enqueueObserved,
 
 		close() {
 			if (settledOutcome !== null) return;
-			if (chunkTransform && controller) {
-				let tail: Uint8Array | null = null;
-				try {
-					tail = chunkTransform.flush();
-				} catch {
-					tail = chunkTransform.failOpen();
-				}
-				if (tail) {
-					enqueueObserved(tail);
-				}
-			}
 			settledOutcome = "close";
 			fireList(syncSettleCallbacks, "close");
 			fireList(afterCancelSettleCallbacks, "close");

@@ -96,7 +96,7 @@ export interface UnifiedAnthropicSsePipelineOptions {
  * -> `createAnthropicTerminalRecoveryStream` -> `teeStream` (+ `AnthropicStreamOutcomeTracker`
  * + `UsageCollector` + `SseRateLimitSniffer`) chain with:
  *   - ONE `ReadableStream<Uint8Array>` (registered with `StreamLifecycleHandle` so outer
- *     ping-compat, degraded-telemetry, body-admission, shutdown-tracking, and managed-ingress
+ *     degraded-telemetry, body-admission, shutdown-tracking, and managed-ingress
  *     attach with zero extra `ReadableStream` wrappers),
  *   - ONE `SseFrameBuffer` (one `TextDecoder`), and
  *   - ONE `parseAndClassifyAnthropicSseFrame()` (`JSON.parse`) pass per SSE frame.
@@ -826,7 +826,7 @@ export function createUnifiedAnthropicSseStream(
 									)
 								: 0;
 						if (fastDeltaCount > 0) {
-							const emitted = lifecycle.emitCleanNonPingChunk(value);
+							const emitted = lifecycle.emitChunk(value);
 							observeFastMeaningfulDeltaChunk(value, fastDeltaCount, readNow);
 							if (emitted) return;
 							continue;

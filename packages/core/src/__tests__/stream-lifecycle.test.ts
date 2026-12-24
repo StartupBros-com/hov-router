@@ -10,7 +10,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 describe("stream-lifecycle", () => {
-	it("runs attached chunk transform, observers, and settle hooks on a single ReadableStream", async () => {
+	it("runs observers and settle hooks on a single ReadableStream", async () => {
 		const sourceChunks = [encoder.encode("he"), encoder.encode("llo")];
 		let idx = 0;
 		const lifecycle = createStreamLifecycleController(() => {});
@@ -40,25 +40,6 @@ describe("stream-lifecycle", () => {
 		const handle = getStreamLifecycleHandle(stream);
 		expect(handle).toBeDefined();
 
-		// Transform buffers the first chunk and emits uppercase combined text on the second
-		let buf = "";
-		const attached = handle?.attachChunkTransform({
-			push(chunk) {
-				buf += decoder.decode(chunk);
-				if (buf.length < 5) return [];
-				const out = buf.toUpperCase();
-				buf = "";
-				return [encoder.encode(out)];
-			},
-			flush() {
-				return buf ? encoder.encode(buf.toUpperCase()) : null;
-			},
-			failOpen() {
-				return null;
-			},
-		});
-		expect(attached).toBe(true);
-
 		const observed: string[] = [];
 		const outcomes: StreamSettleOutcome[] = [];
 		handle?.onChunk((c) => observed.push(decoder.decode(c)));
@@ -72,8 +53,8 @@ describe("stream-lifecycle", () => {
 			received.push(decoder.decode(value));
 		}
 
-		expect(received).toEqual(["HELLO"]);
-		expect(observed).toEqual(["HELLO"]);
+		expect(received).toEqual(["he", "llo"]);
+		expect(observed).toEqual(["he", "llo"]);
 		expect(outcomes).toEqual(["close"]);
 		expect(handle?.settled).toBe(true);
 
@@ -183,28 +164,5 @@ describe("stream-lifecycle", () => {
 		expect(wrapperInvoked).toBe(true);
 		expect(sourceCancelled).toBe(true);
 		expect(outcomes).toEqual(["cancel"]);
-	});
-
-	it("refuses attachChunkTransform after bytes have already been enqueued", () => {
-		const lifecycle = createStreamLifecycleController(() => {});
-		const stream = registerStreamLifecycle(
-			new ReadableStream<Uint8Array>({
-				start(controller) {
-					lifecycle.bindController(controller);
-					lifecycle.emitPreformattedChunk(encoder.encode("event: ping\n\n"));
-				},
-			}),
-			lifecycle.handle,
-		);
-		const handle = getStreamLifecycleHandle(stream);
-		expect(handle).toBeDefined();
-		if (!handle) throw new Error("expected lifecycle handle");
-		expect(
-			handle.attachChunkTransform({
-				push: (c) => [c],
-				flush: () => null,
-				failOpen: () => null,
-			}),
-		).toBe(false);
 	});
 });

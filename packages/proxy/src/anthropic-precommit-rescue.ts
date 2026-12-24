@@ -582,7 +582,7 @@ function createRescueResponse(
 					if (controller.desiredSize !== null && controller.desiredSize <= 0) {
 						return;
 					}
-					lifecycle.emitPreformattedChunk(
+					lifecycle.emitChunk(
 						encoder.encode(ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME),
 					);
 				};
@@ -598,7 +598,7 @@ function createRescueResponse(
 					if (cancelled || closed || lifecycle.settled) return;
 					stopTimers();
 					closed = true;
-					lifecycle.emitPreformattedChunk(encoder.encode(errorFrame));
+					lifecycle.emitChunk(encoder.encode(errorFrame));
 					lifecycle.close();
 				};
 				const result = settledResult ?? (await routedResult);
@@ -655,7 +655,7 @@ function createRescueResponse(
 						lifecycle.close();
 						return;
 					}
-					lifecycle.emitPreformattedChunk(read.value);
+					lifecycle.emitChunk(read.value);
 					winnerChunkForwarded = true;
 				} catch {
 					closeWithSanitizedError(
