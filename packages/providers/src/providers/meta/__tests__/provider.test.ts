@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { Account } from "@hov-router/types";
 import {
 	isMetaMessagesPath,
@@ -402,50 +399,6 @@ describe("MetaProvider", () => {
 				await provider.transformRequestBody(request, account),
 			);
 			expect(body).toEqual(original);
-		});
-	});
-
-	describe("skill elision (Messages sanitizer path)", () => {
-		it("elides a blocked skill bundle before sanitizing the Messages body", async () => {
-			const originalConfigPath = process.env.HOV_ROUTER_CONFIG_PATH;
-			const originalBlocked = process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-			const tmpDir = mkdtempSync(
-				join(tmpdir(), "hov-router-skill-elision-meta-"),
-			);
-			try {
-				process.env.HOV_ROUTER_CONFIG_PATH = join(tmpDir, "config.json");
-				process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = "some-skill";
-				const bundleText = `Base directory for this skill: /skills/some-skill\n${"x".repeat(12_000)}`;
-				const body = await bodyOf(
-					await provider.transformRequestBody(
-						jsonRequest({
-							model: "muse-spark-1.2",
-							max_tokens: 4096,
-							messages: [
-								{ role: "user", content: [{ type: "text", text: bundleText }] },
-							],
-						}),
-						account,
-					),
-				);
-				const messages = body.messages as Array<{
-					content: Array<{ type: string; text: string }>;
-				}>;
-				expect(messages[0].content[0].text).toContain("[hov-router]");
-				expect(messages[0].content[0].text.length).toBeLessThan(200);
-			} finally {
-				rmSync(tmpDir, { recursive: true, force: true });
-				if (originalConfigPath === undefined) {
-					delete process.env.HOV_ROUTER_CONFIG_PATH;
-				} else {
-					process.env.HOV_ROUTER_CONFIG_PATH = originalConfigPath;
-				}
-				if (originalBlocked === undefined) {
-					delete process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED;
-				} else {
-					process.env.HOV_ROUTER_SKILL_ELISION_BLOCKED = originalBlocked;
-				}
-			}
 		});
 	});
 

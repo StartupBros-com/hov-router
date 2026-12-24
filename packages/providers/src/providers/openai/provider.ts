@@ -26,10 +26,6 @@ import type {
 	TokenRefreshResult,
 } from "../../types";
 import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "../../utils/skill-elision";
-import {
 	drainReader,
 	transferResponseDrainTransport,
 } from "../../utils/stream-drain";
@@ -278,17 +274,12 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
 		try {
 			const requestMeta = getRequestBodyMetadata(request);
-			const rawBody =
+			const body =
 				requestMeta?.parsed !== undefined
 					? { ...requestMeta.parsed }
 					: requestMeta?.text !== undefined
 						? (JSON.parse(requestMeta.text) as Record<string, unknown>)
 						: ((await request.json()) as Record<string, unknown>);
-			const body = applySkillElision(
-				this.name,
-				rawBody,
-				resolveSkillElisionBlockedSkills(),
-			);
 
 			// Derive endpoint + model from this request's own account/body — never
 			// from shared instance state. The provider instance is a long-lived

@@ -117,7 +117,7 @@ describe("transformRequestBodyModel", () => {
 				"content-type": "application/json",
 				// A client-supplied length for the ORIGINAL body. If the rebuilt
 				// request kept it, the upstream fetch would see wrong framing once
-				// the model rename / elision / reasoning-strip changed the size.
+				// the model rename / reasoning-strip changed the size.
 				"content-length": String(serialized.length),
 			},
 			body: serialized,
