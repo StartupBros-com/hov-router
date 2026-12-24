@@ -513,15 +513,11 @@ If one child is replaced independently or the two children otherwise disagree, c
 
 ## Codex orchestration safety
 
-Codex routing allows one orchestration-capable conversation per identified Claude Code session. The first conversation that offers `Agent` or `Task` becomes the session root. Other conversation identities in that session keep their normal tools but have current `Agent` and `Task` declarations removed. The election is process-local, expires after five hours of orchestration inactivity, and resets when the service restarts. Concurrent independent orchestration roots in one Claude Code session are intentionally unsupported.
+On Codex routes, a request that Router recognizes as coming from a Claude Code subagent has its current `Agent` and `Task` declarations removed, so a recognized subagent there cannot start further subagents. It recognizes one by Claude Code's agent headers, by `x-hov-router-agent-id`, or by a system prompt that contains a registered agent's prompt; a main conversation started as a registered agent (`claude --agent <name>`) matches the last of these and loses the tools too. Every other conversation keeps both. This filter has no switch.
 
-Containment is enabled by default. For emergency rollback only:
+Claude Code sets its own limits on every route: `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` for nesting and `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` for how many run at once ([environment variables](https://code.claude.com/docs/en/env-vars)); workflow agents and agent-team teammates do not count toward the second. Router can also cap a session's requests with `HOV_ROUTER_SESSION_MAX_REQUESTS_PER_HOUR`, which is off by default.
 
-```ini
-Environment=HOV_ROUTER_CODEX_SINGLE_ORCHESTRATION_ROOT=0
-```
-
-This switch disables root election only. Trusted descendant filtering and `HOV_ROUTER_SESSION_MAX_REQUESTS_PER_HOUR` remain active. Remove the override to restore containment.
+Router also elects one root conversation per session, which decides only the prompt cache key ([Codex cache-key continuity](configuration.md#codex-cache-key-continuity)). `HOV_ROUTER_CODEX_SINGLE_ORCHESTRATION_ROOT=0` turns that election off. Before this change the election also removed `Agent` and `Task` from every conversation that did not match the root, which included a main conversation whose opening had been rewritten by a client update or by compaction.
 
 ### Codex prompt cache keys
 
