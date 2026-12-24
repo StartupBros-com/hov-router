@@ -97,7 +97,7 @@ export function sanitizeHeaders(headers: Headers): Headers {
 /**
  * Enqueue one complete Anthropic SSE frame (`event: ...\ndata: ...\n\n`) in a
  * single Uint8Array chunk so downstream zero-alloc fast paths (unified SSE
- * pipeline & Claude Code ping rewriter) can match without buffering/re-joining.
+ * pipeline) can match without buffering/re-joining.
  */
 function emitSseEvent(
 	controller: TransformStreamDefaultController,

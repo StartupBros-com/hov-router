@@ -15,7 +15,6 @@ import {
 	type AnthropicTerminalState,
 	createAnthropicTerminalRecoveryStream,
 } from "../anthropic-terminal-recovery";
-import { adaptAnthropicSsePingsForClaudeCode } from "../claude-code-ping-compat";
 import { teeStream } from "../stream-tee";
 
 const encoder = new TextEncoder();
@@ -387,40 +386,7 @@ describe("createUnifiedAnthropicSseStream differential equivalence", () => {
 		expect(fallbackCalls).toBeGreaterThan(0);
 	});
 
-	it("composes with adaptAnthropicSsePingsForClaudeCode on the exact same ReadableStream without wrapping", async () => {
-		const unified = createUnifiedAnthropicSseStream(
-			chunkedStream(encoder.encode(CANONICAL_STREAM), 19),
-			{},
-		);
-		expect(getStreamLifecycleHandle(unified)).toBeDefined();
-
-		const req = new Request("http://localhost/v1/messages", {
-			method: "POST",
-			headers: {
-				"user-agent": "claude-cli/2.1.243 (external, cli)",
-				"anthropic-version": "2023-06-01",
-			},
-		});
-		const baseResp = new Response(unified, {
-			status: 200,
-			headers: { "content-type": "text/event-stream" },
-		});
-		const adapted = adaptAnthropicSsePingsForClaudeCode(
-			req,
-			new URL(req.url),
-			baseResp,
-		);
-
-		// Reach assertion: zero extra ReadableStream wrapper created!
-		expect(adapted.body).toBe(unified);
-		const text = await adapted.text();
-		expect(text).toContain('event: message\ndata: {"type":"ping"}\n\n');
-		expect(text).not.toContain('event: ping\ndata: {"type":"ping"}\n\n');
-		expect(text).toContain("Hello");
-		expect(text).toContain(" world");
-	});
-
-	it("does not eagerly pull before async handoffs so preflight adoption and ping-compat attachment survive awaits", async () => {
+	it("does not eagerly pull before async handoffs so preflight adoption and later observers survive awaits", async () => {
 		const rawStream = new ReadableStream<Uint8Array>({
 			start(controller) {
 				controller.enqueue(encoder.encode(CANONICAL_STREAM));
@@ -437,30 +403,18 @@ describe("createUnifiedAnthropicSseStream differential equivalence", () => {
 		const unified = createUnifiedAnthropicSseStream(released, {
 			liveness: { semanticTimeoutMs: 5_000 },
 		});
-		// Simulate async hops between forwardToClient and adaptAnthropicSsePingsForClaudeCode
+		// Simulate async hops between forwardToClient and the outer layers that observe it
 		await Promise.resolve();
 		await new Promise((r) => setTimeout(r, 5));
 
-		const req = new Request("http://localhost/v1/messages", {
-			method: "POST",
-			headers: {
-				"user-agent": "claude-cli/2.1.243 (external, cli)",
-				"anthropic-version": "2023-06-01",
-			},
+		const observed: string[] = [];
+		getStreamLifecycleHandle(unified)?.onChunk((chunk) => {
+			observed.push(new TextDecoder().decode(chunk));
 		});
-		const adapted = adaptAnthropicSsePingsForClaudeCode(
-			req,
-			new URL(req.url),
-			new Response(unified, {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			}),
-		);
 
-		expect(adapted.body).toBe(unified);
-		const text = await adapted.text();
-		expect(text).toContain('event: message\ndata: {"type":"ping"}\n\n');
-		expect(text).not.toContain('event: ping\ndata: {"type":"ping"}\n\n');
+		const text = await new Response(unified).text();
+		expect(text).toBe(CANONICAL_STREAM);
+		expect(observed.join("")).toBe(CANONICAL_STREAM);
 	});
 
 	it("fast meaningful delta path produces byte- and outcome-identical results to the full parsed path", async () => {
