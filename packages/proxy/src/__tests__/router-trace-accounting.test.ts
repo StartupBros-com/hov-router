@@ -16,6 +16,7 @@ import * as usage from "../usage-collector";
 const TRACE = "12345678123456781234567812345678";
 const OTHER_TRACE = "abcdefabcdefabcdefabcdefabcdefab";
 const RETRY_TRACE = "23456789234567892345678923456789";
+const UNPRICED_TRACE = "45678904567890456789045678904567";
 const UNEXPORTED_TRACE = "34567893456789345678934567893456";
 const CALL_1 = "1111111111111111";
 const CALL_2 = "2222222222222222";
@@ -50,8 +51,11 @@ const documentedQuery = (() => {
 	return /```sql\n([\s\S]*?)```/.exec(section)?.[1] ?? "";
 })();
 
-/** A status, or a stream that reports usage and then stops short of its end. */
-type Reply = number | "cut";
+/**
+ * A status; or a stream that reports usage and then stops short of its end; or a
+ * whole reply from a model with no price, alone or as the advisor.
+ */
+type Reply = number | "cut" | "unpriced" | "unpriced-advisor";
 const CUT_STREAM = [
 	[
 		"message_start",
@@ -99,15 +103,36 @@ beforeAll(async () => {
 				return new Response(CUT_STREAM, {
 					headers: { "content-type": "text/event-stream" },
 				});
-			return status === 200
+			return typeof status === "string" || status === 200
 				? Response.json({
 						id: "msg_1",
 						type: "message",
 						role: "assistant",
-						model: "claude-opus-4-8",
+						model:
+							status === "unpriced" ? "synthetic-no-price" : "claude-opus-4-8",
 						content: [{ type: "text", text: "ok" }],
 						stop_reason: "end_turn",
-						usage: { input_tokens: 1000, output_tokens: 100 },
+						usage: {
+							input_tokens: 1000,
+							output_tokens: 100,
+							...(status === "unpriced-advisor"
+								? {
+										iterations: [
+											{
+												type: "message",
+												input_tokens: 1000,
+												output_tokens: 100,
+											},
+											{
+												type: "advisor_message",
+												model: "synthetic-no-price",
+												input_tokens: 50_000,
+												output_tokens: 5_000,
+											},
+										],
+									}
+								: {}),
+						},
 					})
 				: Response.json(
 						{ type: "error", error: { type: "synthetic", message: "no" } },
@@ -230,7 +255,7 @@ test("finds a call's exact cost row and leaves out the rest of its session", asy
 		status_code: 200,
 		success: 1,
 		provider_attempts: 1,
-		cost_evidence: "complete",
+		cost_evidence: "priced",
 	});
 	expect(rows[0].cost_usd).toBeGreaterThan(0);
 
@@ -260,15 +285,29 @@ test("keeps every failed retry, and never prices one as zero", async () => {
 			r.cost_evidence,
 		]),
 	).toEqual([
-		[CALL_1, 1, 2, "complete"],
+		[CALL_1, 1, 2, "priced"],
 		[CALL_2, 0, 1, "unknown"],
 		[CALL_2, 0, 1, "unknown"],
 		[CALL_2, 0, 1, "partial"],
-		[CALL_2, 1, 1, "complete"],
+		[CALL_2, 1, 1, "priced"],
 	]);
 	expect(new Set(rows.map((r) => r.request_span_id)).size).toBe(5);
 	for (const row of rows)
 		expect(row.cost_usd === null).toBe(row.cost_evidence === "unknown");
+});
+
+test("shows usage it could not price as unknown or partial, never as zero", async () => {
+	await send(`00-${UNPRICED_TRACE}-${CALL_1}-01`, "unpriced");
+	await send(`00-${UNPRICED_TRACE}-${CALL_2}-01`, "unpriced-advisor");
+
+	const [unpriced, advised] = await accounting(UNPRICED_TRACE);
+	expect(unpriced).toMatchObject({
+		success: 1,
+		cost_usd: null,
+		cost_evidence: "unknown",
+	});
+	expect(advised).toMatchObject({ success: 1, cost_evidence: "partial" });
+	expect(advised.cost_usd).toBeGreaterThan(0);
 });
 
 test("saves no trace identity while span export is off", async () => {
