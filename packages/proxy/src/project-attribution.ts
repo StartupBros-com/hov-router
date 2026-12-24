@@ -68,8 +68,10 @@ function decodeBase64Body(requestBody: string | null): RequestJsonBody | null {
 	}
 }
 
+// Claude Code's environment section. The line alone is not enough: project
+// instructions and hook text quote it.
 const PROJECT_FOLDER_RE =
-	/^[ \t]*(?:- )?(?:Primary working|Working) directory: (.+)$/m;
+	/^You have been invoked in the following environment:[ \t]*\n[ \t]*- Primary working directory: ((?:\/|[A-Za-z]:[\\/]).*)$/m;
 
 /** The text of a message's content, whatever shape a client sent. */
 function* contentTexts(content: unknown): Generator<string> {
@@ -106,7 +108,8 @@ function extractProjectFolder(body: RequestJsonBody | null): string | null {
 	return null;
 }
 
-const HOME_RE = /^(?:[A-Za-z]:)?\/(?:(?:Users|home)\/[^/]+|root)(?:\/(.*))?$/;
+const HOME_RE =
+	/^(?:[A-Za-z]:|\/mnt\/[a-z])?\/(?:(?:Users|home)\/[^/]+|root)(?:\/(.*))?$/;
 // Folders people keep their projects in, so the project is the next level down.
 const PROJECTS_PARENT_RE =
 	/^(?:code|desktop|dev|documents|git|github|projects|repos|sites|src|work|workspace)$/i;
@@ -123,7 +126,7 @@ function projectOfFolder(folder: string): string | null {
 	let name: string | undefined;
 	if (home) {
 		const levels = (home[1] ?? "").split("/");
-		if (PROJECTS_PARENT_RE.test(levels[0])) levels.shift();
+		while (PROJECTS_PARENT_RE.test(levels[0])) levels.shift();
 		name = levels[0];
 	} else if (inWorktree !== undefined) {
 		name = root.split("/").at(-1);

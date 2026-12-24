@@ -271,7 +271,7 @@ describe("extractProjectAttributionFromRequest", () => {
 
 	describe("the project folder Claude Code reports", () => {
 		const env = (dir: string) =>
-			`# Environment\n - Primary working directory: ${dir}\n - Is a git repository: true`;
+			`# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${dir}\n - Is a git repository: true`;
 		const from = (body: Record<string, unknown>) =>
 			extractProjectAttributionFromRequest(new Headers(), body);
 		const inSystemMessage = (dir: string) =>
@@ -337,6 +337,8 @@ describe("extractProjectAttributionFromRequest", () => {
 				["/home/u/dotfiles/.claude/worktrees/x", "dotfiles"],
 				["/srv/work/site/.claude/worktrees/x", "site"],
 				["C:\\Users\\u\\repos\\site\\src", "site"],
+				["/mnt/c/Users/u/repos/site", "site"],
+				["/home/u/Documents/GitHub/api", "api"],
 			])
 				expect([dir, inSystemMessage(dir)]).toEqual([dir, project]);
 		});
@@ -390,6 +392,28 @@ describe("extractProjectAttributionFromRequest", () => {
 					],
 				}).project,
 			).toBeNull();
+		});
+
+		it("ignores a line that only looks like the environment section", () => {
+			const real = { role: "system", content: env("/home/u/SITES/real") };
+			for (const lookalike of [
+				"Working directory: /home/u/SITES/quoted",
+				" - Primary working directory: /home/u/SITES/quoted",
+			]) {
+				const reminder = `<system-reminder>\n# claudeMd\n${lookalike}\n</system-reminder>`;
+				for (const body of [
+					{ messages: [{ role: "user", content: reminder }, real] },
+					{ system: lookalike, messages: [real] },
+					{ messages: [{ role: "system", content: lookalike }, real] },
+				])
+					expect(from(body).project).toBe("real");
+			}
+			// Not a folder, so the path in the prompt still counts.
+			expect(
+				from({
+					system: `${env("the folder you run in")}\nsee /home/u/projects/acme/x.ts`,
+				}).project,
+			).toBe("acme");
 		});
 
 		it("survives messages of any shape", () => {
