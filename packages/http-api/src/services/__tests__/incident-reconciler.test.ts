@@ -911,6 +911,74 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 	});
 });
 
+describe("account.login_expiring", () => {
+	const DAY_MS = 24 * 60 * 60 * 1000;
+	const ID = "00000000-0000-4000-8000-000000000001";
+	const now = Date.UTC(2027, 0, 1);
+
+	function setup(expiresAt: number | null) {
+		const h = createReconcilerHarness();
+		h.rawDb
+			.prepare(
+				`INSERT INTO accounts (id, name, provider, refresh_token, created_at, refresh_token_expires_at)
+				 VALUES (?, 'max-primary', 'anthropic', 'rt', ?, ?)`,
+			)
+			.run(ID, now, expiresAt);
+		const expiring = async (at: number) =>
+			(await h.engine.list(50, at)).incidents.filter(
+				(i) => i.ruleId === "account.login_expiring" && i.status === "open",
+			);
+		return { h, expiring };
+	}
+
+	it("pages once within 7 days of the sign-in expiry, without touching the account", async () => {
+		const { h, expiring } = setup(now + 6 * DAY_MS);
+		await h.reconciler.reconcileAccountsAndPools(now);
+		await h.reconciler.reconcileAccountsAndPools(now + 60_000);
+
+		const [incident] = await expiring(now + 60_000);
+		expect(incident.severity).toBe("warning");
+		expect(incident.summary).toBe(
+			"The Claude login for max-primary ends around 2027-01-07. Re-authenticate it before then, or it drops out of the pool.",
+		);
+		expect(h.webhookCalls).toHaveLength(1);
+		expect(
+			h.rawDb
+				.query(
+					"SELECT paused, requires_reauth, rate_limited_until FROM accounts",
+				)
+				.get(),
+		).toEqual({ paused: 0, requires_reauth: 0, rate_limited_until: null });
+
+		// A new sign-in moves the expiry out and resolves it.
+		h.rawDb.run("UPDATE accounts SET refresh_token_expires_at = ?", [
+			now + 30 * DAY_MS,
+		]);
+		await h.reconciler.reconcileAccountsAndPools(now + 120_000);
+		expect(await expiring(now + 120_000)).toHaveLength(0);
+	});
+
+	it("stays quiet when the expiry is far off or unknown", async () => {
+		for (const expiresAt of [now + 8 * DAY_MS, null]) {
+			const { h, expiring } = setup(expiresAt);
+			await h.reconciler.reconcileAccountsAndPools(now);
+			expect(await expiring(now)).toHaveLength(0);
+		}
+	});
+
+	it("does not report itself resolved when the login dies", async () => {
+		const { h, expiring } = setup(now + DAY_MS);
+		await h.reconciler.reconcileAccountsAndPools(now);
+		h.rawDb.run(
+			"UPDATE accounts SET requires_reauth = 1, paused = 1, pause_reason = 'oauth_invalid_grant'",
+		);
+		await h.reconciler.reconcileAccountsAndPools(now + 2 * DAY_MS);
+		expect(await expiring(now + 2 * DAY_MS)).toHaveLength(1);
+		// One page for the warning, then the existing re-authentication page.
+		expect(h.webhookCalls.map((c) => c.method)).not.toContain("PATCH");
+	});
+});
+
 describe("account verification hold", () => {
 	it("pages the operator about verification, not organization billing", async () => {
 		const now = Date.UTC(2027, 0, 1);

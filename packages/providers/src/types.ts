@@ -23,6 +23,11 @@ export interface TokenRefreshResult {
 	 * the stored value alone.
 	 */
 	subscriptionActiveUntil?: number | null;
+	/**
+	 * When the sign-in itself ends (epoch ms), only when the response states it;
+	 * null or absent leaves the stored value alone. Only Anthropic sets it.
+	 */
+	refreshTokenExpiresAt?: number | null;
 }
 
 export interface RateLimitInfo {
@@ -455,4 +460,6 @@ export interface TokenResult {
 	expiresAt: number;
 	/** Paid-period end (epoch ms) from the sign-in token; Codex only (#1274). */
 	subscriptionActiveUntil?: number | null;
+	/** When the sign-in ends (epoch ms); Anthropic only. */
+	refreshTokenExpiresAt?: number | null;
 }

@@ -2814,3 +2814,29 @@ describe("external_usage_events(source_kind, session_id) index migration", () =>
 		}
 	});
 });
+
+describe("Database Migrations - Claude sign-in expiry column", () => {
+	const stored = (db: Database) =>
+		db.prepare("SELECT refresh_token_expires_at AS e FROM accounts").all();
+
+	it("is added on upgrade and survives the account_tier rebuild", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			db.exec("ALTER TABLE accounts DROP COLUMN refresh_token_expires_at");
+			db.exec("ALTER TABLE accounts ADD COLUMN account_tier INTEGER");
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at) VALUES ('a','a','anthropic',1)",
+			).run();
+			runMigrations(db);
+			expect(stored(db)).toEqual([{ e: null }]);
+
+			db.exec("UPDATE accounts SET refresh_token_expires_at = 5");
+			db.exec("ALTER TABLE accounts ADD COLUMN account_tier INTEGER");
+			runMigrations(db);
+			expect(stored(db)).toEqual([{ e: 5 }]);
+		} finally {
+			db.close();
+		}
+	});
+});

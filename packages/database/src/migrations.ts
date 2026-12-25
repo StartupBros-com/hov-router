@@ -648,7 +648,8 @@ export function ensureSchema(db: Database): void {
 			codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
 			renewal_date TEXT,
 			renewal_interval TEXT,
-			subscription_active_until INTEGER
+			subscription_active_until INTEGER,
+			refresh_token_expires_at INTEGER
 		)
 	`);
 
@@ -2786,6 +2787,14 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Added subscription_active_until column to accounts table");
 		}
 
+		// When a Claude sign-in ends (epoch ms). NULL until the next sign-in.
+		if (!initialAccountsColumnNames.includes("refresh_token_expires_at")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN refresh_token_expires_at INTEGER",
+			).run();
+			log.info("Added refresh_token_expires_at column to accounts table");
+		}
+
 		// Extra-usage holds on Claude logins. extra_usage_holds is JSON: the time
 		// of the usage reading that last changed it plus one entry per spent limit
 		// held. overage_billed_at / overage_billed_family describe the billed
@@ -2926,7 +2935,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
 					renewal_date TEXT,
 					renewal_interval TEXT,
-					subscription_active_until INTEGER
+					subscription_active_until INTEGER,
+					refresh_token_expires_at INTEGER
 				)
 			`).run();
 
@@ -2949,7 +2959,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					extra_usage_holds, overage_billed_at, overage_billed_family,
 					codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
 					codex_auto_redeem_on_demand,
-					renewal_date, renewal_interval, subscription_active_until
+					renewal_date, renewal_interval, subscription_active_until,
+					refresh_token_expires_at
 				FROM accounts
 			`).run();
 
@@ -3290,6 +3301,7 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			       public_value_enabled, public_value_label, public_value_id,
 			       public_value_plan,
 			       renewal_date, renewal_interval, subscription_active_until,
+			       refresh_token_expires_at,
 			       extra_usage_holds, overage_billed_at, overage_billed_family,
 			       codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
 			       codex_auto_redeem_on_demand AS saved_on_demand

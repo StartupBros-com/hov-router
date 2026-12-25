@@ -9,6 +9,18 @@ import type {
 
 const oauthLog = new Logger("AnthropicOAuthProvider");
 
+/** How long a Claude login lasts when the sign-in response does not say. */
+const DEFAULT_SIGN_IN_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** `refresh_token_expires_in` (seconds) as an epoch ms, or null if not stated. */
+export function statedRefreshTokenExpiry(expiresIn: unknown): number | null {
+	return typeof expiresIn === "number" &&
+		Number.isFinite(expiresIn) &&
+		expiresIn > 0
+		? Date.now() + Math.round(expiresIn * 1000)
+		: null;
+}
+
 export class AnthropicOAuthProvider implements OAuthProvider {
 	/**
 	 * Generate a secure random state string for CSRF protection
@@ -150,6 +162,7 @@ export class AnthropicOAuthProvider implements OAuthProvider {
 			refresh_token: string;
 			access_token: string;
 			expires_in: number;
+			refresh_token_expires_in?: number;
 		};
 
 		console.log("[AnthropicOAuth] exchange response:", {
@@ -162,6 +175,9 @@ export class AnthropicOAuthProvider implements OAuthProvider {
 			refreshToken: json.refresh_token,
 			accessToken: json.access_token,
 			expiresAt: Date.now() + json.expires_in * 1000,
+			refreshTokenExpiresAt:
+				statedRefreshTokenExpiry(json.refresh_token_expires_in) ??
+				Date.now() + DEFAULT_SIGN_IN_LIFETIME_MS,
 		};
 	}
 }

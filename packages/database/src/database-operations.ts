@@ -1745,6 +1745,25 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.setRenewal(accountId, renewalDate, renewalInterval);
 	}
 
+	async setAccountRefreshTokenExpiresAtIfTokenHolds(
+		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
+		expiresAt: number,
+	): Promise<boolean> {
+		return withDatabaseRetry(
+			() =>
+				this.accounts.setRefreshTokenExpiresAtIfTokenHolds(
+					accountId,
+					expectedCreatedAt,
+					expectedAccessToken,
+					expiresAt,
+				),
+			this.retryConfig,
+			"setAccountRefreshTokenExpiresAtIfTokenHolds",
+		);
+	}
+
 	async setAccountSubscriptionActiveUntilIfTokenHolds(
 		accountId: string,
 		expectedCreatedAt: number,

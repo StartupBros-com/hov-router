@@ -24,6 +24,7 @@ import {
 	getResponseDrainTransport,
 	transferResponseDrainTransport,
 } from "../../utils/stream-drain";
+import { statedRefreshTokenExpiry } from "./oauth";
 import { parseAnthropicRateLimitResetAt } from "./rate-limit-reset";
 
 // Hard rate limit statuses that should block account usage. Soft warnings
@@ -413,6 +414,7 @@ export class AnthropicProvider extends BaseProvider {
 			access_token: string;
 			expires_in: number;
 			refresh_token?: string;
+			refresh_token_expires_in?: number;
 		};
 		try {
 			json = JSON.parse(bounded.text) as typeof json;
@@ -449,6 +451,9 @@ export class AnthropicProvider extends BaseProvider {
 			accessToken: json.access_token,
 			expiresAt: Date.now() + json.expires_in * 1000,
 			refreshToken: refreshToken,
+			refreshTokenExpiresAt: statedRefreshTokenExpiry(
+				json.refresh_token_expires_in,
+			),
 		};
 	}
 

@@ -216,7 +216,13 @@ export interface TokenHealthResponse {
 	accountName: string;
 	provider: string;
 	hasRefreshToken: boolean;
-	status: "healthy" | "warning" | "critical" | "expired" | "no-refresh-token";
+	status:
+		| "healthy"
+		| "warning"
+		| "critical"
+		| "expired"
+		| "no-refresh-token"
+		| "expiry-unknown";
 	message: string;
 	daysUntilExpiration?: number;
 	requiresReauth: boolean;

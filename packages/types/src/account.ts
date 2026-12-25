@@ -346,6 +346,7 @@ export interface AccountRow {
 	billing_type?: string | null; // Per-account billing override
 	pause_reason?: string | null; // null=not paused, 'manual'=user paused, 'overage'=billing overage
 	refresh_token_issued_at?: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
+	refresh_token_expires_at?: number | null;
 	consecutive_rate_limits?: number | null;
 	extra_usage_holds?: string | null; // JSON ExtraUsageHoldState
 	overage_billed_at?: number | null;
@@ -419,6 +420,8 @@ export interface Account {
 	billing_type: string | null;
 	pause_reason: string | null; // null=not paused, 'manual'=user paused, 'overage'=billing overage
 	refresh_token_issued_at: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
+	/** When the Claude sign-in ends (epoch ms). Warnings only; null = unknown. */
+	refresh_token_expires_at?: number | null;
 	consecutive_rate_limits: number;
 	/**
 	 * Holds from usage readings while the extra-usage switch is on. Optional
@@ -853,6 +856,7 @@ export function toAccount(row: AccountRow): Account {
 		billing_type: row.billing_type || null,
 		pause_reason: row.pause_reason || null,
 		refresh_token_issued_at: toNumOrNull(row.refresh_token_issued_at),
+		refresh_token_expires_at: toNumOrNull(row.refresh_token_expires_at),
 		consecutive_rate_limits: toNum(row.consecutive_rate_limits),
 		extra_usage_holds: parseExtraUsageHoldState(row.extra_usage_holds),
 		overage_billed_at: toNumOrNull(row.overage_billed_at),
