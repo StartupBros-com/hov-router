@@ -61,7 +61,7 @@
       "name": "@hov-router/agy-adapter",
       "version": "0.1.0",
       "dependencies": {
-        "@agentclientprotocol/sdk": "2.15.0",
+        "@agentclientprotocol/sdk": "2.16.0",
         "@hov-router/core": "workspace:*",
       },
     },
@@ -291,7 +291,7 @@
     },
   },
   "packages": {
-    "@agentclientprotocol/sdk": ["@agentclientprotocol/sdk@2.15.0", "", { "peerDependencies": { "@modelcontextprotocol/server": "^2.4.0", "zod": "^3.25.76 || ^4.0.0" }, "optionalPeers": ["@modelcontextprotocol/server"] }, "sha512-mB6TH8bRutv8sIO6/nfUzPbTGU+8wYgrK/YCl77CZppBw+LJngYIWVqho5W5ZdkUc7gApjw973HrRIAwfu6Cbg=="],
+    "@agentclientprotocol/sdk": ["@agentclientprotocol/sdk@2.16.0", "", { "peerDependencies": { "@modelcontextprotocol/server": "^2.4.0", "zod": "^3.25.76 || ^4.0.0" }, "optionalPeers": ["@modelcontextprotocol/server"] }, "sha512-5OZ8Q5YBQDMjaPyn1K6L1VjnJpPMG8x3szl1a66mKMY3a70mKdyOGoyrwZO3pguxkuM6rvIhRuX+Qr91/lF+gA=="],
 
     "@aws-sdk/client-bedrock": ["@aws-sdk/client-bedrock@3.1195.0", "", { "dependencies": { "@aws-sdk/core": "^3.982.2", "@aws-sdk/credential-provider-node": "^3.973.2", "@aws-sdk/token-providers": "^3.1195.0", "@aws-sdk/types": "^3.975.2", "@smithy/core": "^3.43.2", "@smithy/fetch-http-handler": "^5.8.1", "@smithy/node-http-handler": "^4.14.2", "@smithy/types": "^4.21.0", "tslib": "^2.6.2" } }, "sha512-MgsZBAjO/LMBTeVjil9fmPr2NA83pwfwYLptBevWU02Kmu4vVg5/TtkWl8UeOxJfPni7KAuMBEcTanTvUF/x3A=="],
 
