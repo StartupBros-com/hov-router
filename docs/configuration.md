@@ -970,10 +970,10 @@ Every rule belongs to one of three tiers (customizable per rule in `/alerts` →
 | `codex.catalog_stale` | `page` | `0` | Yes | A Codex account's own catalog is past freshness (4 refresh intervals) and its latest refresh failed |
 | `codex.identity_stale` | `page` | `0` | Yes | `HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE` is stale (>30d), missing, or unreadable (ignored when `HOV_ROUTER_CODEX_CLIENT_VERSION` is set) |
 | `telemetry.cache_gap` | `page` | `0` | Yes | Native-cache requests dropped below 80% recorded usage coverage on ≥15 recent requests after healthy prior reporting (monitoring blindness only, never low cache reuse) |
-| `catalog.new_model` | `advisory` | `0` | Yes | `models.dev` lists a newly released first-party model missing from `CLAUDE_MODEL_IDS`, `LIST_PRICE_ERAS`, or Codex lines (filtering `*-healthcare` variants) |
+| `catalog.new_model` | `advisory` | `0` | Yes | `models.dev` lists a newly released first-party model missing from `CLAUDE_MODEL_IDS` or Codex lines, or with neither a `LIST_PRICE_ERAS` entry nor a usable first-party `models.dev` price (filtering `*-healthcare` variants) |
 | `catalog.unknown_model` | `advisory` | `0` | Yes | Requests, responses, or advisor calls referenced a Claude model ID absent from `CLAUDE_MODEL_IDS` (one incident per model ID) |
 | `catalog.era_rate_mismatch` | `advisory` | `0` | Yes | Bundled `LIST_PRICE_ERAS` rates disagree with `models.dev` |
-| `catalog.unpriced_window` | `advisory` | `0` | Yes | A closed usage window has tokens for a model `LIST_PRICE_ERAS` could not price |
+| `catalog.unpriced_window` | `advisory` | `0` | Yes | A closed usage window has tokens for a model the ledger could not price |
 | `account.routing_review` | `advisory` | `0` | Yes | An account has a pending Combos managed-routing decision |
 | `storage.retention_failed` | `advisory` | `0` | Yes | Latest hourly data-retention pass exited with an error |
 | `budget.daily_spend` | `off` (auto-`page` when threshold > 0) | `0` | Yes | Daily estimated spend met or exceeded `ALERT_DAILY_SPEND_USD` |

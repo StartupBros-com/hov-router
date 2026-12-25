@@ -16,6 +16,7 @@ import {
 } from "@hov-router/config/retired-names";
 import {
 	CACHE,
+	catalogListPrice,
 	DEFAULT_STRATEGY,
 	getStreamLifecycleHandle,
 	getVersion,
@@ -28,6 +29,7 @@ import {
 	parseRequestUrl,
 	registerCleanup,
 	registerDisposable,
+	registerListPriceResolver,
 	setForceAccountModel,
 	setPricingLogger,
 	shutdown,
@@ -1670,6 +1672,8 @@ export default async function startServer(options?: {
 	// anything parses a route profile or otherwise resolves an alias; the
 	// resolver reads its sources lazily, so it works before they finish loading.
 	registerAnthropicLatestModelResolver();
+	// A release with no LIST_PRICE_ERAS entry is valued from models.dev.
+	registerListPriceResolver(catalogListPrice);
 
 	DatabaseFactory.initialize(undefined, runtime);
 	// A start on a full disk can fail to open the database. The factory then
@@ -1878,9 +1882,10 @@ export default async function startServer(options?: {
 
 	// Re-price closed windows stamped with an older VALUE_PRICING_VERSION. Done
 	// here, at construction, because the ledger has no init lifecycle and this
-	// runs exactly once per process. Not awaited so startup isn't blocked; the
+	// runs exactly once per process. Its second pass follows the pricing
+	// catalogue's first load. Not awaited so startup isn't blocked; the
 	// ledger's own guards make it safe against concurrent poll writes.
-	usageWindowLedger.revalueStaleClosedWindows().catch((err) => {
+	usageWindowLedger.revalueAtStartup().catch((err) => {
 		log.warn(`Usage window re-valuation failed: ${err}`);
 	});
 
