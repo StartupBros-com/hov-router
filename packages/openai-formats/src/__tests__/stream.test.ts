@@ -499,6 +499,51 @@ describe("transformStreamingResponse — text responses", () => {
 		expect(types).toContain("content_block_stop");
 	});
 
+	it("words an in-stream context overflow as prompt too long", async () => {
+		const upstream = makeOpenAIStream([
+			JSON.stringify({
+				error: { message: "ContextWindowExceededError: too many tokens" },
+			}),
+		]);
+
+		const transformed = transformStreamingResponse(upstream);
+		const events = parseSSEEvents(await readStream(transformed.body));
+		const errorEvent = events.find((event) => event.event === "error");
+
+		if (!errorEvent) throw new Error("expected an Anthropic error event");
+		// The type still decides failover, so only the wording changes.
+		expect(parseEventData(errorEvent).error).toEqual({
+			type: "api_error",
+			message:
+				"Prompt is too long. Upstream reported: ContextWindowExceededError: too many tokens",
+		});
+	});
+
+	it.each([
+		[
+			{ error: "Service is busy" },
+			{ type: "api_error", message: "Service is busy" },
+		],
+		[
+			{ code: "invalid-argument", error: "Unknown tool type" },
+			{
+				type: "invalid_request_error",
+				code: "invalid-argument",
+				message: "Unknown tool type",
+			},
+		],
+	])("surfaces a streamed string error %j", async (chunk, expected) => {
+		const upstream = makeOpenAIStream([JSON.stringify(chunk), "[DONE]"]);
+
+		const transformed = transformStreamingResponse(upstream);
+		const events = parseSSEEvents(await readStream(transformed.body));
+		const errorEvent = events.find((event) => event.event === "error");
+
+		if (!errorEvent) throw new Error("expected an Anthropic error event");
+		expect(parseEventData(errorEvent).error).toEqual(expected);
+		expect(events.some((event) => event.event === "message_stop")).toBe(false);
+	});
+
 	it("surfaces an upstream SSE error object without fabricating success", async () => {
 		const upstream = makeOpenAIStream([
 			JSON.stringify({

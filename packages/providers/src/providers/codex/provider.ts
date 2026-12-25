@@ -33,6 +33,7 @@ import {
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 	sanitizeSchemaForOpenAI,
+	stripCodexUnsupportedKeywords,
 	translateAnthropicOutputFormat,
 } from "@hov-router/openai-formats";
 import type {
@@ -4276,9 +4277,9 @@ export class CodexProvider extends BaseProvider {
 				type: "function" as const,
 				name: t.name,
 				description: t.description,
-				parameters: sanitizeSchemaForOpenAI(t.input_schema) as
-					| Record<string, unknown>
-					| undefined,
+				parameters: stripCodexUnsupportedKeywords(
+					sanitizeSchemaForOpenAI(t.input_schema),
+				) as Record<string, unknown> | undefined,
 				// Opt out of Responses strict normalization so optional keys stay optional.
 				strict: false,
 			}));
