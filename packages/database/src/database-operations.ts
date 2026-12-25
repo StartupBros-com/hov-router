@@ -1352,50 +1352,61 @@ OAuth tokens will need to be re-authenticated.
 	 * reading taken at `readingAt`. Acts only for provider `anthropic` with the
 	 * switch on and, when given, the expected account generation; writes only
 	 * when the holds change or the reading narrows a hold from a billed
-	 * response.
+	 * response. A reading from response headers never narrows one.
 	 */
 	async applyReadingToExtraUsageHolds(
 		accountId: string,
 		windows: import("@hov-router/types").CanonicalUsageWindow[],
 		readingAt: number,
 		expectedCreatedAt?: number,
+		source: "poll" | "headers" = "poll",
 	): Promise<void> {
-		const inputs = await this.accounts.getExtraUsageHoldInputs(accountId);
-		if (!inputs || inputs.provider !== "anthropic" || !inputs.switchOn) return;
-		if (
-			expectedCreatedAt !== undefined &&
-			inputs.createdAt !== expectedCreatedAt
-		) {
-			return;
-		}
-		const next = deriveExtraUsageHolds(inputs.holds, windows, readingAt);
-		if (next === inputs.holds) return;
-		const narrow =
-			inputs.paused &&
-			inputs.pauseReason === "overage" &&
-			shouldNarrowBilledHold(
-				{
-					billedAt: inputs.overageBilledAt,
-					family: inputs.overageBilledFamily,
-				},
-				windows,
-				readingAt,
+		// Another reading may write between the read and the write; derive again.
+		for (let attempt = 0; attempt < 3; attempt++) {
+			const inputs = await this.accounts.getExtraUsageHoldInputs(accountId);
+			if (inputs?.provider !== "anthropic" || !inputs.switchOn) return;
+			if (
+				expectedCreatedAt !== undefined &&
+				inputs.createdAt !== expectedCreatedAt
+			) {
+				return;
+			}
+			const next = deriveExtraUsageHolds(inputs.holds, windows, readingAt);
+			if (next === inputs.holds) return;
+			const narrow =
+				source === "poll" &&
+				inputs.paused &&
+				inputs.pauseReason === "overage" &&
+				shouldNarrowBilledHold(
+					{
+						billedAt: inputs.overageBilledAt,
+						family: inputs.overageBilledFamily,
+					},
+					windows,
+					readingAt,
+				);
+			const unchanged = sameExtraUsageHolds(
+				inputs.holds?.holds ?? [],
+				next.holds,
 			);
-		const unchanged = sameExtraUsageHolds(
-			inputs.holds?.holds ?? [],
-			next.holds,
-		);
-		if (unchanged && !narrow) return;
-		await this.accounts.writeExtraUsageHolds(accountId, next, {
-			expectedCreatedAt: inputs.createdAt,
-			narrowBilled:
-				narrow && inputs.overageBilledAt !== null
-					? {
-							billedAt: inputs.overageBilledAt,
-							family: inputs.overageBilledFamily,
-						}
-					: undefined,
-		});
+			if (unchanged && !narrow) return;
+			const written = await this.accounts.writeExtraUsageHolds(
+				accountId,
+				next,
+				{
+					expectedCreatedAt: inputs.createdAt,
+					expectedHolds: inputs.storedHolds,
+					narrowBilled:
+						narrow && inputs.overageBilledAt !== null
+							? {
+									billedAt: inputs.overageBilledAt,
+									family: inputs.overageBilledFamily,
+								}
+							: undefined,
+				},
+			);
+			if (written) return;
+		}
 	}
 
 	async getExtraUsageHoldInputs(

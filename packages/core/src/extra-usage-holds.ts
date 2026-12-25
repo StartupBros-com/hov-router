@@ -29,25 +29,32 @@ function isHoldingWindow(window: CanonicalUsageWindow, now: number): boolean {
 }
 
 const UNIFIED_HEADER_WINDOWS = [
-	["5h", "five_hour"],
-	["7d", "seven_day"],
+	["5h", "five_hour", 5 * 60 * 60 * 1000],
+	["7d", "seven_day", 7 * 24 * 60 * 60 * 1000],
 ] as const;
+
+/** Clock skew and rounding allowed past a window's length. */
+const HEADER_RESET_MARGIN_MS = 10 * 60 * 1000;
 
 /**
  * The login-wide windows a Claude response's headers report as full. Their
  * utilization is a fraction and their reset is in epoch seconds. A window
- * short of full or without a reset ahead is left out, so these can only start
- * or extend a hold, never end one.
+ * short of full, without a reset ahead, or with one further off than the
+ * window is long is left out, so these can only start or extend a hold, never
+ * end one.
  */
 export function fullWindowsFromHeaders(
 	headers: Readonly<Record<string, string | undefined>>,
 	now: number,
 ): CanonicalUsageWindow[] {
-	return UNIFIED_HEADER_WINDOWS.flatMap(([header, windowKey]) => {
+	return UNIFIED_HEADER_WINDOWS.flatMap(([header, windowKey, lengthMs]) => {
 		const prefix = `anthropic-ratelimit-unified-${header}`;
 		const utilization = Number(headers[`${prefix}-utilization`]);
 		const resetsAtMs = Number(headers[`${prefix}-reset`]) * 1000;
-		if (!(utilization >= 1 && resetsAtMs > now)) return [];
+		const latest = now + lengthMs + HEADER_RESET_MARGIN_MS;
+		if (!(utilization >= 1 && resetsAtMs > now && resetsAtMs <= latest)) {
+			return [];
+		}
 		return [
 			{
 				windowKey,

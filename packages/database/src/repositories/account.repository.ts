@@ -786,6 +786,7 @@ export class AccountRepository extends BaseRepository<Account> {
 			createdAt: Number(row.created_at),
 			switchOn: row.switch_on === 1,
 			holds: parseExtraUsageHoldState(row.extra_usage_holds),
+			storedHolds: row.extra_usage_holds,
 			paused: row.paused === 1,
 			pauseReason: row.pause_reason,
 			overageBilledAt:
@@ -798,7 +799,8 @@ export class AccountRepository extends BaseRepository<Account> {
 	 * Store the holds a usage reading derived. Guarded on the switch being on,
 	 * on the account generation when `expectedCreatedAt` is given, and on the
 	 * stored reading time: a reading older than the one that last wrote the
-	 * holds never replaces them.
+	 * holds never replaces them. With `expectedHolds`, the stored text must
+	 * still be the one the caller read.
 	 *
 	 * With `narrowBilled`, the same statement also ends an `overage` pause whose
 	 * billed time and family are still the ones the reading was judged
@@ -815,9 +817,10 @@ export class AccountRepository extends BaseRepository<Account> {
 		options: {
 			expectedCreatedAt?: number;
 			narrowBilled?: { billedAt: number; family: string | null };
+			expectedHolds?: string | null;
 		} = {},
 	): Promise<boolean> {
-		const { expectedCreatedAt, narrowBilled } = options;
+		const { expectedCreatedAt, narrowBilled, expectedHolds } = options;
 		const stillBilled =
 			"pause_reason = 'overage' AND overage_billed_at = ? AND overage_billed_family IS ?";
 		const narrowSet =
@@ -839,6 +842,9 @@ export class AccountRepository extends BaseRepository<Account> {
 			expectedCreatedAt === undefined ? "" : " AND created_at = ?";
 		const generationParams =
 			expectedCreatedAt === undefined ? [] : [expectedCreatedAt];
+		const unchangedClause =
+			expectedHolds === undefined ? "" : " AND extra_usage_holds IS ?";
+		const unchangedParams = expectedHolds === undefined ? [] : [expectedHolds];
 		const changes = await this.runWithChanges(
 			`UPDATE accounts SET extra_usage_holds = ?${narrowSet}
 			 WHERE id = ?
@@ -847,13 +853,14 @@ export class AccountRepository extends BaseRepository<Account> {
 					CASE WHEN json_valid(extra_usage_holds)
 						THEN json_extract(extra_usage_holds, '$.readingAt') END,
 					-1
-				) <= ?${generationClause}`,
+				) <= ?${generationClause}${unchangedClause}`,
 			[
 				JSON.stringify(state),
 				...narrowParams,
 				accountId,
 				state.readingAt,
 				...generationParams,
+				...unchangedParams,
 			],
 		);
 		return changes > 0;

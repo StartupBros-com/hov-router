@@ -603,7 +603,7 @@ Turn the extra-usage switch on or off for a Claude login. The route and the `aut
 While the switch is on, the router does not send the login a request for a model a hold covers (`extraUsageHolds` and `extraUsageBilledHold` under [`GET /api/accounts`](#get-apiaccounts)):
 
 - A usage reading that shows a limit spent holds the models that limit covers until its reset.
-- Response headers that report the login's five-hour or weekly limit full hold every model until its reset, without waiting for the next usage reading.
+- Response headers that report the login's five-hour or weekly limit full hold every model until its reset, without waiting for the next usage reading. Headers never lift a pause for billed extra usage; only a usage reading does, and a reset further off than its window is long holds nothing.
 - A response Anthropic bills to extra usage pauses the login with `pauseReason` `"overage"`.
 
 Turning the switch on also holds the limits that a cached reading no older than 3 minutes already shows spent; an older reading, or none, starts no hold until the next poll. Turning it off clears the holds and ends an `"overage"` pause; a pause for any other reason stays. Posting the value already stored changes nothing.

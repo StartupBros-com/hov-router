@@ -879,6 +879,7 @@ async function assertNoExtraUsageHold(
 			createdAt: account.created_at,
 			switchOn: account.auto_pause_on_overage_enabled,
 			holds: account.extra_usage_holds ?? null,
+			storedHolds: null,
 			paused: account.paused,
 			pauseReason: account.pause_reason ?? null,
 			overageBilledAt: null,

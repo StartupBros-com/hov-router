@@ -1515,6 +1515,7 @@ export class UsageCollector {
 						windows,
 						now,
 						msg.accounting?.accountGeneration ?? undefined,
+						"headers",
 					)
 					.catch((err) =>
 						log.warn(
