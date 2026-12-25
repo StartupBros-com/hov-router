@@ -272,3 +272,24 @@ export function convertAnthropicPathToOpenAI(anthropicPath: string): string {
 	// This could be expanded based on needs
 	return anthropicPath;
 }
+
+const CONTEXT_OVERFLOW =
+	/maximum context length|context_length_exceeded|ContextWindowExceeded|input_too_large|prompt is too long/i;
+
+/**
+ * Claude Code compacts and retries only when the error says the prompt is too
+ * long, so an upstream's own overflow wording would end the turn instead.
+ */
+export function markContextOverflow(
+	type: string,
+	message: string,
+	code: string | undefined,
+): { type: string; message: string } {
+	if (code !== "context_length_exceeded" && !CONTEXT_OVERFLOW.test(message)) {
+		return { type, message };
+	}
+	return {
+		type: "invalid_request_error",
+		message: `Prompt is too long. Upstream reported: ${message}`,
+	};
+}

@@ -25,6 +25,7 @@ import type {
 import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
 import {
 	mapOpenAIFinishReason,
+	markContextOverflow,
 	sanitizeSchemaForOpenAI,
 	translateAnthropicOutputFormat,
 } from "./utils";
@@ -414,12 +415,26 @@ export function convertOpenAIResponseToAnthropic(
 
 	// Handle error responses
 	if (openaiData.error) {
-		const code = safeUpstreamErrorCode(openaiData.error.code);
+		const error =
+			typeof openaiData.error === "string"
+				? {
+						message: openaiData.error,
+						code: openaiData.code,
+						type:
+							openaiData.code === "invalid-argument"
+								? "invalid_request_error"
+								: undefined,
+					}
+				: openaiData.error;
+		const code = safeUpstreamErrorCode(error.code);
 		return {
 			type: "error",
 			error: {
-				type: safeUpstreamErrorType(openaiData.error.type),
-				message: safeUpstreamErrorMessage(openaiData.error.message),
+				...markContextOverflow(
+					safeUpstreamErrorType(error.type),
+					safeUpstreamErrorMessage(error.message),
+					code,
+				),
 				...(code ? { code } : {}),
 			},
 		};

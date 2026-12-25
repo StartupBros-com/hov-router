@@ -273,11 +273,15 @@ export interface OpenAIResponse {
 		finish_reason?: string;
 	}>;
 	usage?: OpenAIUsage;
-	error?: {
-		message?: string;
-		type?: string;
-		code?: string;
-	};
+	/** Some upstreams send the reason as a string, with `code` beside it. */
+	error?:
+		| string
+		| {
+				message?: string;
+				type?: string;
+				code?: string;
+		  };
+	code?: string;
 }
 
 export interface AnthropicResponse {

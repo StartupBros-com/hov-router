@@ -499,6 +499,25 @@ describe("transformStreamingResponse — text responses", () => {
 		expect(types).toContain("content_block_stop");
 	});
 
+	it("words an in-stream context overflow as prompt too long", async () => {
+		const upstream = makeOpenAIStream([
+			JSON.stringify({
+				error: { message: "ContextWindowExceededError: too many tokens" },
+			}),
+		]);
+
+		const transformed = transformStreamingResponse(upstream);
+		const events = parseSSEEvents(await readStream(transformed.body));
+		const errorEvent = events.find((event) => event.event === "error");
+
+		if (!errorEvent) throw new Error("expected an Anthropic error event");
+		expect(parseEventData(errorEvent).error).toEqual({
+			type: "invalid_request_error",
+			message:
+				"Prompt is too long. Upstream reported: ContextWindowExceededError: too many tokens",
+		});
+	});
+
 	it("surfaces an upstream SSE error object without fabricating success", async () => {
 		const upstream = makeOpenAIStream([
 			JSON.stringify({

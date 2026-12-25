@@ -2,7 +2,7 @@ import { Logger } from "@hov-router/logger";
 import { encodeToolUseId, readThoughtSignature } from "./gemini";
 import type { TransformStreamContext } from "./types";
 import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
-import { mapOpenAIFinishReason } from "./utils";
+import { mapOpenAIFinishReason, markContextOverflow } from "./utils";
 
 const log = new Logger("openai-formats");
 
@@ -518,8 +518,7 @@ function emitStreamError(
 	const payload = {
 		type: "error",
 		error: {
-			type,
-			message,
+			...markContextOverflow(type, message, code),
 			...(code ? { code } : {}),
 		},
 	};
