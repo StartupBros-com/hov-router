@@ -1131,6 +1131,29 @@ describe("selectAccountsForRequest — x-hov-router-account-id header", () => {
 		});
 	}
 
+	it("gives a paused forced account no usage reset, though one is stored", async () => {
+		const paused = makeAccount({
+			id: "acc-paused",
+			paused: true,
+			pause_reason: "manual",
+			rate_limited_until: Date.now() + 48 * 3_600_000,
+			rate_limited_reason: "upstream_429_with_reset",
+		});
+
+		await expect(
+			selectAccountsForRequest(
+				makeRequestMeta({
+					headers: new Headers({ "x-hov-router-account-id": paused.id }),
+				}),
+				makeCtx({ accounts: [paused] }),
+			),
+		).rejects.toMatchObject({
+			reason: "paused",
+			reopensAt: null,
+			resetsAt: null,
+		});
+	});
+
 	it("fails closed when the forced-account database lookup fails", async () => {
 		const active = makeAccount({ id: "acc-active" });
 		const ctx = makeCtx({ accounts: [active] });

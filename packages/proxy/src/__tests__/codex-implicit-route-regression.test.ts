@@ -425,7 +425,14 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 			expect(error).not.toHaveProperty("resets_at");
 		});
 
-		it("gives no reset time while an account's own model list is unread", async () => {
+		it.each([
+			["is unread", {}, false],
+			[
+				"is never read, behind a custom endpoint",
+				{ custom_endpoint: "https://codex.example/v1/responses" },
+				true,
+			],
+		])("weighs an account whose own model list %s", async (_, overrides, stated) => {
 			spendWeek("codex-1", 72);
 			const requests = installUpstream();
 			const upstream = globalThis.fetch;
@@ -445,6 +452,7 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 						makeCodexAccount({
 							id: "codex-2",
 							model_mappings: JSON.stringify({ sonnet: "gpt-5.6-sol" }),
+							...overrides,
 						}),
 					],
 				}),
@@ -454,8 +462,10 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 			);
 
 			expect(requests).toHaveLength(0);
-			expect(response.headers.get("x-should-retry")).toBeNull();
-			expect(JSON.parse(body).error).not.toHaveProperty("resets_at");
+			expect(response.headers.get("x-should-retry")).toBe(
+				stated ? "false" : null,
+			);
+			expect("resets_at" in JSON.parse(body).error).toBe(stated);
 		});
 
 		it("ignores an account that only an operator can bring back", async () => {

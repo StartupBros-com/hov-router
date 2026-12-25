@@ -1085,6 +1085,8 @@ function poolProviderReset(
 /**
  * Codex accounts a route that goes by each account's own model list cannot
  * place yet, because that list has not been read. One of them may still serve.
+ * A list the background refresh never reads (a custom endpoint, a login that
+ * needs renewing) is not awaited.
  */
 function unreadCatalogAccounts(
 	meta: RequestMeta,
@@ -1094,7 +1096,10 @@ function unreadCatalogAccounts(
 		followsOwnCatalog(meta.routeProfilePhysicalModelPolicy)
 		? accounts.filter(
 				(account) =>
-					account.provider === "codex" && !getKnownCodexModels(account.id),
+					account.provider === "codex" &&
+					!account.custom_endpoint &&
+					!account.requires_reauth &&
+					!getKnownCodexModels(account.id),
 			)
 		: [];
 }
@@ -3966,11 +3971,13 @@ async function selectAccountsForRequestInternal(
 							retryable: !needsOperatorToResume(forcedAccount),
 							...(forcedAccount.paused
 								? {}
-								: providerResetOptions(
-										benchProviderReset(forcedAccount, now),
-										now,
-									)),
-							resetsAt: benchUsageReset(forcedAccount, now),
+								: {
+										...providerResetOptions(
+											benchProviderReset(forcedAccount, now),
+											now,
+										),
+										resetsAt: benchUsageReset(forcedAccount, now),
+									}),
 						},
 					);
 				}

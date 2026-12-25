@@ -301,7 +301,7 @@ function forceRouteUnavailableResponse(
 		// passes, so say so at once.
 		headers["x-should-retry"] = "false";
 		if (error.reopensAt !== null) {
-			message += `. Its usage limit resets ${new Date(error.reopensAt).toISOString()} at the earliest; retrying will not help before then`;
+			message += `. ${error.resetsAt === null ? "It reopens" : "Its usage limit resets"} ${new Date(error.reopensAt).toISOString()} at the earliest; retrying will not help before then`;
 			message += routeProfile ? "; choose another model with /model." : ".";
 		} else {
 			message += routeProfile
