@@ -16,6 +16,7 @@ import {
 } from "@hov-router/config/retired-names";
 import {
 	CACHE,
+	catalogListPrice,
 	DEFAULT_STRATEGY,
 	getStreamLifecycleHandle,
 	getVersion,
@@ -28,6 +29,7 @@ import {
 	parseRequestUrl,
 	registerCleanup,
 	registerDisposable,
+	registerListPriceResolver,
 	setForceAccountModel,
 	setPricingLogger,
 	shutdown,
@@ -1662,6 +1664,8 @@ export default async function startServer(options?: {
 	// anything parses a route profile or otherwise resolves an alias; the
 	// resolver reads its sources lazily, so it works before they finish loading.
 	registerAnthropicLatestModelResolver();
+	// A release with no LIST_PRICE_ERAS entry is valued from models.dev.
+	registerListPriceResolver(catalogListPrice);
 
 	DatabaseFactory.initialize(undefined, runtime);
 	// A start on a full disk can fail to open the database. The factory then

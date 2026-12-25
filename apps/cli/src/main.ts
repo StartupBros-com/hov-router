@@ -22,12 +22,14 @@ import {
 } from "@hov-router/cli-commands/runner";
 import { Config } from "@hov-router/config";
 import {
+	catalogListPrice,
 	getGitSha,
 	getVersionSync,
 	installOutboundProxy,
 	isFamilyAliasModel,
 	levenshteinDistance,
 	NETWORK,
+	registerListPriceResolver,
 	resolveFamilyAliasModel,
 	shutdown,
 } from "@hov-router/core";
@@ -1646,6 +1648,9 @@ async function main() {
 	DatabaseFactory.initialize();
 	const dbOps = DatabaseFactory.getInstance();
 	container.registerInstance(SERVICE_KEYS.Database, dbOps);
+
+	// --scan-external-codex and --rebuild-windows write window values too.
+	registerListPriceResolver(catalogListPrice);
 
 	// Handle non-interactive commands
 

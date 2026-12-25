@@ -80,6 +80,7 @@ export { getRouterCacheDir } from "./cache-dir";
 export * from "./cache-flight-cohort-seal";
 export * from "./cache-flight-recorder";
 export * from "./cache-metrics";
+export { catalogListPrice } from "./catalog-list-price";
 export * from "./codex-catalog-events";
 export * from "./codex-model-lines";
 export * from "./extra-usage-holds";
@@ -212,9 +213,11 @@ export {
 export {
 	LIST_PRICE_ERAS,
 	type ListPriceEra,
+	type ListPriceResolver,
 	LONG_CONTEXT_PROMPT_TOKENS,
 	type LongContextListPrice,
 	priceTokensAtListPrice,
+	registerListPriceResolver,
 	selectListPriceEra,
 	VALUE_PRICING_VERSION,
 } from "./value-pricing";

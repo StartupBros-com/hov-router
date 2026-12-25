@@ -6,8 +6,8 @@ import {
 	findEraRateMismatches,
 	isAccountAvailable,
 	isValidModelId,
-	LIST_PRICE_ERAS,
 	type PricingCatalog,
+	selectListPriceEra,
 	upstreamKeyState,
 	VALUE_PRICING_VERSION,
 } from "@hov-router/core";
@@ -1049,7 +1049,7 @@ export class IncidentReconciler {
 			 WHERE rule_id = 'catalog.unpriced_window' AND status IN ('pending', 'open')`,
 		);
 		for (const row of unpricedRows) {
-			if (row.model && (LIST_PRICE_ERAS[row.model]?.length ?? 0) > 0) {
+			if (row.model && selectListPriceEra(row.model, nowMs)) {
 				await this.engine.resolveByFingerprint(row.fingerprint, nowMs);
 			}
 		}

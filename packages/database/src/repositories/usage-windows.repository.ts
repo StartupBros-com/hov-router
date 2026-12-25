@@ -467,8 +467,9 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 
 	/**
 	 * Closed windows carrying a model_breakdown whose projection_version is
-	 * not `projectionVersion` (NULL counts as different). Feeds the ledger's
-	 * startup re-valuation after a list-price correction. A row that fails
+	 * not `projectionVersion` (NULL counts as different), or that still hold
+	 * unpriced tokens. Feeds the ledger's startup re-valuation after a
+	 * list-price correction or a price that arrived after the close. A row that fails
 	 * integrity checks is returned in `unreadable` rather than thrown, so one
 	 * corrupt row cannot block re-valuation of every other window.
 	 */
@@ -480,7 +481,7 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 			`SELECT ${WINDOW_COLUMNS} FROM usage_windows
 			 WHERE closed_at IS NOT NULL
 			   AND model_breakdown IS NOT NULL
-			   AND projection_version IS DISTINCT FROM ?
+			   AND (projection_version IS DISTINCT FROM ? OR unpriced_tokens > 0)
 			 ORDER BY resets_at ASC`,
 			[projectionVersion],
 			"bulk",

@@ -1326,6 +1326,17 @@ describe("startServer() wiring guards", () => {
 		);
 	});
 
+	it("prices releases without a hand entry before it re-prices windows", () => {
+		const body = readStartServerBody();
+		const registeredAt = body.indexOf(
+			"registerListPriceResolver(catalogListPrice)",
+		);
+		expect(registeredAt).toBeGreaterThan(-1);
+		expect(registeredAt).toBeLessThan(
+			body.indexOf("revalueStaleClosedWindows("),
+		);
+	});
+
 	it("passes accounts, usageCache, and the configured poll interval to bootstrapMinimaxUsagePolling", () => {
 		const body = readStartServerBody();
 		// Check that the call site carries the same arguments the surrounding

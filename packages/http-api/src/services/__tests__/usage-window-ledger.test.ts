@@ -3,6 +3,7 @@ import {
 	CLAUDE_MODEL_IDS,
 	LIST_PRICE_ERAS,
 	priceTokensAtListPrice,
+	registerListPriceResolver,
 	VALUE_PRICING_VERSION,
 } from "@hov-router/core";
 import { DatabaseOperations, type UsageWindow } from "@hov-router/database";
@@ -1553,6 +1554,42 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			valueChanged: 0,
 		});
 		expect(await reload(w.id)).toEqual(after);
+	});
+
+	it("retries unpriced tokens at the current version once a price exists", async () => {
+		const model = "claude-opus-9-9";
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: { [model]: entry(lunaTokens, null) },
+			valueUsd: 0,
+			unpricedTokens: 550_000,
+			version: VALUE_PRICING_VERSION,
+		});
+		const ledger = new UsageWindowLedger(dbOps);
+		// Still unpriceable: nothing is rewritten or counted.
+		expect(await ledger.revalueStaleClosedWindows()).toMatchObject({
+			scanned: 0,
+			stamped: 0,
+		});
+
+		registerListPriceResolver(() => ({
+			sinceMs: 0,
+			inputPerM: 4,
+			cacheReadPerM: 0.2,
+			outputPerM: 20,
+		}));
+		try {
+			expect(await ledger.revalueStaleClosedWindows()).toMatchObject({
+				scanned: 1,
+				stamped: 1,
+				valueChanged: 1,
+			});
+		} finally {
+			registerListPriceResolver(null);
+		}
+		const after = await reload(w.id);
+		expect(after.unpricedTokens).toBe(0);
+		expect(after.valueUsd).toBeCloseTo(3, 9);
 	});
 });
 

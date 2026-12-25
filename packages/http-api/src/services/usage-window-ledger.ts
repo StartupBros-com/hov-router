@@ -415,8 +415,10 @@ export class UsageWindowLedger {
 
 	/**
 	 * Re-prices closed windows stamped with a projection_version other than
-	 * the current VALUE_PRICING_VERSION, from their stored per-model token
-	 * breakdowns (no request-table scan), at each window's own started_at era.
+	 * the current VALUE_PRICING_VERSION, and current ones whose unpriced tokens
+	 * can now be priced (a catalogue price that arrived after the close), from
+	 * their stored per-model token breakdowns (no request-table scan), at each
+	 * window's own started_at era.
 	 * This is what makes a VALUE_PRICING_VERSION bump take effect on history.
 	 *
 	 * Deliberately silent: never notifies IncidentService (a re-price is not a
@@ -481,6 +483,14 @@ export class UsageWindowLedger {
 					continue;
 				}
 				const valuation = valueWindowAggregates(aggregates, window.startedAt);
+				if (
+					window.projectionVersion === VALUE_PRICING_VERSION &&
+					valuation.unpricedTokens >= (window.unpricedTokens ?? 0)
+				) {
+					// Still unpriced and already current: not part of this pass.
+					summary.scanned--;
+					continue;
+				}
 				if (
 					valuation.requestCount !== window.requestCount ||
 					valuation.inputTokens !== window.inputTokens ||
