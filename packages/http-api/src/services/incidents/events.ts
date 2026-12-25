@@ -393,7 +393,7 @@ export class IncidentEventBridge {
 			 FROM accounts WHERE id = ?`,
 			[event.accountId],
 		);
-		if (!row || row.provider !== "codex") return;
+		if (row?.provider !== "codex") return;
 		const account = row as unknown as Account;
 		const offered = new Set(event.models);
 		const globalOverrides = getProviderModelDefaultOverrides().codex;
@@ -490,13 +490,11 @@ export class IncidentEventBridge {
 			if (tokens === 0) continue;
 			if (!(await isModelPriced(model))) continue;
 
-			const eras = LIST_PRICE_ERAS[model] ?? [];
-			const cause =
-				eras.length === 0
-					? `LIST_PRICE_ERAS has no era for ${model}`
-					: !selectListPriceEra(model, window.startedAt)
-						? `${model}'s first list-price era starts after the window opened`
-						: `${model}'s list-price era is missing a required tier or cache-write rate`;
+			const cause = selectListPriceEra(model, window.startedAt)
+				? `${model}'s list-price era is missing a required tier or cache-write rate`
+				: LIST_PRICE_ERAS[model]?.length
+					? `${model}'s first list-price era starts after the window opened`
+					: `LIST_PRICE_ERAS has no era for ${model}`;
 			const version = window.projectionVersion ?? VALUE_PRICING_VERSION;
 			await this.engine.observe(
 				{

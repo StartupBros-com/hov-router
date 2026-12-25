@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Logger } from "@hov-router/logger";
 import type { Account, RequestMeta } from "@hov-router/types";
-import type { ProxyContext } from "../proxy-types";
+import {
+	type ProxyContext,
+	RESPONSES_ADAPTER_SECRET_HEADER,
+} from "../proxy-types";
 
 const usageCollectorModule = await import("../../usage-collector");
 const { RoutingAttemptLedger } = await import("../routing-attempt-ledger");
@@ -13,6 +16,8 @@ const {
 	isCodexReasoningVerificationError,
 	proxyWithAccount,
 } = await import("../proxy-operations");
+
+const ADAPTER_SECRET = "reasoning-test-process-secret";
 
 function encodeBody(body: unknown): ArrayBuffer {
 	return new TextEncoder().encode(JSON.stringify(body)).buffer;
@@ -87,7 +92,8 @@ function makeProxyContext(): ProxyContext {
 		refreshInFlight: new Map(),
 		asyncWriter: { enqueue: mock(() => {}) } as never,
 		config: { getStorePayloads: () => true } as never,
-	};
+		internalProbeSecret: ADAPTER_SECRET,
+	} as ProxyContext;
 }
 
 function codexSuccessResponse(): Response {
@@ -144,12 +150,16 @@ function makeReasoningRequestBody(includeCacheControl = false): ArrayBuffer {
 	});
 }
 
-function makeReasoningRequest(body: ArrayBuffer): Request {
+function makeReasoningRequest(
+	body: ArrayBuffer,
+	headers: Record<string, string> = {},
+): Request {
 	return new Request("https://proxy.local/v1/messages", {
 		method: "POST",
 		headers: {
 			"content-type": "application/json",
 			"anthropic-version": "2023-06-01",
+			...headers,
 		},
 		body,
 	});
@@ -159,6 +169,7 @@ async function runCodexRecoveryScenario(
 	requestId: string,
 	responseForAttempt: (attempt: number) => Response,
 	body: ArrayBuffer = makeReasoningRequestBody(),
+	headers: Record<string, string> = {},
 ): Promise<{
 	response: Awaited<ReturnType<typeof proxyWithAccount>>;
 	outboundBodies: Array<Record<string, unknown>>;
@@ -185,7 +196,7 @@ async function runCodexRecoveryScenario(
 			);
 			return responseForAttempt(outboundBodies.length);
 		});
-		const request = makeReasoningRequest(body);
+		const request = makeReasoningRequest(body, headers);
 		const ledger = new RoutingAttemptLedger();
 		const response = await proxyWithAccount(
 			request,
@@ -862,4 +873,55 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 			usageCollector.mockRestore();
 		}
 	});
+});
+
+it("retries a Codex CLI history without its rejected reasoning, keeping the rest", async () => {
+	const user = {
+		type: "message",
+		role: "user",
+		content: [{ type: "input_text", text: "List the files" }],
+	};
+	const reasoning = {
+		type: "reasoning",
+		id: "rs_other_account",
+		summary: [],
+		encrypted_content: "cipher",
+	};
+	const call = {
+		type: "custom_tool_call",
+		call_id: "call_1",
+		name: "exec",
+		input: "ls",
+	};
+	const output = {
+		type: "custom_tool_call_output",
+		call_id: "call_1",
+		output: "a.txt",
+	};
+	const { response, outboundBodies } = await runCodexRecoveryScenario(
+		"native-history-reasoning-retry",
+		(attempt) =>
+			attempt === 1
+				? jsonErrorResponse(
+						"The encrypted content for item rs_other_account could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
+					)
+				: codexSuccessResponse(),
+		encodeBody({
+			model: "claude-sonnet-4-5",
+			max_tokens: 16,
+			stream: true,
+			messages: [{ role: "user", content: "List the files" }],
+			__hov_router_codex_passthrough: {
+				model: "gpt-5.4",
+				input: [user, reasoning, call, output],
+			},
+		}),
+		{ [RESPONSES_ADAPTER_SECRET_HEADER]: ADAPTER_SECRET },
+	);
+
+	expect(outboundBodies.map((body) => body.input)).toEqual([
+		[user, reasoning, call, output],
+		[user, call, output],
+	]);
+	expect((response as Response).status).toBe(200);
 });

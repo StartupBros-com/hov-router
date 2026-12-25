@@ -389,25 +389,50 @@ class API extends HttpClient {
 		}
 	}
 
-	async getAccounts(): Promise<Account[]> {
+	/** Run one request and log its result and duration; errors are rethrown as they came. */
+	private async logged<T>(
+		method: string,
+		url: string,
+		send: () => Promise<T>,
+	): Promise<T> {
 		const startTime = Date.now();
-		const url = "/api/accounts";
-
-		this.logger.debug(`→ GET ${url}`);
-
 		try {
-			const response = await this.get<Account[]>(url);
+			const response = await send();
 			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
+			this.logger.debug(`← ${method} ${url} - 200 (${duration}ms)`);
 			return response;
 		} catch (error) {
 			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
+			this.logger.error(`✗ ${method} ${url} - ERROR (${duration}ms)`, {
 				error: error instanceof Error ? error.message : String(error),
 				stack: error instanceof Error ? error.stack : undefined,
 			});
 			throw error;
 		}
+	}
+
+	/** Like `logged`, but an HttpError reaches the caller as a plain Error with the same message. */
+	private async loggedAsPlainError<T>(
+		method: string,
+		url: string,
+		send: () => Promise<T>,
+	): Promise<T> {
+		try {
+			return await this.logged(method, url, send);
+		} catch (error) {
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
+	async getAccounts(): Promise<Account[]> {
+		const url = "/api/accounts";
+
+		this.logger.debug(`→ GET ${url}`);
+
+		return this.logged("GET", url, () => this.get<Account[]>(url));
 	}
 
 	async getResetAdvisories(): Promise<ResetAdvisoriesResponse> {
@@ -461,60 +486,26 @@ class API extends HttpClient {
 		priority: number;
 		customEndpoint?: string;
 	}): Promise<{ authUrl: string; sessionId: string }> {
-		const startTime = Date.now();
 		const url = "/api/oauth/init";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<{ authUrl: string; sessionId: string }>(
-				url,
-				data,
-			);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<{ authUrl: string; sessionId: string }>(url, data),
+		);
 	}
 
 	async completeAddAccount(data: {
 		sessionId: string;
 		code: string;
 	}): Promise<OAuthAccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/oauth/callback";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<OAuthAccountCreatedApiResponse>(
-				url,
-				data,
-			);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<OAuthAccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addZaiAccount(data: {
@@ -524,27 +515,13 @@ class API extends HttpClient {
 		customEndpoint?: string;
 		modelMappings?: { [key: string]: string };
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/zai";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addOpenAIAccount(data: {
@@ -554,27 +531,13 @@ class API extends HttpClient {
 		customEndpoint: string;
 		modelMappings?: { [key: string]: string };
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/openai-compatible";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addNanoGPTAccount(data: {
@@ -691,27 +654,13 @@ class API extends HttpClient {
 		apiKey: string;
 		priority: number;
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/minimax";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addDeepseekAccount(data: {
@@ -720,27 +669,13 @@ class API extends HttpClient {
 		priority: number;
 		modelMappings?: { [key: string]: string };
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/deepseek";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addVertexAIAccount(data: {
@@ -749,51 +684,25 @@ class API extends HttpClient {
 		region: string;
 		priority: number;
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/vertex-ai";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async getAwsProfiles(): Promise<
 		Array<{ name: string; region: string | null }>
 	> {
-		const startTime = Date.now();
 		const url = "/api/aws/profiles";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response =
-				await this.get<Array<{ name: string; region: string | null }>>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		return this.logged("GET", url, () =>
+			this.get<Array<{ name: string; region: string | null }>>(url),
+		);
 	}
 
 	async addBedrockAccount(data: {
@@ -804,27 +713,13 @@ class API extends HttpClient {
 		cross_region_mode?: "geographic" | "global" | "regional";
 		customModel?: string;
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/bedrock";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addAnthropicCompatibleAccount(data: {
@@ -834,27 +729,13 @@ class API extends HttpClient {
 		customEndpoint?: string;
 		modelMappings?: { [key: string]: string };
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/anthropic-compatible";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addMetaAccount(data: {
@@ -864,27 +745,13 @@ class API extends HttpClient {
 		customEndpoint?: string;
 		modelMappings?: { [key: string]: string };
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/meta";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addOllamaAccount(data: {
@@ -893,27 +760,13 @@ class API extends HttpClient {
 		customEndpoint?: string;
 		modelMappings?: { [key: string]: string };
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/ollama";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async addOllamaCloudAccount(data: {
@@ -922,27 +775,13 @@ class API extends HttpClient {
 		priority: number;
 		modelMappings?: { [key: string]: string };
 	}): Promise<AccountCreatedApiResponse> {
-		const startTime = Date.now();
 		const url = "/api/accounts/ollama-cloud";
 
 		this.logger.debug(`→ POST ${url}`, safeAccountCreateLog(data));
 
-		try {
-			const response = await this.post<AccountCreatedApiResponse>(url, data);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<AccountCreatedApiResponse>(url, data),
+		);
 	}
 
 	async removeAccount(
@@ -950,49 +789,23 @@ class API extends HttpClient {
 		_name: string,
 		confirm: string,
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${id}`;
 
 		this.logger.debug(`→ DELETE ${url}`, { confirm });
 
-		try {
-			await this.delete(url, {
+		await this.loggedAsPlainError("DELETE", url, () =>
+			this.delete(url, {
 				body: JSON.stringify({ confirm }),
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← DELETE ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ DELETE ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+			}),
+		);
 	}
 
 	async getLogHistory(): Promise<LogEntry[]> {
-		const startTime = Date.now();
 		const url = "/api/logs/history";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<LogEntry[]>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		return this.logged("GET", url, () => this.get<LogEntry[]>(url));
 	}
 
 	async createEventSource(
@@ -1056,25 +869,16 @@ class API extends HttpClient {
 
 	async getRequestsSummary(
 		limit: number = API_LIMITS.requestsSummary,
+		range: { fromMs?: number | null; toMs?: number | null } = {},
 	): Promise<RequestSummary[]> {
-		const startTime = Date.now();
-		const url = `/api/requests?limit=${limit}`;
+		const params = new URLSearchParams({ limit: String(limit) });
+		if (range.fromMs != null) params.set("from", String(range.fromMs));
+		if (range.toMs != null) params.set("to", String(range.toMs));
+		const url = `/api/requests?${params}`;
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<RequestSummary[]>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		return this.logged("GET", url, () => this.get<RequestSummary[]>(url));
 	}
 
 	async getAnalytics(
@@ -1199,49 +1003,19 @@ class API extends HttpClient {
 	}
 
 	async pauseAccount(accountId: string): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/pause`;
 
 		this.logger.debug(`→ POST ${url}`);
 
-		try {
-			await this.post(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("POST", url, () => this.post(url));
 	}
 
 	async resumeAccount(accountId: string): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/resume`;
 
 		this.logger.debug(`→ POST ${url}`);
 
-		try {
-			await this.post(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("POST", url, () => this.post(url));
 	}
 
 	async forceResetRateLimit(accountId: string): Promise<{
@@ -1249,31 +1023,17 @@ class API extends HttpClient {
 		message: string;
 		usagePollTriggered: boolean;
 	}> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/force-reset-rate-limit`;
 
 		this.logger.debug(`→ POST ${url}`);
 
-		try {
-			const response = await this.post<{
+		return this.loggedAsPlainError("POST", url, () =>
+			this.post<{
 				success: boolean;
 				message: string;
 				usagePollTriggered: boolean;
-			}>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+			}>(url),
+		);
 	}
 
 	async refreshUsage(accountId: string): Promise<{
@@ -1281,28 +1041,17 @@ class API extends HttpClient {
 		message: string;
 		pollingRestarted: boolean;
 	}> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/refresh-usage`;
 
 		this.logger.debug(`→ POST ${url}`);
 
-		try {
-			const response = await this.post<{
+		return this.logged("POST", url, () =>
+			this.post<{
 				success: boolean;
 				message: string;
 				pollingRestarted: boolean;
-			}>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+			}>(url),
+		);
 	}
 
 	async renameAccount(
@@ -1340,108 +1089,56 @@ class API extends HttpClient {
 		accountId: string,
 		priority: number,
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/priority`;
 
 		this.logger.debug(`→ POST ${url}`, { priority });
 
-		try {
-			await this.post(url, { priority });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("POST", url, () =>
+			this.post(url, { priority }),
+		);
 	}
 
 	async updateAccountAutoFallback(
 		accountId: string,
 		enabled: boolean,
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/auto-fallback`;
 
 		this.logger.debug(`→ POST ${url}`, { enabled });
 
-		try {
-			await this.post(url, {
+		await this.loggedAsPlainError("POST", url, () =>
+			this.post(url, {
 				enabled: enabled ? 1 : 0,
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+			}),
+		);
 	}
 
 	async updateAccountBillingType(
 		accountId: string,
 		billingType: "plan" | "api" | "auto",
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/billing-type`;
 
 		this.logger.debug(`→ POST ${url}`, { billingType });
 
-		try {
-			await this.post(url, { billingType });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("POST", url, () =>
+			this.post(url, { billingType }),
+		);
 	}
 
 	async updateAccountAutoPauseOnOverage(
 		accountId: string,
 		enabled: boolean,
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/auto-pause-on-overage`;
 
 		this.logger.debug(`→ POST ${url}`, { enabled });
 
-		try {
-			await this.post(url, {
+		await this.loggedAsPlainError("POST", url, () =>
+			this.post(url, {
 				enabled: enabled ? 1 : 0,
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+			}),
+		);
 	}
 
 	async updateAccountCodexCreditDrain(
@@ -1554,7 +1251,6 @@ class API extends HttpClient {
 		accountId: string,
 		customEndpoint: string | null,
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/custom-endpoint`;
 
 		this.logger.debug(`→ POST ${url}`, {
@@ -1562,30 +1258,17 @@ class API extends HttpClient {
 			configured: customEndpoint !== null,
 		});
 
-		try {
-			await this.post(url, {
+		await this.loggedAsPlainError("POST", url, () =>
+			this.post(url, {
 				customEndpoint,
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+			}),
+		);
 	}
 
 	async updateAccountModelMappings(
 		accountId: string,
 		modelMappings: { [key: string]: string | string[] },
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/accounts/${accountId}/model-mappings`;
 
 		this.logger.debug(`→ POST ${url}`, {
@@ -1593,23 +1276,11 @@ class API extends HttpClient {
 			logicalModelCount: Object.keys(modelMappings).length,
 		});
 
-		try {
-			await this.post(url, {
+		await this.loggedAsPlainError("POST", url, () =>
+			this.post(url, {
 				modelMappings,
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+			}),
+		);
 	}
 
 	async getStrategy(): Promise<{
@@ -1640,117 +1311,53 @@ class API extends HttpClient {
 	}
 
 	async setStrategy(strategy: string): Promise<void> {
-		const startTime = Date.now();
 		const url = "/api/config/strategy";
 
 		this.logger.debug(`→ POST ${url}`, { strategy });
 
-		try {
-			await this.post(url, { strategy });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("POST", url, () =>
+			this.post(url, { strategy }),
+		);
 	}
 
 	async getModelCapacityRouting(): Promise<{
 		mode: "off" | "exhausted";
 		source: "env" | "file" | "default";
 	}> {
-		const startTime = Date.now();
 		const url = "/api/config/model-capacity-routing";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<{
+		return this.logged("GET", url, () =>
+			this.get<{
 				mode: "off" | "exhausted";
 				source: "env" | "file" | "default";
-			}>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+			}>(url),
+		);
 	}
 
 	async setModelCapacityRouting(mode: "off" | "exhausted"): Promise<void> {
-		const startTime = Date.now();
 		const url = "/api/config/model-capacity-routing";
 
 		this.logger.debug(`→ POST ${url}`, { mode });
 
-		try {
-			await this.post(url, { mode });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		await this.logged("POST", url, () => this.post(url, { mode }));
 	}
 
 	async getAgents(): Promise<AgentsResponse> {
-		const startTime = Date.now();
 		const url = "/api/agents";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<AgentsResponse>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		return this.logged("GET", url, () => this.get<AgentsResponse>(url));
 	}
 
 	async updateAgentPreference(agentId: string, model: string): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/agents/${agentId}/preference`;
 
 		this.logger.debug(`→ POST ${url}`, { agentId, model });
 
-		try {
-			await this.post(url, { model });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("POST", url, () => this.post(url, { model }));
 	}
 
 	/**
@@ -1759,26 +1366,11 @@ class API extends HttpClient {
 	 * model and cannot express "no override".
 	 */
 	async clearAgentPreference(agentId: string): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/agents/${agentId}/preference`;
 
 		this.logger.debug(`→ DELETE ${url}`, { agentId });
 
-		try {
-			await this.delete(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← DELETE ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ DELETE ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("DELETE", url, () => this.delete(url));
 	}
 
 	async updateAgent(
@@ -1927,28 +1519,17 @@ class API extends HttpClient {
 		requestDays: number;
 		storePayloads: boolean;
 	}> {
-		const startTime = Date.now();
 		const url = "/api/config/retention";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<{
+		return this.logged("GET", url, () =>
+			this.get<{
 				payloadDays: number;
 				requestDays: number;
 				storePayloads: boolean;
-			}>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+			}>(url),
+		);
 	}
 
 	async setRetention(partial: {
@@ -1956,203 +1537,93 @@ class API extends HttpClient {
 		requestDays?: number;
 		storePayloads?: boolean;
 	}): Promise<void> {
-		const startTime = Date.now();
 		const url = "/api/config/retention";
 
 		this.logger.debug(`→ POST ${url}`, { partial });
 
-		try {
-			await this.post(url, partial);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		await this.logged("POST", url, () => this.post(url, partial));
 	}
 
 	async getCacheKeepaliveTtl(): Promise<{ ttlMinutes: number }> {
-		const startTime = Date.now();
 		const url = "/api/config/keepalive";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<{ ttlMinutes: number }>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		return this.logged("GET", url, () => this.get<{ ttlMinutes: number }>(url));
 	}
 
 	async setCacheKeepaliveTtl(body: { ttlMinutes: number }): Promise<void> {
-		const startTime = Date.now();
 		const url = "/api/config/keepalive";
 
 		this.logger.debug(`→ POST ${url}`, { body });
 
-		try {
-			await this.post(url, body);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		await this.logged("POST", url, () => this.post(url, body));
 	}
 
 	async getSystemCacheTtl(): Promise<{ system_prompt_cache_ttl_1h: boolean }> {
-		const startTime = Date.now();
 		const url = "/api/config/cache-ttl";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<{ system_prompt_cache_ttl_1h: boolean }>(
-				url,
-			);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		return this.logged("GET", url, () =>
+			this.get<{ system_prompt_cache_ttl_1h: boolean }>(url),
+		);
 	}
 
 	async setSystemCacheTtl(enabled: boolean): Promise<void> {
-		const startTime = Date.now();
 		const url = "/api/config/cache-ttl";
 
 		this.logger.debug(`→ POST ${url}`, { enabled });
 
-		try {
-			await this.post(url, { enabled });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		await this.logged("POST", url, () => this.post(url, { enabled }));
 	}
 
 	async getUsageThrottling(): Promise<{
 		fiveHourEnabled: boolean;
 		weeklyEnabled: boolean;
 	}> {
-		const startTime = Date.now();
 		const url = "/api/config/usage-throttling";
 
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<{
+		return this.logged("GET", url, () =>
+			this.get<{
 				fiveHourEnabled: boolean;
 				weeklyEnabled: boolean;
-			}>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+			}>(url),
+		);
 	}
 
 	async setUsageThrottling(settings: {
 		fiveHourEnabled: boolean;
 		weeklyEnabled: boolean;
 	}): Promise<void> {
-		const startTime = Date.now();
 		const url = "/api/config/usage-throttling";
 
 		this.logger.debug(`→ POST ${url}`, settings);
 
-		try {
-			await this.post(url, settings);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		await this.logged("POST", url, () => this.post(url, settings));
 	}
 
 	async cleanupNow(): Promise<CleanupResponse> {
-		const startTime = Date.now();
 		const url = "/api/maintenance/cleanup";
 
 		this.logger.debug(`→ POST ${url}`);
 
-		try {
-			const response = await this.post<CleanupResponse>(url, undefined, {
+		return this.logged("POST", url, () =>
+			this.post<CleanupResponse>(url, undefined, {
 				timeout: 10 * 60 * 1000,
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+			}),
+		);
 	}
 
 	private async tokenHealthRequest<T>(
 		url: string,
 		_description: string,
 	): Promise<T> {
-		const startTime = Date.now();
-
 		this.logger.debug(`→ GET ${url}`);
 
-		try {
-			const response = await this.get<T>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
+		return this.logged("GET", url, () => this.get<T>(url));
 	}
 
 	async getTokenHealth(): Promise<TokenHealthGlobalResponse> {
@@ -2177,26 +1648,13 @@ class API extends HttpClient {
 		keyId: string,
 		role: "admin" | "api-only",
 	): Promise<void> {
-		const startTime = Date.now();
 		const url = `/api/api-keys/${encodeURIComponent(keyId)}/role`;
 
 		this.logger.debug(`→ PATCH ${url}`, { role });
 
-		try {
-			await this.patch(url, { role });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← PATCH ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ PATCH ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
+		await this.loggedAsPlainError("PATCH", url, () =>
+			this.patch(url, { role }),
+		);
 	}
 
 	async getCombos(): Promise<{ combos: (Combo & { slot_count: number })[] }> {

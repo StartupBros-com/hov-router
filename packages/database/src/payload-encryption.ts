@@ -43,7 +43,7 @@ export function initPayloadEncryption(): Promise<boolean> {
 }
 
 async function doInit(): Promise<boolean> {
-	const keyHex = process.env.PAYLOAD_ENCRYPTION_KEY;
+	const keyHex = process.env.PAYLOAD_ENCRYPTION_KEY?.trim();
 	if (!keyHex) {
 		log.info("PAYLOAD_ENCRYPTION_KEY not set — payloads stored in plaintext");
 		return false;
@@ -85,9 +85,9 @@ async function doInit(): Promise<boolean> {
 }
 
 /**
- * Encrypt a UTF-8 string. When encryption is disabled, returns the input
- * unchanged (no `enc:` prefix). Throws if the underlying Web Crypto call
- * fails — callers should let this propagate so a write error is observable
+ * Encrypt a UTF-8 string. With no key set, returns the input unchanged (no
+ * `enc:` prefix). Throws if a key is set but did not load, or if the underlying
+ * Web Crypto call fails — callers should let this propagate so a write error is observable
  * rather than silently storing plaintext.
  *
  * Awaits `initPayloadEncryption()` first so callers (especially Bun workers,
@@ -97,7 +97,14 @@ async function doInit(): Promise<boolean> {
  */
 export async function encryptPayload(plaintext: string): Promise<string> {
 	await initPayloadEncryption();
-	if (!encryptionKey) return plaintext;
+	if (!encryptionKey) {
+		if (process.env.PAYLOAD_ENCRYPTION_KEY?.trim()) {
+			throw new Error(
+				"PAYLOAD_ENCRYPTION_KEY is set but unusable; refusing to store plaintext",
+			);
+		}
+		return plaintext;
+	}
 
 	const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
 	const encoded = new TextEncoder().encode(plaintext);

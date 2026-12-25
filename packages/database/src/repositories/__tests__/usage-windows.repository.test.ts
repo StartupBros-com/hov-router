@@ -639,6 +639,12 @@ describe("UsageWindowsRepository re-valuation", () => {
 		projectionVersion: "v2",
 	};
 
+	/** What a reader of a window closed at `version` expects to replace. */
+	const stored = (version: string | null) => ({
+		projectionVersion: version,
+		modelBreakdown: closeInput(version).modelBreakdown,
+	});
+
 	async function seed(
 		repo: UsageWindowsRepository,
 		key: string,
@@ -719,8 +725,12 @@ describe("UsageWindowsRepository re-valuation", () => {
 		const repo = makeRepo(db);
 		const a = await seed(repo, "a", "v1");
 		const b = await seed(repo, "b", null);
-		expect(await repo.revalueClosedWindow(a.id, revalue, "v1")).toBe(true);
-		expect(await repo.revalueClosedWindow(b.id, revalue, null)).toBe(true);
+		expect(await repo.revalueClosedWindow(a.id, revalue, stored("v1"))).toBe(
+			true,
+		);
+		expect(await repo.revalueClosedWindow(b.id, revalue, stored(null))).toBe(
+			true,
+		);
 		const rows = await repo.listWindows({});
 		for (const r of rows) {
 			expect(r.valueUsd).toBe(2);
@@ -737,9 +747,28 @@ describe("UsageWindowsRepository re-valuation", () => {
 		const repo = makeRepo(db);
 		const a = await seed(repo, "a", "v1");
 		const open = await seed(repo, "d", "open");
-		expect(await repo.revalueClosedWindow(a.id, revalue, "other")).toBe(false);
-		expect(await repo.revalueClosedWindow(a.id, revalue, null)).toBe(false);
-		expect(await repo.revalueClosedWindow(open.id, revalue, null)).toBe(false);
+		expect(
+			await repo.revalueClosedWindow(a.id, revalue, {
+				...stored("v1"),
+				projectionVersion: "other",
+			}),
+		).toBe(false);
+		expect(
+			await repo.revalueClosedWindow(a.id, revalue, {
+				...stored("v1"),
+				projectionVersion: null,
+			}),
+		).toBe(false);
+		// The same version, but a re-aggregation replaced the breakdown.
+		expect(
+			await repo.revalueClosedWindow(a.id, revalue, {
+				...stored("v1"),
+				modelBreakdown: { other: {} },
+			}),
+		).toBe(false);
+		expect(await repo.revalueClosedWindow(open.id, revalue, stored(null))).toBe(
+			false,
+		);
 		const rows = await repo.listWindows({});
 		expect(rows.find((r) => r.id === a.id)?.valueUsd).toBe(1);
 		expect(rows.find((r) => r.id === open.id)?.valueUsd).toBeNull();

@@ -10,8 +10,9 @@
  *
  * Usage: bun run scripts/check-squash-commit-parse.ts "$GITHUB_EVENT_PATH"
  *
- * Remove this script, its step in .github/workflows/prepare-router-artifacts.yml and its
- * test once release-please's parser accepts fixtures/squash-parse/pr795-body.txt.
+ * release-please 17.13 accepts fixtures/squash-parse/pr795-body.txt, which was the
+ * condition for removing this script. It stays because the parser still rejects other
+ * shapes, such as a second entry with a broken scope.
  */
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";

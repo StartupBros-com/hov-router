@@ -88,7 +88,7 @@ function rawTextBlocks(content: Body): string[] {
  * which strips it: a text is stripped once, and a second strip takes words the first one kept.
  */
 export function compactionContinuationBlockInMessage(msg: Body): string | null {
-	if (!msg || msg.role !== "user") return null;
+	if (msg?.role !== "user") return null;
 	const texts = rawTextBlocks(msg.content);
 	for (let i = texts.length - 1; i >= 0; i--) {
 		if (isCompactionContinuationBlock(texts[i])) return texts[i];
