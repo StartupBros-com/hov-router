@@ -136,10 +136,10 @@ const KNOWN_ERROR_META: Record<
 	org_permission_denied: {
 		title: "Organization denied this account",
 		description:
-			"Anthropic returned 403 permission_error for this account. Nothing " +
-			"about its own quota is wrong — the organization that owns it " +
-			"forbids the request: after a failed payment, or because an admin " +
-			"disabled OAuth apps or Claude Code subscription access. The account " +
+			"Anthropic refuses this account's organization. Nothing about its " +
+			"own quota is wrong: a payment failed, an admin turned off OAuth apps " +
+			"or Claude Code subscription access, or Anthropic disabled the " +
+			"organization. The account " +
 			"is benched and the request fails over to another account.",
 		suggestion:
 			"Check the account's billing on claude.ai first: a failed payment " +

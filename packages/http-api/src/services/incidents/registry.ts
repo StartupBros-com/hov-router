@@ -55,7 +55,7 @@ export const INCIDENT_RULES: Readonly<
 		category: "account",
 		title: "Anthropic refused account organization",
 		description:
-			"Anthropic returned 403 permission_error for the account's organization (typically billing or Claude Code access).",
+			"Anthropic refuses the account's organization (typically billing, Claude Code access, or a disabled organization).",
 		defaultTier: "page",
 		defaultSeverity: "warning",
 		holdDownMs: 0,

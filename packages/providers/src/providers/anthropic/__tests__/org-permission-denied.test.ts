@@ -69,6 +69,20 @@ describe("isAnthropicOrgPermissionDenied", () => {
 		expect(await isAnthropicOrgPermissionDenied(response)).toBe(true);
 	});
 
+	it("returns true for a disabled organization, which answers 400", async () => {
+		const disabled = (status: number, message: string, type: string) =>
+			isAnthropicOrgPermissionDenied(
+				jsonResponse(status, { type: "error", error: { type, message } }),
+			);
+		const sentence = "This organization has been disabled.";
+
+		expect(await disabled(400, sentence, "invalid_request_error")).toBe(true);
+		expect(
+			await disabled(400, `messages.0: ${sentence}`, "invalid_request_error"),
+		).toBe(false);
+		expect(await disabled(429, sentence, "invalid_request_error")).toBe(false);
+	});
+
 	it("does not require the x-should-retry header to be present", async () => {
 		// The header was observed on the usage endpoint, but requiring it would
 		// fail closed — back to today's broken pass-through — if Anthropic omits

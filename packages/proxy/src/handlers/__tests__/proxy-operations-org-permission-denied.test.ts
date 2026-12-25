@@ -27,7 +27,7 @@ import { resetRateLimitProbeGatesForTests } from "../rate-limit-cooldown";
  * of the failover guards (401 / 429 / 529 / model-unavailable) and fell
  * through to forwardToClient, so the client saw the error even with healthy
  * accounts still in the pool. This exercises the proxy-operations.ts wiring
- * (handleOrgPermissionDenied403 inside the handleRawAttemptFailure
+ * (handleOrgPermissionDenied inside the handleRawAttemptFailure
  * classification boundary), as opposed to
  * anthropic/__tests__/org-permission-denied.test.ts which exercises the
  * predicate directly.
@@ -580,5 +580,20 @@ describe("proxyWithAccount — account holds that fail over", () => {
 
 		expect(result?.status).toBe(400);
 		expect(markCalls(ctx)).toHaveLength(0);
+	});
+
+	it("benches a login whose organization is disabled, though that answers 400", async () => {
+		upstream(400, {
+			type: "invalid_request_error",
+			message: "This organization has been disabled.",
+		});
+		const ctx = makeCtx();
+		const body = makeRequestBody();
+
+		expect(
+			await runProxy(makeAccount(), ctx, makeRequest(body), body),
+		).toBeNull();
+		expect(markCalls(ctx)[0][2]).toBe("org_permission_denied");
+		expect(routingAttemptCalls(ctx)[0][0]).toMatchObject({ statusCode: 400 });
 	});
 });

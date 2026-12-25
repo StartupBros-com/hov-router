@@ -5855,11 +5855,11 @@ export async function proxyWithAccount(
 		 * the pool in a short window is the signal to look for when debugging a
 		 * fully-dark pool.
 		 */
-		const handleOrgPermissionDenied403 = async (
+		const handleOrgPermissionDenied = async (
 			failureResponse: Response,
 			attemptedModel = currentTransportModel || effectiveBodyContext.getModel(),
 		): Promise<RawAttemptFailureClassification | null> => {
-			if (failureResponse.status !== 403 || !isClaudeProvider) return null;
+			if (!isClaudeProvider) return null;
 			// Passed un-cloned on purpose: the predicate clones internally and
 			// never consumes its argument, so wrapping it in another clone here
 			// would strand a tee branch for every non-matching 403 (issue #356).
@@ -5891,7 +5891,7 @@ export async function proxyWithAccount(
 			routingAttemptLedger?.blockAccount(account.id);
 			recordRequestRateLimitOutcome(req, {
 				accountId: account.id,
-				status: 403,
+				status: failureResponse.status,
 				scope: "account",
 				family: attemptedModel ? getModelFamily(attemptedModel) : null,
 				attemptedModel,
@@ -5908,7 +5908,7 @@ export async function proxyWithAccount(
 				);
 			} else {
 				log.warn(
-					`Account ${account.name} org_permission_denied (403${attemptedModel ? `, model=${attemptedModel}` : ""}) — ` +
+					`Account ${account.name} org_permission_denied (${failureResponse.status}${attemptedModel ? `, model=${attemptedModel}` : ""}) — ` +
 						"organization forbids OAuth/Claude Code access for this account; " +
 						"benching account and failing over to next account",
 				);
@@ -5936,7 +5936,7 @@ export async function proxyWithAccount(
 				accountId: account.id,
 				attemptedModel: attemptedModel,
 				modelFamily: attemptedModel ? getModelFamily(attemptedModel) : null,
-				statusCode: 403,
+				statusCode: failureResponse.status,
 				reason,
 				upstreamEvidence: await captureSanitizedUpstreamEvidence(
 					ctx,
@@ -6522,7 +6522,7 @@ export async function proxyWithAccount(
 			routingAttemptLedger?.observePhysicalResponse(failureResponse.status);
 			const classification =
 				(await handleExtraUsageExhausted400(failureResponse, attemptedModel)) ??
-				(await handleOrgPermissionDenied403(failureResponse, attemptedModel)) ??
+				(await handleOrgPermissionDenied(failureResponse, attemptedModel)) ??
 				(await handlePaymentRequired402(failureResponse, attemptedModel)) ??
 				(await handleExactModel429(failureResponse, attemptedModel)) ??
 				(await handleScopedAnthropic429(failureResponse, attemptedModel));

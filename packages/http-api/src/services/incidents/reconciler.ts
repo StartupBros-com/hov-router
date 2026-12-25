@@ -777,7 +777,7 @@ export class IncidentReconciler {
 					title: held ? "Anthropic requires account verification" : undefined,
 					summary: held
 						? `Anthropic is holding account ${row.name} until it is verified (403 verification_required). Complete the verification on claude.ai, then clear the cooldown; the router fails over meanwhile.`
-						: `Anthropic is refusing account ${row.name}'s organization (403 permission_error). Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
+						: `Anthropic is refusing account ${row.name}'s organization. Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
 					blastRadius,
 					accountId: row.id,
 					accountName: row.name,
