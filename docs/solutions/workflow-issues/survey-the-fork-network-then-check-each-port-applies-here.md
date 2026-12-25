@@ -133,6 +133,8 @@ providers and clients do that no documentation says.
 
 - **Search GitHub again on every pass**, by topic and by push date. The first list reused an
   earlier comparison and missed yetone/magpie, three months old and the best single source.
+- **Read each README's feature list too.** A commit list shows fixes, not what a project was
+  built with from the start.
 - **Pick by subject line, then read the diff.** Large gateways gave nothing this way.
 - **Run the client before porting a claim about it.** Point the installed `claude` or `codex`
   at a small local server that answers with canned replies and logs the request. No provider
@@ -157,6 +159,9 @@ Real differences that did not pass the four checks. Each names what would reopen
 | Reading banked Claude limit resets (`?cedar_ember=1`) | errhythm/ccswap `3708bbc` | the operator wants it: the request must name itself Claude Code |
 | A quota floor per account, and usage-limit headers for Claude Code when the pool is spent | ndycode/codex-multi-auth `ef7e814`, KarpelesLab/teamclaude `e6a4fdf` | the current holds and 503 text prove too little |
 | Local web search, masking keys in payloads, pinning OpenRouter backends | better-ccflare forks | someone asks for the feature |
+| Swapping secrets in a prompt for placeholders and restoring them in the reply | yetone/magpie README | the operator wants it: it touches every request and must keep the prompt cache valid |
+| Token or spend limits per client key | yetone/magpie, caidaoli/ccLoad READMEs | the router is shared beyond our own hosts |
+| A small model that picks the model for each turn, and request plugins | yetone/magpie README | route profiles and combos stop being enough |
 
 ## Why This Matters
 
