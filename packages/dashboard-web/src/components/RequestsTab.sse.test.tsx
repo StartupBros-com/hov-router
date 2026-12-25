@@ -37,12 +37,14 @@ mock.module("../hooks/queries", () => ({
 		error: null,
 		refetch: () => {},
 	}),
+	useRequestsInRange: () => ({ data: rangeData, isError: false }),
 	useAccounts: () => ({ data: [] }),
 	useApiKeys: () => ({ data: [] }),
 }));
 mock.module("../hooks/useRequestStream", () => ({
 	useRequestStream: () => {},
 }));
+let rangeData: typeof data | undefined;
 function Modal() {
 	return null;
 }
@@ -111,6 +113,7 @@ function modal() {
 beforeEach(() => {
 	hooks = [];
 	cursor = 0;
+	rangeData = undefined;
 	data = {
 		requests: [request("first")],
 		detailsMap: new Map([["first", summary("first", 0)]]),
@@ -257,5 +260,53 @@ describe("RequestsTab model badge", () => {
 				textOf(element.props.children).startsWith("Requested:"),
 			),
 		).toBeUndefined();
+	});
+});
+
+describe("RequestsTab date range", () => {
+	it("shows range history the live list does not reach", () => {
+		const rowIds = () => {
+			const ids: unknown[] = [];
+			find(render(), (element) => {
+				const id = element.props["data-request-id"];
+				if (id) ids.push(id);
+				return false;
+			});
+			return ids;
+		};
+		const setTo = (value: string) => {
+			const toggle = find(
+				render(),
+				(element) => element.props["aria-expanded"] === false,
+			);
+			(toggle?.props.onClick as (() => void) | undefined)?.();
+			const input = find(render(), (element) => element.props.id === "date-to");
+			if (!input) throw new Error("To input is missing");
+			(input.props.onChange as (e: unknown) => void)({ target: { value } });
+		};
+		rangeData = {
+			requests: [
+				{ ...request("old"), meta: { ...request("old").meta, timestamp: 0 } },
+			],
+			detailsMap: new Map([["old", summary("old", 200)]]),
+		};
+		expect(rowIds()).toEqual(["first"]);
+
+		setTo("2026-11-01T00:00");
+
+		expect(rowIds()).toEqual(["first", "old"]);
+
+		const from = find(render(), (element) => element.props.id === "date-from");
+		(from?.props.onChange as (e: unknown) => void)({
+			target: { value: "2026-10-01T00:00" },
+		});
+		expect(
+			find(
+				render(),
+				(element) =>
+					element.props.title ===
+					"No matches in the newest 50 requests of this range",
+			),
+		).toBeDefined();
 	});
 });

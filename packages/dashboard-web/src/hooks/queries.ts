@@ -27,6 +27,7 @@ import {
 } from "../api";
 import { ALERTS_LIST_LIMIT } from "../lib/alert-attention";
 import { queryKeys } from "../lib/query-keys";
+import type { RequestDateBounds } from "../lib/request-date-range";
 import {
 	fetchRouteLanes,
 	isStaleRouteLanesError,
@@ -822,6 +823,29 @@ export const useRequests = (limit: number, _refetchInterval?: number) => {
 	});
 };
 
+/**
+ * The newest requests inside a date range that ends before now, which the live
+ * newest-`limit` list may not reach. Idle without an upper bound: a range open
+ * to the present is a slice of the live list.
+ */
+export const useRequestsInRange = (
+	limit: number,
+	{ fromMs, toMs }: RequestDateBounds,
+) => {
+	return useQuery({
+		queryKey: queryKeys.requestsInRange(limit, fromMs, toMs ?? 0),
+		queryFn: async (): Promise<RequestSnapshot> => {
+			const summaries = await api.getRequestsSummary(limit, { fromMs, toMs });
+			return {
+				requests: summaries.map(summaryToPlaceholder),
+				detailsMap: new Map(summaries.map((s) => [s.id, s])),
+			};
+		},
+		enabled: toMs !== null,
+		refetchInterval: false,
+	});
+};
+
 export const useLogHistory = () => {
 	return useQuery({
 		queryKey: queryKeys.logHistory(),
@@ -1315,18 +1339,24 @@ export const useDeleteCombo = () => {
 	});
 };
 
+export const getUpdateComboMutationOptions = (queryClient: QueryClient) => ({
+	mutationFn: (params: {
+		id: string;
+		name?: string;
+		description?: string;
+		enabled?: boolean;
+	}) => api.updateCombo(params.id, params),
+	onSuccess: async (_data: unknown, { id }: { id: string }) => {
+		await Promise.all([
+			invalidateManagedRouting(queryClient, ROUTING_CONFIGURATION_INVALIDATION),
+			queryClient.invalidateQueries({ queryKey: ["combo", id] }),
+		]);
+	},
+});
+
 export const useUpdateCombo = () => {
 	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: (params: {
-			id: string;
-			name?: string;
-			description?: string;
-			enabled?: boolean;
-		}) => api.updateCombo(params.id, params),
-		onSuccess: () =>
-			invalidateManagedRouting(queryClient, ROUTING_CONFIGURATION_INVALIDATION),
-	});
+	return useMutation(getUpdateComboMutationOptions(queryClient));
 };
 
 export const useGetCombo = (id: string | null) => {

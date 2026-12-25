@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { CLAUDE_MODEL_IDS } from "./models";
-import { LIST_PRICE_ERAS, type ListPriceEra } from "./value-pricing";
 import {
+	LIST_PRICE_ERAS,
+	type ListPriceEra,
+	registerListPriceResolver,
+} from "./value-pricing";
+import {
+	keepStoredPrices,
 	valueWindowAggregates,
 	type WindowTokenAggregate,
 } from "./window-valuation";
@@ -297,5 +302,54 @@ describe("valueWindowAggregates long-context tier", () => {
 		);
 		expect(result.valueUsd).toBeCloseTo((150_000 * 2 + 10_000 * 10) / 1e6, 10);
 		expect(result.modelBreakdown[PRICED_MODEL].longContext).toEqual(longSubset);
+	});
+});
+
+describe("keepStoredPrices for a model with no hand entry", () => {
+	const MODEL = "claude-opus-9-9";
+	// Today's catalogue: 1 per 1M in, 2 per 1M out. Stored at 10 and 20.
+	beforeEach(() =>
+		registerListPriceResolver(() => ({
+			sinceMs: ERA_SINCE_MS,
+			inputPerM: 1,
+			cacheReadPerM: 0.1,
+			outputPerM: 2,
+		})),
+	);
+	afterEach(() => registerListPriceResolver(null));
+
+	const stored = {
+		[MODEL]: {
+			requestCount: 1,
+			inputTokens: 1_000_000,
+			cacheReadInputTokens: 0,
+			cacheCreationInputTokens: 0,
+			outputTokens: 1_000_000,
+			valueUsd: 30,
+		},
+	};
+	const revalue = (tokens: Partial<WindowTokenAggregate>) =>
+		keepStoredPrices(
+			valueWindowAggregates([agg({ model: MODEL, ...tokens })], AT_MS),
+			stored,
+			{ atMs: AT_MS, sameVersion: false, resolveModel: (model) => model },
+		);
+
+	it("keeps the stored figure and prices only the added tokens", () => {
+		const { valuation, outgrown } = revalue({
+			inputTokens: 1_000_001,
+			outputTokens: 1_000_000,
+		});
+		expect(valuation.valueUsd).toBeCloseTo(30.000001, 9);
+		expect(valuation.modelBreakdown[MODEL].valueUsd).toBe(valuation.valueUsd);
+		expect(outgrown).toEqual([]);
+	});
+
+	it("prices the whole model again when any token class shrank", () => {
+		const { valuation } = revalue({
+			inputTokens: 2_000_000,
+			outputTokens: 999_999,
+		});
+		expect(valuation.valueUsd).toBeCloseTo(2 + 1.999998, 9);
 	});
 });

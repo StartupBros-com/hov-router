@@ -6,8 +6,8 @@ import {
 	findEraRateMismatches,
 	isAccountAvailable,
 	isValidModelId,
-	LIST_PRICE_ERAS,
 	type PricingCatalog,
+	selectListPriceEra,
 	upstreamKeyState,
 	VALUE_PRICING_VERSION,
 } from "@hov-router/core";
@@ -768,11 +768,16 @@ export class IncidentReconciler {
 					},
 				});
 			} else if (status.reason === "refused") {
+				const held =
+					row.rate_limited_reason === "account_verification_required";
 				orgRefusedSignals.push({
 					ruleId: "account.org_refused",
 					fingerprint: `account.org_refused:${row.id}`,
 					severity,
-					summary: `Anthropic is refusing account ${row.name}'s organization (403 permission_error). Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
+					title: held ? "Anthropic requires account verification" : undefined,
+					summary: held
+						? `Anthropic is holding account ${row.name} until it is verified (403 verification_required). Complete the verification on claude.ai, then clear the cooldown; the router fails over meanwhile.`
+						: `Anthropic is refusing account ${row.name}'s organization (403 permission_error). Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
 					blastRadius,
 					accountId: row.id,
 					accountName: row.name,
@@ -787,7 +792,7 @@ export class IncidentReconciler {
 					ruleId: "account.payment_required",
 					fingerprint: `account.payment_required:${row.id}`,
 					severity,
-					summary: `Provider returned HTTP 402 Payment Required for ${row.name} (${row.provider}). Check billing or credit balance, then clear the cooldown to resume routing.`,
+					summary: `Provider requires payment for ${row.name} (${row.provider}). Check billing or credit balance, then clear the cooldown to resume routing.`,
 					blastRadius,
 					accountId: row.id,
 					accountName: row.name,
@@ -1049,7 +1054,16 @@ export class IncidentReconciler {
 			 WHERE rule_id = 'catalog.unpriced_window' AND status IN ('pending', 'open')`,
 		);
 		for (const row of unpricedRows) {
-			if (row.model && (LIST_PRICE_ERAS[row.model]?.length ?? 0) > 0) {
+			if (!row.model || !selectListPriceEra(row.model, nowMs)) continue;
+			const stillUnpriced = await this.db.queryMain(
+				`SELECT 1 FROM usage_windows w, json_each(w.model_breakdown) m
+				 WHERE w.closed_at IS NOT NULL AND w.unpriced_tokens > 0
+				   AND json_valid(w.model_breakdown) AND m.key = ?
+				   AND json_extract(m.value, '$.valueUsd') IS NULL
+				 LIMIT 1`,
+				[row.model],
+			);
+			if (stillUnpriced.length === 0) {
 				await this.engine.resolveByFingerprint(row.fingerprint, nowMs);
 			}
 		}
