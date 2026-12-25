@@ -54,4 +54,7 @@ export {
 	consumeCodexResetCredit,
 	fetchCodexResetCredits,
 } from "./reset-credits";
-export { parseCodexUsageHeaders } from "./usage";
+export {
+	codexAccountWindowsHaveRoom,
+	parseCodexUsageHeaders,
+} from "./usage";

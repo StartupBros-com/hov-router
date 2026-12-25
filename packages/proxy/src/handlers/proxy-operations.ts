@@ -5773,7 +5773,10 @@ export async function proxyWithAccount(
 			// never consumes its argument, so wrapping it in another clone here
 			// would strand a tee branch for every non-matching 403 (issue #356).
 			const hold = await readAnthropicVerificationHold(failureResponse);
-			if (!hold && !(await isAnthropicOrgPermissionDenied(failureResponse))) {
+			if (
+				!hold &&
+				!(await isAnthropicOrgPermissionDenied(failureResponse, url.pathname))
+			) {
 				return null;
 			}
 			// The routing ledger keeps the org reason for both: its reason column
@@ -8004,6 +8007,7 @@ export async function proxyWithAccount(
 						requestMeta.id,
 						attemptProxyContext(),
 						req.headers.get("anthropic-beta"),
+						error.errorResetsAt,
 					);
 				}
 				if (candidateId && routeCircuitPenalized) {

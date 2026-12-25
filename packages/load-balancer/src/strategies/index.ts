@@ -11,6 +11,7 @@ import {
 	requiresSessionDurationTracking,
 } from "@hov-router/types";
 import { isPeekAvailable } from "./peek-availability";
+import { resetAccountSessionSafely } from "./reset-account-session";
 import {
 	commitStrategyCandidateOrder,
 	compareRoutingMetadata,
@@ -84,7 +85,7 @@ export class SessionStrategy implements LoadBalancingStrategy {
 						? `Session expired for account ${account.name} due to ${resetReason}, starting new session`
 						: `Starting new session for account ${account.name}`,
 				);
-				this.store.resetAccountSession(account.id, now);
+				resetAccountSessionSafely(this.store, account.id, now, this.log);
 
 				// Update the account object to reflect changes
 				account.session_start = now;

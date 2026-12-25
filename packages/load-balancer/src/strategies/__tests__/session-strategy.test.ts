@@ -1070,3 +1070,33 @@ describe("SessionStrategy", () => {
 		).toBeUndefined();
 	});
 });
+
+describe("SessionStrategy - failing session-reset write", () => {
+	it.each([
+		["rejects", () => Promise.reject(new Error("write outcome unknown"))],
+		[
+			"throws",
+			() => {
+				throw new Error("database is closed");
+			},
+		],
+	])("still selects the account when the write %s", async (_case, reset) => {
+		const strategy = new SessionStrategy();
+		const store = new MockStrategyStore();
+		store.resetAccountSession = reset;
+		strategy.initialize(store);
+		const account = makeAccount({ id: "reset-fails" });
+
+		const selected = await strategy.select([account], {
+			id: "request",
+			headers: new Headers(),
+			path: "/v1/messages",
+			method: "POST",
+			timestamp: Date.now(),
+		});
+		await Bun.sleep(0);
+
+		expect(selected.map((a) => a.id)).toEqual(["reset-fails"]);
+		expect(account.session_start).not.toBeNull();
+	});
+});
