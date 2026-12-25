@@ -65,6 +65,7 @@ erDiagram
         INTEGER input_tokens "Detailed input tokens"
         INTEGER cache_read_input_tokens "Cached input tokens read"
         INTEGER cache_creation_input_tokens "Cached input tokens created"
+        INTEGER cache_creation_1h_input_tokens "One-hour part of the created tokens"
         INTEGER output_tokens "Detailed output tokens"
         TEXT agent_used "Agent ID if request used an agent"
         TEXT api_key_id "API key ID used for the request"
@@ -152,6 +153,7 @@ The `requests` table logs all proxied requests for analytics and debugging.
 | `input_tokens` | INTEGER | DEFAULT 0* | Detailed input token count |
 | `cache_read_input_tokens` | INTEGER | DEFAULT 0* | Tokens read from cache |
 | `cache_creation_input_tokens` | INTEGER | DEFAULT 0* | Tokens written to cache |
+| `cache_creation_1h_input_tokens` | INTEGER | NULL* | One-hour part of `cache_creation_input_tokens`; NULL when the provider reported no split |
 | `output_tokens` | INTEGER | DEFAULT 0* | Detailed output token count |
 | `output_tokens_per_second` | REAL | NULL* | Output generation speed (tokens/sec) |
 | `agent_used` | TEXT | NULL* | Agent ID if request used an agent |
