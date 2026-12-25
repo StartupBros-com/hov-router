@@ -435,6 +435,22 @@ describe("convertAnthropicRequestToOpenAI — system message", () => {
 		expect(Array.isArray(sys?.content)).toBe(true);
 	});
 
+	it("leaves out Claude Code's billing line, which differs per conversation", () => {
+		const billing = {
+			type: "text",
+			text: "x-anthropic-billing-header: cc_version=2.1.358.32e; cc_entrypoint=cli;",
+		};
+		const prompt = { type: "text", text: "You are a helper." };
+		const systemOf = (system: (typeof billing)[]) =>
+			convertAnthropicRequestToOpenAI(anthropicRequest({ system })).messages[0];
+
+		expect(systemOf([billing, prompt])).toEqual({
+			role: "system",
+			content: [prompt],
+		});
+		expect(systemOf([billing])?.role).toBe("user");
+	});
+
 	it("preserves cache_control on array system blocks", () => {
 		const result = convertAnthropicRequestToOpenAI(
 			anthropicRequest({
@@ -1285,5 +1301,70 @@ describe("convertOpenAIResponseToAnthropic — error cases", () => {
 		// Should not throw — safeParseJSON returns {}
 		const toolBlock = result.content?.find((c) => c.type === "tool_use");
 		expect(toolBlock?.type === "tool_use" && toolBlock.input).toEqual({});
+	});
+});
+
+describe("convertOpenAIResponseToAnthropic — upstream error reasons", () => {
+	const convert = (body: unknown) =>
+		convertOpenAIResponseToAnthropic(body as OpenAIResponse).error;
+
+	it("keeps a string error body and its top-level code", () => {
+		expect(
+			convert({ code: "invalid-argument", error: "Unknown tool type" }),
+		).toEqual({
+			type: "invalid_request_error",
+			code: "invalid-argument",
+			message: "Unknown tool type",
+		});
+	});
+
+	it("types a string error without that code as api_error", () => {
+		expect(convert({ error: "Service is busy" })).toEqual({
+			type: "api_error",
+			message: "Service is busy",
+		});
+	});
+
+	it("bounds a string error", () => {
+		expect(convert({ error: "x".repeat(5_000) })?.message).toHaveLength(1_024);
+	});
+
+	it.each([
+		[
+			"a string overflow",
+			{
+				code: "invalid-argument",
+				error: "[input_too_large] The request is too long",
+			},
+			"[input_too_large] The request is too long",
+		],
+		[
+			"an overflow named only in the message",
+			{
+				error: {
+					type: "BadRequestError",
+					message: "This model's maximum context length is 131072 tokens.",
+				},
+			},
+			"This model's maximum context length is 131072 tokens.",
+		],
+		[
+			"an overflow named only in the code",
+			{ error: { code: "context_length_exceeded", message: "Too big" } },
+			"Too big",
+		],
+	])("words %s as prompt too long", (_name, body, original) => {
+		const error = convert(body);
+		expect(error?.type).toBe("invalid_request_error");
+		expect(error?.message).toBe(
+			`Prompt is too long. Upstream reported: ${original}`,
+		);
+	});
+
+	it("leaves a rate limit that mentions tokens alone", () => {
+		const message = "Rate limit reached: too many tokens per minute";
+		expect(
+			convert({ error: { type: "rate_limit_error", message } })?.message,
+		).toBe(message);
 	});
 });

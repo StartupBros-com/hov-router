@@ -208,6 +208,22 @@ function readWindow(
 	};
 }
 
+/**
+ * True when every account window the response reports is short of spent; some
+ * plans have only one. A usage limit it then states belongs to some
+ * per-feature quota, which cannot be pinned on the whole account.
+ */
+export function codexAccountWindowsHaveRoom(headers: Headers): boolean {
+	// An unreported percentage counts as spent, never as room.
+	const usage = parseCodexUsageHeaders(headers, { defaultUtilization: 100 });
+	const reported = [usage?.five_hour, usage?.seven_day].filter(
+		(window) => window != null,
+	);
+	return (
+		reported.length > 0 && reported.every((window) => window.utilization < 100)
+	);
+}
+
 export function parseCodexUsageHeaders(
 	headers: Headers,
 	options: ParseCodexUsageHeadersOptions = {},

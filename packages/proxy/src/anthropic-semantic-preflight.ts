@@ -247,6 +247,7 @@ export interface AnthropicPreCommitStallMetadata {
 	errorType?: AnthropicTransientSseErrorType;
 	errorCode?: string;
 	errorParameter?: string;
+	errorResetsAt?: number;
 	unsupportedParameter?: string;
 	contextOverflowAuthoritative?: boolean;
 }
@@ -269,6 +270,7 @@ export class AnthropicPreCommitStallError extends Error {
 	readonly errorType?: AnthropicTransientSseErrorType;
 	readonly errorCode?: string;
 	readonly errorParameter?: string;
+	readonly errorResetsAt?: number;
 	readonly unsupportedParameter?: string;
 	readonly contextOverflowAuthoritative?: boolean;
 
@@ -289,6 +291,7 @@ export class AnthropicPreCommitStallError extends Error {
 		this.errorType = metadata.errorType;
 		this.errorCode = metadata.errorCode;
 		this.errorParameter = metadata.errorParameter;
+		this.errorResetsAt = metadata.errorResetsAt;
 		this.unsupportedParameter = metadata.unsupportedParameter;
 		this.contextOverflowAuthoritative = metadata.contextOverflowAuthoritative;
 	}
@@ -747,6 +750,7 @@ export async function gateAnthropicSsePreCommit(
 		errorCode?: string,
 		errorParameter?: string,
 		unsupportedParameter?: string,
+		errorResetsAt?: number,
 	): never => {
 		const error = new AnthropicPreCommitTransientError(
 			{
@@ -761,6 +765,7 @@ export async function gateAnthropicSsePreCommit(
 				...(errorCode ? { errorCode } : {}),
 				...(errorParameter ? { errorParameter } : {}),
 				...(unsupportedParameter ? { unsupportedParameter } : {}),
+				...(errorResetsAt ? { errorResetsAt } : {}),
 			},
 			errorType,
 		);
@@ -811,6 +816,7 @@ export async function gateAnthropicSsePreCommit(
 				classification.errorCode,
 				classification.errorParameter,
 				classification.unsupportedParameter,
+				classification.errorResetsAt,
 			);
 		}
 		if (

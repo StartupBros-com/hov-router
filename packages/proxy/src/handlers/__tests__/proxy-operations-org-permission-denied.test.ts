@@ -11,7 +11,8 @@ import {
 	type OrgPermissionDeniedEvt,
 	orgPermissionDeniedEvents,
 } from "@hov-router/core";
-import { usageCache } from "@hov-router/providers";
+import { Logger } from "@hov-router/logger";
+import { usageCache, verificationHoldUrls } from "@hov-router/providers";
 import type { Account, RequestMeta } from "@hov-router/types";
 import { resetDefaultCircuitBreaker } from "../../circuit-breaker";
 import * as usageCollectorModule from "../../usage-collector";
@@ -184,10 +185,11 @@ async function runProxy(
 	req: Request,
 	body: ArrayBuffer,
 	requestMeta: RequestMeta = makeRequestMeta(),
+	path = "/v1/messages",
 ) {
 	return proxyWithAccount(
 		req,
-		new URL("https://proxy.local/v1/messages"),
+		new URL(`https://proxy.local${path}`),
 		account,
 		requestMeta,
 		body,
@@ -410,5 +412,173 @@ describe("proxyWithAccount — org_permission_denied (403 permission_error)", ()
 
 		expect(result).toBeNull();
 		expect(fetchCount).toBe(1);
+	});
+
+	const codeless403 = () =>
+		new Response(
+			JSON.stringify({
+				type: "error",
+				error: { type: "permission_error", message: "Not allowed." },
+			}),
+			{ status: 403, headers: { "content-type": "application/json" } },
+		);
+
+	async function runOnPath(path: string, response: () => Response) {
+		globalThis.fetch = mock(async () => response());
+		const ctx = makeCtx();
+		const account = makeAccount();
+		const body = makeRequestBody();
+		const result = await runProxy(
+			account,
+			ctx,
+			makeRequest(body),
+			body,
+			makeRequestMeta({ path }),
+			path,
+		);
+		return { result, ctx };
+	}
+
+	it("passes a code-less 403 through, without benching, off the messages endpoints", async () => {
+		const { result, ctx } = await runOnPath(
+			"/v1/messages/batches",
+			codeless403,
+		);
+
+		expect(result?.status).toBe(403);
+		expect(markCalls(ctx)).toHaveLength(0);
+	});
+
+	it("benches on a code-less 403 from count_tokens", async () => {
+		const { result, ctx } = await runOnPath(
+			"/v1/messages/count_tokens",
+			codeless403,
+		);
+
+		expect(result).toBeNull();
+		expect(markCalls(ctx)).toHaveLength(1);
+	});
+
+	it("benches on the organization error code on any path", async () => {
+		const { result, ctx } = await runOnPath("/v1/messages/batches", () =>
+			orgPermissionDenied403(),
+		);
+
+		expect(result).toBeNull();
+		expect(markCalls(ctx)).toHaveLength(1);
+	});
+});
+
+describe("proxyWithAccount — account holds that fail over", () => {
+	let originalFetch: typeof globalThis.fetch;
+	let collectorSpy: ReturnType<typeof stubUsageCollector>;
+
+	beforeEach(() => {
+		originalFetch = globalThis.fetch;
+		collectorSpy = stubUsageCollector();
+	});
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		collectorSpy.mockRestore();
+		usageCache.clear();
+		resetRateLimitProbeGatesForTests();
+		resetDefaultCircuitBreaker();
+	});
+
+	const upstream = (status: number, error: unknown) => {
+		globalThis.fetch = mock(async () =>
+			Response.json({ type: "error", error }, { status }),
+		) as unknown as typeof fetch;
+	};
+	it("keeps the remediation link's query and fragment out of logs and the ledger", async () => {
+		const url = "https://portal.anthropic.com/verify?token=secret-token#frag";
+		upstream(403, {
+			type: "permission_error",
+			details: { error_code: "verification_required", remediation_url: url },
+		});
+		const warn = spyOn(Logger.prototype, "warn");
+		try {
+			const ctx = makeCtx();
+			const account = makeAccount();
+			const body = makeRequestBody();
+			await runProxy(account, ctx, makeRequest(body), body);
+
+			const logged = JSON.stringify(warn.mock.calls);
+			expect(logged).toContain("https://portal.anthropic.com/verify");
+			expect(logged).not.toContain("secret-token");
+			expect(logged).not.toContain("#frag");
+			expect(JSON.stringify(routingAttemptCalls(ctx))).not.toContain(
+				"secret-token",
+			);
+			// The dashboard reads the whole link from memory.
+			expect(verificationHoldUrls.get(account.id)).toBe(url);
+		} finally {
+			warn.mockRestore();
+			verificationHoldUrls.clear();
+		}
+	});
+
+	const creditBalance = {
+		type: "invalid_request_error",
+		message: "Your credit balance is too low to access the Anthropic API.",
+	};
+	const consoleAccount = () =>
+		makeAccount({
+			provider: "claude-console-api",
+			api_key: "sk-ant-test",
+			refresh_token: "",
+			access_token: null,
+			expires_at: null,
+		});
+
+	it("benches a verification hold under its own reason and fails over", async () => {
+		upstream(403, {
+			type: "permission_error",
+			message: "Your account can't receive replies from Claude right now.",
+			details: {
+				error_code: "verification_required",
+				remediation_url: "https://portal.anthropic.com/verify",
+			},
+		});
+		const events: OrgPermissionDeniedEvt[] = [];
+		const listener = (event: OrgPermissionDeniedEvt) => events.push(event);
+		orgPermissionDeniedEvents.on("event", listener);
+		try {
+			const ctx = makeCtx();
+			const account = makeAccount();
+			const body = makeRequestBody();
+
+			expect(await runProxy(account, ctx, makeRequest(body), body)).toBeNull();
+
+			expect(markCalls(ctx)).toHaveLength(1);
+			expect(markCalls(ctx)[0][2]).toBe("account_verification_required");
+			expect(routingAttemptCalls(ctx)).toHaveLength(1);
+			// Its alert comes from the stored reason, not the organization event.
+			expect(events).toHaveLength(0);
+		} finally {
+			orgPermissionDeniedEvents.off("event", listener);
+		}
+	});
+
+	it("gives an API key's exhausted credit balance the 402 treatment", async () => {
+		upstream(400, creditBalance);
+		const ctx = makeCtx();
+		const account = consoleAccount();
+		const body = makeRequestBody();
+
+		expect(await runProxy(account, ctx, makeRequest(body), body)).toBeNull();
+		expect(markCalls(ctx)[0][2]).toBe("upstream_402_payment_required");
+	});
+
+	it("forwards the same 400 for a subscription login", async () => {
+		upstream(400, creditBalance);
+		const ctx = makeCtx();
+		const body = makeRequestBody();
+
+		const result = await runProxy(makeAccount(), ctx, makeRequest(body), body);
+
+		expect(result?.status).toBe(400);
+		expect(markCalls(ctx)).toHaveLength(0);
 	});
 });

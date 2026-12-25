@@ -978,3 +978,58 @@ describe("account.login_expiring", () => {
 		expect(h.webhookCalls.map((c) => c.method)).not.toContain("PATCH");
 	});
 });
+
+describe("account verification hold", () => {
+	it("pages the operator about verification, not organization billing", async () => {
+		const now = Date.UTC(2027, 0, 1);
+		const h = createReconcilerHarness();
+		h.rawDb
+			.prepare(
+				`INSERT INTO accounts (id, name, provider, refresh_token, created_at, rate_limited_reason, rate_limited_at, rate_limited_until)
+				 VALUES ('00000000-0000-4000-8000-000000000001', 'max-primary', 'anthropic', 'rt', ?, 'account_verification_required', ?, ?)`,
+			)
+			.run(now, now, now + 60_000);
+		await h.reconciler.reconcileAccountsAndPools(now);
+		// The bench lapsing is not a recovery.
+		await h.reconciler.reconcileAccountsAndPools(now + 120_000);
+
+		const open = (await h.engine.list(50, now + 120_000)).incidents.filter(
+			(i) => i.ruleId === "account.org_refused" && i.status === "open",
+		);
+		expect(open).toHaveLength(1);
+		expect(open[0].title).toBe("Anthropic requires account verification");
+		expect(open[0].summary).toContain("verification_required");
+	});
+});
+
+describe("catalog.unpriced_window reconciliation", () => {
+	it("stays open while a closed window still holds the model unpriced", async () => {
+		const h = createReconcilerHarness();
+		const now = Date.parse("2026-12-25T00:00:00Z");
+		const model = "claude-opus-5-5";
+		await h.db.run(
+			`INSERT INTO usage_windows
+				(id, account_id, window_key, started_at, resets_at, closed_at,
+				 unpriced_tokens, model_breakdown, grant_type)
+			 VALUES ('w', 'a', 'seven_day', 0, 1, 1, 10, ?, 'natural')`,
+			[JSON.stringify({ [model]: { valueUsd: null, inputTokens: 10 } })],
+		);
+		await h.engine.observe(
+			{
+				ruleId: "catalog.unpriced_window",
+				fingerprint: `catalog.unpriced_window:${model}`,
+				severity: "warning",
+				title: "Unpriced tokens",
+				summary: "unpriced",
+				model,
+			},
+			now,
+		);
+		await h.reconciler.reconcileShippedCatalogFixes(now);
+		expect((await h.engine.list(50, now)).counts.advisories).toBe(1);
+
+		await h.db.run("UPDATE usage_windows SET unpriced_tokens = 0");
+		await h.reconciler.reconcileShippedCatalogFixes(now);
+		expect((await h.engine.list(50, now)).counts.advisories).toBe(0);
+	});
+});

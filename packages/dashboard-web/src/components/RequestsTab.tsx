@@ -20,7 +20,12 @@ import {
 import { useMemo, useRef, useState } from "react";
 import { api, type RequestPayload, type RequestSummary } from "../api";
 import { API_LIMITS } from "../constants";
-import { useAccounts, useApiKeys, useRequests } from "../hooks/queries";
+import {
+	useAccounts,
+	useApiKeys,
+	useRequests,
+	useRequestsInRange,
+} from "../hooks/queries";
 import { useApiError } from "../hooks/useApiError";
 import { useRequestStream } from "../hooks/useRequestStream";
 import {
@@ -106,6 +111,10 @@ export function RequestsTab() {
 
 	useRequestStream(API_LIMITS.requestsDetail);
 
+	const dateBounds = requestDateBounds(dateFrom, dateTo);
+	const history = useRequestsInRange(API_LIMITS.requestsDetail, dateBounds);
+	const rangeData = dateBounds.toMs === null ? undefined : history.data;
+
 	const { data: accounts } = useAccounts();
 	const { data: configuredApiKeys } = useApiKeys();
 	const zaiAccountNames = new Set(
@@ -120,7 +129,7 @@ export function RequestsTab() {
 	// Transform the data to match the expected structure - memoized to avoid recalculation on SSE updates
 	const data = useMemo(() => {
 		if (!requestsData) return null;
-		return {
+		const live = {
 			requests: requestsData.requests,
 			summaries:
 				requestsData.detailsMap instanceof Map
@@ -133,7 +142,18 @@ export function RequestsTab() {
 								: [],
 						),
 		};
-	}, [requestsData]);
+		if (!rangeData) return live;
+		// Live rows win: they carry updates newer than the range snapshot.
+		const byId = new Map(
+			[...rangeData.requests, ...live.requests].map((r) => [r.id, r]),
+		);
+		return {
+			requests: [...byId.values()].sort(
+				(a, b) => b.meta.timestamp - a.meta.timestamp,
+			),
+			summaries: new Map([...rangeData.detailsMap, ...live.summaries]),
+		};
+	}, [requestsData, rangeData]);
 
 	// Retain only the open modal's last live payload and summary after SSE eviction.
 	const retainedModal =
@@ -208,7 +228,7 @@ export function RequestsTab() {
 
 	const filteredRequests = useMemo(() => {
 		if (!data) return [];
-		const dateBounds = requestDateBounds(dateFrom, dateTo);
+		const bounds = requestDateBounds(dateFrom, dateTo);
 		return data.requests.filter((request) => {
 			if (accountFilter !== "all") {
 				const requestAccount =
@@ -238,7 +258,7 @@ export function RequestsTab() {
 				}
 			}
 
-			return inRequestDateRange(request.meta.timestamp, dateBounds);
+			return inRequestDateRange(request.meta.timestamp, bounds);
 		});
 	}, [
 		data,
@@ -361,7 +381,10 @@ export function RequestsTab() {
 							</Button>
 							<Button
 								type="button"
-								onClick={() => loadRequests()}
+								onClick={() => {
+									void loadRequests();
+									if (dateBounds.toMs !== null) void history.refetch();
+								}}
 								variant="ghost"
 								size="touch-icon"
 								aria-label="Refresh requests"
@@ -653,10 +676,25 @@ export function RequestsTab() {
 						) : (
 							<LoadingState label="Loading requests" />
 						)
+					) : dateBounds.toMs !== null && !rangeData ? (
+						history.isError ? (
+							<RequestsLoadError
+								error={history.error}
+								onRetry={() => void history.refetch()}
+							/>
+						) : (
+							<LoadingState label="Loading requests" />
+						)
 					) : data?.requests.length === 0 ? (
 						<EmptyState title="No requests found" />
 					) : filteredRequests.length === 0 ? (
-						<EmptyState title="No requests match the selected filters" />
+						<EmptyState
+							title={
+								dateBounds.toMs === null
+									? "No requests match the selected filters"
+									: `No matches in the newest ${API_LIMITS.requestsDetail} requests of this range`
+							}
+						/>
 					) : (
 						<div className="space-y-2">
 							{filteredRequests.map((request) => {

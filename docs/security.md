@@ -180,7 +180,7 @@ async function encryptToken(token: string, key: Buffer): Promise<EncryptedToken>
 ```
 
 #### 2. Key Management
-- The payload encryption key is read from the `PAYLOAD_ENCRYPTION_KEY` environment variable (64 hex characters = 32 bytes, AES-256-GCM). When unset, payloads are stored in plaintext and existing plaintext rows remain readable
+- The payload encryption key is read from the `PAYLOAD_ENCRYPTION_KEY` environment variable (64 hex characters = 32 bytes, AES-256-GCM). When unset, payloads are stored in plaintext and existing plaintext rows remain readable. A set value that is not 64 hex characters stops startup (exit 78)
 - Implement key derivation from master password
 - Consider integration with OS keychain/credential store
 

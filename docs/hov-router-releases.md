@@ -365,8 +365,8 @@ retries skip the entire PR job and never mint an App token.
    needed release PR, and trigger its required checks. Do not fake a version bump
    to exercise this. Local tests cannot verify installation access or live CI events.
 
-The pinned `actions/create-github-app-token` v3.4.0 action
-(`f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc`, Node 24) mints after dependency installation,
+The pinned `actions/create-github-app-token` v3.5.0 action
+(`acaece7d8da19e4b5d04e168913c70a76932682e`, Node 24) mints after dependency installation,
 only immediately before reconciliation. Only that step receives the output through
 the existing `GITHUB_TOKEN` interface. Checkout does not persist credentials. The
 App token is not passed to dependency installation, build, smoke, draft or artifact
@@ -376,7 +376,7 @@ artifact jobs retain their separate built-in tokens and existing permissions.
 ## Version policy
 
 - One product version for the whole repository, calculated by the pinned
-  `release-please` 17.11.2 engine. The initial cutoff is bootstrap commit
+  `release-please` 17.13.1 engine. The initial cutoff is bootstrap commit
   `d981843f014e76d8d1743410010d3628bbdc3962`; subsequent releases use the engine's
   matching version tags as their cutoff.
 - The lineage continues from 3.5.78 (seeded in `.release-please-manifest.json`);
@@ -396,7 +396,9 @@ release-please builds the release PR from the commit messages on `main`. When it
 parser rejects part of a commit, it logs that at debug level, leaves that part out and
 still finishes green. That is how the #795 fix went missing from release PR #793:
 GitHub's 72-column rewrap of the description put a line the parser rejects at the
-start of a line.
+start of a line. Since release-please 17.13 the parser retries after sanitizing
+parentheses in a body, so #795's own description now parses; other shapes, such as a
+broken second entry, are still rejected.
 
 So the required `prepare` check (`scripts/check-squash-commit-parse.ts`) rebuilds the
 squash commit GitHub writes by default (the PR title, ` (#N)`, then the description

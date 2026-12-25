@@ -218,3 +218,52 @@ describe("translateAnthropicResponseToResponses", () => {
 		}
 	});
 });
+
+describe("translateAnthropicResponseToResponses usage and terminal status", () => {
+	test("counts cache reads and writes as input", () => {
+		const result = translateAnthropicResponseToResponses(
+			makeBaseResponse({
+				usage: {
+					input_tokens: 100,
+					output_tokens: 7,
+					cache_read_input_tokens: 900,
+					cache_creation_input_tokens: 50,
+				},
+			}),
+			"resp_u",
+			"gpt-5.6-sol",
+		);
+		expect(result.usage).toEqual({
+			input_tokens: 1050,
+			input_tokens_details: { cached_tokens: 900 },
+			output_tokens: 7,
+			total_tokens: 1057,
+		});
+	});
+
+	test("stop_reason max_tokens is incomplete", () => {
+		const result = translateAnthropicResponseToResponses(
+			makeBaseResponse({ stop_reason: "max_tokens" }),
+			"resp_i",
+			"gpt-5.6-sol",
+		);
+		expect(result.status).toBe("incomplete");
+		expect(result.incomplete_details).toEqual({ reason: "max_output_tokens" });
+	});
+
+	test.each([
+		["no", []],
+		["empty", [{ type: "text" as const, text: "" }]],
+	])("a refusal with %s text completes and says so", (_name, content) => {
+		const result = translateAnthropicResponseToResponses(
+			makeBaseResponse({ stop_reason: "refusal", content }),
+			"resp_r",
+			"gpt-5.6-sol",
+		);
+		expect(result.status).toBe("completed");
+		expect(result.output.at(-1)).toMatchObject({
+			type: "message",
+			content: [{ type: "output_text", text: "The model declined to answer." }],
+		});
+	});
+});

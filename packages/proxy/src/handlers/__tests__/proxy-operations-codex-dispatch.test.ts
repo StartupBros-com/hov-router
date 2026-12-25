@@ -1164,3 +1164,96 @@ describe("proxyWithAccount: verified Codex 429 recovery provenance", () => {
 		).toBeNull();
 	});
 });
+
+describe("proxyWithAccount: Codex usage limit reported inside a 200 stream", () => {
+	let originalFetch: typeof globalThis.fetch;
+
+	beforeEach(() => {
+		originalFetch = globalThis.fetch;
+	});
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		mock.restore();
+	});
+
+	/** The deadline persisted after one stream that hits a stated usage limit. */
+	async function benchedUntil(
+		resetsAt: number,
+		headers: Record<string, string> = {},
+	): Promise<number | undefined> {
+		installUsageCollector();
+		globalThis.fetch = mock(
+			async () =>
+				new Response(
+					`event: response.failed\ndata: ${JSON.stringify({
+						type: "response.failed",
+						response: {
+							status: "failed",
+							error: {
+								type: "usage_limit_reached",
+								message: "The usage limit has been reached",
+								resets_at: resetsAt,
+							},
+						},
+					})}\n\n`,
+					{
+						status: 200,
+						headers: { "content-type": "text/event-stream", ...headers },
+					},
+				),
+		);
+		const ctx = makeProxyContext();
+		ctx.asyncWriter = {
+			enqueue: mock((job: () => void | Promise<void>) => {
+				void job();
+			}),
+		} as never;
+		const body = makeRequestBody();
+
+		await runProxy(
+			makeRequest(body),
+			body,
+			makePolicy(5_000),
+			"codex-instream-limit",
+			makeCodexAccount(),
+			{},
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		return (ctx.dbOps.markAccountRateLimited as ReturnType<typeof mock>).mock
+			.calls[0]?.[1] as number | undefined;
+	}
+
+	const windows = (fiveHour: number, sevenDay: number) => ({
+		"x-codex-primary-used-percent": String(fiveHour),
+		"x-codex-primary-window-minutes": "300",
+		"x-codex-secondary-used-percent": String(sevenDay),
+		"x-codex-secondary-window-minutes": "10080",
+	});
+
+	it("benches the account until the stated reset", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 1800;
+
+		expect(await benchedUntil(resetsAt)).toBe(resetsAt * 1000);
+	});
+
+	it("benches until the stated reset when an account window is spent", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 1800;
+
+		expect(await benchedUntil(resetsAt, windows(100, 20))).toBe(
+			resetsAt * 1000,
+		);
+	});
+
+	it("keeps the short ramp when both account windows have room", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 12 * 3600;
+
+		const until = await benchedUntil(resetsAt, windows(12, 20));
+
+		expect(until).toBeDefined();
+		expect(until as number).toBeLessThan(Date.now() + 10 * 60 * 1000);
+	});
+});

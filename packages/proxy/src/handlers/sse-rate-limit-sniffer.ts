@@ -101,6 +101,9 @@ export interface SseRateLimitSniffer {
 	 * Remains `null` if the sniffer has not fired yet.
 	 */
 	firedReason: "rate_limit_error" | "overloaded_error" | null;
+
+	/** Epoch seconds the matched frame states before its type, if it does. */
+	errorResetsAt?: number;
 }
 
 export interface SseRateLimitSnifferOptions {
@@ -147,6 +150,8 @@ export function createSseRateLimitSniffer(
 		const match = markerRegex.exec(buffer);
 		if (match) {
 			fired = true;
+			const resetsAt = /"resets_at":(\d+)/.exec(match[0])?.[1];
+			if (resetsAt) sniffer.errorResetsAt = Number(resetsAt);
 			// match[2] is the first capture group inside the typePattern alternation
 			// (match[1] is the line-anchor group).
 			sniffer.firedReason = match[2] as "rate_limit_error" | "overloaded_error";

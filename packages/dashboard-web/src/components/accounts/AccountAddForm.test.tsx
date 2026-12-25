@@ -190,7 +190,11 @@ describe("AccountAddForm provider contracts", () => {
 	});
 
 	it("preserves free-text mappings and focus while adding preview suggestions", () => {
-		expect(source).toContain('list="openai-compatible-model-options"');
+		// The mapping inputs receive the datalist's id, so both sides must name it.
+		expect(source).toMatch(
+			/modelMappingFields\([^;]*?"openai-compatible-model-options",\s*\)/,
+		);
+		expect(source).toContain("list={list}");
 		expect(source).toContain('id="openai-compatible-model-options"');
 		expect(source).toContain("previewModels.map");
 		expect(source).not.toContain(".focus(");

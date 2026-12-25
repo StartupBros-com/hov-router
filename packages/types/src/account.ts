@@ -50,7 +50,10 @@ export type RateLimitReason =
 	 *  organization is fixed. On 2026-11-16 a failed payment produced
 	 *  `oauth_not_allowed_for_organization`; after renewal the account served
 	 *  again with no router action. */
-	| "org_permission_denied";
+	| "org_permission_denied"
+	/** Anthropic 403 `verification_required`: the account is held until its owner
+	 *  verifies. Account-wide, benched like `org_permission_denied`. */
+	| "account_verification_required";
 
 // Usage data types for Anthropic accounts
 export interface UsageWindowData {
@@ -290,6 +293,8 @@ export interface ExtraUsageHoldInputs {
 	createdAt: number;
 	switchOn: boolean;
 	holds: ExtraUsageHoldState | null;
+	/** The stored text `holds` was read from, to detect a concurrent write. */
+	storedHolds: string | null;
 	paused: boolean;
 	pauseReason: string | null;
 	overageBilledAt: number | null;
@@ -700,6 +705,8 @@ export interface AccountResponse {
 	 * because older servers omit it.
 	 */
 	usageOrgRefusedAt?: number | null;
+	/** Where to verify a held account; known only until the router restarts. */
+	verificationUrl?: string | null;
 	usageThrottledUntil: number | null; // Timestamp (ms) until proactive usage throttling clears; null if not throttled
 	usageThrottledWindows: string[]; // Exact usage windows currently being throttled
 	hasRefreshToken: boolean; // Indicates if the account has a refresh token (OAuth account)

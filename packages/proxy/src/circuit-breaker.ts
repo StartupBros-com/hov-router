@@ -254,6 +254,7 @@ export function shouldCountAsCircuitFailure(kind: FailureKind): boolean {
 		case "upstream_402_payment_required":
 		case "xai_capacity_402":
 		case "org_permission_denied":
+		case "account_verification_required":
 			return true;
 		default:
 			return assertNever(kind);

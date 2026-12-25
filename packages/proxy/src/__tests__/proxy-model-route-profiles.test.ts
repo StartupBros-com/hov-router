@@ -1900,6 +1900,69 @@ describe("Claude Code gateway model route profiles", () => {
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
 	});
 
+	const noClientLimit = {
+		max_tokens: 4_096,
+		__hov_router_codex_passthrough: { output_limit_unset: true },
+	};
+
+	it.each([
+		["openai-compatible", undefined],
+		["test-provider", 32_000],
+	])("sends a %s upstream the right output limit when the client named none", async (providerName, limit) => {
+		const account = makeAccount("ordinary-account");
+		account.provider = providerName as Account["provider"];
+		account.custom_endpoint = JSON.stringify({
+			endpoint: "https://gateway.example.com/v1",
+		});
+		const harness = makeContext(undefined, {
+			accounts: [account],
+			normalAccountId: account.id,
+		});
+		const { requests } = installJsonUpstream();
+		const request = apiRequest(
+			"/v1/messages",
+			"claude-sonnet-5",
+			{},
+			noClientLimit,
+		);
+		await handleProxy(request, new URL(request.url), harness.ctx, "key-1");
+
+		expect((await fetchedJson(requests[0])).max_tokens).toBe(limit);
+	});
+
+	it("ignores the no-limit marker on a request that is not the adapter's", async () => {
+		const harness = makeContext(undefined, {
+			accounts: [makeAccount()],
+			normalAccountId: ROUTE_ACCOUNT_ID,
+		});
+		const { requests } = installJsonUpstream();
+		const request = apiRequest(
+			"/v1/messages",
+			"claude-sonnet-5",
+			{ [ADAPTER_SECRET_HEADER]: "forged" },
+			noClientLimit,
+		);
+		await handleProxy(request, new URL(request.url), harness.ctx, "key-1");
+
+		expect((await fetchedJson(requests[0])).max_tokens).toBe(4_096);
+	});
+
+	it("uses a bounded profile's output cap when the client named no limit", async () => {
+		const harness = makeContext(
+			makeRegistry({ contextWindow: 24_000, maxOutputTokens: 8_000 }),
+		);
+		const { requests } = installJsonUpstream();
+		const request = apiRequest(
+			"/v1/messages",
+			PROFILE_MODEL,
+			{ "x-claude-code-session-id": "bounded-no-limit" },
+			noClientLimit,
+		);
+		await handleProxy(request, new URL(request.url), harness.ctx, "key-1");
+
+		expect((await fetchedJson(requests[0])).max_tokens).toBe(8_000);
+	});
+
 	it("reports malformed inherited bounded requests with the stable error code", async () => {
 		const registry = makeRegistry({
 			contextWindow: 24_000,

@@ -172,6 +172,7 @@ import {
 	bindObservedRequestId,
 	forwardObservedRequest,
 } from "./handlers/request-observation";
+import { setProfileOutputLimit } from "./handlers/responses-output-limit";
 import {
 	completeRoutingSelectionStage,
 	freezeRoutingDecisionConstraints,
@@ -301,7 +302,7 @@ function forceRouteUnavailableResponse(
 		// passes, so say so at once.
 		headers["x-should-retry"] = "false";
 		if (error.reopensAt !== null) {
-			message += `. Its usage limit resets ${new Date(error.reopensAt).toISOString()} at the earliest; retrying will not help before then`;
+			message += `. ${error.resetsAt === null ? "It reopens" : "Its usage limit resets"} ${new Date(error.reopensAt).toISOString()} at the earliest; retrying will not help before then`;
 			message += routeProfile ? "; choose another model with /model." : ".";
 		} else {
 			message += routeProfile
@@ -316,6 +317,9 @@ function forceRouteUnavailableResponse(
 				message,
 				...(routeProfile ? {} : { account_id: error.accountId }),
 				reason: error.reason,
+				...(error.resetsAt === null
+					? {}
+					: { resets_at: Math.ceil(error.resetsAt / 1000) }),
 			},
 		}),
 		{ status: 503, headers },
@@ -1894,6 +1898,12 @@ async function handleProxyCoreImpl(
 		});
 		if (admission.status === "reject") {
 			return createBoundedModelRouteAdmissionResponse(admission);
+		}
+		if (isResponsesAdapterRequest(req.headers, ctx)) {
+			const { maxOutputTokens } = modelRouteResolution.profile;
+			finalRequestBodyContext.mutateParsedJson((body) => {
+				setProfileOutputLimit(body, maxOutputTokens);
+			});
 		}
 		// The body context is authoritative for semantic mutation, but transport
 		// receives this saved buffer. Rematerialize after output clamping.
