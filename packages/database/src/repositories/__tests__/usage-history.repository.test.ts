@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import { normalizeProviderUsageWindows } from "@better-ccflare/core";
+import { normalizeProviderUsageWindows } from "@hov-router/core";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
 import { DatabaseOperations } from "../../database-operations";
 import { ensureSchema, runMigrations } from "../../migrations";
@@ -614,11 +614,10 @@ describe("UsageHistoryRepository", () => {
 		}
 	});
 
-	it("uses PostgreSQL append_order as the latest-snapshot append tie-break", async () => {
+	it("uses append_order as the latest-snapshot append tie-break", async () => {
 		let latestSql = "";
-		const pgAdapter = {
-			isSQLite: false,
-			query: async <R>(sql: string): Promise<R[]> => {
+		const stubAdapter = {
+			queryMain: async <R>(sql: string): Promise<R[]> => {
 				latestSql = sql;
 				return [
 					{
@@ -632,7 +631,7 @@ describe("UsageHistoryRepository", () => {
 				] as R[];
 			},
 		} as unknown as BunSqlAdapter;
-		const repo = new UsageHistoryRepository(pgAdapter);
+		const repo = new UsageHistoryRepository(stubAdapter);
 
 		expect(
 			(await repo.getLatestSnapshot("acc1", "seven_day"))?.utilization,
@@ -641,16 +640,53 @@ describe("UsageHistoryRepository", () => {
 		expect(latestSql).not.toContain("ctid");
 	});
 
-	it("uses append_order rather than physical row locations for PostgreSQL cleanup", async () => {
+	it("runs getSeries and getFleetUsageHistory on the bulk off-thread reader", async () => {
+		const lanes: string[] = [];
+		const sqls: string[] = [];
+		const stubAdapter = {
+			queryOffThread: async <R>(
+				sql: string,
+				_params: unknown[],
+				lane: string,
+			): Promise<R[]> => {
+				lanes.push(lane);
+				sqls.push(sql);
+				return [] as R[];
+			},
+			queryMain: async (): Promise<never[]> => {
+				throw new Error("should not query main thread");
+			},
+		} as unknown as BunSqlAdapter;
+		const repo = new UsageHistoryRepository(stubAdapter);
+
+		await repo.getSeries({ accountId: "acc1", since: 1_000, bucketMs: 60_000 });
+		await repo.getSeries({ accountId: "acc1", since: 1_000 });
+		await repo.getFleetUsageHistory({
+			accountIds: ["acc1"],
+			since: 1_000,
+			bucketMs: 60_000,
+		});
+		await repo.getFleetUsageHistory({
+			accountIds: ["acc1"],
+			since: 1_000,
+		});
+
+		expect(lanes).toEqual(["bulk", "bulk", "bulk", "bulk"]);
+		expect(sqls[2]).toContain("bucketed_all AS MATERIALIZED");
+		expect(sqls[2]).toContain(
+			"requested.account_id = snapshots.account_id || ''",
+		);
+	});
+
+	it("uses append_order rather than physical row locations for cleanup", async () => {
 		let cleanupSql = "";
-		const pgAdapter = {
-			isSQLite: false,
+		const stubAdapter = {
 			runWithChanges: async (sql: string): Promise<number> => {
 				cleanupSql = sql;
 				return 0;
 			},
 		} as unknown as BunSqlAdapter;
-		const repo = new UsageHistoryRepository(pgAdapter);
+		const repo = new UsageHistoryRepository(stubAdapter);
 
 		expect(await repo.deleteOlderThan(1_000)).toBe(0);
 		expect(cleanupSql).toContain(

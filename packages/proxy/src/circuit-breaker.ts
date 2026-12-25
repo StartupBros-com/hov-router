@@ -33,7 +33,7 @@
  * No real timers in unit tests.
  *
  * **Bootstrap ordering — IMPORTANT.** `getDefaultCircuitBreaker()` reads
- * `CCFLARE_CIRCUIT_BREAKER` exactly once at first construction (it is a
+ * `HOV_ROUTER_CIRCUIT_BREAKER` exactly once at first construction (it is a
  * lazy singleton). If anything that calls into this module runs before
  * process.env is populated, the kill-switch is silently ignored. The
  * supported escape hatch is `resetDefaultCircuitBreaker()` — call it
@@ -41,8 +41,8 @@
  * with the env now set. The wiring task MUST do this or document why
  * bootstrap order guarantees env is already loaded.
  */
-import { Logger } from "@better-ccflare/logger";
-import type { Account, RateLimitReason } from "@better-ccflare/types";
+import { Logger } from "@hov-router/logger";
+import type { Account, RateLimitReason } from "@hov-router/types";
 
 const log = new Logger("CircuitBreaker");
 
@@ -61,7 +61,7 @@ export function circuitKeyFor(account: Account): CircuitKey {
 	return { provider: account.provider, accountId: account.id };
 }
 
-export const CIRCUIT_BREAKER_ENV = "CCFLARE_CIRCUIT_BREAKER";
+export const CIRCUIT_BREAKER_ENV = "HOV_ROUTER_CIRCUIT_BREAKER";
 
 /**
  * Defaults — chosen to fail fast on a real overload while leaving room for
@@ -101,7 +101,7 @@ const MAX_TRACKED_KEYS = 4_096;
  */
 const PROBE_LEASE_MS = 30_000;
 
-/** Read an env var defensively — matches the @better-ccflare/logger idiom.
+/** Read an env var defensively — matches the @hov-router/logger idiom.
  *  Bun injects `process` automatically; the `declare` keeps tsc happy in
  *  environments without @types/node, the runtime guard keeps it portable. */
 declare const process: { env: Record<string, string | undefined> } | undefined;
@@ -113,7 +113,7 @@ function readEnv(name: string): string | undefined {
 /**
  * Categorizes an upstream failure for circuit-breaker accounting.
  *
- * **This is a type alias of `RateLimitReason` from `@better-ccflare/types`.**
+ * **This is a type alias of `RateLimitReason` from `@hov-router/types`.**
  * The producer (proxy response handling) already classifies upstream signals
  * into a `RateLimitReason` literal at the call site; the breaker must accept
  * those literals directly so the exclusion of `model_fallback_429` (and other
@@ -188,10 +188,10 @@ interface CircuitEntry {
 /**
  * THE critical predicate: should this failure trip the circuit?
  *
- * `model_fallback_429` is recorded by ccflare when an account has
+ * `model_fallback_429` is recorded by the router when an account has
  * `modelMappings` and is 429ed on ONE of its mapped models but can still
  * serve others — the upstream is not exhausted, the account is not
- * unhealthy, only that one model is rate-limited. ccflare's client-side
+ * unhealthy, only that one model is rate-limited. The router's client-side
  * model fallback (the rewrite-to-another-model path on the same account)
  * is the recovery mechanism for exactly this case. If the breaker opens
  * the circuit here it destroys that fallback path — the request is
@@ -244,7 +244,6 @@ export function shouldCountAsCircuitFailure(kind: FailureKind): boolean {
 		case "windowless_429":
 			return false;
 		case "upstream_429_with_reset":
-		case "upstream_429_no_reset_default_5h":
 		case "upstream_429_no_reset_probe_cooldown":
 		case "all_models_exhausted_429":
 		case "upstream_529_overloaded_with_reset":
@@ -262,7 +261,7 @@ export function shouldCountAsCircuitFailure(kind: FailureKind): boolean {
 }
 
 function readEnabledFlag(envValue: string | undefined): boolean {
-	// Default ON. CCFLARE_CIRCUIT_BREAKER=0 (or "false") disables. Anything
+	// Default ON. HOV_ROUTER_CIRCUIT_BREAKER=0 (or "false") disables. Anything
 	// else (unset, empty, "1", "true") keeps it on.
 	if (envValue === undefined || envValue === "") return true;
 	const v = envValue.trim().toLowerCase();
@@ -577,11 +576,6 @@ export class CircuitBreaker {
 		return out;
 	}
 
-	/** Test hook: clear all tracked state. */
-	resetAll(): void {
-		this.entries.clear();
-	}
-
 	private resetEntry(entry: CircuitEntry): void {
 		entry.state = "closed";
 		entry.failureCount = 0;
@@ -608,7 +602,7 @@ export class CircuitBreaker {
 
 let _default: CircuitBreaker | null = null;
 
-/** Lazily-constructed default breaker; reads CCFLARE_CIRCUIT_BREAKER at first use. */
+/** Lazily-constructed default breaker; reads HOV_ROUTER_CIRCUIT_BREAKER at first use. */
 export function getDefaultCircuitBreaker(): CircuitBreaker {
 	if (!_default) _default = new CircuitBreaker();
 	return _default;

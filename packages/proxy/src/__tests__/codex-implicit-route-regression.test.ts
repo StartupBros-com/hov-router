@@ -12,8 +12,8 @@ import {
 import {
 	clearDerivedProviderModelDefaults,
 	usageCache,
-} from "@better-ccflare/providers";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+} from "@hov-router/providers";
+import type { Account, RequestMeta } from "@hov-router/types";
 import { AnthropicDegradedModeCoordinator } from "../anthropic-degraded-mode";
 import {
 	clearCodexModelCacheForTests,
@@ -21,6 +21,7 @@ import {
 	getCodexModels,
 	getKnownCodexModels,
 } from "../codex-model-catalog";
+import { observeCodexResetDemand } from "../codex-reset-demand";
 import { DegradedOwnerOverlay } from "../degraded-owner-overlay";
 import type { ProxyContext } from "../handlers";
 import {
@@ -73,7 +74,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -231,7 +231,7 @@ async function proxyModel(
 			...(physicalModel
 				? {
 						[RESPONSES_ADAPTER_SECRET_HEADER]: ADAPTER_SECRET,
-						"x-better-ccflare-exclude-providers": "anthropic-oauth",
+						"x-hov-router-exclude-providers": "anthropic-oauth",
 					}
 				: {}),
 			...options.headers,
@@ -242,7 +242,7 @@ async function proxyModel(
 			messages: [{ role: "user", content: "hello" }],
 			max_tokens: 16,
 			...(physicalModel
-				? { __better_ccflare_codex_passthrough: { model: physicalModel } }
+				? { __hov_router_codex_passthrough: { model: physicalModel } }
 				: {}),
 		}),
 	});
@@ -289,6 +289,121 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 		clearDerivedProviderModelDefaults();
 		restoreUsageCollector();
 		globalThis.fetch = originalFetch;
+	});
+
+	it("reports an implicit Codex request blocked only by fresh weekly capacity once", async () => {
+		const account = makeCodexAccount();
+		const ctx = makeCtx({ accounts: [account] });
+		const requests = installUpstream();
+		const observer = mock(() => {
+			throw new Error("observer failed");
+		});
+		observeCodexResetDemand(ctx.dbOps, observer);
+		const resetAtMs = Date.now() + 86_400_000;
+		usageCache.set(account.id, {
+			five_hour: { utilization: 0, resets_at: null },
+			seven_day: {
+				utilization: 100,
+				resets_at: new Date(resetAtMs).toISOString(),
+			},
+		} as never);
+
+		await proxyModel(ctx, CLAUDE_SONNET_5, "gpt-6-astra", { status: 503 });
+
+		expect(requests).toHaveLength(0);
+		expect(observer.mock.calls).toEqual([
+			[[{ accountId: account.id, resetAtMs }]],
+		]);
+	});
+
+	it.each([
+		"fallback",
+		"five-hour",
+		"five-hour pacing",
+		"reactive",
+		"paused",
+		"excluded",
+		"unsupported",
+		"probe",
+	])("does not publish reset demand for %s", async (condition) => {
+		const account = makeCodexAccount({ paused: condition === "paused" });
+		const ready = makeCodexAccount({ id: "codex-ready" });
+		const ctx = makeCtx({
+			accounts: condition === "fallback" ? [account, ready] : [account],
+		});
+		const requests = installUpstream();
+		const observer = mock();
+		observeCodexResetDemand(ctx.dbOps, observer);
+		const resetAt = new Date(Date.now() + 86_400_000).toISOString();
+		usageCache.set(account.id, {
+			five_hour: {
+				utilization:
+					condition === "five-hour"
+						? 100
+						: condition === "five-hour pacing"
+							? 80
+							: 0,
+				resets_at: new Date(Date.now() + 2 * 3_600_000).toISOString(),
+			},
+			seven_day: { utilization: 100, resets_at: resetAt },
+		} as never);
+		if (condition === "five-hour pacing") {
+			ctx.config.getUsageThrottlingFiveHourEnabled = () => true;
+		}
+		if (condition === "reactive") {
+			usageCache.markModelScopedExhausted(
+				account.id,
+				"gpt-6-astra",
+				"",
+				Date.now() + 60_000,
+			);
+		}
+		await proxyModel(
+			ctx,
+			CLAUDE_SONNET_5,
+			condition === "unsupported" ? "gpt-unknown-unmapped" : "gpt-6-astra",
+			{
+				status: condition === "fallback" ? 200 : 503,
+				headers:
+					condition === "excluded"
+						? { "x-hov-router-exclude-providers": "codex" }
+						: condition === "probe"
+							? {
+									"x-hov-router-internal-probe-secret": ADAPTER_SECRET,
+									"x-hov-router-keepalive": "true",
+								}
+							: {},
+			},
+		);
+		expect(observer).not.toHaveBeenCalled();
+		if (condition === "fallback") expect(requests).toHaveLength(1);
+	});
+
+	it("reports a weekly-only forced account, without reporting other accounts", async () => {
+		const account = makeCodexAccount();
+		const ctx = makeCtx({
+			accounts: [account, makeCodexAccount({ id: "other" })],
+		});
+		const requests = installUpstream();
+		const observer = mock();
+		observeCodexResetDemand(ctx.dbOps, observer);
+		const resetAtMs = Date.now() + 86_400_000;
+		usageCache.set(account.id, {
+			five_hour: { utilization: 0, resets_at: null },
+			seven_day: {
+				utilization: 100,
+				resets_at: new Date(resetAtMs).toISOString(),
+			},
+		} as never);
+
+		await proxyModel(ctx, CLAUDE_SONNET_5, undefined, {
+			status: 503,
+			headers: { "x-hov-router-account-id": account.id },
+		});
+		expect(requests).toHaveLength(0);
+		expect(observer.mock.calls).toEqual([
+			[[{ accountId: account.id, resetAtMs }]],
+		]);
 	});
 
 	it("A: the carrier restores physical admission and the raw wire model despite a different sonnet mapping", async () => {
@@ -451,8 +566,8 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 			}
 			return healthy;
 		};
-		const previous = process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS;
-		process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS = "100";
+		const previous = process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS;
+		process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS = "100";
 		try {
 			await proxyModel(ctx, CLAUDE_SONNET_5, "gpt-6-astra");
 			expect(coldReads).toBe(0);
@@ -464,8 +579,8 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 			lookup.resolve(null);
 			if (coldReads > 0) await ensureCodexModelDefaults(cold, ctx);
 			if (previous === undefined)
-				delete process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS;
-			else process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS = previous;
+				delete process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS;
+			else process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS = previous;
 		}
 	});
 
@@ -559,9 +674,9 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 			status: 503,
 			headers:
 				reason === "provider exclusion"
-					? { "x-better-ccflare-exclude-providers": "codex" }
+					? { "x-hov-router-exclude-providers": "codex" }
 					: reason === "force conflict"
-						? { "x-better-ccflare-account-id": cold.id }
+						? { "x-hov-router-account-id": cold.id }
 						: {},
 		});
 		expect(reads).toHaveBeenCalledTimes(0);

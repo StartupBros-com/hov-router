@@ -2,12 +2,26 @@
  * Successful Fable-family responses store the forwarded
  * anthropic-ratelimit-unified-* headers on the request row, bounded.
  */
-import { expect, test } from "bun:test";
-import { AsyncDbWriter, DatabaseOperations } from "@better-ccflare/database";
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { AsyncDbWriter, DatabaseOperations } from "@hov-router/database";
 import { UsageCollector } from "../usage-collector";
 import type { EndMessage, StartMessage } from "../worker-messages";
 
 const PREFIX = "anthropic-ratelimit-unified-";
+
+// Keep pricing offline, so finalizing a request never waits on outside
+// pricing hosts (#1327).
+const ambientPricingOffline = process.env.CF_PRICING_OFFLINE;
+beforeAll(() => {
+	process.env.CF_PRICING_OFFLINE = "1";
+});
+afterAll(() => {
+	if (ambientPricingOffline === undefined) {
+		delete process.env.CF_PRICING_OFFLINE;
+	} else {
+		process.env.CF_PRICING_OFFLINE = ambientPricingOffline;
+	}
+});
 
 interface CaptureOptions {
 	/** Defaults to `status < 300`, the header-based outcome. */
@@ -56,7 +70,6 @@ async function capture(
 			isStream: options.stream === true,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,
@@ -96,7 +109,7 @@ async function capture(
 		await collector.drain();
 		const row = (await db
 			.getAdapter()
-			.get(
+			.getMain(
 				"SELECT unified_ratelimit_headers FROM requests WHERE id = 'r1'",
 			)) as {
 			unified_ratelimit_headers: string | null;

@@ -2,24 +2,22 @@ import { describe, expect, it, mock } from "bun:test";
 import type { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "../lib/query-keys";
 import {
+	ACCOUNT_REAUTH_INVALIDATION,
 	ACCOUNT_ROUTING_INVALIDATION,
-	ACCOUNTS_ONLY_INVALIDATION,
 	deviceSetupJobsNeedPolling,
 	FULL_MANAGED_ROUTING_INVALIDATION,
 	getAccountRoutingOverviewQueryOptions,
 	getApplyFamilyRoutingProposalMutationOptions,
-	getApplyRoutingProposalMutationOptions,
 	getDeviceSetupJobQueryOptions,
 	getExcludeAccountFromFamilyMutationOptions,
 	getForceResetRateLimitMutationOptions,
 	getPauseAccountMutationOptions,
 	getPreviewFamilyRoutingMutationOptions,
 	getRecentDeviceSetupJobsQueryOptions,
+	getRedeemResetMutationOptions,
 	getRefreshUsageMutationOptions,
 	getRestoreAccountToFamilyMutationOptions,
 	getResumeAccountMutationOptions,
-	getRoutingPreviewMutationOptions,
-	getUpdateAccountAutoRefreshMutationOptions,
 	getUpdateAccountBillingTypeMutationOptions,
 	getUpdateAccountCustomEndpointMutationOptions,
 	getUpdateAccountModelMappingsMutationOptions,
@@ -44,18 +42,18 @@ function invalidatedKeys(invalidateQueries: ReturnType<typeof mock>) {
 describe("managed-routing query keys", () => {
 	it("keeps effective routing and the account overview under stable roots", () => {
 		expect(queryKeys.routingEffective()).toEqual([
-			"better-ccflare",
+			"hov-router",
 			"routing",
 			"effective",
 		]);
 		expect(queryKeys.routingEffective("opus")).toEqual([
-			"better-ccflare",
+			"hov-router",
 			"routing",
 			"effective",
 			"opus",
 		]);
 		expect(queryKeys.accountRoutingOverview()).toEqual([
-			"better-ccflare",
+			"hov-router",
 			"routing",
 			"accounts",
 		]);
@@ -66,7 +64,7 @@ describe("managed-routing query keys", () => {
 
 	it("keeps durable job list and details below one invalidation root", () => {
 		expect(queryKeys.deviceSetupJobs()).toEqual([
-			"better-ccflare",
+			"hov-router",
 			"device-setup",
 			"jobs",
 		]);
@@ -146,12 +144,28 @@ describe("invalidateManagedRouting", () => {
 		]);
 	});
 
-	it("keeps auto-refresh-only mutations accounts-only", async () => {
+	it("refreshes cached model lists, per-provider lists included, in the models scope", async () => {
 		const { queryClient, invalidateQueries } = createQueryClientSpy();
 
-		await invalidateManagedRouting(queryClient, ACCOUNTS_ONLY_INVALIDATION);
+		await invalidateManagedRouting(queryClient, { models: true });
 
-		expect(invalidatedKeys(invalidateQueries)).toEqual([queryKeys.accounts()]);
+		expect(invalidatedKeys(invalidateQueries)).toEqual([queryKeys.models()]);
+		expect(queryKeys.providerModels("codex", "acct-1").slice(0, 2)).toEqual([
+			...queryKeys.models(),
+		]);
+	});
+
+	it("refreshes account views and cached model lists after a re-login", async () => {
+		const { queryClient, invalidateQueries } = createQueryClientSpy();
+
+		await invalidateManagedRouting(queryClient, ACCOUNT_REAUTH_INVALIDATION);
+
+		expect(invalidatedKeys(invalidateQueries)).toEqual([
+			queryKeys.accounts(),
+			queryKeys.routingEffective(),
+			queryKeys.accountRoutingOverview(),
+			queryKeys.models(),
+		]);
 	});
 
 	it("honors a focused caller-selected invalidation scope", async () => {
@@ -170,14 +184,6 @@ describe("invalidateManagedRouting", () => {
 });
 
 describe("routing preview mutation", () => {
-	it("does not invalidate any server state", () => {
-		const options = getRoutingPreviewMutationOptions();
-
-		expect(options).toHaveProperty("mutationFn");
-		expect(options).not.toHaveProperty("onSuccess");
-		expect(options).not.toHaveProperty("onSettled");
-	});
-
 	it("keeps family conversion preview read-only", () => {
 		const options = getPreviewFamilyRoutingMutationOptions();
 
@@ -197,7 +203,6 @@ describe("family routing mutation invalidation", () => {
 
 	for (const [name, getOptions] of [
 		["family policy", getUpdateFamilyPolicyMutationOptions],
-		["account proposal apply", getApplyRoutingProposalMutationOptions],
 		["family proposal apply", getApplyFamilyRoutingProposalMutationOptions],
 		["family exclusion", getExcludeAccountFromFamilyMutationOptions],
 		["family restore", getRestoreAccountToFamilyMutationOptions],
@@ -241,6 +246,23 @@ describe("usage-state mutation invalidation", () => {
 	}
 });
 
+describe("redeem reset mutation", () => {
+	it("refreshes the account views and the banked-resets summary, and never retries", async () => {
+		const { queryClient, invalidateQueries } = createQueryClientSpy();
+		const options = getRedeemResetMutationOptions(queryClient);
+
+		await options.onSuccess();
+
+		expect(invalidatedKeys(invalidateQueries)).toEqual([
+			queryKeys.accounts(),
+			queryKeys.routingEffective(),
+			queryKeys.accountRoutingOverview(),
+			queryKeys.bankedResets(),
+		]);
+		expect(options.retry).toBe(false);
+	});
+});
+
 describe("canonical account mutation invalidation", () => {
 	const accountRoutingKeys = [
 		queryKeys.accounts(),
@@ -264,21 +286,19 @@ describe("canonical account mutation invalidation", () => {
 		...fullRoutingKeys,
 		queryKeys.providerModelDefaults(),
 	];
+	// A new custom endpoint also changes which models the server lists for the
+	// account, so cached model lists must refresh too (#866).
+	const endpointRoutingKeys = [...pinSourceRoutingKeys, queryKeys.models()];
 
 	for (const [name, getOptions, expectedKeys] of [
 		["pause", getPauseAccountMutationOptions, accountRoutingKeys],
 		["resume", getResumeAccountMutationOptions, accountRoutingKeys],
 		["priority", getUpdateAccountPriorityMutationOptions, fullRoutingKeys],
-		[
-			"auto refresh",
-			getUpdateAccountAutoRefreshMutationOptions,
-			[queryKeys.accounts()],
-		],
 		["billing", getUpdateAccountBillingTypeMutationOptions, fullRoutingKeys],
 		[
 			"custom endpoint",
 			getUpdateAccountCustomEndpointMutationOptions,
-			pinSourceRoutingKeys,
+			endpointRoutingKeys,
 		],
 		[
 			"model mappings",
@@ -301,7 +321,7 @@ describe("query test module isolation", () => {
 	it("leaves shared API, core, React Query, and React exports intact", async () => {
 		const [{ api }, core, reactQuery, react] = await Promise.all([
 			import("../api"),
-			import("@better-ccflare/core"),
+			import("@hov-router/core"),
 			import("@tanstack/react-query"),
 			import("react"),
 		]);

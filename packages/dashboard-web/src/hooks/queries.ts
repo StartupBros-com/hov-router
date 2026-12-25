@@ -1,17 +1,16 @@
-import { getModelDisplayName } from "@better-ccflare/core";
+import { getModelDisplayName } from "@hov-router/core";
 import type {
 	AgentUpdatePayload,
 	ComboExhaustionPolicy,
 	ComboFamily,
 	ComboMembershipMode,
-	ComboRoutingPreviewSubject,
 	ComboSlotCreateInput,
 	ComboSlotUpdateInput,
 	DeviceSetupJobStatus,
 	DeviceSetupJobView,
 	RoutingAttemptSummaryWindow,
-} from "@better-ccflare/types";
-import { COMMON_MODELS } from "@better-ccflare/types";
+} from "@hov-router/types";
+import { COMMON_MODELS } from "@hov-router/types";
 import {
 	type QueryClient,
 	replaceEqualDeep,
@@ -20,8 +19,21 @@ import {
 	useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback } from "react";
-import { api, type RequestPayload, type RequestSummary } from "../api";
+import {
+	api,
+	type RequestPayload,
+	type RequestSummary,
+	type TokenHealthResponse,
+} from "../api";
+import { ALERTS_LIST_LIMIT } from "../lib/alert-attention";
 import { queryKeys } from "../lib/query-keys";
+import {
+	fetchRouteLanes,
+	isStaleRouteLanesError,
+	type RouteLaneDefinition,
+	type RouteLanes,
+	saveRouteLanes,
+} from "../lib/route-lanes-api";
 import { captureRequestUpdates, getRequestsSseSeq } from "./useRequestStream";
 
 interface RequestSnapshot {
@@ -148,6 +160,13 @@ export interface ManagedRoutingInvalidationOptions {
 	 * explicitly or that status goes stale until something else refetches it.
 	 */
 	providerModelDefaults?: boolean;
+	/**
+	 * `queryKeys.models()`, which also covers every per-provider, per-account
+	 * list. A new custom endpoint or a re-login can change which models the
+	 * server lists for the account, and those lists are otherwise fresh for
+	 * five minutes.
+	 */
+	models?: boolean;
 }
 
 export const FULL_MANAGED_ROUTING_INVALIDATION = {
@@ -164,15 +183,16 @@ export const ACCOUNT_ROUTING_INVALIDATION = {
 	accountOverview: true,
 } as const satisfies ManagedRoutingInvalidationOptions;
 
+export const ACCOUNT_REAUTH_INVALIDATION = {
+	...ACCOUNT_ROUTING_INVALIDATION,
+	models: true,
+} as const satisfies ManagedRoutingInvalidationOptions;
+
 export const ROUTING_CONFIGURATION_INVALIDATION = {
 	families: true,
 	combos: true,
 	effective: true,
 	accountOverview: true,
-} as const satisfies ManagedRoutingInvalidationOptions;
-
-export const ACCOUNTS_ONLY_INVALIDATION = {
-	accounts: true,
 } as const satisfies ManagedRoutingInvalidationOptions;
 
 /**
@@ -220,6 +240,11 @@ export async function invalidateManagedRouting(
 			queryClient.invalidateQueries({
 				queryKey: queryKeys.providerModelDefaults(),
 			}),
+		);
+	}
+	if (options.models) {
+		invalidations.push(
+			queryClient.invalidateQueries({ queryKey: queryKeys.models() }),
 		);
 	}
 
@@ -321,6 +346,102 @@ export const useAccounts = () => {
 	});
 };
 
+export const useBankedResets = () => {
+	return useQuery({
+		queryKey: queryKeys.bankedResets(),
+		queryFn: () => api.getBankedResets(),
+		staleTime: 20000,
+		refetchInterval: 60000,
+		refetchIntervalInBackground: false,
+		gcTime: 5 * 60 * 1000,
+	});
+};
+
+export interface AccountTokenHealth {
+	status: TokenHealthResponse["status"] | "unknown";
+	message: string;
+}
+
+/**
+ * One account's OAuth token health: the per-account endpoint first, then the
+ * fleet list, else `unknown`. The server recomputes it on every read.
+ */
+export async function resolveAccountTokenHealth(
+	accountName: string,
+): Promise<AccountTokenHealth> {
+	try {
+		const response = await api.getAccountTokenHealth(accountName);
+		if (response?.success) {
+			return { status: response.data.status, message: response.data.message };
+		}
+	} catch (error) {
+		console.error("Failed to fetch token status:", error);
+	}
+	try {
+		const response = await api.getTokenHealth();
+		const account = response?.success
+			? response.data?.accounts?.find((row) => row.accountName === accountName)
+			: undefined;
+		if (account) return { status: account.status, message: account.message };
+	} catch (error) {
+		console.error("Failed to fetch global health:", error);
+	}
+	return { status: "unknown", message: "OAuth token status unavailable" };
+}
+
+/**
+ * Keyed under `queryKeys.accounts()`, so every account mutation's
+ * invalidation (re-login, Refresh usage, pause and the rest) re-checks the
+ * token mark, and it polls on the accounts cadence like the row it sits on.
+ */
+export const getAccountTokenHealthQueryOptions = (accountName: string) => ({
+	queryKey: queryKeys.accountTokenHealth(accountName),
+	queryFn: () => resolveAccountTokenHealth(accountName),
+	staleTime: 20000,
+	refetchInterval: 60000,
+	refetchIntervalInBackground: false,
+});
+
+/**
+ * Fleet-wide OAuth token health keyed by account name. Fetching GET
+ * /api/token-health once at the AccountsTab level avoids N+1 per-row HTTP
+ * requests on every mount and 60s poll.
+ */
+export async function resolveAllTokenHealth(): Promise<
+	Record<string, AccountTokenHealth>
+> {
+	try {
+		const response = await api.getTokenHealth();
+		if (response?.success && Array.isArray(response.data?.accounts)) {
+			const byName: Record<string, AccountTokenHealth> = {};
+			for (const row of response.data.accounts) {
+				byName[row.accountName] = {
+					status: row.status,
+					message: row.message,
+				};
+			}
+			return byName;
+		}
+	} catch (error) {
+		console.error("Failed to fetch global health:", error);
+	}
+	return {};
+}
+
+export const getAllTokenHealthQueryOptions = () => ({
+	queryKey: queryKeys.tokenHealthAll(),
+	queryFn: resolveAllTokenHealth,
+	staleTime: 20000,
+	refetchInterval: 60000,
+	refetchIntervalInBackground: false,
+});
+
+export const useAllTokenHealth = (enabled: boolean) =>
+	useQuery({
+		...getAllTokenHealthQueryOptions(),
+		enabled,
+	});
+
 const ACTIVE_DEVICE_SETUP_STATUSES = new Set<DeviceSetupJobStatus>([
 	"awaiting_authorization",
 	"account_committed",
@@ -381,24 +502,6 @@ export const getAccountRoutingOverviewQueryOptions = () => ({
 /** One coherent account-card snapshot; cardinality is independent of account count. */
 export const useAccountRoutingOverview = () => {
 	return useQuery(getAccountRoutingOverviewQueryOptions());
-};
-
-export interface RoutingPreviewVariables {
-	subject: ComboRoutingPreviewSubject;
-	family?: ComboFamily;
-	managedModel?: string;
-}
-
-/** Preview is read-only and deliberately has no invalidation side effects. */
-export const getRoutingPreviewMutationOptions = () => {
-	return {
-		mutationFn: ({ subject, family, managedModel }: RoutingPreviewVariables) =>
-			api.previewRouting(subject, family, managedModel),
-	};
-};
-
-export const useRoutingPreview = () => {
-	return useMutation(getRoutingPreviewMutationOptions());
 };
 
 export interface UpdateFamilyPolicyVariables {
@@ -493,24 +596,15 @@ export const useRestoreAccountToFamily = () => {
 	return useMutation(getRestoreAccountToFamilyMutationOptions(queryClient));
 };
 
-export interface ApplyRoutingProposalVariables
-	extends ApplyFamilyRoutingProposalVariables {
-	accountId: string;
-}
-
-export const getApplyRoutingProposalMutationOptions = (
-	queryClient: QueryClient,
-) => ({
-	mutationFn: (params: ApplyRoutingProposalVariables) =>
-		api.applyRoutingProposal(params),
-	onSuccess: () =>
-		invalidateManagedRouting(queryClient, ROUTING_CONFIGURATION_INVALIDATION),
-});
-
-export const useApplyRoutingProposal = () => {
-	const queryClient = useQueryClient();
-	return useMutation(getApplyRoutingProposalMutationOptions(queryClient));
-};
+export const useResetAdvisories = () =>
+	useQuery({
+		queryKey: queryKeys.resetAdvisories(),
+		queryFn: () => api.getResetAdvisories(),
+		retry: false,
+		refetchInterval: (query) =>
+			query.state.data?.status === "disabled" ? false : 30_000,
+		refetchIntervalInBackground: false,
+	});
 
 export const useRoutingObservations = () => {
 	return useQuery({
@@ -575,17 +669,26 @@ export const useApiKeys = () => {
 	});
 };
 
-export const useStats = (
-	refetchInterval?: number,
-	errorsSinceHours?: number,
-) => {
+/** The router's /health verdict; `null` when the check gave none. */
+export const useHealth = () => {
 	return useQuery({
-		queryKey: queryKeys.stats(errorsSinceHours),
-		queryFn: () => api.getStats({ errorsSinceHours }),
-		staleTime: 15000, // Consider data fresh for 15 seconds
-		refetchInterval: refetchInterval ?? 30000, // Default to 30 seconds instead of 10
-		refetchIntervalInBackground: false, // Don't refresh when tab is not focused
-		gcTime: 5 * 60 * 1000, // Keep in cache for 5 minutes
+		queryKey: queryKeys.health(),
+		queryFn: () => api.getHealth(),
+		staleTime: 15000,
+		refetchInterval: 30000,
+		refetchIntervalInBackground: false,
+		gcTime: 5 * 60 * 1000,
+	});
+};
+
+export const useRecentErrors = (errorsSinceHours: number) => {
+	return useQuery({
+		queryKey: queryKeys.recentErrors(errorsSinceHours),
+		queryFn: () => api.getRecentErrors(errorsSinceHours),
+		staleTime: 15000,
+		refetchInterval: 30000,
+		refetchIntervalInBackground: false,
+		gcTime: 5 * 60 * 1000,
 	});
 };
 
@@ -657,23 +760,11 @@ export const useAnalytics = (
 		retry: (failureCount, error) => {
 			logger.debug(`Analytics query retry attempt ${failureCount + 1}`, {
 				error: error instanceof Error ? error.message : String(error),
-				willRetry: failureCount < 3, // Retry up to 3 times
+				willRetry: failureCount < 3,
 				timestamp: new Date().toISOString(),
 			});
 			return failureCount < 3;
 		},
-	});
-};
-
-export const useCacheInsights = (timeRange: string, threshold?: number) => {
-	return useQuery({
-		queryKey: queryKeys.insightsCache(timeRange, threshold),
-		queryFn: () => api.getCacheInsights(timeRange, threshold),
-		staleTime: 45000,
-		refetchInterval: 60000,
-		refetchIntervalInBackground: false,
-		gcTime: 15 * 60 * 1000,
-		enabled: !!timeRange,
 	});
 };
 
@@ -715,30 +806,6 @@ export const useFleetUsageHistory = (range: string, enabled = true) => {
 		refetchIntervalInBackground: false,
 		gcTime: 15 * 60 * 1000,
 		enabled,
-	});
-};
-
-export const useContextInsights = (timeRange: string) => {
-	return useQuery({
-		queryKey: queryKeys.insightsContext(timeRange),
-		queryFn: () => api.getContextInsights(timeRange),
-		staleTime: 45000,
-		refetchInterval: 60000,
-		refetchIntervalInBackground: false,
-		gcTime: 15 * 60 * 1000,
-		enabled: !!timeRange,
-	});
-};
-
-export const useAnomalyInsights = (timeRange: string) => {
-	return useQuery({
-		queryKey: queryKeys.insightsAnomalies(timeRange),
-		queryFn: () => api.getAnomalyInsights(timeRange),
-		staleTime: 45000,
-		refetchInterval: 60000,
-		refetchIntervalInBackground: false,
-		gcTime: 15 * 60 * 1000,
-		enabled: !!timeRange,
 	});
 };
 
@@ -842,6 +909,35 @@ export const useRefreshUsage = () => {
 	return useMutation(getRefreshUsageMutationOptions(queryClient));
 };
 
+/**
+ * One banked-reset redemption. The answer never throws (lib/redeem-reset),
+ * so every attempt refreshes the account card and the fleet summary, whose
+ * counts the router rereads after OpenAI answers. Never retried: only the
+ * operator's click sends.
+ */
+export const getRedeemResetMutationOptions = (queryClient: QueryClient) => ({
+	mutationFn: ({
+		accountId,
+		requestId,
+	}: {
+		accountId: string;
+		requestId: string;
+	}) => api.redeemReset(accountId, requestId),
+	retry: false as const,
+	// Not awaited: mutateAsync would otherwise hold OpenAI's answer back until
+	// the account list had refetched, while the dialog cannot be closed.
+	// invalidateQueries does not reject on a failed refetch.
+	onSuccess: () => {
+		void invalidateManagedRouting(queryClient, ACCOUNT_ROUTING_INVALIDATION);
+		void queryClient.invalidateQueries({ queryKey: queryKeys.bankedResets() });
+	},
+});
+
+export const useRedeemReset = () => {
+	const queryClient = useQueryClient();
+	return useMutation(getRedeemResetMutationOptions(queryClient));
+};
+
 export const getUpdateAccountPriorityMutationOptions = (
 	queryClient: QueryClient,
 ) => ({
@@ -858,25 +954,6 @@ export const getUpdateAccountPriorityMutationOptions = (
 export const useUpdateAccountPriority = () => {
 	const queryClient = useQueryClient();
 	return useMutation(getUpdateAccountPriorityMutationOptions(queryClient));
-};
-
-export const getUpdateAccountAutoRefreshMutationOptions = (
-	queryClient: QueryClient,
-) => ({
-	mutationFn: ({
-		accountId,
-		enabled,
-	}: {
-		accountId: string;
-		enabled: boolean;
-	}) => api.updateAccountAutoRefresh(accountId, enabled),
-	onSuccess: () =>
-		invalidateManagedRouting(queryClient, ACCOUNTS_ONLY_INVALIDATION),
-});
-
-export const useUpdateAccountAutoRefresh = () => {
-	const queryClient = useQueryClient();
-	return useMutation(getUpdateAccountAutoRefreshMutationOptions(queryClient));
 };
 
 export const getUpdateAccountBillingTypeMutationOptions = (
@@ -907,14 +984,12 @@ export const getUpdateAccountCustomEndpointMutationOptions = (
 		accountId: string;
 		customEndpoint: string | null;
 	}) => api.updateAccountCustomEndpoint(accountId, customEndpoint),
-	// A custom endpoint's embedded `modelMappings` is the
-	// `custom_endpoint_mapping` pin source, so saving it can change the
-	// Automatic/Pinned status AccountModelMappingsDialog reads via
-	// `useCodexAccountEffectiveDefaults` (queryKeys.providerModelDefaults()).
+	// The endpoint decides which models the server lists for the account.
 	onSuccess: () =>
 		invalidateManagedRouting(queryClient, {
 			...FULL_MANAGED_ROUTING_INVALIDATION,
 			providerModelDefaults: true,
+			models: true,
 		}),
 });
 
@@ -952,16 +1027,6 @@ export const useUpdateAccountModelMappings = () => {
 	return useMutation(getUpdateAccountModelMappingsMutationOptions(queryClient));
 };
 
-export const useResetStats = () => {
-	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: () => api.resetStats(),
-		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: queryKeys.stats() });
-		},
-	});
-};
-
 /**
  * Sentinel select value for "remove the explicit preference" — routed to
  * DELETE /api/agents/:id/preference instead of the POST update (which
@@ -977,30 +1042,6 @@ export const useUpdateAgentPreference = () => {
 				? api.clearAgentPreference(agentId)
 				: api.updateAgentPreference(agentId, model),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: queryKeys.agents() });
-		},
-	});
-};
-
-export const useDefaultAgentModel = () => {
-	return useQuery({
-		queryKey: queryKeys.defaultAgentModel(),
-		queryFn: () => api.getDefaultAgentModel(),
-		staleTime: 2 * 60 * 1000, // Consider data fresh for 2 minutes
-		refetchInterval: 5 * 60 * 1000, // Poll every 5 minutes instead of 1
-		refetchIntervalInBackground: false, // Don't refresh when tab is not focused
-		gcTime: 30 * 60 * 1000, // Keep in cache for 30 minutes
-	});
-};
-
-export const useSetDefaultAgentModel = () => {
-	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: (model: string) => api.setDefaultAgentModel(model),
-		onSuccess: () => {
-			queryClient.invalidateQueries({
-				queryKey: queryKeys.defaultAgentModel(),
-			});
 			queryClient.invalidateQueries({ queryKey: queryKeys.agents() });
 		},
 	});
@@ -1202,6 +1243,50 @@ export const useCombos = () => {
 	});
 };
 
+export const useRouteLanes = () => {
+	return useQuery({
+		queryKey: queryKeys.routeLanes(),
+		queryFn: () => fetchRouteLanes(),
+	});
+};
+
+/**
+ * Cache the set a save returned. A lane read started before the save (the
+ * page polls) can answer after it with the older revision, which would bring
+ * deleted lanes back and make the next dialog open at a stale revision, so
+ * those reads are cancelled first.
+ */
+export async function applySavedRouteLanes(
+	queryClient: QueryClient,
+	data: RouteLanes,
+): Promise<void> {
+	await queryClient.cancelQueries({ queryKey: queryKeys.routeLanes() });
+	queryClient.setQueryData(queryKeys.routeLanes(), data);
+}
+
+/**
+ * Replace the whole lane set at the revision it was read at. On success the
+ * returned set becomes the cache; on a stale revision the cache is refetched
+ * so the next edit starts from the lanes as they are now.
+ */
+export const useSaveRouteLanes = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (input: {
+			revision: number;
+			profiles: readonly RouteLaneDefinition[];
+		}) => saveRouteLanes(input),
+		onSuccess: (data) => applySavedRouteLanes(queryClient, data),
+		onError: (error) => {
+			if (isStaleRouteLanesError(error)) {
+				void queryClient.invalidateQueries({
+					queryKey: queryKeys.routeLanes(),
+				});
+			}
+		},
+	});
+};
+
 export const useFamilies = () => {
 	return useQuery({
 		queryKey: queryKeys.families(),
@@ -1218,19 +1303,6 @@ export const useCreateCombo = () => {
 			enabled?: boolean;
 		}) => api.createCombo(params),
 		onSuccess: () => invalidateManagedRouting(queryClient, { combos: true }),
-	});
-};
-
-export const useAssignFamily = () => {
-	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: (params: {
-			family: string;
-			comboId: string | null;
-			enabled: boolean;
-		}) => api.assignFamily(params),
-		onSuccess: () =>
-			invalidateManagedRouting(queryClient, ROUTING_CONFIGURATION_INVALIDATION),
 	});
 };
 
@@ -1353,14 +1425,40 @@ export const useReorderComboSlots = () => {
 
 export const useAlerts = () => {
 	return useQuery({
-		queryKey: queryKeys.insightsAlerts(),
-		queryFn: async () => {
-			const res = await api.getAlerts(200);
-			return res;
-		},
+		queryKey: queryKeys.alerts(),
+		queryFn: () => api.getAlerts(ALERTS_LIST_LIMIT),
 		staleTime: 15_000,
 		refetchInterval: 30_000,
 		refetchIntervalInBackground: false,
+	});
+};
+
+export const useAlertsConfig = () => {
+	return useQuery({
+		queryKey: queryKeys.alertsConfig(),
+		queryFn: () => api.getAlertsConfig(),
+		staleTime: 30_000,
+	});
+};
+
+export const useUpdateAlertsConfig = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (
+			patch: Partial<import("@hov-router/types").AlertsConfigPayload>,
+		) => api.updateAlertsConfig(patch),
+		onSuccess: () => {
+			void Promise.all([
+				queryClient.invalidateQueries({ queryKey: queryKeys.alerts() }),
+				queryClient.invalidateQueries({ queryKey: queryKeys.alertsConfig() }),
+			]);
+		},
+	});
+};
+
+export const useTestAlertWebhook = () => {
+	return useMutation({
+		mutationFn: () => api.testAlertWebhook(),
 	});
 };
 
@@ -1369,7 +1467,7 @@ export const useAcknowledgeAlert = () => {
 	return useMutation({
 		mutationFn: (id: string) => api.acknowledgeAlert(id),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: queryKeys.insightsAlerts() });
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
 		},
 	});
 };
@@ -1379,7 +1477,35 @@ export const useAcknowledgeAllAlerts = () => {
 	return useMutation({
 		mutationFn: () => api.acknowledgeAllAlerts(),
 		onSuccess: () => {
-			queryClient.invalidateQueries({ queryKey: queryKeys.insightsAlerts() });
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+		},
+	});
+};
+
+export const useSnoozeAlert = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: ({
+			id,
+			durationMinutes,
+			until,
+		}: {
+			id: string;
+			durationMinutes?: number;
+			until?: number | null;
+		}) => api.snoozeAlert(id, { durationMinutes, until }),
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
+		},
+	});
+};
+
+export const useResolveAlert = () => {
+	const queryClient = useQueryClient();
+	return useMutation({
+		mutationFn: (id: string) => api.resolveAlert(id),
+		onSuccess: () => {
+			queryClient.invalidateQueries({ queryKey: queryKeys.alerts() });
 		},
 	});
 };

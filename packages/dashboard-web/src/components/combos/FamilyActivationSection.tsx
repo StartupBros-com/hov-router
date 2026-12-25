@@ -1,12 +1,9 @@
-import {
-	getModelDisplayName,
-	resolveFamilyAliasModel,
-} from "@better-ccflare/core";
+import { getModelDisplayName, resolveFamilyAliasModel } from "@hov-router/core";
 import type {
 	ComboFamily,
 	ComboFamilyAssignment,
 	ComboRoutingPreviewResult,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { useMemo, useRef, useState } from "react";
 import {
 	type UpdateFamilyPolicyVariables,
@@ -17,7 +14,7 @@ import {
 	usePreviewFamilyRouting,
 	useUpdateFamilyPolicy,
 } from "../../hooks/queries";
-import { Badge } from "../ui/badge";
+import { useApiError } from "../../hooks/useApiError";
 import { Button } from "../ui/button";
 import {
 	Card,
@@ -34,7 +31,10 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "../ui/select";
+import { ErrorState, LoadingState } from "../ui/state";
+import { StatusPill } from "../ui/status-pill";
 import { Switch } from "../ui/switch";
+import { SwitchHitArea } from "../ui/switch-row";
 import {
 	type FamilyRoutingModelOption,
 	familyModelOptions as filterFamilyModelOptions,
@@ -69,13 +69,6 @@ export function buildManualFamilyPolicyUpdate(
 	family: ComboFamily,
 ): UpdateFamilyPolicyVariables {
 	return { family, membershipMode: "manual" };
-}
-
-export function runManualFamilyRollback(
-	family: ComboFamily,
-	update: FamilyPolicyUpdater,
-): Promise<unknown> {
-	return update(buildManualFamilyPolicyUpdate(family));
 }
 
 export function runSerializedFamilyPolicyUpdate(
@@ -200,6 +193,7 @@ export function familyPolicyMutationErrorMessage(
 }
 
 export function FamilyActivationSection() {
+	const { formatError } = useApiError();
 	const combosQuery = useCombos();
 	const familiesQuery = useFamilies();
 	const updateFamilyPolicy = useUpdateFamilyPolicy();
@@ -356,25 +350,13 @@ export function FamilyActivationSection() {
 		? reviewedPreview
 		: null;
 
-	if (familiesQuery.isLoading || combosQuery.isLoading) {
-		return (
-			<Card>
-				<CardHeader>
-					<CardTitle>Family Activation</CardTitle>
-					<CardDescription>
-						Assign combos and choose Manual or Managed routing per family
-					</CardDescription>
-				</CardHeader>
-				<CardContent>
-					<p className="text-sm text-muted-foreground" aria-live="polite">
-						Loading family policies…
-					</p>
-				</CardContent>
-			</Card>
-		);
-	}
-
-	if (familiesQuery.isError || combosQuery.isError) {
+	if (familiesQuery.data === undefined || combosQuery.data === undefined) {
+		const familiesFailure =
+			familiesQuery.data === undefined && familiesQuery.isError
+				? familiesQuery.error
+				: combosQuery.data === undefined && combosQuery.isError
+					? combosQuery.error
+					: undefined;
 		return (
 			<Card>
 				<CardHeader>
@@ -384,21 +366,23 @@ export function FamilyActivationSection() {
 					</CardDescription>
 				</CardHeader>
 				<CardContent className="space-y-3">
-					<p className="text-sm text-destructive" role="alert">
-						Failed to load family policies. Existing routing was not changed.
-					</p>
-					<Button
-						variant="outline"
-						size="sm"
-						onClick={() => {
-							void Promise.all([
-								familiesQuery.refetch(),
-								combosQuery.refetch(),
-							]);
-						}}
-					>
-						Retry
-					</Button>
+					{/* One block for the section: it needs both queries, and the Saved combos list
+					    already reports the combos query on its own. */}
+					{familiesFailure !== undefined ? (
+						<ErrorState
+							size="inline"
+							title="Family policies could not load"
+							message={`${formatError(familiesFailure)} Existing routing was not changed.`}
+							onRetry={() => {
+								void Promise.all([
+									familiesQuery.refetch(),
+									combosQuery.refetch(),
+								]);
+							}}
+						/>
+					) : (
+						<LoadingState size="inline" label="Loading family policies" />
+					)}
 				</CardContent>
 			</Card>
 		);
@@ -447,7 +431,7 @@ export function FamilyActivationSection() {
 										<Label className="font-medium">
 											{FAMILY_LABELS[family]}
 										</Label>
-										<Switch
+										<SwitchHitArea
 											checked={isEnabled}
 											onCheckedChange={(checked) =>
 												handleToggle(family, checked)
@@ -463,15 +447,21 @@ export function FamilyActivationSection() {
 											disabled={!isEnabled || familyPolicyWritePending}
 										>
 											<SelectTrigger
-												className={!isEnabled ? "opacity-40" : ""}
+												className={!isEnabled ? "h-11 opacity-40" : "h-11"}
 												aria-label={`${FAMILY_LABELS[family]} active combo`}
 											>
 												<SelectValue placeholder="Select combo…" />
 											</SelectTrigger>
 											<SelectContent>
-												<SelectItem value="none">None</SelectItem>
+												<SelectItem value="none" className="min-h-11">
+													None
+												</SelectItem>
 												{enabledCombos.map((combo) => (
-													<SelectItem key={combo.id} value={combo.id}>
+													<SelectItem
+														key={combo.id}
+														value={combo.id}
+														className="min-h-11"
+													>
 														{combo.name}
 													</SelectItem>
 												))}
@@ -479,7 +469,7 @@ export function FamilyActivationSection() {
 										</Select>
 										<div className="min-w-20 text-right">
 											{isEnabled && activeComboId && (
-												<Badge variant="default">Active</Badge>
+												<StatusPill tone="success">Active</StatusPill>
 											)}
 										</div>
 									</div>
@@ -492,7 +482,8 @@ export function FamilyActivationSection() {
 											<div className="flex gap-2">
 												<Button
 													type="button"
-													size="sm"
+													size="touch-sm"
+													aria-pressed={membershipMode === "manual"}
 													variant={
 														membershipMode === "manual" ? "default" : "outline"
 													}
@@ -506,7 +497,8 @@ export function FamilyActivationSection() {
 												</Button>
 												<Button
 													type="button"
-													size="sm"
+													size="touch-sm"
+													aria-pressed={membershipMode === "managed"}
 													variant={
 														membershipMode === "managed" ? "default" : "outline"
 													}
@@ -544,12 +536,17 @@ export function FamilyActivationSection() {
 												<SelectTrigger
 													id={`${family}-managed-model`}
 													aria-label={`${FAMILY_LABELS[family]} managed logical model`}
+													className="h-11"
 												>
 													<SelectValue />
 												</SelectTrigger>
 												<SelectContent>
 													{modelOptions.map((model) => (
-														<SelectItem key={model.id} value={model.id}>
+														<SelectItem
+															key={model.id}
+															value={model.id}
+															className="min-h-11"
+														>
 															{model.displayName}
 														</SelectItem>
 													))}
@@ -586,7 +583,10 @@ export function FamilyActivationSection() {
 													);
 												}}
 											/>
-											<Label htmlFor={`${family}-exhaustion-policy`}>
+											<Label
+												htmlFor={`${family}-exhaustion-policy`}
+												className="inline-flex min-h-11 items-center"
+											>
 												Wait for native Claude quota
 											</Label>
 										</div>

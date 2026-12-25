@@ -5,12 +5,27 @@ import {
 	getDefaultEndpoint,
 	isKnownProvider,
 	PROVIDER_NAMES,
-	requiresSessionDurationTracking,
-} from "@better-ccflare/types";
+	supportsUsageTracking,
+} from "@hov-router/types";
+
+export function providerPlanTitle(provider: string): string {
+	switch (provider) {
+		case "anthropic":
+			return "Claude Max";
+		case "codex":
+			return "Codex Pro";
+		case "alibaba-coding-plan":
+			return "Alibaba Coding Plan";
+		case "zai":
+			return "Z.ai";
+		default:
+			return provider;
+	}
+}
 
 /**
- * Check if a provider supports auto-fallback and auto-refresh features
- * Currently only Anthropic OAuth accounts support these features
+ * Check if a provider supports auto-fallback
+ * Anthropic, Codex and Zai accounts support it
  */
 export function providerSupportsAutoFeatures(provider: string): boolean {
 	return (
@@ -52,14 +67,6 @@ export function providerSupportsCustomBilling(provider: string): boolean {
  * Anthropic and Codex show 5-hour and 7-day windows, NanoGPT shows daily/monthly,
  * and Zai exposes time/token quota windows.
  */
-/**
- * Check if a provider uses session-based usage windows (e.g. Anthropic 5h, Codex 5h).
- * Only these providers should show the session token breakdown on account cards.
- */
-export function providerHasSessionWindow(provider: string): boolean {
-	return requiresSessionDurationTracking(provider);
-}
-
 export function providerShowsWeeklyUsage(provider: string): boolean {
 	return (
 		provider === PROVIDER_NAMES.ANTHROPIC ||
@@ -89,42 +96,59 @@ export function providerShowsCreditsBalance(provider: string): boolean {
 }
 
 /**
- * Check if a provider supports custom endpoints
+ * True when the router has no quota source for a provider: the usage poller
+ * skips it (supportsUsageTracking) and the page has no quota-window or credit
+ * view for it. Unknown providers return false, so missing data there still
+ * reads as unavailable rather than untracked.
  */
-export function providerSupportsCustomEndpoints(provider: string): boolean {
-	// Most providers support custom endpoints, but we can add specific logic if needed
-	return isKnownProvider(provider);
+export function providerHasNoQuotaTracking(provider: string): boolean {
+	return (
+		isKnownProvider(provider) &&
+		!supportsUsageTracking(provider) &&
+		!providerShowsWeeklyUsage(provider) &&
+		!providerShowsCreditsBalance(provider)
+	);
 }
 
-/**
- * Get the default endpoint for a provider
- */
 export function getDefaultEndpointForProvider(provider: string): string {
 	return getDefaultEndpoint(provider);
 }
 
 /**
  * Check if a given timestamp (default: now) falls within Zai peak hours.
- * Zai peak hours are 14:00–18:00 Singapore time (UTC+8).
+ * Zai peak hours are Monday to Friday 14:00–18:00 Singapore time (UTC+8);
+ * weekends are off-peak. The weekday is read after the +8h shift.
  */
 export function isZaiPeakHour(ts?: number): boolean {
-	const d = new Date(ts ?? Date.now());
-	// Convert to UTC+8 hour
-	const utcHour = d.getUTCHours() + d.getUTCMinutes() / 60;
-	const sgtHour = (utcHour + 8) % 24;
+	const sgt = new Date((ts ?? Date.now()) + 8 * 60 * 60 * 1000);
+	const day = sgt.getUTCDay();
+	if (day === 0 || day === 6) return false;
+	const sgtHour = sgt.getUTCHours() + sgt.getUTCMinutes() / 60;
 	return sgtHour >= 14 && sgtHour < 18;
 }
 
+const ANTHROPIC_PEAK_FORMAT = new Intl.DateTimeFormat("en-US", {
+	timeZone: "America/Los_Angeles",
+	weekday: "short",
+	hour: "numeric",
+	hourCycle: "h23",
+});
+
 /**
  * Check if a given timestamp (default: now) falls within Anthropic OAuth peak hours.
- * Peak hours are weekdays 5am–11am PT (1pm–7pm UTC), Monday–Friday.
+ * Peak hours are Monday–Friday 5am–11am in America/Los_Angeles, so the UTC
+ * window is 12:00–18:00 during PDT and 13:00–19:00 during PST.
  * During these windows, 5-hour sessions consume a larger share of the weekly budget.
  */
 export function isAnthropicPeakHour(ts?: number): boolean {
-	const d = new Date(ts ?? Date.now());
-	const day = d.getUTCDay();
-	// Weekdays only (Mon=1 through Fri=5)
-	if (day === 0 || day === 6) return false;
-	const utcHour = d.getUTCHours() + d.getUTCMinutes() / 60;
-	return utcHour >= 13 && utcHour < 19;
+	let weekday = "";
+	let hour = Number.NaN;
+	for (const part of ANTHROPIC_PEAK_FORMAT.formatToParts(
+		new Date(ts ?? Date.now()),
+	)) {
+		if (part.type === "weekday") weekday = part.value;
+		if (part.type === "hour") hour = Number.parseInt(part.value, 10);
+	}
+	if (weekday === "Sat" || weekday === "Sun") return false;
+	return hour >= 5 && hour < 11;
 }

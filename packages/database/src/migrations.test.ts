@@ -5,6 +5,41 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ensureSchema, runMigrations } from "../src/migrations";
 
+describe("retired failure threshold pauses", () => {
+	it("normalizes the retired reason to manual without unpausing or changing other reasons", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			for (const [id, reason] of [
+				["legacy", "failure_threshold"],
+				["billing", "overage"],
+				["unknown", null],
+			] as const) {
+				db.prepare(
+					"INSERT INTO accounts (id, name, provider, created_at, paused, pause_reason) VALUES (?, ?, 'anthropic', 1, 1, ?)",
+				).run(id, id, reason);
+			}
+			for (let start = 0; start < 2; start++) {
+				runMigrations(db);
+				expect(
+					db
+						.prepare(
+							"SELECT id, paused, pause_reason FROM accounts ORDER BY id",
+						)
+						.all(),
+				).toEqual([
+					{ id: "billing", paused: 1, pause_reason: "overage" },
+					{ id: "legacy", paused: 1, pause_reason: "manual" },
+					{ id: "unknown", paused: 1, pause_reason: null },
+				]);
+			}
+		} finally {
+			db.close();
+		}
+	});
+});
+
 function sqliteColumns(db: Database, table: string): string[] {
 	return (
 		db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
@@ -685,11 +720,164 @@ describe("Database Migrations - codex_credit_drain_enabled", () => {
 	});
 });
 
+describe("Database Migrations - extra-usage hold columns", () => {
+	const HOLD_COLUMNS = [
+		"extra_usage_holds",
+		"overage_billed_at",
+		"overage_billed_family",
+	];
+	type ColInfo = { name: string; notnull: number; dflt_value: string | null };
+	const holdCols = (db: Database) =>
+		(db.prepare("PRAGMA table_info(accounts)").all() as ColInfo[]).filter((c) =>
+			HOLD_COLUMNS.includes(c.name),
+		);
+	const holdValues = (db: Database, id: string) =>
+		db
+			.prepare(
+				"SELECT extra_usage_holds h, overage_billed_at b, overage_billed_family f FROM accounts WHERE id = ?",
+			)
+			.get(id);
+
+	it("creates the columns as nullable with no default on a fresh DB and is idempotent", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			expect(
+				holdCols(db)
+					.map((c) => c.name)
+					.sort(),
+			).toEqual([...HOLD_COLUMNS].sort());
+			runMigrations(db);
+			for (const col of holdCols(db)) {
+				expect(col.notnull).toBe(0);
+				expect(col.dflt_value).toBeNull();
+			}
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at) VALUES ('a1','a1','anthropic',1)",
+			).run();
+			expect(holdValues(db, "a1")).toEqual({ h: null, b: null, f: null });
+			expect(() => runMigrations(db)).not.toThrow();
+			expect(holdCols(db)).toHaveLength(3);
+		} finally {
+			db.close();
+		}
+	});
+
+	// A database built by today's schema: the current tables with the three
+	// columns removed again. A login paused for extra usage before the upgrade
+	// keeps its pause and its switch, and has no billed time.
+	it("upgrades an existing DB without touching its pauses or switch values", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.exec(
+				"ALTER TABLE accounts DROP COLUMN extra_usage_holds; ALTER TABLE accounts DROP COLUMN overage_billed_at; ALTER TABLE accounts DROP COLUMN overage_billed_family;",
+			);
+			expect(holdCols(db)).toHaveLength(0);
+			const insert = db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, paused, pause_reason, auto_pause_on_overage_enabled) VALUES (?, ?, 'anthropic', 1, ?, ?, ?)",
+			);
+			insert.run("held-on", "held-on", 1, "overage", 1);
+			insert.run("held-off", "held-off", 1, "overage", 0);
+			insert.run("manual", "manual", 1, "manual", 1);
+			insert.run("active", "active", 0, null, 1);
+
+			runMigrations(db);
+
+			expect(holdCols(db)).toHaveLength(3);
+			const rows = db
+				.prepare(
+					"SELECT id, paused, pause_reason, auto_pause_on_overage_enabled s FROM accounts ORDER BY id",
+				)
+				.all();
+			expect(rows).toEqual([
+				{ id: "active", paused: 0, pause_reason: null, s: 1 },
+				{ id: "held-off", paused: 1, pause_reason: "overage", s: 0 },
+				{ id: "held-on", paused: 1, pause_reason: "overage", s: 1 },
+				{ id: "manual", paused: 1, pause_reason: "manual", s: 1 },
+			]);
+			for (const id of ["active", "held-off", "held-on", "manual"]) {
+				expect(holdValues(db, id)).toEqual({ h: null, b: null, f: null });
+			}
+		} finally {
+			db.close();
+		}
+	});
+
+	// Both legacy rebuilds run after the ADD COLUMNs in the same pass, so a
+	// rebuild that drops a column leaves it missing until the next boot, and
+	// findAll/findById (which select it) fail until then.
+	it("keeps the columns through the legacy nullable-refresh_token rebuild", () => {
+		const db = new Database(":memory:");
+		try {
+			db.exec(`
+				CREATE TABLE accounts (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					provider TEXT DEFAULT 'anthropic',
+					api_key TEXT,
+					refresh_token TEXT NOT NULL,
+					access_token TEXT,
+					expires_at INTEGER,
+					created_at INTEGER NOT NULL,
+					last_used INTEGER,
+					request_count INTEGER DEFAULT 0,
+					total_requests INTEGER DEFAULT 0
+				)
+			`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, refresh_token, created_at) VALUES ('c1','c1','anthropic','rt',1)",
+			).run();
+
+			runMigrations(db);
+
+			expect(holdCols(db)).toHaveLength(3);
+			expect(holdValues(db, "c1")).toEqual({ h: null, b: null, f: null });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("keeps the columns through the legacy account_tier rebuild", () => {
+		const db = new Database(":memory:");
+		try {
+			db.exec(`
+				CREATE TABLE accounts (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					provider TEXT DEFAULT 'anthropic',
+					api_key TEXT,
+					refresh_token TEXT,
+					access_token TEXT,
+					expires_at INTEGER,
+					created_at INTEGER NOT NULL,
+					last_used INTEGER,
+					request_count INTEGER DEFAULT 0,
+					total_requests INTEGER DEFAULT 0,
+					priority INTEGER DEFAULT 0,
+					billing_type TEXT DEFAULT NULL,
+					account_tier TEXT DEFAULT 'free'
+				)
+			`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, refresh_token, created_at, account_tier) VALUES ('c1','c1','anthropic','',1,'pro')",
+			).run();
+
+			runMigrations(db);
+
+			expect(holdCols(db)).toHaveLength(3);
+			expect(holdValues(db, "c1")).toEqual({ h: null, b: null, f: null });
+		} finally {
+			db.close();
+		}
+	});
+});
+
 describe("Database Migrations - Tier Column Removal", () => {
 	let db: Database;
 
 	beforeEach(() => {
-		// Create an in-memory database for testing
 		db = new Database(":memory:");
 	});
 
@@ -712,12 +900,11 @@ describe("Database Migrations - Tier Column Removal", () => {
 			.all() as Array<{ name: string }>;
 		const columnNames = accountsColumns.map((col) => col.name);
 
-		// Verify that essential columns still exist after migration
 		expect(columnNames).toContain("id");
 		expect(columnNames).toContain("name");
 		expect(columnNames).toContain("provider");
 		expect(columnNames).toContain("priority");
-		expect(columnNames).not.toContain("account_tier"); // Should not exist initially
+		expect(columnNames).not.toContain("account_tier");
 	});
 
 	it("should remove account_tier column from accounts table if it exists", () => {
@@ -741,7 +928,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert test data with tier
 		db.prepare(`
       INSERT INTO accounts (id, name, provider, refresh_token, created_at, account_tier)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -750,7 +936,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		// Run migrations (should remove the tier column)
 		runMigrations(db);
 
-		// Check that the tier column was removed
 		const accountsColumns = db
 			.prepare("PRAGMA table_info(accounts)")
 			.all() as Array<{ name: string }>;
@@ -784,7 +969,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert test data with tier
 		db.prepare(`
       INSERT INTO oauth_sessions (id, account_name, verifier, mode, created_at, expires_at, tier)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -801,7 +985,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		// Run migrations (should remove the tier column)
 		runMigrations(db);
 
-		// Check that the tier column was removed
 		const oauthColumns = db
 			.prepare("PRAGMA table_info(oauth_sessions)")
 			.all() as Array<{ name: string }>;
@@ -861,7 +1044,6 @@ describe("Database Migrations - Tier Column Removal", () => {
       )
     `);
 
-		// Insert multiple test records
 		const stmt = db.prepare(`
       INSERT INTO accounts (id, name, provider, refresh_token, created_at, last_used, priority, account_tier)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -871,7 +1053,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		stmt.run("id2", "account2", "anthropic", "", 1001, 2001, 10, "pro");
 		stmt.run("id3", "account3", "zai", "", 1002, 2002, 20, "enterprise");
 
-		// Run migrations
 		runMigrations(db);
 
 		// Verify all accounts are preserved with correct data
@@ -901,90 +1082,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		expect(accounts[2].name).toBe("account3");
 		expect(accounts[2].provider).toBe("zai");
 		expect(accounts[2].priority).toBe(20);
-	});
-
-	it("should migrate existing 'max' mode values to 'claude-oauth' in oauth_sessions table", () => {
-		// Create schema with mode column (simulate old schema)
-		db.exec(`
-      CREATE TABLE oauth_sessions (
-        id TEXT PRIMARY KEY,
-        account_name TEXT NOT NULL,
-        verifier TEXT NOT NULL,
-        mode TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
-      )
-    `);
-
-		// Insert test data with 'max' mode (legacy)
-		db.prepare(`
-      INSERT INTO oauth_sessions (id, account_name, verifier, mode, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-			"session-max",
-			"test-account-max",
-			"test-verifier-max",
-			"max", // This is the legacy value that should be converted
-			Date.now(),
-			Date.now() + 3600000,
-		);
-
-		// Insert another record with 'console' mode (should remain unchanged)
-		db.prepare(`
-      INSERT INTO oauth_sessions (id, account_name, verifier, mode, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-			"session-console",
-			"test-account-console",
-			"test-verifier-console",
-			"console", // This should remain unchanged
-			Date.now(),
-			Date.now() + 3600000,
-		);
-
-		// Insert another record with 'claude-oauth' mode (should remain unchanged)
-		db.prepare(`
-      INSERT INTO oauth_sessions (id, account_name, verifier, mode, created_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-			"session-claude",
-			"test-account-claude",
-			"test-verifier-claude",
-			"claude-oauth", // This should remain unchanged
-			Date.now(),
-			Date.now() + 3600000,
-		);
-
-		// Run migrations (should convert 'max' to 'claude-oauth')
-		runMigrations(db);
-
-		// Verify that 'max' was converted to 'claude-oauth' while others remain unchanged
-		const sessions = db
-			.prepare(
-				"SELECT id, account_name, mode FROM oauth_sessions ORDER BY account_name",
-			)
-			.all() as Array<{
-			id: string;
-			account_name: string;
-			mode: string;
-		}>;
-
-		expect(sessions).toHaveLength(3);
-
-		// Find the specific session that had 'max' mode
-		const maxSession = sessions.find((s) => s.id === "session-max");
-		expect(maxSession).toBeDefined();
-		expect(maxSession?.mode).toBe("claude-oauth"); // Should be converted
-
-		// Find the console session (should be unchanged)
-		const consoleSession = sessions.find((s) => s.id === "session-console");
-		expect(consoleSession).toBeDefined();
-		expect(consoleSession?.mode).toBe("console"); // Should remain unchanged
-
-		// Find the claude-oauth session (should be unchanged)
-		const claudeSession = sessions.find((s) => s.id === "session-claude");
-		expect(claudeSession).toBeDefined();
-		expect(claudeSession?.mode).toBe("claude-oauth"); // Should remain unchanged
 	});
 
 	describe("Rate Limit Audit Trail Migration (issue #178)", () => {
@@ -1115,7 +1212,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 
 	describe("API Key Storage Migration", () => {
 		it("should migrate API keys from refresh_token to api_key field for API-key providers", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data with API keys stored in refresh_token field (old pattern)
@@ -1158,7 +1254,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				40,
 			);
 
-			// Debug: Check initial state
 			const initialZaiAccount = db
 				.prepare(
 					"SELECT id, name, provider, api_key, refresh_token FROM accounts WHERE id = ?",
@@ -1172,10 +1267,8 @@ describe("Database Migrations - Tier Column Removal", () => {
 			};
 			console.log("Initial zai account:", initialZaiAccount);
 
-			// Run migrations
 			runMigrations(db);
 
-			// Debug: Check final state
 			const finalZaiAccount = db
 				.prepare(
 					"SELECT id, name, provider, api_key, refresh_token FROM accounts WHERE id = ?",
@@ -1242,7 +1335,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should clean up duplicate API key storage", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data with duplicate API key storage
@@ -1260,7 +1352,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that duplicates were cleaned up
@@ -1277,13 +1368,12 @@ describe("Database Migrations - Tier Column Removal", () => {
 				access_token: string | null;
 			};
 
-			expect(account.api_key).toBe("sk-duplicate-key"); // Should remain
+			expect(account.api_key).toBe("sk-duplicate-key");
 			expect(account.refresh_token).toBeNull(); // Should be cleared to null
 			expect(account.access_token).toBeNull(); // Should be cleared to null
 		});
 
 		it("should detect and migrate console accounts with enhanced logic", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert test data for console account detection
@@ -1301,7 +1391,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that console account was detected and migrated
@@ -1324,7 +1413,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should not migrate OAuth accounts that match console detection patterns", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			const futureTime = Date.now() + 24 * 60 * 60 * 1000; // 24 hours from now
@@ -1344,7 +1432,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that OAuth account was NOT migrated (should keep refresh_token)
@@ -1362,12 +1449,11 @@ describe("Database Migrations - Tier Column Removal", () => {
 			};
 
 			expect(account.api_key).toBeNull(); // Should not have api_key
-			expect(account.refresh_token).toBe("sk-ant-api03-12345"); // Should keep refresh_token
-			expect(account.access_token).toBe("sk-ant-api03-67890"); // Should keep access_token
+			expect(account.refresh_token).toBe("sk-ant-api03-12345");
+			expect(account.access_token).toBe("sk-ant-api03-67890");
 		});
 
 		it("should handle expired OAuth tokens correctly", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			const now = Date.now();
@@ -1388,7 +1474,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that expired OAuth account was migrated to console
@@ -1411,7 +1496,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should not affect OAuth accounts with valid characteristics", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert valid OAuth account
@@ -1429,7 +1513,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that valid OAuth account was NOT migrated
@@ -1452,7 +1535,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 		});
 
 		it("should preserve OAuth accounts with claude-oauth provider", () => {
-			// Initialize the schema
 			ensureSchema(db);
 
 			// Insert valid OAuth account with claude-oauth provider
@@ -1470,7 +1552,6 @@ describe("Database Migrations - Tier Column Removal", () => {
 				10,
 			);
 
-			// Run migrations
 			runMigrations(db);
 
 			// Verify that claude-oauth account was NOT migrated
@@ -1549,7 +1630,7 @@ describe("Database Backup Behavior", () => {
 		expect(backupSize).toBeGreaterThan(0);
 	});
 
-	it("should prune older backups to BETTER_CCFLARE_MIGRATION_BACKUP_KEEP", () => {
+	it("should prune older backups to HOV_ROUTER_MIGRATION_BACKUP_KEEP", () => {
 		const dbPath = path.join(tmpDir, "prune.db");
 		const db = new Database(dbPath);
 		ensureSchema(db);
@@ -1563,8 +1644,8 @@ describe("Database Backup Behavior", () => {
 		fs.writeFileSync(path.join(tmpDir, "prune.db.backup.4000"), "old-4");
 		fs.writeFileSync(path.join(tmpDir, "prune.db.backup.5000"), "old-5");
 
-		const prev = process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
-		process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = "2";
+		const prev = process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
+		process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = "2";
 		try {
 			// Trigger a migration so a new backup gets written + prune fires.
 			const db2 = new Database(dbPath);
@@ -1576,9 +1657,9 @@ describe("Database Backup Behavior", () => {
 			db3.close();
 		} finally {
 			if (prev === undefined) {
-				delete process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
+				delete process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
 			} else {
-				process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = prev;
+				process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = prev;
 			}
 		}
 
@@ -1620,8 +1701,8 @@ describe("Database Backup Behavior", () => {
 		fs.writeFileSync(path.join(tmpDir, "garbled.db.backup.4000"), "x");
 		fs.writeFileSync(path.join(tmpDir, "garbled.db.backup.5000"), "x");
 
-		const prev = process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
-		process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = "2abc";
+		const prev = process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
+		process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = "2abc";
 		try {
 			const db2 = new Database(dbPath);
 			db2.prepare("ALTER TABLE accounts ADD COLUMN account_tier TEXT").run();
@@ -1632,9 +1713,9 @@ describe("Database Backup Behavior", () => {
 			db3.close();
 		} finally {
 			if (prev === undefined) {
-				delete process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
+				delete process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
 			} else {
-				process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = prev;
+				process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = prev;
 			}
 		}
 
@@ -1672,8 +1753,8 @@ describe("Database Backup Behavior", () => {
 			fs.writeFileSync(path.join(tmpDir, name), "manual-keep");
 		}
 
-		const prev = process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
-		process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = "2";
+		const prev = process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
+		process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = "2";
 		try {
 			const db2 = new Database(dbPath);
 			db2.prepare("ALTER TABLE accounts ADD COLUMN account_tier TEXT").run();
@@ -1684,9 +1765,9 @@ describe("Database Backup Behavior", () => {
 			db3.close();
 		} finally {
 			if (prev === undefined) {
-				delete process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
+				delete process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
 			} else {
-				process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = prev;
+				process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = prev;
 			}
 		}
 
@@ -1697,7 +1778,7 @@ describe("Database Backup Behavior", () => {
 		}
 	});
 
-	it("should leave backups in place when BETTER_CCFLARE_MIGRATION_BACKUP_KEEP=0", () => {
+	it("should leave backups in place when HOV_ROUTER_MIGRATION_BACKUP_KEEP=0", () => {
 		const dbPath = path.join(tmpDir, "nokeep.db");
 		const db = new Database(dbPath);
 		ensureSchema(db);
@@ -1707,8 +1788,8 @@ describe("Database Backup Behavior", () => {
 		fs.writeFileSync(path.join(tmpDir, "nokeep.db.backup.200"), "old-2");
 		fs.writeFileSync(path.join(tmpDir, "nokeep.db.backup.300"), "old-3");
 
-		const prev = process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
-		process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = "0";
+		const prev = process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
+		process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = "0";
 		try {
 			const db2 = new Database(dbPath);
 			db2.prepare("ALTER TABLE accounts ADD COLUMN account_tier TEXT").run();
@@ -1719,9 +1800,9 @@ describe("Database Backup Behavior", () => {
 			db3.close();
 		} finally {
 			if (prev === undefined) {
-				delete process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
+				delete process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
 			} else {
-				process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = prev;
+				process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = prev;
 			}
 		}
 
@@ -1744,8 +1825,8 @@ describe("Database Backup Behavior", () => {
 		fs.writeFileSync(path.join(tmpDir, "negative.db.backup.4000"), "x");
 		fs.writeFileSync(path.join(tmpDir, "negative.db.backup.5000"), "x");
 
-		const prev = process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
-		process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = "-1";
+		const prev = process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
+		process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = "-1";
 		try {
 			const db2 = new Database(dbPath);
 			db2.prepare("ALTER TABLE accounts ADD COLUMN account_tier TEXT").run();
@@ -1756,9 +1837,9 @@ describe("Database Backup Behavior", () => {
 			db3.close();
 		} finally {
 			if (prev === undefined) {
-				delete process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
+				delete process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
 			} else {
-				process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP = prev;
+				process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP = prev;
 			}
 		}
 
@@ -2017,45 +2098,6 @@ describe("Attribution source columns (project_attribution_source / agent_attribu
 	});
 });
 
-describe("PostgreSQL migration parity — attribution source columns", () => {
-	// A live PostgreSQL server is not available in this environment, so this
-	// is a static-parity check: read migrations-pg.ts as text and assert both
-	// new columns are wired into ensureSchemaPg's CREATE TABLE and into the
-	// columnsToAdd list consumed by runMigrationsPg, mirroring the SQLite
-	// migration added above. See repo CLAUDE.md "Database Migrations — Port
-	// to PostgreSQL" checklist.
-	it("ensureSchemaPg's requests CREATE TABLE includes both attribution source columns", () => {
-		const source = fs.readFileSync(
-			path.join(__dirname, "../src/migrations-pg.ts"),
-			"utf8",
-		);
-		const ensureSchemaPgMatch = source.match(
-			/export async function ensureSchemaPg[\s\S]*?\n}\n/,
-		);
-		expect(ensureSchemaPgMatch).not.toBeNull();
-		const ensureSchemaPgBody = ensureSchemaPgMatch?.[0] ?? "";
-		expect(ensureSchemaPgBody).toContain("project_attribution_source TEXT");
-		expect(ensureSchemaPgBody).toContain("agent_attribution_source TEXT");
-	});
-
-	it("runMigrationsPg's columnsToAdd includes both attribution source columns for the requests table", () => {
-		const source = fs.readFileSync(
-			path.join(__dirname, "../src/migrations-pg.ts"),
-			"utf8",
-		);
-		const columnsToAddMatch = source.match(/const columnsToAdd[\s\S]*?\n\t\];/);
-		expect(columnsToAddMatch).not.toBeNull();
-		const columnsToAddBody = columnsToAddMatch?.[0] ?? "";
-
-		expect(columnsToAddBody).toContain(
-			'"ALTER TABLE requests ADD COLUMN project_attribution_source TEXT"',
-		);
-		expect(columnsToAddBody).toContain(
-			'"ALTER TABLE requests ADD COLUMN agent_attribution_source TEXT"',
-		);
-	});
-});
-
 describe("Muse Spark provider migration", () => {
 	it("state-preservingly collapses alias collisions, repoints dependents, and remains idempotent", () => {
 		const db = new Database(":memory:");
@@ -2225,5 +2267,550 @@ describe("advisor usage column on requests", () => {
 		expect(sqliteColumns(db, "requests")).toContain("advisor_usage");
 		const row = db.query("SELECT advisor_usage FROM requests").get();
 		expect(row).toEqual({ advisor_usage: null });
+	});
+});
+
+describe("Database Migrations - public_value_* columns", () => {
+	type ColInfo = { name: string; notnull: number; dflt_value: string | null };
+	const cols = (db: Database) =>
+		db.prepare("PRAGMA table_info(accounts)").all() as ColInfo[];
+	const publicCols = (db: Database) =>
+		cols(db).filter((c) => c.name.startsWith("public_value_"));
+
+	it("adds the columns on a fresh DB with off/NULL defaults and is idempotent", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			expect(publicCols(db)).toHaveLength(0);
+			runMigrations(db);
+			const byName = new Map(publicCols(db).map((c) => [c.name, c]));
+			expect(byName.get("public_value_enabled")?.notnull).toBe(1);
+			expect(byName.get("public_value_enabled")?.dflt_value).toBe("0");
+			expect(byName.get("public_value_label")?.notnull).toBe(0);
+			expect(byName.get("public_value_id")?.notnull).toBe(0);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at) VALUES ('a1','a1','anthropic',1)",
+			).run();
+			expect(
+				db
+					.prepare(
+						"SELECT public_value_enabled e, public_value_label l, public_value_id i FROM accounts",
+					)
+					.get(),
+			).toEqual({ e: 0, l: null, i: null });
+			expect(() => runMigrations(db)).not.toThrow();
+			expect(publicCols(db)).toHaveLength(4);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("upgrades an existing DB and keeps rows unpublished", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.exec(
+				"ALTER TABLE accounts DROP COLUMN public_value_enabled; ALTER TABLE accounts DROP COLUMN public_value_label; ALTER TABLE accounts DROP COLUMN public_value_id;",
+			);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at) VALUES ('old','old','anthropic',1)",
+			).run();
+			runMigrations(db);
+			expect(publicCols(db)).toHaveLength(4);
+			expect(
+				db.prepare("SELECT public_value_enabled e FROM accounts").get(),
+			).toEqual({ e: 0 });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("keeps the columns through the legacy nullable-refresh_token rebuild", () => {
+		const db = new Database(":memory:");
+		try {
+			db.exec(`
+				CREATE TABLE accounts (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					provider TEXT DEFAULT 'anthropic',
+					api_key TEXT,
+					refresh_token TEXT NOT NULL,
+					access_token TEXT,
+					expires_at INTEGER,
+					created_at INTEGER NOT NULL,
+					last_used INTEGER,
+					request_count INTEGER DEFAULT 0,
+					total_requests INTEGER DEFAULT 0
+				)
+			`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, refresh_token, created_at) VALUES ('c1','c1','anthropic','rt',1)",
+			).run();
+			runMigrations(db);
+			expect(publicCols(db)).toHaveLength(4);
+			expect(
+				db.prepare("SELECT public_value_enabled e FROM accounts").get(),
+			).toEqual({ e: 0 });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("keeps the columns through the legacy account_tier rebuild", () => {
+		const db = new Database(":memory:");
+		try {
+			db.exec(`
+				CREATE TABLE accounts (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					provider TEXT DEFAULT 'anthropic',
+					api_key TEXT,
+					refresh_token TEXT,
+					access_token TEXT,
+					expires_at INTEGER,
+					created_at INTEGER NOT NULL,
+					last_used INTEGER,
+					request_count INTEGER DEFAULT 0,
+					total_requests INTEGER DEFAULT 0,
+					priority INTEGER DEFAULT 0,
+					billing_type TEXT DEFAULT NULL,
+					account_tier TEXT DEFAULT 'free'
+				)
+			`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, refresh_token, created_at, account_tier) VALUES ('c1','c1','anthropic','',1,'pro')",
+			).run();
+			runMigrations(db);
+			expect(publicCols(db)).toHaveLength(4);
+			expect(
+				db.prepare("SELECT public_value_enabled e FROM accounts").get(),
+			).toEqual({ e: 0 });
+		} finally {
+			db.close();
+		}
+	});
+});
+
+describe("Database Migrations - public_value_plan column", () => {
+	const planCol = (db: Database) =>
+		(
+			db.prepare("PRAGMA table_info(accounts)").all() as Array<{
+				name: string;
+				notnull: number;
+				dflt_value: string | null;
+				type: string;
+			}>
+		).find((c) => c.name === "public_value_plan");
+	const publicState = (db: Database) =>
+		db
+			.prepare(
+				"SELECT id, public_value_enabled e, public_value_label l, public_value_id i, public_value_plan p FROM accounts ORDER BY id",
+			)
+			.all();
+
+	it("adds a nullable TEXT column with no default to a database that predates it", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.exec("ALTER TABLE accounts DROP COLUMN public_value_plan");
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, public_value_enabled, public_value_label, public_value_id) VALUES ('pub','pub','anthropic',1,1,'Weekly','sub-aaaaaaaaaaaaaaaa')",
+			).run();
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at) VALUES ('off','off','codex',1)",
+			).run();
+			const before = db
+				.prepare(
+					"SELECT id, public_value_enabled e, public_value_label l, public_value_id i FROM accounts ORDER BY id",
+				)
+				.all();
+			expect(planCol(db)).toBeUndefined();
+			runMigrations(db);
+			const col = planCol(db);
+			expect(col?.type).toBe("TEXT");
+			expect(col?.notnull).toBe(0);
+			expect(col?.dflt_value).toBeNull();
+			expect(
+				db
+					.prepare(
+						"SELECT id, public_value_enabled e, public_value_label l, public_value_id i FROM accounts ORDER BY id",
+					)
+					.all(),
+			).toEqual(before);
+			expect(
+				db
+					.prepare("SELECT id, public_value_plan p FROM accounts ORDER BY id")
+					.all(),
+			).toEqual([
+				{ id: "off", p: null },
+				{ id: "pub", p: null },
+			]);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("changes nothing when the migrations run twice", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, public_value_enabled, public_value_label, public_value_id, public_value_plan) VALUES ('pub','pub','anthropic',1,1,'Weekly','sub-aaaaaaaaaaaaaaaa','claude-max')",
+			).run();
+			const columns = db.prepare("PRAGMA table_info(accounts)").all();
+			const state = publicState(db);
+			runMigrations(db);
+			expect(db.prepare("PRAGMA table_info(accounts)").all()).toEqual(columns);
+			expect(publicState(db)).toEqual(state);
+			expect(state).toEqual([
+				{
+					id: "pub",
+					e: 1,
+					l: "Weekly",
+					i: "sub-aaaaaaaaaaaaaaaa",
+					p: "claude-max",
+				},
+			]);
+		} finally {
+			db.close();
+		}
+	});
+
+	for (const [name, refreshTokenType, extra] of [
+		["nullable-refresh_token", "TEXT NOT NULL", ""],
+		["account_tier", "TEXT", ", account_tier TEXT DEFAULT 'free'"],
+	] as const) {
+		it(`keeps a stored plan through the legacy ${name} rebuild`, () => {
+			const db = new Database(":memory:");
+			try {
+				db.exec(`
+					CREATE TABLE accounts (
+						id TEXT PRIMARY KEY,
+						name TEXT NOT NULL,
+						provider TEXT DEFAULT 'anthropic',
+						api_key TEXT,
+						refresh_token ${refreshTokenType},
+						access_token TEXT,
+						expires_at INTEGER,
+						created_at INTEGER NOT NULL,
+						last_used INTEGER,
+						request_count INTEGER DEFAULT 0,
+						total_requests INTEGER DEFAULT 0,
+						priority INTEGER DEFAULT 0,
+						billing_type TEXT DEFAULT NULL,
+						public_value_enabled INTEGER NOT NULL DEFAULT 0,
+						public_value_label TEXT,
+						public_value_id TEXT,
+						public_value_plan TEXT${extra}
+					)
+				`);
+				db.prepare(
+					"INSERT INTO accounts (id, name, provider, refresh_token, created_at, public_value_enabled, public_value_label, public_value_id, public_value_plan) VALUES ('c1','c1','codex','rt',1,1,'Weekly','sub-aaaaaaaaaaaaaaaa','chatgpt-pro-200')",
+				).run();
+				runMigrations(db);
+				expect(publicState(db)).toEqual([
+					{
+						id: "c1",
+						e: 1,
+						l: "Weekly",
+						i: "sub-aaaaaaaaaaaaaaaa",
+						p: "chatgpt-pro-200",
+					},
+				]);
+			} finally {
+				db.close();
+			}
+		});
+	}
+});
+
+describe("Database Migrations - subscription renewal columns", () => {
+	const RENEWAL_COLUMNS = [
+		["renewal_date", "TEXT"],
+		["renewal_interval", "TEXT"],
+		["subscription_active_until", "INTEGER"],
+	] as const;
+	const columnsByName = (db: Database) =>
+		new Map(
+			(
+				db.prepare("PRAGMA table_info(accounts)").all() as Array<{
+					name: string;
+					notnull: number;
+					dflt_value: string | null;
+					type: string;
+				}>
+			).map((c) => [c.name, c]),
+		);
+	const renewalState = (db: Database) =>
+		db
+			.prepare(
+				"SELECT id, renewal_date d, renewal_interval i, subscription_active_until u FROM accounts ORDER BY id",
+			)
+			.all();
+
+	it("creates the columns on a fresh database from ensureSchema alone", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			const columns = columnsByName(db);
+			for (const [name, type] of RENEWAL_COLUMNS) {
+				expect(columns.get(name)?.type).toBe(type);
+				expect(columns.get(name)?.notnull).toBe(0);
+				expect(columns.get(name)?.dflt_value).toBeNull();
+			}
+			runMigrations(db);
+			expect(
+				[...columnsByName(db).keys()].filter((name) =>
+					RENEWAL_COLUMNS.some(([renewal]) => renewal === name),
+				),
+			).toHaveLength(RENEWAL_COLUMNS.length);
+		} finally {
+			db.close();
+		}
+	});
+
+	it("adds nullable columns with no default to a database that predates them", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			for (const [name] of RENEWAL_COLUMNS)
+				db.exec(`ALTER TABLE accounts DROP COLUMN ${name}`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, priority) VALUES ('a','a','codex',1,7)",
+			).run();
+			for (const [name] of RENEWAL_COLUMNS)
+				expect(columnsByName(db).get(name)).toBeUndefined();
+			runMigrations(db);
+			const columns = columnsByName(db);
+			for (const [name, type] of RENEWAL_COLUMNS) {
+				expect(columns.get(name)?.type).toBe(type);
+				expect(columns.get(name)?.notnull).toBe(0);
+				expect(columns.get(name)?.dflt_value).toBeNull();
+			}
+			expect(renewalState(db)).toEqual([
+				{ id: "a", d: null, i: null, u: null },
+			]);
+			expect(
+				db.prepare("SELECT priority FROM accounts WHERE id = 'a'").get(),
+			).toEqual({ priority: 7 });
+		} finally {
+			db.close();
+		}
+	});
+
+	it("changes nothing when the migrations run twice", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, renewal_date, renewal_interval, subscription_active_until) VALUES ('a','a','codex',1,'2026-08-12','monthly',1792195449000)",
+			).run();
+			const columns = db.prepare("PRAGMA table_info(accounts)").all();
+			const state = renewalState(db);
+			runMigrations(db);
+			expect(db.prepare("PRAGMA table_info(accounts)").all()).toEqual(columns);
+			expect(renewalState(db)).toEqual(state);
+			expect(state).toEqual([
+				{ id: "a", d: "2026-08-12", i: "monthly", u: 1792195449000 },
+			]);
+		} finally {
+			db.close();
+		}
+	});
+
+	for (const [name, refreshTokenType, extra] of [
+		["nullable-refresh_token", "TEXT NOT NULL", ""],
+		["account_tier", "TEXT", ", account_tier TEXT DEFAULT 'free'"],
+	] as const) {
+		it(`keeps stored renewal values through the legacy ${name} rebuild`, () => {
+			const db = new Database(":memory:");
+			try {
+				db.exec(`
+					CREATE TABLE accounts (
+						id TEXT PRIMARY KEY,
+						name TEXT NOT NULL,
+						provider TEXT DEFAULT 'anthropic',
+						api_key TEXT,
+						refresh_token ${refreshTokenType},
+						access_token TEXT,
+						expires_at INTEGER,
+						created_at INTEGER NOT NULL,
+						last_used INTEGER,
+						request_count INTEGER DEFAULT 0,
+						total_requests INTEGER DEFAULT 0,
+						priority INTEGER DEFAULT 0,
+						billing_type TEXT DEFAULT NULL,
+						renewal_date TEXT,
+						renewal_interval TEXT,
+						subscription_active_until INTEGER${extra}
+					)
+				`);
+				db.prepare(
+					"INSERT INTO accounts (id, name, provider, refresh_token, created_at, renewal_date, renewal_interval, subscription_active_until) VALUES ('c1','c1','codex','rt',1,'2026-08-18','yearly',1792195449000)",
+				).run();
+				runMigrations(db);
+				expect(renewalState(db)).toEqual([
+					{ id: "c1", d: "2026-08-18", i: "yearly", u: 1792195449000 },
+				]);
+			} finally {
+				db.close();
+			}
+		});
+	}
+});
+
+describe("Database Migrations - published label unique index", () => {
+	const INDEX = "idx_accounts_public_value_label_unique";
+	const hasIndex = (db: Database) =>
+		db
+			.prepare(
+				"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+			)
+			.get(INDEX) as { sql: string } | null;
+
+	it("exists on a fresh DB, is partial and case-insensitive, and is idempotent", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			expect(hasIndex(db)?.sql).toContain("lower(public_value_label)");
+			expect(hasIndex(db)?.sql).toContain("public_value_enabled = 1");
+			const insert = db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, public_value_enabled, public_value_label) VALUES (?, ?, 'anthropic', 1, ?, ?)",
+			);
+			insert.run("a", "a", 1, "Team");
+			expect(() => insert.run("b", "b", 1, "TEAM")).toThrow(/UNIQUE/);
+			// Unpublished rows may reuse a label.
+			expect(() => insert.run("c", "c", 0, "team")).not.toThrow();
+			expect(() => runMigrations(db)).not.toThrow();
+			expect(hasIndex(db)).not.toBeNull();
+		} finally {
+			db.close();
+		}
+	});
+
+	it("survives the legacy nullable-refresh_token rebuild", () => {
+		const db = new Database(":memory:");
+		try {
+			db.exec(`
+				CREATE TABLE accounts (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					provider TEXT DEFAULT 'anthropic',
+					api_key TEXT,
+					refresh_token TEXT NOT NULL,
+					access_token TEXT,
+					expires_at INTEGER,
+					created_at INTEGER NOT NULL,
+					last_used INTEGER,
+					request_count INTEGER DEFAULT 0,
+					total_requests INTEGER DEFAULT 0
+				)
+			`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, refresh_token, created_at) VALUES ('c1','c1','anthropic','rt',1)",
+			).run();
+			runMigrations(db);
+			expect(hasIndex(db)).not.toBeNull();
+		} finally {
+			db.close();
+		}
+	});
+
+	it("survives the legacy account_tier rebuild", () => {
+		const db = new Database(":memory:");
+		try {
+			db.exec(`
+				CREATE TABLE accounts (
+					id TEXT PRIMARY KEY,
+					name TEXT NOT NULL,
+					provider TEXT DEFAULT 'anthropic',
+					api_key TEXT,
+					refresh_token TEXT,
+					access_token TEXT,
+					expires_at INTEGER,
+					created_at INTEGER NOT NULL,
+					last_used INTEGER,
+					request_count INTEGER DEFAULT 0,
+					total_requests INTEGER DEFAULT 0,
+					priority INTEGER DEFAULT 0,
+					billing_type TEXT DEFAULT NULL,
+					account_tier TEXT DEFAULT 'free'
+				)
+			`);
+			db.prepare(
+				"INSERT INTO accounts (id, name, provider, refresh_token, created_at, account_tier) VALUES ('c1','c1','anthropic','',1,'pro')",
+			).run();
+			runMigrations(db);
+			expect(hasIndex(db)).not.toBeNull();
+		} finally {
+			db.close();
+		}
+	});
+
+	it("unpublishes every row of a duplicate published-label group, then builds the index", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			runMigrations(db);
+			db.exec(`DROP INDEX ${INDEX}`);
+			const insert = db.prepare(
+				"INSERT INTO accounts (id, name, provider, created_at, public_value_enabled, public_value_label, public_value_id) VALUES (?, ?, 'anthropic', 1, ?, ?, ?)",
+			);
+			insert.run("d1", "d1", 1, "Same Label", "sub-aaaaaaaaaaaaaaaa");
+			insert.run("d2", "d2", 1, "same label", "sub-bbbbbbbbbbbbbbbb");
+			insert.run("keep", "keep", 1, "Unique", "sub-cccccccccccccccc");
+			insert.run("off", "off", 0, "Same Label", null);
+			runMigrations(db);
+			const state = Object.fromEntries(
+				(
+					db
+						.prepare("SELECT id, public_value_enabled e FROM accounts")
+						.all() as Array<{ id: string; e: number }>
+				).map((r) => [r.id, r.e]),
+			);
+			expect(state).toEqual({ d1: 0, d2: 0, keep: 1, off: 0 });
+			expect(hasIndex(db)).not.toBeNull();
+		} finally {
+			db.close();
+		}
+	});
+});
+
+describe("external_usage_events(source_kind, session_id) index migration", () => {
+	const INDEX = "idx_external_usage_source_session";
+	const hasIndex = (db: Database) =>
+		db
+			.prepare(
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+			)
+			.get(INDEX);
+
+	it("creates the index on fresh schema and restores it on existing databases via runMigrations", () => {
+		const db = new Database(":memory:");
+		try {
+			ensureSchema(db);
+			expect(hasIndex(db)).not.toBeNull();
+
+			db.exec(`DROP INDEX ${INDEX}`);
+			expect(hasIndex(db)).toBeNull();
+
+			runMigrations(db);
+			expect(hasIndex(db)).not.toBeNull();
+
+			const plan = db
+				.prepare(
+					"EXPLAIN QUERY PLAN SELECT id FROM external_usage_events WHERE source_kind = 'rollout' AND session_id = 'sess-1'",
+				)
+				.all() as Array<{ detail: string }>;
+			expect(plan.some((row) => row.detail.includes(INDEX))).toBe(true);
+		} finally {
+			db.close();
+		}
 	});
 });

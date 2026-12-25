@@ -1,8 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import type { AccountResponse } from "@better-ccflare/types";
+import type { AccountResponse } from "@hov-router/types";
 import type { RoutingObservation } from "../../api";
 import {
-	buildPoolSegments,
 	computePoolUsage,
 	computeScopedPoolUsage,
 	formatFamilyLabel,
@@ -13,7 +12,6 @@ import {
 	isZaiShape,
 	listObservedFamilies,
 	normalizeResetMs,
-	type PoolUsageResult,
 } from "../pool-usage";
 
 const NOW = 1_700_000_000_000;
@@ -28,6 +26,8 @@ function mkAccount(partial: Partial<AccountResponse>): AccountResponse {
 		lastUsed: null,
 		created: new Date(NOW).toISOString(),
 		paused: false,
+		requiresReauth: false,
+		pauseReason: null,
 		tokenStatus: "valid",
 		tokenExpiresAt: null,
 		rateLimitStatus: "OK",
@@ -39,7 +39,6 @@ function mkAccount(partial: Partial<AccountResponse>): AccountResponse {
 		sessionInfo: "",
 		priority: 0,
 		autoFallbackEnabled: false,
-		autoRefreshEnabled: false,
 		autoPauseOnOverageEnabled: false,
 		peakHoursPauseEnabled: false,
 		customEndpoint: null,
@@ -52,9 +51,9 @@ function mkAccount(partial: Partial<AccountResponse>): AccountResponse {
 		usageThrottledWindows: [],
 		hasRefreshToken: true,
 		crossRegionMode: null,
-		modelFallbacks: null,
 		billingType: null,
 		sessionStats: null,
+		isPrimary: false,
 		...partial,
 	};
 }
@@ -762,6 +761,104 @@ describe("computePoolUsage", () => {
 		expect(sevenDay.earliestResetMs).toBe(NOW + 1_000_000);
 		expect(sevenDay.earliestResetAccountName).toBe("five-hour-exhausted");
 	});
+
+	function mkBothSpent(
+		fiveHourResetMs: number | null,
+		sevenDayResetMs: number | null,
+	): AccountResponse {
+		return mkAccount({
+			name: "both-spent",
+			provider: "anthropic",
+			usageData: {
+				five_hour: {
+					utilization: 100,
+					resets_at:
+						fiveHourResetMs === null
+							? null
+							: new Date(fiveHourResetMs).toISOString(),
+				},
+				seven_day: {
+					utilization: 100,
+					resets_at:
+						sevenDayResetMs === null
+							? null
+							: new Date(sevenDayResetMs).toISOString(),
+				},
+			} as never,
+		});
+	}
+
+	it("reports the weekly reset when both windows are spent and the week resets later", () => {
+		const account = mkBothSpent(NOW + 1_000_000, NOW + 90_000_000);
+		for (const window of ["five_hour", "seven_day"] as const) {
+			const result = computePoolUsage([account], window, NOW);
+			expect(result.exhausted).toEqual([
+				{
+					name: "both-spent",
+					reason: "seven_day_exhausted",
+					resetMs: NOW + 90_000_000,
+				},
+			]);
+			expect(result.earliestResetMs).toBe(NOW + 90_000_000);
+		}
+	});
+
+	it("reports the 5h reset when both windows are spent and the week resets first", () => {
+		const account = mkBothSpent(NOW + 3_000_000, NOW + 1_000_000);
+		const result = computePoolUsage([account], "seven_day", NOW);
+		expect(result.exhausted).toEqual([
+			{
+				name: "both-spent",
+				reason: "five_hour_exhausted",
+				resetMs: NOW + 3_000_000,
+			},
+		]);
+		expect(result.earliestResetMs).toBe(NOW + 3_000_000);
+	});
+
+	it("reports no reset when both windows are spent and the weekly reset is unknown", () => {
+		const account = mkBothSpent(NOW + 1_000_000, null);
+		const result = computePoolUsage([account], "five_hour", NOW);
+		expect(result.exhausted).toEqual([
+			{ name: "both-spent", reason: "seven_day_exhausted", resetMs: null },
+		]);
+		expect(result.earliestResetMs).toBeNull();
+	});
+
+	it("reports no reset when both windows are spent and the 5h reset is unknown", () => {
+		const account = mkBothSpent(null, NOW + 90_000_000);
+		const result = computePoolUsage([account], "seven_day", NOW);
+		expect(result.exhausted).toEqual([
+			{ name: "both-spent", reason: "five_hour_exhausted", resetMs: null },
+		]);
+		expect(result.earliestResetMs).toBeNull();
+	});
+
+	it("does not let a both-spent account's 5h reset set the pool's next quota time", () => {
+		const accounts = [
+			mkBothSpent(NOW + 1_000_000, NOW + 90_000_000),
+			mkAccount({
+				name: "busy",
+				provider: "anthropic",
+				usageData: {
+					five_hour: {
+						utilization: 60,
+						resets_at: new Date(NOW + 5_000_000).toISOString(),
+					},
+					seven_day: {
+						utilization: 60,
+						resets_at: new Date(NOW + 50_000_000).toISOString(),
+					},
+				} as never,
+			}),
+		];
+		const fiveHour = computePoolUsage(accounts, "five_hour", NOW);
+		expect(fiveHour.earliestResetMs).toBe(NOW + 5_000_000);
+		expect(fiveHour.earliestResetAccountName).toBe("busy");
+		const sevenDay = computePoolUsage(accounts, "seven_day", NOW);
+		expect(sevenDay.earliestResetMs).toBe(NOW + 50_000_000);
+		expect(sevenDay.earliestResetAccountName).toBe("busy");
+	});
 });
 
 describe("Anthropic limits[] primary (pool usage)", () => {
@@ -1065,6 +1162,41 @@ describe("computeScopedPoolUsage", () => {
 		]);
 	});
 
+	it("account with both flat windows spent reports the later reset in the family pool", () => {
+		const account = mkScopedAccount("acc", "Fable", 10, {
+			usageData: {
+				five_hour: {
+					utilization: 100,
+					resets_at: new Date(NOW + 1_000_000).toISOString(),
+				},
+				seven_day: {
+					utilization: 100,
+					resets_at: new Date(NOW + 90_000_000).toISOString(),
+				},
+				limits: [
+					{
+						kind: "weekly_scoped",
+						percent: 10,
+						resets_at: RESET_ISO,
+						scope: {
+							model: { id: null, display_name: "Fable" },
+							surface: null,
+						},
+					},
+				],
+			} as never,
+		});
+		const pool = computeScopedPoolUsage([account], NOW)[0].result;
+		expect(pool.exhausted).toEqual([
+			{
+				name: "acc",
+				reason: "seven_day_exhausted",
+				resetMs: NOW + 90_000_000,
+			},
+		]);
+		expect(pool.earliestResetMs).toBe(NOW + 90_000_000);
+	});
+
 	it("entry present but percent null -> excluded no_usage_data", () => {
 		const account = mkScopedAccount("nulled", "Fable", null);
 		const pool = computeScopedPoolUsage([account], NOW)[0].result;
@@ -1113,307 +1245,6 @@ describe("computeScopedPoolUsage", () => {
 		const pool = computeScopedPoolUsage([account], NOW)[0].result;
 		expect(pool.atRisk).toHaveLength(1);
 		expect(pool.atRisk[0].name).toBe("burner");
-	});
-});
-
-describe("buildPoolSegments", () => {
-	function mkResult(partial: Partial<PoolUsageResult>): PoolUsageResult {
-		return {
-			average: null,
-			activeAverage: null,
-			worst: null,
-			contributing: [],
-			exhausted: [],
-			excluded: [],
-			fallback: [],
-			earliestResetMs: null,
-			earliestResetAccountName: null,
-			atRisk: [],
-			...partial,
-		};
-	}
-
-	it("maps contributing accounts to active segments with their own pct", () => {
-		const result = mkResult({
-			contributing: [
-				{ name: "a", pct: 42, resetMs: null },
-				{ name: "b", pct: 10, resetMs: null },
-			],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments).toHaveLength(2);
-		expect(segments.every((s) => s.kind === "active")).toBe(true);
-		expect(segments.find((s) => s.name === "a")?.pct).toBe(42);
-		expect(segments.find((s) => s.name === "b")?.pct).toBe(10);
-	});
-
-	it("maps exhausted accounts to pct=100, kind exhausted, carrying their reason", () => {
-		const result = mkResult({
-			exhausted: [{ name: "x", reason: "five_hour_exhausted", resetMs: null }],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments).toEqual([
-			{
-				name: "x",
-				pct: 100,
-				kind: "exhausted",
-				reason: "five_hour_exhausted",
-				resetMs: null,
-			},
-		]);
-	});
-
-	it("maps excluded accounts to pct=null, kind unknown, carrying their reason", () => {
-		const result = mkResult({
-			excluded: [{ name: "u", reason: "no_usage_data", resetMs: null }],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments).toEqual([
-			{
-				name: "u",
-				pct: null,
-				kind: "unknown",
-				reason: "no_usage_data",
-				resetMs: null,
-			},
-		]);
-	});
-
-	it("carries resetMs through from contributing/exhausted/excluded entries", () => {
-		const result = mkResult({
-			contributing: [{ name: "a", pct: 42, resetMs: NOW + 1000 }],
-			exhausted: [
-				{ name: "x", reason: "five_hour_exhausted", resetMs: NOW + 2000 },
-			],
-			excluded: [{ name: "u", reason: "no_usage_data", resetMs: NOW + 3000 }],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments.find((s) => s.name === "a")?.resetMs).toBe(NOW + 1000);
-		expect(segments.find((s) => s.name === "x")?.resetMs).toBe(NOW + 2000);
-		expect(segments.find((s) => s.name === "u")?.resetMs).toBe(NOW + 3000);
-	});
-
-	it("resetMs is null on a segment when the source entry's resetMs is null", () => {
-		const result = mkResult({
-			contributing: [{ name: "a", pct: 42, resetMs: null }],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments[0].resetMs).toBeNull();
-	});
-
-	it("omits fallback accounts entirely", () => {
-		const result = mkResult({
-			contributing: [{ name: "a", pct: 50, resetMs: null }],
-			fallback: [{ name: "f", provider: "claude-console-api" }],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments.map((s) => s.name)).toEqual(["a"]);
-	});
-
-	it("sorts descending by pct, with null (unknown) always last", () => {
-		const result = mkResult({
-			contributing: [
-				{ name: "mid", pct: 50, resetMs: null },
-				{ name: "high", pct: 90, resetMs: null },
-			],
-			exhausted: [
-				{ name: "maxed", reason: "seven_day_exhausted", resetMs: null },
-			],
-			excluded: [{ name: "unk", reason: "no_usage_data", resetMs: null }],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments.map((s) => s.name)).toEqual([
-			"maxed",
-			"high",
-			"mid",
-			"unk",
-		]);
-	});
-
-	it("breaks ties at equal pct alphabetically by name (deterministic)", () => {
-		const result = mkResult({
-			contributing: [
-				{ name: "zeta", pct: 50, resetMs: null },
-				{ name: "alpha", pct: 50, resetMs: null },
-				{ name: "mike", pct: 50, resetMs: null },
-			],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments.map((s) => s.name)).toEqual(["alpha", "mike", "zeta"]);
-	});
-
-	it("breaks ties among multiple null (unknown) segments alphabetically by name", () => {
-		const result = mkResult({
-			excluded: [
-				{ name: "zeta", reason: "no_usage_data", resetMs: null },
-				{ name: "alpha", reason: "no_usage_data", resetMs: null },
-			],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments.map((s) => s.name)).toEqual(["alpha", "zeta"]);
-	});
-
-	it("orders segments: exhausted (alphabetical) -> at-risk (ascending exhaustsAtMs) -> rest (descending pct)", () => {
-		const result = mkResult({
-			contributing: [
-				{ name: "risk-later", pct: 40, resetMs: null },
-				{ name: "risk-soon", pct: 70, resetMs: null },
-				{ name: "safe-high", pct: 90, resetMs: null },
-				{ name: "safe-low", pct: 10, resetMs: null },
-			],
-			exhausted: [
-				{ name: "zzz-exhausted", reason: "five_hour_exhausted", resetMs: null },
-				{ name: "aaa-exhausted", reason: "five_hour_exhausted", resetMs: null },
-			],
-			atRisk: [
-				{
-					name: "risk-soon",
-					pct: 70,
-					resetMs: NOW + 1000,
-					exhaustsAtMs: NOW + 500,
-					timeToExhaustMs: 500,
-					remainingMs: 1000,
-				},
-				{
-					name: "risk-later",
-					pct: 40,
-					resetMs: NOW + 1000,
-					exhaustsAtMs: NOW + 900,
-					timeToExhaustMs: 900,
-					remainingMs: 1000,
-				},
-			],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments.map((s) => s.name)).toEqual([
-			"aaa-exhausted",
-			"zzz-exhausted",
-			"risk-soon",
-			"risk-later",
-			"safe-high",
-			"safe-low",
-		]);
-	});
-
-	it("breaks ties within the at-risk group alphabetically when exhaustsAtMs is equal", () => {
-		const result = mkResult({
-			contributing: [
-				{ name: "zed", pct: 50, resetMs: null },
-				{ name: "alpha", pct: 50, resetMs: null },
-			],
-			atRisk: [
-				{
-					name: "zed",
-					pct: 50,
-					resetMs: NOW + 1000,
-					exhaustsAtMs: NOW + 500,
-					timeToExhaustMs: 500,
-					remainingMs: 1000,
-				},
-				{
-					name: "alpha",
-					pct: 50,
-					resetMs: NOW + 1000,
-					exhaustsAtMs: NOW + 500,
-					timeToExhaustMs: 500,
-					remainingMs: 1000,
-				},
-			],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments.map((s) => s.name)).toEqual(["alpha", "zed"]);
-	});
-
-	it("copies exhaustsAtMs from the matching atRisk entry onto its segment", () => {
-		const result = mkResult({
-			contributing: [{ name: "a", pct: 70, resetMs: null }],
-			atRisk: [
-				{
-					name: "a",
-					pct: 70,
-					resetMs: NOW + 1000,
-					exhaustsAtMs: NOW + 500,
-					timeToExhaustMs: 500,
-					remainingMs: 1000,
-				},
-			],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments).toHaveLength(1);
-		expect(segments[0].exhaustsAtMs).toBe(NOW + 500);
-	});
-
-	it("leaves exhaustsAtMs undefined for a contributing segment with no atRisk entry", () => {
-		const result = mkResult({
-			contributing: [{ name: "a", pct: 70, resetMs: null }],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments).toHaveLength(1);
-		expect(segments[0].exhaustsAtMs).toBeUndefined();
-	});
-
-	it("never assigns exhaustsAtMs to an exhausted segment even if its name matches an atRisk entry", () => {
-		// atRisk is only ever built from contributing accounts (finalizePoolResult),
-		// so this should not happen in practice, but the segment mapping must not
-		// accidentally pick it up via a shared name if it ever did.
-		const result = mkResult({
-			exhausted: [{ name: "a", reason: "five_hour_exhausted", resetMs: null }],
-			atRisk: [
-				{
-					name: "a",
-					pct: 100,
-					resetMs: NOW + 1000,
-					exhaustsAtMs: NOW + 500,
-					timeToExhaustMs: 500,
-					remainingMs: 1000,
-				},
-			],
-		});
-		const segments = buildPoolSegments(result);
-		expect(segments).toHaveLength(1);
-		expect(segments[0].exhaustsAtMs).toBeUndefined();
-	});
-
-	it("invariant: the average of non-unknown segments equals result.average", () => {
-		const accounts: AccountResponse[] = [
-			mkAccount({
-				name: "a",
-				provider: "anthropic",
-				usageData: {
-					five_hour: { utilization: 30, resets_at: null },
-					seven_day: { utilization: 0, resets_at: null },
-				} as never,
-			}),
-			mkAccount({
-				name: "b",
-				provider: "anthropic",
-				usageData: {
-					five_hour: { utilization: 90, resets_at: null },
-					seven_day: { utilization: 0, resets_at: null },
-				} as never,
-			}),
-			mkAccount({
-				name: "c",
-				provider: "anthropic",
-				paused: true,
-			}),
-			mkAccount({
-				name: "d",
-				provider: "anthropic",
-				usageData: null,
-			}),
-		];
-		const result = computePoolUsage(accounts, "five_hour", NOW);
-		const segments = buildPoolSegments(result);
-		const counted = segments.filter((s) => s.kind !== "unknown");
-		expect(counted.length).toBeGreaterThan(0);
-		const avg =
-			counted.reduce((sum, s) => sum + (s.pct ?? 0), 0) / counted.length;
-		expect(avg).toBeCloseTo(result.average as number, 10);
-	});
-
-	it("empty result produces no segments", () => {
-		expect(buildPoolSegments(mkResult({}))).toEqual([]);
 	});
 });
 

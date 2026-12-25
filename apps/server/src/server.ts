@@ -8,10 +8,16 @@ import {
 	type RuntimeConfig,
 	readGuardCorrelationSecret,
 	resolveConfigPath,
-} from "@better-ccflare/config";
+} from "@hov-router/config";
+import {
+	findRetiredHeaders,
+	refuseRetiredNames,
+	retiredHeaderResponse,
+} from "@hov-router/config/retired-names";
 import {
 	CACHE,
 	DEFAULT_STRATEGY,
+	getStreamLifecycleHandle,
 	getVersion,
 	HTTP_STATUS,
 	initializeNanoGPTPricingIfAccountsExist,
@@ -19,42 +25,62 @@ import {
 	intervalManager,
 	MemoryMonitor,
 	NETWORK,
+	parseRequestUrl,
 	registerCleanup,
 	registerDisposable,
 	setForceAccountModel,
 	setPricingLogger,
 	shutdown,
 	TIME_CONSTANTS,
-} from "@better-ccflare/core";
-import { container, SERVICE_KEYS } from "@better-ccflare/core-di";
-import type { DatabaseOperations } from "@better-ccflare/database";
+} from "@hov-router/core";
+import { PRODUCT_NAME } from "@hov-router/core/product-identity";
+import { container, SERVICE_KEYS } from "@hov-router/core-di";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	AsyncDbWriter,
 	DatabaseFactory,
+	ExternalUsageRepository,
 	initPayloadEncryption,
-} from "@better-ccflare/database";
+} from "@hov-router/database";
 import {
-	AlertService,
 	APIRouter,
-	AuthService,
+	apiNotFoundResponse,
+	type CodexPollFollowUp,
+	CodexResetCreditObserver,
 	classifyAuthPath,
+	collectRoutingReviewItems,
+	createCodexPollFollowUp,
+	createForwardedHostReader,
 	createServerDeviceSetupCoordinator,
+	createTailscaleDashboardVerifier,
+	ExternalCodexScanner,
+	IncidentService,
+	isAnchoredWeeklyWindow,
+	isApiNamespace,
+	memberNoticeStartupWarning,
+	runMemberNoticePass,
+	startMemberNoticeScheduler,
 	UsageWindowLedger,
-} from "@better-ccflare/http-api";
+} from "@hov-router/http-api";
 import {
 	LeastUsedStrategy,
 	RoutingTransitionRecorder,
+	restoreAffinityPins,
 	SessionAffinityStrategy,
 	SessionDrainSoonestStrategy,
 	SessionStrategy,
-} from "@better-ccflare/load-balancer";
-import { Logger, setConsoleLogging } from "@better-ccflare/logger";
-import { handleResponsesRequest } from "@better-ccflare/openai-responses-adapter";
+} from "@hov-router/load-balancer";
+import { Logger, logFileWriter, setConsoleLogging } from "@hov-router/logger";
+import { handleResponsesRequest } from "@hov-router/openai-responses-adapter";
 import {
 	CODEX_DEFAULT_ENDPOINT,
 	CODEX_PING_MODEL,
 	type CodexSubscriptionFacts,
+	chatGptAccountHashOf,
+	consumeCodexResetCredit,
+	extractChatGptAccountId,
 	extractWeeklyResetTime,
+	fetchCodexResetCredits,
 	fetchCodexUsageData,
 	fetchCodexUsageOnDemand,
 	getProvider,
@@ -64,24 +90,24 @@ import {
 	setProviderModelDefaultOverrides,
 	type UsageSnapshotPayload,
 	usageCache,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 import {
 	canUseInferenceProfileDynamic,
 	parseBedrockConfig,
 	translateModelName,
-} from "@better-ccflare/providers/bedrock";
+} from "@hov-router/providers/bedrock";
 import {
 	AnthropicDegradedModeCoordinator,
-	AutoRefreshScheduler,
 	CacheAffinityOrderer,
 	CacheKeepaliveScheduler,
 	CohortSealService,
+	codexTokenNamesAccount,
 	configurePendingRotationPersistence,
 	createAnthropicDegradedDetailedEventSink,
 	createAnthropicDegradedRuntimeHealth,
 	createDurableServerToolReplayWriterAdmission,
 	createGuardCorrelationVerifier,
-	createPendingRotationWal,
+	createPendingRotationStore,
 	createServerToolReplayRuntime,
 	DegradedModeObservability,
 	DegradedOwnerOverlay,
@@ -97,42 +123,82 @@ import {
 	initModelCatalogRefresh,
 	initProxy,
 	lowestTierCodexModel,
-	ModelRouteSessionRegistry,
+	ModelRouteProfileController,
 	markAccountTokensFresh,
+	markBackendRetiring,
 	type ProxyContext,
-	parseModelRouteProfiles,
-	QualityRouteService,
 	recordCodexUsageSnapshot,
 	refreshModelCatalog,
-	registerAutoRefreshTrackingClearer,
+	refreshTokenAfterRejectedRedemption,
+	registerAccountRemovalTrackingClearer,
+	registerAnthropicLatestModelResolver,
+	registerCodexResetRedeemer,
 	registerCodexUsageRefresher,
 	registerPollingRestarter,
 	registerRefreshClearer,
+	reservePendingRotationSlots,
+	restoreModelRouteBindings,
 	restorePendingRotations,
+	startExternalCodexScheduler,
 	startGlobalTokenHealthChecks,
 	startIntegrityScheduler,
+	startZaiPeakHoursPause,
 	stopGlobalTokenHealthChecks,
-	unregisterAutoRefreshTrackingClearer,
+	unregisterAccountRemovalTrackingClearer,
+	unregisterCodexResetRedeemer,
 	unregisterCodexUsageRefresher,
 	unregisterPollingRestarter,
 	unregisterRefreshClearer,
-} from "@better-ccflare/proxy";
-import { validatePathOrThrow } from "@better-ccflare/security";
+	upstreamTransportTracker,
+} from "@hov-router/proxy";
+import { validatePathOrThrow } from "@hov-router/security";
 import {
 	type Account,
+	type FullDiskStatus,
 	type LoadBalancingStrategy,
 	type RetentionStatus,
 	StrategyName,
 	type StrategyStore,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { serve } from "bun";
 import {
 	BODY_ADMISSION_RESERVATION_MULTIPLIER,
 	BodyAdmissionController,
 	withBodyAdmission,
 } from "./body-admission";
-import { createManagedIngress } from "./managed-ingress";
-import { scheduleAdaptiveVacuumAfterRetentionCleanup } from "./retention-cleanup";
+import {
+	EventLoopStallMonitor,
+	formatEventLoopStallReport,
+} from "./event-loop-stall-monitor";
+import { exitOnFailedStart } from "./failed-start";
+import { createHostCounterReader } from "./host-counters";
+import {
+	createManagedIngress,
+	malformedRequestUrlResponse,
+} from "./managed-ingress";
+import { warnIfOpenBind } from "./open-bind-warning";
+import { LocalResetAdvisories } from "./reset-advisories";
+import { ResetObservations } from "./reset-observations";
+import {
+	describeRetentionSweepStop,
+	type RetentionSweepPacer,
+	RetentionSweeps,
+	scheduleAdaptiveVacuumAfterRetentionCleanup,
+} from "./retention-cleanup";
+import {
+	buildServerRuntimeConfig,
+	createModelRouteSessionRegistry,
+} from "./runtime-config";
+import { SignedResetSource } from "./signed-reset-source";
+import {
+	createStartReserveKeeper,
+	START_RESERVE_ARM_INTERVAL_MS,
+	startReserveReleasedMessage,
+} from "./start-reserve-keeper";
+import {
+	installStorageFullBackstop,
+	type StorageFullBackstop,
+} from "./storage-full-backstop";
 import {
 	createUsagePollingTrackingClearer,
 	isCurrentUsagePollingAccount,
@@ -193,14 +259,14 @@ let dashboardManifest: Record<string, string> | null = null;
 
 // Try to load embedded dashboard (will exist in production build)
 try {
-	const embedded = await import("@better-ccflare/dashboard-web/dist/embedded");
+	const embedded = await import("@hov-router/dashboard-web/dist/embedded");
 	embeddedDashboard = embedded.embeddedDashboard;
 	dashboardManifest = embedded.dashboardManifest;
 } catch {
 	// Fallback: try loading from file system (development)
 	try {
 		const manifestModule = await import(
-			"@better-ccflare/dashboard-web/dist/manifest.json"
+			"@hov-router/dashboard-web/dist/manifest.json"
 		);
 		dashboardManifest = manifestModule.default as Record<string, string>;
 	} catch {
@@ -259,6 +325,16 @@ export async function persistForwardOnlyCodexRateLimitReset(
 	);
 }
 
+/**
+ * Dashboard and log text for one usage window. A window Codex did not report
+ * is unknown, so it reads "unavailable" rather than a fabricated 0%.
+ */
+export function formatUsageWindowDisplay(
+	utilization: number | null | undefined,
+): string {
+	return utilization == null ? "unavailable" : `${utilization}%`;
+}
+
 /** Refresh metadata without consuming inference quota; null requests the ping fallback. */
 export async function refreshCodexUsageFromMetadata(
 	account: Account,
@@ -266,6 +342,7 @@ export async function refreshCodexUsageFromMetadata(
 	dbOps: Pick<DatabaseOperations, "getAccount">,
 	db: { run(sql: string, params?: unknown[]): Promise<void> },
 	log: Pick<Logger, "info" | "warn"> = new Logger("Server"),
+	resetCredits?: Pick<CodexResetCreditObserver, "observeUsageData">,
 ): Promise<{ success: boolean; message: string } | null> {
 	const accountId = account.id;
 	let freeResult: Awaited<ReturnType<typeof fetchCodexUsageData>> | null = null;
@@ -298,6 +375,19 @@ export async function refreshCodexUsageFromMetadata(
 			};
 		}
 		usageCache.set(accountId, freeResult.data);
+		if (resetCredits) {
+			void resetCredits
+				.observeUsageData(
+					accountId,
+					freeResult.data,
+					chatGptAccountHashOf(accessToken),
+				)
+				.catch((error) => {
+					log.warn(
+						`Codex usage refresh: reset credit tracking failed for ${account.name}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				});
+		}
 
 		const windows = [
 			freeResult.data.five_hour,
@@ -311,12 +401,12 @@ export async function refreshCodexUsageFromMetadata(
 				: [];
 		});
 		const exhausted = windows.filter((w) => w.utilization >= 100);
-		// The auto-refresh scheduler treats an account as probe-due once
-		// rate_limit_reset passes (its query includes codex). Persisting
-		// the EARLIEST reset while a LATER hard window is exhausted would
-		// schedule guaranteed-fail probes at the short-window boundary —
-		// when any window is exhausted, persist the latest exhausted
-		// window's reset instead (pro-gate round 2).
+		// rate_limit_reset is read as "this account is usable again after
+		// this time". Persisting the EARLIEST reset while a LATER hard
+		// window is exhausted would claim the account is back at the
+		// short-window boundary when it is not — so when any window is
+		// exhausted, persist the latest exhausted window's reset instead
+		// (pro-gate round 2).
 		const candidateMs =
 			exhausted.length > 0
 				? Math.max(...exhausted.map((w) => w.resetMs))
@@ -370,8 +460,8 @@ export async function refreshCodexUsageFromMetadata(
 			typeof weekly.utilization === "number"
 				? weekly.utilization
 				: null;
-		const fiveHourDisplay = fiveHour === null ? "unavailable" : `${fiveHour}%`;
-		const sevenDayDisplay = sevenDay === null ? "unavailable" : `${sevenDay}%`;
+		const fiveHourDisplay = formatUsageWindowDisplay(fiveHour);
+		const sevenDayDisplay = formatUsageWindowDisplay(sevenDay);
 		// The free endpoint reports quota utilization but knows nothing of
 		// live cooldowns on the responses endpoint (429/529 set
 		// rate_limited_until via real traffic). The old ping-based path
@@ -447,7 +537,7 @@ export function resolveDashboardRoute(
 
 /**
  * Minimal interface satisfied by the `usageCache` singleton in
- * `@better-ccflare/providers`. Declared locally so the bootstrap helper
+ * `@hov-router/providers`. Declared locally so the bootstrap helper
  * can be unit-tested with a mock without dragging the full UsageCache
  * class (which is not exported) into the public type surface.
  */
@@ -561,9 +651,8 @@ export function bootstrapMinimaxUsagePolling(
 // Helper function to resolve dashboard assets with fallback
 function resolveDashboardAsset(assetPath: string): string | null {
 	try {
-		// Try resolving as a package first
 		return Bun.resolveSync(
-			`@better-ccflare/dashboard-web/dist${assetPath}`,
+			`@hov-router/dashboard-web/dist${assetPath}`,
 			dirname(import.meta.path),
 		);
 	} catch {
@@ -579,13 +668,11 @@ function resolveDashboardAsset(assetPath: string): string | null {
 	}
 }
 
-// Helper function to serve dashboard files with proper headers
 function serveDashboardFile(
 	assetPath: string,
 	contentType?: string,
 	cacheControl?: string,
 ): Response {
-	// Security headers for dashboard files
 	const securityHeaders: Record<string, string> = {
 		"X-Content-Type-Options": "nosniff",
 		"X-Frame-Options": "DENY",
@@ -593,7 +680,6 @@ function serveDashboardFile(
 		"Referrer-Policy": "strict-origin-when-cross-origin",
 	};
 
-	// Add Content Security Policy for HTML files
 	const isHtml = assetPath.endsWith(".html") || contentType === "text/html";
 	if (isHtml) {
 		// Strict CSP for React apps: only bundled scripts and styles from same origin
@@ -652,22 +738,26 @@ function serveDashboardFile(
 let serverInstance: ReturnType<typeof serve> | null = null;
 // The active server has one independent Bun-process admission budget.
 let activeBodyAdmission: BodyAdmissionController | null = null;
-let activeQualityRouteService: QualityRouteService | undefined;
 let registeredServerId: string | null = null;
 let stopRetentionJob: (() => void) | null = null;
 let stopOAuthCleanupJob: (() => void) | null = null;
 let stopRateLimitCleanupJob: (() => void) | null = null;
 let stopDataCleanupJob: (() => void) | null = null;
+let stopRetentionSweeps: (() => Promise<void>) | null = null;
 let stopWalCheckpointJob: (() => void) | null = null;
 let stopIntegritySchedulerJob: (() => void) | null = null;
 let stopModelCatalogRefreshJob: (() => void) | null = null;
 let stopCodexCatalogRefreshJob: (() => void) | null = null;
 let stopDeviceSetupRecoveryJob: (() => Promise<void>) | null = null;
-let autoRefreshScheduler: AutoRefreshScheduler | null = null;
+let stopZaiPeakHoursPauseJob: (() => void) | null = null;
+let stopStartReserveJob: (() => void) | null = null;
 let usagePollingLifecycle: UsagePollingLifecycle<NodeJS.Timeout> | null = null;
 let cacheFlightCohortSealService: CohortSealService | null = null;
 let cacheKeepaliveScheduler: CacheKeepaliveScheduler | null = null;
 let memoryMonitorInterval: Timer | null = null;
+let eventLoopStallMonitor: EventLoopStallMonitor | null = null;
+let activeModelRouteProfileController: ModelRouteProfileController | null =
+	null;
 
 export const DEVICE_SETUP_RECOVERY_INTERVAL_MS = 30_000;
 
@@ -823,7 +913,7 @@ async function adoptLegacyRoutingSettings(
 }
 
 /**
- * Restore the pending-rotation WAL only after account lookups exist, but before
+ * Restore the pending rotations only after account lookups exist, but before
  * any proxy context or scheduler can begin credential refresh work.
  */
 export async function restorePendingRotationsBeforeRuntimeRefresh(
@@ -891,7 +981,7 @@ async function runStartupMaintenance(
 	}
 	try {
 		// Prune old agent workspaces (not seen in 7 days)
-		const { agentRegistry } = await import("@better-ccflare/agents");
+		const { agentRegistry } = await import("@hov-router/agents");
 		await agentRegistry.pruneOldWorkspaces();
 		log.info("Pruned old agent workspaces");
 	} catch (err) {
@@ -938,10 +1028,10 @@ async function prewarmBedrockCache(account: Account, region: string) {
  * that's false: neither getValidAccessToken nor anything it calls
  * (refreshAccessTokenSafe, checkRefreshTokenHealth, every OAuth provider's
  * refreshToken implementation, AccountRepository.updateTokens's raw SQL)
- * reads or gates on `paused` anywhere. auto-refresh-scheduler.ts's proactive
- * Codex and OpenAI-compatible token refreshers already refresh tokens on
- * paused rows directly, with no resume/restore dance at all, confirming this
- * is the established pattern elsewhere in this exact codebase. The temporary
+ * reads or gates on `paused` anywhere. The since-removed auto-refresh
+ * scheduler's proactive Codex and OpenAI-compatible token refreshers
+ * refreshed tokens on paused rows directly, with no resume/restore dance at
+ * all, which confirmed the pattern. The temporary
  * resume was therefore structurally unnecessary, and it created a real race:
  * getValidAccessToken can legitimately ROTATE the refresh token as part of a
  * normal, successful refresh (some providers, e.g. Codex, rotate on every
@@ -964,6 +1054,11 @@ export async function refreshPollingAccessToken(
 	if (!currentAccount || currentAccount.created_at !== account.created_at) {
 		throw new Error(
 			`Account ${account.id} generation is no longer current; refusing stale polling refresh`,
+		);
+	}
+	if (currentAccount.requires_reauth) {
+		throw new Error(
+			`Account ${currentAccount.name} requires re-authentication; skipping polling token refresh`,
 		);
 	}
 	account.access_token = currentAccount.access_token;
@@ -1005,12 +1100,14 @@ export async function refreshPollingAccessToken(
 export function startUsagePollingWithRefresh(
 	account: Account,
 	proxyContext: ProxyContext,
-	alertService: AlertService,
+	alertService: Pick<IncidentService, "notifyUsageSnapshot"> | undefined,
 	usageWindowLedger: UsageWindowLedger,
 	lifecycle: UsagePollingLifecycle<NodeJS.Timeout>,
 	startupDelayMs: number = 0,
 	intervalMs: number = 90000,
-) {
+	codexPollFollowUp?: Pick<CodexPollFollowUp, "observeSnapshot">,
+	resetObservations?: Pick<ResetObservations, "recordPoll">,
+): Promise<void> {
 	const logger = new Logger("UsagePolling");
 	const MAX_RETRY_ATTEMPTS = 10;
 	let retryCount = 0;
@@ -1130,6 +1227,7 @@ export function startUsagePollingWithRefresh(
 							return;
 						const { accountId, windows } = payload;
 						const now = Date.now();
+						let saved = false;
 						try {
 							await proxyContext.dbOps.recordUsageSnapshot(
 								accountId,
@@ -1137,6 +1235,7 @@ export function startUsagePollingWithRefresh(
 								now,
 								lease.createdAt,
 							);
+							saved = true;
 						} catch (err) {
 							logger.warn(
 								`Failed to record usage snapshot for account ${accountId}: ${err}`,
@@ -1144,20 +1243,52 @@ export function startUsagePollingWithRefresh(
 						}
 						if (!(await isCurrent())) return;
 
-						try {
-							const currentAccount =
-								await proxyContext.dbOps.getAccount(accountId);
-							if (!(await isCurrent())) return;
-							await alertService.evaluateUsageSnapshot(
-								accountId,
-								currentAccount?.name ?? account.name,
-								windows,
+						if (resetObservations && payload.provider === "codex") {
+							const weekly =
+								saved &&
+								payload.fetchStartedAt != null &&
+								payload.fetchStartedAt <= now &&
+								now - payload.fetchStartedAt <= 180_000
+									? windows.find(
+											(window) =>
+												window.windowKey === "seven_day" &&
+												window.active &&
+												window.resetsAtMs != null,
+										)
+									: undefined;
+							const idle = weekly && !isAnchoredWeeklyWindow(weekly, now);
+							const plan =
+								payload.data && "plan_type" in payload.data
+									? payload.data.plan_type
+									: null;
+							resetObservations.recordPoll(
+								{ accountId, createdAt: lease.createdAt },
 								now,
-								lease.createdAt,
+								payload.codexAccountHash ?? null,
+								idle ? null : (weekly?.resetsAtMs ?? null),
+								typeof plan === "string" ? plan : null,
+								idle === true,
 							);
+						}
+
+						if (codexPollFollowUp && payload.provider === "codex") {
+							// Not awaited: a credit list read or a banked reset request
+							// must not delay alerts.
+							void codexPollFollowUp
+								.observeSnapshot(payload, isCurrent)
+								.catch((err) => {
+									logger.warn(
+										`Reset credit tracking failed for account ${accountId}: ${err}`,
+									);
+								});
+						}
+
+						try {
+							if (!(await isCurrent())) return;
+							await alertService?.notifyUsageSnapshot?.();
 						} catch (err) {
 							logger.warn(
-								`Failed to evaluate usage-window alerts for account ${accountId}: ${err}`,
+								`Failed to reconcile pool incidents for account ${accountId}: ${err}`,
 							);
 						}
 						if (!(await isCurrent())) return;
@@ -1301,9 +1432,12 @@ export function startUsagePollingWithRefresh(
 		lifecycle.scheduleStagger(lease, startupDelayMs, () => {
 			void pollWithRefresh();
 		});
-	} else {
-		void pollWithRefresh();
+		return Promise.resolve();
 	}
+	// An immediate start resolves once the poll has registered with the usage
+	// cache (or bailed), so a restart caller's refreshNow joins its first fetch
+	// instead of finding no registration (#866).
+	return pollWithRefresh();
 }
 
 // Above this WAL file size, the periodic checkpoint tick log escalates to WARN.
@@ -1359,6 +1493,17 @@ export function formatWalCheckpointLog(
 
 // Export for programmatic use
 let serverLifecycleOwned = false;
+let quiesceHandlerInstalled = false;
+// Installed once a start has finished and kept through a signal-driven
+// shutdown, which still writes. A programmatic stop takes it off again, so
+// a process that outlives its server gets the runtime's own handling back.
+let storageFullBackstop: StorageFullBackstop | null = null;
+let quiesceKeepalive: ReturnType<typeof setInterval> | undefined;
+let retireBackendHeartbeat: (() => Promise<void>) | undefined;
+let stopAlertJob: (() => Promise<void>) | undefined;
+let stopExternalCodexJob: (() => void) | undefined;
+let stopMemberNoticeJob: (() => Promise<void>) | undefined;
+let stopResetAdvisories: (() => Promise<void>) | undefined;
 
 export default async function startServer(options?: {
 	port?: number;
@@ -1369,6 +1514,12 @@ export default async function startServer(options?: {
 	// From here on, this process owns a server lifecycle: the module-scope
 	// signal handlers below act, and the CLI's own handlers stand down.
 	serverLifecycleOwned = true;
+	if (!quiesceHandlerInstalled) {
+		process.on("SIGUSR2", () => {
+			void handleBackendQuiesce();
+		});
+		quiesceHandlerInstalled = true;
+	}
 	// Headless serve mode has no TUI to protect: route WARN/ERROR (and any
 	// enabled level) to the console so journald/terminal actually see them.
 	setConsoleLogging(true);
@@ -1380,11 +1531,7 @@ export default async function startServer(options?: {
 		}
 		return {
 			port: existingPort,
-			stop: createServerStopHandle(
-				serverInstance,
-				activeQualityRouteService,
-				activeBodyAdmission,
-			),
+			stop: createServerStopHandle(serverInstance, activeBodyAdmission),
 		};
 	}
 
@@ -1479,47 +1626,93 @@ export default async function startServer(options?: {
 	const memoryMonitor = new MemoryMonitor({
 		readJscMemoryUsage: () => ({ heapSize: heapSize(), ...jscMemoryUsage() }),
 	});
-	// Route profiles are strict operator intent. Validate before database startup,
-	// background jobs, or the HTTP listener can make this process look healthy.
-	const modelRouteProfiles = parseModelRouteProfiles();
 	// Override port if provided
 	if (port !== runtime.port) {
 		runtime.port = port;
 	}
 
-	// Process-local secret gating internal-probe markers (auto-refresh /
-	// cache-keepalive self-loop requests) — see proxy-types.ts isInternalProbe
+	// Process-local secret gating the internal-probe marker (cache-keepalive
+	// self-loop requests) — see proxy-types.ts isInternalProbe
 	// and AuthService#isInternalProbeRequest. Intentionally re-minted every
 	// process start (not persisted): these self-loops originate from the same
 	// process that mints the secret, so nothing outside this process ever
 	// needs to know it across restarts.
 	const internalProbeSecret = crypto.randomUUID();
 	// Persisted secret shared with the CLI (via the same on-disk config file)
-	// so `bun run cli --reauthenticate` / `--force-reset-rate-limit` can
+	// so `hov-router --reauthenticate` / `--force-reset-rate-limit` can
 	// notify this locally-running server of DB-side changes even when
 	// API-key auth is enabled (issue #216). See AuthService#isLocalControlRequest.
 	const localControlSecret = config.getLocalControlSecret();
 
-	// Keep provider-committed rotations outside the primary DB: this WAL must
+	// Keep provider-committed rotations outside the primary DB: this store must
 	// remain writable when the DB outage that caused the token CAS failure is
-	// still active. One encrypted, atomically-replaced file per account avoids
-	// cross-account writer races.
+	// still active, and a full disk is one such outage (#827). One encrypted
+	// fixed-size slot per account, overwritten in place, needs no new blocks for
+	// a save and avoids cross-account writer races. Files left by the older
+	// temp-file-and-rename store are still read at start.
 	configurePendingRotationPersistence(
-		createPendingRotationWal({
+		createPendingRotationStore({
 			directory: join(dirname(resolveConfigPath()), "pending-rotations"),
 			secret: localControlSecret,
 		}),
 	);
 
+	// Bare family aliases ("opus") follow the newest active model in the live
+	// catalog, else models.dev, else the compiled constants. Registered before
+	// anything parses a route profile or otherwise resolves an alias; the
+	// resolver reads its sources lazily, so it works before they finish loading.
+	registerAnthropicLatestModelResolver();
+
 	DatabaseFactory.initialize(undefined, runtime);
-	const dbOps = await DatabaseFactory.getInstanceAsync();
+	// A start on a full disk can fail to open the database. The factory then
+	// releases the start reserve and opens once more (#827). The callback runs
+	// between the release and that second open, so it only takes a note.
+	const startReserveUse: { released?: { bytes: number; error: unknown } } = {};
+	const dbOps = await DatabaseFactory.getInstanceForServerStart(
+		(bytes, error) => {
+			startReserveUse.released = { bytes, error };
+		},
+	);
+	if (startReserveUse.released) {
+		new Logger("StartReserve").warn(
+			startReserveReleasedMessage(
+				startReserveUse.released.bytes,
+				startReserveUse.released.error,
+			),
+		);
+	}
+	retireBackendHeartbeat = () => dbOps.retireInstanceHeartbeat();
+	// Started before the rest of startup so a post-start freeze (#606) names
+	// how long the main thread was held and which SQL ran meanwhile.
+	const stallLog = new Logger("EventLoop");
+	eventLoopStallMonitor = new EventLoopStallMonitor({
+		drainSql: () => dbOps.drainSqlTimingWindow(),
+		sampleHost: createHostCounterReader(),
+		report: (report) => stallLog.warn(formatEventLoopStallReport(report)),
+	});
+	eventLoopStallMonitor.start();
 	// Upgrade legacy WAL ownership before any proxy context, polling loop, or
 	// scheduler can refresh: every later production caller is generation-bound.
 	await restorePendingRotationsBeforeRuntimeRefresh(dbOps);
+	// A slot can only be made while there is disk space, so make them now. An
+	// account that has one keeps refreshing after the disk fills; one without
+	// has its refreshes refused until space returns (#827). Never fatal.
+	await reservePendingRotationSlots(() => dbOps.getAllAccounts());
 
 	// Before anything can route: adopt the combo behaviour this install was
 	// already running, so upgrading is never a silent routing change.
 	await adoptLegacyRoutingSettings(config, dbOps);
+
+	// Route profiles (lanes) are strict operator intent: stored lanes this build
+	// cannot parse, or a broken profiles file with no last-good copy, stop
+	// startup here, before background jobs or the HTTP listener can make this
+	// process look healthy. The database holds them once stored and they are
+	// edited live through /api/route-profiles; a set FILE or JSON variable is
+	// imported on the first start, then ignored (#971).
+	const modelRouteProfileController = await ModelRouteProfileController.start({
+		store: dbOps,
+	});
+	activeModelRouteProfileController = modelRouteProfileController;
 
 	// One-time migration: promote pre-existing DBs from auto_vacuum=NONE to
 	// INCREMENTAL. Fresh DBs created since ensureSchema() started issuing
@@ -1527,43 +1720,45 @@ export default async function startServer(options?: {
 	// fast no-op. Existing DBs upgraded into this build run a full VACUUM
 	// here — minutes on a multi-GB file. Done BEFORE the HTTP listener binds
 	// so the proxy never sees a stalled writer slot.
-	if (dbOps.isSQLite) {
-		const startupLog = new Logger("Startup");
-		try {
-			const result = dbOps.bootstrapAutoVacuum();
-			if (result.migrated) {
-				startupLog.info(
-					`One-time auto_vacuum migration: mode ${result.modeBefore} → ${result.modeAfter} ` +
-						`in ${result.durationMs}ms. Future free-page reclamation runs incrementally via the ` +
-						`hourly worker — no more blocking VACUUM.`,
-				);
-				if (result.modeAfter !== 2) {
-					startupLog.error(
-						`auto_vacuum still ${result.modeAfter} after migration VACUUM — ` +
-							`incremental reclamation will be a no-op. Investigate disk space and DB integrity.`,
-					);
-				}
-			} else if (result.modeBefore === 1) {
-				// Operator set auto_vacuum=FULL on purpose. We don't migrate it to
-				// INCREMENTAL silently because FULL reclaims pages on every COMMIT
-				// while INCREMENTAL only reclaims when our hourly worker runs —
-				// rewriting that policy without notice would surprise the user.
-				// Log so it shows up in startup logs and `journalctl`. (Greptile #230)
-				startupLog.info(
-					`auto_vacuum=FULL (mode 1) detected — left in place. The hourly incremental_vacuum ` +
-						`worker is a no-op under FULL mode; pages are reclaimed on every COMMIT. ` +
-						`Switch to INCREMENTAL manually if you want the worker-driven cadence.`,
+	const startupLog = new Logger("Startup");
+	try {
+		const result = dbOps.bootstrapAutoVacuum();
+		if (result.migrated) {
+			startupLog.info(
+				`One-time auto_vacuum migration: mode ${result.modeBefore} → ${result.modeAfter} ` +
+					`in ${result.durationMs}ms. Future free-page reclamation runs incrementally via the ` +
+					`hourly worker — no more blocking VACUUM.`,
+			);
+			if (result.modeAfter !== 2) {
+				startupLog.error(
+					`auto_vacuum still ${result.modeAfter} after migration VACUUM — ` +
+						`incremental reclamation will be a no-op. Investigate disk space and DB integrity.`,
 				);
 			}
-		} catch (err) {
-			startupLog.error(
-				`Bootstrap auto_vacuum migration failed: ${err instanceof Error ? err.message : String(err)}. ` +
-					`Free pages will not be reclaimed until this is resolved. ` +
-					`Common causes: disk full (VACUUM needs ~2× DB size free), DB corruption.`,
+		} else if (result.modeBefore === 1) {
+			// Operator set auto_vacuum=FULL on purpose. We don't migrate it to
+			// INCREMENTAL silently because FULL reclaims pages on every COMMIT
+			// while INCREMENTAL only reclaims when our hourly worker runs —
+			// rewriting that policy without notice would surprise the user.
+			// Log so it shows up in startup logs and `journalctl`. (Greptile #230)
+			startupLog.info(
+				`auto_vacuum=FULL (mode 1) detected — left in place. The hourly incremental_vacuum ` +
+					`worker is a no-op under FULL mode; pages are reclaimed on every COMMIT. ` +
+					`Switch to INCREMENTAL manually if you want the worker-driven cadence.`,
 			);
-			throw err;
 		}
+	} catch (err) {
+		startupLog.error(
+			`Bootstrap auto_vacuum migration failed: ${err instanceof Error ? err.message : String(err)}. ` +
+				`Free pages will not be reclaimed until this is resolved. ` +
+				`Common causes: disk full (VACUUM needs ~2× DB size free), DB corruption.`,
+		);
+		throw err;
 	}
+	// From here on, adapter writes commit on a worker thread and the main
+	// connection is query_only (#676). After the bootstrap above, which
+	// writes through the raw handle.
+	dbOps.startWriterThread();
 
 	// Start periodic integrity scheduler. The startup `PRAGMA integrity_check`
 	// is intentionally gone — on multi-GB databases it blocked startup for
@@ -1595,18 +1790,84 @@ export default async function startServer(options?: {
 	container.registerInstance(SERVICE_KEYS.PricingLogger, pricingLogger);
 	setPricingLogger(pricingLogger);
 
-	const alertService = new AlertService(db, config);
-	alertService.start();
+	const alertService = new IncidentService(db, config);
+	// Diff each models.dev load against the shipped tables (#774, #1202);
+	// stop() unsubscribes. start() runs below once runtime health probes are ready.
+	alertService.watchPricingCatalog();
+	stopAlertJob = () => alertService.stop();
 	registerDisposable({ dispose: () => alertService.stop() });
+	const memberNoticeWarning = memberNoticeStartupWarning(config);
+	if (memberNoticeWarning) log.warn(memberNoticeWarning);
+	// Each pass reads the destination fresh and does nothing while it is off
+	// or blocked, so the scheduler always runs.
+	const stopMemberNotices = startMemberNoticeScheduler((signal) =>
+		runMemberNoticePass({
+			dbOps,
+			config,
+			now: () => Date.now(),
+			signal,
+			fetch: (url, init) => fetch(url, init),
+			onDeliveryFailed: (status) =>
+				alertService.handleMemberNoticeDeliveryFailed(status),
+			onDelivered: () => alertService.handleMemberNoticeDelivered(),
+		}),
+	);
+	stopMemberNoticeJob = stopMemberNotices;
+	registerDisposable({ dispose: stopMemberNotices });
 
 	// Window Value Ledger (issue #252): tracks and prices each account's
 	// rolling 'seven_day' usage window. Driven from the same poll callbacks
-	// as alertService, immediately after evaluateUsageSnapshot, on both the
+	// as alertService, immediately after notifyUsageSnapshot, on both the
 	// refresh-backed onSnapshot path below and makeSnapshotDispatch's
 	// API-key-poller path — a minimax account's 'seven_day' window would
 	// otherwise never reach the ledger. Internally resilient: see
 	// UsageWindowLedger.observeSnapshot's per-window try/catch.
 	const usageWindowLedger = new UsageWindowLedger(dbOps, alertService);
+	const externalScanner = new ExternalCodexScanner(
+		new ExternalUsageRepository(dbOps.getAdapter()),
+		(affected) => usageWindowLedger.reaggregateClosedWindows(affected),
+	);
+	const externalSources = () => ({
+		homes: config.getExternalCodexHomes(),
+		cloudRoots: config.getExternalCodexCloudRoots(),
+		invalidCloudRoots: config.getInvalidExternalCodexCloudRoots(),
+	});
+	const EXTERNAL_CODEX_FULL_SCAN_INTERVAL_MS = 60 * 60_000;
+	let lastFullExternalCodexScanAt = 0;
+	let lastFullExternalCodexSourcesKey = "";
+	const stopExternalScanner = startExternalCodexScheduler(
+		() => {
+			const sources = externalSources();
+			return (
+				sources.homes.length > 0 ||
+				sources.cloudRoots.length > 0 ||
+				sources.invalidCloudRoots.length > 0
+			);
+		},
+		async () => {
+			const sources = externalSources();
+			const nowMs = Date.now();
+			const sourcesKey = JSON.stringify([sources.homes, sources.cloudRoots]);
+			const isFullScan =
+				lastFullExternalCodexScanAt === 0 ||
+				sourcesKey !== lastFullExternalCodexSourcesKey ||
+				nowMs - lastFullExternalCodexScanAt >=
+					EXTERNAL_CODEX_FULL_SCAN_INTERVAL_MS;
+			const summary = await externalScanner.scan(
+				sources,
+				await dbOps.getAllAccounts(),
+				{ mode: isFullScan ? "full" : "recent", nowMs },
+			);
+			if (isFullScan) {
+				lastFullExternalCodexScanAt = nowMs;
+				lastFullExternalCodexSourcesKey = sourcesKey;
+			}
+			return summary;
+		},
+	);
+	stopExternalCodexJob = stopExternalScanner;
+	registerDisposable({ dispose: stopExternalScanner });
+
 	// Re-price closed windows stamped with an older VALUE_PRICING_VERSION. Done
 	// here, at construction, because the ledger has no init lifecycle and this
 	// runs exactly once per process. Not awaited so startup isn't blocked; the
@@ -1615,13 +1876,17 @@ export default async function startServer(options?: {
 		log.warn(`Usage window re-valuation failed: ${err}`);
 	});
 
+	// Fill limit points and counter resets for closed windows that predate the
+	// columns and are still covered by retained snapshots. Same shape as above.
+	usageWindowLedger.measureClosedWindowLimitCycles().catch((err) => {
+		log.warn(`Usage window limit-cycle measurement failed: ${err}`);
+	});
+
 	// Shared successful-poll snapshot dispatch for the API-key pollers
-	// (nanogpt/zai/kilo/minimax): history persistence + usage-window alert
-	// evaluation, mirroring the refresh-backed path's onSnapshot callback.
-	// Without this these pollers were silently unwired from both surfaces
-	// (pro-gate finding). Best-effort on both calls — never fatal to polling.
+	// (nanogpt/zai/kilo/minimax): history persistence + pool incident
+	// reconciliation + window value ledger.
 	const makeSnapshotDispatch =
-		(accountName: string) => (payload: UsageSnapshotPayload) => {
+		(_accountName: string) => (payload: UsageSnapshotPayload) => {
 			const { accountId, windows } = payload;
 			const now = Date.now();
 			dbOps
@@ -1631,19 +1896,11 @@ export default async function startServer(options?: {
 						`Failed to record usage snapshot for account ${accountId}: ${err}`,
 					),
 				);
-			dbOps
-				.getAccount(accountId)
-				.then((acc) =>
-					alertService.evaluateUsageSnapshot(
-						accountId,
-						acc?.name ?? accountName,
-						windows,
-						now,
-					),
-				)
+			alertService
+				.notifyUsageSnapshot()
 				.catch((err) =>
 					log.warn(
-						`Failed to evaluate usage-window alerts for account ${accountId}: ${err}`,
+						`Failed to reconcile pool incidents for account ${accountId}: ${err}`,
 					),
 				);
 			// Window Value Ledger (issue #252). API-key pollers (nanogpt/zai/kilo/
@@ -1711,6 +1968,29 @@ export default async function startServer(options?: {
 	};
 	const getRetentionStatus = (): RetentionStatus => ({ ...retentionState });
 
+	// What the router is doing without on a full disk (#827). A start that
+	// spent the reserve knows it is gone; otherwise the first check says.
+	const startReserveState: { armed: boolean | null } = {
+		armed: startReserveUse.released ? false : null,
+	};
+	const getFullDiskStatus = (): FullDiskStatus => ({
+		logFile: logFileWriter?.status() ?? null,
+		startReserveArmed: startReserveState.armed,
+		// Null, not zero, until the handlers are on: nothing is counting.
+		uncaughtErrors: storageFullBackstop?.status() ?? null,
+	});
+
+	alertService.setProbes({
+		getIntegrityStatus: () => dbOps.getIntegrityStatus(),
+		getFullDiskStatus,
+		getAsyncWriterHealth: () => asyncWriter.getHealth(),
+		getUsageWorkerHealth: () => getUsageCollectorHealth(),
+		getUpstreamTransportHealth: () => upstreamTransportTracker.snapshot(),
+		getRetentionStatus,
+		getRoutingReviewItems: () => collectRoutingReviewItems(dbOps),
+	});
+	alertService.start();
+
 	// apiRouter itself is constructed further below (after the
 	// data-retention-cleanup job is registered) so its getRetentionStatus and
 	// getAnthropicDegradedHealth getters, plus the AuthService/cleanup jobs
@@ -1723,7 +2003,13 @@ export default async function startServer(options?: {
 	// duplicating this logic, so both the boot-time run and the hourly tick
 	// share one isRunning guard (maxConcurrent: 1) and can never race on
 	// retentionState (Greptile, PR #390).
-	const dataRetentionCleanup = async () => {
+	//
+	// Each sweep pauses between batches, stops at its time budget (the next
+	// hourly sweep continues the backlog) and ends early when the backend is
+	// quiesced or shut down (#613). A budget stop still counts as a success.
+	const retentionSweeps = new RetentionSweeps();
+	stopRetentionSweeps = () => retentionSweeps.stop();
+	const runDataRetentionSweep = async (pacer: RetentionSweepPacer) => {
 		const startTime = Date.now();
 		try {
 			const payloadDays = config.getDataRetentionDays();
@@ -1731,19 +2017,24 @@ export default async function startServer(options?: {
 			const cleanupResult = await dbOps.cleanupOldRequests(
 				payloadDays * TIME_CONSTANTS.DAY,
 				requestDays * TIME_CONSTANTS.DAY,
+				pacer,
 			);
 			// Reclaim freed pages adaptively after any retention deletion. This is
 			// intentionally fire-and-forget: every worker call is bounded and
 			// off-thread, so the cleanup callback never holds the main writer slot.
-			scheduleAdaptiveVacuumAfterRetentionCleanup(
-				cleanupResult,
-				dbOps,
-				log,
-				Date.now() - startTime,
-			);
+			// A sweep stopped for shutdown starts no worker the close would race.
+			if (pacer.stoppedBy !== "stopped") {
+				scheduleAdaptiveVacuumAfterRetentionCleanup(
+					cleanupResult,
+					dbOps,
+					log,
+					Date.now() - startTime,
+				);
+			}
 			const usageHistoryDays = config.getUsageHistoryRetentionDays();
 			const removedSnapshots = await dbOps.pruneUsageSnapshots(
 				Date.now() - usageHistoryDays * TIME_CONSTANTS.DAY,
+				pacer,
 			);
 			if (removedSnapshots > 0) {
 				log.info(`Pruned ${removedSnapshots} old usage snapshots`);
@@ -1757,8 +2048,19 @@ export default async function startServer(options?: {
 				err instanceof Error ? err.message : String(err);
 			retentionState.lastErrorAt = Date.now();
 		}
-		await cleanupCacheFlightRecorderRetention(config, dbOps, log);
 	};
+	const dataRetentionCleanup = () =>
+		retentionSweeps.run(async (pacer) => {
+			await runDataRetentionSweep(pacer);
+			// A budget stop every hour means retention is not keeping up, so it
+			// is a warning; a shutdown stop is expected.
+			const stop = describeRetentionSweepStop(pacer);
+			if (stop && pacer.stoppedBy === "budget") log.warn(stop);
+			else if (stop) log.info(stop);
+			if (pacer.stoppedBy !== "stopped") {
+				await cleanupCacheFlightRecorderRetention(config, dbOps, log);
+			}
+		});
 
 	// Periodic data retention cleanup every 1 hour (reduced from 6 hours for more aggressive cleanup).
 	// Registered with immediate: false (default) — runStartupMaintenance()
@@ -1779,19 +2081,48 @@ export default async function startServer(options?: {
 	});
 	stopDataCleanupJob = unregisterDataCleanup;
 
-	// One persistence boundary for authenticated controls and inference. No
-	// service, state enrollment, or discovery choices when policy is absent.
-	const qualityRouteService = config.getQualityRoutingPolicy()
-		? new QualityRouteService(dbOps.getQualityRouteRepository())
+	const advisoryConfig = config.getResetAdvisoriesSource();
+	let resetObservations: ResetObservations | undefined;
+	let advisories: LocalResetAdvisories | undefined;
+	if (advisoryConfig) {
+		try {
+			if (advisoryConfig === "invalid") throw new Error("Invalid source");
+			const source =
+				"file" in advisoryConfig
+					? advisoryConfig.file
+					: new SignedResetSource(advisoryConfig);
+			resetObservations = new ResetObservations(dbOps);
+			const reader = new LocalResetAdvisories(
+				source,
+				dirname(resolveConfigPath()),
+				Date.now,
+				resetObservations,
+			);
+			advisories = reader;
+			void reader.start();
+			stopResetAdvisories = () => reader.stop();
+			registerDisposable({ dispose: stopResetAdvisories });
+		} catch {
+			log.warn(
+				"Reset announcements unavailable: configure a file or an HTTPS URL with a pinned Ed25519 key, not both.",
+			);
+		}
+	}
+
+	const getResetAdvisories = advisoryConfig
+		? () =>
+				advisories?.snapshot() ?? {
+					status: "unavailable" as const,
+					advisories: [] as [],
+				}
 		: undefined;
-	activeQualityRouteService = qualityRouteService;
 	const apiRouter = new APIRouter(
 		{
+			getResetAdvisories,
 			db,
 			config,
 			dbOps,
 			alertService,
-			qualityRouteService,
 			modelCatalog: {
 				codexModels: async (accountId: string) => {
 					if (!modelCatalogProxyContext) return null;
@@ -1829,7 +2160,13 @@ export default async function startServer(options?: {
 					ownerOverlay: degradedOwnerOverlay,
 					shadowOwnerOverlay: degradedOwnerShadowOverlay,
 				}),
+			getUpstreamTransportHealth: () => upstreamTransportTracker.snapshot(),
 			getRetentionStatus,
+			getFullDiskStatus,
+			getHandoff: () =>
+				quiesceHandlerInstalled
+					? { protocol: "quiesce-v1", pid: process.pid }
+					: undefined,
 			getBodyAdmissionHealth: () => bodyAdmission.snapshot(),
 			getMemorySnapshot: () => {
 				const admission = bodyAdmission.snapshot();
@@ -1848,16 +2185,17 @@ export default async function startServer(options?: {
 			getStrategy: () => currentStrategy,
 			internalProbeSecret,
 			localControlSecret,
-			modelRouteProfiles,
+			modelRouteProfileController,
 		},
-		{ deviceSetupCoordinator },
-	);
-
-	// Initialize AuthService for proxy authentication
-	const authService = new AuthService(
-		dbOps,
-		internalProbeSecret,
-		localControlSecret,
+		{
+			deviceSetupCoordinator,
+			dashboardIdentityVerifier: createTailscaleDashboardVerifier(
+				readGuardCorrelationSecret(),
+			),
+			forwardedHost: createForwardedHostReader(
+				createGuardCorrelationVerifier(readGuardCorrelationSecret()),
+			),
+		},
 	);
 
 	// Run startup maintenance once (cleanup only) - fire and forget
@@ -1865,6 +2203,26 @@ export default async function startServer(options?: {
 		log.error("Startup maintenance failed:", err);
 	});
 	stopRetentionJob = () => {}; // No-op stopper
+
+	// Keep the start reserve whole, so the next start on a full disk has
+	// blocks to give back when it cannot open the database (#827).
+	const startReserveDbPath = dbOps.getResolvedDbPath();
+	if (startReserveDbPath && startReserveDbPath !== ":memory:") {
+		stopStartReserveJob = intervalManager.register({
+			id: "start-reserve",
+			callback: createStartReserveKeeper({
+				dbPath: startReserveDbPath,
+				log: new Logger("StartReserve"),
+				onChecked: (armed) => {
+					startReserveState.armed = armed;
+				},
+			}),
+			intervalMs: START_RESERVE_ARM_INTERVAL_MS,
+			immediate: startReserveUse.released === undefined,
+			maxConcurrent: 1,
+			description: "Start reserve check",
+		});
+	}
 
 	// Set up periodic OAuth session cleanup (every hour)
 	const unregisterOAuthCleanup = registerCleanup({
@@ -1946,28 +2304,19 @@ export default async function startServer(options?: {
 	}
 
 	// Create runtime config
-	const runtimeConfig: RuntimeConfig = {
-		clientId: config.get(
-			"client_id",
-			"9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-		) as string,
-		retry: {
-			attempts: config.get("retry_attempts", 3) as number,
-			delayMs: config.get("retry_delay_ms", 1000) as number,
-			backoff: config.get("retry_backoff", 2) as number,
-		},
-		sessionDurationMs: config.get(
-			"session_duration_ms",
-			TIME_CONSTANTS.SESSION_DURATION_DEFAULT,
-		) as number,
-		port,
-	};
-	const modelRouteSessionRegistry = new ModelRouteSessionRegistry(
-		modelRouteProfiles,
-		{ ttlMs: runtimeConfig.sessionDurationMs },
+	const runtimeConfig: RuntimeConfig = buildServerRuntimeConfig(config, port);
+	const modelRouteSessionRegistry = createModelRouteSessionRegistry(
+		modelRouteProfileController.getProfiles(),
+		runtimeConfig.sessionDurationMs,
 	);
-	if (modelRouteProfiles.length > 0) {
-		log.info(`Model route profiles configured: ${modelRouteProfiles.length}`);
+	// Every later edit, here or through another backend, swaps the registry's lanes.
+	modelRouteProfileController.attachRegistry(modelRouteSessionRegistry);
+	modelRouteProfileController.startRevisionWatch();
+	const modelRouteProfilesStatus = modelRouteProfileController.getStatus();
+	if (modelRouteProfilesStatus.source !== "none") {
+		log.info(
+			`Model route profiles configured: ${modelRouteProfilesStatus.count} (source ${modelRouteProfilesStatus.source}, status ${modelRouteProfilesStatus.status}${modelRouteProfilesStatus.revision !== undefined ? `, revision ${modelRouteProfilesStatus.revision}` : ""}${modelRouteProfilesStatus.sha256 ? `, sha256 ${modelRouteProfilesStatus.sha256}` : ""})`,
+		);
 	}
 
 	// Now create the strategy with runtime config
@@ -1996,9 +2345,20 @@ export default async function startServer(options?: {
 	});
 
 	strategy.initialize?.(strategyStore);
+	void restoreAffinityPins({ strategy, reader: dbOps, now: Date.now });
 	currentStrategy = strategy;
 
 	await initProxy(() => config.getStorePayloads());
+	// Picker sessions bound by the replaced process keep their route: requests
+	// wait on the registry's restore gate, bounded by its budget. Boot only; the
+	// registry is never rebuilt on config change. Both restores read the same
+	// slices of history and take turns on the serial bulk reader, so this one
+	// finds the pages the affinity restore has just read.
+	void restoreModelRouteBindings({
+		registry: modelRouteSessionRegistry,
+		reader: dbOps,
+		now: Date.now,
+	});
 
 	// Proxy context
 	const guardCorrelationVerifier = createGuardCorrelationVerifier(
@@ -2007,7 +2367,6 @@ export default async function startServer(options?: {
 	cacheFlightCohortSealService?.dispose();
 	cacheFlightCohortSealService = new CohortSealService({ config });
 	const proxyContext: ProxyContext = {
-		qualityRouteService,
 		strategy,
 		cacheAffinityOrderer: new CacheAffinityOrderer(
 			runtimeConfig.sessionDurationMs,
@@ -2030,6 +2389,41 @@ export default async function startServer(options?: {
 		modelRouteSessionRegistry,
 	};
 	modelCatalogProxyContext = proxyContext;
+
+	const codexResetCredits = new CodexResetCreditObserver(
+		dbOps,
+		async (accountId) => {
+			const account = await dbOps.getAccount(accountId);
+			if (!account || account.provider !== "codex") {
+				throw new Error("not a Codex account");
+			}
+			if (
+				!isCodexSubscriptionEndpoint(
+					resolveCodexEndpoint(account.custom_endpoint, account.name),
+				)
+			) {
+				throw new Error("Codex account uses a custom endpoint");
+			}
+			const accessToken = await getValidAccessToken(account, proxyContext);
+			return fetchCodexResetCredits(accessToken);
+		},
+		Date.now,
+		// The stored token names the ChatGPT account without a network call, so
+		// a reauthentication to another account is caught on the next poll.
+		async (accountId) => {
+			const account = await dbOps.getAccount(accountId);
+			return account?.access_token
+				? extractChatGptAccountId(account.access_token)
+				: null;
+		},
+	);
+	// After each Codex poll: reset tracking, then automatic use of a banked
+	// reset on accounts whose switch is on (#1114).
+	const codexPollFollowUp = createCodexPollFollowUp(
+		dbOps,
+		codexResetCredits,
+		getResetAdvisories,
+	);
 
 	// This concrete owner is captured by account-removal callbacks below. Do not
 	// read the module-level variable from those callbacks: a later server start
@@ -2083,7 +2477,7 @@ export default async function startServer(options?: {
 			`Restarting usage polling for account ${account.name} on ${serverId}`,
 		);
 		usageCache.stopPolling(accountId);
-		startUsagePollingWithRefresh(
+		await startUsagePollingWithRefresh(
 			account,
 			proxyContext,
 			alertService,
@@ -2091,9 +2485,57 @@ export default async function startServer(options?: {
 			pollingLifecycle,
 			0,
 			config.getUsagePollIntervalMs(),
+			codexPollFollowUp,
+			resetObservations,
 		);
 		return true;
 	});
+
+	// Register this server's banked-reset redeemer. It takes its token through
+	// the proxy context, which refreshes one near expiry, and sends nothing
+	// when that fails rather than falling back to the stored token. A 401 from
+	// OpenAI refreshes the token so the next attempt sends a new one. Anything
+	// that stops it before the consume call reports `sent: false`, so the
+	// caller knows nothing reached OpenAI. The token must still name the
+	// ChatGPT account the request was confirmed for; a re-login to another
+	// account sends nothing.
+	registerCodexResetRedeemer(
+		serverId,
+		async (accountId, request, expectedChatGptAccountHash) => {
+			const account = await dbOps.getAccount(accountId);
+			if (!account) return { sent: false, reason: "account_not_found" };
+			if (account.provider !== "codex") {
+				return { sent: false, reason: "not_codex" };
+			}
+			if (
+				!isCodexSubscriptionEndpoint(
+					resolveCodexEndpoint(account.custom_endpoint, account.name),
+				)
+			) {
+				return { sent: false, reason: "custom_endpoint" };
+			}
+			let accessToken: string;
+			try {
+				accessToken = await getValidAccessToken(account, proxyContext);
+			} catch {
+				log.warn(
+					`Reset redemption: no valid access token for account ${account.name}; nothing was sent`,
+				);
+				return { sent: false, reason: "token_unavailable" };
+			}
+			if (!codexTokenNamesAccount(accessToken, expectedChatGptAccountHash)) {
+				log.warn(
+					`Reset redemption: account ${account.name} now signs in to a different ChatGPT account than the request was confirmed for; nothing was sent`,
+				);
+				return { sent: false, reason: "account_changed" };
+			}
+			const result = await consumeCodexResetCredit(accessToken, request);
+			if (result.kind === "http" && result.status === 401) {
+				await refreshTokenAfterRejectedRedemption(account, proxyContext);
+			}
+			return { sent: true, result };
+		},
+	);
 
 	// Register this server's codex usage refresher. Subscription-backend
 	// accounts try the free wham/usage introspection endpoint first (see
@@ -2147,6 +2589,7 @@ export default async function startServer(options?: {
 				dbOps,
 				db,
 				log,
+				codexResetCredits,
 			);
 			if (outcome) return outcome;
 			// Free fetch yielded no data (or errored) — fall through to the
@@ -2239,11 +2682,16 @@ export default async function startServer(options?: {
 			true,
 		);
 
-		const fiveHour = fetchResult.data.five_hour?.utilization ?? 0;
-		const sevenDay = fetchResult.data.seven_day?.utilization ?? 0;
+		// A window Codex did not report is null (unknown), never 0% used.
+		const fiveHour = formatUsageWindowDisplay(
+			fetchResult.data.five_hour?.utilization,
+		);
+		const sevenDay = formatUsageWindowDisplay(
+			fetchResult.data.seven_day?.utilization,
+		);
 		const isRateLimited = fetchResult.response.status === 429;
 		log.info(
-			`Codex usage refreshed for '${account.name}' via ${pingModel}: 5h=${fiveHour}%, 7d=${sevenDay}%${
+			`Codex usage refreshed for '${account.name}' via ${pingModel}: 5h=${fiveHour}, 7d=${sevenDay}${
 				isRateLimited ? " (rate-limited)" : ""
 			}`,
 		);
@@ -2253,8 +2701,8 @@ export default async function startServer(options?: {
 		// otherwise the operator sees "refreshed successfully" while the
 		// account is fully exhausted. See tombii's PR #219 review note.
 		const message = isRateLimited
-			? `Usage refreshed for '${account.name}' — account is rate limited (5h: ${fiveHour}%, 7d: ${sevenDay}%).`
-			: `Usage refreshed for '${account.name}' (5h: ${fiveHour}%, 7d: ${sevenDay}%).`;
+			? `Usage refreshed for '${account.name}' — account is rate limited (5h: ${fiveHour}, 7d: ${sevenDay}).`
+			: `Usage refreshed for '${account.name}' (5h: ${fiveHour}, 7d: ${sevenDay}).`;
 
 		return {
 			success: true,
@@ -2262,16 +2710,16 @@ export default async function startServer(options?: {
 		};
 	});
 
-	// Initialize auto-refresh scheduler (now that proxyContext is available).
-	// Capture this concrete scheduler and polling owner in the deletion callback;
-	// consulting mutable module state here could clear a later server instance.
-	const scheduler = new AutoRefreshScheduler(db, proxyContext);
-	autoRefreshScheduler = scheduler;
-	scheduler.start();
-	registerAutoRefreshTrackingClearer(
+	// Retire this server's usage polling when an account is removed. Capture the
+	// concrete polling owner in the deletion callback; consulting mutable module
+	// state here could clear a later server instance.
+	registerAccountRemovalTrackingClearer(
 		serverId,
-		createUsagePollingTrackingClearer(pollingLifecycle, scheduler),
+		createUsagePollingTrackingClearer(pollingLifecycle),
 	);
+
+	// Pause and resume opted-in zai accounts around zai peak hours.
+	stopZaiPeakHoursPauseJob = startZaiPeakHoursPause(db);
 
 	// Initialize cache keepalive scheduler
 	cacheKeepaliveScheduler = new CacheKeepaliveScheduler(proxyContext, config);
@@ -2300,17 +2748,17 @@ export default async function startServer(options?: {
 	});
 
 	const managedIngress = createManagedIngress({
-		enabled: process.env.CCFLARE_MANAGED_TIMING === "1",
+		enabled: process.env.HOV_ROUTER_MANAGED_TIMING === "1",
 		onSecondary: (cause) => log.warn(`Managed request cleanup: ${cause}`),
 		secret: readGuardCorrelationSecret(),
-		generation: Number(process.env.CCFLARE_MANAGED_GENERATION ?? 1),
-		candidateNonce: process.env.CCFLARE_MANAGED_CANDIDATE_NONCE ?? "",
-		ingressNonce: process.env.CCFLARE_MANAGED_INGRESS_NONCE ?? "",
-		sourceSha: process.env.CCFLARE_SOURCE_SHA ?? "",
+		generation: Number(process.env.HOV_ROUTER_MANAGED_GENERATION ?? 1),
+		candidateNonce: process.env.HOV_ROUTER_MANAGED_CANDIDATE_NONCE ?? "",
+		ingressNonce: process.env.HOV_ROUTER_MANAGED_INGRESS_NONCE ?? "",
+		sourceSha: process.env.HOV_ROUTER_SOURCE_SHA ?? "",
 	});
 	// Main server
 	// Build server configuration with optional TLS and hostname binding
-	const hostname = process.env.BETTER_CCFLARE_HOST || "0.0.0.0"; // Allow binding configuration
+	const hostname = process.env.HOV_ROUTER_HOST || "0.0.0.0";
 	try {
 		const serverConfig = {
 			port: runtime.port,
@@ -2326,7 +2774,17 @@ export default async function startServer(options?: {
 				: {}),
 			async fetch(original: Request): Promise<Response> {
 				return managedIngress(original, async (req) => {
-					const url = new URL(req.url);
+					// Host-less scanner requests leave req.url as a bare path that
+					// new URL() rejects; answer 400 before any routing.
+					const url = parseRequestUrl(req.url);
+					if (!url) return malformedRequestUrlResponse();
+
+					// A header renamed in 8.0.0 would otherwise be ignored: an old
+					// account-id header would send the request into the pool.
+					const retiredHeaders = findRetiredHeaders(req.headers);
+					if (retiredHeaders.length > 0) {
+						return retiredHeaderResponse(retiredHeaders);
+					}
 
 					// Serve the dashboard SPA + static assets BEFORE the
 					// authentication-gated API router. The dashboard shell is
@@ -2364,54 +2822,22 @@ export default async function startServer(options?: {
 						return apiResponse;
 					}
 
+					// The /api namespace belongs to the router, which answers every
+					// /api path itself; this backstop keeps one it ever returns null for
+					// from reaching a provider account (#1054).
+					if (isApiNamespace(url.pathname)) {
+						return apiNotFoundResponse();
+					}
+
 					// All other paths go to proxy
-					// Authenticate the proxy request with error handling to prevent bypass
+					// Authenticate the proxy request with error handling to prevent bypass.
+					// authenticateProxyRequest, not authenticateRequest: an exemption
+					// that opened an API route must not carry a keyless request to a
+					// provider when that route did not match.
 					try {
-						const authResult = await authService.authenticateRequest(
-							req,
-							url.pathname,
-							req.method,
-						);
-						if (!authResult.isAuthenticated) {
-							return new Response(
-								JSON.stringify({
-									type: "error",
-									error: {
-										type: "authentication_error",
-										message: authResult.error || "Authentication failed",
-									},
-								}),
-								{
-									status: 401,
-									headers: { "Content-Type": "application/json" },
-								},
-							);
-						}
-
-						// Authorization check - verify API key has permission for this endpoint
-						if (authResult.apiKey) {
-							const authzResult = await authService.authorizeEndpoint(
-								authResult.apiKey,
-								url.pathname,
-								req.method,
-							);
-
-							if (!authzResult.authorized) {
-								return new Response(
-									JSON.stringify({
-										type: "error",
-										error: {
-											type: "authorization_error",
-											message: authzResult.reason || "Access denied",
-										},
-									}),
-									{
-										status: 403,
-										headers: { "Content-Type": "application/json" },
-									},
-								);
-							}
-						}
+						const proxyAuth = await apiRouter.authorizeProxyRequest(url, req);
+						if (!proxyAuth.allowed) return proxyAuth.response;
+						const authResult = proxyAuth.auth;
 
 						try {
 							// Codex CLI first tries WebSocket transport for /v1/responses.
@@ -2579,7 +3005,7 @@ export default async function startServer(options?: {
 	memoryMonitorInterval.unref();
 
 	// Log server startup (async)
-	getVersion().then((version) => {
+	const bannerPrinted = getVersion().then((version) => {
 		if (!serverInstance) return;
 		const protocol = tlsEnabled ? "https" : "http";
 		const displayHost = hostname === "0.0.0.0" ? "localhost" : hostname;
@@ -2590,7 +3016,7 @@ export default async function startServer(options?: {
 					? "unavailable (assets not found)"
 					: "disabled";
 		console.log(`
-🎯 better-ccflare Server v${version}
+🎯 ${PRODUCT_NAME} Server v${version}
 🌐 Port: ${serverInstance.port}
 🌍 Host: ${hostname}
 ${tlsEnabled ? "🔒 TLS: enabled" : ""}
@@ -2610,6 +3036,19 @@ Available endpoints:
 ⚡ Ready to proxy requests...
 `);
 	});
+
+	// After the banner, so the endpoint list does not scroll it away: with no
+	// API key every request is accepted, and a non-loopback address lets other
+	// machines send them.
+	void bannerPrinted.finally(() =>
+		warnIfOpenBind({
+			hostname,
+			port: serverInstance?.port ?? runtime.port,
+			isAuthenticationEnabled: () =>
+				apiRouter.authService.isAuthenticationEnabled(),
+			warn: (message) => log.warn(message),
+		}),
+	);
 
 	// Log configuration
 	console.log(
@@ -2660,7 +3099,7 @@ Available endpoints:
 				// Usage data fetching should work independently of account paused status.
 				// Stagger startup by 5s per account to avoid simultaneous rate-limit bursts.
 				const startupDelayMs = index * 5000;
-				startUsagePollingWithRefresh(
+				void startUsagePollingWithRefresh(
 					account,
 					proxyContext,
 					alertService,
@@ -2668,6 +3107,8 @@ Available endpoints:
 					pollingLifecycle,
 					startupDelayMs,
 					config.getUsagePollIntervalMs(),
+					codexPollFollowUp,
+					resetObservations,
 				);
 				log.info(
 					`Started usage polling for ${account.provider} account ${account.name}${startupDelayMs > 0 ? ` (delayed ${startupDelayMs / 1000}s)` : ""}`,
@@ -2871,7 +3312,7 @@ Available endpoints:
 	void initializeNanoGPTPricingIfAccountsExist(dbOps, pricingLogger);
 
 	// Initialize the live Anthropic model catalog refresh scheduler (weekly by
-	// default, configurable via BETTER_CCFLARE_MODELS_REFRESH_HOURS; a
+	// default, configurable via HOV_ROUTER_MODELS_REFRESH_HOURS; a
 	// "tick-and-check" scheduler that fires an initial check after a random
 	// 30-120s delay, then re-checks every 15 minutes whether a refresh is due,
 	// rather than a single long-lived interval timer).
@@ -2883,13 +3324,18 @@ Available endpoints:
 		throw new Error("Server instance has no valid port");
 	}
 
+	// From here a write that fails for lack of disk space where nothing
+	// catches it no longer ends the server (#827). Not before: surviving an
+	// error during the start would leave a process that never listened. A
+	// start that fails still ends the process: both entry points hand this
+	// function's rejection to `exitOnFailedStart`, which exits 28 when the
+	// disk was full and 1 otherwise. An error during the start that nothing
+	// catches, and that is not this function's own rejection, exits 1.
+	storageFullBackstop ??= installStorageFullBackstop();
+
 	return {
 		port: serverPort,
-		stop: createServerStopHandle(
-			serverInstance,
-			qualityRouteService,
-			bodyAdmission,
-		),
+		stop: createServerStopHandle(serverInstance, bodyAdmission),
 	};
 }
 
@@ -2922,7 +3368,6 @@ const inflightStreams = new Set<TrackedInflightStream>();
 export function trackStreamForShutdown(response: Response): Response {
 	const body = response.body;
 	if (!body) return response;
-	const reader = body.getReader();
 	let tracked: TrackedInflightStream | null = null;
 	let settle!: () => void;
 	const settled = new Promise<void>((resolve) => {
@@ -2934,6 +3379,22 @@ export function trackStreamForShutdown(response: Response): Response {
 		tracked = null;
 		settle();
 	};
+	const lifecycleHandle = !body.locked
+		? getStreamLifecycleHandle(body)
+		: undefined;
+	if (lifecycleHandle) {
+		if (lifecycleHandle.settled) return response;
+		const abort = () => {
+			void lifecycleHandle
+				.forceError(new Error("server shutdown: drain deadline"))
+				.finally(() => finish());
+		};
+		tracked = { abort, settled };
+		inflightStreams.add(tracked);
+		lifecycleHandle.onSettle(() => finish(), { waitForCancel: true });
+		return response;
+	}
+	const reader = body.getReader();
 	const stream = new ReadableStream<Uint8Array>({
 		start(controller) {
 			const abort = () => {
@@ -3004,7 +3465,7 @@ export function abortInflightStreams(): {
 	};
 }
 
-export const SHUTDOWN_DRAIN_MS_ENV = "CCFLARE_SHUTDOWN_DRAIN_MS";
+export const SHUTDOWN_DRAIN_MS_ENV = "HOV_ROUTER_SHUTDOWN_DRAIN_MS";
 const DEFAULT_SHUTDOWN_DRAIN_MS = 60_000;
 /**
  * Upper clamp for the drain budget: keeps the watchdog setTimeout well
@@ -3059,9 +3520,13 @@ type DrainableServer = {
 	readonly pendingRequests: number;
 	stop(closeActiveConnections?: boolean): unknown;
 };
-type SettlementRecovery = { stop(): Promise<void> };
 const responseDrains = new WeakMap<DrainableServer, Promise<void>>();
-const serverStops = new WeakMap<DrainableServer, Promise<void>>();
+const releasedListeners = new WeakSet<DrainableServer>();
+function stopAcceptingResponses(server: DrainableServer): void {
+	if (releasedListeners.has(server)) return;
+	server.stop();
+	releasedListeners.add(server);
+}
 
 /** One response drain per listener, shared by programmatic and signal shutdown. */
 function drainServerResponses(
@@ -3074,7 +3539,7 @@ function drainServerResponses(
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	responseDrains.set(server, promise);
 	void (async () => {
-		server.stop(); // synchronous stop-accepting behavior, even if caller ignores completion
+		stopAcceptingResponses(server); // preserve quiesced responses until the drain deadline
 		const deadline = Date.now() + drainMs;
 		const initialPending = server.pendingRequests;
 		if (initialPending > 0) {
@@ -3103,41 +3568,30 @@ function drainServerResponses(
 	return promise;
 }
 
-/** Stops this listener and its recovery only; never disposes shared DBs or exits. */
-export function stopServerResponsesAndRecovery(
+/** Stops this listener only; never disposes shared DBs or exits. */
+export function stopServerResponses(
 	server: DrainableServer,
-	recovery?: SettlementRecovery,
 	drainMs = readShutdownDrainMs(),
 ): Promise<void> {
-	const existing = serverStops.get(server);
-	if (existing) return existing;
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	serverStops.set(server, promise);
-	void drainServerResponses(server, drainMs)
-		.then(async () => {
-			await recovery?.stop();
-		})
-		.then(resolve, reject);
-	return promise;
+	return drainServerResponses(server, drainMs);
 }
 
 /** Capture all owners now: an old handle must never stop a replacement listener. */
 function createServerStopHandle(
 	server: NonNullable<typeof serverInstance>,
-	recovery: QualityRouteService | undefined,
 	admission: BodyAdmissionController | null,
 ): () => Promise<void> {
 	return () => {
 		admission?.shutdown();
-		const completion = stopServerResponsesAndRecovery(server, recovery);
+		const completion = stopServerResponses(server);
 		void completion.then(
 			() => {
 				// Keep ownership visible throughout draining so a racing signal can await it.
 				if (serverInstance !== server) return;
 				serverInstance = null;
+				storageFullBackstop?.uninstall();
+				storageFullBackstop = null;
 				if (activeBodyAdmission === admission) activeBodyAdmission = null;
-				if (activeQualityRouteService === recovery)
-					activeQualityRouteService = undefined;
 			},
 			() => {},
 		);
@@ -3166,6 +3620,167 @@ export function readShutdownDrainMs(): number {
 // invocation races on the same Bun server, worker, and DB writer.
 let isShuttingDown = false;
 
+let periodicStop: Promise<void> | undefined;
+function stopPeriodicWork(): Promise<void> {
+	if (periodicStop) return periodicStop;
+	periodicStop = (async () => {
+		const pending: Promise<unknown>[] = [];
+		// Unregister all server-keyed callbacks before retiring any owner. A caller
+		// racing shutdown must find no callback rather than a null/stale scheduler.
+		if (registeredServerId) {
+			unregisterServerLifecycleCallbacks(registeredServerId, {
+				unregisterCodexResetRedeemer,
+				unregisterCodexUsageRefresher,
+				unregisterPollingRestarter,
+				unregisterRefreshClearer,
+				unregisterAccountRemovalTrackingClearer,
+			});
+			registeredServerId = null;
+		}
+		usagePollingLifecycle?.retireAll();
+		usagePollingLifecycle = null;
+
+		// Stop scheduler triggers first so they don't add load while draining.
+		// Device setup additionally drains its database-owning work before shared
+		// resources can be disposed below.
+		if (stopDeviceSetupRecoveryJob) {
+			const stopDeviceSetup = stopDeviceSetupRecoveryJob;
+			stopDeviceSetupRecoveryJob = null;
+			pending.push(stopDeviceSetup());
+		}
+		if (stopRetentionJob) {
+			stopRetentionJob();
+			stopRetentionJob = null;
+		}
+		if (stopOAuthCleanupJob) {
+			stopOAuthCleanupJob();
+			stopOAuthCleanupJob = null;
+		}
+		if (stopRateLimitCleanupJob) {
+			stopRateLimitCleanupJob();
+			stopRateLimitCleanupJob = null;
+		}
+		if (stopDataCleanupJob) {
+			stopDataCleanupJob();
+			stopDataCleanupJob = null;
+		}
+		// Unregistering stops future ticks; this ends a sweep already running
+		// at its next batch, before shared resources are disposed.
+		if (stopRetentionSweeps) {
+			pending.push(stopRetentionSweeps());
+			stopRetentionSweeps = null;
+		}
+		if (stopWalCheckpointJob) {
+			stopWalCheckpointJob();
+			stopWalCheckpointJob = null;
+		}
+		if (stopIntegritySchedulerJob) {
+			stopIntegritySchedulerJob();
+			stopIntegritySchedulerJob = null;
+		}
+		if (stopModelCatalogRefreshJob) {
+			stopModelCatalogRefreshJob();
+			stopModelCatalogRefreshJob = null;
+		}
+		if (stopCodexCatalogRefreshJob) {
+			stopCodexCatalogRefreshJob();
+			stopCodexCatalogRefreshJob = null;
+		}
+		if (stopZaiPeakHoursPauseJob) {
+			stopZaiPeakHoursPauseJob();
+			stopZaiPeakHoursPauseJob = null;
+		}
+		if (stopStartReserveJob) {
+			stopStartReserveJob();
+			stopStartReserveJob = null;
+		}
+		if (cacheKeepaliveScheduler) {
+			cacheKeepaliveScheduler.stop();
+			cacheKeepaliveScheduler = null;
+		}
+		if (cacheFlightCohortSealService) {
+			cacheFlightCohortSealService.dispose();
+			cacheFlightCohortSealService = null;
+		}
+
+		// Stop memory monitoring
+		if (memoryMonitorInterval) {
+			clearInterval(memoryMonitorInterval);
+			memoryMonitorInterval = null;
+		}
+		eventLoopStallMonitor?.stop();
+		eventLoopStallMonitor = null;
+		activeModelRouteProfileController?.stopRevisionWatch();
+		activeModelRouteProfileController = null;
+
+		// Stop token health monitoring
+		stopGlobalTokenHealthChecks();
+
+		// Server-keyed callbacks were unregistered before stopping owners above.
+
+		// The polling lifecycle retired retry and stagger timers before shutdown.
+
+		pending.push(stopAlertJob?.() ?? Promise.resolve());
+		stopAlertJob = undefined;
+		stopExternalCodexJob?.();
+		stopExternalCodexJob = undefined;
+		pending.push(stopResetAdvisories?.() ?? Promise.resolve());
+		stopResetAdvisories = undefined;
+		// Waits for a notice send in flight to be recorded, so a notice the
+		// webhook accepted is not posted again after restart.
+		pending.push(stopMemberNoticeJob?.() ?? Promise.resolve());
+		stopMemberNoticeJob = undefined;
+		// Admitted requests still route on cached usage evidence; shutdown clears
+		// it after the drain.
+		usageCache.stopAllPolling();
+		await Promise.all(pending);
+	})();
+	return periodicStop;
+}
+
+let isQuiesced = false;
+let quiesceCompletion: Promise<void> | undefined;
+function handleBackendQuiesce(): Promise<void> | undefined {
+	if (isShuttingDown || isQuiesced) return quiesceCompletion;
+	isQuiesced = true;
+	// A retired process remains alive even after its last response completes.
+	quiesceKeepalive = setInterval(() => {}, 60_000);
+	quiesceCompletion = (async () => {
+		const outcomes: Record<string, string> = {};
+		try {
+			await stopPeriodicWork();
+			outcomes.periodic = "stopped";
+		} catch (error) {
+			outcomes.periodic = "failed";
+			console.error("Quiesce periodic stop failed", error);
+		}
+		markBackendRetiring();
+		outcomes.tokens = "retiring";
+		try {
+			await retireBackendHeartbeat?.();
+			outcomes.heartbeat = "settled-best-effort";
+		} catch (error) {
+			outcomes.heartbeat = "failed";
+			console.error("Quiesce heartbeat retirement failed", error);
+		}
+		try {
+			if (serverInstance) stopAcceptingResponses(serverInstance);
+			outcomes.listener = "released";
+		} catch (error) {
+			outcomes.listener = "failed";
+			console.error("Quiesce listener release failed", error);
+		}
+		console.info(
+			JSON.stringify({
+				event: "backend_quiesced",
+				pid: process.pid,
+				...outcomes,
+			}),
+		);
+	})();
+	return quiesceCompletion;
+}
+
 // Graceful shutdown handler
 async function handleGracefulShutdown(signal: string) {
 	if (isShuttingDown) {
@@ -3173,9 +3788,9 @@ async function handleGracefulShutdown(signal: string) {
 		return;
 	}
 	isShuttingDown = true;
+	if (quiesceKeepalive) clearInterval(quiesceKeepalive);
 	// A programmatic stop may finish while schedulers below are draining.
 	const shuttingDownServer = serverInstance;
-	const shuttingDownRecovery = activeQualityRouteService;
 	// Reject queued requests before stopping the listener. Active leases still
 	// drain with their response streams and release through the terminal wrapper.
 	activeBodyAdmission?.shutdown();
@@ -3199,85 +3814,8 @@ async function handleGracefulShutdown(signal: string) {
 	watchdog.unref();
 
 	try {
-		// Unregister all server-keyed callbacks before retiring any owner. A caller
-		// racing shutdown must find no callback rather than a null/stale scheduler.
-		if (registeredServerId) {
-			unregisterServerLifecycleCallbacks(registeredServerId, {
-				unregisterCodexUsageRefresher,
-				unregisterPollingRestarter,
-				unregisterRefreshClearer,
-				unregisterAutoRefreshTrackingClearer,
-			});
-			registeredServerId = null;
-		}
-		usagePollingLifecycle?.retireAll();
-		usagePollingLifecycle = null;
-
-		// Stop scheduler triggers first so they don't add load while draining.
-		// Device setup additionally drains its database-owning work before shared
-		// resources can be disposed below.
-		if (stopDeviceSetupRecoveryJob) {
-			const stopDeviceSetup = stopDeviceSetupRecoveryJob;
-			stopDeviceSetupRecoveryJob = null;
-			await stopDeviceSetup();
-		}
-		if (stopRetentionJob) {
-			stopRetentionJob();
-			stopRetentionJob = null;
-		}
-		if (stopOAuthCleanupJob) {
-			stopOAuthCleanupJob();
-			stopOAuthCleanupJob = null;
-		}
-		if (stopRateLimitCleanupJob) {
-			stopRateLimitCleanupJob();
-			stopRateLimitCleanupJob = null;
-		}
-		if (stopDataCleanupJob) {
-			stopDataCleanupJob();
-			stopDataCleanupJob = null;
-		}
-		if (stopWalCheckpointJob) {
-			stopWalCheckpointJob();
-			stopWalCheckpointJob = null;
-		}
-		if (stopIntegritySchedulerJob) {
-			stopIntegritySchedulerJob();
-			stopIntegritySchedulerJob = null;
-		}
-		if (stopModelCatalogRefreshJob) {
-			stopModelCatalogRefreshJob();
-			stopModelCatalogRefreshJob = null;
-		}
-		if (stopCodexCatalogRefreshJob) {
-			stopCodexCatalogRefreshJob();
-			stopCodexCatalogRefreshJob = null;
-		}
-		if (autoRefreshScheduler) {
-			autoRefreshScheduler.stop();
-			autoRefreshScheduler = null;
-		}
-		if (cacheKeepaliveScheduler) {
-			cacheKeepaliveScheduler.stop();
-			cacheKeepaliveScheduler = null;
-		}
-		if (cacheFlightCohortSealService) {
-			cacheFlightCohortSealService.dispose();
-			cacheFlightCohortSealService = null;
-		}
-
-		// Stop memory monitoring
-		if (memoryMonitorInterval) {
-			clearInterval(memoryMonitorInterval);
-			memoryMonitorInterval = null;
-		}
-
-		// Stop token health monitoring
-		stopGlobalTokenHealthChecks();
-
-		// Server-keyed callbacks were unregistered before stopping owners above.
-
-		// The polling lifecycle retired retry and stagger timers before shutdown.
+		await quiesceCompletion;
+		await stopPeriodicWork();
 
 		// Share the instance-owned drain with programmatic stop, including a stop
 		// already in progress when this signal arrived.
@@ -3287,17 +3825,6 @@ async function handleGracefulShutdown(signal: string) {
 
 		usageCache.clear(); // Stop all usage polling
 		await drainUsageCollector();
-		if (shuttingDownServer) {
-			await stopServerResponsesAndRecovery(
-				shuttingDownServer,
-				shuttingDownRecovery,
-				drainMs,
-			);
-		} else {
-			await shuttingDownRecovery?.stop();
-		}
-		if (activeQualityRouteService === shuttingDownRecovery)
-			activeQualityRouteService = undefined;
 		await shutdown();
 		console.log("✅ Shutdown complete");
 		process.exit(0);
@@ -3321,13 +3848,8 @@ process.on("SIGTERM", () => {
 	handleGracefulShutdown("SIGTERM");
 });
 
-// Export helper to get the current protocol
-export function getProtocol(): string {
-	return tlsEnabled ? "https" : "http";
-}
-
-// Run server if this is the main entry point
 if (import.meta.main) {
+	refuseRetiredNames();
 	// Parse command line arguments
 	const args = process.argv.slice(2);
 	let port: number | undefined;
@@ -3366,6 +3888,10 @@ if (import.meta.main) {
 		process.env.SSL_CERT_PATH = sslCertPath;
 	}
 
-	// Start the server asynchronously
-	void startServer({ port, sslKeyPath, sslCertPath });
+	// Start the server asynchronously. A start that fails exits with a
+	// status that tells the runner whether the disk was full (#827).
+	startServer({ port, sslKeyPath, sslCertPath }).catch(exitOnFailedStart);
 }
+
+// The CLI starts the server through this module and needs the same exit.
+export { exitOnFailedStart };

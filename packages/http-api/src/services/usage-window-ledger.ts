@@ -1,14 +1,32 @@
 import {
+	type LongContextTokenSubset,
+	measureLimitCycles,
 	VALUE_PRICING_VERSION,
-	valueWindowAggregates,
 	type WindowTokenAggregate,
-} from "@better-ccflare/core";
-import type { DatabaseOperations, UsageWindow } from "@better-ccflare/database";
-import { Logger } from "@better-ccflare/logger";
-import type { CanonicalUsageWindow } from "@better-ccflare/types";
-import type { AlertService } from "./alerts";
+} from "@hov-router/core";
+import type { DatabaseOperations, UsageWindow } from "@hov-router/database";
+import { Logger } from "@hov-router/logger";
+import type { CanonicalUsageWindow } from "@hov-router/types";
+export interface ClosedWindowPricingAlertSink {
+	evaluateClosedWindowPricing(
+		window: UsageWindow,
+		accountName: string,
+		nowMs?: number,
+	): Promise<void>;
+}
+
+import { valueWindowAggregates } from "./usage-window-valuation";
 
 const log = new Logger("UsageWindowLedger");
+
+export interface LimitCycleSummary {
+	/** Windows whose limit cycles were recorded. */
+	measured: number;
+	/** Windows with no readings, or whose early readings are gone, left NULL. */
+	empty: number;
+	/** Windows left NULL because reading, measuring or writing failed. */
+	failed: number;
+}
 
 export interface RevalueSummary {
 	/** Closed windows found at a projection_version other than the current one. */
@@ -34,7 +52,12 @@ const BREAKDOWN_TOKEN_FIELDS = [
 
 /** Rebuilds per-model aggregates, in stored key order, from a stored
  * model_breakdown; null when any entry is not a plain object of finite
- * numbers. Key order matters: it reproduces the original summation order. */
+ * numbers, or carries a `longContext` that is not one. Key order matters: it
+ * reproduces the original summation order. A breakdown stored before the
+ * long-context split exists carries no `longContext`; the aggregate then has
+ * none either, and a model with long-context rates (today Haiku 5.5)
+ * re-prices as unpriced rather than at the base tier (see
+ * `revalueStaleClosedWindows` for why that is permanent). */
 function aggregatesFromBreakdown(
 	breakdown: Record<string, unknown>,
 ): WindowTokenAggregate[] | null {
@@ -47,6 +70,30 @@ function aggregatesFromBreakdown(
 				return null;
 			}
 		}
+		const rawLong = entry.longContext;
+		let longContext: LongContextTokenSubset | undefined;
+		if (rawLong !== undefined) {
+			if (
+				rawLong === null ||
+				typeof rawLong !== "object" ||
+				Array.isArray(rawLong)
+			) {
+				return null;
+			}
+			const sub = rawLong as Record<string, unknown>;
+			for (const field of BREAKDOWN_TOKEN_FIELDS) {
+				if (typeof sub[field] !== "number" || !Number.isFinite(sub[field])) {
+					return null;
+				}
+			}
+			longContext = {
+				requestCount: sub.requestCount as number,
+				inputTokens: sub.inputTokens as number,
+				cacheReadInputTokens: sub.cacheReadInputTokens as number,
+				cacheCreationInputTokens: sub.cacheCreationInputTokens as number,
+				outputTokens: sub.outputTokens as number,
+			};
+		}
 		aggregates.push({
 			model,
 			requestCount: entry.requestCount as number,
@@ -54,6 +101,7 @@ function aggregatesFromBreakdown(
 			cacheReadInputTokens: entry.cacheReadInputTokens as number,
 			cacheCreationInputTokens: entry.cacheCreationInputTokens as number,
 			outputTokens: entry.outputTokens as number,
+			...(longContext ? { longContext } : {}),
 		});
 	}
 	return aggregates;
@@ -80,6 +128,23 @@ const CLUSTER_TOLERANCE_MS = 120_000;
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Idle accounts can report 0% with a sliding poll time + 7 days instead of a real anchor. */
+export function isAnchoredWeeklyWindow(
+	window: CanonicalUsageWindow,
+	timestampMs: number,
+): window is CanonicalUsageWindow & { resetsAtMs: number } {
+	return (
+		window.windowKey === LEDGER_WINDOW_KEY &&
+		window.active &&
+		window.resetsAtMs != null &&
+		!(
+			window.utilization === 0 &&
+			Math.abs(window.resetsAtMs - (timestampMs + SEVEN_DAYS_MS)) <=
+				CLUSTER_TOLERANCE_MS
+		)
+	);
+}
+
 /**
  * Tracks the value of each account's rolling 'seven_day' usage window: opens
  * a ledger row the first time a window is observed, keeps it updated as
@@ -87,19 +152,20 @@ const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
  * a different window (a rollover or an early/bonus reset) — see
  * `observeSnapshot` for the exact clustering/grant-type rules.
  *
- * Instantiated once alongside `AlertService` and driven from the same usage
- * poll callbacks in apps/server/src/server.ts, right after
- * `evaluateUsageSnapshot`. Every public entry point mirrors AlertService's
- * resilience contract: a single window's failure is logged and swallowed,
- * never allowed to break the poll loop or take down sibling accounts/windows.
+ * Instantiated once alongside `IncidentService` and driven from the same usage
+ * poll callbacks in apps/server/src/server.ts. Every public entry point shares
+ * the same resilience contract: a single window's failure is logged and
+ * swallowed, never allowed to break the poll loop or take down sibling
+ * accounts/windows.
  *
- * `alertService` is optional (mirrors this class's own tests, which
- * construct it without one) and drives the `usage_window_value_drop` alert
- * (issue #252, task P1.6): closeAndValue calls back into
- * `alertService.evaluateClosedWindow` right after a successful close (or,
- * during a re-valuation pass, once that pass ends), with the same
+ * `alertService` is optional (mirrors this class's own tests, which construct
+ * it without one) and drives the `catalog.unpriced_window` advisory rule
+ * (#774, #1202): closeAndValue calls back into
+ * `alertService.evaluateClosedWindowPricing` right after a successful close
+ * (or, during a re-valuation pass, once that pass ends), with the same
  * swallow-and-log isolation as every other window-level failure in this
- * class — an alert failure must never surface as a closeAndValue failure.
+ * class — an incident evaluation failure must never surface as a
+ * closeAndValue failure.
  */
 export class UsageWindowLedger {
 	/** Settles (never rejects) when the latest re-valuation pass ends; a
@@ -109,8 +175,108 @@ export class UsageWindowLedger {
 
 	constructor(
 		private readonly dbOps: DatabaseOperations,
-		private readonly alertService?: AlertService,
+		private readonly alertService?: ClosedWindowPricingAlertSink,
 	) {}
+
+	/** Rebuild affected closed windows only while request history covers their start
+	 * and every proxy request the close counted for that account is still retained. */
+	async reaggregateClosedWindows(
+		affected: ReadonlyArray<{ accountId: string; eventTs: number }>,
+	): Promise<{ rewritten: number; skippedRetention: number; failed: number }> {
+		const summary = { rewritten: 0, skippedRetention: 0, failed: 0 };
+		const byAccount = new Map<string, number[]>();
+		for (const row of affected) {
+			const timestamps = byAccount.get(row.accountId) ?? [];
+			timestamps.push(row.eventTs);
+			byAccount.set(row.accountId, timestamps);
+		}
+		for (const [accountId, timestamps] of byAccount) {
+			timestamps.sort((a, b) => a - b);
+			try {
+				const windows = (
+					await this.dbOps.listUsageWindows({
+						accountId,
+						windowKey: LEDGER_WINDOW_KEY,
+					})
+				).sort((a, b) => a.startedAt - b.startedAt);
+				const oldest = await this.dbOps.getOldestRequestTimestamp();
+				for (let i = 0; i < windows.length; i++) {
+					const window = windows[i];
+					try {
+						if (window.closedAt === null) continue;
+						const successor = windows
+							.slice(i + 1)
+							.find((w) => w.startedAt > window.startedAt);
+						const end = successor
+							? Math.min(successor.startedAt, window.closedAt)
+							: window.closedAt;
+						let low = 0,
+							high = timestamps.length;
+						while (low < high) {
+							const mid = (low + high) >>> 1;
+							if (timestamps[mid] < window.startedAt) low = mid + 1;
+							else high = mid;
+						}
+						if (low === timestamps.length || timestamps[low] >= end) continue;
+						const repo = this.dbOps.getUsageWindowsRepository();
+						const revision = await repo.pendingExternalRevision(window.id);
+						const skipRetentionUnsafe = async () => {
+							if (revision !== null)
+								await repo.clearPendingExternal(window.id, revision);
+							log.warn(
+								`Skipping retention-unsafe external usage rebuild for window ${window.id}, account ${accountId}`,
+							);
+							summary.skippedRetention++;
+						};
+						if (oldest === null || oldest > window.startedAt) {
+							// New installs may have an observed window older than their first request;
+							// refuse those too, since completeness cannot be proved from retained data.
+							await skipRetentionUnsafe();
+							continue;
+						}
+						const aggregates = await this.dbOps.aggregateTokensByModel(
+							accountId,
+							window.startedAt,
+							end,
+						);
+						const value = valueWindowAggregates(aggregates, window.startedAt);
+						// The global oldest request proves nothing about this account's own rows. The
+						// close counted its proxy requests over this same range, so fewer retained now
+						// (or an unknown stored count) means the proxy half can no longer be rebuilt.
+						if (
+							window.requestCount === null ||
+							value.requestCount < window.requestCount
+						) {
+							await skipRetentionUnsafe();
+							continue;
+						}
+						if (
+							await repo.reaggregateClosedWindow(
+								window.id,
+								{ ...value, projectionVersion: VALUE_PRICING_VERSION },
+								window,
+							)
+						) {
+							summary.rewritten++;
+							if (revision !== null)
+								await repo.clearPendingExternal(window.id, revision);
+						}
+					} catch (error) {
+						summary.failed++;
+						log.warn(
+							`External usage rebuild failed for window ${window.id}, account ${accountId}: ${String(error)}`,
+						);
+					}
+				}
+			} catch (error) {
+				summary.failed++;
+				log.warn(
+					`External usage rebuild failed for account ${accountId}: ${String(error)}`,
+				);
+			}
+		}
+		return summary;
+	}
 
 	/**
 	 * Processes one poll's worth of canonical usage windows for `accountId`.
@@ -118,8 +284,7 @@ export class UsageWindowLedger {
 	 * skipped outright (no ledger row, no error). Each remaining window is
 	 * handled inside its own try/catch so one bad window (or one account,
 	 * since this is called once per account per poll) can never cancel the
-	 * rest of the poll loop — matches `AlertService.evaluateUsageSnapshot`'s
-	 * per-window resilience.
+	 * rest of the poll loop.
 	 */
 	async observeSnapshot(
 		accountId: string,
@@ -128,29 +293,7 @@ export class UsageWindowLedger {
 		expectedCreatedAt?: number,
 	): Promise<void> {
 		for (const window of windows) {
-			if (window.windowKey !== LEDGER_WINDOW_KEY) continue;
-			// `normalizeProviderUsageWindows` preserves inactive limits[] rows
-			// rather than dropping them, leaving the filter to consumers. An
-			// inactive row describes no currently consumable capacity, so its
-			// resets_at must never close the live window or open a new cluster
-			// — same guard, same reason as `AlertService.evaluateUsageSnapshot`.
-			if (!window.active) continue;
-			if (window.resetsAtMs == null) continue;
-			// A freshly reset account that hasn't been used yet reports a SLIDING
-			// placeholder: utilization 0 with resets_at = poll_time + 7d exactly,
-			// moving forward on every poll until first usage anchors the real
-			// window (observed live on all three codex Pro accounts, 2026-08-24;
-			// pro-secondary idled that way from 00:44 to 20:39 UTC). The window
-			// does not exist yet — processing these would churn a close+open
-			// every ~2-3 polls as the slide drifts past CLUSTER_TOLERANCE_MS,
-			// poisoning the value-drop alert's priors with junk $0 windows.
-			if (
-				window.utilization === 0 &&
-				Math.abs(window.resetsAtMs - (timestampMs + SEVEN_DAYS_MS)) <=
-					CLUSTER_TOLERANCE_MS
-			) {
-				continue;
-			}
+			if (!isAnchoredWeeklyWindow(window, timestampMs)) continue;
 			try {
 				await this.observeWindow(
 					accountId,
@@ -276,9 +419,8 @@ export class UsageWindowLedger {
 	 * breakdowns (no request-table scan), at each window's own started_at era.
 	 * This is what makes a VALUE_PRICING_VERSION bump take effect on history.
 	 *
-	 * Deliberately silent: never notifies AlertService (a re-price is not a
-	 * newly closed window, and would skew usage_window_value_drop's sibling
-	 * median), never touches open windows, and writes through a guard on the
+	 * Deliberately silent: never notifies IncidentService (a re-price is not a
+	 * newly closed window), never touches open windows, and writes through a guard on the
 	 * version it read, so a concurrent writer wins. A window whose row cannot
 	 * be read, whose recomputed totals disagree with its stored columns, whose
 	 * breakdown is malformed, or whose write throws is skipped untouched and
@@ -289,6 +431,15 @@ export class UsageWindowLedger {
 	 * usage_window_value_drop evaluation waits for the pass to end: mid-pass,
 	 * only the oldest siblings carry the new version, and their median can
 	 * differ from the full re-priced set's.
+	 *
+	 * A breakdown stored before the long-context split exists carries no
+	 * `longContext`; a model with long-context rates (today Haiku 5.5) then
+	 * re-prices as unpriced (`valueUsd: null`, tokens in `unpriced_tokens`)
+	 * rather than at the base tier. Nothing re-derives a closed window from
+	 * the requests table — this pass only re-prices the stored breakdown, and
+	 * `--rebuild-windows` replays snapshots from the open window forward and
+	 * never re-closes a closed row — so such a window stays unpriced (issue
+	 * #520).
 	 */
 	revalueStaleClosedWindows(): Promise<RevalueSummary> {
 		const pass = this.revalueStaleClosedWindowsNow();
@@ -412,8 +563,11 @@ export class UsageWindowLedger {
 			upperBoundMs,
 		);
 		const valuation = valueWindowAggregates(aggregates, window.startedAt);
+		const cycles = await this.readLimitCycles(window, closedAtMs);
 		const closeInput = {
 			closedAt: closedAtMs,
+			pointsUsed: cycles?.pointsUsed ?? null,
+			counterResets: cycles?.counterResets ?? null,
 			valueUsd: valuation.valueUsd,
 			inputTokens: valuation.inputTokens,
 			cacheReadInputTokens: valuation.cacheReadInputTokens,
@@ -439,7 +593,7 @@ export class UsageWindowLedger {
 				await this.notifyClosedWindow(closedWindow, expectedCreatedAt);
 			} catch (error) {
 				log.warn(
-					`usage_window_value_drop evaluation failed for account ${window.accountId} window ${window.id}: ${error}`,
+					`closed-window pricing notification failed for account ${window.accountId} window ${window.id}: ${error}`,
 				);
 			}
 		}
@@ -447,23 +601,107 @@ export class UsageWindowLedger {
 	}
 
 	/**
-	 * Resolves the account's CURRENT name (not a closure-captured one — the
-	 * same "resolve at dispatch" rule server.ts's alert-evaluation callback
-	 * already follows for usage_window_threshold/usage_window_exhaustion_
-	 * projected) and hands the closed window to AlertService for the
-	 * usage_window_value_drop evaluation.
+	 * Fills limit points and counter resets for closed windows that have none
+	 * and whose readings are still fully retained (the startup counterpart of
+	 * the close-time measurement). Silent like `revalueStaleClosedWindows`: one
+	 * bad window never stops the pass and nothing goes to IncidentService. A
+	 * window with no readings stays NULL. Idempotent: `recordLimitCycles`
+	 * never overwrites a recorded value.
+	 */
+	async measureClosedWindowLimitCycles(): Promise<LimitCycleSummary> {
+		const summary: LimitCycleSummary = { measured: 0, empty: 0, failed: 0 };
+		const { windows, unreadable } =
+			await this.dbOps.listClosedWindowsMissingLimitCycles();
+		for (const { id, reason } of unreadable) {
+			summary.failed++;
+			log.warn(`Skipping limit-cycle measurement of window ${id}: ${reason}`);
+		}
+		for (const window of windows) {
+			try {
+				if (window.closedAt === null) continue;
+				const cycles = await this.readLimitCycles(
+					window,
+					window.closedAt,
+					true,
+				);
+				if (!cycles) {
+					summary.empty++;
+					continue;
+				}
+				if (await this.dbOps.recordUsageWindowLimitCycles(window.id, cycles)) {
+					summary.measured++;
+				}
+			} catch (error) {
+				summary.failed++;
+				log.warn(
+					`Skipping limit-cycle measurement of window ${window.id}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+		log.info(
+			`Window limit-cycle measurement: measured ${summary.measured}, empty ${summary.empty}, failed ${summary.failed}`,
+		);
+		return summary;
+	}
+
+	/** Measures a window's limit cycles from its readings. Unknown (null) when
+	 * the account's oldest retained snapshot is later than the window's start:
+	 * retention pruned the early readings, or observation began mid-window, so
+	 * a reset before the first retained reading cannot be seen. The startup
+	 * pass lists windows by the same rule. With `throwOnError` false (the close
+	 * path) a failure is logged and reads as unknown, so it can never block a
+	 * close. */
+	private async readLimitCycles(
+		window: UsageWindow,
+		closedAtMs: number,
+		throwOnError = false,
+	): Promise<{ pointsUsed: number; counterResets: number } | null> {
+		try {
+			const oldest = await this.dbOps.getOldestUsageSnapshotTimestamp(
+				window.accountId,
+				window.windowKey,
+			);
+			if (oldest === null || oldest > window.startedAt) return null;
+			return measureLimitCycles(
+				await this.dbOps.getUsageWindowReadings(
+					window.accountId,
+					window.windowKey,
+					window.resetsAt,
+					window.startedAt,
+					closedAtMs,
+					CLUSTER_TOLERANCE_MS,
+				),
+			);
+		} catch (error) {
+			if (throwOnError) throw error;
+			log.warn(
+				`Limit-cycle measurement failed for account ${window.accountId} window ${window.id}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return null;
+		}
+	}
+
+	/**
+	 * Resolves the account's current name and hands the closed window to the
+	 * incident service for unpriced-window advisory detection (#774, #1202).
 	 */
 	private async notifyClosedWindow(
 		closedWindow: UsageWindow,
-		expectedCreatedAt?: number,
+		_expectedCreatedAt?: number,
 	): Promise<void> {
 		if (!this.alertService) return;
 		await this.revaluationSettled;
 		const account = await this.dbOps.getAccount(closedWindow.accountId);
-		await this.alertService.evaluateClosedWindow(
-			closedWindow,
-			account?.name ?? closedWindow.accountId,
-			expectedCreatedAt,
-		);
+		const accountName = account?.name ?? closedWindow.accountId;
+		try {
+			await this.alertService.evaluateClosedWindowPricing(
+				closedWindow,
+				accountName,
+			);
+		} catch (error) {
+			log.warn(
+				`unpriced_window evaluation failed for account ${closedWindow.accountId} window ${closedWindow.id}: ${error}`,
+			);
+		}
 	}
 }

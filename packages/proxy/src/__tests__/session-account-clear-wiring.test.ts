@@ -7,10 +7,10 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import { usageCache } from "@better-ccflare/providers";
-import type { Account } from "@better-ccflare/types";
+import { usageCache } from "@hov-router/providers";
+import type { Account } from "@hov-router/types";
 import type { ProxyContext } from "../handlers";
-import { stampInternalAutoRefreshAuth } from "../internal-probe-auth";
+import { stampInternalSchedulerAuth } from "../internal-probe-auth";
 import { handleProxy } from "../proxy";
 import {
 	clearSession,
@@ -65,7 +65,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -179,8 +178,8 @@ beforeEach(() => {
 		requiredCollectorSpy.mockRestore();
 		optionalCollectorSpy.mockRestore();
 	};
-	savedPassthrough = process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-	delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
+	savedPassthrough = process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+	delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
 	SESSION_ID = `clear-wiring-session-${++sessionCounter}`;
 	// Seed a stale association (from an OLDER request, version 1) so each exit's
 	// clear — stamped with the current request's later timestamp — supersedes it.
@@ -193,9 +192,9 @@ afterEach(() => {
 	clearSession(SESSION_ID);
 	usageCache.delete("acc-throttled");
 	if (savedPassthrough === undefined) {
-		delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
+		delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
 	} else {
-		process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = savedPassthrough;
+		process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = savedPassthrough;
 	}
 });
 
@@ -280,13 +279,13 @@ describe("KTD-5: clearSession on no-account-served exits", () => {
 		}
 	});
 
-	it("clears on the CCFLARE_PASSTHROUGH_ON_EMPTY_POOL passthrough (even when it throws)", async () => {
-		// With an empty pool and the passthrough flag on, no better-ccflare account
+	it("clears on the HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL passthrough (even when it throws)", async () => {
+		// With an empty pool and the passthrough flag on, no hov-router account
 		// serves the request. The clear runs BEFORE proxyUnauthenticated, so even
 		// when the passthrough throws (no real upstream here) the stale mapping is
 		// still cleared — the gap a thrown proxyUnauthenticated would otherwise
 		// leave by bypassing forwardToClient's null-account branch (KTD-5).
-		process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = "1";
+		process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = "1";
 		expect(getServedAccount(SESSION_ID)).toBe("stale-account");
 
 		try {
@@ -309,8 +308,8 @@ describe("KTD-5: clearSession on no-account-served exits", () => {
 		recordServedAccount(SESSION_ID, "healthy-account", 100);
 		expect(getServedAccount(SESSION_ID)).toBe("healthy-account");
 
-		const request = makeRequest({ "x-better-ccflare-keepalive": "true" });
-		stampInternalAutoRefreshAuth(request.headers);
+		const request = makeRequest({ "x-hov-router-keepalive": "true" });
+		stampInternalSchedulerAuth(request.headers);
 
 		await handleProxy(
 			request,
@@ -326,7 +325,7 @@ describe("KTD-5: clearSession on no-account-served exits", () => {
 		expect(getServedAccount(SESSION_ID)).toBe("stale-account");
 
 		await handleProxy(
-			makeRequest({ "x-better-ccflare-keepalive": "true" }),
+			makeRequest({ "x-hov-router-keepalive": "true" }),
 			new URL("https://proxy.local/v1/messages"),
 			makeContext([]),
 		);
@@ -357,7 +356,7 @@ describe("KTD-5: clearSession on no-account-served exits", () => {
 		expect(getServedAccount(SESSION_ID)).toBe("stale-account");
 
 		const response = await handleProxy(
-			makeRequest({ "x-better-ccflare-account-id": account.id }),
+			makeRequest({ "x-hov-router-account-id": account.id }),
 			new URL("https://proxy.local/v1/messages"),
 			ctx,
 		);

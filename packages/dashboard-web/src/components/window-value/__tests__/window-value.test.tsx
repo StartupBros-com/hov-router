@@ -381,6 +381,25 @@ describe("window-value timeline helpers", () => {
 });
 
 describe("WindowValueTimeline", () => {
+	it("uses shared plan names for Alibaba and Z.ai and preserves raw unknown providers", () => {
+		const html = renderToString(
+			<WindowValueTimeline
+				accounts={[
+					{ ...otherProvider, provider: "alibaba-coding-plan" },
+					{ ...otherProvider, accountId: "zai-test", provider: "zai" },
+					{
+						...otherProvider,
+						accountId: "custom-test",
+						provider: "custom-provider",
+					},
+				]}
+				nowMs={NOW_MS}
+			/>,
+		);
+		expect(html).toContain("Alibaba Coding Plan");
+		expect(html).toContain("Z.ai");
+		expect(html).toContain("custom-provider");
+	});
 	it("renders provider sections, muted partials, lower bounds, bonus-reset markers, and detailed titles", () => {
 		const html = renderToString(
 			<WindowValueTimeline
@@ -406,6 +425,89 @@ describe("WindowValueTimeline", () => {
 		expect(html).toMatch(
 			/title="[^"]*Aug 18[^"]*Aug 19[^"]*\$85\.00[^"]*6%[^"]*natural[^"]*"/,
 		);
+	});
+
+	it("colours natural and early-reset segments from the chart tokens", () => {
+		const html = renderToString(
+			<WindowValueTimeline accounts={[proPrimary]} nowMs={NOW_MS} />,
+		);
+
+		expect(html).toContain("bg-chart-primary/80");
+		expect(html).toContain("bg-chart-warning/80");
+		expect(html).toContain("text-(--warning-solid-foreground)");
+		expect(html).not.toContain("amber-");
+		expect(html).not.toContain("bg-primary/");
+	});
+
+	it("writes segment values in dark text on solid fills, never white on orange", () => {
+		const html = renderToString(
+			<WindowValueTimeline accounts={[proPrimary]} nowMs={NOW_MS} />,
+		);
+		const segments = html.match(/<div class="window-value-segment [^"]*"/g);
+		expect(segments?.length).toBeGreaterThan(0);
+		for (const segment of segments ?? []) {
+			// White --primary-foreground on the chart orange measured 2.85:1.
+			expect(segment).not.toContain("text-primary-foreground");
+			// Translucent dark fills let the lane show through (3.98:1 on amber).
+			expect(segment).not.toMatch(/dark:bg-chart-(primary|warning)\//);
+		}
+		const natural = segments?.find(
+			(s) => !s.includes("--early-reset") && !s.includes("--partial"),
+		);
+		expect(natural).toContain(
+			"bg-chart-primary/80 text-(--warning-solid-foreground) dark:bg-chart-primary",
+		);
+		const early = segments?.find((s) => s.includes("--early-reset"));
+		expect(early).toContain("dark:bg-chart-warning");
+	});
+
+	it("draws partial windows as pale dashed segments with full-strength text", () => {
+		const html = renderToString(
+			<WindowValueTimeline
+				accounts={[maxPrimary, firstObservedOpen]}
+				nowMs={NOW_MS}
+			/>,
+		);
+		const partials =
+			html.match(/<div class="window-value-segment [^"]*--partial[^"]*"/g) ??
+			[];
+		expect(partials.length).toBeGreaterThan(0);
+		for (const segment of partials) {
+			// opacity-45 faded the label with the fill (1.25:1 in light).
+			expect(segment).not.toContain("opacity-");
+			expect(segment).toContain("border-dashed");
+		}
+		expect(
+			partials.some((s) => s.includes("bg-chart-primary/25 text-foreground")),
+		).toBe(true);
+	});
+
+	it("puts the delta and bonus-reset chips on an opaque card in the shared status tones", () => {
+		// proPrimary: an up delta and a bonus reset; maxPrimary: $3,000 against
+		// a $3,005 prior median, a down delta.
+		const html = renderToString(
+			<WindowValueTimeline
+				accounts={[proPrimary, maxPrimary]}
+				nowMs={NOW_MS}
+			/>,
+		);
+		// Each provider section ends in its own comparison table; keep the lanes.
+		const timeline = html.replace(/<table[\s\S]*?<\/table>/g, "");
+		const chips =
+			timeline.match(/<span data-tone="(danger|success|warning)"[^>]*>/g) ?? [];
+		const tones = new Set(chips.map((c) => c.match(/data-tone="(\w+)"/)?.[1]));
+		expect(tones).toEqual(new Set(["danger", "success", "warning"]));
+		for (const chip of chips) {
+			const tone = chip.match(/data-tone="(\w+)"/)?.[1];
+			expect(chip).toContain(`text-(--${tone})`);
+			expect(chip).toContain("bg-card");
+			expect(chip).toContain("text-[10px]");
+			// The soft tone fills are translucent; on a segment they let the
+			// orange through (1.77:1 to 2.98:1 measured).
+			expect(chip).not.toContain(`bg-(--${tone}-soft)`);
+		}
+		expect(timeline).toMatch(/data-tone="warning"[^>]*>bonus reset</);
+		expect(html).not.toMatch(/\b(red|emerald|green|amber)-\d/);
 	});
 
 	it("keeps lower bounds in titles and floats labels for too-narrow segments", () => {
@@ -437,6 +539,36 @@ describe("WindowValueTimeline", () => {
 		);
 		// Wide windows keep their inline label.
 		expect(html).toContain('class="truncate">$3.1k');
+	});
+
+	it("puts a floated label in a strip under the bar, not over the next window", () => {
+		const html = renderToString(
+			<WindowValueTimeline accounts={[maxPrimary]} nowMs={NOW_MS} />,
+		);
+		// Segments fill 8-48 px of the lane; the callout row starts at 50 px and
+		// the lane grows from 56 px to hold it.
+		expect(html).toMatch(
+			/window-value-segment-label--outside[^"]*" style="left:\d+px;top:50px"[^>]*>\$85\.00 · 6% used/,
+		);
+		expect(html).toContain('style="height:76px"');
+		// On a narrow screen the bars scroll sideways instead of shrinking away.
+		expect(html).toMatch(/class="overflow-x-auto"><div class="min-w-\[36rem\]/);
+	});
+
+	it("covers the whole date row with the sticky Account header", () => {
+		const html = renderToString(
+			<WindowValueTimeline accounts={[maxPrimary]} nowMs={NOW_MS} />,
+		);
+		const headerClasses = (
+			html.match(/<p class="([^"]*)">Account<\/p>/)?.[1] ?? ""
+		).split(" ");
+		// The dates sit at the top of the 32 px axis row and scroll under this
+		// cell on a phone. A cell that hugs the bottom of the row left their top
+		// edge showing above "Account"; it stretches to the row and keeps its
+		// text at the bottom instead.
+		expect(headerClasses).toContain("sticky");
+		expect(headerClasses).not.toContain("self-end");
+		expect(headerClasses).toContain("items-end");
 	});
 
 	it("renders a semantic period-over-period comparison table for every provider", () => {
@@ -504,5 +636,21 @@ describe("WindowValueTimeline", () => {
 		expect(openRow).toContain("open");
 		expect(openRow).toContain("—");
 		expect(openRow.match(/—/g)).toHaveLength(2);
+	});
+
+	it("shows comparison deltas in the shared danger and success tones", () => {
+		const html = renderToString(
+			<WindowValueComparisonTable accounts={[proPrimary]} nowMs={NOW_MS} />,
+		);
+		const rows = html.match(/<tr\b[\s\S]*?<\/tr>/g) ?? [];
+		const up = rows.find((row) => row.includes("+79.2%")) ?? "";
+		const down = rows.find((row) => row.includes("−34.5%")) ?? "";
+		expect(up).toMatch(
+			/data-tone="success"[^>]*text-\(--success\)[^>]*>\+79\.2%/,
+		);
+		expect(down).toMatch(
+			/data-tone="danger"[^>]*text-\(--danger\)[^>]*>−34\.5%/,
+		);
+		expect(html).not.toMatch(/\b(red|emerald)-\d/);
 	});
 });

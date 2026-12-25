@@ -12,39 +12,35 @@
  * signal for fresh subagent fan-out.
  *
  * Enable:
- *   CCFLARE_CODEX_TRACE_DIR=/path/to/dir     # summaries only, no prompt content
- *   CCFLARE_CODEX_TRACE_FULL=1               # also embed full request bodies
+ *   HOV_ROUTER_CODEX_TRACE_DIR=/path/to/dir     # summaries only, no prompt content
+ *   HOV_ROUTER_CODEX_TRACE_FULL=1               # also embed full request bodies
+ *   HOV_ROUTER_CODEX_TRACE_RETENTION_DAYS=7     # delete daily files older than this; 0 keeps all
  *
  * Tracing is best-effort and MUST never affect the request path: all I/O is
  * wrapped so a trace failure is swallowed.
  */
 import { createHmac } from "node:crypto";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 import type {
 	AnthropicReasoningEffortSource,
 	ReasoningEffort,
-} from "@better-ccflare/openai-formats";
-import { ROUTING_RAW_STREAM_CATEGORIES } from "@better-ccflare/types/request";
+} from "@hov-router/openai-formats";
+import { ROUTING_RAW_STREAM_CATEGORIES } from "@hov-router/types/request";
 import type {
 	OrchestrationAdmission,
 	OrchestrationAdmissionBasis,
 } from "./orchestration-election";
-import {
-	CODEX_TURN_STATE_ARMS,
-	CODEX_TURN_STATE_REQUEST_ACTIONS,
-	CODEX_TURN_STATE_TERMINAL_ACTIONS,
-	type CodexTurnStateArm,
-	type CodexTurnStateRequestAction,
-	type CodexTurnStateTerminalAction,
-} from "./turn-state";
 
-export const CODEX_TRACE_DIR_ENV = "CCFLARE_CODEX_TRACE_DIR";
-export const CODEX_TRACE_FULL_ENV = "CCFLARE_CODEX_TRACE_FULL";
-export const CODEX_TRACE_HMAC_KEY_ENV = "CCFLARE_CODEX_TRACE_HMAC_KEY";
+export const CODEX_TRACE_DIR_ENV = "HOV_ROUTER_CODEX_TRACE_DIR";
+export const CODEX_TRACE_FULL_ENV = "HOV_ROUTER_CODEX_TRACE_FULL";
+export const CODEX_TRACE_HMAC_KEY_ENV = "HOV_ROUTER_CODEX_TRACE_HMAC_KEY";
+export const CODEX_TRACE_RETENTION_DAYS_ENV =
+	"HOV_ROUTER_CODEX_TRACE_RETENTION_DAYS";
+export const DEFAULT_CODEX_TRACE_RETENTION_DAYS = 7;
 /** Warn when one response spawns at least this many subagents (0 disables). */
-export const CODEX_FANOUT_WARN_ENV = "CCFLARE_CODEX_FANOUT_WARN";
+export const CODEX_FANOUT_WARN_ENV = "HOV_ROUTER_CODEX_FANOUT_WARN";
 
 // v19: context_utilization_pct's denominator (modelContextWindow) changed
 // epoch — GPT-5.6 moved from the invented 372k window to the catalog max
@@ -54,23 +50,20 @@ export const CODEX_FANOUT_WARN_ENV = "CCFLARE_CODEX_FANOUT_WARN";
 // affinity header receipts (session-id source, routing hint) so a cache-read
 // regression can be split by whether the wire carried them.
 // Schema 22 adds content-free per-attempt stream diagnostics.
-const TRACE_SCHEMA_VERSION = 22;
+// Schema 23 drops the retired canary fields (cache_key_assignment,
+// cache_key_cohort_id, cache_key_assignment_source, explicit_breakpoint_*,
+// pacing_canary, pacing_action); no remaining field changed meaning.
+// Schema 24 removes the HTTP replay fields; older traces remain readable.
+const TRACE_SCHEMA_VERSION = 24;
 const DEFAULT_FANOUT_WARN = 8;
-const TURN_STATE_COHORT_PATTERN = /^[0-9a-f]{16}$/;
-// Derived from the canonical vocabularies so a new category cannot be emitted
-// without also being serializable here. See turn-state.ts for why.
-/** @internal Exported only so the vocabulary invariant can be asserted. */
-export const TURN_STATE_ARMS = new Set<CodexTurnStateArm>(
-	CODEX_TURN_STATE_ARMS,
-);
-/** @internal Exported only so the vocabulary invariant can be asserted. */
-export const TURN_STATE_REQUEST_ACTIONS = new Set<CodexTurnStateRequestAction>(
-	CODEX_TURN_STATE_REQUEST_ACTIONS,
-);
-/** @internal Exported only so the vocabulary invariant can be asserted. */
-export const TURN_STATE_TERMINAL_ACTIONS =
-	new Set<CodexTurnStateTerminalAction>(CODEX_TURN_STATE_TERMINAL_ACTIONS);
 const MAX_INPUT_ITEM_FINGERPRINTS = 64;
+const HAS_BUN_CRYPTO_HASHER =
+	typeof Bun !== "undefined" && typeof Bun.CryptoHasher === "function";
+
+/** Fast env check so callers can skip building trace inputs when disabled. */
+export function isCodexTraceEnabled(): boolean {
+	return Boolean(process.env[CODEX_TRACE_DIR_ENV]);
+}
 /**
  * Tool names that spawn subagents in Claude Code ("Task" historically,
  * "Agent" in current clients). Fan-out through these compounds recursively,
@@ -158,6 +151,19 @@ export interface CodexReasoningResponseMetrics {
 export function summarizeCodexTransform(
 	codexInput: readonly unknown[],
 ): CodexTransformSummary {
+	return summarizeCodexTransformWithChars(codexInput).summary;
+}
+
+function summarizeCodexTransformWithChars(codexInput: readonly unknown[]): {
+	summary: CodexTransformSummary;
+	approxInputChars: number;
+} {
+	const len = codexInput.length;
+	const lastIndex = len - 1;
+	const hasExceptLast = len > 1;
+	const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
+	const fpStart = Math.max(0, len - MAX_INPUT_ITEM_FINGERPRINTS);
+
 	let reasoning_input_item_count = 0;
 	let function_call_count = 0;
 	let function_call_output_count = 0;
@@ -166,63 +172,203 @@ export function summarizeCodexTransform(
 	const tool_use_by_name: Record<string, number> = {};
 	const tool_calls: Array<{ name: string; arg_preview: string }> = [];
 
-	for (const item of codexInput) {
-		if (!item || typeof item !== "object") continue;
-		const it = item as Record<string, unknown>;
+	// Single-pass serialization + incremental hashing over codexInput.
+	// Replaces 5 full JSON.stringify() passes (safeLength, fullInput,
+	// inputExceptLastItem, firstInputItem, prefixBoundaryFingerprints) with
+	// one JSON.stringify(item) per item while producing bit-for-bit identical
+	// byte counts, char counts, and HMAC-SHA256 digests.
+	let serializationFailed = false;
+	let fullBytes = 2; // "[" + "]"
+	let fullChars = 2;
+	let exceptLastBytes = 2;
+	let exceptLastHmac: string | null = null;
+	let firstBytes: number | null = null;
+	let firstHmac: string | null = null;
 
-		if (it.type === "reasoning") {
-			reasoning_input_item_count++;
-		} else if (it.type === "function_call") {
-			function_call_count++;
-			const name = typeof it.name === "string" ? it.name : "?";
-			tool_use_by_name[name] = (tool_use_by_name[name] ?? 0) + 1;
-			const args = typeof it.arguments === "string" ? it.arguments : "";
-			tool_calls.push({ name, arg_preview: args.slice(0, 120) });
-		} else if (it.type === "function_call_output") {
-			function_call_output_count++;
-			const output = typeof it.output === "string" ? it.output : "";
-			if (output.length === 0) empty_output_count++;
-		} else if (it.role === "user" && Array.isArray(it.content)) {
-			const hasNudge = (it.content as Array<Record<string, unknown>>).some(
-				(c) =>
-					typeof c?.text === "string" &&
-					(c.text as string).includes(CONTINUATION_NUDGE_MARKER),
-			);
-			if (hasNudge) nudge_count++;
+	const bunBaseHasher =
+		key && HAS_BUN_CRYPTO_HASHER ? getBunBaseHasher(key) : null;
+	const bunFullHasher = bunBaseHasher ? bunBaseHasher.copy() : null;
+	const fallbackFullHasher =
+		key && !bunBaseHasher ? createSha256Hmac(key) : null;
+	const fallbackExceptLastHasher =
+		key && !bunBaseHasher && hasExceptLast ? createSha256Hmac(key) : null;
+
+	bunFullHasher?.update("[");
+	fallbackFullHasher?.update("[");
+	fallbackExceptLastHasher?.update("[");
+
+	const fingerprints: CodexTransformSummary["input_item_fingerprints"] = [];
+	let chain = "";
+	let cumulativeBytes = 0;
+
+	for (let i = 0; i < len; i++) {
+		const item = codexInput[i];
+		if (item && typeof item === "object") {
+			const it = item as Record<string, unknown>;
+
+			if (it.type === "reasoning") {
+				reasoning_input_item_count++;
+			} else if (it.type === "function_call") {
+				function_call_count++;
+				const name = typeof it.name === "string" ? it.name : "?";
+				tool_use_by_name[name] = (tool_use_by_name[name] ?? 0) + 1;
+				const args = typeof it.arguments === "string" ? it.arguments : "";
+				tool_calls.push({ name, arg_preview: args.slice(0, 120) });
+			} else if (it.type === "function_call_output") {
+				function_call_output_count++;
+				const output = typeof it.output === "string" ? it.output : "";
+				if (output.length === 0) empty_output_count++;
+			} else if (it.role === "user" && Array.isArray(it.content)) {
+				const hasNudge = (it.content as Array<Record<string, unknown>>).some(
+					(c) =>
+						typeof c?.text === "string" &&
+						(c.text as string).includes(CONTINUATION_NUDGE_MARKER),
+				);
+				if (hasNudge) nudge_count++;
+			}
+		}
+
+		if (serializationFailed) continue;
+
+		let raw: string | undefined;
+		try {
+			raw = JSON.stringify(item);
+		} catch {
+			serializationFailed = true;
+			continue;
+		}
+
+		const itemSerialized = raw ?? "";
+		const itemBytes =
+			itemSerialized.length === 0
+				? 0
+				: Buffer.byteLength(itemSerialized, "utf8");
+		// Inside JSON.stringify(array), undefined/function/symbol serialize as "null".
+		const arrayPart = raw === undefined ? "null" : raw;
+		const arrayPartBytes = raw === undefined ? 4 : itemBytes;
+
+		if (i > 0) {
+			fullBytes += 1;
+			fullChars += 1;
+			bunFullHasher?.update(",");
+			fallbackFullHasher?.update(",");
+		}
+		fullBytes += arrayPartBytes;
+		fullChars += arrayPart.length;
+		bunFullHasher?.update(arrayPart);
+		fallbackFullHasher?.update(arrayPart);
+
+		if (hasExceptLast && i < lastIndex) {
+			if (i > 0) {
+				exceptLastBytes += 1;
+				fallbackExceptLastHasher?.update(",");
+			}
+			exceptLastBytes += arrayPartBytes;
+			fallbackExceptLastHasher?.update(arrayPart);
+			if (bunFullHasher && i === lastIndex - 1) {
+				// Snapshot the already-hashed [item_0,...,item_{n-2} prefix without
+				// hashing the first N-1 items a second time.
+				const snapshot = bunFullHasher.copy();
+				snapshot.update("]");
+				exceptLastHmac = snapshot.digest("hex");
+			}
+		}
+
+		if (i === 0) {
+			firstBytes = itemBytes;
+			firstHmac = bunBaseHasher
+				? bunBaseHasher.copy().update(itemSerialized).digest("hex")
+				: key
+					? hmacSha256Hex(key, itemSerialized)
+					: null;
+		}
+
+		if (key) {
+			cumulativeBytes += itemBytes;
+			if (bunBaseHasher) {
+				const h = bunBaseHasher.copy();
+				h.update(chain);
+				h.update("\0");
+				h.update(String(itemBytes));
+				h.update("\0");
+				h.update(itemSerialized);
+				chain = h.digest("hex");
+			} else {
+				chain = hmacChainStep(key, chain, itemBytes, itemSerialized);
+			}
+			if (i >= fpStart) {
+				fingerprints.push({ index: i, bytes: cumulativeBytes, hmac: chain });
+			}
 		}
 	}
 
-	const fullInput = serializedMetrics(codexInput);
-	const inputExceptLastItem =
-		codexInput.length > 1 ? serializedMetrics(codexInput.slice(0, -1)) : null;
-	const firstInputItem =
-		codexInput.length > 0 ? serializedMetrics(codexInput[0]) : null;
-	const inputItemFingerprints = prefixBoundaryFingerprints(codexInput);
+	let inputBytes: number;
+	let inputHmac: string | null;
+	let inputExceptLastBytes: number | null;
+	let inputExceptLastHmac: string | null;
+	let inputFirstBytes: number | null;
+	let inputFirstHmac: string | null;
+	let inputItemFingerprints: CodexTransformSummary["input_item_fingerprints"];
+	let approxInputChars: number;
+
+	if (!serializationFailed) {
+		bunFullHasher?.update("]");
+		fallbackFullHasher?.update("]");
+		fallbackExceptLastHasher?.update("]");
+		inputBytes = fullBytes;
+		inputHmac = bunFullHasher
+			? bunFullHasher.digest("hex")
+			: fallbackFullHasher
+				? fallbackFullHasher.digestHex()
+				: null;
+		inputExceptLastBytes = hasExceptLast ? exceptLastBytes : null;
+		inputExceptLastHmac = bunBaseHasher
+			? exceptLastHmac
+			: fallbackExceptLastHasher
+				? fallbackExceptLastHasher.digestHex()
+				: null;
+		inputFirstBytes = firstBytes;
+		inputFirstHmac = firstHmac;
+		inputItemFingerprints = fingerprints;
+		approxInputChars = fullChars;
+	} else {
+		const fullInput = serializedMetrics(codexInput);
+		const inputExceptLastItem = hasExceptLast
+			? serializedMetrics(codexInput.slice(0, -1))
+			: null;
+		const firstInputItem = len > 0 ? serializedMetrics(codexInput[0]) : null;
+		inputBytes = fullInput.bytes;
+		inputHmac = fullInput.hmac;
+		inputExceptLastBytes = inputExceptLastItem?.bytes ?? null;
+		inputExceptLastHmac = inputExceptLastItem?.hmac ?? null;
+		inputFirstBytes = firstInputItem?.bytes ?? null;
+		inputFirstHmac = firstInputItem?.hmac ?? null;
+		inputItemFingerprints = [];
+		approxInputChars = safeLength(codexInput);
+	}
 
 	return {
-		input_item_count: codexInput.length,
-		reasoning_input_item_count,
-		input_bytes: fullInput.bytes,
-		input_hmac: fullInput.hmac,
-		input_except_last_item_bytes: inputExceptLastItem?.bytes ?? null,
-		input_except_last_item_hmac: inputExceptLastItem?.hmac ?? null,
-		input_first_item_bytes: firstInputItem?.bytes ?? null,
-		input_first_item_hmac: firstInputItem?.hmac ?? null,
-		input_item_fingerprints: inputItemFingerprints,
-		input_item_total_count: codexInput.length,
-		input_item_fingerprints_truncated:
-			codexInput.length > MAX_INPUT_ITEM_FINGERPRINTS,
-		history_function_call_count: function_call_count,
-		history_function_call_output_count: function_call_output_count,
-		history_empty_output_count: empty_output_count,
-		nudge_count,
-		history_tool_use_by_name: tool_use_by_name,
-		history_tool_calls: tool_calls,
+		approxInputChars,
+		summary: {
+			input_item_count: len,
+			reasoning_input_item_count,
+			input_bytes: inputBytes,
+			input_hmac: inputHmac,
+			input_except_last_item_bytes: inputExceptLastBytes,
+			input_except_last_item_hmac: inputExceptLastHmac,
+			input_first_item_bytes: inputFirstBytes,
+			input_first_item_hmac: inputFirstHmac,
+			input_item_fingerprints: inputItemFingerprints,
+			input_item_total_count: len,
+			input_item_fingerprints_truncated: len > MAX_INPUT_ITEM_FINGERPRINTS,
+			history_function_call_count: function_call_count,
+			history_function_call_output_count: function_call_output_count,
+			history_empty_output_count: empty_output_count,
+			nudge_count,
+			history_tool_use_by_name: tool_use_by_name,
+			history_tool_calls: tool_calls,
+		},
 	};
-}
-
-export function codexTraceEnabled(): boolean {
-	return Boolean(process.env[CODEX_TRACE_DIR_ENV]);
 }
 
 interface TraceInputs {
@@ -239,7 +385,6 @@ interface TraceInputs {
 		| "thinking_retry"
 		| "reasoning_retry"
 		| "cache_control_retry"
-		| "prompt_cache_breakpoint_retry"
 		| "cache_lane_rescue"
 		| "precommit_sse_retry"
 		| "account_failover"
@@ -275,18 +420,8 @@ interface TraceInputs {
 	affinityRoutingHint?: boolean;
 	/** Key derivation mode: "conversation" | "session" (see provider). */
 	cacheKeyMode?: "conversation" | "session" | null;
-	/** Intended experiment arm for eligible cache-key canary traffic. */
-	cacheKeyAssignment?: "conversation" | "session" | null;
-	/** Bounded, domain-separated session cohort digest. */
-	cacheKeyCohortId?: string | null;
 	/** Bounded digest of the logical conversation identity. */
 	conversationId?: string | null;
-	/** Why the effective cache-key mode was selected. */
-	cacheKeyAssignmentSource?:
-		| "canary"
-		| "explicit_session_override"
-		| "prefix_shard"
-		| null;
 	/** Low-cardinality continuity provenance for the outbound cache key. */
 	cacheKeyContinuityBasis?:
 		| "derived"
@@ -301,30 +436,14 @@ interface TraceInputs {
 	continuityEvidenceId?: string | null;
 	/** Bounded prefix of the canonical identity used for the cache key. */
 	canonicalConversationId?: string | null;
-	/** Explicit GPT-5.6 breakpoint experiment arm; contains no prompt/key data. */
-	explicitBreakpointCanary?: "treatment" | "control" | "ineligible";
-	/** Domain-separated conversation cohort digest. */
-	explicitBreakpointCohortId?: string | null;
-	/** Placement or skip reason; contains no prompt/key data. */
-	explicitBreakpointAction?: string;
-	/** Pacing canary arm: "control" | "bypass". */
-	pacingCanary?: string | null;
 	/** Privacy-preserving conversation cohort digest for stability checks. */
 	pacingCohortId?: string | null;
-	/** Effective request action: paced | bypassed | crossover-paced. */
-	pacingAction?: string | null;
 	/** Actual pacing coordination role; validated before persistence. */
 	pacingRole?: string | null;
 	/** Observed wait carried as a trusted internal decimal header. */
 	pacingWaitMs?: string | number | null;
 	/** Event that released a follower; null for leaders. */
 	pacingReleaseReason?: string | null;
-	turnStateArm?: CodexTurnStateArm;
-	turnStateCohortId?: string | null;
-	turnStateRequestAction?: CodexTurnStateRequestAction;
-	turnStateReplayApplied?: boolean;
-	/** Never written raw; converted to a keyed, domain-separated fingerprint. */
-	turnState?: string | null;
 	instructions?: string;
 	isDescendant?: boolean;
 	/**
@@ -353,13 +472,13 @@ interface TraceInputs {
 	 */
 	orchestrationDemotionObserved?: boolean;
 	/**
-	 * Diagnostic: milliseconds since the demoted session's root was last
+	 * Diagnostic: milliseconds since the rejected session's root was last
 	 * active. Only meaningful when orchestrationDemotionObserved is true.
 	 */
 	elapsedMsSinceRoot?: number | null;
 	tools?: readonly unknown[];
 	codexInput: readonly unknown[];
-	/** full bodies, only embedded when CCFLARE_CODEX_TRACE_FULL=1 */
+	/** full bodies, only embedded when HOV_ROUTER_CODEX_TRACE_FULL=1 */
 	anthropicRequest?: unknown;
 	codexRequest?: unknown;
 }
@@ -417,13 +536,8 @@ interface ResponseTraceInputs {
 	modelOut?: string;
 	/** Raw model context window, for utilization telemetry. */
 	modelContextWindow?: number;
-	/** Whether the upstream response carried x-codex-turn-state. */
-	turnStateHeaderPresent?: boolean;
-	/** Never written raw; converted to a keyed, domain-separated fingerprint. */
-	turnState?: string | null;
 	/** Never written raw; converted to a keyed, domain-separated fingerprint. */
 	responseId?: string | null;
-	turnStateTerminalAction?: CodexTurnStateTerminalAction;
 	summary: CodexResponseSummary;
 }
 
@@ -531,28 +645,14 @@ function normalizePacingReleaseReason(
  * Append one request JSONL trace record. No-op (and never throws) when disabled.
  */
 export function writeCodexTrace(inputs: TraceInputs): void {
-	const turnStateArm = TURN_STATE_ARMS.has(inputs.turnStateArm ?? "ineligible")
-		? (inputs.turnStateArm ?? "ineligible")
-		: "ineligible";
-	const turnStateRequestAction = TURN_STATE_REQUEST_ACTIONS.has(
-		inputs.turnStateRequestAction ?? "missing_binding",
-	)
-		? (inputs.turnStateRequestAction ?? "missing_binding")
-		: "missing_binding";
-	const turnStateCohortId =
-		typeof inputs.turnStateCohortId === "string" &&
-		TURN_STATE_COHORT_PATTERN.test(inputs.turnStateCohortId)
-			? inputs.turnStateCohortId
-			: null;
-	const turnStateReplayApplied =
-		turnStateArm === "treatment" &&
-		(turnStateRequestAction === "replay" ||
-			turnStateRequestAction === "retry_replay") &&
-		inputs.turnStateReplayApplied === true;
+	if (!isCodexTraceEnabled()) return;
 	const instructionsMetrics = inputs.instructions
 		? serializedMetrics(inputs.instructions)
 		: null;
 	const toolsMetrics = inputs.tools ? serializedMetrics(inputs.tools) : null;
+	const { summary, approxInputChars } = summarizeCodexTransformWithChars(
+		inputs.codexInput,
+	);
 	const record: Record<string, unknown> = {
 		trace_schema_version: TRACE_SCHEMA_VERSION,
 		phase: "request",
@@ -577,32 +677,17 @@ export function writeCodexTrace(inputs: TraceInputs): void {
 		affinity_session_identity: inputs.affinitySessionIdentity ?? null,
 		affinity_routing_hint: inputs.affinityRoutingHint ?? false,
 		cache_key_mode: inputs.cacheKeyMode ?? null,
-		cache_key_assignment: inputs.cacheKeyAssignment ?? null,
-		cache_key_cohort_id: inputs.cacheKeyCohortId ?? null,
 		conversation_id: inputs.conversationId ?? null,
-		cache_key_assignment_source: inputs.cacheKeyAssignmentSource ?? null,
 		cache_key_continuity_basis: inputs.cacheKeyContinuityBasis ?? null,
 		cache_key_continuity_applied: inputs.cacheKeyContinuityApplied ?? null,
 		continuity_evidence_id: inputs.continuityEvidenceId ?? null,
 		canonical_conversation_id: inputs.canonicalConversationId ?? null,
-		explicit_breakpoint_canary: inputs.explicitBreakpointCanary ?? null,
-		explicit_breakpoint_cohort_id: inputs.explicitBreakpointCohortId ?? null,
-		explicit_breakpoint_action: inputs.explicitBreakpointAction ?? null,
-		pacing_canary: inputs.pacingCanary ?? null,
 		pacing_cohort_id: inputs.pacingCohortId ?? null,
-		pacing_action: inputs.pacingAction ?? null,
 		pacing_role: normalizePacingRole(inputs.pacingRole),
 		pacing_wait_ms: normalizePacingWaitMs(inputs.pacingWaitMs),
 		pacing_release_reason: normalizePacingReleaseReason(
 			inputs.pacingReleaseReason,
 		),
-		codex_turn_state_arm: turnStateArm,
-		codex_turn_state_cohort_id: turnStateCohortId,
-		codex_turn_state_request_action: turnStateRequestAction,
-		codex_turn_state_replay_applied: turnStateReplayApplied,
-		codex_turn_state_request_hmac: turnStateReplayApplied
-			? privacyHmac("turn-state", inputs.turnState)
-			: null,
 		is_descendant: inputs.isDescendant ?? false,
 		orchestration_admission:
 			inputs.orchestrationAdmission ?? "no_orchestration_tools",
@@ -619,8 +704,8 @@ export function writeCodexTrace(inputs: TraceInputs): void {
 		tool_count: inputs.tools?.length ?? 0,
 		tools_bytes: toolsMetrics?.bytes ?? null,
 		tools_hmac: toolsMetrics?.hmac ?? null,
-		approx_input_chars: safeLength(inputs.codexInput),
-		...summarizeCodexTransform(inputs.codexInput),
+		approx_input_chars: approxInputChars,
+		...summary,
 	};
 	if (process.env[CODEX_TRACE_FULL_ENV] === "1") {
 		record.anthropic_request = inputs.anthropicRequest ?? null;
@@ -645,11 +730,7 @@ export function writeCodexResponseTrace(inputs: ResponseTraceInputs): void {
 			`response ${inputs.requestId ?? "unknown"} (${inputs.modelOut ?? "unknown model"}) spawned ${inputs.summary.new_subagent_spawn_count} subagents in one turn (warn threshold ${warnThreshold}). Possible recursive fan-out.`,
 		);
 	}
-	const turnStateTerminalAction = TURN_STATE_TERMINAL_ACTIONS.has(
-		inputs.turnStateTerminalAction ?? "ineligible",
-	)
-		? (inputs.turnStateTerminalAction ?? "ineligible")
-		: "ineligible";
+	if (!isCodexTraceEnabled()) return;
 	appendTraceRecord({
 		trace_schema_version: TRACE_SCHEMA_VERSION,
 		phase: "response",
@@ -657,10 +738,6 @@ export function writeCodexResponseTrace(inputs: ResponseTraceInputs): void {
 		request_id: inputs.requestId ?? null,
 		attempt_id: inputs.attemptId ?? null,
 		model_out: inputs.modelOut ?? null,
-		codex_turn_state_present:
-			inputs.turnStateHeaderPresent ?? Boolean(inputs.turnState),
-		codex_turn_state_hmac: privacyHmac("turn-state", inputs.turnState),
-		codex_turn_state_terminal_action: turnStateTerminalAction,
 		response_id_present: Boolean(inputs.responseId),
 		response_id_hmac: privacyHmac("response-id", inputs.responseId),
 		context_utilization_pct:
@@ -699,7 +776,7 @@ export function writeCodexAbortedAttemptTrace(inputs: {
 	attemptId?: string | null;
 	requestId?: string | null;
 }): void {
-	if (!inputs.attemptId) return;
+	if (!inputs.attemptId || !isCodexTraceEnabled()) return;
 	appendTraceRecord({
 		trace_schema_version: TRACE_SCHEMA_VERSION,
 		phase: "attempt_aborted",
@@ -709,64 +786,169 @@ export function writeCodexAbortedAttemptTrace(inputs: {
 	});
 }
 
+interface IncrementalSha256Hmac {
+	update(chunk: string): void;
+	digestHex(): string;
+}
+
+let cachedHmacKey: string | undefined;
+let cachedBunBaseHasher: InstanceType<typeof Bun.CryptoHasher> | null = null;
+
+function getBunBaseHasher(key: string): InstanceType<typeof Bun.CryptoHasher> {
+	if (cachedHmacKey !== key || cachedBunBaseHasher === null) {
+		cachedBunBaseHasher = new Bun.CryptoHasher("sha256", key);
+		cachedHmacKey = key;
+	}
+	return cachedBunBaseHasher;
+}
+
+function createSha256Hmac(key: string): IncrementalSha256Hmac {
+	const hmac = createHmac("sha256", key);
+	return {
+		update(chunk: string) {
+			hmac.update(chunk, "utf8");
+		},
+		digestHex() {
+			return hmac.digest("hex");
+		},
+	};
+}
+
+function hmacSha256Hex(key: string, value: string): string {
+	if (HAS_BUN_CRYPTO_HASHER) {
+		return getBunBaseHasher(key).copy().update(value).digest("hex");
+	}
+	return createHmac("sha256", key).update(value, "utf8").digest("hex");
+}
+
+function hmacChainStep(
+	key: string,
+	prevChain: string,
+	itemBytes: number,
+	serialized: string,
+): string {
+	return createHmac("sha256", key)
+		.update(prevChain, "utf8")
+		.update("\0")
+		.update(String(itemBytes), "utf8")
+		.update("\0")
+		.update(serialized, "utf8")
+		.digest("hex");
+}
+
 function privacyHmac(
-	domain: "turn-state" | "response-id",
+	domain: "response-id",
 	value: string | null | undefined,
 ): string | null {
 	const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
 	if (!key || !value) return null;
+	if (HAS_BUN_CRYPTO_HASHER) {
+		const hasher = getBunBaseHasher(key).copy();
+		hasher.update(`hov-router/codex-trace/${domain}/v1\0`);
+		hasher.update(value);
+		return hasher.digest("hex");
+	}
 	return createHmac("sha256", key)
-		.update(`better-ccflare/codex-trace/${domain}/v1\0`, "utf8")
+		.update(`hov-router/codex-trace/${domain}/v1\0`, "utf8")
 		.update(value, "utf8")
 		.digest("hex");
+}
+
+const TRACE_FILE_PATTERN = /^codex-trace-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const DAY_MS = 86_400_000;
+const MAX_CACHED_ENSURED_DIRS = 64;
+/** Directory and UTC day of the last prune, so each day scans the directory once. */
+let lastPruneKey: string | null = null;
+/** Directories already ensured via mkdirSync, avoiding a stat/mkdir syscall per trace line. */
+const ensuredTraceDirs = new Set<string>();
+
+/**
+ * Retention window in days. Unset, empty or not a whole number means the
+ * default; `0` keeps every file.
+ */
+export function resolveCodexTraceRetentionDays(
+	raw: string | undefined = process.env[CODEX_TRACE_RETENTION_DAYS_ENV],
+): number {
+	const value = raw?.trim();
+	if (!value || !/^\d+$/.test(value)) {
+		return DEFAULT_CODEX_TRACE_RETENTION_DAYS;
+	}
+	const days = Number(value);
+	return Number.isSafeInteger(days) ? days : DEFAULT_CODEX_TRACE_RETENTION_DAYS;
+}
+
+/**
+ * Delete `codex-trace-<day>.jsonl` files dated more than `retentionDays`
+ * before `today` (both UTC `YYYY-MM-DD`). A window of at least one day puts
+ * the cutoff before today, so today's file is never deleted; anything that
+ * does not match the daily name is never touched. Best-effort: returns the
+ * number of files removed and never throws.
+ */
+export function pruneCodexTraceFiles(
+	dir: string,
+	today: string,
+	retentionDays: number,
+): number {
+	if (retentionDays <= 0) return 0;
+	const todayMs = Date.parse(`${today}T00:00:00Z`);
+	if (!Number.isFinite(todayMs)) return 0;
+	const cutoff = new Date(todayMs - retentionDays * DAY_MS)
+		.toISOString()
+		.slice(0, 10);
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return 0;
+	}
+	let removed = 0;
+	for (const name of names) {
+		const day = TRACE_FILE_PATTERN.exec(name)?.[1];
+		if (!day || day >= cutoff) continue;
+		try {
+			unlinkSync(join(dir, name));
+			removed++;
+		} catch {
+			// best-effort: a file another process removed or locked is skipped
+		}
+	}
+	return removed;
 }
 
 function appendTraceRecord(record: Record<string, unknown>): void {
 	const dir = process.env[CODEX_TRACE_DIR_ENV];
 	if (!dir) return;
 	try {
-		mkdirSync(dir, { recursive: true });
+		if (!ensuredTraceDirs.has(dir)) {
+			mkdirSync(dir, { recursive: true });
+			if (ensuredTraceDirs.size >= MAX_CACHED_ENSURED_DIRS) {
+				ensuredTraceDirs.clear();
+			}
+			ensuredTraceDirs.add(dir);
+		}
 		const day = new Date().toISOString().slice(0, 10);
-		appendFileSync(
-			join(dir, `codex-trace-${day}.jsonl`),
-			`${JSON.stringify(record)}\n`,
-		);
+		const filePath = join(dir, `codex-trace-${day}.jsonl`);
+		const line = `${JSON.stringify(record)}\n`;
+		try {
+			appendFileSync(filePath, line);
+		} catch (err) {
+			// If the directory was removed after being cached, recreate it once and retry.
+			if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+				mkdirSync(dir, { recursive: true });
+				ensuredTraceDirs.add(dir);
+				appendFileSync(filePath, line);
+			} else {
+				throw err;
+			}
+		}
+		const pruneKey = `${dir}\0${day}`;
+		if (lastPruneKey !== pruneKey) {
+			lastPruneKey = pruneKey;
+			pruneCodexTraceFiles(dir, day, resolveCodexTraceRetentionDays());
+		}
 	} catch {
 		// best-effort: tracing must never break the request path
 	}
-}
-
-function prefixBoundaryFingerprints(
-	items: readonly unknown[],
-): CodexTransformSummary["input_item_fingerprints"] {
-	const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
-	if (!key) return [];
-
-	const fingerprints: CodexTransformSummary["input_item_fingerprints"] = [];
-	let chain = "";
-	let cumulativeBytes = 0;
-	for (const [index, item] of items.entries()) {
-		let serialized: string;
-		try {
-			serialized = JSON.stringify(item) ?? "";
-		} catch {
-			return [];
-		}
-		const itemBytes = Buffer.byteLength(serialized, "utf8");
-		cumulativeBytes += itemBytes;
-		chain = createHmac("sha256", key)
-			.update(chain, "utf8")
-			.update("\0")
-			.update(String(itemBytes), "utf8")
-			.update("\0")
-			.update(serialized, "utf8")
-			.digest("hex");
-		fingerprints.push({ index, bytes: cumulativeBytes, hmac: chain });
-		if (fingerprints.length > MAX_INPUT_ITEM_FINGERPRINTS) {
-			fingerprints.shift();
-		}
-	}
-	return fingerprints;
 }
 
 function serializedMetrics(value: unknown): {
@@ -778,9 +960,7 @@ function serializedMetrics(value: unknown): {
 		const key = process.env[CODEX_TRACE_HMAC_KEY_ENV];
 		return {
 			bytes: Buffer.byteLength(serialized, "utf8"),
-			hmac: key
-				? createHmac("sha256", key).update(serialized, "utf8").digest("hex")
-				: null,
+			hmac: key ? hmacSha256Hex(key, serialized) : null,
 		};
 	} catch {
 		return { bytes: 0, hmac: null };

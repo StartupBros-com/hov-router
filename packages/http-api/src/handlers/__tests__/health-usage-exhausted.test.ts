@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { usageCache } from "@better-ccflare/providers";
-import type { Account } from "@better-ccflare/types";
+import { usageCache } from "@hov-router/providers";
+import type { Account } from "@hov-router/types";
 import { computePoolStatus, createHealthHandler } from "../health";
 
 /**
@@ -12,7 +12,7 @@ import { computePoolStatus, createHealthHandler } from "../health";
  * carried `Retry-After: 60`, which (combined with CLAUDE_CODE_MAX_RETRIES=5)
  * killed clients in 300s — measured 300.4-300.6s across seven agents. To stop
  * the outage from being invisible, `routable` now honors usage telemetry:
- * accounts whose 100% utilization is visible to ccflare are no longer
+ * accounts whose 100% utilization is visible to the router are no longer
  * counted as routable. `usage_exhausted` keeps its diagnostic-overlay role
  * (pre-usage-aware isAccountAvailable gate), so dashboards and alerting can
  * still isolate "why is this pool empty?".
@@ -101,16 +101,66 @@ describe("computePoolStatus — usage_exhausted counter", () => {
 		expect(status.usage_exhausted).toBe(0);
 		expect(status.usage_exhausted).toBeLessThanOrEqual(status.routable);
 	});
+
+	it("sets next_available_at to the earliest future usage reset across active exhausted accounts (#1208)", () => {
+		const earlierReset = now + 2 * 3_600_000;
+		const laterReset = now + 12 * 3_600_000;
+		const pausedEarlierReset = now + 30 * 60_000;
+		const accounts = [
+			makeAccount({ id: "paused", paused: true }),
+			makeAccount({ id: "later" }),
+			makeAccount({ id: "earlier" }),
+			makeAccount({ id: "unknown" }),
+		];
+		const usageById: Record<
+			string,
+			{ utilization: number; resetMs: number | null }
+		> = {
+			paused: { utilization: 100, resetMs: pausedEarlierReset },
+			later: { utilization: 100, resetMs: laterReset },
+			earlier: { utilization: 100, resetMs: earlierReset },
+			unknown: { utilization: 100, resetMs: null },
+		};
+		const status = computePoolStatus(
+			accounts,
+			now,
+			(account) => usageById[account.id] ?? null,
+		);
+		expect(status.routable).toBe(0);
+		expect(status.usage_exhausted).toBe(3);
+		expect(status.next_available_at).toBe(new Date(earlierReset).toISOString());
+	});
+
+	it("takes the later of cooldown and usage reset for an account blocked by both, and returns null when reset is unknown (#1208)", () => {
+		const cooldownEnd = now + 5 * 60_000;
+		const usageReset = now + 6 * 3_600_000;
+		const bothBlocked = makeAccount({
+			id: "both",
+			rate_limited_until: cooldownEnd,
+		});
+		const combined = computePoolStatus([bothBlocked], now, () => ({
+			utilization: 100,
+			resetMs: usageReset,
+		}));
+		expect(combined.next_available_at).toBe(new Date(usageReset).toISOString());
+
+		const unknownUsage = computePoolStatus(
+			[makeAccount({ id: "unknown" })],
+			now,
+			() => ({ utilization: 100, resetMs: null }),
+		);
+		expect(unknownUsage.next_available_at).toBeNull();
+	});
 });
 
 describe("createHealthHandler — pool.usage_exhausted in the response", () => {
 	const dbWith = (accounts: Partial<Account>[]) =>
 		({
 			getAllAccounts: async () => accounts,
-		}) as unknown as import("@better-ccflare/database").DatabaseOperations;
+		}) as unknown as import("@hov-router/database").DatabaseOperations;
 	const config = {
 		getStrategy: () => "session",
-	} as unknown as import("@better-ccflare/config").Config;
+	} as unknown as import("@hov-router/config").Config;
 
 	afterEach(() => {
 		usageCache.delete("health-test-exhausted");

@@ -22,7 +22,6 @@ class LifecycleManager {
 		this.isShuttingDown = true;
 		const errors: Error[] = [];
 
-		// Dispose in reverse order of registration
 		const disposableArray = Array.from(this.disposables).reverse();
 
 		for (const disposable of disposableArray) {
@@ -44,14 +43,8 @@ class LifecycleManager {
 			throw new AggregateError(errors, "Errors occurred during shutdown");
 		}
 	}
-
-	clear(): void {
-		this.disposables.clear();
-		this.isShuttingDown = false;
-	}
 }
 
-// Global lifecycle manager instance
 const lifecycleManager = new LifecycleManager();
 
 export function registerDisposable(disposable: Disposable): void {
@@ -64,8 +57,4 @@ export function unregisterDisposable(disposable: Disposable): void {
 
 export async function shutdown(): Promise<void> {
 	await lifecycleManager.shutdown();
-}
-
-export function clearDisposables(): void {
-	lifecycleManager.clear();
 }

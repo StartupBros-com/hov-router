@@ -1,46 +1,56 @@
 import { createHash, randomUUID } from "node:crypto";
-import { getCodexReasoningRetention } from "@better-ccflare/config";
+import { getCodexReasoningRetention } from "@hov-router/config";
 import {
+	attachRequestBodyMetadata,
 	BUFFER_SIZES,
 	getExactOAuthErrorCode,
 	getGitSha,
 	getModelFamily,
 	getOAuthErrorCode,
+	getOAuthErrorCodeLabel,
+	getRequestBodyMetadata,
 	isForceAccountModelEnabled,
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	mapModelName,
 	OAuthRefreshTokenError,
 	readBoundedOAuthResponseText,
+	reauthInstruction,
 	SseFrameBuffer,
 	StreamResourceLimitError,
 	ValidationError,
 	validateEndpointUrl,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import {
 	CODEX_LOGICAL_MODEL_FAMILY_HEADER,
 	sanitizeProxyHeaders,
-} from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
 import {
 	type AnthropicReasoningEffortSource,
+	decodeToolUseId,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 	sanitizeSchemaForOpenAI,
-} from "@better-ccflare/openai-formats";
+	translateAnthropicOutputFormat,
+} from "@hov-router/openai-formats";
 import type {
 	Account,
 	LogicalModelCapability,
 	ServerToolCapabilityDecision,
 	ServerToolCapabilityTuple,
 	ServerToolRequirements,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	RECOVERY_STATUS_EXHAUSTED,
 	RECOVERY_STATUS_HEADER,
-} from "@better-ccflare/types";
-import type { RoutingProviderTerminal } from "@better-ccflare/types/request";
+} from "@hov-router/types";
+import type { RoutingProviderTerminal } from "@hov-router/types/request";
 import { BaseProvider } from "../../base";
-import { attachStreamEvidenceReader } from "../../utils/stream-evidence";
+import {
+	attachGenerationStartReader,
+	attachStreamEvidenceReader,
+	generationStartFromReads,
+} from "../../utils/stream-evidence";
 import {
 	type CodexClientIdentity,
 	resolveCodexClientIdentity,
@@ -72,16 +82,15 @@ import type {
 } from "../../types";
 import { CODEX_REASONING_RETENTION_PREFIX } from "../../utils/codex-reasoning-retention";
 import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "../../utils/skill-elision";
-import {
 	drainReaderWithDeadline,
 	getResponseDrainTransport,
 	transferResponseDrainTransport,
 } from "../../utils/stream-drain";
 import { applyCodexAffinityHeaders } from "./affinity-headers";
-import { extractChatGptAccountId } from "./api-usage";
+import {
+	extractChatGptAccountId,
+	extractChatGptSubscriptionActiveUntil,
+} from "./api-usage";
 import {
 	CODEX_CACHE_DIAGNOSTICS_ENV,
 	CodexCacheDiagnostics,
@@ -117,22 +126,13 @@ import {
 	CODEX_STREAM_EVENT_CATEGORIES,
 	type CodexStreamDiagnostics,
 	type CodexStreamEventCategory,
+	isCodexTraceEnabled,
 	summarizeCodexResponse,
 	type ToolCallSummary,
 	writeCodexAbortedAttemptTrace,
 	writeCodexResponseTrace,
 	writeCodexTrace,
 } from "./trace";
-import {
-	type CodexTurnStateAttemptCause,
-	CodexTurnStateCoordinator,
-	type CodexTurnStateLineage,
-	type CodexTurnStateTerminalAction,
-	codexInputEndsWithToolOutput,
-	extractCodexTurnStateLineage,
-	fingerprintCodexTurnStateCallId,
-	normalizeCodexTurnStateFingerprints,
-} from "./turn-state";
 import { normalizeCodexResponseInputUsage } from "./usage";
 
 const log = new Logger("CodexProvider");
@@ -155,19 +155,18 @@ function recordCacheLifecycle(facts: CacheFacts): void {
 export { CODEX_LOGICAL_MODEL_FAMILY_HEADER };
 
 const INTERNAL_HEADERS = [
-	"x-better-ccflare-request-id",
-	"x-better-ccflare-attempt-id",
-	"x-better-ccflare-attempt-ordinal",
-	"x-better-ccflare-attempt-cause",
-	"x-better-ccflare-final-model",
-	"x-better-ccflare-request-stream",
-	"x-better-ccflare-pacing-canary",
-	"x-better-ccflare-pacing-cohort-id",
-	"x-better-ccflare-pacing-action",
-	"x-better-ccflare-pacing-role",
-	"x-better-ccflare-pacing-wait-ms",
-	"x-better-ccflare-pacing-release-reason",
-	"x-better-ccflare-codex-conversation-id",
+	"x-hov-router-request-id",
+	"x-hov-router-attempt-id",
+	"x-hov-router-attempt-ordinal",
+	"x-hov-router-attempt-cause",
+	"x-hov-router-final-model",
+	"x-hov-router-request-stream",
+	"x-hov-router-pacing-canary",
+	"x-hov-router-pacing-cohort-id",
+	"x-hov-router-pacing-action",
+	"x-hov-router-pacing-role",
+	"x-hov-router-pacing-wait-ms",
+	"x-hov-router-pacing-release-reason",
 ];
 
 function sanitizeResponseHeaders(headers: Headers): Headers {
@@ -175,7 +174,7 @@ function sanitizeResponseHeaders(headers: Headers): Headers {
 	for (const h of INTERNAL_HEADERS) {
 		sanitized.delete(h);
 	}
-	sanitized.delete(CODEX_TURN_STATE_HEADER);
+	sanitized.delete(CODEX_CLIENT_TURN_STATE_HEADER);
 	return sanitized;
 }
 
@@ -190,6 +189,8 @@ function hasCustomToolCallEvent(sseText: string): boolean {
 
 const TOKEN_URL = "https://auth.openai.com/oauth/token";
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+/** RFC 6749 §5.2 codes that reject the OAuth client, not the refresh token. */
+const CLIENT_REJECTION_CODE = /\b(?:invalid_client|unauthorized_client)\b/i;
 export const CODEX_DEFAULT_ENDPOINT =
 	"https://chatgpt.com/backend-api/codex/responses";
 // The compiled compatibility constants are re-exported from client-identity.
@@ -197,19 +198,22 @@ export const CODEX_DEFAULT_ENDPOINT =
 const OPENAI_PROMPT_CACHE_HOSTS = new Set(["chatgpt.com", "api.openai.com"]);
 export const CODEX_PING_MODEL = "gpt-5.6-sol";
 const CODEX_SYNTHETIC_COUNT_TOKENS_URL =
-	"https://better-ccflare.local/codex/count_tokens";
-const CODEX_SYNTHETIC_RESPONSE_URL =
-	"https://better-ccflare.local/codex/response";
-export const CODEX_PROMPT_CACHE_KEY_ENV = "CCFLARE_CODEX_PROMPT_CACHE_KEY";
+	"https://hov-router.local/codex/count_tokens";
+const CODEX_SYNTHETIC_RESPONSE_URL = "https://hov-router.local/codex/response";
+export const CODEX_PROMPT_CACHE_KEY_ENV = "HOV_ROUTER_CODEX_PROMPT_CACHE_KEY";
+// The Codex CLI's turn-state header must never be forwarded to the subscription backend.
+const CODEX_CLIENT_TURN_STATE_HEADER = "x-codex-turn-state";
 /**
- * Trusted provider-to-proxy carrier for the privacy-safe WebSocket conversation
- * digest. The proxy strips it before every upstream transport.
+ * Codex CLI sends this header with the Responses Lite request shape (catalog
+ * models with `use_responses_lite`). It asks the backend to validate the body
+ * as Lite. The provider always rebuilds the body in the classic shape (top-level
+ * `instructions`, `reasoning` reduced to `effort`), so forwarding the header
+ * makes the backend reject every such request with 400 `unsupported_value`
+ * (#324). Lite's `additional_tools` input items still work without it.
  */
-export const CODEX_CONVERSATION_ID_HEADER =
-	"x-better-ccflare-codex-conversation-id";
-export const CODEX_TURN_STATE_HEADER = "x-codex-turn-state";
+const CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite";
 /** "conversation" (default) or "session"; see derivePromptCacheKey. */
-export const CODEX_CACHE_KEY_MODE_ENV = "CCFLARE_CODEX_CACHE_KEY_MODE";
+export const CODEX_CACHE_KEY_MODE_ENV = "HOV_ROUTER_CODEX_CACHE_KEY_MODE";
 /**
  * Set to "0" to make Codex's synthetic count_tokens endpoint return a typed
  * Anthropic-shaped error instead of a character-based estimate. Anthropic-
@@ -220,163 +224,20 @@ export const CODEX_CACHE_KEY_MODE_ENV = "CCFLARE_CODEX_CACHE_KEY_MODE";
  * unchanged.
  */
 export const CODEX_SYNTHETIC_COUNT_TOKENS_ENV =
-	"CCFLARE_CODEX_SYNTHETIC_COUNT_TOKENS";
-export const CODEX_CACHE_KEY_SESSION_PERCENT_ENV =
-	"CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT";
-export const CODEX_CACHE_KEY_CONTINUITY_PERCENT_ENV =
-	"CCFLARE_CODEX_CACHE_KEY_CONTINUITY_PERCENT";
-export const CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV =
-	"CCFLARE_CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT";
-export const CODEX_EXPLICIT_CACHE_BREAKPOINT_PERCENT_ENV =
-	"CCFLARE_CODEX_GPT56_EXPLICIT_CACHE_BREAKPOINT_PERCENT";
-const CODEX_CACHE_KEY_SESSION_BUCKET_DOMAIN =
-	"better-ccflare:codex-cache-key-session-canary:v1\0";
-const CODEX_CACHE_KEY_CONTINUITY_BUCKET_DOMAIN =
-	"better-ccflare:codex-cache-key-continuity-canary:v1\0";
-const CODEX_CACHE_KEY_PREFIX_SHARD_BUCKET_DOMAIN =
-	"better-ccflare:codex-prefix-shard-canary:v1\0";
-const CODEX_CACHE_KEY_PREFIX_SHARD_DOMAIN =
-	"better-ccflare:codex-prefix-shard:v1\0";
-const CODEX_CACHE_KEY_COHORT_DOMAIN =
-	"better-ccflare:codex-cache-key-cohort:v1\0";
+	"HOV_ROUTER_CODEX_SYNTHETIC_COUNT_TOKENS";
 const CODEX_CACHE_LANE_RESCUE_DOMAIN =
-	"better-ccflare:codex-cache-lane-rescue:v1\0";
+	"hov-router:codex-cache-lane-rescue:v1\0";
 const CODEX_CACHE_LANE_RESCUE_SALT_MAX_CHARS = 128;
-const CODEX_WEBSOCKET_CONVERSATION_DOMAIN =
-	"better-ccflare:codex-ws-conversation:v1\0";
-const CODEX_EXPLICIT_BREAKPOINT_BUCKET_DOMAIN =
-	"better-ccflare:codex-gpt56-explicit-breakpoint-canary:v1\0";
-const CODEX_EXPLICIT_BREAKPOINT_COHORT_DOMAIN =
-	"better-ccflare:codex-gpt56-explicit-breakpoint-cohort:v1\0";
-const MAX_CODEX_EXPLICIT_BREAKPOINT_SUPPRESSIONS = 2_048;
-const codexExplicitBreakpointSuppressions = new Map<string, true>();
 
-function codexExplicitBreakpointSuppressionKey(
-	accountId: string,
-	model: string,
-	endpoint: string,
+/** OpenAI bounds the whole prompt_cache_key, including its descriptive prefix. */
+const CODEX_PROMPT_CACHE_KEY_MAX_CHARS = 64;
+function boundedPromptCacheKey(
+	prefix: "hov-router-session-" | "hov-router-convo-" | "hov-router-rescue-",
+	digest: string,
 ): string {
-	return `${accountId}:${model.toLowerCase()}:${endpoint}`;
-}
-
-/** Remember an upstream 400 capability rejection for this process lifetime. */
-export function suppressCodexExplicitCacheBreakpoint(
-	accountId: string,
-	model: string,
-	endpoint = CODEX_DEFAULT_ENDPOINT,
-): void {
-	const normalizedEndpoint =
-		normalizeCodexExplicitBreakpointEligibleEndpoint(endpoint);
-	if (!accountId || !model || !normalizedEndpoint) return;
-	const key = codexExplicitBreakpointSuppressionKey(
-		accountId,
-		model,
-		normalizedEndpoint,
+	return (
+		prefix + digest.slice(0, CODEX_PROMPT_CACHE_KEY_MAX_CHARS - prefix.length)
 	);
-	// Refresh insertion order so the bounded map behaves as a small LRU.
-	codexExplicitBreakpointSuppressions.delete(key);
-	codexExplicitBreakpointSuppressions.set(key, true);
-	while (
-		codexExplicitBreakpointSuppressions.size >
-		MAX_CODEX_EXPLICIT_BREAKPOINT_SUPPRESSIONS
-	) {
-		const oldest = codexExplicitBreakpointSuppressions.keys().next().value;
-		if (typeof oldest !== "string") break;
-		codexExplicitBreakpointSuppressions.delete(oldest);
-	}
-}
-
-export function isCodexExplicitCacheBreakpointSuppressed(
-	accountId: string,
-	model: string,
-	endpoint = CODEX_DEFAULT_ENDPOINT,
-): boolean {
-	const normalizedEndpoint =
-		normalizeCodexExplicitBreakpointEligibleEndpoint(endpoint);
-	if (!normalizedEndpoint) return false;
-	return codexExplicitBreakpointSuppressions.has(
-		codexExplicitBreakpointSuppressionKey(accountId, model, normalizedEndpoint),
-	);
-}
-
-export function getCodexExplicitCacheBreakpointSuppressionCount(): number {
-	return codexExplicitBreakpointSuppressions.size;
-}
-
-export function resetCodexExplicitBreakpointSuppressionsForTest(): void {
-	codexExplicitBreakpointSuppressions.clear();
-}
-
-export function readCodexCacheKeySessionPercent(
-	raw = process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV],
-): number {
-	if (raw === undefined || !/^\d+$/.test(raw)) return 0;
-	return Math.min(Number.parseInt(raw, 10), 100);
-}
-
-export function deriveCodexCacheKeySessionBucket(sessionId: string): number {
-	const digest = createHash("sha256")
-		.update(CODEX_CACHE_KEY_SESSION_BUCKET_DOMAIN)
-		.update(sessionId.toLowerCase())
-		.digest();
-	return digest.readUInt32BE(0) % 100;
-}
-
-export function readCodexCacheKeyPrefixShardPercent(
-	raw = process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV],
-): number {
-	if (raw === undefined || !/^\d+$/.test(raw)) return 0;
-	return Math.min(Number.parseInt(raw, 10), 100);
-}
-
-function deriveCodexCacheKeyPrefixShardBucket(
-	conversationIdentity: string,
-): number {
-	const digest = createHash("sha256")
-		.update(CODEX_CACHE_KEY_PREFIX_SHARD_BUCKET_DOMAIN)
-		.update(conversationIdentity)
-		.digest();
-	return digest.readUInt32BE(0) % 100;
-}
-
-function deriveCodexCacheKeyPrefixShard(conversationIdentity: string): number {
-	const digest = createHash("sha256")
-		.update(CODEX_CACHE_KEY_PREFIX_SHARD_DOMAIN)
-		.update(conversationIdentity)
-		.digest();
-	return digest.readUInt32BE(0) % 8;
-}
-
-export function readCodexCacheKeyContinuityPercent(
-	raw = process.env[CODEX_CACHE_KEY_CONTINUITY_PERCENT_ENV],
-): number {
-	if (raw === undefined || !/^\d+$/.test(raw)) return 0;
-	return Math.min(Number.parseInt(raw, 10), 100);
-}
-
-export function deriveCodexCacheKeyContinuityBucket(sessionId: string): number {
-	const digest = createHash("sha256")
-		.update(CODEX_CACHE_KEY_CONTINUITY_BUCKET_DOMAIN)
-		.update(sessionId.toLowerCase())
-		.digest();
-	return digest.readUInt32BE(0) % 100;
-}
-
-export function readCodexExplicitCacheBreakpointPercent(
-	raw = process.env[CODEX_EXPLICIT_CACHE_BREAKPOINT_PERCENT_ENV],
-): number {
-	if (raw === undefined || !/^\d+$/.test(raw)) return 0;
-	return Math.min(Number.parseInt(raw, 10), 100);
-}
-
-export function deriveCodexExplicitBreakpointBucket(
-	conversationIdentity: string,
-): number {
-	const digest = createHash("sha256")
-		.update(CODEX_EXPLICIT_BREAKPOINT_BUCKET_DOMAIN)
-		.update(conversationIdentity)
-		.digest();
-	return digest.readUInt32BE(0) % 100;
 }
 // Structured (non-text) tool_result blocks larger than this are replaced with
 // a size marker: replaying megabyte payloads (e.g. base64 documents) into
@@ -435,36 +296,10 @@ function isOpenAiPromptCacheEndpoint(account?: Account): boolean {
 	}
 }
 
-/**
- * Exact canary endpoints. The public OpenAI Responses path documents the
- * field; the private ChatGPT Codex path is inferred and protected by the dark
- * default plus a capability-rejection fallback.
- */
-function normalizeCodexExplicitBreakpointEligibleEndpoint(
-	endpoint: string,
-): string | null {
-	try {
-		const url = new URL(endpoint);
-		if (
-			url.protocol !== "https:" ||
-			url.username !== "" ||
-			url.password !== "" ||
-			url.port !== "" ||
-			url.search !== "" ||
-			url.hash !== ""
-		) {
-			return null;
-		}
-		const pathname = url.pathname.replace(/\/+$/, "") || "/";
-		const official =
-			(url.hostname === "chatgpt.com" &&
-				pathname === "/backend-api/codex/responses") ||
-			(url.hostname === "api.openai.com" && pathname === "/v1/responses");
-		return official ? `${url.origin}${pathname}` : null;
-	} catch {
-		return null;
-	}
-}
+// Stand-in for an image whose source has no Responses equivalent (a Files API
+// file_id, a malformed block). Convertible images travel as input_image.
+const CODEX_UNSUPPORTED_IMAGE_TEXT =
+	"[image content omitted: source not supported by Codex]";
 
 const _normalizeUsage = (value: unknown): Record<string, number> => {
 	const usage =
@@ -638,26 +473,30 @@ const CODEX_REASONING_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 // When enabled, telemetry reports the effective Codex context capacity rather
 // than the raw model maximum.
-export const CODEX_EFFECTIVE_CONTEXT_ENV = "CCFLARE_CODEX_EFFECTIVE_CONTEXT";
+export const CODEX_EFFECTIVE_CONTEXT_ENV = "HOV_ROUTER_CODEX_EFFECTIVE_CONTEXT";
 export { MODEL_CONTEXT_WINDOWS } from "../../request-capabilities";
 
 // ── Codex Responses API types ─────────────────────────────────────────────────
 
-const SOURCE_CACHE_MARKED = Symbol("codex-source-cache-marked");
-const SOURCE_MESSAGE_INDEX = Symbol("codex-source-message-index");
-
 interface CodexInputTextItem {
 	type: "input_text";
 	text: string;
-	prompt_cache_breakpoint?: { mode: "explicit" };
-	[SOURCE_CACHE_MARKED]?: boolean;
-	[SOURCE_MESSAGE_INDEX]?: number;
 }
 
 interface CodexOutputTextItem {
 	type: "output_text";
 	text: string;
 }
+
+// Same shape the Codex CLI sends for local images: an inline data URL with
+// detail "high".
+interface CodexInputImageItem {
+	type: "input_image";
+	image_url: string;
+	detail?: "auto" | "low" | "high" | "original";
+}
+
+type CodexToolOutputContentItem = CodexInputTextItem | CodexInputImageItem;
 
 interface CodexFunctionCallItem {
 	type: "function_call";
@@ -670,7 +509,7 @@ interface CodexFunctionCallItem {
 interface CodexFunctionCallOutputItem {
 	type: "function_call_output";
 	call_id: string;
-	output: string;
+	output: string | CodexToolOutputContentItem[];
 	status?: "in_progress" | "completed" | "incomplete";
 }
 
@@ -683,6 +522,7 @@ interface CodexReasoningItem {
 
 type CodexContentItem =
 	| CodexInputTextItem
+	| CodexInputImageItem
 	| CodexOutputTextItem
 	| CodexFunctionCallItem
 	| CodexFunctionCallOutputItem;
@@ -703,18 +543,6 @@ interface CodexTool {
 interface CodexAdditionalToolsItem {
 	type: "additional_tools";
 	[key: string]: unknown;
-}
-
-function isCodexMessage(
-	item: CodexRequest["input"][number],
-): item is CodexMessage {
-	if (!("role" in item) || !("content" in item)) return false;
-	return (
-		(item.role === "user" ||
-			item.role === "assistant" ||
-			item.role === "system") &&
-		Array.isArray(item.content)
-	);
 }
 
 interface CodexRequest {
@@ -740,6 +568,15 @@ interface CodexRequest {
 		| { type: "function"; name: string };
 	parallel_tool_calls?: boolean;
 	max_output_tokens?: number;
+	text?: {
+		format?: {
+			type: "json_schema";
+			name: string;
+			schema: Record<string, unknown>;
+			strict: boolean;
+		};
+		[key: string]: unknown;
+	};
 	/**
 	 * Only ever set internally from a digest-verified prior response id (see
 	 * `selectCodexContinuationOwner` / KTD6). Never populated from a
@@ -750,14 +587,7 @@ interface CodexRequest {
 
 export interface CodexPromptCacheKeyDecision {
 	key: string | null;
-	assignment: "conversation" | "session" | null;
-	assignmentSource:
-		| "canary"
-		| "explicit_session_override"
-		| "prefix_shard"
-		| null;
 	effectiveMode: "conversation" | "session" | null;
-	cohortId: string | null;
 	conversationIdentity: string | null;
 	/** Canonical identity authorized by orchestration admission, if any. */
 	canonicalConversationIdentity: string | null;
@@ -772,25 +602,6 @@ export interface CodexPromptCacheKeyDecision {
 		| "rejected"
 		| "session"
 		| "ineligible";
-	webSocketConversationIdentity: string | null;
-}
-
-export type CodexExplicitBreakpointAction =
-	| "placed_source_marker"
-	| "placed_first_user_text"
-	| "skip_percent_control"
-	| "skip_non_gpt56"
-	| "skip_non_eligible_endpoint"
-	| "skip_no_prompt_cache_key"
-	| "skip_no_conversation"
-	| "skip_known_unsupported"
-	| "skip_rotated_cache_key_attempt"
-	| "skip_no_eligible_block";
-
-export interface CodexExplicitBreakpointDecision {
-	canary: "treatment" | "control" | "ineligible";
-	cohortId: string | null;
-	action: CodexExplicitBreakpointAction;
 }
 
 interface CodexConversionResult {
@@ -798,7 +609,6 @@ interface CodexConversionResult {
 	reasoningEffortRequested: ReasoningEffort | undefined;
 	reasoningEffortSource: AnthropicReasoningEffortSource;
 	cacheKeyDecision: CodexPromptCacheKeyDecision;
-	explicitBreakpointDecision: CodexExplicitBreakpointDecision;
 	orchestrationAdmission: OrchestrationAdmission;
 	/**
 	 * Diagnostic-only reasoning basis behind orchestrationAdmission, when an
@@ -822,6 +632,16 @@ interface AnthropicTextContent {
 	type: "text";
 	text: string;
 	cache_control?: { type?: string; ttl?: string };
+}
+
+interface AnthropicImageContent {
+	type: "image";
+	source?: {
+		type?: string;
+		media_type?: string;
+		data?: string;
+		url?: string;
+	};
 }
 
 interface AnthropicToolUse {
@@ -857,6 +677,7 @@ interface AnthropicThinkingBlock {
 
 type AnthropicContentBlock =
 	| AnthropicTextContent
+	| AnthropicImageContent
 	| AnthropicToolUse
 	| AnthropicToolResult
 	| AnthropicRedactedThinkingBlock
@@ -911,7 +732,14 @@ interface AnthropicRequest {
 	stream?: boolean;
 	tools?: AnthropicTool[];
 	tool_choice?: AnthropicToolChoice;
-	output_config?: { effort?: string };
+	output_config?: {
+		effort?: string;
+		format?: {
+			type: string;
+			schema?: Record<string, unknown>;
+			name?: string;
+		};
+	};
 	reasoning?: { effort?: string };
 	metadata?: { user_id?: string };
 	[key: string]: unknown;
@@ -922,7 +750,6 @@ interface AnthropicRequest {
 interface FunctionCallBuffer {
 	contentBlockIndex: number;
 	name: string;
-	callIdFingerprint: string | null;
 	arguments: string[];
 	/** Running byte total of buffered argument deltas, capped by TOOL_ARGS_PER_CALL_BYTE_CAP. */
 	bytes: number;
@@ -1073,6 +900,14 @@ interface StreamState {
 	rawVisibleEvents: number;
 	rawEventCounts: Record<CodexStreamEventCategory, number>;
 	rawBytes: number;
+	/** Upstream value reads, for dating the start of generation (#643). */
+	rawValueReads: number;
+	/** When the read carrying the first response.output_item.added arrived. */
+	generationStartedAt: number | null;
+	generationStartRead: number;
+	/** When the read carrying response.created arrived (#643). */
+	responseCreatedAt: number | null;
+	responseCreatedRead: number;
 	argumentDeltaBytes: number;
 	functionCallBytesPeak: number;
 	pendingReasoningBytes: number;
@@ -1113,8 +948,6 @@ interface StreamState {
 	};
 	// Newly emitted tool calls from this response only (not historical replay).
 	traceNewToolCalls: ToolCallSummary[];
-	turnStateOutputCallFingerprints: string[];
-	turnStateOutputCallsInvalid: boolean;
 	traceReasoningOutputItemCount: number;
 	traceReasoningEncryptedPresent: boolean;
 	traceReasoningUnrepresentableIdSkipCount: number;
@@ -1124,13 +957,6 @@ interface StreamState {
 	pendingReasoningBlocks: string[];
 	traceRequestId: string;
 	traceAttemptId?: string;
-	traceTurnStateHeaderPresent: boolean;
-	traceTurnState: string | null;
-	turnStateTerminalAction: CodexTurnStateTerminalAction | null;
-	finalizeTurnState: (
-		stopReason: "error" | "end_turn" | "tool_use" | "max_tokens" | "refusal",
-		outputLineage: CodexTurnStateLineage,
-	) => CodexTurnStateTerminalAction;
 	traceResponseId: string | null;
 	/** Last canonical Anthropic ping translated from allowlisted Codex progress. */
 	lastProgressPingAt: number | null;
@@ -1189,26 +1015,6 @@ function writeCodexStreamTerminalTrace(
 									: error
 										? "read_error"
 										: "unknown";
-	// A buffer still open at the terminal is a call the client was handed but that
-	// never completed upstream. Its fingerprint is missing, so the lineage would
-	// be an exact-looking subset of the turn upstream actually produced, and a
-	// continuation carrying only the completed calls would replay a token minted
-	// for a different turn. Only an exactly paired added/done set may be captured.
-	if (state.functionCallBlocks.size > 0) {
-		state.turnStateOutputCallsInvalid = true;
-	}
-	const outputLineage =
-		stopReason === "tool_use" && !state.turnStateOutputCallsInvalid
-			? normalizeCodexTurnStateFingerprints(
-					state.turnStateOutputCallFingerprints,
-				)
-			: stopReason === "tool_use"
-				? ({ kind: "invalid" } as const)
-				: ({ kind: "none" } as const);
-	state.turnStateTerminalAction = state.finalizeTurnState(
-		stopReason,
-		outputLineage,
-	);
 	writeCodexResponseTrace({
 		streamDiagnostics: codexStreamDiagnostics(state),
 		requestId: state.traceRequestId,
@@ -1219,10 +1025,7 @@ function writeCodexStreamTerminalTrace(
 			state.model,
 			state.accountId,
 			state.modelContextSnapshot,
-		)?.rawContextWindow,
-		turnStateHeaderPresent: state.traceTurnStateHeaderPresent,
-		turnState: state.traceTurnState,
-		turnStateTerminalAction: state.turnStateTerminalAction ?? "unknown_attempt",
+		)?.maxContextWindow,
 		responseId: state.traceResponseId,
 		summary: summarizeCodexResponse(
 			state.traceNewToolCalls,
@@ -1311,50 +1114,25 @@ interface CodexTransformOptions {
 	reasoningSnapshot?: ReturnType<typeof captureCodexModelReasoningSnapshot>;
 }
 
-interface CodexProcessResponseOptions {
-	/**
-	 * Whether this response belongs to a hosted-search attempt. Hosted attempts
-	 * are never registered with the turn-state coordinator, so they must not try
-	 * to finalize one: the lookup would miss and report `unknown_attempt`, which
-	 * is reserved for an attempt that was registered and then lost.
-	 */
-	hosted?: boolean;
-}
-
-// ── Native response-id continuation (KTD6/KTD7/KTD13) ───────────────────────
-//
-// A SEPARATE mechanism from the fork's own turn-state continuation
-// (turn-state.ts), scoped to the native Responses protocol lane only (a
-// request that reached this provider through the trusted Responses adapter,
-// see `x-better-ccflare-native-responses` below). Exactly one of
-// {"response-id", "turn-state", "none"} owns a given physical attempt; see
-// `selectCodexContinuationOwner`.
-//
-// Trust boundary: the client's own opt-in header
-// (`x-better-ccflare-codex-continuation: previous_response_id`) is read only
-// by the Responses adapter itself (openai-responses-adapter/src/handler.ts)
-// and carried inside the already-trust-gated
-// `__better_ccflare_codex_passthrough` carrier. A caller-supplied
-// `previous_response_id` value is NEVER consumed -- only an internally
-// computed, digest-verified prior response id may ever populate
-// `codexBody.previous_response_id`.
-
+// Native response-id continuation (KTD6/KTD7/KTD13) uses trusted adapter opt-in
+// or the explicitly enabled Messages lane. Only an internally computed,
+// digest-verified prior response ID may populate codexBody.previous_response_id;
+// a caller-supplied previous_response_id is never consumed.
 /** External opt-in header consumed only by the Responses adapter. */
-export const CODEX_CONTINUATION_HEADER = "x-better-ccflare-codex-continuation";
+export const CODEX_CONTINUATION_HEADER = "x-hov-router-codex-continuation";
 /**
  * Internal-only signal, set exclusively by proxy-operations.ts from a
  * server-verified check (`isResponsesAdapterRequest`), never trusted from a
  * raw client header. Deleted before any outbound transport.
  */
-export const CODEX_NATIVE_RESPONSES_HEADER =
-	"x-better-ccflare-native-responses";
+export const CODEX_NATIVE_RESPONSES_HEADER = "x-hov-router-native-responses";
 /**
  * Internal-only caller-identity digest, stamped by proxy-operations.ts from
  * the already-authenticated API key id for *this* physical request. Never
  * trusted from a raw client header; deleted before any outbound transport.
  */
 export const CODEX_AUTHENTICATED_CALLER_HEADER =
-	"x-better-ccflare-authenticated-caller";
+	"x-hov-router-authenticated-caller";
 
 /**
  * Behavior 1 (Messages-lane continuation): default-OFF gate. Nothing on the
@@ -1364,7 +1142,7 @@ export const CODEX_AUTHENTICATED_CALLER_HEADER =
  * 99f5dce0's own env var name.
  */
 export const CODEX_MESSAGES_CONTINUATION_ENV =
-	"CCFLARE_CODEX_MESSAGES_CONTINUATION";
+	"HOV_ROUTER_CODEX_MESSAGES_CONTINUATION";
 /**
  * Optional comma-separated allowlist of physical Codex models admitted to
  * Behavior 1. Undefined means "all models admitted" (once the flag above is
@@ -1373,9 +1151,9 @@ export const CODEX_MESSAGES_CONTINUATION_ENV =
  * splits to `[""]`, which never matches a real model id).
  */
 export const CODEX_MESSAGES_CONTINUATION_MODELS_ENV =
-	"CCFLARE_CODEX_MESSAGES_CONTINUATION_MODELS";
+	"HOV_ROUTER_CODEX_MESSAGES_CONTINUATION_MODELS";
 
-type CodexContinuationOwner = "response-id" | "turn-state" | "none";
+type CodexContinuationOwner = "response-id" | "none";
 /** Protocol lane discriminator, hashed into every response-id lane key so a
  * native-Responses checkpoint and a Messages-lane checkpoint can never be
  * reachable from one another, even for an identical account/model/caller/
@@ -1522,8 +1300,8 @@ function normalizeReplayItemForDigest(
 		// Retained server-side by the response id; excluded from the digest.
 		return { type: "reasoning" };
 	}
-	// Message items in this fork's `codexBody.input` (see `CodexMessage` /
-	// `isCodexMessage`) are recognized structurally -- role + a content
+	// Message items in this fork's `codexBody.input` (see `CodexMessage`)
+	// are recognized structurally -- role + a content
 	// array -- and never carry an explicit `type: "message"` discriminant
 	// (the field is optional on the wire and this fork's own converter never
 	// sets it). Requiring a literal `type === "message"` here would fail
@@ -1637,7 +1415,7 @@ function estimateCodexResponseIdCharge(
  * `CodexProvider.prepareCodexResponseIdRejectionRepair` returning `true`
  * before dispatching a retry -- this function alone never confirms the
  * attempt was response-id-owned, so a generic 400/404 that happens to
- * mention that field on a turn-state-owned or cold attempt is correctly
+ * mention that field on a non-response-id-owned or cold attempt is correctly
  * refused downstream instead of here.
  */
 export async function isCodexResponseIdRejectionError(
@@ -1696,7 +1474,6 @@ export class CodexProvider extends BaseProvider {
 	name = "codex";
 	private readonly streamLivenessOptions: CodexStreamLivenessOptions;
 	private readonly streamDrainDeadlineMs: number;
-	private readonly turnStateCoordinator = new CodexTurnStateCoordinator();
 
 	// ── Native response-id continuation state (KTD6/KTD7/KTD13) ──────────────
 	/** Keyed by lane digest (account+model+caller+session+config). */
@@ -1713,10 +1490,10 @@ export class CodexProvider extends BaseProvider {
 		string,
 		CodexPendingResponseIdCandidate
 	>();
-	/** Recorded once per physical attempt, before either facility has side effects. */
+	/** Recorded during transformation; preserves trace identity for aborted sends. */
 	private readonly continuationOwnerByAttempt = new Map<
 		string,
-		{ owner: CodexContinuationOwner; ts: number }
+		{ owner: CodexContinuationOwner; ts: number; requestId: string | null }
 	>();
 	/** Lane -> expiry. At most one repair per lane while suppressed. */
 	private readonly responseIdRejectedLanes = new Map<string, number>();
@@ -1749,43 +1526,17 @@ export class CodexProvider extends BaseProvider {
 			options.streamDrainDeadlineMs ?? CODEX_STREAM_DRAIN_DEADLINE_MS;
 	}
 
-	/**
-	 * Releases turn-state context for an attempt that was registered during
-	 * request transformation but will never be dispatched. Idempotent; see
-	 * `CodexTurnStateCoordinator.abortAttempt`.
-	 *
-	 * Also annuls the attempt's request trace, so analysis does not count a
-	 * candidate that never reached the wire as a physical request. That is
-	 * deliberately not conditional on turn-state eligibility: the request record
-	 * was written for this attempt whatever arm it landed in, so the correction
-	 * has to be written the same way.
-	 */
-	abortTurnStateAttempt(attemptId: string | null | undefined): void {
-		const requestId = this.turnStateCoordinator.abortAttempt(attemptId);
+	/** Annuls a never-sent attempt with a trace tombstone and releases response-id state. */
+	abortAttempt(attemptId: string | null | undefined): void {
+		const requestId = attemptId
+			? this.continuationOwnerByAttempt.get(attemptId)?.requestId
+			: null;
 		writeCodexAbortedAttemptTrace({ attemptId, requestId });
 		this.releaseCodexResponseIdAttempt(attemptId);
 	}
 
-	/**
-	 * Releases an attempt that reached the wire but never produced a response --
-	 * a socket, TLS, timeout, or abort failure after dispatch.
-	 *
-	 * Such an attempt never reaches `processResponse`, so nothing else finalizes
-	 * it. Left registered it reads as live, which keeps its logical request's
-	 * lease held and suppresses every later turn on the scope until the attempt
-	 * TTL expires. Deliberately writes no `attempt_aborted` tombstone: that record
-	 * means "never sent", and this request was sent -- annulling it would erase a
-	 * real physical attempt from requests-per-key and fallback accounting.
-	 *
-	 * The pending turn is left intact on purpose. The send's effect upstream is
-	 * unknown, and the official contract's answer to that is precisely to replay
-	 * the same token on a compatible retry, so discarding it here would forfeit
-	 * the reuse this canary exists to measure.
-	 */
-	releaseDispatchedTurnStateAttempt(
-		attemptId: string | null | undefined,
-	): void {
-		this.turnStateCoordinator.abortAttempt(attemptId);
+	/** Releases a sent attempt after transport failure. No tombstone: it reached the wire. */
+	releaseDispatchedAttempt(attemptId: string | null | undefined): void {
 		this.releaseCodexResponseIdAttempt(attemptId);
 	}
 
@@ -1957,16 +1708,14 @@ export class CodexProvider extends BaseProvider {
 	 * KTD6: selects exactly one continuation owner for this physical attempt
 	 * and, when response-id owns it, mutates the codex request in place
 	 * (setting `previous_response_id` and truncating `input` to the new tail)
-	 * and stages a pending candidate keyed by `attemptId`. Must run, and must
-	 * fully resolve ownership, before `CodexTurnStateCoordinator.beginAttempt`
-	 * is invoked for this attempt.
+	 * and stages a pending candidate keyed by `attemptId`.
 	 */
 	private selectCodexResponseIdOwner(params: {
 		nativeResponses: boolean;
 		continuationOptIn: boolean;
 		/**
 		 * Behavior 1 (Messages-lane continuation): true iff
-		 * `CCFLARE_CODEX_MESSAGES_CONTINUATION=1` (and, when set, the optional
+		 * `HOV_ROUTER_CODEX_MESSAGES_CONTINUATION=1` (and, when set, the optional
 		 * model allowlist admits this physical model) for a request that did
 		 * NOT arrive through the trusted Responses adapter. Only ever
 		 * consulted when `!nativeResponses`; a native-Responses attempt is
@@ -1998,20 +1747,7 @@ export class CodexProvider extends BaseProvider {
 		// opt-in) or the plain Messages lane (server-verified ABSENCE of that
 		// header + the default-OFF env flag, and optional model filter).
 		const eligible = nativeResponses ? continuationOptIn : messagesLaneAdmitted;
-		if (
-			!eligible ||
-			!attemptId ||
-			hosted ||
-			// A request declaring a custom (non-function) tool takes the raw
-			// Responses passthrough branch in processResponse
-			// (buildCustomToolCallPassthroughResponse), which never runs
-			// processEvents/handleCodexEvent at all. Claiming response-id
-			// ownership here would suppress turn-state for nothing -- no
-			// checkpoint can ever be committed on that path -- and would leak
-			// the KTD13 charge staged below. Fail closed to "turn-state" (or
-			// "none") instead.
-			customToolsDeclared
-		) {
+		if (!eligible || !attemptId || hosted || customToolsDeclared) {
 			return false;
 		}
 		const protocol: CodexResponseIdProtocol = nativeResponses
@@ -2066,8 +1802,6 @@ export class CodexProvider extends BaseProvider {
 		this.responseIdLanes.set(lane, laneEntry);
 		if (matchedPrefixLength > 0 && laneState) {
 			codexBody.previous_response_id = laneState.responseId;
-			// Only response-id projection truncates input; fork turn-state
-			// never does.
 			codexBody.input = codexBody.input.slice(matchedPrefixLength);
 			laneState.lastUsedAt = Date.now();
 		}
@@ -2152,7 +1886,7 @@ export class CodexProvider extends BaseProvider {
 	 * frame loop, directly, once the rest of the chunk containing the
 	 * terminal event has been scanned for a same-chunk trailing frame (see
 	 * `state.responseIdTailTainted`) -- this is the ONLY call site when the
-	 * KTD7 move-only handoff below is not eligible (turn-state-owned
+	 * KTD7 move-only handoff below is not eligible (non-response-id-owned
 	 * attempts, an already-tainted same-chunk tail, or no reader/pending
 	 * candidate to hand off); and (2) `runCodexResponseIdTailValidator`,
 	 * asynchronously, once that dedicated validator has independently
@@ -2476,7 +2210,7 @@ export class CodexProvider extends BaseProvider {
 				capabilityProofKey,
 				physicalModel,
 			) => {
-				const requestId = response.headers.get("x-better-ccflare-request-id");
+				const requestId = response.headers.get("x-hov-router-request-id");
 				if (requestId) this.requestStreamById.delete(requestId);
 				return processCodexHostedSearchResponse({
 					response,
@@ -2488,20 +2222,12 @@ export class CodexProvider extends BaseProvider {
 					sanitizeClientFunctionArguments: (name, argumentsJson) =>
 						this.sanitizeToolUsePartialJson(name, argumentsJson),
 					fallback: () =>
-						// Hosted search never registers a turn-state attempt (it has no
-						// reachable turn-state terminal), so finalizing here would look
-						// up an attempt the coordinator was never told about and report
-						// `unknown_attempt` -- a counter that otherwise means "we lost
-						// an attempt we should still have". Say `ineligible` instead,
-						// which is what this attempt actually was. Thread the identity
-						// captured (at admission, when available) into telemetry so a
-						// later catalog publication cannot change this attempt's
-						// reported capacity.
+						// Preserve the admission-time capacity snapshot in fallback telemetry.
 						this.processResponse(
 							response,
 							context.account,
 							undefined,
-							{ hosted: true },
+							undefined,
 							identity.modelContextSnapshot,
 						),
 				});
@@ -2517,12 +2243,6 @@ export class CodexProvider extends BaseProvider {
 				? {
 						extractTierInfo: (response: Response) =>
 							this.extractTierInfo?.(response) ?? Promise.resolve(null),
-					}
-				: {}),
-			...(this.extractUsageInfo
-				? {
-						extractUsageInfo: (response: Response) =>
-							this.extractUsageInfo?.(response) ?? Promise.resolve(null),
 					}
 				: {}),
 		});
@@ -2553,8 +2273,8 @@ export class CodexProvider extends BaseProvider {
 				};
 	}
 	override readonly cacheReplayModelStrategy = "transformed-body" as const;
-	// Fallback map: proxy-operations.ts injects x-better-ccflare-request-id and
-	// x-better-ccflare-request-stream into the upstream response before calling
+	// Fallback map: proxy-operations.ts injects x-hov-router-request-id and
+	// x-hov-router-request-stream into the upstream response before calling
 	// processResponse, so headerRequestedStream is normally set. This map covers
 	// the race where a response arrives after the 30s TTL sweep evicts the entry,
 	// and the 529 in-place retry path (which doesn't re-tag those headers).
@@ -2700,40 +2420,60 @@ export class CodexProvider extends BaseProvider {
 		});
 
 		if (!response.ok) {
-			let errorData: unknown = null;
+			// Only a body read to its end is evidence. A body that hit the bound
+			// could mean something else in its trailing bytes, and an unreadable
+			// one says nothing, so neither may quarantine an account.
 			let responseText = "";
-			let responseTextTruncated = false;
+			let bodyComplete = false;
 			try {
 				const bounded = await readBoundedOAuthResponseText(response);
 				responseText = bounded.text;
-				responseTextTruncated = bounded.truncated;
-				errorData = JSON.parse(responseText);
+				bodyComplete = !bounded.truncated;
 			} catch {
-				// ignore
+				// Unreadable body: classified by status alone, never quarantined.
+			}
+			let errorData: unknown = null;
+			if (bodyComplete) {
+				try {
+					errorData = JSON.parse(responseText);
+				} catch {
+					// Not JSON; the exact-code check below still reads the text.
+				}
 			}
 
-			// A response that hit the bound is not authoritative. Even if the
-			// bounded prefix happens to be valid JSON, trailing bytes could change
-			// its meaning, so it must never quarantine an account.
-			const errorCode = responseTextTruncated
-				? ""
-				: getOAuthErrorCode(errorData) || getExactOAuthErrorCode(responseText);
-			const errorMessage = errorCode || `HTTP ${response.status}`;
+			const errorCode = bodyComplete
+				? getOAuthErrorCode(errorData) || getExactOAuthErrorCode(responseText)
+				: "";
+			// OpenAI's own code, for the log only. The IdP controls this body and
+			// may echo what we sent, so a label found inside the attempted refresh
+			// token is dropped, and the free-text description is never logged.
+			const label = bodyComplete ? getOAuthErrorCodeLabel(responseText) : "";
+			const loggedCode =
+				errorCode ||
+				(label && !account.refresh_token.toLowerCase().includes(label)
+					? label
+					: "");
+			const failureMessage = `Failed to refresh Codex token for account ${account.name}: HTTP ${response.status}${loggedCode ? ` ${loggedCode}` : ""}`;
 
-			// Rotating refresh tokens: reuse → terminal, must re-auth. Throw the
-			// typed error so the refresh chokepoint pauses the account for reauth
-			// (detection is by type, not by message wording).
-			if (errorCode === "refresh_token_reused") {
+			// OpenAI's Codex CLI treats every refresh 401 as permanent: the
+			// refresh token is dead and only a new sign-in recovers it. A known
+			// refresh-token code means the same at any status. A 401 that rejects
+			// the client rather than the grant (RFC 6749 §5.2) is a router
+			// misconfiguration, not a dead login, so it never quarantines. The
+			// client codes are matched as whole words anywhere in the body, so a
+			// non-standard shape such as `error=invalid_client` still counts. The
+			// match only exempts and never reaches the log line.
+			const clientRejected =
+				bodyComplete && CLIENT_REJECTION_CODE.test(responseText);
+			if (
+				errorCode ||
+				(response.status === 401 && bodyComplete && !clientRejected)
+			) {
 				throw new OAuthRefreshTokenError(
 					account.id,
-					`Codex refresh_token_reused for account ${account.name}. Please re-authenticate with: bun run cli --reauthenticate ${account.name}`,
-					errorCode,
+					`${failureMessage}. To re-authenticate, ${reauthInstruction("codex", account.name)}.`,
+					errorCode || undefined,
 				);
-			}
-
-			const failureMessage = `Failed to refresh Codex token for account ${account.name}: ${errorMessage}`;
-			if (errorCode) {
-				throw new OAuthRefreshTokenError(account.id, failureMessage, errorCode);
 			}
 			throw new Error(failureMessage);
 		}
@@ -2748,6 +2488,7 @@ export class CodexProvider extends BaseProvider {
 			access_token: string;
 			refresh_token: string;
 			expires_in: number;
+			id_token?: string;
 		};
 		try {
 			json = JSON.parse(bounded.text) as typeof json;
@@ -2772,6 +2513,10 @@ export class CodexProvider extends BaseProvider {
 			// OpenAI issues a new refresh token on each refresh (rotating)
 			refreshToken: json.refresh_token,
 			expiresAt: Date.now() + json.expires_in * 1000,
+			// The reissued id_token repeats the sign-in's subscription claims.
+			subscriptionActiveUntil: extractChatGptSubscriptionActiveUntil(
+				json.id_token,
+			),
 		};
 	}
 
@@ -2808,11 +2553,12 @@ export class CodexProvider extends BaseProvider {
 		newHeaders.delete("anthropic-beta");
 		newHeaders.delete("x-api-key");
 		newHeaders.delete("host");
-		newHeaders.delete(CODEX_TURN_STATE_HEADER);
+		newHeaders.delete(CODEX_CLIENT_TURN_STATE_HEADER);
+		newHeaders.delete(CODEX_RESPONSES_LITE_HEADER);
 
 		// Remove internal proxy headers.
 		for (const key of [...newHeaders.keys()]) {
-			if (key.startsWith("x-better-ccflare-")) {
+			if (key.startsWith("x-hov-router-")) {
 				newHeaders.delete(key);
 			}
 		}
@@ -2863,10 +2609,10 @@ export class CodexProvider extends BaseProvider {
 			ingress_digest: cacheDigest(randomUUID()),
 			path: nativeResponses ? "native" : "legacy",
 			gateway_request_digest: gatewayIdentity(
-				"x-better-ccflare-gateway-request-digest",
+				"x-hov-router-gateway-request-digest",
 			),
 			gateway_attempt_digest: gatewayIdentity(
-				"x-better-ccflare-gateway-attempt-digest",
+				"x-hov-router-gateway-attempt-digest",
 			),
 		};
 		recordCacheLifecycle({ ...facts, event: "request_received" });
@@ -2949,11 +2695,11 @@ export class CodexProvider extends BaseProvider {
 			: null;
 		if (
 			request.headers.has(CODEX_LOGICAL_MODEL_FAMILY_HEADER) ||
-			request.headers.has(CODEX_TURN_STATE_HEADER)
+			request.headers.has(CODEX_CLIENT_TURN_STATE_HEADER)
 		) {
 			const sanitizedHeaders = new Headers(request.headers);
 			sanitizedHeaders.delete(CODEX_LOGICAL_MODEL_FAMILY_HEADER);
-			sanitizedHeaders.delete(CODEX_TURN_STATE_HEADER);
+			sanitizedHeaders.delete(CODEX_CLIENT_TURN_STATE_HEADER);
 			request = new Request(request, { headers: sanitizedHeaders });
 		}
 		// /v1/models is a GET passthrough to the subscription catalog endpoint.
@@ -2981,18 +2727,25 @@ export class CodexProvider extends BaseProvider {
 		try {
 			this.sweepRequestStreamById();
 			this.sweepRequestToolSchemasById();
-			const rawBody = (await request.json()) as AnthropicRequest;
-			const passthrough = rawBody.__better_ccflare_codex_passthrough as
+			const requestMeta = getRequestBodyMetadata(request);
+			const parsedRaw =
+				requestMeta?.parsed !== undefined
+					? (requestMeta.parsed as AnthropicRequest)
+					: ((await request.json()) as AnthropicRequest);
+			const passthrough = parsedRaw.__hov_router_codex_passthrough as
 				| Record<string, unknown>
 				| undefined;
 			// This carrier is private proxy metadata, never part of the upstream
-			// Responses schema. Consume it before serializing the Codex request.
-			delete rawBody.__better_ccflare_codex_passthrough;
-			const body = applySkillElision(
-				this.name,
-				rawBody,
-				resolveSkillElisionBlockedSkills(),
-			);
+			// Responses schema. Consume it before serializing the Codex request
+			// without mutating any shared parsed body cache in place.
+			let body: AnthropicRequest = parsedRaw;
+			if ("__hov_router_codex_passthrough" in parsedRaw) {
+				const {
+					__hov_router_codex_passthrough: _dropped,
+					...withoutPassthrough
+				} = parsedRaw;
+				body = withoutPassthrough as AnthropicRequest;
+			}
 			const logicalModelFamily =
 				trustedLogicalModelFamily ?? getModelFamily(body.model);
 			if (isSyntheticCountTokens) {
@@ -3001,7 +2754,7 @@ export class CodexProvider extends BaseProvider {
 						request,
 						501,
 						"not_implemented_error",
-						"Codex does not support count_tokens; synthetic estimates are disabled (CCFLARE_CODEX_SYNTHETIC_COUNT_TOKENS=0).",
+						"Codex does not support count_tokens; synthetic estimates are disabled (HOV_ROUTER_CODEX_SYNTHETIC_COUNT_TOKENS=0).",
 					);
 				}
 				return this.createSyntheticCountTokensResponse(request, body);
@@ -3020,18 +2773,18 @@ export class CodexProvider extends BaseProvider {
 				);
 			}
 
-			const requestId = request.headers.get("x-better-ccflare-request-id");
-			const attemptId = request.headers.get("x-better-ccflare-attempt-id");
+			const requestId = request.headers.get("x-hov-router-request-id");
+			const attemptId = request.headers.get("x-hov-router-attempt-id");
 			const attemptOrdinal = Number.parseInt(
-				request.headers.get("x-better-ccflare-attempt-ordinal") ?? "",
+				request.headers.get("x-hov-router-attempt-ordinal") ?? "",
 				10,
 			);
 			const attemptCause = request.headers.get(
-				"x-better-ccflare-attempt-cause",
+				"x-hov-router-attempt-cause",
 			) as Parameters<typeof writeCodexTrace>[0]["attemptCause"];
-			const finalModel = request.headers.get("x-better-ccflare-final-model");
+			const finalModel = request.headers.get("x-hov-router-final-model");
 			const isAttributedAgent =
-				request.headers.get("x-better-ccflare-attributed-agent") === "true";
+				request.headers.get("x-hov-router-attributed-agent") === "true";
 			if (requestId) {
 				this.requestToolSchemasById.set(requestId, {
 					tools: this.buildToolSchemaMap(body.tools),
@@ -3043,7 +2796,6 @@ export class CodexProvider extends BaseProvider {
 				reasoningEffortRequested,
 				reasoningEffortSource,
 				cacheKeyDecision,
-				explicitBreakpointDecision,
 				orchestrationAdmission,
 				orchestrationBasis,
 				filteredToolNames,
@@ -3060,7 +2812,6 @@ export class CodexProvider extends BaseProvider {
 					requestId
 					? requestId.slice(0, CODEX_CACHE_LANE_RESCUE_SALT_MAX_CHARS)
 					: undefined,
-				request.url,
 				finalModel ?? undefined,
 				logicalModelFamily,
 				passthrough,
@@ -3083,17 +2834,6 @@ export class CodexProvider extends BaseProvider {
 				codexBody.input.some(
 					(item) => (item as { type?: string }).type === "additional_tools",
 				);
-			// KTD6: resolve the single continuation owner for this physical
-			// attempt before CodexTurnStateCoordinator.beginAttempt runs. Either
-			// a server-verified native-Responses request (see
-			// prepareAttemptHeaders in proxy-operations.ts) with an explicit
-			// client opt-in (`continuation_strategy: "previous_response_id"`,
-			// carried only through the already-trust-gated passthrough
-			// carrier), or -- Behavior 1 -- a plain Claude Messages request
-			// (server-verified ABSENCE of the native-Responses header) with
-			// the default-OFF CCFLARE_CODEX_MESSAGES_CONTINUATION=1 env flag
-			// (and optional model allowlist) is eligible; everything else
-			// falls through to the fork's own turn-state mechanism unchanged.
 			this.sweepCodexResponseIdState();
 			const nativeResponses =
 				request.headers.get(CODEX_NATIVE_RESPONSES_HEADER) === "1";
@@ -3126,43 +2866,13 @@ export class CodexProvider extends BaseProvider {
 			});
 			if (attemptId) {
 				this.continuationOwnerByAttempt.set(attemptId, {
-					owner: responseIdOwns ? "response-id" : "turn-state",
+					owner: responseIdOwns ? "response-id" : "none",
+					requestId,
 					ts: Date.now(),
 				});
 			}
-			// KTD6 owner exclusivity: response-id and turn-state never both own
-			// the same physical attempt. When response-id owns it, turn-state's
-			// own beginAttempt (percentage/cohort gating, token issuance, replay
-			// bookkeeping) must not run at all for this attempt -- not run and
-			// discarded, never run.
-			const turnStateDecision = responseIdOwns
-				? {
-						arm: "ineligible" as const,
-						cohortId: null,
-						action: "response_id_owned" as const,
-						replayApplied: false,
-						turnState: undefined,
-					}
-				: this.turnStateCoordinator.beginAttempt({
-						accountId: account?.id,
-						model: codexBody.model,
-						conversationIdentity: sessionIdentity,
-						requestId,
-						attemptId,
-						attemptCause: attemptCause as CodexTurnStateAttemptCause | null,
-						eligibleEndpoint: isSubscriptionEndpoint,
-						hosted: options.hosted === true,
-						lineage: extractCodexTurnStateLineage(body.messages),
-						// Reported from the converted body, not the client's messages: those
-						// are what lineage is derived from, but conversion is free to append
-						// after them (see the Skill nudge in convertToCodexFormat).
-						continuationTailIntact: codexInputEndsWithToolOutput(
-							codexBody.input,
-						),
-					});
 			// The subscription backend derives prompt-cache affinity from the
-			// `session-id` request header (see affinity-headers.ts), so the same
-			// headers ride on the HTTP request and the WebSocket handshake copy.
+			// `session-id` request header (see affinity-headers.ts).
 			// Applied before the trace so the record can prove what went on the wire.
 			const newHeaders = new Headers(request.headers);
 			const affinityDecision = applyCodexAffinityHeaders(newHeaders, {
@@ -3171,76 +2881,63 @@ export class CodexProvider extends BaseProvider {
 				subscriptionEndpoint: isSubscriptionEndpoint,
 				preserveClientSessionIdentity: nativeResponses,
 			});
-			// Best-effort, env-gated observability (no-op unless CCFLARE_CODEX_TRACE_DIR set).
-			writeCodexTrace({
-				requestId: requestId ?? undefined,
-				attemptId: attemptId ?? undefined,
-				attemptOrdinal: Number.isFinite(attemptOrdinal)
-					? attemptOrdinal
-					: undefined,
-				attemptCause: attemptCause ?? undefined,
-				account: account?.name,
-				modelIn: body.model,
-				modelOut: codexBody.model,
-				logicalReasoningEffortRequested: reasoningEffortRequested,
-				logicalReasoningEffortSource: reasoningEffortSource,
-				physicalReasoningEffortApplied: codexBody.reasoning?.effort,
-				messageCount: body.messages.length,
-				sessionKeyHash: this.hashSessionKey(body),
-				promptCacheKeySet: Boolean(codexBody.prompt_cache_key),
-				promptCacheKeyId: codexBody.prompt_cache_key
-					? codexBody.prompt_cache_key.slice(-16)
-					: null,
-				affinitySessionIdentity: affinityDecision.sessionIdentity,
-				affinityRoutingHint: affinityDecision.routingHint,
-				cacheKeyMode: cacheKeyDecision.effectiveMode,
-				cacheKeyAssignment: cacheKeyDecision.assignment,
-				cacheKeyCohortId: cacheKeyDecision.cohortId,
-				conversationId:
-					cacheKeyDecision.conversationIdentity?.slice(0, 16) ?? null,
-				cacheKeyAssignmentSource: cacheKeyDecision.assignmentSource,
-				cacheKeyContinuityBasis: cacheKeyDecision.continuityBasis,
-				cacheKeyContinuityApplied: cacheKeyDecision.continuityApplied,
-				continuityEvidenceId:
-					cacheKeyDecision.effectiveMode === "conversation"
-						? (cacheKeyDecision.canonicalConversationIdentity?.slice(0, 16) ??
+			// Best-effort, env-gated observability (no-op unless HOV_ROUTER_CODEX_TRACE_DIR set).
+			if (isCodexTraceEnabled()) {
+				writeCodexTrace({
+					requestId: requestId ?? undefined,
+					attemptId: attemptId ?? undefined,
+					attemptOrdinal: Number.isFinite(attemptOrdinal)
+						? attemptOrdinal
+						: undefined,
+					attemptCause: attemptCause ?? undefined,
+					account: account?.name,
+					modelIn: body.model,
+					modelOut: codexBody.model,
+					logicalReasoningEffortRequested: reasoningEffortRequested,
+					logicalReasoningEffortSource: reasoningEffortSource,
+					physicalReasoningEffortApplied: codexBody.reasoning?.effort,
+					messageCount: body.messages.length,
+					sessionKeyHash: this.hashSessionKey(body),
+					promptCacheKeySet: Boolean(codexBody.prompt_cache_key),
+					promptCacheKeyId: codexBody.prompt_cache_key
+						? codexBody.prompt_cache_key.slice(-16)
+						: null,
+					affinitySessionIdentity: affinityDecision.sessionIdentity,
+					affinityRoutingHint: affinityDecision.routingHint,
+					cacheKeyMode: cacheKeyDecision.effectiveMode,
+					conversationId:
+						cacheKeyDecision.conversationIdentity?.slice(0, 16) ?? null,
+					cacheKeyContinuityBasis: cacheKeyDecision.continuityBasis,
+					cacheKeyContinuityApplied: cacheKeyDecision.continuityApplied,
+					continuityEvidenceId:
+						cacheKeyDecision.effectiveMode === "conversation"
+							? (cacheKeyDecision.canonicalConversationIdentity?.slice(0, 16) ??
+								null)
+							: null,
+					canonicalConversationId: cacheKeyDecision.continuityApplied
+						? (cacheKeyDecision.selectedConversationIdentity?.slice(0, 16) ??
 							null)
 						: null,
-				canonicalConversationId: cacheKeyDecision.continuityApplied
-					? (cacheKeyDecision.selectedConversationIdentity?.slice(0, 16) ??
-						null)
-					: null,
-				explicitBreakpointCanary: explicitBreakpointDecision.canary,
-				explicitBreakpointCohortId: explicitBreakpointDecision.cohortId,
-				explicitBreakpointAction: explicitBreakpointDecision.action,
-				pacingCanary: request.headers.get("x-better-ccflare-pacing-canary"),
-				pacingCohortId: request.headers.get(
-					"x-better-ccflare-pacing-cohort-id",
-				),
-				pacingAction: request.headers.get("x-better-ccflare-pacing-action"),
-				pacingRole: request.headers.get("x-better-ccflare-pacing-role"),
-				pacingWaitMs: request.headers.get("x-better-ccflare-pacing-wait-ms"),
-				pacingReleaseReason: request.headers.get(
-					"x-better-ccflare-pacing-release-reason",
-				),
-				turnStateArm: turnStateDecision.arm,
-				turnStateCohortId: turnStateDecision.cohortId,
-				turnStateRequestAction: turnStateDecision.action,
-				turnStateReplayApplied: turnStateDecision.replayApplied,
-				turnState: turnStateDecision.turnState,
-				isDescendant: isAttributedAgent,
-				orchestrationAdmission,
-				orchestrationBasis,
-				orchestrationDemotionObserved,
-				elapsedMsSinceRoot,
-				toolsBeforeCount: body.tools?.length ?? 0,
-				filteredToolNames,
-				instructions: codexBody.instructions,
-				tools: codexBody.tools,
-				codexInput: codexBody.input,
-				anthropicRequest: body,
-				codexRequest: codexBody,
-			});
+					pacingCohortId: request.headers.get("x-hov-router-pacing-cohort-id"),
+					pacingRole: request.headers.get("x-hov-router-pacing-role"),
+					pacingWaitMs: request.headers.get("x-hov-router-pacing-wait-ms"),
+					pacingReleaseReason: request.headers.get(
+						"x-hov-router-pacing-release-reason",
+					),
+					isDescendant: isAttributedAgent,
+					orchestrationAdmission,
+					orchestrationBasis,
+					orchestrationDemotionObserved,
+					elapsedMsSinceRoot,
+					toolsBeforeCount: body.tools?.length ?? 0,
+					filteredToolNames,
+					instructions: codexBody.instructions,
+					tools: codexBody.tools,
+					codexInput: codexBody.input,
+					anthropicRequest: body,
+					codexRequest: codexBody,
+				});
+			}
 
 			// hasCustomTools was already computed above (before any response-id
 			// input truncation) so processResponse's buffering-skip decision and
@@ -3254,49 +2951,45 @@ export class CodexProvider extends BaseProvider {
 			}
 
 			newHeaders.set("content-type", "application/json");
-			newHeaders.delete(CODEX_TURN_STATE_HEADER);
-			if (turnStateDecision.turnState) {
-				newHeaders.set(CODEX_TURN_STATE_HEADER, turnStateDecision.turnState);
-			}
+			newHeaders.delete(CODEX_CLIENT_TURN_STATE_HEADER);
 			newHeaders.set(
-				"x-better-ccflare-request-stream",
+				"x-hov-router-request-stream",
 				body.stream === true ? "true" : "false",
 			);
 			newHeaders.set(
-				"x-better-ccflare-codex-custom-tools",
+				"x-hov-router-codex-custom-tools",
 				hasCustomTools ? "true" : "false",
 			);
-			newHeaders.delete(CODEX_CONVERSATION_ID_HEADER);
-			if (cacheKeyDecision.webSocketConversationIdentity) {
-				newHeaders.set(
-					CODEX_CONVERSATION_ID_HEADER,
-					cacheKeyDecision.webSocketConversationIdentity,
-				);
-			}
-
-			newHeaders.delete("x-better-ccflare-request-id");
-			newHeaders.delete("x-better-ccflare-attempt-id");
-			newHeaders.delete("x-better-ccflare-attempt-ordinal");
-			newHeaders.delete("x-better-ccflare-attempt-cause");
-			newHeaders.delete("x-better-ccflare-final-model");
-			newHeaders.delete("x-better-ccflare-attributed-agent");
-			newHeaders.delete("x-better-ccflare-pacing-canary");
-			newHeaders.delete("x-better-ccflare-pacing-cohort-id");
-			newHeaders.delete("x-better-ccflare-pacing-action");
-			newHeaders.delete("x-better-ccflare-pacing-role");
-			newHeaders.delete("x-better-ccflare-pacing-wait-ms");
-			newHeaders.delete("x-better-ccflare-pacing-release-reason");
+			newHeaders.delete("x-hov-router-request-id");
+			newHeaders.delete("x-hov-router-attempt-id");
+			newHeaders.delete("x-hov-router-attempt-ordinal");
+			newHeaders.delete("x-hov-router-attempt-cause");
+			newHeaders.delete("x-hov-router-final-model");
+			newHeaders.delete("x-hov-router-attributed-agent");
+			newHeaders.delete("x-hov-router-pacing-canary");
+			newHeaders.delete("x-hov-router-pacing-cohort-id");
+			newHeaders.delete("x-hov-router-pacing-action");
+			newHeaders.delete("x-hov-router-pacing-role");
+			newHeaders.delete("x-hov-router-pacing-wait-ms");
+			newHeaders.delete("x-hov-router-pacing-release-reason");
 			newHeaders.delete(CODEX_NATIVE_RESPONSES_HEADER);
 			newHeaders.delete(CODEX_AUTHENTICATED_CALLER_HEADER);
 			newHeaders.delete("content-length");
 
 			const serializedBody = JSON.stringify(codexBody);
 
-			return new Request(request.url, {
-				method: request.method,
-				headers: newHeaders,
-				body: serializedBody,
-			});
+			return attachRequestBodyMetadata(
+				new Request(request.url, {
+					method: request.method,
+					headers: newHeaders,
+					body: serializedBody,
+				}),
+				{
+					text: serializedBody,
+					parsed: codexBody as unknown as Record<string, unknown>,
+					parsedMutable: false,
+				},
+			);
 		} catch (error) {
 			if (error instanceof ValidationError) {
 				throw error;
@@ -3318,16 +3011,14 @@ export class CodexProvider extends BaseProvider {
 	 * @param _requestHeaders - Third positional slot in the `Provider` contract.
 	 * Codex does not read it, but it is accepted so this stays assignable to the
 	 * shared signature -- the same collision that bit `transformRequestBody`.
-	 * @param drainAbortOrOptions - The shared contract supplies the exact fetch's
-	 * abort controller in this slot. Codex-owned hosted-search callers may instead
-	 * pass private turn-state options; exact response ownership wins when both an
-	 * explicit controller and a registered response controller exist.
+	 * @param explicitDrainAbort - Abort controller for this fetch. A registered
+	 * response controller takes precedence so cleanup follows exact ownership.
 	 */
 	async processResponse(
 		response: Response,
 		account: Account | null,
 		_requestHeaders?: Headers,
-		drainAbortOrOptions: AbortController | CodexProcessResponseOptions = {},
+		explicitDrainAbort?: AbortController,
 		attemptSnapshot?: CodexModelContextSnapshot,
 	): Promise<Response> {
 		const accountId = account?.id;
@@ -3337,24 +3028,18 @@ export class CodexProvider extends BaseProvider {
 				: accountId
 					? captureCodexModelContextSnapshot(accountId)
 					: null;
-		const options =
-			drainAbortOrOptions instanceof AbortController ? {} : drainAbortOrOptions;
-		const explicitDrainAbort =
-			drainAbortOrOptions instanceof AbortController
-				? drainAbortOrOptions
-				: undefined;
 		const drainAbort =
 			getResponseDrainTransport(response) ?? explicitDrainAbort;
 
 		// /v1/models responses: translate Codex format → OpenAI /v1/models format
 		// with full capability fields preserved for the CLI.
-		const requestPath = response.headers.get("x-better-ccflare-request-path");
+		const requestPath = response.headers.get("x-hov-router-request-path");
 		if (requestPath === "/v1/models") {
 			return this.transformModelsListResponse(response);
 		}
 
 		const contentType = response.headers.get("content-type");
-		const requestId = response.headers.get("x-better-ccflare-request-id");
+		const requestId = response.headers.get("x-hov-router-request-id");
 		const fallbackEntry = requestId
 			? this.requestStreamById.get(requestId)
 			: undefined;
@@ -3366,15 +3051,12 @@ export class CodexProvider extends BaseProvider {
 				ts: Date.now(),
 			});
 		}
-		const attemptId = response.headers.get("x-better-ccflare-attempt-id");
-		const turnStateHeaderPresent = response.headers.has(
-			CODEX_TURN_STATE_HEADER,
-		);
-		const turnState = response.headers.get(CODEX_TURN_STATE_HEADER);
+		const attemptId = response.headers.get("x-hov-router-attempt-id");
+
 		const finalModel =
-			response.headers.get("x-better-ccflare-final-model") ?? undefined;
+			response.headers.get("x-hov-router-final-model") ?? undefined;
 		const headerRequestedStream = response.headers.get(
-			"x-better-ccflare-request-stream",
+			"x-hov-router-request-stream",
 		);
 		const requestedStream =
 			headerRequestedStream === "true"
@@ -3383,7 +3065,7 @@ export class CodexProvider extends BaseProvider {
 					? false
 					: (fallbackEntry?.stream ?? true);
 		const headerCustomTools = response.headers.get(
-			"x-better-ccflare-codex-custom-tools",
+			"x-hov-router-codex-custom-tools",
 		);
 		const mightHaveCustomToolCalls =
 			headerCustomTools === "true"
@@ -3404,7 +3086,6 @@ export class CodexProvider extends BaseProvider {
 						requestId ?? undefined,
 						attemptId ?? undefined,
 						finalModel,
-						options.hosted === true,
 						drainAbort,
 						accountId,
 						modelContextSnapshot,
@@ -3415,7 +3096,6 @@ export class CodexProvider extends BaseProvider {
 					requestId ?? undefined,
 					attemptId ?? undefined,
 					finalModel,
-					options.hosted === true,
 					drainAbort,
 					accountId,
 					modelContextSnapshot,
@@ -3488,7 +3168,6 @@ export class CodexProvider extends BaseProvider {
 					requestId ?? undefined,
 					attemptId ?? undefined,
 					finalModel,
-					options.hosted === true,
 					drainAbort,
 					accountId,
 					modelContextSnapshot,
@@ -3499,7 +3178,6 @@ export class CodexProvider extends BaseProvider {
 				requestId ?? undefined,
 				attemptId ?? undefined,
 				finalModel,
-				options.hosted === true,
 				drainAbort,
 				accountId,
 				modelContextSnapshot,
@@ -3510,21 +3188,10 @@ export class CodexProvider extends BaseProvider {
 		// error), so transformStreamingResponse's own cleanup never runs for
 		// it: release any staged response-id candidate here instead.
 		this.releaseCodexResponseIdAttempt(attemptId);
-		const turnStateTerminalAction = attemptId
-			? this.turnStateCoordinator.finalizeAttempt({
-					attemptId,
-					stopReason: "error",
-					responseTurnState: turnState,
-					outputLineage: { kind: "none" },
-				})
-			: "unknown_attempt";
 		writeCodexResponseTrace({
 			requestId: requestId ?? "unknown",
 			attemptId: attemptId ?? undefined,
 			modelOut: finalModel ?? "unknown",
-			turnStateHeaderPresent,
-			turnState,
-			turnStateTerminalAction,
 			summary: summarizeCodexResponse(
 				[],
 				{},
@@ -3553,7 +3220,7 @@ export class CodexProvider extends BaseProvider {
 	): Response {
 		const headers = sanitizeResponseHeaders(response.headers);
 		headers.set("content-type", "text/event-stream");
-		headers.set("x-better-ccflare-codex-response-format", "responses-api");
+		headers.set("x-hov-router-codex-response-format", "responses-api");
 		return new Response(body, {
 			status: response.status,
 			statusText: response.statusText,
@@ -3779,52 +3446,6 @@ export class CodexProvider extends BaseProvider {
 	}
 
 	/**
-	 * Derive a conservative WebSocket conversation identity from tool lineage.
-	 *
-	 * Claude Code can deliberately share one prompt_cache_key across a root and
-	 * its sibling agents. Conversely, its history compaction can drop the first
-	 * user item used by deriveConversationIdentity(). Tool call IDs are scoped to
-	 * one logical conversation and survive the common prefix-drop compaction
-	 * shape as either a function_call or function_call_output. Hashing the first
-	 * surviving call ID with the validated session keeps ordinary follow-ups and
-	 * compacted continuations together without exposing either value.
-	 *
-	 * Requests without a trustworthy tool-lineage anchor intentionally return
-	 * null. WebSocket treatment must fail closed rather than widen to a shared
-	 * session identity.
-	 */
-	private deriveWebSocketConversationIdentity(
-		sessionId: string,
-		input: readonly unknown[],
-	): string | null {
-		for (const item of input) {
-			if (!item || typeof item !== "object") continue;
-			const record = item as Record<string, unknown>;
-			if (
-				record.type !== "function_call" &&
-				record.type !== "function_call_output"
-			) {
-				continue;
-			}
-			const callId = record.call_id;
-			if (
-				typeof callId !== "string" ||
-				callId.length === 0 ||
-				callId.length > 512
-			) {
-				continue;
-			}
-			return createHash("sha256")
-				.update(CODEX_WEBSOCKET_CONVERSATION_DOMAIN)
-				.update(sessionId.toLowerCase())
-				.update("\0")
-				.update(callId)
-				.digest("hex");
-		}
-		return null;
-	}
-
-	/**
 	 * OpenAI routes each request to a cache machine by hashing the prompt's
 	 * initial tokens together with prompt_cache_key, and documents that one key
 	 * should stay under ~15 requests/minute or "some requests may miss the
@@ -3839,16 +3460,19 @@ export class CodexProvider extends BaseProvider {
 	 * identity: session id + instructions + first input item, all stable
 	 * across the turns of one conversation and distinct across concurrent
 	 * subagents. Each conversation is sequential, so per-key traffic stays far
-	 * below the documented rate bound. CCFLARE_CODEX_CACHE_KEY_MODE=session
+	 * below the documented rate bound. HOV_ROUTER_CODEX_CACHE_KEY_MODE=session
 	 * restores the coarse per-session key.
+	 *
+	 * Continuity: when orchestration admission matched this request to an
+	 * earlier root (same identity, or a compacted continuation of it), the key
+	 * uses that root's canonical identity, so compaction does not move a
+	 * conversation onto a cold cache key. Without a match the derived identity
+	 * is used unchanged.
 	 */
 	private derivePromptCacheKey(
 		body: AnthropicRequest,
 		instructions: string,
 		input: readonly unknown[],
-		tools: readonly CodexTool[] | undefined,
-		physicalModel: string,
-		endpoint: string,
 		account?: Account,
 		cacheLaneRescueSalt?: string,
 		orchestrationResult?: {
@@ -3858,16 +3482,12 @@ export class CodexProvider extends BaseProvider {
 	): CodexPromptCacheKeyDecision {
 		const ineligible: CodexPromptCacheKeyDecision = {
 			key: null,
-			assignment: null,
-			assignmentSource: null,
 			effectiveMode: null,
-			cohortId: null,
 			conversationIdentity: null,
 			canonicalConversationIdentity: null,
 			selectedConversationIdentity: null,
 			continuityApplied: null,
 			continuityBasis: "ineligible",
-			webSocketConversationIdentity: null,
 		};
 		if (process.env[CODEX_PROMPT_CACHE_KEY_ENV] === "0") return ineligible;
 		if (!isOpenAiPromptCacheEndpoint(account)) return ineligible;
@@ -3876,26 +3496,10 @@ export class CodexProvider extends BaseProvider {
 
 		const conversationIdentity =
 			deriveConversationIdentity(sessionId, instructions, input) ?? null;
-		const webSocketConversationIdentity =
-			this.deriveWebSocketConversationIdentity(sessionId, input);
-		const sessionPercent = readCodexCacheKeySessionPercent();
-		const assignment: "conversation" | "session" =
-			sessionPercent === 100 ||
-			(sessionPercent > 0 &&
-				deriveCodexCacheKeySessionBucket(sessionId) < sessionPercent)
-				? "session"
-				: "conversation";
-		const explicitSessionOverride =
-			process.env[CODEX_CACHE_KEY_MODE_ENV] === "session";
 		const effectiveMode =
-			explicitSessionOverride || assignment === "session" || input.length === 0
+			process.env[CODEX_CACHE_KEY_MODE_ENV] === "session" || input.length === 0
 				? "session"
 				: "conversation";
-		const continuityPercent = readCodexCacheKeyContinuityPercent();
-		const continuityTreatment =
-			continuityPercent === 100 ||
-			(continuityPercent > 0 &&
-				deriveCodexCacheKeyContinuityBucket(sessionId) < continuityPercent);
 		const canonicalConversationIdentity =
 			orchestrationResult?.canonicalConversationIdentity ?? null;
 		const continuityBasis =
@@ -3910,215 +3514,44 @@ export class CodexProvider extends BaseProvider {
 							: "derived";
 		const continuityApplied =
 			effectiveMode === "conversation"
-				? Boolean(continuityTreatment && canonicalConversationIdentity)
+				? Boolean(canonicalConversationIdentity)
 				: null;
 		const selectedConversationIdentity =
-			effectiveMode === "conversation" &&
-			continuityTreatment &&
-			canonicalConversationIdentity
+			effectiveMode === "conversation" && canonicalConversationIdentity
 				? canonicalConversationIdentity
 				: conversationIdentity;
-		const prefixShardPercent = readCodexCacheKeyPrefixShardPercent();
-		const prefixShardTreatment =
-			effectiveMode === "conversation" &&
-			isCodexSubscriptionEndpoint(endpoint) &&
-			(prefixShardPercent === 100 ||
-				(prefixShardPercent > 0 &&
-					conversationIdentity !== null &&
-					deriveCodexCacheKeyPrefixShardBucket(conversationIdentity) <
-						prefixShardPercent));
-		const prefixShardSeed =
-			canonicalConversationIdentity ?? conversationIdentity;
-		const prefixShard = prefixShardSeed
-			? deriveCodexCacheKeyPrefixShard(prefixShardSeed)
-			: null;
-		const prefixShardKey =
-			prefixShardTreatment && prefixShard !== null
-				? createHash("sha256")
-						.update(CODEX_CACHE_KEY_PREFIX_SHARD_DOMAIN)
-						.update(physicalModel)
-						.update("\0")
-						.update(instructions)
-						.update("\0")
-						.update(tools === undefined ? "<absent>" : JSON.stringify(tools))
-						.update("\0")
-						.update(String(prefixShard))
-						.digest("hex")
-				: null;
 		let key =
 			effectiveMode === "session"
-				? `ccflare-session-${createHash("sha256")
-						.update(sessionId)
-						.digest("hex")
-						.slice(0, 48)}`
-				: (prefixShardKey ??
-					(selectedConversationIdentity
-						? `ccflare-convo-${selectedConversationIdentity.slice(0, 48)}`
-						: null));
+				? boundedPromptCacheKey(
+						"hov-router-session-",
+						createHash("sha256").update(sessionId).digest("hex"),
+					)
+				: selectedConversationIdentity
+					? boundedPromptCacheKey(
+							"hov-router-convo-",
+							selectedConversationIdentity,
+						)
+					: null;
 		if (key && cacheLaneRescueSalt) {
-			key = `ccflare-rescue-${createHash("sha256")
-				.update(CODEX_CACHE_LANE_RESCUE_DOMAIN)
-				.update(key)
-				.update("\0")
-				.update(cacheLaneRescueSalt)
-				.digest("hex")
-				.slice(0, 48)}`;
+			key = boundedPromptCacheKey(
+				"hov-router-rescue-",
+				createHash("sha256")
+					.update(CODEX_CACHE_LANE_RESCUE_DOMAIN)
+					.update(key)
+					.update("\0")
+					.update(cacheLaneRescueSalt)
+					.digest("hex"),
+			);
 		}
 
 		return {
 			key,
-			assignment,
-			assignmentSource: prefixShardKey
-				? "prefix_shard"
-				: explicitSessionOverride
-					? "explicit_session_override"
-					: "canary",
 			effectiveMode: key ? effectiveMode : null,
-			cohortId: createHash("sha256")
-				.update(CODEX_CACHE_KEY_COHORT_DOMAIN)
-				.update(sessionId)
-				.digest("hex")
-				.slice(0, 16),
 			conversationIdentity,
 			canonicalConversationIdentity,
 			selectedConversationIdentity,
 			continuityApplied,
 			continuityBasis,
-			webSocketConversationIdentity,
-		};
-	}
-
-	private applyExplicitCacheBreakpoint(
-		request: CodexRequest,
-		cacheKeyDecision: CodexPromptCacheKeyDecision,
-		account: Account | undefined,
-		endpoint: string,
-		sourceMessageCount: number,
-		hasSourceSystemCacheMarker: boolean,
-		rotatedCacheKeyAttempt: boolean,
-	): CodexExplicitBreakpointDecision {
-		const ineligible = (
-			action: Extract<
-				CodexExplicitBreakpointAction,
-				| "skip_non_gpt56"
-				| "skip_non_eligible_endpoint"
-				| "skip_no_prompt_cache_key"
-				| "skip_no_conversation"
-			>,
-		): CodexExplicitBreakpointDecision => ({
-			canary: "ineligible",
-			cohortId: null,
-			action,
-		});
-
-		if (!/^gpt-5\.6(?:$|-)/i.test(request.model)) {
-			return ineligible("skip_non_gpt56");
-		}
-		if (!normalizeCodexExplicitBreakpointEligibleEndpoint(endpoint)) {
-			return ineligible("skip_non_eligible_endpoint");
-		}
-		if (!request.prompt_cache_key) {
-			return ineligible("skip_no_prompt_cache_key");
-		}
-		const conversationIdentity = cacheKeyDecision.conversationIdentity;
-		if (!conversationIdentity) {
-			return ineligible("skip_no_conversation");
-		}
-		// cacheKeyDecision.cohortId is a bounded session-derived digest. Assigning
-		// over it keeps one Claude chat (including its compacted history) in one arm;
-		// conversationIdentity is still required for cache-key eligibility but can
-		// change when compaction drops the earliest input item.
-		const stableAssignmentIdentity = cacheKeyDecision.cohortId;
-		if (!stableAssignmentIdentity) {
-			return ineligible("skip_no_conversation");
-		}
-
-		const cohortId = createHash("sha256")
-			.update(CODEX_EXPLICIT_BREAKPOINT_COHORT_DOMAIN)
-			.update(stableAssignmentIdentity)
-			.digest("hex")
-			.slice(0, 16);
-		const percent = readCodexExplicitCacheBreakpointPercent();
-		const treatment =
-			percent === 100 ||
-			(percent > 0 &&
-				deriveCodexExplicitBreakpointBucket(stableAssignmentIdentity) <
-					percent);
-		if (!treatment) {
-			return {
-				canary: "control",
-				cohortId,
-				action: "skip_percent_control",
-			};
-		}
-		if (rotatedCacheKeyAttempt) {
-			return {
-				canary: "treatment",
-				cohortId,
-				action: "skip_rotated_cache_key_attempt",
-			};
-		}
-
-		if (
-			account?.id &&
-			isCodexExplicitCacheBreakpointSuppressed(
-				account.id,
-				request.model,
-				endpoint,
-			)
-		) {
-			return {
-				canary: "treatment",
-				cohortId,
-				action: "skip_known_unsupported",
-			};
-		}
-
-		let firstUserText: CodexInputTextItem | undefined;
-		let firstSourceMarkedText: CodexInputTextItem | undefined;
-		for (const item of request.input) {
-			if (!isCodexMessage(item) || item.role !== "user") continue;
-			for (const content of item.content) {
-				if (
-					content.type !== "input_text" ||
-					typeof content.text !== "string" ||
-					content.text.trim().length === 0
-				) {
-					continue;
-				}
-				const sourceMessageIndex = content[SOURCE_MESSAGE_INDEX];
-				// The default implicit policy already marks the latest message. Only
-				// historical source text is stable enough to justify an extra billable
-				// GPT-5.6 cache write.
-				if (
-					typeof sourceMessageIndex !== "number" ||
-					sourceMessageIndex >= sourceMessageCount - 1
-				) {
-					continue;
-				}
-				firstUserText ??= content;
-				if (content[SOURCE_CACHE_MARKED] === true) {
-					firstSourceMarkedText ??= content;
-				}
-			}
-		}
-
-		const selected = firstSourceMarkedText ?? firstUserText;
-		if (!selected) {
-			return {
-				canary: "treatment",
-				cohortId,
-				action: "skip_no_eligible_block",
-			};
-		}
-		selected.prompt_cache_breakpoint = { mode: "explicit" };
-		return {
-			canary: "treatment",
-			cohortId,
-			action:
-				firstSourceMarkedText || hasSourceSystemCacheMarker
-					? "placed_source_marker"
-					: "placed_first_user_text",
 		};
 	}
 
@@ -4151,24 +3584,63 @@ export class CodexProvider extends BaseProvider {
 		);
 	}
 
+	/**
+	 * Anthropic image block to Responses input_image. Base64 sources become a
+	 * data URL; http(s) and data:image URLs pass through. Anything else (a Files
+	 * API file_id, a malformed source) has no Responses equivalent: null.
+	 */
+	private toCodexInputImage(block: unknown): CodexInputImageItem | null {
+		const source = (block as AnthropicImageContent).source;
+		if (!source || typeof source !== "object") return null;
+		let imageUrl: string | undefined;
+		if (
+			source.type === "base64" &&
+			typeof source.data === "string" &&
+			source.data.length > 0 &&
+			typeof source.media_type === "string" &&
+			source.media_type.startsWith("image/")
+		) {
+			imageUrl = `data:${source.media_type};base64,${source.data}`;
+		} else if (
+			source.type === "url" &&
+			typeof source.url === "string" &&
+			/^(https?:\/\/|data:image\/)/.test(source.url)
+		) {
+			imageUrl = source.url;
+		}
+		return imageUrl
+			? { type: "input_image", image_url: imageUrl, detail: "high" }
+			: null;
+	}
+
 	private serializeToolResultContent(
 		content: AnthropicToolResult["content"],
-	): string {
+	): string | CodexToolOutputContentItem[] {
 		if (typeof content === "string") return content;
 		// External input can violate the declared type (missing, null, object);
 		// degrade to an empty output rather than throwing, because a throw here
 		// is swallowed by transformRequestBody and forwards the untranslated
 		// Anthropic body upstream.
 		if (!Array.isArray(content)) return "";
-		const parts: string[] = [];
+		const items: CodexToolOutputContentItem[] = [];
+		let hasImage = false;
 		for (const block of content) {
 			if (!block || typeof block !== "object") continue;
 			if (block.type === "text" && typeof block.text === "string") {
-				parts.push(block.text);
+				items.push({ type: "input_text", text: block.text });
 				continue;
 			}
 			if (block.type === "image") {
-				parts.push("[image content not supported in Codex tool results]");
+				const image = this.toCodexInputImage(block);
+				if (image) {
+					items.push(image);
+					hasImage = true;
+				} else {
+					items.push({
+						type: "input_text",
+						text: CODEX_UNSUPPORTED_IMAGE_TEXT,
+					});
+				}
 				continue;
 			}
 			let serialized: string;
@@ -4178,19 +3650,24 @@ export class CodexProvider extends BaseProvider {
 				continue;
 			}
 			if (serialized.length > CODEX_MAX_STRUCTURED_BLOCK_CHARS) {
-				parts.push(
-					`[${String(block.type ?? "unknown")} content omitted: ${serialized.length} chars]`,
-				);
+				items.push({
+					type: "input_text",
+					text: `[${String(block.type ?? "unknown")} content omitted: ${serialized.length} chars]`,
+				});
 				continue;
 			}
-			parts.push(serialized);
+			items.push({ type: "input_text", text: serialized });
 		}
-		return parts.join("\n");
+		// Results without an image keep the joined-string wire form, so those
+		// conversations replay byte-identically and keep their cached prefix.
+		if (!hasImage) {
+			return items.map((item) => (item as CodexInputTextItem).text).join("\n");
+		}
+		return items;
 	}
 
 	private convertMessage(
 		msg: AnthropicMessage,
-		sourceMessageIndex: number,
 	): (
 		| CodexMessage
 		| CodexFunctionCallItem
@@ -4214,12 +3691,6 @@ export class CodexProvider extends BaseProvider {
 				type: contentType,
 				text: msg.content,
 			} as CodexContentItem;
-			if (role === "user" && contentType === "input_text") {
-				Object.defineProperty(contentItem, SOURCE_MESSAGE_INDEX, {
-					value: sourceMessageIndex,
-					enumerable: false,
-				});
-			}
 			const textItem = {
 				role,
 				content: [contentItem],
@@ -4248,23 +3719,16 @@ export class CodexProvider extends BaseProvider {
 					type: contentType,
 					text: block.text,
 				} as CodexContentItem;
-				if (role === "user" && contentType === "input_text") {
-					Object.defineProperty(textItem, SOURCE_MESSAGE_INDEX, {
-						value: sourceMessageIndex,
-						enumerable: false,
-					});
-				}
-				if (
-					role === "user" &&
-					contentType === "input_text" &&
-					block.cache_control?.type === "ephemeral"
-				) {
-					Object.defineProperty(textItem, SOURCE_CACHE_MARKED, {
-						value: true,
-						enumerable: false,
-					});
-				}
 				pendingText.push(textItem);
+			} else if (block.type === "image") {
+				// Responses has no assistant-side image; Anthropic never sends one.
+				if (role === "assistant") continue;
+				pendingText.push(
+					this.toCodexInputImage(block) ?? {
+						type: "input_text",
+						text: CODEX_UNSUPPORTED_IMAGE_TEXT,
+					},
+				);
 			} else if (
 				block.type === "redacted_thinking" &&
 				role === "assistant" &&
@@ -4301,7 +3765,9 @@ export class CodexProvider extends BaseProvider {
 				flushText();
 				items.push({
 					type: "function_call",
-					call_id: block.id,
+					// An id from a Gemini route carries its thought signature;
+					// Codex gets the provider's own call id (see gemini.ts).
+					call_id: decodeToolUseId(block.id).id,
 					name: block.name,
 					arguments: JSON.stringify(
 						this.sanitizeToolUseInput(block.name, block.input),
@@ -4311,11 +3777,17 @@ export class CodexProvider extends BaseProvider {
 			} else if (block.type === "tool_result") {
 				flushText();
 				const serialized = this.serializeToolResultContent(block.content);
+				let output = serialized;
+				if (block.is_error === true) {
+					output =
+						typeof serialized === "string"
+							? `[tool error] ${serialized}`
+							: [{ type: "input_text", text: "[tool error]" }, ...serialized];
+				}
 				items.push({
 					type: "function_call_output",
-					call_id: block.tool_use_id,
-					output:
-						block.is_error === true ? `[tool error] ${serialized}` : serialized,
+					call_id: decodeToolUseId(block.tool_use_id).id,
+					output,
 					status: "completed",
 				});
 			}
@@ -4442,7 +3914,7 @@ export class CodexProvider extends BaseProvider {
 		const contextWindowSize =
 			process.env[CODEX_EFFECTIVE_CONTEXT_ENV] === "1"
 				? capability.effectiveContextWindow
-				: capability.rawContextWindow;
+				: capability.maxContextWindow;
 
 		const inputTokens = usage?.input_tokens;
 		if (
@@ -4539,8 +4011,8 @@ export class CodexProvider extends BaseProvider {
 	): Request {
 		const headers = new Headers({
 			"content-type": "application/json",
-			"x-better-ccflare-synthetic-response": "true",
-			"x-better-ccflare-synthetic-status": String(status),
+			"x-hov-router-synthetic-response": "true",
+			"x-hov-router-synthetic-status": String(status),
 		});
 		return new Request(CODEX_SYNTHETIC_RESPONSE_URL, {
 			method: request.method,
@@ -4576,7 +4048,6 @@ export class CodexProvider extends BaseProvider {
 		requestId?: string,
 		isAttributedAgent = false,
 		cacheLaneRescueSalt?: string,
-		endpoint = CODEX_DEFAULT_ENDPOINT,
 		finalModel?: string,
 		logicalModelFamily?: string | null,
 		passthrough?: Record<string, unknown>,
@@ -4609,7 +4080,7 @@ export class CodexProvider extends BaseProvider {
 		const skillCallIds = new Set<string>();
 		let skillCompletedInFinalMessage = false;
 		for (const [msgIndex, msg] of body.messages.entries()) {
-			for (const item of this.convertMessage(msg, msgIndex)) {
+			for (const item of this.convertMessage(msg)) {
 				input.push(item);
 				if ("type" in item && item.type === "function_call") {
 					if (item.name === "Skill") {
@@ -4675,7 +4146,7 @@ export class CodexProvider extends BaseProvider {
 				orchestrationAdmission = "no_session";
 			} else {
 				// Captured before electOrchestrationRoot() mutates the entry, so a
-				// demotion below can still report how long the prior root was idle.
+				// rejection below can still report how long the prior root was idle.
 				const priorRootSnapshot = snapshotOrchestrationRoot(sessionId);
 				const conversationId = deriveConversationIdentity(
 					sessionId,
@@ -4699,28 +4170,22 @@ export class CodexProvider extends BaseProvider {
 							electionResult.canonicalConversationIdentity,
 					};
 					if (electionResult.admission === "non_root" && priorRootSnapshot) {
-						// This session already had an elected root, and this turn was
-						// rejected as an ordinary contender (categorical basis:
-						// "rejected"): neither its derived identity nor its call_id
-						// lineage matched. Diagnostic only, and privacy-safe: no raw
-						// session id, instructions text, or call ids are ever logged,
-						// only the request id and a domain-separated session digest.
+						// Neither the derived identity nor the call_id lineage matched the
+						// root, so this turn keeps its own cache identity. Trace only.
 						orchestrationDemotionObserved = true;
 						elapsedMsSinceRoot = Date.now() - priorRootSnapshot.lastActiveAt;
-						log.warn(
-							`orchestration demotion observed: request=${requestId ?? "unknown"} session_digest=${this.hashSessionKey(body) ?? "none"} elapsed_ms_since_root=${elapsedMsSinceRoot} isAttributedAgent=${isAttributedAgent} basis=${electionResult.basis}`,
-						);
 					}
 				}
 			}
 		}
 
-		// Descendants are always filtered. For ordinary requests, only the elected
-		// root retains current Agent and Task declarations. Historical calls and
+		// Only recognized subagents lose current Agent and Task declarations. The
+		// election decides cache identity, never tools: a main conversation stops
+		// matching its own root whenever a client update or compaction rewrites its
+		// opening, and must not lose delegation for that. Historical calls and
 		// results are already represented in input and remain untouched.
 		const shouldFilterOrchestrationTools =
-			orchestrationAdmission === "attributed_descendant" ||
-			orchestrationAdmission === "non_root";
+			orchestrationAdmission === "attributed_descendant";
 		const filteredToolNames = shouldFilterOrchestrationTools
 			? (body.tools ?? [])
 					.filter((tool) => orchestrationToolNames.has(tool.name))
@@ -4810,9 +4275,6 @@ export class CodexProvider extends BaseProvider {
 			body,
 			codexRequest.instructions,
 			input,
-			tools,
-			codexRequest.model,
-			endpoint,
 			account,
 			cacheLaneRescueSalt,
 			orchestrationCacheKeyResult ?? undefined,
@@ -4827,16 +4289,6 @@ export class CodexProvider extends BaseProvider {
 		if (cacheKeyDecision.key) {
 			codexRequest.prompt_cache_key = cacheKeyDecision.key;
 		}
-		const explicitBreakpointDecision = this.applyExplicitCacheBreakpoint(
-			codexRequest,
-			cacheKeyDecision,
-			account,
-			endpoint,
-			body.messages.length,
-			Array.isArray(body.system) &&
-				body.system.some((block) => block.cache_control?.type === "ephemeral"),
-			Boolean(cacheLaneRescueSalt),
-		);
 		const explicitToolChoice = this.convertToolChoice(
 			body.tool_choice,
 			tools ?? [],
@@ -4884,12 +4336,30 @@ export class CodexProvider extends BaseProvider {
 			}
 		}
 
+		const passthroughText = passthrough?.text;
+		if (
+			passthroughText &&
+			typeof passthroughText === "object" &&
+			!Array.isArray(passthroughText)
+		) {
+			codexRequest.text = passthroughText as CodexRequest["text"];
+		} else {
+			const outputFormat = translateAnthropicOutputFormat(body.output_config);
+			if (outputFormat !== undefined) {
+				codexRequest.text = {
+					format: {
+						type: "json_schema",
+						...outputFormat,
+					},
+				};
+			}
+		}
+
 		return {
 			codexBody: codexRequest,
 			reasoningEffortRequested: reasoningResolution.requestedEffort,
 			reasoningEffortSource: reasoningResolution.source,
 			cacheKeyDecision,
-			explicitBreakpointDecision,
 			orchestrationAdmission,
 			orchestrationBasis,
 			filteredToolNames,
@@ -4900,13 +4370,9 @@ export class CodexProvider extends BaseProvider {
 
 	private async transformSseResponseToJson(
 		response: Response,
-		requestId = response.headers.get("x-better-ccflare-request-id") ??
-			"unknown",
-		attemptId = response.headers.get("x-better-ccflare-attempt-id") ??
-			undefined,
-		finalModel = response.headers.get("x-better-ccflare-final-model") ??
-			undefined,
-		hosted = false,
+		requestId = response.headers.get("x-hov-router-request-id") ?? "unknown",
+		attemptId = response.headers.get("x-hov-router-attempt-id") ?? undefined,
+		finalModel = response.headers.get("x-hov-router-final-model") ?? undefined,
 		drainAbort?: AbortController,
 		accountId?: string,
 		modelContextSnapshot: CodexModelContextSnapshot = accountId
@@ -4918,7 +4384,6 @@ export class CodexProvider extends BaseProvider {
 			requestId,
 			attemptId,
 			finalModel,
-			hosted,
 			drainAbort,
 			accountId,
 			modelContextSnapshot,
@@ -5150,13 +4615,9 @@ export class CodexProvider extends BaseProvider {
 
 	private transformStreamingResponse(
 		response: Response,
-		requestId = response.headers.get("x-better-ccflare-request-id") ??
-			"unknown",
-		attemptId = response.headers.get("x-better-ccflare-attempt-id") ??
-			undefined,
-		finalModel = response.headers.get("x-better-ccflare-final-model") ??
-			"unknown",
-		hosted = false,
+		requestId = response.headers.get("x-hov-router-request-id") ?? "unknown",
+		attemptId = response.headers.get("x-hov-router-attempt-id") ?? undefined,
+		finalModel = response.headers.get("x-hov-router-final-model") ?? "unknown",
 		drainAbort?: AbortController,
 		accountId?: string,
 		modelContextSnapshot: CodexModelContextSnapshot = accountId
@@ -5170,6 +4631,11 @@ export class CodexProvider extends BaseProvider {
 				CODEX_STREAM_EVENT_CATEGORIES.map((k) => [k, 0]),
 			) as Record<CodexStreamEventCategory, number>,
 			rawBytes: 0,
+			rawValueReads: 0,
+			generationStartedAt: null,
+			generationStartRead: 0,
+			responseCreatedAt: null,
+			responseCreatedRead: 0,
 			argumentDeltaBytes: 0,
 			functionCallBytesPeak: 0,
 			pendingReasoningBytes: 0,
@@ -5199,32 +4665,12 @@ export class CodexProvider extends BaseProvider {
 			functionCallBytesTotal: 0,
 			sawToolUse: false,
 			traceNewToolCalls: [],
-			turnStateOutputCallFingerprints: [],
-			turnStateOutputCallsInvalid: false,
 			traceReasoningOutputItemCount: 0,
 			traceReasoningEncryptedPresent: false,
 			traceReasoningUnrepresentableIdSkipCount: 0,
 			pendingReasoningBlocks: [],
 			traceRequestId: requestId,
 			traceAttemptId: attemptId,
-			traceTurnStateHeaderPresent: response.headers.has(
-				CODEX_TURN_STATE_HEADER,
-			),
-			traceTurnState: response.headers.get(CODEX_TURN_STATE_HEADER),
-			turnStateTerminalAction: null,
-			finalizeTurnState: (stopReason, outputLineage) =>
-				hosted
-					? "ineligible"
-					: attemptId
-						? this.turnStateCoordinator.finalizeAttempt({
-								attemptId,
-								stopReason,
-								responseTurnState: response.headers.get(
-									CODEX_TURN_STATE_HEADER,
-								),
-								outputLineage,
-							})
-						: "unknown_attempt",
 			traceResponseId: null,
 			lastProgressPingAt: null,
 			terminalTraceWritten: false,
@@ -5501,6 +4947,7 @@ export class CodexProvider extends BaseProvider {
 					// StreamResourceLimitError (SseLimitError), which is handled by
 					// the dedicated branch in the catch below.
 					state.rawBytes = saturatingAdd(state.rawBytes, value.byteLength);
+					state.rawValueReads = saturatingAdd(state.rawValueReads);
 					const frames = sseFrameBuffer.push(value);
 
 					// Process complete SSE events extracted from this chunk
@@ -5627,11 +5074,6 @@ export class CodexProvider extends BaseProvider {
 								cancelSignal: tailAbort.signal,
 							});
 						} else {
-							// Handoff not eligible (turn-state-owned attempt,
-							// already same-chunk-tainted, no pending candidate, or
-							// no reader): fall back to the existing cleanup path
-							// unchanged. commitCodexResponseIdCheckpoint is a
-							// no-op whenever there is nothing to promote/discard.
 							this.commitCodexResponseIdCheckpoint(state);
 							streamLiveness.stop();
 							cancelUpstreamOnce("Codex terminal response received");
@@ -5761,6 +5203,28 @@ export class CodexProvider extends BaseProvider {
 			rawVisibleEvents: state.rawVisibleEvents,
 			providerTerminal: state.providerTerminal,
 		}));
+		// The translator emits a reasoning block only at output_item.done and a
+		// function call's arguments as one delta there, so its own output starts
+		// late; report when the model's first output item actually arrived.
+		// A turn that reasoned is the exception: output_tokens counts its hidden
+		// reasoning, generated before any output item arrived, so date it from
+		// response.created. That start includes prefill, which an anthropic
+		// thinking block dated from its content_block_start does not, so such a
+		// turn's rate reads slightly low instead of several times too high.
+		attachGenerationStartReader(readable, () =>
+			state.traceReasoningOutputItemCount > 0 &&
+			state.responseCreatedAt !== null
+				? generationStartFromReads(
+						state.responseCreatedAt,
+						state.responseCreatedRead,
+						state.rawValueReads,
+					)
+				: generationStartFromReads(
+						state.generationStartedAt,
+						state.generationStartRead,
+						state.rawValueReads,
+					),
+		);
 		void processEvents().catch((error) => {
 			log.error("Unhandled Codex SSE processing failure:", error);
 		});
@@ -5954,6 +5418,10 @@ export class CodexProvider extends BaseProvider {
 			}
 
 			case "response.created": {
+				if (state.responseCreatedAt === null) {
+					state.responseCreatedAt = Date.now();
+					state.responseCreatedRead = state.rawValueReads;
+				}
 				const resp = data.response as Record<string, unknown> | undefined;
 				const usage = resp?.usage as
 					| {
@@ -6009,6 +5477,12 @@ export class CodexProvider extends BaseProvider {
 			}
 
 			case "response.output_item.added": {
+				// Before release the precommit gate drains this stream eagerly, so
+				// handling runs at read time; one clock read per stream.
+				if (state.generationStartedAt === null) {
+					state.generationStartedAt = Date.now();
+					state.generationStartRead = state.rawValueReads;
+				}
 				const item = data.item as Record<string, unknown> | undefined;
 				const outputIndex = data.output_index as number | undefined;
 
@@ -6037,26 +5511,10 @@ export class CodexProvider extends BaseProvider {
 						content_block: { type: "tool_use", id: callId, name, input: {} },
 					});
 					state.hasSentContentBlockStart = true;
-					if (outputIndex === undefined) {
-						// Untracked: without an index this call can never be paired with
-						// its done event, so its fingerprint would be silently missing
-						// from the lineage.
-						state.turnStateOutputCallsInvalid = true;
-					}
 					if (outputIndex !== undefined) {
-						const callIdFingerprint = fingerprintCodexTurnStateCallId(callId);
-						if (!callIdFingerprint) {
-							state.turnStateOutputCallsInvalid = true;
-						}
-						if (state.functionCallBlocks.has(outputIndex)) {
-							// A reused index overwrites the buffer still open under it, so
-							// one of the two calls can never contribute its fingerprint.
-							state.turnStateOutputCallsInvalid = true;
-						}
 						state.functionCallBlocks.set(outputIndex, {
 							contentBlockIndex: blockIdx,
 							name,
-							callIdFingerprint,
 							arguments: [],
 							bytes: 0,
 						});
@@ -6168,27 +5626,7 @@ export class CodexProvider extends BaseProvider {
 						outputIndex !== undefined
 							? state.functionCallBlocks.get(outputIndex)
 							: undefined;
-					if (!buffer) {
-						// Completed without a matching added event, so this call's
-						// fingerprint was never collected and the lineage cannot be an
-						// exact record of the turn.
-						state.turnStateOutputCallsInvalid = true;
-					}
 					if (buffer) {
-						// Pairing is by output index alone, so the completion has to be
-						// checked against the call the start announced. Upstream completing
-						// a different call at the same index would otherwise record the
-						// started id -- the one the client was handed -- and a continuation
-						// carrying it would match a lineage minted for another call set.
-						const doneCallIdFingerprint = fingerprintCodexTurnStateCallId(
-							item?.call_id,
-						);
-						if (
-							!doneCallIdFingerprint ||
-							doneCallIdFingerprint !== buffer.callIdFingerprint
-						) {
-							state.turnStateOutputCallsInvalid = true;
-						}
 						const partialJson = this.sanitizeToolUsePartialJson(
 							buffer.name,
 							buffer.arguments.join(""),
@@ -6198,13 +5636,6 @@ export class CodexProvider extends BaseProvider {
 							name: buffer.name,
 							arg_preview: partialJson.slice(0, 120),
 						});
-						if (buffer.callIdFingerprint) {
-							state.turnStateOutputCallFingerprints.push(
-								buffer.callIdFingerprint,
-							);
-						} else {
-							state.turnStateOutputCallsInvalid = true;
-						}
 						await writeSSE("content_block_delta", {
 							type: "content_block_delta",
 							index: buffer.contentBlockIndex,
@@ -6579,14 +6010,6 @@ export class CodexProvider extends BaseProvider {
 					messageDelta.context_window = state.contextWindow;
 				}
 
-				// Commit turn state only once both terminal frames are enqueued.
-				// `writeCodexStreamTerminalTrace` finalizes the coordinator entry,
-				// so running it first would capture or advance a turn whose response
-				// the client never receives: a cancel or enqueue failure between the
-				// two awaits would leave the next request replaying a token for a
-				// turn that did not complete. If either write throws, the cancel
-				// callback and the stream catch block finalize as `error` instead,
-				// which never mutates turn state.
 				await writeSSE("message_delta", messageDelta);
 				await writeSSE("message_stop", { type: "message_stop" });
 				state.hasSentTerminalEvents = true;

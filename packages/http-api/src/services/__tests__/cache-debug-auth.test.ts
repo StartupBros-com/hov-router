@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import type { ApiKey } from "@better-ccflare/types/api-key";
+import type { DatabaseOperations } from "@hov-router/database";
+import type { ApiKey } from "@hov-router/types/api-key";
 import { AuthService } from "../auth-service";
 
 function makeDbOps(activeKeys: number): DatabaseOperations {
@@ -10,10 +10,7 @@ function makeDbOps(activeKeys: number): DatabaseOperations {
 	} as unknown as DatabaseOperations;
 }
 
-const paths = [
-	["POST", "/api/debug/cache-diagnosis"],
-	["GET", "/api/debug/cache-pacing"],
-] as const;
+const paths = [["GET", "/api/debug/cache-pacing"]] as const;
 
 describe("cache debug endpoint authentication", () => {
 	test("rejects unauthenticated requests when API-key auth is enabled", async () => {

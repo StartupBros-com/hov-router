@@ -1,11 +1,21 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { createHmac } from "node:crypto";
+import {
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	CODEX_TRACE_DIR_ENV,
 	CODEX_TRACE_HMAC_KEY_ENV,
+	CODEX_TRACE_RETENTION_DAYS_ENV,
 	contextUtilizationPct,
+	pruneCodexTraceFiles,
+	resolveCodexTraceRetentionDays,
 	summarizeCodexResponse,
 	summarizeCodexTransform,
 	writeCodexAbortedAttemptTrace,
@@ -16,9 +26,119 @@ import {
 afterEach(() => {
 	delete process.env[CODEX_TRACE_DIR_ENV];
 	delete process.env[CODEX_TRACE_HMAC_KEY_ENV];
+	delete process.env[CODEX_TRACE_RETENTION_DAYS_ENV];
+	setSystemTime();
 });
 
-describe("Codex HTTP turn-state telemetry (schema 18)", () => {
+function seedTraceDir(names: readonly string[]): string {
+	const dir = mkdtempSync(join(tmpdir(), "codex-trace-retention-"));
+	for (const name of names) writeFileSync(join(dir, name), "{}\n");
+	return dir;
+}
+
+describe("Codex trace retention", () => {
+	test("resolves the retention window from the environment", () => {
+		expect(resolveCodexTraceRetentionDays(undefined)).toBe(7);
+		expect(resolveCodexTraceRetentionDays("")).toBe(7);
+		expect(resolveCodexTraceRetentionDays("30")).toBe(30);
+		expect(resolveCodexTraceRetentionDays(" 14 ")).toBe(14);
+		expect(resolveCodexTraceRetentionDays("0")).toBe(0);
+		// Anything that is not a whole number falls back to the default rather
+		// than disabling retention by accident.
+		expect(resolveCodexTraceRetentionDays("-1")).toBe(7);
+		expect(resolveCodexTraceRetentionDays("1.5")).toBe(7);
+		expect(resolveCodexTraceRetentionDays("week")).toBe(7);
+	});
+
+	test("deletes only daily trace files older than the window", () => {
+		const dir = seedTraceDir([
+			"codex-trace-2026-10-01.jsonl",
+			"codex-trace-2026-10-30.jsonl",
+			"codex-trace-2026-10-31.jsonl",
+			"codex-trace-2026-11-06.jsonl",
+			"codex-trace-2026-11-07.jsonl",
+			"codex-trace-2026-11-09.jsonl",
+			"codex-trace-2026-10-01.jsonl.bak",
+			"codex-trace-latest.jsonl",
+			"notes.txt",
+		]);
+		try {
+			expect(pruneCodexTraceFiles(dir, "2026-11-07", 7)).toBe(2);
+			expect(readdirSync(dir).sort()).toEqual([
+				"codex-trace-2026-10-01.jsonl.bak",
+				// Exactly seven days old is still inside the window.
+				"codex-trace-2026-10-31.jsonl",
+				"codex-trace-2026-11-06.jsonl",
+				"codex-trace-2026-11-07.jsonl",
+				"codex-trace-2026-11-09.jsonl",
+				"codex-trace-latest.jsonl",
+				"notes.txt",
+			]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("a zero window keeps everything and a missing directory is harmless", () => {
+		const dir = seedTraceDir(["codex-trace-2020-01-01.jsonl"]);
+		try {
+			expect(pruneCodexTraceFiles(dir, "2026-11-07", 0)).toBe(0);
+			expect(readdirSync(dir)).toEqual(["codex-trace-2020-01-01.jsonl"]);
+			expect(pruneCodexTraceFiles(join(dir, "missing"), "2026-11-07", 7)).toBe(
+				0,
+			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("the writer prunes once per day, on the first record after rollover", () => {
+		const dir = seedTraceDir(["codex-trace-2026-10-01.jsonl"]);
+		process.env[CODEX_TRACE_DIR_ENV] = dir;
+		try {
+			setSystemTime(new Date("2026-11-07T12:00:00Z"));
+			writeCodexAbortedAttemptTrace({ attemptId: "a1" });
+			expect(readdirSync(dir).sort()).toEqual(["codex-trace-2026-11-07.jsonl"]);
+
+			// Later records on the same day do not rescan the directory.
+			writeFileSync(join(dir, "codex-trace-2026-10-02.jsonl"), "{}\n");
+			writeCodexAbortedAttemptTrace({ attemptId: "a2" });
+			expect(readdirSync(dir)).toContain("codex-trace-2026-10-02.jsonl");
+
+			setSystemTime(new Date("2026-11-08T00:00:01Z"));
+			writeCodexAbortedAttemptTrace({ attemptId: "a3" });
+			expect(readdirSync(dir).sort()).toEqual([
+				"codex-trace-2026-11-07.jsonl",
+				"codex-trace-2026-11-08.jsonl",
+			]);
+			const today = readFileSync(
+				join(dir, "codex-trace-2026-11-08.jsonl"),
+				"utf8",
+			);
+			expect(JSON.parse(today.trim()).attempt_id).toBe("a3");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("the writer honours a zero window from the environment", () => {
+		const dir = seedTraceDir(["codex-trace-2020-01-01.jsonl"]);
+		process.env[CODEX_TRACE_DIR_ENV] = dir;
+		process.env[CODEX_TRACE_RETENTION_DAYS_ENV] = "0";
+		try {
+			setSystemTime(new Date("2026-11-07T12:00:00Z"));
+			writeCodexAbortedAttemptTrace({ attemptId: "a1" });
+			expect(readdirSync(dir).sort()).toEqual([
+				"codex-trace-2020-01-01.jsonl",
+				"codex-trace-2026-11-07.jsonl",
+			]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("Codex aborted-attempt telemetry (schema 24)", () => {
 	test("annuls an attempt that never reached the wire", () => {
 		const dir = mkdtempSync(join(tmpdir(), "codex-trace-abort-"));
 		process.env[CODEX_TRACE_DIR_ENV] = dir;
@@ -40,7 +160,7 @@ describe("Codex HTTP turn-state telemetry (schema 18)", () => {
 				.split("\n")
 				.map((line) => JSON.parse(line));
 			expect(tombstone).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				// The analyzer duplicates this literal (it imports nothing from the
 				// provider); both sides are pinned so either one drifting fails here.
 				phase: "attempt_aborted",
@@ -51,82 +171,6 @@ describe("Codex HTTP turn-state telemetry (schema 18)", () => {
 			// this record up.
 			expect(tombstone.phase).not.toBe("request");
 			expect(tombstone.phase).not.toBe("response");
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
-	test("writes only bounded request and response attribution", () => {
-		const dir = mkdtempSync(join(tmpdir(), "codex-trace-turn-state-"));
-		process.env[CODEX_TRACE_DIR_ENV] = dir;
-		process.env[CODEX_TRACE_HMAC_KEY_ENV] = "trace-test-key";
-		try {
-			writeCodexTrace({
-				codexInput: [],
-				turnStateArm: "treatment",
-				turnStateCohortId: "0123456789abcdef",
-				turnStateRequestAction: "replay",
-				turnStateReplayApplied: true,
-				turnState: "private-request-turn-state",
-			});
-			writeCodexResponseTrace({
-				turnStateTerminalAction: "advanced",
-				summary: summarizeCodexResponse([], {}, "end_turn"),
-			});
-
-			const file = readdirSync(dir).find((name) => name.endsWith(".jsonl"));
-			const rawTrace = readFileSync(join(dir, file as string), "utf8");
-			const [request, response] = rawTrace
-				.trim()
-				.split("\n")
-				.map((line) => JSON.parse(line));
-			expect(request).toMatchObject({
-				trace_schema_version: 22,
-				codex_turn_state_arm: "treatment",
-				codex_turn_state_cohort_id: "0123456789abcdef",
-				codex_turn_state_request_action: "replay",
-				codex_turn_state_replay_applied: true,
-			});
-			expect(request.codex_turn_state_request_hmac).toMatch(/^[0-9a-f]{64}$/);
-			expect(response).toMatchObject({
-				trace_schema_version: 22,
-				codex_turn_state_terminal_action: "advanced",
-			});
-			expect(rawTrace).not.toContain("private-request-turn-state");
-		} finally {
-			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-
-	test("collapses invalid or future attribution instead of echoing it", () => {
-		const dir = mkdtempSync(join(tmpdir(), "codex-trace-turn-state-"));
-		process.env[CODEX_TRACE_DIR_ENV] = dir;
-		try {
-			writeCodexTrace({
-				codexInput: [],
-				turnStateArm: "future" as never,
-				turnStateCohortId: "private-cohort-value",
-				turnStateRequestAction: "private-action" as never,
-				turnStateReplayApplied: true,
-			});
-			writeCodexResponseTrace({
-				turnStateTerminalAction: "private-terminal" as never,
-				summary: summarizeCodexResponse([], {}, "end_turn"),
-			});
-			const file = readdirSync(dir).find((name) => name.endsWith(".jsonl"));
-			const rawTrace = readFileSync(join(dir, file as string), "utf8");
-			const [request, response] = rawTrace
-				.trim()
-				.split("\n")
-				.map((line) => JSON.parse(line));
-			expect(request.codex_turn_state_arm).toBe("ineligible");
-			expect(request.codex_turn_state_cohort_id).toBeNull();
-			expect(request.codex_turn_state_request_action).toBe("missing_binding");
-			expect(request.codex_turn_state_replay_applied).toBe(false);
-			expect(response.codex_turn_state_terminal_action).toBe("ineligible");
-			expect(rawTrace).not.toContain("private-cohort-value");
-			expect(rawTrace).not.toContain("private-action");
-			expect(rawTrace).not.toContain("private-terminal");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -153,7 +197,7 @@ describe("reasoning retention telemetry (schema 18)", () => {
 			const rawTrace = readFileSync(join(dir, file as string), "utf8");
 			const record = JSON.parse(rawTrace.trim());
 			expect(record).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				phase: "request",
 				reasoning_input_item_count: 1,
 			});
@@ -181,7 +225,7 @@ describe("reasoning retention telemetry (schema 18)", () => {
 				readFileSync(join(dir, file as string), "utf8").trim(),
 			);
 			expect(record).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				phase: "response",
 				reasoning_output_item_count: 3,
 				reasoning_encrypted_present: true,
@@ -207,10 +251,7 @@ describe("writeCodexTrace schema 18 cache experiments", () => {
 				promptCacheKeySet: true,
 				promptCacheKeyId: "not-a-semantic-prefix",
 				cacheKeyMode: "session",
-				cacheKeyAssignment: "conversation",
-				cacheKeyCohortId: "0123456789abcdef",
 				conversationId: "fedcba9876543210",
-				cacheKeyAssignmentSource: "explicit_session_override",
 				cacheKeyContinuityApplied: false,
 				continuityEvidenceId: "0123456789abcdef",
 			});
@@ -220,20 +261,21 @@ describe("writeCodexTrace schema 18 cache experiments", () => {
 				readFileSync(join(dir, file as string), "utf8").trim(),
 			);
 			expect(record).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				cache_key_continuity_applied: false,
 				continuity_evidence_id: "0123456789abcdef",
 				request_id: "logical-1",
 				attempt_id: "attempt-1",
 				attempt_ordinal: 2,
 				attempt_cause: "model_fallback",
-				cache_key_assignment: "conversation",
-				cache_key_cohort_id: "0123456789abcdef",
 				conversation_id: "fedcba9876543210",
-				cache_key_assignment_source: "explicit_session_override",
 				cache_key_mode: "session",
 				prompt_cache_key_id: "not-a-semantic-prefix",
 			});
+			// Schema 23 retired the canary assignment fields; they are never written.
+			expect(record).not.toHaveProperty("cache_key_assignment");
+			expect(record).not.toHaveProperty("cache_key_cohort_id");
+			expect(record).not.toHaveProperty("cache_key_assignment_source");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -248,10 +290,7 @@ describe("writeCodexTrace schema 18 cache experiments", () => {
 			const record = JSON.parse(
 				readFileSync(join(dir, file as string), "utf8").trim(),
 			);
-			expect(record.cache_key_assignment).toBeNull();
-			expect(record.cache_key_cohort_id).toBeNull();
 			expect(record.conversation_id).toBeNull();
-			expect(record.cache_key_assignment_source).toBeNull();
 			expect(record.cache_key_continuity_applied).toBeNull();
 			expect(record.continuity_evidence_id).toBeNull();
 		} finally {
@@ -276,7 +315,7 @@ describe("orchestration demotion diagnostics (preserved in current schema)", () 
 				readFileSync(join(dir, file as string), "utf8").trim(),
 			);
 			expect(record).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				orchestration_demotion_observed: true,
 				elapsed_ms_since_root: 4_242,
 			});
@@ -295,7 +334,7 @@ describe("orchestration demotion diagnostics (preserved in current schema)", () 
 			const record = JSON.parse(
 				readFileSync(join(dir, file as string), "utf8").trim(),
 			);
-			expect(record.trace_schema_version).toBe(22);
+			expect(record.trace_schema_version).toBe(24);
 			expect(record.orchestration_demotion_observed).toBeNull();
 			expect(record.elapsed_ms_since_root).toBeNull();
 		} finally {
@@ -339,7 +378,7 @@ describe("orchestration admission basis (introduced in schema 13, preserved in s
 				readFileSync(join(dir, file as string), "utf8").trim(),
 			);
 			expect(record).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				orchestration_admission: "root",
 				orchestration_basis: "lineage_match",
 			});
@@ -752,20 +791,14 @@ describe("writeCodexResponseTrace protocol identity telemetry", () => {
 		try {
 			writeCodexResponseTrace({
 				summary,
-				turnStateHeaderPresent: true,
-				turnState: "private-turn-state-a",
 				responseId: "private-response-a",
 			});
 			writeCodexResponseTrace({
 				summary,
-				turnStateHeaderPresent: true,
-				turnState: "private-turn-state-a",
 				responseId: "private-response-b",
 			});
 			writeCodexResponseTrace({
 				summary,
-				turnStateHeaderPresent: true,
-				turnState: "private-turn-state-b",
 				responseId: "private-response-c",
 			});
 
@@ -776,18 +809,9 @@ describe("writeCodexResponseTrace protocol identity telemetry", () => {
 				.split("\n")
 				.map((line) => JSON.parse(line));
 
-			expect(records[0].codex_turn_state_present).toBe(true);
-			expect(records[0].codex_turn_state_hmac).toHaveLength(64);
-			expect(records[0].codex_turn_state_hmac).toBe(
-				records[1].codex_turn_state_hmac,
-			);
-			expect(records[0].codex_turn_state_hmac).not.toBe(
-				records[2].codex_turn_state_hmac,
-			);
 			expect(records[0].response_id_present).toBe(true);
 			expect(records[0].response_id_hmac).toHaveLength(64);
 			expect(records[0].response_id_hmac).not.toBe(records[1].response_id_hmac);
-			expect(rawTrace).not.toContain("private-turn-state");
 			expect(rawTrace).not.toContain("private-response");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
@@ -800,19 +824,141 @@ describe("writeCodexResponseTrace protocol identity telemetry", () => {
 		try {
 			writeCodexResponseTrace({
 				summary: summarizeCodexResponse([], {}, "end_turn"),
-				turnStateHeaderPresent: true,
-				turnState: "must-not-be-written",
+				responseId: "must-not-be-written",
 			});
 			const file = readdirSync(dir).find((name) => name.endsWith(".jsonl"));
 			const rawTrace = readFileSync(join(dir, file as string), "utf8");
 			const record = JSON.parse(rawTrace.trim());
-			expect(record.codex_turn_state_present).toBe(true);
-			expect(record.codex_turn_state_hmac).toBeNull();
-			expect(record.response_id_present).toBe(false);
+			expect(record.response_id_present).toBe(true);
 			expect(record.response_id_hmac).toBeNull();
 			expect(rawTrace).not.toContain("must-not-be-written");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("single-pass codex trace equivalence and disabled fast path", () => {
+	test("does not serialize codexInput, tools, or instructions when HOV_ROUTER_CODEX_TRACE_DIR is unset", () => {
+		let accessed = 0;
+		const trap = {
+			get type() {
+				accessed++;
+				return "message";
+			},
+			toJSON() {
+				accessed++;
+				return { ok: true };
+			},
+		};
+		writeCodexTrace({
+			instructions: "system prompt",
+			tools: [trap],
+			codexInput: [trap],
+		});
+		expect(accessed).toBe(0);
+	});
+
+	test("produces bit-for-bit identical bytes, approx_input_chars, and HMACs as multi-pass node:crypto reference", () => {
+		const refMetrics = (value: unknown, key: string | undefined) => {
+			const serialized = JSON.stringify(value) ?? "";
+			return {
+				bytes: Buffer.byteLength(serialized, "utf8"),
+				hmac: key
+					? createHmac("sha256", key).update(serialized, "utf8").digest("hex")
+					: null,
+			};
+		};
+		const refFingerprints = (
+			items: readonly unknown[],
+			key: string | undefined,
+		) => {
+			if (!key) return [];
+			const fps: Array<{ index: number; bytes: number; hmac: string }> = [];
+			let chain = "";
+			let cumulativeBytes = 0;
+			for (const [index, item] of items.entries()) {
+				const serialized = JSON.stringify(item) ?? "";
+				const itemBytes = Buffer.byteLength(serialized, "utf8");
+				cumulativeBytes += itemBytes;
+				chain = createHmac("sha256", key)
+					.update(chain, "utf8")
+					.update("\0")
+					.update(String(itemBytes), "utf8")
+					.update("\0")
+					.update(serialized, "utf8")
+					.digest("hex");
+				fps.push({ index, bytes: cumulativeBytes, hmac: chain });
+				if (fps.length > 64) fps.shift();
+			}
+			return fps;
+		};
+
+		const keys = [undefined, "short-key", "k".repeat(128)];
+		const inputs: Array<readonly unknown[]> = [
+			[],
+			[{ role: "user", content: "single 🚀 café" }],
+			[null, undefined, 42, "str", {}, { toJSON: () => undefined }],
+			Array.from({ length: 75 }, (_, i) => ({
+				role: i % 2 === 0 ? "user" : "assistant",
+				content: `turn ${i} — 日本語 🎉 ${"x".repeat(i)}`,
+			})),
+		];
+
+		for (const key of keys) {
+			if (key === undefined) delete process.env[CODEX_TRACE_HMAC_KEY_ENV];
+			else process.env[CODEX_TRACE_HMAC_KEY_ENV] = key;
+
+			for (const codexInput of inputs) {
+				const dir = mkdtempSync(join(tmpdir(), "codex-trace-equiv-"));
+				process.env[CODEX_TRACE_DIR_ENV] = dir;
+				try {
+					const summary = summarizeCodexTransform(codexInput);
+					const full = refMetrics(codexInput, key);
+					const exceptLast =
+						codexInput.length > 1
+							? refMetrics(codexInput.slice(0, -1), key)
+							: null;
+					const first =
+						codexInput.length > 0 ? refMetrics(codexInput[0], key) : null;
+					const fps = refFingerprints(codexInput, key);
+
+					expect(summary.input_bytes).toBe(full.bytes);
+					expect(summary.input_hmac).toBe(full.hmac);
+					expect(summary.input_except_last_item_bytes).toBe(
+						exceptLast?.bytes ?? null,
+					);
+					expect(summary.input_except_last_item_hmac).toBe(
+						exceptLast?.hmac ?? null,
+					);
+					expect(summary.input_first_item_bytes).toBe(first?.bytes ?? null);
+					expect(summary.input_first_item_hmac).toBe(first?.hmac ?? null);
+					expect(summary.input_item_fingerprints).toEqual(fps);
+
+					writeCodexTrace({
+						instructions: "hello 日本語",
+						tools: [{ name: "Read", description: "read files" }],
+						codexInput,
+					});
+					const file = readdirSync(dir).find((n) => n.endsWith(".jsonl"));
+					const rec = JSON.parse(
+						readFileSync(join(dir, file as string), "utf8").trim(),
+					);
+					expect(rec.approx_input_chars).toBe(
+						JSON.stringify(codexInput).length,
+					);
+					expect(rec.input_bytes).toBe(full.bytes);
+					expect(rec.input_hmac).toBe(full.hmac);
+					expect(rec.instructions_hmac).toBe(
+						refMetrics("hello 日本語", key).hmac,
+					);
+					expect(rec.tools_hmac).toBe(
+						refMetrics([{ name: "Read", description: "read files" }], key).hmac,
+					);
+				} finally {
+					rmSync(dir, { recursive: true, force: true });
+				}
+			}
 		}
 	});
 });

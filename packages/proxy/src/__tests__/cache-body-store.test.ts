@@ -254,9 +254,9 @@ describe("CacheBodyStore", () => {
 			authorization: "Bearer sk-ant-secret",
 			"x-api-key": "secret-key",
 			cookie: "session=abc123",
-			"x-better-ccflare-account-id": "internal-id",
-			"x-better-ccflare-bypass-session": "1",
-			"x-better-ccflare-skip-cache": "true",
+			"x-hov-router-account-id": "internal-id",
+			"x-hov-router-bypass-session": "1",
+			"x-hov-router-skip-cache": "true",
 			"content-length": "42",
 			"transfer-encoding": "chunked",
 			"accept-encoding": "gzip, deflate",
@@ -823,10 +823,8 @@ describe("CacheBodyStore", () => {
 		});
 
 		it("is a no-op when the map is empty", () => {
-			// Ensure map is empty.
 			expect(cacheBodyStore.getAllCachedAccounts()).toHaveLength(0);
 
-			// Should not throw.
 			expect(() => cacheBodyStore.evictStaleEntries(5)).not.toThrow();
 
 			expect(cacheBodyStore.getAllCachedAccounts()).toHaveLength(0);

@@ -4,13 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	CODEX_SINGLE_ORCHESTRATION_ROOT_ENV,
-	deriveConversationIdentity,
 	resetOrchestrationElectionForTest,
 } from "./orchestration-election";
 import {
 	CODEX_CACHE_KEY_MODE_ENV,
-	CODEX_CACHE_KEY_SESSION_PERCENT_ENV,
-	CODEX_DEFAULT_ENDPOINT,
 	CODEX_LOGICAL_MODEL_FAMILY_HEADER,
 	CODEX_PROMPT_CACHE_KEY_ENV,
 	CodexProvider,
@@ -20,14 +17,15 @@ import {
 	CODEX_TRACE_FULL_ENV,
 	CODEX_TRACE_HMAC_KEY_ENV,
 } from "./trace";
-import {
-	CODEX_TURN_STATE_ACCOUNT_IDS_ENV,
-	CODEX_TURN_STATE_COHORT_IDS_ENV,
-	CODEX_TURN_STATE_MODELS_ENV,
-	CODEX_TURN_STATE_OBSERVE_ONLY_ENV,
-	CODEX_TURN_STATE_PERCENT_ENV,
-	deriveCodexTurnStateCohortId,
-} from "./turn-state";
+
+// Retired in schema 23: the server warns once at startup and nothing reads it.
+const RETIRED_CODEX_CACHE_KEY_SESSION_PERCENT_ENV =
+	"HOV_ROUTER_CODEX_CACHE_KEY_SESSION_PERCENT";
+const RETIRED_CACHE_KEY_FIELDS = [
+	"cache_key_assignment",
+	"cache_key_cohort_id",
+	"cache_key_assignment_source",
+] as const;
 
 function messagesRequest(
 	body: unknown,
@@ -38,7 +36,7 @@ function messagesRequest(
 		"content-type": "application/json",
 		...internalHeaders,
 	});
-	if (requestId) headers.set("x-better-ccflare-request-id", requestId);
+	if (requestId) headers.set("x-hov-router-request-id", requestId);
 	return new Request("https://example.com/v1/messages", {
 		method: "POST",
 		headers,
@@ -81,13 +79,8 @@ describe("Codex trace wiring (integration)", () => {
 		delete process.env[CODEX_TRACE_HMAC_KEY_ENV];
 		delete process.env[CODEX_PROMPT_CACHE_KEY_ENV];
 		delete process.env[CODEX_CACHE_KEY_MODE_ENV];
-		delete process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV];
+		delete process.env[RETIRED_CODEX_CACHE_KEY_SESSION_PERCENT_ENV];
 		delete process.env[CODEX_SINGLE_ORCHESTRATION_ROOT_ENV];
-		delete process.env[CODEX_TURN_STATE_PERCENT_ENV];
-		delete process.env[CODEX_TURN_STATE_ACCOUNT_IDS_ENV];
-		delete process.env[CODEX_TURN_STATE_MODELS_ENV];
-		delete process.env[CODEX_TURN_STATE_COHORT_IDS_ENV];
-		delete process.env[CODEX_TURN_STATE_OBSERVE_ONLY_ENV];
 		resetOrchestrationElectionForTest();
 		rmSync(dir, { recursive: true, force: true });
 	});
@@ -141,7 +134,7 @@ describe("Codex trace wiring (integration)", () => {
 		const rawTrace = readFileSync(join(dir, file as string), "utf8");
 		const record = JSON.parse(rawTrace.trim());
 		expect(record).toMatchObject({
-			trace_schema_version: 22,
+			trace_schema_version: 24,
 			phase: "response",
 			reasoning_output_item_count: 3,
 			reasoning_encrypted_present: true,
@@ -180,241 +173,12 @@ describe("Codex trace wiring (integration)", () => {
 		const rawTrace = readFileSync(join(dir, file as string), "utf8");
 		const record = JSON.parse(rawTrace.trim());
 		expect(record).toMatchObject({
-			trace_schema_version: 22,
+			trace_schema_version: 24,
 			phase: "request",
 			reasoning_input_item_count: 1,
 		});
 		expect(rawTrace).not.toContain("rs_request_private");
 		expect(rawTrace).not.toContain("encrypted.request.private");
-	});
-
-	test("traces a treatment capture and same-turn replay without private state", async () => {
-		process.env[CODEX_TRACE_DIR_ENV] = dir;
-		process.env[CODEX_TRACE_HMAC_KEY_ENV] = "test-only-turn-state-hmac-key";
-		process.env[CODEX_TURN_STATE_PERCENT_ENV] = "100";
-		process.env[CODEX_TURN_STATE_ACCOUNT_IDS_ENV] = "private-account-id";
-		process.env[CODEX_TURN_STATE_MODELS_ENV] = "gpt-5.6-sol";
-
-		const sessionId = "99999999-9999-4999-8999-999999999999";
-		const instructions = "Keep this private turn together.";
-		const firstUserText = "inspect this private cache turn";
-		const conversationIdentity = deriveConversationIdentity(
-			sessionId,
-			instructions,
-			[
-				{
-					role: "user",
-					content: [{ type: "input_text", text: firstUserText }],
-				},
-			],
-		);
-		expect(conversationIdentity).not.toBeNull();
-		process.env[CODEX_TURN_STATE_COHORT_IDS_ENV] = deriveCodexTurnStateCohortId(
-			{
-				accountId: "private-account-id",
-				model: "gpt-5.6-sol",
-				conversationIdentity,
-			},
-		);
-
-		const account = {
-			id: "private-account-id",
-			name: "codex-test",
-			provider: "codex",
-			custom_endpoint: null,
-			model_mappings: JSON.stringify({ sonnet: "gpt-5.6-sol" }),
-		} as Parameters<CodexProvider["transformRequestBody"]>[1];
-		const provider = new CodexProvider();
-		const requestFor = (
-			requestId: string,
-			attemptId: string,
-			messages: unknown[],
-		) =>
-			new Request(CODEX_DEFAULT_ENDPOINT, {
-				method: "POST",
-				headers: {
-					"content-type": "application/json",
-					"x-better-ccflare-request-id": requestId,
-					"x-better-ccflare-attempt-id": attemptId,
-					"x-better-ccflare-attempt-ordinal": "1",
-					"x-better-ccflare-attempt-cause": "initial",
-					"x-better-ccflare-final-model": "gpt-5.6-sol",
-					"x-codex-turn-state": "client-supplied-turn-state",
-				},
-				body: JSON.stringify({
-					model: "claude-sonnet-4-5",
-					max_tokens: 100,
-					stream: true,
-					system: instructions,
-					metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-					tools: [
-						{
-							name: "search",
-							description: "search",
-							input_schema: { type: "object", properties: {} },
-						},
-					],
-					messages,
-				}),
-			});
-		const event = (name: string, data: unknown) =>
-			`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
-		const toolResponse = (
-			requestId: string,
-			attemptId: string,
-			callId: string,
-		) =>
-			new Response(
-				[
-					event("response.created", {
-						response: { id: `resp_${attemptId}`, model: "gpt-5.6-sol" },
-					}),
-					event("response.output_item.added", {
-						item: { type: "function_call", call_id: callId, name: "search" },
-						output_index: 0,
-					}),
-					event("response.function_call_arguments.delta", {
-						delta: "{}",
-						output_index: 0,
-					}),
-					event("response.output_item.done", {
-						item: { type: "function_call", call_id: callId, name: "search" },
-						output_index: 0,
-					}),
-					event("response.completed", {
-						response: {
-							id: `resp_${attemptId}`,
-							model: "gpt-5.6-sol",
-							usage: {
-								input_tokens: 10,
-								output_tokens: 1,
-								input_tokens_details: { cached_tokens: 9 },
-							},
-						},
-					}),
-				].join(""),
-				{
-					status: 200,
-					headers: {
-						"content-type": "text/event-stream",
-						"x-better-ccflare-request-id": requestId,
-						"x-better-ccflare-attempt-id": attemptId,
-						"x-better-ccflare-final-model": "gpt-5.6-sol",
-						"x-better-ccflare-request-stream": "true",
-						"x-codex-turn-state": "private-server-turn-state",
-					},
-				},
-			);
-
-		const initialMessages = [{ role: "user", content: firstUserText }];
-		const initial = await provider.transformRequestBody(
-			requestFor("turn-request-1", "turn-attempt-1", initialMessages),
-			account,
-		);
-		expect(initial.headers.get("x-codex-turn-state")).toBeNull();
-		const initialResponse = await provider.processResponse(
-			toolResponse("turn-request-1", "turn-attempt-1", "private-call-1"),
-			null,
-		);
-		expect(initialResponse.headers.get("x-codex-turn-state")).toBeNull();
-		await initialResponse.text();
-
-		const continuationMessages = [
-			...initialMessages,
-			{
-				role: "assistant",
-				content: [
-					{
-						type: "tool_use",
-						id: "private-call-1",
-						name: "search",
-						input: {},
-					},
-				],
-			},
-			{
-				role: "user",
-				content: [
-					{
-						type: "tool_result",
-						tool_use_id: "private-call-1",
-						content: "private tool result",
-					},
-				],
-			},
-		];
-		const continuation = await provider.transformRequestBody(
-			requestFor("turn-request-2", "turn-attempt-2", continuationMessages),
-			account,
-		);
-		expect(continuation.headers.get("x-codex-turn-state")).toBe(
-			"private-server-turn-state",
-		);
-		const continuationResponse = await provider.processResponse(
-			toolResponse("turn-request-2", "turn-attempt-2", "private-call-2"),
-			null,
-		);
-		expect(continuationResponse.headers.get("x-codex-turn-state")).toBeNull();
-		await continuationResponse.text();
-
-		const traceFile = readdirSync(dir).find((name) => name.endsWith(".jsonl"));
-		expect(traceFile).toBeString();
-		const rawTrace = readFileSync(join(dir, traceFile as string), "utf8");
-		const records = rawTrace
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line) as Record<string, unknown>);
-		const byAttemptAndPhase = new Map(
-			records.map((record) => [`${record.attempt_id}:${record.phase}`, record]),
-		);
-		const initialRequest = byAttemptAndPhase.get("turn-attempt-1:request");
-		const initialTerminal = byAttemptAndPhase.get("turn-attempt-1:response");
-		const replayRequest = byAttemptAndPhase.get("turn-attempt-2:request");
-		const replayTerminal = byAttemptAndPhase.get("turn-attempt-2:response");
-
-		expect(initialRequest).toMatchObject({
-			trace_schema_version: 22,
-			codex_turn_state_arm: "treatment",
-			codex_turn_state_request_action: "new_turn",
-			codex_turn_state_replay_applied: false,
-			codex_turn_state_request_hmac: null,
-		});
-		expect(initialRequest?.codex_turn_state_cohort_id).toMatch(
-			/^[0-9a-f]{16}$/,
-		);
-		expect(initialTerminal).toMatchObject({
-			trace_schema_version: 22,
-			codex_turn_state_terminal_action: "captured",
-			codex_turn_state_present: true,
-		});
-		expect(replayRequest).toMatchObject({
-			trace_schema_version: 22,
-			codex_turn_state_arm: "treatment",
-			codex_turn_state_request_action: "replay",
-			codex_turn_state_replay_applied: true,
-		});
-		expect(replayTerminal).toMatchObject({
-			trace_schema_version: 22,
-			codex_turn_state_terminal_action: "advanced",
-			codex_turn_state_present: true,
-		});
-		expect(replayRequest?.codex_turn_state_request_hmac).toBeString();
-		expect(replayRequest?.codex_turn_state_request_hmac).toBe(
-			initialTerminal?.codex_turn_state_hmac,
-		);
-		expect(replayRequest?.codex_turn_state_request_hmac).toBe(
-			replayTerminal?.codex_turn_state_hmac,
-		);
-		for (const privateValue of [
-			"private-server-turn-state",
-			"client-supplied-turn-state",
-			"private-call-1",
-			"private-call-2",
-			"private-account-id",
-			sessionId,
-		]) {
-			expect(rawTrace).not.toContain(privateValue);
-		}
 	});
 
 	test("transformRequestBody traces the physical attempt and strips internal identity", async () => {
@@ -428,10 +192,10 @@ describe("Codex trace wiring (integration)", () => {
 				},
 				"req_trace_1",
 				{
-					"x-better-ccflare-attempt-id": "attempt-1",
-					"x-better-ccflare-attempt-ordinal": "2",
-					"x-better-ccflare-attempt-cause": "model_fallback",
-					"x-better-ccflare-final-model": "gpt-5.4-mini",
+					"x-hov-router-attempt-id": "attempt-1",
+					"x-hov-router-attempt-ordinal": "2",
+					"x-hov-router-attempt-cause": "model_fallback",
+					"x-hov-router-final-model": "gpt-5.4-mini",
 				},
 			),
 			undefined,
@@ -440,7 +204,7 @@ describe("Codex trace wiring (integration)", () => {
 		const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
 		expect(files.length).toBe(1);
 		const rec = JSON.parse(readFileSync(join(dir, files[0]), "utf8").trim());
-		expect(rec.trace_schema_version).toBe(22);
+		expect(rec.trace_schema_version).toBe(24);
 		expect(rec.phase).toBe("request");
 		expect(rec.orchestration_admission).toBe("no_orchestration_tools");
 		expect(rec.request_id).toBe("req_trace_1");
@@ -473,11 +237,11 @@ describe("Codex trace wiring (integration)", () => {
 		expect(rec.history_function_call_count).toBe(1);
 		expect(rec.history_tool_use_by_name).toEqual({ Task: 1 });
 		for (const header of [
-			"x-better-ccflare-request-id",
-			"x-better-ccflare-attempt-id",
-			"x-better-ccflare-attempt-ordinal",
-			"x-better-ccflare-attempt-cause",
-			"x-better-ccflare-final-model",
+			"x-hov-router-request-id",
+			"x-hov-router-attempt-id",
+			"x-hov-router-attempt-ordinal",
+			"x-hov-router-attempt-cause",
+			"x-hov-router-final-model",
 		]) {
 			expect(transformed.headers.get(header)).toBeNull();
 		}
@@ -497,7 +261,7 @@ describe("Codex trace wiring (integration)", () => {
 				"req_trace_fable_default",
 				{
 					[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "fable",
-					"x-better-ccflare-final-model": "gpt-5.6-sol",
+					"x-hov-router-final-model": "gpt-5.6-sol",
 				},
 			),
 		);
@@ -507,7 +271,7 @@ describe("Codex trace wiring (integration)", () => {
 			readFileSync(join(dir, file as string), "utf8").trim(),
 		);
 		expect(record).toMatchObject({
-			trace_schema_version: 22,
+			trace_schema_version: 24,
 			request_id: "req_trace_fable_default",
 			model_in: "claude-fable-5",
 			model_out: "gpt-5.6-sol",
@@ -527,10 +291,11 @@ describe("Codex trace wiring (integration)", () => {
 		).toBeNull();
 	});
 
-	test("traces stable canary decisions across sibling conversations", async () => {
+	test("keys sibling conversations apart even with the retired session canary set", async () => {
 		process.env[CODEX_TRACE_DIR_ENV] = dir;
 		process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-		process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "100";
+		// The retired canary once forced every sibling onto one session key.
+		process.env[RETIRED_CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "100";
 		const sessionId = "11111111-1111-4111-8111-111111111111";
 		const metadata = { user_id: JSON.stringify({ session_id: sessionId }) };
 		const provider = new CodexProvider();
@@ -550,10 +315,10 @@ describe("Codex trace wiring (integration)", () => {
 				),
 			);
 			const upstream = await transformed.json();
-			expect(upstream).not.toHaveProperty("cache_key_assignment");
-			expect(upstream).not.toHaveProperty("cache_key_cohort_id");
+			for (const field of RETIRED_CACHE_KEY_FIELDS) {
+				expect(upstream).not.toHaveProperty(field);
+			}
 			expect(upstream).not.toHaveProperty("conversation_id");
-			expect(upstream).not.toHaveProperty("cache_key_assignment_source");
 		}
 
 		const file = readdirSync(dir).find((f) => f.endsWith(".jsonl")) as string;
@@ -561,31 +326,29 @@ describe("Codex trace wiring (integration)", () => {
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
-		expect(records.every((record) => record.trace_schema_version === 22)).toBe(
+		expect(records.every((record) => record.trace_schema_version === 24)).toBe(
 			true,
 		);
-		expect(records.map((record) => record.cache_key_assignment)).toEqual([
-			"session",
-			"session",
+		for (const record of records) {
+			for (const field of RETIRED_CACHE_KEY_FIELDS) {
+				expect(record).not.toHaveProperty(field);
+			}
+		}
+		expect(records.map((record) => record.cache_key_mode)).toEqual([
+			"conversation",
+			"conversation",
 		]);
-		expect(records.map((record) => record.cache_key_assignment_source)).toEqual(
-			["canary", "canary"],
-		);
-		expect(records[0].cache_key_cohort_id).toMatch(/^[0-9a-f]{16}$/);
-		expect(records[1].cache_key_cohort_id).toBe(records[0].cache_key_cohort_id);
 		expect(records[0].conversation_id).toMatch(/^[0-9a-f]{16}$/);
 		expect(records[1].conversation_id).not.toBe(records[0].conversation_id);
-		expect(records.map((record) => record.cache_key_mode)).toEqual([
-			"session",
-			"session",
-		]);
-		expect(records[1].prompt_cache_key_id).toBe(records[0].prompt_cache_key_id);
+		expect(records[0].prompt_cache_key_id).toEqual(expect.any(String));
+		expect(records[1].prompt_cache_key_id).not.toBe(
+			records[0].prompt_cache_key_id,
+		);
 	});
 
-	test("traces conversation control and explicit session crossover", async () => {
+	test("traces the conversation key, then the explicit session override", async () => {
 		process.env[CODEX_TRACE_DIR_ENV] = dir;
 		process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-		process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "0";
 		const metadata = {
 			user_id: JSON.stringify({
 				session_id: "22222222-2222-4222-8222-222222222222",
@@ -593,7 +356,7 @@ describe("Codex trace wiring (integration)", () => {
 		};
 		const provider = new CodexProvider();
 		await provider.transformRequestBody(
-			messagesRequest({ ...SAMPLE, metadata }, "control"),
+			messagesRequest({ ...SAMPLE, metadata }, "conversation"),
 		);
 		process.env[CODEX_CACHE_KEY_MODE_ENV] = "session";
 		await provider.transformRequestBody(
@@ -605,21 +368,22 @@ describe("Codex trace wiring (integration)", () => {
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line));
-		expect(records[0]).toMatchObject({
-			cache_key_assignment: "conversation",
-			cache_key_assignment_source: "canary",
-			cache_key_mode: "conversation",
-		});
-		expect(records[1]).toMatchObject({
-			cache_key_assignment: "conversation",
-			cache_key_assignment_source: "explicit_session_override",
-			cache_key_mode: "session",
-		});
-		expect(records[1].cache_key_cohort_id).toBe(records[0].cache_key_cohort_id);
+		expect(records.map((record) => record.cache_key_mode)).toEqual([
+			"conversation",
+			"session",
+		]);
 		expect(records[1].conversation_id).toBe(records[0].conversation_id);
+		expect(records[1].prompt_cache_key_id).not.toBe(
+			records[0].prompt_cache_key_id,
+		);
+		for (const record of records) {
+			for (const field of RETIRED_CACHE_KEY_FIELDS) {
+				expect(record).not.toHaveProperty(field);
+			}
+		}
 	});
 
-	test("traces null experiment fields for malformed or disabled metadata", async () => {
+	test("traces null cache-key fields for malformed or disabled metadata", async () => {
 		process.env[CODEX_TRACE_DIR_ENV] = dir;
 		const provider = new CodexProvider();
 		await provider.transformRequestBody(
@@ -643,13 +407,13 @@ describe("Codex trace wiring (integration)", () => {
 			.map((line) => JSON.parse(line));
 		for (const record of records) {
 			expect(record).toMatchObject({
-				cache_key_assignment: null,
-				cache_key_cohort_id: null,
 				conversation_id: null,
-				cache_key_assignment_source: null,
 				cache_key_mode: null,
 				prompt_cache_key_set: false,
 			});
+			for (const field of RETIRED_CACHE_KEY_FIELDS) {
+				expect(record).not.toHaveProperty(field);
+			}
 		}
 	});
 
@@ -740,8 +504,8 @@ describe("Codex trace wiring (integration)", () => {
 			orchestration_admission: "non_root",
 			orchestration_basis: "rejected",
 			tools_before_count: 3,
-			tools_after_count: 1,
-			filtered_tool_names: ["Agent", "Task"],
+			tools_after_count: 3,
+			filtered_tool_names: [],
 		});
 		expect(byId.get("no-session").orchestration_admission).toBe("no_session");
 		expect(byId.get("no-session").orchestration_basis).toBeNull();
@@ -819,7 +583,7 @@ describe("Codex trace wiring (integration)", () => {
 		await send("compacted-continuation", compactedMessages);
 
 		await send("descendant", initialMessages, {
-			"x-better-ccflare-attributed-agent": "true",
+			"x-hov-router-attributed-agent": "true",
 		});
 
 		const file = readdirSync(dir).find((f) => f.endsWith(".jsonl")) as string;
@@ -855,40 +619,42 @@ describe("Codex trace wiring (integration)", () => {
 		expect(rawTrace).not.toContain("You are a helpful assistant");
 	});
 
-	test("traces canary arm and cohort digest, then strips both headers", async () => {
+	test("traces the pacing cohort, drops the retired canary headers, and strips all six", async () => {
 		process.env[CODEX_TRACE_DIR_ENV] = dir;
 		const transformed = await new CodexProvider().transformRequestBody(
 			messagesRequest(SAMPLE, "req_canary", {
-				"x-better-ccflare-pacing-canary": "bypass",
-				"x-better-ccflare-pacing-cohort-id": "0123456789abcdef",
-				"x-better-ccflare-pacing-action": "paced",
-				"x-better-ccflare-pacing-role": "follower",
-				"x-better-ccflare-pacing-wait-ms": "60000",
-				"x-better-ccflare-pacing-release-reason": "cap",
+				"x-hov-router-pacing-canary": "bypass",
+				"x-hov-router-pacing-cohort-id": "0123456789abcdef",
+				"x-hov-router-pacing-action": "paced",
+				"x-hov-router-pacing-role": "follower",
+				"x-hov-router-pacing-wait-ms": "60000",
+				"x-hov-router-pacing-release-reason": "cap",
 			}),
 			undefined,
 		);
 		const file = readdirSync(dir).find((f) => f.endsWith(".jsonl")) as string;
 		const rec = JSON.parse(readFileSync(join(dir, file), "utf8").trim());
-		expect(rec.pacing_canary).toBe("bypass");
+		// Schema 23 no longer records the retired canary arm or action, but the
+		// proxy still strips their headers so a stale client cannot leak them.
+		expect(rec).not.toHaveProperty("pacing_canary");
+		expect(rec).not.toHaveProperty("pacing_action");
 		expect(rec.pacing_cohort_id).toBe("0123456789abcdef");
-		expect(rec.pacing_action).toBe("paced");
 		expect(rec.pacing_role).toBe("follower");
 		expect(rec.pacing_wait_ms).toBe(60000);
 		expect(rec.pacing_release_reason).toBe("cap");
 		for (const header of [
-			"x-better-ccflare-pacing-canary",
-			"x-better-ccflare-pacing-cohort-id",
-			"x-better-ccflare-pacing-action",
-			"x-better-ccflare-pacing-role",
-			"x-better-ccflare-pacing-wait-ms",
-			"x-better-ccflare-pacing-release-reason",
+			"x-hov-router-pacing-canary",
+			"x-hov-router-pacing-cohort-id",
+			"x-hov-router-pacing-action",
+			"x-hov-router-pacing-role",
+			"x-hov-router-pacing-wait-ms",
+			"x-hov-router-pacing-release-reason",
 		]) {
 			expect(transformed.headers.get(header)).toBeNull();
 		}
 	});
 
-	test("embeds full bodies only when CCFLARE_CODEX_TRACE_FULL=1", async () => {
+	test("embeds full bodies only when HOV_ROUTER_CODEX_TRACE_FULL=1", async () => {
 		process.env[CODEX_TRACE_DIR_ENV] = dir;
 		process.env[CODEX_TRACE_FULL_ENV] = "1";
 		await new CodexProvider().transformRequestBody(

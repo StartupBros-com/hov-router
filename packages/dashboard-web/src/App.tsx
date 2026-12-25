@@ -1,11 +1,11 @@
-import { HttpError } from "@better-ccflare/http-common";
+import { HttpError } from "@hov-router/http-common";
 import {
 	MutationCache,
 	QueryCache,
 	QueryClient,
 	QueryClientProvider,
 } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { api } from "./api";
 import { AccountsTab } from "./components/AccountsTab";
@@ -13,26 +13,45 @@ import { AgentsTab } from "./components/AgentsTab";
 import { ApiKeyAuthDialog } from "./components/ApiKeyAuthDialog";
 import { ApiKeysTab } from "./components/ApiKeysTab";
 import { DeviceSetupJobCoordinator } from "./components/accounts/DeviceSetupJobCoordinator";
+import { AlertsTab } from "./components/alerts/AlertsTab";
 import { CombosTab } from "./components/combos/CombosTab";
 import { DebugPanel } from "./components/DebugPanel";
 import { LogsTab } from "./components/LogsTab";
 import { Navigation } from "./components/navigation";
 import { OverviewTab } from "./components/OverviewTab";
+import { LazyPage } from "./components/page-shell";
 import { RequestsTab } from "./components/RequestsTab";
+import { RouteLanesTab } from "./components/route-lanes/RouteLanesTab";
 import { SettingsTab } from "./components/SettingsTab";
+import {
+	RouterUnreachableView,
+	StartupCheckingView,
+} from "./components/StartupStatus";
+import { PageHeader } from "./components/ui/page-header";
 import { QUERY_CONFIG, REFRESH_INTERVALS } from "./constants";
 import { ThemeProvider } from "./contexts/theme-context";
+import { PAGE_META, pageMetaForPath } from "./lib/page-meta";
+import {
+	authenticateErrorMessage,
+	isKeyRejection,
+	runStartupCheck,
+	STARTUP_SLOW_NOTICE_MS,
+	startupRetryDelayMs,
+} from "./lib/startup-check";
+import { tailscaleDashboardLink } from "./lib/tailscale-link";
 import "./index.css";
+
+// The floating Debug panel captures console output for devices without
+// devtools (phones). It is opt-in: load any dashboard URL with `?debug`.
+// Read once at startup so it survives in-app navigation.
+const DEBUG_PANEL_ENABLED =
+	typeof window !== "undefined" &&
+	new URLSearchParams(window.location.search).has("debug");
 
 // Lazy load heavy components for better bundle splitting
 const LazyAnalyticsTab = lazy(() =>
 	import("./components/LazyAnalytics").then((module) => ({
 		default: module.LazyAnalytics,
-	})),
-);
-const LazyInsightsTab = lazy(() =>
-	import("./components/InsightsTab").then((module) => ({
-		default: module.InsightsTab,
 	})),
 );
 const LazyUsageHistoryTab = lazy(() =>
@@ -45,136 +64,66 @@ const LazyWindowValueTab = lazy(() =>
 		default: m.WindowValueTab,
 	})),
 );
-const LoadingSkeleton = () => (
-	<div className="space-y-6 p-6">
-		<div className="animate-pulse">
-			<div className="h-8 bg-muted rounded w-32 mb-4"></div>
-			<div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-				{Array.from({ length: 4 }, (_, i) => `skeleton-card-${i}`).map(
-					(key) => (
-						<div key={key} className="h-24 bg-muted rounded" />
-					),
-				)}
-			</div>
-			<div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-				{Array.from({ length: 2 }, (_, i) => `skeleton-chart-${i}`).map(
-					(key) => (
-						<div key={key} className="h-64 bg-muted rounded" />
-					),
-				)}
-			</div>
-		</div>
-	</div>
-);
+
+// Each page renders its own header (PageHeader); titles and descriptions live in page-meta.
+const ROUTES = [
+	{ path: PAGE_META.overview.path, element: <OverviewTab /> },
+	{
+		path: PAGE_META.analytics.path,
+		element: (
+			<LazyPage page="analytics">
+				<LazyAnalyticsTab />
+			</LazyPage>
+		),
+	},
+	{ path: PAGE_META.alerts.path, element: <AlertsTab /> },
+	{ path: PAGE_META.requests.path, element: <RequestsTab /> },
+	{ path: PAGE_META.accounts.path, element: <AccountsTab /> },
+	{
+		path: PAGE_META.usageHistory.path,
+		element: (
+			<LazyPage page="usageHistory">
+				<LazyUsageHistoryTab />
+			</LazyPage>
+		),
+	},
+	{
+		path: PAGE_META.windowValue.path,
+		element: (
+			<LazyPage page="windowValue">
+				<LazyWindowValueTab />
+			</LazyPage>
+		),
+	},
+	{ path: PAGE_META.combos.path, element: <CombosTab /> },
+	{ path: PAGE_META.routeLanes.path, element: <RouteLanesTab /> },
+	{ path: PAGE_META.agents.path, element: <AgentsTab /> },
+	{ path: PAGE_META.keys.path, element: <ApiKeysTab /> },
+	{ path: PAGE_META.logs.path, element: <LogsTab /> },
+	{ path: PAGE_META.settings.path, element: <SettingsTab /> },
+];
 
 // QueryClient will be created inside App component to have access to auth state
 
 export function App() {
 	const location = useLocation();
-	// Build the dashboard routes once; released features remain reachable.
-	const routes = useMemo(() => {
-		const baseRoutes = [
-			{
-				path: "/",
-				element: <OverviewTab />,
-				title: "Dashboard Overview",
-				subtitle: "Monitor your ccflare performance and usage",
-			},
-			{
-				path: "/analytics",
-				element: (
-					<Suspense fallback={<LoadingSkeleton />}>
-						<LazyAnalyticsTab />
-					</Suspense>
-				),
-				title: "Analytics",
-				subtitle: "Deep dive into your usage patterns and trends",
-			},
-			{
-				path: "/insights",
-				element: (
-					<Suspense fallback={<LoadingSkeleton />}>
-						<LazyInsightsTab />
-					</Suspense>
-				),
-				title: "Insights",
-				subtitle: "Cache efficiency and estimated cost savings",
-			},
-			{
-				path: "/requests",
-				element: <RequestsTab />,
-				title: "Request History",
-				subtitle: "View detailed request and response data",
-			},
-			{
-				path: "/accounts",
-				element: <AccountsTab />,
-				title: "Account Management",
-				subtitle: "Manage your OAuth accounts and settings",
-			},
-			{
-				path: "/usage-history",
-				element: (
-					<Suspense fallback={<LoadingSkeleton />}>
-						<LazyUsageHistoryTab />
-					</Suspense>
-				),
-				title: "Usage History",
-				subtitle: "Per-account usage windows over time, with limit prediction",
-			},
-			{
-				path: "/window-value",
-				element: (
-					<Suspense fallback={<LoadingSkeleton />}>
-						<LazyWindowValueTab />
-					</Suspense>
-				),
-				title: "Window Value",
-				subtitle: "Track the value of active and completed usage windows",
-			},
-			{
-				path: "/agents",
-				element: <AgentsTab />,
-				title: "Agent Management",
-				subtitle: "Discover and manage Claude Code agents",
-			},
-			{
-				path: "/api-keys",
-				element: <ApiKeysTab />,
-				title: "API Key Management",
-				subtitle: "Generate and manage API keys for authentication",
-			},
-			{
-				path: "/logs",
-				element: <LogsTab />,
-				title: "System Logs",
-				subtitle: "Real-time system logs and debugging information",
-			},
-			{
-				path: "/settings",
-				element: <SettingsTab />,
-				title: "Settings",
-				subtitle: "Configure system behavior and data retention",
-			},
-		];
-
-		baseRoutes.splice(5, 0, {
-			path: "/combos",
-			element: <CombosTab />,
-			title: "Combos Management",
-			subtitle: "Define fallback chains for model families",
-		});
-
-		return baseRoutes;
-	}, []);
-
-	const currentRoute =
-		routes.find((route) => route.path === location.pathname) || routes[0];
+	const currentPage = pageMetaForPath(location.pathname);
 	const [showAuthDialog, setShowAuthDialog] = useState(false);
 	const [isAuthenticated, setIsAuthenticated] = useState(false);
-	const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+	// "unreachable" means the startup request got no answer from the router;
+	// the check keeps retrying until it does.
+	const [startup, setStartup] = useState<
+		| { phase: "checking" }
+		| { phase: "unreachable"; message: string; retrying: boolean }
+		| { phase: "done" }
+	>({ phase: "checking" });
+	const [slowCheck, setSlowCheck] = useState(false);
+	const [checkRun, setCheckRun] = useState(0);
+	const startupFailuresRef = useRef(0);
+	const isCheckingAuth = startup.phase !== "done";
 	const [authError, setAuthError] = useState<string | null>(null);
 	const [authRequired, setAuthRequired] = useState(false);
+	const [tailscaleOrigin, setTailscaleOrigin] = useState<string | null>(null);
 
 	// Use refs to store state setters so they can be accessed in QueryClient callbacks
 	const showAuthDialogRef = useRef(setShowAuthDialog);
@@ -182,7 +131,6 @@ export function App() {
 	const authErrorRef = useRef(setAuthError);
 	const authRequiredRef = useRef(setAuthRequired);
 
-	// Update refs when setters change
 	useEffect(() => {
 		showAuthDialogRef.current = setShowAuthDialog;
 		isAuthenticatedRef.current = setIsAuthenticated;
@@ -190,7 +138,6 @@ export function App() {
 		authRequiredRef.current = setAuthRequired;
 	}, []);
 
-	// Create QueryClient with global error handler for 401 errors
 	const queryClient = useMemo(
 		() =>
 			new QueryClient({
@@ -199,7 +146,6 @@ export function App() {
 						refetchInterval: REFRESH_INTERVALS.default,
 						staleTime: QUERY_CONFIG.staleTime,
 						retry: (failureCount, error) => {
-							// Don't retry on 401 errors
 							if (error instanceof HttpError && error.status === 401) {
 								return false;
 							}
@@ -212,11 +158,10 @@ export function App() {
 				},
 				queryCache: new QueryCache({
 					onError: (error) => {
-						// Show auth dialog on any 401 error
 						if (error instanceof HttpError && error.status === 401) {
 							console.log("[App] 401 error in query - showing auth dialog");
 							api.clearApiKey();
-							authErrorRef.current(null); // Clear any previous errors
+							authErrorRef.current(null);
 							isAuthenticatedRef.current(false);
 							authRequiredRef.current(true);
 							showAuthDialogRef.current(true);
@@ -225,11 +170,10 @@ export function App() {
 				}),
 				mutationCache: new MutationCache({
 					onError: (error) => {
-						// Show auth dialog on any 401 error
 						if (error instanceof HttpError && error.status === 401) {
 							console.log("[App] 401 error in mutation - showing auth dialog");
 							api.clearApiKey();
-							authErrorRef.current(null); // Clear any previous errors
+							authErrorRef.current(null);
 							isAuthenticatedRef.current(false);
 							authRequiredRef.current(true);
 							showAuthDialogRef.current(true);
@@ -240,36 +184,59 @@ export function App() {
 		[],
 	);
 
-	// Check if authentication is required
 	useEffect(() => {
-		const checkAuth = async () => {
-			setIsCheckingAuth(true);
-
-			// Always verify with a test request, even if we have a stored key
-			// The stored key might be invalid, deleted, or expired
-			try {
-				await api.getStats();
-				// If successful, we're authenticated (either no auth required, or valid key)
-				setIsAuthenticated(true);
-				// Auth is required only if we got here with a stored key
-				setAuthRequired(!!api.getApiKey());
-			} catch (error) {
-				// If we get a 401, auth is required
-				if (error instanceof HttpError && error.status === 401) {
-					// Clear any invalid stored key
-					api.clearApiKey();
-					setAuthRequired(true);
-					setShowAuthDialog(true);
-				}
-			} finally {
-				setIsCheckingAuth(false);
-			}
-		};
-
-		checkAuth();
+		const timer = setTimeout(() => setSlowCheck(true), STARTUP_SLOW_NOTICE_MS);
+		return () => clearTimeout(timer);
 	}, []);
 
-	// Listen for 401 errors from API client
+	// Check if authentication is required. Always verify with a test request,
+	// even with a stored key: the key might be invalid, deleted, or expired.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: each change of checkRun starts one attempt
+	useEffect(() => {
+		let cancelled = false;
+		let retryTimer: ReturnType<typeof setTimeout> | undefined;
+		setStartup((current) =>
+			current.phase === "unreachable"
+				? { ...current, retrying: true }
+				: current,
+		);
+		void runStartupCheck(
+			() => api.checkDashboardAccess(),
+			() => api.hasApiKey(),
+		).then((outcome) => {
+			if (cancelled) return;
+			if (outcome.kind === "unreachable") {
+				// No answer, e.g. while a deploy swaps the backend and the guard
+				// holds new requests. Say so and retry, never show an empty page.
+				const delay = startupRetryDelayMs(startupFailuresRef.current);
+				startupFailuresRef.current += 1;
+				setStartup({
+					phase: "unreachable",
+					message: outcome.message,
+					retrying: false,
+				});
+				retryTimer = setTimeout(() => setCheckRun((run) => run + 1), delay);
+				return;
+			}
+			startupFailuresRef.current = 0;
+			if (outcome.kind === "ready") {
+				setIsAuthenticated(true);
+				// Auth is required only if we got here with a stored key
+				setAuthRequired(outcome.authRequired);
+			} else {
+				api.clearApiKey();
+				setAuthError(outcome.message);
+				setAuthRequired(true);
+				setShowAuthDialog(true);
+			}
+			setStartup({ phase: "done" });
+		});
+		return () => {
+			cancelled = true;
+			clearTimeout(retryTimer);
+		};
+	}, [checkRun]);
+
 	useEffect(() => {
 		const handleAuthRequired = () => {
 			api.clearApiKey();
@@ -284,25 +251,32 @@ export function App() {
 			window.removeEventListener("auth-required", handleAuthRequired);
 	}, []);
 
+	useEffect(() => {
+		if (!showAuthDialog) return;
+		let cancelled = false;
+		void api.getTailscaleDashboardOrigin().then((origin) => {
+			if (!cancelled) setTailscaleOrigin(origin);
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [showAuthDialog]);
+
 	const handleAuthenticate = async (apiKey: string): Promise<boolean> => {
 		setAuthError(null);
 
-		// Store the API key
 		api.setApiKey(apiKey);
 
-		// Try to make a request to verify the key
 		try {
-			await api.getStats();
+			await api.checkDashboardAccess();
 			setIsAuthenticated(true);
 			setShowAuthDialog(false);
 			return true;
 		} catch (error) {
-			// Invalid API key or insufficient permissions, clear it
-			api.clearApiKey();
-			// Use the actual error message from the server if available
-			const errorMessage =
-				error instanceof Error ? error.message : "Invalid API key";
-			setAuthError(errorMessage);
+			// Clear the key only when the router rejected it; a timeout or 5xx
+			// says nothing about the key.
+			if (isKeyRejection(error)) api.clearApiKey();
+			setAuthError(authenticateErrorMessage(error));
 			return false;
 		}
 	};
@@ -313,19 +287,25 @@ export function App() {
 		setShowAuthDialog(true);
 	};
 
-	// Show loading state while checking authentication
-	if (isCheckingAuth) {
+	if (startup.phase === "checking") {
 		return (
 			<QueryClientProvider client={queryClient}>
 				<ThemeProvider>
-					<div className="min-h-screen bg-background flex items-center justify-center">
-						<div className="text-center">
-							<div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary mx-auto mb-4" />
-							<p className="text-muted-foreground">
-								Checking authentication...
-							</p>
-						</div>
-					</div>
+					<StartupCheckingView slow={slowCheck} />
+				</ThemeProvider>
+			</QueryClientProvider>
+		);
+	}
+
+	if (startup.phase === "unreachable") {
+		return (
+			<QueryClientProvider client={queryClient}>
+				<ThemeProvider>
+					<RouterUnreachableView
+						message={startup.message}
+						retrying={startup.retrying}
+						onRetry={() => setCheckRun((run) => run + 1)}
+					/>
 				</ThemeProvider>
 			</QueryClientProvider>
 		);
@@ -345,41 +325,50 @@ export function App() {
 
 						{/* Page Content */}
 						<div className="p-4 md:p-6 lg:p-8 max-w-[1600px] mx-auto">
-							{/* Page Header */}
-							<div className="mb-8">
-								<h1 className="text-3xl font-bold gradient-text">
-									{currentRoute.title}
-								</h1>
-								<p className="text-muted-foreground mt-2">
-									{currentRoute.subtitle}
-								</p>
-							</div>
-
-							{/* Tab Content - Only render if auth check is complete and user is authenticated */}
-							{!isCheckingAuth && isAuthenticated && (
+							{/* Pages mount only once auth is settled; until then, keep the current page's header in place. */}
+							{!isCheckingAuth && isAuthenticated ? (
 								<div className="animate-in fade-in-0 duration-200">
 									<Routes>
-										{routes.map((route) => (
+										{ROUTES.map((route) => (
 											<Route
 												key={route.path}
 												path={route.path}
 												element={route.element}
 											/>
 										))}
+										<Route
+											path="/api-keys"
+											element={<Navigate to="/keys" replace />}
+										/>
+										{/* The Insights page was removed in 7.0.0; its alert list lives on Alerts. */}
+										<Route
+											path="/insights"
+											element={<Navigate to={PAGE_META.alerts.path} replace />}
+										/>
 										<Route path="*" element={<Navigate to="/" replace />} />
 									</Routes>
 								</div>
+							) : (
+								<PageHeader
+									title={currentPage.title}
+									description={currentPage.description}
+								/>
 							)}
 						</div>
 					</main>
 				</div>
-				<DebugPanel />
+				{DEBUG_PANEL_ENABLED && <DebugPanel />}
 
 				{/* API Key Authentication Dialog */}
 				<ApiKeyAuthDialog
 					isOpen={showAuthDialog}
 					onAuthenticate={handleAuthenticate}
 					error={authError}
+					tailscaleLink={tailscaleDashboardLink(
+						tailscaleOrigin,
+						window.location.origin,
+						location.pathname,
+					)}
 				/>
 			</ThemeProvider>
 		</QueryClientProvider>

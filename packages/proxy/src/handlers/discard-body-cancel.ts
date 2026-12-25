@@ -2,7 +2,7 @@ import {
 	type DrainReaderOptions,
 	drainReader,
 	getResponseDrainTransport,
-} from "@better-ccflare/providers/stream-drain";
+} from "@hov-router/providers/stream-drain";
 
 /**
  * Best-effort drain of a discarded response body to release off-heap backing
@@ -36,7 +36,7 @@ import {
  *     metric and wall-clock.
  *
  * Same discard-site scope as the prior `cancelDiscardedResponseBody`
- * primitive: every Response ccflare obtained via `makeProxyRequest` and then
+ * primitive: every Response the router obtained via `makeProxyRequest` and then
  * decided not to forward (429/529/401 failover `return null` paths and every
  * retry-loop overwrite) is drained before the decision is finalised. Live
  * streaming / SSE / `withSanitizedProxyHeaders` forward paths are
@@ -60,7 +60,7 @@ import {
  *
  * Lives in its own module so the regression test can import the helper
  * directly without pulling in the proxy-operations.ts transitive
- * dependency chain (which loads cacheBodyStore → @better-ccflare/database,
+ * dependency chain (which loads cacheBodyStore → @hov-router/database,
  * and that module fails to initialise in worktrees where `bun install`
  * has not run). The 13 discard sites in proxy-operations.ts import this
  * helper and call it before each `return null;`.

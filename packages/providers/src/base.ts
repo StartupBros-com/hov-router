@@ -1,4 +1,4 @@
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import type {
 	CacheReplayModelStrategy,
 	Provider,
@@ -85,12 +85,14 @@ export abstract class BaseProvider implements Provider {
 	): Headers {
 		const newHeaders = new Headers(headers);
 
-		// SECURITY: Remove client's authorization header when we have provider credentials
-		// to prevent credential leakage. If no credentials provided (passthrough mode),
-		// preserve client's authorization for direct API access.
+		// SECURITY: Remove the client's credentials when we have provider credentials
+		// to prevent credential leakage. A client presents the router's own API key
+		// in either `authorization` or `x-api-key`, so both go. If no credentials
+		// provided (passthrough mode), preserve the client's own for direct API access.
 		// Use explicit undefined checks to handle empty strings correctly.
 		if (accessToken !== undefined || _apiKey !== undefined) {
 			newHeaders.delete("authorization");
+			newHeaders.delete("x-api-key");
 		}
 
 		// Set provider-specific authorization
@@ -102,7 +104,7 @@ export abstract class BaseProvider implements Provider {
 		newHeaders.delete("host");
 		// Strip internal proxy headers — never forward to upstream providers
 		for (const key of [...newHeaders.keys()]) {
-			if (key.startsWith("x-better-ccflare-")) {
+			if (key.startsWith("x-hov-router-")) {
 				newHeaders.delete(key);
 			}
 		}
@@ -166,20 +168,6 @@ export abstract class BaseProvider implements Provider {
 	 * Default implementation: Return null (no tier info)
 	 */
 	async extractTierInfo?(_response: Response): Promise<number | null> {
-		return null;
-	}
-
-	/**
-	 * Extract usage information from response if available
-	 * Default implementation: Return null (no usage info)
-	 */
-	async extractUsageInfo?(_response: Response): Promise<{
-		model?: string;
-		promptTokens?: number;
-		completionTokens?: number;
-		totalTokens?: number;
-		costUsd?: number;
-	} | null> {
 		return null;
 	}
 

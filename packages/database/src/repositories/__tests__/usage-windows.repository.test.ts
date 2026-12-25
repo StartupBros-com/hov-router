@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
 import { DatabaseOperations } from "../../database-operations";
 import { ensureSchema, runMigrations } from "../../migrations";
+import { OffThreadReaderUnavailableError } from "../../off-thread-reader";
+import { UsageHistoryRepository } from "../usage-history.repository";
 import { UsageWindowsRepository } from "../usage-windows.repository";
 
 function makeDb(): Database {
@@ -14,6 +16,80 @@ function makeDb(): Database {
 
 function makeRepo(db: Database): UsageWindowsRepository {
 	return new UsageWindowsRepository(new BunSqlAdapter(db));
+}
+
+async function verifyBoundedListOptions(
+	repo: UsageWindowsRepository,
+	accountId: string,
+	otherAccountId: string,
+): Promise<void> {
+	for (const [owner, windowKey, startedAt, closed] of [
+		[accountId, "seven_day", 1_000, true],
+		[accountId, "seven_day", 11_000, true],
+		[accountId, "seven_day", 21_000, true],
+		[accountId, "seven_day", 31_000, false],
+		[otherAccountId, "seven_day", 41_000, true],
+		[accountId, "five_hour", 51_000, true],
+	] as const) {
+		const window = await repo.openWindow({
+			accountId: owner,
+			windowKey,
+			startedAt,
+			resetsAt: startedAt + 5_000,
+			grantType: "natural",
+		});
+		if (closed) {
+			await repo.closeWindow(window.id, {
+				closedAt: window.resetsAt,
+				valueUsd: 1,
+				inputTokens: null,
+				cacheReadInputTokens: null,
+				cacheCreationInputTokens: null,
+				outputTokens: null,
+				requestCount: null,
+				modelBreakdown: null,
+				unpricedTokens: null,
+				projectionVersion: null,
+				pointsUsed: null,
+				counterResets: null,
+			});
+		}
+	}
+	const filters = { accountId, windowKey: "seven_day" };
+	const closed = await repo.listWindows({ ...filters, closedOnly: true });
+	expect(closed.map((window) => window.startedAt)).toEqual([
+		21_000, 11_000, 1_000,
+	]);
+	expect(closed.every((window) => window.closedAt !== null)).toBe(true);
+
+	expect(
+		(await repo.listWindows({ ...filters, limit: 1 })).map(
+			(window) => window.startedAt,
+		),
+	).toEqual([31_000]);
+	expect(await repo.listWindows({ ...filters, limit: 200 })).toHaveLength(4);
+	for (const limit of [0, 201, 1.5]) {
+		await expect(repo.listWindows({ ...filters, limit })).rejects.toThrow(
+			"limit must be an integer between 1 and 200",
+		);
+	}
+
+	expect(
+		(await repo.listWindows({ ...filters, startedAtOrAfter: 11_000 })).map(
+			(window) => window.startedAt,
+		),
+	).toEqual([31_000, 21_000, 11_000]);
+	const combined = await repo.listWindows({
+		...filters,
+		closedOnly: true,
+		limit: 2,
+		startedAtOrAfter: 11_000,
+	});
+	expect(combined.map((window) => window.resetsAt)).toEqual([26_000, 16_000]);
+	expect(combined.every((window) => window.accountId === accountId)).toBe(true);
+	expect(combined.every((window) => window.windowKey === "seven_day")).toBe(
+		true,
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +211,8 @@ describe("UsageWindowsRepository", () => {
 				modelBreakdown: null,
 				unpricedTokens: null,
 				projectionVersion: null,
+				pointsUsed: null,
+				counterResets: null,
 			});
 			const open = await repo.openWindow({
 				accountId: "acc1",
@@ -226,6 +304,8 @@ describe("UsageWindowsRepository", () => {
 				modelBreakdown: { "claude-opus-4": { requests: 7 } },
 				unpricedTokens: 0,
 				projectionVersion: "v1",
+				pointsUsed: null,
+				counterResets: null,
 			});
 			expect(closed).toBe(true);
 
@@ -266,6 +346,8 @@ describe("UsageWindowsRepository", () => {
 				modelBreakdown: null,
 				unpricedTokens: null,
 				projectionVersion: null,
+				pointsUsed: null,
+				counterResets: null,
 			});
 			const secondClose = await repo.closeWindow(window.id, {
 				closedAt: 9999,
@@ -278,6 +360,8 @@ describe("UsageWindowsRepository", () => {
 				modelBreakdown: null,
 				unpricedTokens: null,
 				projectionVersion: null,
+				pointsUsed: null,
+				counterResets: null,
 			});
 			expect(secondClose).toBe(false);
 
@@ -289,6 +373,19 @@ describe("UsageWindowsRepository", () => {
 	});
 
 	describe("listWindows", () => {
+		it("supports closedOnly, inclusive startedAtOrAfter, bounded limits, and combined filters", async () => {
+			const db = makeDb();
+			try {
+				await verifyBoundedListOptions(
+					makeRepo(db),
+					"bounded-acc",
+					"other-acc",
+				);
+			} finally {
+				db.close();
+			}
+		});
+
 		it("filters by accountId and windowKey, ordered by resets_at desc", async () => {
 			const db = makeDb();
 			const repo = makeRepo(db);
@@ -359,396 +456,48 @@ describe("UsageWindowsRepository", () => {
 // ---------------------------------------------------------------------------
 // Facade smoke test: exercise the usage-windows methods through a real
 // in-memory DatabaseOperations, mirroring the usage-history facade tests.
-// DatabaseOperations treats DATABASE_URL as authoritative, even with an
-// explicit :memory: path, so this SQLite-only smoke test cannot run live.
 // ---------------------------------------------------------------------------
-
-const databaseOperationsUsesPostgres = Boolean(
-	process.env.DATABASE_URL?.startsWith("postgres://") ||
-		process.env.DATABASE_URL?.startsWith("postgresql://"),
-);
 
 describe("DatabaseOperations usage-windows facade", () => {
-	it.skipIf(databaseOperationsUsesPostgres)(
-		"round-trips open / recordUtilization / close through the facade",
-		async () => {
-			const dbOps = new DatabaseOperations(":memory:", { walMode: false });
-			try {
-				const window = await dbOps.openUsageWindow({
-					accountId: "acc1",
-					windowKey: "five_hour",
-					startedAt: 1000,
-					resetsAt: 6000,
-					grantType: "natural",
-				});
-				await dbOps.recordUsageWindowUtilization(window.id, 100, 2000);
-				const open = await dbOps.getOpenUsageWindow("acc1", "five_hour");
-				expect(open?.peakUtilization).toBe(100);
-				expect(open?.first100At).toBe(2000);
-
-				const closed = await dbOps.closeUsageWindow(window.id, {
-					closedAt: 6000,
-					valueUsd: 3.5,
-					inputTokens: null,
-					cacheReadInputTokens: null,
-					cacheCreationInputTokens: null,
-					outputTokens: null,
-					requestCount: null,
-					modelBreakdown: null,
-					unpricedTokens: null,
-					projectionVersion: null,
-				});
-				expect(closed).toBe(true);
-
-				const rows = await dbOps.listUsageWindows({ accountId: "acc1" });
-				expect(rows).toHaveLength(1);
-				expect(rows[0].valueUsd).toBe(3.5);
-			} finally {
-				await dbOps.dispose();
-			}
-		},
-	);
-});
-
-// ---------------------------------------------------------------------------
-// Live PostgreSQL smoke test — only runs when a real PG server is reachable.
-// Mirrors the DATABASE_URL-gated safety check in migrations-pg.test.ts
-// (isSafeDisposableLoopbackTestPgUrl / describe.skipIf(!livePgAvailable)):
-// loopback host + a database name containing "test" only.
-// ---------------------------------------------------------------------------
-
-function isSafeDisposableLoopbackTestPgUrl(value: string | undefined): boolean {
-	if (!value) return false;
-	let url: URL;
-	try {
-		url = new URL(value);
-	} catch {
-		return false;
-	}
-	if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
-		return false;
-	}
-	const host = url.hostname.toLowerCase();
-	const loopback =
-		host === "localhost" ||
-		host === "127.0.0.1" ||
-		host === "::1" ||
-		host === "[::1]";
-	const dbName = decodeURIComponent(url.pathname.replace(/^\//, ""));
-	return loopback && dbName.toLowerCase().includes("test");
-}
-
-const livePgAvailable = isSafeDisposableLoopbackTestPgUrl(
-	process.env.DATABASE_URL,
-);
-// CI sets this so a DATABASE_URL the gate rejects fails the step instead of
-// silently skipping the live block (same contract as
-// CCFLARE_REQUIRE_LIVE_PG_MIGRATIONS in migrations-pg.test.ts).
-if (
-	process.env.CCFLARE_REQUIRE_LIVE_PG_USAGE_WINDOWS === "true" &&
-	!livePgAvailable
-) {
-	throw new Error(
-		"CCFLARE_REQUIRE_LIVE_PG_USAGE_WINDOWS=true requires DATABASE_URL to be a safe disposable loopback PostgreSQL test database",
-	);
-}
-
-describe.skipIf(!livePgAvailable)(
-	"UsageWindowsRepository (live PostgreSQL, requires DATABASE_URL)",
-	() => {
-		it("round-trips open / recordUtilization / close against a real PG server", async () => {
-			const { SQL } = await import("bun");
-			const { randomUUID } = await import("node:crypto");
-			const { ensureSchemaPg, runMigrationsPg } = await import(
-				"../../migrations-pg"
-			);
-
-			// biome-ignore lint/style/noNonNullAssertion: guarded by describe.skipIf(!livePgAvailable)
-			const databaseUrl = process.env.DATABASE_URL!;
-			const sqlClient = new SQL({ url: databaseUrl });
-			const adapter = new BunSqlAdapter(sqlClient, false);
-			// Scope this run to a private accountId so it can't collide with
-			// rows left behind by a previous or concurrent run against the
-			// same shared test database.
-			const accountId = `usage-windows-test-${randomUUID()}`;
-
-			try {
-				await ensureSchemaPg(adapter);
-				await runMigrationsPg(adapter);
-
-				const repo = new UsageWindowsRepository(adapter);
-				const opened = await repo.openWindow({
-					accountId,
-					windowKey: "five_hour",
-					startedAt: 1000,
-					resetsAt: 6000,
-					grantType: "natural",
-				});
-				expect(opened.peakUtilization).toBe(0);
-
-				// Idempotent re-open on the same unique key returns the same row.
-				const reopened = await repo.openWindow({
-					accountId,
-					windowKey: "five_hour",
-					startedAt: 1000,
-					resetsAt: 6000,
-					grantType: "early_reset",
-				});
-				expect(reopened.id).toBe(opened.id);
-				expect(reopened.grantType).toBe("natural");
-
-				await repo.recordUtilization(opened.id, 100, 2000);
-				const open = await repo.getOpenWindow(accountId, "five_hour");
-				expect(open?.peakUtilization).toBe(100);
-				expect(open?.first100At).toBe(2000);
-
-				const closed = await repo.closeWindow(opened.id, {
-					closedAt: 6000,
-					valueUsd: 2.75,
-					inputTokens: 10,
-					cacheReadInputTokens: null,
-					cacheCreationInputTokens: null,
-					outputTokens: null,
-					requestCount: 1,
-					modelBreakdown: { "claude-opus-4": { requests: 1 } },
-					unpricedTokens: null,
-					projectionVersion: "v1",
-				});
-				expect(closed).toBe(true);
-				expect(await repo.getOpenWindow(accountId, "five_hour")).toBeNull();
-
-				const rows = await repo.listWindows({ accountId });
-				expect(rows).toHaveLength(1);
-				expect(rows[0].valueUsd).toBe(2.75);
-				expect(rows[0].modelBreakdown).toEqual({
-					"claude-opus-4": { requests: 1 },
-				});
-			} finally {
-				await adapter.run("DELETE FROM usage_windows WHERE account_id = ?", [
-					accountId,
-				]);
-				await adapter.close();
-			}
-		});
-
-		it("lists and guardedly re-values closed windows against a real PG server", async () => {
-			const { SQL } = await import("bun");
-			const { randomUUID } = await import("node:crypto");
-			const { ensureSchemaPg, runMigrationsPg } = await import(
-				"../../migrations-pg"
-			);
-
-			// biome-ignore lint/style/noNonNullAssertion: guarded by describe.skipIf(!livePgAvailable)
-			const databaseUrl = process.env.DATABASE_URL!;
-			const adapter = new BunSqlAdapter(new SQL({ url: databaseUrl }), false);
-			const accountId = `usage-windows-revalue-${randomUUID()}`;
-			const version = `test-${randomUUID()}`;
-			const close = (v: string | null) => ({
-				closedAt: 6000,
-				valueUsd: 1,
-				inputTokens: 1,
-				cacheReadInputTokens: 0,
-				cacheCreationInputTokens: 0,
-				outputTokens: 0,
-				requestCount: 1,
-				modelBreakdown: { m: { requestCount: 1 } },
-				unpricedTokens: 0,
-				projectionVersion: v,
+	it("round-trips open / recordUtilization / close through the facade", async () => {
+		const dbOps = new DatabaseOperations(":memory:", { walMode: false });
+		try {
+			const window = await dbOps.openUsageWindow({
+				accountId: "acc1",
+				windowKey: "five_hour",
+				startedAt: 1000,
+				resetsAt: 6000,
+				grantType: "natural",
 			});
-			const revalue = {
-				valueUsd: 2,
-				modelBreakdown: { m: { requestCount: 1, valueUsd: 2 } },
-				unpricedTokens: 5,
-				projectionVersion: version,
-			};
-			try {
-				await ensureSchemaPg(adapter);
-				await runMigrationsPg(adapter);
-				const repo = new UsageWindowsRepository(adapter);
-				const mk = (key: string) =>
-					repo.openWindow({
-						accountId,
-						windowKey: key,
-						startedAt: 1000,
-						resetsAt: 6000,
-						grantType: "natural",
-					});
-				const a = await mk("a");
-				const b = await mk("b");
-				const open = await mk("c");
-				const corrupt = await mk("d");
-				await repo.closeWindow(a.id, close("old"));
-				await repo.closeWindow(b.id, close(null));
-				await repo.closeWindow(corrupt.id, close("old"));
-				await adapter.run(
-					"UPDATE usage_windows SET model_breakdown = ? WHERE id = ?",
-					["{not json", corrupt.id],
-				);
+			await dbOps.recordUsageWindowUtilization(window.id, 100, 2000);
+			const open = await dbOps.getOpenUsageWindow("acc1", "five_hour");
+			expect(open?.peakUtilization).toBe(100);
+			expect(open?.first100At).toBe(2000);
 
-				const listing =
-					await repo.listClosedWindowsNotAtProjectionVersion(version);
-				const listed = listing.windows
-					.filter((w) => w.accountId === accountId)
-					.map((w) => w.id)
-					.sort();
-				expect(listed).toEqual([a.id, b.id].sort());
-				expect(listing.unreadable).toContainEqual({
-					id: corrupt.id,
-					reason: "usage window model_breakdown contains invalid JSON",
-				});
-				// listWindows below parses every row, so the corrupt one goes first.
-				await adapter.run("DELETE FROM usage_windows WHERE id = ?", [
-					corrupt.id,
-				]);
-
-				expect(await repo.revalueClosedWindow(a.id, revalue, "wrong")).toBe(
-					false,
-				);
-				expect(await repo.revalueClosedWindow(a.id, revalue, "old")).toBe(true);
-				expect(await repo.revalueClosedWindow(b.id, revalue, null)).toBe(true);
-				expect(await repo.revalueClosedWindow(open.id, revalue, null)).toBe(
-					false,
-				);
-				const rows = await repo.listWindows({ accountId });
-				expect(rows.find((r) => r.id === a.id)?.valueUsd).toBe(2);
-				expect(rows.find((r) => r.id === b.id)?.projectionVersion).toBe(
-					version,
-				);
-				expect(rows.find((r) => r.id === open.id)?.valueUsd).toBeNull();
-			} finally {
-				await adapter.run("DELETE FROM usage_windows WHERE account_id = ?", [
-					accountId,
-				]);
-				await adapter.close();
-			}
-		});
-
-		it("enforces expectedCreatedAt after a same-id account generation replacement", async () => {
-			const { SQL } = await import("bun");
-			const { randomUUID } = await import("node:crypto");
-			const { ensureSchemaPg, runMigrationsPg } = await import(
-				"../../migrations-pg"
-			);
-
-			// biome-ignore lint/style/noNonNullAssertion: guarded by describe.skipIf(!livePgAvailable)
-			const databaseUrl = process.env.DATABASE_URL!;
-			const sqlClient = new SQL({ url: databaseUrl });
-			const adapter = new BunSqlAdapter(sqlClient, false);
-			const accountId = `usage-windows-generation-fence-${randomUUID()}`;
-			const generationA = 100;
-			const generationB = 200;
-			const closeInput = {
-				closedAt: 7_000,
-				valueUsd: 1,
-				inputTokens: 1,
-				cacheReadInputTokens: 0,
-				cacheCreationInputTokens: 0,
-				outputTokens: 0,
-				requestCount: 1,
+			const closed = await dbOps.closeUsageWindow(window.id, {
+				closedAt: 6000,
+				valueUsd: 3.5,
+				inputTokens: null,
+				cacheReadInputTokens: null,
+				cacheCreationInputTokens: null,
+				outputTokens: null,
+				requestCount: null,
 				modelBreakdown: null,
-				unpricedTokens: 0,
-				projectionVersion: "v1",
-			};
+				unpricedTokens: null,
+				projectionVersion: null,
+				pointsUsed: null,
+				counterResets: null,
+			});
+			expect(closed).toBe(true);
 
-			try {
-				await ensureSchemaPg(adapter);
-				await runMigrationsPg(adapter);
-				const repo = new UsageWindowsRepository(adapter);
-				await adapter.run(
-					"INSERT INTO accounts (id, name, created_at) VALUES (?, ?, ?)",
-					[accountId, "generation A", generationA],
-				);
-				const generationAWindow = await repo.openWindow(
-					{
-						accountId,
-						windowKey: "seven_day",
-						startedAt: 1_000,
-						resetsAt: 7_000,
-						grantType: "natural",
-					},
-					generationA,
-				);
-				expect(generationAWindow?.accountId).toBe(accountId);
-
-				// PostgreSQL cascades the old window when generation A is deleted.
-				// Open a B-owned row so stale A update/close attempts exercise their
-				// generation predicates rather than merely targeting a deleted row.
-				await adapter.run("DELETE FROM accounts WHERE id = ?", [accountId]);
-				await adapter.run(
-					"INSERT INTO accounts (id, name, created_at) VALUES (?, ?, ?)",
-					[accountId, "generation B", generationB],
-				);
-
-				expect(
-					await repo.openWindow(
-						{
-							accountId,
-							windowKey: "seven_day",
-							startedAt: 7_000,
-							resetsAt: 14_000,
-							grantType: "natural",
-						},
-						generationA,
-					),
-				).toBeNull();
-				const generationBWindow = await repo.openWindow(
-					{
-						accountId,
-						windowKey: "seven_day",
-						startedAt: 7_000,
-						resetsAt: 14_000,
-						grantType: "natural",
-					},
-					generationB,
-				);
-				if (!generationBWindow) {
-					throw new Error("Generation B failed to open its usage window");
-				}
-
-				await repo.recordUtilization(
-					generationBWindow.id,
-					90,
-					2_000,
-					generationA,
-				);
-				expect(
-					(await repo.getOpenWindow(accountId, "seven_day"))?.peakUtilization,
-				).toBe(0);
-				expect(
-					await repo.closeWindow(generationBWindow.id, closeInput, generationA),
-				).toBe(false);
-				expect(
-					(await repo.getOpenWindow(accountId, "seven_day"))?.closedAt,
-				).toBeNull();
-
-				await repo.recordUtilization(
-					generationBWindow.id,
-					90,
-					2_000,
-					generationB,
-				);
-				expect(
-					(await repo.getOpenWindow(accountId, "seven_day"))?.peakUtilization,
-				).toBe(90);
-				expect(
-					await repo.closeWindow(generationBWindow.id, closeInput, generationB),
-				).toBe(true);
-			} finally {
-				try {
-					await adapter.run("DELETE FROM usage_windows WHERE account_id = ?", [
-						accountId,
-					]);
-				} finally {
-					try {
-						await adapter.run("DELETE FROM accounts WHERE id = ?", [accountId]);
-					} finally {
-						await adapter.close();
-					}
-				}
-			}
-		});
-	},
-);
+			const rows = await dbOps.listUsageWindows({ accountId: "acc1" });
+			expect(rows).toHaveLength(1);
+			expect(rows[0].valueUsd).toBe(3.5);
+		} finally {
+			await dbOps.dispose();
+		}
+	});
+});
 
 describe("UsageWindowsRepository generation fences", () => {
 	it("rejects stale-generation opens, utilization, and closes while permitting the replacement generation", async () => {
@@ -806,13 +555,16 @@ describe("UsageWindowsRepository generation fences", () => {
 					modelBreakdown: null,
 					unpricedTokens: 0,
 					projectionVersion: "v1",
+					pointsUsed: 42,
+					counterResets: 2,
 				},
 				generationA,
 			),
 		).toBe(false);
-		expect(
-			(await repo.getOpenWindow(accountId, "seven_day"))?.closedAt,
-		).toBeNull();
+		const afterStaleClose = await repo.getOpenWindow(accountId, "seven_day");
+		expect(afterStaleClose?.closedAt).toBeNull();
+		expect(afterStaleClose?.pointsUsed).toBeNull();
+		expect(afterStaleClose?.counterResets).toBeNull();
 
 		await repo.recordUtilization(existing.id, 90, 2_000, generationB);
 		expect(
@@ -832,10 +584,17 @@ describe("UsageWindowsRepository generation fences", () => {
 					modelBreakdown: null,
 					unpricedTokens: 0,
 					projectionVersion: "v1",
+					pointsUsed: 90,
+					counterResets: 0,
 				},
 				generationB,
 			),
 		).toBe(true);
+		const closedByReplacement = (await repo.listWindows({ accountId })).find(
+			(window) => window.id === existing.id,
+		);
+		expect(closedByReplacement?.pointsUsed).toBe(90);
+		expect(closedByReplacement?.counterResets).toBe(0);
 		const replacementOpen = await repo.openWindow(
 			{
 				accountId,
@@ -867,6 +626,8 @@ describe("UsageWindowsRepository re-valuation", () => {
 		modelBreakdown: { m: { requestCount: 1 } } as Record<string, unknown>,
 		unpricedTokens: 0,
 		projectionVersion,
+		pointsUsed: null,
+		counterResets: null,
 	});
 	const revalue = {
 		valueUsd: 2,
@@ -983,5 +744,419 @@ describe("UsageWindowsRepository re-valuation", () => {
 		expect(rows.find((r) => r.id === a.id)?.valueUsd).toBe(1);
 		expect(rows.find((r) => r.id === open.id)?.valueUsd).toBeNull();
 		db.close();
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Limit cycles: points used and counter resets per window
+// ---------------------------------------------------------------------------
+
+describe("usage window limit cycles", () => {
+	const TOLERANCE = 120_000;
+	const baseClose = {
+		valueUsd: 1,
+		inputTokens: 1,
+		cacheReadInputTokens: 0,
+		cacheCreationInputTokens: 0,
+		outputTokens: 0,
+		requestCount: 1,
+		modelBreakdown: null,
+		unpricedTokens: 0,
+		projectionVersion: "v1",
+	};
+
+	async function snapshot(
+		db: Database,
+		accountId: string,
+		at: number,
+		utilization: number,
+		resetsAtMs: number | null,
+		opts: { windowKey?: string; active?: boolean } = {},
+	): Promise<void> {
+		await new UsageHistoryRepository(new BunSqlAdapter(db)).recordSnapshot(
+			accountId,
+			[
+				{
+					windowKey: opts.windowKey ?? "seven_day",
+					utilization,
+					resetsAtMs,
+					scope: "account",
+					modelFamily: null,
+					active: opts.active ?? true,
+				},
+			],
+			at,
+		);
+	}
+
+	function open(
+		repo: UsageWindowsRepository,
+		startedAt: number,
+		resetsAt = 9000,
+	) {
+		return repo.openWindow({
+			accountId: "acc1",
+			windowKey: "seven_day",
+			startedAt,
+			resetsAt,
+			grantType: "natural",
+		});
+	}
+
+	it("round-trips the two fields through close and listing", async () => {
+		const db = makeDb();
+		const repo = makeRepo(db);
+		const window = await open(repo, 1000);
+		expect(window.pointsUsed).toBeNull();
+		expect(window.counterResets).toBeNull();
+		await repo.closeWindow(window.id, {
+			...baseClose,
+			closedAt: 9000,
+			pointsUsed: 130.5,
+			counterResets: 1,
+		});
+		const [row] = await repo.listWindows({ accountId: "acc1" });
+		expect(row.pointsUsed).toBe(130.5);
+		expect(row.counterResets).toBe(1);
+		db.close();
+	});
+
+	it("recordLimitCycles writes once, never overwrites, never touches an open window", async () => {
+		const db = makeDb();
+		const repo = makeRepo(db);
+		const window = await open(repo, 1000);
+		expect(
+			await repo.recordLimitCycles(window.id, {
+				pointsUsed: 10,
+				counterResets: 0,
+			}),
+		).toBe(false);
+		expect(
+			(await repo.getOpenWindow("acc1", "seven_day"))?.pointsUsed,
+		).toBeNull();
+
+		await repo.closeWindow(window.id, {
+			...baseClose,
+			closedAt: 9000,
+			pointsUsed: null,
+			counterResets: null,
+		});
+		expect(
+			await repo.recordLimitCycles(window.id, {
+				pointsUsed: 100,
+				counterResets: 0,
+			}),
+		).toBe(true);
+		expect(
+			await repo.recordLimitCycles(window.id, {
+				pointsUsed: 250,
+				counterResets: 2,
+			}),
+		).toBe(false);
+		const [row] = await repo.listWindows({ accountId: "acc1" });
+		expect(row.pointsUsed).toBe(100);
+		expect(row.counterResets).toBe(0);
+		db.close();
+	});
+
+	it("recordLimitCycles never overwrites a recorded zero", async () => {
+		const db = makeDb();
+		const repo = makeRepo(db);
+		const window = await open(repo, 1000);
+		await repo.closeWindow(window.id, {
+			...baseClose,
+			closedAt: 9000,
+			pointsUsed: 0,
+			counterResets: 0,
+		});
+		expect(
+			await repo.recordLimitCycles(window.id, {
+				pointsUsed: 40,
+				counterResets: 1,
+			}),
+		).toBe(false);
+		db.close();
+	});
+
+	it("lists only closed, unmeasured windows that start at or after the oldest snapshot", async () => {
+		const db = makeDb();
+		const repo = makeRepo(db);
+		await snapshot(db, "acc1", 5000, 10, 20_000);
+		const tooOld = await open(repo, 4999, 10_000);
+		const retained = await open(repo, 5000, 20_000);
+		const measured = await open(repo, 6000, 30_000);
+		const stillOpen = await open(repo, 7000, 40_000);
+		const noSnapshots = await repo.openWindow({
+			accountId: "acc2",
+			windowKey: "seven_day",
+			startedAt: 6000,
+			resetsAt: 50_000,
+			grantType: "natural",
+		});
+		for (const [w, points] of [
+			[tooOld, null],
+			[retained, null],
+			[measured, 55],
+			[noSnapshots, null],
+		] as const) {
+			await repo.closeWindow(w.id, {
+				...baseClose,
+				closedAt: 8000,
+				pointsUsed: points,
+				counterResets: points === null ? null : 0,
+			});
+		}
+		const listing = await repo.listClosedWindowsMissingLimitCycles();
+		expect(listing.windows.map((w) => w.id)).toEqual([retained.id]);
+		expect(listing.unreadable).toEqual([]);
+		expect(stillOpen.closedAt).toBeNull();
+		db.close();
+	});
+
+	it("getWindowReadings keeps only the window's own active readings in range, in order", async () => {
+		const db = makeDb();
+		const history = new UsageHistoryRepository(new BunSqlAdapter(db));
+		const resets = 100_000;
+		await snapshot(db, "acc1", 1000, 10, resets);
+		await snapshot(db, "acc1", 2000, 20, resets + 5_000); // jitter: same window
+		await snapshot(db, "acc1", 2000, 21, resets); // same timestamp, later append
+		await snapshot(db, "acc1", 3000, 30, resets + TOLERANCE); // boundary: kept
+		await snapshot(db, "acc1", 3500, 99, resets + TOLERANCE + 1); // next window
+		await snapshot(db, "acc1", 3600, 98, null); // no resets_at
+		await snapshot(db, "acc1", 3700, 97, resets, { active: false });
+		await snapshot(db, "acc1", 3800, 96, resets, { windowKey: "five_hour" });
+		await snapshot(db, "acc2", 3900, 95, resets); // other account
+		await snapshot(db, "acc1", 999, 94, resets); // before range
+		await snapshot(db, "acc1", 4001, 93, resets); // after range
+		await snapshot(db, "acc1", 4000, 40, resets); // range end inclusive
+		expect(
+			await history.getWindowReadings(
+				"acc1",
+				"seven_day",
+				resets,
+				1000,
+				4000,
+				TOLERANCE,
+			),
+		).toEqual([10, 20, 21, 30, 40]);
+		db.close();
+	});
+
+	describe("startup-scan reads (#1042)", () => {
+		// The two startup passes and the close-time measurement read these. On
+		// the main connection they stall every live stream when the disk is
+		// slow, so they read on the bulk reader, and a failed bulk read is
+		// never re-run on the main connection.
+		async function seedMeasurable() {
+			const db = makeDb();
+			const adapter = new BunSqlAdapter(db);
+			const repo = new UsageWindowsRepository(adapter);
+			const history = new UsageHistoryRepository(adapter);
+			await snapshot(db, "acc1", 5000, 10, 20_000);
+			await snapshot(db, "acc1", 6000, 40, 20_000);
+			const window = await open(repo, 5000, 20_000);
+			await repo.closeWindow(window.id, {
+				...baseClose,
+				closedAt: 8000,
+				modelBreakdown: { m: { requestCount: 1 } },
+				pointsUsed: null,
+				counterResets: null,
+			});
+			return { db, adapter, repo, history, window };
+		}
+
+		function attachReaders(adapter: BunSqlAdapter, db: Database, fail?: Error) {
+			const bulk: string[] = [];
+			adapter.setOffThreadReader(
+				{
+					all: async <R>(sql: string, params: unknown[] = []) => {
+						bulk.push(sql);
+						if (fail) throw fail;
+						return db.query(sql).all(...(params as never[])) as R[];
+					},
+					get: async <R>(sql: string, params: unknown[] = []) => {
+						bulk.push(sql);
+						if (fail) throw fail;
+						return (db.query(sql).get(...(params as never[])) ??
+							null) as R | null;
+					},
+				},
+				"bulk",
+			);
+			adapter.setOffThreadReader(
+				{
+					all: async () => {
+						throw new Error("interactive reader used");
+					},
+					get: async () => {
+						throw new Error("interactive reader used");
+					},
+				},
+				"interactive",
+			);
+			return {
+				bulk,
+				queryMain: spyOn(adapter, "queryMain"),
+				getMain: spyOn(adapter, "getMain"),
+			};
+		}
+
+		const reads = (
+			repo: UsageWindowsRepository,
+			history: UsageHistoryRepository,
+		) => [
+			() => repo.listClosedWindowsMissingLimitCycles(),
+			() => repo.listClosedWindowsNotAtProjectionVersion("v2"),
+			() => history.getOldestSnapshotTimestamp("acc1", "seven_day"),
+			() =>
+				history.getWindowReadings(
+					"acc1",
+					"seven_day",
+					20_000,
+					5000,
+					8000,
+					TOLERANCE,
+				),
+		];
+
+		it("read on the bulk reader, not the main connection", async () => {
+			const { db, adapter, repo, history, window } = await seedMeasurable();
+			const { bulk, queryMain, getMain } = attachReaders(adapter, db);
+			try {
+				const [missing, stale, oldest, readings] = await Promise.all(
+					reads(repo, history).map((read) => read()),
+				);
+				expect(missing).toEqual({
+					windows: [expect.objectContaining({ id: window.id })],
+					unreadable: [],
+				});
+				expect(stale).toEqual({
+					windows: [expect.objectContaining({ id: window.id })],
+					unreadable: [],
+				});
+				expect(oldest).toBe(5000);
+				expect(readings).toEqual([10, 40]);
+				expect(bulk).toHaveLength(4);
+				expect(queryMain).not.toHaveBeenCalled();
+				expect(getMain).not.toHaveBeenCalled();
+			} finally {
+				db.close();
+			}
+		});
+
+		it("fail with the bulk reader's error instead of reading on the main connection", async () => {
+			const { db, adapter, repo, history } = await seedMeasurable();
+			const unavailable = new OffThreadReaderUnavailableError(
+				"off-thread bulk reader closed",
+			);
+			const { bulk, queryMain, getMain } = attachReaders(
+				adapter,
+				db,
+				unavailable,
+			);
+			try {
+				for (const read of reads(repo, history)) {
+					await expect(read()).rejects.toBe(unavailable);
+				}
+				expect(bulk).toHaveLength(4);
+				expect(queryMain).not.toHaveBeenCalled();
+				expect(getMain).not.toHaveBeenCalled();
+			} finally {
+				db.close();
+			}
+		});
+	});
+});
+
+describe("usage_windows limit-cycle migration", () => {
+	it("adds both columns to an existing table and leaves existing rows NULL", () => {
+		const db = makeDb();
+		db.run("ALTER TABLE usage_windows DROP COLUMN points_used");
+		db.run("ALTER TABLE usage_windows DROP COLUMN counter_resets");
+		db.run(
+			`INSERT INTO usage_windows (id, account_id, window_key, started_at, resets_at, closed_at, grant_type, peak_utilization)
+			 VALUES ('old', 'acc1', 'seven_day', 1000, 9000, 9000, 'natural', 50)`,
+		);
+		const columns = () =>
+			(
+				db.prepare("PRAGMA table_info(usage_windows)").all() as {
+					name: string;
+				}[]
+			).map((c) => c.name);
+		expect(columns()).not.toContain("points_used");
+		expect(columns()).not.toContain("counter_resets");
+
+		runMigrations(db);
+
+		expect(columns()).toEqual(
+			expect.arrayContaining(["points_used", "counter_resets"]),
+		);
+		const row = db
+			.prepare(
+				"SELECT points_used, counter_resets FROM usage_windows WHERE id = 'old'",
+			)
+			.get() as { points_used: number | null; counter_resets: number | null };
+		expect(row.points_used).toBeNull();
+		expect(row.counter_resets).toBeNull();
+		runMigrations(db);
+		db.close();
+	});
+});
+
+describe("listEarlyResetCandidates", () => {
+	it("reads on the bulk reader, off the main thread (#991)", async () => {
+		// The member-notice pass runs this scan every minute. On the main
+		// connection its uncached pages stopped the event loop on a busy disk.
+		const db = makeDb();
+		const adapter = new BunSqlAdapter(db);
+		const repo = new UsageWindowsRepository(adapter);
+		db.run(
+			"INSERT INTO accounts (id,name,provider,created_at) VALUES ('acc1','acc1','anthropic',0)",
+		);
+		await repo.openWindow({
+			accountId: "acc1",
+			windowKey: "seven_day",
+			startedAt: 5000,
+			resetsAt: 5000 + 7 * 86_400_000,
+			grantType: "early_reset",
+		});
+		const bulkSql: string[] = [];
+		adapter.setOffThreadReader({
+			all: async <R>(sql: string, params: unknown[] = []) => {
+				bulkSql.push(sql);
+				return db.query(sql).all(...(params as never[])) as R[];
+			},
+			get: async () => {
+				throw new Error("unexpected get");
+			},
+		});
+		adapter.setOffThreadReader(
+			{
+				all: async () => {
+					throw new Error("interactive reader used");
+				},
+				get: async () => {
+					throw new Error("interactive reader used");
+				},
+			},
+			"interactive",
+		);
+		const query = spyOn(adapter, "queryMain");
+		try {
+			expect(await repo.listEarlyResetCandidates(0)).toEqual([
+				{
+					accountId: "acc1",
+					provider: "anthropic",
+					startedAt: 5000,
+					previousClosedAt: null,
+					previousStartedAt: null,
+				},
+			]);
+			expect(bulkSql).toHaveLength(1);
+			expect(bulkSql[0]).toContain("grant_type = 'early_reset'");
+			expect(query).not.toHaveBeenCalled();
+		} finally {
+			db.close();
+		}
 	});
 });

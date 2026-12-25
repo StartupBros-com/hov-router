@@ -1,67 +1,44 @@
-import { CHART_TOOLTIP_STYLE } from "../../constants";
-import type { TooltipFormatterValue } from "./types";
+import type { ComponentProps, CSSProperties } from "react";
+import { Tooltip, useChartWidth, useOffset } from "recharts";
 
-interface PayloadItem {
-	dataKey: string;
-	value: TooltipFormatterValue;
-	name?: string;
-	color?: string;
+type ChartTooltipProps = ComponentProps<typeof Tooltip>;
+
+const WRAP: CSSProperties = { whiteSpace: "normal", overflowWrap: "anywhere" };
+
+/**
+ * The widest a tooltip can be and still end inside the chart. recharts moves a
+ * tooltip that does not fit no further left than the plot's left edge, and
+ * never limits its right edge, so the room is the chart's width minus that
+ * edge. No cap until the chart has been measured.
+ */
+export function chartTooltipMaxWidth(
+	chartWidth: number | undefined,
+	plotLeft: number | undefined,
+): number | undefined {
+	if (!chartWidth) return undefined;
+	return chartWidth - (plotLeft ?? 0);
 }
 
-interface ChartTooltipProps {
-	active?: boolean;
-	payload?: PayloadItem[];
-	label?: string;
-	formatters?: Record<string, (value: TooltipFormatterValue) => string>;
-	labelFormatter?: (label: string) => string;
-	style?: keyof typeof CHART_TOOLTIP_STYLE | object;
-}
-
+/**
+ * recharts' Tooltip, kept inside the chart: its width is capped and its text
+ * wraps instead of running off the right edge on a narrow screen. Every chart
+ * tooltip goes through this helper.
+ */
 export function ChartTooltip({
-	active,
-	payload,
-	label,
-	formatters = {},
-	labelFormatter,
-	style = "default",
+	wrapperStyle,
+	contentStyle,
+	...props
 }: ChartTooltipProps) {
-	if (!active || !payload?.length) {
-		return null;
-	}
-
-	const tooltipStyle =
-		typeof style === "string" ? CHART_TOOLTIP_STYLE[style] : style;
-
-	const formattedLabel =
-		labelFormatter && label ? labelFormatter(label) : label;
-
+	const maxWidth = chartTooltipMaxWidth(useChartWidth(), useOffset()?.left);
 	return (
-		<div className="p-3 rounded-md shadow-lg" style={tooltipStyle}>
-			{formattedLabel && <p className="font-medium mb-2">{formattedLabel}</p>}
-			<div className="space-y-1">
-				{payload.map((entry, index) => {
-					const formatter = formatters[entry.dataKey] || formatters.default;
-					const value = formatter ? formatter(entry.value) : entry.value;
-
-					return (
-						<div
-							key={
-								// biome-ignore lint/suspicious/noArrayIndexKey: index tiebreaks if a ComposedChart maps multiple payload entries (e.g. Line + Bar) to the same dataKey
-								`${entry.dataKey}-${index}`
-							}
-							className="flex items-center gap-2"
-						>
-							<div
-								className="w-3 h-3 rounded-full"
-								style={{ backgroundColor: entry.color }}
-							/>
-							<span className="text-sm">
-								{entry.name}: <strong>{value}</strong>
-							</span>
-						</div>
-					);
-				})}
-			</div>
-		</div>
+		<Tooltip
+			{...props}
+			wrapperStyle={{
+				...wrapperStyle,
+				...WRAP,
+				...(maxWidth === undefined ? {} : { maxWidth }),
+			}}
+			contentStyle={{ ...contentStyle, ...WRAP }}
+		/>
 	);
 }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Account, ServerToolCapabilityTuple } from "@better-ccflare/types";
+import type { Account, ServerToolCapabilityTuple } from "@hov-router/types";
 
 import {
 	buildServerToolCapabilityProofKey,
@@ -49,7 +49,6 @@ function capabilityAccountFixture(): Account {
 		custom_endpoint: "https://fixture.invalid/v1/responses",
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: "plan",
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -3266,7 +3265,7 @@ describe("search_profile declarations", () => {
 			null,
 		]);
 		const digest = new Bun.CryptoHasher("sha256")
-			.update("better-ccflare/server-tool-option-profile/v1\0")
+			.update("hov-router/server-tool-option-profile/v1\0")
 			.update(canonical)
 			.digest("hex");
 		expect(requirement?.optionProfileId).toBe(
@@ -3421,7 +3420,7 @@ describe("isNativeWebSearchPassthroughEligible", () => {
 		expect(eligible(helperBody({ tool_choice: { type: "any" } }))).toBe(false);
 	});
 
-	test("rejects proxy-opaque bccf history and truncated scans", () => {
+	test("rejects proxy-opaque bccf history", () => {
 		expect(
 			eligible(
 				helperBody({
@@ -3453,15 +3452,77 @@ describe("isNativeWebSearchPassthroughEligible", () => {
 				}),
 			),
 		).toBe(false);
-		const filler = Array.from({ length: 4_200 }, () => ({
-			role: "user",
+	});
+
+	test("a long plain conversation derives no replay requirement (#431)", () => {
+		const plain = Array.from({ length: 4_200 }, (_, i) => ({
+			role: i % 2 === 0 ? "user" : "assistant",
 			content: "x",
 		}));
-		const truncated = deriveServerToolRequirement(
-			helperBody({ tool_choice: { type: "auto" }, messages: filler }),
+		expect(deriveServerToolRequirement({ messages: plain })).toBeUndefined();
+		const blocks = Array.from({ length: 17_000 }, () => ({
+			type: "text",
+			text: "x",
+		}));
+		expect(
+			deriveServerToolRequirement({
+				messages: [{ role: "assistant", content: blocks }],
+			}),
+		).toBeUndefined();
+		// Declared helper plus a long plain history: replay stays empty and the
+		// declaration alone decides eligibility.
+		const declared = deriveServerToolRequirement(
+			helperBody({ tool_choice: { type: "auto" }, messages: plain }),
 		);
-		expect(truncated?.replay.output).toContain("proxy-evidence-v1");
-		expect(isNativeWebSearchPassthroughEligible(truncated, true)).toBe(false);
+		expect(declared?.replay.input).toEqual([]);
+		expect(declared?.replay.output).toEqual([]);
+		expect(isNativeWebSearchPassthroughEligible(declared, true)).toBe(true);
+	});
+
+	test("server-tool history after the old scan caps is still detected (#431)", () => {
+		const filler = Array.from({ length: 5_000 }, (_, i) => ({
+			role: i % 2 === 0 ? "user" : "assistant",
+			content: "x",
+		}));
+		const native = deriveServerToolRequirement({
+			messages: [
+				...filler,
+				{
+					role: "assistant",
+					content: [
+						{ type: "server_tool_use", id: "srvtoolu_1", name: "web_search" },
+					],
+				},
+			],
+		});
+		expect(native?.replay.input).toContain("native-Anthropic");
+		const blocks = Array.from({ length: 17_000 }, () => ({
+			type: "text",
+			text: "x",
+		}));
+		const proxy = deriveServerToolRequirement({
+			messages: [
+				{
+					role: "assistant",
+					content: [
+						...blocks,
+						{
+							type: "web_search_tool_result",
+							tool_use_id: "srvtoolu_1",
+							content: [
+								{
+									type: "web_search_result",
+									url: "https://example.com",
+									title: "t",
+									encrypted_content: "bccf2.fixture",
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		expect(proxy?.replay.output).toContain("proxy-evidence-v1");
 	});
 
 	test("rejects history-only requests with no declaration", () => {

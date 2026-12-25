@@ -7,7 +7,19 @@
 	},
 	"files": {
 		"ignoreUnknown": false,
-		"includes": ["apps/**", "packages/**"]
+		"includes": [
+			"apps/**",
+			"packages/**",
+			"scripts/router-release.ts",
+			"scripts/router-release-assets.ts",
+			"scripts/router-release-notes.ts",
+			"scripts/__tests__/router-release.test.ts",
+			"scripts/__tests__/router-release-notes.test.ts",
+			"scripts/__tests__/router-release-workflow.test.ts",
+			"scripts/check-squash-commit-parse.ts",
+			"scripts/__tests__/check-squash-commit-parse.test.ts",
+			"!packages/http-api/src/handlers/__tests__/fixtures/subscription-value-v2.example.json"
+		]
 	},
 	"formatter": {
 		"enabled": true,
@@ -24,6 +36,9 @@
 		"enabled": true,
 		"rules": {
 			"recommended": true,
+			"suspicious": {
+				"noImportCycles": "error"
+			},
 			"nursery": {
 				"useErrorCause": {
 					"level": "error",

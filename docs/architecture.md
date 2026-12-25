@@ -1,8 +1,8 @@
-# better-ccflare Architecture Documentation
+# HoV Router Architecture Documentation
 
 ## Overview
 
-better-ccflare is a sophisticated load balancer proxy system designed to distribute requests across multiple OAuth accounts for AI services (currently focused on Anthropic's Claude API). It prevents rate limiting by intelligently routing requests through different authenticated accounts using a session-based load balancing strategy.
+HoV Router is a sophisticated load balancer proxy system designed to distribute requests across multiple OAuth accounts for AI services (currently focused on Anthropic's Claude API). It prevents rate limiting by intelligently routing requests through different authenticated accounts using a session-based load balancing strategy.
 
 The system is built with a modular, microservices-inspired architecture using TypeScript and Bun runtime, emphasizing separation of concerns, extensibility, and real-time monitoring capabilities. Recent enhancements include asynchronous database operations, streaming response capture for analytics, advanced request filtering, and agent detection with model preference management.
 
@@ -16,7 +16,7 @@ graph LR
         UI3[API Clients]
     end
     
-    subgraph "better-ccflare Core"
+    subgraph "hov-router Core"
         LB[Load Balancer]
         PROXY[Proxy Engine]
         AUTH[OAuth Manager]
@@ -66,7 +66,7 @@ graph TB
     end
 
     %% API Gateway Layer
-    subgraph "better-ccflare Server"
+    subgraph "hov-router Server"
         SERVER[HTTP Server<br/>apps/server]
         
         subgraph "Request Processing"
@@ -146,10 +146,9 @@ graph TB
 The project is organized as a Bun monorepo with clear separation of concerns:
 
 ```
-better-ccflare/
+hov-router/
 ├── apps/                    # Deployable applications
 │   ├── cli/               # Command-line interface
-│   ├── lander/            # Static landing page
 │   └── server/            # Main HTTP server
 ├── packages/              # Shared libraries
 │   ├── agents/            # Agent discovery and workspace management
@@ -242,14 +241,12 @@ graph TB
             LIST[--list]
             REMOVE[--remove]
             STATS[--stats]
-            LOGS[--logs]
             ANALYZE[--analyze]
             CLI_CMDS --> SERVE
             CLI_CMDS --> ADD
             CLI_CMDS --> LIST
             CLI_CMDS --> REMOVE
             CLI_CMDS --> STATS
-            CLI_CMDS --> LOGS
             CLI_CMDS --> ANALYZE
         end
     end
@@ -311,7 +308,7 @@ classDiagram
 ```
 
 **Agent Discovery Process:**
-1. **Global Agents**: Loaded from `~/.config/better-ccflare/agents/` directory
+1. **Global Agents**: Loaded from `~/.config/hov-router/agents/` directory
 2. **Workspace Agents**: Dynamically discovered from `<workspace>/.claude/agents/` directories
 3. **Agent Format**: Markdown files with frontmatter containing metadata
 4. **Workspace Detection**: Automatically registers workspaces from system prompts containing CLAUDE.md references
@@ -362,14 +359,15 @@ classDiagram
 
 **Load Balancing Strategies:**
 
-This fork implements four selectable strategies (`packages/core/src/strategy.ts`, `packages/load-balancer/src/strategies/`), all documented for operators in [`docs/configuration.md`](configuration.md#load-balancing-strategy):
+This fork implements five selectable strategies (`packages/core/src/strategy.ts`, `packages/load-balancer/src/strategies/`), all documented for operators in [`docs/configuration.md`](configuration.md#load-balancing-strategy):
 
-- **`session`** (default): Maintains one global sticky session for a configured duration (default 5 hours, `TIME_CONSTANTS.ANTHROPIC_SESSION_DURATION_DEFAULT`). Minimizes account switching to avoid triggering Claude's anti-abuse systems, automatically handles failover when the active session account becomes unavailable, and aligns sessions with Anthropic OAuth usage window resets for optimal resource utilization.
+- **`session`** (default): Maintains one global sticky session for a configured duration (default 5 hours, `TIME_CONSTANTS.ANTHROPIC_SESSION_DURATION_DEFAULT`). Reuses the active account's cache and fails over when that account becomes unavailable.
 - **`session-affinity`**: Maintains independent, per-client sticky affinity (keyed by client session id) instead of one shared global active account, while preserving automatic failover and session expiry — needed when multiple concurrent clients/sessions must route consistently without contending over a single session slot.
-- **`session-drain-soonest`**: An opt-in `session-affinity` variant (`packages/load-balancer/src/strategies/session-drain-soonest.ts`) that additionally ranks fresh-assignment/failover candidates by earliest known future all-model weekly reset, so weekly capacity gets consumed before it expires, while still preserving per-client/lane stickiness.
-- **`least-used`**: Orders available accounts by effective utilization rather than maintaining sticky OAuth sessions. Intended for API-key and compatible-provider pools where per-request spreading is acceptable — not for Anthropic OAuth accounts, where it can trigger anti-abuse systems.
+- **`session-drain-soonest`**: An opt-in `session-affinity` variant (`packages/load-balancer/src/strategies/session-drain-soonest.ts`) that additionally ranks fresh-assignment/failover candidates by weekly pace band, then earliest known future all-model weekly reset, so weekly capacity gets consumed before it expires, while still preserving per-client/lane stickiness except across a same-tier pace-band change (Codex owners stay; Anthropic owners get a bounded warm-cache hold; see [Drain ordering](load-balancing.md#drain-ordering)).
+- **`session-drain-soonest-strict`**: Ranks by earliest future weekly reset within each authorized routing class; an active session breaks ties.
+- **`least-used`**: Uses utilization and recent picks to distribute requests among otherwise comparable accounts. It does not keep a client on one account, so successive requests may miss its prompt cache.
 
-Round-robin, least-requests, and weighted strategies were removed from the original upstream codebase because per-request spreading across Anthropic OAuth accounts could trigger account bans; the strategies above replace them with session-based (and opt-in utilization-based) alternatives instead.
+The upstream round-robin, least-requests, and weighted strategies are not selectable in this fork.
 
 ### 5. Provider Package (`packages/providers`)
 
@@ -391,7 +389,6 @@ graph TB
         PREP["prepareHeaders()"]
         PARSE["parseRateLimit()"]
         PROC["processResponse()"]
-        USAGE["extractUsageInfo()"]
     end
 
     REG -->|Manages| BASE
@@ -402,14 +399,12 @@ graph TB
     ANTH --> PREP
     ANTH --> PARSE
     ANTH --> PROC
-    ANTH --> USAGE
 ```
 
 **Provider Features:**
 - Provider registration and discovery
 - OAuth token management with PKCE flow
 - Rate limit parsing and tracking
-- Usage metrics extraction
 - Extensible for additional AI providers
 
 ### 6. Database Package (`packages/database`)
@@ -498,9 +493,9 @@ classDiagram
     }
     
     class RequestRepository {
-        +logRequest(request): void
-        +getRequests(filters): Request[]
-        +getRequestStats(): Stats
+        +save(request): void
+        +getRecentRequests(limit): Request[]
+        +getPayload(id): Payload
     }
     
     class AgentPreferenceRepository {
@@ -973,12 +968,12 @@ graph TB
 
 ## Agent System Architecture
 
-The agent system allows better-ccflare to automatically detect and apply model preferences based on the agent being used:
+The agent system allows HoV Router to automatically detect and apply model preferences based on the agent being used:
 
 ```mermaid
 graph TB
     subgraph "Agent Discovery"
-        GLOBAL[Global Agents<br/>~/.config/better-ccflare/agents/]
+        GLOBAL[Global Agents<br/>~/.config/hov-router/agents/]
         WORKSPACE[Workspace Agents<br/><workspace>/.claude/agents/]
         REGISTRY[Agent Registry]
     end
@@ -1037,7 +1032,7 @@ The main HTTP server application that:
 - Hosts the proxy endpoints
 - Serves the web dashboard
 - Provides REST API endpoints
-- Manages WebSocket connections for real-time updates
+- Streams live request, log and alert events to the dashboard over Server-Sent Events (`/api/requests/stream`, `/api/logs/stream`, `/api/alerts/stream`)
 - Initializes agent registry
 
 ### 2. CLI Application (`apps/cli`)
@@ -1058,14 +1053,6 @@ Command-line interface application with explicit commands:
   - Configuration updates
 
 **Note**: The CLI app provides all functionality through explicit command-line flags with server startup as the default behavior.
-
-### 3. Landing Page (`apps/lander`)
-
-Static landing page for the project:
-- Project overview
-- Screenshots
-- Getting started guide
-- Built with vanilla HTML/CSS
 
 ## Component Interaction Patterns
 
@@ -1177,7 +1164,7 @@ stateDiagram-v2
 
 ### Streaming Architecture
 
-better-ccflare implements sophisticated streaming support for handling large language model responses:
+HoV Router implements sophisticated streaming support for handling large language model responses:
 
 ```mermaid
 graph TB
@@ -1357,7 +1344,7 @@ The architecture supports:
 ```mermaid
 graph TB
     subgraph "Local Machine"
-        SERVER[better-ccflare Server<br/>Port 8080]
+        SERVER[hov-router Server<br/>Port 8080]
         DB[(SQLite DB)]
         LOGS[Log Files]
         CONFIG[Config Files]
@@ -1388,14 +1375,14 @@ graph TB
     end
     
     subgraph "Application Tier"
-        APP1[better-ccflare Instance 1]
-        APP2[better-ccflare Instance 2]
-        APP3[better-ccflare Instance N]
+        APP1[hov-router Instance 1]
+        APP2[hov-router Instance 2]
+        APP3[hov-router Instance N]
     end
     
     subgraph "Data Tier"
         REDIS[(Redis Cache)]
-        PG[(PostgreSQL)]
+        DB[(SQLite per instance)]
         S3[S3-Compatible<br/>Log Storage]
         CONSUL[Consul<br/>Agent Registry]
     end
@@ -1414,9 +1401,9 @@ graph TB
     APP2 --> REDIS
     APP3 --> REDIS
     
-    APP1 --> PG
-    APP2 --> PG
-    APP3 --> PG
+    APP1 --> DB
+    APP2 --> DB
+    APP3 --> DB
     
     APP1 --> S3
     APP2 --> S3

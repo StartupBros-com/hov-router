@@ -1,27 +1,32 @@
-import type { WindowTokenAggregate } from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+import {
+	LONG_CONTEXT_PROMPT_TOKENS,
+	type LongContextTokenSubset,
+	type WindowTokenAggregate,
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import type {
 	AgentAttributionSource,
 	ProjectAttributionSource,
 	RequestAccountingContext,
 	RouteProvenance,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	type QualityDecisionRecord,
 	type RequestRoutingAttemptSummary,
 	sanitizeQualityDecision,
 	sanitizeRequestRoutingAttemptSummary,
-} from "@better-ccflare/types/request";
+} from "@hov-router/types/request";
 import { getCleanupBatchSize } from "../adapters/bun-sql-adapter";
+import { type CleanupPacer, deleteInBatches } from "../cleanup-pacing";
 import { decryptPayload, encryptPayload } from "../payload-encryption";
 import { BaseRepository } from "./base.repository";
 
 const log = new Logger("RequestRepository");
 
-/** Upper bound for a stored client session id. Generous for real ids
- * (`user_<hash>_account_<hash>_session_<uuid>` is well under 200), tight
- * enough that a hostile or buggy client cannot grow every row without limit. */
-const CLIENT_SESSION_ID_MAX_LEN = 200;
+/** Upper bound for a stored client session id. Generous for real ids (Claude
+ * Code sends about 220 characters of JSON), tight enough that a hostile or
+ * buggy client cannot grow every row without limit. */
+export const CLIENT_SESSION_ID_MAX_LEN = 400;
 
 /**
  * The client session id comes straight from the request body
@@ -226,7 +231,107 @@ function parseAdvisorUsage(raw: string): {
 	return { entries, malformed };
 }
 
+/** An aggregate line as `aggregateTokensByModel` builds it: the long-context
+ * subset is always present (optional only on the public type). */
+type LedgerAggregate = WindowTokenAggregate & {
+	longContext: LongContextTokenSubset;
+};
+
+interface TokenAggregateRow {
+	model: string;
+	request_count: number;
+	input_tokens: number;
+	cache_read_input_tokens: number;
+	cache_creation_input_tokens: number;
+	output_tokens: number;
+	long_context_request_count: number;
+	long_context_input_tokens: number;
+	long_context_cache_read_input_tokens: number;
+	long_context_cache_creation_input_tokens: number;
+	long_context_output_tokens: number;
+}
+
 export class RequestRepository extends BaseRepository<RequestData> {
+	/**
+	 * Routing summaries of requests saved in [fromMs, untilMs) that recorded an
+	 * affinity lane, for restoring session pins at startup.
+	 */
+	async listAffinityLaneSummaries(
+		fromMs: number,
+		untilMs: number,
+	): Promise<string[]> {
+		// The text goes back whole: extracting JSON here costs far more than the
+		// restore's own parser, which also handles malformed text.
+		const rows = await this.queryOffThread<{ routing_attempt_summary: string }>(
+			`SELECT routing_attempt_summary FROM requests
+			 WHERE timestamp >= ? AND timestamp < ?
+			   AND INSTR(routing_attempt_summary, '"affinityLane"') > 0`,
+			[fromMs, untilMs],
+			"bulk",
+		);
+		return rows.map((row) => row.routing_attempt_summary);
+	}
+
+	/**
+	 * Each Claude Code session's newest committed request among those saved in
+	 * [fromMs, untilMs), for restoring route-profile bindings at startup.
+	 * "Newest" is by start time (`timestamp` is written at completion), and only
+	 * rows that selected an account count, because only those can commit a
+	 * binding. A null `routeProfileId` means that request was native.
+	 * SQLite returns the bare `route_profile_id` from the row holding MAX(...).
+	 */
+	async listRouteBindingSessions(
+		fromMs: number,
+		untilMs: number,
+	): Promise<
+		Array<{
+			apiKeyId: string;
+			sessionId: string;
+			routeProfileId: string | null;
+			lastStartedAt: number;
+		}>
+	> {
+		const rows = await this.queryOffThread<{
+			api_key_id: string;
+			client_session_id: string;
+			route_profile_id: string | null;
+			last_started: number;
+		}>(
+			`SELECT api_key_id, client_session_id, route_profile_id,
+				MAX(timestamp - COALESCE(response_time_ms, 0)) AS last_started
+			FROM requests
+			WHERE timestamp >= ? AND timestamp < ?
+			  -- An expression, not "api_key_id IS NOT NULL": that column test
+			  -- lets the planner read the partial api-key index for every key
+			  -- and all of history instead of the timestamp range.
+			  AND COALESCE(api_key_id, '') <> ''
+			  AND client_session_id IS NOT NULL
+			  AND account_used IS NOT NULL
+			  AND path = '/v1/messages'
+			  AND COALESCE(internal_origin, 0) = 0
+			GROUP BY api_key_id, client_session_id`,
+			[fromMs, untilMs],
+			"bulk",
+		);
+		return rows.flatMap((row) => {
+			// Matched as text: rows written while CLIENT_SESSION_ID_MAX_LEN was 200
+			// hold Claude Code's JSON cut off before the closing brace, after the
+			// session id.
+			const sessionId = /"session_id":"([^"]+)"/.exec(
+				row.client_session_id,
+			)?.[1];
+			if (!sessionId) return [];
+			return [
+				{
+					apiKeyId: row.api_key_id,
+					sessionId,
+					routeProfileId: row.route_profile_id || null,
+					lastStartedAt: Number(row.last_started),
+				},
+			];
+		});
+	}
+
 	async save(data: RequestData): Promise<void> {
 		const { usage } = data;
 		const decision = sanitizeQualityDecision(data.qualityDecision);
@@ -385,44 +490,6 @@ export class RequestRepository extends BaseRepository<RequestData> {
 		);
 	}
 
-	async updateUsage(
-		requestId: string,
-		usage: RequestData["usage"],
-	): Promise<void> {
-		if (!usage) return;
-
-		await this.run(
-			`
-			UPDATE requests
-			SET
-				model = COALESCE(?, model),
-				prompt_tokens = COALESCE(?, prompt_tokens),
-				completion_tokens = COALESCE(?, completion_tokens),
-				total_tokens = COALESCE(?, total_tokens),
-				cost_usd = COALESCE(?, cost_usd),
-				input_tokens = COALESCE(?, input_tokens),
-				cache_read_input_tokens = COALESCE(?, cache_read_input_tokens),
-				cache_creation_input_tokens = COALESCE(?, cache_creation_input_tokens),
-				output_tokens = COALESCE(?, output_tokens),
-				output_tokens_per_second = COALESCE(?, output_tokens_per_second)
-			WHERE id = ?
-		`,
-			[
-				usage.model || null,
-				usage.promptTokens ?? null,
-				usage.completionTokens ?? null,
-				usage.totalTokens ?? null,
-				usage.costUsd ?? null,
-				usage.inputTokens ?? null,
-				usage.cacheReadInputTokens ?? null,
-				usage.cacheCreationInputTokens ?? null,
-				usage.outputTokens ?? null,
-				usage.tokensPerSecond ?? null,
-				requestId,
-			],
-		);
-	}
-
 	// Payload management
 	async savePayload(id: string, data: unknown): Promise<void> {
 		const json = JSON.stringify(data);
@@ -446,7 +513,7 @@ export class RequestRepository extends BaseRepository<RequestData> {
 	}
 
 	async getPayload(id: string): Promise<unknown | null> {
-		const row = await this.get<{ json: string }>(
+		const row = await this.getMain<{ json: string }>(
 			`SELECT json FROM request_payloads WHERE id = ?`,
 			[id],
 		);
@@ -465,25 +532,6 @@ export class RequestRepository extends BaseRepository<RequestData> {
 		}
 	}
 
-	async listPayloads(limit = 50): Promise<Array<{ id: string; json: string }>> {
-		const rows = await this.query<{ id: string; json: string }>(
-			`
-			SELECT rp.id, rp.json
-			FROM request_payloads rp
-			JOIN requests r ON rp.id = r.id
-			ORDER BY r.timestamp DESC
-			LIMIT ?
-		`,
-			[limit],
-		);
-		return Promise.all(
-			rows.map(async (row) => ({
-				id: row.id,
-				json: await decryptForList(row.id, row.json),
-			})),
-		);
-	}
-
 	async listPayloadsWithAccountNames(limit = 50): Promise<
 		Array<{
 			id: string;
@@ -493,7 +541,7 @@ export class RequestRepository extends BaseRepository<RequestData> {
 			quality_decision: string | null;
 		}>
 	> {
-		const rows = await this.query<{
+		const rows = await this.queryMain<{
 			id: string;
 			json: string | null;
 			timestamp: number;
@@ -534,7 +582,7 @@ export class RequestRepository extends BaseRepository<RequestData> {
 			response_time_ms: number | null;
 		}>
 	> {
-		const rows = await this.query<{
+		const rows = await this.queryMain<{
 			id: string;
 			timestamp: number;
 			method: string;
@@ -558,201 +606,11 @@ export class RequestRepository extends BaseRepository<RequestData> {
 		}));
 	}
 
-	async getRequestStats(since?: number): Promise<{
-		totalRequests: number;
-		successfulRequests: number;
-		failedRequests: number;
-		avgResponseTime: number | null;
-	}> {
-		const whereClause = since ? "WHERE timestamp > ?" : "";
-		const params = since ? [since] : [];
-
-		const result = await this.get<{
-			total_requests: number;
-			successful_requests: number;
-			failed_requests: number;
-			avg_response_time: number | null;
-		}>(
-			`
-			SELECT
-				COUNT(*) as total_requests,
-				SUM(CASE WHEN success = TRUE THEN 1 ELSE 0 END) as successful_requests,
-				SUM(CASE WHEN success = FALSE THEN 1 ELSE 0 END) as failed_requests,
-				AVG(response_time_ms) as avg_response_time
-			FROM requests
-			${whereClause}
-		`,
-			params,
-		);
-
-		return {
-			// Bun.SQL returns COUNT()/SUM() as JavaScript strings on PostgreSQL
-			// (BIGINT is stringified, see Bun#22188). Coerce to Number so the
-			// public return type stays a plain number and downstream `toBe(N)`
-			// assertions on this method hold on both dialects. avg() already
-			// returns numeric/Number on both.
-			totalRequests: Number(result?.total_requests) || 0,
-			successfulRequests: Number(result?.successful_requests) || 0,
-			failedRequests: Number(result?.failed_requests) || 0,
-			avgResponseTime:
-				result?.avg_response_time == null
-					? null
-					: Number(result.avg_response_time),
-		};
-	}
-
-	/**
-	 * Aggregate statistics with optional time range
-	 * Consolidates duplicate SQL queries from stats handlers
-	 */
-	async aggregateStats(rangeMs?: number): Promise<{
-		totalRequests: number;
-		successfulRequests: number;
-		avgResponseTime: number | null;
-		totalTokens: number;
-		totalCostUsd: number;
-		inputTokens: number;
-		outputTokens: number;
-		cacheReadInputTokens: number;
-		cacheCreationInputTokens: number;
-		avgTokensPerSecond: number | null;
-	}> {
-		const whereClause = rangeMs ? "WHERE timestamp > ?" : "";
-		const params = rangeMs ? [Date.now() - rangeMs] : [];
-
-		const result = await this.get<{
-			total_requests: unknown;
-			successful_requests: unknown;
-			avg_response_time: unknown;
-			total_tokens: unknown;
-			total_cost_usd: unknown;
-			input_tokens: unknown;
-			output_tokens: unknown;
-			cache_read_input_tokens: unknown;
-			cache_creation_input_tokens: unknown;
-			avg_tokens_per_second: unknown;
-		}>(
-			`
-			SELECT
-				COUNT(*) as total_requests,
-				SUM(CASE WHEN success = TRUE THEN 1 ELSE 0 END) as successful_requests,
-				AVG(response_time_ms) as avg_response_time,
-				SUM(total_tokens) as total_tokens,
-				SUM(cost_usd) as total_cost_usd,
-				SUM(input_tokens) as input_tokens,
-				SUM(output_tokens) as output_tokens,
-				SUM(cache_read_input_tokens) as cache_read_input_tokens,
-				SUM(cache_creation_input_tokens) as cache_creation_input_tokens,
-				AVG(output_tokens_per_second) as avg_tokens_per_second
-			FROM requests
-			${whereClause}
-		`,
-			params,
-		);
-
-		// Bun.SQL returns PostgreSQL COUNT/SUM BIGINT values as strings. Normalize
-		// here so this cross-dialect public API always fulfills its number contract.
-		return {
-			totalRequests: Number(result?.total_requests) || 0,
-			successfulRequests: Number(result?.successful_requests) || 0,
-			avgResponseTime:
-				result?.avg_response_time == null
-					? null
-					: Number(result.avg_response_time),
-			totalTokens: Number(result?.total_tokens) || 0,
-			totalCostUsd: Number(result?.total_cost_usd) || 0,
-			inputTokens: Number(result?.input_tokens) || 0,
-			outputTokens: Number(result?.output_tokens) || 0,
-			cacheReadInputTokens: Number(result?.cache_read_input_tokens) || 0,
-			cacheCreationInputTokens:
-				Number(result?.cache_creation_input_tokens) || 0,
-			avgTokensPerSecond:
-				result?.avg_tokens_per_second == null
-					? null
-					: Number(result.avg_tokens_per_second),
-		};
-	}
-
-	/**
-	 * Get top models by usage
-	 */
-	async getTopModels(
-		limit = 10,
-	): Promise<Array<{ model: string; count: number }>> {
-		return this.query<{ model: string; count: number }>(
-			`
-			SELECT model, COUNT(*) as count
-			FROM requests
-			WHERE model IS NOT NULL
-			GROUP BY model
-			ORDER BY count DESC
-			LIMIT ?
-		`,
-			[limit],
-		);
-	}
-
-	/**
-	 * Get recent error messages
-	 */
-	async getRecentErrors(limit = 10): Promise<string[]> {
-		const errors = await this.query<{ error_message: string }>(
-			`
-			SELECT error_message
-			FROM requests
-			WHERE success = FALSE AND error_message IS NOT NULL
-			ORDER BY timestamp DESC
-			LIMIT ?
-		`,
-			[limit],
-		);
-		return errors.map((e: { error_message: string }) => e.error_message);
-	}
-
-	async getRequestsByAccount(since?: number): Promise<
-		Array<{
-			accountId: string;
-			accountName: string | null;
-			requestCount: number;
-			successRate: number;
-		}>
-	> {
-		const whereClause = since ? "WHERE r.timestamp > ?" : "";
-		const params = since ? [since] : [];
-
-		const rows = await this.query<{
-			account_id: string;
-			account_name: string | null;
-			request_count: number;
-			success_rate: number;
-		}>(
-			`
-			SELECT
-				r.account_used as account_id,
-				a.name as account_name,
-				COUNT(*) as request_count,
-				SUM(CASE WHEN r.success = TRUE THEN 1 ELSE 0 END) * 100.0 / COUNT(*) as success_rate
-			FROM requests r
-			LEFT JOIN accounts a ON r.account_used = a.id
-			${whereClause}
-			GROUP BY r.account_used, a.name
-			ORDER BY request_count DESC
-		`,
-			params,
-		);
-		return rows.map((row) => ({
-			accountId: row.account_id,
-			accountName: row.account_name,
-			requestCount: row.request_count,
-			successRate: row.success_rate,
-		}));
-	}
-
 	/**
 	 * Per-model token/request totals for `accountId` in `[fromMs, toMs)`,
 	 * scoped to plan-billed Messages traffic — the input to the Window Value
 	 * Ledger's valuation step (see `valueWindowAggregates` in
-	 * @better-ccflare/core). `path = '/v1/messages'` is an EXACT match,
+	 * @hov-router/core). `path = '/v1/messages'` is an EXACT match,
 	 * deliberately excluding `/v1/messages/count_tokens` (a distinct,
 	 * non-billed endpoint that happens to share the prefix). Only
 	 * `billing_type = 'plan'` rows count toward a window's value — pay-as-you-go
@@ -760,59 +618,99 @@ export class RequestRepository extends BaseRepository<RequestData> {
 	 * NULL token columns (never populated, e.g. an errored request) are
 	 * treated as 0 via COALESCE rather than excluding the row or poisoning
 	 * the SUM with NULL.
+	 *
+	 * Each line also carries `longContext`: the subset of its totals from
+	 * requests whose prompt (input + cache read + cache creation) exceeded
+	 * LONG_CONTEXT_PROMPT_TOKENS (strictly greater; exactly the threshold is
+	 * base tier), so window valuation can apply a long-context tier without
+	 * per-request rows. Always defined on lines this method returns.
+	 *
+	 * Limitation: an `advisor_usage` entry sums a request's advisor
+	 * iterations per model (usage-collector.ts), so its prompt total is the
+	 * only size available. An entry over the threshold may be several
+	 * sub-threshold calls; preserving per-iteration prompt sizes is tracked
+	 * in issue #519.
 	 */
 	async aggregateTokensByModel(
 		accountId: string,
 		fromMs: number,
 		toMs: number,
-	): Promise<WindowTokenAggregate[]> {
-		const rows = await this.query<{
-			model: string;
-			request_count: number;
-			input_tokens: number;
-			cache_read_input_tokens: number;
-			cache_creation_input_tokens: number;
-			output_tokens: number;
-		}>(
+	): Promise<LedgerAggregate[]> {
+		// Interpolated, not bound: LONG_CONTEXT_PROMPT_TOKENS is a trusted
+		// integer module constant, never user input.
+		const promptTokens =
+			"(COALESCE(input_tokens, 0) + COALESCE(cache_read_input_tokens, 0) + COALESCE(cache_creation_input_tokens, 0))";
+		const overThreshold = `${promptTokens} > ${LONG_CONTEXT_PROMPT_TOKENS}`;
+		// Both statements below read only columns idx_requests_account_valuation
+		// stores, so with it they never read a table row (#959). Startup leaves
+		// that index for `--build-indexes` on a large table; without it they
+		// search idx_requests_account_timestamp.
+		//
+		// Same rows as `billing_type = 'plan'`, but wrapped so no index can
+		// seek on it. Unwrapped, the planner rated a billing_type index and the
+		// account index the same, with no statistics and with production's:
+		// PRAGMA optimize samples ~400 rows per index (analysis_limit,
+		// incremental-vacuum-worker.ts) and records 401 rows per value for
+		// both. It took the billing_type index, walked every account's plan
+		// rows in the window and read each one's table page: 3.9 GiB per
+		// public-value refresh in production on 2026-11-04, against 510 MiB on
+		// the account index (#710).
+		const planBilled = "COALESCE(billing_type, '') = 'plan'";
+		const rows = await this.queryOffThread<TokenAggregateRow>(
 			`
 			SELECT
 				COALESCE(model, '') as model,
-				COUNT(*) as request_count,
+				SUM(is_request) as request_count,
 				SUM(COALESCE(input_tokens, 0)) as input_tokens,
 				SUM(COALESCE(cache_read_input_tokens, 0)) as cache_read_input_tokens,
 				SUM(COALESCE(cache_creation_input_tokens, 0)) as cache_creation_input_tokens,
-				SUM(COALESCE(output_tokens, 0)) as output_tokens
-			FROM requests
-			WHERE account_used = ?
-			  AND path = '/v1/messages'
-			  AND billing_type = 'plan'
-			  AND timestamp >= ? AND timestamp < ?
+				SUM(COALESCE(output_tokens, 0)) as output_tokens,
+				SUM(CASE WHEN ${overThreshold} THEN is_request ELSE 0 END) as long_context_request_count,
+				SUM(CASE WHEN ${overThreshold} THEN COALESCE(input_tokens, 0) ELSE 0 END) as long_context_input_tokens,
+				SUM(CASE WHEN ${overThreshold} THEN COALESCE(cache_read_input_tokens, 0) ELSE 0 END) as long_context_cache_read_input_tokens,
+				SUM(CASE WHEN ${overThreshold} THEN COALESCE(cache_creation_input_tokens, 0) ELSE 0 END) as long_context_cache_creation_input_tokens,
+				SUM(CASE WHEN ${overThreshold} THEN COALESCE(output_tokens, 0) ELSE 0 END) as long_context_output_tokens
+			FROM (
+ SELECT model,input_tokens,cache_read_input_tokens,cache_creation_input_tokens,output_tokens,1 AS is_request FROM requests
+ WHERE account_used=? AND path='/v1/messages' AND ${planBilled} AND timestamp>=? AND timestamp<?
+ UNION ALL
+ SELECT model,input_tokens,cache_read_input_tokens,0 AS cache_creation_input_tokens,output_tokens,0 AS is_request FROM external_usage_events
+ WHERE account_id=? AND event_ts>=? AND event_ts<?
+ ) usage_rows
 			GROUP BY model
 		`,
-			[accountId, fromMs, toMs],
+			[accountId, fromMs, toMs, accountId, fromMs, toMs],
+			"bulk",
 		);
 		// Advisor iterations (R14): advisor_usage holds per-model token totals
 		// as JSON. Each entry joins its own model's line and adds no request
 		// count. An entry with no model joins the '' line, as an executor row
 		// with no model does, so window value reports it unpriced rather than
-		// dropping it.
-		const advisorRows = await this.query<{ id: string; advisor_usage: string }>(
+		// dropping it. The valuation index holds rowid but not id, so this
+		// reads rowid and looks up ids only for malformed rows; rowid order
+		// keeps the line order the same whichever index serves it.
+		const advisorRows = await this.queryOffThread<{
+			row_id: number;
+			advisor_usage: string;
+		}>(
 			`
-			SELECT id, advisor_usage
+			SELECT rowid AS row_id, advisor_usage
 			FROM requests
 			WHERE account_used = ?
 			  AND path = '/v1/messages'
-			  AND billing_type = 'plan'
+			  AND ${planBilled}
 			  AND timestamp >= ? AND timestamp < ?
 			  AND advisor_usage IS NOT NULL
+			ORDER BY rowid
 		`,
 			[accountId, fromMs, toMs],
+			"bulk",
 		);
-		const aggregates = this.mapTokenAggregateRows(rows);
-		const malformedAdvisorIds: string[] = [];
+		const aggregates: LedgerAggregate[] = this.mapTokenAggregateRows(rows);
+		const malformedRowIds: number[] = [];
 		for (const row of advisorRows) {
 			const { entries, malformed } = parseAdvisorUsage(row.advisor_usage);
-			if (malformed) malformedAdvisorIds.push(row.id);
+			if (malformed) malformedRowIds.push(row.row_id);
 			for (const usage of entries) {
 				const advisorModel = usage.model ?? "";
 				let target = aggregates.find((entry) => entry.model === advisorModel);
@@ -824,6 +722,13 @@ export class RequestRepository extends BaseRepository<RequestData> {
 						cacheReadInputTokens: 0,
 						cacheCreationInputTokens: 0,
 						outputTokens: 0,
+						longContext: {
+							requestCount: 0,
+							inputTokens: 0,
+							cacheReadInputTokens: 0,
+							cacheCreationInputTokens: 0,
+							outputTokens: 0,
+						},
 					};
 					aggregates.push(target);
 				}
@@ -831,106 +736,128 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				target.cacheReadInputTokens += usage.cacheReadInputTokens;
 				target.cacheCreationInputTokens += usage.cacheCreationInputTokens;
 				target.outputTokens += usage.outputTokens;
+				const prompt =
+					usage.inputTokens +
+					usage.cacheReadInputTokens +
+					usage.cacheCreationInputTokens;
+				if (prompt > LONG_CONTEXT_PROMPT_TOKENS) {
+					// Advisor entries add no request count anywhere.
+					target.longContext.inputTokens += usage.inputTokens;
+					target.longContext.cacheReadInputTokens += usage.cacheReadInputTokens;
+					target.longContext.cacheCreationInputTokens +=
+						usage.cacheCreationInputTokens;
+					target.longContext.outputTokens += usage.outputTokens;
+				}
 			}
 		}
-		if (malformedAdvisorIds.length > 0) {
+		if (malformedRowIds.length > 0) {
 			// Only save() writes advisor_usage, so these rows were altered
 			// elsewhere; whatever could not be read is missing from window value.
+			const sample = malformedRowIds.slice(0, 10);
+			const ids = await this.queryOffThread<{ id: string }>(
+				`SELECT id FROM requests WHERE rowid IN (${sample.map(() => "?").join(", ")}) ORDER BY rowid`,
+				sample,
+				"bulk",
+			);
 			log.warn("Skipped malformed advisor_usage in window aggregate", {
 				accountId,
-				count: malformedAdvisorIds.length,
-				requestIds: malformedAdvisorIds.slice(0, 10),
+				count: malformedRowIds.length,
+				requestIds: ids.map((row) => row.id),
 			});
 		}
 		return aggregates;
 	}
 
-	private mapTokenAggregateRows(
-		rows: Array<{
-			model: string;
-			request_count: number;
-			input_tokens: number;
-			cache_read_input_tokens: number;
-			cache_creation_input_tokens: number;
-			output_tokens: number;
-		}>,
-	): WindowTokenAggregate[] {
+	private mapTokenAggregateRows(rows: TokenAggregateRow[]): LedgerAggregate[] {
 		return rows.map((row) => ({
-			// Bun.SQL returns COUNT()/SUM() as JavaScript strings on PostgreSQL
-			// (BIGINT stringified, see Bun#22188) — coerce to Number so this
-			// holds identically on both dialects (mirrors getRequestStats above).
+			// Coerce COUNT()/SUM() to Number so the return type stays a plain number.
 			model: row.model,
 			requestCount: Number(row.request_count) || 0,
 			inputTokens: Number(row.input_tokens) || 0,
 			cacheReadInputTokens: Number(row.cache_read_input_tokens) || 0,
 			cacheCreationInputTokens: Number(row.cache_creation_input_tokens) || 0,
 			outputTokens: Number(row.output_tokens) || 0,
+			longContext: {
+				requestCount: Number(row.long_context_request_count) || 0,
+				inputTokens: Number(row.long_context_input_tokens) || 0,
+				cacheReadInputTokens:
+					Number(row.long_context_cache_read_input_tokens) || 0,
+				cacheCreationInputTokens:
+					Number(row.long_context_cache_creation_input_tokens) || 0,
+				outputTokens: Number(row.long_context_output_tokens) || 0,
+			},
 		}));
 	}
 
-	async deleteOlderThan(cutoffTs: number): Promise<number> {
+	async deleteOlderThan(
+		cutoffTs: number,
+		pacer?: CleanupPacer,
+	): Promise<number> {
 		// The covering index idx_requests_cleanup makes each batch faster.
-		// Batch size is configurable via BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE
+		// Batch size is configurable via HOV_ROUTER_DB_CLEANUP_BATCH_SIZE
 		// (default 200) — lower it if rows are large and batches are timing
 		// out against statement_timeout (#412).
 		const BATCH_SIZE = getCleanupBatchSize();
-		let total = 0;
-		let deleted: number;
-		do {
-			deleted = await this.runWithChanges(
-				`DELETE FROM requests WHERE id IN (
-					SELECT id FROM requests WHERE timestamp < ? LIMIT ?
-				)`,
-				[cutoffTs, BATCH_SIZE],
-			);
-			total += deleted;
-		} while (deleted === BATCH_SIZE);
-		return total;
+		return deleteInBatches(
+			"requests",
+			BATCH_SIZE,
+			() =>
+				this.runWithChanges(
+					`DELETE FROM requests WHERE id IN (
+						SELECT id FROM requests WHERE timestamp < ? LIMIT ?
+					)`,
+					[cutoffTs, BATCH_SIZE],
+				),
+			pacer,
+		);
 	}
 
-	async deleteOrphanedPayloads(): Promise<number> {
+	async deleteOrphanedPayloads(pacer?: CleanupPacer): Promise<number> {
 		// Batched like deleteOlderThan/deletePayloadsOlderThan above — an unbounded
-		// DELETE here can exceed the PG statement_timeout once the table is large.
+		// DELETE here can run too long once the table is large.
 		// LEFT JOIN instead of NOT IN (SELECT ...) avoids the slow anti-join plan
-		// NOT IN produces against a large subquery on both SQLite and PostgreSQL.
-		// Batch size is configurable via BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE
+		// NOT IN produces against a large subquery on SQLite.
+		// Batch size is configurable via HOV_ROUTER_DB_CLEANUP_BATCH_SIZE
 		// (default 200) — lower it if rows are large (#412).
 		const BATCH_SIZE = getCleanupBatchSize();
-		let total = 0;
-		let deleted: number;
-		do {
-			deleted = await this.runWithChanges(
-				`DELETE FROM request_payloads WHERE id IN (
-					SELECT rp.id FROM request_payloads rp
-					LEFT JOIN requests r ON r.id = rp.id
-					WHERE r.id IS NULL
-					LIMIT ?
-				)`,
-				[BATCH_SIZE],
-			);
-			total += deleted;
-		} while (deleted === BATCH_SIZE);
-		return total;
+		return deleteInBatches(
+			"orphaned_payloads",
+			BATCH_SIZE,
+			() =>
+				this.runWithChanges(
+					`DELETE FROM request_payloads WHERE id IN (
+						SELECT rp.id FROM request_payloads rp
+						LEFT JOIN requests r ON r.id = rp.id
+						WHERE r.id IS NULL
+						LIMIT ?
+					)`,
+					[BATCH_SIZE],
+				),
+			pacer,
+		);
 	}
 
-	async deletePayloadsOlderThan(cutoffTs: number): Promise<number> {
+	async deletePayloadsOlderThan(
+		cutoffTs: number,
+		pacer?: CleanupPacer,
+	): Promise<number> {
 		// The covering index idx_request_payloads_cleanup makes each batch faster.
-		// Batch size is configurable via BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE
+		// Batch size is configurable via HOV_ROUTER_DB_CLEANUP_BATCH_SIZE
 		// (default 200) — lower it if rows are large (e.g. TOASTed payload JSON)
 		// and batches are timing out against statement_timeout (#412).
 		const BATCH_SIZE = getCleanupBatchSize();
-		let total = 0;
-		let deleted: number;
-		do {
-			// Direct timestamp-based deletion — avoids expensive subquery through requests table
-			deleted = await this.runWithChanges(
-				`DELETE FROM request_payloads WHERE id IN (
-					SELECT id FROM request_payloads WHERE timestamp IS NOT NULL AND timestamp < ? LIMIT ?
-				)`,
-				[cutoffTs, BATCH_SIZE],
-			);
-			total += deleted;
-		} while (deleted === BATCH_SIZE);
-		return total;
+		return deleteInBatches(
+			"request_payloads",
+			BATCH_SIZE,
+			() =>
+				// Direct timestamp-based deletion — avoids expensive subquery through requests table
+				this.runWithChanges(
+					`DELETE FROM request_payloads WHERE id IN (
+						SELECT id FROM request_payloads WHERE timestamp IS NOT NULL AND timestamp < ? LIMIT ?
+					)`,
+					[cutoffTs, BATCH_SIZE],
+				),
+			pacer,
+		);
 	}
 }

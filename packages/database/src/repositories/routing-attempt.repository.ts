@@ -4,8 +4,9 @@ import {
 	type RoutingAttemptScope,
 	type RoutingAttemptSummary,
 	type RoutingAttemptSummaryWindow,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { getCleanupBatchSize } from "../adapters/bun-sql-adapter";
+import { type CleanupPacer, deleteInBatches } from "../cleanup-pacing";
 import { BaseRepository } from "./base.repository";
 
 export {
@@ -49,7 +50,7 @@ interface SummaryRow {
 	attempt_count: unknown;
 }
 
-/** Normalize SQLite numbers and PostgreSQL bigint strings at this boundary. */
+/** Normalize numeric timestamps at this boundary. */
 function formatObservedAt(timestamp: unknown): string | null {
 	if (timestamp == null) return null;
 	const value = Number(timestamp);
@@ -97,7 +98,7 @@ export class RoutingAttemptRepository extends BaseRepository<RoutingAttemptData>
 		now = Date.now(),
 	): Promise<RoutingAttemptSummary> {
 		const since = now - ROUTING_ATTEMPT_SUMMARY_WINDOWS[window];
-		const rows = await this.query<SummaryRow>(
+		const rows = await this.queryMain<SummaryRow>(
 			`WITH retained_history AS (
 				SELECT MIN(timestamp) AS first_observed_at
 				FROM routing_attempts
@@ -216,22 +217,25 @@ export class RoutingAttemptRepository extends BaseRepository<RoutingAttemptData>
 		};
 	}
 
-	async deleteOlderThan(cutoffTs: number): Promise<number> {
+	async deleteOlderThan(
+		cutoffTs: number,
+		pacer?: CleanupPacer,
+	): Promise<number> {
 		const batchSize = getCleanupBatchSize();
-		let total = 0;
-		let deleted: number;
-		do {
-			deleted = await this.runWithChanges(
-				`DELETE FROM routing_attempts WHERE id IN (
-					SELECT id FROM routing_attempts
-					WHERE timestamp < ?
-					ORDER BY timestamp ASC, id ASC
-					LIMIT ?
-				)`,
-				[cutoffTs, batchSize],
-			);
-			total += deleted;
-		} while (deleted === batchSize);
-		return total;
+		return deleteInBatches(
+			"routing_attempts",
+			batchSize,
+			() =>
+				this.runWithChanges(
+					`DELETE FROM routing_attempts WHERE id IN (
+						SELECT id FROM routing_attempts
+						WHERE timestamp < ?
+						ORDER BY timestamp ASC, id ASC
+						LIMIT ?
+					)`,
+					[cutoffTs, batchSize],
+				),
+			pacer,
+		);
 	}
 }

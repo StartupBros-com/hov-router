@@ -1,6 +1,8 @@
+import { PRODUCT_NAME } from "@hov-router/core/product-identity";
 import {
 	Activity,
 	BarChart3,
+	Bell,
 	Bot,
 	CircleDollarSign,
 	FileText,
@@ -8,22 +10,27 @@ import {
 	History,
 	Key,
 	LayoutDashboard,
-	Lightbulb,
 	LogOut,
 	Menu,
 	RefreshCw,
 	Settings,
-	Shield,
 	Users,
+	Waypoints,
 	X,
 	Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { useAlerts } from "../hooks/queries";
+import { useAlerts, useHealth } from "../hooks/queries";
+import { useMediaQuery } from "../hooks/useMediaQuery";
+import { alertBadgeLabel } from "../lib/alert-attention";
+import { PAGE_META, type PageKey } from "../lib/page-meta";
 import { cn } from "../lib/utils";
 import { version } from "../lib/version";
+import { BrandMark } from "./BrandMark";
 import { CopyButton } from "./CopyButton";
+import { describeSystemStatus } from "./overview/system-status/describeSystemStatus";
+import { SYSTEM_STATUS_TONE } from "./overview/system-status/SystemStatusBanner";
 import { ThemeToggle } from "./theme-toggle";
 import { Button } from "./ui/button";
 import { Separator } from "./ui/separator";
@@ -72,6 +79,21 @@ export function scheduleUpdateChecks(
 	return () => timer.clearInterval(interval);
 }
 
+// Reasons come from the server's update check: `lookup_failed:*` when the
+// release lookup fails, `proven_non_actionable` for a verified build that has
+// no update channel, and every other value (resolveBuildProvenance in
+// packages/core/src/build-provenance.ts) when the build's provenance is
+// missing, conflicting or untrusted.
+export function updateUnavailableMessage(reason: string): string {
+	if (reason.startsWith("lookup_failed")) {
+		return "Couldn't reach the update server. Try again later.";
+	}
+	if (reason === "proven_non_actionable") {
+		return "This build has no automatic update channel.";
+	}
+	return "Couldn't verify where this build came from.";
+}
+
 export function UpdateStatusDetails({
 	status,
 	result,
@@ -108,7 +130,7 @@ export function UpdateStatusDetails({
 				{result.action?.kind === "url" && (
 					<a
 						href={result.action.value}
-						className="text-xs text-primary underline"
+						className="text-xs text-primary-text underline"
 					>
 						View release
 					</a>
@@ -126,7 +148,7 @@ export function UpdateStatusDetails({
 	if (status === "unavailable" && result) {
 		return (
 			<p className="mt-1 text-xs text-muted-foreground text-left">
-				{result.reason}
+				{updateUnavailableMessage(result.reason)}
 			</p>
 		);
 	}
@@ -160,44 +182,37 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 		null,
 	);
 	const { data: alertData } = useAlerts();
-	const unacknowledgedCount = alertData?.unacknowledgedCount ?? 0;
+	const status = describeSystemStatus(useHealth().data);
+	const { icon: StatusIcon, iconClass: statusIconClass } =
+		SYSTEM_STATUS_TONE[status.tone];
+	const alertBadge = alertBadgeLabel(alertData?.counts);
 	const location = useLocation();
 	const isMountedRef = useRef(true);
+	// Below lg the closed drawer is off-canvas; keep it out of the tab order.
+	const isDesktop = useMediaQuery("(min-width: 1024px)");
 
-	// Build nav items with the current alert badge
 	const navItems: NavItem[] = useMemo(() => {
-		const baseItems: NavItem[] = [
-			{ label: "Overview", icon: LayoutDashboard, path: "/" },
-			{ label: "Analytics", icon: BarChart3, path: "/analytics" },
-			{
-				label: "Insights",
-				icon: Lightbulb,
-				path: "/insights",
-				badge:
-					unacknowledgedCount > 0 ? String(unacknowledgedCount) : undefined,
-			},
-			{ label: "Requests", icon: Activity, path: "/requests" },
-			{ label: "Accounts", icon: Users, path: "/accounts" },
-			{ label: "Usage History", icon: History, path: "/usage-history" },
-			{
-				label: "Window Value",
-				icon: CircleDollarSign,
-				path: "/window-value",
-			},
+		const item = (page: PageKey, icon: NavItem["icon"]): NavItem => ({
+			label: PAGE_META[page].title,
+			icon,
+			path: PAGE_META[page].path,
+		});
+		return [
+			item("overview", LayoutDashboard),
+			item("analytics", BarChart3),
+			{ ...item("alerts", Bell), badge: alertBadge },
+			item("requests", Activity),
+			item("accounts", Users),
+			item("usageHistory", History),
+			item("windowValue", CircleDollarSign),
+			item("combos", Zap),
+			item("routeLanes", Waypoints),
+			item("agents", Bot),
+			item("keys", Key),
+			item("logs", FileText),
+			item("settings", Settings),
 		];
-
-		baseItems.push({ label: "Combos", icon: Zap, path: "/combos" });
-
-		// Add remaining items
-		baseItems.push(
-			{ label: "Agents", icon: Bot, path: "/agents" },
-			{ label: "API Keys", icon: Key, path: "/api-keys" },
-			{ label: "Logs", icon: FileText, path: "/logs" },
-			{ label: "Settings", icon: Settings, path: "/settings" },
-		);
-
-		return baseItems;
-	}, [unacknowledgedCount]);
+	}, [alertBadge]);
 
 	const checkForUpdates = useCallback(async () => {
 		if (!isMountedRef.current) return;
@@ -227,16 +242,18 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 	return (
 		<>
 			{/* Mobile header */}
-			<div className="lg:hidden fixed top-0 left-0 right-0 z-50 h-16 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 border-b px-4 flex items-center justify-between">
+			<header className="lg:hidden fixed top-0 left-0 right-0 z-50 h-16 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 border-b px-4 flex items-center justify-between">
 				<div className="flex items-center gap-3">
-					<Shield className="h-6 w-6 text-primary" />
-					<span className="font-semibold text-lg">better-ccflare</span>
+					<BrandMark className="h-6 w-6 text-primary" />
+					<span className="font-semibold text-lg">{PRODUCT_NAME}</span>
 				</div>
 				<div className="flex items-center gap-2">
 					<ThemeToggle />
 					<Button
 						variant="ghost"
 						size="sm"
+						aria-label={isMobileMenuOpen ? "Close menu" : "Open menu"}
+						aria-expanded={isMobileMenuOpen}
 						onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
 					>
 						{isMobileMenuOpen ? (
@@ -246,7 +263,7 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 						)}
 					</Button>
 				</div>
-			</div>
+			</header>
 
 			{/* Mobile menu overlay */}
 			{isMobileMenuOpen && (
@@ -260,6 +277,7 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 
 			{/* Sidebar */}
 			<aside
+				inert={!isDesktop && !isMobileMenuOpen}
 				className={cn(
 					"fixed left-0 top-0 z-40 h-screen w-64 bg-card border-r transition-transform duration-300 lg:translate-x-0",
 					isMobileMenuOpen
@@ -272,12 +290,12 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 					<div className="p-6 pb-4">
 						<div className="flex items-center gap-3">
 							<div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
-								<Shield className="h-6 w-6 text-primary" />
+								<BrandMark className="h-6 w-6 text-primary" />
 							</div>
 							<div>
-								<h1 className="font-semibold text-lg">better-ccflare</h1>
+								<p className="font-semibold text-lg">{PRODUCT_NAME}</p>
 								<p className="text-xs text-muted-foreground">
-									Powerful proxy for Claude Code
+									Proxy for Claude Code
 								</p>
 							</div>
 						</div>
@@ -291,28 +309,32 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 							const Icon = item.icon;
 							const isActive = location.pathname === item.path;
 							return (
-								<Link
+								<Button
 									key={item.path}
-									to={item.path}
-									onClick={() => setIsMobileMenuOpen(false)}
+									asChild
+									variant={isActive ? "secondary" : "ghost"}
+									className={cn(
+										"w-full justify-start gap-3 transition-all",
+										isActive &&
+											"bg-primary/10 text-primary-text hover:bg-primary/20",
+									)}
 								>
-									<Button
-										variant={isActive ? "secondary" : "ghost"}
-										className={cn(
-											"w-full justify-start gap-3 transition-all",
-											isActive &&
-												"bg-primary/10 text-primary hover:bg-primary/20",
-										)}
+									<Link
+										to={item.path}
+										aria-current={isActive ? "page" : undefined}
+										onClick={() => setIsMobileMenuOpen(false)}
 									>
-										<Icon className="h-4 w-4" />
+										<Icon
+											className={cn("h-4 w-4", isActive && "text-primary")}
+										/>
 										{item.label}
 										{item.badge && (
-											<span className="ml-auto rounded-full bg-primary/20 px-2 py-0.5 text-xs font-medium">
+											<span className="ml-auto rounded-full bg-primary/20 text-foreground px-2 py-0.5 text-xs font-medium">
 												{item.badge}
 											</span>
 										)}
-									</Button>
-								</Link>
+									</Link>
+								</Button>
 							);
 						})}
 						{onLogout && (
@@ -336,11 +358,14 @@ export function Navigation({ onLogout }: NavigationProps = {}) {
 					<div className="p-4 space-y-4">
 						<div className="rounded-lg bg-muted/50 p-3">
 							<div className="flex items-center gap-2 text-sm">
-								<Zap className="h-4 w-4 text-primary" />
+								<StatusIcon
+									className={cn("h-4 w-4", statusIconClass)}
+									aria-hidden="true"
+								/>
 								<span className="font-medium">Status</span>
 							</div>
 							<p className="mt-1 text-xs text-muted-foreground">
-								All systems operational
+								{status.title}
 							</p>
 						</div>
 

@@ -1,24 +1,27 @@
-import type { Config } from "@better-ccflare/config";
+import type { Config } from "@hov-router/config";
 import {
 	getGitSha,
 	getVersionSync,
 	isAccountAvailable,
 	readDockerBuildProvenance,
 	TtlCache,
-} from "@better-ccflare/core";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { jsonResponse } from "@better-ccflare/http-common";
+} from "@hov-router/core";
+import type { DatabaseOperations } from "@hov-router/database";
+import { jsonResponse } from "@hov-router/http-common";
 import {
 	getRepresentativeUtilizationForProvider,
 	usageCache,
-} from "@better-ccflare/providers";
-import { isCodexCreditDrainActive } from "@better-ccflare/proxy/usage-throttling";
+} from "@hov-router/providers";
+import { isCodexCreditDrainActive } from "@hov-router/proxy/usage-throttling";
 import type {
 	Account,
 	AnthropicDegradedRuntimeHealth,
 	RoutingHealth,
-} from "@better-ccflare/types";
+	UpstreamTransportHealth,
+} from "@hov-router/types";
+import { tailscaleDashboardOrigin } from "../services/tailscale-dashboard-auth";
 import type {
+	FullDiskStatus,
 	HealthResponse,
 	IntegrityStatus,
 	PoolStatus,
@@ -77,12 +80,17 @@ type AnthropicDegradedHealthFn = () => AnthropicDegradedRuntimeHealth;
 type RetentionStatusFn = () => RetentionStatus;
 
 export type HealthHandlerRuntimeProviders = Readonly<{
+	getHandoff?: () => HealthResponse["handoff"];
+	/** May carry more fields (path, error); only the public ones are served. */
+	getRouteProfilesStatus?: () => HealthResponse["routeProfiles"] | undefined;
 	getAsyncWriterHealth?: AsyncWriterHealthFn;
 	getUsageWorkerHealth?: UsageWorkerHealthFn;
 	getIntegrityStatus?: IntegrityStatusFn;
 	getAccountUsageInfo?: AccountUsageInfoFn;
 	getAnthropicDegradedHealth?: AnthropicDegradedHealthFn;
+	getUpstreamTransportHealth?: () => UpstreamTransportHealth;
 	getRetentionStatus?: RetentionStatusFn;
+	getFullDiskStatus?: () => FullDiskStatus;
 	getRoutingHealth?: () => RoutingHealth | undefined;
 	getBodyAdmissionHealth?: () => NonNullable<
 		NonNullable<HealthResponse["runtime"]>["bodyAdmission"]
@@ -108,7 +116,7 @@ export function computePoolStatus(
 		(a) => !a.paused && a.rate_limited_until && a.rate_limited_until >= now,
 	);
 	const rate_limited = rateLimitedAccounts.length;
-	// `routable` reflects what ccflare will actually attempt to route, i.e.
+	// `routable` reflects what the router will actually attempt to route, i.e.
 	// unpaused + no active cooldown + NOT usage-exhausted. Passing the usage
 	// snapshot here is load-bearing: without it, an account at 100% utilization
 	// with no `rate_limited_until` was counted as routable while upstream
@@ -135,19 +143,37 @@ export function computePoolStatus(
 		);
 	}).length;
 
-	const earliestRateLimit = rateLimitedAccounts.reduce<number | null>(
-		(min, account) => {
-			if (!account.rate_limited_until) return min;
-			return min === null
+	let earliestRecovery: number | null = null;
+	for (const account of accounts) {
+		if (account.paused) continue;
+		const rateLimitMs =
+			account.rate_limited_until && account.rate_limited_until >= now
 				? account.rate_limited_until
-				: Math.min(min, account.rate_limited_until);
-		},
-		null,
-	);
+				: null;
+		const usage = usageInfoFor(account);
+		const usageExhausted =
+			usage !== null && isUsageExhausted(usage.utilization, usage.resetMs, now);
+		if (rateLimitMs === null && !usageExhausted) continue;
+		// Usage-exhausted without a known future reset time has no automatic
+		// recovery ETA, even if a shorter cooldown is also set.
+		if (usageExhausted && (usage.resetMs === null || usage.resetMs < now)) {
+			continue;
+		}
+		const usageResetMs = usageExhausted ? usage.resetMs : null;
+		const accountRecoveryMs =
+			rateLimitMs !== null && usageResetMs !== null
+				? Math.max(rateLimitMs, usageResetMs)
+				: (rateLimitMs ?? usageResetMs);
+		if (
+			accountRecoveryMs !== null &&
+			(earliestRecovery === null || accountRecoveryMs < earliestRecovery)
+		) {
+			earliestRecovery = accountRecoveryMs;
+		}
+	}
 
-	const next_available_at = earliestRateLimit
-		? new Date(earliestRateLimit).toISOString()
-		: null;
+	const next_available_at =
+		earliestRecovery !== null ? new Date(earliestRecovery).toISOString() : null;
 
 	return {
 		configured,
@@ -194,10 +220,14 @@ export function createHealthHandler(
 		getIntegrityStatus,
 		getAccountUsageInfo = usageCacheUsageInfo,
 		getAnthropicDegradedHealth,
+		getUpstreamTransportHealth,
 		getRetentionStatus,
+		getFullDiskStatus,
 		getRoutingHealth,
 		getBodyAdmissionHealth,
 		getMemorySnapshot,
+		getHandoff,
+		getRouteProfilesStatus,
 	}: HealthHandlerRuntimeProviders = {},
 ) {
 	const normalCache = new TtlCache<HealthResponse>(2000);
@@ -259,7 +289,29 @@ export function createHealthHandler(
 			version: getVersionSync(),
 			git_sha: getGitSha(),
 			pool,
+			tailscaleDashboardOrigin: tailscaleDashboardOrigin(),
 		};
+		const handoff = getHandoff?.();
+		if (handoff) response.handoff = handoff;
+		const routeProfiles = getRouteProfilesStatus?.();
+		if (routeProfiles) {
+			// Copy only the public fields: the provider's status also carries the
+			// file path and the failure text, which stay in the backend log.
+			const { source, status: profileStatus, count } = routeProfiles;
+			response.routeProfiles = { source, status: profileStatus, count };
+			if (routeProfiles.sha256 !== undefined) {
+				response.routeProfiles.sha256 = routeProfiles.sha256;
+			}
+			if (routeProfiles.fallbackReady !== undefined) {
+				response.routeProfiles.fallbackReady = routeProfiles.fallbackReady;
+			}
+			if (routeProfiles.revision !== undefined) {
+				response.routeProfiles.revision = routeProfiles.revision;
+			}
+			if (routeProfiles.ignored !== undefined) {
+				response.routeProfiles.ignored = routeProfiles.ignored;
+			}
+		}
 		if (routing) {
 			response.routing = routing;
 		}
@@ -276,6 +328,17 @@ export function createHealthHandler(
 			const runtime = response.runtime ?? {};
 			response.runtime = runtime;
 			runtime.anthropicDegraded = getAnthropicDegradedHealth();
+		}
+
+		// Diagnostic only: an unreachable upstream does not change `status`.
+		// The guard's replacement readiness probe, deploy-hov-router.sh and
+		// run-hov-router.sh all require 200 from /health, so a host network
+		// outage turned into a 503 would also block deploys and recycles of a
+		// router that is itself fine (2026-11-02, see upstream-transport-health).
+		if (getUpstreamTransportHealth) {
+			const runtime = response.runtime ?? {};
+			response.runtime = runtime;
+			runtime.upstreamTransport = getUpstreamTransportHealth();
 		}
 
 		if (getMemorySnapshot) {
@@ -351,6 +414,31 @@ export function createHealthHandler(
 					lastErrorAt: retention.lastErrorAt
 						? new Date(retention.lastErrorAt).toISOString()
 						: null,
+				},
+			};
+		}
+
+		// What the router is doing without on a full disk (#827): dropped log
+		// lines, a spent start reserve, an error nothing caught. It keeps
+		// serving through all three, so nothing else would show them.
+		if (getFullDiskStatus) {
+			const runtime = response.runtime ?? {};
+			response.runtime = runtime;
+			const fullDisk = getFullDiskStatus();
+			const iso = (at: number | null) =>
+				at === null ? null : new Date(at).toISOString();
+			runtime.storage = {
+				...runtime.storage,
+				fullDisk: {
+					logFile: fullDisk.logFile && {
+						...fullDisk.logFile,
+						lastErrorAt: iso(fullDisk.logFile.lastErrorAt),
+					},
+					startReserveArmed: fullDisk.startReserveArmed,
+					uncaughtErrors: fullDisk.uncaughtErrors && {
+						...fullDisk.uncaughtErrors,
+						lastErrorAt: iso(fullDisk.uncaughtErrors.lastErrorAt),
+					},
 				},
 			};
 		}

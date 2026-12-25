@@ -1,11 +1,12 @@
-import type { RequestMeta } from "@better-ccflare/types";
+import type { RequestMeta } from "@hov-router/types";
 import type {
 	RoutingDecision,
 	RoutingDecisionReason,
 	RoutingExclusionReason,
 	RoutingSelectionStage,
 	RoutingSelectionStageEvidence,
-} from "@better-ccflare/types/request";
+} from "@hov-router/types/request";
+import { readForcedAccountHeader } from "../force-account-header";
 
 /**
  * Shared bounds for request-local routing diagnostics. These values are
@@ -168,13 +169,11 @@ export function captureRoutingDecision(
 				: meta.path === "/v1/messages"
 					? "messages"
 					: "other",
-		origin: meta.trustedInternalAutoRefresh
-			? "trusted_auto_refresh"
-			: meta.routingTrustedKeepalive
-				? "trusted_keepalive"
-				: meta.routeLineage?.kind === "helper"
-					? "trusted_helper"
-					: "unknown",
+		origin: meta.routingTrustedKeepalive
+			? "trusted_keepalive"
+			: meta.routeLineage?.kind === "helper"
+				? "trusted_helper"
+				: "unknown",
 		reason,
 		evidence,
 		inventory: meta.routingInventoryOutcome ?? "unknown",
@@ -288,7 +287,7 @@ function currentRoutingConstraints(
 	return {
 		forcedRoute:
 			meta.forcedAccountId != null ||
-			meta.headers?.has("x-better-ccflare-account-id") === true,
+			readForcedAccountHeader(meta.headers) !== null,
 		capabilityProfile:
 			meta.routeProfileSelection === "capability" ||
 			meta.routeProfileSelection === "implicit-codex",

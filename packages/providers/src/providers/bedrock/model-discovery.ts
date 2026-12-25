@@ -2,9 +2,12 @@ import {
 	BedrockClient,
 	ListFoundationModelsCommand,
 } from "@aws-sdk/client-bedrock";
-import { Logger } from "@better-ccflare/logger";
-import type { Account } from "@better-ccflare/types";
-import { createBedrockCredentialChain, parseBedrockConfig } from "./index";
+import { Logger } from "@hov-router/logger";
+import type { Account } from "@hov-router/types";
+import {
+	createBedrockCredentialChain,
+	parseBedrockConfig,
+} from "./credentials";
 
 const log = new Logger("BedrockModelDiscovery");
 

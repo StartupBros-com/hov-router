@@ -1,9 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import { getHelpText } from "../help";
+import { getManagedRoutingHelpText } from "../help";
 
-describe("legacy CLI managed-routing help", () => {
+describe("managed-routing help", () => {
 	it("matches the shipped command syntax and never advertises a credential flag", () => {
-		const help = getHelpText();
+		const help = getManagedRoutingHelpText();
 
 		expect(help).toContain("routing list");
 		expect(help).toContain("routing detail <account-id>");

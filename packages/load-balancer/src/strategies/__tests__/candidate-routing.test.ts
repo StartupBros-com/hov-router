@@ -1,106 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
-	clearAllProbeBackoff,
-	PROBE_BACKOFF_PENALTY_THRESHOLD_MS,
-	setProbeBackoff,
-} from "@better-ccflare/core";
-import {
 	LeastUsedStrategy,
 	SessionAffinityStrategy,
 	SessionStrategy,
-} from "@better-ccflare/load-balancer";
-import type {
-	Account,
-	RequestMeta,
-	RoutingCandidateMetadata,
-	StrategyStore,
-} from "@better-ccflare/types";
-
-function account(id: string, priority = 0): Account {
-	return {
-		id,
-		name: id,
-		provider: "anthropic",
-		api_key: null,
-		refresh_token: "refresh",
-		access_token: "access",
-		expires_at: Date.now() + 60_000,
-		request_count: 0,
-		total_requests: 0,
-		last_used: null,
-		created_at: Date.now(),
-		rate_limited_until: null,
-		rate_limited_reason: null,
-		rate_limited_at: null,
-		session_start: null,
-		session_request_count: 0,
-		paused: false,
-		rate_limit_reset: null,
-		rate_limit_status: null,
-		rate_limit_remaining: null,
-		priority,
-		auto_fallback_enabled: false,
-		auto_refresh_enabled: false,
-		auto_pause_on_overage_enabled: false,
-		peak_hours_pause_enabled: false,
-		custom_endpoint: null,
-		model_mappings: null,
-		cross_region_mode: null,
-		model_fallbacks: null,
-		billing_type: null,
-		pause_reason: null,
-		refresh_token_issued_at: null,
-	};
-}
-
-function candidate(
-	candidateId: string,
-	accountId: string,
-	tier: number,
-	ordinal: number,
-	band?: "cold" | "critical",
-	routeFallbackRung?: RoutingCandidateMetadata["routeFallbackRung"],
-): RoutingCandidateMetadata {
-	return {
-		candidateId,
-		accountId,
-		tier,
-		ordinal,
-		comboSlotId: candidateId,
-		modelOverride: `model-${candidateId}`,
-		quotaPressure: band
-			? { band, comparisonKey: "same-subscription-window" }
-			: null,
-		routeFallbackRung,
-	};
-}
-
-function meta(
-	routingCandidates: RoutingCandidateMetadata[],
-	lane = "lane",
-): RequestMeta {
-	return {
-		id: crypto.randomUUID(),
-		method: "POST",
-		path: "/v1/messages",
-		timestamp: Date.now(),
-		headers: new Headers(),
-		clientSessionId: "client",
-		affinityLaneKey: lane,
-		routingCandidates,
-		routingCandidateCatalog: routingCandidates,
-	} as RequestMeta;
-}
-
-const store: StrategyStore = {
-	resetAccountSession() {},
-	async resumeAccount() {
-		return { resumed: true, pauseReason: null };
-	},
-	getAccountUtilization() {
-		return 0;
-	},
-};
+} from "@hov-router/load-balancer";
+import type { RoutingCandidateMetadata } from "@hov-router/types";
+import { account, candidate, meta, store } from "./candidate-routing-fixture";
 
 describe("atomic strategy candidates", () => {
 	it("LeastUsedStrategy orders candidate metadata with duplicate accounts", async () => {
@@ -187,50 +92,6 @@ describe("atomic strategy candidates", () => {
 		expect(
 			requestMeta.routingCandidates?.map((item) => item.candidateId),
 		).toEqual(["requested-slot", "root-slot", "global-slot"]);
-	});
-
-	it("keeps descendant fallback rungs ahead of probe-backoff penalties", async () => {
-		const strategy = new SessionStrategy();
-		strategy.initialize(store);
-		const requested = account("requested-backed-off", 50);
-		const rootFallback = account("root-healthy", 0);
-		setProbeBackoff(
-			requested.id,
-			Date.now() + PROBE_BACKOFF_PENALTY_THRESHOLD_MS,
-		);
-
-		try {
-			const requestMeta = meta([
-				candidate(
-					"requested-backed-off-slot",
-					requested.id,
-					requested.priority,
-					0,
-					undefined,
-					"profile_requested_model",
-				),
-				candidate(
-					"root-healthy-slot",
-					rootFallback.id,
-					rootFallback.priority,
-					1,
-					undefined,
-					"profile_root_model",
-				),
-			]);
-
-			const ordered = await strategy.select(
-				[requested, rootFallback],
-				requestMeta,
-			);
-
-			expect(ordered.map((item) => item.id)).toEqual([
-				requested.id,
-				rootFallback.id,
-			]);
-		} finally {
-			clearAllProbeBackoff();
-		}
 	});
 
 	it("SessionAffinityStrategy sticks to candidate identity for duplicate-account slots", async () => {

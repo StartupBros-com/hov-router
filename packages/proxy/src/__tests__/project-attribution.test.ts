@@ -8,8 +8,8 @@
  * pass (green) without modification.
  *
  * Covers the plan's U2 scenarios (docs/plans/2026-07-08-001-feature-attribution-source-tags-plan.md):
- *  - namespaced header precedence over legacy header
- *  - legacy `x-project` header still works
+ *  - namespaced header attribution
+ *  - legacy `x-project` header is ignored
  *  - control-char stripping + length cap (64) preserved
  *  - workspace path inference (/home, /Users) -> path_project
  *  - H1 heading inference -> heading_project
@@ -23,12 +23,11 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	extractProjectAttributionFromParts,
 	extractProjectAttributionFromRequest,
-	extractSystemPromptFromBase64,
 	isLowRiskPathSegment,
 	isLowRiskProjectSlug,
 } from "../project-attribution";
 
-const HEADING_ENV_VAR = "CCFLARE_ENABLE_HEADING_PROJECT_ATTRIBUTION";
+const HEADING_ENV_VAR = "HOV_ROUTER_ENABLE_HEADING_PROJECT_ATTRIBUTION";
 
 /** Opt in to the H1-heading fallback for the scope of a single test (#413: off by default). */
 function withHeadingAttributionEnabled() {
@@ -45,9 +44,9 @@ describe("extractProjectAttributionFromRequest", () => {
 		delete process.env[HEADING_ENV_VAR];
 	});
 
-	it("prefers x-better-ccflare-project over x-project when both are present", () => {
+	it("prefers x-hov-router-project over x-project when both are present", () => {
 		const headers = new Headers({
-			"x-better-ccflare-project": "ns-project",
+			"x-hov-router-project": "ns-project",
 			"x-project": "legacy-project",
 		});
 		const result = extractProjectAttributionFromRequest(headers, null);
@@ -55,11 +54,11 @@ describe("extractProjectAttributionFromRequest", () => {
 		expect(result.projectAttributionSource).toBe("header_project");
 	});
 
-	it("falls back to x-project when the namespaced header is absent", () => {
+	it("ignores x-project when the namespaced header is absent", () => {
 		const headers = new Headers({ "x-project": "legacy-only" });
 		const result = extractProjectAttributionFromRequest(headers, null);
-		expect(result.project).toBe("legacy-only");
-		expect(result.projectAttributionSource).toBe("header_project");
+		expect(result.project).toBeNull();
+		expect(result.projectAttributionSource).toBe("none");
 	});
 
 	it("strips control characters from a valid header-derived project name", () => {
@@ -67,7 +66,7 @@ describe("extractProjectAttributionFromRequest", () => {
 		// within the 64-char slug grammar bound so it passes validation.
 		const slug = `${"x".repeat(15)}-`.repeat(4);
 		const raw = `\x01\x02${slug}\n`;
-		const headers = new Headers({ "x-project": raw });
+		const headers = new Headers({ "x-hov-router-project": raw });
 		const result = extractProjectAttributionFromRequest(headers, null);
 		expect(result.project).not.toBeNull();
 		expect(result.project?.length).toBeLessThanOrEqual(64);
@@ -80,7 +79,7 @@ describe("extractProjectAttributionFromRequest", () => {
 		// Round-2 P1 hardening for the H1 path made >64-char values reject
 		// wholesale rather than truncate-and-keep; the header path must match.
 		const raw = "x".repeat(80);
-		const headers = new Headers({ "x-project": raw });
+		const headers = new Headers({ "x-hov-router-project": raw });
 		const result = extractProjectAttributionFromRequest(headers, null);
 		expect(result.project).toBeNull();
 		expect(result.projectAttributionSource).toBe("none");
@@ -89,7 +88,7 @@ describe("extractProjectAttributionFromRequest", () => {
 	describe("header-derived project names are validated like heading-derived ones (#373)", () => {
 		it("rejects a namespaced header value that fails isLowRiskProjectSlug", () => {
 			const headers = new Headers({
-				"x-better-ccflare-project": "## some system prompt fragment",
+				"x-hov-router-project": "## some system prompt fragment",
 			});
 			const result = extractProjectAttributionFromRequest(headers, null);
 			expect(result.project).toBeNull();
@@ -111,25 +110,25 @@ describe("extractProjectAttributionFromRequest", () => {
 			// it through. Header path must validate the FULL value too.
 			const cleanPrefix = `${"x".repeat(15)}-`.repeat(4);
 			const headers = new Headers({
-				"x-project": `${cleanPrefix}${"Z".repeat(25)}`,
+				"x-hov-router-project": `${cleanPrefix}${"Z".repeat(25)}`,
 			});
 			const result = extractProjectAttributionFromRequest(headers, null);
 			expect(result.project).toBeNull();
 			expect(result.projectAttributionSource).toBe("none");
 		});
 
-		it("falls through to the legacy header when the namespaced header is rejected", () => {
+		it("ignores the legacy header when the namespaced header is rejected", () => {
 			const headers = new Headers({
-				"x-better-ccflare-project": "# leaked system prompt heading",
+				"x-hov-router-project": "# leaked system prompt heading",
 				"x-project": "legacy-project",
 			});
 			const result = extractProjectAttributionFromRequest(headers, null);
-			expect(result.project).toBe("legacy-project");
-			expect(result.projectAttributionSource).toBe("header_project");
+			expect(result.project).toBeNull();
+			expect(result.projectAttributionSource).toBe("none");
 		});
 
 		it("still accepts ordinary slug-shaped header values", () => {
-			const headers = new Headers({ "x-better-ccflare-project": "my-app" });
+			const headers = new Headers({ "x-hov-router-project": "my-app" });
 			const result = extractProjectAttributionFromRequest(headers, null);
 			expect(result.project).toBe("my-app");
 			expect(result.projectAttributionSource).toBe("header_project");
@@ -139,10 +138,10 @@ describe("extractProjectAttributionFromRequest", () => {
 	it("infers a sanitized repo slug from a /home workspace path in the system prompt", () => {
 		const headers = new Headers();
 		const body = {
-			system: "context at /home/will/projects/better-ccflare/foo.ts done",
+			system: "context at /home/will/projects/hov-router/foo.ts done",
 		};
 		const result = extractProjectAttributionFromRequest(headers, body);
-		expect(result.project).toBe("better-ccflare");
+		expect(result.project).toBe("hov-router");
 		expect(result.projectAttributionSource).toBe("path_project");
 	});
 
@@ -166,14 +165,14 @@ describe("extractProjectAttributionFromRequest", () => {
 			const headers = new Headers();
 			const body = {
 				system:
-					"/home/will/projects/better-ccflare # Some Leaked System Prompt Heading Text/more",
+					"/home/will/projects/hov-router # Some Leaked System Prompt Heading Text/more",
 			};
 			const result = extractProjectAttributionFromRequest(headers, body);
 			expect(result.project).toBeNull();
 			expect(result.projectAttributionSource).toBe("none");
 		});
 
-		describe("CCFLARE_ENABLE_HEADING_PROJECT_ATTRIBUTION=true (opt-in, #413)", () => {
+		describe("HOV_ROUTER_ENABLE_HEADING_PROJECT_ATTRIBUTION=true (opt-in, #413)", () => {
 			let restore: () => void;
 			beforeEach(() => {
 				restore = withHeadingAttributionEnabled();
@@ -270,6 +269,183 @@ describe("extractProjectAttributionFromRequest", () => {
 		}
 	});
 
+	describe("the project folder Claude Code reports", () => {
+		const env = (dir: string) =>
+			`# Environment\nYou have been invoked in the following environment: \n - Primary working directory: ${dir}\n - Is a git repository: true`;
+		const from = (body: Record<string, unknown>) =>
+			extractProjectAttributionFromRequest(new Headers(), body);
+		const inSystemMessage = (dir: string) =>
+			from({
+				system: [{ type: "text", text: "You are Claude Code." }],
+				messages: [
+					{ role: "user", content: "hi" },
+					{ role: "system", content: env(dir) },
+				],
+			}).project;
+
+		// Captured from Claude Code 2.1.358 on 2026-12-23: the folder is in a
+		// role "system" message, and in the first user message on its retry.
+		it("is read from a system message, a system prompt or the first user message", () => {
+			const dir = env("/home/u/SITES/hov-router");
+			const reminder = `<system-reminder>\n${dir}\n</system-reminder>`;
+			for (const body of [
+				{
+					messages: [
+						{ role: "user", content: "hi" },
+						{ role: "system", content: dir },
+					],
+				},
+				{
+					messages: [
+						{ role: "system", content: [{ type: "text", text: dir }] },
+					],
+				},
+				{ system: dir, messages: [] },
+				{ system: [{ type: "text", text: dir }], messages: [] },
+				{
+					messages: [
+						{
+							role: "user",
+							content: [
+								{ type: "text", text: "hi" },
+								{ type: "text", text: reminder },
+							],
+						},
+					],
+				},
+			]) {
+				expect(from(body)).toEqual({
+					project: "hov-router",
+					projectAttributionSource: "path_project",
+				});
+			}
+		});
+
+		it("names the repository, not the worktree, subfolder or branch", () => {
+			for (const [dir, project] of [
+				["/home/u/SITES/hov-stack", "hov-stack"],
+				["/home/u/SITES/hov-stack/", "hov-stack"],
+				["/home/u/SITES/hov-stack/plugins/guard", "hov-stack"],
+				["/home/u/SITES/hov-stack/.claude/worktrees/fix-1", "hov-stack"],
+				[
+					"/home/u/SITES/hov-stack/.claude/worktrees/fix-1/plugins",
+					"hov-stack",
+				],
+				["/Users/u/code/my.app", "my.app"],
+				["/root/projects/api", "api"],
+				["/home/u/dotfiles", "dotfiles"],
+				["/home/u/dotfiles/.claude/worktrees/x", "dotfiles"],
+				["/srv/work/site/.claude/worktrees/x", "site"],
+				["C:\\Users\\u\\repos\\site\\src", "site"],
+				["/mnt/c/Users/u/repos/site", "site"],
+				["/home/u/Documents/GitHub/api", "api"],
+			])
+				expect([dir, inSystemMessage(dir)]).toEqual([dir, project]);
+		});
+
+		it("gives no project for a folder that names none", () => {
+			for (const dir of [
+				"/home/u",
+				"/home/u/SITES",
+				"/home/u/.cache/runs/ws",
+				"/tmp/run-1/work",
+				"/",
+				"/home/u/SITES/two words",
+				`/home/u/SITES/${"a1".repeat(12)}`,
+			])
+				expect([dir, inSystemMessage(dir)]).toEqual([dir, null]);
+		});
+
+		it("wins over a path elsewhere in the prompt and loses to the header", () => {
+			const body = {
+				system: "notes in /home/u/projects/other/file.md",
+				messages: [{ role: "system", content: env("/home/u/SITES/real") }],
+			};
+			expect(from(body).project).toBe("real");
+			expect(
+				extractProjectAttributionFromRequest(
+					new Headers({ "x-hov-router-project": "named" }),
+					body,
+				).project,
+			).toBe("named");
+			// A folder that names no project says so; it is not a reason to guess.
+			expect(
+				from({
+					...body,
+					messages: [{ role: "system", content: env("/tmp/run-1") }],
+				}).project,
+			).toBeNull();
+		});
+
+		it("ignores the line in what a person or a tool wrote", () => {
+			const line = env("/home/u/SITES/quoted");
+			expect(
+				from({
+					messages: [
+						{ role: "user", content: line },
+						{ role: "assistant", content: line },
+						{ role: "user", content: [{ type: "tool_result", content: line }] },
+						{
+							role: "user",
+							content: `<system-reminder>${line}</system-reminder>`,
+						},
+					],
+				}).project,
+			).toBeNull();
+		});
+
+		it("ignores a line that only looks like the environment section", () => {
+			const real = { role: "system", content: env("/home/u/SITES/real") };
+			for (const lookalike of [
+				"Working directory: /home/u/SITES/quoted",
+				" - Primary working directory: /home/u/SITES/quoted",
+			]) {
+				const reminder = `<system-reminder>\n# claudeMd\n${lookalike}\n</system-reminder>`;
+				for (const body of [
+					{ messages: [{ role: "user", content: reminder }, real] },
+					{ system: lookalike, messages: [real] },
+					{ messages: [{ role: "system", content: lookalike }, real] },
+				])
+					expect(from(body).project).toBe("real");
+			}
+			// Not a folder, so the path in the prompt still counts.
+			expect(
+				from({
+					system: `${env("the folder you run in")}\nsee /home/u/projects/acme/x.ts`,
+				}).project,
+			).toBe("acme");
+		});
+
+		it("survives messages of any shape", () => {
+			for (const messages of [
+				null,
+				"x",
+				[
+					null,
+					1,
+					{},
+					{ role: "system" },
+					{ role: "system", content: [null, {}] },
+				],
+			])
+				expect(from({ messages }).project).toBeNull();
+		});
+
+		it("is read the same way from a stored base64 body", () => {
+			const body = {
+				messages: [
+					{ role: "system", content: env("/home/u/SITES/hov-router") },
+				],
+			};
+			expect(
+				extractProjectAttributionFromParts(
+					null,
+					Buffer.from(JSON.stringify(body)).toString("base64"),
+				).project,
+			).toBe("hov-router");
+		});
+	});
+
 	it("returns none for an H1 heading when heading attribution is disabled (default, #413)", () => {
 		// #413: the H1-heading fallback is off by default because headings are
 		// usually the client's own prompt boilerplate ("# Harness",
@@ -281,7 +457,7 @@ describe("extractProjectAttributionFromRequest", () => {
 		expect(result.projectAttributionSource).toBe("none");
 	});
 
-	describe("CCFLARE_ENABLE_HEADING_PROJECT_ATTRIBUTION=true (opt-in, #413)", () => {
+	describe("HOV_ROUTER_ENABLE_HEADING_PROJECT_ATTRIBUTION=true (opt-in, #413)", () => {
 		let restore: () => void;
 		beforeEach(() => {
 			restore = withHeadingAttributionEnabled();
@@ -473,7 +649,7 @@ describe("extractProjectAttributionFromRequest", () => {
 
 describe("isLowRiskProjectSlug", () => {
 	it("accepts ordinary repo-name-shaped labels", () => {
-		expect(isLowRiskProjectSlug("better-ccflare")).toBe(true);
+		expect(isLowRiskProjectSlug("hov-router")).toBe(true);
 		expect(isLowRiskProjectSlug("Harness")).toBe(true);
 		expect(isLowRiskProjectSlug("eval-suite")).toBe(true);
 		expect(isLowRiskProjectSlug("My Project")).toBe(true);
@@ -536,7 +712,7 @@ describe("isLowRiskProjectSlug", () => {
 		it("does not over-reject ordinary hyphenated slugs with word-only tails", () => {
 			expect(isLowRiskProjectSlug("attribution-source-tags")).toBe(true);
 			expect(isLowRiskProjectSlug("my-really-long-project-name")).toBe(true);
-			expect(isLowRiskProjectSlug("better-ccflare")).toBe(true);
+			expect(isLowRiskProjectSlug("hov-router")).toBe(true);
 		});
 	});
 
@@ -561,7 +737,7 @@ describe("isLowRiskProjectSlug", () => {
 		}
 
 		it("still accepts ordinary slug-shaped labels (no over-rejection regression)", () => {
-			expect(isLowRiskProjectSlug("better-ccflare")).toBe(true);
+			expect(isLowRiskProjectSlug("hov-router")).toBe(true);
 			expect(isLowRiskProjectSlug("Harness")).toBe(true);
 			expect(isLowRiskProjectSlug("eval-suite")).toBe(true);
 			expect(isLowRiskProjectSlug("My Project")).toBe(true);
@@ -596,7 +772,7 @@ describe("isLowRiskProjectSlug", () => {
 			expect(isLowRiskProjectSlug("Harness")).toBe(true);
 			expect(isLowRiskProjectSlug("attribution-source-tags")).toBe(true);
 			expect(isLowRiskProjectSlug("My Cool Project")).toBe(true);
-			expect(isLowRiskProjectSlug("better-ccflare")).toBe(true);
+			expect(isLowRiskProjectSlug("hov-router")).toBe(true);
 		});
 	});
 
@@ -635,14 +811,14 @@ describe("isLowRiskPathSegment", () => {
 		expect(isLowRiskPathSegment("auth-token-service")).toBe(true);
 		expect(isLowRiskPathSegment("account-billing")).toBe(true);
 		expect(isLowRiskPathSegment("ui.v2")).toBe(true);
-		expect(isLowRiskPathSegment("better-ccflare")).toBe(true);
+		expect(isLowRiskPathSegment("hov-router")).toBe(true);
 		expect(isLowRiskPathSegment("MyProj")).toBe(true);
 	});
 
 	it("still rejects a runaway sentence-shaped capture (the #373 leak signature)", () => {
 		expect(
 			isLowRiskPathSegment(
-				"better-ccflare # Some Leaked System Prompt Heading Text",
+				"hov-router # Some Leaked System Prompt Heading Text",
 			),
 		).toBe(false);
 		expect(
@@ -689,9 +865,9 @@ describe("isLowRiskPathSegment", () => {
 	});
 });
 
-describe("extractSystemPromptFromBase64", () => {
-	it("tolerates a null element in a system array without throwing (parity with the parsed-body path)", () => {
-		const requestBodyBase64 = Buffer.from(
+describe("a stored base64 body", () => {
+	it("tolerates a null element in a system array (parity with the parsed-body path)", () => {
+		const body = Buffer.from(
 			JSON.stringify({
 				system: [
 					null,
@@ -700,18 +876,28 @@ describe("extractSystemPromptFromBase64", () => {
 			}),
 		).toString("base64");
 
-		let result: string | null = null;
-		expect(() => {
-			result = extractSystemPromptFromBase64(requestBodyBase64);
-		}).not.toThrow();
-		expect(result).toContain("/home/u/projects/acme/x.ts");
+		expect(extractProjectAttributionFromParts(null, body).project).toBe("acme");
+	});
+
+	it("gives no project when it cannot be decoded", () => {
+		expect(
+			extractProjectAttributionFromParts(null, "not json").project,
+		).toBeNull();
 	});
 });
 
 describe("extractProjectAttributionFromParts (usage-collector base64 fallback)", () => {
+	it("ignores x-project in usage collector Record headers", () => {
+		const result = extractProjectAttributionFromParts(
+			{ "X-Project": "legacy-only" },
+			null,
+		);
+		expect(result.project).toBeNull();
+		expect(result.projectAttributionSource).toBe("none");
+	});
 	it("returns header_project from a lowercased Record<string,string> header map", () => {
 		const result = extractProjectAttributionFromParts(
-			{ "X-Better-Ccflare-Project": "MyProj" },
+			{ "X-Hov-Router-Project": "MyProj" },
 			null,
 		);
 		expect(result.project).toBe("MyProj");
@@ -730,7 +916,7 @@ describe("extractProjectAttributionFromParts (usage-collector base64 fallback)",
 		expect(result.projectAttributionSource).toBe("path_project");
 	});
 
-	describe("CCFLARE_ENABLE_HEADING_PROJECT_ATTRIBUTION=true (opt-in, #413)", () => {
+	describe("HOV_ROUTER_ENABLE_HEADING_PROJECT_ATTRIBUTION=true (opt-in, #413)", () => {
 		let restore: () => void;
 		beforeEach(() => {
 			restore = withHeadingAttributionEnabled();

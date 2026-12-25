@@ -10,7 +10,9 @@ describe("DatabaseOperations constructor fallback cacheSize", () => {
 	let dbOps: DatabaseOperations;
 
 	beforeEach(() => {
-		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccflare-cache-size-test-"));
+		tmpDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "hov-router-cache-size-test-"),
+		);
 		dbPath = path.join(tmpDir, "test.db");
 	});
 
@@ -23,7 +25,7 @@ describe("DatabaseOperations constructor fallback cacheSize", () => {
 		dbOps = new DatabaseOperations(dbPath);
 		const row = await dbOps
 			.getAdapter()
-			.get<{ cache_size: number }>("PRAGMA cache_size");
+			.getMain<{ cache_size: number }>("PRAGMA cache_size");
 		expect(row?.cache_size).toBe(-262144);
 	});
 });

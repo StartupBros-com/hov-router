@@ -1,4 +1,10 @@
-import { BUFFER_SIZES, SseFrameBuffer } from "@better-ccflare/core";
+import {
+	BUFFER_SIZES,
+	getStreamLifecycleHandle,
+	parseRequestUrl,
+	SseFrameBuffer,
+	type StreamLifecycleHandle,
+} from "@hov-router/core";
 import {
 	bindManagedRequest,
 	bootIdentity,
@@ -8,7 +14,7 @@ import {
 	monotonicNowNs,
 	publishManagedTerminal,
 	verifyManagedTiming,
-} from "../../../scripts/ccflare-managed-timing.mjs";
+} from "../../../scripts/hov-router-managed-timing.mjs";
 
 interface ManagedIngressOptions {
 	enabled?: boolean;
@@ -19,6 +25,13 @@ interface ManagedIngressOptions {
 	sourceSha: string;
 	onSecondary?: (cause: "cleanup_timeout") => void;
 }
+/**
+ * Claims stay until their cleanup deadline (24.5 minutes by default) so a
+ * replay is refused after its request finished. The cap therefore bounds the
+ * accepted request rate, not concurrency: 4,096 refused everything past about
+ * 167 requests a minute with a 503.
+ */
+const MAX_CLAIMS = 65_536;
 const expiryBody = {
 	type: "error",
 	error: {
@@ -125,6 +138,23 @@ function acceptedExpiryProtocol(path: string, requestId: string) {
 		},
 	};
 }
+/**
+ * Response for a request whose URL cannot be parsed (Host-less HTTP/1.0 scanner
+ * probes leave `req.url` as a bare path). Answered before any routing, auth or
+ * managed-timing work.
+ */
+export function malformedRequestUrlResponse(): Response {
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: {
+				type: "invalid_request_error",
+				message: "Malformed request URL",
+			},
+		}),
+		{ status: 400, headers: { "Content-Type": "application/json" } },
+	);
+}
 export function createManagedIngress(options: ManagedIngressOptions) {
 	const claims = new Map<string, bigint>();
 	const managed =
@@ -150,8 +180,9 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 		original: Request,
 		handler: (request: Request) => Promise<Response>,
 	): Promise<Response> => {
+		const url = parseRequestUrl(original.url);
+		if (!url) return malformedRequestUrlResponse();
 		if (!managed) return handler(original);
-		const url = new URL(original.url);
 		// Local health/control API is not inference and is authenticated by its
 		// existing API policy. The public guard always supplies timing for inference.
 		if (!url.pathname.startsWith("/v1/")) {
@@ -166,7 +197,7 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 						generation: options.generation,
 						candidateNonce: options.candidateNonce,
 						timingContract: "v1",
-						schemaDigest: process.env.CCFLARE_SCHEMA_DIGEST ?? null,
+						schemaDigest: process.env.HOV_ROUTER_SCHEMA_DIGEST ?? null,
 					},
 				},
 				{ status: response.status, headers: response.headers },
@@ -189,9 +220,11 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 			envelope,
 			binding,
 			options.secret ?? new Uint8Array(),
-			monotonicNowNs(),
 		);
-		if (!timing || !claimManagedTiming(claims, timing, binding))
+		if (
+			!timing ||
+			!claimManagedTiming(claims, timing, binding, undefined, MAX_CLAIMS)
+		)
 			return Response.json(
 				{
 					type: "error",
@@ -208,7 +241,7 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 		const signal = AbortSignal.any([original.signal, controller.signal]);
 		const headers = new Headers(original.headers);
 		headers.delete(MANAGED_TIMING_HEADER);
-		headers.delete("x-better-ccflare-timeout-ms");
+		headers.delete("x-hov-router-timeout-ms");
 		const request = new Request(original.url, {
 			method: original.method,
 			headers,
@@ -223,6 +256,7 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 			settled = false,
 			output: ReadableStreamDefaultController<Uint8Array> | null = null;
 		let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+		let managedHandle: StreamLifecycleHandle | null = null;
 		let cleanupTimer: ReturnType<typeof setTimeout> | null = null;
 		let resolveExpiry: (response: Response) => void = () => {};
 		const expiry = new Promise<Response>((resolve) => {
@@ -286,7 +320,21 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 			);
 			controller.abort(error);
 			resolveExpiry(Response.json(expiryBody, { status: 504 }));
-			if (output) {
+			if (managedHandle) {
+				const handle = managedHandle;
+				managedHandle = null;
+				const terminalBytes = isSse
+					? new TextEncoder().encode(protocol.terminal())
+					: null;
+				cancelOwned(() =>
+					isSse
+						? handle.forceCloseWithChunk(
+								terminalBytes,
+								"accepted_request_deadline",
+							)
+						: handle.forceError(error, "accepted_request_deadline"),
+				);
+			} else if (output) {
 				try {
 					if (isSse)
 						output.enqueue(new TextEncoder().encode(protocol.terminal()));
@@ -295,8 +343,10 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 				} catch {
 					/* already closed */
 				}
+				cancelReader();
+			} else {
+				cancelReader();
 			}
-			cancelReader();
 			dispose();
 		};
 		let isSse = false;
@@ -337,6 +387,31 @@ export function createManagedIngress(options: ManagedIngressOptions) {
 				.get("content-type")
 				?.toLowerCase()
 				.includes("text/event-stream") === true;
+		const lifecycleHandle = !response.body.locked
+			? getStreamLifecycleHandle(response.body)
+			: undefined;
+		if (lifecycleHandle) {
+			if (lifecycleHandle.settled) {
+				dispose();
+				return response;
+			}
+			managedHandle = lifecycleHandle;
+			lifecycleHandle.addCancelWrapper((inner) => cancelOwned(inner));
+			if (
+				isSse &&
+				(url.pathname === "/v1/responses" ||
+					url.pathname === "/v1/responses/compact")
+			) {
+				lifecycleHandle.onChunk((chunk) => {
+					if (!expired && !settled) protocol.observe(chunk);
+				});
+			}
+			lifecycleHandle.onSettle(() => {
+				managedHandle = null;
+				dispose();
+			});
+			return response;
+		}
 		const ownedReader = response.body.getReader();
 		reader = ownedReader;
 		const body = new ReadableStream<Uint8Array>({

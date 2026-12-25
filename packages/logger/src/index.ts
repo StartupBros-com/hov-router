@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import type { LogEvent } from "@better-ccflare/types";
+import type { LogEvent } from "@hov-router/types";
 import { logFileWriter } from "./file-writer";
 
 export enum LogLevel {
@@ -75,14 +75,13 @@ export class Logger {
 		this.prefix = prefix;
 		this.level = this.getLogLevelFromEnv() ?? level;
 		this.format = this.getFormatFromEnv();
-		// Only show console output in debug mode or if BETTER_CCFLARE_DEBUG or legacy ccflare_DEBUG is set
+		// Only show console output in debug mode or if HOV_ROUTER_DEBUG is set
 		this.silentConsole = !(
 			this.isDebugEnabled() || this.level === LogLevel.DEBUG
 		);
 	}
 
 	private getLogLevelFromEnv(): LogLevel | null {
-		// Check if we're in a Node.js environment
 		if (typeof process === "undefined" || !process.env) {
 			return null;
 		}
@@ -94,7 +93,6 @@ export class Logger {
 	}
 
 	private getFormatFromEnv(): LogFormat {
-		// Check if we're in a Node.js environment
 		if (typeof process === "undefined" || !process.env) {
 			return "pretty";
 		}
@@ -102,14 +100,10 @@ export class Logger {
 	}
 
 	private isDebugEnabled(): boolean {
-		// Check if we're in a Node.js environment
 		if (typeof process === "undefined" || !process.env) {
 			return false;
 		}
-		return (
-			process.env.BETTER_CCFLARE_DEBUG === "1" ||
-			process.env.ccflare_DEBUG === "1"
-		);
+		return process.env.HOV_ROUTER_DEBUG === "1";
 	}
 
 	// biome-ignore lint/suspicious/noExplicitAny: Logger needs to accept any data type
@@ -224,7 +218,6 @@ export class Logger {
 
 	setLevel(level: LogLevel): void {
 		this.level = level;
-		// Update silentConsole when level changes
 		this.silentConsole = !(
 			this.isDebugEnabled() || this.level === LogLevel.DEBUG
 		);
@@ -235,6 +228,5 @@ export class Logger {
 	}
 }
 
-// Default logger instance
 export const log = new Logger();
 export { logFileWriter } from "./file-writer";

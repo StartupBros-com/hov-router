@@ -7,7 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * It lives here, as a plain in-memory flag, for the same reason the provider
  * default map does (see providers/src/provider-model-defaults.ts): the code
  * that rewrites a model name sits in core and providers, and neither may
- * depend on @better-ccflare/config without inverting the dependency graph.
+ * depend on @hov-router/config without inverting the dependency graph.
  * The config remains the source of truth — apps/server pushes the value in at
  * boot, and the config POST handler pushes it again after a write, so the
  * switch takes effect without a restart.
@@ -20,15 +20,14 @@ let forceAccountModel = false;
  * Requests exempt from the switch for the whole of their async lifetime.
  *
  * The switch is a promise about *client* requests: serve the model the caller
- * named, or serve nothing. better-ccflare's own probes are not callers. The
- * auto-refresh and cache-keepalive schedulers send a compiled-in list of Claude
- * model ids to whatever account they are probing, provider and all, because
- * their job is to touch the endpoint and read what comes back — not to deliver
- * anyone's choice of model. Mapping is what makes that work on a non-Claude
- * account, so suppressing mapping for a probe does not honour the promise, it
- * just breaks the probe: the untranslated id comes back as an upstream
- * rejection, which counts as a refresh failure, and five of those pause a
- * perfectly healthy account.
+ * named, or serve nothing. hov-router's own probes are not callers. The
+ * cache-keepalive scheduler replays an earlier request to whatever account
+ * served it, provider and all, because its job is to touch the endpoint and
+ * keep the prompt cache warm — not to deliver anyone's choice of model. Mapping
+ * is what makes that work on a non-Claude account, so suppressing mapping for a
+ * probe does not honour the promise, it just breaks the probe: the untranslated
+ * id comes back as an upstream rejection. (The since-removed auto-refresh
+ * scheduler was the other probe this exemption covered.)
  *
  * This is a scope rather than a parameter because the flag it overrides is
  * ambient by necessity. `mapModelName` is the funnel every provider maps

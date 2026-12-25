@@ -2,8 +2,9 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	LATEST_MODEL_BY_FAMILY,
+	registerLatestModelResolver,
 	resolveFamilyAliasModel,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
 import { ensureSchema } from "../../migrations";
 import { ComboRepository } from "../combo.repository";
@@ -65,6 +66,36 @@ describe("ComboRepository family alias policy conversion", () => {
 		expect(
 			preview.candidates.some((candidate) => candidate.family === "sonnet"),
 		).toBeFalse();
+	});
+
+	it("previews the resolver's latest model as the alias target", async () => {
+		registerLatestModelResolver((family) =>
+			family === "opus" ? "claude-opus-9-9" : null,
+		);
+		try {
+			await repo.updateFamilyPolicy("opus", {
+				managed_model: "claude-opus-9-9",
+			});
+			const preview = await repo.previewFamilyAliasPolicy();
+			const candidate = preview.candidates.find(
+				(item) => item.identity.kind === "family_assignment",
+			);
+			expect(candidate).toMatchObject({
+				family: "opus",
+				current_value: "claude-opus-9-9",
+				latest_target: "claude-opus-9-9",
+			});
+			// The compiled constant is no longer the latest, so a slot pinned to it is not offered.
+			expect(
+				preview.candidates.some(
+					(item) =>
+						item.identity.kind === "combo_slot" &&
+						item.identity.slot_id === "slot-opus",
+				),
+			).toBeFalse();
+		} finally {
+			registerLatestModelResolver(null);
+		}
 	});
 
 	it("converts a selected subset atomically and advances revision once", async () => {
@@ -254,7 +285,7 @@ describe("ComboRepository family alias policy conversion", () => {
 					family: "fable",
 					current_value: "claude-fable-5",
 					alias: "fable",
-					latest_target: "claude-fable-5-1",
+					latest_target: LATEST_MODEL_BY_FAMILY.fable,
 					candidate_kind: "stale_pinned_family_value",
 					reason: "same_family_stale_pin",
 				}),
@@ -291,7 +322,7 @@ describe("ComboRepository family alias policy conversion", () => {
 					.managed_model ?? "",
 				"fable",
 			),
-		).toBe("claude-fable-5-1");
+		).toBe(LATEST_MODEL_BY_FAMILY.fable);
 		for (const id of [
 			"slot-fable-native",
 			"slot-fable-codex",

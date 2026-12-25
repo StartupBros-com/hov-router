@@ -2,7 +2,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { platform } from "node:process";
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 
 const log = new Logger("PathValidator");
 
@@ -68,26 +68,6 @@ class ValidationCache {
 			}
 		}
 		this.cache.set(key, value);
-	}
-
-	clear(): void {
-		this.cache.clear();
-	}
-
-	size(): number {
-		return this.cache.size;
-	}
-
-	setMaxSize(size: number): void {
-		this.maxSize = size;
-		// If current cache is larger than new size, remove excess items
-		if (this.cache.size > this.maxSize) {
-			const keys = Array.from(this.cache.keys());
-			const keysToRemove = keys.slice(0, this.cache.size - this.maxSize);
-			for (const key of keysToRemove) {
-				this.cache.delete(key);
-			}
-		}
 	}
 }
 
@@ -232,7 +212,7 @@ export function getDefaultAllowedBasePaths(forceRefresh = false): string[] {
 
 	const paths: string[] = [];
 
-	// Better-ccflare config directory (OS-independent)
+	// HoV Router config directory (OS-independent)
 	try {
 		const home = homedir();
 		if (home) {
@@ -243,12 +223,12 @@ export function getDefaultAllowedBasePaths(forceRefresh = false): string[] {
 					process.env.LOCALAPPDATA ??
 					process.env.APPDATA ??
 					join(home, "AppData", "Local");
-				configDir = join(baseDir, "better-ccflare");
+				configDir = join(baseDir, "hov-router");
 			} else {
 				// Linux/macOS: Follow XDG Base Directory specification
 				const xdgConfig = process.env.XDG_CONFIG_HOME;
 				const baseDir = xdgConfig ?? join(home, ".config");
-				configDir = join(baseDir, "better-ccflare");
+				configDir = join(baseDir, "hov-router");
 			}
 			paths.push(configDir);
 		}
@@ -295,7 +275,7 @@ export function getDefaultAllowedBasePaths(forceRefresh = false): string[] {
  * - **Cross-platform**: Handles both Unix (/) and Windows (\) path separators
  *
  * **Production Security Warning:**
- * The default allowed paths (better-ccflare config directory, current directory, temp directory)
+ * The default allowed paths (hov-router config directory, current directory, temp directory)
  * may still be too permissive for some production environments. Always specify explicit
  * `additionalAllowedPaths` in production for maximum security.
  *
@@ -483,7 +463,7 @@ export function validatePath(
 		// - On Unix: check "/" and "\" (Windows-style attacks)
 		// - On Windows: check "\" and "/" (Unix-style attacks)
 		const nativeSep = sep; // Platform's native separator
-		const altSep = nativeSep === "/" ? "\\" : "/"; // Alternative separator
+		const altSep = nativeSep === "/" ? "\\" : "/";
 
 		if (rel === "") {
 			isWithinAllowedPaths = true;
@@ -623,28 +603,4 @@ export function validatePathOrThrow(
 		throw new Error(result.reason || "Path validation failed");
 	}
 	return result.resolvedPath;
-}
-
-/**
- * Clear the validation cache
- * Useful for testing or when path configurations change
- */
-export function clearValidationCache(): void {
-	validationCache.clear();
-}
-
-/**
- * Get current cache size for monitoring
- * @returns Number of cached validation results
- */
-export function getValidationCacheSize(): number {
-	return validationCache.size();
-}
-
-/**
- * Set the maximum size of the validation cache
- * @param size - New maximum cache size
- */
-export function setValidationCacheSize(size: number): void {
-	validationCache.setMaxSize(size);
 }

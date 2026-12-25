@@ -13,6 +13,45 @@ import type {
 	RouteRepinReason,
 } from "./request";
 
+/** Published facts, never an account's quota or scheduled refill. All times are UTC. */
+export interface ResetAdvisory {
+	id: string;
+	kind: "reset_announced";
+	product: "codex";
+	sourceUrl: string;
+	announcedAt: string;
+	plans: string[] | null;
+	windows: ("five_hour" | "seven_day")[] | null;
+	timing: "by" | "at" | "around";
+	sourceZone: string;
+	expectedAt: string;
+	expiresAt: string;
+}
+
+/** Local dashboard evidence only. Never part of a publisher's bulletin. */
+export interface ResetObservation {
+	advisoryId: string;
+	accountId: string;
+	status:
+		| "early"
+		| "possible_redemption"
+		| "scheduled"
+		| "unchanged"
+		| "unknown";
+	observedAt: number | null;
+}
+
+export type ResetAdvisoriesResponse =
+	| { status: "disabled" | "unavailable"; advisories: [] }
+	| {
+			status: "current" | "stale";
+			source?: "file" | "signed";
+			observations?: ResetObservation[];
+			issuedAt: string;
+			validUntil: string;
+			advisories: ResetAdvisory[];
+	  };
+
 /** Combo slot routing info indexed exactly like the returned account array. */
 export interface ComboSlotInfo {
 	/** The combo name (null when not using combo routing) */
@@ -184,9 +223,10 @@ export interface RoutingSelectionDiagnostics {
  * How a route profile constrains the physical model. "exact" (the default when
  * a profile omits the policy) compares against a configured model string;
  * "catalog-role" follows the model at the logical family's role in a Codex
- * account's own catalog.
+ * account's own catalog; "line" follows the newest supported model of one
+ * quality line (such as gpt-sol) in that catalog, wherever it is ranked.
  */
-export type RoutePhysicalModelPolicy = "exact" | "catalog-role";
+export type RoutePhysicalModelPolicy = "exact" | "catalog-role" | "line";
 
 export interface RequestMeta {
 	/** Observational original intent captured before routing rewrites. */
@@ -237,6 +277,8 @@ export interface RequestMeta {
 	 * for the family of routeProfileLogicalModel.
 	 */
 	routeProfilePhysicalModelPolicy?: RoutePhysicalModelPolicy | null;
+	/** Quality line a "line" policy follows; null for every other policy. */
+	routeProfileLine?: import("./quality-routing").QualityApprovedLine | null;
 	/** Optional provider invariant for a route profile; mismatches fail closed. */
 	routeExpectedProvider?: string | null;
 	/** Optional first physical-model invariant for a route profile; mismatches fail closed. */
@@ -255,8 +297,6 @@ export interface RequestMeta {
 	 * catalog published after admission.
 	 */
 	routeCatalogRoleTargetByAccountId?: ReadonlyMap<string, string> | null;
-	/** Authenticated in-process auto-refresh probe; never derived from public hint headers. */
-	trustedInternalAutoRefresh?: boolean;
 	/** Frozen content-minimal server-tool constraints derived from the final request body. */
 	serverToolRequirements?: ServerToolRequirements;
 	/**
@@ -339,11 +379,7 @@ export interface RequestMeta {
 	originalModel?: string | null;
 	/** Model actually forwarded upstream after an agent-preference rewrite (equal to originalModel when none occurred). */
 	appliedModel?: string | null;
-	/** Immutable deterministic canary assignment (intention-to-treat). */
-	codexPacingCanary?: "control" | "bypass" | null;
-	/** Effective action on this request (per-protocol). */
-	codexPacingAction?: "paced" | "bypassed" | "crossover-paced" | null;
-	/** Privacy-preserving digest of the pacing-canary conversation identity. */
+	/** Privacy-preserving digest of the pacing conversation identity. */
 	codexPacingCohortId?: string | null;
 	/** Actual coordination role assigned before routing. */
 	codexPacingRole?: "leader" | "follower" | null;
@@ -357,15 +393,14 @@ export interface RequestMeta {
 	 * Account the previous physical Codex attempt was stamped against. A later
 	 * attempt is an account failover only when the selected account actually
 	 * changed; a same-account re-entry (a credential refresh, for example) must
-	 * not be classified as one, because failover discards still-valid turn state.
+	 * not be classified as one, so retry attribution stays accurate.
 	 */
 	codexLastAttemptAccountId?: string | null;
 	/**
 	 * Normalized physical model the previous Codex attempt was stamped against.
 	 * A same-account re-entry that changes the physical model is a route change,
-	 * not a compatible retry: replaying turn state across it would defeat the
-	 * invalidation a route change requires. Null when the model is unknown, which
-	 * is deliberately treated as a route change.
+	 * classified separately from a compatible retry. Null when the model is
+	 * unknown, which is deliberately treated as a route change.
 	 */
 	codexLastAttemptModel?: string | null;
 }

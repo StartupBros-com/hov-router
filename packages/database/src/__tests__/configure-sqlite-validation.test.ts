@@ -26,7 +26,7 @@ import * as path from "node:path";
 import { DatabaseOperations } from "../database-operations";
 
 function makeTempDbPath(): string {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ccflare-pragma-test-"));
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hov-router-pragma-test-"));
 	return path.join(dir, "test.db");
 }
 
@@ -141,7 +141,8 @@ describe("configureSqlite: input validation", () => {
 		});
 		try {
 			const { synchronous } = dbOps
-				.getDatabase()
+				.getAdapter()
+				.getSQLiteDb()
 				.query("PRAGMA synchronous")
 				.get() as { synchronous: number };
 			// SQLite reports synchronous as an integer (NORMAL = 1).

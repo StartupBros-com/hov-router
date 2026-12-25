@@ -20,8 +20,8 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import type { CacheFlightCohortSealReceipt } from "@better-ccflare/core";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import type { CacheFlightCohortSealReceipt } from "@hov-router/core";
+import type { Account, RequestMeta } from "@hov-router/types";
 import * as usageCollectorModule from "../../usage-collector";
 import type { StartMessage } from "../../worker-messages";
 import {
@@ -61,7 +61,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: "https://openrouter.ai/api/v1",
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -102,7 +101,7 @@ function makeProxyContext(): ProxyContext {
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -454,7 +453,7 @@ describe("proxyWithAccount — combo override success-conditioning / observabili
 		const startMessage = handleStart.mock.calls[0]?.[0] as StartMessage;
 		expect(startMessage.originalModel).toBe("claude-fable-5");
 		expect(startMessage.appliedModel).toBe("gpt-5.6-terra");
-		expect(result?.headers.get("x-better-ccflare-model-rewrite")).toBe(
+		expect(result?.headers.get("x-hov-router-model-rewrite")).toBe(
 			"claude-fable-5->gpt-5.6-terra",
 		);
 	});
@@ -513,10 +512,10 @@ describe("proxyWithAccount — combo override success-conditioning / observabili
 			{ routeCandidateId: "route-candidate-root" },
 		);
 
-		expect(result?.headers.get("x-better-ccflare-route-fallback")).toBe(
+		expect(result?.headers.get("x-hov-router-route-fallback")).toBe(
 			"profile_root_model",
 		);
-		expect(result?.headers.get("x-better-ccflare-routed-model")).toBe(
+		expect(result?.headers.get("x-hov-router-routed-model")).toBe(
 			"gpt-5.6-terra",
 		);
 		expect(await result?.json()).toMatchObject({ id: "msg_route_provenance" });
@@ -564,12 +563,92 @@ describe("proxyWithAccount — combo override success-conditioning / observabili
 		);
 
 		expect(result?.status).toBe(204);
-		expect(result?.headers.get("x-better-ccflare-route-fallback")).toBe(
+		expect(result?.headers.get("x-hov-router-route-fallback")).toBe(
 			"global_requested_model",
 		);
-		expect(result?.headers.get("x-better-ccflare-routed-model")).toBe(
+		expect(result?.headers.get("x-hov-router-routed-model")).toBe(
 			"gpt-5.6-terra",
 		);
+	});
+
+	it("route metadata headers expose only the documented allowlist and never leak account or candidate ids", async () => {
+		installUsageCollector();
+		globalThis.fetch = mock(async () =>
+			jsonResponse(
+				{
+					id: "msg_route_leak_check",
+					type: "message",
+					role: "assistant",
+					content: [{ type: "text", text: "hi" }],
+					model: "gpt-5.6-terra",
+					stop_reason: "end_turn",
+					usage: { input_tokens: 1, output_tokens: 1 },
+				},
+				200,
+			),
+		);
+		const account = makeTransportMappingAccount();
+		const candidateId = "route-candidate-leakcheck";
+		const bodyBuffer = makeRequestBody("claude-sonnet-5");
+		const requestMeta = makeRequestMeta({
+			routeProfileId: "profile-sol",
+			requestedLogicalModel: "claude-sonnet-5",
+			routingCandidateCatalog: [
+				{
+					candidateId,
+					accountId: account.id,
+					tier: 0,
+					ordinal: 0,
+					comboSlotId: null,
+					modelOverride: "gpt-5.6-terra",
+					quotaPressure: null,
+					routeFallbackRung: "profile_root_model",
+				},
+			],
+		});
+
+		const result = await proxyWithAccount(
+			makeRequest(bodyBuffer),
+			new URL("https://proxy.local/v1/messages"),
+			account,
+			requestMeta,
+			bodyBuffer,
+			() => undefined,
+			3,
+			makeTransportMappingContext("gpt-5.6-terra"),
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			false,
+			undefined,
+			undefined,
+			{ routeCandidateId: candidateId },
+		);
+
+		expect(result?.headers.get("x-hov-router-route-fallback")).toBe(
+			"profile_root_model",
+		);
+		const routeHeaderNames: string[] = [];
+		const forbidden = [account.id, candidateId];
+		for (const [name, value] of result?.headers.entries() ?? []) {
+			if (/^x-hov-router-(route|routed)/.test(name)) {
+				routeHeaderNames.push(name);
+			}
+			for (const secret of forbidden) {
+				expect(name).not.toContain(secret);
+				expect(value).not.toContain(secret);
+			}
+		}
+		expect(routeHeaderNames.sort()).toEqual([
+			"x-hov-router-route-fallback",
+			"x-hov-router-routed-model",
+		]);
+		const bodyText = (await result?.text()) ?? "";
+		expect(bodyText).toContain("msg_route_leak_check");
+		for (const secret of forbidden) {
+			expect(bodyText).not.toContain(secret);
+		}
 	});
 
 	it("leaves model provenance null when successful physical transport matches the client model", async () => {
@@ -605,7 +684,7 @@ describe("proxyWithAccount — combo override success-conditioning / observabili
 		const startMessage = handleStart.mock.calls[0]?.[0] as StartMessage;
 		expect(startMessage.originalModel).toBeNull();
 		expect(startMessage.appliedModel).toBeNull();
-		expect(result?.headers.get("x-better-ccflare-model-rewrite")).toBeNull();
+		expect(result?.headers.get("x-hov-router-model-rewrite")).toBeNull();
 	});
 
 	it("keeps a logical route-profile rewrite instead of replacing it with physical transport provenance", async () => {
@@ -644,7 +723,7 @@ describe("proxyWithAccount — combo override success-conditioning / observabili
 		const startMessage = handleStart.mock.calls[0]?.[0] as StartMessage;
 		expect(startMessage.originalModel).toBe("claude-fable-5");
 		expect(startMessage.appliedModel).toBe("claude-sonnet-5");
-		expect(result?.headers.get("x-better-ccflare-model-rewrite")).toBe(
+		expect(result?.headers.get("x-hov-router-model-rewrite")).toBe(
 			"claude-fable-5->claude-sonnet-5",
 		);
 	});

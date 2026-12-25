@@ -1,10 +1,6 @@
-import { beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { SessionDrainSoonestStrategy } from "@better-ccflare/load-balancer";
-import type {
-	Account,
-	RequestMeta,
-	StrategyStore,
-} from "@better-ccflare/types";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { SessionDrainSoonestStrategy } from "@hov-router/load-balancer";
+import type { Account, RequestMeta, StrategyStore } from "@hov-router/types";
 
 function makeAccount(overrides: Partial<Account> = {}): Account {
 	return {
@@ -36,7 +32,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -87,6 +82,32 @@ describe("SessionDrainSoonestStrategy", () => {
 		strategy.initialize(store);
 	});
 
+	it("exports sticky owners but nothing in strict mode even with an explicit retained owner", async () => {
+		const account = makeAccount({ id: "export-owner" });
+		const stickyMeta = meta("export-sticky");
+		await strategy.select([account], stickyMeta);
+		expect(strategy.exportAffinityLaneRecord(stickyMeta)?.owner).toMatchObject({
+			candidateId: "account:export-owner",
+			accountId: "export-owner",
+			installedBelowBestConfiguredTier: false,
+		});
+		const strict = new SessionDrainSoonestStrategy(undefined, "strict");
+		strict.initialize(store);
+		const strictMeta = {
+			...meta("export-strict"),
+			affinityOwnerDirective: {
+				kind: "retain-owner",
+				owner: {
+					candidateId: "account:export-owner",
+					accountId: "export-owner",
+				},
+			},
+		} as RequestMeta;
+		await strict.select([account], strictMeta);
+		expect(strict.snapshotAffinityOwner(strictMeta)).not.toBeNull();
+		expect(strict.exportAffinityLaneRecord(strictMeta)).toBeNull();
+	});
+
 	it("ranks a fresh client assignment by the earliest future weekly reset", async () => {
 		const now = Date.now();
 		const later = makeAccount({ id: "later", priority: 0 });
@@ -111,6 +132,78 @@ describe("SessionDrainSoonestStrategy", () => {
 		expect(ordered.map((account) => account.id)).toEqual([
 			"codex-sooner",
 			"codex-later",
+		]);
+	});
+
+	it("treats weekly resets under a minute apart as a tie that falls to the next criterion", async () => {
+		// Providers report the same reset instant with jitter that can straddle a
+		// minute boundary; raw milliseconds would let it outrank the later
+		// criteria. Strict mode ranks by utilization once the reset ties.
+		const strict = new SessionDrainSoonestStrategy(undefined, "strict");
+		strict.initialize(store);
+		const boundary =
+			Math.ceil((Date.now() + 2 * 60 * 60 * 1000) / 60_000) * 60_000;
+		const earlierBusier = makeAccount({ id: "earlier-busier", priority: 0 });
+		const laterIdler = makeAccount({ id: "later-idler", priority: 0 });
+		store.weeklyResets.set("earlier-busier", boundary - 368);
+		store.weeklyResets.set("later-idler", boundary + 319);
+		store.utilization.set("earlier-busier", 80);
+		store.utilization.set("later-idler", 10);
+
+		const ordered = await strict.select([earlierBusier, laterIdler], meta());
+
+		expect(ordered.map((account) => account.id)).toEqual([
+			"later-idler",
+			"earlier-busier",
+		]);
+	});
+
+	it("still orders by weekly reset when the resets are a full minute apart", async () => {
+		const strict = new SessionDrainSoonestStrategy(undefined, "strict");
+		strict.initialize(store);
+		const boundary =
+			Math.ceil((Date.now() + 2 * 60 * 60 * 1000) / 60_000) * 60_000;
+		const earlierBusier = makeAccount({ id: "earlier-busier", priority: 0 });
+		const laterIdler = makeAccount({ id: "later-idler", priority: 0 });
+		store.weeklyResets.set("earlier-busier", boundary);
+		store.weeklyResets.set("later-idler", boundary + 60_000);
+		store.utilization.set("earlier-busier", 80);
+		store.utilization.set("later-idler", 10);
+
+		const ordered = await strict.select([laterIdler, earlierBusier], meta());
+
+		expect(ordered.map((account) => account.id)).toEqual([
+			"earlier-busier",
+			"later-idler",
+		]);
+	});
+
+	it("lets a higher pace band outrank an earlier weekly reset", async () => {
+		const boundary =
+			Math.ceil((Date.now() + 2 * 60 * 60 * 1000) / 60_000) * 60_000;
+		const coldEarlier = makeAccount({ id: "cold-earlier", priority: 0 });
+		const criticalLater = makeAccount({ id: "critical-later", priority: 0 });
+		store.weeklyResets.set("cold-earlier", boundary);
+		store.weeklyResets.set("critical-later", boundary + 24 * 60 * 60 * 1000);
+		const request = {
+			...meta(),
+			quotaPressureByAccountId: new Map([
+				["cold-earlier", { band: "cold" as const, comparisonKey: "weekly" }],
+				[
+					"critical-later",
+					{ band: "critical" as const, comparisonKey: "weekly" },
+				],
+			]),
+		} as RequestMeta;
+
+		const ordered = await strategy.select(
+			[coldEarlier, criticalLater],
+			request,
+		);
+
+		expect(ordered.map((account) => account.id)).toEqual([
+			"critical-later",
+			"cold-earlier",
 		]);
 	});
 
@@ -399,7 +492,8 @@ describe("SessionDrainSoonestStrategy", () => {
 
 		it.each([
 			["strict Codex", "codex", "strict"],
-			["sticky Anthropic", "anthropic", "sticky"],
+			["strict Anthropic", "anthropic", "strict"],
+			["sticky Z.ai", "zai", "sticky"],
 		] as const)("preserves %s pressure remapping", async (_name, provider, mode) => {
 			const legacy = new SessionDrainSoonestStrategy(undefined, mode);
 			legacy.initialize(store);
@@ -690,6 +784,302 @@ describe("SessionDrainSoonestStrategy", () => {
 		});
 	});
 
+	describe("warm Anthropic pressure hold", () => {
+		const MINUTE = 60 * 1000;
+		let now: number;
+		let clock: ReturnType<typeof spyOn>;
+		let held: SessionDrainSoonestStrategy;
+
+		const pressureMeta = (
+			clientSessionId = "warm-client",
+			bands: Record<string, "cold" | "critical"> = {
+				owner: "cold",
+				urgent: "critical",
+			},
+		): RequestMeta => ({
+			...meta(clientSessionId),
+			quotaPressureByAccountId: new Map(
+				Object.entries(bands).map(([id, band]) => [
+					id,
+					{ band, comparisonKey: "weekly" },
+				]),
+			),
+		});
+		const sameTierRemaps = () =>
+			held.getRoutingHealth().transitions.outclassRemaps.sameTier;
+
+		beforeEach(() => {
+			now = Date.now();
+			clock = spyOn(Date, "now").mockImplementation(() => now);
+			// The strategy captures Date.now at construction, so build it after
+			// the clock is mocked.
+			held = new SessionDrainSoonestStrategy();
+			held.initialize(store);
+		});
+
+		afterEach(() => {
+			clock.mockRestore();
+		});
+
+		it("holds a warm owner across a same-tier burn band while new sessions drain", async () => {
+			const owner = makeAccount({ id: "owner" });
+			const urgent = makeAccount({ id: "urgent" });
+			await held.select([owner], meta("warm-client"));
+
+			now += MINUTE;
+			expect((await held.select([urgent, owner], pressureMeta()))[0]).toBe(
+				owner,
+			);
+			expect(
+				(await held.select([owner, urgent], pressureMeta("new-client")))[0],
+			).toBe(urgent);
+			expect(held.snapshotAffinityOwner(meta("warm-client"))?.accountId).toBe(
+				owner.id,
+			);
+			expect(sameTierRemaps()).toBe(0);
+		});
+
+		it.each([
+			"missing both",
+			"missing owner",
+			"missing challenger",
+			"null key",
+			"different keys",
+		])("keeps a live hold start across an undecided %s turn, then clears it on a decided same-band turn", async (gap) => {
+			const owner = makeAccount({ id: "owner" });
+			const urgent = makeAccount({ id: "urgent" });
+			await held.select([owner], meta("warm-client"));
+			now += MINUTE;
+			const holdStart = now;
+			await held.select([owner, urgent], pressureMeta());
+			store.utilization.set("owner", 90);
+			store.utilization.set("urgent", 0);
+			now += MINUTE;
+			const undecided = pressureMeta();
+			if (gap === "missing both")
+				undecided.quotaPressureByAccountId = new Map();
+			if (gap === "missing owner")
+				undecided.quotaPressureByAccountId?.delete("owner");
+			if (gap === "missing challenger")
+				undecided.quotaPressureByAccountId?.delete("urgent");
+			if (gap === "null key" || gap === "different keys") {
+				undecided.quotaPressureByAccountId?.set("owner", {
+					band: "cold",
+					comparisonKey: gap === "null key" ? null : "other-window",
+				});
+			}
+			expect((await held.select([owner, urgent], undecided))[0]).toBe(owner);
+			expect(
+				held.exportAffinityLaneRecord(meta("warm-client"))?.owner
+					?.pressureHoldSince,
+			).toBe(holdStart);
+			now += MINUTE;
+			expect(
+				(
+					await held.select(
+						[owner, urgent],
+						pressureMeta("warm-client", { owner: "cold", urgent: "cold" }),
+					)
+				)[0],
+			).toBe(owner);
+			expect(
+				held.exportAffinityLaneRecord(meta("warm-client"))?.owner
+					?.pressureHoldSince,
+			).toBeUndefined();
+		});
+
+		it("releases the hold once the session idles for the warm-cache window", async () => {
+			const owner = makeAccount({ id: "owner" });
+			const urgent = makeAccount({ id: "urgent" });
+			await held.select([owner], meta("warm-client"));
+
+			now += 5 * MINUTE - 1;
+			expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+				owner,
+			);
+			now += 5 * MINUTE;
+			expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+				urgent,
+			);
+			expect(held.snapshotAffinityOwner(meta("warm-client"))?.accountId).toBe(
+				urgent.id,
+			);
+			expect(sameTierRemaps()).toBe(1);
+		});
+
+		it("caps one continuous hold at 30 minutes, then remaps once", async () => {
+			const owner = makeAccount({ id: "owner" });
+			const urgent = makeAccount({ id: "urgent" });
+			await held.select([owner], meta("warm-client"));
+
+			now += MINUTE;
+			const holdStart = now;
+			for (let elapsed = 0; elapsed <= 28; elapsed += 4) {
+				now = holdStart + elapsed * MINUTE;
+				expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+					owner,
+				);
+				expect(
+					held.exportAffinityLaneRecord(meta("warm-client"))?.owner,
+				).toEqual({
+					candidateId: "account:owner",
+					accountId: "owner",
+					assignedAt: now,
+					installedBelowBestConfiguredTier: false,
+					pressureHoldSince: holdStart,
+				});
+			}
+			now = holdStart + 29 * MINUTE;
+			expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+				owner,
+			);
+			now = holdStart + 30 * MINUTE;
+			expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+				urgent,
+			);
+			expect(sameTierRemaps()).toBe(1);
+
+			// The remap ended that episode: when the bands flip on the very next
+			// turn, the new owner gets its own full hold instead of inheriting the
+			// expired one.
+			now += MINUTE;
+			expect(
+				(
+					await held.select(
+						[owner, urgent],
+						pressureMeta("warm-client", {
+							owner: "critical",
+							urgent: "cold",
+						}),
+					)
+				)[0],
+			).toBe(urgent);
+			expect(sameTierRemaps()).toBe(1);
+		});
+
+		it("restarts the hold cap after the owner returns to its band", async () => {
+			const owner = makeAccount({ id: "owner" });
+			const urgent = makeAccount({ id: "urgent" });
+			await held.select([owner], meta("warm-client"));
+			const start = now;
+
+			for (let elapsed = 1; elapsed <= 25; elapsed += 4) {
+				now = start + elapsed * MINUTE;
+				expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+					owner,
+				);
+			}
+			// Same band again: an ordinary sticky hit ends the hold episode.
+			now = start + 27 * MINUTE;
+			expect(
+				(
+					await held.select(
+						[owner, urgent],
+						pressureMeta("warm-client", { owner: "cold", urgent: "cold" }),
+					)
+				)[0],
+			).toBe(owner);
+			for (let elapsed = 28; elapsed <= 56; elapsed += 4) {
+				now = start + elapsed * MINUTE;
+				expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+					owner,
+				);
+			}
+			expect(sameTierRemaps()).toBe(0);
+		});
+
+		it("does not treat an owner as warm when a fallback served the last turn", async () => {
+			const primary = makeAccount({ id: "owner", priority: 0 });
+			const urgent = makeAccount({ id: "urgent", priority: 0 });
+			const backup = makeAccount({ id: "backup", priority: 1 });
+			await held.select([primary, backup], meta("warm-client"));
+
+			now += MINUTE;
+			const primaryDown = { ...primary, rate_limited_until: now + MINUTE };
+			const urgentDown = { ...urgent, rate_limited_until: now + MINUTE };
+			expect(
+				(
+					await held.select(
+						[primaryDown, urgentDown, backup],
+						meta("warm-client"),
+					)
+				)[0],
+			).toBe(backup);
+
+			now += MINUTE;
+			expect(
+				(await held.select([primary, urgent, backup], pressureMeta()))[0],
+			).toBe(urgent);
+		});
+
+		it("never holds a displaced owner against its recovered better tier", async () => {
+			const primary = makeAccount({ id: "primary", priority: 0 });
+			const owner = makeAccount({ id: "owner", priority: 1 });
+			const primaryDown = {
+				...primary,
+				rate_limited_until: now + MINUTE,
+			};
+			expect(
+				(await held.select([primaryDown, owner], meta("warm-client")))[0],
+			).toBe(owner);
+
+			now += MINUTE;
+			expect(
+				(await held.select([primary, owner], meta("warm-client")))[0],
+			).toBe(primary);
+		});
+
+		it("never holds a warm owner against a recovered better fallback rung", async () => {
+			const shared = makeAccount({ id: "shared" });
+			const requested = {
+				candidateId: "shared:requested",
+				accountId: shared.id,
+				tier: 0,
+				ordinal: 0,
+				comboSlotId: null,
+				modelOverride: "claude-opus-5-5",
+				quotaPressure: null,
+				routeFallbackRung: "profile_requested_model" as const,
+			};
+			const fallback = {
+				...requested,
+				candidateId: "shared:root",
+				ordinal: 1,
+				modelOverride: "claude-sonnet-5-5",
+				routeFallbackRung: "profile_root_model" as const,
+			};
+			await held.select([shared], {
+				...meta("warm-client"),
+				routingCandidates: [fallback],
+			});
+
+			now += MINUTE;
+			const recovered = {
+				...meta("warm-client"),
+				routingCandidates: [fallback, requested],
+			};
+			await held.select([shared, shared], recovered);
+			expect(recovered.routingCandidates[0]?.candidateId).toBe(
+				requested.candidateId,
+			);
+		});
+
+		it("still fails over from an unavailable warm owner", async () => {
+			const owner = makeAccount({ id: "owner" });
+			const urgent = makeAccount({ id: "urgent" });
+			await held.select([owner], meta("warm-client"));
+
+			now += MINUTE;
+			owner.rate_limited_until = now + MINUTE;
+			expect((await held.select([owner, urgent], pressureMeta()))[0]).toBe(
+				urgent,
+			);
+			expect(held.snapshotAffinityOwner(meta("warm-client"))?.accountId).toBe(
+				urgent.id,
+			);
+		});
+	});
+
 	describe("codex upstream window reset preserves warm affinity", () => {
 		it("retains the healthy owner and resets its accounting after rollover", async () => {
 			const now = Date.now();
@@ -799,6 +1189,211 @@ describe("SessionDrainSoonestStrategy", () => {
 			expect(result[0]).toBe(active);
 			expect(store.resetCalls).not.toContain(active.id);
 			expect(active.session_start).toBe(sessionStart);
+		});
+	});
+
+	// Characterization for #523: which strategies implement child route homes.
+	// Without a retain-owner directive, strict mode neither installs nor honors
+	// descendant homes, and those are two halves that must move together.
+	// select() skips the descendant block because selectionAffinityKey() is null
+	// in strict, so routeHomeExpectedCandidateId stays undefined (not null);
+	// commitDescendantAffinityOwner then refuses to install because
+	// `undefined !== null`. Normalizing that field to null would make strict
+	// install homes that select() ignores. A retain-owner directive, which only
+	// the enforcing Anthropic degraded mode publishes for a native Anthropic
+	// OAuth owner, restores the key and so opens the descendant path.
+	describe("descendant child homes", () => {
+		const descendantMeta = (
+			lane: string,
+			candidates: Array<{ id: string; priority?: number }>,
+		): RequestMeta =>
+			({
+				...meta(`client-${lane}`),
+				affinityLaneKey: lane,
+				routeLineage: { kind: "descendant", childHomeKey: `opaque-${lane}` },
+				routingCandidates: candidates.map(({ id, priority = 0 }, ordinal) => ({
+					candidateId: `candidate:${id}`,
+					accountId: id,
+					tier: priority,
+					ordinal,
+					comboSlotId: null,
+					modelOverride: "gpt-synthetic",
+					quotaPressure: null,
+					routeFallbackRung: "profile_requested_model",
+				})),
+			}) as RequestMeta;
+
+		describe("strict", () => {
+			let strict: SessionDrainSoonestStrategy;
+			beforeEach(() => {
+				strict = new SessionDrainSoonestStrategy(undefined, "strict");
+				strict.initialize(store);
+			});
+
+			it("select() skips the descendant block", async () => {
+				const home = makeAccount({
+					id: "acct-home",
+					name: "acct-home",
+					provider: "codex",
+				});
+				const m = descendantMeta("strict-select", [{ id: home.id }]);
+				await strict.select([home], m);
+				expect(m.routeHomeAction).not.toBe("retained");
+				expect(m.routeHomeExpectedCandidateId).toBeUndefined();
+			});
+
+			it("commit installs nothing after a successful turn", async () => {
+				const home = makeAccount({
+					id: "acct-home",
+					name: "acct-home",
+					provider: "codex",
+				});
+				const m = descendantMeta("strict-commit", [{ id: home.id }]);
+				await strict.select([home], m);
+				expect(
+					strict.commitDescendantAffinityOwner(m, {
+						candidateId: `candidate:${home.id}`,
+						accountId: home.id,
+					}),
+				).toBe("none");
+				expect(strict.getRoutingHealth().affinityEntries).toBe(0);
+			});
+
+			it("a Codex window reset neither repins nor reports account_unavailable", async () => {
+				const now = Date.now();
+				const home = makeAccount({
+					id: "acct-home",
+					name: "acct-home",
+					provider: "codex",
+					session_start: now - 2 * 60 * 60 * 1000,
+					session_request_count: 5,
+					rate_limit_reset: now - 60 * 60 * 1000,
+				});
+				const other = makeAccount({
+					id: "acct-other",
+					name: "acct-other",
+					provider: "codex",
+				});
+				const first = descendantMeta("strict-reset", [
+					{ id: home.id },
+					{ id: other.id },
+				]);
+				await strict.select([home, other], first);
+				strict.commitDescendantAffinityOwner(first, {
+					candidateId: `candidate:${home.id}`,
+					accountId: home.id,
+				});
+				// A first turn that picks the home advances its session_start, which
+				// hides the rollover; re-apply it so the second turn sees a reset
+				// Codex window. If strict honored homes, this turn would release the
+				// owner and record account_unavailable.
+				home.session_start = now - 2 * 60 * 60 * 1000;
+				home.rate_limit_reset = now - 60 * 60 * 1000;
+				const next = descendantMeta("strict-reset", [
+					{ id: home.id },
+					{ id: other.id },
+				]);
+				await strict.select([home, other], next);
+				expect(next.routeRepinReason ?? null).toBeNull();
+				expect(next.routeHomeExpectedCandidateId).toBeUndefined();
+				expect(next.routeHomeAction).not.toBe("repinned");
+			});
+
+			it("a retain-owner directive opens the descendant path, so a home installs", async () => {
+				const home = makeAccount({
+					id: "acct-home",
+					name: "acct-home",
+					provider: "anthropic",
+				});
+				const owner = {
+					candidateId: `candidate:${home.id}`,
+					accountId: home.id,
+				};
+				const m = {
+					...descendantMeta("strict-directive", [{ id: home.id }]),
+					affinityOwnerDirective: { kind: "retain-owner", owner },
+				} as RequestMeta;
+				await strict.select([home], m);
+				expect(m.routeHomeExpectedCandidateId).toBeNull();
+				expect(strict.commitDescendantAffinityOwner(m, owner)).toBe(
+					"initial_commit",
+				);
+				expect(strict.getRoutingHealth().affinityEntries).toBe(1);
+			});
+		});
+
+		describe("sticky", () => {
+			it("retains a Codex home across a usage-window reset", async () => {
+				const home = makeAccount({
+					id: "acct-home",
+					name: "acct-home",
+					provider: "codex",
+					priority: 10,
+				});
+				const other = makeAccount({
+					id: "acct-other",
+					name: "acct-other",
+					provider: "codex",
+					priority: 0,
+				});
+				const first = descendantMeta("sticky-reset", [
+					{ id: home.id, priority: 10 },
+					{ id: other.id, priority: 0 },
+				]);
+				await strategy.select([home, other], first);
+				expect(
+					strategy.commitDescendantAffinityOwner(first, {
+						candidateId: `candidate:${home.id}`,
+						accountId: home.id,
+					}),
+				).toBe("initial_commit");
+
+				const now = Date.now();
+				home.session_start = now - 2 * 60 * 60 * 1000;
+				home.rate_limit_reset = now - 60 * 60 * 1000;
+				const next = descendantMeta("sticky-reset", [
+					{ id: home.id, priority: 10 },
+					{ id: other.id, priority: 0 },
+				]);
+				const result = await strategy.select([home, other], next);
+				expect(result[0]?.id).toBe(home.id);
+				expect(next.routeHomeAction).toBe("retained");
+				expect(next.routeRepinReason).toBeNull();
+			});
+
+			it("retains the home when its own priority changes while available", async () => {
+				const home = makeAccount({
+					id: "acct-home",
+					name: "acct-home",
+					provider: "codex",
+					priority: 10,
+				});
+				const other = makeAccount({
+					id: "acct-other",
+					name: "acct-other",
+					provider: "codex",
+					priority: 5,
+				});
+				const first = descendantMeta("sticky-priority", [
+					{ id: home.id, priority: 10 },
+					{ id: other.id, priority: 5 },
+				]);
+				await strategy.select([home, other], first);
+				strategy.commitDescendantAffinityOwner(first, {
+					candidateId: `candidate:${home.id}`,
+					accountId: home.id,
+				});
+
+				home.priority = 20;
+				const next = descendantMeta("sticky-priority", [
+					{ id: home.id, priority: 20 },
+					{ id: other.id, priority: 5 },
+				]);
+				const result = await strategy.select([home, other], next);
+				expect(result[0]?.id).toBe(home.id);
+				expect(next.routeHomeAction).toBe("retained");
+				expect(next.routeRepinReason).toBeNull();
+			});
 		});
 	});
 });

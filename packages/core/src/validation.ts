@@ -1,6 +1,3 @@
-/**
- * Input validation and sanitization utilities
- */
 import { ValidationError } from "./errors";
 
 /**
@@ -49,7 +46,6 @@ export function validateString(
 		transform?: (value: string) => string;
 	} = {},
 ): string | undefined {
-	// Handle undefined/null
 	if (value === undefined || value === null) {
 		if (options.required) {
 			throw new ValidationError(`${field} is required`, field);
@@ -57,15 +53,12 @@ export function validateString(
 		return undefined;
 	}
 
-	// Ensure it's a string
 	if (typeof value !== "string") {
 		throw new ValidationError(`${field} must be a string`, field, value);
 	}
 
-	// Apply transformation if provided
 	const sanitized = options.transform ? options.transform(value) : value;
 
-	// Validate length
 	if (options.minLength !== undefined && sanitized.length < options.minLength) {
 		throw new ValidationError(
 			`${field} must be at least ${options.minLength} characters long`,
@@ -82,7 +75,6 @@ export function validateString(
 		);
 	}
 
-	// Validate pattern
 	if (options.pattern && !options.pattern.test(sanitized)) {
 		const errorMessage = options.patternErrorMessage
 			? `${field} ${options.patternErrorMessage}`
@@ -90,7 +82,6 @@ export function validateString(
 		throw new ValidationError(errorMessage, field, value);
 	}
 
-	// Validate allowed values
 	if (options.allowedValues && !options.allowedValues.includes(sanitized)) {
 		throw new ValidationError(
 			`${field} must be one of: ${options.allowedValues.join(", ")}`,
@@ -116,7 +107,6 @@ export function validateNumber(
 		allowedValues?: readonly number[];
 	} = {},
 ): number | undefined {
-	// Handle undefined/null
 	if (value === undefined || value === null) {
 		if (options.required) {
 			throw new ValidationError(`${field} is required`, field);
@@ -124,7 +114,6 @@ export function validateNumber(
 		return undefined;
 	}
 
-	// Convert string to number if needed
 	let num: number;
 	if (typeof value === "string") {
 		num = Number(value);
@@ -141,12 +130,10 @@ export function validateNumber(
 		throw new ValidationError(`${field} must be a number`, field, value);
 	}
 
-	// Validate integer
 	if (options.integer && !Number.isInteger(num)) {
 		throw new ValidationError(`${field} must be an integer`, field, value);
 	}
 
-	// Validate range
 	if (options.min !== undefined && num < options.min) {
 		throw new ValidationError(
 			`${field} must be at least ${options.min}`,
@@ -163,7 +150,6 @@ export function validateNumber(
 		);
 	}
 
-	// Validate allowed values
 	if (options.allowedValues && !options.allowedValues.includes(num)) {
 		throw new ValidationError(
 			`${field} must be one of: ${options.allowedValues.join(", ")}`,
@@ -183,7 +169,6 @@ export function validateBoolean(
 	field: string,
 	options: { required?: boolean } = {},
 ): boolean | undefined {
-	// Handle undefined/null
 	if (value === undefined || value === null) {
 		if (options.required) {
 			throw new ValidationError(`${field} is required`, field);
@@ -191,12 +176,10 @@ export function validateBoolean(
 		return undefined;
 	}
 
-	// Handle boolean
 	if (typeof value === "boolean") {
 		return value;
 	}
 
-	// Handle string booleans
 	if (typeof value === "string") {
 		const lower = value.toLowerCase();
 		if (lower === "true" || lower === "1" || lower === "yes") {
@@ -207,132 +190,11 @@ export function validateBoolean(
 		}
 	}
 
-	// Handle numbers
 	if (typeof value === "number") {
 		return value !== 0;
 	}
 
 	throw new ValidationError(`${field} must be a boolean`, field, value);
-}
-
-/**
- * Validates and sanitizes an array input
- */
-export function validateArray<T>(
-	value: unknown,
-	field: string,
-	options: {
-		required?: boolean;
-		minLength?: number;
-		maxLength?: number;
-		itemValidator?: (item: unknown, index: number) => T;
-	} = {},
-): T[] | undefined {
-	// Handle undefined/null
-	if (value === undefined || value === null) {
-		if (options.required) {
-			throw new ValidationError(`${field} is required`, field);
-		}
-		return undefined;
-	}
-
-	// Ensure it's an array
-	if (!Array.isArray(value)) {
-		throw new ValidationError(`${field} must be an array`, field, value);
-	}
-
-	// Validate length
-	if (options.minLength !== undefined && value.length < options.minLength) {
-		throw new ValidationError(
-			`${field} must contain at least ${options.minLength} items`,
-			field,
-			value,
-		);
-	}
-
-	if (options.maxLength !== undefined && value.length > options.maxLength) {
-		throw new ValidationError(
-			`${field} must contain at most ${options.maxLength} items`,
-			field,
-			value,
-		);
-	}
-
-	// Validate items
-	if (options.itemValidator) {
-		return value.map((item, index) => {
-			try {
-				return options.itemValidator?.(item, index);
-			} catch (error) {
-				if (error instanceof ValidationError) {
-					// biome-ignore lint/nursery/useErrorCause: This custom constructor forwards the explicit cause option below; Biome only recognizes the built-in Error argument position.
-					throw new ValidationError(
-						`${field}[${index}]: ${error.message}`,
-						`${field}[${index}]`,
-						item,
-						{ cause: error },
-					);
-				}
-				throw error;
-			}
-		}) as T[];
-	}
-
-	return value as T[];
-}
-
-/**
- * Validates and sanitizes an object input
- */
-export function validateObject<T extends Record<string, unknown>>(
-	value: unknown,
-	field: string,
-	options: {
-		required?: boolean;
-		schema?: {
-			[K in keyof T]: (value: unknown) => T[K];
-		};
-	} = {},
-): T | undefined {
-	// Handle undefined/null
-	if (value === undefined || value === null) {
-		if (options.required) {
-			throw new ValidationError(`${field} is required`, field);
-		}
-		return undefined;
-	}
-
-	// Ensure it's an object
-	if (typeof value !== "object" || Array.isArray(value)) {
-		throw new ValidationError(`${field} must be an object`, field, value);
-	}
-
-	// Validate schema
-	if (options.schema) {
-		const result = {} as T;
-		const obj = value as Record<string, unknown>;
-
-		for (const [key, validator] of Object.entries(options.schema)) {
-			try {
-				result[key as keyof T] = validator(obj[key]);
-			} catch (error) {
-				if (error instanceof ValidationError) {
-					// biome-ignore lint/nursery/useErrorCause: This custom constructor forwards the explicit cause option below; Biome only recognizes the built-in Error argument position.
-					throw new ValidationError(
-						`${field}.${key}: ${error.message}`,
-						`${field}.${key}`,
-						obj[key],
-						{ cause: error },
-					);
-				}
-				throw error;
-			}
-		}
-
-		return result;
-	}
-
-	return value as T;
 }
 
 /**
@@ -370,7 +232,6 @@ export const patterns = {
 	accountName: /^[a-zA-Z0-9\s\-_.]+$/,
 	// Path pattern for API endpoints
 	apiPath: /^\/v1\/[a-zA-Z0-9\-_/]*$/,
-	// URL pattern
 	url: /^https?:\/\/.+$/i,
 };
 
@@ -391,7 +252,6 @@ export function validateEndpointUrl(url: unknown, field = "endpoint"): string {
 	try {
 		const parsed = new URL(urlStr);
 
-		// Validate protocol
 		if (!["http:", "https:"].includes(parsed.protocol)) {
 			throw new ValidationError(
 				`${field} protocol must be http or https`,
@@ -400,7 +260,6 @@ export function validateEndpointUrl(url: unknown, field = "endpoint"): string {
 			);
 		}
 
-		// Validate hostname exists
 		if (!parsed.hostname) {
 			throw new ValidationError(
 				`${field} must have a valid hostname`,
@@ -422,6 +281,80 @@ export function validateEndpointUrl(url: unknown, field = "endpoint"): string {
 			{ cause: error },
 		);
 	}
+}
+
+export const VERTEX_REGION_PATTERN = /^(global|[a-z]+-[a-z]+\d+)$/;
+export const VERTEX_PROJECT_ID_PATTERN = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+export const VERTEX_MODEL_PATTERN = /^[A-Za-z0-9._@-]+$/;
+
+/**
+ * Validate a Google Cloud Vertex AI region ("global" or regional identifier
+ * such as "us-east5", "us-central1", "europe-west1").
+ */
+export function validateVertexRegion(
+	region: unknown,
+	field = "region",
+): string {
+	const value = validateString(region, field, {
+		required: true,
+		minLength: 1,
+		maxLength: 64,
+		transform: sanitizers.trim,
+	});
+	if (!value || !VERTEX_REGION_PATTERN.test(value)) {
+		throw new ValidationError(
+			`${field} must be 'global' or a valid Google Cloud region (e.g. 'us-east5')`,
+			field,
+			region,
+		);
+	}
+	return value;
+}
+
+/**
+ * Validate a Google Cloud Project ID (6-30 lowercase letters, digits, or
+ * hyphens, starting with a letter and ending with a letter or digit).
+ */
+export function validateVertexProjectId(
+	projectId: unknown,
+	field = "projectId",
+): string {
+	const value = validateString(projectId, field, {
+		required: true,
+		minLength: 6,
+		maxLength: 30,
+		transform: sanitizers.trim,
+	});
+	if (!value || !VERTEX_PROJECT_ID_PATTERN.test(value)) {
+		throw new ValidationError(
+			`${field} must be a valid Google Cloud project ID (6-30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit)`,
+			field,
+			projectId,
+		);
+	}
+	return value;
+}
+
+/**
+ * Validate a Vertex AI model path segment. Rejects path traversal (`..`, `/`),
+ * query/fragment delimiters (`?`, `#`), and any character outside `[A-Za-z0-9._@-]`.
+ */
+export function validateVertexModel(model: unknown, field = "model"): string {
+	if (typeof model !== "string" || model.length === 0) {
+		throw new ValidationError(`${field} must be a non-empty string`, field);
+	}
+	if (
+		model.length > 128 ||
+		model.includes("..") ||
+		!VERTEX_MODEL_PATTERN.test(model)
+	) {
+		throw new ValidationError(
+			`${field} contains invalid characters for a Vertex AI model identifier`,
+			field,
+			model,
+		);
+	}
+	return model;
 }
 
 /**
@@ -554,5 +487,5 @@ export function validatePriority(
 			max: 100,
 			integer: true,
 		}) ?? 0
-	); // Default to 0 if undefined
+	);
 }

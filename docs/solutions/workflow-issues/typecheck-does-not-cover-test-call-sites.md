@@ -1,5 +1,5 @@
 ---
-title: A green typecheck does not prove callers are safe — test files are excluded
+title: A green typecheck does not prove callers are safe — the root script excludes test files
 date: 2026-08-13
 category: workflow-issues
 module: shared-persistence-contracts
@@ -32,7 +32,9 @@ tags:
   - baseline-diff
 ---
 
-# A green typecheck does not prove callers are safe — test files are excluded
+> **Superseded in part (2026-11-03):** PostgreSQL support was removed and no test suite is gated on `DATABASE_URL` any more, so the live-PostgreSQL steps below no longer apply. The general lesson (typecheck excludes test files) stands. Body kept as history.
+
+# A green typecheck does not prove callers are safe — the root script excludes test files
 
 ## Context
 
@@ -230,7 +232,7 @@ All four normalizer call sites in that file now agree with the contract (lines 9
 themselves (`usage-history.repository.ts:89` and the `DatabaseOperations` facade at
 `database-operations.ts:1075`), leaving **12 real call sites across 7 files**, all of which
 pass the canonical shape. Five of those are production code (`server.ts` twice,
-`accounts.ts`, `auto-refresh-scheduler.ts`, and the facade's own inner call) and are
+`accounts.ts`, `auto-refresh-scheduler.ts` (since deleted with the scheduler), and the facade's own inner call) and are
 guaranteed by `tsc`. The other seven live in test files and are guaranteed only by having
 been checked by hand — which is the whole point of this document.
 
@@ -255,9 +257,11 @@ been checked by hand — which is the whole point of this document.
 
 A second config — `tsconfig.typecheck.json` that `include`s test files, run as its own
 `tsc --noEmit -p` step — would have caught all four stale call sites at authoring time on
-both PRs. Nothing in the tree does this today. It is a candidate, not a decision: test
-files use looser typing patterns (mocks, `as any`), so enabling it will surface a wave of
-pre-existing noise that needs triage before the step can gate anything.
+both PRs. One package does this now: the root `typecheck` script chains
+`tsc --noEmit -p packages/dashboard-web`, whose tsconfig includes the dashboard's test
+files, so a stale dashboard fixture fails the required CI job (#696). The other packages
+are not covered yet. Add one to the chain only once its own tests typecheck clean, or the
+chain fails on inherited errors instead of new drift.
 
 ## Related
 

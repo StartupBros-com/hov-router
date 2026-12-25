@@ -1,23 +1,22 @@
 import { describe, expect, it, mock } from "bun:test";
-import type { Config } from "@better-ccflare/config";
-import type { RoutingAttemptSummary } from "@better-ccflare/types";
+import type { Config } from "@hov-router/config";
+import type { RoutingAttemptSummary } from "@hov-router/types";
 import type { APIContext } from "../types";
 
 // Fresh worktrees intentionally omit generated database workers. The route is
 // tested with an injected facade, so prevent unrelated router imports from
 // loading DatabaseOperations and its generated worker dependencies.
-mock.module("@better-ccflare/database", () => ({
+mock.module("@hov-router/database", () => ({
 	AsyncDbWriter: class AsyncDbWriter {},
-	CacheHealthRepository: class CacheHealthRepository {},
 	DatabaseFactory: class DatabaseFactory {},
 	DatabaseOperations: class DatabaseOperations {},
-	QualityRouteError: class QualityRouteError extends Error {},
 	ModelTranslationRepository: class ModelTranslationRepository {},
 	runIntegrityCheckInWorker: mock(async () => ({
 		kind: "quick",
 		result: "ok",
 	})),
 	analyzeIndexUsage: mock(async () => []),
+	buildDeferredIndexes: mock(() => ({ outcome: "present", buildMs: 0 })),
 }));
 const { APIRouter } = await import("../router");
 
@@ -50,17 +49,42 @@ describe("APIRouter routing-attempt summary route", () => {
 				getRoutingAttemptSummary,
 				countActiveApiKeys: async () => 0,
 				getAdapter: () => ({
-					get: async () => null,
-					query: async () => [],
+					getMain: async () => null,
+					queryMain: async () => [],
 					run: async () => undefined,
 				}),
 			},
 			config: {} as Config,
 			alertService: {
-				listAlerts: async () => [],
-				getUnacknowledgedCount: async () => 0,
-				acknowledgeAlert: async () => true,
-				acknowledgeAll: async () => {},
+				list: async () => ({
+					incidents: [],
+					counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+					rules: [],
+					webhook: {
+						configured: false,
+						kind: "none" as const,
+						lastError: null,
+					},
+				}),
+				acknowledge: async () => true,
+				acknowledgeAll: async () => 0,
+				snooze: async () => true,
+				resolve: async () => true,
+				getConfig: () => ({
+					webhookUrl: "",
+					ruleOverrides: {},
+					dailySpendUsd: 0,
+					tokensPerHour: 0,
+					requestTokens: 0,
+				}),
+				updateConfig: async () => ({
+					webhookUrl: "",
+					ruleOverrides: {},
+					dailySpendUsd: 0,
+					tokensPerHour: 0,
+					requestTokens: 0,
+				}),
+				testWebhook: async () => ({ ok: true, kind: "none" as const }),
 			},
 		} as unknown as APIContext);
 

@@ -1,12 +1,21 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { DatabaseOperations } from "@hov-router/database";
+import { Logger } from "@hov-router/logger";
 import {
 	type ApiKey,
 	type ApiKeyRole,
 	NodeCryptoUtils,
-} from "@better-ccflare/types/api-key";
+} from "@hov-router/types/api-key";
 import { classifyAuthPath } from "./auth-paths";
 import { extractApiKey } from "./extract-api-key";
+import type {
+	DashboardIdentity,
+	DashboardIdentityVerifier,
+	ForwardedHostReader,
+} from "./tailscale-dashboard-auth";
+import { isCrossSiteBrowserRequest } from "./tailscale-dashboard-auth";
+
+const log = new Logger("AuthService");
 
 /**
  * Constant-time string comparison for secrets (internal-probe secret,
@@ -28,12 +37,28 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 	return timingSafeEqual(bufA, bufB);
 }
 
+/**
+ * Why a request passed authentication with no validated key.
+ *
+ * - `api-route`: one API route is deliberately open (health, the version
+ *   check, the status-line session read, OAuth status polling, the public
+ *   subscription feed, first-key bootstrap, a local-control CLI notify). The
+ *   exemption covers that route and nothing else.
+ * - `internal-probe`: the cache-keepalive self-loop presented the
+ *   process-local secret on a proxy endpoint. This is the only exemption that
+ *   may reach the upstream proxy.
+ */
+export type AuthExemption = "api-route" | "internal-probe";
+
 export interface AuthenticationResult {
 	isAuthenticated: boolean;
+	/** Set when the request passed on an exemption instead of a key. */
+	exemption?: AuthExemption;
 	apiKey?: ApiKey;
 	apiKeyId?: string;
 	apiKeyName?: string;
 	role?: ApiKeyRole;
+	dashboardIdentity?: DashboardIdentity;
 	error?: string;
 }
 
@@ -57,15 +82,15 @@ function isSessionAccountPath(path: string): boolean {
  * Mirrors packages/proxy/src/handlers/proxy-types.ts INTERNAL_PROBE_SECRET_HEADER —
  * duplicated here (rather than imported) to avoid a http-api -> proxy package
  * dependency; the string value MUST stay in sync with that file. */
-const INTERNAL_PROBE_SECRET_HEADER = "x-better-ccflare-internal-probe-secret";
+const INTERNAL_PROBE_SECRET_HEADER = "x-hov-router-internal-probe-secret";
 
-/** Header carrying the persisted local-control secret used by the better-ccflare
+/** Header carrying the persisted local-control secret used by the hov-router
  * CLI to notify its own locally-running server of DB-side changes (token
  * reload, force-reset-rate-limit) when API-key auth is enabled. Unlike the
  * internal-probe secret (minted fresh per server process), this secret is
  * persisted in the config file so the separate, short-lived CLI process can
  * read it too. See packages/config Config#getLocalControlSecret. */
-const LOCAL_CONTROL_SECRET_HEADER = "x-better-ccflare-local-control-secret";
+const LOCAL_CONTROL_SECRET_HEADER = "x-hov-router-local-control-secret";
 
 /** Paths where a valid local-control-secret is honored. Intentionally a small,
  * explicit allowlist — these are exact authenticated local routing mutations
@@ -87,7 +112,10 @@ function isLocalControlNotifyPath(path: string, method: string): boolean {
  * dashboard fetches it and opens the EventSource in the same tick). */
 const STREAM_TOKEN_TTL_MS = 60_000;
 
-type StreamAudience = "logs" | "requests";
+/** Upper bound on remembered verified keys; the oldest is dropped first. */
+const MAX_VERIFIED_KEYS = 64;
+
+type StreamAudience = "logs" | "requests" | "alerts";
 
 interface StreamTokenRecord {
 	audience: StreamAudience;
@@ -105,11 +133,25 @@ export class AuthService {
 	 * these are ephemeral (60s TTL) and only ever needed within the same
 	 * server process that minted them. */
 	private streamTokens = new Map<string, StreamTokenRecord>();
+	/** SHA-256 of a presented key -> the stored record it already matched.
+	 * Each scrypt verify costs ~20 ms of CPU and a 16 MiB work buffer, and every
+	 * dashboard poll and proxied request presents the same key. A hit is still
+	 * checked against the active-key list read on this request, so disabling,
+	 * deleting, rotating or re-roling a key applies immediately. Only keys
+	 * that verified are stored. */
+	private verifiedKeys = new Map<string, { id: string; hashedKey: string }>();
+	/** Per-request results; weakly held, so nothing outlives its Request. */
+	private requestAuth = new WeakMap<
+		Request,
+		{ path: string; method: string; result: Promise<AuthenticationResult> }
+	>();
 
 	constructor(
 		dbOps: DatabaseOperations,
 		internalProbeSecret?: string,
 		localControlSecret?: string,
+		private dashboardIdentityVerifier?: DashboardIdentityVerifier,
+		private forwardedHost?: ForwardedHostReader,
 	) {
 		this.dbOps = dbOps;
 		this.crypto = new NodeCryptoUtils();
@@ -119,9 +161,9 @@ export class AuthService {
 
 	/**
 	 * Mirrors isInternalProbe() in packages/proxy/src/handlers/proxy-types.ts:
-	 * a request is a legitimate internal probe (auto-refresh or
-	 * cache-keepalive self-loop) only if the process-local secret matches AND
-	 * one of the marker headers is present. Fails closed (false) if the
+	 * a request is a legitimate cache-keepalive self-loop only if
+	 * the process-local secret matches AND the keepalive marker is present.
+	 * The auto-refresh marker earns nothing here. Fails closed (false) if the
 	 * secret is missing/unset or doesn't match.
 	 */
 	private isInternalProbeRequest(headers: Headers): boolean {
@@ -129,10 +171,7 @@ export class AuthService {
 		const provided = headers.get(INTERNAL_PROBE_SECRET_HEADER);
 		if (!provided || !timingSafeStringEqual(provided, this.internalProbeSecret))
 			return false;
-		const hasAutoRefresh =
-			headers.get("x-better-ccflare-auto-refresh") === "true";
-		const hasKeepalive = headers.get("x-better-ccflare-keepalive") === "true";
-		return hasAutoRefresh || hasKeepalive;
+		return headers.get("x-hov-router-keepalive") === "true";
 	}
 
 	/**
@@ -170,16 +209,26 @@ export class AuthService {
 			};
 		}
 
-		// If no API keys are configured, authentication is disabled
+		// With zero active keys no presented API key can be valid.
 		if (!(await this.isAuthenticationEnabled())) {
 			return {
-				isAuthenticated: true,
-				error: undefined,
+				isAuthenticated: false,
+				error: "Invalid API key",
 			};
 		}
 
 		// Get all active API keys
 		const activeApiKeys = await this.dbOps.getActiveApiKeys();
+
+		const digest = createHash("sha256").update(apiKey).digest("hex");
+		const remembered = this.verifiedKeys.get(digest);
+		if (remembered) {
+			const keyRecord = activeApiKeys.find(
+				(k) => k.id === remembered.id && k.hashedKey === remembered.hashedKey,
+			);
+			if (keyRecord) return this.acceptApiKey(keyRecord);
+			this.verifiedKeys.delete(digest);
+		}
 
 		// Derive the last-8 suffix of the incoming key for a cheap pre-filter.
 		// This matches how `prefixLast8` is stored: apiKey.slice(-8).
@@ -196,16 +245,15 @@ export class AuthService {
 				keyRecord.hashedKey,
 			);
 			if (isValid) {
-				// Update usage statistics
-				this.dbOps.updateApiKeyUsage(keyRecord.id, Date.now());
-
-				return {
-					isAuthenticated: true,
-					apiKey: keyRecord,
-					apiKeyId: keyRecord.id,
-					apiKeyName: keyRecord.name,
-					role: keyRecord.role,
-				};
+				if (this.verifiedKeys.size >= MAX_VERIFIED_KEYS) {
+					const oldest = this.verifiedKeys.keys().next().value;
+					if (oldest !== undefined) this.verifiedKeys.delete(oldest);
+				}
+				this.verifiedKeys.set(digest, {
+					id: keyRecord.id,
+					hashedKey: keyRecord.hashedKey,
+				});
+				return this.acceptApiKey(keyRecord);
 			}
 		}
 
@@ -215,14 +263,47 @@ export class AuthService {
 		};
 	}
 
+	private acceptApiKey(keyRecord: ApiKey): AuthenticationResult {
+		// Best-effort usage stamp, not awaited. It must never reject
+		// unhandled: an uncaught SQLITE_FULL here exited the whole router.
+		void Promise.resolve()
+			.then(() => this.dbOps.updateApiKeyUsage(keyRecord.id, Date.now()))
+			.catch((error: unknown) => {
+				log.warn(
+					`Failed to record API key usage for ${keyRecord.id}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+
+		return {
+			isAuthenticated: true,
+			apiKey: keyRecord,
+			apiKeyId: keyRecord.id,
+			apiKeyName: keyRecord.name,
+			role: keyRecord.role,
+		};
+	}
+
 	/**
 	 * Authorize endpoint access based on API key role
 	 */
 	async authorizeEndpoint(
-		apiKey: ApiKey,
+		apiKey: Pick<ApiKey, "role"> & { dashboardIdentity?: DashboardIdentity },
 		path: string,
 		_method: string,
-	): Promise<{ authorized: boolean; reason?: string }> {
+	): Promise<{ authorized: boolean; reason?: string; status?: 403 }> {
+		// A heap snapshot holds every secret in the router's memory and stalls
+		// it while it is taken, so a Tailscale login, which is admin for the
+		// dashboard, cannot take one (#1084). Matched on the path, whatever the
+		// method.
+		if (apiKey.dashboardIdentity && path.startsWith("/api/debug/snapshot")) {
+			return {
+				authorized: false,
+				status: 403,
+				reason:
+					"A Tailscale login cannot take a heap snapshot. Use an admin key.",
+			};
+		}
+
 		// Admin keys have full access
 		if (apiKey.role === "admin") {
 			return { authorized: true };
@@ -296,7 +377,7 @@ export class AuthService {
 	}
 
 	/**
-	 * Extract an ephemeral stream credential, consulted only for the two exact
+	 * Extract an ephemeral stream credential, consulted only for the exact
 	 * GET stream routes. Never accept a durable API key from the URL.
 	 */
 	private extractStreamTokenFromQuery(req: Request): string | null {
@@ -313,9 +394,21 @@ export class AuthService {
 	 * (does not require async DB check)
 	 */
 	isStaticPathExempt(path: string, method?: string): boolean {
-		// Health endpoint is always exempt. The shared classifier keeps this exact
-		// so dashboard routing cannot silently claim a broader health prefix.
-		if (classifyAuthPath(path) === "health") {
+		// Publication is opt-in inside the handler. Only this exact read is
+		// public; siblings and every other method retain normal authentication.
+		if (path === "/api/public/subscription-value" && method === "GET") {
+			return true;
+		}
+
+		// Health endpoint is always exempt, for the GET the router serves. The
+		// shared classifier keeps this exact so dashboard routing cannot silently
+		// claim a broader health prefix. Any other method matches no API route,
+		// and exempting it sent a keyless request on to the upstream proxy (see
+		// the session-account note below).
+		if (
+			(method === undefined || method === "GET") &&
+			classifyAuthPath(path) === "health"
+		) {
 			return true;
 		}
 
@@ -331,8 +424,12 @@ export class AuthService {
 
 		// Version check returns only the latest npm-published version. The
 		// dashboard's sidebar tile fires this on load with no API key in
-		// headers, so it must be reachable whether or not auth is enabled.
-		if (path === "/api/version/check") {
+		// headers, so it must be reachable whether or not auth is enabled. GET
+		// only, for the same reason as /health above.
+		if (
+			(method === undefined || method === "GET") &&
+			path === "/api/version/check"
+		) {
 			return true;
 		}
 
@@ -381,8 +478,8 @@ export class AuthService {
 	 *
 	 * `headers`, when provided, allows two narrow internal exemptions
 	 * (issue #216 stage 1) on top of the static/API-key rules below:
-	 *  - a correctly-marked internal probe (auto-refresh / cache-keepalive
-	 *    self-loop) hitting a proxy endpoint (/v1/*, /messages/*)
+	 *  - a correctly-marked internal probe (the cache-keepalive self-loop)
+	 *    hitting a proxy endpoint (/v1/*, /messages/*)
 	 *  - a correctly-marked local-control request (the user's own CLI
 	 *    notifying their own locally-running server) hitting one of the
 	 *    small allowlisted account-notify endpoints
@@ -394,10 +491,24 @@ export class AuthService {
 		method: string,
 		headers?: Headers,
 	): Promise<boolean> {
-		// Static exemptions first (no DB hit). Method matters: the session-account
-		// exemption is GET-only so a non-GET request can't be exempt-but-unmatched.
+		return (await this.exemptionFor(path, method, headers)) !== null;
+	}
+
+	/**
+	 * The exemption a request qualifies for, or null when it needs a key.
+	 * Every exemption names its kind so the proxy fallback can tell the one
+	 * that may reach a provider (`internal-probe`) from those that open a
+	 * single API route (see authenticateProxyRequest).
+	 */
+	private async exemptionFor(
+		path: string,
+		method: string,
+		headers?: Headers,
+	): Promise<AuthExemption | null> {
+		// Static exemptions first (no DB hit). Method matters: each is scoped to
+		// the method its route serves so a request can't be exempt-but-unmatched.
 		if (this.isStaticPathExempt(path, method)) {
-			return true;
+			return "api-route";
 		}
 		const pathFamily = classifyAuthPath(path);
 
@@ -406,36 +517,43 @@ export class AuthService {
 		// enabled, init, reauth, callback, status, list, and individual-job reads
 		// all require a validated admin key like every other dashboard API.
 		if (path.startsWith("/api/oauth")) {
-			return false;
+			return null;
 		}
 
 		// API key management: Only allow initial key creation without auth if no keys exist
-		// All other operations require authentication
+		// and no explicit API key header was supplied. An explicit credential must
+		// always validate rather than falling back to keyless bootstrap.
+		// All other operations require authentication.
 		if (path.startsWith("/api/api-keys")) {
-			// Only allow POST (key creation) without auth if no keys exist
-			if (path === "/api/api-keys" && method === "POST") {
-				return !(await this.isAuthenticationEnabled()); // Only exempt if no keys exist
+			if (
+				path === "/api/api-keys" &&
+				method === "POST" &&
+				!headers?.has("x-api-key") &&
+				!headers?.has("authorization")
+			) {
+				// Only exempt if no keys exist
+				return (await this.isAuthenticationEnabled()) ? null : "api-route";
 			}
 			// All other API key operations require authentication
-			return false;
+			return null;
 		}
 
 		// Proxy endpoints (/v1 and /messages) require authentication if enabled,
 		// except for correctly-marked internal probes (#216).
 		if (pathFamily === "v1" || pathFamily === "messages") {
 			if (headers && this.isInternalProbeRequest(headers)) {
-				return true;
+				return "internal-probe";
 			}
-			return false;
+			return null;
 		}
 
 		// API endpoints require authentication if enabled, except for
 		// correctly-marked local-control CLI-notify requests (#216).
 		if (pathFamily === "api") {
 			if (headers && this.isLocalControlRequest(headers, path, method)) {
-				return true;
+				return "api-route";
 			}
-			return false;
+			return null;
 		}
 
 		// Everything else requires authentication when it is enabled.
@@ -448,13 +566,104 @@ export class AuthService {
 		// when the dashboard was disabled or unavailable, since upstream
 		// providers accept arbitrary paths. Any request that reaches here is
 		// an API or proxy request and must be authenticated.
-		return false;
+		return null;
 	}
 
 	/**
-	 * Authenticate a request
+	 * Authenticate a request the API router did not answer, before it enters
+	 * the upstream proxy. Same result as authenticateRequest(), with one
+	 * difference: once keys exist, a request is admitted only on a validated
+	 * key or the internal probe.
+	 *
+	 * An `api-route` exemption opens the route it names. A request carrying
+	 * one gets here only when that route did not match, which means the
+	 * exemption is broader than its route; admitting it would send a keyless
+	 * request upstream on a configured account, since providers accept
+	 * arbitrary paths. That mistake was made three times (blanket OAuth and
+	 * non-API paths, then /health and /api/version/check on every method), so
+	 * the proxy refuses the whole class here instead of trusting each
+	 * exemption to be exact. An install with no keys stays open, as it is
+	 * everywhere else.
+	 */
+	async authenticateProxyRequest(
+		req: Request,
+		path: string,
+		method: string,
+	): Promise<AuthenticationResult> {
+		const result = await this.authenticateRequest(req, path, method);
+		if (
+			!result.isAuthenticated ||
+			result.apiKey ||
+			result.exemption === "internal-probe"
+		) {
+			return result;
+		}
+		if (!(await this.isAuthenticationEnabled())) {
+			return result;
+		}
+		return {
+			isAuthenticated: false,
+			error:
+				"API key required. Include it in the 'x-api-key' header or Authorization: Bearer <key>",
+		};
+	}
+
+	/**
+	 * Authenticate a request. The result is computed once per Request object,
+	 * path and method: a proxied request is authenticated by the API router,
+	 * which then finds no /api route, and again by server.ts before proxying,
+	 * which counted every proxied request twice in the key's usage_count.
 	 */
 	async authenticateRequest(
+		req: Request,
+		path: string,
+		method: string,
+	): Promise<AuthenticationResult> {
+		const prior = this.requestAuth.get(req);
+		if (prior && prior.path === path && prior.method === method) {
+			return prior.result;
+		}
+		// Store the in-flight promise so overlapping callers share it; drop it
+		// on failure so a later call can retry.
+		const result = this.authenticateRequestOnce(req, path, method);
+		this.requestAuth.set(req, { path, method, result });
+		result.catch(() => {
+			if (this.requestAuth.get(req)?.result === result) {
+				this.requestAuth.delete(req);
+			}
+		});
+		return result;
+	}
+
+	private async authenticateRequestOnce(
+		req: Request,
+		path: string,
+		method: string,
+	): Promise<AuthenticationResult> {
+		const result = await this.authenticateRequestUnrestricted(
+			req,
+			path,
+			method,
+		);
+		// A heap snapshot holds every secret in memory and stalls the router, so
+		// it takes an explicit admin API key even when the router has none yet
+		// or the caller is otherwise let through. A Tailscale login is refused
+		// by authorizeEndpoint with its own message.
+		if (
+			result.isAuthenticated &&
+			!result.apiKey &&
+			!result.dashboardIdentity &&
+			path.startsWith("/api/debug/snapshot")
+		) {
+			return {
+				isAuthenticated: false,
+				error: "A heap snapshot requires an admin API key",
+			};
+		}
+		return result;
+	}
+
+	private async authenticateRequestUnrestricted(
 		req: Request,
 		path: string,
 		method: string,
@@ -465,7 +674,9 @@ export class AuthService {
 					? "logs"
 					: path === "/api/requests/stream"
 						? "requests"
-						: null
+						: path === "/api/alerts/stream"
+							? "alerts"
+							: null
 				: null;
 		const token = audience ? this.extractStreamTokenFromQuery(req) : null;
 		const record =
@@ -473,15 +684,60 @@ export class AuthService {
 				? this.validateAndConsumeStreamToken(token, audience)
 				: null;
 
-		// If path is exempt, allow without authentication
-		if (await this.isPathExempt(path, method, req.headers)) {
+		const hasExplicitCredential =
+			req.headers.has("x-api-key") || req.headers.has("authorization");
+
+		// Verify the short-lived proof before any database wait. Explicit keys
+		// retain their existing role and validity checks instead of being upgraded.
+		if (path.startsWith("/api/") && !hasExplicitCredential) {
+			const dashboardIdentity = this.dashboardIdentityVerifier?.(req);
+			if (dashboardIdentity) {
+				return { isAuthenticated: true, role: "admin", dashboardIdentity };
+			}
+		}
+
+		// A browser can send a request to a router on localhost or the LAN from
+		// any web page. Such a request is never let through by an exemption that
+		// stands in for a key (the first-key exemption, the local-control and
+		// probe markers) or by the router having no keys; only a key, the
+		// Tailscale identity above, or a static public route admits it.
+		const crossSite = isCrossSiteBrowserRequest(
+			req,
+			this.forwardedHost?.(req) ?? null,
+		);
+		const exemption = crossSite
+			? this.isStaticPathExempt(path, method)
+				? "api-route"
+				: null
+			: await this.exemptionFor(path, method, req.headers);
+		if (exemption) {
 			return {
 				isAuthenticated: true,
+				exemption,
 			};
 		}
 
-		// If authentication is not enabled (no API keys), allow
+		// If authentication is not enabled (no API keys), allow — except when an
+		// explicit credential header (`x-api-key` or `authorization`) was supplied
+		// to an `/api/*` endpoint. With zero active keys no presented API key can
+		// be valid; falling through to keyless mode would let a dummy key bypass
+		// Tailscale login limits (#1084) or private-ingress allowlist checks.
+		// Proxy endpoints (/v1/*, /messages/*) keep keyless pass-through because
+		// AI SDKs routinely send a placeholder key header.
 		if (!(await this.isAuthenticationEnabled())) {
+			if (hasExplicitCredential && path.startsWith("/api/")) {
+				return {
+					isAuthenticated: false,
+					error: "Invalid API key",
+				};
+			}
+			if (crossSite) {
+				return {
+					isAuthenticated: false,
+					error:
+						"Cross-site browser requests are not accepted. Over plain HTTP, open the dashboard at the router's IP address or localhost, or create the first key on the host with hov-router --generate-api-key",
+				};
+			}
 			return {
 				isAuthenticated: true,
 			};
@@ -504,15 +760,12 @@ export class AuthService {
 		// Invalid tokens still allow normal header/Bearer authentication.
 
 		const apiKey = this.extractApiKey(req);
-		if (!apiKey) {
-			return {
-				isAuthenticated: false,
-				error:
-					"API key required. Include it in the 'x-api-key' header or Authorization: Bearer <key>",
-			};
-		}
+		if (apiKey) return await this.validateApiKey(apiKey);
 
-		// Validate the API key
-		return await this.validateApiKey(apiKey);
+		return {
+			isAuthenticated: false,
+			error:
+				"API key required. Include it in the 'x-api-key' header or Authorization: Bearer <key>",
+		};
 	}
 }

@@ -16,8 +16,8 @@
  * unchanged.
  */
 import { describe, expect, it } from "bun:test";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { NodeCryptoUtils } from "@better-ccflare/types/api-key";
+import type { DatabaseOperations } from "@hov-router/database";
+import { NodeCryptoUtils } from "@hov-router/types/api-key";
 import { AuthService } from "../auth-service";
 
 const RAW_KEY = "sk-test-logs-stream-key";
@@ -42,8 +42,31 @@ async function makeDbOpsWithHashedKey(): Promise<DatabaseOperations> {
 }
 
 describe("audience-bound stream tokens", () => {
-	for (const audience of ["logs", "requests"] as const) {
-		const path = `/api/${audience}/stream`;
+	for (const [audience, path] of [
+		["logs", "/api/logs/stream"],
+		["requests", "/api/requests/stream"],
+		["alerts", "/api/alerts/stream"],
+	] as const) {
+		for (const target of [
+			"/api/logs/stream",
+			"/api/requests/stream",
+			"/api/alerts/stream",
+		]) {
+			if (target === path) continue;
+			it(`${audience}: rejects and burns a token presented to ${target}`, async () => {
+				const auth = new AuthService(await makeDbOpsWithHashedKey());
+				const token = auth.mintStreamToken(audience, "key-1");
+				for (const destination of [target, path]) {
+					const req = new Request(
+						`http://localhost${destination}?stream_token=${token}`,
+					);
+					expect(
+						(await auth.authenticateRequest(req, destination, "GET"))
+							.isAuthenticated,
+					).toBe(false);
+				}
+			});
+		}
 		it(`${audience}: returns the current issuer and prevents concurrent replay`, async () => {
 			const db = await makeDbOpsWithHashedKey();
 			const auth = new AuthService(db);

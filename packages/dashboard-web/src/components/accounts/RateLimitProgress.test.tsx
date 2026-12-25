@@ -8,12 +8,47 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type {
 	AnthropicUsageData,
+	FullUsageData,
 	MinimaxUsageData,
-} from "@better-ccflare/types";
+	XaiUsageData,
+} from "@hov-router/types";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RateLimitProgress } from "./RateLimitProgress";
 
+it("untracked quota has a dashed empty bar and accessible explanation", () => {
+	const html = renderToStaticMarkup(
+		<RateLimitProgress compact provider="openai-compatible" resetIso={null} />,
+	);
+	expect(html).toContain("Quota not tracked");
+	expect(html).toContain(
+		'aria-hidden="true" class="h-1.5 rounded-full border border-dashed border-muted-foreground/40"',
+	);
+	expect(html).toContain(
+		'class="sr-only">The router doesn&#x27;t poll this provider for quota or credit usage.</span>',
+	);
+	expect(html).toContain(
+		'title="The router doesn&#x27;t poll this provider for quota or credit usage."',
+	);
+});
+
 describe("RateLimitProgress", () => {
+	it("lets detailed reset timestamps wrap with a gap in narrow dialogs", () => {
+		const reset = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+		const html = renderToStaticMarkup(
+			<RateLimitProgress
+				provider="anthropic"
+				resetIso={reset}
+				usageUtilization={38}
+				usageWindow="five_hour"
+				usageData={{ five_hour: { utilization: 38, resets_at: reset } }}
+			/>,
+		);
+		expect(html).toContain("until reset");
+		expect(html).toContain("Resets ");
+		expect(html).toContain(
+			'class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1"',
+		);
+	});
 	it("shows the throttling message for Zai tokens_limit windows", () => {
 		const html = renderToStaticMarkup(
 			<RateLimitProgress
@@ -28,6 +63,7 @@ describe("RateLimitProgress", () => {
 						resetAt: Date.now() + 60 * 60 * 1000,
 						type: "tokens_limit",
 					},
+					tokens_limit_weekly: null,
 					time_limit: null,
 				}}
 				usageThrottledUntil={Date.now() + 10 * 60 * 1000}
@@ -38,7 +74,7 @@ describe("RateLimitProgress", () => {
 		);
 
 		expect(html).toContain(
-			"Usage throttling enabled; requests are being delayed",
+			"Pacing active; affected windows may delay requests",
 		);
 		expect(html).toContain("Usage (5-hour)");
 	});
@@ -116,9 +152,8 @@ describe("RateLimitProgress", () => {
 		expect(html).toContain("Fable (Weekly)");
 		expect(html).toContain("100%");
 		// severity critical -> red indicator; is_active -> "binding" marker.
-		expect(html).toContain("bg-red-500");
-		expect(html).toContain("binding");
-		// Session / Weekly group headers.
+		expect(html).toContain("bg-(--danger-solid)");
+		expect(html).toContain("limiting");
 		expect(html).toContain("Session");
 		expect(html).toContain("Weekly");
 	});
@@ -170,7 +205,7 @@ describe("RateLimitProgress", () => {
 		);
 
 		expect(html).toContain(
-			"Usage throttling enabled; requests are being delayed",
+			"Pacing active; affected windows may delay requests",
 		);
 		expect(html).not.toContain("Until");
 		expect(html).toContain("Less than 1 minute");
@@ -189,8 +224,8 @@ describe("RateLimitProgress", () => {
 				showWeekly
 			/>,
 		);
-		expect(html).not.toContain("bg-amber-500");
-		expect(html).not.toContain("bg-red-500");
+		expect(html).not.toContain("bg-(--warning-solid)");
+		expect(html).not.toContain("bg-(--danger-solid)");
 	});
 
 	it("uses the model label (not the window slug) in the scoped-row tooltip (n2)", () => {
@@ -299,7 +334,6 @@ describe("RateLimitProgress", () => {
 				showWeekly
 			/>,
 		);
-		// Both windows render as clearly labelled rows.
 		expect(html).toContain("Usage (5-hour)");
 		expect(html).toContain("Usage (Weekly)");
 		// Each window's own utilization surfaces — 25% for 5h (free), 90% for 7d
@@ -334,10 +368,8 @@ describe("RateLimitProgress", () => {
 				showWeekly
 			/>,
 		);
-		// 5-hour still renders.
 		expect(html).toContain("Usage (5-hour)");
 		expect(html).toContain("25%");
-		// No "Weekly" row, no N/A placeholder.
 		expect(html).not.toContain("Usage (Weekly)");
 		expect(html).not.toContain("N/A");
 	});
@@ -430,13 +462,29 @@ describe("RateLimitProgress", () => {
 		// card showed nothing, which reads as "no limit". Now the weekly window is
 		// shown as unavailable.
 		const html = renderToStaticMarkup(
-			<RateLimitProgress provider="codex" showWeekly />,
+			<RateLimitProgress resetIso={null} provider="codex" showWeekly />,
 		);
 
 		expect(html).toContain("Usage (Weekly)");
 		expect(html).toContain("N/A");
 		expect(html).toContain("Data unavailable");
 		expect(html).not.toContain("Usage (5-hour)");
+	});
+
+	it("never marks an ended cooldown as an exhausted or limiting quota window", () => {
+		// With no quota data the row measures elapsed cooldown time, which reaches
+		// 100% once the cooldown ends. That is not quota exhaustion.
+		const html = renderToStaticMarkup(
+			<RateLimitProgress
+				resetIso={new Date(Date.now() - 60 * 1000).toISOString()}
+				provider="openai-compatible"
+				bindingWindow={null}
+			/>,
+		);
+
+		expect(html).toContain("Rate limit window");
+		expect(html).not.toContain("exhausted");
+		expect(html).not.toContain("limiting");
 	});
 
 	it("does not fall back to the elapsed-time bar for Codex when only a reset is known", () => {
@@ -518,7 +566,7 @@ describe("RateLimitProgress", () => {
 		);
 
 		expect(html).toContain(
-			"Usage throttling enabled; requests are being delayed",
+			"Pacing active; affected windows may delay requests",
 		);
 		expect(html).not.toContain("Usage (5-hour)");
 	});
@@ -555,7 +603,7 @@ describe("RateLimitProgress codex extras: code-review row + live countdowns", ()
 		expect(html).toContain("Code Review");
 		expect(html).toContain("7%");
 		// The countdown ticks live via LiveCountdown, not the old static "Xh Ym" text.
-		expect(html).toContain("1h 30m 0s until refresh");
+		expect(html).toContain("1h 30m 0s until reset");
 	});
 
 	it("omits the Code Review row entirely when code_review_used_percent is absent (extras dropped between polls)", () => {
@@ -602,7 +650,7 @@ describe("RateLimitProgress codex extras: code-review row + live countdowns", ()
 		// Code Review is the last row pushed -- everything after its label is
 		// its own row markup, which must have no countdown (no resetTime).
 		const codeReviewRowHtml = html.split("Code Review").at(-1) ?? "";
-		expect(codeReviewRowHtml).not.toContain("until refresh");
+		expect(codeReviewRowHtml).not.toContain("until reset");
 		expect(codeReviewRowHtml).not.toContain("resetting…");
 	});
 
@@ -631,7 +679,7 @@ describe("RateLimitProgress codex extras: code-review row + live countdowns", ()
 
 	it("ticks the five_hour window reset countdown live instead of the old static Xh Ym text", () => {
 		setSystemTime(FIXED_NOW);
-		const fiveHourReset = new Date(FIXED_NOW + 45 * 1000).toISOString(); // 45s away
+		const fiveHourReset = new Date(FIXED_NOW + 45 * 1000).toISOString();
 		const html = renderToStaticMarkup(
 			<RateLimitProgress
 				resetIso={fiveHourReset}
@@ -646,7 +694,7 @@ describe("RateLimitProgress codex extras: code-review row + live countdowns", ()
 			/>,
 		);
 		// Under a minute: seconds only, per the LiveCountdown contract.
-		expect(html).toContain("45s until refresh");
+		expect(html).toContain("45s until reset");
 		expect(html).not.toContain("Ready to refresh");
 	});
 
@@ -668,6 +716,572 @@ describe("RateLimitProgress codex extras: code-review row + live countdowns", ()
 		);
 		expect(html).toContain("resetting…");
 		expect(html).not.toContain("Ready to refresh");
-		expect(html).not.toContain("resetting… until refresh");
+		expect(html).not.toContain("resetting… until reset");
+	});
+});
+
+describe("RateLimitProgress undefined utilization", () => {
+	it("renders N/A, not 'undefined%', when an xAI credits object has no utilization", () => {
+		// `usage.utilization` is declared `number | null`, but usage data crosses
+		// a JSON boundary through a cast, so a credits object that predates the
+		// field yields `undefined`. `undefined !== null` counted the row as
+		// available and printed "undefined%".
+		const reset = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+		const html = renderToStaticMarkup(
+			<RateLimitProgress
+				provider="xai"
+				resetIso={reset}
+				usageUtilization={null}
+				usageData={{ credits: { resets_at: reset } } as unknown as XaiUsageData}
+				showWeekly
+			/>,
+		);
+
+		expect(html).not.toContain("undefined");
+		expect(html).toContain("N/A");
+	});
+});
+
+describe("compact comparison slots", () => {
+	it("retains generic scoped binding and overage spend outside Details", () => {
+		const html = renderToStaticMarkup(
+			<RateLimitProgress
+				compact
+				showWeekly
+				provider="anthropic"
+				resetIso={null}
+				usageData={
+					{
+						limits: [
+							{
+								kind: "session",
+								group: "session",
+								percent: 32,
+								resets_at: null,
+								scope: null,
+								is_active: false,
+							},
+							{
+								kind: "weekly_all",
+								group: "weekly",
+								percent: 64,
+								resets_at: null,
+								scope: null,
+								is_active: false,
+							},
+							{
+								kind: "weekly_scoped",
+								group: "weekly",
+								percent: 100,
+								resets_at: null,
+								scope: {
+									model: { id: null, display_name: "Fable" },
+									surface: null,
+								},
+								is_active: true,
+							},
+						],
+						spend: {
+							enabled: true,
+							percent: 50,
+							used: { amount_minor: 1234, currency: "USD", exponent: 2 },
+						},
+					} as FullUsageData
+				}
+			/>,
+		);
+		for (const value of [
+			"32%",
+			"64%",
+			"Fable (Weekly)",
+			"100%",
+			"currently limiting",
+			"Extra usage spent",
+			"USD 12.34",
+		])
+			expect(html).toContain(value);
+	});
+	it("preserves provider windows, balances, spend and PayG notices", () => {
+		const reset = Date.now() + 3600000;
+		const cases: [string, unknown, string[]][] = [
+			[
+				"minimax",
+				{
+					five_hour: { utilization: 21, resetAt: reset },
+					seven_day: { utilization: 43, resetAt: reset },
+				},
+				["21%", "43%"],
+			],
+			[
+				"alibaba-coding-plan",
+				{
+					five_hour: { percentUsed: 22, resetAt: reset },
+					weekly: { percentUsed: 44, resetAt: reset },
+					monthly: { percentUsed: 66, resetAt: reset },
+				},
+				["22%", "44%", "Monthly", "66%"],
+			],
+			[
+				"zai",
+				{
+					tokens_limit: { percentage: 23, resetAt: reset },
+					tokens_limit_weekly: { percentage: 45, resetAt: reset },
+					time_limit: { percentage: 100, resetAt: reset },
+				},
+				["23%", "45%", "Time Quota", "100%"],
+			],
+			[
+				"kilo",
+				{ remainingUsd: 12.34, totalMicrodollarsAcquired: 20000000 },
+				["$12.34 remaining"],
+			],
+			[
+				"nanogpt",
+				{ active: false, daily: {}, monthly: {} },
+				["No subscription (PayG mode)"],
+			],
+			[
+				"codex",
+				{
+					five_hour: { utilization: 72, resets_at: null },
+					seven_day: { utilization: 46, resets_at: null },
+					code_review_used_percent: 67,
+				},
+				["46%", "Code Review", "67%"],
+			],
+		];
+		for (const [provider, usageData, expected] of cases) {
+			const html = renderToStaticMarkup(
+				<RateLimitProgress
+					compact
+					showWeekly
+					provider={provider}
+					resetIso={null}
+					usageData={usageData as FullUsageData}
+				/>,
+			);
+			for (const text of expected) expect(html).toContain(text);
+		}
+	});
+	it("never turns Codex five-hour data or elapsed fallback into used percent", () => {
+		for (const provider of ["codex", "anthropic"]) {
+			const html = renderToStaticMarkup(
+				<RateLimitProgress
+					provider={provider}
+					resetIso={new Date(Date.now() + 3600000).toISOString()}
+					compact
+					showWeekly
+					usageData={
+						provider === "codex"
+							? {
+									five_hour: { utilization: 72, resets_at: null },
+									seven_day: { utilization: 34, resets_at: null },
+								}
+							: null
+					}
+				/>,
+			);
+			if (provider === "anthropic") expect(html).toContain("Usage unavailable");
+			else expect(html).not.toContain("5-hour");
+			expect(html).not.toContain("72%");
+			if (provider === "codex") expect(html).toContain("34%");
+		}
+	});
+	it("keeps missing windows explicit", () => {
+		const html = renderToStaticMarkup(
+			<RateLimitProgress provider="openai" resetIso={null} compact />,
+		);
+		expect(html).toContain("Usage unavailable");
+		expect(html).not.toContain("5-hour");
+	});
+	it("says quota is not tracked for providers the router never polls", () => {
+		const cooldownReset = new Date(Date.now() + 3600000).toISOString();
+		for (const provider of [
+			"openai-compatible",
+			"openrouter",
+			"anthropic-compatible",
+		])
+			for (const resetIso of [null, cooldownReset]) {
+				const html = renderToStaticMarkup(
+					<RateLimitProgress provider={provider} resetIso={resetIso} compact />,
+				);
+				expect(html).toContain("Quota not tracked");
+				expect(html).not.toContain("Usage unavailable");
+				expect(html).not.toContain("%");
+			}
+	});
+	it("gives credits-balance providers only their credits line", () => {
+		for (const [usageData, credits] of [
+			[null, "Credits unavailable"],
+			[
+				{ remainingUsd: 12.34, totalMicrodollarsAcquired: 20000000 },
+				"$12.34 remaining",
+			],
+		] as const) {
+			const html = renderToStaticMarkup(
+				<RateLimitProgress
+					provider="kilo"
+					resetIso={null}
+					compact
+					usageData={usageData as FullUsageData | null}
+				/>,
+			);
+			expect(html).toContain(credits);
+			expect(html).not.toContain("Usage unavailable");
+			expect(html).not.toContain("Quota not tracked");
+		}
+	});
+});
+
+it("emphasizes the selected reset in its quota row without duplicating a timestamp", () => {
+	const reset = new Date(Date.now() + 3600000).toISOString();
+	const html = renderToStaticMarkup(
+		<RateLimitProgress
+			compact
+			showWeekly
+			provider="anthropic"
+			resetIso={null}
+			highlightReset={{ label: "Weekly", resetTime: reset }}
+			usageData={{
+				five_hour: { utilization: 20, resets_at: reset },
+				seven_day: { utilization: 40, resets_at: reset },
+			}}
+		/>,
+	);
+	expect(html.match(/<time /g)?.length).toBe(2);
+	expect(html.match(/Sort key;/g)?.length).toBe(1);
+	expect(html).not.toContain("Sort:");
+});
+
+it("compact quotas stack once with labelled accessible reset even when usage is unknown", () => {
+	const reset = new Date(Date.now() + 3600000).toISOString();
+	const html = renderToStaticMarkup(
+		<RateLimitProgress
+			compact
+			showWeekly
+			provider="anthropic"
+			resetIso={null}
+			usageData={{
+				five_hour: { utilization: 100, resets_at: reset },
+				seven_day: { utilization: null, resets_at: reset },
+			}}
+		/>,
+	);
+	expect(html).not.toContain("grid-cols-2");
+	expect(html).toContain("<time");
+	expect(html).toContain(`dateTime="${reset}"`);
+	expect(html).toContain("local time; Resets");
+	// Unknown usage is text, not a misleading zero-filled meter.
+	expect(html.match(/role="progressbar"/g)?.length).toBe(1);
+	expect(html.match(/>100%</g)?.length).toBe(1);
+	expect(html).toContain("Exhausted");
+});
+
+it("omits synthetic windows but retains reported unknown reset windows", () => {
+	const reset = new Date(Date.now() + 3600000).toISOString();
+	for (const usageData of [
+		{ limits: [{ kind: "weekly_all", percent: null, resets_at: reset }] },
+		{ seven_day: { utilization: null, resets_at: reset } },
+	]) {
+		const html = renderToStaticMarkup(
+			<RateLimitProgress
+				compact
+				showWeekly
+				provider="anthropic"
+				resetIso={null}
+				usageData={usageData as FullUsageData}
+			/>,
+		);
+		expect(html).not.toContain("5-hour");
+		expect(html).toContain('aria-label="Weekly used"');
+		expect(html).toContain(`dateTime="${reset}"`);
+		expect(html).toContain("Not reported");
+		expect(html).not.toContain('role="progressbar"');
+	}
+});
+
+it("retains an unknown legacy scoped window with its known reset", () => {
+	const reset = new Date(Date.now() + 3600000).toISOString();
+	const html = renderToStaticMarkup(
+		<RateLimitProgress
+			compact
+			showWeekly
+			provider="anthropic"
+			resetIso={null}
+			usageData={{ seven_day_fable: { utilization: null, resets_at: reset } }}
+		/>,
+	);
+	expect(html).toContain("Fable (Weekly)");
+	expect(html).toContain(`dateTime="${reset}"`);
+	expect(html).not.toContain("5-hour used");
+});
+
+it("retains a reported summary window with unknown usage and a known reset", () => {
+	const reset = new Date(Date.now() + 3600000).toISOString();
+	const html = renderToStaticMarkup(
+		<RateLimitProgress
+			compact
+			showWeekly
+			provider="anthropic"
+			resetIso={reset}
+			usageWindow="seven_day"
+			usageUtilization={null}
+		/>,
+	);
+	expect(html).toContain('aria-label="Weekly used"');
+	expect(html).toContain(`dateTime="${reset}"`);
+	expect(html).toContain("Not reported");
+	expect(html).not.toContain("5-hour");
+});
+
+it("keeps monthly quota without reset distinct from explicit NanoGPT inactivity in both layouts", () => {
+	for (const compact of [false, true]) {
+		const html = renderToStaticMarkup(
+			<RateLimitProgress
+				compact={compact}
+				provider="alibaba-coding-plan"
+				resetIso={null}
+				showWeekly
+				usageData={
+					{
+						five_hour: { percentUsed: 20, resetAt: null },
+						weekly: { percentUsed: 30, resetAt: null },
+						monthly: { percentUsed: 45, resetAt: null },
+					} as unknown as FullUsageData
+				}
+			/>,
+		);
+		expect(html).toContain("45%");
+		expect(html).not.toContain("PayG");
+	}
+});
+it("expires refresh and orphan pacing notices for cached and uncached data in both modes", () => {
+	for (const compact of [false, true])
+		for (const usageData of [
+			null,
+			{ seven_day: { utilization: 30, resets_at: null } },
+		])
+			for (const deadline of [Date.now() - 1000, Infinity, NaN]) {
+				const html = renderToStaticMarkup(
+					<RateLimitProgress
+						compact={compact}
+						provider="codex"
+						resetIso={null}
+						showWeekly
+						usageData={usageData}
+						usageRateLimitedUntil={deadline}
+						usageThrottledUntil={deadline}
+						usageThrottledWindows={["five_hour"]}
+					/>,
+				);
+				expect(html).not.toContain("requests are being delayed");
+				expect(html).not.toContain("Pacing active");
+				expect(html).not.toContain("retry after");
+				expect(html).not.toContain("Retry after");
+			}
+});
+
+it("compact pace ticks require a known real window with a future reset", () => {
+	const now = Date.UTC(2026, 10, 3, 12);
+	setSystemTime(now);
+	try {
+		const render = (window: string, reset: string | null) =>
+			renderToStaticMarkup(
+				<RateLimitProgress
+					compact
+					provider="anthropic"
+					resetIso={reset}
+					usageWindow={window}
+					usageUtilization={40}
+				/>,
+			);
+		const future = new Date(now + 2 * 3600000).toISOString();
+		const html = render("five_hour", future);
+		expect(html.match(/data-pace-marker=""/g)).toHaveLength(1);
+		expect(html).toContain("left:60%");
+		expect(html).toContain("; even pace 60%");
+		expect(html).toContain('title="Tick: even pace for this window"');
+		// Weekly windows, including model tiers, place the tick over seven days.
+		for (const [window, daysLeft, pct] of [
+			["seven_day", 3.5, 50],
+			["seven_day_fable", 1.75, 75],
+		] as const) {
+			const weekly = render(
+				window,
+				new Date(now + daysLeft * 86400000).toISOString(),
+			);
+			expect(weekly.match(/data-pace-marker=""/g)).toHaveLength(1);
+			expect(weekly).toContain(`left:${pct}%`);
+		}
+		for (const [window, reset] of [
+			["seven_day", null],
+			["mystery_window", future],
+			["five_hour", new Date(now - 1).toISOString()],
+		] as const) {
+			const noTick = render(window, reset);
+			expect(noTick).not.toContain("data-pace-marker");
+			// A bar with no tick must not explain one in its tooltip.
+			expect(noTick).not.toContain("Tick: even pace");
+		}
+	} finally {
+		setSystemTime();
+	}
+});
+
+it("compact bars rank only when a known bar is binding and keep visible tracks", () => {
+	const render = (bindingWindow?: string, exhausted = false) =>
+		renderToStaticMarkup(
+			<RateLimitProgress
+				compact
+				provider="anthropic"
+				resetIso={null}
+				bindingWindow={bindingWindow}
+				usageData={
+					{
+						five_hour: { utilization: exhausted ? 100 : 40, resets_at: null },
+						seven_day: { utilization: 40, resets_at: null },
+					} as unknown as FullUsageData
+				}
+				showWeekly
+			/>,
+		);
+	const ranked = render("five_hour");
+	expect(ranked.match(/class="[^"]*bg-foreground[^"]*"/g)).toHaveLength(1);
+	expect(ranked.match(/class="[^"]*bg-muted-foreground"/g)).toHaveLength(1);
+	expect(ranked.match(/bg-muted-foreground\/25/g)).toHaveLength(2);
+	expect(render().match(/class="[^"]*bg-foreground[^"]*"/g)).toHaveLength(2);
+	// Exhausted stays destructive whether or not it is the limiting window,
+	// and only the exhausted bar turns destructive.
+	const exhaustedBinding = render("five_hour", true);
+	expect(exhaustedBinding.match(/bg-destructive/g)).toHaveLength(1);
+	expect(
+		exhaustedBinding.match(/class="[^"]*bg-muted-foreground"/g),
+	).toHaveLength(1);
+	const exhaustedOther = render("seven_day", true);
+	expect(exhaustedOther.match(/bg-destructive/g)).toHaveLength(1);
+	expect(exhaustedOther.match(/class="[^"]*bg-foreground[^"]*"/g)).toHaveLength(
+		1,
+	);
+});
+
+describe("status primitives reset presentation", () => {
+	const now = Date.UTC(2026, 10, 14, 12);
+	const reset = now + 2 * 3_600_000;
+	const iso = (ms: number) => new Date(ms).toISOString();
+	function renderResets(
+		resets: number[],
+		compact = true,
+		bindingWindow?: string,
+		exhausted = false,
+	) {
+		setSystemTime(now);
+		return renderToStaticMarkup(
+			<RateLimitProgress
+				compact={compact}
+				provider="anthropic"
+				resetIso={null}
+				showWeekly
+				bindingWindow={bindingWindow}
+				usageData={{
+					five_hour: {
+						utilization: exhausted ? 100 : 20,
+						resets_at: iso(resets[0]!),
+					},
+					seven_day: { utilization: 40, resets_at: iso(resets[1]!) },
+					...(resets[2] === undefined
+						? {}
+						: {
+								seven_day_fable: { utilization: 30, resets_at: iso(resets[2]) },
+							}),
+				}}
+			/>,
+		);
+	}
+	// Remove hidden accessibility copy before asserting visible presentation.
+	const visible = (html: string) =>
+		html
+			.replace(
+				/<span\b[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>[\s\S]*?<\/span>/g,
+				"",
+			)
+			.replace(/<[^>]*>/g, "");
+	afterEach(() => setSystemTime());
+
+	it("shows one relative reset and same reset for adjacent equal resets", () => {
+		const text = visible(renderResets([reset, reset]));
+		expect(text.match(/in 2h 0m/g)).toHaveLength(1);
+		expect(text).toContain("same reset");
+	});
+	it("merges adjacent resets 20 seconds apart", () => {
+		const text = visible(renderResets([reset, reset + 20_000]));
+		expect(text.match(/in 2h 0m/g)).toHaveLength(1);
+		expect(text).toContain("same reset");
+	});
+	it("shows both relative times for resets 30 minutes apart", () => {
+		const text = visible(renderResets([reset, reset + 30 * 60_000]));
+		expect(text).toContain("in 2h 0m");
+		expect(text).toContain("in 2h 30m");
+		expect(text).not.toContain("same reset");
+	});
+	it("shows equal resets separately when they are not adjacent", () => {
+		const text = visible(renderResets([reset, reset + 30 * 60_000, reset]));
+		expect(text.match(/in 2h 0m/g)).toHaveLength(2);
+		expect(text).toContain("in 2h 30m");
+		expect(text).not.toContain("same reset");
+	});
+	it("marks the binding compact window with visible limiting text", () => {
+		const html = renderResets([reset, reset + 30 * 60_000], true, "seven_day");
+		const weekly = html.match(
+			/<fieldset[^>]*aria-label="Weekly used"[\s\S]*?<\/fieldset>/,
+		)?.[0];
+		expect(weekly).toBeDefined();
+		expect(visible(weekly!)).toMatch(/Weekly\s*limiting/);
+	});
+	it("marks an exhausted compact window by its numeral, not a repeated word", () => {
+		const html = renderResets(
+			[reset, reset + 30 * 60_000],
+			true,
+			undefined,
+			true,
+		);
+		const fiveHour = html.match(
+			/<fieldset[^>]*aria-label="5-hour used"[\s\S]*?<\/fieldset>/,
+		)?.[0];
+		expect(fiveHour).toBeDefined();
+		expect(visible(fiveHour!)).toMatch(/5-hour\s*100%/);
+		expect(visible(fiveHour!)).not.toContain("exhausted");
+		// Assistive tech and hover still get the word and its scope.
+		expect(fiveHour).toContain("Exhausted; ");
+		expect(fiveHour).toMatch(/title="Exhausted\. Account-wide limit\."/);
+	});
+	it("prints 100% only for a spent window, in both views", () => {
+		for (const compact of [true, false]) {
+			setSystemTime(now);
+			const html = renderToStaticMarkup(
+				<RateLimitProgress
+					compact={compact}
+					provider="anthropic"
+					resetIso={null}
+					showWeekly
+					usageData={{
+						five_hour: { utilization: 99.6, resets_at: iso(reset) },
+						seven_day: { utilization: 100, resets_at: iso(reset + 3_600_000) },
+					}}
+				/>,
+			);
+			expect(html.match(/>99%</g)).toHaveLength(1);
+			expect(html.match(/>100%</g)).toHaveLength(1);
+		}
+	});
+	it("omits the duplicate relative time after Resets in full view", () => {
+		const text = visible(renderResets([reset, reset + 30 * 60_000], false));
+		expect(text).toContain("Resets ");
+		expect(text).not.toMatch(/Resets [^·]* · in /);
+	});
+	it("names the keeper instead of repeating the full-view countdown and reset", () => {
+		const text = visible(renderResets([reset, reset], false));
+		expect(text).toContain("Same reset as 5-hour");
+		expect(text.match(/until reset/g)).toHaveLength(1);
+		expect(text.match(/Resets [^()]*\(local\)/g)).toHaveLength(1);
 	});
 });

@@ -7,7 +7,7 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import type { Account, RequestMeta } from "@hov-router/types";
 import type { ProxyContext } from "../handlers";
 import {
 	getPreTransportDeadlineConfig,
@@ -72,7 +72,6 @@ function makeAccount(id: string, options: { oauth?: boolean } = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -145,7 +144,7 @@ function makeRequest(
 		"anthropic-version": "2023-06-01",
 	});
 	if (options.agentId) {
-		headers.set("x-better-ccflare-agent-id", options.agentId);
+		headers.set("x-hov-router-agent-id", options.agentId);
 	}
 	return new Request("https://proxy.local/v1/messages", {
 		method: "POST",

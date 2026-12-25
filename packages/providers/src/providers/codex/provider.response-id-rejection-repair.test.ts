@@ -81,12 +81,12 @@ function nativeResponseIdRequestFor(params: {
 	const { requestId, attemptId, messages, stream } = params;
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
-		"x-better-ccflare-request-id": requestId,
-		"x-better-ccflare-attempt-id": attemptId,
-		"x-better-ccflare-attempt-ordinal": "1",
-		"x-better-ccflare-attempt-cause": "initial",
-		"x-better-ccflare-final-model": physicalModel,
-		"x-better-ccflare-native-responses": "1",
+		"x-hov-router-request-id": requestId,
+		"x-hov-router-attempt-id": attemptId,
+		"x-hov-router-attempt-ordinal": "1",
+		"x-hov-router-attempt-cause": "initial",
+		"x-hov-router-final-model": physicalModel,
+		"x-hov-router-native-responses": "1",
 	};
 	const body: Record<string, unknown> = {
 		model: "claude-sonnet-4-5",
@@ -95,7 +95,7 @@ function nativeResponseIdRequestFor(params: {
 		system: instructions,
 		metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
 		messages,
-		__better_ccflare_codex_passthrough: {
+		__hov_router_codex_passthrough: {
 			continuation_strategy: "previous_response_id",
 		},
 	};
@@ -175,10 +175,10 @@ function completedResponse(params: {
 		status: 200,
 		headers: {
 			"content-type": "text/event-stream",
-			"x-better-ccflare-request-id": requestId,
-			"x-better-ccflare-attempt-id": attemptId,
-			"x-better-ccflare-final-model": physicalModel,
-			"x-better-ccflare-request-stream": stream ? "true" : "false",
+			"x-hov-router-request-id": requestId,
+			"x-hov-router-attempt-id": attemptId,
+			"x-hov-router-final-model": physicalModel,
+			"x-hov-router-request-stream": stream ? "true" : "false",
 		},
 	});
 }
@@ -431,18 +431,18 @@ describe("CodexProvider.prepareCodexResponseIdRejectionRepair", () => {
 		);
 	});
 
-	it("an attempt owned by turn-state (not response-id) performs no repair", async () => {
+	it("a non-response-id-owned attempt performs no repair", async () => {
 		const provider = new CodexProvider();
 		// No native header, no opt-in: response-id never owns this attempt.
 		const request = new Request(CODEX_DEFAULT_ENDPOINT, {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": "rid-turn-state-owned",
-				"x-better-ccflare-attempt-id": "aid-turn-state-owned",
-				"x-better-ccflare-attempt-ordinal": "1",
-				"x-better-ccflare-attempt-cause": "initial",
-				"x-better-ccflare-final-model": physicalModel,
+				"x-hov-router-request-id": "rid-non-response-id-owned",
+				"x-hov-router-attempt-id": "aid-non-response-id-owned",
+				"x-hov-router-attempt-ordinal": "1",
+				"x-hov-router-attempt-cause": "initial",
+				"x-hov-router-final-model": physicalModel,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -455,7 +455,9 @@ describe("CodexProvider.prepareCodexResponseIdRejectionRepair", () => {
 		});
 		await provider.transformRequestBody(request, account);
 		expect(
-			provider.prepareCodexResponseIdRejectionRepair("aid-turn-state-owned"),
+			provider.prepareCodexResponseIdRejectionRepair(
+				"aid-non-response-id-owned",
+			),
 		).toBe(false);
 	});
 
@@ -600,16 +602,13 @@ describe("KTD13 aggregate byte budget exhaustion (scenario 7)", () => {
 			CODEX_RESPONSE_ID_MAX_AGGREGATE_BYTES,
 		);
 
-		// (a) A budget-vetoed attempt is never staged as response-id-owned:
-		// no pending candidate, and the attempt is recorded as turn-state-
-		// owned (the fork's normal fallback), never response-id.
 		expect(
 			internals(provider).pendingResponseIdByAttempt.has(vetoedAttemptId),
 		).toBe(false);
 		expect(
 			internals(provider).continuationOwnerByAttempt.get(vetoedAttemptId)
 				?.owner,
-		).toBe("turn-state");
+		).toBe("none");
 
 		// (b) A rejection arriving on this (never-staged) attempt performs no
 		// repair and consumes no budget slot.
@@ -631,6 +630,6 @@ describe("KTD13 aggregate byte budget exhaustion (scenario 7)", () => {
 		expect(
 			internals(provider).continuationOwnerByAttempt.get(vetoedAttemptId)
 				?.owner,
-		).toBe("turn-state");
+		).toBe("none");
 	}, 20_000);
 });

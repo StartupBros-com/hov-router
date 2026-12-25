@@ -1,5 +1,4 @@
 import {
-	BUFFER_SIZES,
 	getExactOAuthErrorCode,
 	getModelFamily,
 	getOAuthErrorCode,
@@ -8,10 +7,10 @@ import {
 	OAuthRefreshTokenError,
 	readBoundedOAuthResponseText,
 	validateEndpointUrl,
-} from "@better-ccflare/core";
-import { sanitizeProxyHeaders } from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
-import type { Account, LogicalModelCapability } from "@better-ccflare/types";
+} from "@hov-router/core";
+import { sanitizeProxyHeaders } from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
+import type { Account, LogicalModelCapability } from "@hov-router/types";
 import { BaseProvider } from "../../base";
 import type {
 	CacheReplayModelStrategy,
@@ -27,16 +26,14 @@ import {
 } from "../../utils/stream-drain";
 import { parseAnthropicRateLimitResetAt } from "./rate-limit-reset";
 
-// Hard rate limit statuses that should block account usage
+// Hard rate limit statuses that should block account usage. Soft warnings
+// (allowed_warning, queueing_soft) are left out on purpose: they do not block.
 const HARD_LIMIT_STATUSES = new Set([
 	"rate_limited",
 	"blocked",
 	"queueing_hard",
 	"payment_required",
 ]);
-
-// Soft warning statuses that should not block account usage
-const _SOFT_WARNING_STATUSES = new Set(["allowed_warning", "queueing_soft"]);
 
 /**
  * Anthropic returns this header value (via
@@ -95,10 +92,10 @@ export async function isAnthropicExtraUsageExhausted(
 
 /**
  * Anthropic returns 403 `permission_error` when the account's ORGANIZATION —
- * not the account's quota — forbids the request: OAuth disabled org-wide,
- * Claude Code subscription access turned off by an admin, and the like. The
- * account cannot serve ANY request until someone changes a setting upstream,
- * so it must be benched and the request failed over, exactly like an exhausted
+ * not the account's quota — forbids the request: a failed subscription
+ * payment, OAuth disabled org-wide, Claude Code subscription access turned off
+ * by an admin, and the like. The account cannot serve ANY request until the
+ * organization is fixed upstream, so it must be benched and the request failed over, exactly like an exhausted
  * quota window. Distinct from `out_of_credits` / `extra_usage_exhausted`,
  * which are scoped to a model or surface and leave the account routable.
  */
@@ -217,7 +214,6 @@ export class AnthropicProvider extends BaseProvider {
 		account: Account,
 		clientId: string,
 	): Promise<TokenRefreshResult> {
-		// Debug: Log account classification
 		log.debug(`Account classification for ${account.name}:`, {
 			hasApiKey: !!account.api_key,
 			hasAccessToken: !!account.access_token,
@@ -390,17 +386,12 @@ export class AnthropicProvider extends BaseProvider {
 		request: Request,
 		account?: Account,
 	): Promise<Request> {
-		return transformRequestBodyModel(
-			request,
-			account,
-			(model, acc) => {
-				if (acc) {
-					return mapModelName(model, acc);
-				}
-				return model;
-			},
-			this.name,
-		);
+		return transformRequestBodyModel(request, account, (model, acc) => {
+			if (acc) {
+				return mapModelName(model, acc);
+			}
+			return model;
+		});
 	}
 
 	buildUrl(path: string, query: string, account?: Account): string {
@@ -449,19 +440,16 @@ export class AnthropicProvider extends BaseProvider {
 			// This is needed when clients (like Claude Code with API key auth) don't include it
 			const betaHeader = newHeaders.get("anthropic-beta");
 			if (betaHeader) {
-				// Header exists, check if oauth value is already present
 				if (!betaHeader.includes("oauth-2025-04-20")) {
 					newHeaders.set("anthropic-beta", `${betaHeader},oauth-2025-04-20`);
 				}
 			} else {
-				// Header doesn't exist, create it
 				newHeaders.set("anthropic-beta", "oauth-2025-04-20");
 			}
 		} else if (apiKey) {
 			newHeaders.set("x-api-key", apiKey);
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		return newHeaders;
@@ -694,213 +682,6 @@ export class AnthropicProvider extends BaseProvider {
 		}
 
 		return null;
-	}
-
-	async extractUsageInfo(response: Response): Promise<{
-		model?: string;
-		promptTokens?: number;
-		completionTokens?: number;
-		totalTokens?: number;
-		costUsd?: number;
-		inputTokens?: number;
-		cacheReadInputTokens?: number;
-		cacheCreationInputTokens?: number;
-		outputTokens?: number;
-	} | null> {
-		try {
-			const clone = response.clone();
-			const contentType = response.headers.get("content-type");
-
-			// Handle streaming responses (SSE)
-			if (contentType?.includes("text/event-stream")) {
-				// Use bounded reader to avoid consuming entire stream
-				const reader = clone.body?.getReader();
-				if (!reader) return null;
-
-				let buffered = "";
-				const maxBytes = BUFFER_SIZES.ANTHROPIC_STREAM_CAP_BYTES;
-				const decoder = new TextDecoder();
-				let foundMessageStart = false;
-				const READ_TIMEOUT_MS = 10000; // 10 second timeout for stream reads
-				const startTime = Date.now();
-
-				try {
-					while (buffered.length < maxBytes) {
-						// Check for timeout — the enclosing `finally` drains the
-						// reader on every exit path, including this throw.
-						if (Date.now() - startTime > READ_TIMEOUT_MS) {
-							throw new Error(
-								"Stream read timeout while extracting usage info",
-							);
-						}
-
-						// Read with timeout
-						const readPromise = reader.read();
-						const timeoutPromise = new Promise<{
-							value?: Uint8Array;
-							done: boolean;
-						}>((_, reject) =>
-							setTimeout(
-								() => reject(new Error("Read operation timeout")),
-								5000,
-							),
-						);
-
-						const { value, done } = await Promise.race([
-							readPromise,
-							timeoutPromise,
-						]);
-
-						if (done) break;
-
-						buffered += decoder.decode(value, { stream: true });
-
-						// Check if we have the message_start event
-						if (buffered.includes("event: message_start")) {
-							foundMessageStart = true;
-							// Read a bit more to ensure we get the data line
-							const nextReadPromise = reader.read();
-							const nextTimeoutPromise = new Promise<{
-								value?: Uint8Array;
-								done: boolean;
-							}>((_, reject) =>
-								setTimeout(
-									() => reject(new Error("Read operation timeout")),
-									5000,
-								),
-							);
-
-							const { value: nextValue, done: nextDone } = await Promise.race([
-								nextReadPromise,
-								nextTimeoutPromise,
-							]);
-
-							if (!nextDone && nextValue) {
-								buffered += decoder.decode(nextValue, { stream: true });
-							}
-							break;
-						}
-					}
-				} finally {
-					// Drain the reader to prevent hanging and release the native buffer
-					void drainReader(reader);
-				}
-
-				if (!foundMessageStart) return null;
-
-				// Parse the buffered content
-				const lines = buffered.split("\n");
-
-				// Parse SSE events
-				for (let i = 0; i < lines.length; i++) {
-					const line = lines[i];
-					if (line.startsWith("event: message_start")) {
-						// Next line should be the data
-						const dataLine = lines[i + 1];
-						if (dataLine?.startsWith("data: ")) {
-							try {
-								const jsonStr = dataLine.slice(6); // Remove "data: " prefix
-								const data = JSON.parse(jsonStr) as {
-									message?: {
-										model?: string;
-										usage?: {
-											input_tokens?: number;
-											output_tokens?: number;
-											cache_creation_input_tokens?: number;
-											cache_read_input_tokens?: number;
-										};
-									};
-								};
-
-								if (data.message?.usage) {
-									const usage = data.message.usage;
-									const inputTokens = usage.input_tokens || 0;
-									const cacheCreationInputTokens =
-										usage.cache_creation_input_tokens || 0;
-									const cacheReadInputTokens =
-										usage.cache_read_input_tokens || 0;
-									const outputTokens = usage.output_tokens || 0;
-									const promptTokens =
-										inputTokens +
-										cacheCreationInputTokens +
-										cacheReadInputTokens;
-									const completionTokens = outputTokens;
-									const totalTokens = promptTokens + completionTokens;
-
-									// Extract cost from header if available
-									const costHeader = response.headers.get(
-										"anthropic-billing-cost",
-									);
-									const costUsd = costHeader
-										? parseFloat(costHeader)
-										: undefined;
-
-									return {
-										model: data.message.model,
-										promptTokens,
-										completionTokens,
-										totalTokens,
-										costUsd,
-										inputTokens,
-										cacheReadInputTokens,
-										cacheCreationInputTokens,
-										outputTokens,
-									};
-								}
-							} catch {
-								// Ignore parse errors
-							}
-						}
-					}
-				}
-
-				// For streaming responses, we only extract initial usage
-				// Output tokens will be accumulated during streaming but we can't capture that here
-				return null;
-			} else {
-				// Handle non-streaming JSON responses
-				const json = (await clone.json()) as {
-					model?: string;
-					usage?: {
-						input_tokens?: number;
-						output_tokens?: number;
-						cache_creation_input_tokens?: number;
-						cache_read_input_tokens?: number;
-					};
-				};
-
-				if (!json.usage) return null;
-
-				const inputTokens = json.usage.input_tokens || 0;
-				const cacheCreationInputTokens =
-					json.usage.cache_creation_input_tokens || 0;
-				const cacheReadInputTokens = json.usage.cache_read_input_tokens || 0;
-				const outputTokens = json.usage.output_tokens || 0;
-				const promptTokens =
-					inputTokens + cacheCreationInputTokens + cacheReadInputTokens;
-				const completionTokens = outputTokens;
-				const totalTokens = promptTokens + completionTokens;
-
-				// Extract cost from header if available
-				const costHeader = response.headers.get("anthropic-billing-cost");
-				const costUsd = costHeader ? parseFloat(costHeader) : undefined;
-
-				return {
-					model: json.model,
-					promptTokens,
-					completionTokens,
-					totalTokens,
-					costUsd,
-					inputTokens,
-					cacheReadInputTokens,
-					cacheCreationInputTokens,
-					outputTokens,
-				};
-			}
-		} catch {
-			// Ignore parsing errors
-			return null;
-		}
 	}
 
 	/**

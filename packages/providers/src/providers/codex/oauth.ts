@@ -1,11 +1,12 @@
-import { OAuthError } from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+import { OAuthError } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import type {
 	OAuthProvider,
 	OAuthProviderConfig,
 	PKCEChallenge,
 	TokenResult,
 } from "../../types";
+import { extractChatGptSubscriptionActiveUntil } from "./api-usage";
 
 const oauthLog = new Logger("CodexOAuthProvider");
 
@@ -110,6 +111,9 @@ export class CodexOAuthProvider implements OAuthProvider {
 			refreshToken: json.refresh_token,
 			accessToken: json.access_token,
 			expiresAt: Date.now() + json.expires_in * 1000,
+			subscriptionActiveUntil: extractChatGptSubscriptionActiveUntil(
+				json.id_token,
+			),
 		};
 	}
 

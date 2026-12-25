@@ -7,7 +7,7 @@ import {
 
 // RequestBodyContext imports the providers facade, whose production side effects
 // are outside this lifecycle unit test. Keep only the pure classifier seam here.
-mock.module("@better-ccflare/providers", () => ({
+mock.module("@hov-router/providers", () => ({
 	deriveNativeAnthropicToolRequirement,
 	deriveServerToolRequirement,
 }));
@@ -376,5 +376,48 @@ describe("RequestBodyContext native Anthropic tool finalization", () => {
 			}),
 		);
 		expect(hosted.previewServerToolRequirements()).toBeDefined();
+	});
+});
+
+describe("RequestBodyContext copy-on-write fork and buffer cache reuse", () => {
+	test("forkForReadMostlyMutation reuses parsed body and isolates setModel/mutateParsedJson in both directions", () => {
+		const original = new RequestBodyContext(
+			encodeBody({
+				model: "claude-sonnet-4-6",
+				messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+			}),
+		);
+		const parentParsed = original.getParsedJson();
+		assertPresent(parentParsed);
+
+		const fork = original.forkForReadMostlyMutation();
+		expect(fork.getParsedJson()).toBe(parentParsed);
+
+		// Mutating fork via setModel leaves parent intact
+		expect(fork.setModel("claude-opus-4-6")).toBe(true);
+		expect(fork.getModel()).toBe("claude-opus-4-6");
+		expect(original.getModel()).toBe("claude-sonnet-4-6");
+
+		// Materializing fork buffer associates its new parsed body for downstream contexts
+		const forkBuffer = fork.getBuffer();
+		assertPresent(forkBuffer);
+		const downstream = new RequestBodyContext(forkBuffer);
+		expect(downstream.getParsedJson()).toBe(fork.getParsedJson());
+		expect(downstream.getModel()).toBe("claude-opus-4-6");
+
+		// Deep mutation on fork2 via mutateParsedJson does not alias into original
+		const fork2 = original.forkForReadMostlyMutation();
+		expect(
+			fork2.mutateParsedJson((body) => {
+				const msgs = body.messages as Array<{
+					content: Array<{ text: string }>;
+				}>;
+				msgs[0].content[0].text = "mutated";
+			}),
+		).toBe(true);
+		const origMsgs = original.getParsedJson()?.messages as Array<{
+			content: Array<{ text: string }>;
+		}>;
+		expect(origMsgs[0].content[0].text).toBe("hi");
 	});
 });

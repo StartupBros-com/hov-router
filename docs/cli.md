@@ -1,6 +1,6 @@
-# better-ccflare CLI Documentation
+# HoV Router CLI Documentation
 
-The better-ccflare CLI provides a command-line interface for managing OAuth accounts, monitoring usage statistics, and controlling the load balancer.
+The HoV Router CLI provides a command-line interface for managing accounts, monitoring usage statistics, and controlling the load balancer. Use `hov-router`; older command names such as `hov-router` remain equivalent, and existing `HOV_ROUTER_*` configuration names remain unchanged.
 
 ## Table of Contents
 
@@ -20,49 +20,43 @@ The better-ccflare CLI provides a command-line interface for managing OAuth acco
 
 ## Installation and Setup
 
-### Prerequisites
-
-- Bun runtime (>= 1.2.8)
-- Node.js compatible system
+**New hosts only.** If a Router already exists, use [shared-client setup](agent-setup.md#shared-client-only) with its owner-confirmed origin and authentication. Skip installation, provider setup, and server commands.
 
 ### Installation
 
-1. Clone the repository:
-```bash
-git clone https://github.com/tombii/better-ccflare.git
-cd better-ccflare
-```
+For agent-assisted setup, use the [agent setup guide](agent-setup.md). For manual installation, follow the [Linux x86_64 release installation](reference.md#install-the-linux-x86_64-release) for the current release: download, verify the pinned SHA-256, then run. [Signed provenance verification](./hov-router-releases.md#optional-consumer-provenance-verification) is optional and available before the first run. You can also [build from source](reference.md#install-from-source). Router npm packages, container images, and other-platform binaries are not published. Upstream registry packages and releases are not Router distributions.
 
-2. Install dependencies:
-```bash
-bun install
-```
-
-3. Build the CLI:
-```bash
-bun run build
-```
-
-4. Run the CLI:
-```bash
-bun run cli [command]
-# or if globally installed:
-better-ccflare [command]
-```
+The examples below assume you completed the optional [PATH setup](reference.md#optional-add-commands-to-path) or the source install, which provide both command names. Without PATH setup, replace `hov-router` with the installed binary's full path, `"$HOME/.local/lib/hov-router/<version>/hov-router"`. Releases 3.7.0 and later and new source builds display HoV Router through every alias; the earlier 3.6.2 binary still prints its original product name. After building, source-checkout commands such as `bun run cli [command]` remain supported. In a second terminal, use the same installation directory on PATH or the same explicit binary path.
 
 ### First-time Setup
 
-1. Add your first OAuth account:
+1. Start the server before adding an account, and leave it running:
 ```bash
-bun run cli --add-account myaccount --mode claude-oauth --priority 0
+HOV_ROUTER_HOST=127.0.0.1 hov-router --serve --port 8080
 ```
 
-2. Start the load balancer server:
+2. In another terminal, add your first OAuth account against that server:
 ```bash
-bun run cli --serve
-# or just:
-bun start
+hov-router --add-account myaccount --mode claude-oauth --priority 0 --api-url http://127.0.0.1:8080
 ```
+
+Use the same local user and database configuration in both terminals. Account creation writes to the local database, then reviews routing through the live server. Use `claude-oauth` for Claude OAuth.
+
+3. Inspect live routing without changing policy:
+```bash
+hov-router routing list --api-url http://127.0.0.1:8080
+```
+
+The explicit `--api-url` matters: managed-routing commands otherwise default to `http://127.0.0.1:8788` unless `HOV_ROUTER_API_URL` is set. If port 8080 is occupied, choose an unused port and use it consistently for the server, account review, routing commands, dashboard, and client. If API authentication is enabled, see [Managed Routing](#managed-routing-live-server) for `HOV_ROUTER_ADMIN_API_KEY` setup.
+
+A failed post-create routing review does **not** undo account creation. If the CLI printed a created account ID before reporting failure or incomplete routing, keep that ID rather than adding the account again. Once the server is reachable and authentication is configured, inspect it with:
+```bash
+hov-router routing detail <account-id> --api-url http://127.0.0.1:8080
+```
+
+Review failures also do not roll back any family changes already applied; see [Post-create routing review](#post-create-routing-review) for partial-result behavior.
+
+4. Open [the dashboard](http://127.0.0.1:8080/dashboard) and follow [Configure Claude SDK](reference.md#configure-claude-sdk) instructions for client setup and authentication.
 
 ## Global Options and Help
 
@@ -82,15 +76,17 @@ bun run cli -h
 
 ### Help Output Format
 
-```
-🎯 better-ccflare - Load Balancer for Claude
+Current source builds use this format, with the installed version in the heading:
 
-Usage: better-ccflare [options]
+```
+🎯 HoV Router v<version> - Load Balancer for Claude
+
+Usage: hov-router [options]
+Earlier command names, such as hov-router, remain supported aliases.
 
 Options:
   --serve              Start API server with dashboard
   --port <number>      Server port (default: 8080, or PORT env var)
-  --logs [N]           Stream latest N lines then follow
   --stats              Show statistics (JSON output)
   --add-account <name> Add a new account
     --mode <ACCOUNT_MODE>  Account mode (default: claude-oauth; see canonical list below)
@@ -101,7 +97,10 @@ Options:
   --pause <name>       Pause an account
   --resume <name>      Resume an account
   --set-priority <name> <priority> Set account priority (0-100)
+  --set-renewal <name> <YYYY-MM-DD|none> [monthly|yearly]
+                       Set or clear the date an account's subscription renews (display only)
   --analyze            Analyze database performance
+  --build-indexes      Build the request indexes startup skips on a large database
   --repair-db          Check and repair database integrity
   --reset-stats        Reset usage statistics
   --clear-history      Clear request history
@@ -142,7 +141,7 @@ bun run cli --add-account <name> --mode <claude-oauth|console|zai|minimax|deepse
   - `codex`: Codex (OpenAI OAuth) provider
   - `xai`: xAI/Grok provider (imports local Grok CLI OAuth credentials)
   - `ollama`: Ollama local provider (no API key required)
-  - `meta`: Meta Model API provider (API key). `meta` is canonical; `muse-spark` remains server-side HTTP ingress compatibility only.
+  - `meta`: Meta Model API provider (API key).
 - `--priority`: Account priority (optional, defaults to 0)
   - Range: 0-100
   - Lower numbers indicate higher priority in load balancing
@@ -213,7 +212,7 @@ bun run cli --force-reset-rate-limit <name>
 - Clears `rate_limit_reset`
 - Clears `rate_limit_status`
 - Clears `rate_limit_remaining`
-- Attempts to trigger immediate usage polling on running local servers
+- Attempts to trigger immediate usage polling on running local servers. A server skips that poll while the usage endpoint's last 429 `retry-after` is still running, because any usage request inside the wait restarts it.
 
 #### `--resume <name>`
 
@@ -259,6 +258,29 @@ bun run cli --set-priority development-account 50
 bun run cli --set-priority backup-account 90
 ```
 
+#### `--set-renewal <name> <YYYY-MM-DD|none> [monthly|yearly]`
+
+Record the date an account's subscription renews, so `--list` and the dashboard show when it next renews (for example, to cancel it before then). Routing never reads it. Like `--set-priority`, this command writes the database at `HOV_ROUTER_DB_PATH`, or the [default location](#database-location) when that is unset; on a live server, `POST /api/accounts/:accountId/renewal` does the same thing.
+
+**Parameters:**
+- `name`: Account name to update
+- `YYYY-MM-DD`: any past or future date the subscription renews on, or `none` to clear the date. A bare day such as `18` is refused.
+- `monthly|yearly`: optional; when omitted the stored interval is kept, or `monthly` when none is stored
+
+**Example:**
+```bash
+# Renews on the 18th of every month
+bun run cli --set-renewal pro-tertiary 2026-08-18
+
+# Renews every year on March 1
+bun run cli --set-renewal annual-account 2026-03-01 yearly
+
+# Clear it
+bun run cli --set-renewal pro-tertiary none
+```
+
+`--list` then shows the next renewal after the account, for example `pro-tertiary (codex mode, priority 0) · renews 2026-12-18 (in 4 days)`. A Codex account with no date set by hand shows the paid-period end its ChatGPT sign-in reported, marked `estimated` once that date has passed and been rolled forward monthly.
+
 ### Managed Routing (Live Server)
 
 The managed-routing CLI controls the same authoritative live-server policy used by the dashboard and proxy.
@@ -266,11 +288,11 @@ The managed-routing CLI controls the same authoritative live-server policy used 
 #### Exact command surface
 
 ```bash
-better-ccflare routing list [--api-url <loopback-url>] [--json]
-better-ccflare routing detail <account-id> [--api-url <loopback-url>] [--json]
-better-ccflare routing preview <family> [--managed-model <model>] [--api-url <loopback-url>] [--json]
-better-ccflare routing apply <family> --preview-id <id> --proposal-id <id> --managed-model <model> --yes [--api-url <loopback-url>] [--json]
-better-ccflare routing manual <family> --yes [--api-url <loopback-url>] [--json]
+hov-router routing list [--api-url <loopback-url>] [--json]
+hov-router routing detail <account-id> [--api-url <loopback-url>] [--json]
+hov-router routing preview <family> [--managed-model <model>] [--api-url <loopback-url>] [--json]
+hov-router routing apply <family> --preview-id <id> --proposal-id <id> --managed-model <model> --yes [--api-url <loopback-url>] [--json]
+hov-router routing manual <family> --yes [--api-url <loopback-url>] [--json]
 ```
 
 `<family>` must be `fable`, `opus`, `sonnet`, or `haiku`. Unattended or JSON apply requires the complete displayed tuple plus `--yes`; unattended or JSON Manual rollback requires `--yes`. In an interactive TTY, `routing apply` may omit the tuple and `--yes`, and `routing manual` may omit `--yes`; the CLI then performs the review and confirmation flow described below.
@@ -278,12 +300,12 @@ better-ccflare routing manual <family> --yes [--api-url <loopback-url>] [--json]
 The CLI calls the running management API instead of opening the local database or reimplementing capability and precedence rules. The API origin resolves in this order:
 
 1. `--api-url <loopback-url>`;
-2. `BETTER_CCFLARE_API_URL`;
+2. `HOV_ROUTER_API_URL`;
 3. `http://127.0.0.1:8788`.
 
 Only an HTTP or HTTPS loopback origin is accepted. A URL with a non-loopback host, credentials, path, query, or fragment is rejected. `--api-url` is valid only with a `routing` command or the packaged `--add-account` post-create workflow.
 
-If API authentication is configured, set `BETTER_CCFLARE_ADMIN_API_KEY` in the process environment. There is deliberately no admin-key CLI flag. Use a better-ccflare admin key, not a provider credential or API-only key. The client sends it as `x-api-key`, redacts it from text/JSON/errors, and rejects redirects instead of forwarding a credentialed request.
+If API authentication is configured, set `HOV_ROUTER_ADMIN_API_KEY` in the process environment. There is deliberately no admin-key CLI flag. Use a Router admin key, not a provider credential or API-only key. The client sends it as `x-api-key`, redacts it from text/JSON/errors, and rejects redirects instead of forwarding a credentialed request.
 
 #### Read and preview commands
 
@@ -355,11 +377,11 @@ Do not send a replacement assignment or clear the combo, rules, Managed model, M
 #### Safe automation
 
 - Keep the server target on loopback; the managed-routing client rejects non-loopback hosts and credential-bearing URLs.
-- Supply the admin key through `BETTER_CCFLARE_ADMIN_API_KEY`, never a command-line argument that can leak through process listings or shell history.
+- Supply the admin key through `HOV_ROUTER_ADMIN_API_KEY`, never a command-line argument that can leak through process listings or shell history.
 - Treat JSON as a redacted reporting format; it must not include credentials, model mappings containing secrets, or raw authentication material.
 - Use `--json` with `routing` commands only; `--add-account --json` is rejected before creating an account.
 - Automate list, detail, and preview freely, but require explicit reviewed identifiers and confirmation for apply.
-- Never validate Managed routing by sending scripted inference to Anthropic or Codex. Use natural traffic and aggregate diagnostics for a live canary.
+- Use natural traffic and aggregate diagnostics for the Managed canary. A [bounded CLI route check](agent-setup.md#5-connect-claude-code-and-prove-the-route) does not replace that sample.
 
 ### Statistics and History
 
@@ -419,6 +441,28 @@ bun run cli --analyze
 - Index usage statistics
 - Query optimization suggestions
 
+#### `--build-indexes`
+
+Build `idx_requests_account_valuation`, which startup skips once `requests` spans more than 100,000 rows ([why](database.md#requests-table)). Until it exists, usage-window valuation, including the public value feed, reads every request row in each open window.
+
+**Syntax:**
+```bash
+timeout -s KILL <seconds> hov-router --build-indexes
+```
+
+**Effects:**
+- Reads the whole `requests` table and holds the database write lock until the index is built. A running server keeps answering requests and reading, but its writes queue on its writer thread until the build ends, and a request that waits on a write, such as saving a refreshed OAuth token, waits with them. A server running with `HOV_ROUTER_DB_WRITER_WORKER=0` writes on its main thread, where each write blocks request handling for up to its busy timeout, so stop that server before building.
+- Prints how long it held the lock, or that the index already exists.
+- Stopping the process, even with `SIGKILL`, rolls the build back and leaves the database as it was, so `timeout` caps the lock, though a write queued behind a stopped build can still wait a few seconds more. Run it again to retry.
+
+**Choosing the cap:** while the lock is held, a running server keeps its writes in memory and drops what arrives past either of two limits:
+- 2,000 metadata writes, at about 4–6 per proxied request.
+- With payload capture on (the default; `STORE_PAYLOADS=false` turns it off), 1,000 captured payloads totalling 100 MiB.
+
+Pick a cap shorter than the time the tighter limit lasts at the current traffic. At 4 requests per second, the metadata limit lasts about 80 s, but 100 MiB of payloads lasts about 25 s if each request captures 1 MiB. When the build cannot finish inside that time, stop the server and run it without `timeout`.
+
+How long the build takes depends on the disk as much as on the table. On a table of about 1.1 million rows, a test build on a copy estimated about 48 s while another workload saturated the host's disk, and the real build on a calm disk held the lock for 1.9 s. Before a capped run, read the database file twice in a row and time the second read: if it is nearly as slow as the first, the file is not staying in the OS cache and the build will run long ([measuring on a shared disk](solutions/workflow-issues/judge-a-read-path-change-by-pages-fetched-not-wall-time-on-a-shared-disk.md)).
+
 #### `--repair-db`
 
 Check and repair database integrity issues.
@@ -443,7 +487,7 @@ bun run cli --repair-db
 
 **Example output:**
 ```
-🔧 BETTER-CCFLARE DATABASE REPAIR
+🔧 HOV ROUTER DATABASE REPAIR
 ══════════════════════════════════════════════════
 
 🔍 Checking database integrity...
@@ -485,6 +529,10 @@ bun run cli
 bun run cli --serve
 ```
 
+#### `agy-adapter`
+
+A subcommand, not a flag: `hov-router agy-adapter [options]` runs the loopback adapter that drives the Antigravity CLI behind an `anthropic-compatible` account. It starts no Router and opens no Router database. See [Antigravity through Claude Code](antigravity-adapter.md) for setup and `hov-router agy-adapter --help` for the options.
+
 ### Server and Monitoring
 
 #### `--serve`
@@ -503,26 +551,12 @@ bun run cli --serve [--port <number>]
 - API endpoint: `http://localhost:8080`
 - Dashboard: `http://localhost:8080/dashboard`
 
-#### `--logs [N]`
+#### Streaming logs
 
-Stream request logs in real-time.
-
-**Syntax:**
-```bash
-bun run cli --logs [N]
-```
-
-**Options:**
-- `N`: Number of historical lines to display before streaming (optional)
-
-**Examples:**
-```bash
-# Stream live logs only
-bun run cli --logs
-
-# Show last 50 lines then stream
-bun run cli --logs 50
-```
+The CLI has no log-streaming flag; `--logs` was removed and is now rejected as an unknown argument. To follow logs:
+- Open the dashboard's **Logs** tab (`http://localhost:8080/dashboard`, then Logs), which streams from `/api/logs/stream`.
+- Under systemd, follow the unit's journal: `journalctl -u <unit> -f`.
+- In a foreground run, logs are written to the terminal that started the server.
 
 ## Usage Examples
 
@@ -558,13 +592,9 @@ bun start
 
 # Start server on custom port
 bun run cli --serve --port 3000
-
-# Stream logs
-bun run cli --logs
-
-# View last 100 lines then stream
-bun run cli --logs 100
 ```
+
+Follow its logs in the dashboard's Logs tab, or in the terminal that started it.
 
 ### Managing Rate Limits
 
@@ -625,26 +655,26 @@ bun run cli --set-priority primary-account 10  # Restore normal priority
 
 ### Configuration File Location
 
-better-ccflare stores its configuration in platform-specific directories:
+HoV Router stores its configuration in the existing platform-specific directories:
 
 #### macOS/Linux
 ```
-~/.config/better-ccflare/better-ccflare.json
+~/.config/hov-router/hov-router.json
 ```
 
 Or if `XDG_CONFIG_HOME` is set:
 ```
-$XDG_CONFIG_HOME/better-ccflare/better-ccflare.json
+$XDG_CONFIG_HOME/hov-router/hov-router.json
 ```
 
 #### Windows
 ```
-%LOCALAPPDATA%\better-ccflare\better-ccflare.json
+%LOCALAPPDATA%\hov-router\hov-router.json
 ```
 
 Or fallback to:
 ```
-%APPDATA%\better-ccflare\better-ccflare.json
+%APPDATA%\hov-router\hov-router.json
 ```
 
 ### Configuration Structure
@@ -664,8 +694,8 @@ Or fallback to:
 ### Database Location
 
 The SQLite database follows the same directory structure:
-- **macOS/Linux**: `~/.config/better-ccflare/better-ccflare.db`
-- **Windows**: `%LOCALAPPDATA%\better-ccflare\better-ccflare.db`
+- **macOS/Linux**: `~/.config/hov-router/hov-router.db`
+- **Windows**: `%LOCALAPPDATA%\hov-router\hov-router.db`
 
 ## Environment Variables
 
@@ -673,18 +703,18 @@ The SQLite database follows the same directory structure:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `better-ccflare_CONFIG_PATH` | Override config file location | Platform default |
-| `better-ccflare_DB_PATH` | Override database location | Platform default |
+| `HOV_ROUTER_CONFIG_PATH` | Override config file location | Platform default |
+| `HOV_ROUTER_DB_PATH` | Override database location | Platform default |
 | `PORT` | Server port | 8080 |
 | `CLIENT_ID` | OAuth client ID | 9d1c250a-e61b-44d9-88ed-5944d1962f5e |
-| `BETTER_CCFLARE_API_URL` | Loopback origin for live managed-routing CLI operations | `http://127.0.0.1:8788` |
-| `BETTER_CCFLARE_ADMIN_API_KEY` | Admin API key for live-server managed-routing CLI operations when authentication is enabled | Unset |
+| `HOV_ROUTER_API_URL` | Loopback origin for live managed-routing CLI operations | `http://127.0.0.1:8788` |
+| `HOV_ROUTER_ADMIN_API_KEY` | Admin API key for live-server managed-routing CLI operations when authentication is enabled | Unset |
 
 ### Load Balancing
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `LB_STRATEGY` | Load balancing strategy (only 'session' is supported) | session |
+| `LB_STRATEGY` | Load balancing strategy; see [available strategies](load-balancing.md#available-strategies) | session |
 
 ### Retry Configuration
 
@@ -706,7 +736,7 @@ The SQLite database follows the same directory structure:
 |----------|-------------|---------|
 | `LOG_LEVEL` | Log verbosity (DEBUG/INFO/WARN/ERROR) | INFO |
 | `LOG_FORMAT` | Output format (pretty/json) | pretty |
-| `better-ccflare_DEBUG` | Enable debug mode (1/0) - enables console output | 0 |
+| `HOV_ROUTER_DEBUG` | Enable debug mode (1/0) - enables console output | 0 |
 
 ### Pricing and Features
 
@@ -753,12 +783,12 @@ The SQLite database follows the same directory structure:
 **Problem**: "Database is locked" or corruption errors
 
 **Solutions**:
-1. Stop all better-ccflare processes
+1. Stop the Router processes using the affected database, regardless of command alias
 2. Check file permissions on database
 3. Backup and recreate if corrupted:
    ```bash
-   cp ~/.config/better-ccflare/better-ccflare.db ~/.config/better-ccflare/better-ccflare.db.backup
-   rm ~/.config/better-ccflare/better-ccflare.db
+   cp ~/.config/hov-router/hov-router.db ~/.config/hov-router/hov-router.db.backup
+   rm ~/.config/hov-router/hov-router.db
    ```
 
 ### Debug Mode
@@ -767,48 +797,19 @@ Enable detailed logging for troubleshooting:
 
 ```bash
 # Enable debug logging
-export BETTER_CCFLARE_DEBUG=1
+export HOV_ROUTER_DEBUG=1
 export LOG_LEVEL=DEBUG
 
 # Run with verbose output
 bun run cli --list
-
-# Stream debug logs
-bun run cli --logs
 ```
-
-## Auto quality session controls
-
-These commands operate on an already enrolled durable session; they do not create credentials, start the proxy, read its database or make inference requests. The policy is disabled by default. Use the same verified inference API-key principal that owns the session. The required `--origin` must be an explicit loopback HTTP(S) origin with no userinfo/path/query/fragment, and `--credential-env` names an already supplied environment variable. Do not put the secret itself in arguments, output, examples or a request URL.
-
-The following commands are examples for a separately authorized **local test instance**, not production activation. `EXISTING_INFERENCE_KEY` denotes an existing process environment variable; these commands do not set it:
-
-```bash
-better-ccflare --quality-routing-status session-example \
-  --origin http://127.0.0.1:8081 --credential-env EXISTING_INFERENCE_KEY
-better-ccflare --quality-routing-retry-preferred session-example \
-  --origin http://127.0.0.1:8081 --credential-env EXISTING_INFERENCE_KEY
-```
-
-Status is read-only. Retry first reads the incarnation/revision, then submits one idempotency token and the expected revision. A lost transport response gets one identical redelivery, not a new operation. A new invocation is a new operation. Retry does not immediately send inference; the next authorized root request performs selection. Re-selecting the same `/model` choice merely continues the session and is not a substitute for explicit retry.
-
-The equivalent authenticated API is:
-
-- `GET /v1/quality-routing/sessions/:sessionId`
-- `POST /v1/quality-routing/sessions/:sessionId/retry-preferred` with `Content-Type: application/json` and exactly `incarnation`, positive integer `expectedIntentRevision`, and a nonempty `idempotencyToken` (maximum 512 characters). The body limit is 4096 bytes, including streamed bodies.
-
-Status returns `known`, intent revision/preference, pending/in-flight state, current decision and last successful home/decision. Unknown/expired sessions are not resurrected. Disabled/unknown routes return 404, missing authority 401, stale/conflicting/unresolved mutations 409, and bounded-state capacity refusal 429. Commands emit JSON and exit nonzero on refusal. Redirects are refused. Ambient HTTP/HTTPS/ALL proxy variables cause `proxy-environment-denied` before credential access or transport, even for loopback; `NO_PROXY` is not a bypass.
-
-**Installed-binary verification — 2026-10-03, `312ff63d`:** the independently hash-verified production executable passed **17/17 tests (149 assertions)** and **22/22 historical checks** under `env -i` / `bwrap --unshare-all`, with synthetic loopback services and no provider calls. Physical executable-directory `/app/.env` fallback, project fallback, precedence/expansion, control-mode credential refusal, proxy denial and redirect refusal passed. The actual compiled retry command produced GET → POST → POST with identical idempotency-bearing bodies and one synthetic mutation after a lost response. This proves CLI transport/redelivery against a synthetic receipt server, not live-handler persistence or live-provider routing.
-
-Auto was separately authorized and enabled at **2026-10-03 04:42:21Z**, with zero paid-spend grants. Production discovery lists six preserved manual choices plus four quality choices; an unused session returns HTTP 404 with `{"status":"unknown"}`, not disabled. The earlier `0666336e` **21/22, exit 1** smoke is retained as [historical evidence](troubleshooting.md#auto-quality-routing), not a current fallback blocker. [Issue #398](https://github.com/StartupBros-com/better-ccflare/issues/398) remains open for selected-account eligibility, real interactive tool-rich Auto/home/worker/fallback acceptance and the original picker report.
 
 ### Getting Support
 
 1. Check existing documentation in `/docs`
 2. Review debug logs for detailed error messages
 3. Ensure all dependencies are up to date
-4. File an issue with reproduction steps
+4. File an issue with reproduction steps at [StartupBros-com/hov-router/issues](https://github.com/StartupBros-com/hov-router/issues).
 
 ### Best Practices
 
@@ -831,7 +832,7 @@ Auto was separately authorized and enabled at **2026-10-03 04:42:21Z**, with zer
    - Protect configuration directory permissions
    - Don't share OAuth tokens or session data
    - Rotate accounts periodically
-   - Monitor logs with `bun run cli --logs` for suspicious activity
+   - Monitor logs in the dashboard's Logs tab for suspicious activity
 
 4. **Performance**
    - Use accounts with higher rate limits for heavy workloads

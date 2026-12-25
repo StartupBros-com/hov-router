@@ -3,13 +3,13 @@ import {
 	computeWindowStartMs,
 	getModelFamily,
 	weeklyScopedWindowKey,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import {
 	type AnyUsageData,
 	type CodexSubscriptionFacts,
 	getCodexSubscriptionFacts,
 	usageCache,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 import type {
 	Account,
 	AccountBindingConstraint,
@@ -17,7 +17,7 @@ import type {
 	QualityApprovedLine,
 	QualityProvider,
 	QualitySpendGrant,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 export interface AutoCapacityOptions {
 	readonly accountId: string;
@@ -30,6 +30,47 @@ export interface AutoCapacityOptions {
 	readonly accessToken?: string | null;
 	/** Trusted current policy only; never provider payload or request headers. */
 	readonly spendGrants: readonly QualitySpendGrant[];
+}
+
+/** Subscription helpers use the actual native model line and never spend grants. */
+export function isAnthropicSubscriptionHelperAdmitted(
+	account: Account,
+	physicalModel: string,
+	accessToken = account.access_token ?? "",
+): boolean {
+	if (
+		account.provider !== "anthropic" ||
+		account.custom_endpoint ||
+		account.api_key?.trim() ||
+		!account.refresh_token?.trim() ||
+		!accessToken ||
+		account.access_token !== accessToken
+	)
+		return false;
+	const family = getModelFamily(physicalModel);
+	if (
+		family !== "fable" &&
+		family !== "opus" &&
+		family !== "sonnet" &&
+		family !== "haiku"
+	)
+		return false;
+	const snapshot = usageCache.getAnthropicSubscriptionEvidence(
+		account.id,
+		accessToken,
+		account.custom_endpoint,
+	);
+	return (
+		snapshot !== null &&
+		evaluateAutoCapacity(snapshot.data, {
+			accountId: account.id,
+			provider: "anthropic",
+			line: `claude-${family}`,
+			requestModel: physicalModel,
+			observedAt: snapshot.observedAt,
+			spendGrants: [],
+		}).status === "admit"
+	);
 }
 
 /** Mandatory Auto policy, intentionally separate from manual/predictive flags. */
@@ -619,6 +660,11 @@ export function getBindingConstraint(
 export type HardCapacityScope = "account" | "family";
 
 export interface HardCapacityExclusion {
+	/**
+	 * Set only on a native-quota admission row built from a stored extra-usage
+	 * hold. `evaluateHardCapacity` never sets it.
+	 */
+	readonly source?: "extra_usage_hold";
 	readonly scope: HardCapacityScope;
 	readonly window: string;
 	readonly windowKind: "session" | "weekly_all" | "weekly_scoped";
@@ -972,33 +1018,6 @@ export function getWeeklyQuotaPressure(
 		}
 	}
 	return best;
-}
-
-/**
- * Compare pressure bands only when provider, plan class, and weekly-window kind
- * are positively known and identical. Positive means the left side is preferred.
- */
-export function compareQuotaPressure(
-	left: WeeklyQuotaPressure | null,
-	right: WeeklyQuotaPressure | null,
-): -1 | 0 | 1 | null {
-	if (left === null || right === null) return null;
-	const a = left.comparator;
-	const b = right.comparator;
-	if (
-		a.provider === null ||
-		a.billingClass === null ||
-		b.provider === null ||
-		b.billingClass === null ||
-		a.provider !== b.provider ||
-		a.billingClass !== b.billingClass ||
-		a.windowKind !== b.windowKind
-	) {
-		return null;
-	}
-	const difference =
-		PRESSURE_BAND_RANK[left.band] - PRESSURE_BAND_RANK[right.band];
-	return difference === 0 ? 0 : difference > 0 ? 1 : -1;
 }
 
 export function getUsageThrottleStatus(

@@ -3,7 +3,7 @@ import type {
 	AccountRoutingOverview,
 	ComboFamily,
 	ComboRoutingAvailabilityReason,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 type EffectiveView = AccountRoutingOverview["effective"][number];
 type EffectiveMember = EffectiveView["resolution"]["members"][number];
@@ -49,7 +49,6 @@ function account(
 		sessionInfo: "fixture",
 		priority,
 		autoFallbackEnabled: true,
-		autoRefreshEnabled: true,
 		customEndpoint: null,
 		modelMappings: null,
 		usageUtilization: null,

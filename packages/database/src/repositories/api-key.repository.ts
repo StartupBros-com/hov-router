@@ -1,4 +1,4 @@
-import { type ApiKey, type ApiKeyRow, toApiKey } from "@better-ccflare/types";
+import { type ApiKey, type ApiKeyRow, toApiKey } from "@hov-router/types";
 import { BaseRepository } from "./base.repository";
 
 export class ApiKeyRepository extends BaseRepository<ApiKey> {
@@ -6,7 +6,7 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	 * Find all API keys, ordered by creation date (newest first)
 	 */
 	async findAll(): Promise<ApiKey[]> {
-		const rows = await this.query<ApiKeyRow>(`
+		const rows = await this.queryMain<ApiKeyRow>(`
 			SELECT
 				id, name, hashed_key, prefix_last_8, created_at,
 				last_used, usage_count, is_active, role
@@ -20,7 +20,7 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	 * Find only active API keys
 	 */
 	async findActive(): Promise<ApiKey[]> {
-		const rows = await this.query<ApiKeyRow>(`
+		const rows = await this.queryMain<ApiKeyRow>(`
 			SELECT
 				id, name, hashed_key, prefix_last_8, created_at,
 				last_used, usage_count, is_active, role
@@ -31,11 +31,8 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return rows.map(toApiKey);
 	}
 
-	/**
-	 * Find API key by ID
-	 */
 	async findById(id: string): Promise<ApiKey | null> {
-		const row = await this.get<ApiKeyRow>(
+		const row = await this.getMain<ApiKeyRow>(
 			`
 			SELECT
 				id, name, hashed_key, prefix_last_8, created_at,
@@ -49,29 +46,8 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? toApiKey(row) : null;
 	}
 
-	/**
-	 * Find API key by hashed key (for authentication)
-	 */
-	async findByHashedKey(hashedKey: string): Promise<ApiKey | null> {
-		const row = await this.get<ApiKeyRow>(
-			`
-			SELECT
-				id, name, hashed_key, prefix_last_8, created_at,
-				last_used, usage_count, is_active, role
-			FROM api_keys
-			WHERE hashed_key = ? AND is_active = 1
-		`,
-			[hashedKey],
-		);
-
-		return row ? toApiKey(row) : null;
-	}
-
-	/**
-	 * Find API key by name
-	 */
 	async findByName(name: string): Promise<ApiKey | null> {
-		const row = await this.get<ApiKeyRow>(
+		const row = await this.getMain<ApiKeyRow>(
 			`
 			SELECT
 				id, name, hashed_key, prefix_last_8, created_at,
@@ -85,11 +61,8 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? toApiKey(row) : null;
 	}
 
-	/**
-	 * Check if an API key name already exists
-	 */
 	async nameExists(name: string): Promise<boolean> {
-		const row = await this.get<{ count: number }>(
+		const row = await this.getMain<{ count: number }>(
 			`
 			SELECT COUNT(*) as count
 			FROM api_keys
@@ -101,9 +74,6 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return row ? row.count > 0 : false;
 	}
 
-	/**
-	 * Create a new API key
-	 */
 	async create(apiKey: Omit<ApiKeyRow, "usage_count">): Promise<void> {
 		await this.run(
 			`
@@ -157,6 +127,24 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	}
 
 	/**
+	 * Disable the key unless no other key is active. The check and the write
+	 * are one statement, so two of these at once cannot both pass.
+	 */
+	async disableKeepingOneActive(id: string): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`
+			UPDATE api_keys
+			SET is_active = 0
+			WHERE id = ?
+				AND EXISTS (SELECT 1 FROM api_keys WHERE is_active = 1 AND id <> ?)
+		`,
+			[id, id],
+		);
+
+		return changes > 0;
+	}
+
+	/**
 	 * Enable (reactivate) a disabled API key
 	 */
 	async enable(id: string): Promise<boolean> {
@@ -188,8 +176,25 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	}
 
 	/**
-	 * Update the role of an API key
+	 * Delete the key unless it is active and no other key is. The check and
+	 * the write are one statement, as in disableKeepingOneActive.
 	 */
+	async deleteKeepingOneActive(id: string): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`
+			DELETE FROM api_keys
+			WHERE id = ?
+				AND (
+					is_active = 0
+					OR EXISTS (SELECT 1 FROM api_keys WHERE is_active = 1 AND id <> ?)
+				)
+		`,
+			[id, id],
+		);
+
+		return changes > 0;
+	}
+
 	async updateRole(id: string, role: "admin" | "api-only"): Promise<boolean> {
 		const changes = await this.runWithChanges(
 			`
@@ -203,20 +208,14 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 		return changes > 0;
 	}
 
-	/**
-	 * Count the number of active API keys
-	 */
 	async countActive(): Promise<number> {
-		const row = await this.get<{ count: number }>(`
+		const row = await this.getMain<{ count: number }>(`
 			SELECT COUNT(*) as count
 			FROM api_keys
 			WHERE is_active = 1
 		`);
 
-		// Bun.SQL returns COUNT(*) on PostgreSQL as a JavaScript string
-		// (BIGINT is stringified, see Bun#22188). Coerce to Number so the
-		// public return type stays a plain number and downstream `toBe(N)`
-		// assertions hold on both dialects.
+		// Coerce to Number so the public return type stays a plain number.
 		return Number(row?.count) || 0;
 	}
 
@@ -224,12 +223,12 @@ export class ApiKeyRepository extends BaseRepository<ApiKey> {
 	 * Count the total number of API keys (active and inactive)
 	 */
 	async countAll(): Promise<number> {
-		const row = await this.get<{ count: number }>(`
+		const row = await this.getMain<{ count: number }>(`
 			SELECT COUNT(*) as count
 			FROM api_keys
 		`);
 
-		// See countActive() for the Bun.SQL BIGINT-as-string caveat.
+		// Coerce to Number, as countActive() does.
 		return Number(row?.count) || 0;
 	}
 

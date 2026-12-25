@@ -22,12 +22,16 @@ import {
 	it,
 	mock,
 } from "bun:test";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import { TIME_CONSTANTS } from "@hov-router/core";
+import type { DatabaseOperations } from "@hov-router/database";
+import type { IntegrityStatus } from "@hov-router/types";
+
+const { SECOND, MINUTE, HOUR } = TIME_CONSTANTS;
 
 // ---------------------------------------------------------------------------
 // Module mock — must be declared before importing the scheduler so that
 // bun's module resolution picks up the mock when it resolves
-// @better-ccflare/database. The scheduler imports `runIntegrityCheckInWorker`
+// @hov-router/database. The scheduler imports `runIntegrityCheckInWorker`
 // as a value (only thing we need to fake); `DatabaseOperations` is a
 // type-only import and is erased at runtime, so it doesn't need a stub.
 // ---------------------------------------------------------------------------
@@ -51,24 +55,25 @@ const mockRunIntegrityCheckInWorker = mock(
 // mock.module replaces the WHOLE module globally and across file boundaries
 // in Bun (no per-file isolation without --isolate), so spread the real
 // module's exports and only override runIntegrityCheckInWorker — otherwise
-// other test files importing @better-ccflare/database later in the same
+// other test files importing @hov-router/database later in the same
 // process would lose every other export (DatabaseFactory, DatabaseOperations,
 // etc.) this file doesn't otherwise need to touch.
-const actualDatabase = await import("@better-ccflare/database");
+const actualDatabase = await import("@hov-router/database");
 
-mock.module("@better-ccflare/database", () => ({
+mock.module("@hov-router/database", () => ({
 	...actualDatabase,
 	runIntegrityCheckInWorker: mockRunIntegrityCheckInWorker,
 }));
 
 // Restore the real module once this file's tests finish so later test files
 // in the same process (mock.module has no per-file isolation without
-// --isolate) resolve the real @better-ccflare/database exports again.
+// --isolate) resolve the real @hov-router/database exports again.
 afterAll(() => {
-	mock.module("@better-ccflare/database", () => actualDatabase);
+	mock.module("@hov-router/database", () => actualDatabase);
 });
 
 import {
+	firstRunDelayMs,
 	runIntegrityCheckOnDemand,
 	startFullIntegrityCheckBackground,
 	startIntegrityScheduler,
@@ -82,6 +87,9 @@ interface MockDbOpsOptions {
 	/** Bytes returned by getDbSizeBytes(); defaults small (below the full-check
 	 *  size threshold) so full checks run normally unless a test overrides it. */
 	dbSizeBytes?: number;
+	/** Fields of getIntegrityStatus() (as restored at startup); defaults to a
+	 *  never-checked database. */
+	status?: Partial<IntegrityStatus>;
 }
 
 function makeDbOps(opts: MockDbOpsOptions = {}): DatabaseOperations {
@@ -113,6 +121,23 @@ function makeDbOps(opts: MockDbOpsOptions = {}): DatabaseOperations {
 	// Default well below the 16 GiB full-check threshold so full checks run
 	// normally; tests that exercise the size-skip path pass a large value.
 	const getDbSizeBytes = mock(async () => opts.dbSizeBytes ?? 1024);
+	const getIntegrityStatus = mock(
+		(): IntegrityStatus => ({
+			status: "unchecked",
+			runningKind: null,
+			lastCheckAt: null,
+			lastError: null,
+			lastQuickCheckAt: null,
+			lastQuickResult: null,
+			lastQuickError: null,
+			lastFullCheckAt: null,
+			lastFullResult: null,
+			lastFullError: null,
+			lastQuickSkipReason: null,
+			lastFullSkipReason: null,
+			...opts.status,
+		}),
+	);
 
 	return {
 		runQuickIntegrityCheck,
@@ -122,6 +147,7 @@ function makeDbOps(opts: MockDbOpsOptions = {}): DatabaseOperations {
 		recordIntegritySkipped,
 		getResolvedDbPath,
 		getDbSizeBytes,
+		getIntegrityStatus,
 	} as unknown as DatabaseOperations;
 }
 
@@ -132,8 +158,8 @@ beforeEach(() => {
 
 describe("startIntegrityScheduler", () => {
 	afterEach(() => {
-		delete process.env.CCFLARE_INTEGRITY_CHECK_INTERVAL;
-		delete process.env.CCFLARE_FULL_INTEGRITY_CHECK_INTERVAL;
+		delete process.env.HOV_ROUTER_INTEGRITY_CHECK_INTERVAL;
+		delete process.env.HOV_ROUTER_FULL_INTEGRITY_CHECK_INTERVAL;
 	});
 
 	it("returns a stop function that doesn't throw", () => {
@@ -146,8 +172,8 @@ describe("startIntegrityScheduler", () => {
 		expect(() => stop()).not.toThrow();
 	});
 
-	it("CCFLARE_INTEGRITY_CHECK_INTERVAL=0 disables only the quick check", () => {
-		process.env.CCFLARE_INTEGRITY_CHECK_INTERVAL = "0";
+	it("HOV_ROUTER_INTEGRITY_CHECK_INTERVAL=0 disables only the quick check", () => {
+		process.env.HOV_ROUTER_INTEGRITY_CHECK_INTERVAL = "0";
 		const dbOps = makeDbOps();
 		const stop = startIntegrityScheduler(dbOps, { fullIntervalHours: 500 });
 		expect(typeof stop).toBe("function");
@@ -155,8 +181,8 @@ describe("startIntegrityScheduler", () => {
 	});
 
 	it("setting both env vars to 0 returns a no-op stop", () => {
-		process.env.CCFLARE_INTEGRITY_CHECK_INTERVAL = "0";
-		process.env.CCFLARE_FULL_INTEGRITY_CHECK_INTERVAL = "0";
+		process.env.HOV_ROUTER_INTEGRITY_CHECK_INTERVAL = "0";
+		process.env.HOV_ROUTER_FULL_INTEGRITY_CHECK_INTERVAL = "0";
 		const dbOps = makeDbOps();
 		const stop = startIntegrityScheduler(dbOps);
 		expect(() => stop()).not.toThrow();
@@ -167,7 +193,7 @@ describe("startIntegrityScheduler", () => {
 	});
 
 	it("garbled env values fall back to default", () => {
-		process.env.CCFLARE_INTEGRITY_CHECK_INTERVAL = "6abc";
+		process.env.HOV_ROUTER_INTEGRITY_CHECK_INTERVAL = "6abc";
 		const dbOps = makeDbOps();
 		const stop = startIntegrityScheduler(dbOps, { fullIntervalHours: 500 });
 		expect(typeof stop).toBe("function");
@@ -198,6 +224,99 @@ describe("startIntegrityScheduler", () => {
 		});
 		expect(typeof stop).toBe("function");
 		stop();
+	});
+
+	it("schedules the first runs from the restored status and starts the repeats only then", () => {
+		const dbOps = makeDbOps({
+			status: { lastQuickCheckAt: Date.now() - HOUR, lastQuickResult: "ok" },
+		});
+		const timeouts: number[] = [];
+		let intervalsStarted = 0;
+		const realSetTimeout = globalThis.setTimeout;
+		const realSetInterval = globalThis.setInterval;
+		globalThis.setTimeout = ((
+			fn: (...args: unknown[]) => void,
+			ms?: number,
+			...rest: unknown[]
+		) => {
+			timeouts.push(ms ?? 0);
+			return realSetTimeout(fn, ms, ...rest);
+		}) as typeof setTimeout;
+		globalThis.setInterval = ((
+			fn: (...args: unknown[]) => void,
+			ms?: number,
+			...rest: unknown[]
+		) => {
+			intervalsStarted++;
+			return realSetInterval(fn, ms, ...rest);
+		}) as typeof setInterval;
+		let stop: () => void;
+		try {
+			stop = startIntegrityScheduler(dbOps, {
+				quickIntervalHours: 6,
+				fullIntervalHours: 24,
+			});
+		} finally {
+			globalThis.setTimeout = realSetTimeout;
+			globalThis.setInterval = realSetInterval;
+		}
+		stop();
+
+		// The quick check passed an hour ago, so it waits out the other ~5 h;
+		// the full check never ran, so it keeps the 30-minute startup delay.
+		expect(timeouts).toHaveLength(2);
+		expect(timeouts[0]).toBeGreaterThan(5 * HOUR - MINUTE);
+		expect(timeouts[0]).toBeLessThanOrEqual(5 * HOUR);
+		expect(timeouts[1]).toBe(30 * MINUTE);
+		// A repeat registered at startup would fire a second check one interval
+		// after boot, shortly after the deferred first one.
+		expect(intervalsStarted).toBe(0);
+	});
+});
+
+describe("firstRunDelayMs", () => {
+	const now = 1_800_000_000_000;
+	const interval = 6 * HOUR;
+	const startup = 30 * SECOND;
+
+	it("a probe that never ran uses the startup delay", () => {
+		expect(firstRunDelayMs(null, null, interval, startup, now)).toBe(startup);
+	});
+
+	it("a probe that passed an hour ago waits out the rest of its interval", () => {
+		expect(firstRunDelayMs(now - HOUR, "ok", interval, startup, now)).toBe(
+			5 * HOUR,
+		);
+	});
+
+	it("a probe that is almost due still waits the startup delay", () => {
+		expect(
+			firstRunDelayMs(now - interval + SECOND, "ok", interval, startup, now),
+		).toBe(startup);
+	});
+
+	it("a probe that is overdue uses the startup delay", () => {
+		expect(firstRunDelayMs(now - 7 * HOUR, "ok", interval, startup, now)).toBe(
+			startup,
+		);
+	});
+
+	it("a probe that last found corruption re-runs at the startup delay", () => {
+		expect(firstRunDelayMs(now - HOUR, "corrupt", interval, startup, now)).toBe(
+			startup,
+		);
+	});
+
+	it("a skipped probe (no verdict) counts as run, like the in-process repeat", () => {
+		expect(firstRunDelayMs(now - HOUR, null, interval, startup, now)).toBe(
+			5 * HOUR,
+		);
+	});
+
+	it("a timestamp from the future waits at most one interval", () => {
+		expect(firstRunDelayMs(now + 3 * HOUR, "ok", interval, startup, now)).toBe(
+			interval,
+		);
 	});
 });
 
@@ -290,7 +409,7 @@ describe("runIntegrityCheckOnDemand", () => {
 		);
 	});
 
-	it("quick falls back to direct call when no SQLite path (e.g. PostgreSQL)", async () => {
+	it("quick falls back to direct call when no SQLite path is resolvable (e.g. :memory:)", async () => {
 		const dbOps = makeDbOps({ dbPath: undefined, quickResult: "ok" });
 		const out = await runIntegrityCheckOnDemand(dbOps, "quick");
 		expect(out.ok).toBe(true);

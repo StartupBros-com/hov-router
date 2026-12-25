@@ -1,10 +1,9 @@
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { jsonResponse } from "@better-ccflare/http-common";
+import type { DatabaseOperations } from "@hov-router/database";
+import { jsonResponse } from "@hov-router/http-common";
 import {
 	checkAllAccountsHealth,
 	checkRefreshTokenHealth,
-	getAccountsNeedingReauth,
-} from "@better-ccflare/proxy";
+} from "@hov-router/proxy";
 
 /**
  * Create a token health handler for all accounts
@@ -22,12 +21,18 @@ export function createTokenHealthHandler(dbOps: DatabaseOperations) {
 }
 
 /**
- * Create a re-authentication needed handler
+ * Create a re-authentication needed handler.
+ *
+ * Answers with the health entries of the accounts that need re-authentication
+ * (id, name, provider, status, message), the same shape /api/token-health
+ * returns. Never the account rows: those carry every stored token and key.
  */
 export function createReauthNeededHandler(dbOps: DatabaseOperations) {
 	return async (): Promise<Response> => {
 		const accounts = await dbOps.getAllAccounts();
-		const needsReauth = getAccountsNeedingReauth(accounts);
+		const needsReauth = checkAllAccountsHealth(accounts).accounts.filter(
+			(health) => health.requiresReauth,
+		);
 
 		return jsonResponse({
 			success: true,
@@ -40,9 +45,6 @@ export function createReauthNeededHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create account token health handler
- */
 export function createAccountTokenHealthHandler(
 	dbOps: DatabaseOperations,
 	accountName: string,
@@ -60,7 +62,6 @@ export function createAccountTokenHealthHandler(
 			);
 		}
 
-		// Find account by name from all accounts
 		const accounts = await dbOps.getAllAccounts();
 		const account = accounts.find((a) => a.name === accountName);
 

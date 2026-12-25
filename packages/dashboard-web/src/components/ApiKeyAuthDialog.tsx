@@ -1,3 +1,4 @@
+import { PRODUCT_NAME } from "@hov-router/core/product-identity";
 import { AlertCircle, Lock } from "lucide-react";
 import { useState } from "react";
 import { Button } from "./ui/button";
@@ -16,12 +17,28 @@ interface ApiKeyAuthDialogProps {
 	isOpen: boolean;
 	onAuthenticate: (apiKey: string) => Promise<boolean>;
 	error?: string | null;
+	/** The same page on the router's Tailscale origin, where an allowed login needs no key. */
+	tailscaleLink?: string | null;
+}
+
+export function TailscaleDashboardLink({ href }: { href: string }) {
+	return (
+		<div className="space-y-3 rounded-md border border-border bg-muted/40 p-3">
+			<p className="text-sm">
+				On a device signed in to Tailscale, the dashboard opens without a key.
+			</p>
+			<Button asChild size="touch" className="w-full">
+				<a href={href}>Open on Tailscale</a>
+			</Button>
+		</div>
+	);
 }
 
 export function ApiKeyAuthDialog({
 	isOpen,
 	onAuthenticate,
 	error: externalError,
+	tailscaleLink,
 }: ApiKeyAuthDialogProps) {
 	const [apiKey, setApiKey] = useState("");
 	const [isLoading, setIsLoading] = useState(false);
@@ -69,13 +86,18 @@ export function ApiKeyAuthDialog({
 
 					<div className="space-y-4 py-4">
 						{displayError && (
-							<div className="rounded-md border border-destructive bg-destructive/10 p-3">
+							<div
+								role="alert"
+								className="rounded-md border border-destructive bg-destructive/10 p-3"
+							>
 								<div className="flex items-center gap-2">
 									<AlertCircle className="h-4 w-4 text-destructive" />
 									<p className="text-sm text-destructive">{displayError}</p>
 								</div>
 							</div>
 						)}
+
+						{tailscaleLink && <TailscaleDashboardLink href={tailscaleLink} />}
 
 						<div className="space-y-2">
 							<Label htmlFor="api-key">API Key</Label>
@@ -91,7 +113,7 @@ export function ApiKeyAuthDialog({
 								className="font-mono"
 							/>
 							<p className="text-xs text-muted-foreground">
-								Enter your better-ccflare API key (starts with "btr-")
+								Enter your {PRODUCT_NAME} API key (starts with "btr-")
 							</p>
 						</div>
 					</div>

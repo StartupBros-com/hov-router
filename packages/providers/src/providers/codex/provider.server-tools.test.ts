@@ -3,11 +3,8 @@ import type {
 	Account,
 	ServerToolCapabilityTuple,
 	ServerToolRequirements,
-} from "@better-ccflare/types";
-import {
-	createProviderAttemptNoExecutionSnapshot,
-	materializeProviderAttemptPlan,
-} from "../../provider-attempt-plan";
+} from "@hov-router/types";
+import { materializeProviderAttemptPlan } from "../../provider-attempt-plan";
 import {
 	captureCodexModelContextSnapshot,
 	clearCodexAccountModelContextMetadata,
@@ -32,7 +29,6 @@ import {
 } from "./server-tool-attempt-plan";
 import {
 	CodexServerToolConversionError,
-	hasCodexServerToolDeclaration,
 	mapCodexServerToolRequest,
 } from "./server-tools";
 
@@ -102,7 +98,7 @@ function upstreamSse(events: readonly unknown[]): Response {
 		{
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-final-model": "gpt-5.6-sol",
+				"x-hov-router-final-model": "gpt-5.6-sol",
 			},
 		},
 	);
@@ -273,7 +269,6 @@ function codexOAuthAccount(overrides: Partial<Account> = {}): Account {
 		model_mappings: null,
 		cross_region_mode: "geographic",
 		billing_type: null,
-		model_fallbacks: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
 		consecutive_rate_limits: 0,
@@ -899,7 +894,6 @@ describe("Codex strict hosted-search request mapper", () => {
 				},
 			],
 		};
-		expect(hasCodexServerToolDeclaration(body)).toBe(false);
 		expect(mapCodexServerToolRequest(body)).toBeUndefined();
 	});
 
@@ -1134,11 +1128,11 @@ describe("Codex strict hosted-search request mapper", () => {
 
 describe("Codex exact hosted-search attempt plan", () => {
 	test("snapshots identity in hosted header callbacks across configuration changes", () => {
-		const previous = process.env.CCFLARE_CODEX_CLIENT_VERSION;
+		const previous = process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 		try {
-			process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.171.0";
+			process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.171.0";
 			const plan = materializeHostedPlan(hostedRequestBody(true));
-			process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.172.0";
+			process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.172.0";
 			expect(plan.prepareHeaders(new Headers(), "token").get("Version")).toBe(
 				"0.171.0",
 			);
@@ -1149,8 +1143,8 @@ describe("Codex exact hosted-search attempt plan", () => {
 			).toBe("0.172.0");
 		} finally {
 			if (previous === undefined)
-				delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
-			else process.env.CCFLARE_CODEX_CLIENT_VERSION = previous;
+				delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
+			else process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = previous;
 		}
 	});
 	test("emits non-strict client functions beside hosted search without changing their schemas", async () => {
@@ -1222,7 +1216,7 @@ describe("Codex exact hosted-search attempt plan", () => {
 		expect(mapped.include).not.toContain("web_search_call.action.sources");
 	});
 
-	test("materializes only the exact hosted transport and delegates stable policy", async () => {
+	test("materializes only the exact hosted transport and delegates stable policy", () => {
 		const plan = materializeHostedPlan(hostedRequestBody());
 		expect(plan).toMatchObject({
 			providerName: "codex",
@@ -1235,16 +1229,6 @@ describe("Codex exact hosted-search attempt plan", () => {
 			dataRetryPolicy: { mode: "none", maxAttempts: 0 },
 			cacheReplayModelStrategy: "transformed-body",
 		});
-		expect(
-			await plan.classifyNoExecution(
-				createProviderAttemptNoExecutionSnapshot({
-					status: 400,
-					headers: {},
-					bodyText: "",
-					bodyTruncated: false,
-				}),
-			),
-		).toEqual({ decision: "executing_or_ambiguous" });
 	});
 
 	test("removes the non-official sources include while preserving ordinary includes", async () => {
@@ -1417,7 +1401,7 @@ describe("Codex exact hosted-search attempt plan", () => {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
-					"x-better-ccflare-attributed-agent": "true",
+					"x-hov-router-attributed-agent": "true",
 				},
 				body: JSON.stringify(body),
 			}),
@@ -1640,7 +1624,7 @@ describe("Codex exact hosted-search attempt plan", () => {
 				account.id,
 				passedSnapshot,
 			);
-			expect(capacityAtResponseTime?.rawContextWindow).toBe(200_000);
+			expect(capacityAtResponseTime?.maxContextWindow).toBe(200_000);
 
 			const capacityIfRepublicationHadLeaked = resolveModelContextCapability(
 				"codex",
@@ -1648,7 +1632,7 @@ describe("Codex exact hosted-search attempt plan", () => {
 				account.id,
 				captureCodexModelContextSnapshot(account.id),
 			);
-			expect(capacityIfRepublicationHadLeaked?.rawContextWindow).toBe(999_000);
+			expect(capacityIfRepublicationHadLeaked?.maxContextWindow).toBe(999_000);
 		} finally {
 			clearCodexAccountModelContextMetadata(account.id);
 		}

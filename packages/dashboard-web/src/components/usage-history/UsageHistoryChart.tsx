@@ -1,4 +1,4 @@
-import type { UsageHistoryWindowSeries } from "@better-ccflare/types";
+import type { UsageHistoryWindowSeries } from "@hov-router/types";
 import { useMemo } from "react";
 import { COLORS } from "../../constants";
 import { BaseLineChart } from "../charts/BaseLineChart";
@@ -113,7 +113,6 @@ export function UsageHistoryChart({
 					name: key,
 					connectNulls: true, // bridge the gaps left by per-window sampling
 				})),
-				// dashed forecast line per rising window, same colour as its actual line
 				...predictionKeys.map((key) => {
 					const base = key.replace("__pred", "");
 					return {

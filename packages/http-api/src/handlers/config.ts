@@ -2,50 +2,39 @@ import {
 	type Config,
 	filterEnabledProviderModelDefaultOverrides,
 	PROVIDER_MODEL_DEFAULTS_ENV_VAR,
-} from "@better-ccflare/config";
+} from "@hov-router/config";
 import {
-	DEFAULT_AGENT_MODEL,
 	NETWORK,
 	STRATEGIES,
 	type StrategyName,
 	setForceAccountModel as setForceAccountModelFlag,
-	TIME_CONSTANTS,
 	validateNumber,
 	validateString,
-} from "@better-ccflare/core";
-import type { DatabaseOperations } from "@better-ccflare/database";
+} from "@hov-router/core";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	BadRequest,
 	errorResponse,
 	jsonResponse,
-} from "@better-ccflare/http-common";
+} from "@hov-router/http-common";
 import {
 	getProviderModelDefaultFactories,
 	getProviderModelDefaultOverrides,
 	resolveProviderModelDefault,
 	setProviderModelDefaultOverrides,
-} from "@better-ccflare/providers";
-import { resolveCodexClientIdentity } from "@better-ccflare/providers/codex";
-import type { APIContext } from "@better-ccflare/types";
+} from "@hov-router/providers";
+import { resolveCodexClientIdentity } from "@hov-router/providers/codex";
 import {
 	describeCodexAccountCatalog,
 	resolveCodexAccountFamilyDefault,
 } from "../services/codex-effective-defaults";
-import {
-	allowedModelErrorMessage,
-	isAllowedModel,
-} from "../services/model-validation";
 import type { ConfigResponse, RetentionSetRequest } from "../types";
 
 const CODEX_FAMILIES = ["fable", "opus", "sonnet", "haiku"] as const;
 
-/**
- * Create config handlers
- */
 export function createConfigHandlers(
 	config: Config,
 	runtime?: { port: number; tlsEnabled: boolean },
-	modelCatalog?: APIContext["modelCatalog"],
 	dbOps?: DatabaseOperations,
 ) {
 	/**
@@ -201,13 +190,10 @@ export function createConfigHandlers(
 				// Use actual running port from runtime, fall back to config
 				port:
 					runtime?.port || (settings.port as number) || NETWORK.DEFAULT_PORT,
-				// Use Anthropic fallback as default since it's the only provider that uses session duration tracking
-				// Non-Anthropic providers don't use fixed-duration sessions but still need a default value
-				sessionDurationMs:
-					(settings.sessionDurationMs as number) ||
-					TIME_CONSTANTS.ANTHROPIC_SESSION_DURATION_FALLBACK,
-				default_agent_model:
-					(settings.default_agent_model as string) || DEFAULT_AGENT_MODEL,
+				// The resolved value the load-balancing strategy runs with
+				// (default, then SESSION_DURATION_MS, then session_duration_ms). The
+				// raw settings keys are snake_case and 0 is a legitimate value.
+				sessionDurationMs: config.getRuntime().sessionDurationMs,
 				// Include actual TLS status
 				tls_enabled: runtime?.tlsEnabled || false,
 				system_prompt_cache_ttl_1h: config.getSystemPromptCacheTtl1h(),
@@ -234,13 +220,9 @@ export function createConfigHandlers(
 			});
 		},
 
-		/**
-		 * Update strategy
-		 */
 		setStrategy: async (req: Request): Promise<Response> => {
 			const body = await req.json();
 
-			// Validate strategy input
 			const strategyValidation = validateString(body.strategy, "strategy", {
 				required: true,
 				allowedValues: STRATEGIES,
@@ -256,47 +238,8 @@ export function createConfigHandlers(
 			return jsonResponse({ success: true, strategy });
 		},
 
-		/**
-		 * Get available strategies
-		 */
 		getStrategies: (): Response => {
 			return jsonResponse(STRATEGIES);
-		},
-
-		/**
-		 * Get default agent model
-		 */
-		getDefaultAgentModel: (): Response => {
-			const model = config.getDefaultAgentModel();
-			return jsonResponse({ model });
-		},
-
-		/**
-		 * Set default agent model
-		 */
-		setDefaultAgentModel: async (req: Request): Promise<Response> => {
-			const body = await req.json();
-
-			// Validate model input
-			const modelValidation = validateString(body.model, "model", {
-				required: true,
-			});
-
-			if (!modelValidation) {
-				return errorResponse(BadRequest("Model is required"));
-			}
-
-			// Validate model is in allowed list (parity with agent preference
-			// validation in agents.ts).
-			if (!(await isAllowedModel(modelValidation, modelCatalog))) {
-				return errorResponse(
-					BadRequest(`Invalid model. ${allowedModelErrorMessage()}`),
-				);
-			}
-
-			config.setDefaultAgentModel(modelValidation);
-
-			return jsonResponse({ success: true, model: modelValidation });
 		},
 
 		/**

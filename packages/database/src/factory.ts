@@ -1,50 +1,49 @@
-import type { RuntimeConfig } from "@better-ccflare/config";
-import { registerDisposable, unregisterDisposable } from "@better-ccflare/core";
+import type { RuntimeConfig } from "@hov-router/config";
+import { registerDisposable, unregisterDisposable } from "@hov-router/core";
 import {
 	type DatabaseConfig,
 	DatabaseOperations,
 	type DatabaseRetryConfig,
 } from "./database-operations";
-import { migrateFromCcflare } from "./migrate-from-ccflare";
+import { resolveDbPath } from "./paths";
+import { assertNotPostgresUrl } from "./postgres-refusal";
+import { openWithStartReserve } from "./start-reserve";
 
 let instance: DatabaseOperations | null = null;
 let closing: Promise<void> | null = null;
 let dbPath: string | undefined;
 let runtimeConfig: RuntimeConfig | undefined;
-let migrationChecked = false;
 
-/**
- * The `fastMode` parameter is retained for backward compatibility with
- * callers (CLI commands, tests) that still pass it. It is now a no-op:
- * startup no longer runs `PRAGMA integrity_check`, so there's nothing
- * left to skip. Integrity is verified by the background scheduler — see
- * `packages/proxy/src/integrity-scheduler.ts`.
- */
 export function initialize(
 	dbPathParam?: string,
 	runtimeConfigParam?: RuntimeConfig,
-	_fastMode = false,
 ): void {
 	if (closing)
 		throw new Error(
 			"Database owner retiring; await closeAll() before initializing",
 		);
+	// The open database keeps the path and runtime config it was built with,
+	// so new ones here would be silently ignored. The CLI's --serve path once
+	// opened it before the server passed its config, and production ran
+	// synchronous=FULL with mmap off instead of the configured values (#606).
+	if (
+		instance &&
+		(dbPathParam !== dbPath || runtimeConfigParam !== runtimeConfig)
+	)
+		throw new Error(
+			"Database already open with a different path or runtime config; initialize before the first getInstance()",
+		);
 	dbPath = dbPathParam;
 	runtimeConfig = runtimeConfigParam;
 }
 
-export function getInstance(_fastMode?: boolean): DatabaseOperations {
+export function getInstance(): DatabaseOperations {
 	if (closing)
 		throw new Error(
 			"Database owner retiring; await closeAll() before replacement",
 		);
 	if (!instance) {
-		// Perform one-time migration check from legacy ccflare
-		if (!migrationChecked) {
-			migrateFromCcflare();
-			migrationChecked = true;
-		}
-		// Extract database configuration from runtime config
+		assertNotPostgresUrl();
 		const dbConfig: DatabaseConfig | undefined = runtimeConfig?.database
 			? {
 					...(runtimeConfig.database.walMode !== undefined && {
@@ -75,21 +74,38 @@ export function getInstance(_fastMode?: boolean): DatabaseOperations {
 		if (runtimeConfig) {
 			instance.setRuntimeConfig(runtimeConfig);
 		}
-		// Register with lifecycle manager
 		registerDisposable(instance);
 	}
 	return instance;
 }
 
 /**
- * Get or create the database instance, running async initialization for PostgreSQL.
+ * Get or create the database instance, running async initialization.
  * Use this in server startup code where async is available.
  */
-export async function getInstanceAsync(
-	_fastMode?: boolean,
-): Promise<DatabaseOperations> {
+export async function getInstanceAsync(): Promise<DatabaseOperations> {
 	const db = getInstance();
-	// Initialize PostgreSQL schema/migrations if needed
+	// Start the multi-instance guard and heartbeat
+	await db.initializeAsync();
+	return db;
+}
+
+/**
+ * `getInstanceAsync` for the server's start: an open that fails for lack of
+ * space releases the start reserve and is tried once more (#827).
+ *
+ * Only the server opens the database this way. CLI commands keep
+ * `getInstance`, so a command run on a full disk cannot spend the reserve the
+ * next server start depends on.
+ */
+export async function getInstanceForServerStart(
+	onReserveReleased?: (bytes: number, error: unknown) => void,
+): Promise<DatabaseOperations> {
+	const db = openWithStartReserve(
+		dbPath ?? resolveDbPath(),
+		() => getInstance(),
+		onReserveReleased,
+	);
 	await db.initializeAsync();
 	return db;
 }
@@ -117,6 +133,7 @@ export const DatabaseFactory = {
 	initialize,
 	getInstance,
 	getInstanceAsync,
+	getInstanceForServerStart,
 	closeAll,
 	reset,
 };

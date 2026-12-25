@@ -2,17 +2,17 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { BunSqlAdapter } from "@better-ccflare/database";
-import { RoutingTransitionRecorder } from "@better-ccflare/load-balancer";
-import { Logger, logBus } from "@better-ccflare/logger";
-import { CODEX_DEFAULT_ENDPOINT } from "@better-ccflare/providers";
+import { BunSqlAdapter } from "@hov-router/database";
+import { RoutingTransitionRecorder } from "@hov-router/load-balancer";
+import { Logger, logBus } from "@hov-router/logger";
+import { CODEX_DEFAULT_ENDPOINT } from "@hov-router/providers";
 import type {
 	Account,
 	LogEvent,
 	RequestMeta,
 	StrategyStore,
-} from "@better-ccflare/types";
-import { StrategyName } from "@better-ccflare/types";
+} from "@hov-router/types";
+import { StrategyName } from "@hov-router/types";
 import {
 	accountSupportsRefreshBackedUsagePolling,
 	bootstrapMinimaxUsagePolling,
@@ -39,7 +39,7 @@ describe("persistForwardOnlyCodexRateLimitReset", () => {
 		await persistForwardOnlyCodexRateLimitReset(db, "acct-forward", 2_000);
 		expect(
 			(
-				await db.get<{ rate_limit_reset: number }>(
+				await db.getMain<{ rate_limit_reset: number }>(
 					"SELECT rate_limit_reset FROM accounts WHERE id = ?",
 					["acct-forward"],
 				)
@@ -53,7 +53,7 @@ describe("persistForwardOnlyCodexRateLimitReset", () => {
 		await persistForwardOnlyCodexRateLimitReset(db, "acct-forward", 3_000);
 		expect(
 			(
-				await db.get<{ rate_limit_reset: number }>(
+				await db.getMain<{ rate_limit_reset: number }>(
 					"SELECT rate_limit_reset FROM accounts WHERE id = ?",
 					["acct-forward"],
 				)
@@ -63,7 +63,7 @@ describe("persistForwardOnlyCodexRateLimitReset", () => {
 		await persistForwardOnlyCodexRateLimitReset(db, "acct-forward", 6_000);
 		expect(
 			(
-				await db.get<{ rate_limit_reset: number }>(
+				await db.getMain<{ rate_limit_reset: number }>(
 					"SELECT rate_limit_reset FROM accounts WHERE id = ?",
 					["acct-forward"],
 				)
@@ -802,116 +802,29 @@ describe("trackStreamForShutdown", () => {
 		await result.settled;
 	});
 
-	it("programmatic stop persists a late observed completion before recovery and DB teardown", async () => {
-		const { stopServerResponsesAndRecovery } = require("./server");
-		const {
-			QualitySettlementRecovery,
-		} = require("../../../packages/proxy/src/quality-settlement-recovery");
-		const events: string[] = [];
-		const { Database } = require("bun:sqlite");
-		const db = new Database(":memory:");
-		db.exec("CREATE TABLE outcomes (kind TEXT NOT NULL)");
-		const recovery = new QualitySettlementRecovery(
-			async (_identity: unknown, outcome: { kind: string }) => {
-				db.query("INSERT INTO outcomes (kind) VALUES (?)").run(outcome.kind);
-				events.push("persisted");
-			},
-		);
-		const reserved = recovery.reserve();
-		reserved.bind({
-			session: { verified: true, principalId: "test", sessionId: "stop" },
-			incarnation: "inc",
-			conversation: "$root",
-			leaseId: "lease",
-			revision: 1,
-			expectedHomeVersion: 0,
-		});
-		let pendingRequests = 1;
-		let finish!: () => void;
-		const response = trackStreamForShutdown(
-			new Response(
-				new ReadableStream({
-					start(controller) {
-						finish = () => {
-							controller.close();
-						};
-					},
-				}),
-			),
-		);
-		const consuming = response.text();
-		const server = {
-			get pendingRequests() {
-				return pendingRequests;
-			},
-			stop() {
-				void Promise.resolve().then(async () => {
-					await reserved.settle({ kind: "validated-success" });
-					finish();
-					await consuming;
-					pendingRequests = 0;
-				});
-			},
-		};
-		await stopServerResponsesAndRecovery(
-			server,
-			{
-				async stop() {
-					events.push("recovery-stop");
-					await recovery.stop();
-				},
-			},
-			1000,
-		);
-		expect(db.query("SELECT kind FROM outcomes").all()).toEqual([
-			{ kind: "validated-success" },
-		]);
-		db.close();
-		events.push("db-close");
-		expect(events).toEqual(["persisted", "recovery-stop", "db-close"]);
-	});
 	it("programmatic stop shares completion and stops accepting immediately", async () => {
-		const { stopServerResponsesAndRecovery } = require("./server");
+		const { stopServerResponses } = require("./server");
 		let stopCalls = 0;
 		let reentrant: Promise<void> | undefined;
-		let recoveryCalls = 0;
-		let release!: () => void;
-		const recoveryDone = new Promise<void>((resolve) => {
-			release = resolve;
-		});
 		const server = {
 			pendingRequests: 0,
 			stop() {
 				stopCalls++;
-				reentrant = stopServerResponsesAndRecovery(server, recovery, 0);
+				reentrant = stopServerResponses(server, 0);
 			},
 		};
-		const recovery = {
-			async stop() {
-				recoveryCalls++;
-				await recoveryDone;
-			},
-		};
-		const first = stopServerResponsesAndRecovery(server, recovery, 0);
+		const first = stopServerResponses(server, 0);
 		expect(stopCalls).toBe(1);
-		const second = stopServerResponsesAndRecovery(server, recovery, 0);
+		const second = stopServerResponses(server, 0);
 		expect(second).toBe(first);
 		expect(reentrant).toBe(first);
-		let complete = false;
-		void first.then(() => {
-			complete = true;
-		});
-		await Promise.resolve();
-		expect(complete).toBe(false);
-		release();
 		await first;
-		expect(recoveryCalls).toBe(1);
-		expect(stopServerResponsesAndRecovery(server, recovery, 0)).toBe(first);
+		expect(stopServerResponses(server, 0)).toBe(first);
 		expect(stopCalls).toBe(1);
 	});
 
-	it("programmatic deadline waits for source cancellation before recovery stop", async () => {
-		const { stopServerResponsesAndRecovery } = require("./server");
+	it("programmatic deadline waits for source cancellation before resolving", async () => {
+		const { stopServerResponses } = require("./server");
 		const events: string[] = [];
 		let pendingRequests = 1;
 		const response = trackStreamForShutdown(
@@ -938,22 +851,14 @@ describe("trackStreamForShutdown", () => {
 				events.push(force ? "force" : "stop");
 			},
 		};
-		await stopServerResponsesAndRecovery(
-			server,
-			{
-				async stop() {
-					events.push("recovery");
-				},
-			},
-			0,
-		);
-		expect(events).toEqual(["stop", "force", "cancelled", "recovery"]);
+		await stopServerResponses(server, 0);
+		events.push("resolved");
+		expect(events).toEqual(["stop", "force", "cancelled", "resolved"]);
 		await expect(reader.read()).rejects.toThrow(/drain deadline/);
 	});
 
-	it("programmatic stop bounds hung cancellation before recovery teardown", async () => {
-		const { stopServerResponsesAndRecovery } = require("./server");
-		let recoveryStopped = false;
+	it("programmatic stop bounds hung cancellation", async () => {
+		const { stopServerResponses } = require("./server");
 		const response = trackStreamForShutdown(
 			new Response(
 				new ReadableStream({
@@ -969,16 +874,7 @@ describe("trackStreamForShutdown", () => {
 		const reader = response.body?.getReader();
 		await reader.read();
 		const started = performance.now();
-		await stopServerResponsesAndRecovery(
-			{ pendingRequests: 1, stop() {} },
-			{
-				async stop() {
-					recoveryStopped = true;
-				},
-			},
-			0,
-		);
-		expect(recoveryStopped).toBe(true);
+		await stopServerResponses({ pendingRequests: 1, stop() {} }, 0);
 		expect(performance.now() - started).toBeGreaterThanOrEqual(950);
 		expect(performance.now() - started).toBeLessThan(2000);
 		await expect(reader.read()).rejects.toThrow(/drain deadline/);
@@ -996,9 +892,7 @@ describe("trackStreamForShutdown", () => {
 			src.indexOf("function createServerStopHandle("),
 			src.indexOf("export function readShutdownDrainMs("),
 		);
-		expect(factory).toContain(
-			"stopServerResponsesAndRecovery(server, recovery)",
-		);
+		expect(factory).toContain("stopServerResponses(server)");
 		expect(factory).toContain("if (serverInstance !== server) return;");
 		expect(factory.indexOf("completion.then")).toBeLessThan(
 			factory.indexOf("serverInstance = null"),
@@ -1008,18 +902,12 @@ describe("trackStreamForShutdown", () => {
 			src.indexOf("// Register signal handlers"),
 		);
 		expect(signal).toContain("const shuttingDownServer = serverInstance;");
-		expect(signal).toContain(
-			"const shuttingDownRecovery = activeQualityRouteService;",
-		);
 		expect(signal.indexOf("await drainServerResponses(")).toBeLessThan(
 			signal.indexOf("await drainUsageCollector()"),
 		);
 		expect(signal.indexOf("await drainUsageCollector()")).toBeLessThan(
-			signal.indexOf("await stopServerResponsesAndRecovery("),
+			signal.indexOf("await shutdown()"),
 		);
-		expect(
-			signal.indexOf("await stopServerResponsesAndRecovery("),
-		).toBeLessThan(signal.indexOf("await shutdown()"));
 	});
 
 	it("passes non-stream responses through untouched", () => {
@@ -1224,6 +1112,83 @@ describe("resolveDashboardRoute", () => {
 	});
 });
 
+// Structural guard, for the same reason as the wiring guards below: the fetch
+// handler cannot be booted in a unit test. The proxy fallback must
+// authenticate through APIRouter.authorizeProxyRequest(), which calls
+// authenticateProxyRequest() and refuses a request whose only credential is
+// an exemption for an API route. With plain authenticateRequest() here, an
+// exemption broader than its route sends a keyless request upstream on a
+// configured account, which has happened three times
+// (auth-service-static-exemption-bypass.test.ts covers the behavior).
+describe("proxy fallback authentication", () => {
+	it("authenticates through authorizeProxyRequest before either proxy entry point", () => {
+		const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+		const apiRoutesAt = src.indexOf(
+			"const apiResponse = await apiRouter.handleRequest(url, req);",
+		);
+		expect(apiRoutesAt).toBeGreaterThanOrEqual(0);
+		const doorAt = src.indexOf(
+			"await apiRouter.authorizeProxyRequest(url, req);",
+			apiRoutesAt,
+		);
+		expect(doorAt).toBeGreaterThan(apiRoutesAt);
+		const refusalAt = src.indexOf(
+			"if (!proxyAuth.allowed) return proxyAuth.response;",
+			doorAt,
+		);
+		expect(refusalAt).toBeGreaterThan(doorAt);
+
+		// Each proxy entry point is called once in the server, after the door
+		// and its 401. A new call site has to sit behind the same check; add it
+		// there, then update the count here.
+		for (const entry of ["handleResponsesRequest(", "handleProxy("]) {
+			expect(src.split(entry).length - 1).toBe(1);
+			expect(src.indexOf(entry)).toBeGreaterThan(refusalAt);
+		}
+		// Nothing after the API router may authenticate a proxied request
+		// another way.
+		expect(src.slice(apiRoutesAt)).not.toContain(
+			"authService.authenticateRequest(",
+		);
+	});
+
+	// The /api namespace belongs to the router (#1054): when it returns null for
+	// an /api path, server.ts answers 404 itself instead of proxying it to a
+	// provider account. The router uses the same isApiNamespace helper.
+	it("refuses to proxy an /api path, between the router and the proxy door", () => {
+		const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+		const apiRoutesAt = src.indexOf(
+			"const apiResponse = await apiRouter.handleRequest(url, req);",
+		);
+		expect(apiRoutesAt).toBeGreaterThanOrEqual(0);
+		const doorAt = src.indexOf(
+			"await apiRouter.authorizeProxyRequest(url, req);",
+			apiRoutesAt,
+		);
+		const guardAt = src.indexOf(
+			"if (isApiNamespace(url.pathname))",
+			apiRoutesAt,
+		);
+		expect(guardAt).toBeGreaterThan(apiRoutesAt);
+		expect(guardAt).toBeLessThan(doorAt);
+		const refusalAt = src.indexOf("return apiNotFoundResponse();", guardAt);
+		expect(refusalAt).toBeGreaterThan(guardAt);
+		expect(refusalAt).toBeLessThan(doorAt);
+		for (const entry of ["handleResponsesRequest(", "handleProxy("]) {
+			expect(src.indexOf(entry)).toBeGreaterThan(refusalAt);
+		}
+	});
+
+	// The per-Request memo lives on one AuthService. A second instance in the
+	// server authenticated every proxied request again and counted it twice
+	// in the key's usage_count (#1075); router-proxy-usage-count.test.ts
+	// covers the behavior.
+	it("uses the API router's AuthService rather than building its own", () => {
+		const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+		expect(src).not.toContain("new AuthService(");
+	});
+});
+
 // Structural guard: assert that startServer() actually invokes
 // bootstrapMinimaxUsagePolling in its source. This is the negative control
 // for PR #347 — the previous unit-test guard only failed when the EXPORTED
@@ -1309,6 +1274,45 @@ describe("startServer() wiring guards", () => {
 		expect(body).toMatch(/bootstrapMinimaxUsagePolling\s*\(/);
 	});
 
+	it("starts affinity restore without awaiting it immediately after initial strategy initialization, before initProxy", () => {
+		const body = readStartServerBody();
+		const initialSetup = body.slice(
+			body.indexOf("strategy.initialize?.(strategyStore)"),
+			body.indexOf("// Proxy context"),
+		);
+		expect(initialSetup).toMatch(
+			/strategy\.initialize\?\.\(strategyStore\);\s*void restoreAffinityPins\(\{\s*strategy,\s*reader: dbOps,\s*now: Date\.now,?\s*\}\);\s*currentStrategy = strategy;\s*await initProxy\(/,
+		);
+		// Only boot restores: the config change handler builds an open strategy.
+		expect([...body.matchAll(/restoreAffinityPins\s*\(/g)].length).toBe(1);
+		expect(body.slice(body.indexOf('config.on("change"'))).not.toContain(
+			"restoreAffinityPins(",
+		);
+	});
+
+	// Without this call a deploy drops every picker session's binding, and the
+	// next subagent request gets 503 unbound_child_profile (#768).
+	it("starts route binding restore once at boot, without awaiting it, before the server listens", () => {
+		const body = readStartServerBody();
+		expect(body).toMatch(
+			/void restoreModelRouteBindings\(\{\s*registry: modelRouteSessionRegistry,\s*reader: dbOps,\s*now: Date\.now,?\s*\}\);/,
+		);
+		expect([...body.matchAll(/restoreModelRouteBindings\s*\(/g)].length).toBe(
+			1,
+		);
+		const restoreAt = body.indexOf("restoreModelRouteBindings(");
+		// After the affinity restore: the bulk reader runs reads one at a time,
+		// and the older restore's budget must not wait behind this read.
+		expect(restoreAt).toBeGreaterThan(body.indexOf("restoreAffinityPins("));
+		expect(restoreAt).toBeGreaterThan(
+			body.indexOf("const modelRouteSessionRegistry ="),
+		);
+		expect(restoreAt).toBeLessThan(body.indexOf("serve(serverConfig)"));
+		expect(body.slice(body.indexOf('config.on("change"'))).not.toContain(
+			"restoreModelRouteBindings(",
+		);
+	});
+
 	// Without this call a VALUE_PRICING_VERSION bump never reaches closed
 	// usage windows, and every ledger test would still pass.
 	it("re-prices stale closed usage windows on the ledger it constructs", () => {
@@ -1387,7 +1391,6 @@ describe("buildStrategy() routing recorder sharing (#197)", () => {
 			custom_endpoint: null,
 			model_mappings: null,
 			cross_region_mode: null,
-			model_fallbacks: null,
 			billing_type: null,
 			pause_reason: null,
 			refresh_token_issued_at: null,
@@ -1430,6 +1433,7 @@ describe("buildStrategy() routing recorder sharing (#197)", () => {
 			routingTransitions,
 		);
 		initial.initialize?.(makeStrategyStore());
+		expect(initial.affinityRestoreGate?.()).toBeNull();
 
 		const owner = makeAccount({ id: "owner", priority: 5 });
 		const laneMeta = {
@@ -1455,6 +1459,8 @@ describe("buildStrategy() routing recorder sharing (#197)", () => {
 			routingTransitions,
 		);
 		reloaded.initialize?.(makeStrategyStore());
+		expect(reloaded.affinityRestoreGate?.()).toBeNull();
+		expect(reloaded.getRoutingHealth?.()?.affinityRestore).toBeUndefined();
 
 		// The new strategy's own local gauges (its affinity map) start fresh...
 		expect(reloaded.getRoutingHealth?.()?.affinityEntries).toBe(0);

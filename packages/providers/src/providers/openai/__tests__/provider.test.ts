@@ -1,18 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { AuthError } from "@better-ccflare/core";
-import type { Account } from "@better-ccflare/types";
+import { AuthError } from "@hov-router/core";
+import type { Account } from "@hov-router/types";
 import { OpenAICompatibleProvider } from "../provider";
-
-const SKILL_MARKER = "Base directory for this skill: ";
-
-/** Build marker-bearing text of exactly `totalLength` characters. */
-function makeSkillText(dir: string, totalLength: number): string {
-	const header = `${SKILL_MARKER}${dir}\n`;
-	const body = "x".repeat(Math.max(0, totalLength - header.length));
-	return header + body;
-}
 
 describe("OpenAICompatibleProvider", () => {
 	let provider: OpenAICompatibleProvider;
@@ -539,117 +527,6 @@ describe("OpenAICompatibleProvider", () => {
 
 			expect(body.messages[0].content).toBe("Helloworld!");
 		});
-
-		it("should apply custom model mappings from JSON endpoint configuration", async () => {
-			const accountWithMappings = {
-				...mockAccount,
-				custom_endpoint: JSON.stringify({
-					endpoint: "https://api.customprovider.com/v1",
-					modelMappings: {
-						haiku: "custom/haiku-model",
-					},
-				}),
-			};
-
-			const anthropicRequest = {
-				model: "claude-3-haiku-20240307",
-				messages: [{ role: "user", content: "Hello" }],
-			};
-
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(anthropicRequest),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				accountWithMappings,
-			);
-			const body = await transformed.json();
-
-			expect(body.model).toBe("custom/haiku-model");
-		});
-	});
-
-	describe("skill elision", () => {
-		let tmpDir: string;
-		const originalConfigPath = process.env.BETTER_CCFLARE_CONFIG_PATH;
-		const originalBlocked = process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-
-		beforeEach(() => {
-			tmpDir = mkdtempSync(
-				join(tmpdir(), "better-ccflare-skill-elision-openai-"),
-			);
-			process.env.BETTER_CCFLARE_CONFIG_PATH = join(tmpDir, "config.json");
-		});
-
-		afterEach(() => {
-			rmSync(tmpDir, { recursive: true, force: true });
-			if (originalConfigPath === undefined) {
-				delete process.env.BETTER_CCFLARE_CONFIG_PATH;
-			} else {
-				process.env.BETTER_CCFLARE_CONFIG_PATH = originalConfigPath;
-			}
-			if (originalBlocked === undefined) {
-				delete process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-			} else {
-				process.env.CCFLARE_SKILL_ELISION_BLOCKED = originalBlocked;
-			}
-		});
-
-		it("elides a blocked skill bundle before translating to OpenAI format", async () => {
-			process.env.CCFLARE_SKILL_ELISION_BLOCKED = "some-skill";
-			const bundleText = makeSkillText("some-skill", 12_000);
-			const anthropicRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				max_tokens: 1000,
-				messages: [
-					{ role: "user", content: [{ type: "text", text: bundleText }] },
-				],
-			};
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(anthropicRequest),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				mockAccount,
-			);
-			const body = await transformed.json();
-			const content = body.messages[0].content as string;
-
-			expect(content).toContain("[better-ccflare]");
-			expect(content).not.toContain(bundleText);
-			expect(content.length).toBeLessThan(200);
-		});
-
-		it("leaves a bundle for a skill not in the blocklist unchanged", async () => {
-			process.env.CCFLARE_SKILL_ELISION_BLOCKED = "other-skill";
-			const bundleText = makeSkillText("some-skill", 12_000);
-			const anthropicRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				max_tokens: 1000,
-				messages: [
-					{ role: "user", content: [{ type: "text", text: bundleText }] },
-				],
-			};
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(anthropicRequest),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				mockAccount,
-			);
-			const body = await transformed.json();
-
-			expect(body.messages[0].content).toBe(bundleText);
-		});
 	});
 
 	describe("DashScope physical model hooks", () => {
@@ -976,107 +853,84 @@ describe("OpenAICompatibleProvider", () => {
 			expect(body.model).toBe("claude-3-haiku-20241022");
 			expect(body.enable_thinking).toBeUndefined();
 		});
-	});
 
-	// R15/KTD8: an unknown gateway model must record no cost rather than a
-	// confident wrong estimate from the fallback price. An absent value is
-	// honestly unknown; the old `default` rate produced a fabricated number.
-	describe("cost for unknown models (R15/KTD8)", () => {
-		function openaiJsonResponse(body: object): Response {
-			return new Response(JSON.stringify(body), {
-				status: 200,
+		it("forwards translated output_config.format json_schema as OpenAI response_format", async () => {
+			const request = new Request("https://example.com/v1/messages", {
+				method: "POST",
 				headers: { "content-type": "application/json" },
-			});
-		}
-
-		it("records no cost for a model with no known price (AE8)", async () => {
-			const response = openaiJsonResponse({
-				id: "chatcmpl-unk",
-				model: "zai/glm-5.2-fast",
-				choices: [
-					{
-						message: { role: "assistant", content: "hi" },
-						finish_reason: "stop",
+				body: JSON.stringify({
+					model: "claude-haiku-5-5",
+					max_tokens: 100,
+					output_config: {
+						format: {
+							type: "json_schema",
+							schema: {
+								type: "object",
+								properties: { status: { type: "string" } },
+								required: ["status"],
+								additionalProperties: false,
+							},
+						},
 					},
-				],
-				usage: {
-					prompt_tokens: 1000,
-					completion_tokens: 500,
-					total_tokens: 1500,
+					messages: [{ role: "user", content: "Classify" }],
+				}),
+			});
+
+			const transformed = await provider.transformRequestBody(
+				request,
+				mockAccount,
+			);
+			const body = await transformed.json();
+			expect(body.output_config).toBeUndefined();
+			expect(body.response_format).toEqual({
+				type: "json_schema",
+				json_schema: {
+					name: "response",
+					strict: true,
+					schema: {
+						type: "object",
+						properties: { status: { type: "string" } },
+						required: ["status"],
+						additionalProperties: false,
+					},
 				},
 			});
-
-			const info = await provider.extractUsageInfo(response);
-			expect(info).not.toBeNull();
-			// No known price → costUsd is absent, not a fabricated estimate.
-			expect(info?.costUsd).toBeUndefined();
 		});
 
-		it("records the same cost as before for a model with a known price", async () => {
-			const response = openaiJsonResponse({
-				id: "chatcmpl-known",
-				model: "gpt-4o",
-				choices: [
-					{
-						message: { role: "assistant", content: "hi" },
-						finish_reason: "stop",
-					},
-				],
-				usage: {
-					prompt_tokens: 1000,
-					completion_tokens: 500,
-					total_tokens: 1500,
-				},
-			});
+		it("reuses attached RequestBodyMetadata without re-reading request.json() and attaches metadata to the transformed request (#1268)", async () => {
+			const { attachRequestBodyMetadata, getRequestBodyMetadata } =
+				await import("@hov-router/core");
+			const parsed = {
+				model: "claude-sonnet-4-5",
+				max_tokens: 128,
+				messages: [{ role: "user", content: "Hello metadata" }],
+			};
+			const text = JSON.stringify(parsed);
+			const request = attachRequestBodyMetadata(
+				new Request("https://example.com/v1/messages", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: text,
+				}),
+				{ text, parsed, parsedMutable: false },
+			);
+			let jsonCalls = 0;
+			request.json = () => {
+				jsonCalls += 1;
+				throw new Error("should not call request.json() when metadata exists");
+			};
 
-			const info = await provider.extractUsageInfo(response);
-			expect(info).not.toBeNull();
-			// (1000/1000 * 0.005) + (500/1000 * 0.015) = 0.005 + 0.0075 = 0.0125
-			expect(info?.costUsd).toBeCloseTo(0.0125, 6);
-		});
-
-		it("distinguishes an absent cost from a recorded zero", async () => {
-			// A model with no known price yields an absent costUsd (undefined).
-			const unknownResponse = openaiJsonResponse({
-				id: "chatcmpl-unk2",
-				model: "totally-unknown-model",
-				choices: [
-					{
-						message: { role: "assistant", content: "hi" },
-						finish_reason: "stop",
-					},
-				],
-				usage: {
-					prompt_tokens: 100,
-					completion_tokens: 50,
-					total_tokens: 150,
-				},
-			});
-			const unknownInfo = await provider.extractUsageInfo(unknownResponse);
-			expect(unknownInfo?.costUsd).toBeUndefined();
-
-			// A recorded zero is a number — it must not collapse to undefined.
-			// A known model with zero tokens legitimately records cost 0.
-			const zeroResponse = openaiJsonResponse({
-				id: "chatcmpl-zero",
-				model: "gpt-4o",
-				choices: [
-					{
-						message: { role: "assistant", content: "" },
-						finish_reason: "stop",
-					},
-				],
-				usage: {
-					prompt_tokens: 0,
-					completion_tokens: 0,
-					total_tokens: 0,
-				},
-			});
-			const zeroInfo = await provider.extractUsageInfo(zeroResponse);
-			expect(zeroInfo?.costUsd).toBe(0);
-
-			// The two are distinguishable: undefined !== 0.
-			expect(unknownInfo?.costUsd).not.toBe(zeroInfo?.costUsd);
+			const transformed = await provider.transformRequestBody(
+				request,
+				mockAccount,
+			);
+			expect(jsonCalls).toBe(0);
+			const outMeta = getRequestBodyMetadata(transformed);
+			expect(outMeta).toBeDefined();
+			expect(outMeta?.parsed?.model).toBe("claude-sonnet-4-5");
+			expect(outMeta?.text).toBe(await transformed.text());
+			// Shared input metadata object was not mutated in place
+			expect(parsed.model).toBe("claude-sonnet-4-5");
 		});
 	});
 });

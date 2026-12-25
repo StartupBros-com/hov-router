@@ -2,9 +2,9 @@ import {
 	errorResponse,
 	InternalServerError,
 	jsonResponse,
-} from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
-import { NO_ACCOUNT_ID } from "@better-ccflare/types";
+} from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
+import { NO_ACCOUNT_ID } from "@hov-router/types";
 import type { AnalyticsResponse, APIContext } from "../types";
 import { buildRequestFilters, getRangeConfig } from "../utils/query-filters";
 
@@ -43,8 +43,9 @@ export function createAnalyticsHandler(context: APIContext) {
 			// Check if we need per-model time series
 			const includeModelBreakdown = params.get("modelBreakdown") === "true";
 
-			// Consolidated query to get all analytics data in a single roundtrip
-			const consolidatedResult = await db.get<{
+			// Single-pass aggregate over filtered requests (previously materialized a
+			// CTE and scanned it 13 times via correlated scalar subqueries).
+			const consolidatedResult = await db.getOffThread<{
 				total_requests: number;
 				success_rate: number;
 				avg_response_time: number;
@@ -60,26 +61,25 @@ export function createAnalyticsHandler(context: APIContext) {
 				output_tokens: number;
 			}>(
 				`
-				WITH filtered_requests AS (
-					SELECT * FROM requests r
-					WHERE ${whereClause}
-				)
 				SELECT
-					(SELECT COUNT(*) FROM filtered_requests) as total_requests,
-					(SELECT SUM(CASE WHEN success = TRUE THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0) FROM filtered_requests) as success_rate,
-					(SELECT AVG(response_time_ms) FROM filtered_requests) as avg_response_time,
-					(SELECT SUM(COALESCE(total_tokens, 0)) FROM filtered_requests) as total_tokens,
-					(SELECT SUM(COALESCE(cost_usd, 0)) FROM filtered_requests) as total_cost_usd,
-					(SELECT SUM(CASE WHEN billing_type = 'plan' THEN COALESCE(cost_usd, 0) ELSE 0 END) FROM filtered_requests) as plan_cost_usd,
-					(SELECT SUM(CASE WHEN billing_type != 'plan' THEN COALESCE(cost_usd, 0) ELSE 0 END) FROM filtered_requests) as api_cost_usd,
-					(SELECT AVG(output_tokens_per_second) FROM filtered_requests) as avg_tokens_per_second,
-					(SELECT COUNT(DISTINCT COALESCE(account_used, ?)) FROM filtered_requests) as active_accounts,
-					(SELECT SUM(COALESCE(input_tokens, 0)) FROM filtered_requests) as input_tokens,
-					(SELECT SUM(COALESCE(cache_read_input_tokens, 0)) FROM filtered_requests) as cache_read_input_tokens,
-					(SELECT SUM(COALESCE(cache_creation_input_tokens, 0)) FROM filtered_requests) as cache_creation_input_tokens,
-					(SELECT SUM(COALESCE(output_tokens, 0)) FROM filtered_requests) as output_tokens
+					COUNT(*) as total_requests,
+					SUM(CASE WHEN r.success = TRUE THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0) as success_rate,
+					AVG(r.response_time_ms) as avg_response_time,
+					SUM(COALESCE(r.total_tokens, 0)) as total_tokens,
+					SUM(COALESCE(r.cost_usd, 0)) as total_cost_usd,
+					SUM(CASE WHEN r.billing_type = 'plan' THEN COALESCE(r.cost_usd, 0) ELSE 0 END) as plan_cost_usd,
+					SUM(CASE WHEN r.billing_type != 'plan' THEN COALESCE(r.cost_usd, 0) ELSE 0 END) as api_cost_usd,
+					AVG(r.output_tokens_per_second) as avg_tokens_per_second,
+					COUNT(DISTINCT COALESCE(r.account_used, ?)) as active_accounts,
+					SUM(COALESCE(r.input_tokens, 0)) as input_tokens,
+					SUM(COALESCE(r.cache_read_input_tokens, 0)) as cache_read_input_tokens,
+					SUM(COALESCE(r.cache_creation_input_tokens, 0)) as cache_creation_input_tokens,
+					SUM(COALESCE(r.output_tokens, 0)) as output_tokens
+				FROM requests r
+				WHERE ${whereClause}
 			`,
-				[...queryParams, NO_ACCOUNT_ID],
+				[NO_ACCOUNT_ID, ...queryParams],
+				"bulk",
 			);
 
 			// Fixed-window burn-rate aggregates. Independent of the user's range
@@ -91,7 +91,7 @@ export function createAnalyticsHandler(context: APIContext) {
 			const nowMs = Date.now();
 			const sevenDayStart = nowMs - 7 * dayMs;
 			const thirtyDayStart = nowMs - 30 * dayMs;
-			const burnRateResult = await db.get<{
+			const burnRateResult = await db.getOffThread<{
 				plan_cost_7d: number;
 				api_cost_7d: number;
 				plan_cost_30d: number;
@@ -111,6 +111,7 @@ export function createAnalyticsHandler(context: APIContext) {
 				WHERE timestamp > ?
 			`,
 				[sevenDayStart, sevenDayStart, thirtyDayStart],
+				"bulk",
 			);
 			const planCost7d = Number(burnRateResult?.plan_cost_7d) || 0;
 			const apiCost7d = Number(burnRateResult?.api_cost_7d) || 0;
@@ -139,7 +140,7 @@ export function createAnalyticsHandler(context: APIContext) {
 				7;
 
 			// Get time series data
-			const timeSeries = await db.query<{
+			const timeSeries = await db.queryOffThread<{
 				ts: number;
 				model?: string;
 				requests: number;
@@ -174,10 +175,11 @@ export function createAnalyticsHandler(context: APIContext) {
 				ORDER BY ts${includeModelBreakdown ? ", model" : ""}
 			`,
 				[bucket.bucketMs, bucket.bucketMs, ...queryParams],
+				"bulk",
 			);
 
 			// Get additional data (model distribution, account performance, cost by model, api key performance, account model usage)
-			const additionalData = await db.query<{
+			const additionalData = await db.queryOffThread<{
 				data_type: string;
 				name: string;
 				secondary_name: string | null;
@@ -324,6 +326,7 @@ export function createAnalyticsHandler(context: APIContext) {
 					...queryParams,
 					...queryParams,
 				],
+				"bulk",
 			);
 
 			// Parse the combined results
@@ -371,8 +374,14 @@ export function createAnalyticsHandler(context: APIContext) {
 					count: Number(row.count) || 0,
 				}));
 
-			// Get model performance metrics
-			const modelPerfData = await db.query<{
+			// Get model performance metrics. MATERIALIZED keeps SQLite from
+			// flattening `filtered` into the window function: otherwise it walked
+			// idx_requests_response_time (model, response_time_ms) to skip a sort
+			// and checked the timestamp of every request ever logged (~3 s on 2M
+			// rows, whatever the range) instead of reading only the window.
+			// Migrations drop that index since #762; MATERIALIZED stays so any
+			// later model-led index cannot bring the walk back.
+			const modelPerfData = await db.queryOffThread<{
 				model: string;
 				avg_response_time: number;
 				max_response_time: number;
@@ -385,7 +394,7 @@ export function createAnalyticsHandler(context: APIContext) {
 				max_tokens_per_second: number | null;
 			}>(
 				`
-				WITH filtered AS (
+				WITH filtered AS MATERIALIZED (
 					SELECT
 						model,
 						response_time_ms,
@@ -425,6 +434,7 @@ export function createAnalyticsHandler(context: APIContext) {
 				LIMIT 10
 			`,
 				queryParams,
+				"bulk",
 			);
 
 			const modelPerformance = modelPerfData.map((modelData) => ({

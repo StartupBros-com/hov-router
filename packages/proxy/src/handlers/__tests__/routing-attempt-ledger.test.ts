@@ -1,11 +1,265 @@
 import { describe, expect, it, mock } from "bun:test";
-import { sanitizeRequestRoutingAttemptSummary } from "@better-ccflare/types/request";
+import { PROCESS_STARTED_AT_MS } from "@hov-router/core";
+import * as requestTypes from "@hov-router/types/request";
+import { sanitizeRequestRoutingAttemptSummary } from "@hov-router/types/request";
 import {
 	formatRoutingAttemptMessage,
 	MAX_REQUEST_PHYSICAL_ATTEMPTS,
 	PhysicalAttemptBudgetExceededError,
 	RoutingAttemptLedger,
 } from "../routing-attempt-ledger";
+
+const laneRecord = {
+	digest: "a".repeat(64),
+	observedAt: 1_793_346_681_263,
+	owner: {
+		candidateId: "profile:main:model:vendor%2Fmodel:account:a#1",
+		accountId: "account-a",
+		assignedAt: 1_793_346_681_000,
+		installedBelowBestConfiguredTier: false,
+		fallbackCandidateId: "account:b#1",
+		upgradedAt: 1_793_346_681_100,
+		suppressUpgradesUntil: 1_793_346_682_000,
+		pressureHoldSince: 1_793_346_681_200,
+	},
+};
+
+describe("affinity lane summary boundary", () => {
+	const base = { version: 1, attempts: [], physicalAttemptCount: 0 };
+	it("keeps encoded, repeated-account and 185-character managed candidate ids without loosening attempt identities", () => {
+		const managed = `combo:${"c".repeat(36)}:managed:sonnet:rule:${"r".repeat(77)}:account:${"a".repeat(36)}`;
+		expect(managed.length).toBe(185);
+		for (const candidateId of [
+			laneRecord.owner.candidateId,
+			"account:a#1",
+			managed,
+		]) {
+			const block = {
+				...laneRecord,
+				owner: {
+					...laneRecord.owner,
+					candidateId,
+					fallbackCandidateId: candidateId,
+				},
+			};
+			const sanitized = sanitizeRequestRoutingAttemptSummary({
+				...base,
+				affinityLane: block,
+			});
+			expect(sanitized?.affinityLane).toEqual(block);
+			expect(
+				sanitizeRequestRoutingAttemptSummary(JSON.stringify(sanitized)),
+			).toEqual(sanitized);
+		}
+		const summary = sanitizeRequestRoutingAttemptSummary({
+			...base,
+			physicalAttemptCount: 1,
+			attempts: [{ ordinal: 1, accountId: "account:a#1" }],
+		});
+		expect(summary?.attempts[0].accountId).toBeNull();
+	});
+	it("turns invalid owners into tombstones and retains the summary", () => {
+		for (const invalid of [
+			{ assignedAt: Number.POSITIVE_INFINITY },
+			{ assignedAt: -1 },
+			{ assignedAt: 1.5 },
+			{ candidateId: "a".repeat(513) },
+			{ fallbackCandidateId: "a".repeat(513) },
+			{ candidateId: "" },
+			{ candidateId: "secret with spaces" },
+			{ accountId: "a#1" },
+			{ accountId: "a".repeat(129) },
+			{ installedBelowBestConfiguredTier: 1 },
+			{ upgradedAt: null },
+			{ suppressUpgradesUntil: Number.NaN },
+			{ pressureHoldSince: -1 },
+		]) {
+			const summary = sanitizeRequestRoutingAttemptSummary({
+				...base,
+				affinityLane: {
+					...laneRecord,
+					owner: { ...laneRecord.owner, ...invalid },
+				},
+			});
+			expect(summary?.affinityLane).toEqual({ ...laneRecord, owner: null });
+			expect(summary?.version).toBe(1);
+		}
+	});
+	it("omits invalid blocks and parses restore records through the write sanitizer", () => {
+		expect(typeof requestTypes.sanitizeRoutingAffinityLaneRecord).toBe(
+			"function",
+		);
+		for (const invalid of [
+			null,
+			[],
+			"raw",
+			{ ...laneRecord, digest: "A".repeat(64) },
+			{ ...laneRecord, digest: "a".repeat(63) },
+			{ ...laneRecord, observedAt: -1 },
+			{ ...laneRecord, observedAt: 1.5 },
+		]) {
+			expect(
+				requestTypes.sanitizeRoutingAffinityLaneRecord(invalid),
+			).toBeNull();
+			expect(
+				sanitizeRequestRoutingAttemptSummary({ ...base, affinityLane: invalid })
+					?.affinityLane,
+			).toBeUndefined();
+		}
+		expect(typeof requestTypes.parseRoutingAffinityLaneSummary).toBe(
+			"function",
+		);
+		for (const processStartedAt of [undefined, 1_793_346_680_000]) {
+			const text = JSON.stringify({
+				...base,
+				processStartedAt,
+				affinityLane: laneRecord,
+			});
+			expect(requestTypes.parseRoutingAffinityLaneSummary(text)).toEqual({
+				record: laneRecord,
+				processStartedAt: processStartedAt ?? null,
+			});
+		}
+		expect(
+			requestTypes.parseRoutingAffinityLaneSummary(
+				JSON.stringify({ ...base, affinityLane: { ...laneRecord, owner: {} } }),
+			),
+		).toEqual({
+			record: { ...laneRecord, owner: null },
+			processStartedAt: null,
+		});
+		for (const text of ["{broken", JSON.stringify(base), " ".repeat(16385)])
+			expect(requestTypes.parseRoutingAffinityLaneSummary(text)).toBeNull();
+	});
+	it("exports the lane block from the ledger and bounds the longest real ids to 1,024 characters", () => {
+		const managed = `combo:${"c".repeat(36)}:managed:sonnet:rule:${"r".repeat(77)}:account:${"a".repeat(36)}`;
+		const profile = `profile:${"p".repeat(36)}:model:${encodeURIComponent("vendor/model[large]")}:account:${"a".repeat(36)}#1`;
+		for (const candidateId of [
+			managed,
+			profile,
+			`account:${"a".repeat(36)}#1`,
+		]) {
+			const block = {
+				...laneRecord,
+				owner: {
+					...laneRecord.owner,
+					accountId: "a".repeat(36),
+					candidateId,
+					fallbackCandidateId: candidateId,
+				},
+			};
+			expect(JSON.stringify(block).length).toBeLessThanOrEqual(1024);
+			const summary = new RoutingAttemptLedger().terminalSummary({
+				success: true,
+				nativeStatus: 200,
+				wireStatus: 200,
+				affinityLane: block,
+			});
+			expect(summary?.affinityLane).toEqual(block);
+		}
+		expect(
+			new RoutingAttemptLedger().terminalSummary({
+				success: true,
+				nativeStatus: 200,
+				wireStatus: 200,
+				affinityLane: null,
+			})?.affinityLane,
+		).toBeUndefined();
+	});
+	it("counts the block in the oversize ladder, dropping decision and stream evidence while retaining the lane", () => {
+		const ledger = new RoutingAttemptLedger();
+		const identity = "m".repeat(128);
+		for (let i = 0; i < 16; i++) {
+			ledger.recordPhysicalAttempt({
+				accountId: identity,
+				provider: identity,
+				logicalModel: identity,
+				physicalModel: identity,
+			});
+			ledger.observePhysicalStream({
+				rawEventCounts: Object.fromEntries(
+					requestTypes.ROUTING_RAW_STREAM_CATEGORIES.map((k) => [
+						k,
+						Number.MAX_SAFE_INTEGER,
+					]),
+				),
+				rawVisibleEvents: Number.MAX_SAFE_INTEGER,
+				meaningfulFrames: Number.MAX_SAFE_INTEGER,
+				protocolFrames: Number.MAX_SAFE_INTEGER,
+				providerTerminal: "resource_limit",
+				gateOutcome: "buffer_limit",
+				remainingCommitmentMs: Number.MAX_SAFE_INTEGER,
+				cancellationOrigin: "semantic_deadline",
+				diagnosis: "meaningful_output",
+			});
+			ledger.recordPhysicalOutcome("buffer_limit");
+		}
+		ledger.observeRoutingDecision({
+			version: 1,
+			requestedLogicalModel: "model",
+			operation: "messages",
+			origin: "unknown",
+			reason: "route_unavailable",
+			evidence: "inferred",
+			inventory: "complete",
+			constraints: {
+				forcedRoute: false,
+				capabilityProfile: false,
+				routeProfile: false,
+				profileId: null,
+				provider: null,
+				physicalModel: null,
+			},
+			selection: null,
+			stages: [],
+		});
+		const without = ledger.terminalSummary({
+			success: false,
+			nativeStatus: 503,
+			wireStatus: 503,
+		});
+		const managed = `combo:${"c".repeat(36)}:managed:sonnet:rule:${"r".repeat(77)}:account:${"a".repeat(36)}`;
+		const affinityLane = {
+			...laneRecord,
+			owner: {
+				...laneRecord.owner,
+				candidateId: managed,
+				fallbackCandidateId: managed,
+				accountId: "a".repeat(36),
+			},
+		};
+		const withLane = ledger.terminalSummary({
+			success: false,
+			nativeStatus: 503,
+			wireStatus: 503,
+			affinityLane,
+		});
+		expect(withLane?.decision).toBeNull();
+		expect(withLane?.decisionGap).toBe("oversize");
+		expect(withLane?.affinityLane).toEqual(affinityLane);
+		expect(withLane?.attempts.some((a) => a.streamEvidence === null)).toBe(
+			true,
+		);
+		// Including the block makes another evidence snapshot exceed the cap.
+		expect(
+			withLane?.attempts.filter((a) => a.streamEvidence).length,
+		).toBeLessThan(
+			without?.attempts.filter((a) => a.streamEvidence).length ?? 0,
+		);
+		expect(JSON.stringify(withLane).length).toBeLessThanOrEqual(16384);
+	});
+	it("rejects an entire over-cap stored summary and its block at the restore boundary", () => {
+		const text = JSON.stringify({ ...base, affinityLane: laneRecord });
+		const atCap = text.padEnd(16384, " ");
+		expect(requestTypes.parseRoutingAffinityLaneSummary(atCap)?.record).toEqual(
+			laneRecord,
+		);
+		expect(sanitizeRequestRoutingAttemptSummary(`${atCap} `)).toBeNull();
+		expect(
+			requestTypes.parseRoutingAffinityLaneSummary(`${atCap} `),
+		).toBeNull();
+	});
+});
 
 describe("RoutingAttemptLedger", () => {
 	it("preserves failed physical attempts separately from a successful rescue winner", () => {
@@ -77,6 +331,41 @@ describe("RoutingAttemptLedger", () => {
 			winnerOrdinal: null,
 			cancellationOrigin: "unknown",
 		});
+	});
+
+	it("records a forwarded upstream HTTP failure as upstream_error (#756)", () => {
+		const ledger = new RoutingAttemptLedger();
+		ledger.recordPhysicalAttempt({
+			accountId: "account-a",
+			provider: "openai-compatible",
+			physicalModel: "chat",
+		});
+		ledger.observePhysicalResponse(500);
+		const summary = ledger.terminalSummary({
+			success: false,
+			error: "upstream_http_500 type=api_error code=server_error",
+			nativeStatus: 500,
+			wireStatus: 500,
+		});
+		expect(summary?.attempts[0]).toMatchObject({
+			outcome: "failed",
+			cause: "upstream_error",
+			nativeStatus: 500,
+		});
+		expect(summary?.terminalCause).toBe("upstream_error");
+	});
+
+	it("keeps an unrecognised failure error as an unknown cause", () => {
+		const ledger = new RoutingAttemptLedger();
+		ledger.recordPhysicalAttempt({ accountId: "account-a" });
+		const summary = ledger.terminalSummary({
+			success: false,
+			error: "upstream body interrupted",
+			nativeStatus: 200,
+			wireStatus: 200,
+		});
+		expect(summary?.attempts[0]?.cause).toBe("unknown");
+		expect(summary?.terminalCause).toBe("unknown");
 	});
 
 	it("caps observations without losing true send count or a winner beyond the cap", () => {
@@ -239,6 +528,31 @@ describe("RoutingAttemptLedger", () => {
 		expect(summary?.terminalCause).toBe("buffer_limit");
 		expect(summary?.completeness).toBe("partial");
 		expect(summary?.truncated).toBe(true);
+		const managed = `combo:${"c".repeat(36)}:managed:sonnet:rule:${"r".repeat(77)}:account:${"a".repeat(36)}`;
+		const affinityLane = {
+			...laneRecord,
+			owner: {
+				...laneRecord.owner,
+				candidateId: managed,
+				fallbackCandidateId: managed,
+				accountId: "a".repeat(36),
+			},
+		};
+		const withLane = ledger.terminalSummary({
+			success: false,
+			error: "route_unavailable",
+			nativeStatus: 503,
+			wireStatus: 200,
+			affinityLane,
+		});
+		expect(withLane?.affinityLane).toEqual(affinityLane);
+		expect(JSON.stringify(withLane).length).toBeLessThanOrEqual(16384);
+		expect(
+			sanitizeRequestRoutingAttemptSummary(JSON.stringify(withLane)),
+		).toEqual(withLane);
+		console.info(
+			`maximal 16-attempt summary: without lane=${encoded.length}; with lane=${JSON.stringify(withLane).length}; before ladder=${JSON.stringify({ ...summary, affinityLane }).length}; block=${JSON.stringify(affinityLane).length}`,
+		);
 	});
 
 	it("claims hosted dispatch exactly once and exposes its monotonic state", () => {
@@ -361,8 +675,8 @@ describe("RoutingAttemptLedger", () => {
 
 		expect(response?.status).toBe(503);
 		expect(response?.headers.get("retry-after")).toBeNull();
-		expect(response?.headers.get("x-better-ccflare-pool-status")).toBeNull();
-		expect(response?.headers.get("x-better-ccflare-recovery-scope")).toBeNull();
+		expect(response?.headers.get("x-hov-router-pool-status")).toBeNull();
+		expect(response?.headers.get("x-hov-router-recovery-scope")).toBeNull();
 		expect(response?.headers.get("x-should-retry")).toBeNull();
 		expect(await response?.json()).toEqual({
 			type: "error",
@@ -672,5 +986,61 @@ describe("RoutingAttemptLedger", () => {
 
 		expect(ledger.attemptedCount).toBe(1);
 		expect(ledger.physicalAttemptCount).toBe(3);
+	});
+
+	it("stamps every terminal summary with the serving process start", () => {
+		expect(Number.isSafeInteger(PROCESS_STARTED_AT_MS)).toBe(true);
+		expect(PROCESS_STARTED_AT_MS).toBeLessThanOrEqual(Date.now());
+
+		const succeeded = new RoutingAttemptLedger();
+		succeeded.recordPhysicalAttempt({ accountId: "account-a" });
+		expect(
+			succeeded.terminalSummary({
+				success: true,
+				nativeStatus: 200,
+				wireStatus: 200,
+			})?.processStartedAt,
+		).toBe(PROCESS_STARTED_AT_MS);
+
+		const rejected = new RoutingAttemptLedger();
+		expect(
+			rejected.terminalSummary({
+				success: false,
+				error: "route_unavailable",
+				nativeStatus: 503,
+				wireStatus: 503,
+			})?.processStartedAt,
+		).toBe(PROCESS_STARTED_AT_MS);
+	});
+
+	it("keeps a valid process start through persistence and omits it on older summaries", () => {
+		const base = {
+			version: 1,
+			physicalAttemptCount: 0,
+			routeCount: 0,
+			attempts: [],
+			completeness: "complete",
+		};
+		const stamped = sanitizeRequestRoutingAttemptSummary({
+			...base,
+			processStartedAt: 1_793_346_681_263,
+		});
+		expect(stamped?.processStartedAt).toBe(1_793_346_681_263);
+		expect(
+			sanitizeRequestRoutingAttemptSummary(JSON.stringify(stamped)),
+		).toEqual(stamped);
+
+		const legacy = sanitizeRequestRoutingAttemptSummary(base);
+		expect(legacy).not.toBeNull();
+		expect(legacy && "processStartedAt" in legacy).toBe(false);
+
+		for (const invalid of [-1, 1.5, "2026-10-30T00:00:00Z", Number.NaN, null]) {
+			expect(
+				sanitizeRequestRoutingAttemptSummary({
+					...base,
+					processStartedAt: invalid,
+				})?.processStartedAt,
+			).toBeNull();
+		}
 	});
 });

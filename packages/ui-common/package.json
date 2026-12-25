@@ -1,5 +1,5 @@
 {
-	"name": "@better-ccflare/ui-common",
+	"name": "@hov-router/ui-common",
 	"private": true,
 	"version": "0.0.0",
 	"type": "module",
@@ -11,10 +11,10 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@better-ccflare/types": "workspace:*"
+		"@hov-router/types": "workspace:*"
 	},
 	"devDependencies": {
-		"@types/node": "^22.10.2",
-		"typescript": "^6.0.2"
+		"@types/node": "^22.20.8",
+		"typescript": "^6.0.3"
 	}
 }

@@ -16,6 +16,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "../ui/select";
+import { StatTile, type StatTileRow } from "../ui/stat-tile";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 
 interface ModelAnalyticsProps {
@@ -47,17 +48,14 @@ export function ModelAnalytics({
 		"speed-cost" | "performance" | "efficiency"
 	>("speed-cost");
 
-	// Prepare data for the comparison chart
 	const comparisonData = modelPerformance.map((perf) => {
 		const costData = costByModel.find((c) => c.model === perf.model);
 		const totalCost = costData?.costUsd || 0;
 		const totalRequests = costData?.requests || 1;
 		const totalTokens = costData?.totalTokens || 0;
 
-		// Calculate cost per 1k tokens
 		let costPer1kTokens: number;
 		if (totalTokens > 0) {
-			// Use actual token count for accurate calculation
 			costPer1kTokens = (totalCost / totalTokens) * 1000;
 		} else {
 			// Fallback: estimate based on average cost per request
@@ -81,9 +79,9 @@ export function ModelAnalytics({
 			{/* Header with title and controls */}
 			<div className="flex items-center justify-between">
 				<div>
-					<h3 className="text-lg font-semibold">Model Performance Analytics</h3>
+					<h2 className="text-lg font-semibold">Model Performance Analytics</h2>
 					<p className="text-sm text-muted-foreground">
-						Comprehensive analysis of model performance, cost, and efficiency
+						Speed, cost, and reliability for each model
 					</p>
 				</div>
 			</div>
@@ -92,12 +90,14 @@ export function ModelAnalytics({
 			<Tabs defaultValue="comparison" className="space-y-4">
 				<TabsList className="grid w-full grid-cols-2">
 					<TabsTrigger value="comparison" className="flex items-center gap-2">
-						<TrendingUp className="h-4 w-4" />
-						Multi-Metric Comparison
+						<TrendingUp className="hidden h-4 w-4 sm:block" />
+						<span className="sm:hidden">Compare</span>
+						<span className="hidden sm:inline">Multi-Metric Comparison</span>
 					</TabsTrigger>
 					<TabsTrigger value="detailed" className="flex items-center gap-2">
-						<BarChart3 className="h-4 w-4" />
-						Detailed Analysis
+						<BarChart3 className="hidden h-4 w-4 sm:block" />
+						<span className="sm:hidden">Details</span>
+						<span className="hidden sm:inline">Detailed Analysis</span>
 					</TabsTrigger>
 				</TabsList>
 
@@ -105,10 +105,10 @@ export function ModelAnalytics({
 				<TabsContent value="comparison" className="space-y-4">
 					<Card className="bg-gradient-to-br from-background to-muted/10 border-muted">
 						<CardHeader>
-							<div className="flex items-center justify-between">
+							<div className="flex flex-wrap items-center justify-between gap-4">
 								<div className="space-y-1">
-									<CardTitle className="text-2xl font-bold flex items-center gap-2">
-										<Zap className="h-6 w-6 text-purple-500" />
+									<CardTitle className="text-lg sm:text-2xl font-bold flex items-center gap-2">
+										<Zap className="h-6 w-6 text-chart-purple" />
 										Model Performance Comparison
 									</CardTitle>
 									<CardDescription>
@@ -127,7 +127,7 @@ export function ModelAnalytics({
 										)
 									}
 								>
-									<SelectTrigger className="w-48">
+									<SelectTrigger className="w-48" aria-label="Comparison view">
 										<SelectValue />
 									</SelectTrigger>
 									<SelectContent>
@@ -187,146 +187,120 @@ export function ModelAnalytics({
 							</CardContent>
 						</Card>
 
-						{/* Model Stats Cards */}
-						<div className="space-y-4">
-							{/* Fastest Model Card */}
-							<Card>
-								<CardHeader className="pb-3">
-									<CardTitle className="text-sm font-medium">
-										Fastest Model
-									</CardTitle>
-								</CardHeader>
-								<CardContent>
-									{(() => {
-										const fastest = modelPerformance
-											.filter((m) => m.avgTokensPerSecond !== null)
-											.sort(
-												(a, b) =>
-													(b.avgTokensPerSecond || 0) -
-													(a.avgTokensPerSecond || 0),
-											)[0];
-										return fastest ? (
-											<div className="space-y-2">
-												<p className="text-2xl font-bold">{fastest.model}</p>
-												<div className="flex items-center gap-4 text-sm">
-													<span className="text-muted-foreground">Speed:</span>
-													<span className="font-medium">
-														{fastest.avgTokensPerSecond?.toFixed(1)} tok/s
-													</span>
-												</div>
-												<div className="flex items-center gap-4 text-sm">
-													<span className="text-muted-foreground">
-														Response:
-													</span>
-													<span className="font-medium">
-														{fastest.avgResponseTime.toFixed(0)}ms
-													</span>
-												</div>
-											</div>
-										) : (
-											<p className="text-muted-foreground">No data</p>
-										);
-									})()}
-								</CardContent>
-							</Card>
-
-							{/* Most Reliable Model Card */}
-							<Card>
-								<CardHeader className="pb-3">
-									<CardTitle className="text-sm font-medium">
-										Most Reliable Model
-									</CardTitle>
-								</CardHeader>
-								<CardContent>
-									{(() => {
-										const reliable = modelPerformance.sort(
-											(a, b) => a.errorRate - b.errorRate,
-										)[0];
-										return reliable ? (
-											<div className="space-y-2">
-												<p className="text-2xl font-bold">{reliable.model}</p>
-												<div className="flex items-center gap-4 text-sm">
-													<span className="text-muted-foreground">
-														Error Rate:
-													</span>
-													<span className="font-medium text-green-600">
-														{reliable.errorRate.toFixed(2)}%
-													</span>
-												</div>
-												<div className="flex items-center gap-4 text-sm">
-													<span className="text-muted-foreground">
-														p95 Response:
-													</span>
-													<span className="font-medium">
-														{reliable.p95ResponseTime.toFixed(0)}ms
-													</span>
-												</div>
-											</div>
-										) : (
-											<p className="text-muted-foreground">No data</p>
-										);
-									})()}
-								</CardContent>
-							</Card>
-
-							{/* Most Cost-Effective Model Card */}
-							<Card>
-								<CardHeader className="pb-3">
-									<CardTitle className="text-sm font-medium">
-										Most Cost-Effective
-									</CardTitle>
-								</CardHeader>
-								<CardContent>
-									{(() => {
-										const costEffective = comparisonData
-											.filter(
-												(m) =>
-													m.avgTokensPerSecond !== null &&
-													m.costPer1kTokens > 0,
-											)
-											.sort((a, b) => {
-												const efficiencyA =
-													(a.avgTokensPerSecond || 0) / a.costPer1kTokens;
-												const efficiencyB =
-													(b.avgTokensPerSecond || 0) / b.costPer1kTokens;
-												return efficiencyB - efficiencyA;
-											})[0];
-										return costEffective ? (
-											<div className="space-y-2">
-												<p className="text-2xl font-bold">
-													{costEffective.model}
-												</p>
-												<div className="flex items-center gap-4 text-sm">
-													<span className="text-muted-foreground">
-														Efficiency:
-													</span>
-													<span className="font-medium">
-														{(
-															(costEffective.avgTokensPerSecond || 0) /
-															costEffective.costPer1kTokens
-														).toFixed(2)}{" "}
-														tok/s/$
-													</span>
-												</div>
-												<div className="flex items-center gap-4 text-sm">
-													<span className="text-muted-foreground">
-														Cost/1K:
-													</span>
-													<span className="font-medium">
-														${costEffective.costPer1kTokens.toFixed(3)}
-													</span>
-												</div>
-											</div>
-										) : (
-											<p className="text-muted-foreground">No data</p>
-										);
-									})()}
-								</CardContent>
-							</Card>
-						</div>
+						<ModelDetailTiles
+							modelPerformance={modelPerformance}
+							comparisonData={comparisonData}
+						/>
 					</div>
 				</TabsContent>
 			</Tabs>
+		</div>
+	);
+}
+
+interface ModelComparisonRow {
+	model: string;
+	avgTokensPerSecond: number | null;
+	costPer1kTokens: number;
+	avgResponseTime: number;
+	errorRate: number;
+	totalRequests: number;
+}
+
+function ModelTile({
+	label,
+	model,
+	rows,
+}: {
+	label: string;
+	model: string | undefined;
+	rows: StatTileRow[] | undefined;
+}) {
+	if (model === undefined)
+		return (
+			<StatTile
+				label={label}
+				value="No data"
+				valueClassName="text-muted-foreground"
+			/>
+		);
+	return <StatTile label={label} value={model} rows={rows} />;
+}
+
+/** The Detailed Analysis tab's fastest, most reliable and cheapest models. */
+export function ModelDetailTiles({
+	modelPerformance,
+	comparisonData,
+}: {
+	modelPerformance: ModelAnalyticsProps["modelPerformance"];
+	comparisonData: ModelComparisonRow[];
+}) {
+	const fastest = modelPerformance
+		.filter((m) => m.avgTokensPerSecond !== null)
+		.sort(
+			(a, b) => (b.avgTokensPerSecond || 0) - (a.avgTokensPerSecond || 0),
+		)[0];
+	const reliable = modelPerformance.sort(
+		(a, b) => a.errorRate - b.errorRate,
+	)[0];
+	const costEffective = comparisonData
+		.filter((m) => m.avgTokensPerSecond !== null && m.costPer1kTokens > 0)
+		.sort((a, b) => {
+			const efficiencyA = (a.avgTokensPerSecond || 0) / a.costPer1kTokens;
+			const efficiencyB = (b.avgTokensPerSecond || 0) / b.costPer1kTokens;
+			return efficiencyB - efficiencyA;
+		})[0];
+
+	return (
+		<div className="space-y-4">
+			<ModelTile
+				label="Fastest Model"
+				model={fastest?.model}
+				rows={
+					fastest && [
+						{
+							label: "Speed",
+							value: `${fastest.avgTokensPerSecond?.toFixed(1)} tok/s`,
+						},
+						{
+							label: "Response",
+							value: `${fastest.avgResponseTime.toFixed(0)}ms`,
+						},
+					]
+				}
+			/>
+			<ModelTile
+				label="Most Reliable Model"
+				model={reliable?.model}
+				rows={
+					reliable && [
+						{ label: "Error Rate", value: `${reliable.errorRate.toFixed(2)}%` },
+						{
+							label: "p95 Response",
+							value: `${reliable.p95ResponseTime.toFixed(0)}ms`,
+						},
+					]
+				}
+			/>
+			<ModelTile
+				label="Most Cost-Effective"
+				model={costEffective?.model}
+				rows={
+					costEffective && [
+						{
+							label: "Efficiency",
+							value: `${(
+								(costEffective.avgTokensPerSecond || 0) /
+									costEffective.costPer1kTokens
+							).toFixed(2)} tok/s/$`,
+						},
+						{
+							label: "Cost/1K",
+							value: `$${costEffective.costPer1kTokens.toFixed(3)}`,
+						},
+					]
+				}
+			/>
 		</div>
 	);
 }

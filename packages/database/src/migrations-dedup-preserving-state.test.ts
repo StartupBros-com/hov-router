@@ -187,9 +187,8 @@ describe("Database Migrations — non-destructive account dedup", () => {
 	it("breaks full timestamp ties by smallest logical account id", () => {
 		setupFullSchemaForDedupTest(db);
 
-		// Both physical insertion order and PostgreSQL ctid are deliberately
-		// irrelevant: SQLite and PostgreSQL must choose the same logical account
-		// under a complete timestamp tie.
+		// Physical insertion order is deliberately irrelevant: a complete
+		// timestamp tie must choose the smallest logical account id.
 		const sameCreatedAt = 1000;
 		db.prepare(
 			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, custom_endpoint)
@@ -997,8 +996,8 @@ describe("Database Migrations — non-destructive account dedup", () => {
 		// Discarded row is the ONLY holder of these values.
 		db.prepare(
 			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint,
-			   model_mappings, model_fallbacks, cross_region_mode, billing_type, pause_reason, rate_limited_reason, rate_limit_status)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			   model_mappings, cross_region_mode, billing_type, pause_reason, rate_limited_reason, rate_limit_status)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		).run(
 			"cfg-2",
 			"cfg",
@@ -1010,7 +1009,6 @@ describe("Database Migrations — non-destructive account dedup", () => {
 			now - 9000,
 			null,
 			'{"opus":"sonnet"}',
-			'["fallback-model"]',
 			"geographic",
 			"subscription",
 			"overage",
@@ -1022,13 +1020,12 @@ describe("Database Migrations — non-destructive account dedup", () => {
 
 		const survivor = db
 			.prepare(
-				`SELECT model_mappings, model_fallbacks, cross_region_mode, billing_type,
+				`SELECT model_mappings, cross_region_mode, billing_type,
 				        pause_reason, rate_limited_reason, rate_limit_status
 				 FROM accounts WHERE name = 'cfg'`,
 			)
 			.get() as Record<string, string | null>;
 		expect(survivor.model_mappings).toBe('{"opus":"sonnet"}');
-		expect(survivor.model_fallbacks).toBe('["fallback-model"]');
 		expect(survivor.cross_region_mode).toBe("geographic");
 		expect(survivor.billing_type).toBe("subscription");
 		expect(survivor.pause_reason).toBe("overage");
@@ -1117,6 +1114,199 @@ describe("Database Migrations — non-destructive account dedup", () => {
 			.all() as Array<{ v: number | null }>;
 		expect(survivors).toHaveLength(1);
 		expect(survivors[0].v).toBe(1);
+	});
+
+	it("never inherits published public_value_* state from a deleted duplicate (fail closed)", () => {
+		setupFullSchemaForDedupTest(db);
+
+		const now = Date.now();
+		// The survivor (freshest credentials) is unpublished; the older duplicate
+		// that will be deleted is published with a label and id.
+		db.prepare(
+			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, public_value_enabled, public_value_label, public_value_id)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL)`,
+		).run("pv-1", "pv", "anthropic", "r1", "a1", now - 5000, now, now, null);
+		db.prepare(
+			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, public_value_enabled, public_value_label, public_value_id)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Published', 'sub-0123456789abcdef')`,
+		).run(
+			"pv-2",
+			"pv",
+			"anthropic",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			null,
+		);
+
+		runMigrations(db);
+
+		const survivors = db
+			.prepare(
+				`SELECT id, public_value_enabled AS e, public_value_label AS l, public_value_id AS i FROM accounts WHERE name = 'pv'`,
+			)
+			.all();
+		expect(survivors).toEqual([{ id: "pv-1", e: 0, l: null, i: null }]);
+	});
+
+	it("keeps a survivor's own published state and ignores the deleted duplicate's", () => {
+		setupFullSchemaForDedupTest(db);
+
+		const now = Date.now();
+		db.prepare(
+			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, public_value_enabled, public_value_label, public_value_id)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Mine', 'sub-aaaaaaaaaaaaaaaa')`,
+		).run("pw-1", "pw", "anthropic", "r1", "a1", now - 5000, now, now, null);
+		db.prepare(
+			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, public_value_enabled, public_value_label, public_value_id)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'Theirs', 'sub-bbbbbbbbbbbbbbbb')`,
+		).run(
+			"pw-2",
+			"pw",
+			"anthropic",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			null,
+		);
+
+		runMigrations(db);
+
+		const survivors = db
+			.prepare(
+				`SELECT id, public_value_label AS l, public_value_id AS i FROM accounts WHERE name = 'pw'`,
+			)
+			.all();
+		expect(survivors).toEqual([
+			{ id: "pw-1", l: "Mine", i: "sub-aaaaaaaaaaaaaaaa" },
+		]);
+	});
+
+	it("never merges public_value_plan: the survivor keeps its own plan or none", () => {
+		setupFullSchemaForDedupTest(db);
+
+		const now = Date.now();
+		const insert = db.prepare(
+			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, public_value_plan)
+			 VALUES (?, ?, 'anthropic', ?, ?, ?, ?, ?, NULL, ?)`,
+		);
+		// "pn" survivor has no plan; the deleted duplicate has one.
+		insert.run("pn-1", "pn", "r1", "a1", now - 5000, now, now, null);
+		insert.run(
+			"pn-2",
+			"pn",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			"claude-max",
+		);
+		// "po" survivor has its own plan; the deleted duplicate has another.
+		insert.run("po-1", "po", "r1", "a1", now - 5000, now, now, "claude-pro");
+		insert.run(
+			"po-2",
+			"po",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			"claude-ultra",
+		);
+
+		runMigrations(db);
+
+		expect(
+			db
+				.prepare(
+					"SELECT id, public_value_plan AS p FROM accounts WHERE name IN ('pn','po') ORDER BY id",
+				)
+				.all(),
+		).toEqual([
+			{ id: "pn-1", p: null },
+			{ id: "po-1", p: "claude-pro" },
+		]);
+	});
+
+	it("merges the renewal date and interval as a pair and keeps the latest synced period end", () => {
+		setupFullSchemaForDedupTest(db);
+
+		const now = Date.now();
+		const insert = db.prepare(
+			`INSERT INTO accounts (id, name, provider, refresh_token, access_token, created_at, last_used, refresh_token_issued_at, custom_endpoint, renewal_date, renewal_interval, subscription_active_until)
+			 VALUES (?, ?, 'codex', ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+		);
+		// "rn": the survivor has nothing; the deleted duplicate has a yearly
+		// date and a synced period end.
+		insert.run(
+			"rn-1",
+			"rn",
+			"r1",
+			"a1",
+			now - 5000,
+			now,
+			now,
+			null,
+			null,
+			null,
+		);
+		insert.run(
+			"rn-2",
+			"rn",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			"2026-03-01",
+			"yearly",
+			1_790_000_000_000,
+		);
+		// "ro": the survivor has its own date with no interval (monthly); the
+		// duplicate's yearly interval must not be attached to it, and the
+		// later of the two synced period ends wins.
+		insert.run(
+			"ro-1",
+			"ro",
+			"r1",
+			"a1",
+			now - 5000,
+			now,
+			now,
+			"2026-08-12",
+			null,
+			1_780_000_000_000,
+		);
+		insert.run(
+			"ro-2",
+			"ro",
+			"r2",
+			"a2",
+			now - 9000,
+			now - 90000,
+			now - 9000,
+			"2026-01-05",
+			"yearly",
+			1_790_000_000_000,
+		);
+
+		runMigrations(db);
+
+		expect(
+			db
+				.prepare(
+					"SELECT id, renewal_date AS d, renewal_interval AS i, subscription_active_until AS u FROM accounts WHERE name IN ('rn','ro') ORDER BY id",
+				)
+				.all(),
+		).toEqual([
+			{ id: "rn-1", d: "2026-03-01", i: "yearly", u: 1_790_000_000_000 },
+			{ id: "ro-1", d: "2026-08-12", i: null, u: 1_790_000_000_000 },
+		]);
 	});
 
 	// Regression tests for the code-review finding "dedup silently

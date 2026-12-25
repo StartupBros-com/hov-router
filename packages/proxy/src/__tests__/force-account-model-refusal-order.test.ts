@@ -23,8 +23,8 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import { usageCache } from "@better-ccflare/providers";
-import type { Account } from "@better-ccflare/types";
+import { usageCache } from "@hov-router/providers";
+import type { Account } from "@hov-router/types";
 import type { ProxyContext } from "../handlers";
 import { handleProxy } from "../proxy";
 import * as usageCollectorModule from "../usage-collector";
@@ -67,7 +67,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -142,8 +141,8 @@ function throttledUsage() {
 let savedPassthrough: string | undefined;
 
 beforeEach(() => {
-	savedPassthrough = process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-	delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
+	savedPassthrough = process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+	delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
 	usageCache.clear();
 	stubUsageCollector();
 });
@@ -151,9 +150,9 @@ beforeEach(() => {
 afterEach(() => {
 	usageCache.clear();
 	if (savedPassthrough === undefined) {
-		delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
+		delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
 	} else {
-		process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = savedPassthrough;
+		process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = savedPassthrough;
 	}
 });
 
@@ -223,7 +222,7 @@ describe("force_account_model refusal — ordering against capacity answers", ()
 		let response: Response;
 		try {
 			response = await handleProxy(
-				makeRequest({ "x-better-ccflare-account-id": "codex-1" }),
+				makeRequest({ "x-hov-router-account-id": "codex-1" }),
 				new URL("https://proxy.local/v1/messages"),
 				ctx,
 			);

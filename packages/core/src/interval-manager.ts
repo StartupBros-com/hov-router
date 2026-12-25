@@ -1,7 +1,7 @@
 /**
  * Centralized interval manager to prevent interval accumulation and provide better control
  */
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 
 const log = new Logger("IntervalManager");
 
@@ -17,14 +17,10 @@ export interface IntervalConfig {
 interface ActiveInterval {
 	config: IntervalConfig;
 	intervalId: NodeJS.Timeout;
-	lastRun: number;
 	isRunning: boolean;
 	runCount: number;
 }
 
-/**
- * Centralized interval manager that tracks and manages all intervals
- */
 export class IntervalManager {
 	private intervals = new Map<string, ActiveInterval>();
 	private isShuttingDown = false;
@@ -40,7 +36,6 @@ export class IntervalManager {
 			return () => {};
 		}
 
-		// Remove existing interval with same ID
 		if (this.intervals.has(config.id)) {
 			log.warn(`Interval ${config.id} already exists, replacing it`);
 			this.unregister(config.id);
@@ -52,14 +47,12 @@ export class IntervalManager {
 		const activeInterval: ActiveInterval = {
 			config,
 			intervalId,
-			lastRun: 0,
 			isRunning: false,
 			runCount: 0,
 		};
 
 		this.intervals.set(config.id, activeInterval);
 
-		// Run immediately if requested
 		if (config.immediate) {
 			wrappedCallback();
 		}
@@ -68,7 +61,6 @@ export class IntervalManager {
 			`Registered interval ${config.id} (${config.intervalMs}ms)${config.description ? ` - ${config.description}` : ""}`,
 		);
 
-		// Return cleanup function
 		return () => this.unregister(config.id);
 	}
 
@@ -88,30 +80,6 @@ export class IntervalManager {
 		return true;
 	}
 
-	/**
-	 * Get information about all registered intervals
-	 */
-	getIntervalInfo(): Array<{
-		id: string;
-		intervalMs: number;
-		lastRun: number;
-		isRunning: boolean;
-		runCount: number;
-		description?: string;
-	}> {
-		return Array.from(this.intervals.entries()).map(([id, interval]) => ({
-			id,
-			intervalMs: interval.config.intervalMs,
-			lastRun: interval.lastRun,
-			isRunning: interval.isRunning,
-			runCount: interval.runCount,
-			description: interval.config.description,
-		}));
-	}
-
-	/**
-	 * Check if an interval is registered
-	 */
 	has(id: string): boolean {
 		return this.intervals.has(id);
 	}
@@ -135,7 +103,6 @@ export class IntervalManager {
 			return false;
 		}
 		interval.isRunning = true;
-		interval.lastRun = Date.now();
 		interval.runCount++;
 		try {
 			await interval.config.callback();
@@ -143,13 +110,6 @@ export class IntervalManager {
 			interval.isRunning = false;
 		}
 		return true;
-	}
-
-	/**
-	 * Get the number of active intervals
-	 */
-	getActiveCount(): number {
-		return this.intervals.size;
 	}
 
 	/**
@@ -170,9 +130,6 @@ export class IntervalManager {
 		log.info(`Stopped ${count} intervals`);
 	}
 
-	/**
-	 * Create a wrapped callback with error handling and tracking
-	 */
 	private createWrappedCallback(config: IntervalConfig): () => void {
 		return async () => {
 			const interval = this.intervals.get(config.id);
@@ -180,14 +137,12 @@ export class IntervalManager {
 				return;
 			}
 
-			// Skip if already running (for async operations)
 			if (interval.isRunning && config.maxConcurrent === 1) {
 				log.debug(`Skipping interval ${config.id} - already running`);
 				return;
 			}
 
 			interval.isRunning = true;
-			interval.lastRun = Date.now();
 			interval.runCount++;
 
 			try {
@@ -199,30 +154,8 @@ export class IntervalManager {
 			}
 		};
 	}
-
-	/**
-	 * Update interval timing
-	 */
-	updateInterval(id: string, newIntervalMs: number): boolean {
-		const interval = this.intervals.get(id);
-		if (!interval) {
-			return false;
-		}
-
-		// Stop current interval
-		clearInterval(interval.intervalId);
-
-		// Start new interval with updated timing
-		const wrappedCallback = this.createWrappedCallback(interval.config);
-		interval.intervalId = setInterval(wrappedCallback, newIntervalMs);
-		interval.config.intervalMs = newIntervalMs;
-
-		log.debug(`Updated interval ${id} to ${newIntervalMs}ms`);
-		return true;
-	}
 }
 
-// Global singleton instance
 export const intervalManager = new IntervalManager();
 
 /**

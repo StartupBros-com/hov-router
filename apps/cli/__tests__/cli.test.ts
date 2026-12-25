@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,14 +17,10 @@ const CLI_PATH = join(process.cwd(), "apps/cli/src/main.ts");
 // Tracks per-invocation temp databases so afterEach can remove them along
 // with their SQLite WAL/SHM siblings. Each runCLI() below pushes one path
 // here; the suite's afterEach() drains the set after the existing
-// tempDir/Ssl-fixture rmSync. Without this the runCLI-routed BETTER_CCFLARE_DB_PATH
+// tempDir/Ssl-fixture rmSync. Without this the runCLI-routed HOV_ROUTER_DB_PATH
 // files accumulate across repeated suite invocations under $TMPDIR.
 const createdDbPaths = new Set<string>();
 
-/**
- * Helper function to run CLI command and get output
- * Available to all test suites
- */
 function runCLI(
 	args: string[],
 	env: Record<string, string | undefined> = {},
@@ -29,18 +32,18 @@ function runCLI(
 	return new Promise((resolve) => {
 		// Route the spawned CLI's database through the environment's temp dir so
 		// tests pass under any sandbox that blocks writes to ~/.config/. The
-		// CLI honours BETTER_CCFLARE_DB_PATH (see packages/database/src/factory.ts)
+		// CLI honours HOV_ROUTER_DB_PATH (see packages/database/src/factory.ts)
 		// — honouring it here keeps each test run hermetic and removes a
-		// ~/.config/better-ccflare/better-ccflare.db dependency the test never
+		// ~/.config/hov-router/hov-router.db dependency the test never
 		// asked for. Falls back to ~/.config in the unlikely event neither
 		// TMPDIR nor HOME is writable.
-		const cliDbPath = `${process.env.TMPDIR || "/tmp"}/better-ccflare-cli-test-${process.pid}-${Date.now()}.db`;
+		const cliDbPath = `${process.env.TMPDIR || "/tmp"}/hov-router-cli-test-${process.pid}-${Date.now()}.db`;
 		createdDbPaths.add(cliDbPath);
 		const proc = spawn("bun", ["run", CLI_PATH, ...args], {
 			env: {
 				...process.env,
 				NODE_ENV: "test",
-				BETTER_CCFLARE_DB_PATH: cliDbPath,
+				HOV_ROUTER_DB_PATH: cliDbPath,
 				...env,
 			},
 		});
@@ -229,23 +232,29 @@ async function startRoutingServer(): Promise<{
 	};
 }
 
-/**
- * Integration tests for the CLI
- * Tests the compiled binary to ensure all CLI commands work correctly
- */
+// A pid-derived port collides with other listeners and ephemeral connections.
+async function freePort(): Promise<number> {
+	const server = createServer();
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	if (!address || typeof address === "string") {
+		throw new Error("failed to allocate a test port");
+	}
+	await new Promise<void>((resolve) => server.close(() => resolve()));
+	return address.port;
+}
+
 describe("CLI Integration Tests", () => {
 	let tempDir: string;
 	let tempSslKeyPath: string;
 	let tempSslCertPath: string;
 
 	beforeEach(() => {
-		// Create temp directory for SSL cert tests
-		tempDir = join(tmpdir(), `better-ccflare-test-${Date.now()}`);
+		tempDir = join(tmpdir(), `hov-router-test-${Date.now()}`);
 		mkdirSync(tempDir, { recursive: true });
 		tempSslKeyPath = join(tempDir, "test.key");
 		tempSslCertPath = join(tempDir, "test.crt");
 
-		// Create dummy SSL files
 		writeFileSync(
 			tempSslKeyPath,
 			"-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----",
@@ -257,7 +266,6 @@ describe("CLI Integration Tests", () => {
 	});
 
 	afterEach(() => {
-		// Cleanup temp files
 		try {
 			rmSync(tempDir, { recursive: true, force: true });
 		} catch (_e) {
@@ -266,11 +274,27 @@ describe("CLI Integration Tests", () => {
 	});
 
 	describe("Version Command", () => {
+		it("keeps identity flags free of config and database initialization", async () => {
+			for (const flag of ["--help", "-h", "--version", "-v", "--git-sha"]) {
+				const home = join(tempDir, flag);
+				const result = await runCLI([flag], {
+					HOME: home,
+					XDG_CONFIG_HOME: join(home, "config"),
+					HOV_ROUTER_DB_PATH: "/proc/hov-router-must-not-open/identity.db",
+					HOV_ROUTER_HEALTH_GIT_SHA: "abcdef1234567890abcdef1234567890abcdef12",
+				});
+				expect(result.exitCode).toBe(0);
+				expect(result.stderr).toBe("");
+				// Bun's own runtime cache (.bun) may appear; no CLI config namespace may.
+				expect(existsSync(join(home, "config"))).toBe(false);
+				expect(existsSync(join(home, ".config"))).toBe(false);
+			}
+		});
 		it("should display version with --version flag", async () => {
 			const result = await runCLI(["--version"]);
 
 			expect(result.exitCode).toBe(0);
-			expect(result.stdout).toContain("better-ccflare v");
+			expect(result.stdout).toContain("HoV Router v");
 			expect(result.stdout).toMatch(/v\d+\.\d+\.\d+/);
 		});
 
@@ -278,7 +302,7 @@ describe("CLI Integration Tests", () => {
 			const result = await runCLI(["-v"]);
 
 			expect(result.exitCode).toBe(0);
-			expect(result.stdout).toContain("better-ccflare v");
+			expect(result.stdout).toContain("HoV Router v");
 		});
 
 		it("should exit quickly for version command", async () => {
@@ -293,8 +317,8 @@ describe("CLI Integration Tests", () => {
 		it("prints only the embedded git SHA before initialization", async () => {
 			const sha = "abcdef1234567890abcdef1234567890abcdef12";
 			const result = await runCLI(["--git-sha"], {
-				BETTER_CCFLARE_GIT_SHA: sha,
-				BETTER_CCFLARE_DB_PATH: "/proc/better-ccflare-must-not-open/version.db",
+				HOV_ROUTER_HEALTH_GIT_SHA: sha,
+				HOV_ROUTER_DB_PATH: "/proc/hov-router-must-not-open/version.db",
 			});
 
 			expect(result.exitCode).toBe(0);
@@ -304,8 +328,8 @@ describe("CLI Integration Tests", () => {
 
 		it("fails the git SHA command when the binary has no embedded SHA", async () => {
 			const result = await runCLI(["--git-sha"], {
-				BETTER_CCFLARE_GIT_SHA: "",
-				BETTER_CCFLARE_DB_PATH: "/proc/better-ccflare-must-not-open/version.db",
+				HOV_ROUTER_HEALTH_GIT_SHA: "",
+				HOV_ROUTER_DB_PATH: "/proc/hov-router-must-not-open/version.db",
 			});
 
 			expect(result.exitCode).toBe(1);
@@ -319,7 +343,12 @@ describe("CLI Integration Tests", () => {
 			const result = await runCLI(["--help"]);
 
 			expect(result.exitCode).toBe(0);
-			expect(result.stdout).toContain("better-ccflare");
+			expect(result.stdout).toContain("HoV Router");
+			expect(result.stdout).toContain("Usage: hov-router [options]");
+			expect(result.stdout).not.toContain("Earlier command names");
+			expect(result.stdout).toContain("hov-router --serve");
+			expect(result.stdout).not.toContain("  wstack-router ");
+			expect(result.stdout).not.toContain("  better-ccflare ");
 			expect(result.stdout).toContain("Usage:");
 			expect(result.stdout).toContain("Options:");
 			expect(result.stdout).toContain("--serve");
@@ -403,8 +432,7 @@ describe("CLI Integration Tests", () => {
 				const result = await runCLI(
 					["routing", "list", "--api-url", server.baseUrl, "--json"],
 					{
-						BETTER_CCFLARE_DB_PATH:
-							"/proc/better-ccflare-must-not-open/routing.db",
+						HOV_ROUTER_DB_PATH: "/proc/hov-router-must-not-open/routing.db",
 					},
 				);
 
@@ -422,7 +450,7 @@ describe("CLI Integration Tests", () => {
 		it("ships preview, reviewed apply, and manual rollback with exact live API writes", async () => {
 			const server = await startRoutingServer();
 			const noDatabase = {
-				BETTER_CCFLARE_DB_PATH: "/proc/better-ccflare-must-not-open/routing.db",
+				HOV_ROUTER_DB_PATH: "/proc/hov-router-must-not-open/routing.db",
 			};
 			try {
 				const preview = await runCLI(
@@ -518,7 +546,7 @@ describe("CLI Integration Tests", () => {
 			]) {
 				const result = await runCLI(args);
 				expect(result.exitCode).toBe(2);
-				expect(result.stdout).not.toContain("Starting better-ccflare server");
+				expect(result.stdout).not.toContain("Starting HoV Router server");
 			}
 		});
 
@@ -596,6 +624,129 @@ describe("CLI Integration Tests", () => {
 		});
 	});
 
+	describe("Serve startup", () => {
+		// --serve once opened the database before the server passed its runtime
+		// config, so production ran synchronous=FULL with mmap off (#606). The
+		// factory now refuses that order, so a regression fails startup here.
+		//
+		// The mmap check runs with the writer thread off. With it on, each
+		// writer commit (a heartbeat, within a second of startup) makes the main
+		// connection unmap the file at its next read transaction, and the map
+		// returns only on a later page fetch, so /proc/<pid>/maps cannot show
+		// it reliably. The open order the check guards is settled before the
+		// writer starts, and the next test covers startup with the writer on.
+		it("opens the database with the server's runtime config", async () => {
+			const dir = mkdtempSync(join(tmpdir(), "hov-router-cli-serve-"));
+			const dbPath = join(dir, "serve.db");
+			const port = await freePort();
+			const proc = spawn(
+				"bun",
+				["run", CLI_PATH, "--serve", "--port", `${port}`],
+				{
+					env: {
+						...process.env,
+						NODE_ENV: "test",
+						HOV_ROUTER_DB_PATH: dbPath,
+						XDG_CONFIG_HOME: dir,
+						HOV_ROUTER_DB_WRITER_WORKER: "0",
+					},
+				},
+			);
+			let output = "";
+			proc.stdout?.on("data", (data) => {
+				output += data.toString();
+			});
+			proc.stderr?.on("data", (data) => {
+				output += data.toString();
+			});
+			let exited = false;
+			proc.on("close", () => {
+				exited = true;
+			});
+			try {
+				// Any answer means startup finished; with no accounts it is a 503.
+				let answered = false;
+				for (let i = 0; i < 150 && !exited && !answered; i++) {
+					await Bun.sleep(100);
+					answered = await fetch(`http://127.0.0.1:${port}/health`)
+						.then(() => true)
+						.catch(() => false);
+				}
+				expect({ answered, output: answered ? "" : output }).toEqual({
+					answered: true,
+					output: "",
+				});
+				// mmap is on only when the configured connection opened the file.
+				// Match the file itself, not its always-mapped -shm sibling.
+				if (process.platform === "linux") {
+					const mapped = readFileSync(`/proc/${proc.pid}/maps`, "utf8")
+						.split("\n")
+						.some((line) => line.endsWith(` ${dbPath}`));
+					expect(mapped).toBe(true);
+				}
+			} finally {
+				proc.kill();
+				if (!exited) await new Promise((resolve) => proc.on("close", resolve));
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}, 30000);
+
+		it("starts the SQLite writer thread by default (#676)", async () => {
+			const dir = mkdtempSync(join(tmpdir(), "hov-router-cli-serve-writer-"));
+			const dbPath = join(dir, "serve.db");
+			const port = await freePort();
+			const env: Record<string, string | undefined> = {
+				...process.env,
+				NODE_ENV: "test",
+				HOV_ROUTER_DB_PATH: dbPath,
+				XDG_CONFIG_HOME: dir,
+				LOG_LEVEL: "info",
+			};
+			delete env.HOV_ROUTER_DB_WRITER_WORKER;
+			const proc = spawn(
+				"bun",
+				["run", CLI_PATH, "--serve", "--port", `${port}`],
+				{ env },
+			);
+			let output = "";
+			proc.stdout?.on("data", (data) => {
+				output += data.toString();
+			});
+			proc.stderr?.on("data", (data) => {
+				output += data.toString();
+			});
+			let exited = false;
+			proc.on("close", () => {
+				exited = true;
+			});
+			try {
+				let answered = false;
+				for (let i = 0; i < 150 && !exited && !answered; i++) {
+					await Bun.sleep(100);
+					answered = await fetch(`http://127.0.0.1:${port}/health`)
+						.then(() => true)
+						.catch(() => false);
+				}
+				expect({ answered, output: answered ? "" : output }).toEqual({
+					answered: true,
+					output: "",
+				});
+				// The ready line is logged when the worker answers its open.
+				for (
+					let i = 0;
+					i < 50 && !output.includes("Off-thread writer ready");
+					i++
+				)
+					await Bun.sleep(100);
+				expect(output).toContain("Off-thread writer ready");
+			} finally {
+				proc.kill();
+				if (!exited) await new Promise((resolve) => proc.on("close", resolve));
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}, 30000);
+	});
+
 	describe("Add Account Command", () => {
 		it("rejects a non-loopback post-create API target before account creation", async () => {
 			const result = await runCLI([
@@ -641,14 +792,15 @@ describe("CLI Integration Tests", () => {
 
 			const output = result.stdout + result.stderr;
 			expect(output).toContain("Example:");
-			expect(output).toMatch(
-				/better-ccflare.*--add-account.*--mode.*--priority/,
-			);
+			expect(output).toMatch(/hov-router.*--add-account.*--mode.*--priority/);
 		});
 
-		// Note: "max" mode is remapped to "claude-oauth" with a deprecation warning,
-		// but then starts an interactive OAuth flow that cannot be tested non-interactively.
-		// The deprecation handling is covered by unit tests in the providers package.
+		it('rejects removed "max" account mode', async () => {
+			const result = await runCLI(["--add-account", "test", "--mode", "max"]);
+			expect(result.exitCode).not.toBe(0);
+			expect(result.stderr).toContain("Invalid mode: max");
+			expect(result.stderr).toContain("claude-oauth");
+		});
 
 		it("should reject invalid mode value", async () => {
 			const result = await runCLI([
@@ -706,7 +858,7 @@ describe("CLI Integration Tests", () => {
 
 			// Version should take precedence and exit early
 			expect(result.exitCode).toBe(0);
-			expect(result.stdout).toContain("better-ccflare v");
+			expect(result.stdout).toContain("HoV Router v");
 		});
 	});
 
@@ -773,9 +925,6 @@ afterEach(() => {
 	createdDbPaths.clear();
 });
 
-/**
- * Unit tests for argument parsing logic
- */
 describe("CLI Argument Parsing Logic", () => {
 	// We'll test the parsing logic by simulating what parseArgs does
 
@@ -829,9 +978,6 @@ describe("CLI Argument Parsing Logic", () => {
 	});
 });
 
-/**
- * Security tests
- */
 describe("CLI Security Tests", () => {
 	it("should not expose sensitive data in help text", async () => {
 		const result = await runCLI(["--help"]);
@@ -871,5 +1017,67 @@ describe("CLI Security Tests", () => {
 		const _output = result.stdout + result.stderr;
 		// Should show error but not leak full paths unnecessarily
 		expect(result.exitCode).toBeGreaterThan(0);
+	});
+});
+
+describe("CLI retired names", () => {
+	it("allows importing helpers without starting the CLI or inspecting host storage", () => {
+		const home = mkdtempSync(join(tmpdir(), "hov-router-cli-import-"));
+		const oldWorkspaces = join(home, ".better-ccflare", "workspaces.json");
+		const db = join(home, "test.db");
+		mkdirSync(join(home, ".better-ccflare"));
+		writeFileSync(oldWorkspaces, "[]");
+		const env = {
+			...process.env,
+			HOME: home,
+			XDG_CONFIG_HOME: join(home, "config"),
+			HOV_ROUTER_DB_PATH: db,
+			BETTER_CCFLARE_ADMIN_API_KEY: "retired-value-must-not-print",
+		};
+		try {
+			const imported = Bun.spawnSync(
+				[
+					process.execPath,
+					"--eval",
+					`await import(${JSON.stringify(CLI_PATH)}); console.log("CLI imported");`,
+				],
+				{ cwd: home, env, stdout: "pipe", stderr: "pipe" },
+			);
+			expect(imported.exitCode).toBe(0);
+			expect(imported.stdout.toString()).toContain("CLI imported");
+			expect(imported.stderr.toString()).not.toContain(
+				"retired-value-must-not-print",
+			);
+			expect(existsSync(db)).toBe(false);
+			expect(readFileSync(oldWorkspaces, "utf8")).toBe("[]");
+
+			// Executing the same file must still refuse before it opens storage.
+			const executed = Bun.spawnSync(
+				[process.execPath, "run", CLI_PATH, "--version"],
+				{ cwd: home, env, stdout: "pipe", stderr: "pipe" },
+			);
+			expect(executed.exitCode).toBe(78);
+			expect(executed.stderr.toString()).toContain(
+				"BETTER_CCFLARE_ADMIN_API_KEY -> HOV_ROUTER_ADMIN_API_KEY",
+			);
+			expect(executed.stderr.toString()).not.toContain(
+				"retired-value-must-not-print",
+			);
+			expect(existsSync(db)).toBe(false);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	}, 20_000);
+
+	it("exits 78 for an old environment name and prints names, not values", async () => {
+		const result = await runCLI(["--version"], {
+			BETTER_CCFLARE_ADMIN_API_KEY: "retired-value-must-not-print",
+		});
+		expect(result.exitCode).toBe(78);
+		expect(result.stderr).toContain(
+			"BETTER_CCFLARE_ADMIN_API_KEY -> HOV_ROUTER_ADMIN_API_KEY",
+		);
+		expect(result.stderr).not.toContain("retired-value-must-not-print");
+		expect(result.stdout).toBe("");
 	});
 });

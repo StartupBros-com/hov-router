@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import type { ImplicitFallbackPolicyConfig } from "@better-ccflare/config";
-import * as core from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
-import type { Provider } from "@better-ccflare/providers";
+import type { ImplicitFallbackPolicyConfig } from "@hov-router/config";
+import * as core from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
+import type { Provider } from "@hov-router/providers";
 import type {
 	Account,
 	ComboFamily,
@@ -14,7 +14,7 @@ import type {
 	ServerToolCapabilityTuple,
 	ServerToolRequirements,
 	StrategyStore,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import type {
 	AnthropicDegradedCohortKey,
 	AnthropicDegradedRouteInspection,
@@ -44,12 +44,17 @@ const {
 	registerProvider,
 	setProviderModelDefaultOverrides,
 	usageCache,
-} = await import("@better-ccflare/providers");
-const { SessionStrategy } = await import("@better-ccflare/load-balancer");
-const { getCodexCatalogRoleTarget } = await import("../../codex-model-catalog");
+} = await import("@hov-router/providers");
+const { SessionStrategy } = await import("@hov-router/load-balancer");
+const { getCodexCatalogLineTarget, getCodexCatalogRoleTarget } = await import(
+	"../../codex-model-catalog"
+);
 const {
+	FORCE_ROUTE_RETRY_HORIZON_MS,
 	ForceRouteUnavailableError,
+	forceRouteCapacityReopensAt,
 	deriveAffinityLaneKey,
+	isRestartStableAffinityLane,
 	getClientVisibleServerToolAccountId,
 	getCapacityDeferredModelRoutes,
 	getNativeConstraintRemovedAccountIds,
@@ -68,10 +73,6 @@ const {
 const { filterRequestCompatibleAccounts } = await import("../routing-terminal");
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
-
-afterEach(() => {
-	delete process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK;
-});
 
 function makeAccount(overrides: Partial<Account> = {}): Account {
 	return {
@@ -101,7 +102,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		model_mappings: null,
 		cross_region_mode: null,
 		billing_type: null,
-		model_fallbacks: null,
 		...overrides,
 	};
 }
@@ -534,7 +534,7 @@ describe("selectAccountsForRequest — implicit fallback drain policy", () => {
 		const ctx = makeCtx({ accounts: [paid, fallback] });
 		ctx.implicitFallbackPolicy = enforcePaidDrain;
 		const meta = makeRequestMeta({
-			headers: new Headers({ "x-better-ccflare-account-id": paid.id }),
+			headers: new Headers({ "x-hov-router-account-id": paid.id }),
 		});
 
 		const result = await selectAccountsForRequest(meta, ctx, "claude-opus-4-8");
@@ -970,13 +970,13 @@ describe("selectAccountsForRequest — authoritative owner capture", () => {
 
 // ── selectAccountsForRequest — forced account via header ──────────────────────
 
-describe("selectAccountsForRequest — x-better-ccflare-account-id header", () => {
+describe("selectAccountsForRequest — x-hov-router-account-id header", () => {
 	it("returns exactly the forced account when the header matches", async () => {
 		const acc1 = makeAccount({ id: "acc-1", name: "first" });
 		const acc2 = makeAccount({ id: "acc-2", name: "second" });
 		const ctx = makeCtx({ accounts: [acc1, acc2] });
 		const meta = makeRequestMeta({
-			headers: new Headers({ "x-better-ccflare-account-id": "acc-2" }),
+			headers: new Headers({ "x-hov-router-account-id": "acc-2" }),
 		});
 
 		const result = await selectAccountsForRequest(meta, ctx);
@@ -988,7 +988,7 @@ describe("selectAccountsForRequest — x-better-ccflare-account-id header", () =
 		const acc = makeAccount({ id: "acc-1" });
 		const ctx = makeCtx({ accounts: [acc] });
 		const meta = makeRequestMeta({
-			headers: new Headers({ "x-better-ccflare-account-id": "nonexistent" }),
+			headers: new Headers({ "x-hov-router-account-id": "nonexistent" }),
 		});
 
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
@@ -1016,7 +1016,7 @@ describe("selectAccountsForRequest — x-better-ccflare-account-id header", () =
 			usageWorker: { postMessage: mock(() => {}) },
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
-			headers: new Headers({ "x-better-ccflare-account-id": "acc-paused" }),
+			headers: new Headers({ "x-hov-router-account-id": "acc-paused" }),
 		});
 
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
@@ -1025,6 +1025,35 @@ describe("selectAccountsForRequest — x-better-ccflare-account-id header", () =
 		});
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
+
+	// Nothing lifts a manual pause on its own since auto-refresh was
+	// removed, so retrying a forced route to it cannot succeed until an
+	// operator resumes the account.
+	for (const [pauseReason, retryable] of [
+		["manual", false],
+		[null, true],
+		["overage", true],
+	] as const) {
+		it(`refuses a forced route to a ${pauseReason ?? "unattributed"} pause with retryable ${retryable}`, async () => {
+			const paused = makeAccount({
+				id: "acc-paused",
+				paused: true,
+				pause_reason: pauseReason,
+			});
+			const ctx = makeCtx({ accounts: [paused] });
+			const meta = makeRequestMeta({
+				headers: new Headers({ "x-hov-router-account-id": paused.id }),
+			});
+
+			await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
+				name: "ForceRouteUnavailableError",
+				accountId: paused.id,
+				reason: "paused",
+				retryable,
+			});
+			expect(ctx.strategy.select).not.toHaveBeenCalled();
+		});
+	}
 
 	it("fails closed when the forced account is rate-limited", async () => {
 		const rateLimitedAcc = makeAccount({
@@ -1044,7 +1073,7 @@ describe("selectAccountsForRequest — x-better-ccflare-account-id header", () =
 			usageWorker: { postMessage: mock(() => {}) },
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
-			headers: new Headers({ "x-better-ccflare-account-id": "acc-rl" }),
+			headers: new Headers({ "x-hov-router-account-id": "acc-rl" }),
 		});
 
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
@@ -1054,6 +1083,42 @@ describe("selectAccountsForRequest — x-better-ccflare-account-id header", () =
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
+	// A bench whose provider-stated reset lies past the client's retry horizon
+	// cannot clear while the client retries, the rule the capacity branch below
+	// already applies (#934, #1166). A nearer reset stays retryable, and the
+	// Router's own cooldown guesses never make a route final.
+	for (const [label, hoursAway, reason, retryable] of [
+		["a reset two days away", 48, "upstream_429_with_reset", false],
+		["a reset two hours away", 2, "upstream_429_with_reset", true],
+		[
+			"a local cooldown two days long",
+			48,
+			"upstream_429_no_reset_probe_cooldown",
+			true,
+		],
+	] as const) {
+		it(`refuses a forced route benched until ${label} with retryable ${retryable}`, async () => {
+			const until = Date.now() + hoursAway * 3_600_000;
+			const benched = makeAccount({
+				id: "acc-benched",
+				rate_limited_until: until,
+				rate_limited_reason: reason,
+			});
+			const ctx = makeCtx({ accounts: [benched] });
+			const meta = makeRequestMeta({
+				headers: new Headers({ "x-hov-router-account-id": benched.id }),
+			});
+
+			await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
+				name: "ForceRouteUnavailableError",
+				accountId: benched.id,
+				reason: "rate_limited_or_unavailable",
+				retryable,
+				reopensAt: retryable ? null : until,
+			});
+		});
+	}
+
 	it("fails closed when the forced-account database lookup fails", async () => {
 		const active = makeAccount({ id: "acc-active" });
 		const ctx = makeCtx({ accounts: [active] });
@@ -1062,7 +1127,7 @@ describe("selectAccountsForRequest — x-better-ccflare-account-id header", () =
 		});
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-forced",
+				"x-hov-router-account-id": "acc-forced",
 			}),
 		});
 
@@ -1082,7 +1147,7 @@ describe("selectAccountsForRequest — profile-only account eligibility", () => 
 		ctx.modelRouteSessionRegistry = makeProfileOnlyRegistry(exclusive.id);
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": exclusive.id,
+				"x-hov-router-account-id": exclusive.id,
 			}),
 		});
 
@@ -1162,7 +1227,10 @@ describe("selectAccountsForRequest — profile-only account eligibility", () => 
 
 		await expect(
 			selectAccountsForRequest(meta, ctx, "claude-fable-5"),
-		).rejects.toMatchObject({ reason: "model_mapping_mismatch" });
+		).rejects.toMatchObject({
+			reason: "model_mapping_mismatch",
+			retryable: false,
+		});
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
@@ -1313,6 +1381,8 @@ describe("selectAccountsForRequest — implicit Codex route", () => {
 		).rejects.toMatchObject({
 			name: "ForceRouteUnavailableError",
 			reason: "model_mapping_mismatch",
+			// Implicit admission rests on catalog evidence a later request can load.
+			retryable: true,
 		});
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
@@ -1333,6 +1403,7 @@ describe("selectAccountsForRequest — implicit Codex route", () => {
 		).rejects.toMatchObject({
 			name: "ForceRouteUnavailableError",
 			reason: "paused",
+			retryable: true,
 		});
 	});
 
@@ -1356,6 +1427,7 @@ describe("selectAccountsForRequest — implicit Codex route", () => {
 			).rejects.toMatchObject({
 				name: "ForceRouteUnavailableError",
 				reason: "model_mapping_mismatch",
+				retryable: true,
 			});
 			expect(ctx.strategy.select).not.toHaveBeenCalled();
 			expect(ctx.dbOps.getComboRoutingPolicy).not.toHaveBeenCalled();
@@ -1770,7 +1842,7 @@ describe("selectAccountsForRequest — server-derived route profile", () => {
 			forcedAccountId: forced.id,
 			routeProfileId: "pro-primary-sol",
 			headers: new Headers({
-				"x-better-ccflare-exclude-providers": "codex",
+				"x-hov-router-exclude-providers": "codex",
 			}),
 		});
 
@@ -1783,6 +1855,101 @@ describe("selectAccountsForRequest — server-derived route profile", () => {
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
+	// A provider exclusion is set by the server for a kind of traffic (the
+	// Responses adapter excludes Anthropic OAuth accounts, which Anthropic bans
+	// outside Claude Code). The client's own pin header must not override it.
+	it("fails a client-pinned request closed when its provider is excluded", async () => {
+		const pinned = makeAccount({ id: "pinned-account", provider: "codex" });
+		const fallback = makeAccount({ id: "fallback", provider: "anthropic" });
+		const ctx = makeCtx({ accounts: [pinned, fallback] });
+		const meta = makeRequestMeta({
+			headers: new Headers({
+				"x-hov-router-account-id": pinned.id,
+				"x-hov-router-exclude-providers": "codex",
+			}),
+		});
+
+		await expect(
+			selectAccountsForRequest(meta, ctx, "claude-opus-5"),
+		).rejects.toMatchObject({
+			accountId: pinned.id,
+			reason: "provider_excluded",
+		});
+		expect(ctx.strategy.select).not.toHaveBeenCalled();
+	});
+
+	it("fails a client pin to an Anthropic OAuth account closed when anthropic-oauth is excluded", async () => {
+		const oauth = makeAccount({
+			id: "claude-oauth",
+			provider: "anthropic",
+			refresh_token: "rt",
+		});
+		const ctx = makeCtx({ accounts: [oauth] });
+		const meta = makeRequestMeta({
+			headers: new Headers({
+				"x-hov-router-account-id": oauth.id,
+				"x-hov-router-exclude-providers": "anthropic-oauth",
+			}),
+		});
+
+		await expect(
+			selectAccountsForRequest(meta, ctx, "claude-opus-5"),
+		).rejects.toMatchObject({
+			accountId: oauth.id,
+			reason: "provider_excluded",
+		});
+		expect(ctx.strategy.select).not.toHaveBeenCalled();
+	});
+
+	it("fails a client pin to an Anthropic login with no stored credential closed", async () => {
+		const cleared = makeAccount({
+			id: "claude-cleared",
+			provider: "anthropic",
+			refresh_token: null,
+			access_token: null,
+			api_key: null,
+		});
+		const ctx = makeCtx({ accounts: [cleared] });
+		const meta = makeRequestMeta({
+			headers: new Headers({
+				"x-hov-router-account-id": cleared.id,
+				"x-hov-router-exclude-providers": "anthropic-oauth",
+			}),
+		});
+
+		await expect(
+			selectAccountsForRequest(meta, ctx, "claude-opus-5"),
+		).rejects.toMatchObject({
+			accountId: cleared.id,
+			reason: "provider_excluded",
+		});
+		expect(ctx.strategy.select).not.toHaveBeenCalled();
+	});
+
+	it("still honors a client pin to an account the exclusion does not cover", async () => {
+		const apiKeyAccount = makeAccount({
+			id: "claude-console",
+			provider: "anthropic",
+			refresh_token: null,
+			access_token: null,
+			api_key: "sk-test",
+		});
+		const codex = makeAccount({ id: "codex-account", provider: "codex" });
+		const ctx = makeCtx({ accounts: [apiKeyAccount, codex] });
+
+		for (const account of [apiKeyAccount, codex]) {
+			const meta = makeRequestMeta({
+				headers: new Headers({
+					"x-hov-router-account-id": account.id,
+					"x-hov-router-exclude-providers": "anthropic-oauth",
+				}),
+			});
+
+			const result = await selectAccountsForRequest(meta, ctx);
+			expect(result.map(({ id }) => id)).toEqual([account.id]);
+		}
+	});
+
 	it("rejects conflicting public and server-derived force routes", async () => {
 		const ctx = makeCtx({
 			accounts: [makeAccount({ id: "server" }), makeAccount({ id: "public" })],
@@ -1790,7 +1957,7 @@ describe("selectAccountsForRequest — server-derived route profile", () => {
 		const meta = makeRequestMeta({
 			forcedAccountId: "server",
 			routeProfileId: "profile",
-			headers: new Headers({ "x-better-ccflare-account-id": "public" }),
+			headers: new Headers({ "x-hov-router-account-id": "public" }),
 		});
 
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
@@ -1808,7 +1975,7 @@ describe("selectAccountsForRequest — server-derived route profile", () => {
 			forcedAccountId: account.id,
 			routeProfileId: "profile",
 			headers: new Headers({
-				"x-better-ccflare-account-id": account.id,
+				"x-hov-router-account-id": account.id,
 			}),
 		});
 
@@ -1972,7 +2139,7 @@ describe("selectAccountsForRequest — catalog-role route profile", () => {
 		expect(getCodexCatalogRoleTarget(account.id, "opus")).toBe("gpt-7-nova");
 		expect(getCodexCatalogRoleTarget(account.id, "fable")).toBe("gpt-7-nova");
 		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-7-sol");
-		expect(getCodexCatalogRoleTarget(account.id, "haiku")).toBe("gpt-7-luna");
+		expect(getCodexCatalogRoleTarget(account.id, "haiku")).toBe("gpt-7-sol");
 	});
 
 	it("never takes a role target from a borrowed provider-wide listing", async () => {
@@ -2029,12 +2196,6 @@ describe("selectAccountsForRequest — catalog-role route profile", () => {
 				account.model_mappings = JSON.stringify({
 					opus: ["gpt-7-nova", "gpt-7-sol"],
 				});
-			},
-		},
-		{
-			label: "a legacy model_fallbacks entry",
-			apply: (account: Account) => {
-				account.model_fallbacks = JSON.stringify({ opus: "gpt-7-sol" });
 			},
 		},
 		{
@@ -2282,7 +2443,7 @@ describe("selectAccountsForRequest — catalog-role route profile", () => {
 			selectAccountsForRequest(
 				poolRoleMeta({
 					headers: new Headers({
-						"x-better-ccflare-exclude-providers": "codex",
+						"x-hov-router-exclude-providers": "codex",
 					}),
 				}),
 				ctx,
@@ -2387,6 +2548,379 @@ describe("selectAccountsForRequest — catalog-role route profile", () => {
 			name: "ForceRouteUnavailableError",
 			reason: "model_mapping_mismatch",
 		});
+	});
+});
+
+describe("selectAccountsForRequest — line route profile", () => {
+	// Real identities: a line follows only the curated supported models, so
+	// these cannot be fictitious. Sol tops the listing, which puts Astra in the
+	// sonnet slot — the reorder that made a sonnet catalog-role pool serve Astra.
+	// The sonnet family default now follows the Sol line instead of that slot.
+	const SOL_FIRST = ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-mini"] as const;
+	const LOGICAL_SONNET = "claude-sonnet-5";
+
+	afterEach(() => {
+		clearCodexModelCacheForTests();
+		clearDerivedProviderModelDefaults();
+		setProviderModelDefaultOverrides(undefined);
+	});
+
+	function codexAccount(id: string, overrides: Partial<Account> = {}): Account {
+		return makeAccount({ id, name: id, provider: "codex", ...overrides });
+	}
+
+	function lineCtx(accounts: Account[]): ProxyContext {
+		const ctx = makeCtx({ accounts });
+		ctx.dbOps.getAccount = mock(
+			async (id: string) =>
+				accounts.find((account) => account.id === id) ?? null,
+		);
+		return ctx;
+	}
+
+	async function publishOwnCatalog(
+		account: Account,
+		ctx: ProxyContext,
+		models: readonly string[] = SOL_FIRST,
+	): Promise<void> {
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = mock(async () =>
+			Response.json({
+				models: models.map((slug, index) => ({
+					slug,
+					visibility: "list",
+					priority: index + 1,
+				})),
+			}),
+		) as unknown as typeof fetch;
+		try {
+			const listing = await getCodexModels(account.id, ctx);
+			expect(listing?.source).toBe("live");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+
+	function linePoolMeta(overrides: Partial<RequestMeta> = {}): RequestMeta {
+		return makeRequestMeta({
+			routeProfileId: "pro-primary-sol",
+			routeProfileSelection: "capability",
+			routeProfileLogicalModel: LOGICAL_SONNET,
+			routeProfilePhysicalModelPolicy: "line",
+			routePhysicalModelPolicy: "line",
+			routeProfileLine: "gpt-sol",
+			routeExpectedProvider: "codex",
+			routeLineage: { kind: "root", childHomeKey: null },
+			...overrides,
+		});
+	}
+
+	it("admits the line's model, which the sonnet family default now also names despite the Astra slot", async () => {
+		const account = codexAccount("line-sol-first");
+		const ctx = lineCtx([account]);
+		await publishOwnCatalog(account, ctx);
+		expect(getCodexCatalogRoleTarget(account.id, "sonnet")).toBe("gpt-6.1-sol");
+		const meta = linePoolMeta();
+
+		await expect(
+			selectAccountsForRequest(meta, ctx, LOGICAL_SONNET),
+		).resolves.toEqual([account]);
+		expect(meta.routeCatalogRoleTargetByAccountId?.get(account.id)).toBe(
+			"gpt-6.1-sol",
+		);
+		// The attempt is held to the admitted line model, not the slot.
+		expect(
+			getRouteProfileConstraintViolation(
+				account,
+				meta,
+				LOGICAL_SONNET,
+				"gpt-6.1-sol",
+			),
+		).toBeNull();
+		expect(
+			getRouteProfileConstraintViolation(
+				account,
+				meta,
+				LOGICAL_SONNET,
+				"gpt-6-astra",
+			),
+		).toBe("catalog_role_mismatch");
+	});
+
+	it("takes the newest supported member of the line in the account's own catalog", async () => {
+		const both = codexAccount("line-both-sols");
+		const olderOnly = codexAccount("line-older-sol");
+		const ctx = lineCtx([both, olderOnly]);
+		await publishOwnCatalog(both, ctx, [
+			"gpt-6-astra",
+			"gpt-5.6-sol",
+			"gpt-6.1-sol",
+		]);
+		await publishOwnCatalog(olderOnly, ctx, ["gpt-6-astra", "gpt-5.6-sol"]);
+
+		expect(getCodexCatalogLineTarget(both.id, "gpt-sol")).toBe("gpt-6.1-sol");
+		expect(getCodexCatalogLineTarget(olderOnly.id, "gpt-sol")).toBe(
+			"gpt-5.6-sol",
+		);
+		expect(getCodexCatalogLineTarget(both.id, "gpt-astra")).toBe("gpt-6-astra");
+	});
+
+	it("admits an account whose family pin points elsewhere, since the line names the model", async () => {
+		const pinned = codexAccount("line-pinned", {
+			model_mappings: JSON.stringify({ sonnet: "gpt-6-astra" }),
+		});
+		const ctx = lineCtx([pinned]);
+		await publishOwnCatalog(pinned, ctx);
+		const meta = linePoolMeta();
+
+		await expect(
+			selectAccountsForRequest(meta, ctx, LOGICAL_SONNET),
+		).resolves.toEqual([pinned]);
+		expect(meta.routeCatalogRoleTargetByAccountId?.get(pinned.id)).toBe(
+			"gpt-6.1-sol",
+		);
+	});
+
+	it("leaves out accounts without an own catalog listing the line, and borrowed listings", async () => {
+		const owner = codexAccount("line-owner");
+		const lacking = codexAccount("line-lacking", { priority: 1 });
+		const borrower = codexAccount("line-borrower", { priority: 2 });
+		const ctx = lineCtx([owner, lacking, borrower]);
+		await publishOwnCatalog(owner, ctx);
+		await publishOwnCatalog(lacking, ctx, ["gpt-6-astra", "gpt-5.6-mini"]);
+		expect(getCodexCatalogLineTarget(borrower.id, "gpt-sol")).toBeNull();
+		const meta = linePoolMeta();
+
+		const result = await selectAccountsForRequest(meta, ctx, LOGICAL_SONNET);
+
+		expect(result.map(({ id }) => id)).toEqual([owner.id]);
+		expect(meta.routeCatalogRoleTargetByAccountId?.has(lacking.id)).toBe(false);
+		expect(meta.routeCatalogRoleTargetByAccountId?.has(borrower.id)).toBe(
+			false,
+		);
+	});
+
+	it("fails a pool whose loaded catalogs all lack the line as catalog_role_mismatch", async () => {
+		const lacking = codexAccount("line-pool-lacking");
+		const ctx = lineCtx([lacking]);
+		await publishOwnCatalog(lacking, ctx, ["gpt-6-astra", "gpt-5.6-mini"]);
+
+		await expect(
+			selectAccountsForRequest(linePoolMeta(), ctx, LOGICAL_SONNET),
+		).rejects.toMatchObject({
+			name: "ForceRouteUnavailableError",
+			accountId: "pro-primary-sol",
+			reason: "catalog_role_mismatch",
+		});
+		expect(ctx.strategy.select).not.toHaveBeenCalled();
+	});
+
+	it("fails a pool with only cold catalogs as catalog_role_unavailable", async () => {
+		const cold = codexAccount("line-pool-cold");
+		const ctx = lineCtx([cold]);
+
+		await expect(
+			selectAccountsForRequest(linePoolMeta(), ctx, LOGICAL_SONNET),
+		).rejects.toMatchObject({
+			name: "ForceRouteUnavailableError",
+			reason: "catalog_role_unavailable",
+		});
+	});
+
+	it("binds a same-family descendant to the line model inside the pool", async () => {
+		const account = codexAccount("line-descendant");
+		const ctx = lineCtx([account]);
+		await publishOwnCatalog(account, ctx);
+		const meta = linePoolMeta({
+			routePhysicalModelPolicy: null,
+			routeLineage: { kind: "descendant", childHomeKey: null },
+		});
+
+		await selectAccountsForRequest(meta, ctx, LOGICAL_SONNET);
+
+		expect(meta.routeCatalogRoleTargetByAccountId?.get(account.id)).toBe(
+			"gpt-6.1-sol",
+		);
+	});
+});
+
+describe("selectAccountsForRequest — capability descendant candidate compilation", () => {
+	const ROOT_MODEL = "root-logical";
+	const REQUESTED = "req-model";
+
+	it("keeps literal encoded profile candidate ids across separate selector contexts", async () => {
+		for (let instance = 0; instance < 2; instance++) {
+			const home = poolAccount("fixed/account", {
+				[REQUESTED]: "gpt-y",
+				[ROOT_MODEL]: "gpt-x",
+			});
+			const meta = descendantMeta({ routeProfileId: "fixed/profile" });
+			await selectAccountsForRequest(
+				meta,
+				makeCtx({ accounts: [home] }),
+				REQUESTED,
+			);
+			expect(
+				meta.routingCandidates?.map(({ candidateId }) => candidateId),
+			).toEqual([
+				"profile:fixed%2Fprofile:profile_requested_model:fixed%2Faccount:req-model",
+				"profile:fixed%2Fprofile:profile_root_model:fixed%2Faccount:root-logical",
+			]);
+		}
+	});
+
+	function descendantMeta(overrides: Partial<RequestMeta> = {}): RequestMeta {
+		return makeRequestMeta({
+			routeProfileId: "cap-desc",
+			routeProfileSelection: "capability",
+			routeProfileLogicalModel: ROOT_MODEL,
+			routeProfileExpectedPhysicalModel: "gpt-x",
+			routeExpectedPhysicalModel: "gpt-x",
+			routeExpectedProvider: "codex",
+			routeLineage: { kind: "descendant", childHomeKey: null },
+			...overrides,
+		});
+	}
+
+	function poolAccount(id: string, mappings: Record<string, string>): Account {
+		return makeAccount({
+			id,
+			name: id,
+			provider: "codex",
+			model_mappings: JSON.stringify(mappings),
+		});
+	}
+
+	function candidateTuples(meta: RequestMeta) {
+		return (meta.routingCandidates ?? []).map((candidate) => [
+			candidate.accountId,
+			candidate.routeFallbackRung,
+		]);
+	}
+
+	function unrelatedAccount(): Account {
+		// Wrong provider for the profile and a non-identity mapping for the
+		// requested model, so neither the profile pool nor the global pool admits it.
+		return makeAccount({
+			id: "acct-other",
+			name: "acct-other",
+			provider: "anthropic",
+			model_mappings: JSON.stringify({ [REQUESTED]: "other-physical" }),
+		});
+	}
+
+	// These mocks return accounts without updating meta.routingCandidates, so
+	// alignCapabilityCandidates falls back to matching by account id. That keeps
+	// the result authorized and duplicate-free, but the order of one account's
+	// rungs then follows strategy position; built-in strategies commit their
+	// candidate order, so only authorization is asserted here.
+	it("keeps a strategy that returns an unauthorized account first from escaping the rungs", async () => {
+		const home = poolAccount("acct-home", {
+			[REQUESTED]: "gpt-y",
+			[ROOT_MODEL]: "gpt-x",
+		});
+		const other = unrelatedAccount();
+		const ctx = makeCtx({ accounts: [home, other] });
+		ctx.strategy.select = mock((authorized: Account[]) => [
+			other,
+			...authorized,
+		]);
+		const meta = descendantMeta();
+
+		const result = await selectAccountsForRequest(meta, ctx, REQUESTED);
+
+		expect(result.every((account) => account.id === "acct-home")).toBe(true);
+		expect(result).toHaveLength(2);
+		const ids = (meta.routingCandidates ?? []).map((c) => c.candidateId);
+		expect(new Set(ids).size).toBe(ids.length);
+		expect([...ids].sort()).toEqual(
+			[
+				`profile:cap-desc:profile_requested_model:acct-home:${REQUESTED}`,
+				`profile:cap-desc:profile_root_model:acct-home:${ROOT_MODEL}`,
+			].sort(),
+		);
+	});
+
+	it("keeps a strategy that returns cloned or duplicated authorized accounts from duplicating candidates", async () => {
+		const home = poolAccount("acct-home", {
+			[REQUESTED]: "gpt-y",
+			[ROOT_MODEL]: "gpt-x",
+		});
+		const other = unrelatedAccount();
+		const ctx = makeCtx({ accounts: [home, other] });
+		ctx.strategy.select = mock((authorized: Account[]) => [
+			other,
+			{ ...(authorized[0] as Account) },
+			...authorized,
+			{ ...(authorized[0] as Account) },
+		]);
+		const meta = descendantMeta();
+
+		const result = await selectAccountsForRequest(meta, ctx, REQUESTED);
+
+		expect(result).toHaveLength(2);
+		expect(result.every((account) => account === home)).toBe(true);
+		const ids = (meta.routingCandidates ?? []).map((c) => c.candidateId);
+		expect(new Set(ids).size).toBe(ids.length);
+	});
+
+	it("emits only the requested-model rung when requested and root models share one physical model", async () => {
+		const home = poolAccount("acct-home", {
+			[REQUESTED]: "gpt-x",
+			[ROOT_MODEL]: "gpt-x",
+		});
+		const ctx = makeCtx({ accounts: [home] });
+		const meta = descendantMeta();
+
+		const result = await selectAccountsForRequest(meta, ctx, REQUESTED);
+
+		expect(result.map(({ id }) => id)).toEqual(["acct-home"]);
+		expect(candidateTuples(meta)).toEqual([
+			["acct-home", "profile_requested_model"],
+		]);
+	});
+
+	it("keeps the earlier rung when one account sits in both the root and global pools with one physical model", async () => {
+		// Identity mapping admits the account to the global pool; the root rung
+		// maps elsewhere, so only the global rung collides with the requested rung.
+		const home = poolAccount("acct-home", {
+			[REQUESTED]: REQUESTED,
+			[ROOT_MODEL]: "gpt-x",
+		});
+		const ctx = makeCtx({ accounts: [home] });
+		const meta = descendantMeta();
+
+		const result = await selectAccountsForRequest(meta, ctx, REQUESTED);
+
+		expect(result).toHaveLength(2);
+		expect(candidateTuples(meta)).toEqual([
+			["acct-home", "profile_requested_model"],
+			["acct-home", "profile_root_model"],
+		]);
+		expect(
+			(meta.routingCandidates ?? []).some(
+				(c) => c.routeFallbackRung === "global_requested_model",
+			),
+		).toBe(false);
+		expect(
+			meta.routingCandidateCatalog?.map((c) => c.routeFallbackRung),
+		).toEqual(["profile_requested_model", "profile_root_model"]);
+	});
+
+	it("compares physical models case-insensitively when deduplicating", async () => {
+		const home = poolAccount("acct-home", {
+			[REQUESTED]: "GPT-X",
+			[ROOT_MODEL]: "gpt-x",
+		});
+		const ctx = makeCtx({ accounts: [home] });
+		const meta = descendantMeta();
+
+		const result = await selectAccountsForRequest(meta, ctx, REQUESTED);
+
+		expect(result.map(({ id }) => id)).toEqual(["acct-home"]);
+		expect(candidateTuples(meta)).toEqual([
+			["acct-home", "profile_requested_model"],
+		]);
 	});
 });
 
@@ -2719,7 +3253,7 @@ describe("selectAccountsForRequest — Grok cache-native force-route fail-closed
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			xaiCacheNativeActive: true,
-			headers: new Headers({ "x-better-ccflare-account-id": "acc-paused" }),
+			headers: new Headers({ "x-hov-router-account-id": "acc-paused" }),
 		});
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toBeInstanceOf(
 			ForceRouteUnavailableError,
@@ -2746,7 +3280,7 @@ describe("selectAccountsForRequest — Grok cache-native force-route fail-closed
 		const meta = makeRequestMeta({
 			xaiCacheNativeActive: true,
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-custom",
+				"x-hov-router-account-id": "acc-custom",
 			}),
 		});
 
@@ -2774,7 +3308,7 @@ describe("selectAccountsForRequest — Grok cache-native force-route fail-closed
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			xaiCacheNativeActive: true,
-			headers: new Headers({ "x-better-ccflare-account-id": "acc-paused" }),
+			headers: new Headers({ "x-hov-router-account-id": "acc-paused" }),
 		});
 
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
@@ -2784,7 +3318,7 @@ describe("selectAccountsForRequest — Grok cache-native force-route fail-closed
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
-	it("still allows an authenticated scheduler probe for an official xAI account", async () => {
+	it("fails closed for an auto-refresh marker on a rate-limited official xAI account", async () => {
 		const rateLimitedAcc = makeAccount({
 			id: "acc-rl",
 			provider: "xai",
@@ -2794,15 +3328,17 @@ describe("selectAccountsForRequest — Grok cache-native force-route fail-closed
 		const ctx = makeCtx({ accounts: [rateLimitedAcc, activeAcc] });
 		const meta = makeRequestMeta({
 			xaiCacheNativeActive: true,
-			trustedInternalAutoRefresh: true,
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-rl",
-				"x-better-ccflare-bypass-session": "true",
+				"x-hov-router-account-id": "acc-rl",
+				"x-hov-router-bypass-session": "true",
+				"x-hov-router-auto-refresh": "true",
 			}),
 		});
 
-		const result = await selectAccountsForRequest(meta, ctx);
-		expect(result).toEqual([rateLimitedAcc]);
+		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
+			accountId: "acc-rl",
+			reason: "rate_limited_or_unavailable",
+		});
 	});
 
 	it("remains fail-closed when the cache-native feature is off", async () => {
@@ -2828,7 +3364,7 @@ describe("selectAccountsForRequest — Grok cache-native force-route fail-closed
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			xaiCacheNativeActive: false,
-			headers: new Headers({ "x-better-ccflare-account-id": "acc-paused" }),
+			headers: new Headers({ "x-hov-router-account-id": "acc-paused" }),
 		});
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
 			accountId: "acc-paused",
@@ -2897,6 +3433,15 @@ describe("selectAccountsForRequest — combo routing", () => {
 				{ accountId: second.id, modelOverride: "claude-opus-4-5" },
 			],
 		});
+		const reconstructed = makeRequestMeta();
+		await selectAccountsForRequest(
+			reconstructed,
+			makeCtx({ accounts: [first, second], activeCombo: combo }),
+			"claude-opus-4-8",
+		);
+		expect(
+			reconstructed.routingCandidates?.map(({ candidateId }) => candidateId),
+		).toEqual(["combo:combo-1:slot:slot-a", "combo:combo-1:slot:slot-b"]);
 	});
 
 	it("keeps manual combo selection equivalent when the managed-policy reader is unavailable", async () => {
@@ -3004,15 +3549,22 @@ describe("selectAccountsForRequest — combo routing", () => {
 		expect(ctx.dbOps.getComboRoutingPolicy).toHaveBeenCalledWith("opus");
 
 		const reconstructedMeta = makeRequestMeta({ id: "req-reconstructed" });
-		await selectAccountsForRequest(reconstructedMeta, ctx, "claude-opus-4-8");
+		await selectAccountsForRequest(
+			reconstructedMeta,
+			makeCtx({ accounts, routingPolicy: policy }),
+			"claude-opus-4-8",
+		);
 		expect(
 			reconstructedMeta.routingCandidates?.map(
 				(candidate) => candidate.candidateId,
 			),
-		).toEqual(
-			meta.routingCandidates?.map((candidate) => candidate.candidateId),
-		);
-		expect(ctx.dbOps.getAllAccounts).toHaveBeenCalledTimes(2);
+		).toEqual([
+			"combo:combo-1:managed:opus:rule:rule-anthropic-oauth:account:anthropic-1",
+			"combo:combo-1:managed:opus:rule:rule-anthropic-oauth:account:anthropic-2",
+			"combo:combo-1:managed:opus:rule:rule-anthropic-oauth:account:anthropic-3",
+			"combo:combo-1:managed:opus:rule:rule-anthropic-oauth:account:anthropic-4",
+		]);
+		expect(ctx.dbOps.getAllAccounts).toHaveBeenCalledTimes(1);
 	});
 
 	it("keeps repeated manual lanes while suppressing their managed duplicate", async () => {
@@ -3140,7 +3692,7 @@ describe("selectAccountsForRequest — combo routing", () => {
 		});
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-exclude-providers": "anthropic-oauth",
+				"x-hov-router-exclude-providers": "anthropic-oauth",
 			}),
 		});
 
@@ -3613,11 +4165,10 @@ describe("selectAccountsForRequest — combo routing", () => {
 
 // ── selectAccountsForRequest — auto-refresh bypass for overage-paused accounts ─
 
-describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
+describe("selectAccountsForRequest — auto-refresh marker earns no routing bypass", () => {
 	/**
-	 * The auto-refresh scheduler intentionally refreshes accounts that are paused
-	 * due to auto_pause_on_overage. Only the authenticated in-process credential,
-	 * not caller-controlled routing hints, may grant that narrow exception.
+	 * A force-routed request never reaches a paused or rate-limited account,
+	 * whatever routing hints or markers it carries.
 	 */
 	it("rejects spoofed public auto-refresh headers for an overage-paused account", async () => {
 		const overagePausedAcc = makeAccount({
@@ -3639,9 +4190,9 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-overage",
-				"x-better-ccflare-bypass-session": "true",
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-account-id": "acc-overage",
+				"x-hov-router-bypass-session": "true",
+				"x-hov-router-auto-refresh": "true",
 			}),
 		});
 
@@ -3651,7 +4202,7 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		});
 	});
 
-	it("allows an authenticated internal probe through an overage pause", async () => {
+	it("refuses an auto-refresh marker aimed at an overage-paused account", async () => {
 		const overagePausedAcc = makeAccount({
 			id: "acc-overage",
 			paused: true,
@@ -3661,15 +4212,16 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		const ctx = makeCtx({ accounts: [overagePausedAcc] });
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-overage",
-				"x-better-ccflare-bypass-session": "true",
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-account-id": "acc-overage",
+				"x-hov-router-bypass-session": "true",
+				"x-hov-router-auto-refresh": "true",
 			}),
-			trustedInternalAutoRefresh: true,
 		});
 
-		const result = await selectAccountsForRequest(meta, ctx);
-		expect(result).toEqual([overagePausedAcc]);
+		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
+			accountId: "acc-overage",
+			reason: "paused",
+		});
 	});
 
 	it("blocks an overage-paused account without trusted internal authentication", async () => {
@@ -3691,8 +4243,7 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-overage",
-				// Public traffic has no trustedInternalAutoRefresh bit.
+				"x-hov-router-account-id": "acc-overage",
 			}),
 		});
 
@@ -3703,11 +4254,7 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
-	it("blocks a manually-paused account even for an authenticated internal probe", async () => {
-		// A manual pause must win even when auto_pause_on_overage_enabled is set:
-		// the auto-resume guard would never un-pause it, so admitting it on a
-		// bypass-session force-route just produces an endless probe loop. Mirrors
-		// the scheduler eligibility query and the sendDummyMessage resume guard.
+	it("blocks a manually-paused account even for an auto-refresh marker", async () => {
 		const manualPausedAcc = makeAccount({
 			id: "acc-manual",
 			name: "manual-paused",
@@ -3727,10 +4274,10 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-manual",
-				"x-better-ccflare-bypass-session": "true",
+				"x-hov-router-account-id": "acc-manual",
+				"x-hov-router-bypass-session": "true",
+				"x-hov-router-auto-refresh": "true",
 			}),
-			trustedInternalAutoRefresh: true,
 		});
 
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
@@ -3740,10 +4287,7 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
-	it("allows an authenticated internal probe through an account cooldown", async () => {
-		// The scheduler probes rate-limited accounts to detect when the window has reset.
-		// Without this fix the account selector falls through to SessionStrategy and routes
-		// to a *different* account, corrupting the intended account's rate_limit_reset row.
+	it("refuses an auto-refresh marker aimed at an account in cooldown", async () => {
 		const rateLimitedAcc = makeAccount({
 			id: "acc-rl",
 			name: "rate-limited",
@@ -3762,19 +4306,20 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-rl",
-				"x-better-ccflare-bypass-session": "true",
+				"x-hov-router-account-id": "acc-rl",
+				"x-hov-router-bypass-session": "true",
+				"x-hov-router-auto-refresh": "true",
 			}),
-			trustedInternalAutoRefresh: true,
 		});
 
-		const result = await selectAccountsForRequest(meta, ctx);
-		// Rate-limited account must be returned directly — bypass-session overrides the guard
-		expect(result).toHaveLength(1);
-		expect(result[0]?.id).toBe("acc-rl");
+		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
+			accountId: "acc-rl",
+			reason: "rate_limited_or_unavailable",
+		});
+		expect(ctx.strategy.select).not.toHaveBeenCalled();
 	});
 
-	it("blocks a failure-paused account even for an authenticated internal probe", async () => {
+	it("blocks a failure-paused account even for an auto-refresh marker", async () => {
 		// A failure-paused account: paused=true, auto_pause_on_overage_enabled=false
 		const failurePausedAcc = makeAccount({
 			id: "acc-broken",
@@ -3794,10 +4339,10 @@ describe("selectAccountsForRequest — trusted auto-refresh bypass", () => {
 		} as unknown as ProxyContext;
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": "acc-broken",
-				"x-better-ccflare-bypass-session": "true",
+				"x-hov-router-account-id": "acc-broken",
+				"x-hov-router-bypass-session": "true",
+				"x-hov-router-auto-refresh": "true",
 			}),
-			trustedInternalAutoRefresh: true,
 		});
 
 		await expect(selectAccountsForRequest(meta, ctx)).rejects.toMatchObject({
@@ -3918,6 +4463,29 @@ describe("selectAccountsForRequest — routes on effective model, not the client
 // ── model-lane capacity planning ─────────────────────────────────────────────
 
 describe("selectAccountsForRequest — model-lane hard capacity", () => {
+	it("keeps literal encoded capacity-deferred ids across separate selector contexts", async () => {
+		const account = makeAccount({
+			id: "fixed/capacity-account",
+			model_mappings: JSON.stringify({
+				fable: ["claude-fable-5", "claude-opus-4-8"],
+			}),
+		});
+		cacheUsage(account.id, weeklyScoped("Fable"));
+		for (let instance = 0; instance < 2; instance++) {
+			const meta = makeRequestMeta(agentPreferenceRewrite("claude-fable-5"));
+			await selectAccountsForRequest(
+				meta,
+				makeExhaustedCapacityCtx({ accounts: [account] }),
+				"claude-fable-5",
+			);
+			expect(
+				getCapacityDeferredModelRoutes(meta).map(
+					({ candidateId }) => candidateId,
+				),
+			).toEqual(["capacity-deferred:fixed%2Fcapacity-account:claude-opus-4-8"]);
+		}
+	});
+
 	function weeklyScoped(
 		displayName: string | null,
 		percent = 100,
@@ -4253,7 +4821,7 @@ describe("selectAccountsForRequest — model-lane hard capacity", () => {
 		const meta = makeRequestMeta(
 			agentPreferenceRewrite("claude-fable-5", {
 				headers: new Headers({
-					"x-better-ccflare-exclude-providers": "anthropic-oauth",
+					"x-hov-router-exclude-providers": "anthropic-oauth",
 				}),
 			}),
 		);
@@ -4356,7 +4924,7 @@ describe("selectAccountsForRequest — model-lane hard capacity", () => {
 		const ctx = makeCtx({ accounts: [forced, substitute] });
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": forced.id,
+				"x-hov-router-account-id": forced.id,
 			}),
 		});
 
@@ -4378,7 +4946,7 @@ describe("selectAccountsForRequest — model-lane hard capacity", () => {
 		const opus = await selectAccountsForRequest(
 			makeRequestMeta({
 				headers: new Headers({
-					"x-better-ccflare-account-id": forced.id,
+					"x-hov-router-account-id": forced.id,
 				}),
 			}),
 			ctx,
@@ -4387,22 +4955,132 @@ describe("selectAccountsForRequest — model-lane hard capacity", () => {
 		expect(opus).toEqual([forced]);
 	});
 
-	it("still enforces hard model capacity for an authenticated internal probe", async () => {
-		const forced = makeAccount({
-			id: "forced-refresh-capacity",
-			paused: true,
-			auto_pause_on_overage_enabled: true,
-			pause_reason: "overage",
+	it("tells the client to stop retrying a forced account whose weekly reset is days away", async () => {
+		const forced = makeAccount({ id: "forced-weekly-spent" });
+		const resetAt = Date.now() + 72 * 60 * 60 * 1000;
+		cacheUsage(forced.id, {
+			spend: { enabled: false },
+			limits: [
+				{
+					kind: "weekly_all",
+					percent: 100,
+					resets_at: new Date(resetAt).toISOString(),
+					scope: null,
+				},
+			],
 		});
+		const meta = makeRequestMeta({
+			headers: new Headers({ "x-hov-router-account-id": forced.id }),
+		});
+
+		const error = await selectAccountsForRequest(
+			meta,
+			makeCtx({ accounts: [forced] }),
+			"claude-opus-4-8",
+		).then(
+			() => null,
+			(caught: unknown) => caught,
+		);
+
+		expect(error).toBeInstanceOf(ForceRouteUnavailableError);
+		const forceError = error as ForceRouteUnavailableError;
+		expect(forceError.reason).toBe("account_capacity_exhausted");
+		expect(forceError.retryable).toBe(false);
+		expect(forceError.reopensAt).toBe(new Date(resetAt).getTime());
+	});
+
+	it.each([
+		["a spent session window resetting in two hours", "session", 2],
+		[
+			"a spent weekly window resetting inside the retry horizon",
+			"weekly_all",
+			3,
+		],
+	] as const)("keeps a forced account retryable for %s", async (_label, kind, hours) => {
+		const forced = makeAccount({ id: `forced-${kind}-${hours}h` });
+		cacheUsage(forced.id, {
+			spend: { enabled: false },
+			limits: [
+				{
+					kind,
+					percent: 100,
+					resets_at: new Date(
+						Date.now() + hours * 60 * 60 * 1000,
+					).toISOString(),
+					scope: null,
+					is_active: true,
+				},
+			],
+		});
+		const meta = makeRequestMeta({
+			headers: new Headers({ "x-hov-router-account-id": forced.id }),
+		});
+
+		await expect(
+			selectAccountsForRequest(
+				meta,
+				makeCtx({ accounts: [forced] }),
+				"claude-opus-4-8",
+			),
+		).rejects.toMatchObject({
+			reason: "account_capacity_exhausted",
+			retryable: true,
+			reopensAt: null,
+		});
+	});
+
+	it("dates a forced reopen from provider resets only, past the retry horizon", () => {
+		const now = 1_000_000_000_000;
+		const blocker = (
+			source: "usage_snapshot" | "reactive_marker" | "extra_usage_hold",
+			resetAtMs: number | null,
+		) => ({
+			source,
+			scope: "account" as const,
+			window: "w",
+			windowKind: "weekly_all" as const,
+			modelFamily: null,
+			utilization: 100,
+			resetAtMs,
+			evidenceExpiresAt: now + 60_000,
+		});
+		const far = now + FORCE_ROUTE_RETRY_HORIZON_MS + 1;
+
+		// Every blocker must clear, so the latest provider reset is the lower bound.
+		expect(
+			forceRouteCapacityReopensAt(
+				[
+					blocker("usage_snapshot", now + 60_000),
+					blocker("extra_usage_hold", far),
+				],
+				now,
+			),
+		).toBe(far);
+		// A local reactive cooldown never makes the route final, however long.
+		expect(
+			forceRouteCapacityReopensAt([blocker("reactive_marker", far * 2)], now),
+		).toBeNull();
+		expect(
+			forceRouteCapacityReopensAt([blocker("usage_snapshot", null)], now),
+		).toBeNull();
+		expect(
+			forceRouteCapacityReopensAt(
+				[blocker("usage_snapshot", now + FORCE_ROUTE_RETRY_HORIZON_MS)],
+				now,
+			),
+		).toBeNull();
+	});
+
+	it("still enforces hard model capacity for a request carrying the auto-refresh marker", async () => {
+		const forced = makeAccount({ id: "forced-refresh-capacity" });
 		cacheUsage(forced.id, weeklyScoped("Fable"));
 		const ctx = makeCtx({ accounts: [forced] });
 		const meta = makeRequestMeta({
 			headers: new Headers({
-				"x-better-ccflare-account-id": forced.id,
-				"x-better-ccflare-bypass-session": "true",
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-account-id": forced.id,
+				"x-hov-router-bypass-session": "true",
+				"x-hov-router-auto-refresh": "true",
 			}),
-			trustedInternalAutoRefresh: true,
 		});
 
 		await expect(
@@ -4459,7 +5137,7 @@ describe("selectAccountsForRequest — model-lane hard capacity", () => {
 	it("bypasses reactive markers only for explicit synthetic probes while preserving snapshot blockers", async () => {
 		const account = makeAccount({ id: "synthetic-capacity" });
 		const headers = new Headers({
-			"x-better-ccflare-account-id": account.id,
+			"x-hov-router-account-id": account.id,
 		});
 		usageCache.markFamilyScopedExhausted(
 			account.id,
@@ -4592,6 +5270,72 @@ describe("selectAccountsForRequest — model-lane hard capacity", () => {
 });
 
 describe("selectAccountsForRequest — lane identity and quota pressure", () => {
+	it.each([
+		[
+			'["routing-lane-v1","session","messages","/v1/messages","opus","claude-opus-4-8",""]',
+			"session",
+			true,
+		],
+		[
+			'["routing-lane-profile-v1","profile","session","messages","/v1/messages","opus","claude-opus-4-8",""]',
+			"session",
+			true,
+		],
+		[null, "session", true],
+		[undefined, "session", true],
+		[
+			'["routing-lane-profile-child-v1","profile","opaque-child","session"]',
+			"session",
+			false,
+		],
+		["websearch-helper-lane_0123456789abcdef", "session", false],
+		["quality-lane_0123456789abcdef", "session", false],
+		[null, null, false],
+		[undefined, undefined, false],
+		["not-json", "session", false],
+		['{"0":"routing-lane-v1"}', "session", false],
+		['["unknown-lane-v1","session"]', "session", false],
+	] as const)("classifies restart stability for lane %s and session %s as %s", (lane, session, expected) => {
+		expect(isRestartStableAffinityLane(lane, session)).toBe(expected);
+	});
+
+	it("re-derives literal ordinary and profile lanes in separate selector contexts", async () => {
+		for (const routeProfileId of [null, "stable-profile"]) {
+			for (let instance = 0; instance < 2; instance++) {
+				const meta = makeRequestMeta({
+					clientSessionId: "stable-session",
+					routeProfileId,
+				});
+				await selectAccountsForRequest(meta, makeCtx(), "claude-opus-4-8");
+				expect(meta.affinityLaneKey).toBe(
+					routeProfileId === null
+						? '["routing-lane-v1","stable-session","messages","/v1/messages","opus","claude-opus-4-8",""]'
+						: '["routing-lane-profile-v1","stable-profile","stable-session","messages","/v1/messages","opus","claude-opus-4-8",""]',
+				);
+				expect(
+					isRestartStableAffinityLane(
+						meta.affinityLaneKey,
+						meta.clientSessionId,
+					),
+				).toBe(true);
+			}
+		}
+	});
+
+	it("keeps literal account candidate ids across separate selector contexts", async () => {
+		for (let instance = 0; instance < 2; instance++) {
+			const meta = makeRequestMeta();
+			await selectAccountsForRequest(
+				meta,
+				makeCtx({ accounts: [makeAccount({ id: "fixed-account" })] }),
+				"claude-opus-4-8",
+			);
+			expect(
+				meta.routingCandidates?.map(({ candidateId }) => candidateId),
+			).toEqual(["account:fixed-account"]);
+		}
+	});
+
 	function weeklyAll(
 		percent: number,
 		hoursUntilReset: number,
@@ -5217,7 +5961,7 @@ describe("selectAccountsForRequest — server-tool capability-first routing", ()
 		const meta = serverToolMeta(
 			agentPreferenceRewrite("claude-opus-4-8", {
 				headers: new Headers({
-					"x-better-ccflare-exclude-providers": excludedProvider,
+					"x-hov-router-exclude-providers": excludedProvider,
 				}),
 			}),
 		);
@@ -5680,7 +6424,7 @@ describe("selectAccountsForRequest — server-tool capability-first routing", ()
 		}
 	});
 
-	for (const pauseReason of ["manual", "failure_threshold"] as const) {
+	for (const pauseReason of ["manual"] as const) {
 		it(`keeps a proven ${pauseReason} pause unavailable without attempting resume`, async () => {
 			const previous = installCapabilityProvider({
 				name: "anthropic",
@@ -6102,9 +6846,23 @@ describe("selectAccountsForRequest — server-tool capability-first routing", ()
 	});
 
 	for (const forcedCase of [
-		{ kind: "unsupported", expectedDecision: "unsupported" },
-		{ kind: "unknown", expectedDecision: "unknown" },
-		{ kind: "proxy-replay", expectedDecision: "proven" },
+		// Only a validated unsupported proof is structural; unknown capability and
+		// replay drift stay transient.
+		{
+			kind: "unsupported",
+			expectedDecision: "unsupported",
+			expectedReason: "forced_structurally_incapable",
+		},
+		{
+			kind: "unknown",
+			expectedDecision: "unknown",
+			expectedReason: "forced_incapable",
+		},
+		{
+			kind: "proxy-replay",
+			expectedDecision: "proven",
+			expectedReason: "forced_incapable",
+		},
 	] as const) {
 		it(`fails a forced ${forcedCase.kind} tuple closed without semantic hard exclusion`, async () => {
 			const providerName = `u4-force-${forcedCase.kind}`;
@@ -6140,7 +6898,7 @@ describe("selectAccountsForRequest — server-tool capability-first routing", ()
 			} as ProxyContext["serverToolReplay"];
 			const meta = serverToolMeta({
 				headers: new Headers({
-					"x-better-ccflare-account-id": forced.id,
+					"x-hov-router-account-id": forced.id,
 				}),
 			});
 
@@ -6150,7 +6908,7 @@ describe("selectAccountsForRequest — server-tool capability-first routing", ()
 			} catch (error) {
 				expect(error).toMatchObject({
 					name: "ServerToolRoutingError",
-					reason: "forced_incapable",
+					reason: forcedCase.expectedReason,
 					accountId: forced.id,
 				});
 			}
@@ -6310,7 +7068,7 @@ describe("selectAccountsForRequest — pool-floor alarm on the force-route path"
 		});
 		const meta = makeRequestMeta({
 			id: "req-force-poolfloor",
-			headers: new Headers({ "x-better-ccflare-account-id": forced.id }),
+			headers: new Headers({ "x-hov-router-account-id": forced.id }),
 		});
 
 		// A lane string unique to this test: the alarm throttles per (lane,
@@ -6662,9 +7420,7 @@ describe("U5 canary: KTD9 Vercel 429 is model-scoped, not an account bench (cons
 	// test records explicitly that the 429 fixture was constructed rather than
 	// observed, and that no billing-exhaustion evidence was carried.
 	it("OpenAI-compatible parseRateLimit returns isRateLimited:false for a constructed Vercel 429", async () => {
-		const { OpenAICompatibleProvider } = await import(
-			"@better-ccflare/providers"
-		);
+		const { OpenAICompatibleProvider } = await import("@hov-router/providers");
 		const provider = new OpenAICompatibleProvider();
 
 		// CONSTRUCTED 429 fixture — no billing-exhaustion evidence was observed.
@@ -6705,9 +7461,7 @@ describe("U5 canary: KTD9 Vercel 429 is model-scoped, not an account bench (cons
 		// 429) and the account is not benched. This test verifies the chain:
 		// parseRateLimit(false) → 429 enters model-fallback, not account cooldown.
 		const { isModelUnavailableError } = await import("../proxy-operations");
-		const { OpenAICompatibleProvider } = await import(
-			"@better-ccflare/providers"
-		);
+		const { OpenAICompatibleProvider } = await import("@hov-router/providers");
 		const provider = new OpenAICompatibleProvider();
 
 		const response = new Response(
@@ -6872,7 +7626,7 @@ describe("selectAccountsForRequest — native Anthropic advisor constraint", () 
 		]) {
 			const ctx = makeCtx({ accounts: mixedPool() });
 			const meta = advisorMeta(DECLARED, {
-				headers: new Headers({ "x-better-ccflare-account-id": id }),
+				headers: new Headers({ "x-hov-router-account-id": id }),
 			});
 
 			expectRefusal(
@@ -6885,7 +7639,7 @@ describe("selectAccountsForRequest — native Anthropic advisor constraint", () 
 	it("returns the history reason for a history-only request on a forced non-first-party account", async () => {
 		const ctx = makeCtx({ accounts: mixedPool() });
 		const meta = advisorMeta(HISTORY_ONLY, {
-			headers: new Headers({ "x-better-ccflare-account-id": "codex" }),
+			headers: new Headers({ "x-hov-router-account-id": "codex" }),
 		});
 
 		expectRefusal(
@@ -6899,7 +7653,7 @@ describe("selectAccountsForRequest — native Anthropic advisor constraint", () 
 		const served = await selectAccountsForRequest(
 			advisorMeta(DECLARED, {
 				headers: new Headers({
-					"x-better-ccflare-account-id": "first-party-api-key",
+					"x-hov-router-account-id": "first-party-api-key",
 				}),
 			}),
 			ctx,
@@ -6917,7 +7671,7 @@ describe("selectAccountsForRequest — native Anthropic advisor constraint", () 
 			selectAccountsForRequest(
 				advisorMeta(DECLARED, {
 					headers: new Headers({
-						"x-better-ccflare-account-id": "first-party-oauth",
+						"x-hov-router-account-id": "first-party-oauth",
 					}),
 				}),
 				makeCtx({ accounts: pausedPool }),
@@ -7640,12 +8394,12 @@ describe("selectAccountsForRequest — native web_search passthrough lane", () =
 		});
 	});
 
-	describe("forced account (x-better-ccflare-account-id)", () => {
+	describe("forced account (x-hov-router-account-id)", () => {
 		it("admits a forced first-party account for web_search", async () => {
 			for (const id of ["first-party-oauth", "first-party-api-key"]) {
 				const ctx = makeCtx({ accounts: webSearchPool() });
 				const meta = serverToolMeta({
-					headers: new Headers({ "x-better-ccflare-account-id": id }),
+					headers: new Headers({ "x-hov-router-account-id": id }),
 				});
 
 				const result = await selectAccountsForRequest(meta, ctx, MODEL_ID);
@@ -7668,7 +8422,7 @@ describe("selectAccountsForRequest — native web_search passthrough lane", () =
 			]) {
 				const ctx = makeCtx({ accounts: webSearchPool() });
 				const meta = serverToolMeta({
-					headers: new Headers({ "x-better-ccflare-account-id": id }),
+					headers: new Headers({ "x-hov-router-account-id": id }),
 				});
 
 				const error = await rejection(

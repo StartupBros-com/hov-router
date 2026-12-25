@@ -2,21 +2,15 @@ import { existsSync, realpathSync } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import {
-	isValidClaudeModel,
-	LATEST_FABLE_MODEL,
-	LATEST_HAIKU_MODEL,
-	LATEST_OPUS_MODEL,
-	LATEST_SONNET_MODEL,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
-import { validatePathOrThrow } from "@better-ccflare/security";
+import { isValidClaudeModel, latestModelForFamily } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
+import { validatePathOrThrow } from "@hov-router/security";
 import type {
 	Agent,
 	AgentTool,
 	AgentWorkspace,
 	AllowedModel,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	getAgentsDirectory,
 	getPluginManifestPath,
@@ -34,7 +28,7 @@ interface AgentCache {
 
 const CACHE_TTL_MS = 30 * 1000; // 30 seconds
 const DEFAULT_COLOR = "gray";
-const PLUGIN_AGENT_DISCOVERY_ENV = "BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS";
+const PLUGIN_AGENT_DISCOVERY_ENV = "HOV_ROUTER_DISCOVER_PLUGIN_AGENTS";
 
 const log = new Logger("AgentRegistry");
 
@@ -55,6 +49,19 @@ function dequoteValue(value: string): string {
 		return trimmed.slice(1, -1).trim();
 	}
 	return trimmed;
+}
+
+/**
+ * Reads an agent file with Windows line endings and a leading UTF-8 BOM
+ * normalized away. The frontmatter parsers here are line-based: with CRLF
+ * every line keeps its \r and no `key: value` line matches. Loading then
+ * dropped the file as "missing required fields", and editing rewrote it
+ * with only the updated keys. Both paths read through this function.
+ */
+async function readAgentFileText(filePath: string): Promise<string> {
+	return (await readFile(filePath, "utf-8"))
+		.replace(/^\uFEFF/, "")
+		.replace(/\r\n/g, "\n");
 }
 
 export class AgentRegistry {
@@ -80,7 +87,7 @@ export class AgentRegistry {
 	 * persistence, before any test can pass a constructor argument — tests
 	 * that exercise that singleton must call this first, pointing it at a
 	 * tmp-dir-backed `WorkspacePersistence`, so they never write to the real
-	 * `~/.better-ccflare/workspaces.json`. Not for production use.
+	 * `~/.hov-router/workspaces.json`. Not for production use.
 	 */
 	setWorkspacePersistenceForTests(persistence: WorkspacePersistence): void {
 		this.workspacePersistence = persistence;
@@ -100,7 +107,6 @@ export class AgentRegistry {
 			);
 			this.initialized = true;
 
-			// Load agents from all workspaces
 			if (savedWorkspaces.length > 0) {
 				await this.loadAgents();
 			}
@@ -134,9 +140,8 @@ export class AgentRegistry {
 				description: "agent file",
 				...(additionalAllowedPaths && { additionalAllowedPaths }),
 			});
-			const content = await readFile(safePath, "utf-8");
+			const content = await readAgentFileText(safePath);
 
-			// Extract frontmatter manually
 			const frontmatterMatch = content.match(
 				/^---\s*\n([\s\S]*?)\n---\s*\n([\s\S]*)$/,
 			);
@@ -148,34 +153,27 @@ export class AgentRegistry {
 			const frontmatterContent = frontmatterMatch[1];
 			const systemPrompt = frontmatterMatch[2];
 
-			// Parse frontmatter into a data object
 			const data: Record<string, string> = {};
 			const lines = frontmatterContent.split("\n");
 			let currentKey = "";
 			let currentValue = "";
 
 			for (const line of lines) {
-				// Check if this line starts a new key-value pair
 				const keyMatch = line.match(/^(\w+):\s*(.*)$/);
 				if (keyMatch) {
-					// Save previous key-value pair if exists
 					if (currentKey) {
 						data[currentKey] = dequoteValue(currentValue.trim());
 					}
-					// Start new key-value pair
 					currentKey = keyMatch[1];
 					currentValue = keyMatch[2];
 				} else if (currentKey && line.trim()) {
-					// This is a continuation of the previous value
 					currentValue += ` ${line.trim()}`;
 				}
 			}
-			// Save the last key-value pair
 			if (currentKey) {
 				data[currentKey] = dequoteValue(currentValue.trim());
 			}
 
-			// Validate required fields
 			if (!data.name || !data.description) {
 				log.warn(
 					`Agent file ${filePath} missing required fields (name, description)`,
@@ -194,15 +192,15 @@ export class AgentRegistry {
 				if (modelLower === "inherit") {
 					model = null;
 				} else if (modelLower === "fable") {
-					model = LATEST_FABLE_MODEL;
+					model = latestModelForFamily("fable") as AllowedModel;
 				} else if (modelLower === "opus") {
-					model = LATEST_OPUS_MODEL;
+					model = latestModelForFamily("opus") as AllowedModel;
 				} else if (modelLower === "sonnet") {
-					model = LATEST_SONNET_MODEL;
+					model = latestModelForFamily("sonnet") as AllowedModel;
 				} else if (modelLower === "haiku") {
-					model = LATEST_HAIKU_MODEL;
+					model = latestModelForFamily("haiku") as AllowedModel;
 				} else if (this.isValidModel(data.model)) {
-					model = data.model as AllowedModel; // Use exact model specified
+					model = data.model as AllowedModel;
 				} else {
 					log.warn(
 						`Agent file ${filePath} has invalid model: ${data.model}. Treating as inherit.`,
@@ -210,7 +208,6 @@ export class AgentRegistry {
 				}
 			}
 
-			// Parse tools from frontmatter
 			let tools: AgentTool[] | undefined;
 			if (data.tools) {
 				tools = data.tools
@@ -326,7 +323,6 @@ export class AgentRegistry {
 							continue;
 						}
 
-						// Update the agent ID to include workspace prefix
 						agent.id = workspaceAgentId;
 						seenIds.add(workspaceAgentId);
 						agents.push(agent);
@@ -441,15 +437,12 @@ export class AgentRegistry {
 	}
 
 	async getAgents(): Promise<Agent[]> {
-		// Ensure we're initialized
 		await this.initialize();
 
-		// Check if cache is valid
 		if (this.cache && Date.now() - this.cache.timestamp < CACHE_TTL_MS) {
 			return this.cache.agents;
 		}
 
-		// Reload agents
 		await this.loadAgents();
 		return this.cache?.agents || [];
 	}
@@ -457,7 +450,6 @@ export class AgentRegistry {
 	async findAgentByPrompt(systemPrompt: string): Promise<Agent | undefined> {
 		const agents = await this.getAgents();
 
-		// Normalize the prompt for comparison
 		const normalizedPrompt = systemPrompt.trim();
 
 		return agents.find((agent) => {
@@ -485,9 +477,7 @@ export class AgentRegistry {
 			description: "workspace path",
 		});
 
-		// Check if this workspace is already registered
 		if (this.workspaces.has(normalizedPath)) {
-			// Update last seen time
 			const workspace = this.workspaces.get(normalizedPath);
 			if (workspace) {
 				workspace.lastSeen = Date.now();
@@ -495,11 +485,9 @@ export class AgentRegistry {
 			return;
 		}
 
-		// Extract workspace name from path
 		const pathParts = normalizedPath.split("/");
 		const workspaceName = pathParts[pathParts.length - 1] || "workspace";
 
-		// Create new workspace entry
 		const workspace: AgentWorkspace = {
 			path: normalizedPath,
 			name: workspaceName,
@@ -509,10 +497,8 @@ export class AgentRegistry {
 		this.workspaces.set(normalizedPath, workspace);
 		log.info(`Registered workspace: ${workspaceName} at ${normalizedPath}`);
 
-		// Save workspaces to disk
 		await this.saveWorkspaces();
 
-		// Refresh to load agents from the new workspace
 		await this.refresh();
 	}
 
@@ -557,7 +543,7 @@ export class AgentRegistry {
 		}
 
 		if (toRemove.length > 0) {
-			this.cache = null; // Clear cache to force reload
+			this.cache = null;
 			await this.saveWorkspaces();
 		}
 	}
@@ -572,10 +558,8 @@ export class AgentRegistry {
 			deleteAgentPreference: (agentId: string) => boolean | Promise<boolean>;
 		},
 	): Promise<Agent> {
-		// Ensure we're initialized
 		await this.initialize();
 
-		// Find the agent
 		const agents = await this.getAgents();
 		const agent = agents.find((a) => a.id === agentId);
 		if (!agent) {
@@ -590,8 +574,7 @@ export class AgentRegistry {
 			);
 		}
 
-		// Reconstruct the agent file
-		const currentContent = await readFile(agent.filePath, "utf-8");
+		const currentContent = await readAgentFileText(agent.filePath);
 		const frontmatterMatch = currentContent.match(
 			/^---\s*\n([\s\S]*?)\n---\s*\n([\s\S]*)$/,
 		);
@@ -600,7 +583,6 @@ export class AgentRegistry {
 			throw new Error(`Invalid agent file format: ${agent.filePath}`);
 		}
 
-		// Parse existing frontmatter
 		const existingFrontmatter = frontmatterMatch[1];
 		const existingData: Record<string, string> = {};
 		const lines = existingFrontmatter.split("\n");
@@ -623,7 +605,6 @@ export class AgentRegistry {
 			existingData[currentKey] = currentValue.trim();
 		}
 
-		// Apply updates to frontmatter
 		if (updates.description !== undefined) {
 			existingData.description = updates.description;
 		}
@@ -648,18 +629,15 @@ export class AgentRegistry {
 			existingData.color = updates.color;
 		}
 
-		// Reconstruct frontmatter with proper formatting
 		const newFrontmatter = Object.entries(existingData)
 			.map(([key, value]) => `${key}: ${value}`)
 			.join("\n");
 
-		// Use updated system prompt or existing one
 		const newSystemPrompt =
 			updates.systemPrompt !== undefined
 				? updates.systemPrompt
 				: frontmatterMatch[2].trim();
 
-		// Write the updated file
 		const newContent = `---\n${newFrontmatter}\n---\n\n${newSystemPrompt}`;
 		await writeFile(agent.filePath, newContent, "utf-8");
 
@@ -673,10 +651,8 @@ export class AgentRegistry {
 			}
 		}
 
-		// Force cache refresh
 		await this.refresh();
 
-		// Return updated agent
 		const updatedAgents = await this.getAgents();
 		const updatedAgent = updatedAgents.find((a) => a.id === agentId);
 		if (!updatedAgent) {
@@ -687,5 +663,4 @@ export class AgentRegistry {
 	}
 }
 
-// Create singleton instance
 export const agentRegistry = new AgentRegistry();

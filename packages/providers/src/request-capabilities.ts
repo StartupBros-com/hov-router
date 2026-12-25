@@ -1,15 +1,17 @@
-import { getConfiguredModelMapping } from "@better-ccflare/core";
+import { getConfiguredModelMapping, getModelFamily } from "@hov-router/core";
 import {
 	isGpt56SolModel,
+	REASONING_EFFORT_VALUES,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
-} from "@better-ccflare/openai-formats";
+} from "@hov-router/openai-formats";
 import type {
 	Account,
 	ComboRouteClass,
 	LogicalModelCapability,
-} from "@better-ccflare/types";
-import { PROVIDER_NAMES } from "@better-ccflare/types";
+} from "@hov-router/types";
+import { PROVIDER_NAMES } from "@hov-router/types";
+import { resolveProviderModelDefault } from "./provider-model-defaults";
 import { getCapabilityProvider } from "./registry";
 
 const OAUTH_SUBSCRIPTION_PROVIDERS = new Set<string>([
@@ -183,6 +185,42 @@ export function resolveAccountLogicalModelCapability(
 	);
 }
 
+/**
+ * The physical model this account would be sent for a logical model, read from
+ * the same provenance {@link resolveAccountLogicalModelCapability} reports and
+ * without provider I/O. A mapping's first entry is the model routing tries
+ * first; later entries are fallbacks. Null when support is not declared.
+ */
+export function previewAccountPhysicalModel(
+	account: Account,
+	logicalModel: string,
+	capabilityProviderLookup: typeof getCapabilityProvider = getCapabilityProvider,
+): string | null {
+	const capability = resolveAccountLogicalModelCapability(
+		account,
+		logicalModel,
+		capabilityProviderLookup,
+	);
+	if (capability.status !== "supported") return null;
+	switch (capability.provenance) {
+		case "explicit_account_mapping": {
+			const first = getConfiguredModelMapping(logicalModel, account)?.models[0];
+			return typeof first === "string" && first.trim() ? first.trim() : null;
+		}
+		case "native_passthrough":
+			return logicalModel.trim() || null;
+		case "provider_default": {
+			const family = getModelFamily(logicalModel);
+			return family
+				? (resolveProviderModelDefault(account.provider, family, account.id) ??
+						null)
+				: null;
+		}
+		default:
+			return null;
+	}
+}
+
 export interface ModelContextCapability {
 	provider: string;
 	model: string;
@@ -191,14 +229,6 @@ export interface ModelContextCapability {
 	defaultContextWindow: number;
 	/** Catalog maximum window (`max_context_window`): the operational client capacity. */
 	maxContextWindow: number;
-	/**
-	 * Compatibility projection of {@link maxContextWindow}. Historically this
-	 * held a single number that conflated catalog default with capacity; it now
-	 * always equals the max, because every operational consumer (admission,
-	 * response context-window telemetry, trace utilization) needs capacity, not
-	 * the recommendation.
-	 */
-	rawContextWindow: number;
 	effectiveContextWindow: number;
 	effectiveContextPercent: number;
 	match: "exact" | "prefix";
@@ -229,15 +259,8 @@ export function captureCodexModelContextSnapshot(
 }
 
 export interface CodexModelReasoningMetadata {
-	supportedEfforts: readonly (
-		| "minimal"
-		| "low"
-		| "medium"
-		| "high"
-		| "xhigh"
-		| "max"
-	)[];
-	defaultEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	supportedEfforts: readonly ReasoningEffort[];
+	defaultEffort?: ReasoningEffort;
 }
 const codexReasoningByAccount = new Map<
 	string,
@@ -291,14 +314,9 @@ export function setCodexAccountModelContextMetadata(
 ): void {
 	const entries = new Map<string, ModelContextMetadata | null>();
 	const reasoning = new Map<string, CodexModelReasoningMetadata>();
-	const validEfforts = new Set([
-		"minimal",
-		"low",
-		"medium",
-		"high",
-		"xhigh",
-		"max",
-	]);
+	// The router's one effort vocabulary. A model listing a value outside it
+	// keeps no catalog reasoning metadata and falls back to the static policy.
+	const validEfforts: ReadonlySet<string> = new Set(REASONING_EFFORT_VALUES);
 	const window = (n: number | null): n is number =>
 		typeof n === "number" && Number.isSafeInteger(n) && n > 0;
 	for (const model of models.slice(0, 1000)) {
@@ -306,7 +324,7 @@ export function setCodexAccountModelContextMetadata(
 		if (
 			Array.isArray(supported) &&
 			supported.length > 0 &&
-			supported.length <= 6 &&
+			supported.length <= REASONING_EFFORT_VALUES.length &&
 			supported.every((effort) => validEfforts.has(effort))
 		) {
 			const levels = [
@@ -461,7 +479,6 @@ export function resolveModelContextCapability(
 		family,
 		defaultContextWindow: metadata.defaultContextWindow,
 		maxContextWindow: metadata.maxContextWindow,
-		rawContextWindow: metadata.maxContextWindow,
 		effectiveContextWindow: Math.floor(
 			(metadata.maxContextWindow * metadata.effectiveContextPercent) / 100,
 		),
@@ -569,25 +586,32 @@ export function hasDeferredCustomTool(body: unknown): boolean {
 
 export function estimateAnthropicAdmissionTokens(
 	body: unknown,
+	precomputedByteLength?: number,
 ): AnthropicRequestTokenEstimate {
-	let serialized: string;
-	try {
-		serialized = JSON.stringify(body) ?? "";
-	} catch {
-		serialized = String(body ?? "");
+	let byteLength: number;
+	if (
+		typeof precomputedByteLength === "number" &&
+		Number.isFinite(precomputedByteLength) &&
+		precomputedByteLength >= 0
+	) {
+		byteLength = precomputedByteLength;
+	} else {
+		let serialized: string;
+		try {
+			serialized = JSON.stringify(body) ?? "";
+		} catch {
+			serialized = String(body ?? "");
+		}
+		byteLength = Buffer.byteLength(serialized, "utf8");
 	}
-
-	const byteLength = new TextEncoder().encode(serialized).byteLength;
 	// Admission is safety-critical, unlike the advisory count endpoint. Counting
 	// the complete JSON envelope captures roles, block types, schemas, and framing.
 	// The bytes/2 floor is deliberately conservative for Unicode and code-heavy
 	// payloads while avoiding the severe inflation of treating every byte as a token.
+	// Note: for every JS string, UTF-16 code-unit length <= UTF-8 byte length, so
+	// ceil(length / 3) <= ceil(byteLength / 2) always holds.
 	return {
-		tokens: Math.max(
-			1,
-			Math.ceil(serialized.length / 3),
-			Math.ceil(byteLength / 2),
-		),
+		tokens: Math.max(1, Math.ceil(byteLength / 2)),
 		method: "request-envelope-bytes",
 		confidence: "low",
 	};

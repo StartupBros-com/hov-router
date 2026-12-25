@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 
-export const CODEX_CACHE_DIAGNOSTICS_ENV = "CCFLARE_CODEX_CACHE_DIAGNOSTICS";
+export const CODEX_CACHE_DIAGNOSTICS_ENV = "HOV_ROUTER_CODEX_CACHE_DIAGNOSTICS";
 const TTL_MS = 30 * 60 * 1000;
 const MAX_ENTRIES = 64;
 const MAX_ITEMS = 2048;
@@ -20,7 +20,7 @@ type Fingerprint = {
 	parameters: string;
 	at: number;
 	dispatchedAt: number | null;
-	physicalTransport: "http" | "websocket" | null;
+	physicalTransport: "http" | null;
 	cachedReadTokens: number | null;
 };
 type Facts = Record<string, number | boolean | string | null>;
@@ -124,11 +124,9 @@ export class CodexCacheDiagnostics {
 		};
 		const suppliedDigest = (name: string) => gatewayIdentity(name);
 		const conversation =
-			suppliedDigest("x-better-ccflare-conversation-digest") ??
-			callerIdentity("x-better-ccflare-conversation-id");
-		const ordinal = context.headers?.get(
-			"x-better-ccflare-gateway-attempt-number",
-		);
+			suppliedDigest("x-hov-router-conversation-digest") ??
+			callerIdentity("x-hov-router-conversation-id");
+		const ordinal = context.headers?.get("x-hov-router-gateway-attempt-number");
 		const metadata: Facts = {
 			event: "prepared",
 			ts_ms: now,
@@ -147,10 +145,10 @@ export class CodexCacheDiagnostics {
 			attempt_digest: hash([this.instance, attempt]),
 			observer_attempt_sequence: attempt,
 			gateway_request_digest: gatewayIdentity(
-				"x-better-ccflare-gateway-request-digest",
+				"x-hov-router-gateway-request-digest",
 			),
 			gateway_attempt_digest: gatewayIdentity(
-				"x-better-ccflare-gateway-attempt-digest",
+				"x-hov-router-gateway-attempt-digest",
 			),
 			account_digest: account && account.length <= 512 ? hash(account) : null,
 			session_digest:
@@ -159,11 +157,11 @@ export class CodexCacheDiagnostics {
 					: null,
 			conversation_digest: conversation,
 			agent_digest:
-				suppliedDigest("x-better-ccflare-agent-digest") ??
-				callerIdentity("x-better-ccflare-agent-id"),
+				suppliedDigest("x-hov-router-agent-digest") ??
+				callerIdentity("x-hov-router-agent-id"),
 			parent_agent_digest:
-				suppliedDigest("x-better-ccflare-parent-agent-digest") ??
-				callerIdentity("x-better-ccflare-parent-agent-id"),
+				suppliedDigest("x-hov-router-parent-agent-digest") ??
+				callerIdentity("x-hov-router-parent-agent-id"),
 			gateway_attempt_number:
 				ordinal && /^\d{1,6}$/.test(ordinal) ? count(Number(ordinal)) : null,
 			gateway_identity_source: "header_hint",
@@ -625,7 +623,7 @@ export class CodexCacheDiagnostics {
 			});
 	}
 
-	dispatched(requestId: string, transport: "http" | "websocket"): void {
+	dispatched(requestId: string, transport: "http"): void {
 		const pending = this.pending.get(requestId);
 		if (!pending || pending.fingerprint.dispatchedAt !== null) return;
 		const now = this.now();
@@ -658,9 +656,7 @@ export class CodexCacheDiagnostics {
 					? "missing_dimensions"
 					: facts.prior_physical_transport !== transport
 						? "changed_controls"
-						: transport === "websocket"
-							? "physical_parameters_unobserved"
-							: "exact_prefix";
+						: "exact_prefix";
 			facts.cache_cohort_qualification =
 				facts.cache_cohort_reason === "exact_prefix"
 					? "qualified"
@@ -689,39 +685,4 @@ export class CodexCacheDiagnostics {
 	forget(requestId: string): void {
 		this.abort(requestId, "coverage_gap", { gap_reason: "missing_terminal" });
 	}
-}
-
-/** Physical counters are inclusive; logical persisted Anthropic counters are additive.
- * A logical retry aggregate must never be compared with one physical terminal. */
-export function reconcileCacheUsage(
-	physical: Facts,
-	logical: Facts,
-): "matched" | "mismatch" | "unknown" {
-	if (
-		logical.physical_attempt_count !== 1 ||
-		!["gateway_request_digest", "gateway_attempt_digest"].every(
-			(name) =>
-				typeof physical[name] === "string" &&
-				/^[0-9a-f]{64}$/.test(physical[name] as string) &&
-				physical[name] === logical[name],
-		)
-	)
-		return "unknown";
-	const total = count(physical.input_tokens),
-		read = count(physical.cached_tokens),
-		input = count(logical.input_tokens),
-		logicalRead = count(logical.cache_read_input_tokens),
-		write = count(logical.cache_creation_input_tokens);
-	if (
-		total === null ||
-		read === null ||
-		input === null ||
-		logicalRead === null ||
-		write === null ||
-		read > total
-	)
-		return "unknown";
-	return input + logicalRead + write === total && logicalRead === read
-		? "matched"
-		: "mismatch";
 }

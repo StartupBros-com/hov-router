@@ -1,5 +1,6 @@
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { Logger } from "@better-ccflare/logger";
+import { PRODUCT_NAME } from "@hov-router/core/product-identity";
+import type { DatabaseOperations } from "@hov-router/database";
+import { Logger } from "@hov-router/logger";
 
 export async function runDoctor(
 	dbOps: DatabaseOperations,
@@ -8,7 +9,7 @@ export async function runDoctor(
 	const logger = new Logger("Doctor");
 	let exitCode = 0;
 
-	console.log("\n🏥 better-ccflare doctor");
+	console.log(`\n🏥 ${PRODUCT_NAME} doctor`);
 	console.log("═".repeat(50));
 
 	// Integrity check
@@ -26,7 +27,6 @@ export async function runDoctor(
 			console.log(`Error: ${checkResult}`);
 			logger.error(`Integrity check failed: ${checkResult}`);
 
-			// Signal non-zero exit on corruption
 			exitCode = 1;
 		}
 	} catch (error) {

@@ -7,11 +7,14 @@
  * the legacy flat `seven_day_*` keys are null on current plans. We render from
  * `limits[]` when present and fall back to the legacy flat windows otherwise.
  */
-import { weeklyScopedWindowKey } from "@better-ccflare/core";
-import type { AnthropicUsageData, UsageLimit } from "@better-ccflare/types";
+import { weeklyScopedWindowKey } from "@hov-router/core";
+import type { AnthropicUsageData, UsageLimit } from "@hov-router/types";
+import { formatShortDuration } from "../../lib/utils";
 
 /** A single progress-bar row rendered by RateLimitProgress. */
 export interface UsageDisplay {
+	/** Placeholder for an absent window, distinct from a reported unknown value. */
+	synthetic?: boolean;
 	utilization: number | null;
 	/** Internal window key (drives pace marker + reset formatting). */
 	window: string | null;
@@ -95,6 +98,15 @@ export function displayLabel(row: UsageDisplay): string {
 	return row.label ?? formatWindowName(row.window);
 }
 
+/**
+ * Whole-number percent for a usage reading. Only a spent window prints 100%:
+ * 99.5-99.99 stays 99%, because the row no longer spells "exhausted" beside it.
+ */
+export function formatUsagePercent(utilization: number): string {
+	const rounded = Math.round(utilization);
+	return `${utilization < 100 ? Math.min(99, rounded) : rounded}%`;
+}
+
 /** Rendered form of the server's display-only binding constraint. */
 export interface BindingConstraintDisplay {
 	/** Human label for the binding window, e.g. "Fable (Weekly)". */
@@ -168,6 +180,7 @@ export function severityColor(
  */
 export function collectAnthropicLimitRows(
 	limits: UsageLimit[],
+	preserveUnknown = false,
 ): UsageDisplay[] {
 	const rows: UsageDisplay[] = [];
 	// Track every scoped window key already emitted so duplicates get a unique
@@ -175,9 +188,9 @@ export function collectAnthropicLimitRows(
 	// already ends in _<n> (e.g. a "Fable" duplicate vs a model named "Fable 1").
 	const usedWindows = new Set<string>();
 	for (const limit of limits) {
-		if (!limit || limit.percent == null) continue;
+		if (!limit || (!preserveUnknown && limit.percent == null)) continue;
 		const base = {
-			utilization: limit.percent,
+			utilization: limit.percent ?? null,
 			resetTime: limit.resets_at,
 			severity: limit.severity,
 			isActive: limit.is_active === true,
@@ -254,11 +267,12 @@ const LEGACY_MODEL_TIER_WINDOWS = [
 export function collectAnthropicUsageRows(
 	usage: AnthropicUsageData | null | undefined,
 	fallback: { utilization: number | null; resetTime: string | null },
+	preserveUnknown = false,
 ): UsageDisplay[] {
 	// PRIMARY path: the generic limits[] array (disambiguated from NanoGPT's
 	// object-shaped `limits` by Array.isArray).
 	if (usage && Array.isArray(usage.limits)) {
-		const rows = collectAnthropicLimitRows(usage.limits);
+		const rows = collectAnthropicLimitRows(usage.limits, preserveUnknown);
 		// Only take the limits[] result if it produced usable rows. An empty
 		// array, all-null percents, or scoped entries missing a display name
 		// would otherwise blank the card — fall through to the legacy flat windows
@@ -283,6 +297,7 @@ export function collectAnthropicUsageRows(
 		});
 	} else {
 		rows.push({
+			synthetic: fallback.utilization == null && fallback.resetTime == null,
 			utilization: fallback.utilization,
 			window: "five_hour",
 			resetTime: fallback.resetTime,
@@ -290,22 +305,30 @@ export function collectAnthropicUsageRows(
 	}
 
 	const sevenDay = data.seven_day;
-	if (isUsageWindow(sevenDay) && sevenDay.utilization != null) {
+	if (
+		isUsageWindow(sevenDay) &&
+		(preserveUnknown || sevenDay.utilization != null)
+	) {
 		rows.push({
 			utilization: sevenDay.utilization,
 			window: "seven_day",
 			resetTime: sevenDay.resets_at,
 		});
 	} else {
-		rows.push({ utilization: null, window: "seven_day", resetTime: null });
+		rows.push({
+			synthetic: true,
+			utilization: null,
+			window: "seven_day",
+			resetTime: null,
+		});
 	}
 
 	for (const key of LEGACY_MODEL_TIER_WINDOWS) {
 		const window = data[key];
 		if (
 			isUsageWindow(window) &&
-			window.utilization != null &&
-			window.resets_at !== null
+			(preserveUnknown || window.utilization != null) &&
+			(preserveUnknown || window.resets_at !== null)
 		) {
 			rows.push({
 				utilization: window.utilization,
@@ -316,4 +339,20 @@ export function collectAnthropicUsageRows(
 	}
 
 	return rows;
+}
+
+/**
+ * Turn the server's raw rate-limit status ("usage_exhausted (2757m)") into
+ * readable text ("Usage exhausted, resets in 45h 57m").
+ */
+export function formatRateLimitStatus(status: string): string {
+	const match = status.match(/^(.*?)\s*\((\d+)m\)$/);
+	const base = (match ? match[1] : status).replace(/_/g, " ");
+	const label =
+		base.toLowerCase() === "allowed warning"
+			? "Allowed with warning"
+			: base.charAt(0).toUpperCase() + base.slice(1);
+	return match
+		? `${label}, resets in ${formatShortDuration(Number(match[2]) * 60000)}`
+		: label;
 }

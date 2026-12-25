@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import {
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	OAuthRefreshTokenError,
-} from "@better-ccflare/core";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/core";
+import type { Account } from "@hov-router/types";
 import { XAI_CACHE_NATIVE_ENV, XAI_CONV_ID_HEADER } from "./cache-native";
 import {
 	XAI_DEFAULT_ENDPOINT,
@@ -41,7 +41,6 @@ const account = (overrides: Partial<Account> = {}): Account => ({
 	custom_endpoint: null,
 	model_mappings: null,
 	cross_region_mode: null,
-	model_fallbacks: null,
 	billing_type: null,
 	pause_reason: null,
 	refresh_token_issued_at: null,
@@ -202,7 +201,7 @@ describe("XaiProvider", () => {
 			process.env[XAI_CACHE_NATIVE_ENV] = "1";
 			const on = await provider.transformRequestBody(makeReq(), account());
 			const header = on.headers.get(XAI_CONV_ID_HEADER);
-			expect(header).toMatch(/^ccflare-xai-[0-9a-f]{48}$/);
+			expect(header).toMatch(/^hov-router-xai-[0-9a-f]{48}$/);
 
 			const custom = await provider.transformRequestBody(
 				makeReq(),
@@ -380,27 +379,6 @@ describe("XaiProvider", () => {
 		await expect(
 			provider.refreshToken(account(), "unused"),
 		).rejects.not.toBeInstanceOf(OAuthRefreshTokenError);
-	});
-
-	it("extracts cached_tokens from non-stream OpenAI-compatible usage", async () => {
-		const provider = new XaiProvider();
-		const response = new Response(
-			JSON.stringify({
-				model: "grok-4.5",
-				usage: {
-					prompt_tokens: 100,
-					completion_tokens: 10,
-					total_tokens: 110,
-					prompt_tokens_details: { cached_tokens: 40 },
-				},
-			}),
-			{ status: 200, headers: { "content-type": "application/json" } },
-		);
-		const usage = await provider.extractUsageInfo(response);
-		expect(usage?.cacheReadInputTokens).toBe(40);
-		expect(usage?.inputTokens).toBe(60);
-		expect(usage?.promptTokens).toBe(100);
-		expect(usage?.totalTokens).toBe(110);
 	});
 
 	describe("parseRateLimit - native xAI capacity classification (R5-R7)", () => {
@@ -686,5 +664,53 @@ describe("xAI evidenced legacy Responses path", () => {
 			operation: "generation",
 			support: "unknown",
 		});
+	});
+});
+
+describe("xAI RequestBodyMetadata reuse (#1268)", () => {
+	it("reuses attached metadata and attaches transformed metadata with cache-native off and on", async () => {
+		const { attachRequestBodyMetadata, getRequestBodyMetadata } = await import(
+			"@hov-router/core"
+		);
+		const prevEnv = process.env.HOV_ROUTER_XAI_CACHE_NATIVE;
+		const provider = new XaiProvider();
+		const xaiAccount = account({ custom_endpoint: XAI_DEFAULT_ENDPOINT });
+
+		try {
+			for (const cacheNative of ["0", "1"]) {
+				process.env.HOV_ROUTER_XAI_CACHE_NATIVE = cacheNative;
+				const parsed = {
+					model: "claude-sonnet-4-5",
+					max_tokens: 64,
+					stream: true,
+					metadata: { user_id: "session-xai-meta-test" },
+					messages: [{ role: "user", content: "Ping" }],
+				};
+				const text = JSON.stringify(parsed);
+				const req = attachRequestBodyMetadata(
+					new Request("https://proxy.local/v1/messages", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: text,
+					}),
+					{ text, parsed, parsedMutable: false },
+				);
+
+				const transformed = await provider.transformRequestBody(
+					req,
+					xaiAccount,
+				);
+				const outMeta = getRequestBodyMetadata(transformed);
+				expect(outMeta).toBeDefined();
+				expect(outMeta?.parsed?.stream).toBe(true);
+				expect(outMeta?.text).toBe(await transformed.text());
+			}
+		} finally {
+			if (prevEnv === undefined) {
+				delete process.env.HOV_ROUTER_XAI_CACHE_NATIVE;
+			} else {
+				process.env.HOV_ROUTER_XAI_CACHE_NATIVE = prevEnv;
+			}
+		}
 	});
 });

@@ -7,7 +7,7 @@ import { WorkspacePersistence } from "../workspace-persistence";
 /**
  * Regression coverage for the workspaces.json isolation fix: every
  * `WorkspacePersistence` instance used to hard-code the real
- * `~/.better-ccflare/workspaces.json` path at module load, so any test that
+ * `~/.hov-router/workspaces.json` path at module load, so any test that
  * exercised workspace registration silently clobbered the developer's real
  * file. These tests prove the injected-path constructor option is honored
  * and never falls back to the real home-directory path.
@@ -15,14 +15,12 @@ import { WorkspacePersistence } from "../workspace-persistence";
 describe("WorkspacePersistence — injected path isolation", () => {
 	let tmpDir: string;
 	let workspacesFile: string;
-	let legacyWorkspacesFile: string;
 
 	beforeEach(() => {
 		tmpDir = fs.mkdtempSync(
 			path.join(os.tmpdir(), "bcf-workspace-persistence-test-"),
 		);
 		workspacesFile = path.join(tmpDir, "workspaces.json");
-		legacyWorkspacesFile = path.join(tmpDir, "legacy-workspaces.json");
 	});
 
 	afterEach(() => {
@@ -63,11 +61,7 @@ describe("WorkspacePersistence — injected path isolation", () => {
 	});
 
 	it("does not create or touch the default (real) workspaces file", async () => {
-		const realHome = path.join(
-			os.homedir(),
-			".better-ccflare",
-			"workspaces.json",
-		);
+		const realHome = path.join(os.homedir(), ".hov-router", "workspaces.json");
 		const realFileExistedBefore = fs.existsSync(realHome);
 		const realContentBefore = realFileExistedBefore
 			? fs.readFileSync(realHome, "utf-8")
@@ -75,7 +69,6 @@ describe("WorkspacePersistence — injected path isolation", () => {
 
 		const persistence = new WorkspacePersistence({
 			workspacesFile,
-			legacyWorkspacesFile,
 		});
 		await persistence.saveWorkspaces([
 			{ path: "/tmp/isolated", name: "isolated", lastSeen: 1 },
@@ -87,27 +80,5 @@ describe("WorkspacePersistence — injected path isolation", () => {
 		} else {
 			expect(fs.existsSync(realHome)).toBe(false);
 		}
-	});
-
-	it("migrates from an injected legacy path, not the real legacy path", async () => {
-		fs.writeFileSync(
-			legacyWorkspacesFile,
-			JSON.stringify({
-				version: 1,
-				workspaces: [{ path: "/tmp/legacy", name: "legacy", lastSeen: 7 }],
-			}),
-		);
-
-		const persistence = new WorkspacePersistence({
-			workspacesFile,
-			legacyWorkspacesFile,
-		});
-		const workspaces = await persistence.loadWorkspaces();
-
-		expect(workspaces).toEqual([
-			{ path: "/tmp/legacy", name: "legacy", lastSeen: 7 },
-		]);
-		// Migration should have copied the legacy file to the new path.
-		expect(fs.existsSync(workspacesFile)).toBe(true);
 	});
 });

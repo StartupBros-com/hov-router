@@ -3,8 +3,8 @@ import {
 	type AuthFailureEvt,
 	authFailureEvents,
 	OAuthRefreshTokenError,
-} from "@better-ccflare/core";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/core";
+import type { Account } from "@hov-router/types";
 import {
 	clearAllPendingRotationsForTests,
 	getPendingRotation,
@@ -50,7 +50,6 @@ function makeAccount(id: string, overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -69,7 +68,6 @@ function makeContext(opts: {
 	refreshError?: Error;
 }) {
 	const queuedJobs: Array<() => Promise<void>> = [];
-	const setRequiresReauth = mock(async () => {});
 	const refreshCalls: Array<{ refreshTokenAtCall: string | null }> = [];
 	const refreshToken = mock(async (account: Account) => {
 		refreshCalls.push({ refreshTokenAtCall: account.refresh_token });
@@ -94,7 +92,6 @@ function makeContext(opts: {
 							refresh_token: "",
 						}),
 				),
-				setRequiresReauth,
 				updateAccountTokens: mock(async () => {}),
 				updateAccountTokensIfRefreshTokenMatches: mock(async () => true),
 				updateAccountTokensIfRefreshTokenAbsent: mock(async () => true),
@@ -107,7 +104,6 @@ function makeContext(opts: {
 			},
 		},
 		queuedJobs,
-		setRequiresReauth,
 		refreshToken,
 		refreshCalls,
 	};
@@ -287,7 +283,7 @@ describe("refreshAccessTokenSafe — benign race on invalid_grant", () => {
 			access_token: "stale",
 			expires_at: 1,
 		});
-		const { ctx, setRequiresReauth, queuedJobs } = makeContext({
+		const { ctx, queuedJobs } = makeContext({
 			refreshError: invalidGrant,
 		});
 		let call = 0;
@@ -309,7 +305,6 @@ describe("refreshAccessTokenSafe — benign race on invalid_grant", () => {
 		}
 
 		for (const job of queuedJobs) await job();
-		expect(setRequiresReauth).not.toHaveBeenCalled();
 		expect(events).toHaveLength(0);
 		expect(account.refresh_token).toBe("RT2-current");
 	});
@@ -330,7 +325,7 @@ describe("refreshAccessTokenSafe — benign race on invalid_grant", () => {
 			access_token: "also-expired",
 			expires_at: 2,
 		});
-		const { ctx, setRequiresReauth, queuedJobs } = makeContext({
+		const { ctx, queuedJobs } = makeContext({
 			refreshError: invalidGrant,
 		});
 		let call = 0;
@@ -343,7 +338,6 @@ describe("refreshAccessTokenSafe — benign race on invalid_grant", () => {
 		).rejects.toThrow();
 
 		for (const job of queuedJobs) await job();
-		expect(setRequiresReauth).not.toHaveBeenCalled();
 		expect(account.refresh_token).toBe("RT2-current");
 	});
 
@@ -611,11 +605,10 @@ describe("refreshAccessTokenSafe — join in-flight before backoff", () => {
 		expect(ctx.refreshInFlight.has(account.id)).toBe(false);
 		expect(refreshToken).toHaveBeenCalledTimes(1);
 
-		// Simulate a refresh already in flight via another path that shares
-		// this same ctx.refreshInFlight map — e.g. the auto-refresh scheduler,
-		// which registers its own promise directly into the map
-		// (auto-refresh-scheduler.ts) so concurrent request-triggered
-		// refreshes can join it.
+		// Simulate a refresh already in flight via another caller that shares
+		// this same ctx.refreshInFlight map and registered its own promise
+		// directly into it, so concurrent request-triggered refreshes can join
+		// it.
 		const joinedRefresh = mock(async () => {
 			await new Promise((resolve) => setTimeout(resolve, 20));
 			return {
@@ -1428,5 +1421,44 @@ describe("refreshAccessTokenSafe — account-generation fence", () => {
 		expect(ctx.dbOps.flagRequiresReauthIfTokenMatches).not.toHaveBeenCalled();
 		expect(account.access_token).toBe("access-from-generation-a");
 		expect(account.refresh_token).toBe("refresh-from-generation-a");
+	});
+});
+
+describe("backend retirement", () => {
+	it("blocks refresh but still adopts tokens rotated by the replacement", async () => {
+		const retirement = await import("../backend-retirement");
+		retirement.markBackendRetiring();
+		try {
+			const account = makeAccount("retirement-expired");
+			const { ctx, refreshToken } = makeContext({ dbAccount: account });
+			await expect(
+				refreshAccessTokenSafe(account as never, ctx as never),
+			).rejects.toBeInstanceOf(
+				(await import("@hov-router/core")).ServiceUnavailableError,
+			);
+			expect(refreshToken).toHaveBeenCalledTimes(0);
+			const fresh = makeAccount(account.id, {
+				access_token: "replacement-token",
+				expires_at: Date.now() + 3600000,
+			});
+			const replacement = makeContext({ dbAccount: fresh });
+			expect(
+				await refreshAccessTokenSafe(
+					account as never,
+					replacement.ctx as never,
+				),
+			).toBe("replacement-token");
+			expect(replacement.refreshToken).toHaveBeenCalledTimes(0);
+		} finally {
+			retirement.resetBackendRetirementForTests();
+		}
+	});
+	it("negative control: an active backend performs one refresh", async () => {
+		const account = makeAccount("retirement-control");
+		const { ctx, refreshToken } = makeContext({ dbAccount: account });
+		expect(await refreshAccessTokenSafe(account as never, ctx as never)).toBe(
+			"new-access-token",
+		);
+		expect(refreshToken).toHaveBeenCalledTimes(1);
 	});
 });

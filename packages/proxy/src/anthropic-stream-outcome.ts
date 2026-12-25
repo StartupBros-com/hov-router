@@ -3,7 +3,11 @@ import {
 	SseFrameBuffer,
 	SseLimitError,
 	type StreamResourceLimitKind,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
+import {
+	type ParsedAnthropicSseFrame,
+	parseAndClassifyAnthropicSseFrame,
+} from "./anthropic-sse-frame-classifier";
 
 const DEFAULT_MAX_FRAME_BYTES = BUFFER_SIZES.SSE_TRANSPORT_FRAME_MAX_BYTES;
 const DEFAULT_MAX_BUFFER_BYTES = BUFFER_SIZES.SSE_TRANSPORT_TAIL_MAX_BYTES;
@@ -101,7 +105,9 @@ function safeErrorType(value: unknown): string {
  * metadata: push() and finish() never surface them into the client stream.
  */
 export class AnthropicStreamOutcomeTracker {
-	private readonly frames: SseFrameBuffer;
+	private frames: SseFrameBuffer | null;
+	private readonly maxFrameBytes: number;
+	private readonly maxBufferBytes: number;
 	private finishedOutcome: AnthropicStreamOutcome | undefined;
 	private parserDisabled = false;
 	private malformedSeen = false;
@@ -126,10 +132,19 @@ export class AnthropicStreamOutcomeTracker {
 	private errorEventCount = 0;
 
 	constructor(options: AnthropicStreamOutcomeTrackerOptions = {}) {
-		this.frames = new SseFrameBuffer({
-			maxFrameBytes: options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES,
-			maxBufferBytes: options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES,
-		});
+		this.maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
+		this.maxBufferBytes = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
+		this.frames = null;
+	}
+
+	private getOrCreateFrames(): SseFrameBuffer {
+		if (!this.frames) {
+			this.frames = new SseFrameBuffer({
+				maxFrameBytes: this.maxFrameBytes,
+				maxBufferBytes: this.maxBufferBytes,
+			});
+		}
+		return this.frames;
 	}
 
 	push(chunk: Uint8Array): void {
@@ -140,16 +155,135 @@ export class AnthropicStreamOutcomeTracker {
 		if (this.parserDisabled) return;
 
 		try {
-			for (const frame of this.frames.push(chunk)) this.inspectFrame(frame);
+			for (const frame of this.getOrCreateFrames().push(chunk)) {
+				this.observeParsedFrame(parseAndClassifyAnthropicSseFrame(frame));
+			}
 		} catch (error) {
 			this.captureParserFailure(error);
 		}
 	}
 
+	/**
+	 * Record raw chunk byte/count accounting when an upstream unified pipeline
+	 * owns the shared `SseFrameBuffer` and feeds already-parsed frames via
+	 * `observeParsedFrame()`.
+	 */
+	recordChunkMeta(byteLength: number): void {
+		if (this.finishedOutcome) return;
+		this.chunkCount = saturatingAdd(this.chunkCount, 1);
+		this.rawByteCount = saturatingAdd(this.rawByteCount, byteLength);
+	}
+
+	/**
+	 * Fast-path accounting for chunks already verified to consist solely of
+	 * `frameCount` valid `content_block_delta` frames with no errors or stops.
+	 */
+	recordFastMeaningfulDeltaChunk(byteLength: number, frameCount: number): void {
+		if (this.finishedOutcome) return;
+		this.chunkCount = saturatingAdd(this.chunkCount, 1);
+		this.rawByteCount = saturatingAdd(this.rawByteCount, byteLength);
+		if (this.parserDisabled) return;
+		this.frameCount = saturatingAdd(this.frameCount, frameCount);
+		this.eventCount = saturatingAdd(this.eventCount, frameCount);
+	}
+
+	/**
+	 * Observe a pre-parsed frame from a shared `SseFrameBuffer` without running
+	 * a second UTF-8 decode, line scan, or `JSON.parse()`.
+	 */
+	observeParsedFrame(frame: ParsedAnthropicSseFrame): void {
+		if (this.finishedOutcome || this.parserDisabled) return;
+		this.frameCount = saturatingAdd(this.frameCount, 1);
+
+		if (frame.commentSeen && !frame.eventFieldSeen && !frame.hasData) {
+			this.commentFrameCount = saturatingAdd(this.commentFrameCount, 1);
+			return;
+		}
+		if (!frame.eventFieldSeen && !frame.hasData) return;
+
+		this.eventCount = saturatingAdd(this.eventCount, 1);
+		let frameMalformed = false;
+		const markFrameMalformed = (): void => {
+			if (frameMalformed) return;
+			frameMalformed = true;
+			this.markMalformed();
+		};
+		if (frame.hasData && !frame.dataJsonParsed) {
+			markFrameMalformed();
+		}
+
+		const { eventType, parsed, dataJsonParsed, hasData } = frame;
+		const payloadType = isRecord(parsed) ? parsed.type : undefined;
+		if (
+			eventType !== undefined &&
+			typeof payloadType === "string" &&
+			eventType !== payloadType
+		) {
+			markFrameMalformed();
+		}
+		const resolvedType =
+			eventType ?? (typeof payloadType === "string" ? payloadType : undefined);
+
+		if (resolvedType === "message_stop") {
+			const validMessageStop =
+				hasData &&
+				dataJsonParsed &&
+				isRecord(parsed) &&
+				payloadType === "message_stop" &&
+				(eventType === undefined || eventType === "message_stop");
+			if (!validMessageStop) {
+				markFrameMalformed();
+				return;
+			}
+			this.messageStopSeen = true;
+			this.messageStopCount = saturatingAdd(this.messageStopCount, 1);
+			return;
+		}
+
+		if (resolvedType === "error") {
+			this.errorEventSeen = true;
+			this.errorEventCount = saturatingAdd(this.errorEventCount, 1);
+			const nestedError = isRecord(parsed) ? parsed.error : undefined;
+			if (!this.errorType) {
+				this.errorType = safeErrorType(
+					isRecord(nestedError) ? nestedError.type : undefined,
+				);
+			}
+			if (!this.errorCode && isRecord(nestedError)) {
+				this.errorCode = safeErrorCode(nestedError.code);
+			}
+			if (!this.upstreamStatus && isRecord(nestedError)) {
+				this.upstreamStatus = safeUpstreamStatus(nestedError.status);
+			}
+			return;
+		}
+
+		if (resolvedType === "ping") {
+			this.pingEventCount = saturatingAdd(this.pingEventCount, 1);
+			return;
+		}
+
+		if (!resolvedType || !KNOWN_ANTHROPIC_EVENTS.has(resolvedType)) {
+			this.unknownEventCount = saturatingAdd(this.unknownEventCount, 1);
+		}
+	}
+
+	/** Propagate an `SseFrameBuffer` limit/parser failure from a shared buffer. */
+	captureExternalParserFailure(error: unknown): void {
+		if (this.finishedOutcome || this.parserDisabled) return;
+		this.captureParserFailure(error);
+	}
+
+	/** Inspect an unterminated flush tail from a shared `SseFrameBuffer`. */
+	observeExternalTruncatedTail(tail: string): void {
+		if (this.finishedOutcome || this.parserDisabled) return;
+		if (tail.length > 0) this.inspectTruncatedTail(tail);
+	}
+
 	finish(): AnthropicStreamOutcome {
 		if (this.finishedOutcome) return this.finishedOutcome;
 
-		if (!this.parserDisabled) {
+		if (!this.parserDisabled && this.frames) {
 			try {
 				const tail = this.frames.flush();
 				if (tail.length > 0) this.inspectTruncatedTail(tail);
@@ -213,113 +347,6 @@ export class AnthropicStreamOutcomeTracker {
 		// become protocol evidence on EOF, cancellation, or transport failure.
 		this.truncatedTailSeen = true;
 		this.markMalformed();
-	}
-
-	private inspectFrame(frame: string): void {
-		this.frameCount = saturatingAdd(this.frameCount, 1);
-
-		let eventType: string | undefined;
-		const dataLines: string[] = [];
-		let commentSeen = false;
-		let eventFieldSeen = false;
-
-		for (const line of frame.split(/\r?\n/)) {
-			if (line.startsWith(":")) {
-				commentSeen = true;
-				continue;
-			}
-			if (line.length === 0) continue;
-
-			const colon = line.indexOf(":");
-			const field = colon === -1 ? line : line.slice(0, colon);
-			let value = colon === -1 ? "" : line.slice(colon + 1);
-			if (value.startsWith(" ")) value = value.slice(1);
-
-			if (field === "event") {
-				eventFieldSeen = true;
-				eventType = value;
-			} else if (field === "data") {
-				dataLines.push(value);
-			}
-		}
-
-		if (commentSeen && !eventFieldSeen && dataLines.length === 0) {
-			this.commentFrameCount = saturatingAdd(this.commentFrameCount, 1);
-			return;
-		}
-		if (!eventFieldSeen && dataLines.length === 0) return;
-
-		this.eventCount = saturatingAdd(this.eventCount, 1);
-		let parsed: unknown;
-		let dataJsonParsed = false;
-		let frameMalformed = false;
-		const markFrameMalformed = (): void => {
-			if (frameMalformed) return;
-			frameMalformed = true;
-			this.markMalformed();
-		};
-		if (dataLines.length > 0) {
-			try {
-				parsed = JSON.parse(dataLines.join("\n")) as unknown;
-				dataJsonParsed = true;
-			} catch {
-				markFrameMalformed();
-			}
-		}
-
-		const payloadType = isRecord(parsed) ? parsed.type : undefined;
-		if (
-			eventType !== undefined &&
-			typeof payloadType === "string" &&
-			eventType !== payloadType
-		) {
-			markFrameMalformed();
-		}
-		const resolvedType =
-			eventType ?? (typeof payloadType === "string" ? payloadType : undefined);
-
-		if (resolvedType === "message_stop") {
-			const validMessageStop =
-				dataLines.length > 0 &&
-				dataJsonParsed &&
-				isRecord(parsed) &&
-				payloadType === "message_stop" &&
-				(eventType === undefined || eventType === "message_stop");
-			if (!validMessageStop) {
-				markFrameMalformed();
-				return;
-			}
-			this.messageStopSeen = true;
-			this.messageStopCount = saturatingAdd(this.messageStopCount, 1);
-			return;
-		}
-
-		if (resolvedType === "error") {
-			this.errorEventSeen = true;
-			this.errorEventCount = saturatingAdd(this.errorEventCount, 1);
-			const nestedError = isRecord(parsed) ? parsed.error : undefined;
-			if (!this.errorType) {
-				this.errorType = safeErrorType(
-					isRecord(nestedError) ? nestedError.type : undefined,
-				);
-			}
-			if (!this.errorCode && isRecord(nestedError)) {
-				this.errorCode = safeErrorCode(nestedError.code);
-			}
-			if (!this.upstreamStatus && isRecord(nestedError)) {
-				this.upstreamStatus = safeUpstreamStatus(nestedError.status);
-			}
-			return;
-		}
-
-		if (resolvedType === "ping") {
-			this.pingEventCount = saturatingAdd(this.pingEventCount, 1);
-			return;
-		}
-
-		if (!resolvedType || !KNOWN_ANTHROPIC_EVENTS.has(resolvedType)) {
-			this.unknownEventCount = saturatingAdd(this.unknownEventCount, 1);
-		}
 	}
 
 	private markMalformed(): void {

@@ -1,13 +1,20 @@
-import type { RoutingAttemptSummaryWindow } from "@better-ccflare/types";
+import type { RoutingAttemptSummaryWindow } from "@hov-router/types";
 
 export const queryKeys = {
-	all: ["better-ccflare"] as const,
+	all: ["hov-router"] as const,
 	accounts: () => [...queryKeys.all, "accounts"] as const,
+	// Nested under accounts so every accounts invalidation refreshes it too.
+	bankedResets: () => [...queryKeys.accounts(), "banked-resets"] as const,
+	// Also under accounts: a re-login or usage refresh renews the token and
+	// invalidates accounts, which must re-check the row's token mark.
+	tokenHealthAll: () => [...queryKeys.accounts(), "token-health-all"] as const,
+	accountTokenHealth: (accountName: string) =>
+		[...queryKeys.accounts(), "token-health", accountName] as const,
 	agents: () => [...queryKeys.all, "agents"] as const,
-	stats: (errorsSinceHours?: number) =>
-		errorsSinceHours !== undefined
-			? ([...queryKeys.all, "stats", { errorsSinceHours }] as const)
-			: ([...queryKeys.all, "stats"] as const),
+	health: () => [...queryKeys.all, "health"] as const,
+	// Served by GET /api/stats/recent-errors.
+	recentErrors: (errorsSinceHours: number) =>
+		[...queryKeys.all, "stats", "recent-errors", { errorsSinceHours }] as const,
 	analytics: (
 		timeRange?: string,
 		filters?: unknown,
@@ -19,21 +26,16 @@ export const queryKeys = {
 			"analytics",
 			{ timeRange, filters, viewMode, modelBreakdown },
 		] as const,
-	insightsCache: (timeRange?: string, threshold?: number) =>
-		[...queryKeys.all, "insights", "cache", { timeRange, threshold }] as const,
-	insightsContext: (timeRange?: string) =>
-		[...queryKeys.all, "insights", "context", { timeRange }] as const,
-	insightsAnomalies: (timeRange?: string) =>
-		[...queryKeys.all, "insights", "anomalies", { timeRange }] as const,
-	insightsAlerts: () => [...queryKeys.all, "insights", "alerts"] as const,
+	resetAdvisories: () => [...queryKeys.all, "reset-advisories"] as const,
+	alerts: () => [...queryKeys.all, "alerts"] as const,
+	alertsConfig: () => [...queryKeys.all, "alerts", "config"] as const,
 	requests: (limit?: number) =>
 		[...queryKeys.all, "requests", { limit }] as const,
 	logs: () => [...queryKeys.all, "logs"] as const,
 	logHistory: () => [...queryKeys.all, "logs", "history"] as const,
-	defaultAgentModel: () =>
-		[...queryKeys.all, "config", "defaultAgentModel"] as const,
 	combos: () => [...queryKeys.all, "combos"] as const,
 	families: () => [...queryKeys.all, "families"] as const,
+	routeLanes: () => [...queryKeys.all, "route-lanes"] as const,
 	routingEffective: (family?: string) =>
 		family
 			? ([...queryKeys.all, "routing", "effective", family] as const)

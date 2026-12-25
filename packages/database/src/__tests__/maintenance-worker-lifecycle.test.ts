@@ -83,12 +83,14 @@ function fixture(
 		spawnFails?: number;
 	} = {},
 ) {
-	const dir = mkdtempSync(join(tmpdir(), "ccflare-maintenance-owner-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-maintenance-owner-"));
 	const workers: FakeWorker[] = [];
+	const spawnOptions: (WorkerOptions | undefined)[] = [];
 	const events: string[] = [];
 	let failures = settings.spawnFails ?? 0;
 	const options = {
-		workerFactory: () => {
+		workerFactory: (_specifier: string, workerOptions?: WorkerOptions) => {
+			spawnOptions.push(workerOptions);
 			events.push("spawn");
 			if (failures-- > 0) throw new Error("spawn failed");
 			const worker = new FakeWorker();
@@ -132,7 +134,7 @@ function fixture(
 		}
 		rmSync(dir, { recursive: true, force: true });
 	});
-	return { db, workers, events };
+	return { db, workers, events, spawnOptions };
 }
 
 async function turns() {
@@ -141,7 +143,7 @@ async function turns() {
 
 describe("database maintenance worker ownership", () => {
 	it("closes promptly under an unrelated SQLite writer after owned maintenance retires", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "ccflare-close-busy-"));
+		const dir = mkdtempSync(join(tmpdir(), "hov-router-close-busy-"));
 		const file = join(dir, "test.db");
 		const db = new DatabaseOperations(file);
 		const holder = new Database(file);
@@ -186,7 +188,9 @@ describe("database maintenance worker ownership", () => {
 			revoked++;
 			nativeRevoke(url);
 		};
-		const dir = mkdtempSync(join(tmpdir(), "ccflare-real-maintenance-owner-"));
+		const dir = mkdtempSync(
+			join(tmpdir(), "hov-router-real-maintenance-owner-"),
+		);
 		const db = new DatabaseOperations(
 			join(dir, "test.db"),
 			undefined,
@@ -209,7 +213,7 @@ describe("database maintenance worker ownership", () => {
 		}
 	});
 	it("owns the manual full-VACUUM worker through confirmed database close", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "ccflare-compact-owner-"));
+		const dir = mkdtempSync(join(tmpdir(), "hov-router-compact-owner-"));
 		const db = new DatabaseOperations(join(dir, "test.db"));
 		try {
 			expect((await db.compact()).vacuumed).toBe(true);
@@ -244,6 +248,12 @@ describe("database maintenance worker ownership", () => {
 		expect(events.indexOf("url-revoked")).toBeLessThan(
 			events.indexOf("adapter-close"),
 		);
+	});
+
+	it("names the incremental-vacuum worker's thread db-incvac", async () => {
+		const { db, spawnOptions } = fixture();
+		expect((await db.optimizeAsync()).ok).toBe(true);
+		expect(spawnOptions).toEqual([{ smol: true, name: "db-incvac" }]);
 	});
 
 	it("revokes a compiled URL on failed spawn and retries without a retained owner", async () => {

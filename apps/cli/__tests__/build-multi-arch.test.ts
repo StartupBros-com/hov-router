@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { platformsForBuild, releaseBuildDefines } from "../build-multi-arch";
 import { readTombiiTaggedBuildEvidence } from "../build-provenance";
+import { expectedManifest } from "../prepare-router-release";
 
 const sha = "abcdef1234567890abcdef1234567890abcdef12";
 const runtimeSha = "1234567890abcdef1234567890abcdef12345678";
@@ -21,7 +22,7 @@ function runCompiledFixture(
 	defines: string[],
 	env: Record<string, string> = {},
 ) {
-	const dir = mkdtempSync(join(tmpdir(), "better-ccflare-provenance-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-provenance-"));
 	const source = join(dir, "fixture.ts");
 	const binary = join(dir, "fixture");
 	writeFileSync(
@@ -50,7 +51,7 @@ function runCompiledFixture(
 }
 
 function runShellSubstitutionFixture(): unknown {
-	const dir = mkdtempSync(join(tmpdir(), "better-ccflare-provenance-shell-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-provenance-shell-"));
 	const source = join(dir, "fixture.ts");
 	const binary = join(dir, "fixture");
 	const releaseBuildProvenance = join(
@@ -90,7 +91,7 @@ function define(name: string, value: string): string[] {
 
 function releaseFixtureDefines() {
 	return [
-		...define("__BETTER_CCFLARE_VERSION__", "1.2.3"),
+		...define("__HOV_ROUTER_VERSION__", "1.2.3"),
 		...releaseBuildDefines(
 			{
 				version: "1.2.3",
@@ -102,6 +103,191 @@ function releaseFixtureDefines() {
 	];
 }
 
+describe("Router build provenance", () => {
+	for (const [context, token, mode] of [
+		["hov-router-binary", "v1:startupbros-hov-router-binary", "binary"],
+		["hov-router-package", "v1:startupbros-hov-router-package", "package"],
+	] as const) {
+		it(`requires exact current or legacy origin clean tagged evidence for ${context}`, () => {
+			const probe =
+				(
+					origin = "https://github.com/StartupBros/hov-router",
+					status: string | null = "",
+					head = sha,
+					tag: string | null = sha,
+				) =>
+				(args: string[]) => {
+					if (args[0] === "config") return origin;
+					if (args[0] === "status") return status;
+					return args[1] === "HEAD" ? head : tag;
+				};
+			// Clones made before each repository rename keep their old origin URL.
+			for (const origin of [
+				"https://github.com/StartupBros-com/better-ccflare",
+				"https://github.com/StartupBros-com/better-ccflare.git",
+				"git@github.com:StartupBros-com/better-ccflare.git",
+				"ssh://git@github.com/StartupBros-com/better-ccflare.git",
+				"https://github.com/StartupBros/wstack-router",
+				"https://github.com/StartupBros/wstack-router.git",
+				"git@github.com:StartupBros/wstack-router.git",
+				"ssh://git@github.com/StartupBros/wstack-router.git",
+				"https://github.com/StartupBros/hov-router",
+				"https://github.com/StartupBros/hov-router.git",
+				"git@github.com:StartupBros/hov-router.git",
+				"ssh://git@github.com/StartupBros/hov-router.git",
+				// Clones made after the move to the organization (#911).
+				"https://github.com/StartupBros-com/hov-router",
+				"https://github.com/StartupBros-com/hov-router.git",
+				"git@github.com:StartupBros-com/hov-router.git",
+				"ssh://git@github.com/StartupBros-com/hov-router.git",
+			]) {
+				expect(
+					readTombiiTaggedBuildEvidence("1.2.3", context, probe(origin)),
+				).toEqual({
+					version: "1.2.3",
+					sourceSha: sha,
+					sourceRef: "refs/tags/v1.2.3",
+				});
+			}
+			for (const origin of [
+				"https://github.com/tombii/better-ccflare",
+				"https://github.com/StartupBros-com/wstack-router",
+				"https://github.com/startupbros-com/better-ccflare",
+				" https://github.com/StartupBros-com/better-ccflare",
+				"https://github.com/StartupBros-com/better-ccflare/extra",
+				"https://github.com/startupbros/wstack-router",
+				" https://github.com/StartupBros/wstack-router",
+				"https://github.com/StartupBros/wstack-router ",
+				"https://github.com/StartupBros/wstack-router/extra",
+				"https:/github.com/StartupBros/wstack-router",
+				"https://github.com/StartupBros/hov-router-extra",
+				"https://github.com/StartupBros/hov-router/extra",
+				"https://github.com/StartupBros/hov-router.git?x=1",
+				"https://github.com/StartupBros/hov-router#main",
+				"https://github.com/StartupBros/hov-router\n",
+				"https://github.com/startupbros/hov-router",
+				"https://github.com/startupbros-com/hov-router",
+				"https://github.com/StartupBros-com/hov-router-extra",
+				"https://github.com/StartupBros-com/hov-router/extra",
+				" https://github.com/StartupBros-com/hov-router",
+			])
+				expect(
+					readTombiiTaggedBuildEvidence("1.2.3", context, probe(origin)),
+				).toBeNull();
+			for (const version of [
+				"01.2.3",
+				"1.2.3+local",
+				"1.2.3-rc.1",
+				"1.2",
+				" 1.2.3",
+				"1.2.3\n",
+			])
+				expect(
+					readTombiiTaggedBuildEvidence(version, context, probe()),
+				).toBeNull();
+			for (const invalidContext of [
+				undefined,
+				"",
+				` ${context}`,
+				context.toUpperCase(),
+				"unknown",
+				// Retired contexts: new builds never embed the wstack-era tokens.
+				"wstack-router-binary",
+				"wstack-router-package",
+			])
+				expect(
+					readTombiiTaggedBuildEvidence("1.2.3", invalidContext, probe()),
+				).toBeNull();
+			for (const badProbe of [
+				probe(undefined, " M tracked.ts"),
+				probe(undefined, "?? untracked.ts"),
+				probe(undefined, null),
+				probe(undefined, "", "short"),
+				probe(undefined, "", sha.toUpperCase()),
+				probe(undefined, "", sha, runtimeSha),
+				probe(undefined, "", sha, null),
+				probe(undefined, "", `${sha}\n`, `${sha}\n`),
+			])
+				expect(
+					readTombiiTaggedBuildEvidence("1.2.3", context, badProbe),
+				).toBeNull();
+		});
+		it(`compiles non-actionable ${mode} evidence and binds runtime overrides`, () => {
+			const evidence = {
+				version: "1.2.3",
+				sourceSha: sha,
+				sourceRef: "refs/tags/v1.2.3",
+			};
+			const defines = [
+				...define("__HOV_ROUTER_VERSION__", evidence.version),
+				...releaseBuildDefines(evidence, context),
+			];
+			expect(defines).toContain(
+				`__HOV_ROUTER_BUILD_PROVENANCE_DISTRIBUTION__="${token}"`,
+			);
+			expect(
+				defines.some((value) =>
+					value.startsWith("__HOV_ROUTER_BUILD_PROVENANCE_UPDATE_CHANNEL__="),
+				),
+			).toBe(false);
+			const embedded = runCompiledFixture(defines);
+			if (mode === "binary") {
+				expect(embedded.provenance).toEqual(
+					expectedManifest(
+						{
+							repository: "StartupBros/hov-router",
+							version: "1.2.3",
+							ref: "refs/tags/v1.2.3",
+							sha,
+						},
+						1,
+						"0".repeat(64),
+					).provenance,
+				);
+				expect(embedded.version).toBe("1.2.3");
+			}
+			expect(embedded.provenance).toMatchObject({
+				identity: token,
+				producer: "startupbros",
+				artifactMode: mode,
+				source_sha: sha,
+				source_ref: "refs/tags/v1.2.3",
+				proven: true,
+				actionable: false,
+				updateChannel: null,
+			});
+			expect(
+				runCompiledFixture(defines, {
+					HOV_ROUTER_VERSION: "9.9.9",
+					HOV_ROUTER_GIT_SHA: runtimeSha,
+					HOV_ROUTER_UPDATE_CHANNEL: "npm",
+				}),
+			).toEqual(embedded);
+			expect(
+				runCompiledFixture(defines, { HOV_ROUTER_DISTRIBUTION: token })
+					.provenance,
+			).toMatchObject({ proven: false, reason: "missing_source_sha" });
+			expect(
+				runCompiledFixture(defines, {
+					HOV_ROUTER_DISTRIBUTION: token,
+					HOV_ROUTER_VERSION: "2.0.0",
+					HOV_ROUTER_GIT_SHA: runtimeSha,
+					HOV_ROUTER_SOURCE_SHA: runtimeSha,
+					HOV_ROUTER_GIT_REF: "refs/tags/v2.0.0",
+					HOV_ROUTER_SOURCE_REF: "refs/tags/v2.0.0",
+					HOV_ROUTER_PRODUCER: "startupbros",
+					HOV_ROUTER_ARTIFACT_MODE: mode,
+				}).provenance,
+			).toMatchObject({
+				proven: true,
+				actionable: false,
+				source_sha: runtimeSha,
+				source_ref: "refs/tags/v2.0.0",
+			});
+		});
+	}
+});
+
 describe("release binary provenance", () => {
 	it("emits shell-safe immutable constants only for an explicit release producer", () => {
 		const evidence = {
@@ -112,25 +298,25 @@ describe("release binary provenance", () => {
 		expect(releaseBuildDefines(evidence, null)).toEqual([]);
 		expect(releaseBuildDefines(evidence, "github-release-binary")).toEqual([
 			"--define",
-			`__BETTER_CCFLARE_GIT_SHA__=${JSON.stringify(sha)}`,
+			`__HOV_ROUTER_GIT_SHA__=${JSON.stringify(sha)}`,
 			"--define",
-			'__CCFLARE_BUILD_PROVENANCE_VERSION__="1.2.3"',
+			'__HOV_ROUTER_BUILD_PROVENANCE_VERSION__="1.2.3"',
 			"--define",
-			'__CCFLARE_BUILD_PROVENANCE_DISTRIBUTION__="v1:tombii-github-release-binary"',
+			'__HOV_ROUTER_BUILD_PROVENANCE_DISTRIBUTION__="v1:tombii-github-release-binary"',
 			"--define",
-			'__CCFLARE_BUILD_PROVENANCE_PRODUCER__="tombii"',
+			'__HOV_ROUTER_BUILD_PROVENANCE_PRODUCER__="tombii"',
 			"--define",
-			'__CCFLARE_BUILD_PROVENANCE_ARTIFACT_MODE__="binary"',
+			'__HOV_ROUTER_BUILD_PROVENANCE_ARTIFACT_MODE__="binary"',
 			"--define",
-			'__CCFLARE_BUILD_PROVENANCE_UPDATE_CHANNEL__="github-releases"',
+			'__HOV_ROUTER_BUILD_PROVENANCE_UPDATE_CHANNEL__="github-releases"',
 			"--define",
-			`__CCFLARE_BUILD_PROVENANCE_GIT_SHA__=${JSON.stringify(sha)}`,
+			`__HOV_ROUTER_BUILD_PROVENANCE_GIT_SHA__=${JSON.stringify(sha)}`,
 			"--define",
-			'__CCFLARE_BUILD_PROVENANCE_GIT_REF__="refs/tags/v1.2.3"',
+			'__HOV_ROUTER_BUILD_PROVENANCE_GIT_REF__="refs/tags/v1.2.3"',
 			"--define",
-			`__CCFLARE_BUILD_PROVENANCE_SOURCE_SHA__=${JSON.stringify(sha)}`,
+			`__HOV_ROUTER_BUILD_PROVENANCE_SOURCE_SHA__=${JSON.stringify(sha)}`,
 			"--define",
-			'__CCFLARE_BUILD_PROVENANCE_SOURCE_REF__="refs/tags/v1.2.3"',
+			'__HOV_ROUTER_BUILD_PROVENANCE_SOURCE_REF__="refs/tags/v1.2.3"',
 		]);
 	});
 
@@ -170,8 +356,8 @@ describe("release binary provenance", () => {
 		});
 
 		const isolatedRuntimeFields = runCompiledFixture(defines, {
-			CCFLARE_VERSION: "9.9.9",
-			CCFLARE_GIT_SHA: runtimeSha,
+			HOV_ROUTER_VERSION: "9.9.9",
+			HOV_ROUTER_GIT_SHA: runtimeSha,
 		});
 		expect(isolatedRuntimeFields).toEqual(embedded);
 		expect(isolatedRuntimeFields.docker).toMatchObject({
@@ -181,14 +367,14 @@ describe("release binary provenance", () => {
 		});
 
 		const runtimeOverride = runCompiledFixture(defines, {
-			CCFLARE_DISTRIBUTION: "v1:startupbros-managed-source",
-			CCFLARE_GIT_SHA: runtimeSha,
-			CCFLARE_GIT_REF: "refs/heads/main",
-			CCFLARE_SOURCE_SHA: runtimeSha,
-			CCFLARE_SOURCE_REF: "refs/heads/main",
-			CCFLARE_PRODUCER: "startupbros",
-			CCFLARE_ARTIFACT_MODE: "managed-source",
-			CCFLARE_VERSION: "9.9.9",
+			HOV_ROUTER_DISTRIBUTION: "v1:startupbros-managed-source",
+			HOV_ROUTER_GIT_SHA: runtimeSha,
+			HOV_ROUTER_GIT_REF: "refs/heads/main",
+			HOV_ROUTER_SOURCE_SHA: runtimeSha,
+			HOV_ROUTER_SOURCE_REF: "refs/heads/main",
+			HOV_ROUTER_PRODUCER: "startupbros",
+			HOV_ROUTER_ARTIFACT_MODE: "managed-source",
+			HOV_ROUTER_VERSION: "9.9.9",
 		});
 		expect(runtimeOverride.provenance).toMatchObject({
 			identity: "v1:startupbros-managed-source",
@@ -202,7 +388,7 @@ describe("release binary provenance", () => {
 		});
 
 		const partialRuntimeOverride = runCompiledFixture(defines, {
-			CCFLARE_DISTRIBUTION: "v1:startupbros-managed-source",
+			HOV_ROUTER_DISTRIBUTION: "v1:startupbros-managed-source",
 		});
 		expect(partialRuntimeOverride.provenance).toMatchObject({
 			identity: "v1:startupbros-managed-source",
@@ -212,19 +398,20 @@ describe("release binary provenance", () => {
 		});
 	});
 
-	it("wires the tagged npm producer through prepublish and embeds its actionable identity", () => {
+	it("has no npm publish hooks but still classifies upstream's tagged npm builds", () => {
 		const packageJson = JSON.parse(
 			readFileSync(join(import.meta.dir, "../package.json"), "utf8"),
 		) as { scripts: Record<string, string> };
-		expect(packageJson.scripts.prepublishOnly).toContain(
-			"CCFLARE_BUILD_PRODUCER=npm-package bun run build",
-		);
+		// This fork publishes no npm package; upstream's hooks were deleted when
+		// wholesale upstream merges ended (UPSTREAM.md).
+		for (const hook of ["prepublishOnly", "prepublish", "postpublish"])
+			expect(packageJson.scripts[hook]).toBeUndefined();
 		expect(packageJson.scripts.build).toContain(
 			"$(bun run --silent build-provenance.ts)",
 		);
 
 		const embedded = runCompiledFixture([
-			...define("__BETTER_CCFLARE_VERSION__", "1.2.3"),
+			...define("__HOV_ROUTER_VERSION__", "1.2.3"),
 			...releaseBuildDefines(
 				{
 					version: "1.2.3",
@@ -264,6 +451,12 @@ describe("release binary provenance", () => {
 			sourceRef: "refs/tags/v1.2.3",
 		});
 		expect(cleanProbeCalls).toContainEqual(["status", "--porcelain"]);
+		expect(cleanProbeCalls).toContainEqual([
+			"config",
+			"--null",
+			"--get",
+			"remote.origin.url",
+		]);
 
 		for (const status of [
 			" M apps/cli/build-provenance.ts",
@@ -360,16 +553,14 @@ describe("release binary provenance", () => {
 		);
 		expect(builder).toContain('"src/compiled.ts"');
 		expect(builder).toContain('"--no-compile-autoload-dotenv"');
+		// The router ships only the Linux x86_64 asset; build:multi still builds
+		// any platform through HOV_ROUTER_ONLY_PLATFORMS.
 		const expectedScripts = {
 			"build:linux-amd64": "bun-linux-amd64",
-			"build:linux-arm64": "bun-linux-arm64",
-			"build:macos-x86_64": "bun-darwin-x64",
-			"build:macos-arm64": "bun-darwin-arm64",
-			"build:windows-x64": "bun-windows-x64",
 		};
 		for (const [script, target] of Object.entries(expectedScripts)) {
 			expect(packageJson.scripts[script]).toBe(
-				`CCFLARE_ONLY_PLATFORMS=${target} bun run build:multi`,
+				`HOV_ROUTER_ONLY_PLATFORMS=${target} bun run build:multi`,
 			);
 			expect(packageJson.scripts[script]).not.toContain(
 				"bun build src/main.ts",
@@ -381,40 +572,15 @@ describe("release binary provenance", () => {
 		expect(platformsForBuild("bun-windows-x64", "")).toEqual([
 			expect.objectContaining({
 				target: "bun-windows-x64",
-				outfile: "better-ccflare-windows-x64.exe",
+				outfile: "hov-router-windows-x64.exe",
 			}),
 		]);
-		expect(platformsForBuild("better-ccflare-linux-amd64", "")).toEqual([
+		expect(platformsForBuild("hov-router-linux-amd64", "")).toEqual([
 			expect.objectContaining({ target: "bun-linux-amd64" }),
 		]);
 		expect(() => platformsForBuild("unknown-platform", "")).toThrow(
-			"CCFLARE_ONLY_PLATFORMS contains an unknown platform",
+			"HOV_ROUTER_ONLY_PLATFORMS contains an unknown platform",
 		);
 		expect(releaseBuildDefines(null, "github-release-binary")).toEqual([]);
-	});
-
-	it("proves production tag builds but leaves every dispatch and test signing unproven", () => {
-		const release = readFileSync(
-			join(import.meta.dir, "../../../.github/workflows/release.yml"),
-			"utf8",
-		);
-		const signpathRelease = readFileSync(
-			join(import.meta.dir, "../../../.github/workflows/signpath-release.yml"),
-			"utf8",
-		);
-		const signpathTest = readFileSync(
-			join(import.meta.dir, "../../../.github/workflows/signpath-test.yml"),
-			"utf8",
-		);
-		const tagReleaseProducer =
-			"CCFLARE_BUILD_PRODUCER: $" +
-			"{{ github.event_name == 'push' && github.ref_type == 'tag' && 'github-release-binary' || '' }}";
-		expect(release).toContain(tagReleaseProducer);
-		expect(release).not.toContain(
-			"CCFLARE_BUILD_PRODUCER=github-release-binary",
-		);
-		expect(signpathRelease).toContain(tagReleaseProducer);
-		expect(signpathRelease).toContain("bun run build:windows-x64");
-		expect(signpathTest).not.toContain("CCFLARE_BUILD_PRODUCER");
 	});
 });

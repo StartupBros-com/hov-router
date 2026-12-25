@@ -1,8 +1,12 @@
 import { describe, expect, it, mock } from "bun:test";
-import { getGitSha, getVersionSync } from "@better-ccflare/core";
-import type { Account, HealthResponse } from "@better-ccflare/types";
+import { getGitSha, getVersionSync } from "@hov-router/core";
+import {
+	restoreAffinityPins,
+	SessionAffinityStrategy,
+} from "@hov-router/load-balancer";
+import type { Account, HealthResponse } from "@hov-router/types";
 
-mock.module("@better-ccflare/database", () => ({
+mock.module("@hov-router/database", () => ({
 	AsyncDbWriter: class {
 		private queuedJobs = 0;
 
@@ -41,7 +45,7 @@ mock.module("@better-ccflare/database", () => ({
 	ModelTranslationRepository: class ModelTranslationRepository {},
 }));
 
-const { AsyncDbWriter } = await import("@better-ccflare/database");
+const { AsyncDbWriter } = await import("@hov-router/database");
 const { createHealthHandler } = await import("../health");
 
 describe("health runtime payload", () => {
@@ -51,12 +55,12 @@ describe("health runtime payload", () => {
 				{ name: "paused1", paused: true, rate_limited_until: null },
 				{ name: "paused2", paused: true, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => false,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 		const url = new URL("http://localhost/health");
@@ -68,6 +72,50 @@ describe("health runtime payload", () => {
 		expect(body.accounts).toBe(2);
 	});
 
+	it("reports the Tailscale dashboard origin, even in a 503", async () => {
+		const db = {
+			getAllAccounts: async () => [],
+		} as unknown as import("@hov-router/database").DatabaseOperations;
+		const config = {
+			getStrategy: () => "session",
+			getHealthDetailEnabled: () => false,
+		} as unknown as import("@hov-router/config").Config;
+		const saved = {
+			origin: process.env.HOV_ROUTER_TAILSCALE_ORIGIN,
+			socket: process.env.HOV_ROUTER_TAILSCALE_SOCKET,
+		};
+		const restore = (name: string, value: string | undefined) => {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		};
+		try {
+			process.env.HOV_ROUTER_TAILSCALE_ORIGIN = "https://router.example.ts.net";
+			process.env.HOV_ROUTER_TAILSCALE_SOCKET = "/run/router/dashboard.sock";
+			const set = await createHealthHandler(
+				db,
+				config,
+			)(new URL("http://localhost/health"));
+			expect(set.status).toBe(503);
+			expect(
+				((await set.json()) as Record<string, unknown>)
+					.tailscaleDashboardOrigin,
+			).toBe("https://router.example.ts.net");
+
+			delete process.env.HOV_ROUTER_TAILSCALE_ORIGIN;
+			const unset = await createHealthHandler(
+				db,
+				config,
+			)(new URL("http://localhost/health"));
+			expect(
+				((await unset.json()) as Record<string, unknown>)
+					.tailscaleDashboardOrigin,
+			).toBeNull();
+		} finally {
+			restore("HOV_ROUTER_TAILSCALE_ORIGIN", saved.origin);
+			restore("HOV_ROUTER_TAILSCALE_SOCKET", saved.socket);
+		}
+	});
+
 	it("includes runtime health when callbacks are provided", async () => {
 		const db = {
 			getAllAccounts: async () => [
@@ -75,12 +123,12 @@ describe("health runtime payload", () => {
 				{ name: "acc2", paused: false, rate_limited_until: null },
 				{ name: "acc3", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => false,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config, {
 			getAsyncWriterHealth: () => ({
@@ -126,11 +174,11 @@ describe("health runtime payload", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => false,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const response = await createHealthHandler(db, config, {
 			getMemorySnapshot: () => ({
@@ -167,11 +215,11 @@ describe("health runtime payload", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 		const url = new URL("http://localhost/health");
@@ -187,11 +235,11 @@ describe("health runtime payload", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session-drain-soonest",
 			getHealthDetailEnabled: () => false,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 		const routing = {
 			affinityEntries: 41,
 			routeSuppressionEntries: 3,
@@ -215,16 +263,66 @@ describe("health runtime payload", () => {
 		expect(body.routing).toEqual(routing);
 	});
 
+	it("serves health during a pending restore and includes the strategy's settled affinity restore outcome", async () => {
+		const db = {
+			getAllAccounts: async () => [
+				{ name: "test-account", paused: false, rate_limited_until: null },
+			],
+		} as unknown as import("@hov-router/database").DatabaseOperations;
+		const config = {
+			getStrategy: () => "session-affinity",
+			getHealthDetailEnabled: () => false,
+		} as unknown as import("@hov-router/config").Config;
+		const strategy = new SessionAffinityStrategy();
+		let finishRead!: () => void;
+		const pending = new Promise<string[]>((resolve) => {
+			finishRead = () => resolve([]);
+		});
+		const restoring = restoreAffinityPins({
+			strategy,
+			reader: { listAffinityLaneSummaries: () => pending },
+		});
+		const providers = { getRoutingHealth: () => strategy.getRoutingHealth() };
+		const url = new URL("http://localhost/health");
+		try {
+			expect(strategy.affinityRestoreGate()).not.toBeNull();
+			const response = await createHealthHandler(db, config, providers)(url);
+			const body = (await response.json()) as HealthResponse;
+			expect(response.status).toBe(200);
+			expect(body.routing?.affinityRestore).toEqual({
+				state: "pending",
+				recordsRead: 0,
+				pinsRestored: 0,
+				durationMs: null,
+				abandonReason: null,
+			});
+		} finally {
+			finishRead();
+			await restoring;
+		}
+		// A fresh handler avoids the pre-existing two-second health cache.
+		const response = await createHealthHandler(db, config, providers)(url);
+		const body = (await response.json()) as HealthResponse;
+		expect(response.status).toBe(200);
+		expect(body.routing?.affinityRestore).toEqual({
+			state: "restored",
+			recordsRead: 0,
+			pinsRestored: 0,
+			durationMs: expect.any(Number),
+			abandonReason: null,
+		});
+	});
+
 	it("exposes only the fixed aggregate Anthropic degraded runtime schema", async () => {
 		const db = {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => false,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 		const anthropicDegraded = {
 			schemaVersion: 1 as const,
 			bootId: "or1_boot_public-opaque-value",
@@ -325,10 +423,10 @@ describe("health runtime payload", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 		const base = {
 			schemaVersion: 1 as const,
 			mode: "off" as const,
@@ -406,11 +504,11 @@ describe("health runtime payload", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const lastSuccessAt = Date.now() - 60_000;
 		const handler = createHealthHandler(db, config, {
@@ -437,11 +535,11 @@ describe("health runtime payload", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const lastErrorAt = Date.now() - 5_000;
 		const handler = createHealthHandler(db, config, {
@@ -468,11 +566,11 @@ describe("health runtime payload", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 		const url = new URL("http://localhost/health");
@@ -480,6 +578,145 @@ describe("health runtime payload", () => {
 		const body = (await response.json()) as HealthResponse;
 
 		expect(body.runtime?.storage?.retention).toBeUndefined();
+	});
+
+	// #827: on a full disk the router drops log lines, may have spent its
+	// start reserve, and may have survived an error nothing caught. None of
+	// that stops it serving, so health is the only place it shows.
+	it("includes runtime.storage.fullDisk with what the router is doing without", async () => {
+		const db = {
+			getAllAccounts: async () => [
+				{ name: "acc1", paused: false, rate_limited_until: null },
+			],
+		} as unknown as import("@hov-router/database").DatabaseOperations;
+
+		const config = {
+			getStrategy: () => "session",
+		} as unknown as import("@hov-router/config").Config;
+
+		const logFailedAt = Date.now() - 9_000;
+		const uncaughtAt = Date.now() - 4_000;
+		const handler = createHealthHandler(db, config, {
+			getFullDiskStatus: () => ({
+				logFile: {
+					suspended: true,
+					dropped: 12,
+					failures: 3,
+					lastError: "ENOSPC",
+					lastErrorAt: logFailedAt,
+				},
+				startReserveArmed: false,
+				uncaughtErrors: {
+					count: 2,
+					lastError: "SQLITE_FULL",
+					lastErrorAt: uncaughtAt,
+				},
+			}),
+		});
+
+		const response = await handler(new URL("http://localhost/health"));
+		const body = (await response.json()) as HealthResponse;
+
+		expect(body.runtime?.storage?.fullDisk).toEqual({
+			logFile: {
+				suspended: true,
+				dropped: 12,
+				failures: 3,
+				lastError: "ENOSPC",
+				lastErrorAt: new Date(logFailedAt).toISOString(),
+			},
+			startReserveArmed: false,
+			uncaughtErrors: {
+				count: 2,
+				lastError: "SQLITE_FULL",
+				lastErrorAt: new Date(uncaughtAt).toISOString(),
+			},
+		});
+	});
+
+	it("reports a quiet runtime.storage.fullDisk before anything has gone wrong", async () => {
+		const db = {
+			getAllAccounts: async () => [
+				{ name: "acc1", paused: false, rate_limited_until: null },
+			],
+		} as unknown as import("@hov-router/database").DatabaseOperations;
+
+		const config = {
+			getStrategy: () => "session",
+		} as unknown as import("@hov-router/config").Config;
+
+		const handler = createHealthHandler(db, config, {
+			getRetentionStatus: () => ({
+				lastSuccessAt: null,
+				lastError: null,
+				lastErrorAt: null,
+			}),
+			getFullDiskStatus: () => ({
+				logFile: null,
+				startReserveArmed: null,
+				uncaughtErrors: { count: 0, lastError: null, lastErrorAt: null },
+			}),
+		});
+
+		const response = await handler(new URL("http://localhost/health"));
+		const body = (await response.json()) as HealthResponse;
+
+		expect(body.runtime?.storage?.fullDisk).toEqual({
+			logFile: null,
+			startReserveArmed: null,
+			uncaughtErrors: { count: 0, lastError: null, lastErrorAt: null },
+		});
+		// The other storage blocks are still there beside it.
+		expect(body.runtime?.storage?.retention).toBeDefined();
+	});
+
+	// A zero count and "nothing is counting" must not look the same: the
+	// full-disk scenario reads this to prove the handlers are installed.
+	it("says so when nothing is watching for uncaught full-disk errors", async () => {
+		const db = {
+			getAllAccounts: async () => [
+				{ name: "acc1", paused: false, rate_limited_until: null },
+			],
+		} as unknown as import("@hov-router/database").DatabaseOperations;
+
+		const config = {
+			getStrategy: () => "session",
+		} as unknown as import("@hov-router/config").Config;
+
+		const handler = createHealthHandler(db, config, {
+			getFullDiskStatus: () => ({
+				logFile: null,
+				startReserveArmed: true,
+				uncaughtErrors: null,
+			}),
+		});
+
+		const response = await handler(new URL("http://localhost/health"));
+		const body = (await response.json()) as HealthResponse;
+
+		expect(body.runtime?.storage?.fullDisk).toEqual({
+			logFile: null,
+			startReserveArmed: true,
+			uncaughtErrors: null,
+		});
+	});
+
+	it("omits runtime.storage.fullDisk when getFullDiskStatus is not provided", async () => {
+		const db = {
+			getAllAccounts: async () => [
+				{ name: "acc1", paused: false, rate_limited_until: null },
+			],
+		} as unknown as import("@hov-router/database").DatabaseOperations;
+
+		const config = {
+			getStrategy: () => "session",
+		} as unknown as import("@hov-router/config").Config;
+
+		const handler = createHealthHandler(db, config);
+		const response = await handler(new URL("http://localhost/health"));
+		const body = (await response.json()) as HealthResponse;
+
+		expect(body.runtime?.storage?.fullDisk).toBeUndefined();
 	});
 });
 
@@ -703,10 +940,10 @@ describe("HTTP status codes", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 		const response = await createHealthHandler(
 			db,
 			config,
@@ -723,10 +960,10 @@ describe("HTTP status codes", () => {
 					rate_limited_until: Date.now() + 3600000,
 				},
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 		const response = await createHealthHandler(
 			db,
 			config,
@@ -741,10 +978,10 @@ describe("HTTP status codes", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: true, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 		const response = await createHealthHandler(
 			db,
 			config,
@@ -762,10 +999,10 @@ describe("HTTP status codes", () => {
 					rate_limited_until: Date.now() + 3600000,
 				},
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 		const config = {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 		const response = await createHealthHandler(
 			db,
 			config,
@@ -802,12 +1039,12 @@ describe("?detail=1 parameter", () => {
 					rate_limited_at: Date.now() - 60000,
 				},
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => true,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 		const url = new URL("http://localhost/health?detail=1");
@@ -844,12 +1081,12 @@ describe("?detail=1 parameter", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => true,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 		const url = new URL("http://localhost/health");
@@ -868,12 +1105,12 @@ describe("?detail=1 parameter", () => {
 					rate_limited_until: Date.now() - 1000,
 				},
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => true,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 		const url = new URL("http://localhost/health?detail=1");
@@ -889,12 +1126,12 @@ describe("?detail=1 parameter", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => false,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 		const url = new URL("http://localhost/health?detail=1");
@@ -918,12 +1155,12 @@ describe("cache isolation between detail and non-detail", () => {
 					{ name: `acc-${callCount}`, paused: false, rate_limited_until: null },
 				];
 			},
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => true,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 
@@ -952,16 +1189,15 @@ describe("cache isolation between detail and non-detail", () => {
 					{ name: `acc-${callCount}`, paused: false, rate_limited_until: null },
 				];
 			},
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => true,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 
-		// First request without detail
 		const normalResp = await handler(new URL("http://localhost/health"));
 		const normalBody = (await normalResp.json()) as Record<string, unknown>;
 		expect(normalBody).not.toHaveProperty("accounts_detail");
@@ -985,12 +1221,12 @@ describe("cache isolation between detail and non-detail", () => {
 					{ name: `acc-${callCount}`, paused: false, rate_limited_until: null },
 				];
 			},
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 
 		const config = {
 			getStrategy: () => "session",
 			getHealthDetailEnabled: () => true,
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 
 		const handler = createHealthHandler(db, config);
 
@@ -1009,17 +1245,16 @@ describe("cache isolation between detail and non-detail", () => {
 
 describe("health build-time provenance", () => {
 	const ENV_KEYS = [
-		"CCFLARE_GIT_SHA",
-		"CCFLARE_GIT_REF",
-		"CCFLARE_BUILD_DATE",
-		"CCFLARE_VERSION",
-		"CCFLARE_DISTRIBUTION",
-		"CCFLARE_PRODUCER",
-		"CCFLARE_ARTIFACT_MODE",
-		"CCFLARE_UPDATE_CHANNEL",
-		"CCFLARE_SOURCE_SHA",
-		"CCFLARE_SOURCE_REF",
-		"BETTER_CCFLARE_VERSION",
+		"HOV_ROUTER_GIT_SHA",
+		"HOV_ROUTER_GIT_REF",
+		"HOV_ROUTER_BUILD_DATE",
+		"HOV_ROUTER_VERSION",
+		"HOV_ROUTER_DISTRIBUTION",
+		"HOV_ROUTER_PRODUCER",
+		"HOV_ROUTER_ARTIFACT_MODE",
+		"HOV_ROUTER_UPDATE_CHANNEL",
+		"HOV_ROUTER_SOURCE_SHA",
+		"HOV_ROUTER_SOURCE_REF",
 		"npm_package_version",
 	] as const;
 
@@ -1040,7 +1275,7 @@ describe("health build-time provenance", () => {
 	function makeConfig() {
 		return {
 			getStrategy: () => "session",
-		} as unknown as import("@better-ccflare/config").Config;
+		} as unknown as import("@hov-router/config").Config;
 	}
 
 	function makeDb() {
@@ -1048,15 +1283,15 @@ describe("health build-time provenance", () => {
 			getAllAccounts: async () => [
 				{ name: "acc1", paused: false, rate_limited_until: null },
 			],
-		} as unknown as import("@better-ccflare/database").DatabaseOperations;
+		} as unknown as import("@hov-router/database").DatabaseOperations;
 	}
 
 	// NOTE: `version` and `git_sha` are intentionally NOT asserted against the
-	// CCFLARE_VERSION / CCFLARE_GIT_SHA env vars here. readBuildProvenance()
+	// HOV_ROUTER_VERSION / HOV_ROUTER_GIT_SHA env vars here. readBuildProvenance()
 	// populates them first, but health.ts then overrides both with the fork's
 	// own --define-based getVersionSync()/getGitSha() (packages/core/version.ts)
 	// so `git_sha` stays verifiable via the compiled binary regardless of
-	// Docker-style env vars — see scripts/deploy-ccflare-lib.sh
+	// Docker-style env vars — see scripts/deploy-hov-router-lib.sh
 	// validate_deploy_health(), which compares /health's git_sha against the
 	// binary that was actually built. getVersionSync()/getGitSha() also cache
 	// their result for the process lifetime, so they aren't reliably
@@ -1064,11 +1299,11 @@ describe("health build-time provenance", () => {
 	// fork-side equivalent and remain pure env-var passthrough.
 	it("reports build-time provenance when env vars are set", async () => {
 		const saved = snapshotEnv();
-		process.env.CCFLARE_GIT_SHA = "abcdef1234567890abcdef1234567890abcdef12";
-		process.env.CCFLARE_GIT_REF = "deploy/test";
-		process.env.CCFLARE_BUILD_DATE = "2026-08-01T00:00:00Z";
-		process.env.CCFLARE_VERSION = "9.9.9-test";
-		delete process.env.BETTER_CCFLARE_VERSION;
+		process.env.HOV_ROUTER_GIT_SHA = "abcdef1234567890abcdef1234567890abcdef12";
+		process.env.HOV_ROUTER_GIT_REF = "deploy/test";
+		process.env.HOV_ROUTER_BUILD_DATE = "2026-08-01T00:00:00Z";
+		process.env.HOV_ROUTER_VERSION = "9.9.9-test";
+		delete process.env.HOV_ROUTER_VERSION;
 		delete process.env.npm_package_version;
 		try {
 			const handler = createHealthHandler(makeDb(), makeConfig());
@@ -1089,15 +1324,15 @@ describe("health build-time provenance", () => {
 
 	it("exposes only validated distribution fields without altering health identity", async () => {
 		const saved = snapshotEnv();
-		process.env.CCFLARE_GIT_SHA = "abcdef1234567890abcdef1234567890abcdef12";
-		process.env.CCFLARE_GIT_REF = "refs/heads/main";
-		process.env.CCFLARE_BUILD_DATE = "2026-08-01T00:00:00Z";
-		process.env.CCFLARE_DISTRIBUTION = "v1:startupbros-managed-source";
-		process.env.CCFLARE_PRODUCER = "startupbros";
-		process.env.CCFLARE_ARTIFACT_MODE = "managed-source";
-		process.env.CCFLARE_SOURCE_SHA = process.env.CCFLARE_GIT_SHA;
-		process.env.CCFLARE_SOURCE_REF = process.env.CCFLARE_GIT_REF;
-		delete process.env.CCFLARE_UPDATE_CHANNEL;
+		process.env.HOV_ROUTER_GIT_SHA = "abcdef1234567890abcdef1234567890abcdef12";
+		process.env.HOV_ROUTER_GIT_REF = "refs/heads/main";
+		process.env.HOV_ROUTER_BUILD_DATE = "2026-08-01T00:00:00Z";
+		process.env.HOV_ROUTER_DISTRIBUTION = "v1:startupbros-managed-source";
+		process.env.HOV_ROUTER_PRODUCER = "startupbros";
+		process.env.HOV_ROUTER_ARTIFACT_MODE = "managed-source";
+		process.env.HOV_ROUTER_SOURCE_SHA = process.env.HOV_ROUTER_GIT_SHA;
+		process.env.HOV_ROUTER_SOURCE_REF = process.env.HOV_ROUTER_GIT_REF;
+		delete process.env.HOV_ROUTER_UPDATE_CHANNEL;
 		try {
 			const response = await createHealthHandler(
 				makeDb(),
@@ -1115,7 +1350,7 @@ describe("health build-time provenance", () => {
 				proven: true,
 				reason: "proven_non_actionable",
 			});
-			expect(JSON.stringify(body)).not.toContain("CCFLARE_SOURCE_SHA");
+			expect(JSON.stringify(body)).not.toContain("HOV_ROUTER_SOURCE_SHA");
 		} finally {
 			restoreEnv(saved);
 		}
@@ -1139,5 +1374,83 @@ describe("health build-time provenance", () => {
 		} finally {
 			restoreEnv(saved);
 		}
+	});
+});
+
+it("advertises handoff only with the installed-handler capability getter", async () => {
+	const db = { getAllAccounts: async () => [] } as never;
+	const config = {
+		getStrategy: () => "session",
+		getHealthDetailEnabled: () => false,
+	} as never;
+	const url = new URL("http://localhost/health");
+	const absent = await (await createHealthHandler(db, config)(url)).json();
+	expect(Object.hasOwn(absent, "handoff")).toBe(false);
+	const present = await (
+		await createHealthHandler(db, config, {
+			getHandoff: () => ({ protocol: "quiesce-v1", pid: 123 }),
+		})(url)
+	).json();
+	expect(present.handoff).toEqual({ protocol: "quiesce-v1", pid: 123 });
+});
+
+it("reports the loaded route profiles' source when the server provides it", async () => {
+	const db = { getAllAccounts: async () => [] } as never;
+	const config = {
+		getStrategy: () => "session",
+		getHealthDetailEnabled: () => false,
+	} as never;
+	const url = new URL("http://localhost/health");
+	const absent = await (await createHealthHandler(db, config)(url)).json();
+	expect(Object.hasOwn(absent, "routeProfiles")).toBe(false);
+	const status = {
+		source: "file" as const,
+		status: "last_good" as const,
+		count: 6,
+		path: "/etc/hov-router/model-route-profiles.json",
+		sha256: "a".repeat(64),
+		fallbackReady: true,
+		error: "HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE (/etc/x): must be valid JSON",
+	};
+	const present = await (
+		await createHealthHandler(db, config, {
+			getRouteProfilesStatus: () => status,
+		})(url)
+	).json();
+	// /health is unauthenticated: the path and failure text stay in the log.
+	expect(present.routeProfiles).toEqual({
+		source: "file",
+		status: "last_good",
+		count: 6,
+		sha256: "a".repeat(64),
+		fallbackReady: true,
+	});
+});
+
+it("reports the stored revision and an ignored variable for database lanes (#971)", async () => {
+	const db = { getAllAccounts: async () => [] } as never;
+	const config = {
+		getStrategy: () => "session",
+		getHealthDetailEnabled: () => false,
+	} as never;
+	const url = new URL("http://localhost/health");
+	const status = {
+		source: "database" as const,
+		status: "ok" as const,
+		count: 6,
+		sha256: "b".repeat(64),
+		revision: 3,
+		ignored: "file" as const,
+	};
+	const handler = createHealthHandler(db, config, {
+		getRouteProfilesStatus: () => status,
+	});
+	expect((await (await handler(url)).json()).routeProfiles).toEqual({
+		source: "database",
+		status: "ok",
+		count: 6,
+		sha256: "b".repeat(64),
+		revision: 3,
+		ignored: "file",
 	});
 });

@@ -115,7 +115,7 @@ export function AnthropicReauthDialog({
 									href={authUrl}
 									target="_blank"
 									rel="noopener noreferrer"
-									className="text-sm text-primary underline break-all"
+									className="text-sm text-primary-text underline break-all"
 								>
 									Open authorization page
 								</a>
@@ -144,29 +144,41 @@ export function AnthropicReauthDialog({
 					)}
 
 					{step === "complete" && (
-						<p className="text-sm text-green-600">
-							Re-authentication successful! Tokens updated.
+						<p role="status" className="text-sm text-(--success)">
+							Re-authenticated. Tokens updated.
 						</p>
 					)}
 
 					{step === "error" && (
 						<div className="space-y-2">
-							<p className="text-sm text-destructive">{error}</p>
+							<p role="alert" className="text-sm text-destructive">
+								{error}
+							</p>
 						</div>
 					)}
 				</div>
 
 				<DialogFooter>
 					{step === "idle" && (
-						<Button onClick={handleStart}>Start Re-authentication</Button>
+						<Button size="touch" onClick={handleStart}>
+							Start Re-authentication
+						</Button>
 					)}
 					{step === "awaiting-code" && (
-						<Button onClick={handleComplete} disabled={!code.trim()}>
+						<Button
+							size="touch"
+							onClick={handleComplete}
+							disabled={!code.trim()}
+						>
 							Complete Re-authentication
 						</Button>
 					)}
-					{step === "error" && <Button onClick={handleStart}>Try Again</Button>}
-					<Button variant="outline" onClick={handleClose}>
+					{step === "error" && (
+						<Button size="touch" onClick={handleStart}>
+							Try Again
+						</Button>
+					)}
+					<Button size="touch" variant="outline" onClick={handleClose}>
 						{step === "complete" ? "Close" : "Cancel"}
 					</Button>
 				</DialogFooter>

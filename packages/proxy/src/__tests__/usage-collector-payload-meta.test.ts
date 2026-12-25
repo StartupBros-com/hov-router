@@ -15,8 +15,8 @@ import {
 	AsyncDbWriter,
 	DatabaseFactory,
 	type DatabaseOperations,
-} from "@better-ccflare/database";
-import type { RequestResponse } from "@better-ccflare/types";
+} from "@hov-router/database";
+import type { RequestResponse } from "@hov-router/types";
 import { UsageCollector } from "../usage-collector";
 import type { EndMessage, StartMessage } from "../worker-messages";
 
@@ -75,7 +75,6 @@ describe("UsageCollector - RequestPayload.meta includes projectAttributionSource
 			isStream: false,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,

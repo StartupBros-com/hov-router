@@ -11,31 +11,27 @@ permissions:
   contents: read
 
 jobs:
-  managed-routing-foundation:
-    # Runner-group workflow restrictions must independently block edited PR workflows.
-    runs-on: ${{ github.repository == 'StartupBros-com/better-ccflare' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'linux-x64-bccf-main' || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: better_ccflare_test
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d better_ccflare_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+  # Each part takes every eighth test file by name, on its own machine.
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
+    # The production host's Ubuntu release, so the suite runs production's bash
+    # (5.2.21) and GNU coreutils. ubuntu-latest moved to 26.04 under this gate on
+    # 2026-11-17, bringing bash 5.3 and uutils date, and the runner's clock read
+    # wrong only here (#880). Move this pin, in every job, when production moves.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+      - &checkout
+        name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - &bun
+        name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           # Exact version from .bun-version, the single source of truth for every
           # workflow that installs Bun (#321). `latest` moved underneath this gate
@@ -44,55 +40,29 @@ jobs:
           # docs/contributing.md, "Bumping the Bun toolchain").
           bun-version-file: .bun-version
 
-      - name: Verify the installed Bun matches .bun-version
+      - &bun-version
+        name: Verify the installed Bun matches .bun-version
         # setup-bun only warns and falls back to `latest` if the file is missing.
         run: test "$(bun --version)" = "$(tr -d '[:space:]' < .bun-version)"
 
-      - name: Install dependencies
+      - &dependencies
+        name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build CLI generated modules
-        run: bun run build:cli
-
-      - name: Build dashboard generated modules
+      - &dashboard
+        name: Build dashboard generated modules
         run: bun run build:dashboard
 
-      - name: Run focused managed-routing database tests
-        run: >-
-          bun test
-          packages/database/src/__tests__/managed-routing-migrations.test.ts
-          packages/database/src/adapters/__tests__/bun-sql-adapter-batch.test.ts
-          packages/database/src/repositories/__tests__/combo-managed-policy.test.ts
-          packages/database/src/repositories/__tests__/combo-priority.test.ts
+      # Match the normal build order on a fresh checkout. The isolated real-Router
+      # suite rebuilds the CLI at HEAD and consumes these dashboard assets.
+      - &cli
+        name: Build CLI generated modules
+        run: bun run build:cli
 
-      - name: Run must-run PostgreSQL migration tests
+      - name: Run this part of the test suite
         env:
-          # This is the disposable loopback service above. The test name is part
-          # of the guard contract; do not replace with an ambient DATABASE_URL.
-          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/better_ccflare_test
-          CCFLARE_REQUIRE_LIVE_PG_MIGRATIONS: "true"
-        run: |
-          test "${DATABASE_URL#*://*:*@}" = "localhost:5432/better_ccflare_test"
-          bun test --timeout 15000 packages/database/src/migrations-pg.test.ts
-
-      - name: Run usage-window repository tests against PostgreSQL
-        # Its live block (the closed-window re-valuation SQL) is gated on
-        # DATABASE_URL and would otherwise only ever be skipped in CI.
-        env:
-          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/better_ccflare_test
-          CCFLARE_REQUIRE_LIVE_PG_USAGE_WINDOWS: "true"
-        run: bun test --timeout 15000 packages/database/src/repositories/__tests__/usage-windows.repository.test.ts
-
-      - name: Run focused PostgreSQL integration tests
-        env:
-          BETTER_CCFLARE_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/better_ccflare_test
-        run: >-
-          bun test
-          packages/database/src/__tests__/managed-routing-postgres.integration.test.ts
-          packages/database/src/repositories/__tests__/server-tool-replay-issuance.repository.test.ts
-          packages/http-api/src/__tests__/pg-live-queries.test.ts
-
-      - name: Run full test suite
+          PART: ${{ matrix.part }}
+          PARTS: 8
         run: |
           for root in apps packages scripts tests; do
             if [[ ! -d "$root" ]]; then
@@ -101,25 +71,23 @@ jobs:
             fi
           done
 
-          # pg-live-queries.test.ts already ran above against a live database
-          # (its live block is gated on BETTER_CCFLARE_TEST_POSTGRES_URL /
-          # DATABASE_URL and fails loudly in CI if neither is set — see the
-          # file's own guard). Excluded here so it isn't also run a second
-          # time in this loop's bare env, where it would have neither var and
-          # correctly abort the whole step.
           mapfile -d '' -t test_files < <(
             find apps packages scripts tests -type f \
               \( -name '*.test.ts' -o -name '*.test.tsx' -o -name '*.spec.ts' -o -name '*.spec.tsx' \) \
-              -not -path '*/http-api/src/__tests__/pg-live-queries.test.ts' \
               -print0 | LC_ALL=C sort -z
           )
+
+          found=${#test_files[@]}
+          for i in "${!test_files[@]}"; do
+            (( i % PARTS == PART )) || unset "test_files[i]"
+          done
 
           if (( ${#test_files[@]} == 0 )); then
             echo "::error::No test files found"
             exit 1
           fi
 
-          echo "Running ${#test_files[@]} test files in isolated Bun processes"
+          echo "Running ${#test_files[@]} of $found test files in isolated Bun processes"
           failures=()
           for test_file in "${test_files[@]}"; do
             printf '\n==> %s\n' "$test_file"
@@ -134,13 +102,65 @@ jobs:
             exit 1
           fi
 
-          printf '\nAll %d isolated test files passed\n' "${#test_files[@]}"
+          printf '\nAll %d isolated test files in this part passed\n' "${#test_files[@]}"
+
+      - name: Verify the tests left the checkout clean
+        run: test -z "$(git status --porcelain)"
+
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - *checkout
+      - *bun
+      - *bun-version
+      - *dependencies
+      - *dashboard
+      - *cli
+
+      - name: Run focused managed-routing database tests
+        run: >-
+          bun test
+          packages/database/src/__tests__/managed-routing-migrations.test.ts
+          packages/database/src/adapters/__tests__/bun-sql-adapter-batch.test.ts
+          packages/database/src/repositories/__tests__/combo-managed-policy.test.ts
+          packages/database/src/repositories/__tests__/combo-priority.test.ts
+
+      - name: Run CLI dotenv tests against the compiled CLI
+        # The full suite drives apps/cli/src/main.ts. With this variable set the
+        # same file drives the binary that "Build CLI generated modules" compiled, and
+        # runs "compiled ordinary CLI preserves project dotenv fallback" (#416), which
+        # skips without it. Before this step nothing set it, so that test never ran.
+        env:
+          HOV_ROUTER_TEST_COMPILED_CLI: ${{ github.workspace }}/apps/cli/dist/hov-router
+        run: bun test --timeout 15000 apps/cli/src/__tests__/ordinary-cli-dotenv.test.ts
+
+      - name: Run the full-disk scenario against the compiled CLI
+        # The full suite runs apps/server/src/disk-full.test.ts with the server
+        # started from source. Production runs the binary, whose entry point is the
+        # CLI, so the same file runs here against it (#827): the router on a 64 MB
+        # tmpfs filled to zero free blocks has to keep serving, restart and recover.
+        # The tmpfs is mounted in a private namespace with loopback only, through
+        # sudo on this runner, and the test fails here if it cannot be mounted.
+        env:
+          HOV_ROUTER_TEST_COMPILED_CLI: ${{ github.workspace }}/apps/cli/dist/hov-router
+        run: bun test --timeout 15000 apps/server/src/disk-full.test.ts
 
       - name: Run lint
         run: bun run lint
 
       - name: Run typecheck
         run: bun run typecheck
+
+      - name: Strictly typecheck release scripts (root typecheck excludes scripts and tests)
+        run: >-
+          bun x tsc --noEmit --ignoreConfig --strict --skipLibCheck
+          --target esnext --module esnext --moduleResolution bundler --types bun
+          scripts/router-release.ts scripts/router-release-assets.ts scripts/router-release-notes.ts
+          scripts/__tests__/router-release.test.ts
+          scripts/__tests__/router-release-notes.test.ts
+          scripts/__tests__/router-release-workflow.test.ts
 
       - name: Run format
         run: bun run format
@@ -150,3 +170,19 @@ jobs:
           git diff --check
           git diff --exit-code
           test -z "$(git status --porcelain)"
+
+  # The required check: one name for every job above.
+  managed-routing-foundation:
+    needs: [tests, checks]
+    # Without this, a failed part would skip the job, and GitHub counts a skipped
+    # required check as passed.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every part and check to have succeeded
+        env:
+          RESULTS: ${{ needs.tests.result }} ${{ needs.checks.result }}
+        run: |
+          echo "tests and checks: $RESULTS"
+          test "$RESULTS" = "success success"

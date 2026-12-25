@@ -6,7 +6,7 @@ import type {
 	ServerToolCapabilityTuple,
 	ServerToolReplayAtom,
 	ServerToolRequirements,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import type { ServerToolHistoryProjection } from "./server-tools/history-projection";
 import type {
 	ServerToolReplayEnvelopeBinding,
@@ -17,6 +17,12 @@ export interface TokenRefreshResult {
 	accessToken: string;
 	expiresAt: number;
 	refreshToken: string; // Always required - either new token or existing one
+	/**
+	 * Paid-period end (epoch ms) the refresh's sign-in token reported, for the
+	 * account's renewal date (#1274). Only Codex sets it; null or absent leaves
+	 * the stored value alone.
+	 */
+	subscriptionActiveUntil?: number | null;
 }
 
 export interface RateLimitInfo {
@@ -72,7 +78,7 @@ export interface UpstreamObservationContext {
  */
 export interface UpstreamObservation {
 	/** Observation only; called at the authorized physical-send seam. */
-	dispatched?(transport: "http" | "websocket"): void;
+	dispatched?(transport: "http"): void;
 	response(response: Response): Response;
 	error(error: unknown): void;
 }
@@ -88,18 +94,6 @@ export interface UpstreamObservation {
  */
 export interface RequestObservation extends UpstreamObservation {
 	bindRequestId(requestId: string): void;
-}
-
-export interface ProviderUsageInfo {
-	model?: string;
-	promptTokens?: number;
-	completionTokens?: number;
-	totalTokens?: number;
-	costUsd?: number;
-	inputTokens?: number;
-	cacheReadInputTokens?: number;
-	cacheCreationInputTokens?: number;
-	outputTokens?: number;
 }
 
 export interface ProviderAttemptPlanContext {
@@ -197,21 +191,6 @@ export type ProviderAttemptDataRetryPolicy =
 	| Readonly<{ mode: "none"; maxAttempts: 0 }>
 	| Readonly<{ mode: "reuse-same-plan"; maxAttempts: number }>;
 
-export type ProviderAttemptNoExecutionDecision =
-	| Readonly<{ decision: "proven_no_execution"; reason: string }>
-	| Readonly<{ decision: "executing_or_ambiguous" }>;
-
-declare const providerAttemptNoExecutionSnapshotBrand: unique symbol;
-
-/** Canonical bounded response metadata safe for provider classification. */
-export interface ProviderAttemptNoExecutionSnapshot {
-	readonly status: number;
-	readonly headers: readonly (readonly [name: string, value: string])[];
-	readonly bodyText: string;
-	readonly bodyTruncated: boolean;
-	readonly [providerAttemptNoExecutionSnapshotBrand]: true;
-}
-
 export interface ProviderAttemptPlan {
 	readonly providerName: string;
 	readonly targetUrl: string;
@@ -221,9 +200,6 @@ export interface ProviderAttemptPlan {
 	readonly inputReplayMode: readonly ServerToolReplayAtom[];
 	readonly outputReplayMode: readonly ServerToolReplayAtom[];
 	readonly dataRetryPolicy: ProviderAttemptDataRetryPolicy;
-	readonly classifyNoExecution: (
-		snapshot: ProviderAttemptNoExecutionSnapshot,
-	) => Promise<ProviderAttemptNoExecutionDecision>;
 	readonly cacheReplayModelStrategy: CacheReplayModelStrategy;
 	readonly prepareHeaders: (
 		headers: Headers,
@@ -247,12 +223,6 @@ export interface ProviderAttemptPlan {
 	) => Promise<number | undefined>;
 	readonly isStreamingResponse?: (response: Response) => boolean;
 	readonly extractTierInfo?: (response: Response) => Promise<number | null>;
-	readonly extractUsageInfo?: (
-		response: Response,
-	) => Promise<ProviderUsageInfo | null>;
-	readonly parseUsage?: (
-		response: Response,
-	) => Promise<ProviderUsageInfo | null>;
 }
 
 /** Provider-owned endpoint behavior. Advisory counts never prove capacity or entitlement. */
@@ -333,19 +303,17 @@ export interface Provider {
 	 * Must be idempotent and safe for an unknown attempt ID. Providers that hold
 	 * no per-attempt state omit it.
 	 */
-	abortTurnStateAttempt?(attemptId: string | null | undefined): void;
+	abortAttempt?(attemptId: string | null | undefined): void;
 
 	/**
 	 * Optional: release provider-local per-attempt state for an attempt that DID
 	 * reach the wire but produced no response — a socket, TLS, timeout, or abort
 	 * failure after dispatch. Such an attempt never reaches `processResponse`, so
-	 * nothing else finalizes it. Distinct from `abortTurnStateAttempt` because the
+	 * nothing else finalizes it. Distinct from `abortAttempt` because the
 	 * request really was sent: implementations must not annul its request record.
 	 * Must be idempotent and safe for an unknown attempt ID.
 	 */
-	releaseDispatchedTurnStateAttempt?(
-		attemptId: string | null | undefined,
-	): void;
+	releaseDispatchedAttempt?(attemptId: string | null | undefined): void;
 
 	/**
 	 * Optional: Behavior 2 (Codex rejected-id repair). Called immediately
@@ -421,18 +389,6 @@ export interface Provider {
 	extractTierInfo?(response: Response): Promise<number | null>;
 
 	/**
-	 * Extract usage information from response if available
-	 */
-	extractUsageInfo?(response: Response): Promise<ProviderUsageInfo | null>;
-
-	/**
-	 * Parse usage information from streaming SSE response if available
-	 * This is called for streaming responses to extract usage from final SSE events
-	 * Falls back to extractUsageInfo for non-streaming responses
-	 */
-	parseUsage?(response: Response): Promise<ProviderUsageInfo | null>;
-
-	/**
 	 * Check if the response is a streaming response
 	 */
 	isStreamingResponse?(response: Response): boolean;
@@ -497,4 +453,6 @@ export interface TokenResult {
 	refreshToken: string;
 	accessToken: string;
 	expiresAt: number;
+	/** Paid-period end (epoch ms) from the sign-in token; Codex only (#1274). */
+	subscriptionActiveUntil?: number | null;
 }

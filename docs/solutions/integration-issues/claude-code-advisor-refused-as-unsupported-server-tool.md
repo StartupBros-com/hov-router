@@ -57,14 +57,14 @@ The design of the fix is in [routing-architecture.md, "Advisor native routing co
 
 Advisor is now a native Anthropic passthrough requirement. In outline (the routing doc has the details):
 
-- `deriveNativeAnthropicToolRequirement` (`packages/providers/src/server-tool-capabilities.ts:467`) detects the advisor declaration. Account selection, the dispatch backstop and Auto admission then keep the request on first-party Anthropic accounts.
+- `deriveNativeAnthropicToolRequirement` (`packages/providers/src/server-tool-capabilities.ts:467`) detects the advisor declaration. Account selection and the dispatch backstop then keep the request on first-party Anthropic accounts.
 - When no first-party account can serve it, the refusal uses the exact text Claude Code recovers from. `the advisor tool is not available` makes Claude Code drop the tool and retry, and `Advisor tool result content could not be processed` makes it strip advisor history (`packages/proxy/src/server-tool-routing-errors.ts:84`, `:91`).
-- Advisor tokens are stored per model in `requests.advisor_usage`, a `TEXT` column in both SQLite and PostgreSQL (`packages/database/src/migrations.ts:496`, `:1578`; `packages/database/src/migrations-pg.ts:701`, `:1622`).
+- Advisor tokens are stored per model in `requests.advisor_usage`, a `TEXT` column (`packages/database/src/migrations.ts:624` in `ensureSchema` for new installs, `:1841` in `runMigrations` for upgrades). The PostgreSQL copy went with PostgreSQL support in #723.
 
-Checking it live: the operator runs `/advisor` in an interactive Claude Code session (`AGENTS.md` forbids scripted traffic to Anthropic accounts), then reads the result without writing anything:
+Checking it live: the operator runs `/advisor` in an interactive Claude Code session (`AGENTS.md` forbids requests to Anthropic accounts that do not come from Claude Code), then reads the result without writing anything. A [tool-free route check](../../agent-setup.md#5-connect-claude-code-and-prove-the-route) does not exercise `/advisor`:
 
 ```sql
--- sqlite3 -readonly ~/.config/better-ccflare/better-ccflare.db
+-- sqlite3 -readonly ~/.config/hov-router/hov-router.db
 SELECT datetime(timestamp/1000, 'unixepoch', 'localtime') AS t,
        model, agent_used, advisor_usage
 FROM requests
@@ -82,7 +82,7 @@ The refusals work because Claude Code recovers from advisor errors by matching s
 
 ## Prevention
 
-- **Before refusing any new typed Anthropic tool, check whether Claude Code can recover from the refusal.** Decide whether the proxy can run the tool (a hosted requirement) or only Anthropic can (a native requirement). Then make the refusal text match a client recovery path, or the chat stays stuck. The advisor phrases are pinned in `packages/proxy/src/server-tool-routing-errors.test.ts`, and in `advisor-passthrough.integration.test.ts`, `server-tool-routing.integration.test.ts` and `proxy-quality-routes.test.ts` under `packages/proxy/src/__tests__/`.
+- **Before refusing any new typed Anthropic tool, check whether Claude Code can recover from the refusal.** Decide whether the proxy can run the tool (a hosted requirement) or only Anthropic can (a native requirement). Then make the refusal text match a client recovery path, or the chat stays stuck. The advisor phrases are pinned in `packages/proxy/src/server-tool-routing-errors.test.ts`, and in `advisor-passthrough.integration.test.ts` and `server-tool-routing.integration.test.ts` under `packages/proxy/src/__tests__/`.
 - **Re-check the recovery phrases after a Claude Code upgrade.** They are a contract with the client's version (see `retire_when`).
 - **Never total billable usage from a capped snapshot.** Cap what you keep for display or pricing detail, but build the totals over the full array.
 - **Know the client-side advisor facts when reading a report.** These were checked in the Claude Code 2.1.289 binary:
@@ -90,12 +90,12 @@ The refusals work because Claude Code recovers from advisor errors by matching s
   - The per-session controls are the `--advisor <model>` launch flag and `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`.
   - The advisor must rank at least as high as the main model on the catalog's `advisor_rank`: Haiku 4.5 = 1, Sonnet 5 = 4, Sonnet 5.5 = 6, Opus 5 and 5.5 = 7, Fable 5.1 = 9. Equal ranks are allowed, so a Fable chat gets Fable advising Fable. Opus can't advise a Fable chat. The client leaves the advisor out, with the reason "advisor must be at least as capable as the base model"; whether that reason is shown to the user was not checked.
   - Subagents check the same setting against their own model. This comes from reading the code; no subagent advisor call has been observed yet.
-- **Expect large, uncached advisor input.** Each advisor call sends the whole transcript to the advisor model with no cache. The first three production calls on 2026-10-04 read 199,528, 217,727 and 231,684 input tokens, all with 0 cached. Two of them came from Opus 5.5 chats with a Fable advisor, so the mixed-model case works too. better-ccflare prices advisor tokens at the advisor model's rate, not the main model's.
+- **Expect large, uncached advisor input.** Each advisor call sends the whole transcript to the advisor model with no cache. The first three production calls on 2026-10-04 read 199,528, 217,727 and 231,684 input tokens, all with 0 cached. Two of them came from Opus 5.5 chats with a Fable advisor, so the mixed-model case works too. hov-router prices advisor tokens at the advisor model's rate, not the main model's.
 
 ## Related Issues
 
 - #425: the original report (closed after the live check). Fixed in PR #432.
-- #437: review items PR #432 deferred, including a PostgreSQL test for `advisor_usage`.
-- #431: a nearby server-tool refusal. Long conversations past the replay-scan caps may be refused with `server_tool_no_implementation`.
+- #437: review items PR #432 deferred. Its PostgreSQL test for `advisor_usage` no longer applies, since #723 removed PostgreSQL support.
+- #431: a nearby server-tool refusal. Long conversations past the old replay-scan caps were refused as if they carried hosted server-tool history; the scan is now exact and uncapped.
 - [Commit-bound routing](../architecture-patterns/commit-bound-routing.md): the advisor filter applies its rule of checking which candidates are allowed before ranking them.
 - [Codex trace input tokens are cache-inclusive](../observability/codex-trace-input-tokens-are-cache-inclusive.md): another case where token fields need care before you read cache behaviour from them.

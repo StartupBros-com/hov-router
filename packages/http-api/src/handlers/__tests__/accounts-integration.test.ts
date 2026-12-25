@@ -10,18 +10,18 @@ import {
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { Config } from "@better-ccflare/config";
-import { DatabaseOperations } from "@better-ccflare/database";
+import type { Config } from "@hov-router/config";
+import { DatabaseOperations } from "@hov-router/database";
 import {
 	clearDerivedProviderModelDefaults,
 	resolveProviderModelDefault,
 	setDerivedAccountModelDefaults,
-} from "@better-ccflare/providers";
-import { deriveComboRouteClass } from "@better-ccflare/providers/request-capabilities";
+} from "@hov-router/providers";
+import { deriveComboRouteClass } from "@hov-router/providers/request-capabilities";
 import {
 	clearOpenAICompatibleModelCacheForAccount,
 	getOpenAICompatibleModels,
-} from "@better-ccflare/proxy";
+} from "@hov-router/proxy";
 import {
 	createAccountCustomEndpointUpdateHandler,
 	createAccountPauseHandler,
@@ -101,7 +101,9 @@ const mockLog = {
 
 const mockClearAccountRefreshCache = mock((_accountId: string) => {});
 
-const mockClearAutoRefreshTrackingForAccount = mock((_accountId: string) => {});
+const mockClearAccountRemovalTrackingForAccount = mock(
+	(_accountId: string) => {},
+);
 
 const mockCliCommands = {
 	removeAccount: () => ({ success: true, message: "Account removed" }),
@@ -109,14 +111,12 @@ const mockCliCommands = {
 	resumeAccount: () => ({ success: true, message: "Account resumed" }),
 };
 const mockDbOps = {
-	getDatabase: () => mockDatabase,
 	updateAccountPriority: () => {},
 	renameAccount: () => {},
 	setAutoFallbackEnabled: () => {},
 	forceResetAccountRateLimit: () => true,
 };
 
-// Mock Database instance
 const mockDatabase = {
 	query: () => mockQuery,
 	run: () => {},
@@ -159,7 +159,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 
 	describe("Proactive Usage Data Fetching", () => {
 		it("should fetch usage data for Claude CLI OAuth accounts but not API key accounts", async () => {
-			// Setup: Create accounts handler with mocked dependencies
 			const accountsHandler = createMockAccountsListHandler(
 				CACHE_FRESHNESS_THRESHOLD_MS,
 			);
@@ -210,10 +209,8 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			// Mock empty cache (no fresh data)
 			mockUsageCache.getAge = () => null;
 
-			// Track usageCache.set calls
 			const setSpy = spyOn(mockUsageCache, "set");
 
-			// Execute the handler
 			const response = await accountsHandler();
 
 			// Verify usage data was cached only for OAuth accounts (not API key account)
@@ -230,7 +227,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 				CACHE_FRESHNESS_THRESHOLD_MS,
 			);
 
-			// Mock database response with OAuth account
 			const oauthAccount = {
 				id: "oauth-account-1",
 				name: "Claude OAuth Account",
@@ -268,7 +264,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			// Mock fresh cache data (age = 30 seconds)
 			mockUsageCache.getAge = () => 30000; // 30 seconds old
 
-			// Execute the handler
 			const response = await accountsHandler();
 
 			// Verify handler still works with fresh cache
@@ -280,7 +275,6 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 				CACHE_FRESHNESS_THRESHOLD_MS,
 			);
 
-			// Mock database response with OAuth account
 			const oauthAccount = {
 				id: "oauth-account-1",
 				name: "Claude OAuth Account",
@@ -318,10 +312,8 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			// Mock stale cache data (age = 120 seconds)
 			mockUsageCache.getAge = () => 120000; // 120 seconds old
 
-			// Track usageCache.set calls
 			const setSpy = spyOn(mockUsageCache, "set");
 
-			// Execute the handler
 			const response = await accountsHandler();
 
 			// Verify usage data was fetched and cached
@@ -512,7 +504,7 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			});
 			mockUsageCache.stopPolling.mockClear();
 			mockClearAccountRefreshCache.mockClear();
-			mockClearAutoRefreshTrackingForAccount.mockClear();
+			mockClearAccountRemovalTrackingForAccount.mockClear();
 
 			const response = await removeHandler(
 				{ json: async () => ({ confirm: "test-account-name" }) } as Request,
@@ -525,7 +517,7 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			expect(mockClearAccountRefreshCache).toHaveBeenCalledWith(
 				"test-account-id",
 			);
-			expect(mockClearAutoRefreshTrackingForAccount).toHaveBeenCalledWith(
+			expect(mockClearAccountRemovalTrackingForAccount).toHaveBeenCalledWith(
 				"test-account-id",
 			);
 			expect(response.ok).toBe(true);
@@ -540,7 +532,7 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			});
 			mockUsageCache.stopPolling.mockClear();
 			mockClearAccountRefreshCache.mockClear();
-			mockClearAutoRefreshTrackingForAccount.mockClear();
+			mockClearAccountRemovalTrackingForAccount.mockClear();
 
 			const response = await removeHandler(
 				{ json: async () => ({ confirm: "test-account-name" }) } as Request,
@@ -550,7 +542,7 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			expect(response.ok).toBe(false);
 			expect(mockUsageCache.stopPolling).not.toHaveBeenCalled();
 			expect(mockClearAccountRefreshCache).not.toHaveBeenCalled();
-			expect(mockClearAutoRefreshTrackingForAccount).not.toHaveBeenCalled();
+			expect(mockClearAccountRemovalTrackingForAccount).not.toHaveBeenCalled();
 		});
 
 		it("should clear usage cache when Anthropic account tokens are reloaded", async () => {
@@ -565,16 +557,15 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 			// Track usageCache.delete calls and reset deletion-only lifecycle mocks.
 			const deleteSpy = spyOn(mockUsageCache, "delete");
 			mockUsageCache.stopPolling.mockClear();
-			mockClearAutoRefreshTrackingForAccount.mockClear();
+			mockClearAccountRemovalTrackingForAccount.mockClear();
 
-			// Execute the handler
 			const response = await reloadHandler({} as Request, "test-account-id");
 
 			// Reload intentionally clears the refresh and usage caches, but it must not
 			// tear down deletion-only polling or auto-refresh tracking state.
 			expect(deleteSpy).toHaveBeenCalledWith("test-account-id");
 			expect(mockUsageCache.stopPolling).not.toHaveBeenCalled();
-			expect(mockClearAutoRefreshTrackingForAccount).not.toHaveBeenCalled();
+			expect(mockClearAccountRemovalTrackingForAccount).not.toHaveBeenCalled();
 			expect(response.ok).toBe(true);
 		});
 
@@ -587,10 +578,8 @@ describe("Accounts Handler - Dashboard Usage Data Integration", () => {
 				provider: "openai-compatible",
 			});
 
-			// Clear any previous calls
 			mockUsageCache.delete.calls = [];
 
-			// Execute the handler
 			const response = await reloadHandler({} as Request, "test-account-id");
 
 			// Verify response indicates error for non-Anthropic account
@@ -1070,7 +1059,6 @@ function createMockAccountsListHandler(
 		);
 
 		const response = accounts.map((account) => {
-			// Get usage data from cache
 			const usageData = mockUsageCache.get(account.id);
 			let usageUtilization: number | null = null;
 			let usageWindow: string | null = null;
@@ -1124,7 +1112,7 @@ function createMockAccountRemoveHandler() {
 			if (account) {
 				mockUsageCache.stopPolling(account.id);
 				mockClearAccountRefreshCache(account.id);
-				mockClearAutoRefreshTrackingForAccount(account.id);
+				mockClearAccountRemovalTrackingForAccount(account.id);
 			}
 
 			return mockJsonResponse({
@@ -1209,7 +1197,7 @@ describe("Accounts Handler - OAuth control-plane hotfix (U8)", () => {
 	} as unknown as Config;
 
 	beforeEach(() => {
-		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccflare-oauth-hotfix-"));
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hov-router-oauth-hotfix-"));
 		dbOps = new DatabaseOperations(path.join(tmpDir, "test.db"));
 	});
 
@@ -1242,7 +1230,7 @@ describe("Accounts Handler - OAuth control-plane hotfix (U8)", () => {
 	): Promise<{ paused: number; pause_reason: string | null }> {
 		const row = await dbOps
 			.getAdapter()
-			.get<{ paused: number; pause_reason: string | null }>(
+			.getMain<{ paused: number; pause_reason: string | null }>(
 				"SELECT paused, pause_reason FROM accounts WHERE id = ?",
 				[id],
 			);
@@ -1277,7 +1265,7 @@ describe("Accounts Handler - OAuth control-plane hotfix (U8)", () => {
 	it("R23: manual pause does not perform deletion-only lifecycle cleanup", async () => {
 		await insertAccount("acct-pause", { paused: false });
 		mockUsageCache.stopPolling.mockClear();
-		mockClearAutoRefreshTrackingForAccount.mockClear();
+		mockClearAccountRemovalTrackingForAccount.mockClear();
 
 		const response = await createAccountPauseHandler(dbOps)(
 			new Request("http://localhost/api/accounts/acct-pause/pause", {
@@ -1288,7 +1276,7 @@ describe("Accounts Handler - OAuth control-plane hotfix (U8)", () => {
 
 		expect(response.status).toBe(200);
 		expect(mockUsageCache.stopPolling).not.toHaveBeenCalled();
-		expect(mockClearAutoRefreshTrackingForAccount).not.toHaveBeenCalled();
+		expect(mockClearAccountRemovalTrackingForAccount).not.toHaveBeenCalled();
 		const row = await getRow("acct-pause");
 		expect(row.paused).toBe(1);
 		expect(row.pause_reason).toBe("manual");
@@ -1300,7 +1288,7 @@ describe("Accounts Handler - OAuth control-plane hotfix (U8)", () => {
 			pauseReason: "manual",
 		});
 		mockUsageCache.stopPolling.mockClear();
-		mockClearAutoRefreshTrackingForAccount.mockClear();
+		mockClearAccountRemovalTrackingForAccount.mockClear();
 
 		const response = await createAccountResumeHandler(dbOps)(
 			new Request("http://localhost/api/accounts/acct-manual-2/resume", {
@@ -1313,7 +1301,7 @@ describe("Accounts Handler - OAuth control-plane hotfix (U8)", () => {
 		expect(response.status).toBe(200);
 		expect(payload.success).toBe(true);
 		expect(mockUsageCache.stopPolling).not.toHaveBeenCalled();
-		expect(mockClearAutoRefreshTrackingForAccount).not.toHaveBeenCalled();
+		expect(mockClearAccountRemovalTrackingForAccount).not.toHaveBeenCalled();
 		const row = await getRow("acct-manual-2");
 		expect(row.paused).toBe(0);
 		expect(row.pause_reason).toBeNull();
@@ -1369,6 +1357,30 @@ describe("Accounts Handler - OAuth control-plane hotfix (U8)", () => {
 		expect(account?.paused).toBe(false);
 		expect(account?.pauseReason).toBeNull();
 	});
+
+	it("lists the stored public value plan key, or null, next to the label", async () => {
+		await insertAccount("acct-planned");
+		await insertAccount("acct-unplanned");
+		await dbOps
+			.getAdapter()
+			.run(
+				"UPDATE accounts SET public_value_label = 'Weekly', public_value_plan = 'claude-max' WHERE id = 'acct-planned'",
+			);
+
+		const response = await createAccountsListHandler(dbOps, config)();
+		const payload = (await response.json()) as Array<{
+			id: string;
+			publicValueLabel: string | null;
+			publicValuePlan: string | null;
+		}>;
+		const byId = new Map(payload.map((a) => [a.id, a]));
+
+		expect(byId.get("acct-planned")).toMatchObject({
+			publicValueLabel: "Weekly",
+			publicValuePlan: "claude-max",
+		});
+		expect(byId.get("acct-unplanned")?.publicValuePlan).toBeNull();
+	});
 });
 
 /**
@@ -1390,7 +1402,7 @@ describe("Accounts Handler - compatible endpoint catalog invalidation", () => {
 
 	beforeEach(() => {
 		tmpDir = fs.mkdtempSync(
-			path.join(os.tmpdir(), "ccflare-compatible-endpoint-"),
+			path.join(os.tmpdir(), "hov-router-compatible-endpoint-"),
 		);
 		dbOps = new DatabaseOperations(path.join(tmpDir, "test.db"));
 		originalFetch = globalThis.fetch;
@@ -1512,7 +1524,7 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 	let dbOps: DatabaseOperations;
 
 	beforeEach(() => {
-		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccflare-u1-parity-"));
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hov-router-u1-parity-"));
 		dbOps = new DatabaseOperations(path.join(tmpDir, "test.db"));
 	});
 
@@ -1531,7 +1543,7 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 	async function fetchCredentialRow(id: string): Promise<CredentialRow> {
 		const row = await dbOps
 			.getAdapter()
-			.get<CredentialRow>(
+			.getMain<CredentialRow>(
 				"SELECT api_key, refresh_token, access_token, expires_at FROM accounts WHERE id = ?",
 				[id],
 			);
@@ -1579,8 +1591,8 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 		await dbOps.getAdapter().run(
 			`INSERT INTO accounts (
 				id, name, provider, api_key, refresh_token, access_token,
-				expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, model_fallbacks
-			) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, 0, 0, ?, ?, NULL, NULL)`,
+				expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
+			) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, 0, 0, ?, ?, NULL)`,
 			[
 				cliId,
 				"cli-equivalent",
@@ -1644,7 +1656,7 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 			],
 		);
 
-		const mirroredRow = await dbOps.getAdapter().get<{
+		const mirroredRow = await dbOps.getAdapter().getMain<{
 			provider: string;
 			billing_type: string | null;
 			api_key: string | null;
@@ -1672,7 +1684,7 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 				"https://legacy.example.com/v1",
 			],
 		);
-		const canonicalRow = await dbOps.getAdapter().get<{
+		const canonicalRow = await dbOps.getAdapter().getMain<{
 			provider: string;
 			billing_type: string | null;
 			api_key: string | null;
@@ -1739,7 +1751,7 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 
 		const row = await dbOps
 			.getAdapter()
-			.get<{ paused: number; pause_reason: string | null }>(
+			.getMain<{ paused: number; pause_reason: string | null }>(
 				"SELECT paused, pause_reason FROM accounts WHERE id = ?",
 				[payload.account.id],
 			);
@@ -1765,7 +1777,7 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 
 		const row = await dbOps
 			.getAdapter()
-			.get<{ paused: number; pause_reason: string | null }>(
+			.getMain<{ paused: number; pause_reason: string | null }>(
 				"SELECT paused, pause_reason FROM accounts WHERE id = ?",
 				[payload.account.id],
 			);
@@ -1831,7 +1843,7 @@ describe("Accounts Handler - U1 static-key row-shape parity", () => {
 		};
 		expect(payload.accountId).toBe(payload.account.id);
 		expect(payload.account.provider).toBe("deepseek");
-		const row = await dbOps.getAdapter().get<{
+		const row = await dbOps.getAdapter().getMain<{
 			custom_endpoint: string | null;
 			model_mappings: string | null;
 		}>("SELECT custom_endpoint, model_mappings FROM accounts WHERE id = ?", [

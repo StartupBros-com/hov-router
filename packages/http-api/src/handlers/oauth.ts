@@ -1,11 +1,7 @@
 import crypto from "node:crypto";
-import { Config } from "@better-ccflare/config";
-import {
-	patterns,
-	validatePriority,
-	validateString,
-} from "@better-ccflare/core";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import { Config } from "@hov-router/config";
+import { patterns, validatePriority, validateString } from "@hov-router/core";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	BadRequest,
 	Conflict,
@@ -14,18 +10,18 @@ import {
 	jsonResponse,
 	NotFound,
 	ServiceUnavailable,
-} from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
-import { createOAuthFlow } from "@better-ccflare/oauth-flow";
+} from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
+import { createOAuthFlow } from "@hov-router/oauth-flow";
 import {
 	initiateCodexDeviceFlow,
 	pollCodexForToken,
-} from "@better-ccflare/providers/codex";
+} from "@hov-router/providers/codex";
 import {
 	initiateDeviceFlow as initiateQwenDeviceFlow,
 	pollForToken as pollQwenForToken,
-} from "@better-ccflare/providers/qwen";
-import { clearAccountRefreshCache } from "@better-ccflare/proxy";
+} from "@hov-router/providers/qwen";
+import { clearAccountRefreshCache } from "@hov-router/proxy";
 import type { DeviceSetupCoordinator } from "../services/device-setup-jobs";
 import {
 	DeviceSetupAuthorizationUnavailableError,
@@ -34,6 +30,27 @@ import {
 } from "../services/device-setup-jobs";
 
 const log = new Logger("OAuthHandler");
+
+/**
+ * Delete a one-shot OAuth session once its flow has completed. Best-effort:
+ * the account is already created or re-authenticated and the code is spent,
+ * so a failed delete must not report the flow as failed. The row expires on
+ * its own (getOAuthSession filters expires_at).
+ */
+async function deleteCompletedOAuthSession(
+	dbOps: DatabaseOperations,
+	sessionId: string,
+	accountName: string,
+): Promise<void> {
+	try {
+		await dbOps.deleteOAuthSession(sessionId);
+	} catch (error) {
+		log.warn(
+			`Could not delete the completed OAuth session for '${accountName}'; it will expire on its own:`,
+			error,
+		);
+	}
+}
 
 // In-memory session store for Qwen device flow
 type QwenSession =
@@ -167,8 +184,7 @@ export function createQwenReauthHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Valid accountId is required"));
 			}
 
-			// Look up the account
-			const account = await dbOps.getAdapter().get<{
+			const account = await dbOps.getAdapter().getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -345,8 +361,7 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Valid accountId is required"));
 			}
 
-			// Look up the account
-			const account = await dbOps.getAdapter().get<{
+			const account = await dbOps.getAdapter().getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -393,17 +408,21 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
 						180,
 					);
 
+					// A sign-in token without the subscription claim keeps the
+					// stored period end (#1274).
 					await dbOps.getAdapter().run(
 						`UPDATE accounts SET
 							refresh_token = ?,
 							access_token = ?,
 							expires_at = ?,
-							requires_reauth = 0
+							requires_reauth = 0,
+							subscription_active_until = COALESCE(?, subscription_active_until)
 						WHERE id = ?`,
 						[
 							tokens.refresh_token,
 							tokens.access_token,
 							Date.now() + tokens.expires_in * 1000,
+							tokens.subscription_active_until ?? null,
 							account.id,
 						],
 					);
@@ -509,8 +528,7 @@ export function createAnthropicReauthInitHandler(
 				return errorResponse(BadRequest("Valid accountId is required"));
 			}
 
-			// Look up the account
-			const account = await dbOps.getAdapter().get<{
+			const account = await dbOps.getAdapter().getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -542,7 +560,7 @@ export function createAnthropicReauthInitHandler(
 				});
 
 				// Store session; use accountName field so callback can look it up by name
-				dbOps.createOAuthSession(
+				await dbOps.createOAuthSession(
 					flowResult.sessionId,
 					account.name,
 					flowResult.pkce.verifier,
@@ -605,7 +623,6 @@ export function createAnthropicReauthCallbackHandler(
 				return errorResponse(BadRequest("Valid code is required"));
 			}
 
-			// Get stored session
 			const oauthSession = await dbOps.getOAuthSession(sessionId);
 			if (!oauthSession) {
 				return errorResponse(
@@ -618,7 +635,9 @@ export function createAnthropicReauthCallbackHandler(
 			// Look up the account by name to get its id for the UPDATE
 			const account = await dbOps
 				.getAdapter()
-				.get<{ id: string }>("SELECT id FROM accounts WHERE name = ?", [name]);
+				.getMain<{ id: string }>("SELECT id FROM accounts WHERE name = ?", [
+					name,
+				]);
 			if (!account) {
 				return errorResponse(
 					BadRequest(`Account '${name}' not found. It may have been deleted.`),
@@ -628,8 +647,8 @@ export function createAnthropicReauthCallbackHandler(
 			try {
 				const oauthFlow = await createOAuthFlow(dbOps, config);
 
-				const oauthProvider = await import("@better-ccflare/providers").then(
-					(m) => m.getOAuthProvider("anthropic"),
+				const oauthProvider = await import("@hov-router/providers").then((m) =>
+					m.getOAuthProvider("anthropic"),
 				);
 				if (!oauthProvider) {
 					throw new Error("OAuth provider not found");
@@ -654,7 +673,7 @@ export function createAnthropicReauthCallbackHandler(
 				);
 				clearAccountRefreshCache(account.id);
 
-				dbOps.deleteOAuthSession(sessionId);
+				await deleteCompletedOAuthSession(dbOps, sessionId, name);
 
 				// Drop any stale refresh backoff/failure state so the just-installed
 				// token is used immediately instead of waiting out the backoff window
@@ -689,15 +708,11 @@ export function createAnthropicReauthCallbackHandler(
 	};
 }
 
-/**
- * Create an OAuth initialization handler
- */
 export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -711,20 +726,10 @@ export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Valid account name is required"));
 			}
 
-			// Validate mode (with backward compatibility for deprecated "max" mode)
-			let mode = (validateString(body.mode, "mode", {
-				allowedValues: ["claude-oauth", "console", "max"] as const,
-			}) || "claude-oauth") as "claude-oauth" | "console" | "max";
+			const mode = (validateString(body.mode, "mode", {
+				allowedValues: ["claude-oauth", "console"] as const,
+			}) || "claude-oauth") as "claude-oauth" | "console";
 
-			// Handle deprecated "max" mode with warning
-			if (mode === "max") {
-				log.warn(
-					'Deprecated mode "max" detected, treating as "claude-oauth". Please update to use "claude-oauth" instead.',
-				);
-				mode = "claude-oauth";
-			}
-
-			// Validate custom endpoint
 			const customEndpoint = validateString(
 				body.customEndpoint,
 				"customEndpoint",
@@ -760,7 +765,7 @@ export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 
 				// Store custom endpoint and priority in session so the callback
 				// can forward them to oauthFlow.complete() when creating the account.
-				dbOps.createOAuthSession(
+				await dbOps.createOAuthSession(
 					flowResult.sessionId,
 					name,
 					flowResult.pkce.verifier,
@@ -796,9 +801,6 @@ export function createOAuthInitHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an OAuth callback handler
- */
 export function createOAuthCallbackHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		// Validate HTTP method - only POST is supported
@@ -840,14 +842,13 @@ export function createOAuthCallbackHandler(dbOps: DatabaseOperations) {
 			} = oauthSession;
 
 			try {
-				// Create OAuth flow instance
 				const config = new Config();
 				const oauthFlow = await createOAuthFlow(dbOps, config);
 
 				// We need to reconstruct the flow data since we can't pass the full BeginResult through HTTP
 				// The OAuth flow will handle the token exchange and account creation
-				const oauthProvider = await import("@better-ccflare/providers").then(
-					(m) => m.getOAuthProvider("anthropic"),
+				const oauthProvider = await import("@hov-router/providers").then((m) =>
+					m.getOAuthProvider("anthropic"),
 				);
 				if (!oauthProvider) {
 					throw new Error("OAuth provider not found");
@@ -879,8 +880,7 @@ export function createOAuthCallbackHandler(dbOps: DatabaseOperations) {
 					flowData,
 				);
 
-				// Clean up OAuth session from database
-				dbOps.deleteOAuthSession(sessionId);
+				await deleteCompletedOAuthSession(dbOps, sessionId, name);
 
 				log.info(`Successfully added account '${name}' via OAuth`);
 

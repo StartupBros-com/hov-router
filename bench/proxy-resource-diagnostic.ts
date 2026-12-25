@@ -89,7 +89,7 @@ export class ResourcePhaseRecorder {
 			}
 		const jsc = jscMemoryUsage();
 		const value = {
-			schema: "ccflare.resource_phase.v1",
+			schema: "hov-router.resource_phase.v1",
 			phase,
 			complete: true,
 			...(workloadComplete ? { workloadComplete: true } : {}),
@@ -303,7 +303,7 @@ export async function runBoundedResourceDiagnostic() {
 		import("./proxy-request-memory-harness"),
 		import("../packages/providers/src/providers/codex/provider"),
 	]);
-	const dir = mkdtempSync(join(tmpdir(), "ccflare-resource-controls-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-resource-controls-"));
 	const dbPath = join(dir, "control.db"),
 		db = new Database(dbPath);
 	db.exec(

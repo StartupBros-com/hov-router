@@ -1,9 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import {
 	getResponseDrainTransport,
 	registerResponseDrainTransport,
 } from "../../../utils/stream-drain";
+import { KiloProvider } from "../../kilo/provider";
+import { QwenProvider } from "../../qwen/provider";
+import { XaiProvider } from "../../xai/provider";
 import { OpenAICompatibleProvider } from "../provider";
 
 // ---------------------------------------------------------------------------
@@ -40,7 +43,6 @@ function makeAccount(overrides = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		...overrides,
 	};
 }
@@ -359,13 +361,11 @@ describe("processResponse – JSON (application/json)", () => {
 
 	it("malformed JSON upstream does not throw — returns original response", async () => {
 		const provider = makeProvider();
-		// Build a Response with content-type application/json but invalid JSON body
 		const upstream = new Response("not-valid-json{{{", {
 			status: 200,
 			headers: { "content-type": "application/json" },
 		});
 
-		// Should not throw
 		const result = await provider.processResponse(upstream, makeAccount());
 		expect(result).toBeInstanceOf(Response);
 	});
@@ -555,143 +555,177 @@ describe("processResponse – other content types (fallback)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Branch 4: extractUsageInfo
+// Inheritors (openai-compatible, kilo, xai, qwen): #1234 terminal contract
 // ---------------------------------------------------------------------------
 
-describe("extractUsageInfo", () => {
-	it("keeps cache telemetry unknown when inclusive prompt usage is missing", async () => {
-		const provider = makeProvider();
-		const response = openaiJsonResponse({
-			model: "qwen-plus",
-			usage: {
-				completion_tokens: 10,
-				prompt_tokens_details: {
-					cached_tokens: 40,
-					cache_creation_input_tokens: 10,
-				},
-			},
+describe("processResponse – inheritors share #1234 streaming terminal contract", () => {
+	const providers = [
+		{ label: "openai-compatible", make: () => new OpenAICompatibleProvider() },
+		{ label: "kilo", make: () => new KiloProvider() },
+		{ label: "xai", make: () => new XaiProvider() },
+		{ label: "qwen", make: () => new QwenProvider() },
+	];
+
+	for (const { label, make } of providers) {
+		it(`${label}: surfaces abrupt_stream_eof instead of end_turn on truncated EOF`, async () => {
+			const provider = make();
+			const account = makeAccount({ provider: label });
+			const upstream = makeOpenAIStream([
+				JSON.stringify({
+					id: "chatcmpl-trunc",
+					model: "local-model",
+					choices: [
+						{
+							index: 0,
+							delta: { role: "assistant", content: "PARTIAL" },
+							finish_reason: null,
+						},
+					],
+				}),
+			]);
+
+			const result = await provider.processResponse(upstream, account);
+			if (!result.body) throw new Error("expected response body");
+			const events = parseSSEEvents(await readStream(result.body));
+			expect(events.some((e) => e.event === "message_stop")).toBe(false);
+			expect(events.some((e) => e.event === "message_delta")).toBe(false);
+			const errEv = events.find((e) => e.event === "error");
+			expect(errEv).toBeDefined();
+			expect(JSON.parse(errEv?.data ?? "{}").error.type).toBe(
+				"abrupt_stream_eof",
+			);
 		});
 
-		const info = await provider.extractUsageInfo(response);
+		it(`${label}: maps finish_reason 'length' to stop_reason 'max_tokens'`, async () => {
+			const provider = make();
+			const account = makeAccount({ provider: label });
+			const upstream = makeOpenAIStream([
+				JSON.stringify({
+					id: "chatcmpl-len",
+					model: "local-model",
+					choices: [
+						{
+							index: 0,
+							delta: { role: "assistant", content: "TRIMMED" },
+							finish_reason: null,
+						},
+					],
+				}),
+				JSON.stringify({
+					id: "chatcmpl-len",
+					model: "local-model",
+					choices: [{ index: 0, delta: {}, finish_reason: "length" }],
+				}),
+				"[DONE]",
+			]);
 
-		expect(info?.inputTokens).toBe(0);
-		expect(info?.cacheReadInputTokens).toBeUndefined();
-		expect(info?.cacheCreationInputTokens).toBeUndefined();
-	});
-
-	it("normalizes cache reads and writes without changing inclusive totals", async () => {
-		const provider = makeProvider();
-		const response = openaiJsonResponse({
-			id: "chatcmpl-cache",
-			model: "qwen-plus",
-			choices: [
-				{
-					message: { role: "assistant", content: "hi" },
-					finish_reason: "stop",
-				},
-			],
-			usage: {
-				prompt_tokens: 100,
-				completion_tokens: 10,
-				total_tokens: 110,
-				prompt_tokens_details: {
-					cached_tokens: 40,
-					cache_creation_input_tokens: 10,
-				},
-			},
+			const result = await provider.processResponse(upstream, account);
+			if (!result.body) throw new Error("expected response body");
+			const events = parseSSEEvents(await readStream(result.body));
+			const msgDelta = events.find((e) => e.event === "message_delta");
+			expect(msgDelta).toBeDefined();
+			expect(JSON.parse(msgDelta?.data ?? "{}").delta.stop_reason).toBe(
+				"max_tokens",
+			);
+			expect(events.at(-1)?.event).toBe("message_stop");
 		});
 
-		const info = await provider.extractUsageInfo(response);
+		it(`${label}: preserves sentinel-free explicit finish_reason and incremental Qwen tool args while rejecting partial tool JSON`, async () => {
+			const provider = make();
+			const account = makeAccount({ provider: label });
 
-		expect(info).toMatchObject({
-			promptTokens: 100,
-			inputTokens: 50,
-			cacheReadInputTokens: 40,
-			cacheCreationInputTokens: 10,
-			completionTokens: 10,
-			totalTokens: 110,
+			// Valid incremental chunks + explicit finish_reason (no [DONE])
+			const validUpstream = makeOpenAIStream([
+				JSON.stringify({
+					id: "chatcmpl-qwen-ok",
+					model: "qwen3-coder",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								tool_calls: [
+									{
+										index: 0,
+										id: "call_q1",
+										type: "function",
+										function: { name: "read_file", arguments: '{"path":"src' },
+									},
+								],
+							},
+							finish_reason: null,
+						},
+					],
+				}),
+				JSON.stringify({
+					id: "chatcmpl-qwen-ok",
+					model: "qwen3-coder",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								tool_calls: [
+									{ index: 0, function: { arguments: '/app.ts"}' } },
+								],
+							},
+							finish_reason: "tool_calls",
+						},
+					],
+				}),
+			]);
+
+			const okResult = await provider.processResponse(validUpstream, account);
+			if (!okResult.body) throw new Error("expected response body");
+			const okEvents = parseSSEEvents(await readStream(okResult.body));
+			const jsonDelta = okEvents.find(
+				(e) =>
+					e.event === "content_block_delta" &&
+					JSON.parse(e.data ?? "{}").delta?.type === "input_json_delta",
+			);
+			expect(JSON.parse(jsonDelta?.data ?? "{}").delta.partial_json).toBe(
+				'{"path":"src/app.ts"}',
+			);
+			const okDelta = okEvents.find((e) => e.event === "message_delta");
+			expect(JSON.parse(okDelta?.data ?? "{}").delta.stop_reason).toBe(
+				"tool_use",
+			);
+			expect(okEvents.at(-1)?.event).toBe("message_stop");
+
+			// Partial/truncated tool JSON must NEVER be certified as tool_use
+			const partialUpstream = makeOpenAIStream([
+				JSON.stringify({
+					id: "chatcmpl-qwen-cut",
+					model: "qwen3-coder",
+					choices: [
+						{
+							index: 0,
+							delta: {
+								tool_calls: [
+									{
+										index: 0,
+										id: "call_q2",
+										type: "function",
+										function: { name: "write_file", arguments: '{"path":"src' },
+									},
+								],
+							},
+							finish_reason: "tool_calls",
+						},
+					],
+				}),
+				"[DONE]",
+			]);
+
+			const cutResult = await provider.processResponse(
+				partialUpstream,
+				account,
+			);
+			if (!cutResult.body) throw new Error("expected response body");
+			const cutEvents = parseSSEEvents(await readStream(cutResult.body));
+			expect(cutEvents.some((e) => e.event === "message_stop")).toBe(false);
+			expect(cutEvents.at(-1)?.event).toBe("error");
+			expect(JSON.parse(cutEvents.at(-1)?.data ?? "{}").error.type).toBe(
+				"incomplete_tool_call",
+			);
 		});
-	});
-
-	it("calculates cost correctly for known model gpt-4o", async () => {
-		const provider = makeProvider();
-		const response = openaiJsonResponse({
-			id: "chatcmpl-cost",
-			model: "gpt-4o",
-			choices: [
-				{
-					message: { role: "assistant", content: "hi" },
-					finish_reason: "stop",
-				},
-			],
-			usage: {
-				prompt_tokens: 1000,
-				completion_tokens: 500,
-				total_tokens: 1500,
-			},
-		});
-
-		const info = await provider.extractUsageInfo(response);
-		expect(info).not.toBeNull();
-		expect(info?.costUsd).toBeGreaterThan(0);
-		// (1000/1000 * 0.005) + (500/1000 * 0.015) = 0.005 + 0.0075 = 0.0125
-		expect(info?.costUsd).toBeCloseTo(0.0125, 6);
-	});
-
-	it("records no cost for an unknown model (R15/KTD8)", async () => {
-		const provider = makeProvider();
-		const response = openaiJsonResponse({
-			id: "chatcmpl-unk",
-			model: "some-unknown-model",
-			choices: [
-				{
-					message: { role: "assistant", content: "hi" },
-					finish_reason: "stop",
-				},
-			],
-			usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
-		});
-
-		const info = await provider.extractUsageInfo(response);
-		expect(info).not.toBeNull();
-		// No known price → no fabricated cost (KTD8/R15). An absent value is
-		// honestly unknown, unlike the old default-rate estimate.
-		expect(info?.costUsd).toBeUndefined();
-	});
-
-	it("returns null for streaming (SSE) responses", async () => {
-		const provider = makeProvider();
-		const upstream = makeOpenAIStream([
-			JSON.stringify({
-				id: "chatcmpl-sse",
-				model: "gpt-4o",
-				choices: [{ delta: { content: "hi" }, finish_reason: null }],
-			}),
-			"[DONE]",
-		]);
-
-		const info = await provider.extractUsageInfo(upstream);
-		expect(info).toBeNull();
-	});
-
-	it("does not create an unread clone for streaming responses", async () => {
-		const provider = makeProvider();
-		const upstream = new Response(null, {
-			headers: { "content-type": "text/event-stream" },
-		});
-		const originalClone = upstream.clone.bind(upstream);
-		let cloneCalls = 0;
-		Object.defineProperty(upstream, "clone", {
-			configurable: true,
-			value: () => {
-				cloneCalls += 1;
-				return originalClone();
-			},
-		});
-
-		const info = await provider.extractUsageInfo(upstream);
-
-		expect(info).toBeNull();
-		expect(cloneCalls).toBe(0);
-	});
+	}
 });

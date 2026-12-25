@@ -4,6 +4,7 @@ import {
 	analyzeCodexTrace,
 	formatCacheExperimentReport,
 	formatReport,
+	parseTraceJsonl,
 } from "./analyze-trace";
 
 describe("analyzeCodexCacheExperiments", () => {
@@ -19,10 +20,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				attempt_cause: "initial",
 				model_out: "gpt-5.6-sol",
 				prompt_cache_key_id: "private-key",
-				codex_turn_state_arm: "treatment",
-				codex_turn_state_cohort_id: "0123456789abcdef",
-				codex_turn_state_request_action: "replay",
-				codex_turn_state_replay_applied: true,
 			},
 			{
 				// Registered while its body was transformed, then abandoned before
@@ -36,9 +33,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				attempt_cause: "model_fallback",
 				model_out: "gpt-5.6-sol",
 				prompt_cache_key_id: "private-key",
-				codex_turn_state_arm: "ineligible",
-				codex_turn_state_request_action: "failover_suppressed",
-				codex_turn_state_replay_applied: false,
 			},
 			{
 				trace_schema_version: 19,
@@ -58,169 +52,90 @@ describe("analyzeCodexCacheExperiments", () => {
 				cache_read_input_tokens: 900,
 				cache_creation_input_tokens: 0,
 				cache_creation_measurement_available: true,
-				codex_turn_state_terminal_action: "advanced",
 			},
 		]);
 
 		// The dispatched attempt keeps final-attempt attribution, so its response
 		// still joins; the phantom neither inflates key pressure and fallback
 		// counts nor strands the real response as unjoined.
-		expect(report.turnState.rows).toMatchObject([
+		expect(report.promptKeyConcentration).toEqual({
+			distinctKeys: 1,
+			maxRequestsPerKeyMinute: 1,
+			keysOver15RequestsPerMinute: 0,
+		});
+		expect(report.pacing.rows).toMatchObject([
 			{
-				arm: "treatment",
-				requests: 1,
-				joinedResponses: 1,
-				unjoinedRequests: 0,
-				outcomes: {
-					observedExtraAttempts: 0,
-					observedFallbackAttempts: 0,
-					finalAttemptFallbacks: 0,
-					terminalActions: { advanced: 1 },
-				},
-				promptKeyConcentration: {
-					distinctKeys: 1,
-					maxRequestsPerKeyMinute: 1,
-					keysOver15RequestsPerMinute: 0,
-				},
+				observedCodexAttempts: 1,
+				joinedObservedCodexResponses: 1,
 			},
 		]);
-		expect(
-			report.turnState.promptKeyConcentration.maxRequestsPerKeyMinute,
-		).toBe(1);
 	});
 
-	test("attributes HTTP turn-state by first attempt and final outcome", () => {
+	test("counts records without experiment fields and ignores unusable keys or timestamps", () => {
 		const report = analyzeCodexCacheExperiments([
 			{
-				trace_schema_version: 19,
 				phase: "request",
-				ts: "2026-08-13T00:00:00.000Z",
-				request_id: "private-logical-first",
-				attempt_id: "private-attempt-first",
-				attempt_ordinal: 1,
-				attempt_cause: "initial",
-				model_out: "gpt-5.6-sol",
+				request_id: "a",
+				attempt_id: "a1",
+				ts: "2026-08-13T00:00:00Z",
 				prompt_cache_key_id: "private-key",
+			},
+			{
+				phase: "request",
+				request_id: "b",
+				attempt_id: "b1",
+				ts: "2026-08-13T00:00:30Z",
+				prompt_cache_key_id: "private-key",
+			},
+			{
+				phase: "request",
+				request_id: "c",
+				attempt_id: "c1",
+				ts: "invalid",
+				prompt_cache_key_id: "private-key",
+			},
+			{
+				phase: "request",
+				request_id: "d",
+				attempt_id: "d1",
+				ts: "2026-08-13T00:00:40Z",
+				prompt_cache_key_id: "",
+			},
+		]);
+		expect(report.schemaVersion).toBe(7);
+		expect(report.promptKeyConcentration).toEqual({
+			distinctKeys: 1,
+			maxRequestsPerKeyMinute: 2,
+			keysOver15RequestsPerMinute: 0,
+		});
+		expect(formatCacheExperimentReport(report)).toContain(
+			"PROMPT KEY CONCENTRATION:",
+		);
+	});
+	test("parses schema-23 records with retired fields", () => {
+		const records = parseTraceJsonl(
+			JSON.stringify({
+				trace_schema_version: 23,
+				phase: "request",
+				request_id: "old",
+				attempt_id: "old1",
+				ts: "2026-08-13T00:00:00Z",
+				prompt_cache_key_id: "private-old-key",
 				codex_turn_state_arm: "treatment",
-				codex_turn_state_cohort_id: "0123456789abcdef",
 				codex_turn_state_request_action: "replay",
 				codex_turn_state_replay_applied: true,
-				codex_turn_state_request_hmac: "matched-hmac",
-			},
-			{
-				trace_schema_version: 19,
-				phase: "request",
-				ts: "2026-08-13T00:00:01.000Z",
-				request_id: "private-logical-first",
-				attempt_id: "private-attempt-final",
-				attempt_ordinal: 2,
-				attempt_cause: "reasoning_retry",
-				model_out: "gpt-5.6-sol",
-				prompt_cache_key_id: "private-key",
-				codex_turn_state_arm: "ineligible",
-				codex_turn_state_cohort_id: "fedcba9876543210",
-				codex_turn_state_request_action: "rescue_suppressed",
-				codex_turn_state_replay_applied: false,
-			},
-			{
-				trace_schema_version: 19,
-				phase: "response",
-				ts: "2026-08-13T00:00:03.000Z",
-				request_id: "private-logical-first",
-				attempt_id: "private-attempt-final",
-				stop_reason: "end_turn",
-				input_tokens: 1_000,
-				cache_read_input_tokens: 900,
-				cache_creation_input_tokens: 0,
-				cache_creation_measurement_available: true,
-				context_utilization_pct: 75,
-				codex_turn_state_hmac: "matched-hmac",
-				codex_turn_state_terminal_action: "advanced",
-			},
-			{
-				trace_schema_version: 19,
-				phase: "request",
-				ts: "2026-08-13T00:02:00.000Z",
-				request_id: "private-control",
-				attempt_id: "private-control-attempt",
-				attempt_ordinal: 1,
-				attempt_cause: "initial",
-				model_out: "gpt-5.6-sol",
-				codex_turn_state_arm: "control",
-				codex_turn_state_cohort_id: "0123456789abcdef",
-				codex_turn_state_request_action: "would_replay",
-				codex_turn_state_replay_applied: false,
-			},
-		]);
-
-		// schemaVersion bumped for #204: cache rows now also carry
-		// medianCachedReadPct/p25CachedReadPct/p75CachedReadPct alongside the
-		// pre-existing weighted figure, so consumers keyed on the row shape
-		// need to know the shape changed.
-		expect(report.schemaVersion).toBe(4);
-		expect(report.turnState.assignmentCounts).toEqual({
-			observe: 0,
-			control: 1,
-			treatment: 1,
-			ineligible: 0,
-			unassigned: 0,
-		});
-		expect(report.turnState.rows).toMatchObject([
-			{
-				arm: "control",
-				model: "gpt-5.6-sol",
-				turn: "follow_up_observed",
-				gapBand: "from_1m_to_5m",
-				contextBand: "unavailable",
-				requests: 1,
-				unjoinedRequests: 1,
-				requestActions: { would_replay: 1 },
-			},
-			{
-				arm: "treatment",
-				model: "gpt-5.6-sol",
-				turn: "first_observed",
-				gapBand: "unknown",
-				contextBand: "from_50_to_80",
-				requests: 1,
-				joinedResponses: 1,
-				cache: {
-					weightedCachedReadPct: 90,
-					positiveHitRatePct: 100,
-					zeroHitRatePct: 0,
-				},
-				outcomes: {
-					observedExtraAttempts: 1,
-					observedFallbackAttempts: 0,
-					terminalActions: { advanced: 1 },
-				},
-				tokenHmac: { matched: 1, mismatched: 0, unavailable: 0 },
-				requestActions: { replay: 1 },
-				promptKeyConcentration: {
-					distinctKeys: 1,
-					maxRequestsPerKeyMinute: 2,
-					keysOver15RequestsPerMinute: 0,
-				},
-			},
-		]);
-		const text = formatCacheExperimentReport(report);
-		expect(text).toContain("HTTP TURN STATE CANARY");
-		for (const privateValue of [
-			"private-logical-first",
-			"private-attempt-first",
-			"private-attempt-final",
-			"private-key",
-			"0123456789abcdef",
-			"matched-hmac",
-		]) {
-			expect(text).not.toContain(privateValue);
-		}
+			}),
+		);
+		expect(records).toHaveLength(1);
+		expect(
+			analyzeCodexCacheExperiments(records).promptKeyConcentration.distinctKeys,
+		).toBe(1);
 	});
 
 	test("reports prompt-key pressure across rows, not only within one row", () => {
 		// One key receiving 16 requests inside a minute, split evenly across two
-		// context bands. Row-level concentration sees 8 per row and reports no
-		// violation; the 15 requests/minute/key guard has to see all 16.
+		// context bands. The 15 requests/minute/key guard is report-wide, so it
+		// has to see all 16 whatever pacing row each request lands in.
 		const records = Array.from({ length: 16 }, (_, index) => {
 			const ts = `2026-08-13T00:00:${String(index).padStart(2, "0")}.000Z`;
 			return [
@@ -234,10 +149,6 @@ describe("analyzeCodexCacheExperiments", () => {
 					attempt_cause: "initial" as const,
 					model_out: "gpt-5.6-sol",
 					prompt_cache_key_id: "private-shared-key",
-					codex_turn_state_arm: "treatment" as const,
-					codex_turn_state_cohort_id: "0123456789abcdef",
-					codex_turn_state_request_action: "replay" as const,
-					codex_turn_state_replay_applied: true,
 				},
 				{
 					trace_schema_version: 19 as const,
@@ -252,20 +163,13 @@ describe("analyzeCodexCacheExperiments", () => {
 					cache_creation_measurement_available: true,
 					// Alternating bands put the same key in two different rows.
 					context_utilization_pct: index % 2 === 0 ? 40 : 75,
-					codex_turn_state_terminal_action: "advanced" as const,
 				},
 			];
 		}).flat();
 
 		const report = analyzeCodexCacheExperiments(records);
 
-		for (const row of report.turnState.rows) {
-			expect(row.promptKeyConcentration.keysOver15RequestsPerMinute).toBe(0);
-			expect(row.promptKeyConcentration.maxRequestsPerKeyMinute).toBeLessThan(
-				16,
-			);
-		}
-		expect(report.turnState.promptKeyConcentration).toEqual({
+		expect(report.promptKeyConcentration).toEqual({
 			distinctKeys: 1,
 			maxRequestsPerKeyMinute: 16,
 			keysOver15RequestsPerMinute: 1,
@@ -275,7 +179,48 @@ describe("analyzeCodexCacheExperiments", () => {
 		);
 	});
 
-	test("groups the pacing canary by arm, model, turn, and gap band", () => {
+	test("counts every dispatched attempt of a logical request toward its key", () => {
+		// One logical request that reached the wire three times (an initial send
+		// and two retries) puts three requests on its key, not one: the guard is
+		// about upstream pressure, which retries add to.
+		const causes = ["initial", "overload_529", "other_retry"] as const;
+		const requests = causes.map((cause, index) => ({
+			trace_schema_version: 24,
+			phase: "request" as const,
+			ts: `2026-08-13T00:00:0${index}.000Z`,
+			request_id: "private-logical-retried",
+			attempt_id: `private-attempt-${index}`,
+			attempt_ordinal: index + 1,
+			attempt_cause: cause,
+			model_out: "gpt-5.6-sol",
+			prompt_cache_key_id: "private-retried-key",
+		}));
+		const response = {
+			trace_schema_version: 24,
+			phase: "response" as const,
+			ts: "2026-08-13T00:00:03.000Z",
+			request_id: "private-logical-retried",
+			attempt_id: "private-attempt-2",
+			stop_reason: "end_turn" as const,
+			input_tokens: 1_000,
+			cache_read_input_tokens: 900,
+			cache_creation_input_tokens: 0,
+			cache_creation_measurement_available: true,
+		};
+
+		const report = analyzeCodexCacheExperiments([...requests, response]);
+
+		expect(report.promptKeyConcentration).toEqual({
+			distinctKeys: 1,
+			maxRequestsPerKeyMinute: 3,
+			keysOver15RequestsPerMinute: 0,
+		});
+	});
+
+	test("groups every observed Codex attempt by model, turn, and gap band", () => {
+		// No record carries the retired pacing_canary field: every observed
+		// Codex attempt is a pacing sample, and the pacing cohort supplies its
+		// turn and gap.
 		const report = analyzeCodexCacheExperiments([
 			{
 				trace_schema_version: 9,
@@ -286,9 +231,7 @@ describe("analyzeCodexCacheExperiments", () => {
 				attempt_ordinal: 1,
 				attempt_cause: "initial",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "bypass",
 				pacing_cohort_id: "0123456789abcdef",
-				pacing_action: "bypassed",
 			},
 			{
 				trace_schema_version: 9,
@@ -310,9 +253,7 @@ describe("analyzeCodexCacheExperiments", () => {
 				attempt_ordinal: 1,
 				attempt_cause: "initial",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "bypass",
 				pacing_cohort_id: "0123456789abcdef",
-				pacing_action: "bypassed",
 			},
 			{
 				trace_schema_version: 9,
@@ -330,21 +271,19 @@ describe("analyzeCodexCacheExperiments", () => {
 				trace_schema_version: 9,
 				phase: "request",
 				ts: "2026-07-21T00:00:10.000Z",
-				request_id: "private-control-first",
-				attempt_id: "private-control-attempt",
+				request_id: "private-fallback-first",
+				attempt_id: "private-fallback-attempt",
 				attempt_ordinal: 2,
 				attempt_cause: "model_fallback",
 				model_out: "gpt-5.5",
-				pacing_canary: "control",
 				pacing_cohort_id: "fedcba9876543210",
-				pacing_action: "paced",
 			},
 			{
 				trace_schema_version: 9,
 				phase: "response",
 				ts: "2026-07-21T00:00:12.000Z",
-				request_id: "private-control-first",
-				attempt_id: "private-control-attempt",
+				request_id: "private-fallback-first",
+				attempt_id: "private-fallback-attempt",
 				stop_reason: "end_turn",
 				input_tokens: 200,
 				cache_read_input_tokens: 100,
@@ -352,18 +291,11 @@ describe("analyzeCodexCacheExperiments", () => {
 			},
 		]);
 
-		expect(report.schemaVersion).toBe(4);
+		expect(report.schemaVersion).toBe(7);
 		expect(report.attribution.unit).toBe("final_observed_codex_attempt");
 		expect(report.attribution.pacingWaitMs).toBe("schema20_request_receipt");
-		expect(report.pacing.assignmentCounts).toEqual({
-			treatment: 2,
-			control: 1,
-			ineligible: 0,
-			unassigned: 0,
-		});
 		expect(report.pacing.rows).toMatchObject([
 			{
-				arm: "control",
 				model: "gpt-5.5",
 				turn: "first_observed",
 				gapBand: "unknown",
@@ -393,17 +325,11 @@ describe("analyzeCodexCacheExperiments", () => {
 					observedCodexFallbackAttempts: 1,
 				},
 				pacing: {
-					pacedRequests: 1,
-					bypassedRequests: 0,
-					crossoverPacedRequests: 0,
-					unknownRequests: 0,
 					waitMsAvailableRequests: 0,
-					waitMsUnavailableRequests: 1,
+					waitMsUnavailableRequests: 0,
 				},
-				actions: { paced: 1 },
 			},
 			{
-				arm: "treatment",
 				model: "gpt-5.6-sol",
 				turn: "first_observed",
 				gapBand: "unknown",
@@ -432,18 +358,8 @@ describe("analyzeCodexCacheExperiments", () => {
 					finalObservedCodexAttemptFallbacks: 0,
 					observedCodexFallbackAttempts: 0,
 				},
-				pacing: {
-					pacedRequests: 0,
-					bypassedRequests: 1,
-					crossoverPacedRequests: 0,
-					unknownRequests: 0,
-					waitMsAvailableRequests: 0,
-					waitMsUnavailableRequests: 0,
-				},
-				actions: { bypassed: 1 },
 			},
 			{
-				arm: "treatment",
 				model: "gpt-5.6-sol",
 				turn: "follow_up_observed",
 				gapBand: "from_1m_to_5m",
@@ -472,46 +388,38 @@ describe("analyzeCodexCacheExperiments", () => {
 					finalObservedCodexAttemptFallbacks: 0,
 					observedCodexFallbackAttempts: 0,
 				},
-				pacing: {
-					pacedRequests: 0,
-					bypassedRequests: 1,
-					crossoverPacedRequests: 0,
-					unknownRequests: 0,
-					waitMsAvailableRequests: 0,
-					waitMsUnavailableRequests: 0,
-				},
-				actions: { bypassed: 1 },
 			},
 		]);
 	});
 
-	test("accepts future explicit-breakpoint fields and buckets unknown values", () => {
+	test("ignores the retired pacing and breakpoint canary fields on old records", () => {
 		const report = analyzeCodexCacheExperiments([
 			{
-				trace_schema_version: 9,
+				trace_schema_version: 22,
 				phase: "request",
 				ts: "2026-07-21T01:00:00Z",
-				request_id: "request-treatment",
-				attempt_id: "attempt-treatment",
+				request_id: "request-legacy",
+				attempt_id: "attempt-legacy",
 				model_out: "gpt-5.6-sol",
+				pacing_canary: "bypass",
+				pacing_action: "crossover-paced",
 				explicit_breakpoint_canary: "treatment",
 				explicit_breakpoint_cohort_id: "aaaaaaaaaaaaaaaa",
 				explicit_breakpoint_action: "placed_source_marker",
-				pacing_action: "crossover-paced",
 			},
 			{
-				trace_schema_version: 9,
+				trace_schema_version: 22,
 				phase: "response",
 				ts: "2026-07-21T01:00:05Z",
-				request_id: "request-treatment",
-				attempt_id: "attempt-treatment",
+				request_id: "request-legacy",
+				attempt_id: "attempt-legacy",
 				stop_reason: "end_turn",
 				input_tokens: 500,
 				cache_read_input_tokens: 250,
 				cache_creation_input_tokens: 10,
 			},
 			{
-				trace_schema_version: 9,
+				trace_schema_version: 22,
 				phase: "request",
 				ts: "2026-07-21T01:01:00Z",
 				request_id: "request-unknown",
@@ -523,7 +431,7 @@ describe("analyzeCodexCacheExperiments", () => {
 				pacing_action: "future-pacing-private",
 			},
 			{
-				trace_schema_version: 9,
+				trace_schema_version: 22,
 				phase: "response",
 				ts: "not-a-timestamp",
 				request_id: "request-unknown",
@@ -531,33 +439,60 @@ describe("analyzeCodexCacheExperiments", () => {
 				stop_reason: "error",
 				error_status: "500",
 			},
-		]);
+		] as Parameters<typeof analyzeCodexCacheExperiments>[0]);
 
-		expect(report.explicitBreakpoint.assignmentCounts).toEqual({
-			treatment: 1,
-			control: 0,
-			ineligible: 0,
-			unassigned: 1,
-		});
-		expect(report.explicitBreakpoint.rows[0]).toMatchObject({
-			arm: "treatment",
+		expect("explicitBreakpoint" in report).toBe(false);
+		expect(Object.keys(report.pacing)).toEqual(["rows"]);
+		expect(report.pacing.rows).toHaveLength(2);
+		const [legacy, unknown] = report.pacing.rows;
+		expect(Object.keys(legacy ?? {}).sort()).toEqual([
+			"cache",
+			"elapsed",
+			"gapBand",
+			"joinedObservedCodexResponses",
+			"model",
+			"observedCodexAttempts",
+			"outcomes",
+			"pacing",
+			"turn",
+			"unjoinedObservedCodexAttempts",
+		]);
+		expect(Object.keys(legacy?.pacing ?? {}).sort()).toEqual([
+			"p50WaitMs",
+			"p95WaitMs",
+			"receiptCounts",
+			"waitMsAvailableRequests",
+			"waitMsUnavailableRequests",
+		]);
+		expect(legacy).toMatchObject({
 			model: "gpt-5.6-sol",
-			turn: "first_observed",
+			turn: "unknown",
 			gapBand: "unknown",
-			actions: { placed_source_marker: 1 },
-			pacing: {
-				crossoverPacedRequests: 1,
-				waitMsUnavailableRequests: 1,
-			},
+			observedCodexAttempts: 1,
+			joinedObservedCodexResponses: 1,
+			// The retired pacing_action no longer implies an expected wait; only a
+			// pacing role does.
+			pacing: { waitMsUnavailableRequests: 0 },
 		});
-		expect(report.explicitBreakpoint.rows[1]).toMatchObject({
-			arm: "unassigned",
+		expect(unknown).toMatchObject({
 			model: "other_or_custom",
 			turn: "unknown",
 			gapBand: "unknown",
-			actions: { unknown: 1 },
 			elapsed: { availableResponses: 0, unavailableResponses: 1 },
 		});
+		const text = formatCacheExperimentReport(report);
+		expect(text).toContain("CACHE PACING (all observed Codex attempts):");
+		for (const retired of [
+			"PACING BYPASS CANARY",
+			"EXPLICIT BREAKPOINT CANARY",
+			"placed_source_marker",
+			"crossover",
+			"future-action-private",
+			"future-pacing-private",
+			"raw-private-cohort",
+		]) {
+			expect(text).not.toContain(retired);
+		}
 	});
 
 	test("computes weighted cache and elapsed percentiles across matching rows", () => {
@@ -575,9 +510,7 @@ describe("analyzeCodexCacheExperiments", () => {
 						request_id: requestId,
 						attempt_id: attemptId,
 						model_out: "gpt-5.6-sol",
-						pacing_canary: "bypass",
 						pacing_cohort_id: cohort,
-						pacing_action: "bypassed",
 					},
 					{
 						trace_schema_version: 10,
@@ -618,55 +551,13 @@ describe("analyzeCodexCacheExperiments", () => {
 		});
 	});
 
-	test("recognizes explicit-breakpoint control and ineligible actions", () => {
-		const report = analyzeCodexCacheExperiments([
-			{
-				trace_schema_version: 10,
-				phase: "request",
-				ts: "2026-07-21T03:00:00Z",
-				request_id: "control-request",
-				attempt_id: "control-attempt",
-				model_out: "gpt-5.6-sol",
-				explicit_breakpoint_canary: "control",
-				explicit_breakpoint_cohort_id: "cccccccccccccccc",
-				explicit_breakpoint_action: "skip_rotated_cache_key_attempt",
-			},
-			{
-				trace_schema_version: 10,
-				phase: "request",
-				ts: "2026-07-21T03:00:00Z",
-				request_id: "ineligible-request",
-				attempt_id: "ineligible-attempt",
-				model_out: "gpt-5.6-sol",
-				explicit_breakpoint_canary: "ineligible",
-				explicit_breakpoint_cohort_id: "dddddddddddddddd",
-				explicit_breakpoint_action: "skip_non_gpt56",
-			},
-		]);
-
-		expect(report.explicitBreakpoint.assignmentCounts).toEqual({
-			treatment: 0,
-			control: 1,
-			ineligible: 1,
-			unassigned: 0,
-		});
-		expect(report.explicitBreakpoint.rows[0]?.actions).toEqual({
-			skip_rotated_cache_key_attempt: 1,
-		});
-		expect(report.explicitBreakpoint.rows[1]?.actions).toEqual({
-			skip_non_gpt56: 1,
-		});
-	});
-
 	test("formats only aggregate, privacy-safe experiment data", () => {
 		const sensitive = {
 			phase: "request" as const,
 			request_id: "raw-request-id",
 			attempt_id: "raw-attempt-id",
 			model_out: "gpt-5.6-sol",
-			pacing_canary: "bypass",
 			pacing_cohort_id: "0123456789abcdef",
-			pacing_action: "bypassed",
 			prompt_cache_key_id: "raw-cache-key",
 			history_tool_calls: [
 				{ name: "private-tool", arg_preview: "private-tool-arguments" },
@@ -699,9 +590,7 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "cap-request",
 				attempt_id: "cap-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 				pacing_cohort_id: "aaaaaaaaaaaaaaaa",
-				pacing_action: "paced",
 				pacing_role: "follower",
 				pacing_wait_ms: 60_000,
 				pacing_release_reason: "cap",
@@ -733,7 +622,7 @@ describe("analyzeCodexCacheExperiments", () => {
 		});
 	});
 
-	test("classifies pre-schema-20 pacing receipts as unknown", () => {
+	test("classifies pre-schema-20 pacing receipts as unknown without expecting a wait", () => {
 		const report = analyzeCodexCacheExperiments([
 			{
 				trace_schema_version: 19,
@@ -742,21 +631,20 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "legacy-request",
 				attempt_id: "legacy-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 				pacing_cohort_id: "bbbbbbbbbbbbbbbb",
-				pacing_action: "paced",
 			},
 		]);
 
 		expect(report.pacing.rows[0]?.pacing.receiptCounts.unknown).toBe(1);
-		expect(report.pacing.rows[0]?.pacing.waitMsUnavailableRequests).toBe(1);
+		// A pre-schema-20 record cannot carry a pacing role, so no wait receipt
+		// is expected from it.
+		expect(report.pacing.rows[0]?.pacing.waitMsUnavailableRequests).toBe(0);
 	});
 
 	test("keeps the legacy analyzer output unchanged unless explicitly selected", () => {
 		const records = [
 			{
 				phase: "request" as const,
-				pacing_canary: "bypass",
 				pacing_cohort_id: "0123456789abcdef",
 			},
 		];
@@ -778,9 +666,7 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "after-midnight",
 				attempt_id: "after-midnight-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 				pacing_cohort_id: "eeeeeeeeeeeeeeee",
-				pacing_action: "paced",
 			},
 			{
 				trace_schema_version: 10,
@@ -797,9 +683,7 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "observed-follow-up",
 				attempt_id: "observed-follow-up-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 				pacing_cohort_id: "eeeeeeeeeeeeeeee",
-				pacing_action: "paced",
 			},
 		]);
 
@@ -835,7 +719,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "http-400-request",
 				attempt_id: "http-400-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "bypass",
 				pacing_cohort_id: "ffffffffffffffff",
 			},
 			{
@@ -864,7 +747,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "logical-a",
 				attempt_id: "shared-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 				pacing_cohort_id: "1111111111111111",
 			},
 			{
@@ -892,7 +774,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "official-sol",
 				attempt_id: "official-sol-attempt",
 				model_out: "gpt-5.6-sol-2026-05-13",
-				pacing_canary: "control",
 				pacing_cohort_id: "2222222222222222",
 			},
 			{
@@ -901,7 +782,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "official-terra",
 				attempt_id: "official-terra-attempt",
 				model_out: "gpt-5.6-terra",
-				pacing_canary: "control",
 				pacing_cohort_id: "3333333333333333",
 			},
 			{
@@ -910,7 +790,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "official-luna",
 				attempt_id: "official-luna-attempt",
 				model_out: "gpt-5.6-luna-2026-05-13",
-				pacing_canary: "control",
 				pacing_cohort_id: "4444444444444444",
 			},
 			{
@@ -919,7 +798,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "custom",
 				attempt_id: "custom-attempt",
 				model_out: secretModel,
-				pacing_canary: "control",
 				pacing_cohort_id: "5555555555555555",
 			},
 		]);
@@ -948,7 +826,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: requestId,
 				attempt_id: `${requestId}-attempt`,
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 				pacing_cohort_id: cohort,
 			},
 			{
@@ -1000,25 +877,6 @@ describe("analyzeCodexCacheExperiments", () => {
 		expect(text).not.toContain("Infinity");
 	});
 
-	test("accepts the schema-v10 non-eligible-endpoint action", () => {
-		const report = analyzeCodexCacheExperiments([
-			{
-				trace_schema_version: 10,
-				phase: "request",
-				request_id: "endpoint-skip",
-				attempt_id: "endpoint-skip-attempt",
-				model_out: "gpt-5.6-sol",
-				explicit_breakpoint_canary: "ineligible",
-				explicit_breakpoint_cohort_id: "7777777777777777",
-				explicit_breakpoint_action: "skip_non_eligible_endpoint",
-			},
-		]);
-
-		expect(report.explicitBreakpoint.rows[0]?.actions).toEqual({
-			skip_non_eligible_endpoint: 1,
-		});
-	});
-
 	test("does not count an ambiguous legacy zero cache write as a measurement", () => {
 		const report = analyzeCodexCacheExperiments([
 			{
@@ -1028,7 +886,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "legacy-zero",
 				attempt_id: "legacy-zero-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 			},
 			{
 				trace_schema_version: 10,
@@ -1048,7 +905,6 @@ describe("analyzeCodexCacheExperiments", () => {
 				request_id: "measured-zero",
 				attempt_id: "measured-zero-attempt",
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "control",
 			},
 			{
 				trace_schema_version: 11,
@@ -1079,8 +935,8 @@ describe("analyzeCodexCacheExperiments", () => {
 // directions. Quoting one alone is exactly how the #174 readout got
 // retracted. These tests pin the per-response distribution stats
 // (medianCachedReadPct / p25CachedReadPct / p75CachedReadPct) that must ship
-// alongside weightedCachedReadPct on both CacheExperimentRow.cache (pacing +
-// explicitBreakpoint) and TurnStateExperimentRow.cache.
+// alongside weightedCachedReadPct on both CacheExperimentRow.cache (pacing)
+// in CacheExperimentRow.cache.
 describe("cache-read distribution stats (median alongside weighted)", () => {
 	function pacingPair(
 		requestId: string,
@@ -1099,8 +955,6 @@ describe("cache-read distribution stats (median alongside weighted)", () => {
 				attempt_ordinal: 1,
 				attempt_cause: "initial" as const,
 				model_out: "gpt-5.6-sol",
-				pacing_canary: "bypass",
-				pacing_action: "bypassed",
 			},
 			{
 				trace_schema_version: 19 as const,
@@ -1132,40 +986,12 @@ describe("cache-read distribution stats (median alongside weighted)", () => {
 		);
 		const huge = pacingPair("huge", "2026-08-17T00:00:10.000Z", 996_000, 0);
 
-		const records = [
-			...small,
-			...huge,
-			// Same underlying attempts, tagged for the explicit-breakpoint and
-			// turn-state dimensions too, so all three row shapes are exercised
-			// against one dataset.
-		].map((record) => ({
-			...record,
-			explicit_breakpoint_canary: "treatment",
-			explicit_breakpoint_action: "placed_source_marker",
-			...(record.phase === "request"
-				? {
-						codex_turn_state_arm: "treatment" as const,
-						codex_turn_state_request_action: "replay" as const,
-					}
-				: {}),
-		}));
+		const records = [...small, ...huge];
 
 		const report = analyzeCodexCacheExperiments(records);
 
 		expect(report.pacing.rows).toHaveLength(1);
 		expect(report.pacing.rows[0]?.cache).toMatchObject({
-			measuredResponses: 5,
-			weightedCachedReadPct: 0.4,
-			medianCachedReadPct: 90,
-		});
-		expect(report.explicitBreakpoint.rows).toHaveLength(1);
-		expect(report.explicitBreakpoint.rows[0]?.cache).toMatchObject({
-			measuredResponses: 5,
-			weightedCachedReadPct: 0.4,
-			medianCachedReadPct: 90,
-		});
-		expect(report.turnState.rows).toHaveLength(1);
-		expect(report.turnState.rows[0]?.cache).toMatchObject({
 			measuredResponses: 5,
 			weightedCachedReadPct: 0.4,
 			medianCachedReadPct: 90,

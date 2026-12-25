@@ -3,25 +3,30 @@ import {
 	isAccountAvailable,
 	minimumRoutableTier,
 	TIME_CONSTANTS,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import type {
 	Account,
 	AffinityOwnerSnapshot,
+	AffinityRestoreHealth,
+	AffinityRestoreSession,
 	LoadBalancingStrategy,
 	RequestMeta,
 	RouteCircuitRecoveryHint,
 	RouteHomeAction,
+	RoutingAffinityLaneRecord,
 	RoutingCandidateFailureReport,
 	RoutingCandidateSuccessReport,
 	RoutingHealth,
 	StrategyStore,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
+import { affinityLaneDigest } from "./affinity-lane-digest";
 import { isPeekAvailable, wouldAutoUnpause } from "./peek-availability";
 import {
 	commitStrategyCandidateOrder,
 	compareStrategyCandidates,
 	filterHardExcludedCandidates,
+	hasDecidedPressureComparison,
 	isSameStrategyCandidateClass,
 	type StrategyCandidate,
 	zipStrategyCandidates,
@@ -134,6 +139,12 @@ interface SessionAffinityEntry {
 	 * spamming info on every request of a long-lived protected session.
 	 */
 	crossTierProtectionLogged: boolean;
+	/**
+	 * When a strategy's warm-owner hold first kept this owner across a
+	 * quota-pressure outclass. Null while the owner is in class and after any
+	 * owner install, so each hold episode is capped from its own first turn.
+	 */
+	pressureHoldSince: number | null;
 }
 
 /** Process-lifetime scalar counters shared across hot strategy replacement. */
@@ -260,6 +271,14 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 	>();
 	private nextRouteFailureGcAt = Number.NEGATIVE_INFINITY;
 	private routeFailureGcSweepCount = 0;
+	private restoreGate: Promise<void> | null = null;
+	/**
+	 * Lanes routed by live requests while a restore runs; null otherwise. Some
+	 * requests pin their account only once it has answered, so until then the
+	 * lane looks free to the restore.
+	 */
+	private routedDuringRestore: Set<string> | null = null;
+	private affinityRestoreHealth?: AffinityRestoreHealth;
 
 	constructor(
 		affinityTtlMs: number = TIME_CONSTANTS.ANTHROPIC_SESSION_DURATION_DEFAULT,
@@ -292,6 +311,9 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 
 	getRoutingHealth(): RoutingHealth {
 		return {
+			...(this.affinityRestoreHealth
+				? { affinityRestore: { ...this.affinityRestoreHealth } }
+				: {}),
 			affinityEntries: this.affinityEntries,
 			routeSuppressionEntries: this.routeSuppressionEntries,
 			routeSuppressionGcSweeps: this.routeSuppressionGcSweeps,
@@ -305,9 +327,9 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 
 	private affinityKey(meta: RequestMeta): string | null {
 		const laneKey = meta.affinityLaneKey ?? null;
-		if (laneKey !== null) return `lane:${laneKey}`;
+		if (laneKey !== null) return affinityLaneDigest(`lane:${laneKey}`);
 		const clientId = meta.clientSessionId ?? null;
-		return clientId !== null ? `client:${clientId}` : null;
+		return clientId !== null ? affinityLaneDigest(`client:${clientId}`) : null;
 	}
 
 	/** Strategy variants may suppress ordinary stickiness without disabling route circuits. */
@@ -360,7 +382,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 	 * why `isAccountAvailable` filtering and `autoUnpauseElapsedAccounts`
 	 * live inside `select()` rather than upstream of it.
 	 *
-	 * Deliberately NOT `@better-ccflare/core`'s `minimumRoutableTier`: that
+	 * Deliberately NOT `@hov-router/core`'s `minimumRoutableTier`: that
 	 * helper only ever sees candidates already filtered down to currently
 	 * routable ones. Reusing it here over CONFIGURED (possibly unavailable)
 	 * candidates would misreport a rate-limited best tier as "not
@@ -402,6 +424,137 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 		return {
 			candidateId: mapping.candidateId,
 			accountId: mapping.accountId,
+		};
+	}
+
+	protected retainsOrdinaryOwners(): boolean {
+		return true;
+	}
+
+	affinityRestoreGate(): Promise<void> | null {
+		return this.restoreGate;
+	}
+
+	beginAffinityRestore(): AffinityRestoreSession | null {
+		if (this.affinityRestoreHealth?.state === "pending") return null;
+		this.affinityRestoreHealth = {
+			state: this.retainsOrdinaryOwners() ? "pending" : "skipped",
+			recordsRead: 0,
+			pinsRestored: 0,
+			durationMs: null,
+			abandonReason: null,
+		};
+		if (this.affinityRestoreHealth.state === "skipped") return null;
+		this.routedDuringRestore = new Set();
+		let resolveGate!: () => void;
+		this.restoreGate = new Promise<void>((resolve) => {
+			resolveGate = resolve;
+		});
+		const openGate = () => {
+			this.restoreGate = null;
+			resolveGate();
+		};
+		let finished = false;
+		return {
+			ttlMs: this.affinityTtlMs,
+			install: (records) =>
+				finished ? 0 : this.installAffinityRecords(records),
+			openGate,
+			finish: (outcome) => {
+				if (finished) return;
+				finished = true;
+				this.routedDuringRestore = null;
+				this.affinityRestoreHealth = { ...outcome };
+				openGate();
+			},
+		};
+	}
+
+	/** Restore map state without manufacturing a routing decision or a recent pick. */
+	private installAffinityRecords(records: RoutingAffinityLaneRecord[]): number {
+		const now = this.now();
+		for (const [digest, entry] of this.affinity) {
+			if (now - entry.assignedAt >= this.affinityTtlMs)
+				this.affinity.delete(digest);
+		}
+		const entries: Array<{ digest: string; entry: SessionAffinityEntry }> = [];
+		for (const { digest, owner } of records) {
+			if (!owner || now - owner.assignedAt >= this.affinityTtlMs) continue;
+			const assignedAt = Math.min(owner.assignedAt, now);
+			const upgradedAt =
+				owner.upgradedAt === undefined ? null : Math.min(owner.upgradedAt, now);
+			const pressureHoldSince =
+				owner.pressureHoldSince === undefined
+					? null
+					: Math.min(owner.pressureHoldSince, now);
+			const suppressUpgradesUntil = owner.suppressUpgradesUntil ?? null;
+			if (
+				owner.fallbackCandidateId === owner.candidateId ||
+				(upgradedAt !== null && upgradedAt > assignedAt) ||
+				(pressureHoldSince !== null && pressureHoldSince > assignedAt) ||
+				(suppressUpgradesUntil !== null &&
+					suppressUpgradesUntil > assignedAt + this.antiThrashWindowMs)
+			)
+				continue;
+			entries.push({
+				digest,
+				entry: {
+					candidateId: owner.candidateId,
+					accountId: owner.accountId,
+					fallbackCandidateId: owner.fallbackCandidateId ?? null,
+					assignedAt,
+					upgradedAt,
+					suppressUpgradesUntil,
+					pressureHoldSince,
+					installedBelowBestConfiguredTier:
+						owner.installedBelowBestConfiguredTier,
+					crossTierProtectionLogged: false,
+				},
+			});
+		}
+		entries.sort((a, b) => b.entry.assignedAt - a.entry.assignedAt);
+		let installed = 0;
+		for (const { digest, entry } of entries) {
+			if (this.affinity.size >= this.maxAffinityEntries) break;
+			if (this.affinity.has(digest) || this.routedDuringRestore?.has(digest))
+				continue;
+			this.affinity.set(digest, entry);
+			installed++;
+		}
+		return installed;
+	}
+
+	exportAffinityLaneRecord(
+		meta: RequestMeta,
+	): RoutingAffinityLaneRecord | null {
+		if (!this.retainsOrdinaryOwners()) return null;
+		const digest = this.affinityKey(meta);
+		if (digest === null) return null;
+		const observedAt = this.now();
+		const entry = this.affinity.get(digest);
+		if (!entry || observedAt - entry.assignedAt >= this.affinityTtlMs) {
+			return { digest, observedAt, owner: null };
+		}
+		return {
+			digest,
+			observedAt,
+			owner: {
+				candidateId: entry.candidateId,
+				accountId: entry.accountId,
+				assignedAt: entry.assignedAt,
+				installedBelowBestConfiguredTier:
+					entry.installedBelowBestConfiguredTier,
+				...(entry.fallbackCandidateId === null
+					? {}
+					: { fallbackCandidateId: entry.fallbackCandidateId }),
+				...(entry.upgradedAt === null ? {} : { upgradedAt: entry.upgradedAt }),
+				...(entry.suppressUpgradesUntil === null
+					? {}
+					: { suppressUpgradesUntil: entry.suppressUpgradesUntil }),
+				...(entry.pressureHoldSince === null
+					? {}
+					: { pressureHoldSince: entry.pressureHoldSince }),
+			},
 		};
 	}
 
@@ -455,6 +608,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 			suppressUpgradesUntil: null,
 			installedBelowBestConfiguredTier,
 			crossTierProtectionLogged: false,
+			pressureHoldSince: null,
 		});
 		return true;
 	}
@@ -513,6 +667,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 			suppressUpgradesUntil: null,
 			installedBelowBestConfiguredTier: false,
 			crossTierProtectionLogged: false,
+			pressureHoldSince: null,
 		});
 		meta.routeHomeAction = action;
 		return action;
@@ -817,6 +972,21 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 		return false;
 	}
 
+	/**
+	 * Opt-in bounded hold for a sticky owner that a challenger outclasses only
+	 * by quota pressure. `ownerIdleMs` is the gap since the owner last served
+	 * this session (Infinity when a fallback served the previous turn);
+	 * `heldForMs` is how long the current hold episode has lasted (0 if none).
+	 */
+	protected holdsWarmOwnerAcrossQuotaPressure(
+		_owner: StrategyCandidate,
+		_challenger: StrategyCandidate,
+		_ownerIdleMs: number,
+		_heldForMs: number,
+	): boolean {
+		return false;
+	}
+
 	/** Strategy variants may invalidate an ordinary sticky owner. */
 	protected canRetainAffinityOwner(
 		_candidate: StrategyCandidate,
@@ -957,6 +1127,8 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 		if (otherwiseAvailable.length === 0) {
 			return commitStrategyCandidateOrder([], meta);
 		}
+		if (routeCircuitKey !== null)
+			this.routedDuringRestore?.add(routeCircuitKey);
 
 		// GC before any directive-aware return so a retained overlay cannot keep
 		// unrelated expired mappings alive.
@@ -1111,6 +1283,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 						installedBelowBestConfiguredTier:
 							retainedOwnerInstalledBelowBestConfiguredTier(),
 						crossTierProtectionLogged: false,
+						pressureHoldSince: null,
 					};
 					this.affinity.set(affinityKey, mapping);
 				} else {
@@ -1124,6 +1297,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 						mapping.installedBelowBestConfiguredTier =
 							retainedOwnerInstalledBelowBestConfiguredTier();
 						mapping.crossTierProtectionLogged = false;
+						mapping.pressureHoldSince = null;
 						// Anti-thrash state belongs to the owner it was measured
 						// against. Installing a DIFFERENT owner here without clearing
 						// it lets the replacement inherit a predecessor's upgrade
@@ -1357,35 +1531,56 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 				);
 				const ranked = this.rankByLeastUsed(available, now, meta);
 				const best = ranked[0];
-				if (
-					mapped &&
-					best &&
-					this.canRetainAffinityOwner(mapped, now, meta) &&
-					(isSameStrategyCandidateClass(mapped, best, meta) ||
-						this.preservesAffinityAcrossQuotaPressure(mapped, best))
-				) {
-					// STICKY hit: keep the client on its account (prompt-cache reuse).
-					// Refresh assignedAt so an active session keeps its mapping alive.
-					mapping.assignedAt = now;
-					mapping.fallbackCandidateId = null;
-					// The owner is no longer cross-tier outclassed (if it ever was):
-					// end any in-progress protection episode so the next one logs
-					// at info again.
-					mapping.crossTierProtectionLogged = false;
-					const others = this.rankByLeastUsed(
-						available.filter(
-							(candidate) =>
-								candidate.routing.candidateId !== mapped.routing.candidateId,
-						),
-						now,
-						meta,
-					);
-					this.log.debug("Sticky route selected", {
-						candidateId: mapped.routing.candidateId,
-						fallbackCount: others.length,
-						affinityLanePresent: meta.affinityLaneKey != null,
-					});
-					return commitStrategyCandidateOrder([mapped, ...others], meta);
+				if (mapped && best && this.canRetainAffinityOwner(mapped, now, meta)) {
+					const keepsClass =
+						isSameStrategyCandidateClass(mapped, best, meta) ||
+						this.preservesAffinityAcrossQuotaPressure(mapped, best);
+					// orderWithActiveFallback refreshes assignedAt on fallback turns,
+					// so a pending fallback means the owner's cache did not serve the
+					// previous turn and must not count as warm.
+					const ownerIdleMs =
+						mapping.fallbackCandidateId === null
+							? now - mapping.assignedAt
+							: Number.POSITIVE_INFINITY;
+					const warmPressureHold =
+						!keepsClass &&
+						this.holdsWarmOwnerAcrossQuotaPressure(
+							mapped,
+							best,
+							ownerIdleMs,
+							now - (mapping.pressureHoldSince ?? now),
+						);
+					if (keepsClass || warmPressureHold) {
+						// STICKY hit: keep the client on its account (prompt-cache reuse).
+						// Refresh assignedAt so an active session keeps its mapping alive.
+						mapping.assignedAt = now;
+						mapping.fallbackCandidateId = null;
+						// The owner is no longer cross-tier outclassed (if it ever was):
+						// end any in-progress protection episode so the next one logs
+						// at info again.
+						mapping.crossTierProtectionLogged = false;
+						// Missing/incomparable usage cannot end an existing hold episode.
+						if (warmPressureHold) {
+							mapping.pressureHoldSince ??= now;
+						} else if (hasDecidedPressureComparison(mapped, best, meta)) {
+							mapping.pressureHoldSince = null;
+						}
+						const others = this.rankByLeastUsed(
+							available.filter(
+								(candidate) =>
+									candidate.routing.candidateId !== mapped.routing.candidateId,
+							),
+							now,
+							meta,
+						);
+						this.log.debug("Sticky route selected", {
+							candidateId: mapped.routing.candidateId,
+							fallbackCount: others.length,
+							warmPressureHold,
+							affinityLanePresent: meta.affinityLaneKey != null,
+						});
+						return commitStrategyCandidateOrder([mapped, ...others], meta);
+					}
 				}
 
 				if (mapped && best) {
@@ -1490,6 +1685,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 								candidates,
 							);
 						mapping.crossTierProtectionLogged = false;
+						mapping.pressureHoldSince = null;
 					}
 					// This line fires for both remaps the at-home guard deliberately
 					// allows: a same-tier pressure-band outclass, and a displaced
@@ -1576,6 +1772,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 									candidates,
 								);
 							mapping.crossTierProtectionLogged = false;
+							mapping.pressureHoldSince = null;
 							this.log.info(
 								"Upgraded route owner failed inside anti-thrash window",
 								{
@@ -1627,6 +1824,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 								candidates,
 							);
 						mapping.crossTierProtectionLogged = false;
+						mapping.pressureHoldSince = null;
 						this.log.info("Unavailable equal/worse route owner remapped", {
 							candidateId: fallback.routing.candidateId,
 							affinityLanePresent: meta.affinityLaneKey != null,
@@ -1663,6 +1861,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 						candidates,
 					),
 				crossTierProtectionLogged: false,
+				pressureHoldSince: null,
 			});
 			this.log.debug("Least-used route owner assigned", {
 				candidateId: chosen.routing.candidateId,

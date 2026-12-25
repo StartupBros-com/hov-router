@@ -14,11 +14,8 @@ import {
 	agentRegistry,
 	WorkspacePersistence,
 	workspacePersistence,
-} from "@better-ccflare/agents";
-import {
-	DatabaseFactory,
-	type DatabaseOperations,
-} from "@better-ccflare/database";
+} from "@hov-router/agents";
+import { DatabaseFactory, type DatabaseOperations } from "@hov-router/database";
 import type { ModelCatalog } from "../../model-catalog";
 import {
 	interceptAndModifyRequest,
@@ -26,7 +23,7 @@ import {
 } from "../agent-interceptor";
 
 // The `agentRegistry` singleton used below defaults to persisting workspace
-// state to the real `~/.better-ccflare/workspaces.json`. Redirect it to an
+// state to the real `~/.hov-router/workspaces.json`. Redirect it to an
 // isolated tmp-dir file for the lifetime of this test file so no test here
 // can ever touch the developer's real file.
 let workspacePersistenceTmpDir: string;
@@ -176,10 +173,21 @@ describe("interceptAndModifyRequest - rewrite guard integration", () => {
 	test("preference targets a model absent from a live catalog => no rewrite, agentUsed set (header path)", async () => {
 		await dbOps.setAgentPreference("guard-header-agent", "claude-opus-model");
 		const buffer = toArrayBuffer(createMockRequestBody());
-		const result = await interceptAndModifyRequest(
+		const ignored = await interceptAndModifyRequest(
 			buffer,
 			dbOps,
 			new Headers({ "x-anthropic-agent-id": "guard-header-agent" }),
+			{
+				getModelCatalog: async () =>
+					liveCatalog(["claude-3-5-sonnet-20241022", "claude-opus-model"]),
+			},
+		);
+		expect(ignored.agentUsed).toBeNull();
+		expect(ignored.modifiedBody).toBe(buffer);
+		const result = await interceptAndModifyRequest(
+			buffer,
+			dbOps,
+			new Headers({ "x-hov-router-agent-id": "guard-header-agent" }),
 			{
 				getModelCatalog: async () =>
 					liveCatalog(["claude-3-5-sonnet-20241022"]),
@@ -200,7 +208,7 @@ describe("interceptAndModifyRequest - rewrite guard integration", () => {
 		const result = await interceptAndModifyRequest(
 			buffer,
 			dbOps,
-			new Headers({ "x-anthropic-agent-id": "guard-header-agent-ok" }),
+			new Headers({ "x-hov-router-agent-id": "guard-header-agent-ok" }),
 			{
 				getModelCatalog: async () =>
 					liveCatalog(["claude-3-5-sonnet-20241022", "claude-opus-model"]),
@@ -284,7 +292,7 @@ describe("interceptAndModifyRequest - rewrite guard integration", () => {
 		const result = await interceptAndModifyRequest(
 			buffer,
 			dbOps,
-			new Headers({ "x-anthropic-agent-id": "force-header-agent" }),
+			new Headers({ "x-hov-router-agent-id": "force-header-agent" }),
 			{
 				// A catalog that *would* allow the rewrite, so the only thing
 				// stopping it is the setting under test.
@@ -305,7 +313,7 @@ describe("interceptAndModifyRequest - rewrite guard integration", () => {
 		const result = await interceptAndModifyRequest(
 			buffer,
 			dbOps,
-			new Headers({ "x-anthropic-agent-id": "force-header-agent" }),
+			new Headers({ "x-hov-router-agent-id": "force-header-agent" }),
 			{
 				getModelCatalog: async () =>
 					liveCatalog(["claude-3-5-sonnet-20241022", "claude-opus-model"]),
@@ -377,7 +385,7 @@ describe("interceptAndModifyRequest - rewrite guard integration", () => {
 	});
 });
 
-// Opus 5.5, Sonnet 5.5 and Fable 5.1 answer a forced tool_choice with HTTP
+// Opus 5.5, Sonnet 5.5, Fable 5.1 and Fable 5.2 answer a forced tool_choice with HTTP
 // 400. A rewrite that moves a forced-tool request onto one of them turns a
 // working request into a failing one, so the interceptor must decline it.
 describe("interceptAndModifyRequest - forced tool_choice guard", () => {
@@ -444,7 +452,7 @@ describe("interceptAndModifyRequest - forced tool_choice guard", () => {
 			const result = await interceptAndModifyRequest(
 				buffer,
 				dbOps,
-				new Headers({ "x-anthropic-agent-id": agentId }),
+				new Headers({ "x-hov-router-agent-id": agentId }),
 				{ getModelCatalog: catalog },
 			);
 			expect(result.agentUsed).toBe(agentId);
@@ -461,7 +469,7 @@ describe("interceptAndModifyRequest - forced tool_choice guard", () => {
 		const result = await interceptAndModifyRequest(
 			buffer,
 			dbOps,
-			new Headers({ "x-anthropic-agent-id": "forced-header-auto" }),
+			new Headers({ "x-hov-router-agent-id": "forced-header-auto" }),
 			{ getModelCatalog: catalog },
 		);
 		expect(result.appliedModel).toBe(REJECTING);
@@ -474,7 +482,7 @@ describe("interceptAndModifyRequest - forced tool_choice guard", () => {
 		const result = await interceptAndModifyRequest(
 			buffer,
 			dbOps,
-			new Headers({ "x-anthropic-agent-id": "forced-header-none" }),
+			new Headers({ "x-hov-router-agent-id": "forced-header-none" }),
 			{ getModelCatalog: catalog },
 		);
 		expect(result.appliedModel).toBe(REJECTING);
@@ -487,7 +495,7 @@ describe("interceptAndModifyRequest - forced tool_choice guard", () => {
 		const result = await interceptAndModifyRequest(
 			buffer,
 			dbOps,
-			new Headers({ "x-anthropic-agent-id": "forced-header-accepting" }),
+			new Headers({ "x-hov-router-agent-id": "forced-header-accepting" }),
 			{ getModelCatalog: catalog },
 		);
 		expect(result.appliedModel).toBe(ACCEPTING);

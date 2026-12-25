@@ -1,5 +1,6 @@
 import { EMBEDDED_INTEGRITY_CHECK_WORKER_CODE } from "./inline-integrity-check-worker";
 import type { IntegrityCheckKind } from "./integrity-check-worker";
+import { DB_WORKER_THREAD_NAMES } from "./worker-thread-names";
 
 export type { IntegrityCheckKind } from "./integrity-check-worker";
 
@@ -27,7 +28,7 @@ const DEFAULT_WORKER_TIMEOUT_MS = 10 * 60 * 1000;
  * through the worker.
  *
  * Race the worker promise against a configurable timeout (default 10 min,
- * env override `CCFLARE_INTEGRITY_CHECK_WORKER_TIMEOUT_MS`). On timeout the
+ * env override `HOV_ROUTER_INTEGRITY_CHECK_WORKER_TIMEOUT_MS`). On timeout the
  * worker is terminated and the runner returns
  * `{ ok: false, error: "worker timed out" }` — callers translate that to a
  * `corrupt` result, which releases the scheduler mutex and keeps the next
@@ -44,16 +45,24 @@ export async function runIntegrityCheckInWorker(
 	},
 ): Promise<{ ok: true } | { ok: false; error: string; timedOut?: boolean }> {
 	let worker: Worker;
+	// Terminating the worker does not release the Blob URL, so keep it and
+	// revoke it in `finally`.
+	let workerUrl: string | undefined;
 	if (EMBEDDED_INTEGRITY_CHECK_WORKER_CODE) {
 		const workerCode = Buffer.from(
 			EMBEDDED_INTEGRITY_CHECK_WORKER_CODE,
 			"base64",
 		).toString("utf8");
 		const blob = new Blob([workerCode], { type: "text/javascript" });
-		worker = new Worker(URL.createObjectURL(blob), { smol: true });
+		workerUrl = URL.createObjectURL(blob);
+		worker = new Worker(workerUrl, {
+			smol: true,
+			name: DB_WORKER_THREAD_NAMES.integrityCheck,
+		});
 	} else {
 		worker = new Worker(
 			new URL("./integrity-check-worker.ts", import.meta.url).href,
+			{ name: DB_WORKER_THREAD_NAMES.integrityCheck },
 		);
 	}
 
@@ -88,6 +97,7 @@ export async function runIntegrityCheckInWorker(
 	} finally {
 		if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
 		worker.terminate();
+		if (workerUrl) URL.revokeObjectURL(workerUrl);
 	}
 }
 
@@ -95,7 +105,7 @@ function resolveTimeoutMs(override?: number): number {
 	if (override !== undefined && Number.isInteger(override) && override > 0) {
 		return override;
 	}
-	const raw = process.env.CCFLARE_INTEGRITY_CHECK_WORKER_TIMEOUT_MS;
+	const raw = process.env.HOV_ROUTER_INTEGRITY_CHECK_WORKER_TIMEOUT_MS;
 	if (raw === undefined || raw === "") return DEFAULT_WORKER_TIMEOUT_MS;
 	const parsed = Number(raw);
 	if (!Number.isInteger(parsed) || parsed <= 0) {

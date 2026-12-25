@@ -1,6 +1,6 @@
-# @better-ccflare/security
+# @hov-router/security
 
-Centralized security utilities for path validation and sanitization in the better-ccflare monorepo.
+Centralized security utilities for path validation and sanitization in the hov-router monorepo.
 
 ## Purpose
 
@@ -24,7 +24,7 @@ This is an internal workspace package. Add it to your package dependencies:
 ```json
 {
   "dependencies": {
-    "@better-ccflare/security": "workspace:*"
+    "@hov-router/security": "workspace:*"
   }
 }
 ```
@@ -34,7 +34,7 @@ This is an internal workspace package. Add it to your package dependencies:
 ### Basic Usage
 
 ```typescript
-import { validatePath } from '@better-ccflare/security';
+import { validatePath } from '@hov-router/security';
 
 const result = validatePath('/home/user/data/file.txt', {
   description: 'user data file'
@@ -52,7 +52,7 @@ const content = readFileSync(result.resolvedPath, 'utf-8');
 ### Throw on Invalid Path
 
 ```typescript
-import { validatePathOrThrow } from '@better-ccflare/security';
+import { validatePathOrThrow } from '@hov-router/security';
 
 try {
   const safePath = validatePathOrThrow('/home/user/../../etc/passwd', {
@@ -67,7 +67,7 @@ try {
 ### Custom Allowed Directories
 
 ```typescript
-import { validatePath } from '@better-ccflare/security';
+import { validatePath } from '@hov-router/security';
 
 const result = validatePath('/opt/app/data/file.txt', {
   description: 'application data',
@@ -78,7 +78,7 @@ const result = validatePath('/opt/app/data/file.txt', {
 ### Block Symbolic Links
 
 ```typescript
-import { validatePath } from '@better-ccflare/security';
+import { validatePath } from '@hov-router/security';
 
 const result = validatePath('/home/user/link', {
   description: 'user file',
@@ -91,7 +91,7 @@ const result = validatePath('/home/user/link', {
 By default, empty strings are allowed and resolve to the current working directory. Use `allowEmpty: false` to reject empty paths:
 
 ```typescript
-import { validatePath } from '@better-ccflare/security';
+import { validatePath } from '@hov-router/security';
 
 // For user uploads: disallow empty paths to prevent security issues
 const result = validatePath(userPath, {
@@ -124,7 +124,7 @@ The `validatePath()` function implements 7 validation layers:
 
 By default, paths are allowed within:
 
-- Better-ccflare config directory (`~/.config/better-ccflare` on Linux/macOS, `AppData/Local/better-ccflare` on Windows)
+- HoV Router config directory (`~/.config/hov-router` on Linux/macOS, `AppData/Local/hov-router` on Windows)
 - Current working directory (`process.cwd()`)
 - Temp directory (cross-platform: `/tmp` on Unix, `C:\temp` on Windows)
 
@@ -239,16 +239,6 @@ Gets the default allowed base directories. Results are cached.
 
 **Returns:** Array of allowed directory paths
 
-### `clearValidationCache(): void`
-
-Clears the validation cache. Useful for testing or when path configurations change.
-
-### `getValidationCacheSize(): number`
-
-Gets the current number of cached validation results for monitoring.
-
-**Returns:** Number of cached entries
-
 ### `PathValidationOptions`
 
 ```typescript
@@ -304,23 +294,11 @@ The security package includes built-in performance optimizations:
 3. **Cached Default Paths**: Default allowed paths are computed once and reused
 4. **Optimized Cache Keys**: Minimal string operations for cache key construction
 
-### Monitoring Cache Performance
-
-```typescript
-import { getValidationCacheSize, clearValidationCache } from '@better-ccflare/security';
-
-// Monitor cache size
-console.log(`Cache entries: ${getValidationCacheSize()}`);
-
-// Clear cache if needed (e.g., after configuration changes)
-clearValidationCache();
-```
-
 ### Additional Recommendations
 
 1. **Monitor Performance**: Use APM tools to track validation overhead
 2. **Benchmark**: Test with representative workloads
-3. **Adjust Cache Size**: Modify `maxSize` in ValidationCache for your use case
+3. **Cache Size**: Fixed at `DEFAULT_CACHE_SIZE` (1,000 entries) in `src/path-validator.ts`
 
 See `packages/proxy/src/handlers/agent-interceptor.ts` for performance notes on per-request validation.
 
@@ -336,4 +314,4 @@ When adding new validation layers:
 
 ## License
 
-Part of the better-ccflare project.
+Part of the hov-router project.

@@ -1,38 +1,35 @@
-import { computeWindowStartMs, registerUIRefresh } from "@better-ccflare/core";
-import type { AnthropicUsageData, FullUsageData } from "@better-ccflare/types";
-import { useEffect, useState } from "react";
+import { computeWindowStartMs, registerUIRefresh } from "@hov-router/core";
+import type { FullUsageData } from "@hov-router/types";
+import {
+	formatClockTime,
+	isFutureDeadline,
+	sameResetKeepers,
+} from "@hov-router/ui-common";
+import { useEffect, useId, useState } from "react";
 import { formatRelativeReset } from "../../lib/pool-usage";
 import { cn, formatShortDuration } from "../../lib/utils";
 import {
 	isAnthropicPeakHour,
 	isZaiPeakHour,
+	providerHasNoQuotaTracking,
 	providerShowsCreditsBalance,
-	providerShowsWeeklyUsage,
 } from "../../utils/provider-utils";
 import { LiveCountdown } from "../LiveCountdown";
+import { Meter } from "../ui/meter";
 import { Progress } from "../ui/progress";
+import { StatusPill } from "../ui/status-pill";
+import { accountUsageWindows } from "./account-usage-windows";
 import {
-	collectAnthropicUsageRows,
+	displayLabel,
+	formatUsagePercent,
 	formatWindowName,
-	isWeeklyWindow,
 	severityColor,
-	type UsageDisplay,
 } from "./rate-limit-helpers";
 
-/**
- * Codex-only usage extras (plan_type, credits_balance,
- * code_review_used_percent, code_review_resets_at) come from the free
- * wham/usage poller and can be ABSENT from usageData at any moment -- live
- * traffic overwrites cached extras between polls. Not part of the public
- * FullUsageData union (see @better-ccflare/types), so every read here is
- * null-safe and simply omits the corresponding element when absent.
- */
-interface CodexUsageExtras {
-	code_review_used_percent?: number | null;
-	code_review_resets_at?: string | null;
-}
-
 interface RateLimitProgressProps {
+	bindingWindow?: string | null;
+	compact?: boolean;
+	highlightReset?: { label: string; resetTime: string } | null;
 	resetIso: string | null;
 	usageUtilization?: number | null; // Actual utilization from API (0-100)
 	usageWindow?: string | null; // Window name (e.g., "five_hour")
@@ -44,8 +41,6 @@ interface RateLimitProgressProps {
 	className?: string;
 	showWeekly?: boolean; // Whether to show weekly usage as well
 }
-
-const WINDOW_MS = 5 * 60 * 60 * 1000; // 5 hours in milliseconds
 
 function computeExpectedPct(
 	resetTime: string | null,
@@ -96,10 +91,7 @@ function formatThrottledUntil(throttledUntilMs: number, now: number): string {
 	}
 
 	const roundedUpToMinuteMs = Math.ceil(throttledUntilMs / 60000) * 60000;
-	return new Date(roundedUpToMinuteMs).toLocaleTimeString(undefined, {
-		hour: "2-digit",
-		minute: "2-digit",
-	});
+	return formatClockTime(roundedUpToMinuteMs, now);
 }
 
 // Map an Anthropic severity (or a >=100% fallback) to a Progress indicator class.
@@ -108,8 +100,8 @@ function severityIndicatorClass(
 	utilization: number | null,
 ): string | undefined {
 	const c = severityColor(severity, utilization);
-	if (c === "critical") return "bg-red-500 dark:bg-red-400";
-	if (c === "warning") return "bg-amber-500 dark:bg-amber-400";
+	if (c === "critical") return "bg-(--danger-solid)";
+	if (c === "warning") return "bg-(--warning-solid)";
 	return undefined;
 }
 
@@ -135,6 +127,27 @@ function computeProjectedMessage(
 	return `Resets ${formatShortDuration(timeToExhaustMs - remaining)} before exhaustion`;
 }
 
+/** Compact empty state: untracked by design reads differently from missing data. */
+function MissingQuota({ provider }: { provider: string }) {
+	return providerHasNoQuotaTracking(provider) ? (
+		<div
+			className="grid min-w-0 grid-cols-[minmax(0,7rem)_minmax(2rem,1fr)_2.5rem] items-center gap-x-2 text-xs text-muted-foreground @[25rem]:grid-cols-[minmax(0,7rem)_minmax(2rem,1fr)_2.5rem_4.75rem]"
+			title="The router doesn't poll this provider for quota or credit usage."
+		>
+			<span>Quota not tracked</span>
+			<span
+				aria-hidden="true"
+				className="h-1.5 rounded-full border border-dashed border-muted-foreground/40"
+			/>
+			<span className="sr-only">
+				The router doesn't poll this provider for quota or credit usage.
+			</span>
+		</div>
+	) : (
+		<p className="text-xs text-muted-foreground">Usage unavailable</p>
+	);
+}
+
 export function RateLimitProgress({
 	resetIso,
 	usageUtilization,
@@ -146,58 +159,41 @@ export function RateLimitProgress({
 	provider,
 	className,
 	showWeekly = false,
+	compact = false,
+	highlightReset,
+	bindingWindow,
 }: RateLimitProgressProps) {
+	const refreshId = useId();
 	const [now, setNow] = useState(Date.now());
 
 	useEffect(() => {
 		const unregisterInterval = registerUIRefresh({
-			id: "rate-limit-progress-update",
+			id: `rate-limit-progress-update-${refreshId}`,
 			callback: () => setNow(Date.now()),
 			seconds: 30,
 			description: "Rate limit progress UI update",
 		});
 		return unregisterInterval;
-	}, []);
+	}, [refreshId]);
 
-	// Codex has no usage-polling endpoint, so gaps in its data are routine (the
-	// weekly percentage arrives only piggybacked on real traffic). The weekly bar
-	// is its only quota bar and must stay on screen through those gaps, saying
-	// "Data unavailable" instead of vanishing — a missing bar reads as "no limit".
 	const isCodex = provider === "codex";
+	const refreshDelayed = isFutureDeadline(usageRateLimitedUntil, now);
+	const pacingActive = isFutureDeadline(usageThrottledUntil, now);
 
 	// Allow null resetIso for providers that show usage data (like NanoGPT in PayG mode)
 	// but still render null if there's no resetIso and no usage data to show
-	if (!isCodex && !resetIso && !usageData && !usageRateLimitedUntil)
+	if (
+		!compact &&
+		!isCodex &&
+		!resetIso &&
+		!usageData &&
+		!refreshDelayed &&
+		!pacingActive
+	)
 		return null;
 
-	// Show explicit rate-limited state when the Anthropic usage API returned 429
-	// and we have no cached data to show.
-	if (
-		usageRateLimitedUntil != null &&
-		!usageData &&
-		(provider === "anthropic" || provider === "codex")
-	) {
-		const retryAfterDate = new Date(usageRateLimitedUntil);
-		const retryTimeText = retryAfterDate.toLocaleTimeString(undefined, {
-			hour: "2-digit",
-			minute: "2-digit",
-		});
-		return (
-			<div className={cn("space-y-2", className)}>
-				<div className="flex items-center justify-between">
-					<span className="text-xs text-amber-600 dark:text-amber-400">
-						Rate limited — usage data unavailable
-					</span>
-					<span className="text-xs text-muted-foreground">
-						Retry after {retryTimeText}
-					</span>
-				</div>
-			</div>
-		);
-	}
-
 	// Kilo Gateway: show credit balance in USD instead of a utilization window
-	if (providerShowsCreditsBalance(provider) && usageData) {
+	if (!compact && providerShowsCreditsBalance(provider) && usageData) {
 		const kiloData = usageData as {
 			remainingUsd?: number;
 			totalMicrodollarsAcquired?: number;
@@ -221,296 +217,31 @@ export function RateLimitProgress({
 		}
 	}
 
-	const resetTime = resetIso ? new Date(resetIso).getTime() : Date.now();
+	const { usages, isNanoGPTData, hasAnthropicStyleData } = accountUsageWindows(
+		{
+			resetIso,
+			usageUtilization,
+			usageWindow,
+			usageData,
+			provider,
+			showWeekly,
+			compact,
+		},
+		now,
+	);
 
-	// Determine which usage windows to display
-	const usages: UsageDisplay[] = [];
-
-	// Check if this is NanoGPT usage data (has 'active' and 'daily' properties)
-	const isNanoGPTData =
-		usageData &&
-		"active" in usageData &&
-		"daily" in usageData &&
-		"monthly" in usageData;
-
-	// Check if this is Zai usage data (has 'time_limit' and 'tokens_limit' properties)
-	const isZaiData =
-		usageData && ("time_limit" in usageData || "tokens_limit" in usageData);
-
-	// Check if this is xAI/Grok usage data
-	const isXaiData = usageData && "credits" in usageData;
-
-	// Check if this is Alibaba Coding Plan usage data
-	const isAlibabaData =
-		usageData && "five_hour" in usageData && "weekly" in usageData;
-
-	// Check if this is MiniMax Token Plan usage data. The fetcher normalizes
-	// MiniMax's native `weekly_*` fields into a canonical `seven_day` window
-	// (see minimax-usage-fetcher.ts) with camelCase `resetAt` (epoch ms) on the
-	// inner object — distinct from Anthropic-style snake_case `resets_at`
-	// (ISO string). We disambiguate by inspecting the inner shape, not the
-	// provider name, so this also tolerates any future fetcher that adopts the
-	// same canonical convention. Without this guard a MiniMax payload falls
-	// into the Anthropic render branch below, `isUsageWindow` rejects both
-	// inner windows (no `resets_at`), and the 7d row collapses to "N/A".
-	const isMinimaxData = (() => {
-		if (!usageData || typeof usageData !== "object") return false;
-		if (!("five_hour" in usageData) && !("seven_day" in usageData)) {
-			return false;
-		}
-		// Anthropic-style: snake_case `resets_at` (string). MiniMax: camelCase
-		// `resetAt` (number, epoch ms). Require every present inner window
-		// to match the MiniMax shape — rejects payloads where one window
-		// looks like MiniMax and another looks like Anthropic, and rejects
-		// empty-object inner windows that would otherwise render "undefined%".
-		for (const key of ["five_hour", "seven_day"] as const) {
-			const obj = (usageData as Record<string, unknown>)[key];
-			if (obj === undefined || obj === null) continue;
-			if (typeof obj !== "object") return false;
-			const o = obj as Record<string, unknown>;
-			if (!("resetAt" in o) || "resets_at" in o) return false;
-		}
-		return true;
-	})();
-
-	// Anthropic-style quota data is shared by Anthropic and Codex; detect by shape, not provider name.
-	const hasAnthropicStyleData =
-		usageData != null &&
-		// Legacy flat windows OR the new generic limits[] array. Never NanoGPT's
-		// object-shaped `limits` — disambiguated with Array.isArray.
-		(("five_hour" in usageData && "seven_day" in usageData) ||
-			Array.isArray((usageData as { limits?: unknown }).limits)) &&
-		!isAlibabaData &&
-		!isMinimaxData &&
-		!isZaiData &&
-		!isNanoGPTData;
-
-	if (isAlibabaData && showWeekly) {
-		const alibabaData = usageData as {
-			five_hour: { percentUsed: number; resetAt: number | null };
-			weekly: { percentUsed: number; resetAt: number | null };
-			monthly: { percentUsed: number; resetAt: number | null };
-		};
-		usages.push({
-			utilization: alibabaData.five_hour.percentUsed,
-			window: "five_hour",
-			resetTime: alibabaData.five_hour.resetAt
-				? new Date(alibabaData.five_hour.resetAt).toISOString()
-				: null,
-		});
-		usages.push({
-			utilization: alibabaData.weekly.percentUsed,
-			window: "weekly",
-			resetTime: alibabaData.weekly.resetAt
-				? new Date(alibabaData.weekly.resetAt).toISOString()
-				: null,
-		});
-		usages.push({
-			utilization: alibabaData.monthly.percentUsed,
-			window: "monthly",
-			resetTime: alibabaData.monthly.resetAt
-				? new Date(alibabaData.monthly.resetAt).toISOString()
-				: null,
-		});
-	} else if (isMinimaxData && showWeekly) {
-		// MiniMax Token Plan usage data — show 5-hour and 7-day windows from
-		// each window's own `utilization` and `resetAt` (camelCase, epoch ms).
-		// Do NOT collapse to a single `usageUtilization` row: that fallback
-		// takes the most-restrictive window across all accounts and hides
-		// the second window entirely.
-		const minimaxData = usageData as {
-			five_hour?: {
-				utilization: number | null;
-				resetAt: number | null;
-			} | null;
-			seven_day?: {
-				utilization: number | null;
-				resetAt: number | null;
-			} | null;
-		};
-		const fiveHourUtil = minimaxData.five_hour?.utilization;
-		if (typeof fiveHourUtil === "number") {
-			usages.push({
-				utilization: fiveHourUtil,
-				window: "five_hour",
-				resetTime:
-					minimaxData.five_hour &&
-					typeof minimaxData.five_hour.resetAt === "number"
-						? new Date(minimaxData.five_hour.resetAt).toISOString()
-						: null,
-			});
-		}
-		const sevenDayUtil = minimaxData.seven_day?.utilization;
-		if (typeof sevenDayUtil === "number") {
-			usages.push({
-				utilization: sevenDayUtil,
-				window: "seven_day",
-				resetTime:
-					minimaxData.seven_day &&
-					typeof minimaxData.seven_day.resetAt === "number"
-						? new Date(minimaxData.seven_day.resetAt).toISOString()
-						: null,
-			});
-		}
-	} else if (isXaiData && showWeekly) {
-		// xAI/Grok usage data - show Grok Build credits utilization.
-		const xaiData = usageData as {
-			credits?: { utilization: number; resets_at: string | null };
-		};
-		if (xaiData.credits) {
-			usages.push({
-				utilization: xaiData.credits.utilization,
-				window: "credits",
-				resetTime: xaiData.credits.resets_at,
-			});
-		}
-	} else if (isZaiData && showWeekly) {
-		// Zai usage data - show tokens_limit (5-hour token quota) and time_limit (peak-hour limit)
-		const zaiData = usageData as {
-			time_limit?: { percentage: number; resetAt: number } | null;
-			tokens_limit?: { percentage: number; resetAt: number } | null;
-			tokens_limit_weekly?: { percentage: number; resetAt: number } | null;
-		};
-
-		// Tokens limit usage (5-hour token quota)
-		if (zaiData.tokens_limit) {
-			usages.push({
-				utilization: zaiData.tokens_limit.percentage,
-				window: "tokens_limit",
-				resetTime: zaiData.tokens_limit.resetAt
-					? new Date(zaiData.tokens_limit.resetAt).toISOString()
-					: null,
-			});
-		}
-
-		// Weekly token quota (absent on single-window plans)
-		if (zaiData.tokens_limit_weekly) {
-			usages.push({
-				utilization: zaiData.tokens_limit_weekly.percentage,
-				window: "tokens_limit_weekly",
-				resetTime: zaiData.tokens_limit_weekly.resetAt
-					? new Date(zaiData.tokens_limit_weekly.resetAt).toISOString()
-					: null,
-			});
-		}
-
-		// Time limit usage (peak-hour quota)
-		if (zaiData.time_limit) {
-			usages.push({
-				utilization: zaiData.time_limit.percentage,
-				window: "time_limit",
-				resetTime: zaiData.time_limit.resetAt
-					? new Date(zaiData.time_limit.resetAt).toISOString()
-					: null,
-			});
-		}
-	} else if (isNanoGPTData && showWeekly) {
-		// NanoGPT usage data - show daily and monthly windows
-		const nanogptData = usageData as {
-			active: boolean;
-			daily: { percentUsed: number; resetAt: number };
-			monthly: { percentUsed: number; resetAt: number };
-		};
-
-		// Only show usage if subscription is active
-		if (nanogptData.active) {
-			// Daily usage
-			if (nanogptData.daily) {
-				usages.push({
-					utilization: nanogptData.daily.percentUsed * 100, // Convert 0-1 to 0-100
-					window: "daily",
-					resetTime: new Date(nanogptData.daily.resetAt).toISOString(),
-				});
-			}
-
-			// Monthly usage
-			if (nanogptData.monthly) {
-				usages.push({
-					utilization: nanogptData.monthly.percentUsed * 100, // Convert 0-1 to 0-100
-					window: "monthly",
-					resetTime: new Date(nanogptData.monthly.resetAt).toISOString(),
-				});
-			}
-		} else {
-			// PayG mode - show that no subscription is active
-			usages.push({
-				utilization: null,
-				window: "daily",
-				resetTime: null,
-			});
-		}
-	} else if (hasAnthropicStyleData && showWeekly) {
-		// Anthropic usage data - show 5-hour, weekly, and any per-model weekly
-		// tier (opus, sonnet, and future tiers such as Fable) generically.
-		const rows = collectAnthropicUsageRows(
-			usageData as unknown as AnthropicUsageData,
-			{
-				utilization: usageUtilization ?? null,
-				resetTime: resetIso,
-			},
-		);
-		// Codex: drop the 5-hour row entirely. Its percentage is either absent or
-		// borrowed from the time-elapsed fallback, so the bar showed how much of
-		// the window had passed as if it were consumption. The weekly window is
-		// what actually limits a Codex account, and it is the only bar kept here.
-		usages.push(
-			...(isCodex ? rows.filter((row) => row.window !== "five_hour") : rows),
-		);
-	} else if (
-		providerShowsWeeklyUsage(provider) &&
-		usageUtilization !== null &&
-		usageUtilization !== undefined &&
-		usageWindow &&
-		// Never let the 5-hour window back in for Codex through this fallback.
-		!(isCodex && usageWindow === "five_hour")
-	) {
-		// Fallback: show only the most restrictive window
-		usages.push({
-			utilization: usageUtilization,
-			window: usageWindow,
-			resetTime: resetIso,
-		});
-	} else if (isCodex) {
-		// Back door closed: the time-based bar below is hardcoded to a 5-hour
-		// window, so without this branch removing the Codex 5h row above would just
-		// bring it back through here whenever data is missing. Show the weekly
-		// window as unavailable instead — the render path already prints "N/A" and
-		// "Data unavailable" for a null utilization.
-		usages.push({ utilization: null, window: "seven_day", resetTime: null });
-	} else {
-		// Use time-based percentage for non-Anthropic or when no usage data is available
-		const percentage = Math.min(
-			100,
-			Math.max(0, ((now - (resetTime - WINDOW_MS)) / WINDOW_MS) * 100),
-		);
-		usages.push({
-			utilization: percentage as number | null,
-			window: null,
-			resetTime: resetIso,
-		});
-	}
-
-	// Codex code-review quota: a flat scalar pair on usageData (NOT a
-	// window-shaped object -- see api-usage.ts), rendered as its own row
-	// styled like the other window bars. Absent whenever the wham/usage
-	// poller hasn't reported it yet or a live-traffic snapshot dropped it.
-	if (provider === "codex" && showWeekly && usageData) {
-		const codexExtras = usageData as CodexUsageExtras;
-		if (
-			typeof codexExtras.code_review_used_percent === "number" &&
-			Number.isFinite(codexExtras.code_review_used_percent)
-		) {
-			usages.push({
-				utilization: codexExtras.code_review_used_percent,
-				window: "code_review",
-				resetTime: codexExtras.code_review_resets_at ?? null,
-				label: "Code Review",
-			});
-		}
-	}
-
+	const inactiveNanoGPT =
+		isNanoGPTData && (usageData as { active?: boolean }).active === false;
 	const isZaiPeak = provider === "zai" && isZaiPeakHour(now);
 	const isAnthropicPeak = provider === "anthropic" && isAnthropicPeakHour(now);
+	const anyBinding = usages.some(
+		(usage) =>
+			Boolean(usage.window) &&
+			usage.utilization != null &&
+			Number.isFinite(usage.utilization) &&
+			usage.utilization >= 0 &&
+			(usage.isActive || usage.window === bindingWindow),
+	);
 	const throttledWindowSet = new Set(usageThrottledWindows);
 
 	// The throttle notice normally rides along inside the throttled window's row.
@@ -527,51 +258,47 @@ export function RateLimitProgress({
 	// suppresses a window's row, so it is the only one that can orphan a notice.
 	const hasOrphanThrottledWindow =
 		isCodex &&
-		usageThrottledUntil != null &&
+		pacingActive &&
 		usageThrottledWindows.some((window) => !renderedWindows.has(window));
 
+	const resetKeepers = sameResetKeepers(usages.map((usage) => usage.resetTime));
 	return (
-		<div className={cn("space-y-3", className)}>
-			{provider === "zai" && (
+		<div
+			className={cn(
+				// Compact rows lay out by the width of a container their caller marks
+				// with @container.
+				compact ? "min-w-0 space-y-1.5" : "space-y-3",
+				className,
+			)}
+		>
+			{!compact && provider === "zai" && (
 				<div className="flex items-center gap-2">
-					<span
-						className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium rounded-full ${
-							isZaiPeak
-								? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400"
-								: "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
-						}`}
-					>
+					<StatusPill tone={isZaiPeak ? "warning" : "success"}>
 						<span
-							className={`h-1.5 w-1.5 rounded-full ${isZaiPeak ? "bg-orange-500" : "bg-green-500"}`}
+							className={`h-1.5 w-1.5 rounded-full ${isZaiPeak ? "bg-(--warning-solid)" : "bg-(--success-solid)"}`}
 						/>
 						{isZaiPeak ? "Peak hours (14:00–18:00 SGT)" : "Off-peak hours"}
-					</span>
+					</StatusPill>
 				</div>
 			)}
-			{provider === "anthropic" && (
+			{!compact && provider === "anthropic" && (
 				<div className="flex items-center gap-2">
-					<span
-						className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium rounded-full ${
-							isAnthropicPeak
-								? "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400"
-								: "bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400"
-						}`}
-					>
+					<StatusPill tone={isAnthropicPeak ? "warning" : "success"}>
 						<span
-							className={`h-1.5 w-1.5 rounded-full ${isAnthropicPeak ? "bg-orange-500" : "bg-green-500"}`}
+							className={`h-1.5 w-1.5 rounded-full ${isAnthropicPeak ? "bg-(--warning-solid)" : "bg-(--success-solid)"}`}
 						/>
 						{isAnthropicPeak
 							? "Peak hours (5–11am PT, weekdays)"
 							: "Off-peak hours"}
-					</span>
+					</StatusPill>
 				</div>
 			)}
-			{hasOrphanThrottledWindow && usageThrottledUntil != null && (
+			{!compact && hasOrphanThrottledWindow && usageThrottledUntil != null && (
 				<div className="flex items-center justify-between">
-					<span className="text-xs text-amber-600 dark:text-amber-400">
-						Usage throttling enabled; requests are being delayed
+					<span className="text-xs text-(--warning)">
+						Pacing active; affected windows may delay requests
 					</span>
-					<span className="text-xs text-amber-600 dark:text-amber-400">
+					<span className="text-xs text-(--warning)">
 						{(() => {
 							const throttledLabel = formatThrottledUntil(
 								usageThrottledUntil,
@@ -584,35 +311,209 @@ export function RateLimitProgress({
 					</span>
 				</div>
 			)}
+			{compact && (
+				<p className="text-xs text-muted-foreground xl:hidden">
+					Usage and resets
+				</p>
+			)}
+			{compact &&
+				usages.length === 0 &&
+				!providerShowsCreditsBalance(provider) && (
+					<MissingQuota provider={provider} />
+				)}
+			{refreshDelayed && usageRateLimitedUntil != null && (
+				<p className="col-span-2 text-xs text-(--warning)">
+					Usage refresh delayed — retry after{" "}
+					{formatClockTime(
+						Math.ceil(usageRateLimitedUntil / 60_000) * 60_000,
+						now,
+					)}
+				</p>
+			)}
+			{compact && pacingActive && usageThrottledUntil != null && (
+				<p className="col-span-2 text-xs text-(--warning)">
+					Pacing active; affected windows may delay requests.{" "}
+					{formatThrottledUntil(usageThrottledUntil, now).startsWith(
+						"Less than",
+					)
+						? formatThrottledUntil(usageThrottledUntil, now)
+						: `Until ${formatThrottledUntil(usageThrottledUntil, now)}`}
+				</p>
+			)}
+			{compact && providerShowsCreditsBalance(provider) && (
+				<div className="col-span-2">
+					{!usageData || !("remainingUsd" in usageData) ? (
+						<p className="text-xs text-muted-foreground">Credits unavailable</p>
+					) : (
+						<RateLimitProgress
+							resetIso={resetIso}
+							usageData={usageData}
+							provider={provider}
+						/>
+					)}
+				</div>
+			)}
 			{usages.map((usage, _index) => {
+				const keeperIndex = resetKeepers[_index];
+				const keeper = keeperIndex != null ? usages[keeperIndex] : undefined;
+				const keeperLabel = keeper ? displayLabel(keeper) : null;
+				if (compact) {
+					if (providerShowsCreditsBalance(provider)) return null;
+					if (inactiveNanoGPT && usage.window === "daily")
+						return (
+							<p key="payg" className="text-xs text-muted-foreground">
+								No subscription (PayG mode)
+							</p>
+						);
+					if (!usage.window)
+						return <MissingQuota key="unavailable" provider={provider} />;
+					const percentage = usage.utilization;
+					const known =
+						percentage != null &&
+						Number.isFinite(percentage) &&
+						percentage >= 0;
+					const exhausted = known && percentage >= 100;
+					const label = displayLabel(usage);
+					const binding = usage.isActive || usage.window === bindingWindow;
+					const strong = binding || !anyBinding;
+					const expectedPct = computeExpectedPct(
+						usage.resetTime,
+						usage.window,
+						now,
+					);
+					const pacePct =
+						!usage.synthetic &&
+						usage.resetTime &&
+						Date.parse(usage.resetTime) > now
+							? expectedPct
+							: null;
+					const highlighted =
+						highlightReset?.label === label &&
+						highlightReset.resetTime === usage.resetTime;
+					return (
+						<fieldset
+							key={`${usage.window}:${usage.label ?? "default"}`}
+							aria-label={`${label} used`}
+							className="grid min-w-0 grid-cols-[minmax(0,7rem)_minmax(2rem,1fr)_2.5rem] items-center gap-x-2 gap-y-1 text-xs @[25rem]:grid-cols-[minmax(0,7rem)_minmax(2rem,1fr)_2.5rem_4.75rem]"
+						>
+							<span
+								className={cn(
+									"text-muted-foreground",
+									binding && "font-medium text-foreground",
+								)}
+								title={
+									exhausted || binding
+										? `${exhausted ? "Exhausted. " : ""}${binding ? "Currently limiting. " : ""}${usage.window?.startsWith("seven_day_") ? "This limit applies to this model, separately from account-wide usage." : "Account-wide limit."}`
+										: undefined
+								}
+							>
+								{label}
+								{/* A spent window shows 100%, so only a limiting one names itself. */}
+								{binding && !exhausted && (
+									<span className="ml-1 font-medium text-muted-foreground">
+										{" "}
+										limiting
+									</span>
+								)}
+								{(exhausted || binding) && (
+									<span className="sr-only">
+										{" "}
+										{exhausted ? "Exhausted; " : ""}
+										{binding ? "currently limiting; " : ""}
+										{usage.window?.startsWith("seven_day_")
+											? "limit for this model"
+											: "account-wide limit"}
+									</span>
+								)}
+							</span>
+							{known ? (
+								<>
+									<div
+										className="relative min-w-0"
+										title={
+											pacePct !== null
+												? "Tick: even pace for this window"
+												: undefined
+										}
+									>
+										<Meter
+											value={Math.min(100, percentage)}
+											aria-label={`${label} used`}
+											className="h-1.5 min-w-0"
+											tone={
+												exhausted ? "exhausted" : strong ? "strong" : "weak"
+											}
+										/>
+										{pacePct !== null && (
+											<span
+												aria-hidden="true"
+												data-pace-marker=""
+												className="pointer-events-none absolute top-1/2 h-3 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-foreground ring-2 ring-background"
+												style={{ left: `${pacePct}%` }}
+											/>
+										)}
+									</div>
+									<span
+										className={cn(
+											"text-right tabular-nums",
+											exhausted && "font-medium",
+										)}
+									>
+										{formatUsagePercent(percentage)}
+										{pacePct !== null && (
+											<span className="sr-only">
+												; even pace {Math.round(pacePct)}%
+											</span>
+										)}
+									</span>
+								</>
+							) : (
+								<span className={cn("col-span-2 text-muted-foreground")}>
+									Not reported
+								</span>
+							)}
+							{usage.resetTime ? (
+								<time
+									className={cn(
+										"col-span-full text-muted-foreground tabular-nums @[25rem]:col-span-1 @[25rem]:text-right",
+										highlighted && "font-semibold text-foreground",
+									)}
+									dateTime={usage.resetTime}
+									title={new Date(usage.resetTime).toLocaleString()}
+								>
+									<span className="sr-only">
+										{highlighted ? "Sort key; " : ""}
+										{new Date(usage.resetTime).toLocaleString()} local time;{" "}
+										{keeperLabel ? `resets with ${keeperLabel}` : "Resets "}
+									</span>
+									{keeperLabel
+										? "same reset"
+										: Date.parse(usage.resetTime) <= now
+											? "Due"
+											: formatRelativeReset(Date.parse(usage.resetTime), now)}
+								</time>
+							) : (
+								<span className="col-span-full text-muted-foreground @[25rem]:col-span-1 @[25rem]:text-right">
+									<span className="sr-only">Reset </span>unknown
+								</span>
+							)}
+						</fieldset>
+					);
+				}
+
 				const percentage = usage.utilization;
-				const isAvailable = percentage !== null;
+				// `!= null`, not `!== null`: usage data crosses a JSON boundary through
+				// a cast, so a window missing its percentage field yields `undefined`.
+				// Strict inequality called such a row available and printed
+				// "undefined%" instead of "N/A".
+				const isAvailable = percentage != null;
 
 				// Group header shown before the first row of each group (limits[] rows).
 				const showGroupHeader =
 					usage.group != null && usage.group !== usages[_index - 1]?.group;
 				const groupTitle = usage.group === "session" ? "Session" : "Weekly";
 
-				// Time remaining for this specific window: rendered live via
-				// LiveCountdown (its own 1s setInterval) when a resetTime exists;
-				// windowTimeText only covers the two no-resetTime placeholder cases.
-				let windowTimeText = "";
-				if (!usage.resetTime) {
-					if (usage.window && isWeeklyWindow(usage.window)) {
-						// Weekly account/tier windows (seven_day, seven_day_opus,
-						// seven_day_sonnet, seven_day_fable, …) when reset time is unavailable.
-						windowTimeText = "Data unavailable";
-					} else if (usage.window === "daily" || usage.window === "monthly") {
-						// Special handling for NanoGPT when no subscription is active (PayG mode)
-						windowTimeText = "No subscription (PayG mode)";
-					}
-				}
-
-				// Special rendering for PayG mode - just show message without progress bar
-				if (
-					(usage.window === "daily" || usage.window === "monthly") &&
-					!usage.resetTime
-				) {
+				if (inactiveNanoGPT) {
 					return (
 						<div
 							key={`${usage.window ?? "row"}:${usage.label ?? "default"}`}
@@ -645,10 +546,10 @@ export function RateLimitProgress({
 							);
 							const isOverPacing =
 								expectedPct !== null && (percentage ?? 0) > expectedPct;
-							const isWindowThrottled = usage.window
+							const flaggedWindow = usage.window
 								? throttledWindowSet.has(usage.window)
 								: false;
-							const windowThrottleUntil = isWindowThrottled
+							const windowThrottleUntil = flaggedWindow
 								? computeWindowThrottleUntil(
 										usage.resetTime,
 										usage.window,
@@ -657,9 +558,12 @@ export function RateLimitProgress({
 									)
 								: null;
 							const throttleDisplayUntil =
-								windowThrottleUntil ?? usageThrottledUntil;
+								windowThrottleUntil ??
+								(pacingActive ? usageThrottledUntil : null);
+							const isWindowThrottled =
+								flaggedWindow && throttleDisplayUntil != null;
 							const windowLabel = usage.window
-								? (usage.label ?? formatWindowName(usage.window))
+								? displayLabel(usage)
 								: "Rate limit";
 							const projectedMessage = computeProjectedMessage(
 								usage.resetTime,
@@ -675,20 +579,40 @@ export function RateLimitProgress({
 												? (usage.label ??
 													`Usage (${formatWindowName(usage.window)})`)
 												: "Rate limit window"}
+											{/* A synthetic row holds no quota data: it is a placeholder, or its
+											    bar measures elapsed cooldown time. It never gets a quota marker. */}
+											{!usage.synthetic &&
+												usage.window != null &&
+												(usage.isActive ||
+													usage.window === bindingWindow ||
+													(percentage ?? 0) >= 100) && (
+													<span
+														className={cn(
+															"ml-1.5 font-medium",
+															(percentage ?? 0) >= 100
+																? "text-(--danger)"
+																: "text-muted-foreground",
+														)}
+													>
+														{" "}
+														{(percentage ?? 0) >= 100
+															? "exhausted"
+															: "limiting"}
+														<span className="sr-only">
+															{usage.isActive || usage.window === bindingWindow
+																? "; currently limiting"
+																: ""}
+														</span>
+													</span>
+												)}
 										</span>
 										<span
 											className={cn(
 												"text-xs font-medium text-muted-foreground",
-												isWindowThrottled &&
-													"text-amber-600 dark:text-amber-400",
+												isWindowThrottled && "text-(--warning)",
 											)}
 										>
-											{isAvailable ? `${percentage?.toFixed(0)}%` : "N/A"}
-											{usage.isActive && (
-												<span className="ml-1.5 text-[10px] font-normal uppercase tracking-wide text-red-500 dark:text-red-400">
-													binding
-												</span>
-											)}
+											{isAvailable ? formatUsagePercent(percentage) : "N/A"}
 										</span>
 									</div>
 									<div className="group relative">
@@ -705,8 +629,8 @@ export function RateLimitProgress({
 														(percentage ?? 0) <= 0
 															? "text-muted-foreground"
 															: isOverPacing
-																? "text-red-400"
-																: "text-green-400"
+																? "text-(--danger)"
+																: "text-(--success)"
 													}
 												>
 													{projectedMessage}
@@ -714,11 +638,12 @@ export function RateLimitProgress({
 											)}
 										</div>
 										<Progress
-											value={isAvailable ? percentage : 0}
+											value={isAvailable ? percentage : null}
+											aria-label={`${windowLabel} usage`}
 											className="h-2"
 											indicatorClassName={
 												isWindowThrottled
-													? "bg-amber-500 dark:bg-amber-400"
+													? "bg-(--warning-solid)"
 													: severityIndicatorClass(
 															usage.severity,
 															// Time-based fallback row (window == null) uses elapsed
@@ -745,11 +670,11 @@ export function RateLimitProgress({
 										)}
 									</div>
 									{isWindowThrottled && throttleDisplayUntil && (
-										<div className="flex items-center justify-between">
-											<span className="text-xs text-amber-600 dark:text-amber-400">
-												Usage throttling enabled; requests are being delayed
+										<div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+											<span className="text-xs text-(--warning)">
+												Pacing active; affected windows may delay requests
 											</span>
-											<span className="text-xs text-amber-600 dark:text-amber-400">
+											<span className="text-xs text-(--warning)">
 												{(() => {
 													const throttledLabel = formatThrottledUntil(
 														throttleDisplayUntil,
@@ -765,60 +690,30 @@ export function RateLimitProgress({
 								</>
 							);
 						})()}
-						{usage.resetTime && (
-							<div className="flex items-center justify-between">
-								<LiveCountdown
-									target={usage.resetTime}
-									suffix=" until refresh"
-									className="text-xs text-muted-foreground"
-								/>
-								<span className="text-xs text-muted-foreground">
-									{(usage.window && isWeeklyWindow(usage.window)) ||
-									usage.window === "weekly" ||
-									usage.window === "monthly" ||
-									usage.window === "time_limit" ||
-									usage.window === "tokens_limit"
-										? `Resets ${new Date(usage.resetTime).toLocaleString(
-												undefined,
-												{
-													month: "short",
-													day: "numeric",
-													hour: "2-digit",
-													minute: "2-digit",
-												},
-											)} (local)`
-										: `Resets ${new Date(usage.resetTime).toLocaleTimeString(
-												undefined,
-												{
-													hour: "2-digit",
-													minute: "2-digit",
-												},
-											)} (local)`}
-									{(() => {
-										const relativeReset = formatRelativeReset(
-											new Date(usage.resetTime).getTime(),
-											now,
-										);
-										return relativeReset != null ? ` · ${relativeReset}` : "";
-									})()}
-								</span>
-							</div>
-						)}
-						{!usage.resetTime &&
-							((usage.window && isWeeklyWindow(usage.window)) ||
-								usage.window === "daily" ||
-								usage.window === "monthly") && (
-								<div className="flex items-center justify-between">
+						{usage.resetTime &&
+							(keeperLabel ? (
+								<p className="text-xs text-muted-foreground">
+									Same reset as {keeperLabel}
+								</p>
+							) : (
+								<div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+									<LiveCountdown
+										target={usage.resetTime}
+										suffix=" until reset"
+										className="text-xs text-muted-foreground"
+									/>
 									<span className="text-xs text-muted-foreground">
-										{windowTimeText}
-									</span>
-									<span className="text-xs text-muted-foreground">
-										{usage.window === "daily" || usage.window === "monthly"
-											? "Using pay-as-you-go"
-											: "No reset data available"}
+										Resets {formatClockTime(Date.parse(usage.resetTime), now)}{" "}
+										(local)
 									</span>
 								</div>
-							)}
+							))}
+						{!usage.resetTime && (
+							<p className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+								{!isAvailable && <span>Data unavailable</span>}
+								<span>Reset unknown</span>
+							</p>
+						)}
 					</div>
 				);
 			})}
@@ -848,10 +743,10 @@ export function RateLimitProgress({
 					const cur = used?.currency ?? spend.currency ?? "USD";
 					const pct = spend.percent ?? null;
 					return (
-						<div className="space-y-2">
+						<div className={compact ? "col-span-2 space-y-2" : "space-y-2"}>
 							<div className="flex items-center justify-between">
 								<span className="text-xs text-muted-foreground">
-									Overage credits
+									Extra usage spent
 								</span>
 								<span className="text-xs font-medium text-muted-foreground">
 									{amount != null
@@ -864,6 +759,7 @@ export function RateLimitProgress({
 							{pct != null && (
 								<Progress
 									value={Math.min(100, Math.max(0, pct))}
+									aria-label="Extra usage spent"
 									className="h-2"
 								/>
 							)}

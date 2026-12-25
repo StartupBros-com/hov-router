@@ -8,22 +8,19 @@ import { join } from "node:path";
  * Tests the directory traversal protection in extractAgentDirectories()
  *
  * The extractor is now opt-in (gated by
- * `BETTER_CCFLARE_AGENT_WORKSPACE_AUTODISCOVER=true`); the traversal tests
+ * `HOV_ROUTER_AGENT_WORKSPACE_AUTODISCOVER=true`); the traversal tests
  * below set the flag in `beforeAll` so the assertions actually exercise the
  * extractor + path validator. A separate `describe` block verifies the gate.
  */
 
 // We need to import the function we want to test
 // Since extractAgentDirectories is not exported, we'll test via the public API
-import { agentRegistry, WorkspacePersistence } from "@better-ccflare/agents";
-import {
-	DatabaseFactory,
-	type DatabaseOperations,
-} from "@better-ccflare/database";
+import { agentRegistry, WorkspacePersistence } from "@hov-router/agents";
+import { DatabaseFactory, type DatabaseOperations } from "@hov-router/database";
 import { interceptAndModifyRequest } from "../agent-interceptor";
 
 const TEST_DB_PATH = `${process.env.TMPDIR || "/tmp"}/test-agent-interceptor-security.db`;
-const AUTODISCOVER_ENV = "BETTER_CCFLARE_AGENT_WORKSPACE_AUTODISCOVER";
+const AUTODISCOVER_ENV = "HOV_ROUTER_AGENT_WORKSPACE_AUTODISCOVER";
 
 describe("Agent Interceptor - Directory Traversal Security", () => {
 	let dbOps: DatabaseOperations;
@@ -31,7 +28,6 @@ describe("Agent Interceptor - Directory Traversal Security", () => {
 	let tmpWorkspacesDir: string;
 	let tmpWorkspacesFile: string;
 
-	// Helper function to create a mock request body with a system prompt
 	function createMockRequestBody(systemPrompt: string) {
 		return {
 			model: "claude-3-5-sonnet-20241022",
@@ -46,7 +42,6 @@ describe("Agent Interceptor - Directory Traversal Security", () => {
 		};
 	}
 
-	// Helper to convert object to ArrayBuffer
 	function toArrayBuffer(obj: Record<string, unknown>): ArrayBuffer {
 		const jsonStr = JSON.stringify(obj);
 		const encoder = new TextEncoder();
@@ -70,8 +65,8 @@ describe("Agent Interceptor - Directory Traversal Security", () => {
 
 		// Redirect the agent registry singleton at a tmp workspaces file so
 		// `registerWorkspace()` side effects from extraction never touch the
-		// real `~/.better-ccflare/workspaces.json`.
-		tmpWorkspacesDir = mkdtempSync(join(tmpdir(), "ccflare-sec-ws-"));
+		// real `~/.hov-router/workspaces.json`.
+		tmpWorkspacesDir = mkdtempSync(join(tmpdir(), "hov-router-sec-ws-"));
 		tmpWorkspacesFile = join(tmpWorkspacesDir, "workspaces.json");
 		agentRegistry.setWorkspacePersistenceForTests(
 			new WorkspacePersistence({ workspacesFile: tmpWorkspacesFile }),
@@ -114,12 +109,10 @@ describe("Agent Interceptor - Directory Traversal Security", () => {
 			// This should not throw and should handle the malicious path safely
 			const result = await interceptAndModifyRequest(buffer, dbOps);
 			expect(result).toBeDefined();
-			// Verify no agent was detected from the malicious path
 			expect(result.agentUsed).toBeNull();
 			// No agent was attributed from the malicious/traversal content, so the
 			// source label must be "none" -- never a secret-derived value.
 			expect(result.agentAttributionSource).toBe("none");
-			// The original request should be returned unmodified
 			expect(result.modifiedBody).toBe(buffer);
 		});
 
@@ -321,17 +314,16 @@ And /legitimate/path/.claude/agents
 			const normalPrompt = `
 You are Claude Code. Your task is to help with software development.
 
-Contents of /home/tom/git_repos/better-ccflare/CLAUDE.md
+Contents of /home/tom/git_repos/hov-router/CLAUDE.md
 This is the project documentation.
 
-Check /home/tom/git_repos/better-ccflare/.claude/agents for custom agents.
+Check /home/tom/git_repos/hov-router/.claude/agents for custom agents.
 			`;
 			const requestBody = createMockRequestBody(normalPrompt);
 			const buffer = toArrayBuffer(requestBody);
 
 			const result = await interceptAndModifyRequest(buffer, dbOps);
 			expect(result).toBeDefined();
-			// Normal paths should work fine
 		});
 	});
 
@@ -357,7 +349,7 @@ Check /home/tom/git_repos/better-ccflare/.claude/agents for custom agents.
 		});
 	});
 
-	describe(`BETTER_CCFLARE_AGENT_WORKSPACE_AUTODISCOVER gate`, () => {
+	describe(`HOV_ROUTER_AGENT_WORKSPACE_AUTODISCOVER gate`, () => {
 		// A path that passes the default allowlist (it is `process.cwd()`)
 		// and that exists on disk, so a successful extraction would call
 		// `agentRegistry.registerWorkspace()` and add it to the registry.

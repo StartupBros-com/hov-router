@@ -2,12 +2,9 @@ import {
 	errorResponse,
 	InternalServerError,
 	jsonResponse,
-} from "@better-ccflare/http-common";
-import { logFileWriter } from "@better-ccflare/logger";
+} from "@hov-router/http-common";
+import { logFileWriter } from "@hov-router/logger";
 
-/**
- * Create a logs history handler to fetch past logs
- */
 export function createLogsHistoryHandler() {
 	return async (): Promise<Response> => {
 		try {

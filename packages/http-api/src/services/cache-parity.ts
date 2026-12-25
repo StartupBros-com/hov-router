@@ -1,4 +1,4 @@
-import { summarizeCacheReadHistogram } from "@better-ccflare/core";
+import { summarizeCacheReadHistogram } from "@hov-router/core";
 import type {
 	CacheParityDimensionSummary,
 	CacheParityMetrics,
@@ -7,7 +7,7 @@ import type {
 	CacheParityResponse,
 	CacheParityVerdict,
 	CacheParityWindow,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { buildCacheParityDriftReport } from "./cache-parity-expectations";
 
 export type CacheParityPolicy = CacheParityPolicySnapshot;
@@ -252,9 +252,6 @@ export function buildCacheParityResponse(
 ): CacheParityResponse {
 	const advisory24h = buildWindow(input.rows24h, input.policy);
 	const authoritative7d = buildWindow(input.rows7d, input.policy);
-	const codexFollowUpMetrics = authoritative7d.providers.find(
-		(provider) => provider.key === "codex",
-	)?.followUps;
 	return {
 		generatedAt: input.generatedAt,
 		verdict: authoritative7d.verdict,
@@ -264,18 +261,9 @@ export function buildCacheParityResponse(
 		},
 		backendCapability: {
 			endpoint: "chatgpt_subscription",
-			explicitBreakpoint:
-				input.policy.explicitBreakpointSuppressedScopes > 0
-					? "unsupported_observed"
-					: input.policy.explicitBreakpointPercent > 0
-						? "treatment_requested"
-						: "not_requested",
 		},
 		policy: input.policy,
-		driftReport: buildCacheParityDriftReport(
-			input.policy,
-			codexFollowUpMetrics,
-		),
+		driftReport: buildCacheParityDriftReport(input.policy),
 		windows: { advisory24h, authoritative7d },
 	};
 }

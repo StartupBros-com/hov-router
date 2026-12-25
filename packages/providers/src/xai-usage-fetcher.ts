@@ -1,7 +1,8 @@
-import { Logger } from "@better-ccflare/logger";
-import type { XaiUsageData } from "@better-ccflare/types";
+import { COMMAND_NAME } from "@hov-router/core/product-identity";
+import { Logger } from "@hov-router/logger";
+import type { XaiUsageData } from "@hov-router/types";
 
-export type { XaiUsageData, XaiUsageWindow } from "@better-ccflare/types";
+export type { XaiUsageData, XaiUsageWindow } from "@hov-router/types";
 
 const log = new Logger("XaiUsageFetcher");
 
@@ -320,7 +321,7 @@ export async function fetchXaiUsageData(
 				"Content-Type": "application/grpc-web+proto",
 				"x-grpc-web": "1",
 				"x-user-agent": "connect-es/2.1.1",
-				"User-Agent": "better-ccflare/xai-usage",
+				"User-Agent": `${COMMAND_NAME}/xai-usage`,
 			},
 			body: EMPTY_GRPC_WEB_FRAME,
 			signal: controller.signal,

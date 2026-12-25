@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { HttpError } from "@better-ccflare/errors";
-import type { RequestOptions } from "@better-ccflare/http-common";
+import { HttpError } from "@hov-router/errors";
+import type { RequestOptions } from "@hov-router/http-common";
+import type { RecentErrorGroup } from "@hov-router/types";
 import { api } from "./api";
 
 type RequestCall = [url: string, options: RequestOptions];
@@ -266,11 +267,6 @@ describe("managed-routing dashboard API contracts", () => {
 		await api.updateFamilyPolicy({ family: "opus", comboId: null });
 		await api.updateFamilyPolicy({ family: "opus", managedModel: null });
 		await api.updateFamilyPolicy({ family: "opus", membershipMode: "manual" });
-		await api.assignFamily({
-			family: "fable",
-			comboId: "combo-legacy",
-			enabled: true,
-		});
 
 		const bodies = calls()
 			.filter(([url]) => url === "/api/families/opus")
@@ -283,9 +279,6 @@ describe("managed-routing dashboard API contracts", () => {
 			{ managed_model: null },
 			{ membership_mode: "manual" },
 		]);
-		expect(
-			JSON.parse(callFor("/api/families/fable")[1].body as string),
-		).toEqual({ combo_id: "combo-legacy", enabled: true });
 	});
 
 	it("uses explicit family scope for conversion preview and apply", async () => {
@@ -411,5 +404,120 @@ describe("dashboard error cause preservation", () => {
 		expect(caught).not.toBe(cause);
 		expect((caught as Error).message).toBe(cause.message);
 		expect((caught as Error).cause).toBe(cause);
+	});
+});
+
+describe("dashboard startup API contracts", () => {
+	it("checks access on a cheap authenticated route, never the statistics scan", async () => {
+		await api.checkDashboardAccess();
+		expect(calls().map(([url]) => url)).toEqual(["/api/config/strategy"]);
+	});
+
+	it("passes a rejected key through as the original HttpError", async () => {
+		// The startup check tells a rejected key from an outage by HttpError status.
+		const rejection = new HttpError(401, "Invalid API key");
+		api.request = mock(async () => {
+			throw rejection;
+		}) as typeof api.request;
+		await expect(api.checkDashboardAccess()).rejects.toBe(rejection);
+	});
+
+	it("reads one window of recent error groups without the full statistics", async () => {
+		const group: RecentErrorGroup = {
+			errorCode: "overloaded",
+			accountId: "acc-1",
+			accountName: "Account One",
+			provider: "anthropic",
+			occurrenceCount: 1,
+			latestTimestamp: 2,
+			firstTimestamp: 1,
+			latestRequestId: "r1",
+			model: null,
+			statusCode: 529,
+			path: "/v1/messages",
+			failoverAttempts: 0,
+			rateLimitedUntil: null,
+			rateLimitedReason: null,
+			rateLimitedAt: null,
+		};
+		requestMock = mock(async () => ({ recentErrors: [group] }));
+		api.request = requestMock as typeof api.request;
+
+		expect(await api.getRecentErrors(168)).toEqual([group]);
+		expect(calls().map(([url]) => url)).toEqual([
+			"/api/stats/recent-errors?errorsSinceHours=168",
+		]);
+	});
+});
+
+describe("setAccountPublicValue", () => {
+	it("posts enabled and the label to the public-value endpoint", async () => {
+		const request = mock(async () => ({
+			success: true,
+			publicValueEnabled: true,
+			publicValueLabel: "Max #1",
+		}));
+		api.request = request as typeof api.request;
+		const result = await api.setAccountPublicValue("acc-1", true, "Max #1");
+		const [url, options] = (request.mock.calls as unknown as RequestCall[])[0];
+		expect(url).toBe("/api/accounts/acc-1/public-value");
+		expect(options.method).toBe("POST");
+		expect(JSON.parse(String(options.body))).toEqual({
+			enabled: true,
+			label: "Max #1",
+		});
+		expect(result.publicValueLabel).toBe("Max #1");
+	});
+
+	it("sends the plan key, or null to clear it, only when given", async () => {
+		const request = mock(async () => ({
+			success: true,
+			publicValueEnabled: true,
+			publicValueLabel: "Max #1",
+			publicValuePlan: "claude-max",
+		}));
+		api.request = request as typeof api.request;
+		const result = await api.setAccountPublicValue(
+			"acc-1",
+			true,
+			"Max #1",
+			"claude-max",
+		);
+		expect(result.publicValuePlan).toBe("claude-max");
+		await api.setAccountPublicValue("acc-1", true, "Max #1", null);
+		await api.setAccountPublicValue("acc-1", true, "Max #1");
+		const bodies = (request.mock.calls as unknown as RequestCall[]).map(
+			([, options]) => JSON.parse(String(options.body)),
+		);
+		expect(bodies).toEqual([
+			{ enabled: true, label: "Max #1", plan: "claude-max" },
+			{ enabled: true, label: "Max #1", plan: null },
+			{ enabled: true, label: "Max #1" },
+		]);
+	});
+
+	it("omits the label when turning off and surfaces the server 400 message", async () => {
+		const request = mock(async () => ({
+			success: true,
+			publicValueEnabled: false,
+			publicValueLabel: null,
+		}));
+		api.request = request as typeof api.request;
+		await api.setAccountPublicValue("acc-1", false);
+		const [, options] = (request.mock.calls as unknown as RequestCall[])[0];
+		expect(JSON.parse(String(options.body))).toEqual({ enabled: false });
+
+		api.request = mock(async () => {
+			throw new HttpError(400, "label must not contain the account name");
+		}) as typeof api.request;
+		let caught: unknown;
+		try {
+			await api.setAccountPublicValue("acc-1", true, "my-account");
+		} catch (e) {
+			caught = e;
+		}
+		expect((caught as Error).message).toBe(
+			"label must not contain the account name",
+		);
 	});
 });

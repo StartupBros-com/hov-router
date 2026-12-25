@@ -1,16 +1,11 @@
-import { Logger } from "@better-ccflare/logger";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import {
 	type AnthropicCompatibleConfig,
 	BaseAnthropicCompatibleProvider,
 } from "../base-anthropic-compatible";
 
-const _log = new Logger("AnthropicCompatibleProvider");
-
-// Re-export the config type
 export type { AnthropicCompatibleConfig };
 
-// Default configuration
 const DEFAULT_CONFIG: Partial<AnthropicCompatibleConfig> = {
 	name: "anthropic-compatible",
 	baseUrl:
@@ -58,9 +53,6 @@ export class AnthropicCompatibleProvider extends BaseAnthropicCompatibleProvider
 		}
 	}
 
-	/**
-	 * Update the configuration
-	 */
 	updateConfig(newConfig: Partial<AnthropicCompatibleConfig>): void {
 		this.config = { ...this.config, ...newConfig };
 		this.name =
@@ -70,9 +62,6 @@ export class AnthropicCompatibleProvider extends BaseAnthropicCompatibleProvider
 		}
 	}
 
-	/**
-	 * Get the current configuration
-	 */
 	getConfig(): AnthropicCompatibleConfig {
 		return { ...this.config };
 	}

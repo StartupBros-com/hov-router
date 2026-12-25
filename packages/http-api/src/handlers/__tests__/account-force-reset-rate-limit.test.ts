@@ -1,16 +1,24 @@
-import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	mock,
+	spyOn,
+} from "bun:test";
+import type { DatabaseOperations } from "@hov-router/database";
 
 // This focused unit test does not need DatabaseOperations' worker-backed runtime.
 // Mock the package before loading the handler so a source checkout can run it
 // without generating any inline worker artifacts.
-mock.module("@better-ccflare/database", () => ({
+mock.module("@hov-router/database", () => ({
 	DatabaseOperations: class DatabaseOperations {},
 	DatabaseFactory: class DatabaseFactory {},
 	ModelTranslationRepository: class ModelTranslationRepository {},
 }));
 
-mock.module("@better-ccflare/cli-commands", () => ({
+mock.module("@hov-router/cli-commands", () => ({
 	pauseAccount: mock(async () => ({ success: true })),
 	removeAccount: mock(async () => ({ success: true })),
 	resumeAccount: mock(async () => ({ success: true })),
@@ -21,11 +29,10 @@ mock.module("@better-ccflare/cli-commands", () => ({
 // undefined, so omitting one fails the whole file rather than one assertion.
 // Only visible when this file runs ALONE — a batch run may already have loaded
 // the real module — which is exactly what CI's isolated-file pass is for.
-mock.module("@better-ccflare/proxy", () => ({
+mock.module("@hov-router/proxy", () => ({
 	clearAccountRefreshCache: mock(() => {}),
-	clearAutoRefreshTrackingForAccount: mock(() => {}),
+	clearAccountRemovalTrackingForAccount: mock(() => {}),
 	clearCodexModelCacheForAccount: mock(() => {}),
-	clearNativeAutoCatalogEvidence: mock(() => {}),
 	clearOpenAICompatibleModelCacheForAccount: mock(() => {}),
 	clearPendingRotationForDeletedAccount: mock(() => {}),
 	getBindingConstraint: mock(() => null),
@@ -34,7 +41,7 @@ mock.module("@better-ccflare/proxy", () => ({
 	restartUsagePollingForAccount: mock(() => {}),
 }));
 
-const { usageCache } = await import("@better-ccflare/providers");
+const { usageCache } = await import("@hov-router/providers");
 const { createAccountForceResetRateLimitHandler } = await import("../accounts");
 
 function handledRejectedPromise<T>(error: Error): Promise<T> {
@@ -46,7 +53,7 @@ function handledRejectedPromise<T>(error: Error): Promise<T> {
 function makeDbOps(reset: () => Promise<boolean>): DatabaseOperations {
 	return {
 		getAdapter: () => ({
-			get: mock(async () => ({
+			getMain: mock(async () => ({
 				id: "account-id",
 				name: "account-name",
 				provider: "anthropic",
@@ -139,4 +146,145 @@ describe("account force-reset rate-limit handler", () => {
 		expect(refreshNow).not.toHaveBeenCalled();
 		expect(clearScopedDepletions).not.toHaveBeenCalled();
 	});
+});
+
+// Issue #869: one Clear cooldown click inside Anthropic's usage lockout sent
+// two usage requests (refreshNow, then the fallback), each restarting the hour.
+// These run the real usage cache against a stubbed endpoint; nothing leaves.
+describe.serial("force-reset usage fetches under a usage retry-after", () => {
+	const originalFetch = globalThis.fetch;
+	let usageRequests = 0;
+	let answer: () => Response = () => Response.json({});
+	let nextId = 0;
+	const started: string[] = [];
+
+	const rateLimited = () =>
+		new Response("{}", { status: 429, headers: { "retry-after": "3600" } });
+	const usage = () =>
+		Response.json({
+			five_hour: {
+				utilization: 10,
+				resets_at: new Date(Date.now() + 3_600_000).toISOString(),
+			},
+		});
+
+	function lockoutDbOps(id: string): DatabaseOperations {
+		return {
+			getAdapter: () => ({
+				getMain: mock(async () => ({
+					id,
+					name: id,
+					provider: "anthropic",
+					access_token: "test-token",
+				})),
+			}),
+			forceResetAccountRateLimit: mock(async () => true),
+			recordUsageSnapshot: mock(async () => {}),
+		} as unknown as DatabaseOperations;
+	}
+
+	function newAccount(): string {
+		const id = `force-reset-usage-lockout-${++nextId}`;
+		started.push(id);
+		return id;
+	}
+
+	async function clearCooldown(id: string) {
+		const response = await createAccountForceResetRateLimitHandler(
+			lockoutDbOps(id),
+		)(
+			new Request(
+				`http://localhost/api/accounts/${id}/force-reset-rate-limit`,
+				{
+					method: "POST",
+				},
+			),
+			id,
+		);
+		expect(response.ok).toBe(true);
+		return (await response.json()) as { usagePollTriggered: boolean };
+	}
+
+	async function settle() {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+
+	beforeEach(() => {
+		usageRequests = 0;
+		globalThis.fetch = (async () => {
+			usageRequests++;
+			return answer();
+		}) as unknown as typeof fetch;
+	});
+
+	afterEach(() => {
+		for (const id of started.splice(0)) {
+			usageCache.stopPolling(id);
+			usageCache.delete(id);
+		}
+		globalThis.fetch = originalFetch;
+	});
+
+	it.serial("sends nothing while a recorded deadline is live", async () => {
+		const id = newAccount();
+		answer = rateLimited;
+		usageCache.startPolling(id, "test-token", "anthropic", 60_000);
+		await settle();
+		expect(usageRequests).toBe(1);
+		expect(usageCache.getRateLimitedUntil(id)).not.toBeNull();
+
+		const body = await clearCooldown(id);
+		expect(body.usagePollTriggered).toBe(false);
+		expect(usageRequests).toBe(1);
+	});
+
+	it.serial(
+		"skips the fallback after the refresh itself draws a 429",
+		async () => {
+			const id = newAccount();
+			answer = usage;
+			usageCache.startPolling(id, "test-token", "anthropic", 60_000);
+			await settle();
+			expect(usageRequests).toBe(1);
+
+			answer = rateLimited;
+			await clearCooldown(id);
+			expect(usageRequests).toBe(2);
+		},
+	);
+
+	it.serial(
+		"records the fallback's org refusal, and clears it when usage returns (#941)",
+		async () => {
+			const id = newAccount();
+			answer = () =>
+				new Response(
+					'{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_visibility":"user_facing","error_code":"oauth_not_allowed_for_organization"}}}',
+					{ status: 403, headers: { "content-type": "application/json" } },
+				);
+			await clearCooldown(id);
+			expect(usageRequests).toBe(1);
+			expect(usageCache.getOrgRefusedAt(id)).not.toBeNull();
+
+			answer = usage;
+			const body = await clearCooldown(id);
+			expect(body.usagePollTriggered).toBe(true);
+			expect(usageRequests).toBe(2);
+			expect(usageCache.getOrgRefusedAt(id)).toBeNull();
+		},
+	);
+
+	it.serial(
+		"records a 429 from the fallback so the next click sends nothing",
+		async () => {
+			const id = newAccount();
+			answer = rateLimited;
+			await clearCooldown(id);
+			expect(usageRequests).toBe(1);
+			expect(usageCache.getRateLimitedUntil(id)).not.toBeNull();
+
+			await clearCooldown(id);
+			expect(usageRequests).toBe(1);
+		},
+	);
 });

@@ -1,25 +1,27 @@
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { RuntimeConfig } from "@better-ccflare/config";
+import type { RuntimeConfig } from "@hov-router/config";
 import type {
 	CacheFlightCohortSealReceipt,
 	Disposable,
 	TurnEvidence,
 	WindowTokenAggregate,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import {
+	deriveExtraUsageHolds,
 	PAUSE_REASON_NEEDS_REAUTH,
+	sameExtraUsageHolds,
+	shouldNarrowBilledHold,
 	TIME_CONSTANTS,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
+import { COMMAND_NAME, PRODUCT_NAME } from "@hov-router/core/product-identity";
+import { Logger } from "@hov-router/logger";
 import type {
 	Account,
 	AgentAttributionSource,
 	Combo,
 	ComboEnrollmentRule,
-	ComboEnrollmentRuleCreateInput,
-	ComboEnrollmentRuleUpdateInput,
 	ComboFamily,
 	ComboFamilyAssignment,
 	ComboFamilyPolicyApplyResult,
@@ -30,6 +32,8 @@ import type {
 	ComboRoutingPolicySnapshot,
 	ComboSlot,
 	ComboWithSlots,
+	ExtraUsageHoldInputs,
+	ExtraUsageHoldState,
 	FamilyAliasPolicyApplyInput,
 	FamilyAliasPolicyApplyResult,
 	FamilyAliasPolicyPreview,
@@ -41,29 +45,42 @@ import type {
 	RateLimitReason,
 	RouteProvenance,
 	StrategyStore,
-} from "@better-ccflare/types";
-import {
-	BunSqlAdapter,
-	PG_CLIENT_QUERY_TIMEOUT_MS,
-} from "./adapters/bun-sql-adapter";
+} from "@hov-router/types";
+import { BunSqlAdapter } from "./adapters/bun-sql-adapter";
+import type { CleanupPacer } from "./cleanup-pacing";
+import { ensurePrivateDir, restrictDbFiles } from "./file-modes";
 import { EMBEDDED_INCREMENTAL_VACUUM_WORKER_CODE } from "./inline-incremental-vacuum-worker";
+import { EMBEDDED_READER_WORKER_CODE } from "./inline-reader-worker";
 import { EMBEDDED_VACUUM_WORKER_CODE } from "./inline-vacuum-worker";
+import {
+	integrityStatusPath,
+	type PersistedIntegrityStatus,
+	readIntegrityStatusFile,
+	writeIntegrityStatusFile,
+} from "./integrity-status-file";
 import {
 	type MaintenanceWorkerOptions,
 	MaintenanceWorkerOwner,
 } from "./maintenance-worker-owner";
 import { ensureSchema, runMigrations } from "./migrations";
-import { ensureSchemaPg, runMigrationsPg } from "./migrations-pg";
 import {
 	readMultiInstanceMode,
 	runStartupGuard,
 	startHeartbeatLoop,
 } from "./multi-instance-guard";
+import {
+	OffThreadReader,
+	OffThreadWriter,
+	type WorkerPragma,
+} from "./off-thread-reader";
 import { resolveDbPath } from "./paths";
+import { keepWalFilesOnClose } from "./persistent-wal";
+import { assertNotPostgresUrl } from "./postgres-refusal";
 import {
 	AccountRepository,
 	type ClearedRateLimit,
 	type MarkAccountRateLimitedResult,
+	type PublishedPublicValueRow,
 } from "./repositories/account.repository";
 import { AgentPreferenceRepository } from "./repositories/agent-preference.repository";
 import { ApiKeyRepository } from "./repositories/api-key.repository";
@@ -71,14 +88,21 @@ import {
 	CacheFlightRecorderRepository,
 	type MarkIncompleteOptions,
 } from "./repositories/cache-flight-recorder.repository";
+import { CodexResetCreditsRepository } from "./repositories/codex-reset-credits.repository";
+import { CodexResetRedemptionsRepository } from "./repositories/codex-reset-redemptions.repository";
 import { ComboRepository } from "./repositories/combo.repository";
 import { DeviceSetupJobRepository } from "./repositories/device-setup-job.repository";
+import { MemberNoticesRepository } from "./repositories/member-notices.repository";
 import { OAuthRepository } from "./repositories/oauth.repository";
-import { QualityRouteRepository } from "./repositories/quality-route.repository";
 import {
 	type RequestData,
 	RequestRepository,
 } from "./repositories/request.repository";
+import {
+	RouteProfileConfigRepository,
+	type SaveRouteProfileConfigInput,
+	type StoredRouteProfileConfig,
+} from "./repositories/route-profile-config.repository";
 import {
 	type RoutingAttemptData,
 	RoutingAttemptRepository,
@@ -86,7 +110,6 @@ import {
 } from "./repositories/routing-attempt.repository";
 import { ServerToolReplayIssuanceRepository } from "./repositories/server-tool-replay-issuance.repository";
 import { StatsRepository } from "./repositories/stats.repository";
-import { StrategyRepository } from "./repositories/strategy.repository";
 import { UsageHistoryRepository } from "./repositories/usage-history.repository";
 import type {
 	CloseWindowInput,
@@ -95,9 +118,16 @@ import type {
 	RevalueWindowInput,
 	StaleClosedWindows,
 	UsageWindow,
+	WindowLimitCycles,
 } from "./repositories/usage-windows.repository";
 import { UsageWindowsRepository } from "./repositories/usage-windows.repository";
 import { withDatabaseRetry } from "./retry";
+import {
+	formatSlowSqlStatement,
+	SqliteStatementTimer,
+	type SqlWindowSummary,
+} from "./sqlite-statement-timing";
+import { DB_WORKER_THREAD_NAMES } from "./worker-thread-names";
 
 export interface DatabaseConfig {
 	/** Enable WAL (Write-Ahead Logging) mode for better concurrency */
@@ -207,6 +237,53 @@ function validateSqliteConfig(config: DatabaseConfig): void {
 }
 
 /**
+ * The settings SQLite keeps per connection, so every read-write connection on
+ * the database file needs them. A connection opened anywhere else (a worker)
+ * otherwise runs Bun's compile defaults: synchronous=FULL and a 1000-page
+ * autocheckpoint (#624, #669). Shared by the main connection and the writer
+ * thread; validated by `validateSqliteConfig()` before it gets here.
+ */
+export function connectionPragmas(config: DatabaseConfig): WorkerPragma[] {
+	const pragmas: WorkerPragma[] = [];
+	if (config.busyTimeoutMs !== undefined)
+		pragmas.push({ sql: `PRAGMA busy_timeout = ${config.busyTimeoutMs}` });
+	if (config.cacheSize !== undefined)
+		pragmas.push({ sql: `PRAGMA cache_size = ${config.cacheSize}` });
+	// Synchronous mode (more conservative for distributed filesystems). Default
+	// to FULL for safety, mirroring `validateSqliteConfig()`'s defaulting.
+	pragmas.push({
+		sql: `PRAGMA synchronous = ${config.synchronous === undefined ? "FULL" : config.synchronous}`,
+	});
+	// Memory-mapped I/O. `mmap_size = 0` is the SQLite-defined way to *disable*
+	// mmap, so 0 is a meaningful setting, not "no preference". Gating this on
+	// `> 0` once let the default `mmapSize: 0` fall through to bun:sqlite's
+	// built-in default (~15 GiB observed on a 15 GiB DB), which maps the whole
+	// file; a full-DB VACUUM then walked every page and the cgroup OOM-killed
+	// the process. Issue it whenever the operator specified a value.
+	if (config.mmapSize !== undefined)
+		pragmas.push({
+			sql: `PRAGMA mmap_size = ${config.mmapSize}`,
+			bestEffort: true,
+		});
+	// Additional optimizations for distributed filesystems
+	pragmas.push(
+		{ sql: "PRAGMA temp_store = MEMORY" },
+		{ sql: "PRAGMA foreign_keys = ON" },
+		// WAL checkpointing is handled entirely OFF the serving thread.
+		// Autocheckpoint runs a synchronous PASSIVE checkpoint inside the
+		// committing connection whenever the WAL crosses the threshold; because
+		// PASSIVE can't reset the WAL while any reader holds frames, the WAL
+		// grows large and each such checkpoint did hundreds of ms of synchronous
+		// I/O on the main thread (~250-290ms "Event loop blocked" WARNs). With
+		// autocheckpoint off, the off-thread optimize tick reclaims the WAL via
+		// wal_checkpoint(TRUNCATE) with busy_timeout=0 (see runOptimize in
+		// incremental-vacuum-worker.ts).
+		{ sql: "PRAGMA wal_autocheckpoint = 0" },
+	);
+	return pragmas;
+}
+
+/**
  * Apply SQLite pragmas for optimal performance on distributed filesystems.
  *
  * Assumes `config` has already passed `validateSqliteConfig()` — called by
@@ -244,11 +321,13 @@ function configureSqlite(db: Database, config: DatabaseConfig): void {
 
 		// Enable WAL mode for better concurrency (with error handling)
 		if (config.walMode !== false) {
+			let walOn = false;
 			try {
 				const result = db.query("PRAGMA journal_mode = WAL").get() as {
 					journal_mode: string;
 				};
-				if (result.journal_mode !== "wal") {
+				walOn = result.journal_mode === "wal";
+				if (!walOn) {
 					console.warn(
 						"Failed to enable WAL mode, falling back to DELETE mode",
 					);
@@ -258,41 +337,9 @@ function configureSqlite(db: Database, config: DatabaseConfig): void {
 				console.warn("WAL mode failed, using DELETE mode:", error);
 				db.run("PRAGMA journal_mode = DELETE");
 			}
-		}
-
-		// Set busy timeout for lock handling
-		if (config.busyTimeoutMs !== undefined) {
-			db.run(`PRAGMA busy_timeout = ${config.busyTimeoutMs}`);
-		}
-
-		// Configure cache size
-		if (config.cacheSize !== undefined) {
-			db.run(`PRAGMA cache_size = ${config.cacheSize}`);
-		}
-
-		// Set synchronous mode (more conservative for distributed filesystems).
-		// Default to FULL for safety — already validated by
-		// `validateSqliteConfig()`, so this mirrors its defaulting exactly.
-		const syncMode =
-			config.synchronous === undefined ? "FULL" : config.synchronous;
-		db.run(`PRAGMA synchronous = ${syncMode}`);
-
-		// Configure memory-mapped I/O. `mmap_size = 0` is the SQLite-defined
-		// way to *disable* mmap, so the value 0 is a meaningful setting — not
-		// "no preference". Previously this branch was gated on `> 0`, which
-		// meant the default `mmapSize: 0` silently fell through and bun:sqlite
-		// used its built-in default (~15 GiB observed on a 15 GiB DB). That
-		// memory-maps the entire file, which is invisible until something
-		// walks every page — e.g. a full-DB VACUUM — at which point the
-		// resident set explodes and the cgroup OOM-kills the process. Treat
-		// `mmapSize` as "issue the PRAGMA whenever the operator has specified
-		// a value, including 0".
-		if (config.mmapSize !== undefined) {
-			try {
-				db.run(`PRAGMA mmap_size = ${config.mmapSize}`);
-			} catch (error) {
-				console.warn("Failed to set mmap_size:", error);
-			}
+			// A stop must leave the WAL index allocated, or the next start
+			// cannot open the database on a full disk (#827).
+			if (walOn) keepWalFilesOnClose(db);
 		}
 
 		// Set page size (only effective before any data is written, or after VACUUM)
@@ -305,22 +352,14 @@ function configureSqlite(db: Database, config: DatabaseConfig): void {
 			}
 		}
 
-		// Additional optimizations for distributed filesystems
-		db.run("PRAGMA temp_store = MEMORY");
-		db.run("PRAGMA foreign_keys = ON");
-
-		// WAL checkpointing is handled entirely OFF the main thread: disable
-		// autocheckpoint on this (the main, writer) connection. Autocheckpoint
-		// runs a synchronous PASSIVE checkpoint inside the committing connection
-		// whenever the WAL crosses the threshold; because PASSIVE can't reset the
-		// WAL while any reader (analytics worker, usage pollers) holds frames, the
-		// WAL grows large and each such checkpoint does hundreds of ms of
-		// synchronous I/O on the main thread, freezing the event loop (observed
-		// as ~250-290ms "Event loop blocked" WARNs). With autocheckpoint off, the
-		// off-thread optimize tick reclaims the WAL via wal_checkpoint(TRUNCATE)
-		// with busy_timeout=0, which never blocks the loop (see runOptimize in
-		// incremental-vacuum-worker.ts).
-		db.run("PRAGMA wal_autocheckpoint = 0");
+		for (const pragma of connectionPragmas(config)) {
+			try {
+				db.run(pragma.sql);
+			} catch (error) {
+				if (!pragma.bestEffort) throw error;
+				console.warn(`Failed to apply ${pragma.sql}:`, error);
+			}
+		}
 	} catch (error) {
 		console.error("Database configuration failed:", error);
 		throw new Error(`Failed to configure SQLite database: ${error}`, {
@@ -339,16 +378,37 @@ function configureSqlite(db: Database, config: DatabaseConfig): void {
 const INC_VAC_SKIP_ESCALATE_AT = 3;
 
 /**
+ * Recompute the collapsed integrity `status` / `lastError` from the per-probe
+ * verdicts. Order: any corrupt result wins.
+ */
+function collapseIntegrityStatus(next: IntegrityStatus): void {
+	const fullCorrupt = next.lastFullResult === "corrupt";
+	const quickCorrupt = next.lastQuickResult === "corrupt";
+	if (fullCorrupt || quickCorrupt) {
+		next.status = "corrupt";
+		next.lastError =
+			next.lastFullError ?? next.lastQuickError ?? "integrity check failed";
+	} else if (next.lastQuickResult === "ok" || next.lastFullResult === "ok") {
+		next.status = "ok";
+		next.lastError = null;
+	} else {
+		next.status = "unchecked";
+		next.lastError = null;
+	}
+}
+
+/**
  * DatabaseOperations using Repository Pattern
  * Provides a clean, organized interface for database operations
  *
- * Supports both SQLite (default) and PostgreSQL (via DATABASE_URL env var).
- * All public methods are async to support both backends.
+ * Backed by SQLite. Most public methods are async.
  */
 export class DatabaseOperations implements StrategyStore, Disposable {
 	private adapter: BunSqlAdapter;
-	/** Raw bun:sqlite Database — only set in SQLite mode */
+	/** Raw bun:sqlite Database */
 	private sqliteDb?: Database;
+	/** Times every main-thread statement on sqliteDb (#606) */
+	private sqlTiming?: SqliteStatementTimer;
 	/** Resolved path to the SQLite DB file — used by the vacuum worker */
 	private resolvedDbPath?: string;
 	/**
@@ -374,6 +434,10 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	>;
 	/** Stop function returned by the multi-instance guard's heartbeat loop. */
 	private heartbeatStop: (() => Promise<void>) | null = null;
+	/** Memoized in-flight or completed startup guard + heartbeat init promise. */
+	private initPromise?: Promise<void>;
+	/** Set when retireInstanceHeartbeat() runs so an in-flight init cannot start a new timer. */
+	private heartbeatRetired = false;
 	/**
 	 * Hourly `incrementalVacuum()` ticks that bailed because the worker
 	 * couldn't claim the writer slot (SQLITE_BUSY). Bumped on every failure,
@@ -387,7 +451,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	private runtime?: RuntimeConfig;
 	private dbConfig: DatabaseConfig;
 	private retryConfig: DatabaseRetryConfig;
-	readonly isSQLite: boolean;
 	/** Cached integrity check status; surfaced via /api/storage and /health. */
 	private integrityStatus: IntegrityStatus = {
 		status: "unchecked",
@@ -403,20 +466,26 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		lastQuickSkipReason: null,
 		lastFullSkipReason: null,
 	};
+	/** Where integrityStatus is saved so it survives a restart (SQLite only). */
+	private integrityStatusFile?: string;
+	/** Serializes saves, so the file always ends on the latest results. */
+	private integrityStatusSave: Promise<void> = Promise.resolve();
 
 	// Repositories
 	private accounts: AccountRepository;
 	private requests: RequestRepository;
 	private routingAttempts: RoutingAttemptRepository;
 	private oauth: OAuthRepository;
-	private strategy: StrategyRepository;
 	private stats: StatsRepository;
 	private agentPreferences: AgentPreferenceRepository;
 	private apiKeys: ApiKeyRepository;
 	private combo: ComboRepository;
+	private routeProfileConfig: RouteProfileConfigRepository;
 	private deviceSetupJobs: DeviceSetupJobRepository;
-	private qualityRoutes: QualityRouteRepository;
 	private serverToolReplayIssuance: ServerToolReplayIssuanceRepository;
+	private codexResetCredits: CodexResetCreditsRepository;
+	private codexResetRedemptions: CodexResetRedemptionsRepository;
+	private memberNotices: MemberNoticesRepository;
 	private usageHistory: UsageHistoryRepository;
 	private usageWindows: UsageWindowsRepository;
 	private cacheFlightRecorder: CacheFlightRecorderRepository;
@@ -424,6 +493,10 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	private maintenanceOwner: MaintenanceWorkerOwner;
 	private compactionOwner: MaintenanceWorkerOwner;
 	private closePromise?: Promise<void>;
+	private offThreadReader?: OffThreadReader;
+	/** Short reads a page waits on, kept out of the bulk reader's queue (#709). */
+	private interactiveReader?: OffThreadReader;
+	private offThreadWriter?: OffThreadWriter;
 	private closing = false;
 
 	constructor(
@@ -432,10 +505,12 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		retryConfig?: DatabaseRetryConfig,
 		maintenanceOptions?: MaintenanceWorkerOptions,
 	) {
+		assertNotPostgresUrl();
 		this.maintenanceOwner = new MaintenanceWorkerOwner(
 			new URL("./incremental-vacuum-worker.ts", import.meta.url).href,
 			{
 				embeddedCode: EMBEDDED_INCREMENTAL_VACUUM_WORKER_CODE,
+				threadName: DB_WORKER_THREAD_NAMES.incrementalVacuum,
 				...maintenanceOptions,
 			},
 		);
@@ -443,6 +518,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			new URL("./vacuum-worker.ts", import.meta.url).href,
 			{
 				embeddedCode: EMBEDDED_VACUUM_WORKER_CODE,
+				threadName: DB_WORKER_THREAD_NAMES.compaction,
 				jobTimeoutMs: 30 * 60_000,
 				maxPendingJobs: 0,
 			},
@@ -465,7 +541,6 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			...dbConfig,
 		};
 
-		// Default retry configuration for database operations
 		this.retryConfig = {
 			attempts: 3,
 			delayMs: 100,
@@ -474,156 +549,198 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			...retryConfig,
 		};
 
-		// Detect PostgreSQL mode from DATABASE_URL
-		const databaseUrl = process.env.DATABASE_URL;
-		const isPostgres =
-			databaseUrl &&
-			(databaseUrl.startsWith("postgres://") ||
-				databaseUrl.startsWith("postgresql://"));
+		const resolvedPath = dbPath ?? resolveDbPath();
+		this.resolvedDbPath = resolvedPath;
 
-		if (isPostgres) {
-			this.isSQLite = false;
-			// Import SQL lazily to avoid issues when not needed
-			const { SQL } = require("bun");
-			const pgMax = Number(process.env.BETTER_CCFLARE_DB_POOL_MAX ?? 10);
-			const pgIdleTimeout = Number(
-				process.env.BETTER_CCFLARE_DB_IDLE_TIMEOUT ?? 0,
-			);
-			// Server-side timeout must stay below the adapter's client-side race
-			// (PG_CLIENT_QUERY_TIMEOUT_MS) so PG cancels the statement — freeing
-			// its pool connection — before the client gives up. A non-numeric,
-			// zero/negative (PG treats 0 as "disabled"), or too-large override is
-			// silently clamped rather than trusted, since an unbounded value here
-			// reopens the exact connection-leak bug this timeout exists to close.
-			// PG_CLIENT_QUERY_TIMEOUT_MS itself is configurable via
-			// BETTER_CCFLARE_DB_CLIENT_TIMEOUT (default 8000ms), so raising that
-			// env var also raises this clamp's ceiling (#412).
-			const requestedPgStatementTimeout = Number(
-				process.env.BETTER_CCFLARE_DB_STATEMENT_TIMEOUT,
-			);
-			const maxPgStatementTimeout = PG_CLIENT_QUERY_TIMEOUT_MS - 1000;
-			const pgStatementTimeout =
-				Number.isFinite(requestedPgStatementTimeout) &&
-				requestedPgStatementTimeout > 0 &&
-				requestedPgStatementTimeout <= maxPgStatementTimeout
-					? requestedPgStatementTimeout
-					: maxPgStatementTimeout;
-			// Named prepared statements are disabled by default: Bun's native PG
-			// driver has a known class of bugs (oven-sh/bun#16774) where concurrent
-			// queries sharing a pooled connection can misattribute a cached
-			// statement's column metadata, corrupting binary integer decoding
-			// (ERR_POSTGRES_UNSUPPORTED_INTEGER_SIZE — #284). Unnamed prepared
-			// statements close this window since they don't persist across queries.
-			const pgPrepare = process.env.BETTER_CCFLARE_DB_PG_PREPARE === "true";
-			const sqlClient = new SQL({
-				url: databaseUrl,
-				max: pgMax,
-				idleTimeout: pgIdleTimeout,
-				prepare: pgPrepare,
-				connection: {
-					// Server-side timeout so PG cancels the query and frees the
-					// connection instead of leaving it occupied after the client
-					// gives up. Matches the client-side Promise.race in BunSqlAdapter.
-					statement_timeout: pgStatementTimeout,
-				},
-			});
-			// ERR_POSTGRES_IDLE_TIMEOUT is a normal pool lifecycle event (idle
-			// connection reaped). Without this handler it bubbles as an unhandled
-			// error and crashes the process, causing 502s behind a load balancer.
-			sqlClient.on?.("error", (err: Error & { code?: string }) => {
-				if (err?.code === "ERR_POSTGRES_IDLE_TIMEOUT") return;
-				console.error("[postgres] pool error:", err);
-			});
-			this.adapter = new BunSqlAdapter(sqlClient, false);
-		} else {
-			this.isSQLite = true;
-			const resolvedPath = dbPath ?? resolveDbPath();
-			this.resolvedDbPath = resolvedPath;
+		// Ensure the directory exists. A directory created here is 0700; an
+		// existing one keeps its mode (it may hold other files).
+		ensurePrivateDir(dirname(resolvedPath));
 
-			// Ensure the directory exists
-			const dir = dirname(resolvedPath);
-			mkdirSync(dir, { recursive: true });
+		// Validate operator-supplied PRAGMA config BEFORE opening the handle.
+		// `configureSqlite()` used to validate mid-flight, after
+		// `auto_vacuum`/`journal_mode = WAL` had already executed — WAL mode
+		// persists to disk immediately, so a bad value would leave that
+		// mutation on disk and throw out of the constructor with an unclosed
+		// handle. Validating here guarantees neither happens on bad input.
+		validateSqliteConfig(this.dbConfig);
 
-			// Validate operator-supplied PRAGMA config BEFORE opening the handle.
-			// `configureSqlite()` used to validate mid-flight, after
-			// `auto_vacuum`/`journal_mode = WAL` had already executed — WAL mode
-			// persists to disk immediately, so a bad value would leave that
-			// mutation on disk and throw out of the constructor with an unclosed
-			// handle. Validating here guarantees neither happens on bad input.
-			validateSqliteConfig(this.dbConfig);
+		this.sqliteDb = new Database(resolvedPath, { create: true });
+		// Time statements on the handle itself, before anything else runs on
+		// it: the adapter and its direct SQLite callers share it, and
+		// each of its calls blocks the event loop (#606).
+		const sqlTimingLog = new Logger("SqlTiming");
+		this.sqlTiming = new SqliteStatementTimer({
+			onSlow: (sample) => sqlTimingLog.warn(formatSlowSqlStatement(sample)),
+		});
+		this.sqlTiming.instrument(this.sqliteDb);
 
-			this.sqliteDb = new Database(resolvedPath, { create: true });
+		// The accounts table stores credentials as plaintext TEXT, and
+		// bun:sqlite creates the file at the umask default (0644 under 022).
+		// Before configureSqlite, which turns WAL on: SQLite gives a new -wal
+		// and -shm the main file's mode, so they are born 0600.
+		if (resolvedPath !== ":memory:") restrictDbFiles(resolvedPath);
 
-			try {
-				// Capture the persisted auto_vacuum mode BEFORE configureSqlite's
-				// leading PRAGMA flips the connection-local view. See the field
-				// docstring for the SQLite quirk this works around. (Greptile #230)
-				this.originalAutoVacuumMode = (
-					this.sqliteDb.query("PRAGMA auto_vacuum").get() as {
-						auto_vacuum: number;
-					}
-				).auto_vacuum;
+		try {
+			// Capture the persisted auto_vacuum mode BEFORE configureSqlite's
+			// leading PRAGMA flips the connection-local view. See the field
+			// docstring for the SQLite quirk this works around. (Greptile #230)
+			this.originalAutoVacuumMode = (
+				this.sqliteDb.query("PRAGMA auto_vacuum").get() as {
+					auto_vacuum: number;
+				}
+			).auto_vacuum;
 
-				// Apply SQLite configuration
-				configureSqlite(this.sqliteDb, this.dbConfig);
+			configureSqlite(this.sqliteDb, this.dbConfig);
 
-				ensureSchema(this.sqliteDb);
-				runMigrations(this.sqliteDb, resolvedPath);
-			} catch (error) {
-				// Post-open setup failed — close the handle rather than leaking it
-				// out of a throwing constructor, which the caller has no reference
-				// to clean up.
-				this.sqliteDb.close();
-				this.sqliteDb = undefined;
-				throw error;
-			}
-
-			this.adapter = new BunSqlAdapter(this.sqliteDb);
+			ensureSchema(this.sqliteDb);
+			runMigrations(this.sqliteDb, resolvedPath);
+		} catch (error) {
+			// Post-open setup failed — close the handle rather than leaking it
+			// out of a throwing constructor, which the caller has no reference
+			// to clean up.
+			this.sqliteDb.close();
+			this.sqliteDb = undefined;
+			throw error;
 		}
 
-		// Initialize repositories
+		if (resolvedPath !== ":memory:") {
+			this.restoreIntegrityStatus(resolvedPath);
+		}
+
+		this.adapter = new BunSqlAdapter(this.sqliteDb);
+		if (
+			resolvedPath !== ":memory:" &&
+			!["0", "false", "off"].includes(
+				process.env.HOV_ROUTER_DB_READER_WORKER?.toLowerCase() ?? "",
+			)
+		) {
+			const readerOptions = {
+				dbPath: resolvedPath,
+				busyTimeoutMs: this.dbConfig.busyTimeoutMs ?? 10000,
+				embeddedCode: EMBEDDED_READER_WORKER_CODE,
+				sourceUrl: new URL("./reader-worker.ts", import.meta.url).href,
+			};
+			this.offThreadReader = new OffThreadReader({
+				...readerOptions,
+				threadName: DB_WORKER_THREAD_NAMES.bulkReader,
+			});
+			this.adapter.setOffThreadReader(this.offThreadReader);
+			this.interactiveReader = new OffThreadReader({
+				...readerOptions,
+				label: "interactive reader",
+				threadName: DB_WORKER_THREAD_NAMES.interactiveReader,
+			});
+			this.adapter.setOffThreadReader(this.interactiveReader, "interactive");
+		}
+
 		this.accounts = new AccountRepository(this.adapter);
 		this.requests = new RequestRepository(this.adapter);
 		this.routingAttempts = new RoutingAttemptRepository(this.adapter);
 		this.oauth = new OAuthRepository(this.adapter);
-		this.strategy = new StrategyRepository(this.adapter);
 		this.stats = new StatsRepository(this.adapter);
 		this.agentPreferences = new AgentPreferenceRepository(this.adapter);
 		this.apiKeys = new ApiKeyRepository(this.adapter);
 		this.combo = new ComboRepository(this.adapter);
+		this.routeProfileConfig = new RouteProfileConfigRepository(this.adapter);
 		this.deviceSetupJobs = new DeviceSetupJobRepository(this.adapter);
-		this.qualityRoutes = new QualityRouteRepository(this.adapter);
 		this.serverToolReplayIssuance = new ServerToolReplayIssuanceRepository(
 			this.adapter,
 		);
+		this.codexResetCredits = new CodexResetCreditsRepository(this.adapter);
+		this.codexResetRedemptions = new CodexResetRedemptionsRepository(
+			this.adapter,
+		);
+		this.memberNotices = new MemberNoticesRepository(this.adapter);
 		this.usageHistory = new UsageHistoryRepository(this.adapter);
 		this.usageWindows = new UsageWindowsRepository(this.adapter);
 		this.cacheFlightRecorder = new CacheFlightRecorderRepository(this.adapter);
 	}
 
 	/**
-	 * Initialize the PostgreSQL schema (async, must be called after construction in PG mode)
+	 * Start the multi-instance guard and heartbeat loop. Call after construction.
+	 * Idempotent: concurrent and repeat calls share one initialization promise so
+	 * only a single heartbeat timer is ever started. Failed attempts clear the
+	 * memoized promise so callers can retry.
 	 */
-	async initializeAsync(): Promise<void> {
-		if (!this.isSQLite) {
-			await ensureSchemaPg(this.adapter);
-			await runMigrationsPg(this.adapter);
-		}
+	initializeAsync(): Promise<void> {
+		if (this.closing) return Promise.resolve();
+		if (this.initPromise) return this.initPromise;
+
+		const pending = this.runInitializeAsync();
+		this.initPromise = pending;
+		void pending.catch(() => {
+			if (this.initPromise === pending) {
+				this.initPromise = undefined;
+			}
+		});
+		return pending;
+	}
+
+	private async runInitializeAsync(): Promise<void> {
 		// Run the multi-instance guard after migrations so the heartbeat table
 		// exists before we probe it. SQLite migrations are synchronous so they
-		// were applied inside the constructor; for PG we just ran them above.
+		// were applied inside the constructor.
 		// Default mode is "warn" — see #351.
 		const mode = readMultiInstanceMode();
 		await runStartupGuard(this.adapter, { mode });
+		if (this.closing || this.heartbeatRetired) return;
 		// Start the heartbeat loop so this instance's row is refreshed
-		// while it lives. The stopper is invoked from close().
-		this.heartbeatStop = startHeartbeatLoop(this.adapter);
+		// while it lives. The stopper is invoked from close() or
+		// retireInstanceHeartbeat().
+		this.heartbeatStop = startHeartbeatLoop(this.adapter, {
+			isClosing: () => this.closing,
+		});
+	}
+
+	/**
+	 * Move adapter writes onto their own SQLite connection in a worker (#676).
+	 * A commit's fsync, and any wait for another connection's write lock, then
+	 * blocks that thread instead of the serving event loop. From here on the
+	 * main connection is `query_only`, so call this after startup maintenance
+	 * that writes through the raw handle (bootstrapAutoVacuum). Needs WAL:
+	 * without it the two connections lock each other out on every commit.
+	 * Opt out with HOV_ROUTER_DB_WRITER_WORKER=0. Returns whether writes
+	 * now run off-thread.
+	 */
+	startWriterThread(): boolean {
+		if (this.offThreadWriter) return this.adapter.writerAttached();
+		const db = this.sqliteDb;
+		const dbPath = this.resolvedDbPath;
+		if (this.closing || !db || !dbPath || dbPath === ":memory:") return false;
+		if (
+			["0", "false", "off"].includes(
+				process.env.HOV_ROUTER_DB_WRITER_WORKER?.toLowerCase() ?? "",
+			)
+		)
+			return false;
+		const journal = db
+			.query<{ journal_mode: string }, []>("PRAGMA journal_mode")
+			.get()?.journal_mode;
+		if (journal?.toLowerCase() !== "wal") return false;
+		this.offThreadWriter = new OffThreadWriter({
+			dbPath,
+			busyTimeoutMs: this.dbConfig.busyTimeoutMs ?? 10000,
+			// The main connection's settings, except a 16 MiB page cache and no
+			// mmap: the writer only walks the B-tree paths its inserts touch, and
+			// a second 256 MiB cache or mapping would add to the native RSS
+			// high-water (#337). The other workers run mmap_size=0 for the same
+			// reason.
+			pragmas: connectionPragmas({
+				...this.dbConfig,
+				cacheSize: -16384,
+				mmapSize: 0,
+			}),
+			embeddedCode: EMBEDDED_READER_WORKER_CODE,
+			sourceUrl: new URL("./reader-worker.ts", import.meta.url).href,
+			threadName: DB_WORKER_THREAD_NAMES.writer,
+		});
+		this.adapter.setWriter(this.offThreadWriter);
+		return true;
 	}
 
 	setRuntimeConfig(runtime: RuntimeConfig): void {
 		this.runtime = runtime;
 
-		// Update retry config from runtime config if available
 		if (runtime.database?.retry) {
 			this.retryConfig = {
 				...this.retryConfig,
@@ -634,31 +751,23 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 
 	/**
 	 * Get the underlying BunSqlAdapter for direct queries.
-	 * Use this instead of getDatabase() for cross-backend compatible raw queries.
+	 * Use this for direct SQL queries.
 	 */
 	getAdapter(): BunSqlAdapter {
 		return this.adapter;
 	}
 
 	/**
-	 * Get the underlying bun:sqlite Database.
-	 * @deprecated Use getAdapter() for cross-backend compatible code.
-	 * Only valid when running in SQLite mode.
+	 * Main-thread SQL time since the previous call, for the event-loop stall
+	 * monitor (#606). Null when no statement timer is attached.
 	 */
-	getDatabase(): Database {
-		if (!this.sqliteDb) {
-			throw new Error(
-				"getDatabase() is not available in PostgreSQL mode. Use getAdapter() instead.",
-			);
-		}
-		return this.sqliteDb;
+	drainSqlTimingWindow(): SqlWindowSummary | null {
+		return this.sqlTiming?.drainWindow() ?? null;
 	}
 
 	async runQuickIntegrityCheck(): Promise<string> {
 		if (!this.sqliteDb) {
-			// PostgreSQL: verify connectivity with a lightweight query
-			await this.adapter.get("SELECT 1 AS ok");
-			return "ok";
+			throw new Error("Integrity check called before the database was opened.");
 		}
 		const result = this.sqliteDb.query("PRAGMA quick_check").get() as {
 			quick_check: string;
@@ -680,9 +789,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	 */
 	async runFullIntegrityCheck(): Promise<string> {
 		if (!this.sqliteDb) {
-			// PostgreSQL: verify connectivity with a lightweight query
-			await this.adapter.get("SELECT 1 AS ok");
-			return "ok";
+			throw new Error("Integrity check called before the database was opened.");
 		}
 		// integrity_check can return multiple rows for long error reports.
 		const integrityRows = this.sqliteDb
@@ -716,8 +823,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	}
 
 	/**
-	 * Path to the live SQLite file, or `undefined` when running against
-	 * PostgreSQL or before initialization. Used by the integrity-check worker
+	 * Path to the live SQLite file, or `undefined` before initialization. Used by the integrity-check worker
 	 * to open its own read-only handle.
 	 */
 	getResolvedDbPath(): string | undefined {
@@ -790,22 +896,9 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 
 		next.lastCheckAt = now;
 
-		// Recompute collapsed status. Order: any corrupt result wins.
-		const fullCorrupt = next.lastFullResult === "corrupt";
-		const quickCorrupt = next.lastQuickResult === "corrupt";
-		if (fullCorrupt || quickCorrupt) {
-			next.status = "corrupt";
-			next.lastError =
-				next.lastFullError ?? next.lastQuickError ?? "integrity check failed";
-		} else if (next.lastQuickResult === "ok" || next.lastFullResult === "ok") {
-			next.status = "ok";
-			next.lastError = null;
-		} else {
-			next.status = "unchecked";
-			next.lastError = null;
-		}
-
+		collapseIntegrityStatus(next);
 		this.integrityStatus = next;
+		this.saveIntegrityStatus();
 	}
 
 	/**
@@ -839,28 +932,62 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			// real verdict.
 		}
 
-		// Recompute collapsed status with the SAME logic as
-		// recordIntegrityResult. A skip must never set status to "corrupt".
-		const fullCorrupt = next.lastFullResult === "corrupt";
-		const quickCorrupt = next.lastQuickResult === "corrupt";
-		if (fullCorrupt || quickCorrupt) {
-			next.status = "corrupt";
-			next.lastError =
-				next.lastFullError ?? next.lastQuickError ?? "integrity check failed";
-		} else if (next.lastQuickResult === "ok" || next.lastFullResult === "ok") {
-			next.status = "ok";
-			next.lastError = null;
-		} else {
-			next.status = "unchecked";
-			next.lastError = null;
-		}
+		// Same collapse as recordIntegrityResult. It reads only the verdicts,
+		// which a skip leaves alone, so a skip never sets status to "corrupt".
+		collapseIntegrityStatus(next);
+		this.integrityStatus = next;
+		this.saveIntegrityStatus();
+	}
 
+	/**
+	 * Restore the results saved beside the database, so `/health`, the
+	 * dashboard and the scheduler see when each probe last completed instead of
+	 * "unchecked" after every restart (#606). A probe in flight at shutdown was
+	 * never saved, so nothing comes back as running.
+	 */
+	private restoreIntegrityStatus(dbPath: string): void {
+		this.integrityStatusFile = integrityStatusPath(dbPath);
+		const saved = readIntegrityStatusFile(this.integrityStatusFile);
+		if (!saved) return;
+		const times = [saved.lastQuickCheckAt, saved.lastFullCheckAt].filter(
+			(time): time is number => time !== null,
+		);
+		const next: IntegrityStatus = {
+			...this.integrityStatus,
+			...saved,
+			lastCheckAt: times.length > 0 ? Math.max(...times) : null,
+		};
+		collapseIntegrityStatus(next);
 		this.integrityStatus = next;
 	}
 
 	/**
-	 * Get storage metrics for database health monitoring
+	 * Save the completed results in the background. A failed save costs at most
+	 * one extra check after the next restart, so it is logged, not raised.
 	 */
+	private saveIntegrityStatus(): void {
+		const path = this.integrityStatusFile;
+		if (!path) return;
+		const status = this.integrityStatus;
+		const saved: PersistedIntegrityStatus = {
+			lastQuickCheckAt: status.lastQuickCheckAt,
+			lastQuickResult: status.lastQuickResult,
+			lastQuickError: status.lastQuickError,
+			lastFullCheckAt: status.lastFullCheckAt,
+			lastFullResult: status.lastFullResult,
+			lastFullError: status.lastFullError,
+			lastQuickSkipReason: status.lastQuickSkipReason,
+			lastFullSkipReason: status.lastFullSkipReason,
+		};
+		this.integrityStatusSave = this.integrityStatusSave
+			.then(() => writeIntegrityStatusFile(path, saved))
+			.catch((error) => {
+				new Logger("IntegrityStatus").warn(
+					`Could not save integrity results to ${path}: ${error}`,
+				);
+			});
+	}
+
 	async getStorageMetrics(): Promise<{
 		dbBytes: number;
 		walBytes: number;
@@ -883,20 +1010,14 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 			orphanPages = result.freelist_count;
 		}
 
-		// Last retention sweep timestamp
-		let lastRetentionSweepAt: number | null = null;
-		try {
-			const strategy = await this.getStrategy("data-retention");
-			if (strategy?.config?.lastSweepAt) {
-				lastRetentionSweepAt = strategy.config.lastSweepAt as number;
-			}
-		} catch {
-			// strategies table may not exist in SQLite mode
-		}
+		// Nothing records a retention sweep: the inherited `strategies` row this
+		// was read from never had a writer. The field stays in the metrics shape
+		// because `/api/storage` and `database doctor` expose it.
+		const lastRetentionSweepAt: number | null = null;
 
 		// Null account rows (requests with account_used IS NULL in last 24h)
 		const cutoff = Date.now() - TIME_CONSTANTS.DAY;
-		const nullAccountRow = await this.adapter.get<{ count: number }>(
+		const nullAccountRow = await this.adapter.getMain<{ count: number }>(
 			"SELECT COUNT(*) AS count FROM requests WHERE account_used IS NULL AND timestamp >= ?",
 			[cutoff],
 		);
@@ -915,15 +1036,15 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	 * Generate manual recovery instructions for corrupted database
 	 */
 	generateRecoveryInstructions(): string {
-		const dbPath =
-			this.resolvedDbPath ?? "~/.config/better-ccflare/better-ccflare.db";
+		const dbPath = this.resolvedDbPath ?? "~/.config/hov-router/hov-router.db";
 		return `
 DATABASE RECOVERY INSTRUCTIONS
 
 If your database is corrupted, follow these steps:
 
 1. STOP THE SERVER
-   bun run cli --stop
+   Stop every running ${PRODUCT_NAME} server: press Ctrl+C where it runs,
+   or stop the service that runs it.
 
 2. BACKUP CORRUPTED DATABASE
    cp ${dbPath} ${dbPath}.corrupted.backup
@@ -939,21 +1060,14 @@ If your database is corrupted, follow these steps:
 4. START FRESH (if recovery fails)
    rm ${dbPath} ${dbPath}-wal ${dbPath}-shm
    # Restart server - it will create a new empty database
-   bun start
+   ${COMMAND_NAME} --serve
 
 5. RE-ADD ACCOUNTS
-   bun run cli --add-account <name> --mode <mode> --priority <number>
+   ${COMMAND_NAME} --add-account <name> --mode <mode> --priority <number>
 
 NOTE: You will lose all historical request data and account configurations.
 OAuth tokens will need to be re-authenticated.
 `.trim();
-	}
-
-	/**
-	 * Get the current retry configuration
-	 */
-	getRetryConfig(): DatabaseRetryConfig {
-		return this.retryConfig;
 	}
 
 	// Account operations delegated to repository with retry logic
@@ -1088,7 +1202,7 @@ OAuth tokens will need to be re-authenticated.
 
 	async updateAccountUsage(accountId: string): Promise<void> {
 		const sessionDuration =
-			this.runtime?.sessionDurationMs || 5 * 60 * 60 * 1000;
+			this.runtime?.sessionDurationMs ?? 5 * 60 * 60 * 1000;
 		await withDatabaseRetry(
 			() => this.accounts.incrementUsage(accountId, sessionDuration),
 			this.retryConfig,
@@ -1173,10 +1287,6 @@ OAuth tokens will need to be re-authenticated.
 		);
 	}
 
-	getQualityRouteRepository(): QualityRouteRepository {
-		return this.qualityRoutes;
-	}
-
 	getDeviceSetupJobRepository(): DeviceSetupJobRepository {
 		return this.deviceSetupJobs;
 	}
@@ -1185,23 +1295,113 @@ OAuth tokens will need to be re-authenticated.
 		return this.serverToolReplayIssuance;
 	}
 
+	getCodexResetCreditsRepository(): CodexResetCreditsRepository {
+		return this.codexResetCredits;
+	}
+
+	getCodexResetRedemptionsRepository(): CodexResetRedemptionsRepository {
+		return this.codexResetRedemptions;
+	}
+
+	getMemberNoticesRepository(): MemberNoticesRepository {
+		return this.memberNotices;
+	}
+
 	// Usage-history operations delegated to repository
 	getUsageHistoryRepository(): UsageHistoryRepository {
 		return this.usageHistory;
 	}
 
+	/**
+	 * Persist one usage reading's windows, then apply the reading to the
+	 * login's extra-usage holds. The hold step runs even when the history write
+	 * failed, and its own failure is logged rather than thrown, so neither step
+	 * can cost the other its write.
+	 */
 	async recordUsageSnapshot(
 		accountId: string,
-		usage: import("@better-ccflare/types").CanonicalUsageWindow[],
+		usage: import("@hov-router/types").CanonicalUsageWindow[],
 		now: number,
 		expectedCreatedAt?: number,
 	): Promise<void> {
-		await this.usageHistory.recordSnapshot(
-			accountId,
-			usage,
-			now,
-			expectedCreatedAt,
+		try {
+			await this.usageHistory.recordSnapshot(
+				accountId,
+				usage,
+				now,
+				expectedCreatedAt,
+			);
+		} finally {
+			try {
+				await this.applyReadingToExtraUsageHolds(
+					accountId,
+					usage,
+					now,
+					expectedCreatedAt,
+				);
+			} catch (err) {
+				new Logger("ExtraUsageHolds").warn(
+					`Failed to apply a usage reading to extra-usage holds for account ${accountId}: ${err}`,
+				);
+			}
+		}
+	}
+
+	/**
+	 * Bring a Claude login's stored extra-usage holds up to date with one
+	 * reading taken at `readingAt`. Acts only for provider `anthropic` with the
+	 * switch on and, when given, the expected account generation; writes only
+	 * when the holds change or the reading narrows a hold from a billed
+	 * response.
+	 */
+	private async applyReadingToExtraUsageHolds(
+		accountId: string,
+		windows: import("@hov-router/types").CanonicalUsageWindow[],
+		readingAt: number,
+		expectedCreatedAt?: number,
+	): Promise<void> {
+		const inputs = await this.accounts.getExtraUsageHoldInputs(accountId);
+		if (!inputs || inputs.provider !== "anthropic" || !inputs.switchOn) return;
+		if (
+			expectedCreatedAt !== undefined &&
+			inputs.createdAt !== expectedCreatedAt
+		) {
+			return;
+		}
+		const next = deriveExtraUsageHolds(inputs.holds, windows, readingAt);
+		if (next === inputs.holds) return;
+		const narrow =
+			inputs.paused &&
+			inputs.pauseReason === "overage" &&
+			shouldNarrowBilledHold(
+				{
+					billedAt: inputs.overageBilledAt,
+					family: inputs.overageBilledFamily,
+				},
+				windows,
+				readingAt,
+			);
+		const unchanged = sameExtraUsageHolds(
+			inputs.holds?.holds ?? [],
+			next.holds,
 		);
+		if (unchanged && !narrow) return;
+		await this.accounts.writeExtraUsageHolds(accountId, next, {
+			expectedCreatedAt: inputs.createdAt,
+			narrowBilled:
+				narrow && inputs.overageBilledAt !== null
+					? {
+							billedAt: inputs.overageBilledAt,
+							family: inputs.overageBilledFamily,
+						}
+					: undefined,
+		});
+	}
+
+	async getExtraUsageHoldInputs(
+		accountId: string,
+	): Promise<ExtraUsageHoldInputs | null> {
+		return this.accounts.getExtraUsageHoldInputs(accountId);
 	}
 
 	async getUsageHistory(opts: {
@@ -1233,8 +1433,11 @@ OAuth tokens will need to be re-authenticated.
 		return this.usageHistory.getLatestSnapshot(accountId, windowKey);
 	}
 
-	async pruneUsageSnapshots(cutoffTs: number): Promise<number> {
-		return this.usageHistory.deleteOlderThan(cutoffTs);
+	async pruneUsageSnapshots(
+		cutoffTs: number,
+		pacer?: CleanupPacer,
+	): Promise<number> {
+		return this.usageHistory.deleteOlderThan(cutoffTs, pacer);
 	}
 
 	// Usage-windows operations delegated to repository
@@ -1285,6 +1488,42 @@ OAuth tokens will need to be re-authenticated.
 		return this.usageWindows.closeWindow(id, input, expectedCreatedAt);
 	}
 
+	async recordUsageWindowLimitCycles(
+		id: string,
+		input: WindowLimitCycles,
+	): Promise<boolean> {
+		return this.usageWindows.recordLimitCycles(id, input);
+	}
+
+	async listClosedWindowsMissingLimitCycles(): Promise<StaleClosedWindows> {
+		return this.usageWindows.listClosedWindowsMissingLimitCycles();
+	}
+
+	async getUsageWindowReadings(
+		accountId: string,
+		windowKey: string,
+		resetsAt: number,
+		fromMs: number,
+		toMs: number,
+		clusterToleranceMs: number,
+	): Promise<number[]> {
+		return this.usageHistory.getWindowReadings(
+			accountId,
+			windowKey,
+			resetsAt,
+			fromMs,
+			toMs,
+			clusterToleranceMs,
+		);
+	}
+
+	async getOldestUsageSnapshotTimestamp(
+		accountId: string,
+		windowKey: string,
+	): Promise<number | null> {
+		return this.usageHistory.getOldestSnapshotTimestamp(accountId, windowKey);
+	}
+
 	async listClosedWindowsNotAtProjectionVersion(
 		projectionVersion: string,
 	): Promise<StaleClosedWindows> {
@@ -1311,10 +1550,6 @@ OAuth tokens will need to be re-authenticated.
 		return this.usageWindows.listWindows(options);
 	}
 
-	getCacheFlightRecorderRepository(): CacheFlightRecorderRepository {
-		return this.cacheFlightRecorder;
-	}
-
 	async appendCacheFlightRecorderTurn(
 		recorderConversationId: string,
 		turn: TurnEvidence,
@@ -1327,10 +1562,6 @@ OAuth tokens will need to be re-authenticated.
 			recordedAt,
 			sealReceipt,
 		);
-	}
-
-	async loadCacheFlightRecorderTimeline(recorderConversationId: string) {
-		return this.cacheFlightRecorder.loadTimeline(recorderConversationId);
 	}
 
 	async lookupCacheFlightRecorderTimeline(recorderConversationId: string) {
@@ -1383,6 +1614,25 @@ OAuth tokens will need to be re-authenticated.
 			},
 			this.retryConfig,
 			"forceResetAccountRateLimit",
+		);
+	}
+
+	/**
+	 * Clear a cooldown whose latest rate limit was observed before
+	 * `observedBefore`; true when one was cleared. A later one is kept.
+	 */
+	async clearRateLimitObservedBefore(
+		accountId: string,
+		observedBefore: number,
+	): Promise<boolean> {
+		return withDatabaseRetry(
+			async () =>
+				(await this.accounts.clearRateLimitStateObservedBefore(
+					accountId,
+					observedBefore,
+				)) > 0,
+			this.retryConfig,
+			"clearRateLimitObservedBefore",
 		);
 	}
 
@@ -1444,6 +1694,13 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.rename(accountId, newName);
 	}
 
+	/**
+	 * Not visible to other reads until the returned promise settles: with the
+	 * writer thread, SQLite commits it there rather than inside this call. The
+	 * load-balancer callers don't await it and mirror the reset onto their
+	 * in-memory account instead; a request that reads the row in between can
+	 * reset the session again a few ms later.
+	 */
 	async resetAccountSession(
 		accountId: string,
 		timestamp: number,
@@ -1473,6 +1730,28 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.updatePriority(accountId, priority);
 	}
 
+	async setAccountRenewal(
+		accountId: string,
+		renewalDate: string | null,
+		renewalInterval: string | null,
+	): Promise<void> {
+		await this.accounts.setRenewal(accountId, renewalDate, renewalInterval);
+	}
+
+	async setAccountSubscriptionActiveUntilIfTokenHolds(
+		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
+		activeUntil: number,
+	): Promise<boolean> {
+		return this.accounts.setSubscriptionActiveUntilIfTokenHolds(
+			accountId,
+			expectedCreatedAt,
+			expectedAccessToken,
+			activeUntil,
+		);
+	}
+
 	async setAutoFallbackEnabled(
 		accountId: string,
 		enabled: boolean,
@@ -1480,11 +1759,47 @@ OAuth tokens will need to be re-authenticated.
 		await this.accounts.setAutoFallbackEnabled(accountId, enabled);
 	}
 
+	/**
+	 * Change the extra-usage switch. Acts only on a real change of the stored
+	 * value; see AccountRepository.setAutoPauseOnOverageEnabled for what each
+	 * direction does to holds and to an `overage` pause. Returns true when the
+	 * stored value changed.
+	 */
 	async setAutoPauseOnOverageEnabled(
 		accountId: string,
 		enabled: boolean,
-	): Promise<void> {
-		await this.accounts.setAutoPauseOnOverageEnabled(accountId, enabled);
+		holdsOnEnable: ExtraUsageHoldState | null = null,
+	): Promise<boolean> {
+		return this.accounts.setAutoPauseOnOverageEnabled(
+			accountId,
+			enabled,
+			holdsOnEnable,
+		);
+	}
+
+	/**
+	 * Hold a login on every model after a billed response, written straight to
+	 * SQLite (not through a write queue) and retried on a busy database, so a
+	 * full queue cannot drop it. Returns true when the row was written.
+	 */
+	async holdForBilledResponse(
+		accountId: string,
+		billedAt: number,
+		family: string | null,
+	): Promise<boolean> {
+		return withDatabaseRetry(
+			() => this.accounts.holdForBilledResponse(accountId, billedAt, family),
+			this.retryConfig,
+			"holdForBilledResponse",
+		);
+	}
+
+	async writeExtraUsageHolds(
+		accountId: string,
+		state: ExtraUsageHoldState,
+		options: Parameters<AccountRepository["writeExtraUsageHolds"]>[2] = {},
+	): Promise<boolean> {
+		return this.accounts.writeExtraUsageHolds(accountId, state, options);
 	}
 
 	async setCodexCreditDrainEnabled(
@@ -1492,6 +1807,39 @@ OAuth tokens will need to be re-authenticated.
 		enabled: boolean,
 	): Promise<void> {
 		await this.accounts.setCodexCreditDrainEnabled(accountId, enabled);
+	}
+
+	async setCodexAutoRedeemEnabled(
+		accountId: string,
+		enabled: boolean,
+		waitForRefill = false,
+		onDemand = false,
+	): Promise<void> {
+		await this.accounts.setCodexAutoRedeemEnabled(
+			accountId,
+			enabled,
+			waitForRefill,
+			onDemand,
+		);
+	}
+
+	async listPublishedPublicValue(
+		limit: number,
+	): Promise<PublishedPublicValueRow[]> {
+		return this.accounts.listPublishedPublicValue(limit);
+	}
+
+	async setPublicValue(
+		accountId: string,
+		value: {
+			enabled: boolean;
+			label: string | null;
+			publicId: string | null;
+			plan?: string | null;
+		},
+		maxPublished?: number,
+	): Promise<boolean> {
+		return this.accounts.setPublicValue(accountId, value, maxPublished);
 	}
 
 	async setPeakHoursPauseEnabled(
@@ -1504,24 +1852,25 @@ OAuth tokens will need to be re-authenticated.
 		);
 	}
 
-	/**
-	 * Unconditionally set (or clear) an account's requires_reauth flag. Unlike
-	 * flagAccountRequiresReauthIfTokenMatches, this does not gate on the
-	 * refresh token matching — callers that need that CAS protection should
-	 * use that method instead. This exposes the repository's existing
-	 * unconditional setter (already covered directly by
-	 * account-cas-writes.test.ts) on the facade for callers that manage the
-	 * flag out of band, e.g. account maintenance and test harnesses.
-	 */
-	async setRequiresReauth(accountId: string, value: boolean): Promise<void> {
-		await this.accounts.setRequiresReauth(accountId, value);
-	}
-
 	async hasAccountsForProvider(provider: string): Promise<boolean> {
 		return this.accounts.hasAccountsForProvider(provider);
 	}
 
 	// Request operations delegated to repository
+
+	listAffinityLaneSummaries(
+		fromMs: number,
+		untilMs: number,
+	): Promise<string[]> {
+		return this.requests.listAffinityLaneSummaries(fromMs, untilMs);
+	}
+
+	listRouteBindingSessions(
+		fromMs: number,
+		untilMs: number,
+	): ReturnType<RequestRepository["listRouteBindingSessions"]> {
+		return this.requests.listRouteBindingSessions(fromMs, untilMs);
+	}
 
 	async saveRequest(
 		id: string,
@@ -1643,17 +1992,6 @@ OAuth tokens will need to be re-authenticated.
 		this.notifyRequestsDeleted();
 	}
 
-	async updateRequestUsage(
-		requestId: string,
-		usage: RequestData["usage"],
-	): Promise<void> {
-		await withDatabaseRetry(
-			() => this.requests.updateUsage(requestId, usage),
-			this.retryConfig,
-			"updateRequestUsage",
-		);
-	}
-
 	async saveRequestPayload(id: string, data: unknown): Promise<void> {
 		await withDatabaseRetry(
 			() => this.requests.savePayload(id, data),
@@ -1672,12 +2010,6 @@ OAuth tokens will need to be re-authenticated.
 
 	async getRequestPayload(id: string): Promise<unknown | null> {
 		return this.requests.getPayload(id);
-	}
-
-	async listRequestPayloads(
-		limit = 50,
-	): Promise<Array<{ id: string; json: string }>> {
-		return this.requests.listPayloads(limit);
 	}
 
 	async listRequestPayloadsWithAccountNames(limit = 50): Promise<
@@ -1731,36 +2063,6 @@ OAuth tokens will need to be re-authenticated.
 		return this.oauth.cleanupExpiredSessions();
 	}
 
-	// Strategy operations delegated to repository
-	async getStrategy(name: string): Promise<{
-		name: string;
-		config: Record<string, unknown>;
-		updatedAt: number;
-	} | null> {
-		return this.strategy.getStrategy(name);
-	}
-
-	async setStrategy(
-		name: string,
-		config: Record<string, unknown>,
-	): Promise<void> {
-		await this.strategy.set(name, config);
-	}
-
-	async listStrategies(): Promise<
-		Array<{
-			name: string;
-			config: Record<string, unknown>;
-			updatedAt: number;
-		}>
-	> {
-		return this.strategy.list();
-	}
-
-	async deleteStrategy(name: string): Promise<boolean> {
-		return this.strategy.delete(name);
-	}
-
 	// Analytics methods delegated to request repository
 	async getRecentRequests(limit = 100): Promise<
 		Array<{
@@ -1777,38 +2079,12 @@ OAuth tokens will need to be re-authenticated.
 		return this.requests.getRecentRequests(limit);
 	}
 
-	async getRequestStats(since?: number): Promise<{
-		totalRequests: number;
-		successfulRequests: number;
-		failedRequests: number;
-		avgResponseTime: number | null;
-	}> {
-		return this.requests.getRequestStats(since);
-	}
-
-	async aggregateStats(rangeMs?: number) {
-		return this.requests.aggregateStats(rangeMs);
-	}
-
-	async getRecentErrors(limit?: number): Promise<string[]> {
-		return this.requests.getRecentErrors(limit);
-	}
-
-	async getTopModels(
-		limit?: number,
-	): Promise<Array<{ model: string; count: number }>> {
-		return this.requests.getTopModels(limit);
-	}
-
-	async getRequestsByAccount(since?: number): Promise<
-		Array<{
-			accountId: string;
-			accountName: string | null;
-			requestCount: number;
-			successRate: number;
-		}>
-	> {
-		return this.requests.getRequestsByAccount(since);
+	/** Global retention boundary. */
+	async getOldestRequestTimestamp(): Promise<number | null> {
+		const row = await this.adapter.getMain<{ oldest: number | string | null }>(
+			"SELECT MIN(timestamp) AS oldest FROM requests",
+		);
+		return row?.oldest == null ? null : Number(row.oldest);
 	}
 
 	/** See RequestRepository.aggregateTokensByModel — the Window Value
@@ -1824,9 +2100,11 @@ OAuth tokens will need to be re-authenticated.
 	// Cleanup operations — two explicit passes:
 	// Pass 1: delete payloads older than payloadRetentionMs (+ orphan sweep)
 	// Pass 2: delete request metadata older than requestRetentionMs
+	// A pacer is shared by every loop, so a refusal ends the whole sweep.
 	async cleanupOldRequests(
 		payloadRetentionMs: number,
 		requestRetentionMs?: number,
+		pacer?: CleanupPacer,
 	): Promise<{
 		removedRequests: number;
 		removedPayloads: number;
@@ -1836,9 +2114,11 @@ OAuth tokens will need to be re-authenticated.
 		try {
 			// Pass 1 — payloads
 			const payloadCutoff = now - payloadRetentionMs;
-			const removedPayloadsByAge =
-				await this.requests.deletePayloadsOlderThan(payloadCutoff);
-			const removedOrphans = await this.requests.deleteOrphanedPayloads();
+			const removedPayloadsByAge = await this.requests.deletePayloadsOlderThan(
+				payloadCutoff,
+				pacer,
+			);
+			const removedOrphans = await this.requests.deleteOrphanedPayloads(pacer);
 
 			// Pass 2 — request metadata
 			let removedRequests = 0;
@@ -1849,15 +2129,20 @@ OAuth tokens will need to be re-authenticated.
 			) {
 				const requestCutoff = now - requestRetentionMs;
 				try {
-					removedRequests = await this.requests.deleteOlderThan(requestCutoff);
+					removedRequests = await this.requests.deleteOlderThan(
+						requestCutoff,
+						pacer,
+					);
 				} catch (error) {
 					// Earlier deletion batches may already have committed.
 					this.notifyRequestsDeleted();
 					throw error;
 				}
 				if (removedRequests > 0) this.notifyRequestsDeleted();
-				removedRoutingAttempts =
-					await this.routingAttempts.deleteOlderThan(requestCutoff);
+				removedRoutingAttempts = await this.routingAttempts.deleteOlderThan(
+					requestCutoff,
+					pacer,
+				);
 			}
 			return {
 				removedRequests,
@@ -1873,7 +2158,6 @@ OAuth tokens will need to be re-authenticated.
 	async getTableRowCounts(): Promise<
 		Array<{ name: string; rowCount: number; dataBytes?: number }>
 	> {
-		if (!this.adapter.isSQLite) return [];
 		if (this.tableRowCounts && this.tableRowCounts.expiresAt > Date.now()) {
 			return this.tableRowCounts.rows;
 		}
@@ -1900,18 +2184,18 @@ OAuth tokens will need to be re-authenticated.
 	private async scanTableRowCounts(): Promise<
 		Array<{ name: string; rowCount: number; dataBytes?: number }>
 	> {
-		const tables = await this.adapter.query<{ name: string }>(
+		const tables = await this.adapter.queryMain<{ name: string }>(
 			"SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
 		);
 		const rows = await Promise.all(
 			tables.map(async ({ name }) => {
-				const countRow = await this.adapter.get<{ rowCount: number }>(
+				const countRow = await this.adapter.getMain<{ rowCount: number }>(
 					`SELECT COUNT(*) AS rowCount FROM "${name}"`,
 				);
 				const rowCount = countRow?.rowCount ?? 0;
 				// Measure actual data bytes for tables with known large text/blob columns
 				if (name === "request_payloads") {
-					const sizeRow = await this.adapter.get<{ dataBytes: number }>(
+					const sizeRow = await this.adapter.getMain<{ dataBytes: number }>(
 						`SELECT SUM(LENGTH(json)) AS dataBytes FROM "${name}"`,
 					);
 					return { name, rowCount, dataBytes: sizeRow?.dataBytes ?? 0 };
@@ -1930,7 +2214,7 @@ OAuth tokens will need to be re-authenticated.
 	}
 
 	async getDbSizeBytes(): Promise<number> {
-		if (!this.adapter.isSQLite || !this.resolvedDbPath) {
+		if (!this.resolvedDbPath) {
 			return 0;
 		}
 		try {
@@ -1944,7 +2228,7 @@ OAuth tokens will need to be re-authenticated.
 
 	/** WAL file size in bytes (SQLite only). Returns 0 if the WAL file doesn't exist. */
 	async getWalSizeBytes(): Promise<number> {
-		if (!this.adapter.isSQLite || !this.resolvedDbPath) {
+		if (!this.resolvedDbPath) {
 			return 0;
 		}
 		try {
@@ -1985,10 +2269,36 @@ OAuth tokens will need to be re-authenticated.
 	close(): Promise<void> {
 		if (this.closePromise) return this.closePromise;
 		this.closing = true;
+		this.initPromise = undefined;
 		this.requestsDeletedListeners.clear();
 		this.invalidateTableRowCounts();
 		this.closePromise = this.closeOwnedResources();
 		return this.closePromise;
+	}
+
+	/** Retire only this process's heartbeat without closing the serving database. */
+	async retireInstanceHeartbeat(): Promise<void> {
+		this.heartbeatRetired = true;
+		const stop = this.heartbeatStop;
+		this.heartbeatStop = null;
+		if (!stop) return;
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.resolve().then(stop),
+				new Promise<never>((_, reject) => {
+					timeout = setTimeout(
+						() =>
+							reject(new Error("heartbeat retirement settlement timed out")),
+						1000,
+					);
+				}),
+			]);
+		} catch (error) {
+			console.warn("Backend heartbeat retirement failed", error);
+		} finally {
+			if (timeout !== undefined) clearTimeout(timeout);
+		}
 	}
 
 	private async closeOwnedResources(): Promise<void> {
@@ -1997,13 +2307,24 @@ OAuth tokens will need to be re-authenticated.
 		this.sqliteDb?.exec("PRAGMA busy_timeout = 0");
 		const stopHeartbeat = this.heartbeatStop;
 		this.heartbeatStop = null;
+		// Drain the writer thread first, so queued writes land before the
+		// heartbeat DELETE and the main connection is writable for close.
+		try {
+			await this.adapter.retireWriter();
+		} catch (error) {
+			console.warn("Off-thread writer retirement failed", error);
+		}
 		// Stop every trigger synchronously before awaiting retirement. Each
 		// pending owner must positively settle; ambiguity holds adapter close
 		// until the supervisor reaps the process instead of allowing replacement.
 		await Promise.all([
+			this.offThreadReader?.close(),
+			this.interactiveReader?.close(),
 			this.maintenanceOwner.close(),
 			this.compactionOwner.close(),
 			stopHeartbeat?.(),
+			// Never rejects; lets the last integrity result reach disk.
+			this.integrityStatusSave,
 		]);
 		await this.adapter.close();
 	}
@@ -2299,10 +2620,14 @@ OAuth tokens will need to be re-authenticated.
 			return;
 		}
 
+		// The worker's own connection would otherwise commit at the compile
+		// default (FULL), fsyncing the WAL inside the writer-slot hold whatever
+		// durability this connection was configured for.
 		const result = await this.maintenanceOwner.run({
 			dbPath: this.resolvedDbPath,
 			pages,
 			kind: "vacuum",
+			synchronous: this.dbConfig.synchronous,
 		});
 		if (result.ok) {
 			this.incVacuumConsecutiveSkips = 0;
@@ -2454,14 +2779,6 @@ OAuth tokens will need to be re-authenticated.
 		);
 	}
 
-	async getApiKeyByHashedKey(hashedKey: string) {
-		return withDatabaseRetry(
-			() => this.apiKeys.findByHashedKey(hashedKey),
-			this.retryConfig,
-			"getApiKeyByHashedKey",
-		);
-	}
-
 	async getApiKeyByName(name: string) {
 		return withDatabaseRetry(
 			() => this.apiKeys.findByName(name),
@@ -2521,6 +2838,22 @@ OAuth tokens will need to be re-authenticated.
 		);
 	}
 
+	async disableApiKeyKeepingOneActive(id: string): Promise<boolean> {
+		return withDatabaseRetry(
+			() => this.apiKeys.disableKeepingOneActive(id),
+			this.retryConfig,
+			"disableApiKeyKeepingOneActive",
+		);
+	}
+
+	async deleteApiKeyKeepingOneActive(id: string): Promise<boolean> {
+		return withDatabaseRetry(
+			() => this.apiKeys.deleteKeepingOneActive(id),
+			this.retryConfig,
+			"deleteApiKeyKeepingOneActive",
+		);
+	}
+
 	async enableApiKey(id: string): Promise<boolean> {
 		return withDatabaseRetry(
 			() => this.apiKeys.enable(id),
@@ -2573,13 +2906,6 @@ OAuth tokens will need to be re-authenticated.
 			this.retryConfig,
 			"clearApiKeys",
 		);
-	}
-
-	/**
-	 * Get the API key repository for direct access
-	 */
-	getApiKeyRepository(): ApiKeyRepository {
-		return this.apiKeys;
 	}
 
 	/**
@@ -2704,23 +3030,6 @@ OAuth tokens will need to be re-authenticated.
 		return this.combo.applyFamilyPolicyChanges(changes);
 	}
 
-	async createComboEnrollmentRule(
-		input: ComboEnrollmentRuleCreateInput,
-	): Promise<ComboEnrollmentRule> {
-		return this.combo.createEnrollmentRule(input);
-	}
-
-	async updateComboEnrollmentRule(
-		id: string,
-		fields: ComboEnrollmentRuleUpdateInput,
-	): Promise<ComboEnrollmentRule> {
-		return this.combo.updateEnrollmentRule(id, fields);
-	}
-
-	async deleteComboEnrollmentRule(id: string): Promise<void> {
-		await this.combo.deleteEnrollmentRule(id);
-	}
-
 	async getComboEnrollmentRules(
 		family: ComboFamily,
 		comboId?: string,
@@ -2732,10 +3041,6 @@ OAuth tokens will need to be re-authenticated.
 		input: ComboMembershipExclusionCreateInput,
 	): Promise<ComboMembershipExclusion> {
 		return this.combo.createMembershipExclusion(input);
-	}
-
-	async deleteComboMembershipExclusion(id: string): Promise<void> {
-		await this.combo.deleteMembershipExclusion(id);
 	}
 
 	async restoreComboMembership(
@@ -2757,5 +3062,22 @@ OAuth tokens will need to be re-authenticated.
 		family: ComboFamily,
 	): Promise<ComboWithSlots | null> {
 		return this.combo.getActiveComboForFamily(family);
+	}
+
+	// Route lanes stored in the database (#971); the proxy's
+	// ModelRouteProfileController uses these as its store.
+	async getModelRouteProfileConfig(): Promise<StoredRouteProfileConfig | null> {
+		return this.routeProfileConfig.read();
+	}
+
+	async getModelRouteProfileRevision(): Promise<number | null> {
+		return this.routeProfileConfig.readRevision();
+	}
+
+	/** Returns the new revision, or null when the stored revision moved. */
+	async saveModelRouteProfileConfig(
+		input: SaveRouteProfileConfigInput,
+	): Promise<number | null> {
+		return this.routeProfileConfig.save(input);
 	}
 }

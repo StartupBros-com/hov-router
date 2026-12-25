@@ -1,42 +1,48 @@
 import { createHash } from "node:crypto";
 import {
 	type AccountUsageSnapshot,
+	attachRequestBodyMetadata,
+	authFailureEvents,
+	coveringExtraUsageHolds,
 	getConfiguredModelMapping,
 	getInPlaceRetryDrainTimeoutMs,
 	getModelFamily,
 	getModelList,
 	getOverloadRetryConfig,
+	getRequestBodyMetadata,
 	isFirstPartyAnthropicAccount,
 	isOfficialXaiEndpoint,
 	isUsageExhausted,
 	logError,
+	noteKeyAccepted,
+	noteKeyRejected,
+	orgPermissionDeniedEvents,
 	ProviderError,
 	supportsForcedToolChoice,
 	TIME_CONSTANTS,
-} from "@better-ccflare/core";
-import type { RoutingAttemptData } from "@better-ccflare/database";
+} from "@hov-router/core";
+import type { RoutingAttemptData } from "@hov-router/database";
 import {
 	CODEX_LOGICAL_MODEL_FAMILY_HEADER,
 	withSanitizedProxyHeaders,
-} from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
-import { stripCacheControlFromOpenAIRequest } from "@better-ccflare/openai-formats";
+} from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
+import { stripCacheControlFromOpenAIRequest } from "@hov-router/openai-formats";
 import type {
 	CodexModelContextSnapshot,
 	Provider,
 	ProviderAttemptPlan,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 import {
 	applyXaiConvIdHeader,
 	assertSynchronousProviderResult,
 	buildServerToolCapabilityProofKey,
 	CODEX_AUTHENTICATED_CALLER_HEADER,
-	CODEX_CONVERSATION_ID_HEADER,
 	CODEX_NATIVE_RESPONSES_HEADER,
-	CODEX_TURN_STATE_HEADER,
 	captureCodexModelContextSnapshot,
 	captureSynchronousAttemptIdentity,
 	decideContextAdmission,
+	deriveComboRouteClass,
 	estimateAnthropicAdmissionTokens,
 	getProviderPathCapability,
 	hasDeferredCustomTool,
@@ -56,27 +62,29 @@ import {
 	resolveModelContextCapability,
 	resolveProviderForAccount,
 	stripCodexReasoningRetention,
-	suppressCodexExplicitCacheBreakpoint,
+	stripUnsignedThinking,
 	usageCache,
-} from "@better-ccflare/providers";
+	withoutForeignToolUseIdSignatures,
+} from "@hov-router/providers";
 import {
 	drainReader,
 	getResponseDrainTransport,
 	transferResponseDrainTransport,
-} from "@better-ccflare/providers/stream-drain";
+} from "@hov-router/providers/stream-drain";
 import type {
 	Account,
+	ExtraUsageHoldInputs,
 	RequestMeta,
 	ServerToolCapabilityDecision,
 	ServerToolCapabilityTuple,
 	ServerToolReplayAtom,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	RECOVERY_SCOPE_HEADER,
 	RECOVERY_STATUS_EXHAUSTED,
 	RECOVERY_STATUS_HEADER,
-} from "@better-ccflare/types/routing-recovery";
-import { assertManagedWorkAvailable } from "../../../../scripts/ccflare-managed-timing.mjs";
+} from "@hov-router/types/routing-recovery";
+import { assertManagedWorkAvailable } from "../../../../scripts/hov-router-managed-timing.mjs";
 import {
 	isAdvisorResultUnprocessableMessage,
 	mayContainAdvisorResult,
@@ -103,12 +111,15 @@ import {
 import {
 	AnthropicPreCommitAbortedError,
 	AnthropicPreCommitStallError,
-	classifyAnthropicPreCommitWebSocketFailure,
 	gateAnthropicSsePreCommit,
+	gateReadsAreNetworkReads,
 	getAnthropicStreamRuntimeConfig,
 	isDownstreamAnthropicMessagesSse,
 	isNativeAnthropicMessagesSse,
+	isProtocolIdleExemptProvider,
+	isTranslatedSseProvider,
 } from "../anthropic-semantic-preflight";
+import { hasCacheControlHint } from "../cache-body-store";
 import {
 	CACHE_REPLAY_MODEL_HEADER,
 	hasCacheControlHintInJsonText,
@@ -119,12 +130,11 @@ import {
 	attributionSourceIdentifiesAgent,
 	isClaudeCodeSubagent,
 } from "../claude-code-request";
-import { ensureCodexModelDefaults } from "../codex-model-catalog";
 import {
-	type CodexWebSocketReceipt,
-	codexWebSocketTransport,
-	createCodexWebSocketNoReplayResponse,
-} from "../codex-websocket-transport";
+	ensureCodexModelDefaults,
+	getCodexCatalogLineTarget,
+} from "../codex-model-catalog";
+import { readForcedAccountHeader } from "../force-account-header";
 
 export type {
 	CacheBodyStagingAction,
@@ -141,13 +151,13 @@ import {
 	PreTransportPhaseTimeoutError,
 	runWithPreTransportDeadline,
 } from "../pre-transport-deadline";
-import { QualityAttemptRejected } from "../quality-route-candidates";
 import { RequestBodyContext } from "../request-body-context";
 import {
 	forwardToClient,
 	handleAnthropicSseRateLimit,
 	type ResponseHandlerOptions,
 } from "../response-handler";
+import { routerTraces } from "../router-otlp";
 import { evaluateServerToolReplayEligibility } from "../server-tool-replay-eligibility";
 import {
 	type RequestPrivateServerToolReplay,
@@ -159,15 +169,26 @@ import {
 	sessionIdForObservation,
 } from "../session-account-observer";
 import { combineChunks } from "../stream-tee";
+import { isUpstreamEvidenceHeader } from "../upstream-evidence-headers";
+import {
+	claimWebSearchHelperDispatch,
+	createWebSearchHelperCandidateMeta,
+	getWebSearchHelperScope,
+	hasWebSearchHelperDispatched,
+	isFreshWebSearchHelper,
+	observeWebSearchHelperRouting,
+} from "../websearch-helper-policy";
 import { isModelRewrite } from "../worker-messages";
 import {
 	ForceRouteUnavailableError,
 	getConcreteCodexModelList,
 	getRouteProfileConstraintViolation,
 	getXaiConvId,
+	isWebSearchHelperCandidateAdmitted,
 } from "./account-selector";
 import { cancelDiscardedResponseBody } from "./discard-body-cancel";
 import { forwardObservedUpstream } from "./observed-upstream";
+import { applyPrivateAiTraceContext } from "./private-ai-trace-context";
 import {
 	ERROR_MESSAGES,
 	isInternalProbe,
@@ -207,6 +228,7 @@ import {
 	isStaleTokenRefreshCoolingDown,
 	isTerminalTokenRefreshFailure,
 	pauseAccountForUpstreamAuthFailure,
+	RefreshStorageUnavailableError,
 	refreshAccessTokenSafe,
 	tryAcquireStaleTokenRefresh,
 	upstreamAuthFailureReason,
@@ -293,8 +315,9 @@ export function wrapAnthropicPrecommitGatedResponse(
 
 /**
  * A provider-issued 401 gets one bounded same-account OAuth refresh/retry.  A
- * second 401 (or an API-key 401) is a credential failure, not a capacity
- * signal; the account is quarantined and the request fails over once.
+ * second 401 is a credential failure, not a capacity signal; the account is
+ * quarantined and the request fails over once.  An API-key 401 fails over
+ * without a retry or a quarantine.
  */
 const STALE_TOKEN_MAX_RETRY = 1;
 
@@ -334,8 +357,8 @@ class HostedDispatchTerminalError extends Error {
 	}
 }
 
-function createHostedDispatchTerminalResponse(
-	error: HostedDispatchTerminalError,
+export function createHostedDispatchTerminalResponse(
+	error = new HostedDispatchTerminalError("ambiguous_transport"),
 ): Response {
 	return new Response(
 		JSON.stringify({
@@ -352,6 +375,17 @@ function createHostedDispatchTerminalResponse(
 			status: 502,
 			headers: { "content-type": "application/json" },
 		},
+	);
+}
+
+function refuseWebSearchHelperAdmission(
+	requestMeta: RequestMeta,
+	accountId: string,
+): never {
+	observeWebSearchHelperRouting(requestMeta, "admission_changed", accountId);
+	throw new ForceRouteUnavailableError(
+		accountId,
+		"helper_admission_unavailable",
 	);
 }
 
@@ -418,14 +452,9 @@ export interface AnthropicDegradedRequestSendState {
 	readonly tracker?: DegradedModeRequestTracker | null;
 }
 
-export type ProxyAccountResponseDisposition =
-	| "ordinary"
-	| "irreversible_no_replay";
-
 export interface PreparedProxyAccountResponse {
 	readonly kind: "prepared_proxy_account_response";
 	readonly response: Response;
-	readonly disposition: ProxyAccountResponseDisposition;
 	readonly account: Account;
 	readonly candidateId: string;
 	/** Snapshot after this attempt has completed all implicit route discovery. */
@@ -479,21 +508,18 @@ function degradedSuppressionReason(
 }
 
 function isSyntheticInternalRequest(headers: Headers): boolean {
-	return (
-		!!headers.get("x-better-ccflare-keepalive") ||
-		!!headers.get("x-better-ccflare-auto-refresh")
-	);
+	return !!headers.get("x-hov-router-keepalive");
 }
 
-const SYNTHETIC_RESPONSE_HEADER = "x-better-ccflare-synthetic-response";
-const SYNTHETIC_STATUS_HEADER = "x-better-ccflare-synthetic-status";
-const SYNTHETIC_RESPONSE_URL_PREFIX = "https://better-ccflare.local/";
-const INTERNAL_TRANSPORT_HEADER_PREFIX = "x-better-ccflare-";
-const TRUSTED_SYNTHETIC_HEADER_PREFIX = "x-better-ccflare-synthetic-";
+const SYNTHETIC_RESPONSE_HEADER = "x-hov-router-synthetic-response";
+const SYNTHETIC_STATUS_HEADER = "x-hov-router-synthetic-status";
+const SYNTHETIC_RESPONSE_URL_PREFIX = "https://hov-router.local/";
+const INTERNAL_TRANSPORT_HEADER_PREFIX = "x-hov-router-";
+const TRUSTED_SYNTHETIC_HEADER_PREFIX = "x-hov-router-synthetic-";
 const CODEX_CACHE_LANE_RESCUE_RESERVE_MAX_MS = 30_000;
 const CODEX_CACHE_LANE_RESCUE_RESERVE_DIVISOR = 4;
 const TEST_CONTEXT_WINDOW_ENV =
-	"CCFLARE_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW";
+	"HOV_ROUTER_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW";
 
 /**
  * Downstream proxy helpers still accept a Provider-shaped context. Bind that
@@ -526,10 +552,6 @@ function bindProviderAttemptPlan(plan: ProviderAttemptPlan): Provider {
 			? { isStreamingResponse: plan.isStreamingResponse }
 			: {}),
 		...(plan.extractTierInfo ? { extractTierInfo: plan.extractTierInfo } : {}),
-		...(plan.extractUsageInfo
-			? { extractUsageInfo: plan.extractUsageInfo }
-			: {}),
-		...(plan.parseUsage ? { parseUsage: plan.parseUsage } : {}),
 	};
 	return Object.freeze(boundProvider);
 }
@@ -559,27 +581,6 @@ const MAX_UPSTREAM_EVIDENCE_HEADERS = 12;
 const MAX_UPSTREAM_EVIDENCE_HEADER_VALUE_CHARS = 128;
 // Diagnostics must never make a failover wait on a stalled upstream body.
 const UPSTREAM_EVIDENCE_BODY_CAPTURE_DEADLINE_MS = 50;
-const UPSTREAM_EVIDENCE_HEADER_NAMES = new Set([
-	"retry-after",
-	"x-should-retry",
-	"request-id",
-	"cf-ray",
-	"content-type",
-]);
-const UPSTREAM_EVIDENCE_HEADER_PREFIXES = [
-	"anthropic-ratelimit-",
-	"x-ratelimit-",
-] as const;
-const UPSTREAM_EVIDENCE_SENSITIVE_HEADER_PARTS = [
-	"authorization",
-	"cookie",
-	"token",
-	"secret",
-	"key",
-	"credential",
-	"session",
-	"password",
-] as const;
 let upstreamEvidencePayloadSuppressionLogged = false;
 
 function stripTrailingUnpairedHighSurrogate(value: string): string {
@@ -591,18 +592,6 @@ function stripTrailingUnpairedHighSurrogate(value: string): string {
 
 function truncateEvidenceText(value: string, maxChars: number): string {
 	return stripTrailingUnpairedHighSurrogate(value.slice(0, maxChars));
-}
-
-export function isUpstreamEvidenceHeader(name: string): boolean {
-	if (
-		UPSTREAM_EVIDENCE_SENSITIVE_HEADER_PARTS.some((part) => name.includes(part))
-	) {
-		return false;
-	}
-	return (
-		UPSTREAM_EVIDENCE_HEADER_NAMES.has(name) ||
-		UPSTREAM_EVIDENCE_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix))
-	);
 }
 
 function serializeUpstreamEvidence(
@@ -855,6 +844,80 @@ export interface ContextAdmissionEstimate {
 class NativeQuotaAdmissionDenied extends Error {}
 
 /**
+ * The login's extra-usage hold covers the model about to be sent. Handled
+ * exactly as a native-quota veto: the in-login fallback moves to its next
+ * model, and otherwise the login is skipped.
+ */
+class ExtraUsageHoldDenied extends NativeQuotaAdmissionDenied {}
+
+/** The forced-route refusal for a hold; nothing was sent, so no transport error. */
+class ExtraUsageHoldForceRefusal extends ForceRouteUnavailableError {}
+
+/**
+ * Reread a Claude login's switch and hold columns just before a send, so a
+ * hold written after selection, or a switch turned on after it (a retry keeps
+ * the login it was selected with), still stops it. Reads nothing for a login
+ * that is not a Claude login.
+ */
+async function assertNoExtraUsageHold(
+	account: Account,
+	model: string | null,
+	requestMeta: RequestMeta,
+	ctx: ProxyContext,
+): Promise<void> {
+	if (account.provider !== "anthropic") return;
+	let stored: ExtraUsageHoldInputs | null;
+	try {
+		stored = await ctx.dbOps.getExtraUsageHoldInputs(account.id);
+	} catch (error) {
+		log.warn(
+			`Could not reread extra-usage holds for ${account.name}; checking the state it was selected with`,
+			error,
+		);
+		stored = {
+			provider: account.provider,
+			createdAt: account.created_at,
+			switchOn: account.auto_pause_on_overage_enabled,
+			holds: account.extra_usage_holds ?? null,
+			paused: account.paused,
+			pauseReason: account.pause_reason ?? null,
+			overageBilledAt: null,
+			overageBilledFamily: null,
+		};
+	}
+	if (!stored || stored.provider !== "anthropic" || !stored.switchOn) return;
+	const billedHold = stored.paused && stored.pauseReason === "overage";
+	const holds = coveringExtraUsageHolds(
+		{
+			provider: stored.provider,
+			auto_pause_on_overage_enabled: stored.switchOn,
+			extra_usage_holds: stored.holds,
+		},
+		// With no model name only a hold on every model can cover the send.
+		model ?? "",
+		Date.now(),
+	);
+	if (!billedHold && holds.length === 0) return;
+	const namesLogin =
+		requestMeta.forcedAccountId === account.id ||
+		readForcedAccountHeader(requestMeta.headers) === account.id;
+	if (namesLogin) {
+		throw new ExtraUsageHoldForceRefusal(
+			account.id,
+			billedHold
+				? "paused"
+				: holds.some((hold) => hold.scope === "account")
+					? "account_capacity_exhausted"
+					: "model_capacity_exhausted",
+		);
+	}
+	log.info(
+		`Not sending ${model ?? "request"} on ${account.name}: an extra-usage hold covers it`,
+	);
+	throw new ExtraUsageHoldDenied();
+}
+
+/**
  * Request-orchestrator boundary for implicit account-local model fallbacks.
  * The global executor can defer a cross-family fallback, or any fallback that
  * cannot be proven same-family, until every selected requested-family route
@@ -862,8 +925,6 @@ class NativeQuotaAdmissionDenied extends Error {}
  * disabled so one planned candidate cannot jump ahead of the remaining queue.
  */
 export interface ModelFallbackExecutionPolicy {
-	/** Exact quality authority: lower-level retries cannot invent another target. */
-	readonly qualityAttempt?: import("../quality-route-candidates").QualityAttemptHooks;
 	/** Immutable ID of the exact route candidate being executed. */
 	readonly routeCandidateId: string;
 	/** Defer final forwarding until the request scheduler chooses the winner. */
@@ -988,7 +1049,7 @@ export function admitConcreteCodexModel(
 	snapshot?: CodexModelContextSnapshot,
 ): boolean {
 	if (
-		process.env.CCFLARE_CONTEXT_ADMISSION !== "1" ||
+		process.env.HOV_ROUTER_CONTEXT_ADMISSION !== "1" ||
 		account.provider !== "codex" ||
 		!tracker
 	) {
@@ -1110,7 +1171,7 @@ export function selectAdmittedCodexModel(
 	snapshot = captureCodexModelContextSnapshot(account.id),
 ): { admitted: boolean; model: string | null } {
 	if (
-		process.env.CCFLARE_CONTEXT_ADMISSION !== "1" ||
+		process.env.HOV_ROUTER_CONTEXT_ADMISSION !== "1" ||
 		account.provider !== "codex" ||
 		!tracker ||
 		!requestedModel
@@ -1355,11 +1416,19 @@ export async function forceModelInTransformedRequest(
 		const body = await readRequestJson<Record<string, unknown>>(request);
 		if (body.model === model) return request;
 		body.model = model;
-		return new Request(request.url, {
-			method: request.method,
-			headers: new Headers(request.headers),
-			body: JSON.stringify(body),
-		});
+		const serialized = JSON.stringify(body);
+		return attachRequestBodyMetadata(
+			new Request(request.url, {
+				method: request.method,
+				headers: new Headers(request.headers),
+				body: serialized,
+			}),
+			{
+				text: serialized,
+				parsed: body,
+				parsedMutable: false,
+			},
+		);
 	} catch {
 		return request;
 	}
@@ -1373,7 +1442,7 @@ export async function forceModelInTransformedRequest(
  *      epoch-seconds for reset headers, earliest usable hint, 24-hour cap)
  *   2. getRateLimitedUntil — usage-window reset time if known
  *   3. probe-cooldown default (TIME_CONSTANTS.DEFAULT_RATE_LIMIT_NO_RESET_COOLDOWN_MS,
- *      60s by default, overridable via CCFLARE_DEFAULT_COOLDOWN_NO_RESET_MS) as
+ *      60s by default, overridable via HOV_ROUTER_DEFAULT_COOLDOWN_NO_RESET_MS) as
  *      last resort. Was a 1-hour ban prior to v3.5.x — that locked accounts
  *      out unnecessarily when upstream returned a transient 429 without a
  *      reset hint, draining small pools to zero routable accounts on a
@@ -1398,7 +1467,7 @@ export function extractCooldownUntil(
 	// default — `??` would coalesce the empty string to 0 and silently
 	// disable the cooldown entirely.
 	const DEFAULT_COOLDOWN_MS =
-		Number(process.env.CCFLARE_DEFAULT_COOLDOWN_NO_RESET_MS) ||
+		Number(process.env.HOV_ROUTER_DEFAULT_COOLDOWN_NO_RESET_MS) ||
 		TIME_CONSTANTS.DEFAULT_RATE_LIMIT_NO_RESET_COOLDOWN_MS;
 	const now = Date.now();
 
@@ -1538,7 +1607,6 @@ function filterThinkingBlocks(
 		const body = bodyContext.getParsedJson();
 		if (!body) return null;
 
-		// Only process if there are messages
 		if (!body.messages || !Array.isArray(body.messages)) {
 			return requestBodyBuffer;
 		}
@@ -1554,17 +1622,14 @@ function filterThinkingBlocks(
 				},
 				index: number,
 			) => {
-				// Only process assistant messages with array content
 				if (msg.role !== "assistant" || !Array.isArray(msg.content)) {
 					return { msg, isEmpty: false, hadThinking: false, index };
 				}
 
-				// Check if this message has thinking blocks
 				const hadThinkingBlock = msg.content.some(
 					(block: { type: string }) => block.type === "thinking",
 				);
 
-				// Filter out thinking blocks
 				const filteredContent = msg.content.filter(
 					(block: { type: string; [key: string]: unknown }) => {
 						if (block.type === "thinking") {
@@ -1575,7 +1640,6 @@ function filterThinkingBlocks(
 					},
 				);
 
-				// Check if message is now effectively empty
 				const isEmpty =
 					filteredContent.length === 0 ||
 					(filteredContent.length === 1 &&
@@ -1594,7 +1658,6 @@ function filterThinkingBlocks(
 			},
 		);
 
-		// Just filter out thinking blocks and keep all messages
 		const filteredMessages = processedMessages
 			.filter(
 				(item: {
@@ -1606,7 +1669,6 @@ function filterThinkingBlocks(
 					hadThinking: boolean;
 					index: number;
 				}) => {
-					// Remove empty messages
 					if (item.isEmpty) return false;
 					return true;
 				},
@@ -1747,11 +1809,9 @@ async function isInvalidThinkingSignatureError(
 	// Check for Claude's thinking-related errors
 	if (json?.error?.message && typeof json.error.message === "string") {
 		const message = json.error.message;
-		// Check for invalid signature error
 		if (message.includes("Invalid `signature` in `thinking` block")) {
 			return true;
 		}
-		// Check for final message must start with thinking block error
 		if (
 			message.includes(
 				"final `assistant` message must start with a thinking block",
@@ -1917,67 +1977,6 @@ async function isCacheControlRejectionError(
 		(message.includes("Extra inputs are not permitted") ||
 			message.includes("unknown field"))
 	);
-}
-
-/**
- * Match only a JSON 400 that explicitly rejects the experimental OpenAI
- * breakpoint field. Generic validation failures must not consume a replay.
- */
-async function isCodexExplicitCacheBreakpointRejectionError(
-	response: Response,
-	transformedRequestHadMarker: boolean,
-	readJson: ResponseJsonReader = readResponseCloneJson,
-): Promise<boolean> {
-	if (!transformedRequestHadMarker || response.status !== 400) return false;
-	const contentType = response.headers.get("content-type");
-	if (!contentType?.includes("application/json")) return false;
-	const json = (await readJson(response)) as {
-		error?: { message?: unknown; param?: unknown };
-		message?: unknown;
-	} | null;
-	const candidate = [json?.error?.message, json?.error?.param, json?.message]
-		.filter((value): value is string => typeof value === "string")
-		.join(" ")
-		.toLowerCase();
-	if (
-		!candidate.includes("prompt_cache_breakpoint") &&
-		!candidate.includes("prompt_cache_options")
-	) {
-		return false;
-	}
-	return (
-		candidate.includes("unknown") ||
-		candidate.includes("unsupported") ||
-		candidate.includes("not supported") ||
-		candidate.includes("extra input") ||
-		candidate.includes("invalid")
-	);
-}
-
-function hasCodexExplicitCacheBreakpoint(body: unknown): boolean {
-	if (!body || typeof body !== "object") return false;
-	const input = (body as Record<string, unknown>).input;
-	if (!Array.isArray(input)) return false;
-	for (const item of input) {
-		if (!item || typeof item !== "object") continue;
-		const content = (item as Record<string, unknown>).content;
-		if (!Array.isArray(content)) continue;
-		for (const block of content) {
-			if (!block || typeof block !== "object") continue;
-			if (!Object.hasOwn(block, "prompt_cache_breakpoint")) {
-				continue;
-			}
-			const marker = (block as Record<string, unknown>).prompt_cache_breakpoint;
-			if (
-				marker &&
-				typeof marker === "object" &&
-				(marker as Record<string, unknown>).mode === "explicit"
-			) {
-				return true;
-			}
-		}
-	}
-	return false;
 }
 
 /**
@@ -2250,7 +2249,7 @@ interface AnthropicAttemptCommitmentTiming {
  * semantic gate share the same absolute boundary.
  */
 class AnthropicPreCommitAttemptScope {
-	deadlineError: AnthropicPreCommitAttemptDeadlineError;
+	readonly deadlineError: AnthropicPreCommitAttemptDeadlineError;
 	readonly signal: AbortSignal;
 	readonly abortPromise: Promise<never>;
 	private readonly deadlineController = new AbortController();
@@ -2259,7 +2258,7 @@ class AnthropicPreCommitAttemptScope {
 
 	constructor(
 		private readonly routingSignal: AbortSignal,
-		public timing: AnthropicAttemptCommitmentTiming,
+		public readonly timing: AnthropicAttemptCommitmentTiming,
 	) {
 		this.deadlineError = new AnthropicPreCommitAttemptDeadlineError(
 			timing.deadlineAt,
@@ -2306,58 +2305,6 @@ class AnthropicPreCommitAttemptScope {
 	isPrivateDeadline(): boolean {
 		return (
 			!this.routingSignal.aborted && this.deadlineController.signal.aborted
-		);
-	}
-
-	/**
-	 * Synchronize a semantic-gate timeout with this transport's live signal.
-	 * The gate and this scope intentionally share an absolute deadline, but two
-	 * same-tick timers can otherwise let the gate reject first and disposal clear
-	 * this scope's timer before it aborts the already-written WebSocket frame.
-	 */
-	abortIfDeadlineElapsed(): void {
-		if (
-			this.deadlineController.signal.aborted ||
-			Date.now() < this.timing.deadlineAt
-		) {
-			return;
-		}
-		if (this.deadlineTimer !== undefined) {
-			clearTimeout(this.deadlineTimer);
-			this.deadlineTimer = undefined;
-		}
-		this.deadlineController.abort(this.deadlineError);
-	}
-
-	/** Promote an irreversible transport write onto the request-wide boundary. */
-	promoteDeadlineTo(deadlineAt: number): void {
-		if (!Number.isSafeInteger(deadlineAt) || deadlineAt <= 0) {
-			throw new RangeError("deadlineAt must be a positive safe integer");
-		}
-		if (this.deadlineController.signal.aborted) return;
-		if (deadlineAt <= this.timing.deadlineAt) return;
-
-		if (this.deadlineTimer !== undefined) {
-			clearTimeout(this.deadlineTimer);
-			this.deadlineTimer = undefined;
-		}
-		this.timing = {
-			deadlineAt,
-			startedAt: this.timing.startedAt,
-			budgetMs: Math.max(0, deadlineAt - this.timing.startedAt),
-		};
-		this.deadlineError = new AnthropicPreCommitAttemptDeadlineError(
-			this.timing.deadlineAt,
-			this.timing.budgetMs,
-		);
-		const remainingMs = deadlineAt - Date.now();
-		if (remainingMs <= 0) {
-			this.deadlineController.abort(this.deadlineError);
-			return;
-		}
-		this.deadlineTimer = setTimeout(
-			() => this.deadlineController.abort(this.deadlineError),
-			remainingMs,
 		);
 	}
 
@@ -2456,6 +2403,13 @@ export async function proxyUnauthenticated(
 	anthropicPreCommitRescue?: AnthropicPreCommitRescueRouteContext,
 	routingAttemptLedger?: RoutingAttemptLedger,
 ): Promise<Response> {
+	const helperScope = getWebSearchHelperScope(requestMeta);
+	if (helperScope) {
+		throw new ForceRouteUnavailableError(
+			helperScope.profile.accountId ?? helperScope.profile.id,
+			"helper_admission_unavailable",
+		);
+	}
 	if (url.pathname === "/v1/messages/count_tokens") {
 		if (
 			getProviderPathCapability(ctx.provider, url.pathname).support ===
@@ -2556,6 +2510,8 @@ export async function proxyUnauthenticated(
 					// drain controller must be present when fetch is created so
 					// terminal recovery can later tear down a stuck response body.
 					dispatchSignal,
+					ctx.provider.name,
+					routerTraces.get(requestMeta),
 				);
 			},
 		);
@@ -2579,6 +2535,10 @@ export async function proxyUnauthenticated(
 				terminalGraceMs: streamConfig.terminalGraceMs,
 				maxBufferedBytes: streamConfig.maxBufferedBytes,
 				signal: routingSignal,
+				measureGenerationStart: gateReadsAreNetworkReads(
+					ctx.provider.name,
+					req.headers,
+				),
 			});
 			response = wrapAnthropicPrecommitGatedResponse(response, gatedBody);
 		}
@@ -2649,6 +2609,14 @@ export async function proxyUnauthenticated(
  * @param ctx - The proxy context
  * @returns Promise resolving to response or null if failed
  */
+/** An Anthropic OAuth (Max/Pro) account: the only kind #916's evidence covers. */
+function isAnthropicSubscriptionAccount(account: Account): boolean {
+	return (
+		account.provider === "anthropic" &&
+		deriveComboRouteClass(account) === "oauth-subscription"
+	);
+}
+
 export async function proxyWithAccount(
 	req: Request,
 	url: URL,
@@ -2674,6 +2642,18 @@ export async function proxyWithAccount(
 	/** Refresh credential snapshot carried into the bounded same-account retry. */
 	staleTokenRefreshTokenAtStart?: string | null,
 ): Promise<ProxyWithAccountResult> {
+	const helperScope = getWebSearchHelperScope(requestMeta);
+	if (hasWebSearchHelperDispatched(requestMeta)) {
+		return createHostedDispatchTerminalResponse(
+			new HostedDispatchTerminalError("already_dispatched"),
+		);
+	}
+	if (helperScope) {
+		if (!isWebSearchHelperCandidateAdmitted(requestMeta, ctx, account))
+			refuseWebSearchHelperAdmission(requestMeta, account.id);
+		// Candidate-local model choice; never reuse the source account's chat pin.
+		modelOverride = helperScope.profile.logicalModel;
+	}
 	// Dispatch backstop (KTD7): only api.anthropic.com executes the advisor tool,
 	// so a native-Anthropic requirement never leaves a first-party account. Every
 	// caller (main loop, deferred routes, native-quota queue, fallback waves,
@@ -2692,6 +2672,23 @@ export async function proxyWithAccount(
 				modelFallbackPolicy?.routeCandidateId ?? `account:${account.id}`,
 			reason: "provider_unavailable",
 		});
+	}
+	// A windowless 429 rejects the request, not the account. Between 2026-10-16
+	// and 11-20 production never saw another subscription account accept a
+	// request one had rejected this way (0 of 16,016, #916), and every retry was
+	// one more same-second send of the request across subscription accounts.
+	// Other providers and API-key accounts still run. Reporting the skip as a
+	// temporary failure keeps the native-quota terminal (529 with retry-after)
+	// the client received when these accounts were actually sent to.
+	if (
+		routingAttemptLedger?.hasSubscriptionWindowlessRejection &&
+		isAnthropicSubscriptionAccount(account)
+	) {
+		log.info(
+			`Skipping account ${account.name}: this request already got a windowless 429 from a subscription account`,
+		);
+		modelFallbackPolicy?.observeNativeQuotaAttempt?.(429);
+		return null;
 	}
 	// Snapshot before any credential lookup. A recursive stale-token retry carries
 	// its original identity; an initial request captures the generation that was
@@ -2768,8 +2765,6 @@ export async function proxyWithAccount(
 		| ReturnType<typeof resolveAttemptCommitmentDeadline>
 		| undefined;
 	let activeAttemptCommitment: AnthropicPreCommitAttemptScope | undefined;
-	let currentCodexWebSocketReceipt: CodexWebSocketReceipt | null = null;
-	const getCurrentCodexWebSocketReceipt = () => currentCodexWebSocketReceipt;
 	const readAttemptBoundJson: ResponseJsonReader = (response) =>
 		activeAttemptCommitment?.readJson(response) ??
 		readResponseCloneJson(response);
@@ -2788,13 +2783,12 @@ export async function proxyWithAccount(
 	/**
 	 * Single transport boundary for one physical attempt.
 	 *
-	 * `onDispatchStarted` reports the irreversible point — the WebSocket frame
-	 * write, or the final HTTP dispatch hook that immediately precedes fetch —
-	 * so the caller can tell an attempt that reached the wire from one abandoned
-	 * before it. Both transports report it themselves rather than the wrapper
-	 * inferring it from an error type, because the hooks that run just before
-	 * each send can still refuse it: they assert the request-local physical
-	 * budget and throw instead of returning.
+	 * `onDispatchStarted` reports the irreversible point — the final HTTP
+	 * dispatch hook that immediately precedes fetch — so the caller can tell an
+	 * attempt that reached the wire from one abandoned before it. The transport
+	 * reports it itself rather than the wrapper inferring it from an error type,
+	 * because the hooks that run just before each send can still refuse it: they
+	 * assert the request-local physical budget and throw instead of returning.
 	 */
 	const makeAttemptRequest = async (
 		provider: Provider,
@@ -2806,14 +2800,9 @@ export async function proxyWithAccount(
 		// over either -- the caller threads the right value in per call instead.
 		// Diagnostic correlation only (KTD8): never re-sent, never routing input.
 		sourceBody: ArrayBuffer | null,
-		optionalOutboundTransport?: (
-			signal: AbortSignal,
-			markDispatched: () => void,
-			markObservedDispatch: (transport: "http" | "websocket") => void,
-		) => Promise<Response | null>,
 		onHttpDispatch?: () => void,
 		onDispatchStarted?: () => void,
-		qualityPrepare?: () => Promise<void>,
+		advisorRejection?: Response,
 	): Promise<Response> => {
 		const markDispatched = (): void => {
 			onDispatchStarted?.();
@@ -2829,8 +2818,8 @@ export async function proxyWithAccount(
 			activeAttemptCommitment?.dispose();
 			activeAttemptCommitment = undefined;
 			const dispatch = async (signal: AbortSignal): Promise<Response> => {
-				// HTTP and optional transports must share the exact same live abort
-				// source. Terminal recovery cannot attach a controller after either
+				// The HTTP transport must use the exact same live abort source as
+				// terminal recovery, which cannot attach a controller after the
 				// transport has already created its connection.
 				const attemptSignal = AbortSignal.any([
 					signal,
@@ -2848,18 +2837,65 @@ export async function proxyWithAccount(
 						signal: attemptSignal,
 					},
 					async (markObservedDispatch) => {
-						const optionalResponse = await optionalOutboundTransport?.(
-							attemptSignal,
-							markDispatched,
-							markObservedDispatch,
+						let helperAccount: Account | null = null;
+						let helperBody: Record<string, unknown> | null = null;
+						if (helperScope) {
+							helperBody = (await request.clone().json()) as Record<
+								string,
+								unknown
+							>;
+							helperAccount = await ctx.dbOps.getAccount(account.id);
+						}
+						// This attempt owns disposable transport headers. Use the original
+						// client's parent, never a previous retry's stamped child span.
+						const privateAttemptId = applyPrivateAiTraceContext(
+							request.headers,
+							account,
+							request.url,
+							requestMeta.id,
+							req.headers,
 						);
-						if (optionalResponse) return optionalResponse;
-						if (qualityPrepare) await qualityPrepare();
-						modelFallbackPolicy?.qualityAttempt?.assertDispatch();
+						if (helperScope) {
+							const target = new URL(request.url);
+							const bearer = request.headers.get("authorization");
+							if (
+								!helperAccount ||
+								helperAccount.created_at !== account.created_at ||
+								target.origin !== "https://api.anthropic.com" ||
+								target.pathname !== "/v1/messages" ||
+								request.headers.has("x-api-key") ||
+								!bearer?.startsWith("Bearer ") ||
+								!isFreshWebSearchHelper(helperBody) ||
+								typeof helperBody?.model !== "string" ||
+								!isWebSearchHelperCandidateAdmitted(
+									requestMeta,
+									ctx,
+									helperAccount,
+									helperBody.model,
+									bearer.slice(7),
+								)
+							)
+								refuseWebSearchHelperAdmission(requestMeta, account.id);
+						}
 						// No await after the final authoritative gates. Observation is
 						// fail-open and cannot make an expired attempt dispatchable.
+						if (helperScope) {
+							attemptSignal.throwIfAborted();
+							if (hasWebSearchHelperDispatched(requestMeta)) {
+								throw new HostedDispatchTerminalError("already_dispatched");
+							}
+						}
 						assertManagedWorkAvailable(req);
 						onHttpDispatch?.();
+						if (helperScope) {
+							if (!claimWebSearchHelperDispatch(requestMeta))
+								throw new HostedDispatchTerminalError("already_dispatched");
+							observeWebSearchHelperRouting(
+								requestMeta,
+								"subscription_admitted",
+								account.id,
+							);
+						}
 						markDispatched();
 						const pendingHttp = makeProxyRequest(
 							request,
@@ -2868,6 +2904,10 @@ export async function proxyWithAccount(
 							undefined,
 							undefined,
 							attemptSignal,
+							account.provider ?? "anthropic",
+							routerTraces.get(requestMeta),
+							privateAttemptId,
+							advisorRejection,
 						);
 						markObservedDispatch("http");
 						return pendingHttp;
@@ -2892,11 +2932,6 @@ export async function proxyWithAccount(
 				return await dispatch(attemptCommitment.signal);
 			} catch (error) {
 				if (attemptCommitment.isPrivateDeadline()) {
-					const websocketReceipt = getCurrentCodexWebSocketReceipt();
-					if (websocketReceipt?.frameWritten) {
-						websocketReceipt.markPostWriteFailure("semantic_stall");
-						return createCodexWebSocketNoReplayResponse(504, "semantic_stall");
-					}
 					throw attemptCommitment.deadlineError;
 				}
 				throw error;
@@ -3047,12 +3082,14 @@ export async function proxyWithAccount(
 			account.provider === "codex"
 				? provider.captureAttemptIdentity?.(account, catalogContextSnapshot)
 				: undefined;
-		// A catalog-role profile rung in the root profile's family, for the root
-		// request or a descendant, binds this attempt to the role target that
-		// admitted the account during selection. A catalog published since then
-		// governs the next request or attempt, never this one. Only a rung whose
-		// routePhysicalModelPolicy is catalog-role also re-checks the bound model
-		// at materialization; descendants stay pool-restricted, not model-bound.
+		// A catalog-role or line profile rung in the root profile's family, for
+		// the root request or a descendant, binds this attempt to the target that
+		// admitted the account during selection, for both context admission and
+		// the physical model: a line target can differ from the account's own
+		// mapping. A catalog published since then governs the next request or
+		// attempt, never this one. Only a rung whose routePhysicalModelPolicy
+		// follows the catalog also re-checks the bound model at materialization;
+		// descendants stay pool-restricted, not model-bound.
 		const requestedRoleFamily = requestedModelBeforeAdmission
 			? getModelFamily(requestedModelBeforeAdmission)
 			: null;
@@ -3060,7 +3097,9 @@ export async function proxyWithAccount(
 			account.provider === "codex" &&
 			requestMeta.routeProfileId != null &&
 			(requestMeta.routePhysicalModelPolicy === "catalog-role" ||
-				requestMeta.routeProfilePhysicalModelPolicy === "catalog-role") &&
+				requestMeta.routePhysicalModelPolicy === "line" ||
+				requestMeta.routeProfilePhysicalModelPolicy === "catalog-role" ||
+				requestMeta.routeProfilePhysicalModelPolicy === "line") &&
 			routeCandidateMetadata?.routeConstraintMode !== "ordinary" &&
 			requestedRoleFamily !== null &&
 			requestedRoleFamily ===
@@ -3068,8 +3107,28 @@ export async function proxyWithAccount(
 				? (requestMeta.routeCatalogRoleTargetByAccountId?.get(account.id) ??
 					null)
 				: null;
-		const concreteCodexModels = catalogRoleAttemptTarget
-			? [catalogRoleAttemptTarget]
+		// A sonnet request on a line profile whose own line serves another family
+		// (a subagent or compaction on the Astra pool) follows the Sol line rather
+		// than the catalog's sonnet slot, which a priority reorder can hand to an
+		// older frontier model: on 2026-12-15 OpenAI put gpt-6.2-astra ahead of
+		// gpt-6.2-sol. Only when this rung itself is not model-bound, so the
+		// attempt never contradicts a line constraint. An account whose own
+		// catalog lists no Sol keeps the slot.
+		const crossFamilyLineTarget =
+			catalogRoleAttemptTarget === null &&
+			account.provider === "codex" &&
+			requestMeta.routeProfileId != null &&
+			requestMeta.routeProfilePhysicalModelPolicy === "line" &&
+			requestMeta.routePhysicalModelPolicy !== "line" &&
+			requestMeta.routePhysicalModelPolicy !== "catalog-role" &&
+			routeCandidateMetadata?.routeConstraintMode !== "ordinary" &&
+			requestedRoleFamily === "sonnet" &&
+			getModelFamily(requestMeta.routeProfileLogicalModel ?? "") !== "sonnet"
+				? getCodexCatalogLineTarget(account.id, "gpt-sol")
+				: null;
+		const attemptBoundModel = catalogRoleAttemptTarget ?? crossFamilyLineTarget;
+		const concreteCodexModels = attemptBoundModel
+			? [attemptBoundModel]
 			: account.provider === "codex" && requestedModelBeforeAdmission
 				? getConcreteCodexModelList(account, requestedModelBeforeAdmission)
 				: [];
@@ -3183,8 +3242,8 @@ export async function proxyWithAccount(
 		}
 		const admittedRequestModel =
 			admission.model ?? requestedModelBeforeAdmission ?? null;
-		const preEnsureConcreteAttemptModel = catalogRoleAttemptTarget
-			? catalogRoleAttemptTarget
+		const preEnsureConcreteAttemptModel = attemptBoundModel
+			? attemptBoundModel
 			: account.provider === "codex" && admittedRequestModel
 				? resolveCodexRequestModel(admittedRequestModel, account)
 				: admittedRequestModel
@@ -3217,6 +3276,29 @@ export async function proxyWithAccount(
 					effectiveBodyContext = new RequestBodyContext(strippedBuffer);
 					effectiveBodyBuffer = strippedBuffer;
 				}
+			}
+		}
+
+		// Pre-send guard: thinking that Anthropic did not sign (Router's
+		// OpenAI-format converters write reasoning without a signature, and so
+		// would a non-Anthropic route showing its model's thoughts) is rejected
+		// with a 400 once Claude Code replays it to a Claude account, for example
+		// after /model. Claude allows omitting earlier turns' thinking, so drop it
+		// up front instead of paying that 400 and having the reactive retry below
+		// turn thinking off for the whole request. Runs before
+		// currentReplayBody is set, so every retry inherits it.
+		if (isClaudeProvider && effectiveBodyBuffer) {
+			const parsedBody = effectiveBodyContext.getParsedJson();
+			const unsigned = parsedBody ? stripUnsignedThinking(parsedBody) : null;
+			if (unsigned && unsigned.strippedCount > 0) {
+				log.info(
+					`Removed ${unsigned.strippedCount} unsigned thinking block(s) before sending to account ${account.name}`,
+				);
+				effectiveBodyContext = RequestBodyContext.fromParsed(
+					effectiveBodyBuffer,
+					unsigned.body,
+				);
+				effectiveBodyBuffer = effectiveBodyContext.getBuffer();
 			}
 		}
 
@@ -3434,7 +3516,7 @@ export async function proxyWithAccount(
 							routeProfileLogicalModel: null,
 							routeCatalogRoleTargetByAccountId: null,
 						}
-					: requestMeta;
+					: createWebSearchHelperCandidateMeta(requestMeta);
 			const constraintViolation = getRouteProfileConstraintViolation(
 				account,
 				routeConstraintMeta,
@@ -3495,14 +3577,32 @@ export async function proxyWithAccount(
 				throw candidateCapabilityError("proof_drift");
 			}
 		};
-		const hostedDispatchCommitted = (): boolean =>
+		const irreversibleSearchDispatchCommitted = (): boolean =>
+			hasWebSearchHelperDispatched(requestMeta) ||
 			routingAttemptLedger?.hostedDispatchState === "hosted_dispatched";
+		// A provider transform re-maps the model on its own (mapModelName), so a
+		// body-model provider can send a different model than the attempt was
+		// admitted with. The physical model is therefore a required argument with
+		// no default: no send can run the transform without restating it.
 		const transformWithCurrentAttemptPlan = async (
 			plan: ProviderAttemptPlan,
 			request: Request,
+			physicalModel: string | null | undefined,
 		): Promise<Request> => {
 			assertAttemptPlanCapabilityIsCurrent(plan);
-			return plan.transformRequestBody(request);
+			// Every send passes here, so this one call keeps Gemini's packed
+			// tool_use ids (#1132) away from every other upstream.
+			const transformed = await plan.transformRequestBody(
+				await withoutForeignToolUseIdSignatures(request, plan.targetUrl),
+			);
+			if (
+				!physicalModel ||
+				plan.cacheReplayModelStrategy !== "transformed-body" ||
+				isSyntheticProviderResponse(transformed)
+			) {
+				return transformed;
+			}
+			return forceModelInTransformedRequest(transformed, physicalModel);
 		};
 		const preflightEndpoint =
 			provider.name === "codex" && account.provider === "codex"
@@ -3555,11 +3655,7 @@ export async function proxyWithAccount(
 			);
 			return null;
 		}
-		if (
-			provider.name === "codex" &&
-			!ensuredCodexDefaultsBeforeAdmission &&
-			!modelFallbackPolicy?.qualityAttempt
-		) {
+		if (provider.name === "codex" && !ensuredCodexDefaultsBeforeAdmission) {
 			await ensureCodexModelDefaults(account, ctx);
 		}
 		// Bind to the concrete model selected with the admission snapshot. A
@@ -3672,6 +3768,14 @@ export async function proxyWithAccount(
 					// deadline helper consumes any late credential settlement.
 					return null;
 				}
+				if (error instanceof RefreshStorageUnavailableError) {
+					// The same holds here (#827): the refresh was refused before the
+					// provider was called, and the cause is the disk, not the account.
+					// Skipping from here also keeps an earlier attempt in this request
+					// from being recorded as a transport failure.
+					log.warn(`${error.message}; trying another account`);
+					return null;
+				}
 				throw error;
 			}
 		}
@@ -3722,7 +3826,6 @@ export async function proxyWithAccount(
 				| "thinking_retry"
 				| "reasoning_retry"
 				| "cache_control_retry"
-				| "prompt_cache_breakpoint_retry"
 				| "cache_lane_rescue"
 				| "precommit_sse_retry"
 				| "account_failover"
@@ -3744,19 +3847,16 @@ export async function proxyWithAccount(
 				),
 			};
 			currentTransportAttemptId = crypto.randomUUID();
+			attemptHeaders.set("x-hov-router-attempt-id", currentTransportAttemptId);
 			attemptHeaders.set(
-				"x-better-ccflare-attempt-id",
-				currentTransportAttemptId,
-			);
-			attemptHeaders.set(
-				"x-better-ccflare-attempt-ordinal",
+				"x-hov-router-attempt-ordinal",
 				String(transportAttemptOrdinal),
 			);
-			attemptHeaders.set("x-better-ccflare-attempt-cause", cause);
+			attemptHeaders.set("x-hov-router-attempt-cause", cause);
 			if (finalModel) {
-				attemptHeaders.set("x-better-ccflare-final-model", finalModel);
+				attemptHeaders.set("x-hov-router-final-model", finalModel);
 			} else {
-				attemptHeaders.delete("x-better-ccflare-final-model");
+				attemptHeaders.delete("x-hov-router-final-model");
 			}
 		};
 		const prepareAttemptHeaders = (plan: ProviderAttemptPlan): Headers => {
@@ -3796,45 +3896,30 @@ export async function proxyWithAccount(
 						requestMeta.agentAttributionSource,
 					) || isClaudeCodeSubagent(req.headers);
 				// Client-supplied copies are untrusted. Strip before attaching only
-				// server-derived experiment metadata so traces cannot be spoofed or
-				// retain arbitrary sensitive header content.
-				prepared.delete("x-better-ccflare-pacing-canary");
-				prepared.delete("x-better-ccflare-pacing-cohort-id");
-				prepared.delete("x-better-ccflare-pacing-action");
-				prepared.delete("x-better-ccflare-pacing-role");
-				prepared.delete("x-better-ccflare-pacing-wait-ms");
-				prepared.delete("x-better-ccflare-pacing-release-reason");
-				prepared.set("x-better-ccflare-request-id", requestMeta.id);
+				// server-derived pacing metadata so traces cannot be spoofed or
+				// retain arbitrary sensitive header content. (Codex prepareHeaders
+				// already drops every client x-hov-router-* header, including
+				// the retired pacing canary and action headers.)
+				prepared.delete("x-hov-router-pacing-cohort-id");
+				prepared.delete("x-hov-router-pacing-role");
+				prepared.delete("x-hov-router-pacing-wait-ms");
+				prepared.delete("x-hov-router-pacing-release-reason");
+				prepared.set("x-hov-router-request-id", requestMeta.id);
 				// Attribution is resolved by the proxy before account selection. Replace
 				// any client-supplied marker here, once the selected provider is known.
 				if (isAttributedAgent) {
-					prepared.set("x-better-ccflare-attributed-agent", "true");
+					prepared.set("x-hov-router-attributed-agent", "true");
 				} else {
-					prepared.delete("x-better-ccflare-attributed-agent");
-				}
-				if (requestMeta.codexPacingCanary) {
-					prepared.set(
-						"x-better-ccflare-pacing-canary",
-						requestMeta.codexPacingCanary,
-					);
-				}
-				if (requestMeta.codexPacingAction) {
-					prepared.set(
-						"x-better-ccflare-pacing-action",
-						requestMeta.codexPacingAction,
-					);
+					prepared.delete("x-hov-router-attributed-agent");
 				}
 				if (requestMeta.codexPacingCohortId) {
 					prepared.set(
-						"x-better-ccflare-pacing-cohort-id",
+						"x-hov-router-pacing-cohort-id",
 						requestMeta.codexPacingCohortId,
 					);
 				}
 				if (requestMeta.codexPacingRole) {
-					prepared.set(
-						"x-better-ccflare-pacing-role",
-						requestMeta.codexPacingRole,
-					);
+					prepared.set("x-hov-router-pacing-role", requestMeta.codexPacingRole);
 				}
 				if (
 					typeof requestMeta.codexPacingWaitMs === "number" &&
@@ -3842,13 +3927,13 @@ export async function proxyWithAccount(
 					requestMeta.codexPacingWaitMs >= 0
 				) {
 					prepared.set(
-						"x-better-ccflare-pacing-wait-ms",
+						"x-hov-router-pacing-wait-ms",
 						String(requestMeta.codexPacingWaitMs),
 					);
 				}
 				if (requestMeta.codexPacingReleaseReason) {
 					prepared.set(
-						"x-better-ccflare-pacing-release-reason",
+						"x-hov-router-pacing-release-reason",
 						requestMeta.codexPacingReleaseReason,
 					);
 				}
@@ -3874,7 +3959,7 @@ export async function proxyWithAccount(
 					prepared.delete(CODEX_AUTHENTICATED_CALLER_HEADER);
 				}
 			} else {
-				prepared.delete("x-better-ccflare-attributed-agent");
+				prepared.delete("x-hov-router-attributed-agent");
 			}
 			// Synthetic-response markers are internal provider-to-proxy signals. Strip
 			// client-supplied copies before providers transform the outbound request.
@@ -3890,17 +3975,8 @@ export async function proxyWithAccount(
 			return prepared;
 		};
 		let headers = prepareAttemptHeaders(attemptPlan);
-		// A nonzero ordinal only means this logical request has been sent before,
-		// not that it moved. Re-entry on the same account AND the same physical
-		// model -- the bounded 401 retry after refreshing credentials, for
-		// instance -- is a compatible retry: the rejected credential never
-		// committed the model turn, so its turn state is still valid and must not
-		// be discarded as failover would. Any change of account or of physical
-		// model is a route change instead, and a route change must invalidate and
-		// suppress rather than replay: a deferred cross-family fallback re-enters
-		// with this same request metadata and only the model differs. An unknown
-		// account or model on either side keeps the route-change classification,
-		// because that side only discards state while the retry side preserves it.
+		// Re-entry on the same account and physical model is a retry. A changed
+		// account or model is a route change, including deferred model fallbacks.
 		const previousAttemptAccountId = requestMeta.codexLastAttemptAccountId;
 		const previousAttemptModel = requestMeta.codexLastAttemptModel;
 		const entryTransportModel = normalizeCodexAttemptModel(
@@ -3912,11 +3988,8 @@ export async function proxyWithAccount(
 			previousAttemptModel === entryTransportModel;
 		stampCodexAttempt(
 			headers,
-			// Keyed on whether a route was ever dispatched, not on the attempt
-			// ordinal. The ordinal counts candidates, including ones abandoned before
-			// the wire, so using it here stamped the first real send of a request as
-			// a failover from a route that never sent -- which then invalidated and
-			// suppressed turn state that was still eligible.
+			// Candidate ordinals include never-sent attempts; only dispatched routes
+			// establish the prior account/model for fallback attribution.
 			previousAttemptAccountId === undefined ||
 				previousAttemptAccountId === null
 				? "initial"
@@ -4290,15 +4363,10 @@ export async function proxyWithAccount(
 		 * Runs one physical attempt, from the final transport boundary through the
 		 * upstream response.
 		 *
-		 * Codex registers an attempt's turn-state context earlier, while its body is
-		 * transformed, so an attempt can be abandoned here without ever reaching the
-		 * wire: the request-local physical budget can veto the send, the attempt's
-		 * commitment budget can already be exhausted, or staging can fail. Left
-		 * registered, such an attempt keeps its lease and reads as live, suppressing
-		 * the client's next replay for the full attempt TTL and leaving a request
-		 * record for a send that never happened. Releasing it on every pre-dispatch
-		 * exit is one guard for the whole class, so a new veto added ahead of the
-		 * transport is covered without a matching release beside it.
+		 * Body transformation records the attempt before dispatch. A budget veto,
+		 * duplicate route claim, or staging failure must annul that never-sent
+		 * candidate and release provider state. Once dispatch starts, transport
+		 * failures release state without a tombstone, preserving the physical send.
 		 */
 		const nativeClaimedModels = new Set<string | null>();
 		/**
@@ -4337,12 +4405,20 @@ export async function proxyWithAccount(
 			// The inbound content-length describes the original body, not this one.
 			const headers = new Headers(transportRequest.headers);
 			headers.delete("content-length");
-			return new Request(transportRequest.url, {
-				method: transportRequest.method,
-				headers,
-				body: JSON.stringify(body),
-				signal: transportRequest.signal,
-			});
+			const serialized = JSON.stringify(body);
+			return attachRequestBodyMetadata(
+				new Request(transportRequest.url, {
+					method: transportRequest.method,
+					headers,
+					body: serialized,
+					signal: transportRequest.signal,
+				}),
+				{
+					text: serialized,
+					parsed: body,
+					parsedMutable: false,
+				},
+			);
 		};
 		const executeCacheAwareProviderAttempt = async (
 			transportRequest: Request,
@@ -4350,10 +4426,13 @@ export async function proxyWithAccount(
 			cacheIdentityHasCacheControl?: boolean,
 			resolvedModel?: string | null,
 			reservation?: PhysicalSendReservation,
+			advisorRejection?: Response,
 		): Promise<Response> => {
 			let dispatchStarted = false;
 			try {
-				return await runCacheAwareProviderAttempt();
+				const response = await runCacheAwareProviderAttempt();
+				noteKeyAccepted(account.id, response.status);
+				return response;
 			} catch (error) {
 				if (dispatchStarted && !req.signal.aborted)
 					modelFallbackPolicy?.observeNativeQuotaAttempt?.(null);
@@ -4363,14 +4442,12 @@ export async function proxyWithAccount(
 							// Sent, but no response came back, so nothing downstream will
 							// ever finalize this attempt. Release it without the "never
 							// sent" tombstone, which would wrongly annul a real send.
-							provider.releaseDispatchedTurnStateAttempt?.(
-								currentTransportAttemptId,
-							);
+							provider.releaseDispatchedAttempt?.(currentTransportAttemptId);
 						} else {
-							provider.abortTurnStateAttempt?.(currentTransportAttemptId);
+							provider.abortAttempt?.(currentTransportAttemptId);
 						}
 					} catch {
-						// Turn-state bookkeeping never replaces the transport failure.
+						// Provider bookkeeping never replaces the transport failure.
 					}
 					// Nothing to undo when it never dispatched: this attempt's route was
 					// only ever held pending, so dropping it stops a later attempt
@@ -4382,16 +4459,9 @@ export async function proxyWithAccount(
 			}
 
 			async function runCacheAwareProviderAttempt(): Promise<Response> {
-				// Codex replaces any client copy with its trusted, derived conversation
-				// identity during transformation. Capture that local transport hint before
-				// the broad private-header sanitizer removes it from the wire request.
-				const webSocketConversationIdentity =
-					attemptPlan.providerName === "codex"
-						? transportRequest.headers.get(CODEX_CONVERSATION_ID_HEADER)
-						: null;
 				// Every transport attempt, including retries, passes this final boundary.
 				// Preserve only trusted local synthetic-response markers; no
-				// x-better-ccflare-* metadata may reach a real upstream transport.
+				// x-hov-router-* metadata may reach a real upstream transport.
 				transportRequest = sanitizeInternalTransportHeaders(transportRequest);
 				if (nativeWebSearchLane) {
 					transportRequest =
@@ -4415,6 +4485,17 @@ export async function proxyWithAccount(
 				) {
 					if (reservation) cancelPhysicalSendReservation(reservation);
 					throw new NativeQuotaAdmissionDenied();
+				}
+				try {
+					await assertNoExtraUsageHold(
+						account,
+						resolvedModel ?? null,
+						requestMeta,
+						ctx,
+					);
+				} catch (error) {
+					if (reservation) cancelPhysicalSendReservation(reservation);
+					throw error;
 				}
 				const isSynthetic = isSyntheticProviderResponse(transportRequest);
 				latestPhysicalAnthropicCohortKey = isSynthetic
@@ -4459,7 +4540,6 @@ export async function proxyWithAccount(
 							: null,
 				});
 				if (isSynthetic) {
-					currentCodexWebSocketReceipt = null;
 					return materializeSyntheticResponse(transportRequest);
 				}
 				const ensureNativeQuotaDispatch = (): void => {
@@ -4522,19 +4602,6 @@ export async function proxyWithAccount(
 					}
 				};
 				const hostedAttempt = attemptPlan.capabilityProofKey !== null;
-				// A provider-issued turn-state token is scoped to this HTTP turn. Never
-				// offer the same transformed request to the persistent WebSocket lane.
-				const hasCodexTurnStateReplay =
-					attemptPlan.providerName === "codex" &&
-					transportRequest.headers.has(CODEX_TURN_STATE_HEADER);
-				const claimHostedDispatchAfterBudgetAssertion = (): void => {
-					// onBeforeFrameSend asserted the budget immediately before this callback.
-					// Reassert defensively before crossing the irreversible hosted boundary.
-					routingAttemptLedger?.assertPhysicalAttemptAvailable(
-						physicalAttemptVetoContext(),
-					);
-					claimCurrentHostedDispatch();
-				};
 				const claimHostedAndRecordHttpDispatch = (): void => {
 					assertManagedWorkAvailable(req);
 					ensureNativeQuotaDispatch();
@@ -4547,62 +4614,16 @@ export async function proxyWithAccount(
 				const httpTransportRequest = hostedAttempt
 					? new Request(transportRequest, { redirect: "manual" })
 					: transportRequest;
+				if (hostedAttempt) {
+					const transportMeta = getRequestBodyMetadata(transportRequest);
+					if (transportMeta) {
+						attachRequestBodyMetadata(httpTransportRequest, transportMeta);
+					}
+				}
 				const response = await makeAttemptRequest(
 					provider,
 					httpTransportRequest,
 					replayBody,
-					attemptPlan.providerName === "codex" &&
-						!hasCodexTurnStateReplay &&
-						!modelFallbackPolicy?.qualityAttempt
-						? async (signal, markDispatched, markObservedDispatch) => {
-								currentCodexWebSocketReceipt = null;
-								// Capture the concrete stamped attempt before any later retry mutates the
-								// surrounding attempt variable. These are the same join keys written to
-								// Codex usage/cache traces during response finalization.
-								const websocketAttemptId = currentTransportAttemptId;
-								if (!websocketAttemptId) return null;
-								const websocketAttempt =
-									await codexWebSocketTransport.tryRequest({
-										requestId: requestMeta.id,
-										attemptId: websocketAttemptId,
-										accountId: account.id,
-										providerName: attemptPlan.providerName,
-										conversationIdentity: webSocketConversationIdentity,
-										request: transportRequest,
-										signal,
-										onBeforeFrameSend: () => {
-											assertManagedWorkAvailable(req);
-											routingAttemptLedger?.assertPhysicalAttemptAvailable(
-												physicalAttemptVetoContext(),
-											);
-										},
-										onBeforeFrameWrite: () => {
-											assertManagedWorkAvailable(req);
-											if (hostedAttempt) {
-												claimHostedDispatchAfterBudgetAssertion();
-												markDispatched();
-											}
-										},
-										onFrameWritten: (receipt) => {
-											markObservedDispatch("websocket");
-											markDispatched();
-											recordPhysicalDispatch();
-											currentCodexWebSocketReceipt = receipt;
-											// response.create is now irreversible, so neither the non-final
-											// fallback reserve nor the cache-lane retry reserve can be used.
-											// Promote the existing composite signal to the request-wide deadline.
-											if (preCommitRescue) {
-												activeAttemptCommitment?.promoteDeadlineTo(
-													preCommitRescue.commitmentDeadlineAt,
-												);
-											}
-										},
-									});
-								if (!websocketAttempt) return null;
-								currentCodexWebSocketReceipt = websocketAttempt.receipt;
-								return websocketAttempt.response;
-							}
-						: undefined,
 					hostedAttempt
 						? claimHostedAndRecordHttpDispatch
 						: () => {
@@ -4615,35 +4636,13 @@ export async function proxyWithAccount(
 						// something a later attempt should compare itself against.
 						commitCodexDispatchedRoute();
 					},
-					modelFallbackPolicy?.qualityAttempt
-						? async () =>
-								modelFallbackPolicy.qualityAttempt?.beforeDispatch(
-									transportRequest,
-									accessToken,
-								)
-						: undefined,
+					advisorRejection,
 				);
-				modelFallbackPolicy?.qualityAttempt?.observeResponse(response);
 				modelFallbackPolicy?.observeNativeQuotaAttempt?.(response.status);
 				observeTrustedHttpOverload(response, transportRequest, resolvedModel);
 				return response;
 			}
 		};
-		const enforcePhysicalModelAfterTransform = async (
-			transportRequest: Request,
-			physicalModel: string | null | undefined,
-			plan: ProviderAttemptPlan = attemptPlan,
-		): Promise<Request> => {
-			if (
-				!physicalModel ||
-				plan.cacheReplayModelStrategy !== "transformed-body" ||
-				isSyntheticProviderResponse(transportRequest)
-			) {
-				return transportRequest;
-			}
-			return forceModelInTransformedRequest(transportRequest, physicalModel);
-		};
-
 		const requestInit: RequestInit & { duplex?: "half" } = {
 			method: req.method,
 			headers,
@@ -4659,6 +4658,17 @@ export async function proxyWithAccount(
 		}
 
 		const providerRequest = new Request(targetUrl, requestInit);
+		if (effectiveBodyBuffer && effectiveBodyBuffer.byteLength > 0) {
+			const effectiveParsed = effectiveBodyContext.getParsedJson();
+			attachRequestBodyMetadata(providerRequest, {
+				buffer: effectiveBodyBuffer,
+				text: effectiveBodyContext.getSerializedText() ?? undefined,
+				parsed: effectiveParsed
+					? (effectiveParsed as Record<string, unknown>)
+					: undefined,
+				parsedMutable: false,
+			});
+		}
 		// Keep server-derived correlation/experiment metadata on the reusable
 		// transform headers: model fallback transforms need the same request ID and
 		// cohort attribution. Strip only the concrete transport request below,
@@ -4667,9 +4677,6 @@ export async function proxyWithAccount(
 		let transformedRequest = await transformWithCurrentAttemptPlan(
 			attemptPlan,
 			providerRequest,
-		);
-		transformedRequest = await enforcePhysicalModelAfterTransform(
-			transformedRequest,
 			attemptPlan.providerName === "codex"
 				? attemptPlan.physicalModel
 				: (nativeInitialPhysicalModel ?? replayResolvedModel),
@@ -4678,7 +4685,7 @@ export async function proxyWithAccount(
 		// Capture it before transport sanitization and reattach only to the local
 		// response object below.
 		const internalRequestStream = transformedRequest.headers.get(
-			"x-better-ccflare-request-stream",
+			"x-hov-router-request-stream",
 		);
 		const xaiCacheOfficialEndpoint = isOfficialXaiEndpoint(account);
 		const xaiCacheKeyPresent =
@@ -4696,21 +4703,53 @@ export async function proxyWithAccount(
 		// Pre-strip cache_control for (account, model) pairs known to reject it
 		// Synthetic transports (notably Bedrock) contain the upstream RESPONSE:
 		// never clone/buffer that response as though it were an outbound body.
-		// Consume the one inspection clone now, then reconstruct an independent
-		// retry body from its text below. Keeping an unread Request clone as a
-		// retry template leaves a tee branch retaining the native request buffer.
-		let retryBodyText = isSyntheticResponse
-			? ""
-			: await transformedRequest.clone().text();
-		let currentCacheIdentityHasCacheControl: boolean | undefined =
-			isSyntheticResponse
-				? undefined
-				: hasCacheControlHintInJsonText(retryBodyText);
+		// Reuse attached RequestBodyMetadata when available so hot paths avoid
+		// both the Request.clone() tee buffer and redundant UTF-8 decode / JSON.parse.
+		const transformedMeta = isSyntheticResponse
+			? undefined
+			: getRequestBodyMetadata(transformedRequest);
+		let retryBodyText = "";
+		let retryBodyBuffer: ArrayBuffer | null = null;
+		let currentCacheIdentityHasCacheControl: boolean | undefined;
 		let transformedBodyJson: Record<string, unknown> | null = null;
-		try {
-			transformedBodyJson = JSON.parse(retryBodyText);
-		} catch {
-			// ignore
+		if (!isSyntheticResponse) {
+			if (transformedMeta?.text !== undefined) {
+				retryBodyText = transformedMeta.text;
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHintInJsonText(retryBodyText);
+				if (transformedMeta.parsed !== undefined) {
+					transformedBodyJson = transformedMeta.parsed;
+				} else {
+					try {
+						transformedBodyJson = JSON.parse(retryBodyText);
+					} catch {
+						// ignore
+					}
+				}
+			} else if (transformedMeta?.buffer !== undefined) {
+				retryBodyBuffer = transformedMeta.buffer;
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHint(retryBodyBuffer);
+				if (transformedMeta.parsed !== undefined) {
+					transformedBodyJson = transformedMeta.parsed;
+				} else {
+					retryBodyText = new TextDecoder().decode(retryBodyBuffer);
+					try {
+						transformedBodyJson = JSON.parse(retryBodyText);
+					} catch {
+						// ignore
+					}
+				}
+			} else {
+				retryBodyText = await transformedRequest.clone().text();
+				currentCacheIdentityHasCacheControl =
+					hasCacheControlHintInJsonText(retryBodyText);
+				try {
+					transformedBodyJson = JSON.parse(retryBodyText);
+				} catch {
+					// ignore
+				}
+			}
 		}
 		const transformedModel =
 			(transformedBodyJson?.model as string | undefined) ??
@@ -4729,14 +4768,7 @@ export async function proxyWithAccount(
 			log.debug(
 				`Skipping duplicate request-local route account=${account.name} model=${currentTransportModel ?? "unknown"}`,
 			);
-			// The body transform above already registered this attempt's turn-state
-			// context, and nothing will ever dispatch it or process its response.
-			// Without this release it would hold its lease and keep its scope alive,
-			// suppressing every matching continuation. Its route is dropped for the
-			// same reason: a route that never sent must not be what a later re-entry
-			// compares itself against. It was only ever held pending, so dropping it
-			// is enough -- there is nothing published to restore.
-			provider.abortTurnStateAttempt?.(currentTransportAttemptId);
+			provider.abortAttempt?.(currentTransportAttemptId);
 			pendingCodexAttemptRoute = null;
 			return null;
 		}
@@ -4768,14 +4800,11 @@ export async function proxyWithAccount(
 			finalizedCodexAttemptIds.add(attemptId);
 			try {
 				const traceHeaders = new Headers(discarded.headers);
-				traceHeaders.set("x-better-ccflare-request-id", requestMeta.id);
-				traceHeaders.set("x-better-ccflare-request-stream", "false");
-				traceHeaders.set("x-better-ccflare-attempt-id", attemptId);
+				traceHeaders.set("x-hov-router-request-id", requestMeta.id);
+				traceHeaders.set("x-hov-router-request-stream", "false");
+				traceHeaders.set("x-hov-router-attempt-id", attemptId);
 				if (currentTransportModel) {
-					traceHeaders.set(
-						"x-better-ccflare-final-model",
-						currentTransportModel,
-					);
+					traceHeaders.set("x-hov-router-final-model", currentTransportModel);
 				}
 				const processed = await attemptPlan.processResponse(
 					new Response(discarded.clone().body, {
@@ -4842,7 +4871,8 @@ export async function proxyWithAccount(
 		 * could be stale. If that retry cannot produce a different token, or the
 		 * retry itself returns 401, persist a credential quarantine and let the
 		 * outer account loop choose a sibling. API-key accounts skip refresh and
-		 * are quarantined immediately. Protected/hosted responses remain owned by
+		 * stay in rotation: the 401 fails over like any other, and several with
+		 * none accepted between them raise an operator alert. Protected/hosted responses remain owned by
 		 * their terminal lifecycle and deliberately return `undefined` here.
 		 */
 		const handleUpstreamAuthFailure = async (
@@ -4851,7 +4881,7 @@ export async function proxyWithAccount(
 		): Promise<ProxyWithAccountResult | undefined> => {
 			if (
 				failedResponse.status !== 401 ||
-				hostedDispatchCommitted() ||
+				irreversibleSearchDispatchCommitted() ||
 				wasProtectedLifecycleForLatestResponse()
 			) {
 				return undefined;
@@ -4965,6 +4995,14 @@ export async function proxyWithAccount(
 			// failures are quarantined by the token manager itself. Every other
 			// 401 remains request-local so one bad route cannot DoS the account.
 			if (!refreshEligible || staleTokenRetryAttempt === 0) {
+				if (account.api_key?.trim() && noteKeyRejected(account.id)) {
+					authFailureEvents.emit("event", {
+						accountId: account.id,
+						accountName: account.name,
+						provider: account.provider,
+						reason: "api_key_rejected",
+					});
+				}
 				routingAttemptLedger?.blockAccount(account.id);
 				await discardUnusedResponse(failedResponse, discardReason);
 				return null;
@@ -5067,7 +5105,7 @@ export async function proxyWithAccount(
 										headers: {
 											"cache-control": "no-cache",
 											"content-type": "text/event-stream; charset=utf-8",
-											"x-better-ccflare-precommit-rescue": "active",
+											"x-hov-router-precommit-rescue": "active",
 										},
 									}),
 									failoverAttempts: terminalFailoverAttempts,
@@ -5100,11 +5138,8 @@ export async function proxyWithAccount(
 			candidateResponse: Response,
 		): Promise<boolean> => {
 			if (
-				// Quality attempts own terminal completion and never replay this rejection.
-				modelFallbackPolicy?.qualityAttempt !== undefined ||
 				attemptPlan.providerName !== "codex" ||
-				account.provider !== "codex" ||
-				getCurrentCodexWebSocketReceipt()?.frameWritten === true
+				account.provider !== "codex"
 			) {
 				return false;
 			}
@@ -5176,23 +5211,33 @@ export async function proxyWithAccount(
 			) &&
 			transformedBodyJson
 		) {
+			const strippedJson = structuredClone(transformedBodyJson);
 			stripCacheControlFromOpenAIRequest(
-				transformedBodyJson as unknown as Parameters<
+				strippedJson as unknown as Parameters<
 					typeof stripCacheControlFromOpenAIRequest
 				>[0],
 			);
-			const strippedBodyText = JSON.stringify(transformedBodyJson);
-			transformedRequest = new Request(transformedRequest.url, {
-				method: transformedRequest.method,
-				headers: transformedRequest.headers,
-				body: strippedBodyText,
-				// A URL-based rebuild drops the signal — carry it over. Belt-and-
-				// braces: executeCacheAwareProviderAttempt below also threads an
-				// explicit AbortSignal into every physical transport, but a rebuilt
-				// Request should never silently lose the one it started with.
-				signal: req.signal,
-			});
+			transformedBodyJson = strippedJson;
+			const strippedBodyText = JSON.stringify(strippedJson);
+			transformedRequest = attachRequestBodyMetadata(
+				new Request(transformedRequest.url, {
+					method: transformedRequest.method,
+					headers: transformedRequest.headers,
+					body: strippedBodyText,
+					// A URL-based rebuild drops the signal — carry it over. Belt-and-
+					// braces: executeCacheAwareProviderAttempt below also threads an
+					// explicit AbortSignal into every physical transport, but a rebuilt
+					// Request should never silently lose the one it started with.
+					signal: req.signal,
+				}),
+				{
+					text: strippedBodyText,
+					parsed: strippedJson,
+					parsedMutable: false,
+				},
+			);
 			retryBodyText = strippedBodyText;
+			retryBodyBuffer = null;
 			currentCacheIdentityHasCacheControl =
 				hasCacheControlHintInJsonText(retryBodyText);
 			log.debug(
@@ -5203,14 +5248,25 @@ export async function proxyWithAccount(
 		// The 529 in-place retry must resend the CURRENT physical transport, not
 		// the original request: thinking/cache-control retries and model fallback
 		// all replace the outbound body, and reverting silently changes the model.
-		// Rebuild its body from consumed retry text rather than holding an unread
-		// clone of the transformed request, which would retain a tee branch.
+		// Rebuild its body from consumed retry text/buffer rather than holding an
+		// unread clone of the transformed request, which would retain a tee branch.
 		const retryRequest = new Request(transformedRequest.url, {
 			method: transformedRequest.method,
 			headers: transformedRequest.headers,
-			body: retryBodyText || undefined,
+			body:
+				retryBodyBuffer && retryBodyBuffer.byteLength > 0
+					? new Uint8Array(retryBodyBuffer)
+					: retryBodyText || undefined,
 			signal: req.signal,
 		});
+		if (retryBodyBuffer || retryBodyText || transformedBodyJson) {
+			attachRequestBodyMetadata(retryRequest, {
+				buffer: retryBodyBuffer ?? undefined,
+				text: retryBodyText || undefined,
+				parsed: transformedBodyJson ?? undefined,
+				parsedMutable: false,
+			});
+		}
 		let retrySourceRequest = providerRequest;
 		let retryTransformedTemplate = retryRequest;
 
@@ -5238,7 +5294,7 @@ export async function proxyWithAccount(
 		// runs (and peeks) exactly once per physical attempt with no extra
 		// bookkeeping needed to prevent a double peek.
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			!isSyntheticInternal &&
 			!wasProtectedLifecycleForLatestResponse() &&
 			account.provider === "zai" &&
@@ -5333,11 +5389,52 @@ export async function proxyWithAccount(
 			}
 		}
 
+		// The four reactive repairs below (advisor results, thinking signatures,
+		// Codex reasoning, clear_thinking edits) each replay this physical attempt
+		// once on the same account with a repaired body. The rejected response is
+		// drained before the replay is built; stampCodexAttempt must run before
+		// the Request copies the headers.
+		const replaySameAccountWithBody = async (
+			body: NonNullable<typeof currentReplayBody>,
+			cause: "other_retry" | "thinking_retry" | "reasoning_retry",
+			advisorRejection?: Response,
+		): Promise<void> => {
+			const retryRequestInit: RequestInit & { duplex?: "half" } = {
+				method: req.method,
+				headers,
+				body: new Uint8Array(body),
+				duplex: "half",
+				signal: req.signal,
+			};
+			await finalizeCurrentCodexTransport(rawResponse);
+			await discardUpstreamBody(rawResponse);
+			stampCodexAttempt(headers, cause);
+			const retryProviderRequest = new Request(targetUrl, retryRequestInit);
+			retrySourceRequest = retryProviderRequest.clone();
+			const retryTransformedRequest = await transformWithCurrentAttemptPlan(
+				attemptPlan,
+				retryProviderRequest,
+				currentTransportModel,
+			);
+			retryTransformedTemplate = retryTransformedRequest.clone();
+			const retryTransportRequest = retryTransformedTemplate.clone();
+			currentReplayBody = body;
+			currentCacheIdentityHasCacheControl = undefined;
+			rawResponse = await executeCacheAwareProviderAttempt(
+				retryTransportRequest,
+				currentReplayBody,
+				currentCacheIdentityHasCacheControl,
+				currentTransportModel,
+				undefined,
+				advisorRejection,
+			);
+		};
+
 		// Reactive backstop for advisor results the proactive strip could not
 		// attribute (unknown owner): upstream rejects them with a 400. Drop every
 		// advisor result and replay once on the same account.
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			isFirstPartyAnthropicAccount(account) &&
 			(await isAdvisorResultUnprocessableError(
 				rawResponse,
@@ -5362,38 +5459,10 @@ export async function proxyWithAccount(
 				log.info(
 					`Upstream rejected advisor tool results for account ${account.name}, retrying with ${advisorStripped?.strippedResults ?? 0} advisor result(s) removed`,
 				);
-				const retryRequestInit: RequestInit & { duplex?: "half" } = {
-					method: req.method,
-					headers,
-					body: new Uint8Array(strippedBodyBuffer),
-					duplex: "half",
-					signal: req.signal,
-				};
-
-				await finalizeCurrentCodexTransport(rawResponse);
-				await discardUpstreamBody(rawResponse);
-				stampCodexAttempt(headers, "other_retry");
-				const retryProviderRequest = new Request(targetUrl, retryRequestInit);
-				retrySourceRequest = retryProviderRequest.clone();
-
-				let retryTransformedRequest = await transformWithCurrentAttemptPlan(
-					attemptPlan,
-					retryProviderRequest,
-				);
-				retryTransformedRequest = await enforcePhysicalModelAfterTransform(
-					retryTransformedRequest,
-					currentTransportModel,
-				);
-				retryTransformedTemplate = retryTransformedRequest.clone();
-
-				const retryTransportRequest = retryTransformedTemplate.clone();
-				currentReplayBody = strippedBodyBuffer;
-				currentCacheIdentityHasCacheControl = undefined;
-				rawResponse = await executeCacheAwareProviderAttempt(
-					retryTransportRequest,
-					currentReplayBody,
-					currentCacheIdentityHasCacheControl,
-					currentTransportModel,
+				await replaySameAccountWithBody(
+					strippedBodyBuffer,
+					"other_retry",
+					rawResponse,
 				);
 			} else {
 				log.warn(
@@ -5404,7 +5473,7 @@ export async function proxyWithAccount(
 
 		// Check if this is a Claude provider and we got an invalid thinking signature error
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			isClaudeProvider &&
 			(await isInvalidThinkingSignatureError(rawResponse, readAttemptBoundJson))
 		) {
@@ -5416,43 +5485,7 @@ export async function proxyWithAccount(
 			const filteredBodyBuffer = filterThinkingBlocks(currentReplayBody);
 
 			if (filteredBodyBuffer && filteredBodyBuffer !== currentReplayBody) {
-				// Retry the request with filtered body
-				const retryRequestInit: RequestInit & { duplex?: "half" } = {
-					method: req.method,
-					headers,
-					body: new Uint8Array(filteredBodyBuffer),
-					duplex: "half",
-					signal: req.signal,
-				};
-
-				await finalizeCurrentCodexTransport(rawResponse);
-				await discardUpstreamBody(rawResponse);
-				stampCodexAttempt(headers, "thinking_retry");
-				const retryProviderRequest = new Request(targetUrl, retryRequestInit);
-				retrySourceRequest = retryProviderRequest.clone();
-
-				let retryTransformedRequest = await transformWithCurrentAttemptPlan(
-					attemptPlan,
-					retryProviderRequest,
-				);
-				retryTransformedRequest = await enforcePhysicalModelAfterTransform(
-					retryTransformedRequest,
-					currentTransportModel,
-				);
-				retryTransformedTemplate = retryTransformedRequest.clone();
-
-				const retryTransportRequest = retryTransformedTemplate.clone();
-				currentReplayBody = filteredBodyBuffer;
-				currentCacheIdentityHasCacheControl = undefined;
-				// Make the retry request (or unwrap a synthetic provider response).
-				// The prior rawResponse body was already drained above via
-				// discardUpstreamBody before this retry request was built.
-				rawResponse = await executeCacheAwareProviderAttempt(
-					retryTransportRequest,
-					currentReplayBody,
-					currentCacheIdentityHasCacheControl,
-					currentTransportModel,
-				);
+				await replaySameAccountWithBody(filteredBodyBuffer, "thinking_retry");
 			} else {
 				log.warn(
 					"Failed to filter thinking blocks or no changes made, proceeding with original error response",
@@ -5465,7 +5498,7 @@ export async function proxyWithAccount(
 		// proxy-minted retention blocks and replay this physical route once so a
 		// single rejected history item cannot permanently wedge the conversation.
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			attemptPlan.providerName === "codex" &&
 			(await isCodexReasoningVerificationError(
 				rawResponse,
@@ -5478,39 +5511,7 @@ export async function proxyWithAccount(
 				log.info(
 					`Codex rejected retained encrypted reasoning for account ${account.name}, retrying with proxy-minted reasoning blocks removed`,
 				);
-				const retryRequestInit: RequestInit & { duplex?: "half" } = {
-					method: req.method,
-					headers,
-					body: new Uint8Array(strippedBodyBuffer),
-					duplex: "half",
-					signal: req.signal,
-				};
-
-				await finalizeCurrentCodexTransport(rawResponse);
-				await discardUpstreamBody(rawResponse);
-				stampCodexAttempt(headers, "reasoning_retry");
-				const retryProviderRequest = new Request(targetUrl, retryRequestInit);
-				retrySourceRequest = retryProviderRequest.clone();
-
-				let retryTransformedRequest = await transformWithCurrentAttemptPlan(
-					attemptPlan,
-					retryProviderRequest,
-				);
-				retryTransformedRequest = await enforcePhysicalModelAfterTransform(
-					retryTransformedRequest,
-					currentTransportModel,
-				);
-				retryTransformedTemplate = retryTransformedRequest.clone();
-
-				const retryTransportRequest = retryTransformedTemplate.clone();
-				currentReplayBody = strippedBodyBuffer;
-				currentCacheIdentityHasCacheControl = undefined;
-				rawResponse = await executeCacheAwareProviderAttempt(
-					retryTransportRequest,
-					currentReplayBody,
-					currentCacheIdentityHasCacheControl,
-					currentTransportModel,
-				);
+				await replaySameAccountWithBody(strippedBodyBuffer, "reasoning_retry");
 			} else {
 				log.warn(
 					"No proxy-minted Codex reasoning blocks to strip or filtering failed, proceeding with original error response",
@@ -5525,7 +5526,7 @@ export async function proxyWithAccount(
 		// turn, so the session stays wedged unless the edit is dropped. Retry
 		// once with the offending edits removed; everything else is preserved.
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			isClaudeProvider &&
 			(await isClearThinkingRequiresThinkingError(
 				rawResponse,
@@ -5538,38 +5539,7 @@ export async function proxyWithAccount(
 				log.info(
 					`Claude rejected clear_thinking context edit without thinking enabled for account ${account.name}, retrying with the edit removed`,
 				);
-				const retryRequestInit: RequestInit & { duplex?: "half" } = {
-					method: req.method,
-					headers,
-					body: new Uint8Array(strippedBodyBuffer),
-					duplex: "half",
-				};
-
-				await finalizeCurrentCodexTransport(rawResponse);
-				await discardUpstreamBody(rawResponse);
-				stampCodexAttempt(headers, "other_retry");
-				const retryProviderRequest = new Request(targetUrl, retryRequestInit);
-				retrySourceRequest = retryProviderRequest.clone();
-
-				let retryTransformedRequest = await transformWithCurrentAttemptPlan(
-					attemptPlan,
-					retryProviderRequest,
-				);
-				retryTransformedRequest = await enforcePhysicalModelAfterTransform(
-					retryTransformedRequest,
-					currentTransportModel,
-				);
-				retryTransformedTemplate = retryTransformedRequest.clone();
-
-				const retryTransportRequest = retryTransformedTemplate.clone();
-				currentReplayBody = strippedBodyBuffer;
-				currentCacheIdentityHasCacheControl = undefined;
-				rawResponse = await executeCacheAwareProviderAttempt(
-					retryTransportRequest,
-					currentReplayBody,
-					currentCacheIdentityHasCacheControl,
-					currentTransportModel,
-				);
+				await replaySameAccountWithBody(strippedBodyBuffer, "other_retry");
 			} else {
 				log.warn(
 					"No clear_thinking context edits to strip or filtering failed, proceeding with original error response",
@@ -5577,83 +5547,10 @@ export async function proxyWithAccount(
 			}
 		}
 
-		// GPT-5.6 explicit breakpoints are a dark canary on the private Codex
-		// subscription route as well as the documented public Responses route. If
-		// that exact field is rejected, always learn the account/model/endpoint
-		// capability. Only a pre-content attempt may transparently retry the
-		// unchanged normalized source once; a post-frame rejection must flow through
-		// without replay while future turns skip the known-unsupported marker.
-		const transformedRequestHadExplicitBreakpoint =
-			hasCodexExplicitCacheBreakpoint(transformedBodyJson);
-		const explicitBreakpointRejection =
-			attemptPlan.providerName === "codex" &&
-			(await isCodexExplicitCacheBreakpointRejectionError(
-				rawResponse,
-				transformedRequestHadExplicitBreakpoint,
-				readAttemptBoundJson,
-			));
-		if (explicitBreakpointRejection && !hostedDispatchCommitted()) {
-			suppressCodexExplicitCacheBreakpoint(
-				account.id,
-				transformedModel,
-				transformedRequest.url,
-			);
-			const replayBody = currentReplayBody;
-			if (
-				replayBody !== null &&
-				!getCurrentCodexWebSocketReceipt()?.frameWritten
-			) {
-				log.info(
-					`Codex rejected prompt_cache_breakpoint for account=${account.name} model=${transformedModel}; retrying once without it`,
-				);
-				await finalizeCurrentCodexTransport(rawResponse);
-				await discardUpstreamBody(rawResponse);
-				const retryHeaders = new Headers(providerRequest.headers);
-				stampCodexAttempt(
-					retryHeaders,
-					"prompt_cache_breakpoint_retry",
-					currentTransportModel ?? undefined,
-				);
-				const retrySource = new Request(providerRequest.url, {
-					method: providerRequest.method,
-					headers: retryHeaders,
-					body: new Uint8Array(replayBody),
-				});
-				retrySourceRequest = retrySource.clone();
-				let retryTransformed = await transformWithCurrentAttemptPlan(
-					attemptPlan,
-					retrySource,
-				);
-				retryTransformed = await enforcePhysicalModelAfterTransform(
-					retryTransformed,
-					currentTransportModel,
-				);
-				// Materialize two independent requests. Reusing nested clone branches here
-				// can leave Bun waiting on tee bookkeeping after the compatibility probe.
-				const retryTransformedBody = await retryTransformed.text();
-				retryTransformedTemplate = new Request(retryTransformed.url, {
-					method: retryTransformed.method,
-					headers: retryTransformed.headers,
-					body: retryTransformedBody,
-				});
-				const retryTransport = new Request(retryTransformed.url, {
-					method: retryTransformed.method,
-					headers: retryTransformed.headers,
-					body: retryTransformedBody,
-				});
-				rawResponse = await executeCacheAwareProviderAttempt(
-					retryTransport,
-					replayBody,
-					currentCacheIdentityHasCacheControl,
-					currentTransportModel,
-				);
-			}
-		}
-
 		// Retry without cache_control if provider rejected it (e.g. GLM-5.1 strict validation).
 		// Mark (accountId, model) so subsequent requests skip cache_control immediately.
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			(await isCacheControlRejectionError(rawResponse, readAttemptBoundJson))
 		) {
 			const rejectorKey = cacheControlRejectorKey(account.id, transformedModel);
@@ -5668,7 +5565,15 @@ export async function proxyWithAccount(
 			}
 
 			try {
-				const retryBodyJson = JSON.parse(retryBodyText);
+				const retryBodyJson =
+					retryBodyText !== ""
+						? JSON.parse(retryBodyText)
+						: retryBodyBuffer
+							? JSON.parse(new TextDecoder().decode(retryBodyBuffer))
+							: null;
+				if (!retryBodyJson) {
+					throw new Error("Missing retry body for cache_control strip");
+				}
 				stripCacheControlFromOpenAIRequest(retryBodyJson);
 				let retryRequest: Request;
 				if (attemptPlan.providerName === "codex") {
@@ -5692,6 +5597,7 @@ export async function proxyWithAccount(
 					const retryTransformed = await transformWithCurrentAttemptPlan(
 						attemptPlan,
 						retrySource,
+						currentTransportModel,
 					);
 					retryTransformedTemplate = retryTransformed.clone();
 					retryRequest = retryTransformedTemplate.clone();
@@ -5733,20 +5639,18 @@ export async function proxyWithAccount(
 		// Behavior 2 (KTD6/KTD13 rejected-id repair): upstream can reject the
 		// gateway-supplied previous_response_id with a recognized 400/404
 		// naming that exact field. Repair AT MOST ONCE per lane: remove the
-		// rejected id, suppress turn-state (via the dedicated
-		// "continuation_repair_retry" attemptCause, self-suppressed in
-		// turn-state.ts's RESCUE_CAUSES), and resend full history on the SAME
-		// authorized account and physical model through this exact shared
-		// physical-send boundary, consuming one physical-attempt budget slot
-		// (transportAttemptOrdinal, via stampCodexAttempt below).
+		// rejected id and resend full history on the SAME authorized account
+		// and physical model through this exact shared physical-send boundary,
+		// stamped "continuation_repair_retry" and consuming one physical-attempt
+		// budget slot (transportAttemptOrdinal, via stampCodexAttempt below).
 		// `prepareCodexResponseIdRejectionRepair` drains the rejected
-		// response through its exact owner and retires/suppresses the lane
-		// BEFORE this block ever sends the retry, so a generic 400/404, a
-		// malformed error, a budget veto (never staged as response-id-owned
-		// in the first place), or a second rejection on an already-suppressed
-		// lane all correctly perform no repair.
+		// response through its exact owner and retires the lane BEFORE this
+		// block ever sends the retry, so a generic 400/404, a malformed error,
+		// a budget veto (never staged as response-id-owned in the first
+		// place), or a second rejection on an already-retired lane all
+		// correctly perform no repair.
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			attemptPlan.providerName === "codex" &&
 			(await isCodexResponseIdRejectionError(
 				rawResponse,
@@ -5784,12 +5688,9 @@ export async function proxyWithAccount(
 				};
 				const retrySource = new Request(providerRequest.url, retrySourceInit);
 				retrySourceRequest = retrySource.clone();
-				let retryTransformed = await transformWithCurrentAttemptPlan(
+				const retryTransformed = await transformWithCurrentAttemptPlan(
 					attemptPlan,
 					retrySource,
-				);
-				retryTransformed = await enforcePhysicalModelAfterTransform(
-					retryTransformed,
 					currentTransportModel,
 				);
 				retryTransformedTemplate = retryTransformed.clone();
@@ -5809,10 +5710,10 @@ export async function proxyWithAccount(
 
 		/**
 		 * Anthropic answers 403 `permission_error` when an account's ORGANIZATION
-		 * forbids the request — OAuth disabled org-wide, Claude Code subscription
-		 * access turned off by an admin — not a per-account quota problem. The
-		 * account cannot serve ANY request until someone changes a setting
-		 * upstream, so like handlePaymentRequired402 below it is benched
+		 * forbids the request — a failed subscription payment, OAuth disabled
+		 * org-wide, Claude Code subscription access turned off by an admin — not
+		 * a per-account quota problem. The account cannot serve ANY request until
+		 * the organization is fixed upstream, so like handlePaymentRequired402 below it is benched
 		 * account-wide and the request fails over without model cycling (cycling
 		 * models would just re-earn the same organization-level rejection on
 		 * every one of them). isAnthropicOrgPermissionDenied is narrowed to the
@@ -5821,10 +5722,10 @@ export async function proxyWithAccount(
 		 * keeps today's pass-through behavior untouched.
 		 *
 		 * POOL-WIDE DRAIN CAVEAT: if every account in the pool belongs to the
-		 * same org and that org has disabled access, every account benches in
-		 * turn and the pool goes fully dark — bench, cooldown expiry,
-		 * single-flight probe, re-bench, repeat — until an admin changes the
-		 * org setting. There is no pool-wide/provider-wide circuit here, only
+		 * same org and that org is refused (access disabled, or its payment
+		 * failed), every account benches in turn and the pool goes fully dark —
+		 * bench, cooldown expiry, single-flight probe, re-bench, repeat — until
+		 * the org is fixed upstream. There is no pool-wide/provider-wide circuit here, only
 		 * this per-account exponential cooldown, so nothing short-circuits that
 		 * loop early. The warn log below fires on every account as it benches,
 		 * so an "all accounts benched with org_permission_denied" pattern across
@@ -5867,6 +5768,22 @@ export async function proxyWithAccount(
 					"organization forbids OAuth/Claude Code access for this account; " +
 					"benching account and failing over to next account",
 			);
+			// Every refusal is announced; the alert service turns the first of an
+			// episode into one operator ping (#877).
+			try {
+				orgPermissionDeniedEvents.emit("event", {
+					accountId: account.id,
+					accountName: account.name,
+					provider: account.provider,
+					timestamp: Date.now(),
+				});
+			} catch (eventErr) {
+				// Alerting is best-effort and must never undo the bench or failover.
+				log.error(
+					`Failed to publish org refusal event for ${account.name}:`,
+					eventErr,
+				);
+			}
 			recordRoutingAttempt({
 				parentRequestId: requestMeta.id,
 				timestamp: Date.now(),
@@ -6080,7 +5997,7 @@ export async function proxyWithAccount(
 				failureResponse.status !== 429 ||
 				!isClaudeProvider ||
 				isAnthropicOutOfCredits(failureResponse) ||
-				req.headers.get("x-better-ccflare-keepalive") === "true"
+				req.headers.get("x-hov-router-keepalive") === "true"
 			) {
 				return null;
 			}
@@ -6105,7 +6022,11 @@ export async function proxyWithAccount(
 					`Account ${account.name} returned a windowless 429 (${
 						attemptedModel ? `model=${attemptedModel}, ` : ""
 					}x-should-retry with no rate-limit window) — request-scoped, ` +
-						`NOT benching account; failing over to next account`,
+						`NOT benching account; failing over${
+							isAnthropicSubscriptionAccount(account)
+								? " past the other subscription accounts"
+								: " to next account"
+						}`,
 				);
 				recordRoutingAttempt({
 					parentRequestId: requestMeta.id,
@@ -6135,6 +6056,14 @@ export async function proxyWithAccount(
 					routeSuppressed: false,
 					circuitCounted: false,
 				});
+				if (isAnthropicSubscriptionAccount(account)) {
+					routingAttemptLedger?.markSubscriptionWindowlessRejection();
+				}
+				// The audit row says "request"; the returned scope stays "model"
+				// on purpose. It is what skips this exact model on the same
+				// account and returns without benching. Any scope outside
+				// isScopedFailure would fall into the generic model-unavailable
+				// path instead. The cross-account skip is the ledger flag above.
 				return {
 					scope: "model",
 					attemptedModel,
@@ -6376,7 +6305,7 @@ export async function proxyWithAccount(
 				return null;
 			}
 
-			if (req.headers.get("x-better-ccflare-keepalive") === "true") {
+			if (req.headers.get("x-hov-router-keepalive") === "true") {
 				return {
 					scope: "model",
 					attemptedModel,
@@ -6502,38 +6431,12 @@ export async function proxyWithAccount(
 				usageCache.getFamilyScopedExhaustion(account.id, model) !== null
 			);
 		};
-		// Keep scoped Anthropic quota observations without letting their legacy
-		// failover/discard disposition swallow this attempt's terminal response.
-		// Classification gets a bounded clone; only the original reaches the client.
-		let qualityScopedRateLimit = false;
-		if (modelFallbackPolicy?.qualityAttempt && rawResponse.status === 429) {
-			const classificationResponse = await boundResponseBodyForClassification(
-				rawResponse.clone(),
-			);
-			try {
-				qualityScopedRateLimit = Boolean(
-					(await handleExactModel429(
-						classificationResponse,
-						initialAttemptedModel,
-					)) ??
-						(await handleScopedAnthropic429(
-							classificationResponse,
-							initialAttemptedModel,
-						)),
-				);
-			} finally {
-				cancelDiscardedResponseBody(classificationResponse);
-			}
-		}
 		// A committed enforced degraded-mode send owns this request's only
 		// physical attempt. Preserve its response before any raw classifier,
 		// model fallback, cooldown failover, or body drain can consume it.
 		if (
 			!wasProtectedLifecycleForLatestResponse() &&
-			!hostedDispatchCommitted() &&
-			// Quality owns replay and settlement. Legacy raw-failure paths may
-			// consume a response and return null, losing its terminal observation.
-			!modelFallbackPolicy?.qualityAttempt
+			!irreversibleSearchDispatchCommitted()
 		) {
 			rawFailureClassification = await handleRawAttemptFailure(rawResponse);
 			if (rawFailureClassification.returnOriginalResponse) {
@@ -6562,7 +6465,7 @@ export async function proxyWithAccount(
 
 			// On model unavailable / rate-limited: cycle through the model list for
 			// this account. getModelList returns [primary, ...fallbacks] merged from
-			// model_mappings arrays and legacy model_fallbacks. We already tried index 0
+			// model_mappings arrays. We already tried index 0
 			// (the primary), so start at index 1.
 			if (
 				!isNativeXaiCapacityOrRateLimitSignal &&
@@ -6595,7 +6498,7 @@ export async function proxyWithAccount(
 
 				if (rawResponse.status === 429) {
 					const isKeepalive =
-						req.headers.get("x-better-ccflare-keepalive") === "true";
+						req.headers.get("x-hov-router-keepalive") === "true";
 
 					// Preserve verified Codex recovery provenance before the generic 429
 					// model-fallback path can replace it with model_fallback_429 and a
@@ -6699,11 +6602,7 @@ export async function proxyWithAccount(
 							// account at the same instant. Applying real cooldowns
 							// here drains the pool to zero routable accounts even
 							// though no real user-facing rate limit was hit.
-							const isKeepalive = isInternalProbe(
-								req.headers,
-								ctx,
-								"keepalive",
-							);
+							const isKeepalive = isInternalProbe(req.headers, ctx);
 							if (isKeepalive) {
 								log.warn(
 									`Keepalive replay for ${account.name} got 429 — skipping cooldown (synthetic burst, not a real per-account rate limit)`,
@@ -6776,7 +6675,7 @@ export async function proxyWithAccount(
 						// forwardToClient, so record the serving account for the status-line
 						// badge here too — otherwise a force-routed request that ends in
 						// model-not-found leaves the badge showing a previously-served
-						// account (skips synthetic keepalive/auto-refresh traffic).
+						// account (skips synthetic cache-keepalive traffic).
 						const modelUnavailableProxyContext = attemptProxyContext();
 						const modelUnavailableForwardBase: Omit<
 							ResponseHandlerOptions,
@@ -6865,7 +6764,6 @@ export async function proxyWithAccount(
 							return {
 								kind: "prepared_proxy_account_response",
 								response: rawResponse,
-								disposition: "ordinary",
 								account,
 								candidateId: routeCandidateId,
 								isFinalAttempt: true,
@@ -7027,12 +6925,11 @@ export async function proxyWithAccount(
 								continue;
 							fallbackHeaders = prepareAttemptHeaders(fallbackPlan);
 							// Stamp before the request is built and transformed: the Codex
-							// provider registers this attempt's turn-state context during the
-							// transform, reading the attempt ID and cause from these headers.
-							// Stamping afterwards registered the attempt under an identity the
-							// response never carries -- so its terminal resolved nothing -- and
-							// hid the model fallback behind the default `initial` cause, which
-							// skips the suppression a route change requires. Mirrors the
+							// provider reads this attempt's ID and cause from these headers
+							// during the transform, for its trace record and continuation
+							// owner. Stamping afterwards records the attempt under an
+							// identity the response never carries and hides the model
+							// fallback behind the default `initial` cause. Mirrors the
 							// in-place 529 retry, which stamps before transforming.
 							stampCodexAttempt(fallbackHeaders, "model_fallback", nextModel);
 							fallbackAttemptStamped = true;
@@ -7050,18 +6947,13 @@ export async function proxyWithAccount(
 							retryTransformedRequest = await transformWithCurrentAttemptPlan(
 								fallbackPlan,
 								retryProviderRequest,
+								nextModel,
 							);
-							retryTransformedRequest =
-								await enforcePhysicalModelAfterTransform(
-									retryTransformedRequest,
-									nextModel,
-									fallbackPlan,
-								);
 						} catch (error) {
 							// This candidate never sends, so the superseded response is still
 							// the live attempt for whatever runs next.
 							if (fallbackAttemptStamped) {
-								provider.abortTurnStateAttempt?.(currentTransportAttemptId);
+								provider.abortAttempt?.(currentTransportAttemptId);
 								currentTransportAttemptId = supersededCodexAttemptId;
 								requestMeta.codexLastAttemptAccountId =
 									supersededCodexAccountId;
@@ -7106,7 +6998,7 @@ export async function proxyWithAccount(
 							log.debug(
 								`Skipping duplicate request-local model fallback account=${account.name} model=${nextModel}`,
 							);
-							provider.abortTurnStateAttempt?.(currentTransportAttemptId);
+							provider.abortAttempt?.(currentTransportAttemptId);
 							currentTransportAttemptId = supersededCodexAttemptId;
 							requestMeta.codexLastAttemptAccountId = supersededCodexAccountId;
 							requestMeta.codexLastAttemptModel = supersededCodexModel;
@@ -7151,8 +7043,11 @@ export async function proxyWithAccount(
 							// Evidence can change while transforming or staging this model.
 							// A pre-send veto spends no physical route; remaining configured
 							// alternatives still pass their own admission and dispatch fences.
+							// An extra-usage hold on a fallback model is skipped even on a
+							// route naming the login: the client's own model was not held.
 							if (
-								error instanceof NativeQuotaAdmissionDenied &&
+								(error instanceof NativeQuotaAdmissionDenied ||
+									error instanceof ExtraUsageHoldForceRefusal) &&
 								!req.signal.aborted
 							)
 								continue;
@@ -7211,7 +7106,7 @@ export async function proxyWithAccount(
 						// Same keepalive-skip as the no-fallback path above: synthetic
 						// keepalive bursts can trip Anthropic's per-IP limit even when
 						// individual accounts are healthy.
-						const isKeepalive = isInternalProbe(req.headers, ctx, "keepalive");
+						const isKeepalive = isInternalProbe(req.headers, ctx);
 						if (isKeepalive) {
 							log.warn(
 								`Keepalive replay for ${account.name} got 429 (post-model-list) — skipping cooldown`,
@@ -7276,38 +7171,29 @@ export async function proxyWithAccount(
 		// Inject request metadata into response headers so providers can read
 		// stream intent and request ID without needing the original request object.
 		const responseHeaders = new Headers(rawResponse.headers);
-		responseHeaders.set("x-better-ccflare-request-id", requestMeta.id);
+		responseHeaders.set("x-hov-router-request-id", requestMeta.id);
 		if (currentTransportAttemptId) {
-			responseHeaders.set(
-				"x-better-ccflare-attempt-id",
-				currentTransportAttemptId,
-			);
+			responseHeaders.set("x-hov-router-attempt-id", currentTransportAttemptId);
 		}
 		if (currentTransportModel) {
-			responseHeaders.set(
-				"x-better-ccflare-final-model",
-				currentTransportModel,
-			);
+			responseHeaders.set("x-hov-router-final-model", currentTransportModel);
 		}
 		if (internalRequestStream === "true" || internalRequestStream === "false") {
-			responseHeaders.set(
-				"x-better-ccflare-request-stream",
-				internalRequestStream,
-			);
+			responseHeaders.set("x-hov-router-request-stream", internalRequestStream);
 		}
 		const internalCustomTools = transformedRequest.headers.get(
-			"x-better-ccflare-codex-custom-tools",
+			"x-hov-router-codex-custom-tools",
 		);
 		if (internalCustomTools === "true" || internalCustomTools === "false") {
 			responseHeaders.set(
-				"x-better-ccflare-codex-custom-tools",
+				"x-hov-router-codex-custom-tools",
 				internalCustomTools,
 			);
 		}
 		// Inject the original request path so providers can identify the
 		// response type (e.g. /v1/models vs /v1/messages) in processResponse
 		// without needing the original request object.
-		responseHeaders.set("x-better-ccflare-request-path", requestMeta.path);
+		responseHeaders.set("x-hov-router-request-path", requestMeta.path);
 		const taggedRawResponse = new Response(rawResponse.body, {
 			status: rawResponse.status,
 			statusText: rawResponse.statusText,
@@ -7326,20 +7212,16 @@ export async function proxyWithAccount(
 		}
 
 		if (
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			(await handleProcessedCodexContextOverflow(response))
 		) {
 			return null;
 		}
 
 		// A provider-issued 401 is either repaired by one bounded same-account
-		// OAuth refresh/retry or quarantined and failed over. Protected/hosted
-		// lifecycles remain terminal and are intentionally untouched.
-		if (
-			response.status === 401 &&
-			!hostedDispatchCommitted() &&
-			!modelFallbackPolicy?.qualityAttempt
-		) {
+		// OAuth refresh/retry or failed over. Protected/hosted lifecycles remain
+		// terminal and are intentionally untouched.
+		if (response.status === 401 && !irreversibleSearchDispatchCommitted()) {
 			const authResult = await handleUpstreamAuthFailure(
 				response,
 				"auth_failed_401",
@@ -7350,11 +7232,15 @@ export async function proxyWithAccount(
 		// In-place retry for reset-less 529 (overloaded_error) — bounded attempts with
 		// full-jitter exponential backoff before applying account cooldown. This prevents
 		// all accounts cooling simultaneously under concurrency spikes. Skipped for
-		// synthetic (keepalive / auto-refresh) requests to avoid loop amplification.
+		// synthetic (cache-keepalive) requests to avoid loop amplification, and skipped
+		// when upstream explicitly instructs `x-should-retry: false` (e.g. a local
+		// adapter whose queue wait already elapsed).
+		const upstreamRefusedRetry = (res: Response): boolean =>
+			res.headers.get("x-should-retry")?.trim().toLowerCase() === "false";
 		if (
 			response.status === 529 &&
-			!modelFallbackPolicy?.qualityAttempt &&
-			!hostedDispatchCommitted() &&
+			!upstreamRefusedRetry(response) &&
+			!irreversibleSearchDispatchCommitted() &&
 			!isSyntheticInternal &&
 			!wasProtectedLifecycleForLatestResponse()
 		) {
@@ -7435,17 +7321,11 @@ export async function proxyWithAccount(
 								retrySourceRequest.url,
 								retrySourceInit,
 							);
-							let retryTransformed = await transformWithCurrentAttemptPlan(
+							retryTransport = await transformWithCurrentAttemptPlan(
 								attemptPlan,
 								retrySource,
+								currentTransportModel,
 							);
-							if (currentTransportModel) {
-								retryTransformed = await forceModelInTransformedRequest(
-									retryTransformed,
-									currentTransportModel,
-								);
-							}
-							retryTransport = retryTransformed;
 						} else {
 							// Non-codex providers reach this loop too (the anthropic
 							// provider marks bare 529 overloaded_error responses as rate
@@ -7476,10 +7356,10 @@ export async function proxyWithAccount(
 						// transport's final metadata so the response tags describe the
 						// actual retry rather than the superseded first attempt.
 						const retryRequestStream = retryTransport.headers.get(
-							"x-better-ccflare-request-stream",
+							"x-hov-router-request-stream",
 						);
 						const retryCustomTools = retryTransport.headers.get(
-							"x-better-ccflare-codex-custom-tools",
+							"x-hov-router-codex-custom-tools",
 						);
 
 						// Mirror the first response's metadata tagging: providers read
@@ -7487,19 +7367,16 @@ export async function proxyWithAccount(
 						// map fallback behind them has a 30s TTL a long backoff can
 						// outlive — the request ID alone is not enough.
 						const retryTaggedHeaders = new Headers(retryRaw.headers);
-						retryTaggedHeaders.set(
-							"x-better-ccflare-request-id",
-							requestMeta.id,
-						);
+						retryTaggedHeaders.set("x-hov-router-request-id", requestMeta.id);
 						if (currentTransportAttemptId) {
 							retryTaggedHeaders.set(
-								"x-better-ccflare-attempt-id",
+								"x-hov-router-attempt-id",
 								currentTransportAttemptId,
 							);
 						}
 						if (currentTransportModel) {
 							retryTaggedHeaders.set(
-								"x-better-ccflare-final-model",
+								"x-hov-router-final-model",
 								currentTransportModel,
 							);
 						}
@@ -7508,18 +7385,18 @@ export async function proxyWithAccount(
 							retryRequestStream === "false"
 						) {
 							retryTaggedHeaders.set(
-								"x-better-ccflare-request-stream",
+								"x-hov-router-request-stream",
 								retryRequestStream,
 							);
 						}
 						if (retryCustomTools === "true" || retryCustomTools === "false") {
 							retryTaggedHeaders.set(
-								"x-better-ccflare-codex-custom-tools",
+								"x-hov-router-codex-custom-tools",
 								retryCustomTools,
 							);
 						}
 						retryTaggedHeaders.set(
-							"x-better-ccflare-request-path",
+							"x-hov-router-request-path",
 							requestMeta.path,
 						);
 						const retryTaggedRaw = new Response(retryRaw.body, {
@@ -7560,6 +7437,9 @@ export async function proxyWithAccount(
 						// out after a single retry and silently capped the budget
 						// at 1. Status is known to be 529 here (checked below);
 						// only a reset hint stops the loop.
+						if (upstreamRefusedRetry(retryResponse)) {
+							break;
+						}
 						const retryRlInfo = attemptPlan.parseRateLimit(retryResponse);
 						if (retryRlInfo.resetTime) {
 							// Got a reset hint on retry — stop; let processProxyResponse apply cooldown
@@ -7577,11 +7457,7 @@ export async function proxyWithAccount(
 
 		// Re-check 401 after an in-place 529 retry. The same bounded auth handler
 		// prevents a revoked credential from being sent again on later requests.
-		if (
-			response.status === 401 &&
-			!hostedDispatchCommitted() &&
-			!modelFallbackPolicy?.qualityAttempt
-		) {
+		if (response.status === 401 && !irreversibleSearchDispatchCommitted()) {
 			const authResult = await handleUpstreamAuthFailure(
 				response,
 				"auth_failed_401_after_retry",
@@ -7599,12 +7475,10 @@ export async function proxyWithAccount(
 		// native one. Raw provider SSE is never parsed by the Anthropic classifier.
 		//
 		// Keep native Anthropic header-based rate-limit policy separate and ahead of
-		// body access. processProxyResponse starts a background usage clone for
-		// successful streams, and that tee sibling would make cancellation of a
-		// pre-commit stall wait indefinitely. In Bun, merely reading Response.body
-		// before a later classification clone can also disturb the retained branch.
+		// body access. In Bun, merely reading Response.body before a later
+		// classification clone can disturb the retained branch.
 		const officialCodexPrecommitSseRetryRouteEligible =
-			!hostedDispatchCommitted() &&
+			!irreversibleSearchDispatchCommitted() &&
 			attemptPlan.providerName === "codex" &&
 			account.provider === "codex" &&
 			url.pathname === "/v1/messages" &&
@@ -7678,27 +7552,21 @@ export async function proxyWithAccount(
 							0,
 							attemptCommitmentDeadlineAt - attemptCommitmentStartedAt,
 						);
-			const websocketReceipt = getCurrentCodexWebSocketReceipt();
-			const hasIrreversibleCodexWebSocketWrite =
-				preCommitRescue !== undefined &&
-				websocketReceipt?.frameWritten === true;
 			// Split only this already-allocated candidate slice. The request-wide
 			// deadline and any global fallback reserve remain unchanged, while the
 			// first cache lane cannot consume the retry's bounded share.
 			const cacheLaneRescueReserveMs =
-				!hasIrreversibleCodexWebSocketWrite &&
 				officialCodexCacheLaneRescueEligible &&
 				!codexPrecommitRetryAttempted &&
 				attemptCommitmentDeadlineAt !== undefined
 					? getCodexCacheLaneRescueReserveMs(attemptCommitmentBudgetMs)
 					: 0;
-			const semanticCommitmentDeadlineAt = hasIrreversibleCodexWebSocketWrite
-				? preCommitRescue.commitmentDeadlineAt
-				: attemptCommitmentDeadlineAt === undefined
+			const semanticCommitmentDeadlineAt =
+				attemptCommitmentDeadlineAt === undefined
 					? undefined
 					: attemptCommitmentDeadlineAt - cacheLaneRescueReserveMs;
 			const codexAuthoritativeContextOverflowCanBeHandled =
-				!hostedDispatchCommitted() &&
+				!irreversibleSearchDispatchCommitted() &&
 				attemptPlan.providerName === "codex" &&
 				account.provider === "codex";
 			try {
@@ -7708,7 +7576,12 @@ export async function proxyWithAccount(
 						observe: (evidence) =>
 							routingAttemptLedger?.observePhysicalStream(evidence),
 						semanticTimeoutMs: streamConfig.semanticTimeoutMs,
-						disableProtocolIdleTimeout: hasIrreversibleCodexWebSocketWrite,
+						disableProtocolIdleTimeout: isProtocolIdleExemptProvider(
+							account.provider,
+						),
+						keepaliveIsProtocolActivity: !isTranslatedSseProvider(
+							account.provider,
+						),
 						meaningfulProgressTimeoutMs:
 							streamConfig.meaningfulProgressTimeoutMs,
 						commitmentDeadlineAt: semanticCommitmentDeadlineAt,
@@ -7720,6 +7593,10 @@ export async function proxyWithAccount(
 						requireAuthoritativeContextOverflow:
 							codexContextOverflowFallbackModel === null,
 						signal: activeAttemptCommitment?.signal ?? currentTransportSignal(),
+						measureGenerationStart: gateReadsAreNetworkReads(
+							attemptPlan.providerName,
+							req.headers,
+						),
 					},
 				);
 				response = wrapAnthropicPrecommitGatedResponse(response, gatedBody);
@@ -7738,19 +7615,7 @@ export async function proxyWithAccount(
 						error,
 					);
 				}
-				const websocketReceipt = getCurrentCodexWebSocketReceipt();
-				if (websocketReceipt?.frameWritten) {
-					activeAttemptCommitment?.abortIfDeadlineElapsed();
-				}
 				if (activeAttemptCommitment?.isPrivateDeadline()) {
-					if (websocketReceipt?.frameWritten) {
-						websocketReceipt.markPostWriteFailure("semantic_stall");
-						response = createCodexWebSocketNoReplayResponse(
-							504,
-							"semantic_stall",
-						);
-						break;
-					}
 					// The fetch and semantic gate share this candidate's private
 					// commitment signal. Preserve that control-flow identity even when
 					// aborting the transport makes reader.read() reject first; otherwise
@@ -7768,10 +7633,8 @@ export async function proxyWithAccount(
 					error instanceof AnthropicPreCommitStallError &&
 					error.reason === "context_length_exceeded" &&
 					error.contextOverflowAuthoritative === true;
-				// Consult the request-level replay policy before applying the stronger
-				// WebSocket no-replay boundary. A written response.create vetoes even a
-				// safe cross-provider candidate, but the authoritative capability evidence
-				// must still be retained for every later request-local routing decision.
+				// Retain the authoritative capability evidence for every later
+				// request-local routing decision.
 				const authoritativeContextOverflowCanReplay =
 					authoritativeContextOverflow && canReplayContextOverflow();
 				if (authoritativeContextOverflow) {
@@ -7780,21 +7643,6 @@ export async function proxyWithAccount(
 							currentContextOverflowCapability,
 						);
 					}
-				}
-				// A Responses WebSocket request cannot be replayed once response.create
-				// has been written: the server may have accepted the turn even when no
-				// meaningful downstream event arrived. Surface one final error and pin
-				// this conversation to HTTP before considering any HTTP/cache-lane retry.
-				if (websocketReceipt?.frameWritten) {
-					const failureCategory =
-						classifyAnthropicPreCommitWebSocketFailure(error) ??
-						"post_write_error";
-					websocketReceipt.markPostWriteFailure(failureCategory);
-					response = createCodexWebSocketNoReplayResponse(
-						failureCategory === "semantic_stall" ? 504 : 502,
-						failureCategory,
-					);
-					break;
 				}
 				if (!(error instanceof AnthropicPreCommitStallError)) throw error;
 				if (
@@ -7929,14 +7777,12 @@ export async function proxyWithAccount(
 						rescueRequestInit,
 					);
 					retrySourceRequest = rescueSourceRequest.clone();
-					let rescueTransformedRequest = await transformWithCurrentAttemptPlan(
-						attemptPlan,
-						rescueSourceRequest,
-					);
-					rescueTransformedRequest = await enforcePhysicalModelAfterTransform(
-						rescueTransformedRequest,
-						currentTransportModel,
-					);
+					const rescueTransformedRequest =
+						await transformWithCurrentAttemptPlan(
+							attemptPlan,
+							rescueSourceRequest,
+							currentTransportModel,
+						);
 					retryTransformedTemplate = rescueTransformedRequest.clone();
 					const rescueBodyText = await rescueTransformedRequest.clone().text();
 					currentCacheIdentityHasCacheControl =
@@ -7957,19 +7803,16 @@ export async function proxyWithAccount(
 					if (isScopedFailure(rawFailureClassification)) return null;
 
 					const rescueResponseHeaders = new Headers(rawResponse.headers);
-					rescueResponseHeaders.set(
-						"x-better-ccflare-request-id",
-						requestMeta.id,
-					);
+					rescueResponseHeaders.set("x-hov-router-request-id", requestMeta.id);
 					if (currentTransportAttemptId) {
 						rescueResponseHeaders.set(
-							"x-better-ccflare-attempt-id",
+							"x-hov-router-attempt-id",
 							currentTransportAttemptId,
 						);
 					}
 					if (currentTransportModel) {
 						rescueResponseHeaders.set(
-							"x-better-ccflare-final-model",
+							"x-hov-router-final-model",
 							currentTransportModel,
 						);
 					}
@@ -7978,7 +7821,7 @@ export async function proxyWithAccount(
 						internalRequestStream === "false"
 					) {
 						rescueResponseHeaders.set(
-							"x-better-ccflare-request-stream",
+							"x-hov-router-request-stream",
 							internalRequestStream,
 						);
 					}
@@ -7987,12 +7830,12 @@ export async function proxyWithAccount(
 						internalCustomTools === "false"
 					) {
 						rescueResponseHeaders.set(
-							"x-better-ccflare-codex-custom-tools",
+							"x-hov-router-codex-custom-tools",
 							internalCustomTools,
 						);
 					}
 					rescueResponseHeaders.set(
-						"x-better-ccflare-request-path",
+						"x-hov-router-request-path",
 						requestMeta.path,
 					);
 					const rescueTaggedRaw = new Response(rawResponse.body, {
@@ -8140,33 +7983,25 @@ export async function proxyWithAccount(
 		// untouched for the client. Native xAI treats 402/429 as capacity signals;
 		// every provider retains the established 529 terminal contract.
 		const isTerminalRateLimitStatus =
-			// Quality attempts must deliver and settle unproven 429s, not discard
-			// them as legacy failover misses and leave a durable dispatch unresolved.
-			(modelFallbackPolicy?.qualityAttempt !== undefined &&
-				response.status === 429) ||
 			response.status === 529 ||
 			(account.provider === "xai" &&
 				(response.status === 402 || response.status === 429));
 		const shouldPreserveTerminalRateLimitResponse =
-			!qualityScopedRateLimit &&
 			isTerminalRateLimitStatus &&
 			(returnRateLimitedResponseOnExhaustion || Boolean(routingAttemptLedger));
 		const responseForRateLimitCheck = shouldPreserveTerminalRateLimitResponse
 			? await boundResponseBodyForClassification(response.clone())
 			: response;
 		let rateLimitObservation: RateLimitObservation | null = null;
-		const isRateLimited =
-			!qualityScopedRateLimit &&
-			(await processProxyResponse(
-				responseForRateLimitCheck,
-				account,
-				attemptProxyContext(),
-				requestMeta.id,
-				requestMeta,
-				(observation) => {
-					rateLimitObservation = observation;
-				},
-			));
+		const isRateLimited = await processProxyResponse(
+			responseForRateLimitCheck,
+			account,
+			attemptProxyContext(),
+			requestMeta,
+			(observation) => {
+				rateLimitObservation = observation;
+			},
+		);
 		if (responseForRateLimitCheck !== response) {
 			// The rate-limit check ran on a clone whose header-only use is done.
 			// boundResponseBodyForClassification already buffered it into a
@@ -8233,7 +8068,6 @@ export async function proxyWithAccount(
 						projectAttributionSource:
 							requestMeta.projectAttributionSource ?? null,
 						response: terminalResponse,
-						qualityCompletion: modelFallbackPolicy?.qualityAttempt?.complete,
 						timestamp: requestMeta.timestamp,
 						retryAttempt: 0,
 						failoverAttempts: terminalFailoverAttempts,
@@ -8264,7 +8098,7 @@ export async function proxyWithAccount(
 					},
 					attemptProxyContext(),
 				);
-			if (hostedDispatchCommitted()) {
+			if (irreversibleSearchDispatchCommitted()) {
 				await enqueueObservedRateLimitAttempt(false, false);
 				// The first hosted provider response is authoritative for this inbound
 				// request. Preserve it exactly; converting it into an account miss would
@@ -8288,7 +8122,7 @@ export async function proxyWithAccount(
 				);
 			}
 			const routeSuppressed =
-				req.headers.get("x-better-ccflare-keepalive") !== "true" &&
+				req.headers.get("x-hov-router-keepalive") !== "true" &&
 				routingAttemptLedger !== undefined;
 			if (routeSuppressed) {
 				routingAttemptLedger.blockAccount(account.id);
@@ -8311,7 +8145,6 @@ export async function proxyWithAccount(
 					return {
 						kind: "prepared_proxy_account_response",
 						response: retainedResponse,
-						disposition: "ordinary",
 						account,
 						candidateId: routeCandidateId,
 						isFinalAttempt: isFinalSemanticAttempt(),
@@ -8400,7 +8233,6 @@ export async function proxyWithAccount(
 
 		const responseLifecycle = activeLifecycleForLatestResponse();
 		const forwardOptions = {
-			qualityCompletion: modelFallbackPolicy?.qualityAttempt?.complete,
 			requestId: requestMeta.id,
 			method: req.method,
 			path: url.pathname,
@@ -8442,7 +8274,10 @@ export async function proxyWithAccount(
 		const forwardContext = attemptProxyContext();
 		if (modelFallbackPolicy?.prepareFinalResponse !== true) {
 			const forwardedResponse = forwardToClient(forwardOptions, forwardContext);
-			if (responseLifecycle?.enforced || hostedDispatchCommitted()) {
+			if (
+				responseLifecycle?.enforced ||
+				irreversibleSearchDispatchCommitted()
+			) {
 				return await forwardedResponse;
 			}
 			return forwardedResponse;
@@ -8452,10 +8287,6 @@ export async function proxyWithAccount(
 		return {
 			kind: "prepared_proxy_account_response",
 			response,
-			disposition:
-				getCurrentCodexWebSocketReceipt()?.frameWritten === true && !response.ok
-					? "irreversible_no_replay"
-					: "ordinary",
 			account,
 			candidateId: routeCandidateId,
 			isFinalAttempt: isFinalSemanticAttempt(),
@@ -8503,9 +8334,11 @@ export async function proxyWithAccount(
 				"client_cancelled",
 				"cancelled",
 			);
-		else if (!(err instanceof NativeQuotaAdmissionDenied))
+		else if (
+			!(err instanceof NativeQuotaAdmissionDenied) &&
+			!(err instanceof ExtraUsageHoldForceRefusal)
+		)
 			routingAttemptLedger?.recordPhysicalOutcome("transport_error");
-		if (err instanceof QualityAttemptRejected) throw err;
 		const committedLifecycle = anthropicDegradedState?.lifecycle;
 		if (req.signal.aborted) {
 			if (
@@ -8521,6 +8354,32 @@ export async function proxyWithAccount(
 			log.info(
 				`Client disconnected during request to ${account.name} — ending instead of failing over`,
 			);
+			// Observability only (#506): prod runs LOG_LEVEL=warn, so the info line
+			// above is invisible. Only a route that armed the Anthropic pre-commit
+			// rescue emits the rescue-specific event; an ordinary cancellation on
+			// any other route keeps just the info line. rescueCommitted reports
+			// that the outer HTTP-200 rescue stream owns the response — the
+			// handler never observes whether its headers reached the client.
+			if (preCommitRescue) {
+				const abortedAt = Date.now();
+				const rescueActivatedAt = preCommitRescue.activatedAt;
+				log.warn("anthropic_precommit_client_abort", {
+					requestId: requestMeta.id,
+					accountName: account.name,
+					provider: account.provider,
+					elapsedMs: Math.max(0, abortedAt - preCommitRescue.requestStartedAt),
+					rescueArmed: true,
+					rescueActivated: preCommitRescue.isRescueActivated(),
+					rescueActivatedAtMs:
+						rescueActivatedAt !== null
+							? Math.max(
+									0,
+									rescueActivatedAt - preCommitRescue.requestStartedAt,
+								)
+							: null,
+					rescueCommitted: preCommitRescue.isRescueCommitted(),
+				});
+			}
 			return new Response(null, { status: 499 });
 		}
 		if (
@@ -8533,6 +8392,7 @@ export async function proxyWithAccount(
 		}
 		if (
 			err instanceof HostedDispatchTerminalError ||
+			hasWebSearchHelperDispatched(requestMeta) ||
 			routingAttemptLedger?.hostedDispatchState === "hosted_dispatched"
 		) {
 			const terminalError =

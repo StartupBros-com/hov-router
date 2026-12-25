@@ -10,7 +10,7 @@ import type {
 	ComboRoutingProposalPreview,
 	EffectiveComboMemberView,
 	EffectiveComboRoutingView,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 export type AccountSetupMode =
 	| "claude-oauth"
@@ -180,28 +180,6 @@ export function buildAccountSetupRoutingDraft(
 		billingType: metadata.billingType,
 		modelMappings: input.modelMappings,
 	});
-}
-
-export interface AccountSetupRoutingReview {
-	previewDraftKey: string | null;
-	reviewed: boolean;
-}
-
-export function accountSetupRoutingReviewIsCurrent(
-	review: AccountSetupRoutingReview,
-	currentDraftKey: string,
-): boolean {
-	return review.reviewed && review.previewDraftKey === currentDraftKey;
-}
-
-export function invalidateAccountSetupRoutingReview(
-	review: AccountSetupRoutingReview,
-	currentDraftKey: string,
-): AccountSetupRoutingReview {
-	return review.previewDraftKey === null ||
-		review.previewDraftKey === currentDraftKey
-		? review
-		: { previewDraftKey: null, reviewed: false };
 }
 
 export interface AccountRoutingSelection {
@@ -476,6 +454,17 @@ const AVAILABILITY_LABELS: Record<ComboRoutingAvailabilityReason, string> = {
 	rate_limited: "Rate limited; membership is unchanged",
 	model_exhausted: "Model usage exhausted; membership is unchanged",
 };
+
+/** A routing decision the operator makes in Combos: the only routing notice on a row. */
+export function routingNeedsReview(
+	state: Pick<AccountFamilyRoutingState, "reason" | "managedRouteAvailable">,
+): boolean {
+	return (
+		state.reason === "ambiguous" ||
+		state.reason === "new_billing_class" ||
+		state.managedRouteAvailable
+	);
+}
 
 export function routingReasonLabel(reason: ComboMembershipReasonCode): string {
 	return REASON_LABELS[reason];

@@ -1,24 +1,33 @@
-import type { Config } from "@better-ccflare/config";
-import type {
-	BunSqlAdapter,
-	DatabaseOperations,
-} from "@better-ccflare/database";
+import type { Config } from "@hov-router/config";
+import type { BunSqlAdapter, DatabaseOperations } from "@hov-router/database";
 import type {
 	CircuitBreaker,
 	ModelRouteProfile,
-	QualityRouteService,
-} from "@better-ccflare/proxy";
+	ModelRouteProfileController,
+	ModelRouteProfilesStatus,
+} from "@hov-router/proxy";
 import type { Account } from "./account";
-import type { AlertEvent } from "./alerts";
-import type { AffinityOwnerSnapshot, RequestMeta } from "./api";
-import type { ApiKey } from "./api-key";
-import type { RouteHomeAction } from "./request";
 import type {
+	AlertsConfigPayload,
+	AlertsListResponse,
+	AlertTestWebhookResponse,
+} from "./alerts";
+import type {
+	AffinityOwnerSnapshot,
+	RequestMeta,
+	ResetAdvisoriesResponse,
+} from "./api";
+import type { ApiKey } from "./api-key";
+import type { RouteHomeAction, RoutingAffinityLaneRecord } from "./request";
+import type {
+	AffinityRestoreHealth,
 	AnthropicDegradedRuntimeHealth,
+	FullDiskStatus,
 	IntegrityStatus,
 	MemorySnapshot,
 	RetentionStatus,
 	RoutingHealth,
+	UpstreamTransportHealth,
 } from "./stats";
 import type { StrategyStore } from "./strategy";
 
@@ -56,16 +65,20 @@ export interface RouteCircuitRecoveryHint {
 
 // API context for HTTP handlers
 export interface APIContext {
-	/** Same restart-scoped persistence service used by inference; absent when disabled. */
-	qualityRouteService?: QualityRouteService;
 	db: BunSqlAdapter;
 	config: Config;
 	dbOps: DatabaseOperations;
 	alertService: {
-		listAlerts(limit?: number): Promise<AlertEvent[]>;
-		getUnacknowledgedCount(): Promise<number>;
-		acknowledgeAlert(id: string): Promise<boolean>;
-		acknowledgeAll(): Promise<void>;
+		list(limit?: number): Promise<AlertsListResponse>;
+		acknowledge(id: string): Promise<boolean>;
+		acknowledgeAll(): Promise<number>;
+		snooze(id: string, until: number | null): Promise<boolean>;
+		resolve(id: string): Promise<boolean>;
+		getConfig(): AlertsConfigPayload;
+		updateConfig(
+			patch: Partial<AlertsConfigPayload>,
+		): Promise<AlertsConfigPayload>;
+		testWebhook(): Promise<AlertTestWebhookResponse>;
 	};
 	auth?: {
 		isAuthenticated: boolean;
@@ -95,9 +108,15 @@ export interface APIContext {
 	getIntegrityStatus?: () => IntegrityStatus;
 	/** Fixed aggregate-only, restart-scoped degraded-mode health snapshot. */
 	getAnthropicDegradedHealth?: () => AnthropicDegradedRuntimeHealth;
+	/** Restart-scoped, per-provider upstream HTTP reachability. */
+	getUpstreamTransportHealth?: () => UpstreamTransportHealth;
 	getRetentionStatus?: () => RetentionStatus;
+	/** What the router is doing without on a full disk (#827). */
+	getFullDiskStatus?: () => FullDiskStatus;
 	/** Restart-scoped, aggregate-only process memory and lifecycle telemetry. */
 	getMemorySnapshot?: () => MemorySnapshot;
+	getResetAdvisories?: () => ResetAdvisoriesResponse;
+	getHandoff?: () => { protocol: "quiesce-v1"; pid: number } | undefined;
 	/** Aggregate-only process-local Bun request-body admission telemetry. */
 	getBodyAdmissionHealth?: () => {
 		enabled: boolean;
@@ -186,8 +205,8 @@ export interface APIContext {
 		} | null>;
 	};
 	/**
-	 * Process-local secret gating internal-probe requests (auto-refresh /
-	 * cache-keepalive self-loops) at the AuthService HTTP auth gate (#216).
+	 * Process-local secret gating internal-probe requests (the cache-keepalive
+	 * self-loop) at the AuthService HTTP auth gate (#216).
 	 * Optional so older entrypoints/tests that don't wire it still construct
 	 * an APIRouter; AuthService fails closed (no exemption) when absent.
 	 */
@@ -201,16 +220,43 @@ export interface APIContext {
 	 */
 	localControlSecret?: string;
 	/**
-	 * The restart-scoped route profiles the server parsed and validated from
-	 * CCFLARE_MODEL_ROUTE_PROFILES_JSON at startup. Read-only here (the Codex
-	 * migration preview reports profiles that still pin a physical model);
-	 * absent in narrower contexts that do not configure profiles.
+	 * The route lanes in force, edited live through /api/route-profiles (#971).
+	 * The server sets it; when present, readers take profiles and status from
+	 * it rather than the startup snapshots below.
+	 */
+	modelRouteProfileController?: ModelRouteProfileController;
+	/**
+	 * A fixed set of route profiles, for contexts without a controller. Read-only
+	 * here (the Codex migration preview reports profiles that still pin a
+	 * physical model); absent in narrower contexts that do not configure profiles.
 	 */
 	modelRouteProfiles?: readonly ModelRouteProfile[];
+	/** Where those profiles came from, for /health. */
+	modelRouteProfilesStatus?: ModelRouteProfilesStatus;
+}
+
+/** A restore belongs to the strategy instance that began it. */
+export interface AffinityRestoreSession {
+	readonly ttlMs: number;
+	/** Pins each lane that has none yet; returns how many it pinned. */
+	install(records: RoutingAffinityLaneRecord[]): number;
+	/** Let routing go on while the restore keeps reading. */
+	openGate(): void;
+	/** Opens the gate too. First call wins; later installations are ignored. */
+	finish(
+		outcome: AffinityRestoreHealth & { state: "restored" | "abandoned" },
+	): void;
 }
 
 // Load balancing strategy interface
 export interface LoadBalancingStrategy {
+	beginAffinityRestore?(): AffinityRestoreSession | null;
+	/** Open by default; routing awaits this promise only during startup restore. */
+	affinityRestoreGate?(): Promise<void> | null;
+	/** Observe the retained lane state without refreshing it. */
+	exportAffinityLaneRecord?(
+		meta: RequestMeta,
+	): RoutingAffinityLaneRecord | null;
 	/**
 	 * Return a filtered & ordered list of candidate accounts.
 	 * Accounts that are rate-limited should be filtered out.

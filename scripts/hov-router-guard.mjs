@@ -1,0 +1,3742 @@
+#!/usr/bin/env node
+
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, lstatSync, readFileSync } from "node:fs";
+import http from "node:http";
+import { dirname, isAbsolute } from "node:path";
+import https from "node:https";
+import {
+	Duplex,
+	Readable,
+	Transform,
+	pipeline as pipelineStreams,
+} from "node:stream";
+import {
+	createBrotliDecompress,
+	createGunzip,
+	createInflate,
+	createInflateRaw,
+} from "node:zlib";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+	createLocalAdmission,
+	deriveQueueKey,
+	ANONYMOUS_QUEUE_KEY,
+} from "./hov-router-guard-admission.mjs";
+
+import {
+	DEFAULT_GUARD_POLICY_ID,
+	evaluateGuardRetry,
+	recoveryHeaderStatus,
+} from "./hov-router-guard-policy.mjs";
+
+import {
+	CLIENT_TIMEOUT_HEADER,
+	DEFAULT_ACCEPTED_CAP_MS,
+	MANAGED_TIMING_HEADER,
+	MANAGED_TIMING_VERSION,
+	bootIdentity,
+	createAcceptedTiming,
+	monotonicNowNs,
+	signManagedTiming,
+} from "./hov-router-managed-timing.mjs";
+
+import { createGuardLifecycle } from "./hov-router-guard-lifecycle.mjs";
+import {
+	followMaxActiveFile,
+	resolveAdmissionLimits,
+} from "./hov-router-guard-config.mjs";
+import {
+	fileIdentity,
+	processExecutableIdentity,
+	decodeGuardCorrelationSecret,
+} from "./hov-router-guard-identity.mjs";
+export { matchesPinnedSourceId } from "./hov-router-guard-identity.mjs";
+
+export const DEFAULT_GUARD_SOURCE_ID = "hov-router-source-guard-v1";
+export const DEFAULT_GUARD_MAX_ATTEMPTS = 3;
+export const DEFAULT_GUARD_TOTAL_DEADLINE_MS = 600_000;
+export const DEFAULT_GUARD_RETRY_ATTEMPT_HEADROOM_MS = 30_000;
+export const DEFAULT_GUARD_MAX_RECOVERY_SLEEP_MS = 120_000;
+export const MAX_GUARD_RECOVERY_SILENCE_MS = 120_000;
+export const DEFAULT_GUARD_RETRY_JITTER_MS = 2_000;
+export const DEFAULT_GUARD_MAX_INSPECTION_BYTES = 64 * 1_024;
+// Keep request-body retention bounded even while allowing the proxy's 32 MiB
+// payload limit. Aggregate reservations are configured separately so body-reader
+// concurrency cannot turn that per-request cap into unbounded process memory.
+export const DEFAULT_GUARD_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+export const MIN_GUARD_REQUEST_BODY_BYTES = 1 * 1024;
+export const MAX_GUARD_REQUEST_BODY_BYTES =
+	DEFAULT_GUARD_MAX_REQUEST_BODY_BYTES;
+export const DEFAULT_GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES = 256 * 1024 * 1024;
+export const MIN_GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES = 1 * 1024;
+export const MAX_GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES =
+	DEFAULT_GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES;
+export const DEFAULT_GUARD_REQUEST_DRAIN_TIMEOUT_MS = 10_000;
+export const MIN_GUARD_REQUEST_DRAIN_TIMEOUT_MS = 1_000;
+export const MAX_GUARD_REQUEST_DRAIN_TIMEOUT_MS = 60_000;
+export const DEFAULT_GUARD_MAX_BODY_READERS = 8;
+export const MIN_GUARD_MAX_BODY_READERS = 1;
+export const MAX_GUARD_MAX_BODY_READERS = 256;
+export const DEFAULT_GUARD_RESPONSE_IDLE_TIMEOUT_MS = 120_000;
+// P1 ordering: once the reserved marker confirms a trusted finite recovery,
+// retry is already authorized (see recoveryHeaderStatus). Any
+// further body read is purely a bounded, best-effort delay hint, capped
+// short so a stalled or slow body can never meaningfully erode the
+// request's overall deadline.
+export const DEFAULT_GUARD_DELAY_INSPECTION_TIMEOUT_MS = 5_000;
+// sysexits.h EX_SOFTWARE: bounded, non-signal status reserved for a drain that
+// reached its deadline and had to destroy remaining connections.
+export const GUARD_FORCED_DRAIN_EXIT_STATUS = 70;
+export const GUARD_REQUEST_ID_HEADER = "x-hov-router-guard-request-id";
+export const GUARD_CORRELATION_SECRET_HEADER =
+	"x-hov-router-guard-correlation-secret";
+const PROXY_REQUEST_ID_HEADER = "x-hov-router-request-id";
+// The Host the browser sent to this listener. The guard forwards under the
+// backend's own address, so without this the backend cannot compare a plain
+// HTTP dashboard's Origin with the address the browser used (#1099). It rides
+// only on a signed hop: the backend reads it only when the correlation
+// envelope verifies, and a client's copy is always discarded here.
+export const GUARD_FORWARDED_HOST_HEADER = "x-hov-router-forwarded-host";
+// Claude Code (2.1.289) latches "Fable requires usage credits" for the whole
+// process when one Fable response carries this header as "true", then holds
+// the next Fable turn on a consent prompt that expires in background sessions
+// and switches the session to another model. The header describes whichever
+// pool account served the request, not the client's own login, so it is
+// dropped at this last hop. The backend still records the upstream value in
+// requests.unified_ratelimit_headers. See #450.
+export const UNIFIED_OVERAGE_IN_USE_HEADER =
+	"anthropic-ratelimit-unified-overage-in-use";
+export const GUARD_CORRELATION_SECRET_ENV =
+	"HOV_ROUTER_GUARD_CORRELATION_SECRET";
+
+const EMPTY_REQUEST_BODY = Buffer.alloc(0);
+
+// Bound the only response-content state retained by the guard. The observer
+// never logs event data (which can include provider or user content); it emits
+// only fixed classification tokens, bounded counters, and a strictly validated
+// error-type token.
+const MAX_SSE_OUTCOME_EVENT_BYTES = 16 * 1_024;
+const MAX_SSE_OUTCOME_SAFE_UTF16_UNITS = Math.floor(
+	MAX_SSE_OUTCOME_EVENT_BYTES / 3,
+);
+const MAX_SSE_COMPATIBILITY_ALIAS_COUNT = 255;
+const GUARD_NODE_BODY = Symbol("guard-node-body");
+const GUARD_TELEMETRY_SOURCE = Symbol("guard-telemetry-source");
+const SAFE_SSE_ERROR_TYPES = new Set([
+	"api_error",
+	"authentication_error",
+	"billing_error",
+	"invalid_request_error",
+	"not_found_error",
+	"overloaded_error",
+	"permission_error",
+	"rate_limit_error",
+	"service_unavailable_error",
+	"timeout_error",
+]);
+
+const HOP_BY_HOP_HEADERS = new Set([
+	"connection",
+	"keep-alive",
+	"proxy-authenticate",
+	"proxy-authorization",
+	"te",
+	"trailer",
+	"transfer-encoding",
+	"upgrade",
+]);
+
+const GUARD_MODULE_PATH = fileURLToPath(import.meta.url);
+const POLICY_MODULE_PATH = fileURLToPath(
+	new URL("./hov-router-guard-policy.mjs", import.meta.url),
+);
+
+function parentRunnerIdentity(pid, procRoot) {
+	if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+	try {
+		const args = readFileSync(`${procRoot}/${pid}/cmdline`)
+			.toString("utf8")
+			.split("\0")
+			.filter(Boolean);
+		const script = args
+			.slice(1)
+			.map((candidate) => fileIdentity(candidate))
+			.find((identity) => identity?.path.endsWith("run-hov-router.sh"));
+		return script || null;
+	} catch {
+		return null;
+	}
+}
+
+export function inspectRuntimeIdentity(options = {}) {
+	const procRoot = options.procRoot || "/proc";
+	const runnerPid = options.runnerPid ?? process.ppid;
+	const guardPid = options.guardPid ?? process.pid;
+	const parsedUpstreamPid = Number(options.upstreamPid);
+	const upstreamPid = Number.isSafeInteger(parsedUpstreamPid)
+		? parsedUpstreamPid
+		: null;
+	return {
+		process: {
+			guardPid,
+			runnerPid,
+			upstreamPid,
+		},
+		artifacts: {
+			binary: processExecutableIdentity(upstreamPid, procRoot),
+			runner: parentRunnerIdentity(runnerPid, procRoot),
+			guard: fileIdentity(options.guardPath || GUARD_MODULE_PATH),
+			policy: fileIdentity(options.policyPath || POLICY_MODULE_PATH),
+			timing: fileIdentity(
+				fileURLToPath(
+					new URL("./hov-router-managed-timing.mjs", import.meta.url),
+				),
+			),
+			transaction: (() => {
+				const runner = parentRunnerIdentity(runnerPid, procRoot);
+				return runner
+					? fileIdentity(
+							fileURLToPath(
+								new URL(
+									"./hov-router-deployment-transaction.mjs",
+									`file://${runner.path}`,
+								),
+							),
+						)
+					: null;
+			})(),
+		},
+	};
+}
+
+function configuredNumber(value, fallback) {
+	if (value == null || value === "") return fallback;
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function configuredBoundedInteger(value, fallback, { name, min, max }) {
+	if (value == null || value === "") return fallback;
+	const parsed = Number(value);
+	if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+		throw new RangeError(
+			`${name} must be an integer from ${min} through ${max}`,
+		);
+	}
+	return parsed;
+}
+
+function configuredBoolean(value, fallback) {
+	if (value == null || value === "") return fallback;
+	if (typeof value === "boolean") return value;
+	const normalized = String(value).trim().toLowerCase();
+	if (["1", "true", "yes", "on"].includes(normalized)) return true;
+	if (["0", "false", "no", "off"].includes(normalized)) return false;
+	return fallback;
+}
+
+// First ownership is monotonic and immutable. Error names and derivative signal
+// cancellation are not positive evidence of a downstream client abort.
+const GUARD_ABORT_EVENTS = {
+	client: new Set(["request_aborted", "response_closed", "socket_closed"]),
+	deadline: new Set(["header_deadline", "typed_failure"]),
+	accepted_deadline: new Set(["accepted_deadline", "typed_failure"]),
+	maintenance: new Set(["recycle", "typed_failure"]),
+	provider_failure: new Set(["upstream_failure", "response_body_idle"]),
+	unknown: new Set(["unowned_abort", "source_abort"]),
+};
+
+export function createGuardAbortOwner(clock = () => process.hrtime.bigint()) {
+	let first = null;
+	return {
+		get cause() {
+			return first?.cause ?? null;
+		},
+		record(cause, event) {
+			if (
+				first !== null ||
+				!Object.hasOwn(GUARD_ABORT_EVENTS, cause) ||
+				!GUARD_ABORT_EVENTS[cause].has(event)
+			)
+				return false;
+			first = { cause, event, at: clock() };
+			return true;
+		},
+		fields() {
+			return {
+				abortOwner: first?.cause ?? null,
+				abortEvent: first?.event ?? null,
+				abortAgeMs:
+					first === null
+						? null
+						: Math.max(
+								0,
+								Math.min(
+									Number.MAX_SAFE_INTEGER,
+									Number((clock() - first.at) / 1_000_000n),
+								),
+							),
+			};
+		},
+	};
+}
+
+function abortError() {
+	const error = new Error("client aborted");
+	error.name = "AbortError";
+	return error;
+}
+
+function deadlineError() {
+	const error = new Error("guard request deadline exceeded");
+	error.name = "AbortError";
+	error.code = "GUARD_DEADLINE_EXCEEDED";
+	return error;
+}
+
+function requestBodyTooLargeError(
+	maxBytes,
+	{ declaredBytes = null, receivedBytes = maxBytes + 1 } = {},
+) {
+	const error = new Error("guard request body exceeds configured limit");
+	error.code = "GUARD_REQUEST_BODY_TOO_LARGE";
+	error.maxBytes = maxBytes;
+	if (declaredBytes != null) error.declaredBytes = declaredBytes;
+	// Keep telemetry itself bounded even if a single parser chunk is very large.
+	error.receivedBytes = Math.min(maxBytes + 1, Math.max(0, receivedBytes));
+	return error;
+}
+
+function combineAbortSignals(signals) {
+	const controller = new AbortController();
+	const listeners = [];
+	for (const signal of signals) {
+		const abort = () => {
+			if (!controller.signal.aborted) {
+				controller.abort(signal.reason || abortError());
+			}
+		};
+		if (signal.aborted) {
+			abort();
+			break;
+		}
+		signal.addEventListener("abort", abort, { once: true });
+		listeners.push([signal, abort]);
+	}
+	return {
+		signal: controller.signal,
+		dispose() {
+			for (const [signal, abort] of listeners) {
+				signal.removeEventListener("abort", abort);
+			}
+		},
+	};
+}
+
+const DASHBOARD_PROOF = "x-hov-router-tailscale-dashboard";
+function isIdentityHeader(lower) {
+	return lower.startsWith("tailscale-") || lower === DASHBOARD_PROOF;
+}
+
+function tailscaleConfig(env, secret) {
+	const socket = env.HOV_ROUTER_TAILSCALE_SOCKET;
+	const origin = env.HOV_ROUTER_TAILSCALE_ORIGIN;
+	const users = env.HOV_ROUTER_TAILSCALE_USERS;
+	if (!socket && !origin && !users) return null;
+	const url = URL.canParse(origin) ? new URL(origin) : null;
+	if (
+		!secret ||
+		!socket ||
+		!isAbsolute(socket) ||
+		Buffer.byteLength(socket) > 107 ||
+		url?.protocol !== "https:" ||
+		origin !== url.origin ||
+		!users ||
+		users
+			.split(",")
+			.some((user) => !user || user.length > 320 || /[^\x21-\x7e]/.test(user))
+	) {
+		throw new Error(
+			"invalid Tailscale dashboard ingress configuration or guard credential",
+		);
+	}
+	return { socket, origin, users: new Set(users.split(",")) };
+}
+
+function checkSocketPath(socket) {
+	const parent = lstatSync(dirname(socket));
+	if (
+		!parent.isDirectory() ||
+		parent.uid !== process.geteuid() ||
+		(parent.mode & 0o7777) !== 0o700
+	)
+		throw new Error("Tailscale socket requires a private owned 0700 directory");
+	if (lstatSync(socket, { throwIfNoEntry: false }))
+		throw new Error("Tailscale socket path already exists");
+}
+
+function hasExplicitApiCredential(req) {
+	const h = req.headersDistinct ?? {};
+	const apiKeys = h["x-api-key"];
+	if (apiKeys?.length === 1 && apiKeys[0].trim().length > 0) return true;
+	const auths = h.authorization;
+	if (auths?.length === 1) {
+		const parts = auths[0].trim().split(/\s+/);
+		if (
+			parts.length === 2 &&
+			parts[0].toLowerCase() === "bearer" &&
+			parts[1].length > 0
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function allowedLogin(req, config) {
+	// headersDistinct preserves duplicate field lines (including empty ones).
+	const h = req.headersDistinct;
+	const login = h["tailscale-user-login"];
+	const site = h["sec-fetch-site"];
+	if (
+		h["tailscale-funnel-request"] ||
+		login?.length !== 1 ||
+		!config.users.has(login[0]) ||
+		(site &&
+			(site.length !== 1 || !["same-origin", "none"].includes(site[0]))) ||
+		(h.origin && (h.origin.length !== 1 || h.origin[0] !== config.origin)) ||
+		(!["GET", "HEAD"].includes(req.method) && !h.origin)
+	)
+		return null;
+	return login[0];
+}
+
+function requestHeaders(req, bodyLength, guardCorrelationEnvelope) {
+	const headers = new Headers();
+	for (const [key, value] of Object.entries(req.headers)) {
+		const lower = key.toLowerCase();
+		if (
+			HOP_BY_HOP_HEADERS.has(lower) ||
+			isIdentityHeader(lower) ||
+			lower === "host" ||
+			lower === "content-length"
+		) {
+			continue;
+		}
+		if (Array.isArray(value)) headers.set(key, value.join(", "));
+		else if (value != null) headers.set(key, String(value));
+	}
+	// This listener is the trust boundary for correlation. A client-supplied
+	// value is always discarded, including when stack credentials are missing.
+	headers.delete(GUARD_REQUEST_ID_HEADER);
+	headers.delete(GUARD_CORRELATION_SECRET_HEADER);
+	headers.delete(MANAGED_TIMING_HEADER);
+	headers.delete(CLIENT_TIMEOUT_HEADER);
+	headers.delete(GUARD_FORWARDED_HOST_HEADER);
+	if (guardCorrelationEnvelope) {
+		headers.set(GUARD_REQUEST_ID_HEADER, guardCorrelationEnvelope);
+		const host = req.headers.host;
+		if (typeof host === "string" && host !== "") {
+			headers.set(GUARD_FORWARDED_HOST_HEADER, host);
+		}
+	}
+	if (bodyLength > 0) headers.set("content-length", String(bodyLength));
+	return headers;
+}
+
+function responseHeaders(fetchHeaders, bodyLength = null) {
+	const headers = {};
+	fetchHeaders.forEach((value, key) => {
+		const lower = key.toLowerCase();
+		if (HOP_BY_HOP_HEADERS.has(lower) || isIdentityHeader(lower)) return;
+		if (
+			lower === GUARD_REQUEST_ID_HEADER ||
+			lower === GUARD_CORRELATION_SECRET_HEADER ||
+			lower === MANAGED_TIMING_HEADER ||
+			lower === CLIENT_TIMEOUT_HEADER ||
+			lower === PROXY_REQUEST_ID_HEADER ||
+			lower === GUARD_FORWARDED_HOST_HEADER ||
+			lower === UNIFIED_OVERAGE_IN_USE_HEADER
+		) {
+			return;
+		}
+		if (bodyLength != null && lower === "content-length") return;
+		headers[key] = value;
+	});
+	if (bodyLength != null) headers["content-length"] = String(bodyLength);
+	return headers;
+}
+
+function parseDeclaredContentLength(req) {
+	const raw = req.headers?.["content-length"];
+	const transferEncoding = req.headers?.["transfer-encoding"];
+	// RFC 9112 section 6.3: a request with neither header has a zero-length
+	// body. Without this, every bodyless GET reserved 2 x maxRequestBodyBytes
+	// of the aggregate body-reader budget for its whole response (#614).
+	if (req.headers && raw === undefined && transferEncoding === undefined) {
+		return 0n;
+	}
+	if (
+		Array.isArray(raw) ||
+		Array.isArray(transferEncoding) ||
+		(typeof transferEncoding === "string" &&
+			transferEncoding
+				.toLowerCase()
+				.split(",")
+				.map((value) => value.trim())
+				.includes("chunked"))
+	) {
+		return null;
+	}
+	if (typeof raw !== "string" || !/^\s*\d+\s*$/.test(raw)) return null;
+	try {
+		return BigInt(raw.trim());
+	} catch {
+		return null;
+	}
+}
+
+function classifyRequestBody(req, maxRequestBodyBytes) {
+	const declaredLength = parseDeclaredContentLength(req);
+	if (declaredLength != null && declaredLength > BigInt(maxRequestBodyBytes)) {
+		return {
+			declaredBytes: maxRequestBodyBytes + 1,
+			declaredLength,
+			reservationBytes: 0,
+			oversized: true,
+		};
+	}
+	return {
+		declaredLength,
+		reservationBytes:
+			declaredLength === 0n
+				? 0
+				: 2 * Number(declaredLength ?? BigInt(maxRequestBodyBytes)),
+		oversized: false,
+	};
+}
+
+export function drainRequest(
+	req,
+	timeoutMs = DEFAULT_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
+	onTimeout,
+) {
+	// A request whose socket is already gone (the client left while queued) or
+	// whose body was fully read has nothing left to discard. Attaching listeners
+	// to it would only let the timer expire and log a drain timeout for what was
+	// an ordinary client cancel.
+	if (req.destroyed || req.readableEnded || req.complete === true) return;
+	let drained = false;
+	let timer;
+	let discardedBytes = 0;
+	let discardedBytesCapped = false;
+	const onData = (chunk) => {
+		const bytes = Buffer.isBuffer(chunk)
+			? chunk.byteLength
+			: Buffer.byteLength(chunk);
+		if (bytes > Number.MAX_SAFE_INTEGER - discardedBytes)
+			discardedBytesCapped = true;
+		discardedBytes = Math.min(Number.MAX_SAFE_INTEGER, discardedBytes + bytes);
+	};
+	const cleanup = () => {
+		if (drained) return;
+		drained = true;
+		if (timer) clearTimeout(timer);
+		req.off("data", onData);
+		req.off("error", onError);
+		req.off("end", cleanup);
+		req.off("close", cleanup);
+		req.off("aborted", cleanup);
+	};
+	const onError = () => cleanup();
+	// Install the error listener before switching to flowing mode. An oversized
+	// request has already been classified; any later parser/socket error must not
+	// become an uncaught exception while its remaining bytes are discarded.
+	req.once("error", onError);
+	req.once("end", cleanup);
+	req.once("close", cleanup);
+	req.once("aborted", cleanup);
+	timer = setTimeout(
+		() => {
+			if (drained) return;
+			timer = undefined;
+			// A rejected upload has no useful continuation. Destroying the request
+			// socket after the bounded drain window prevents a peer that never sends
+			// the remaining bytes from pinning a keep-alive connection forever.
+			try {
+				req.destroy();
+			} catch {
+				try {
+					req.socket?.destroy();
+				} catch {
+					// Best effort; the server may already have closed the socket.
+				}
+			}
+			try {
+				onTimeout?.({ discardedBytes, discardedBytesCapped });
+			} catch {
+				// Telemetry callbacks must never prevent the socket teardown.
+			} finally {
+				// Some injected/closed requests emit no further close event.
+				cleanup();
+			}
+		},
+		Math.max(1, timeoutMs),
+	);
+	timer.unref?.();
+	req.on("data", onData);
+	try {
+		req.resume();
+	} catch {
+		cleanup();
+	}
+}
+
+async function readBody(
+	req,
+	signal,
+	maxBytes = DEFAULT_GUARD_MAX_REQUEST_BODY_BYTES,
+	drainTimeoutMs = DEFAULT_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
+	onDrainTimeout,
+	declaredLength = parseDeclaredContentLength(req),
+) {
+	if (signal?.aborted) {
+		drainRequest(req, drainTimeoutMs, (details) =>
+			onDrainTimeout?.("body_read_abort", details),
+		);
+		throw signal.reason || abortError();
+	}
+	if (declaredLength != null && declaredLength > BigInt(maxBytes)) {
+		drainRequest(req, drainTimeoutMs, (details) =>
+			onDrainTimeout?.("body_too_large", details),
+		);
+		throw requestBodyTooLargeError(maxBytes, {
+			declaredBytes: maxBytes + 1,
+		});
+	}
+
+	return new Promise((resolve, reject) => {
+		const allocationBytes = Number(declaredLength ?? BigInt(maxBytes));
+		const destination =
+			allocationBytes === 0 ? null : Buffer.allocUnsafe(allocationBytes);
+		let totalBytes = 0;
+		let settled = false;
+		const cleanup = () => {
+			req.off("data", onData);
+			req.off("end", onEnd);
+			req.off("error", onError);
+			signal?.removeEventListener("abort", onAbort);
+		};
+		const finish = (callback) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			callback();
+		};
+		const onData = (chunk) => {
+			if (settled) return;
+			if (signal?.aborted) {
+				onAbort();
+				return;
+			}
+			const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			const remainingBytes = Math.min(
+				maxBytes - totalBytes,
+				allocationBytes - totalBytes,
+			);
+			if (buffer.byteLength > remainingBytes) {
+				totalBytes = maxBytes;
+				const error = requestBodyTooLargeError(maxBytes);
+				drainRequest(req, drainTimeoutMs, (details) =>
+					onDrainTimeout?.("body_too_large", details),
+				);
+				finish(() => reject(error));
+				return;
+			}
+			if (buffer.byteLength > 0) destination.set(buffer, totalBytes);
+			totalBytes += buffer.byteLength;
+		};
+		const onEnd = () =>
+			finish(() =>
+				resolve(
+					destination === null
+						? EMPTY_REQUEST_BODY
+						: destination.subarray(0, totalBytes),
+				),
+			);
+		const onError = (error) => finish(() => reject(error));
+		const onAbort = () => {
+			// Keep the connection usable long enough to return a finite deadline
+			// response while discarding any remaining upload bytes.
+			drainRequest(req, drainTimeoutMs, (details) =>
+				onDrainTimeout?.("body_read_abort", details),
+			);
+			finish(() => reject(signal.reason || abortError()));
+		};
+
+		req.on("data", onData);
+		req.once("end", onEnd);
+		req.once("error", onError);
+		if (signal) {
+			if (signal.aborted) onAbort();
+			else signal.addEventListener("abort", onAbort, { once: true });
+		}
+	});
+}
+
+// Fair share between clients. The permit queue and the body-reader queue each
+// grant a freed slot to the waiter whose client holds the fewest slots of that
+// resource; arrival order breaks ties, so a single client still sees plain FIFO.
+// A client is its Claude Code session (subagents send their parent's session
+// id), else the credential it presented, else one shared anonymous key. Keys
+// are salted per process and never carry the raw header value. The header is
+// client-supplied: this shares capacity between well-behaved sessions and is
+// not an abuse control.
+export {
+	GUARD_QUEUE_SESSION_HEADER,
+	ANONYMOUS_QUEUE_KEY,
+	deriveQueueKey,
+	pickFairWaiter,
+} from "./hov-router-guard-admission.mjs";
+function isLimitedPath(req) {
+	const url = req.url || "";
+	return (
+		(url.startsWith("/v1/messages") &&
+			!url.startsWith("/v1/messages/count_tokens")) ||
+		url.startsWith("/v1/complete")
+	);
+}
+
+// Dashboard reads are short and idempotent, so the draining backend can still
+// answer them instead of leaving the dashboard blank for the whole drain.
+// Inference and writes wait for the replacement, and an event stream on the old
+// generation would hold the drain open until the forced timeout.
+export function isDrainAdmissibleRead(req) {
+	if (!["GET", "HEAD"].includes(req.method || "GET")) return false;
+	const path = (req.url || "").split("?", 1)[0];
+	return (
+		path !== "/v1" && !path.startsWith("/v1/") && !path.endsWith("/stream")
+	);
+}
+
+function requiresAnthropicMessageStop(req) {
+	return (req.url || "").split("?", 1)[0] === "/v1/messages";
+}
+
+function responseBodyIdleTimeoutError() {
+	const error = new Error("upstream response body idle timeout");
+	error.code = "GUARD_RESPONSE_IDLE_TIMEOUT";
+	return error;
+}
+
+function isEventStreamResponse(response) {
+	return (
+		(!response.headers.has("content-encoding") ||
+			response.headers.get("content-encoding")?.toLowerCase() === "identity") &&
+		response.headers
+			.get("content-type")
+			?.split(";", 1)[0]
+			?.trim()
+			.toLowerCase() === "text/event-stream"
+	);
+}
+
+function semanticErrorTypeFromPayload(payload) {
+	if (typeof payload !== "object" || payload === null) return "unknown_error";
+	const candidate = payload.error?.type ?? payload.type;
+	return typeof candidate === "string" && SAFE_SSE_ERROR_TYPES.has(candidate)
+		? candidate
+		: "unknown_error";
+}
+
+/**
+ * Incrementally recognizes SSE field framing without retaining response
+ * content beyond one bounded event. A string such as "event: error" inside a
+ * data field cannot trigger this observer: only an actual `event` field on a
+ * dispatched SSE event is considered.
+ */
+function createSseOutcomeObserver({ requireMessageStop = false } = {}) {
+	const decoder = new TextDecoder();
+	let pendingLine = "";
+	let eventName = "";
+	let eventData = "";
+	let eventBytesExact = null;
+	let eventBytesUpper = 0;
+	let eventFieldCount = 0;
+	let dataLineSeen = false;
+	let parserDisabled = false;
+	let malformedSeen = false;
+	let malformedReason = null;
+	let limitExceeded = false;
+	let messageStopSeen = false;
+	let errorType = null;
+	let compatibilityAliasCount = 0;
+	let finished = false;
+
+	const markMalformed = (reason) => {
+		malformedSeen = true;
+		malformedReason ??= reason;
+	};
+
+	const recordCompatibilityAlias = () => {
+		compatibilityAliasCount = Math.min(
+			MAX_SSE_COMPATIBILITY_ALIAS_COUNT,
+			compatibilityAliasCount + 1,
+		);
+	};
+
+	const resetEvent = () => {
+		eventName = "";
+		eventData = "";
+		eventBytesExact = null;
+		eventBytesUpper = 0;
+		eventFieldCount = 0;
+		dataLineSeen = false;
+	};
+
+	const disableParserForLimit = () => {
+		parserDisabled = true;
+		limitExceeded = true;
+		pendingLine = "";
+		resetEvent();
+	};
+
+	const dispatchEvent = () => {
+		// The Anthropic provider deliberately passes through this transport
+		// sentinel. It is benign framing, but it is not message_stop evidence.
+		if (eventName === "" && dataLineSeen && eventData === "[DONE]") {
+			resetEvent();
+			return;
+		}
+		let payload;
+		let payloadType;
+		if (dataLineSeen) {
+			try {
+				payload = JSON.parse(eventData);
+				payloadType =
+					typeof payload === "object" && payload !== null
+						? payload.type
+						: undefined;
+			} catch {
+				markMalformed("invalid_json");
+			}
+		}
+		const isCompatibilityPing =
+			eventName === "message" &&
+			dataLineSeen &&
+			typeof payload === "object" &&
+			payload !== null &&
+			payloadType === "ping";
+		const eventTypeMismatch =
+			eventName !== "" &&
+			typeof payloadType === "string" &&
+			eventName !== payloadType;
+		const resolvedType =
+			eventName || (typeof payloadType === "string" ? payloadType : "");
+
+		if (eventName === "error") {
+			if (eventTypeMismatch) markMalformed("event_type_mismatch");
+			errorType ??= semanticErrorTypeFromPayload(payload);
+		} else if (resolvedType === "message_stop") {
+			const validMessageStop =
+				dataLineSeen &&
+				typeof payload === "object" &&
+				payload !== null &&
+				payloadType === "message_stop" &&
+				(eventName === "" || eventName === "message_stop");
+			if (validMessageStop) messageStopSeen = true;
+			else markMalformed("invalid_message_stop");
+		} else if (isCompatibilityPing) {
+			recordCompatibilityAlias();
+		} else if (eventTypeMismatch) {
+			markMalformed("event_type_mismatch");
+		}
+		resetEvent();
+	};
+
+	const ensureExactEventBytes = () => {
+		if (eventBytesExact === null) {
+			eventBytesExact =
+				(eventName !== "" ? Buffer.byteLength(eventName) : 0) +
+				(dataLineSeen ? Buffer.byteLength(eventData) : 0);
+		}
+	};
+
+	const consumeSlice = (src, start, end) => {
+		if (end > start && src.charCodeAt(end - 1) === 13) end -= 1;
+		if (end === start) {
+			dispatchEvent();
+			return;
+		}
+		if (src.charCodeAt(start) === 58) return;
+
+		const rawColon = src.indexOf(":", start);
+		const hasColon = rawColon !== -1 && rawColon < end;
+		const fieldEnd = hasColon ? rawColon : end;
+		const fieldLen = fieldEnd - start;
+		let isEvent = false;
+		if (fieldLen === 5 && src.startsWith("event", start)) {
+			isEvent = true;
+		} else if (!(fieldLen === 4 && src.startsWith("data", start))) {
+			return;
+		}
+
+		let valueStart = hasColon ? rawColon + 1 : end;
+		if (valueStart < end && src.charCodeAt(valueStart) === 32) {
+			valueStart += 1;
+		}
+		const value = valueStart === end ? "" : src.slice(valueStart, end);
+
+		if (isEvent) {
+			const valueUpper = value.length * 3;
+			if (
+				eventFieldCount === 0 &&
+				eventBytesExact === null &&
+				eventBytesUpper + valueUpper <= MAX_SSE_OUTCOME_EVENT_BYTES
+			) {
+				eventName = value;
+				eventFieldCount = 1;
+				eventBytesUpper += valueUpper;
+				return;
+			}
+			ensureExactEventBytes();
+			const valueBytes = Buffer.byteLength(value);
+			if (eventBytesExact + valueBytes > MAX_SSE_OUTCOME_EVENT_BYTES) {
+				disableParserForLimit();
+				return;
+			}
+			eventName = value;
+			eventFieldCount += 1;
+			eventBytesExact += valueBytes;
+			return;
+		}
+
+		if (
+			!dataLineSeen &&
+			eventBytesExact === null &&
+			eventBytesUpper + value.length * 3 <= MAX_SSE_OUTCOME_EVENT_BYTES
+		) {
+			eventData = value;
+			dataLineSeen = true;
+			eventBytesUpper += value.length * 3;
+			return;
+		}
+		ensureExactEventBytes();
+		const separatorBytes = dataLineSeen ? 1 : 0;
+		const valueBytes = Buffer.byteLength(value);
+		if (
+			eventBytesExact + separatorBytes + valueBytes >
+			MAX_SSE_OUTCOME_EVENT_BYTES
+		) {
+			disableParserForLimit();
+			return;
+		}
+		eventData = dataLineSeen ? `${eventData}\n${value}` : value;
+		dataLineSeen = true;
+		eventBytesExact += separatorBytes + valueBytes;
+	};
+
+	const consumeText = (text) => {
+		if (parserDisabled || text.length === 0) return;
+		let start = 0;
+		while (true) {
+			const newline = text.indexOf("\n", start);
+			if (newline === -1) break;
+			if (pendingLine === "") {
+				const lineLen = newline - start;
+				if (
+					lineLen > MAX_SSE_OUTCOME_SAFE_UTF16_UNITS &&
+					Buffer.byteLength(text.slice(start, newline)) >
+						MAX_SSE_OUTCOME_EVENT_BYTES
+				) {
+					disableParserForLimit();
+					return;
+				}
+				consumeSlice(text, start, newline);
+			} else {
+				const completeLine = pendingLine + text.slice(start, newline);
+				pendingLine = "";
+				if (
+					completeLine.length > MAX_SSE_OUTCOME_SAFE_UTF16_UNITS &&
+					Buffer.byteLength(completeLine) > MAX_SSE_OUTCOME_EVENT_BYTES
+				) {
+					disableParserForLimit();
+					return;
+				}
+				consumeSlice(completeLine, 0, completeLine.length);
+			}
+			if (parserDisabled) return;
+			start = newline + 1;
+		}
+
+		if (start >= text.length) return;
+		const tail = start === 0 ? text : text.slice(start);
+		if (
+			pendingLine.length + tail.length > MAX_SSE_OUTCOME_SAFE_UTF16_UNITS &&
+			Buffer.byteLength(pendingLine) + Buffer.byteLength(tail) >
+				MAX_SSE_OUTCOME_EVENT_BYTES
+		) {
+			disableParserForLimit();
+			return;
+		}
+		pendingLine = pendingLine === "" ? tail : pendingLine + tail;
+	};
+
+	return {
+		record(chunk) {
+			if (parserDisabled) return;
+			consumeText(decoder.decode(chunk, { stream: true }));
+		},
+		finish() {
+			finished = true;
+			if (!parserDisabled) consumeText(decoder.decode());
+			// A terminal-looking tail is not protocol evidence: SSE dispatch requires
+			// a blank line. Retain only the fact that framing was incomplete.
+			if (
+				!parserDisabled &&
+				(pendingLine.trim() !== "" || eventName !== "" || dataLineSeen)
+			) {
+				markMalformed("unterminated_event");
+			}
+			pendingLine = "";
+			resetEvent();
+		},
+		snapshot() {
+			const semanticParseState = limitExceeded
+				? "limit_exceeded"
+				: malformedSeen
+					? "malformed"
+					: "clean";
+			const parseReasonFields =
+				malformedReason === null
+					? {}
+					: { semanticParseReason: malformedReason };
+			const compatibilityFields =
+				compatibilityAliasCount === 0
+					? {}
+					: {
+							semanticCompatibilityAlias: "message_ping",
+							semanticCompatibilityAliasCount: compatibilityAliasCount,
+						};
+			if (errorType !== null) {
+				return {
+					semanticEvent: "error",
+					semanticErrorType: errorType,
+					semanticParseState,
+					...parseReasonFields,
+					...compatibilityFields,
+				};
+			}
+			// Once bounded observation stops, absence of message_stop is unknown,
+			// not evidence that the upstream omitted it. Preserve any error already
+			// observed above, but never manufacture incomplete_eof after the cap.
+			if (
+				requireMessageStop &&
+				finished &&
+				!messageStopSeen &&
+				!limitExceeded
+			) {
+				return {
+					semanticEvent: "incomplete_eof",
+					semanticErrorType: "anthropic_incomplete_eof",
+					semanticParseState,
+					...parseReasonFields,
+					...compatibilityFields,
+				};
+			}
+			return semanticParseState === "clean"
+				? compatibilityFields
+				: {
+						semanticParseState,
+						...parseReasonFields,
+						...compatibilityFields,
+					};
+		},
+	};
+}
+
+function createRawResponseTelemetry(attemptStartedAt, now, requestStartedAt) {
+	let headersAt = null;
+	let rawResponseChunkCount = 0;
+	let rawResponseBytes = 0;
+	let firstChunkAt = null;
+	let lastChunkAt = null;
+	let maxInterChunkGapMs = 0;
+	let sseOutcomeObserver = null;
+
+	return {
+		enableSseOutcomeObservation(options) {
+			sseOutcomeObserver ??= createSseOutcomeObserver(options);
+		},
+		// Called once upstream response headers are in hand (#506).
+		recordHeaders() {
+			headersAt ??= now();
+		},
+		record(chunk) {
+			const observedAt = now();
+			if (firstChunkAt == null) firstChunkAt = observedAt;
+			if (lastChunkAt != null) {
+				maxInterChunkGapMs = Math.max(
+					maxInterChunkGapMs,
+					Math.max(0, observedAt - lastChunkAt),
+				);
+			}
+			lastChunkAt = observedAt;
+			rawResponseChunkCount += 1;
+			rawResponseBytes += chunk?.byteLength ?? chunk?.length ?? 0;
+			sseOutcomeObserver?.record(chunk);
+		},
+		finish() {
+			sseOutcomeObserver?.finish();
+		},
+		snapshot() {
+			const observedAt = now();
+			return {
+				rawResponseChunkCount,
+				rawResponseBytes,
+				responseHeadersMs:
+					headersAt == null
+						? null
+						: Math.max(0, headersAt - (requestStartedAt ?? attemptStartedAt)),
+				firstBodyByteMs:
+					firstChunkAt == null
+						? null
+						: Math.max(0, firstChunkAt - attemptStartedAt),
+				maxInterChunkGapMs,
+				lastChunkAgeMs:
+					lastChunkAt == null ? null : Math.max(0, observedAt - lastChunkAt),
+				...sseOutcomeObserver?.snapshot(),
+			};
+		},
+	};
+}
+
+function withRawResponseTelemetry(response, telemetry, options = {}) {
+	telemetry.recordHeaders();
+	if (isEventStreamResponse(response)) {
+		telemetry.enableSseOutcomeObservation(options);
+	}
+	const nodeHolder = response[GUARD_NODE_BODY];
+	const hasBody = nodeHolder ? true : Boolean(response.body);
+	if (!hasBody) {
+		telemetry.finish();
+		return response;
+	}
+	let materializedWebBody = null;
+	let takenByPipeline = false;
+	return {
+		status: response.status,
+		statusText: response.statusText,
+		headers: response.headers,
+		[GUARD_TELEMETRY_SOURCE]: {
+			hasBody: true,
+			takeForPipeline() {
+				if (materializedWebBody !== null || takenByPipeline) return null;
+				takenByPipeline = true;
+				if (nodeHolder && !nodeHolder.consumed) {
+					nodeHolder.consumed = true;
+					return {
+						nodeStream: nodeHolder.nodeStream,
+						preAttachError: nodeHolder.preAttachError,
+						detachPreAttach: nodeHolder.detachPreAttach,
+						telemetry,
+					};
+				}
+				return {
+					nodeStream: Readable.fromWeb(response.body),
+					preAttachError: null,
+					detachPreAttach: null,
+					telemetry,
+				};
+			},
+			cancelDirect() {
+				if (materializedWebBody !== null) {
+					return materializedWebBody.cancel();
+				}
+				if (nodeHolder && !nodeHolder.consumed) {
+					nodeHolder.consumed = true;
+					nodeHolder.nodeStream.destroy();
+					return Promise.resolve();
+				}
+				return response.body?.cancel();
+			},
+		},
+		get body() {
+			if (materializedWebBody === null) {
+				const rawWebBody = response.body;
+				materializedWebBody = rawWebBody
+					? rawWebBody.pipeThrough(
+							new TransformStream({
+								transform(chunk, controller) {
+									telemetry.record(chunk);
+									controller.enqueue(chunk);
+								},
+								flush() {
+									telemetry.finish();
+								},
+							}),
+						)
+					: null;
+			}
+			return materializedWebBody;
+		},
+	};
+}
+
+function rawResponseTelemetryFields(telemetry) {
+	return telemetry ? telemetry.snapshot() : {};
+}
+
+function responseBodyIdleWatchdog(timeoutMs, onTimeout, telemetry = null) {
+	let timer = null;
+	let lastActivityAt = performance.now();
+	let destroyed = false;
+	let watchdog;
+	const schedule = (delayMs) => {
+		timer = setTimeout(() => {
+			timer = null;
+			if (destroyed) return;
+			const remainingMs = timeoutMs - (performance.now() - lastActivityAt);
+			if (remainingMs > 0) {
+				schedule(Math.ceil(remainingMs));
+				return;
+			}
+			const error = responseBodyIdleTimeoutError();
+			try {
+				Promise.resolve(onTimeout?.(error)).catch(() => {});
+			} catch {
+				// Preserve the idle-timeout error if cancellation itself fails.
+			}
+			watchdog.destroy(error);
+		}, delayMs);
+		timer.unref?.();
+	};
+
+	watchdog = new Transform({
+		transform(chunk, _encoding, callback) {
+			lastActivityAt = performance.now();
+			telemetry?.record(chunk);
+			callback(null, chunk);
+		},
+		flush(callback) {
+			telemetry?.finish();
+			callback();
+		},
+		destroy(error, callback) {
+			destroyed = true;
+			if (timer) clearTimeout(timer);
+			timer = null;
+			callback(error);
+		},
+	});
+	schedule(timeoutMs);
+	return watchdog;
+}
+
+async function pipelineResponseBody(
+	source,
+	res,
+	responseIdleTimeoutMs,
+	onTimeout,
+	onSourceFailure,
+	telemetry = null,
+	detachPreAttach = null,
+) {
+	const observeSourceFailure = (error) => onSourceFailure?.(error);
+	source.on("error", observeSourceFailure);
+	detachPreAttach?.();
+	try {
+		await pipeline(
+			source,
+			responseBodyIdleWatchdog(
+				responseIdleTimeoutMs,
+				(error) => {
+					// Freeze the watchdog owner before cancelling readers/tearing down the
+					// downstream response, whose close event is derivative here.
+					onSourceFailure?.(error);
+					return onTimeout?.(error);
+				},
+				telemetry,
+			),
+			res,
+		);
+	} finally {
+		source.off("error", observeSourceFailure);
+	}
+}
+
+async function sendFinalResponse(
+	res,
+	upstreamResponse,
+	beginResponse,
+	responseIdleTimeoutMs,
+	onSourceFailure,
+) {
+	beginResponse();
+	res.writeHead(
+		upstreamResponse.status,
+		responseHeaders(upstreamResponse.headers),
+	);
+	const carrier = upstreamResponse[GUARD_TELEMETRY_SOURCE];
+	const direct = carrier?.takeForPipeline();
+	if (direct) {
+		if (direct.preAttachError) {
+			direct.detachPreAttach?.();
+			onSourceFailure?.(direct.preAttachError);
+			throw direct.preAttachError;
+		}
+		await pipelineResponseBody(
+			direct.nodeStream,
+			res,
+			responseIdleTimeoutMs,
+			undefined,
+			onSourceFailure,
+			direct.telemetry,
+			direct.detachPreAttach,
+		);
+		return;
+	}
+	if (!upstreamResponse.body) {
+		res.end();
+		return;
+	}
+	await pipelineResponseBody(
+		Readable.fromWeb(upstreamResponse.body),
+		res,
+		responseIdleTimeoutMs,
+		undefined,
+		onSourceFailure,
+	);
+}
+
+async function sendBufferedResponse(
+	res,
+	upstreamResponse,
+	buffer,
+	beginResponse,
+) {
+	beginResponse();
+	res.writeHead(
+		upstreamResponse.status,
+		responseHeaders(upstreamResponse.headers, buffer.length),
+	);
+	res.end(buffer);
+}
+
+const SOFT_INSPECTION_TIMEOUT = Symbol("soft-inspection-timeout");
+
+// signal aborting rejects a pending read only when it is the SAME signal
+// that was passed to the original fetch() call (undici couples a fetch's
+// signal to its response body for the request's whole lifecycle); an
+// unrelated AbortController never does. softSignal exists for exactly that
+// case: a bounded, best-effort peek (P1 ordering) that must be able to give
+// up on a stalled body on its OWN short timeout, without that timeout being
+// mistaken for the caller's real deadline/client abort. The soft timeout
+// races, but never cancels, the in-flight read: ownership of the prefix,
+// pending read, and tail is returned together so a terminal response can be
+// reconstructed byte-for-byte or a retry can explicitly cancel it.
+async function readResponseForInspection(
+	response,
+	maxBytes,
+	signal,
+	softSignal,
+) {
+	const hasBody =
+		response[GUARD_TELEMETRY_SOURCE]?.hasBody ?? Boolean(response.body);
+	if (!hasBody) {
+		return { oversized: false, buffer: Buffer.alloc(0) };
+	}
+
+	const declaredLength = Number(response.headers.get("content-length"));
+	if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+		return { oversized: true, untouched: true };
+	}
+
+	const reader = response.body.getReader();
+	const chunks = [];
+	let bytes = 0;
+	let resolveSoftAbort;
+	const softAbortPromise = softSignal
+		? new Promise((resolve) => {
+				resolveSoftAbort = resolve;
+			})
+		: null;
+	const onSoftAbort = () => {
+		resolveSoftAbort?.(SOFT_INSPECTION_TIMEOUT);
+	};
+	if (softSignal) {
+		if (softSignal.aborted) onSoftAbort();
+		else softSignal.addEventListener("abort", onSoftAbort, { once: true });
+	}
+	try {
+		while (true) {
+			if (signal?.aborted) throw signal.reason || abortError();
+			if (softSignal?.aborted) {
+				if (bytes === 0) {
+					reader.releaseLock();
+					return {
+						oversized: false,
+						incomplete: true,
+						untouched: true,
+					};
+				}
+				return {
+					oversized: false,
+					incomplete: true,
+					untouched: false,
+					reader,
+					prefix: chunks,
+					pendingRead: null,
+				};
+			}
+			const pendingRead = reader.read();
+			const result = softAbortPromise
+				? await Promise.race([pendingRead, softAbortPromise])
+				: await pendingRead;
+			if (result === SOFT_INSPECTION_TIMEOUT) {
+				return {
+					oversized: false,
+					incomplete: true,
+					untouched: false,
+					reader,
+					prefix: chunks,
+					pendingRead,
+				};
+			}
+			const { done, value } = result;
+			if (done) {
+				reader.releaseLock();
+				return {
+					oversized: false,
+					buffer: Buffer.concat(chunks, bytes),
+				};
+			}
+			const chunk = Buffer.from(
+				value.buffer,
+				value.byteOffset,
+				value.byteLength,
+			);
+			if (bytes + chunk.length > maxBytes) {
+				return {
+					oversized: true,
+					untouched: false,
+					reader,
+					prefix: chunks,
+					overflow: chunk,
+				};
+			}
+			chunks.push(chunk);
+			bytes += chunk.length;
+		}
+	} catch (error) {
+		try {
+			await reader.cancel(error);
+		} catch {
+			// Preserve the original read/abort failure.
+		}
+		try {
+			reader.releaseLock();
+		} catch {
+			// A concurrent stream failure may already have released ownership.
+		}
+		throw error;
+	} finally {
+		softSignal?.removeEventListener("abort", onSoftAbort);
+	}
+}
+
+async function cancelInspectedResponse(response, inspection) {
+	if (inspection?.reader) {
+		try {
+			await inspection.reader.cancel();
+		} catch {
+			// Best-effort: the fetch signal may already have cancelled the body.
+		}
+		try {
+			await inspection.pendingRead;
+		} catch {
+			// Settling the saved read prevents an unhandled rejection after cancel.
+		}
+		try {
+			inspection.reader.releaseLock();
+		} catch {
+			// The reader may already have released after a concurrent failure.
+		}
+		return;
+	}
+	try {
+		if (response[GUARD_TELEMETRY_SOURCE]) {
+			await response[GUARD_TELEMETRY_SOURCE].cancelDirect();
+		} else {
+			await response.body?.cancel();
+		}
+	} catch {
+		// Best-effort: a completed or concurrently cancelled body needs no cleanup.
+	}
+}
+
+async function sendPartiallyReadResponse(
+	res,
+	upstreamResponse,
+	inspection,
+	beginResponse,
+	responseIdleTimeoutMs,
+	onSourceFailure,
+) {
+	if (inspection.untouched) {
+		await sendFinalResponse(
+			res,
+			upstreamResponse,
+			beginResponse,
+			responseIdleTimeoutMs,
+			onSourceFailure,
+		);
+		return;
+	}
+
+	async function* chunks() {
+		let completed = false;
+		let pendingRead = inspection.pendingRead;
+		try {
+			for (const chunk of inspection.prefix || []) yield chunk;
+			if (inspection.overflow) yield inspection.overflow;
+			while (true) {
+				const result = pendingRead
+					? await pendingRead
+					: await inspection.reader.read();
+				pendingRead = null;
+				const { done, value } = result;
+				if (done) {
+					completed = true;
+					return;
+				}
+				yield Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+			}
+		} finally {
+			if (!completed) {
+				try {
+					await inspection.reader.cancel();
+				} catch {
+					// The idle watchdog/client may already have cancelled the stream.
+				}
+			}
+			try {
+				inspection.reader.releaseLock();
+			} catch {
+				// The stream may already have released ownership after an error.
+			}
+		}
+	}
+
+	beginResponse();
+	res.writeHead(
+		upstreamResponse.status,
+		responseHeaders(upstreamResponse.headers),
+	);
+	await pipelineResponseBody(
+		Readable.from(chunks()),
+		res,
+		responseIdleTimeoutMs,
+		(error) => inspection.reader.cancel(error),
+		onSourceFailure,
+	);
+}
+
+function resolveUpstreamTarget(requestTarget, upstreamUrl) {
+	if (
+		typeof requestTarget !== "string" ||
+		!requestTarget.startsWith("/") ||
+		requestTarget.startsWith("//") ||
+		requestTarget.includes("\\") ||
+		requestTarget.includes("#")
+	) {
+		return null;
+	}
+
+	try {
+		const resolved = new URL(requestTarget, upstreamUrl);
+		return resolved.origin === upstreamUrl.origin ? resolved : null;
+	} catch {
+		return null;
+	}
+}
+
+// R21: terminal upstream-driven responses are labeled unambiguously so a
+// forwarded client error (e.g. a 402) can never be mistaken for a success in
+// the guard's own logs and health counters, unlike the legacy guard's
+// `proxy_success` event, which used to fire for any status outside a
+// specific retry-candidate list, including 400/402/403/404.
+export function outcomeForStatus(status) {
+	return status >= 200 && status < 300 ? "success" : "final_error";
+}
+
+export function planRecoveryAction({
+	recoveryDelayMs,
+	elapsedMs,
+	remainingMs,
+	retryAttemptHeadroomMs,
+	recoverySilenceBudgetMs,
+	jitterMs,
+	random,
+}) {
+	if (!Number.isFinite(recoveryDelayMs) || recoveryDelayMs < 0) {
+		return { kind: "forward", reason: "recovery_delay_invalid" };
+	}
+	const silenceRemainingMs = recoverySilenceBudgetMs - elapsedMs;
+	const deadlineDelayBudgetMs = remainingMs - retryAttemptHeadroomMs;
+	const silenceDelayBudgetMs = silenceRemainingMs - retryAttemptHeadroomMs;
+	if (silenceDelayBudgetMs < 0 || recoveryDelayMs > silenceDelayBudgetMs) {
+		return {
+			kind: "forward",
+			reason: "recovery_silence_budget_exceeded",
+		};
+	}
+	if (deadlineDelayBudgetMs < 0 || recoveryDelayMs > deadlineDelayBudgetMs) {
+		return { kind: "forward", reason: "recovery_beyond_deadline" };
+	}
+	const availableDelayMs = Math.min(
+		deadlineDelayBudgetMs,
+		silenceDelayBudgetMs,
+	);
+	const requestedJitter = Math.max(0, Math.floor(random() * jitterMs));
+	return {
+		kind: "retry",
+		availableDelayMs,
+		delayMs:
+			recoveryDelayMs +
+			Math.min(requestedJitter, availableDelayMs - recoveryDelayMs),
+	};
+}
+
+// Match fetch's support for both zlib-wrapped and legacy raw HTTP deflate,
+// without buffering a response or ignoring downstream backpressure.
+function createDeflateDecoder() {
+	let decoder;
+	const stream = new Duplex({
+		read() {
+			decoder?.resume();
+		},
+		write(chunk, encoding, callback) {
+			if (chunk.length === 0) {
+				callback();
+				return;
+			}
+			if (!decoder) {
+				decoder = (chunk[0] & 15) === 8 ? createInflate() : createInflateRaw();
+				decoder.on("data", (data) => {
+					if (!stream.push(data)) decoder.pause();
+				});
+				decoder.on("end", () => stream.push(null));
+				decoder.on("error", (error) => stream.destroy(error));
+			}
+			decoder.write(chunk, encoding, callback);
+		},
+		final(callback) {
+			if (decoder) decoder.end(callback);
+			else {
+				stream.push(null);
+				callback();
+			}
+		},
+		destroy(error, callback) {
+			decoder?.destroy();
+			callback(error);
+		},
+	});
+	return stream;
+}
+
+function toWebByteStream(source) {
+	return Readable.toWeb(source, {
+		strategy: { highWaterMark: 64 * 1024, size: (chunk) => chunk.byteLength },
+	});
+}
+
+function upstreamNodeBody(incoming, headers) {
+	const encodings = (headers.get("content-encoding") || "")
+		.toLowerCase()
+		.split(",")
+		.map((value) => value.trim())
+		.filter(Boolean);
+	const decoderFactories = {
+		gzip: createGunzip,
+		"x-gzip": createGunzip,
+		deflate: createDeflateDecoder,
+		br: createBrotliDecompress,
+	};
+	// An unknown/overly deep coding remains a coherent encoded passthrough;
+	// never decode only part of a stack and advertise the original encoding.
+	if (
+		!encodings.length ||
+		encodings.length > 5 ||
+		encodings.some((value) => !Object.hasOwn(decoderFactories, value))
+	) {
+		return incoming;
+	}
+	const decoders = encodings
+		.reverse()
+		.map((value) => decoderFactories[value]());
+	// The pipeline owns every decoder and the socket: cancellation or a decode
+	// error must destroy the complete chain, not leave the upstream running.
+	pipelineStreams(incoming, ...decoders, () => {});
+	headers.delete("content-encoding");
+	headers.delete("content-length");
+	return decoders[decoders.length - 1];
+}
+
+function createNodeBackedResponse(status, statusText, headers, nodeStream) {
+	if (!nodeStream) {
+		return { status, statusText, headers, body: null };
+	}
+	const holder = {
+		nodeStream,
+		webBody: null,
+		preAttachError: null,
+		consumed: false,
+		detachPreAttach() {
+			nodeStream.off("error", onPreAttachError);
+		},
+	};
+	const onPreAttachError = (error) => {
+		holder.preAttachError = error;
+	};
+	nodeStream.on("error", onPreAttachError);
+	return {
+		status,
+		statusText,
+		headers,
+		[GUARD_NODE_BODY]: holder,
+		get body() {
+			if (!holder.webBody) {
+				if (holder.preAttachError) {
+					const err = holder.preAttachError;
+					holder.webBody = new ReadableStream({
+						start(controller) {
+							controller.error(err);
+						},
+					});
+					holder.detachPreAttach();
+				} else {
+					holder.webBody = toWebByteStream(nodeStream);
+					holder.detachPreAttach();
+				}
+				holder.consumed = true;
+			}
+			return holder.webBody;
+		},
+	};
+}
+
+// The guard owns the pre-response deadline and post-response idle watchdog.
+// Node's fetch adds an independent 300s headers/body cutoff, which can reject
+// a valid non-streaming generation before either configured guard budget.
+// Keep this local transport dependency-free: deployment copies this module to
+// an immutable directory without node_modules. It deliberately does not follow
+// redirects or retry network failures. Supported compression is decoded before
+// semantic inspection, with matching response headers.
+function createUpstreamTransport() {
+	const agentOptions = {
+		keepAlive: true,
+		maxFreeSockets: 16,
+		timeout: 0,
+		noDelay: true,
+	};
+	let httpAgent = new http.Agent(agentOptions);
+	let httpsAgent = new https.Agent(agentOptions);
+	const retiredAgents = new Set();
+	return {
+		fetch(target, init) {
+			return new Promise((resolve, reject) => {
+				const transport = target.protocol === "https:" ? https : http;
+				const headers = new Headers(init.headers);
+				// Recovery and SSE inspection require uncompressed local responses.
+				// An upstream that nevertheless encodes one is decoded explicitly
+				// with stale encoding/length metadata removed below.
+				headers.set("accept-encoding", "identity");
+				let incomingResponse;
+				const request = transport.request(
+					target,
+					{
+						method: init.method,
+						headers: Object.fromEntries(headers),
+						agent: target.protocol === "https:" ? httpsAgent : httpAgent,
+					},
+					(incoming) => {
+						incomingResponse = incoming;
+						incoming.once("close", removeAbortListener);
+						try {
+							const responseHeaders = new Headers();
+							for (
+								let index = 0;
+								index < incoming.rawHeaders.length;
+								index += 2
+							) {
+								responseHeaders.append(
+									incoming.rawHeaders[index],
+									incoming.rawHeaders[index + 1],
+								);
+							}
+							const status = incoming.statusCode;
+							const hasBody =
+								init.method !== "HEAD" && ![204, 205, 304].includes(status);
+							const response = createNodeBackedResponse(
+								status,
+								incoming.statusMessage || "",
+								responseHeaders,
+								hasBody ? upstreamNodeBody(incoming, responseHeaders) : null,
+							);
+							if (!hasBody) incoming.resume();
+							resolve(response);
+						} catch (error) {
+							incoming.destroy();
+							request.destroy(error);
+							reject(error);
+						}
+					},
+				);
+				// Retain the error listener after headers: client cancellation and
+				// body cancellation still destroy this exact request/socket. The
+				// IncomingMessage web stream carries any subsequent body error.
+				request.on("error", (error) =>
+					reject(new TypeError("fetch failed", { cause: error })),
+				);
+				// Own cancellation explicitly rather than relying on runtime-specific
+				// ClientRequest signal handling (Node and Bun differ before headers).
+				const abort = () => {
+					const error = init.signal.reason || abortError();
+					incomingResponse?.destroy(error);
+					request.destroy(error);
+					reject(error);
+				};
+				function removeAbortListener() {
+					init.signal.removeEventListener("abort", abort);
+				}
+				request.once("close", () => {
+					if (!incomingResponse) removeAbortListener();
+				});
+				init.signal.addEventListener("abort", abort, { once: true });
+				if (init.signal.aborted) abort();
+				else request.end(init.body);
+			});
+		},
+		// A quiesced backend keeps answering its in-flight requests, and their
+		// sockets would return to this pool for the replacement's traffic to
+		// reuse. Fresh pools take new work; the caller destroys the retired ones
+		// once the old generation has finished.
+		rotate() {
+			const retired = [httpAgent, httpsAgent];
+			for (const agent of retired) retiredAgents.add(agent);
+			httpAgent = new http.Agent(agentOptions);
+			httpsAgent = new https.Agent(agentOptions);
+			return () => {
+				for (const agent of retired) {
+					retiredAgents.delete(agent);
+					agent.destroy();
+				}
+			};
+		},
+		close() {
+			httpAgent.destroy();
+			httpsAgent.destroy();
+			for (const agent of retiredAgents) agent.destroy();
+			retiredAgents.clear();
+		},
+	};
+}
+
+const SAFE_TRANSPORT_ERROR_CODES = new Set([
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"EPIPE",
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"ETIMEDOUT",
+	"ABORT_ERR",
+	"UND_ERR_HEADERS_TIMEOUT",
+	"UND_ERR_BODY_TIMEOUT",
+	"UND_ERR_SOCKET",
+	"ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+function transportErrorFields(error) {
+	// Never log arbitrary cause messages, addresses, headers or error objects.
+	return {
+		errorCode: SAFE_TRANSPORT_ERROR_CODES.has(error?.code) ? error.code : null,
+		causeCode: SAFE_TRANSPORT_ERROR_CODES.has(error?.cause?.code)
+			? error.cause.code
+			: null,
+	};
+}
+
+export function createGuard(options = {}) {
+	const env = options.env || process.env;
+	const listenHost = options.listenHost ?? env.GUARD_HOST ?? "127.0.0.1";
+	const listenPort = configuredNumber(
+		options.listenPort ?? env.GUARD_PORT ?? env.PORT,
+		8788,
+	);
+	const upstreamBase =
+		options.upstreamBase ?? env.HOV_ROUTER_UPSTREAM ?? "http://127.0.0.1:8789";
+	const upstreamUrl = new URL(upstreamBase);
+	const {
+		maxActive,
+		maxQueue,
+		maxBodyReaders,
+		maxRecoveryWaits,
+		maxBufferedRequestBodyBytes,
+	} = resolveAdmissionLimits(options, env);
+	// Body readers are intentionally independent from upstream permits. The
+	// default allows a small amount of inbound overlap (at least eight readers)
+	// while the hard cap keeps aggregate request buffering bounded.
+	const totalDeadlineMs = Math.max(
+		1,
+		configuredNumber(
+			options.totalDeadlineMs ??
+				env.GUARD_TOTAL_DEADLINE_MS ??
+				options.maxWaitMs ??
+				env.GUARD_MAX_WAIT_MS,
+			DEFAULT_GUARD_TOTAL_DEADLINE_MS,
+		),
+	);
+	const retryAttemptHeadroomMs = Math.max(
+		1,
+		Math.floor(
+			configuredNumber(
+				options.retryAttemptHeadroomMs ?? env.GUARD_RETRY_ATTEMPT_HEADROOM_MS,
+				DEFAULT_GUARD_RETRY_ATTEMPT_HEADROOM_MS,
+			),
+		),
+	);
+	const maxRecoverySleepMs = configuredBoundedInteger(
+		options.maxRecoverySleepMs ?? env.GUARD_MAX_RECOVERY_SLEEP_MS,
+		DEFAULT_GUARD_MAX_RECOVERY_SLEEP_MS,
+		{
+			name: "GUARD_MAX_RECOVERY_SLEEP_MS",
+			min: 1,
+			max: MAX_GUARD_RECOVERY_SILENCE_MS,
+		},
+	);
+	const maxAttempts = Math.max(
+		1,
+		Math.floor(
+			configuredNumber(
+				options.maxAttempts ?? env.GUARD_MAX_ATTEMPTS,
+				DEFAULT_GUARD_MAX_ATTEMPTS,
+			),
+		),
+	);
+	const jitterMs = Math.max(
+		0,
+		configuredNumber(
+			options.jitterMs ?? env.GUARD_RETRY_JITTER_MS,
+			DEFAULT_GUARD_RETRY_JITTER_MS,
+		),
+	);
+	const maxInspectionBytes = Math.max(
+		1,
+		Math.floor(
+			configuredNumber(
+				options.maxInspectionBytes ?? env.GUARD_MAX_INSPECTION_BYTES,
+				DEFAULT_GUARD_MAX_INSPECTION_BYTES,
+			),
+		),
+	);
+	const maxRequestBodyBytes = configuredBoundedInteger(
+		options.maxRequestBodyBytes ?? env.GUARD_MAX_REQUEST_BODY_BYTES,
+		DEFAULT_GUARD_MAX_REQUEST_BODY_BYTES,
+		{
+			name: "GUARD_MAX_REQUEST_BODY_BYTES",
+			min: MIN_GUARD_REQUEST_BODY_BYTES,
+			max: MAX_GUARD_REQUEST_BODY_BYTES,
+		},
+	);
+	if (maxBufferedRequestBodyBytes < 2 * maxRequestBodyBytes) {
+		throw new RangeError(
+			"GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES must be at least twice GUARD_MAX_REQUEST_BODY_BYTES",
+		);
+	}
+	const requestDrainTimeoutMs = configuredBoundedInteger(
+		options.requestDrainTimeoutMs ?? env.GUARD_REQUEST_DRAIN_TIMEOUT_MS,
+		DEFAULT_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
+		{
+			name: "GUARD_REQUEST_DRAIN_TIMEOUT_MS",
+			min: MIN_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
+			max: MAX_GUARD_REQUEST_DRAIN_TIMEOUT_MS,
+		},
+	);
+	const responseIdleTimeoutMs = Math.max(
+		1,
+		Math.floor(
+			configuredNumber(
+				options.responseIdleTimeoutMs ?? env.GUARD_RESPONSE_IDLE_TIMEOUT_MS,
+				DEFAULT_GUARD_RESPONSE_IDLE_TIMEOUT_MS,
+			),
+		),
+	);
+	const delayInspectionTimeoutMs = Math.max(
+		1,
+		Math.floor(
+			configuredNumber(
+				options.delayInspectionTimeoutMs ??
+					env.GUARD_DELAY_INSPECTION_TIMEOUT_MS,
+				DEFAULT_GUARD_DELAY_INSPECTION_TIMEOUT_MS,
+			),
+		),
+	);
+	const shutdownGraceMs = configuredNumber(
+		options.shutdownGraceMs ?? env.GUARD_SHUTDOWN_GRACE_MS,
+		600_000,
+	);
+	const sourceId =
+		options.sourceId ?? env.GUARD_SOURCE_ID ?? DEFAULT_GUARD_SOURCE_ID;
+	const policyId =
+		options.policyId ?? env.GUARD_POLICY_ID ?? DEFAULT_GUARD_POLICY_ID;
+	const upstreamTransport = options.fetchImpl
+		? null
+		: createUpstreamTransport();
+	const fetchImpl = options.fetchImpl || upstreamTransport.fetch;
+	const now = options.now || Date.now;
+	const random = options.random || Math.random;
+	const logger = options.logger || console.log;
+	const runtimeIdentity = inspectRuntimeIdentity({
+		upstreamPid: env.GUARD_UPSTREAM_PID,
+		procRoot: options.procRoot,
+		guardPath: options.guardPath,
+		policyPath: options.policyPath,
+		runnerPid: options.runnerPid,
+		guardPid: options.guardPid,
+	});
+
+	const counters = {
+		startedAt: new Date(now()).toISOString(),
+		total: 0,
+		queued: 0,
+		retried: 0,
+		poolExhausted: 0,
+		overload529: 0,
+		upstream429: 0,
+		upstreamTransportErrors: 0,
+		queueFull: 0,
+		// Compatibility aggregate: abort-shaped exceptions not attributed to the
+		// accepted/header deadlines or maintenance, using the first observed owner.
+		// clientAborted + unknownAborted partitions only this aggregate; historical
+		// client_aborted events also included unknown exceptions.
+		aborted: 0,
+		clientAborted: 0,
+		unknownAborted: 0,
+		deadlineExceeded: 0,
+		acceptedDeadlineExceeded: 0,
+		recoveryBeyondDeadline: 0,
+		recoverySilenceBudgetExceeded: 0,
+		recoveryWaitCapacityFull: 0,
+		recoveryWaitAdmitted: 0,
+		recoveryWaitReleased: 0,
+		recoveryByScope: { pool: 0, model: 0, route: 0, legacy: 0 },
+		recoveryWaitAdmittedByScope: { pool: 0, model: 0, route: 0, legacy: 0 },
+		recoveryWaitRejectedByScope: { pool: 0, model: 0, route: 0, legacy: 0 },
+		attemptsExhausted: 0,
+		oversizedInspectionBodies: 0,
+		oversizedRequestBodies: 0,
+		requestDrainTimeouts: 0,
+		bodyReaderQueued: 0,
+		bodyReaderQueueAborted: 0,
+		bodyReaderQueueFull: 0,
+		bodyReaderBudgetBlocked: 0,
+		responseBodyIdleTimeouts: 0,
+		drainingRejected: 0,
+		recycles: 0,
+		recycleQueued: 0,
+		recycleQueueFull: 0,
+		recycleForcedRequests: 0,
+		retires: 0,
+		retireForcedRequests: 0,
+		// R21: per-outcome counts for terminal upstream-driven responses logged
+		// via proxy_response/proxy_final_error (see outcomeForStatus above).
+		success: 0,
+		finalError: 0,
+	};
+	let draining = false;
+	const acceptedCapMs = configuredBoundedInteger(
+		options.acceptedCapMs ?? env.GUARD_ACCEPTED_CAP_MS,
+		DEFAULT_ACCEPTED_CAP_MS,
+		{ name: "GUARD_ACCEPTED_CAP_MS", min: 1, max: DEFAULT_ACCEPTED_CAP_MS },
+	);
+	const managedTimingEnabled = env.HOV_ROUTER_MANAGED_TIMING === "1";
+	if (managedTimingEnabled) bootIdentity(); // Linux-only contract fails before listen.
+	const timingNow = managedTimingEnabled
+		? monotonicNowNs
+		: () => process.hrtime.bigint();
+	const ingressNonce =
+		env.HOV_ROUTER_MANAGED_INGRESS_NONCE ||
+		(managedTimingEnabled ? "" : randomUUID().replaceAll("-", ""));
+	const candidateNonce = env.HOV_ROUTER_MANAGED_CANDIDATE_NONCE || "";
+	const backendSourceSha = env.HOV_ROUTER_SOURCE_SHA || sourceId;
+	const timingSecret = decodeGuardCorrelationSecret(
+		options.guardCorrelationSecret ?? env.HOV_ROUTER_GUARD_CORRELATION_SECRET,
+	);
+	if (
+		managedTimingEnabled &&
+		(!timingSecret ||
+			!/^[0-9a-f]{32}$/.test(ingressNonce) ||
+			!/^[0-9a-f]{32}$/.test(candidateNonce) ||
+			!/^[0-9a-f]{40}$/.test(backendSourceSha))
+	)
+		throw new Error(
+			"managed guard requires valid clock, source, nonces and credential",
+		);
+	const tailnet = tailscaleConfig(env, timingSecret);
+	const dashboardLogins = new WeakMap();
+	if (managedTimingEnabled) monotonicNowNs();
+	const contexts = new Map();
+	const backend = (options.lifecycleFactory || createGuardLifecycle)({
+		options,
+		env,
+		sourceId,
+		contexts,
+		counters,
+		shutdownGraceMs,
+		maxQueue,
+		upstreamUrl,
+		runtimeIdentity,
+		fetchImpl,
+		managedTimingEnabled,
+		log,
+		abortError,
+		rotateTransport: () => upstreamTransport?.rotate(),
+		wakeAdmission: () => {
+			drainQueue();
+			drainBodyReaderQueue();
+		},
+	});
+	const {
+		lifecycleSnapshot,
+		lifecycleError,
+		checkRecycle,
+		admitsWithoutGeneration,
+		waitForServing,
+		beginRecycle,
+		attachReplacement,
+		fenceReplacement,
+		retireGeneration,
+		controlSocketPath,
+		controlServer,
+		controlSockets,
+	} = backend;
+	const queueKeySalt = randomBytes(32);
+	const admission = (options.admissionFactory || createLocalAdmission)({
+		maxActive,
+		maxQueue,
+		maxBodyReaders,
+		maxBufferedRequestBodyBytes,
+		maxRecoveryWaits,
+		now,
+		counters,
+		queueKeyFor: (id) => contexts.get(id)?.queueKey ?? ANONYMOUS_QUEUE_KEY,
+		eligibleActive: (id) =>
+			backend.lifecycle === "serving" ||
+			(backend.lifecycle === "shutdown" && backend.shutdownAllowsAdmission) ||
+			contexts.get(id)?.generation === backend.generation,
+		eligibleBody: (id) => admitsWithoutGeneration(contexts.get(id)),
+	});
+	const {
+		acquire,
+		acquireBodyReader,
+		tryAcquireRecoveryWait,
+		recordTrustedRecovery,
+		drainQueue,
+		drainBodyReaderQueue,
+		queue,
+		bodyReaderQueue,
+		activeByKey,
+		bodyReadersByKey,
+	} = admission;
+
+	function log(event, data = {}) {
+		logger(
+			JSON.stringify({
+				ts: new Date(now()).toISOString(),
+				event,
+				active: admission.state.active,
+				queue: queue.length,
+				recoveryWaits: admission.state.activeRecoveryWaits,
+				sourceId,
+				policyId,
+				...data,
+			}),
+		);
+	}
+
+	// Managed workers draw permits from the owner, which follows the file itself.
+	const stopFollowingMaxActive = options.admissionFactory
+		? () => {}
+		: followMaxActiveFile(options, env, {
+				setLimits: admission.setLimits,
+				log,
+				intervalMs: options.maxActiveFileIntervalMs,
+			});
+	// The limits in force; the configured ones stay in health's runtime.limits.
+	const limitsInForce = () =>
+		admission.state.limits ?? { maxActive, maxBodyReaders, maxRecoveryWaits };
+
+	function onRequestDrainTimeout(context, res, cleanupPhase, details) {
+		counters.requestDrainTimeouts += 1;
+		log("guard_request_drain_timeout", {
+			id: context?.id ?? null,
+			requestDrainTimeoutMs,
+			elapsedMs: context ? now() - context.acceptedAt : null,
+			cleanupPhase,
+			discardedBytes: details.discardedBytes,
+			discardedBytesCapped: details.discardedBytesCapped,
+			responseCommitted: Boolean(res.headersSent),
+			responseCompleted: Boolean(res.writableFinished),
+			...(context?.abortFields() ?? {}),
+		});
+	}
+
+	function drainRequestForContext(
+		req,
+		res,
+		context,
+		cleanupPhase = "before_body_read",
+	) {
+		const timeoutMs = Math.min(
+			requestDrainTimeoutMs,
+			Math.max(1, context.remainingMs()),
+		);
+		drainRequest(req, timeoutMs, (details) =>
+			onRequestDrainTimeout(context, res, cleanupPhase, details),
+		);
+	}
+
+	function sleep(ms, signal) {
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener("abort", abort);
+				resolve();
+			};
+			const timer = setTimeout(finish, Math.max(0, ms));
+			const abort = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", abort);
+				reject(signal?.reason || abortError());
+			};
+			if (signal) {
+				if (signal.aborted) abort();
+				else signal.addEventListener("abort", abort, { once: true });
+			}
+		});
+	}
+
+	async function fetchUpstream(
+		req,
+		body,
+		signal,
+		upstreamTarget,
+		guardRequestId,
+		guardAttemptOrdinal,
+	) {
+		const context = contexts.get(guardRequestId);
+		do {
+			await waitForServing(context, true);
+		} while (context.generation == null && !admitsWithoutGeneration(context));
+		context.ensureBudget();
+		context.generation ??= backend.generation;
+		// Sign at the physical-fetch boundary so ordinals describe actual guard
+		// attempts, not queue admissions or planned retries.
+		const guardCorrelationEnvelope = backend.signCorrelation(
+			guardRequestId,
+			guardAttemptOrdinal,
+		);
+		const init = {
+			method: req.method,
+			headers: requestHeaders(req, body.length, guardCorrelationEnvelope),
+			redirect: "manual",
+			signal,
+		};
+		const login = dashboardLogins.get(req);
+		if (login && upstreamTarget.pathname.startsWith("/api/")) {
+			const payload = Buffer.from(
+				JSON.stringify({
+					login,
+					origin: tailnet.origin,
+					method: req.method,
+					path: upstreamTarget.pathname + upstreamTarget.search,
+					issuedAt: Date.now(),
+				}),
+			).toString("base64url");
+			const signature = createHmac("sha256", backend.timingSecret)
+				.update(`hov-router/tailscale-dashboard/v1\n${payload}`)
+				.digest("base64url");
+			init.headers.set(DASHBOARD_PROOF, `v1.${payload}.${signature}`);
+		}
+		if (managedTimingEnabled) {
+			init.headers.set(
+				MANAGED_TIMING_HEADER,
+				signManagedTiming(
+					context.timing,
+					{
+						bootId: bootIdentity(),
+						ingressNonce,
+						candidateNonce: backend.candidateNonce,
+						generation: context.generation,
+						backendSourceSha: backend.backendSourceSha,
+						requestId: guardRequestId,
+						attemptOrdinal: guardAttemptOrdinal,
+						method: req.method,
+						path: `${upstreamTarget.pathname}${upstreamTarget.search}`,
+					},
+					backend.timingSecret,
+				),
+			);
+		}
+		if (!["GET", "HEAD"].includes(req.method || "GET")) init.body = body;
+		backend.beforeFetch?.(context);
+		context.ensureBudget();
+		return fetchImpl(upstreamTarget, init);
+	}
+
+	function recordForwardedStatus(status) {
+		if (status === 529) counters.overload529 += 1;
+		if (status === 429) counters.upstream429 += 1;
+	}
+
+	function createRequestContext(req, res) {
+		const acceptedAt = now();
+		const timing = createAcceptedTiming(
+			timingNow(),
+			String(req.headers[CLIENT_TIMEOUT_HEADER] || ""),
+			acceptedCapMs,
+			Math.min(totalDeadlineMs, 600_000),
+		);
+		const deadlineAt =
+			acceptedAt +
+			Math.min(
+				totalDeadlineMs,
+				timing.effectiveCapMs - timing.cleanupReserveMs,
+			);
+		const deadlineController = new AbortController();
+		const clientController = new AbortController();
+		const recycleController = new AbortController();
+		const combined = combineAbortSignals([
+			deadlineController.signal,
+			clientController.signal,
+			recycleController.signal,
+		]);
+		const abortOwner = createGuardAbortOwner(timingNow);
+		let abortHandled = false;
+		let responseBegun = false;
+		let disposed = false;
+
+		const expireDeadline = () => {
+			if (responseBegun || deadlineController.signal.aborted) return;
+			abortOwner.record("deadline", "header_deadline");
+			deadlineController.abort(deadlineError());
+		};
+		const expireAccepted = () => {
+			if (deadlineController.signal.aborted || disposed) return;
+			abortOwner.record("accepted_deadline", "accepted_deadline");
+			deadlineController.abort(
+				Object.assign(new Error("accepted request deadline exceeded"), {
+					name: "AbortError",
+					code: "GUARD_ACCEPTED_DEADLINE",
+				}),
+			);
+		};
+		const acceptedTimer = setTimeout(
+			expireAccepted,
+			Math.max(
+				0,
+				Number(BigInt(timing.workDeadlineMonoNs) - timingNow()) / 1_000_000,
+			),
+		);
+		const abortClient = (event) => {
+			if (clientController.signal.aborted) return;
+			abortOwner.record("client", event);
+			clientController.abort(abortError());
+		};
+		const onRequestAborted = () => abortClient("request_aborted");
+		const onResponseClose = () => {
+			if (!res.writableEnded) abortClient("response_closed");
+		};
+		const onSocketClose = () => {
+			if (!res.writableEnded) abortClient("socket_closed");
+		};
+		const deadlineTimer = setTimeout(
+			expireDeadline,
+			Math.max(0, totalDeadlineMs),
+		);
+		req.on("aborted", onRequestAborted);
+		res.on("close", onResponseClose);
+		req.socket.on("close", onSocketClose);
+
+		const context = {
+			id: randomUUID(),
+			generation: null,
+			drainAdmissible: isDrainAdmissibleRead(req),
+			queueKey: deriveQueueKey(req.headers, queueKeySalt),
+			abortRecycle() {
+				abortOwner.record("maintenance", "recycle");
+				recycleController.abort(lifecycleError());
+			},
+			acceptedAt,
+			timing,
+			deadlineAt,
+			workDeadlineAt:
+				acceptedAt + timing.effectiveCapMs - timing.cleanupReserveMs,
+			cleanupDeadlineAt: acceptedAt + timing.effectiveCapMs,
+			signal: combined.signal,
+			get abortCause() {
+				return abortOwner.cause;
+			},
+			abortFields: () => abortOwner.fields(),
+			recordAbortOwner: (cause, event) => abortOwner.record(cause, event),
+			recordSourceFailure(error) {
+				// Freeze before pipeline cancellation generates downstream close events.
+				// A generic source AbortError identifies no owner, even in body phase.
+				if (error?.code === "GUARD_RESPONSE_IDLE_TIMEOUT") {
+					return abortOwner.record("provider_failure", "response_body_idle");
+				}
+				if (error?.code === "GUARD_ACCEPTED_DEADLINE") {
+					return abortOwner.record("accepted_deadline", "typed_failure");
+				}
+				if (error?.code === "GUARD_DEADLINE_EXCEEDED") {
+					return abortOwner.record("deadline", "typed_failure");
+				}
+				if (
+					["GUARD_RECYCLE_UNAVAILABLE", "GUARD_RECYCLE_QUEUE_FULL"].includes(
+						error?.code,
+					)
+				) {
+					return abortOwner.record("maintenance", "typed_failure");
+				}
+				return error?.name === "AbortError"
+					? abortOwner.record("unknown", "source_abort")
+					: abortOwner.record("provider_failure", "upstream_failure");
+			},
+			claimAbortHandling() {
+				if (abortHandled) return false;
+				abortHandled = true;
+				return true;
+			},
+			get responseBegun() {
+				return responseBegun;
+			},
+			beginResponse() {
+				if (responseBegun) return;
+				responseBegun = true;
+				clearTimeout(deadlineTimer);
+			},
+			expireDeadline,
+			ensureBudget() {
+				if (combined.signal.aborted) {
+					throw combined.signal.reason || abortError();
+				}
+				if (timingNow() >= BigInt(timing.workDeadlineMonoNs)) {
+					expireAccepted();
+					throw combined.signal.reason;
+				}
+				if (!responseBegun && now() >= deadlineAt) {
+					expireDeadline();
+					throw combined.signal.reason || deadlineError();
+				}
+			},
+			remainingMs() {
+				return Math.max(0, deadlineAt - now());
+			},
+			dispose() {
+				if (disposed) return;
+				disposed = true;
+				clearTimeout(deadlineTimer);
+				clearTimeout(acceptedTimer);
+				req.off("aborted", onRequestAborted);
+				res.off("close", onResponseClose);
+				req.socket.off("close", onSocketClose);
+				combined.dispose();
+				contexts.delete(context.id);
+				backend.disposeContext?.(context);
+				admission.close?.(context.id);
+				checkRecycle();
+			},
+		};
+		contexts.set(context.id, context);
+		backend.registerContext?.(context, req);
+		return context;
+	}
+
+	function sendJsonError(res, context, status, type, message, headers = {}) {
+		if (res.headersSent || res.destroyed) return;
+		context.beginResponse();
+		res.writeHead(status, {
+			"content-type": "application/json",
+			"cache-control": "no-store",
+			...headers,
+		});
+		res.end(
+			JSON.stringify({
+				type: "error",
+				error: { type, message },
+			}),
+		);
+	}
+
+	function handleAbort(error, res, context, attempt, responseTelemetry) {
+		const elapsedMs = now() - context.acceptedAt;
+		if (context.abortCause == null) {
+			if (error?.code === "GUARD_ACCEPTED_DEADLINE")
+				context.recordAbortOwner("accepted_deadline", "typed_failure");
+			else if (error?.code === "GUARD_DEADLINE_EXCEEDED")
+				context.recordAbortOwner("deadline", "typed_failure");
+			else if (
+				["GUARD_RECYCLE_UNAVAILABLE", "GUARD_RECYCLE_QUEUE_FULL"].includes(
+					error?.code,
+				)
+			)
+				context.recordAbortOwner("maintenance", "typed_failure");
+			else if (error?.name === "AbortError" || context.signal.aborted)
+				context.recordAbortOwner("unknown", "unowned_abort");
+		}
+		if (context.abortCause == null || context.abortCause === "provider_failure")
+			return false;
+		if (!context.claimAbortHandling()) return true;
+		// The queue key lets abandonment and deadline outcomes be grouped per
+		// client, as the countermetric for fair share (#1095).
+		const ownerFields = {
+			...context.abortFields(),
+			queueKey: context.queueKey,
+		};
+		if (context.abortCause === "maintenance") {
+			log("guard_recycle_request_terminated", {
+				id: context.id,
+				code: [
+					"GUARD_RECYCLE_UNAVAILABLE",
+					"GUARD_RECYCLE_QUEUE_FULL",
+				].includes(error?.code)
+					? error.code
+					: "GUARD_RECYCLE_UNAVAILABLE",
+				...ownerFields,
+			});
+			if (res.headersSent) res.destroy(error);
+			else
+				sendJsonError(
+					res,
+					context,
+					503,
+					"guard_upstream_unavailable",
+					"upstream replacement in progress",
+					{ "retry-after": "1" },
+				);
+			return true;
+		}
+		if (context.abortCause === "accepted_deadline") {
+			counters.acceptedDeadlineExceeded += 1;
+			log("guard_accepted_deadline_exceeded", {
+				id: context.id,
+				attempt,
+				elapsedMs,
+				...ownerFields,
+			});
+			if (res.headersSent) res.destroy(error);
+			else
+				sendJsonError(
+					res,
+					context,
+					504,
+					"accepted_request_deadline",
+					"accepted request deadline exceeded",
+				);
+			return true;
+		}
+		if (context.abortCause === "deadline") {
+			counters.deadlineExceeded += 1;
+			log("guard_deadline_exceeded", {
+				id: context.id,
+				attempt,
+				elapsedMs,
+				...ownerFields,
+			});
+			sendJsonError(
+				res,
+				context,
+				504,
+				"guard_deadline_exceeded",
+				"local guard request deadline exceeded",
+			);
+			return true;
+		}
+		if (context.abortCause === "client" || context.abortCause === "unknown") {
+			counters.aborted += 1;
+			const observedClient = context.abortCause === "client";
+			if (observedClient) counters.clientAborted += 1;
+			else counters.unknownAborted += 1;
+			log(observedClient ? "client_aborted" : "guard_abort_unknown", {
+				id: context.id,
+				attempt,
+				elapsedMs,
+				...ownerFields,
+				...rawResponseTelemetryFields(responseTelemetry),
+			});
+			return true;
+		}
+		return false;
+	}
+
+	function handleResponseBodyIdleTimeout(
+		error,
+		res,
+		context,
+		attempt,
+		responseTelemetry,
+	) {
+		if (error?.code !== "GUARD_RESPONSE_IDLE_TIMEOUT") return false;
+		if (
+			context.abortCause != null &&
+			context.abortCause !== "provider_failure"
+		) {
+			return handleAbort(error, res, context, attempt, responseTelemetry);
+		}
+		context.recordAbortOwner("provider_failure", "response_body_idle");
+		counters.responseBodyIdleTimeouts += 1;
+		log("response_body_idle_timeout", {
+			id: context.id,
+			attempt,
+			elapsedMs: now() - context.acceptedAt,
+			responseIdleTimeoutMs,
+			...context.abortFields(),
+			...rawResponseTelemetryFields(responseTelemetry),
+		});
+		if (!res.destroyed) res.destroy(error);
+		return true;
+	}
+
+	function sendQueueFull(res, context) {
+		sendJsonError(
+			res,
+			context,
+			503,
+			"guard_queue_full",
+			"local guard queue is full",
+			{ "retry-after": "30" },
+		);
+	}
+
+	function sendBodyReaderQueueFull(res, context) {
+		sendJsonError(
+			res,
+			context,
+			503,
+			"guard_body_reader_queue_full",
+			"local guard body-reader queue is full",
+			{ "retry-after": "1" },
+		);
+	}
+
+	function sendAttemptsExhausted(res, context, attempt) {
+		counters.attemptsExhausted += 1;
+		log("guard_attempts_exhausted", {
+			id: context.id,
+			attempt,
+			elapsedMs: now() - context.acceptedAt,
+		});
+		sendJsonError(
+			res,
+			context,
+			503,
+			"guard_retry_attempts_exhausted",
+			"local guard retry attempt limit reached",
+		);
+	}
+
+	async function forwardRecoveryWithoutRetry(
+		res,
+		context,
+		attempt,
+		upstreamResponse,
+		{
+			buffer,
+			inspection,
+			recoveryDelayMs,
+			recoverySource,
+			remainingMs,
+			reason,
+		},
+	) {
+		if (inspection?.oversized || inspection?.incomplete) {
+			await sendPartiallyReadResponse(
+				res,
+				upstreamResponse,
+				inspection,
+				context.beginResponse,
+				responseIdleTimeoutMs,
+				context.recordSourceFailure,
+			);
+		} else if (buffer === undefined) {
+			await sendFinalResponse(
+				res,
+				upstreamResponse,
+				context.beginResponse,
+				responseIdleTimeoutMs,
+				context.recordSourceFailure,
+			);
+		} else {
+			await sendBufferedResponse(
+				res,
+				upstreamResponse,
+				buffer,
+				context.beginResponse,
+			);
+		}
+		switch (reason) {
+			case "recovery_silence_budget_exceeded":
+				counters.recoverySilenceBudgetExceeded += 1;
+				break;
+			case "recovery_beyond_deadline":
+				counters.recoveryBeyondDeadline += 1;
+				break;
+			case "recovery_wait_capacity_full":
+			case "recovery_delay_invalid":
+			case "physical_attempt_budget_exhausted":
+				break;
+			default:
+				throw new Error(`unknown recovery forward reason: ${reason}`);
+		}
+		counters.finalError += 1;
+		log("proxy_final_error", {
+			id: context.id,
+			attempt,
+			status: upstreamResponse.status,
+			outcome: outcomeForStatus(upstreamResponse.status),
+			reason,
+			recoverySource,
+			recoveryDelayMs,
+			remainingMs,
+			retryAttemptHeadroomMs,
+			maxRecoverySleepMs,
+			elapsedMs: now() - context.acceptedAt,
+		});
+	}
+
+	async function handleLimited(
+		req,
+		res,
+		body,
+		context,
+		upstreamTarget,
+		initialLease = null,
+	) {
+		const { id } = context;
+		counters.total += 1;
+		let attempt = 0;
+		let responseTelemetry = null;
+		let lease = initialLease;
+		try {
+			while (true) {
+				context.ensureBudget();
+				if (attempt >= maxAttempts) {
+					lease?.release();
+					lease = null;
+					sendAttemptsExhausted(res, context, attempt);
+					return;
+				}
+
+				if (!lease) {
+					try {
+						lease = await acquire(id, context.signal);
+					} catch (error) {
+						if (error?.code === "GUARD_QUEUE_FULL") {
+							sendQueueFull(res, context);
+							return;
+						}
+						throw error;
+					}
+				}
+
+				let upstreamResponse;
+				try {
+					// The absolute deadline and attempt budget are rechecked after the
+					// fair queue wait, immediately before every upstream fetch.
+					context.ensureBudget();
+					if (attempt >= maxAttempts) {
+						lease.release();
+						sendAttemptsExhausted(res, context, attempt);
+						return;
+					}
+					attempt += 1;
+					responseTelemetry = createRawResponseTelemetry(
+						now(),
+						now,
+						context.acceptedAt,
+					);
+					upstreamResponse = withRawResponseTelemetry(
+						await fetchUpstream(
+							req,
+							body,
+							context.signal,
+							upstreamTarget,
+							id,
+							attempt,
+						),
+						responseTelemetry,
+						{
+							requireMessageStop: requiresAnthropicMessageStop(req),
+						},
+					);
+				} catch (error) {
+					lease.release();
+					lease = null;
+					throw error;
+				}
+
+				// Only a 503 can satisfy the narrow trusted finite-recovery policy. Every other
+				// status, including raw 402/429/529 and generic 5xx, is streamed
+				// through without buffering or a second upstream request. R21/P2:
+				// the outcome is counted and logged only after the send actually
+				// resolves, so a response that begins but then fails mid-stream
+				// (e.g. the idle watchdog) is never mislabeled a success; on
+				// failure, the outer catch below records the real stop cause.
+				if (upstreamResponse.status !== 503) {
+					recordForwardedStatus(upstreamResponse.status);
+					try {
+						await sendFinalResponse(
+							res,
+							upstreamResponse,
+							context.beginResponse,
+							responseIdleTimeoutMs,
+							context.recordSourceFailure,
+						);
+					} finally {
+						lease.release();
+					}
+					const telemetryFields = rawResponseTelemetryFields(responseTelemetry);
+					const outcome =
+						telemetryFields.semanticEvent === "error" ||
+						telemetryFields.semanticEvent === "incomplete_eof"
+							? "final_error"
+							: outcomeForStatus(upstreamResponse.status);
+					if (outcome === "success") {
+						counters.success += 1;
+					} else {
+						counters.finalError += 1;
+					}
+					log("proxy_response", {
+						id,
+						attempt,
+						status: upstreamResponse.status,
+						outcome,
+						queuedMs: lease.queuedMs,
+						queueKey: lease.queueKey,
+						queueKeyHeld: lease.queueKeyHeld,
+						elapsedMs: now() - context.acceptedAt,
+						...telemetryFields,
+					});
+					return;
+				}
+
+				// P1 ordering/spoofing: the header is classified at HEADER time,
+				// before any body I/O, and settles retry authority on its own.
+				// An oversized, stalled, or malformed body must never cost a
+				// header-confirmed retry its authorization (ordering), and a
+				// header-absent body never grants one (spoofing).
+				const headerDecision = recoveryHeaderStatus({
+					status: upstreamResponse.status,
+					headers: upstreamResponse.headers,
+				});
+				const headerStatus = headerDecision.kind;
+
+				if (headerStatus === "confirmed") {
+					// Retry is already authorized. Release the slot immediately:
+					// nothing past this point should hold a concurrency permit
+					// hostage to upstream body I/O.
+					lease.release();
+					lease = null;
+
+					const headerHint = evaluateGuardRetry({
+						status: upstreamResponse.status,
+						headers: upstreamResponse.headers,
+						bodyText: "",
+						nowMs: now(),
+					});
+					let delayMs = headerHint.delayMs;
+					let recoverySource = headerHint.recoverySource;
+					const recoveryScope = headerDecision.scope;
+					let inspection;
+					let completeBodyVetoReason = null;
+					const headerRemainingMs = context.remainingMs();
+					const headerAction = planRecoveryAction({
+						recoveryDelayMs: delayMs,
+						elapsedMs: now() - context.acceptedAt,
+						remainingMs: headerRemainingMs,
+						retryAttemptHeadroomMs,
+						recoverySilenceBudgetMs: maxRecoverySleepMs,
+						jitterMs,
+						random,
+					});
+					counters.poolExhausted += 1;
+					recordTrustedRecovery(recoveryScope);
+
+					// Preserve an infeasible trusted terminal untouched. The caller then
+					// owns the visible retry cadence instead of timing out in guard silence.
+					if (headerAction.kind === "forward") {
+						await forwardRecoveryWithoutRetry(
+							res,
+							context,
+							attempt,
+							upstreamResponse,
+							{
+								recoveryDelayMs: delayMs,
+								recoverySource,
+								remainingMs: headerRemainingMs,
+								reason: headerAction.reason,
+							},
+						);
+						return;
+					}
+
+					// Preserve at least half of all spare retry budget during the
+					// bounded peek. A complete body may reveal a later blocker, but
+					// can never shorten the authoritative Retry-After minimum; an
+					// incomplete body cannot change the seeded header-time hint.
+					const inspectionSlackMs = headerAction.availableDelayMs - delayMs;
+					const peekTimeoutMs = Math.min(
+						delayInspectionTimeoutMs,
+						Math.max(0, Math.floor(inspectionSlackMs / 2)),
+					);
+					if (peekTimeoutMs > 0) {
+						const peekController = new AbortController();
+						const peekTimer = setTimeout(
+							() => peekController.abort(),
+							peekTimeoutMs,
+						);
+						peekTimer.unref?.();
+						try {
+							inspection = await readResponseForInspection(
+								upstreamResponse,
+								maxInspectionBytes,
+								context.signal,
+								peekController.signal,
+							);
+							if (inspection.oversized) {
+								counters.oversizedInspectionBodies += 1;
+							} else if (!inspection.incomplete) {
+								const hint = evaluateGuardRetry({
+									status: upstreamResponse.status,
+									headers: upstreamResponse.headers,
+									bodyText: inspection.buffer.toString("utf8"),
+									nowMs: now(),
+								});
+								if (
+									!hint.retry &&
+									hint.reason === "physical_attempt_budget_exhausted"
+								) {
+									completeBodyVetoReason = hint.reason;
+								} else {
+									delayMs = hint.delayMs;
+									recoverySource = hint.recoverySource;
+								}
+							}
+						} catch (error) {
+							// A genuine deadline/client abort must still propagate; the
+							// bounded peek's own short timeout (or any other body-read
+							// error) keeps the seeded header hint.
+							if (context.signal.aborted) throw error;
+						} finally {
+							clearTimeout(peekTimer);
+						}
+					}
+
+					// Header recovery metadata normally remains authoritative. The one
+					// request-local physical-attempt terminal is different: once its exact
+					// code is proven by a complete bounded body, replay would violate the
+					// upstream-send ceiling. Forward the bytes already inspected unchanged.
+					if (completeBodyVetoReason !== null) {
+						await forwardRecoveryWithoutRetry(
+							res,
+							context,
+							attempt,
+							upstreamResponse,
+							{
+								buffer: inspection.buffer,
+								inspection,
+								recoveryDelayMs: 0,
+								recoverySource: null,
+								remainingMs: context.remainingMs(),
+								reason: completeBodyVetoReason,
+							},
+						);
+						return;
+					}
+
+					try {
+						context.ensureBudget();
+					} catch (error) {
+						await cancelInspectedResponse(upstreamResponse, inspection);
+						throw error;
+					}
+					const remainingMs = context.remainingMs();
+					const action = planRecoveryAction({
+						recoveryDelayMs: delayMs,
+						elapsedMs: now() - context.acceptedAt,
+						remainingMs,
+						retryAttemptHeadroomMs,
+						recoverySilenceBudgetMs: maxRecoverySleepMs,
+						jitterMs,
+						random,
+					});
+					if (action.kind === "forward") {
+						await forwardRecoveryWithoutRetry(
+							res,
+							context,
+							attempt,
+							upstreamResponse,
+							{
+								buffer:
+									inspection?.oversized || inspection?.incomplete
+										? undefined
+										: inspection?.buffer,
+								inspection,
+								recoveryDelayMs: delayMs,
+								recoverySource,
+								remainingMs,
+								reason: action.reason,
+							},
+						);
+						return;
+					}
+					if (attempt >= maxAttempts) {
+						await cancelInspectedResponse(upstreamResponse, inspection);
+						sendAttemptsExhausted(res, context, attempt);
+						return;
+					}
+					// Local admission remains synchronous; the managed adapter can use
+					// the same boundary without leaving a recovery acquisition unobserved.
+					const waitLease = await (admission.acquireRecovery
+						? admission.acquireRecovery(
+								recoveryScope,
+								context.id,
+								context.signal,
+							)
+						: tryAcquireRecoveryWait(recoveryScope));
+					if (waitLease === null) {
+						await forwardRecoveryWithoutRetry(
+							res,
+							context,
+							attempt,
+							upstreamResponse,
+							{
+								buffer:
+									inspection?.oversized || inspection?.incomplete
+										? undefined
+										: inspection?.buffer,
+								inspection,
+								recoveryDelayMs: delayMs,
+								recoverySource,
+								remainingMs,
+								reason: "recovery_wait_capacity_full",
+							},
+						);
+						return;
+					}
+					try {
+						await cancelInspectedResponse(upstreamResponse, inspection);
+						counters.retried += 1;
+						log("proxy_retry_wait", {
+							id,
+							attempt,
+							status: upstreamResponse.status,
+							reason: "trusted_finite_recovery",
+							recoveryScope,
+							recoverySource,
+							delayMs: action.delayMs,
+							elapsedMs: now() - context.acceptedAt,
+						});
+						await sleep(action.delayMs, context.signal);
+					} finally {
+						waitLease.release();
+					}
+					lease = null;
+					continue;
+				}
+
+				// Header denies recovery or is absent: the retry decision needs no
+				// body at all, so stream the response straight through rather
+				// than buffering it under the inspection cap for nothing.
+				counters.finalError += 1;
+				log("proxy_final_error", {
+					id,
+					attempt,
+					status: upstreamResponse.status,
+					outcome: outcomeForStatus(upstreamResponse.status),
+					reason:
+						headerStatus === "denied"
+							? "recovery_not_authorized"
+							: "header_absent_legacy_body_disabled",
+					elapsedMs: now() - context.acceptedAt,
+				});
+				try {
+					await sendFinalResponse(
+						res,
+						upstreamResponse,
+						context.beginResponse,
+						responseIdleTimeoutMs,
+						context.recordSourceFailure,
+					);
+				} finally {
+					lease.release();
+					lease = null;
+				}
+				return;
+			}
+		} catch (error) {
+			lease?.release();
+			lease = null;
+			if (
+				handleResponseBodyIdleTimeout(
+					error,
+					res,
+					context,
+					attempt,
+					responseTelemetry,
+				)
+			) {
+				return;
+			}
+			if (handleAbort(error, res, context, attempt, responseTelemetry)) return;
+			context.recordAbortOwner("provider_failure", "upstream_failure");
+			counters.upstreamTransportErrors += 1;
+			log("proxy_exception", {
+				id,
+				attempt,
+				message: error.message,
+				...transportErrorFields(error),
+				...context.abortFields(),
+				...rawResponseTelemetryFields(responseTelemetry),
+			});
+			if (res.headersSent) {
+				res.destroy(error);
+			} else {
+				sendJsonError(res, context, 502, "guard_upstream_error", error.message);
+			}
+		}
+	}
+
+	async function handlePassthrough(req, res, body, context, upstreamTarget) {
+		let responseTelemetry = null;
+		try {
+			context.ensureBudget();
+			responseTelemetry = createRawResponseTelemetry(
+				now(),
+				now,
+				context.acceptedAt,
+			);
+			const upstreamResponse = withRawResponseTelemetry(
+				await fetchUpstream(
+					req,
+					body,
+					context.signal,
+					upstreamTarget,
+					context.id,
+					1,
+				),
+				responseTelemetry,
+			);
+			await sendFinalResponse(
+				res,
+				upstreamResponse,
+				context.beginResponse,
+				responseIdleTimeoutMs,
+				context.recordSourceFailure,
+			);
+		} catch (error) {
+			if (
+				handleResponseBodyIdleTimeout(error, res, context, 1, responseTelemetry)
+			) {
+				return;
+			}
+			if (handleAbort(error, res, context, 1, responseTelemetry)) return;
+			context.recordAbortOwner("provider_failure", "upstream_failure");
+			counters.upstreamTransportErrors += 1;
+			log("proxy_exception", {
+				id: context.id,
+				attempt: 1,
+				message: error.message,
+				...transportErrorFields(error),
+				...context.abortFields(),
+				...rawResponseTelemetryFields(responseTelemetry),
+			});
+			if (res.headersSent) {
+				res.destroy(error);
+			} else {
+				sendJsonError(res, context, 502, "guard_upstream_error", error.message);
+			}
+		}
+	}
+
+	// Every post-header path has an owned deadline or bounded body drain. Node's
+	// independent 300s whole-upload timeout otherwise preempts a legitimate
+	// maintenance waiter whose body is intentionally not being consumed.
+	// Preserve finite native protection before a complete header is available.
+	function ingressHandler(privateIngress) {
+		return async (req, res) => {
+			// server.close() stops accepting new TCP connections, but a connection
+			// with an in-flight request can still present another keep-alive request.
+			// Gate admission before reading its body or acquiring a concurrency lease
+			// so shutdown cannot be prolonged by work accepted after the signal.
+			if (draining) {
+				const context = createRequestContext(req, res);
+				counters.drainingRejected += 1;
+				log("guard_draining", { id: context.id });
+				drainRequestForContext(req, res, context);
+				sendJsonError(
+					res,
+					context,
+					503,
+					"guard_draining",
+					"local guard is draining",
+					{
+						"retry-after": "1",
+						connection: "close",
+					},
+				);
+				context.dispose();
+				return;
+			}
+
+			if (req.url === "/_guard/health") {
+				let managedHealth;
+				try {
+					managedHealth = await backend.readHealth?.();
+				} catch {
+					res.writeHead(503);
+					res.end();
+					return;
+				}
+				// Even a GET may carry a slow body. Health bypasses admission, so it
+				// must own its bounded discard after the immediate response.
+				drainRequest(req, requestDrainTimeoutMs, (details) =>
+					onRequestDrainTimeout(null, res, "health_discard", details),
+				);
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						status: "ok",
+						sourceId,
+						policyId,
+						source: sourceId,
+						policy: policyId,
+						listenHost,
+						listenPort,
+						upstreamBase,
+						...limitsInForce(),
+						maxAttempts,
+						totalDeadlineMs,
+						acceptedCapMs,
+						timingContract: MANAGED_TIMING_VERSION,
+						backendSourceSha: backend.backendSourceSha,
+						...(backend.managedIdentity
+							? { managedWorkers: backend.managedIdentity }
+							: {}),
+						retryAttemptHeadroomMs,
+						maxRecoverySleepMs,
+						recoverySilenceBudgetMs: maxRecoverySleepMs,
+						jitterMs,
+						maxInspectionBytes,
+						maxRequestBodyBytes,
+						maxBufferedRequestBodyBytes,
+						requestDrainTimeoutMs,
+						responseIdleTimeoutMs,
+						delayInspectionTimeoutMs,
+						shutdownGraceMs,
+						draining,
+						lifecycle: lifecycleSnapshot(),
+						runtime: {
+							...runtimeIdentity,
+							...(backend.replacementIdentity
+								? {
+										process: {
+											...runtimeIdentity.process,
+											upstreamPid: backend.replacementIdentity.pid,
+											upstreamStartTime: backend.replacementIdentity.startTime,
+										},
+										artifacts: {
+											...runtimeIdentity.artifacts,
+											binary: {
+												path: backend.replacementIdentity.path,
+												sha256: backend.replacementIdentity.sha256,
+											},
+										},
+									}
+								: {}),
+							limits: {
+								totalDeadlineMs,
+								retryAttemptHeadroomMs,
+								maxRecoverySleepMs,
+								recoverySilenceBudgetMs: maxRecoverySleepMs,
+								maxAttempts,
+								jitterMs,
+								maxInspectionBytes,
+								maxRequestBodyBytes,
+								maxBufferedRequestBodyBytes,
+								requestDrainTimeoutMs,
+								responseIdleTimeoutMs,
+								delayInspectionTimeoutMs,
+								shutdownGraceMs,
+								maxActive,
+								maxQueue,
+								maxBodyReaders,
+								maxBodyReaderQueue: maxQueue,
+								maxRecoveryWaits,
+							},
+						},
+						active: admission.state.active,
+						queued: queue.length,
+						bodyReaders: {
+							configured: limitsInForce().maxBodyReaders,
+							queueLimit: maxQueue,
+							reservationLimitBytes: maxBufferedRequestBodyBytes,
+							reservedBytes: admission.state.reservedBodyReaderBytes,
+							reservedBytesPeak: admission.state.peakReservedBodyReaderBytes,
+							current: admission.state.bodyReadersActive,
+							queued: bodyReaderQueue.length,
+							peak: admission.state.peakBodyReaders,
+						},
+						recoveryWaits: {
+							configured: limitsInForce().maxRecoveryWaits,
+							current: admission.state.activeRecoveryWaits,
+							peak: admission.state.peakRecoveryWaits,
+						},
+						counters,
+						...managedHealth,
+					}),
+				);
+				return;
+			}
+
+			const context = createRequestContext(req, res);
+			if (req.url === "/health" && backend.lifecycle !== "serving") {
+				drainRequestForContext(req, res, context);
+				sendJsonError(
+					res,
+					context,
+					503,
+					"guard_upstream_unavailable",
+					"upstream replacement in progress",
+					{ "retry-after": "1" },
+				);
+				context.dispose();
+				return;
+			}
+			const upstreamTarget = resolveUpstreamTarget(req.url, upstreamUrl);
+			if (!upstreamTarget) {
+				drainRequestForContext(req, res, context);
+				sendJsonError(
+					res,
+					context,
+					400,
+					"guard_invalid_request_target",
+					"request target must be a valid origin-form path",
+				);
+				context.dispose();
+				return;
+			}
+
+			const hasAnyCredentialHeader =
+				req.headers["x-api-key"] !== undefined ||
+				req.headers.authorization !== undefined;
+			if (
+				privateIngress &&
+				upstreamTarget.pathname.startsWith("/api/") &&
+				!hasExplicitApiCredential(req)
+			) {
+				const login = allowedLogin(req, tailnet);
+				if (!login) {
+					drainRequestForContext(req, res, context);
+					sendJsonError(
+						res,
+						context,
+						403,
+						"guard_dashboard_forbidden",
+						"dashboard access denied",
+					);
+					context.dispose();
+					return;
+				}
+				// Only attach Tailscale dashboard proof when no credential header was
+				// supplied at all; empty or malformed credential headers must fail
+				// closed at the backend rather than silently upgrading to login auth.
+				if (!hasAnyCredentialHeader) {
+					dashboardLogins.set(req, login);
+				}
+			}
+
+			try {
+				await waitForServing(context);
+			} catch (error) {
+				drainRequestForContext(req, res, context);
+				handleAbort(error, res, context, 0, null);
+				context.dispose();
+				return;
+			}
+			const limited = isLimitedPath(req);
+			let admissionLease = null;
+			let bodyReaderLease = null;
+			if (limited) {
+				try {
+					// Admission owns the concurrency slot before any request-body bytes
+					// are read. A queued request therefore consumes only the stream
+					// parser's bounded socket buffer, never an aggregate body buffer.
+					admissionLease = await acquire(context.id, context.signal);
+				} catch (error) {
+					// Queue rejection/expiry happens before body listeners are attached;
+					// drain the upload so keep-alive parsing remains synchronized.
+					drainRequestForContext(req, res, context);
+					if (error?.code === "GUARD_QUEUE_FULL") {
+						sendQueueFull(res, context);
+					} else if (!handleAbort(error, res, context, 0, null)) {
+						sendJsonError(
+							res,
+							context,
+							502,
+							"guard_admission_error",
+							error?.message || "guard admission failed",
+						);
+					}
+					context.dispose();
+					return;
+				}
+				// This first lease is an admission reservation used to preserve the
+				// existing upstream queue ordering. Release the physical upstream
+				// permit before reading bytes; body readers have their own bounded pool.
+				admissionLease.release();
+				admissionLease = null;
+			}
+
+			// Classify before attaching body listeners. Declared oversize retains the
+			// admission decision above but never receives a body-reader reservation.
+			const bodyPlan = classifyRequestBody(req, maxRequestBodyBytes);
+			if (bodyPlan.oversized) {
+				drainRequestForContext(req, res, context, "body_too_large");
+				counters.oversizedRequestBodies += 1;
+				log("guard_request_body_too_large", {
+					id: context.id,
+					maxRequestBodyBytes,
+					declaredBytes: bodyPlan.declaredBytes,
+					receivedBytes: maxRequestBodyBytes + 1,
+					elapsedMs: now() - context.acceptedAt,
+				});
+				sendJsonError(
+					res,
+					context,
+					413,
+					"guard_request_body_too_large",
+					"request body exceeds the local guard limit",
+				);
+				context.dispose();
+				return;
+			}
+
+			let body;
+			let bodyReadStarted = false;
+			try {
+				bodyReaderLease = await acquireBodyReader(
+					context.id,
+					context.signal,
+					bodyPlan.reservationBytes,
+				);
+				bodyReadStarted = true;
+				body = await readBody(
+					req,
+					context.signal,
+					maxRequestBodyBytes,
+					Math.min(requestDrainTimeoutMs, Math.max(1, context.remainingMs())),
+					(phase, details) =>
+						onRequestDrainTimeout(context, res, phase, details),
+					bodyPlan.declaredLength,
+				);
+			} catch (error) {
+				admissionLease?.release();
+				admissionLease = null;
+				bodyReaderLease?.release();
+				bodyReaderLease = null;
+				if (!bodyReadStarted) drainRequestForContext(req, res, context);
+				if (error?.code === "GUARD_BODY_READER_QUEUE_FULL") {
+					sendBodyReaderQueueFull(res, context);
+					context.dispose();
+					return;
+				}
+				if (handleAbort(error, res, context, 0, null)) {
+					context.dispose();
+					return;
+				}
+				if (error?.code === "GUARD_REQUEST_BODY_TOO_LARGE") {
+					counters.oversizedRequestBodies += 1;
+					log("guard_request_body_too_large", {
+						id: context.id,
+						maxRequestBodyBytes,
+						declaredBytes: error.declaredBytes ?? null,
+						receivedBytes: error.receivedBytes ?? maxRequestBodyBytes + 1,
+						elapsedMs: now() - context.acceptedAt,
+					});
+					sendJsonError(
+						res,
+						context,
+						413,
+						"guard_request_body_too_large",
+						"request body exceeds the local guard limit",
+					);
+				} else {
+					sendJsonError(res, context, 400, "guard_bad_request", error.message);
+				}
+				context.dispose();
+				return;
+			}
+
+			try {
+				if (limited) {
+					// Retain the weighted reservation through every upstream attempt and
+					// final response delivery. The body remains reachable for retry and
+					// forwarding until the selected handler returns; the outer finally
+					// releases it exactly once after that lifecycle ends.
+					try {
+						admissionLease = await acquire(context.id, context.signal);
+					} catch (error) {
+						bodyReaderLease?.release();
+						bodyReaderLease = null;
+						if (error?.code === "GUARD_QUEUE_FULL") {
+							sendQueueFull(res, context);
+						} else if (!handleAbort(error, res, context, 0, null)) {
+							sendJsonError(
+								res,
+								context,
+								502,
+								"guard_admission_error",
+								error?.message || "guard admission failed",
+							);
+						}
+						return;
+					}
+					const lease = admissionLease;
+					admissionLease = null;
+					await handleLimited(req, res, body, context, upstreamTarget, lease);
+				} else {
+					await handlePassthrough(req, res, body, context, upstreamTarget);
+				}
+			} finally {
+				admissionLease?.release();
+				bodyReaderLease?.release();
+				context.dispose();
+			}
+		};
+	}
+
+	const ingressOptions = {
+		requestTimeout: 0,
+		headersTimeout: options.headersTimeoutMs ?? 60_000,
+		connectionsCheckingInterval: options.headersTimeoutMs ? 20 : 30_000,
+	};
+	const server = http.createServer(ingressOptions, ingressHandler(false));
+	const privateServer = tailnet
+		? http.createServer(ingressOptions, ingressHandler(true))
+		: null;
+	const listeners = privateServer ? [server, privateServer] : [server];
+	const sockets = new Set();
+	const openListeners = new Set();
+	for (const listener of listeners) {
+		listener.on("listening", () => openListeners.add(listener));
+		listener.on("close", () => {
+			openListeners.delete(listener);
+			if (!openListeners.size) upstreamTransport?.close();
+		});
+		listener.on("connection", (socket) => {
+			sockets.add(socket);
+			socket.on("close", () => sockets.delete(socket));
+		});
+	}
+
+	async function listen() {
+		const opened = [];
+		async function bind(listener, ...args) {
+			await new Promise((resolve, reject) => {
+				listener.once("error", reject);
+				listener.listen(...args, () => {
+					listener.off("error", reject);
+					opened.push(listener);
+					resolve();
+				});
+			});
+		}
+		try {
+			if (privateServer) {
+				checkSocketPath(tailnet.socket);
+				await bind(privateServer, tailnet.socket);
+				chmodSync(tailnet.socket, 0o600);
+			}
+			if (controlServer) {
+				await bind(controlServer, controlSocketPath);
+				chmodSync(controlSocketPath, 0o600);
+			}
+			await bind(server, listenPort, listenHost);
+			const address = server.address();
+			if (!address || typeof address === "string")
+				throw new Error("guard did not bind a TCP address");
+			log("guard_started", {
+				listenHost,
+				listenPort: address.port,
+				upstreamBase,
+				...limitsInForce(),
+				maxQueue,
+				maxAttempts,
+				totalDeadlineMs,
+				retryAttemptHeadroomMs,
+				maxRecoverySleepMs,
+				maxInspectionBytes,
+				maxRequestBodyBytes,
+				maxBufferedRequestBodyBytes,
+				requestDrainTimeoutMs,
+				responseIdleTimeoutMs,
+				delayInspectionTimeoutMs,
+			});
+			return address;
+		} catch (error) {
+			for (const socket of [...sockets, ...controlSockets]) socket.destroy();
+			await Promise.all(
+				opened.map(
+					(listener) => new Promise((resolve) => listener.close(resolve)),
+				),
+			);
+			throw error;
+		}
+	}
+
+	let shutdownPromise = null;
+	function shutdown(signal, { exitProcess = false } = {}) {
+		if (shutdownPromise) return shutdownPromise;
+		// This state transition must precede server.close(): already-open sockets
+		// may otherwise admit fresh work during the close/drain race.
+		draining = true;
+		backend.shutdown();
+		log("guard_shutdown", { signal, openSockets: sockets.size });
+		shutdownPromise = new Promise((resolve) => {
+			let terminal = false;
+			let timer;
+			const finish = (outcome, exitStatus) => {
+				if (terminal) return;
+				terminal = true;
+				clearTimeout(timer);
+				stopFollowingMaxActive();
+				log("guard_shutdown_terminal", { signal, outcome, exitStatus });
+				resolve({ outcome, exitStatus });
+				if (exitProcess) process.exit(exitStatus);
+			};
+			let remaining = listeners.length;
+			for (const listener of listeners) {
+				listener.close(() => {
+					if (--remaining === 0) finish("natural", 0);
+				});
+				listener.closeIdleConnections?.();
+			}
+			timer = setTimeout(() => {
+				log("guard_force_close", {
+					signal,
+					openSockets: sockets.size,
+					shutdownGraceMs,
+				});
+				for (const listener of listeners) listener.closeAllConnections?.();
+				for (const socket of sockets) socket.destroy();
+				finish("forced", GUARD_FORCED_DRAIN_EXIT_STATUS);
+			}, shutdownGraceMs);
+			timer.unref();
+		});
+		return shutdownPromise;
+	}
+
+	return {
+		server,
+		privateServer,
+		contexts,
+		rotateTransport: () => upstreamTransport?.rotate(),
+		setRetiring(value) {
+			draining = value;
+			if (value)
+				for (const listener of listeners) listener.closeIdleConnections?.();
+		},
+		listen,
+		shutdown,
+		recycle: {
+			begin: beginRecycle,
+			attach: attachReplacement,
+			fence: fenceReplacement,
+			retire: retireGeneration,
+		},
+		state: {
+			get lifecycle() {
+				return lifecycleSnapshot();
+			},
+			counters,
+			get draining() {
+				return draining;
+			},
+			get active() {
+				return admission.state.active;
+			},
+			get queued() {
+				return queue.length;
+			},
+			// In-process only (never served on /_guard/health): how many clients
+			// currently hold an upstream permit or a body reader.
+			get fairShare() {
+				return {
+					permitHolders: activeByKey.size,
+					bodyReaderHolders: bodyReadersByKey.size,
+				};
+			},
+			get bodyReaders() {
+				return {
+					configured: limitsInForce().maxBodyReaders,
+					queueLimit: maxQueue,
+					reservationLimitBytes: maxBufferedRequestBodyBytes,
+					reservedBytes: admission.state.reservedBodyReaderBytes,
+					reservedBytesPeak: admission.state.peakReservedBodyReaderBytes,
+					active: admission.state.bodyReadersActive,
+					queued: bodyReaderQueue.length,
+					peak: admission.state.peakBodyReaders,
+				};
+			},
+			get recoveryWaits() {
+				return {
+					configured: limitsInForce().maxRecoveryWaits,
+					current: admission.state.activeRecoveryWaits,
+					peak: admission.state.peakRecoveryWaits,
+				};
+			},
+		},
+	};
+}
+
+const invokedPath = process.argv[1];
+const isMain =
+	typeof invokedPath === "string" &&
+	import.meta.url === pathToFileURL(invokedPath).href;
+
+if (isMain) {
+	if (process.env.HOV_ROUTER_GUARD_MANAGED_WORKERS === "1") {
+		const { runManagedGuard } = await import("./hov-router-guard-owner.mjs");
+		runManagedGuard();
+	} else {
+		const guard = createGuard();
+		guard.listen().catch((error) => {
+			console.error(error);
+			process.exit(1);
+		});
+		process.on("SIGTERM", () =>
+			guard.shutdown("SIGTERM", { exitProcess: true }),
+		);
+		process.on("SIGINT", () => guard.shutdown("SIGINT", { exitProcess: true }));
+	}
+}

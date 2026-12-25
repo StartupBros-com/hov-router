@@ -1,22 +1,21 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { PAUSE_REASON_NEEDS_REAUTH } from "@better-ccflare/core";
-import type { Provider } from "@better-ccflare/providers";
+import { PAUSE_REASON_NEEDS_REAUTH } from "@hov-router/core";
+import type { Provider } from "@hov-router/providers";
 import type {
 	Account,
 	ComboFamily,
 	ComboRoutingPolicySnapshot,
 	ComboWithSlots,
 	RequestMeta,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { AnthropicDegradedModeCoordinator } from "../anthropic-degraded-mode";
+import { observeCodexResetDemand } from "../codex-reset-demand";
 import { DegradedOwnerOverlay } from "../degraded-owner-overlay";
 import type { ProxyContext } from "../handlers";
 import type { UsageCollector } from "../usage-collector";
 
-const { usageCache } = await import("@better-ccflare/providers");
-const { getProvider, registerProvider } = await import(
-	"@better-ccflare/providers"
-);
+const { usageCache } = await import("@hov-router/providers");
+const { getProvider, registerProvider } = await import("@hov-router/providers");
 const { clearCodexModelCacheForTests } = await import("../codex-model-catalog");
 const { RESPONSES_ADAPTER_SECRET_HEADER } = await import(
 	"../handlers/proxy-types"
@@ -58,7 +57,6 @@ function makeAccount(id: string): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -246,14 +244,10 @@ function makeContext(
 	} as unknown as ProxyContext;
 }
 
-function makeProxyRequest(
-	model = "claude-opus-4-5",
-	synthetic = true,
-): Request {
+function makeProxyRequest(model = "claude-opus-4-5"): Request {
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
 	};
-	if (synthetic) headers["x-better-ccflare-auto-refresh"] = "true";
 	return new Request("https://proxy.local/v1/messages", {
 		method: "POST",
 		headers,
@@ -275,20 +269,42 @@ function outOfCreditsResponse(): Response {
 	});
 }
 
+/**
+ * Anthropic's request-scoped rejection: `x-should-retry: true` and not one
+ * rate-limit header. Production never rescued one on another subscription
+ * account (#916).
+ */
+function windowless429Response(): Response {
+	return new Response(
+		JSON.stringify({
+			type: "error",
+			error: { type: "rate_limit_error", message: "rate limit exceeded" },
+		}),
+		{
+			status: 429,
+			headers: {
+				"content-type": "application/json",
+				"x-robots-tag": "none",
+				"x-should-retry": "true",
+			},
+		},
+	);
+}
+
 function addSensitivePersistenceHeaders(request: Request): Request {
 	request.headers.set("authorization", "Bearer client-secret");
 	request.headers.set("cookie", "session=client-secret");
 	request.headers.set("x-api-key", "client-secret");
 	request.headers.set(
-		"x-better-ccflare-guard-request-id",
+		"x-hov-router-guard-request-id",
 		"v1.00000000-0000-4000-8000-000000000001.1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
 	);
 	request.headers.set(
-		"x-better-ccflare-guard-correlation-secret",
+		"x-hov-router-guard-correlation-secret",
 		"spoofed-guard-secret",
 	);
 	request.headers.set(
-		"x-better-ccflare-internal-probe-secret",
+		"x-hov-router-internal-probe-secret",
 		"spoofed-probe-secret",
 	);
 	request.headers.set("x-client-visible", "kept");
@@ -321,6 +337,79 @@ function expectSanitizedComboTerminalHeaders(
 	});
 }
 
+describe("Codex reset demand after combo selection", () => {
+	it.each([
+		"fallback succeeds",
+		"fallback gets 429",
+		"fallback disabled",
+		"fallback also empty",
+	])("publishes only after a weekly-only combo remains unmet: %s", async (outcome) => {
+		installUsageCollector();
+		const account = makeCodexOAuthAccount("codex-reset-combo");
+		account.model_mappings = JSON.stringify({ sonnet: "gpt-6-astra" });
+		const fallback = makeAccount("reset-combo-fallback");
+		const model = "claude-sonnet-4-5";
+		const combo: ComboWithSlots = {
+			id: "reset-combo",
+			name: "Reset combo",
+			description: null,
+			enabled: true,
+			created_at: 0,
+			updated_at: 0,
+			slots: [
+				{
+					id: "codex-reset-slot",
+					combo_id: "reset-combo",
+					account_id: account.id,
+					model,
+					priority: 0,
+					enabled: true,
+				},
+			],
+		};
+		const fallbackAttempted =
+			outcome === "fallback succeeds" || outcome === "fallback gets 429";
+		const ctx = makeContext(
+			fallbackAttempted ? [account, fallback] : [account],
+			combo,
+			(accounts) => accounts,
+		);
+		ctx.config.getComboSessionFallback = () => outcome !== "fallback disabled";
+		const observer = mock();
+		observeCodexResetDemand(ctx.dbOps, observer);
+		const resetAtMs = Date.now() + 86_400_000;
+		usageCache.set(account.id, {
+			five_hour: { utilization: 0, resets_at: null },
+			seven_day: {
+				utilization: 100,
+				resets_at: new Date(resetAtMs).toISOString(),
+			},
+		});
+		cachedUsageAccountIds.add(account.id);
+		const fetch = mock(async () =>
+			outcome === "fallback gets 429"
+				? windowless429Response()
+				: Response.json({ type: "message", content: [] }),
+		);
+		globalThis.fetch = fetch as unknown as typeof globalThis.fetch;
+
+		const request = makeProxyRequest(model);
+		const response = await handleProxy(request, new URL(request.url), ctx);
+		await response.text();
+
+		expect(fetch).toHaveBeenCalledTimes(fallbackAttempted ? 1 : 0);
+		if (fallbackAttempted) {
+			expect(response.status).toBe(outcome === "fallback succeeds" ? 200 : 503);
+			expect(observer).not.toHaveBeenCalled();
+		} else {
+			expect(response.status).toBe(503);
+			expect(observer.mock.calls).toEqual([
+				[[{ accountId: account.id, resetAtMs }]],
+			]);
+		}
+	});
+});
+
 describe("routing observations", () => {
 	it("records the ordinary selected account order", async () => {
 		installUsageCollector();
@@ -352,7 +441,7 @@ describe("routing observations", () => {
 				}),
 		) as unknown as typeof fetch;
 
-		const request = makeProxyRequest("claude-opus-4-5", false);
+		const request = makeProxyRequest("claude-opus-4-5");
 		const response = await handleProxy(request, new URL(request.url), ctx);
 
 		expect(response.status).toBe(200);
@@ -365,9 +454,6 @@ describe("routing observations", () => {
 
 describe("combo fallback disabled terminal persistence", () => {
 	it("sanitizes request headers when no combo slot is available", async () => {
-		const previousFallbackSetting =
-			process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK;
-		process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK = "true";
 		const handleStart = installUsageCollector();
 		const unavailable = makeAccount("unavailable-combo-account");
 		unavailable.rate_limited_until = Date.now() + 60_000;
@@ -398,7 +484,7 @@ describe("combo fallback disabled terminal persistence", () => {
 
 		try {
 			const request = addSensitivePersistenceHeaders(
-				makeProxyRequest("claude-opus-4-5", false),
+				makeProxyRequest("claude-opus-4-5"),
 			);
 			const response = await handleProxy(request, new URL(request.url), ctx);
 
@@ -406,19 +492,10 @@ describe("combo fallback disabled terminal persistence", () => {
 			expect(upstreamFetch).not.toHaveBeenCalled();
 			expectSanitizedComboTerminalHeaders(handleStart);
 		} finally {
-			if (previousFallbackSetting === undefined) {
-				delete process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK;
-			} else {
-				process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK =
-					previousFallbackSetting;
-			}
 		}
 	});
 
 	it("sanitizes request headers after every combo slot fails", async () => {
-		const previousFallbackSetting =
-			process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK;
-		process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK = "true";
 		const handleStart = installUsageCollector();
 		const account = makeAccount("failed-combo-account");
 		const combo: ComboWithSlots = {
@@ -452,7 +529,7 @@ describe("combo fallback disabled terminal persistence", () => {
 
 		try {
 			const request = addSensitivePersistenceHeaders(
-				makeProxyRequest("claude-opus-4-5", false),
+				makeProxyRequest("claude-opus-4-5"),
 			);
 			const response = await handleProxy(request, new URL(request.url), ctx);
 
@@ -460,12 +537,6 @@ describe("combo fallback disabled terminal persistence", () => {
 			expect(fetchCount).toBe(1);
 			expectSanitizedComboTerminalHeaders(handleStart);
 		} finally {
-			if (previousFallbackSetting === undefined) {
-				delete process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK;
-			} else {
-				process.env.CCFLARE_DISABLE_COMBO_SESSION_FALLBACK =
-					previousFallbackSetting;
-			}
 		}
 	});
 });
@@ -906,7 +977,7 @@ describe("post-combo normal fallback", () => {
 					});
 		}) as unknown as typeof fetch;
 
-		const request = makeProxyRequest("claude-opus-4-5", false);
+		const request = makeProxyRequest("claude-opus-4-5");
 		const response = await handleProxy(request, new URL(request.url), ctx);
 
 		expect(response.status).toBe(200);
@@ -974,7 +1045,7 @@ describe("post-combo normal fallback", () => {
 					});
 		}) as unknown as typeof fetch;
 
-		const request = makeProxyRequest("claude-opus-4-5", false);
+		const request = makeProxyRequest("claude-opus-4-5");
 		const response = await handleProxy(request, new URL(request.url), ctx);
 
 		expect(response.status).toBe(200);
@@ -1041,10 +1112,10 @@ describe("post-combo normal fallback", () => {
 			);
 		}) as unknown as typeof fetch;
 
-		const previousRetrySetting = process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
-		process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = "false";
+		const previousRetrySetting = process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = "false";
 		try {
-			const request = makeProxyRequest("claude-opus-4-5", false);
+			const request = makeProxyRequest("claude-opus-4-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 
 			expect(fetchCount).toBe(1);
@@ -1056,9 +1127,9 @@ describe("post-combo normal fallback", () => {
 			});
 		} finally {
 			if (previousRetrySetting === undefined) {
-				delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+				delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 			} else {
-				process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = previousRetrySetting;
+				process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = previousRetrySetting;
 			}
 		}
 	});
@@ -1113,7 +1184,7 @@ describe("post-combo normal fallback", () => {
 			);
 		}) as unknown as typeof fetch;
 
-		const request = makeProxyRequest("claude-opus-4-5", false);
+		const request = makeProxyRequest("claude-opus-4-5");
 		const response = await handleProxy(request, new URL(request.url), ctx);
 
 		expect(fetchCount).toBe(1);
@@ -1195,10 +1266,10 @@ describe("post-combo normal fallback", () => {
 			);
 		}) as unknown as typeof fetch;
 
-		const previousRetrySetting = process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
-		process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = "false";
+		const previousRetrySetting = process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = "false";
 		try {
-			const request = makeProxyRequest("claude-opus-4-5", false);
+			const request = makeProxyRequest("claude-opus-4-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 
 			expect(fetchCount).toBe(1);
@@ -1220,9 +1291,9 @@ describe("post-combo normal fallback", () => {
 			).toBe(0);
 		} finally {
 			if (previousRetrySetting === undefined) {
-				delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+				delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 			} else {
-				process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = previousRetrySetting;
+				process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = previousRetrySetting;
 			}
 		}
 	});
@@ -1290,7 +1361,7 @@ describe("post-combo normal fallback", () => {
 			);
 		}) as unknown as typeof fetch;
 
-		const request = makeProxyRequest("claude-opus-4-5", false);
+		const request = makeProxyRequest("claude-opus-4-5");
 		const response = await handleProxy(request, new URL(request.url), ctx);
 
 		expect(fetchCount).toBe(1);
@@ -1364,7 +1435,7 @@ describe("implicit fallback policy integration", () => {
 				});
 			}) as unknown as typeof fetch;
 
-			const request = makeProxyRequest("claude-opus-4-5", false);
+			const request = makeProxyRequest("claude-opus-4-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 
 			expect(response.status).toBe(200);
@@ -1381,11 +1452,12 @@ describe("implicit fallback policy integration", () => {
 
 	it("returns a zero-attempt terminal when every implicit candidate is policy-denied", async () => {
 		const restoreProviders = installMockRoutingProviders(["openrouter"]);
-		const previousPassthrough = process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
+		const previousPassthrough =
+			process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
 		// The enforce policy must close the legacy passthrough escape hatch too;
 		// otherwise a paid route can still receive the request after selection
 		// reports policy_excluded.
-		process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = "1";
+		process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = "1";
 		try {
 			const openRouter = makeOpenRouterAccount("openrouter-only-denied");
 			const combo: ComboWithSlots = {
@@ -1417,7 +1489,7 @@ describe("implicit fallback policy integration", () => {
 			});
 			globalThis.fetch = upstreamFetch as unknown as typeof fetch;
 
-			const request = makeProxyRequest("claude-opus-4-5", false);
+			const request = makeProxyRequest("claude-opus-4-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			const payload = (await response.json()) as {
 				error?: {
@@ -1443,17 +1515,17 @@ describe("implicit fallback policy integration", () => {
 		} finally {
 			restoreProviders();
 			if (previousPassthrough === undefined) {
-				delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
+				delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
 			} else {
-				process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = previousPassthrough;
+				process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = previousPassthrough;
 			}
 		}
 	});
 });
 
 describe("native quota wait execution", () => {
-	function nativePool() {
-		const accounts = ["native-a", "native-b"].map(
+	function nativePool(ids: readonly string[] = ["native-a", "native-b"]) {
+		const accounts = ids.map(
 			(id) =>
 				({
 					...makeAccount(id),
@@ -1634,7 +1706,7 @@ describe("native quota wait execution", () => {
 		}) as typeof fetch;
 		let restoreClock = () => {};
 		try {
-			const first = makeProxyRequest("claude-fable-5", false);
+			const first = makeProxyRequest("claude-fable-5");
 			const firstResponse = await handleProxy(first, new URL(first.url), ctx);
 			await Promise.all(writes.map((write) => write()));
 			expect(firstResponse.status).toBe(529);
@@ -1658,7 +1730,7 @@ describe("native quota wait execution", () => {
 						})
 					: null;
 			try {
-				const second = makeProxyRequest("claude-fable-5", false);
+				const second = makeProxyRequest("claude-fable-5");
 				const secondResponse = await handleProxy(
 					second,
 					new URL(second.url),
@@ -1674,12 +1746,12 @@ describe("native quota wait execution", () => {
 				expect(
 					Number(secondResponse.headers.get("retry-after")),
 				).toBeLessThanOrEqual(60);
-				expect(secondResponse.headers.has("x-better-ccflare-pool-status")).toBe(
+				expect(secondResponse.headers.has("x-hov-router-pool-status")).toBe(
 					false,
 				);
-				expect(
-					secondResponse.headers.has("x-better-ccflare-recovery-scope"),
-				).toBe(false);
+				expect(secondResponse.headers.has("x-hov-router-recovery-scope")).toBe(
+					false,
+				);
 				expect(calls).toHaveLength(2);
 			} finally {
 				staleSnapshot?.mockRestore();
@@ -1697,7 +1769,7 @@ describe("native quota wait execution", () => {
 				});
 				return Response.json({ type: "message", content: [] });
 			}) as typeof fetch;
-			const third = makeProxyRequest("claude-fable-5", false);
+			const third = makeProxyRequest("claude-fable-5");
 			const thirdResponse = await handleProxy(third, new URL(third.url), ctx);
 			expect(await thirdResponse.clone().json()).toMatchObject({
 				type: "message",
@@ -1727,7 +1799,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(429);
 			expect(transport).not.toHaveBeenCalled();
@@ -1758,7 +1830,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(429);
@@ -1766,7 +1838,7 @@ describe("native quota wait execution", () => {
 				error: { code: "native_quota_wait", reason: "shared_capacity" },
 			});
 			expect(response.headers.get("x-should-retry")).toBe("true");
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			restore();
 		}
@@ -1788,7 +1860,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(429);
 			expect(transport).not.toHaveBeenCalled();
@@ -1808,7 +1880,12 @@ describe("native quota wait execution", () => {
 	it.each([
 		"quota",
 		"cooldown",
-	])("preserves authorized %s recovery when the other native OAuth account is provider-excluded", async (hold) => {
+	])("offers no %s recovery onto a login that only lacks a refresh token when anthropic-oauth is excluded", async (hold) => {
+		// An Anthropic account holding only an access token is still a Claude
+		// subscription login. Before the exclusion was based on credential shape,
+		// it passed the anthropic-oauth filter and its quota or cooldown hold was
+		// offered to Responses clients as a retry-later route onto that login.
+		// Every native account here is a login, so none is eligible.
 		const { accounts, ctx, restore } = nativePool();
 		accounts[0].refresh_token = null as never;
 		putUsage(accounts[0], 20, hold === "quota" ? 100 : 20);
@@ -1823,15 +1900,13 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
-			request.headers.set(
-				"x-better-ccflare-exclude-providers",
-				"anthropic-oauth",
-			);
+			const request = makeProxyRequest("claude-fable-5");
+			request.headers.set("x-hov-router-exclude-providers", "anthropic-oauth");
 			const response = await handleProxy(request, new URL(request.url), ctx);
-			expect(response.status).toBe(hold === "quota" ? 429 : 529);
+			expect(response.status).toBe(503);
 			expect(transport).not.toHaveBeenCalled();
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
+			expect(response.headers.get("retry-after")).toBeNull();
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			restore();
 		}
@@ -1860,13 +1935,13 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(503);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.headers.get("retry-after")).toBeNull();
 			expect(response.headers.get("x-should-retry")).toBeNull();
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			restore();
 		}
@@ -1892,7 +1967,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(529);
 			expect(transport).not.toHaveBeenCalled();
@@ -1902,7 +1977,7 @@ describe("native quota wait execution", () => {
 			expect(Number(response.headers.get("retry-after"))).toBeLessThanOrEqual(
 				30,
 			);
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			restore();
 		}
@@ -1932,12 +2007,12 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(529);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.headers.get("retry-after")).toBe("30");
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			clock.mockRestore();
 			restore();
@@ -1955,7 +2030,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(529);
 			expect(transport).not.toHaveBeenCalled();
@@ -1981,7 +2056,7 @@ describe("native quota wait execution", () => {
 			return Response.json({ type: "message", content: [] });
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(200);
 			expect(calls).toEqual([
@@ -2029,7 +2104,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(503);
@@ -2055,16 +2130,16 @@ describe("native quota wait execution", () => {
 				deniedClasses: ["oauth-subscription"],
 			};
 		}
-		const previous = process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-		process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = "1";
+		const previous = process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+		process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = "1";
 		const transport = mock(async () =>
 			Response.json({ type: "message", content: [] }),
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			if (denial !== "implicit")
-				request.headers.set("x-better-ccflare-exclude-providers", denial);
+				request.headers.set("x-hov-router-exclude-providers", denial);
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(503);
@@ -2073,8 +2148,8 @@ describe("native quota wait execution", () => {
 		} finally {
 			restore();
 			if (previous === undefined)
-				delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-			else process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = previous;
+				delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+			else process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = previous;
 		}
 	});
 
@@ -2108,7 +2183,7 @@ describe("native quota wait execution", () => {
 				denied = true;
 				if (denial === "provider")
 					meta?.headers?.set(
-						"x-better-ccflare-exclude-providers",
+						"x-hov-router-exclude-providers",
 						"anthropic-oauth",
 					);
 				if (denial === "implicit")
@@ -2125,7 +2200,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(denied).toBe(true);
 			expect(transport).not.toHaveBeenCalled();
@@ -2275,14 +2350,21 @@ describe("native quota wait execution", () => {
 		}
 	});
 
+	// A header pin and a profile pin both keep their authority over the implicit
+	// fallback policy, and a provider exclusion refuses both before transport.
+	// The header pin used to route around the exclusion; docs/configuration.md
+	// lists provider exclusion among the reasons a pinned request fails closed.
 	it.each([
 		"public-force",
+		"excluded-public-force",
 		"profile",
 		"excluded-profile",
 	])("preserves existing explicit route authority with a native assignment: %s", async (mode) => {
 		const { ModelRouteSessionRegistry, parseModelRouteProfiles } = await import(
 			"../model-route-profiles"
 		);
+		const publicForce = mode.endsWith("public-force");
+		const excluded = mode.startsWith("excluded-");
 		const { accounts, ctx, restore } = nativePool();
 		for (const account of accounts) putUsage(account, 20);
 		ctx.implicitFallbackPolicy = {
@@ -2290,7 +2372,7 @@ describe("native quota wait execution", () => {
 			allowedClasses: [],
 			deniedClasses: ["oauth-subscription"],
 		};
-		if (mode !== "public-force")
+		if (!publicForce)
 			ctx.modelRouteSessionRegistry = new ModelRouteSessionRegistry(
 				parseModelRouteProfiles(
 					JSON.stringify([
@@ -2311,23 +2393,19 @@ describe("native quota wait execution", () => {
 		globalThis.fetch = transport as typeof fetch;
 		try {
 			const request = makeProxyRequest(
-				mode === "public-force"
-					? "claude-fable-5"
-					: "claude-bccf-route-offline-native",
+				publicForce ? "claude-fable-5" : "claude-bccf-route-offline-native",
 				false,
 			);
-			if (mode === "public-force")
-				request.headers.set("x-better-ccflare-account-id", accounts[0].id);
-			if (mode !== "profile")
+			if (publicForce)
+				request.headers.set("x-hov-router-account-id", accounts[0].id);
+			if (excluded)
 				request.headers.set(
-					"x-better-ccflare-exclude-providers",
+					"x-hov-router-exclude-providers",
 					"anthropic-oauth",
 				);
 			const response = await handleProxy(request, new URL(request.url), ctx);
-			expect(response.status).toBe(mode === "excluded-profile" ? 503 : 200);
-			expect(transport).toHaveBeenCalledTimes(
-				mode === "excluded-profile" ? 0 : 1,
-			);
+			expect(response.status).toBe(excluded ? 503 : 200);
+			expect(transport).toHaveBeenCalledTimes(excluded ? 0 : 1);
 		} finally {
 			restore();
 		}
@@ -2352,7 +2430,7 @@ describe("native quota wait execution", () => {
 		}) as typeof fetch;
 		let restoreClock = () => {};
 		try {
-			const first = makeProxyRequest("claude-fable-5", false);
+			const first = makeProxyRequest("claude-fable-5");
 			const firstResponse = await handleProxy(first, new URL(first.url), ctx);
 			expect(firstResponse.status).toBe(529);
 			expect(calls).toHaveLength(2);
@@ -2360,7 +2438,7 @@ describe("native quota wait execution", () => {
 				usageCache.getModelScopedExhaustion(account.id, "claude-fable-5"),
 			);
 			expect(markers.every((marker) => marker !== null)).toBe(true);
-			const second = makeProxyRequest("claude-fable-5", false);
+			const second = makeProxyRequest("claude-fable-5");
 			const secondResponse = await handleProxy(
 				second,
 				new URL(second.url),
@@ -2391,7 +2469,7 @@ describe("native quota wait execution", () => {
 				});
 				return Response.json({ type: "message", content: [] });
 			}) as typeof fetch;
-			const third = makeProxyRequest("claude-fable-5", false);
+			const third = makeProxyRequest("claude-fable-5");
 			const thirdResponse = await handleProxy(third, new URL(third.url), ctx);
 			expect(thirdResponse.status).toBe(200);
 			expect(calls).toHaveLength(3);
@@ -2404,7 +2482,7 @@ describe("native quota wait execution", () => {
 
 	it("preserves session affinity through Fable to Opus and back to recovered Fable", async () => {
 		const { SessionAffinityStrategy } = await import(
-			"@better-ccflare/load-balancer"
+			"@hov-router/load-balancer"
 		);
 		const { clearSession, getServedAccountObservation } = await import(
 			"../session-account-observer"
@@ -2509,7 +2587,7 @@ describe("native quota wait execution", () => {
 			);
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(200);
 			expect(calls).toEqual([
@@ -2543,7 +2621,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(503);
@@ -2565,7 +2643,7 @@ describe("native quota wait execution", () => {
 			throw new Error("offline connection reset before response");
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(calls.map((call) => call.model)).toEqual([
 				"claude-fable-5",
@@ -2612,7 +2690,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			expect(
 				(await handleProxy(request, new URL(request.url), ctx)).status,
 			).toBe(200);
@@ -2646,7 +2724,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			expect(
 				(await handleProxy(request, new URL(request.url), ctx)).status,
 			).toBe(200);
@@ -2676,7 +2754,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = new Request(makeProxyRequest("claude-fable-5", false), {
+			const request = new Request(makeProxyRequest("claude-fable-5"), {
 				signal: cancellation.signal,
 			});
 			const response = await handleProxy(request, new URL(request.url), ctx);
@@ -2702,13 +2780,54 @@ describe("native quota wait execution", () => {
 			);
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(calls.map((call) => call.model)).toEqual([
 				"claude-fable-5",
 				"claude-fable-5",
 			]);
 			expect([429, 529]).toContain(response.status);
+		} finally {
+			restore();
+		}
+	});
+
+	it("stops at the first windowless 429 and keeps the native retry-after 529 (#916)", async () => {
+		const { accounts, ctx, restore, calls } = nativePool([
+			"native-a",
+			"native-b",
+			"native-c",
+		]);
+		for (const account of accounts) putUsage(account, 20);
+		globalThis.fetch = mock(async (input: Request) => {
+			calls.push({
+				account: new URL(input.url).pathname.split("/").at(-1) ?? "",
+				model: (await input.clone().json()).model,
+			});
+			return windowless429Response();
+		}) as typeof fetch;
+		try {
+			const request = makeProxyRequest("claude-fable-5");
+			const response = await handleProxy(request, new URL(request.url), ctx);
+			// Before #916 this sent native-a, native-b and native-c; the reply
+			// below is the one those three sends produced.
+			expect(calls).toEqual([{ account: "native-a", model: "claude-fable-5" }]);
+			expect(response.status).toBe(529);
+			expect(response.headers.get("retry-after")).toBe("10");
+			expect(response.headers.get("x-should-retry")).toBe("true");
+			expect(response.headers.get("x-hov-router-recovery-scope")).toBeNull();
+			const body = (await response.json()) as {
+				error: { type: string; code: string; family: string };
+			};
+			expect(body.error).toMatchObject({
+				type: "overloaded_error",
+				code: "native_route_temporarily_unavailable",
+				family: "fable",
+			});
+			for (const account of accounts) {
+				expect(account.rate_limited_until).toBeNull();
+				expect(account.consecutive_rate_limits).toBe(0);
+			}
 		} finally {
 			restore();
 		}
@@ -2725,7 +2844,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(503);
@@ -2741,8 +2860,8 @@ describe("native quota wait execution", () => {
 		ctx.dbOps.getAllAccounts = mock(async () => {
 			throw new Error("offline account database failure");
 		});
-		const previous = process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-		process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = "1";
+		const previous = process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+		process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = "1";
 		const transport = mock(async () => {
 			throw new Error(
 				"native account read failure cannot authorize passthrough",
@@ -2750,7 +2869,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(503);
@@ -2758,8 +2877,8 @@ describe("native quota wait execution", () => {
 		} finally {
 			restore();
 			if (previous === undefined)
-				delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-			else process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = previous;
+				delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+			else process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = previous;
 		}
 	});
 
@@ -2785,7 +2904,7 @@ describe("native quota wait execution", () => {
 		);
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).toHaveBeenCalledTimes(1);
 			expect(response.status).toBe(503);
@@ -2828,7 +2947,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(200);
 			expect(calls).toEqual([
@@ -2857,7 +2976,7 @@ describe("native quota wait execution", () => {
 			);
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(calls.length).toBeGreaterThan(0);
 			expect(
@@ -2875,14 +2994,14 @@ describe("native quota wait execution", () => {
 	it("returns native 429 for shared five-hour exhaustion without passthrough or guard authorization", async () => {
 		const { accounts, ctx, restore, handleStart } = nativePool();
 		for (const account of accounts) putUsage(account, 20, 100);
-		const previous = process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-		process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = "1";
+		const previous = process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+		process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = "1";
 		const transport = mock(async () => {
 			throw new Error("offline transport must remain unused");
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(429);
@@ -2897,10 +3016,8 @@ describe("native quota wait execution", () => {
 			expect(Number(response.headers.get("retry-after"))).toBeLessThanOrEqual(
 				60,
 			);
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
-			expect(response.headers.has("x-better-ccflare-recovery-scope")).toBe(
-				false,
-			);
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
+			expect(response.headers.has("x-hov-router-recovery-scope")).toBe(false);
 			expect(
 				handleStart.mock.calls.some(
 					(call) =>
@@ -2912,8 +3029,8 @@ describe("native quota wait execution", () => {
 		} finally {
 			restore();
 			if (previous === undefined)
-				delete process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL;
-			else process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL = previous;
+				delete process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL;
+			else process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL = previous;
 		}
 	});
 
@@ -2931,7 +3048,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			expect(
 				(await handleProxy(request, new URL(request.url), ctx)).status,
 			).toBe(200);
@@ -2960,7 +3077,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			expect(
 				(await handleProxy(request, new URL(request.url), ctx)).status,
 			).toBe(200);
@@ -2988,7 +3105,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect(response.status).toBe(429);
@@ -3008,7 +3125,7 @@ describe("native quota wait execution", () => {
 			throw new TypeError("fetch failed: offline fixture");
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(529);
 			expect(await response.json()).toMatchObject({
@@ -3018,7 +3135,7 @@ describe("native quota wait execution", () => {
 				"claude-fable-5",
 				"claude-fable-5",
 			]);
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			restore();
 		}
@@ -3060,7 +3177,7 @@ describe("native quota wait execution", () => {
 			);
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(new Set(calls.map((call) => call.account)).size).toBe(2);
 			expect(calls.every((call) => call.model === "claude-fable-5")).toBe(true);
@@ -3083,7 +3200,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect([429, 529]).not.toContain(response.status);
@@ -3106,11 +3223,11 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(transport).not.toHaveBeenCalled();
 			expect([429, 529]).not.toContain(response.status);
-			expect(response.headers.has("x-better-ccflare-pool-status")).toBe(false);
+			expect(response.headers.has("x-hov-router-pool-status")).toBe(false);
 		} finally {
 			restore();
 		}
@@ -3126,7 +3243,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = new Request(makeProxyRequest("claude-fable-5", false), {
+			const request = new Request(makeProxyRequest("claude-fable-5"), {
 				signal: controller.signal,
 			});
 			const response = await handleProxy(request, new URL(request.url), ctx);
@@ -3225,7 +3342,7 @@ describe("native quota wait execution", () => {
 		});
 		globalThis.fetch = transport as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(503);
 			expect(await response.json()).toMatchObject({
@@ -3282,7 +3399,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(calls.map((call) => call.model)).toEqual(
 				authoritative
@@ -3318,7 +3435,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			expect(
 				(await handleProxy(request, new URL(request.url), ctx)).status,
 			).toBe(200);
@@ -3345,7 +3462,7 @@ describe("native quota wait execution", () => {
 			});
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			expect(
 				(await handleProxy(request, new URL(request.url), ctx)).status,
 			).toBe(200);
@@ -3380,7 +3497,7 @@ describe("native quota wait execution", () => {
 			);
 		}) as typeof fetch;
 		try {
-			const request = makeProxyRequest("claude-fable-5", false);
+			const request = makeProxyRequest("claude-fable-5");
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(200);
 			expect(calls.map((call) => call.model)).toEqual([
@@ -3470,13 +3587,13 @@ describe("adapter-authorized physical routing", () => {
 			headers: {
 				"content-type": "application/json",
 				[RESPONSES_ADAPTER_SECRET_HEADER]: "physical-route-test-secret",
-				"x-better-ccflare-exclude-providers": "anthropic-oauth",
+				"x-hov-router-exclude-providers": "anthropic-oauth",
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-5",
 				messages: [{ role: "user", content: "offline fixture" }],
 				max_tokens: 16,
-				__better_ccflare_codex_passthrough: { model: "gpt-6-astra" },
+				__hov_router_codex_passthrough: { model: "gpt-6-astra" },
 			}),
 		});
 
@@ -3488,5 +3605,121 @@ describe("adapter-authorized physical routing", () => {
 		).toEqual([codex.id]);
 		expect(requests).toHaveLength(1);
 		expect(new URL(requests[0].url).pathname).toContain(codex.id);
+	});
+});
+
+describe("windowless 429 across a plain pool (#916)", () => {
+	function subscriptionAccount(id: string): Account {
+		return {
+			...makeAccount(id),
+			provider: "anthropic",
+			api_key: null,
+			access_token: "offline-token",
+			refresh_token: "offline-refresh",
+			expires_at: Date.now() + 3_600_000,
+			refresh_token_issued_at: Date.now(),
+		} as Account;
+	}
+
+	function apiKeyAnthropicAccount(id: string): Account {
+		return {
+			...makeAccount(id),
+			provider: "anthropic",
+			api_key: "anthropic-test-key",
+			refresh_token: "",
+			access_token: null,
+		} as Account;
+	}
+
+	/** Strategy order is the array order; only OpenRouter ever answers 200. */
+	async function run(accounts: Account[]) {
+		installUsageCollector();
+		const unusedCombo: ComboWithSlots = {
+			id: "unused-combo",
+			name: "Unused combo",
+			description: null,
+			enabled: false,
+			created_at: 0,
+			updated_at: 0,
+			slots: [],
+		};
+		const ctx = makeContext(accounts, unusedCombo, () => accounts);
+		ctx.dbOps.getComboRoutingPolicy = mock(async (family: ComboFamily) => {
+			const policy = makeRoutingPolicy(unusedCombo, family);
+			policy.assignment.enabled = false;
+			return policy;
+		});
+		const restore = installMockRoutingProviders(["anthropic", "openrouter"]);
+		registerProvider({
+			...makeMockRoutingProvider("anthropic"),
+			buildUrl: (_path, _search, account) =>
+				`https://api.anthropic.com/offline/${account?.id}`,
+		});
+		const calls: string[] = [];
+		globalThis.fetch = mock(async (input: Request) => {
+			const id = new URL(input.url).pathname.split("/").at(-1) ?? "";
+			calls.push(id);
+			if (input.url.includes("/openrouter/"))
+				return new Response(JSON.stringify({ type: "message", content: [] }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			return windowless429Response();
+		}) as typeof fetch;
+		try {
+			const request = makeProxyRequest("claude-opus-4-5");
+			const response = await handleProxy(request, new URL(request.url), ctx);
+			return { calls, response };
+		} finally {
+			restore();
+		}
+	}
+
+	it("still falls back to another provider without retrying the other subscription accounts", async () => {
+		const { calls, response } = await run([
+			subscriptionAccount("plain-a"),
+			subscriptionAccount("plain-b"),
+			subscriptionAccount("plain-c"),
+			makeOpenRouterAccount("plain-openrouter"),
+		]);
+		expect(calls).toEqual(["plain-a", "plain-openrouter"]);
+		expect(response.status).toBe(200);
+	});
+
+	it("returns the same route_unavailable 503 after one send when only subscription accounts remain", async () => {
+		const accounts = [
+			subscriptionAccount("plain-a"),
+			subscriptionAccount("plain-b"),
+			subscriptionAccount("plain-c"),
+		];
+		const { calls, response } = await run(accounts);
+		expect(calls).toEqual(["plain-a"]);
+		expect(response.status).toBe(503);
+		expect(response.headers.get("retry-after")).toBeNull();
+		expect(response.headers.get("x-hov-router-recovery-scope")).toBeNull();
+		const body = (await response.json()) as { error: { code: string } };
+		expect(body.error.code).toBe("route_unavailable");
+		for (const account of accounts) {
+			expect(account.rate_limited_until).toBeNull();
+			expect(account.consecutive_rate_limits).toBe(0);
+		}
+	});
+
+	it("still tries an API-key Anthropic account, which production never measured", async () => {
+		const { calls } = await run([
+			subscriptionAccount("plain-a"),
+			apiKeyAnthropicAccount("plain-key"),
+			subscriptionAccount("plain-b"),
+		]);
+		expect(calls).toEqual(["plain-a", "plain-key"]);
+	});
+
+	it("does not skip subscription accounts after an API-key account's windowless 429", async () => {
+		const { calls } = await run([
+			apiKeyAnthropicAccount("plain-key"),
+			subscriptionAccount("plain-a"),
+			subscriptionAccount("plain-b"),
+		]);
+		expect(calls).toEqual(["plain-key", "plain-a"]);
 	});
 });

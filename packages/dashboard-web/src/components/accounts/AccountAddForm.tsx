@@ -2,7 +2,7 @@ import type {
 	ComboRoutingPreviewResult,
 	DeviceSetupJobView,
 	DeviceSetupProvider,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type DeviceSetupInitRequest } from "../../api";
 import { useDeviceSetupJob } from "../../hooks/queries";
@@ -433,7 +433,6 @@ export function AccountAddForm({
 		}
 	}, [activeDeviceSetup, observedDeviceJob, transitionAccountSetup]);
 
-	// Load AWS profiles when bedrock mode is selected
 	useEffect(() => {
 		if (newAccount.mode === "bedrock") {
 			setLoadingProfiles(true);
@@ -752,7 +751,6 @@ export function AccountAddForm({
 				region: newAccount.region || "global",
 				priority: newAccount.priority,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -800,7 +798,6 @@ export function AccountAddForm({
 					modelMappings: zaiModelMappings,
 				}),
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -816,7 +813,6 @@ export function AccountAddForm({
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -861,7 +857,6 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for NanoGPT accounts");
 				return;
 			}
-			// Build model mappings from form fields
 			const modelMappings = buildAccountModelMappings(newAccount);
 			// For NanoGPT accounts, we don't need OAuth flow
 			const identity = await onAddNanoGPTAccount({
@@ -872,7 +867,6 @@ export function AccountAddForm({
 				modelMappings:
 					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -939,7 +933,6 @@ export function AccountAddForm({
 				);
 				return;
 			}
-			// Build model mappings object
 			const modelMappings = buildAccountModelMappings(newAccount);
 
 			// For Anthropic-compatible accounts, we don't need OAuth flow and use default tier
@@ -951,7 +944,6 @@ export function AccountAddForm({
 				modelMappings:
 					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
 			});
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -970,7 +962,6 @@ export function AccountAddForm({
 				return;
 			}
 
-			// Build model mappings object
 			const modelMappings = buildAccountModelMappings(newAccount);
 
 			// For OpenAI-compatible accounts, we don't need OAuth flow
@@ -983,7 +974,6 @@ export function AccountAddForm({
 					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
 			});
 
-			// Reset form and signal success
 			await completeCreatedAccount(identity);
 			return;
 		}
@@ -1024,12 +1014,10 @@ export function AccountAddForm({
 		const { authUrl, sessionId } = await onAddAccount(accountParams);
 		setSessionId(sessionId);
 
-		// Open auth URL in new tab
 		if (typeof window !== "undefined") {
 			window.open(authUrl, "_blank");
 		}
 
-		// Move to code entry step
 		setAuthStep("code");
 	};
 
@@ -1150,7 +1138,7 @@ export function AccountAddForm({
 
 	return (
 		<div className="space-y-4 mb-6 p-4 border rounded-lg">
-			<h4 className="font-medium">
+			<h3 className="font-medium">
 				{routingStage === "finalizing"
 					? "Finalizing account setup"
 					: routingStage === "outcome"
@@ -1158,7 +1146,7 @@ export function AccountAddForm({
 						: authStep === "form"
 							? "Add New Account"
 							: "Enter Authorization Code"}
-			</h4>
+			</h3>
 			{authStep === "form" &&
 				routingStage !== "finalizing" &&
 				routingStage !== "outcome" && (
@@ -1247,38 +1235,38 @@ export function AccountAddForm({
 							</Select>
 						</div>
 						{newAccount.mode === "codex" && (
-							<div className="space-y-3">
+							<div className="space-y-3" role="status" aria-live="polite">
 								{codexStep === "idle" && (
-									<div className="bg-blue-50 dark:bg-blue-950 p-3 rounded-lg">
-										<p className="text-sm text-blue-900 dark:text-blue-100 font-medium mb-1">
+									<div className="bg-(--info-soft) p-3 rounded-lg">
+										<p className="text-sm text-(--info) font-medium mb-1">
 											Device Code Authentication
 										</p>
-										<p className="text-xs text-blue-800 dark:text-blue-200">
+										<p className="text-xs text-(--info)">
 											Click the button below to start Codex authentication. A
 											browser tab will open for you to authorize.
 										</p>
 									</div>
 								)}
 								{codexStep === "pending" && (
-									<div className="bg-blue-50 dark:bg-blue-950 p-3 rounded-lg space-y-2">
-										<p className="text-sm text-blue-900 dark:text-blue-100 font-medium">
+									<div className="bg-(--info-soft) p-3 rounded-lg space-y-2">
+										<p className="text-sm text-(--info) font-medium">
 											Waiting for authorization...
 										</p>
-										<p className="text-xs text-blue-800 dark:text-blue-200">
+										<p className="text-xs text-(--info)">
 											Enter this code in the browser tab:
 										</p>
-										<p className="text-xs text-blue-800 dark:text-blue-200">
+										<p className="text-xs text-(--info)">
 											This setup continues on the server if you navigate away.
 										</p>
 										<div className="flex items-center gap-2">
-											<code className="text-lg font-mono font-bold tracking-widest bg-blue-100 dark:bg-blue-900 text-blue-900 dark:text-blue-100 px-3 py-1 rounded">
+											<code className="text-lg font-mono font-bold tracking-widest bg-(--info-soft) text-(--info) px-3 py-1 rounded">
 												{codexUserCode}
 											</code>
 											<a
 												href={codexVerificationUrl}
 												target="_blank"
 												rel="noreferrer"
-												className="text-xs text-blue-700 dark:text-blue-300 underline"
+												className="text-xs text-(--info) underline"
 											>
 												Open browser
 											</a>
@@ -1286,20 +1274,18 @@ export function AccountAddForm({
 									</div>
 								)}
 								{codexStep === "complete" && (
-									<div className="bg-green-50 dark:bg-green-950 p-3 rounded-lg">
-										<p className="text-sm text-green-900 dark:text-green-100 font-medium">
-											Authorization successful! Account added.
+									<div className="bg-(--success-soft) p-3 rounded-lg">
+										<p className="text-sm text-(--success) font-medium">
+											Authorization complete. Account added.
 										</p>
 									</div>
 								)}
 								{codexStep === "error" && (
-									<div className="bg-red-50 dark:bg-red-950 p-3 rounded-lg space-y-2">
-										<p className="text-sm text-red-900 dark:text-red-100 font-medium">
+									<div className="bg-(--danger-soft) p-3 rounded-lg space-y-2">
+										<p className="text-sm text-(--danger) font-medium">
 											Authentication failed
 										</p>
-										<p className="text-xs text-red-800 dark:text-red-200">
-											{codexError}
-										</p>
+										<p className="text-xs text-(--danger)">{codexError}</p>
 										<Button
 											variant="outline"
 											size="sm"
@@ -1315,38 +1301,38 @@ export function AccountAddForm({
 							</div>
 						)}
 						{newAccount.mode === "qwen" && (
-							<div className="space-y-3">
+							<div className="space-y-3" role="status" aria-live="polite">
 								{qwenStep === "idle" && (
-									<div className="bg-blue-50 dark:bg-blue-950 p-3 rounded-lg">
-										<p className="text-sm text-blue-900 dark:text-blue-100 font-medium mb-1">
+									<div className="bg-(--info-soft) p-3 rounded-lg">
+										<p className="text-sm text-(--info) font-medium mb-1">
 											Device Code Authentication
 										</p>
-										<p className="text-xs text-blue-800 dark:text-blue-200">
+										<p className="text-xs text-(--info)">
 											Click the button below to start Qwen authentication. A
 											browser tab will open for you to authorize.
 										</p>
 									</div>
 								)}
 								{qwenStep === "pending" && (
-									<div className="bg-blue-50 dark:bg-blue-950 p-3 rounded-lg space-y-2">
-										<p className="text-sm text-blue-900 dark:text-blue-100 font-medium">
+									<div className="bg-(--info-soft) p-3 rounded-lg space-y-2">
+										<p className="text-sm text-(--info) font-medium">
 											Waiting for authorization...
 										</p>
-										<p className="text-xs text-blue-800 dark:text-blue-200">
+										<p className="text-xs text-(--info)">
 											Enter this code in the browser tab:
 										</p>
-										<p className="text-xs text-blue-800 dark:text-blue-200">
+										<p className="text-xs text-(--info)">
 											This setup continues on the server if you navigate away.
 										</p>
 										<div className="flex items-center gap-2">
-											<code className="text-lg font-mono font-bold tracking-widest bg-blue-100 dark:bg-blue-900 text-blue-900 dark:text-blue-100 px-3 py-1 rounded">
+											<code className="text-lg font-mono font-bold tracking-widest bg-(--info-soft) text-(--info) px-3 py-1 rounded">
 												{qwenUserCode}
 											</code>
 											<a
 												href={qwenAuthUrl}
 												target="_blank"
 												rel="noreferrer"
-												className="text-xs text-blue-700 dark:text-blue-300 underline"
+												className="text-xs text-(--info) underline"
 											>
 												Open browser
 											</a>
@@ -1354,20 +1340,18 @@ export function AccountAddForm({
 									</div>
 								)}
 								{qwenStep === "complete" && (
-									<div className="bg-green-50 dark:bg-green-950 p-3 rounded-lg">
-										<p className="text-sm text-green-900 dark:text-green-100 font-medium">
-											Authorization successful! Account added.
+									<div className="bg-(--success-soft) p-3 rounded-lg">
+										<p className="text-sm text-(--success) font-medium">
+											Authorization complete. Account added.
 										</p>
 									</div>
 								)}
 								{qwenStep === "error" && (
-									<div className="bg-red-50 dark:bg-red-950 p-3 rounded-lg space-y-2">
-										<p className="text-sm text-red-900 dark:text-red-100 font-medium">
+									<div className="bg-(--danger-soft) p-3 rounded-lg space-y-2">
+										<p className="text-sm text-(--danger) font-medium">
 											Authentication failed
 										</p>
-										<p className="text-xs text-red-800 dark:text-red-200">
-											{qwenError}
-										</p>
+										<p className="text-xs text-(--danger)">{qwenError}</p>
 										<Button
 											variant="outline"
 											size="sm"
@@ -1429,13 +1413,13 @@ export function AccountAddForm({
 										Global for best availability, regional for data residency
 									</p>
 								</div>
-								<div className="bg-blue-50 dark:bg-blue-950 p-3 rounded-lg">
-									<p className="text-sm text-blue-900 dark:text-blue-100 font-medium mb-1">
+								<div className="bg-(--info-soft) p-3 rounded-lg">
+									<p className="text-sm text-(--info) font-medium mb-1">
 										Authentication Required
 									</p>
-									<p className="text-xs text-blue-800 dark:text-blue-200">
+									<p className="text-xs text-(--info)">
 										Vertex AI uses Google Cloud credentials. Ensure you've run:{" "}
-										<code className="bg-blue-100 dark:bg-blue-900 px-1 rounded">
+										<code className="bg-(--info-soft) px-1 rounded">
 											gcloud auth application-default login
 										</code>
 									</p>
@@ -1445,13 +1429,13 @@ export function AccountAddForm({
 						{newAccount.mode === "bedrock" && (
 							<>
 								{awsProfiles.length === 0 && !loadingProfiles && (
-									<div className="bg-blue-50 dark:bg-blue-950 p-3 rounded-lg">
-										<p className="text-sm text-blue-900 dark:text-blue-100 font-medium mb-1">
+									<div className="bg-(--info-soft) p-3 rounded-lg">
+										<p className="text-sm text-(--info) font-medium mb-1">
 											No AWS profiles found
 										</p>
-										<p className="text-xs text-blue-800 dark:text-blue-200">
+										<p className="text-xs text-(--info)">
 											Run{" "}
-											<code className="bg-blue-100 dark:bg-blue-900 px-1 rounded">
+											<code className="bg-(--info-soft) px-1 rounded">
 												aws configure
 											</code>{" "}
 											to set up profiles.
@@ -1505,7 +1489,7 @@ export function AccountAddForm({
 											{newAccount.profile &&
 												!newAccount.awsRegion &&
 												!loadingProfiles && (
-													<p className="text-xs text-yellow-600 dark:text-yellow-400">
+													<p className="text-xs text-(--warning)">
 														No default region found for this profile. Configure
 														region in ~/.aws/config
 													</p>
@@ -1567,11 +1551,11 @@ export function AccountAddForm({
 												detection. Leave empty to use fuzzy matching.
 											</p>
 										</div>
-										<div className="bg-blue-50 dark:bg-blue-950 p-3 rounded-lg">
-											<p className="text-sm text-blue-900 dark:text-blue-100 font-medium mb-1">
+										<div className="bg-(--info-soft) p-3 rounded-lg">
+											<p className="text-sm text-(--info) font-medium mb-1">
 												Authentication Required
 											</p>
-											<p className="text-xs text-blue-800 dark:text-blue-200">
+											<p className="text-xs text-(--info)">
 												Bedrock uses AWS credentials from the selected profile.
 												Ensure your credentials are configured.
 											</p>
@@ -2257,8 +2241,8 @@ export function AccountAddForm({
 													htmlFor={`deepseek-${family}`}
 													className="text-sm"
 												>
-													{family[0].toUpperCase() + family.slice(1)} model
-													(optional)
+													{family[0].toUpperCase() + family.slice(1)} Model
+													(Optional)
 												</Label>
 												<Input
 													id={`deepseek-${family}`}

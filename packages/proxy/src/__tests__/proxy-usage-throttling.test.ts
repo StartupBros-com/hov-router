@@ -7,8 +7,8 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import { usageCache } from "@better-ccflare/providers";
-import type { Account } from "@better-ccflare/types";
+import { usageCache } from "@hov-router/providers";
+import type { Account } from "@hov-router/types";
 import type { ProxyContext } from "../handlers";
 import { handleProxy, isReactivelyModelDepleted } from "../proxy";
 import * as usageCollectorModule from "../usage-collector";
@@ -41,7 +41,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		rate_limited_reason: null,
@@ -253,9 +252,7 @@ describe("handleProxy usage throttling", () => {
 		const response = await handleProxy(request, new URL(request.url), ctx);
 		expect(response.status).toBe(503);
 		expect(response.headers.get("retry-after")).toBe("60");
-		expect(response.headers.get("x-better-ccflare-pool-status")).toBe(
-			"exhausted",
-		);
+		expect(response.headers.get("x-hov-router-pool-status")).toBe("exhausted");
 		expect((await response.json()).error.code).toBe("model_pool_exhausted");
 	});
 
@@ -280,9 +277,6 @@ describe("handleProxy usage throttling", () => {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
-					// The integration harness does not initialize the request-history
-					// collector; this header suppresses only terminal history logging.
-					"x-better-ccflare-auto-refresh": "true",
 				},
 				body: JSON.stringify({
 					model: "claude-fable-5",
@@ -298,7 +292,7 @@ describe("handleProxy usage throttling", () => {
 			const response = await handleProxy(request, new URL(request.url), ctx);
 			expect(response.status).toBe(503);
 			expect(response.headers.get("retry-after")).toBe("60");
-			expect(response.headers.get("x-better-ccflare-pool-status")).toBe(
+			expect(response.headers.get("x-hov-router-pool-status")).toBe(
 				"exhausted",
 			);
 			expect((await response.json()).error.code).toBe("model_pool_exhausted");

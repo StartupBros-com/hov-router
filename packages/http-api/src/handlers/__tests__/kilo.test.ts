@@ -1,10 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { existsSync, unlinkSync } from "node:fs";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { DatabaseFactory } from "@better-ccflare/database";
+import type { DatabaseOperations } from "@hov-router/database";
+import { DatabaseFactory } from "@hov-router/database";
 import { createKiloAccountAddHandler } from "../accounts";
 
-// Test database path
 const TEST_DB_PATH = `${process.env.TMPDIR || "/tmp"}/test-kilo-handler.db`;
 
 describe("Kilo Gateway Handler", () => {
@@ -21,11 +20,9 @@ describe("Kilo Gateway Handler", () => {
 			console.warn("Failed to clean up existing test database:", error);
 		}
 
-		// Initialize test database
 		DatabaseFactory.initialize(TEST_DB_PATH);
 		dbOps = DatabaseFactory.getInstance();
 
-		// Create handler
 		handler = createKiloAccountAddHandler(dbOps);
 	});
 
@@ -79,7 +76,7 @@ describe("Kilo Gateway Handler", () => {
 			expect(response.status).toBe(200);
 
 			// Verify the API key was stored
-			const db = dbOps.getDatabase();
+			const db = dbOps.getAdapter().getSQLiteDb();
 			const storedAccount = db
 				.query<{ api_key: string; provider: string }, [string]>(
 					"SELECT api_key, provider FROM accounts WHERE name = ?",
@@ -155,7 +152,7 @@ describe("Kilo Gateway Handler", () => {
 			const response = await handler(request);
 			expect(response.status).toBe(200);
 
-			const db = dbOps.getDatabase();
+			const db = dbOps.getAdapter().getSQLiteDb();
 			const storedAccount = db
 				.query<{ expires_at: number }, [string]>(
 					"SELECT expires_at FROM accounts WHERE name = ?",

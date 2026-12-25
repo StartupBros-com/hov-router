@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 // Import directly from the source file to avoid pulling in the handlers
 // barrel (which transitively imports heavy provider modules just to type
 // resolve).
@@ -39,7 +39,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -81,7 +80,7 @@ describe("createPoolExhaustedResponse — circuit_open", () => {
 
 	// Spec test (2): "Retry-After and the pool-status header are present and
 	// correct."
-	it("sets Retry-After and x-better-ccflare-pool-status for circuit_open", () => {
+	it("sets Retry-After and x-hov-router-pool-status for circuit_open", () => {
 		const accounts = [makeAccount({ name: "account-A" })];
 		const response = createPoolExhaustedResponse(
 			accounts,
@@ -106,9 +105,7 @@ describe("createPoolExhaustedResponse — circuit_open", () => {
 		// its `exhausted` value so existing consumers (dashboard, fleet reaper)
 		// keep treating the response as a transient 503. The cause lives in
 		// `error.type`.
-		expect(response.headers.get("x-better-ccflare-pool-status")).toBe(
-			"exhausted",
-		);
+		expect(response.headers.get("x-hov-router-pool-status")).toBe("exhausted");
 
 		// Content-Type is the same as pool_exhausted — JSON, no surprises for
 		// downstream parsers.

@@ -7,15 +7,21 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import { agentRegistry } from "@better-ccflare/agents";
-import { type CodexCatalogEvt, codexCatalogEvents } from "@better-ccflare/core";
-import { SessionAffinityStrategy } from "@better-ccflare/load-balancer";
-import { handleResponsesRequest } from "@better-ccflare/openai-responses-adapter";
+import { agentRegistry } from "@hov-router/agents";
 import {
+	type CodexCatalogEvt,
+	codexCatalogEvents,
+	LATEST_MYTHOS_MODEL,
+	LATEST_OPUS_MODEL,
+} from "@hov-router/core";
+import { SessionAffinityStrategy } from "@hov-router/load-balancer";
+import { handleResponsesRequest } from "@hov-router/openai-responses-adapter";
+import {
+	CodexProvider,
 	clearDerivedProviderModelDefaults,
 	usageCache,
-} from "@better-ccflare/providers";
-import type { Account, Agent } from "@better-ccflare/types";
+} from "@hov-router/providers";
+import type { Account, Agent, RequestMeta } from "@hov-router/types";
 import { AnthropicDegradedModeCoordinator } from "../anthropic-degraded-mode";
 import {
 	clearCodexModelCacheForTests,
@@ -23,6 +29,10 @@ import {
 } from "../codex-model-catalog";
 import { DegradedOwnerOverlay } from "../degraded-owner-overlay";
 import type { ProxyContext } from "../handlers";
+import {
+	type RouteBindingHistoryReader,
+	restoreModelRouteBindings,
+} from "../model-route-binding-restore";
 import {
 	ModelRouteSessionRegistry,
 	parseModelRouteProfiles,
@@ -62,6 +72,8 @@ const codexModelCatalogModule = await import("../codex-model-catalog");
 const serverToolReplayRuntimeModule = await import(
 	"../server-tool-replay-runtime"
 );
+const webSearchPolicy = await import("../websearch-helper-policy");
+const proxyHandlers = await import("../handlers");
 const { handleProxy } = await import("../proxy");
 
 const PROFILE_MODEL = "claude-bccf-route-pro-primary-sol";
@@ -74,7 +86,7 @@ const ROUTE_ACCOUNT_ID = "route-account-secret";
 const SECOND_PROFILE_MODEL = "claude-bccf-route-second-route";
 const SECOND_ROUTE_ACCOUNT_ID = "second-route-secret";
 const ADAPTER_SECRET = "profile-test-process-secret";
-const ADAPTER_SECRET_HEADER = "x-better-ccflare-responses-adapter-secret";
+const ADAPTER_SECRET_HEADER = "x-hov-router-responses-adapter-secret";
 const originalFetch = globalThis.fetch;
 let restoreUsageCollector = (): void => {};
 let usageHandleStart = mock(
@@ -124,6 +136,164 @@ afterEach(() => {
 	globalThis.fetch = originalFetch;
 });
 
+describe("exact profile private WebSearch authorization", () => {
+	it.each([
+		"picker",
+		"stock",
+		"child",
+	])("authorizes %s helpers without enabling a new upstream send", async (form) => {
+		const registry = makeRegistry({
+			webSearchHelper: { accountIds: ["native-search"] },
+		});
+		const harness = makeContext(registry);
+		const { createReadyServerToolReplayRuntimeForTest } = await import(
+			"./helpers/server-tool-replay-runtime"
+		);
+		harness.ctx.serverToolReplay =
+			await createReadyServerToolReplayRuntimeForTest();
+		const upstream = installJsonUpstream();
+		const session = { "x-claude-code-session-id": `private-helper-${form}` };
+		const root = await handleProxy(
+			apiRequest("/v1/messages", PROFILE_MODEL, session),
+			new URL("https://proxy.local/v1/messages"),
+			harness.ctx,
+			"key-1",
+		);
+		expect(root.status).toBe(200);
+		await root.text();
+		const spy = spyOn(webSearchPolicy, "authorizeWebSearchHelper");
+		try {
+			const response = await handleProxy(
+				apiRequest(
+					"/v1/messages",
+					form === "picker" ? PROFILE_MODEL : CHILD_MODEL,
+					{
+						...session,
+						...(form === "child"
+							? {
+									"x-claude-code-agent-id": "child-search",
+									"x-claude-code-parent-agent-id": "root",
+								}
+							: {}),
+					},
+					{ tools: [{ type: "web_search_20250305", name: "web_search" }] },
+				),
+				new URL("https://proxy.local/v1/messages"),
+				harness.ctx,
+				"key-1",
+			);
+			expect(response.status).toBe(503);
+			const call = spy.mock.calls.at(-1);
+			if (!call) throw new Error("Expected authorization evaluation");
+			const scope = webSearchPolicy.getWebSearchHelperScope(call[0]);
+			expect(scope?.source).toBe(form === "picker" ? "explicit" : "inherited");
+			expect(scope?.profile.accountId).toBe(ROUTE_ACCOUNT_ID);
+			expect(call[0].forcedAccountId).toBe(ROUTE_ACCOUNT_ID);
+			expect(call[0].routeExpectedProvider).toBe("test-provider");
+			expect(upstream.fetchMock).toHaveBeenCalledTimes(1);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it.each([
+		false,
+		true,
+	])("public force disables authorization even when empty=%s", async (empty) => {
+		const harness = makeContext(
+			makeRegistry({ webSearchHelper: { accountIds: ["native-search"] } }),
+		);
+		const { createReadyServerToolReplayRuntimeForTest } = await import(
+			"./helpers/server-tool-replay-runtime"
+		);
+		harness.ctx.serverToolReplay =
+			await createReadyServerToolReplayRuntimeForTest();
+		const upstream = installJsonUpstream();
+		const spy = spyOn(webSearchPolicy, "authorizeWebSearchHelper");
+		try {
+			await handleProxy(
+				apiRequest(
+					"/v1/messages",
+					PROFILE_MODEL,
+					{
+						"x-claude-code-session-id": "forced-helper",
+						"x-hov-router-account-id": empty ? "" : ROUTE_ACCOUNT_ID,
+					},
+					{ tools: [{ type: "web_search_20250305", name: "web_search" }] },
+				),
+				new URL("https://proxy.local/v1/messages"),
+				harness.ctx,
+				"key-1",
+			);
+			expect(spy).toHaveBeenCalledTimes(1);
+			const call = spy.mock.calls[0];
+			if (!call) throw new Error("Expected authorization evaluation");
+			expect(webSearchPolicy.getWebSearchHelperScope(call[0])).toBeUndefined();
+			expect(upstream.fetchMock).not.toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("does not authorize history removed by interception", async () => {
+		const harness = makeContext(
+			makeRegistry({ webSearchHelper: { accountIds: ["native-search"] } }),
+		);
+		const { createReadyServerToolReplayRuntimeForTest } = await import(
+			"./helpers/server-tool-replay-runtime"
+		);
+		harness.ctx.serverToolReplay =
+			await createReadyServerToolReplayRuntimeForTest();
+		const upstream = installJsonUpstream();
+		const spy = spyOn(webSearchPolicy, "authorizeWebSearchHelper");
+		const intercept = spyOn(
+			proxyHandlers,
+			"interceptAndModifyRequest",
+		).mockImplementation(async (body) => {
+			body.mutateParsedJson((parsed) => {
+				parsed.messages = [{ role: "user", content: "search now" }];
+			});
+			return {
+				modifiedBody: body.getBuffer(),
+				agentUsed: null,
+				originalModel: PROFILE_MODEL,
+				appliedModel: PROFILE_MODEL,
+				agentAttributionSource: "none" as const,
+			};
+		});
+		try {
+			await handleProxy(
+				apiRequest(
+					"/v1/messages",
+					PROFILE_MODEL,
+					{ "x-claude-code-session-id": "intercepted-helper" },
+					{
+						tools: [{ type: "web_search_20250305", name: "web_search" }],
+						messages: [
+							{ role: "assistant", content: "old search" },
+							{ role: "user", content: "search now" },
+						],
+					},
+				),
+				new URL("https://proxy.local/v1/messages"),
+				harness.ctx,
+				"key-1",
+			);
+			expect(spy).toHaveBeenCalledTimes(1);
+			const call = spy.mock.calls[0];
+			if (!call) throw new Error("Expected authorization evaluation");
+			const [meta, input] = call;
+			expect(webSearchPolicy.isFreshWebSearchHelper(input.body)).toBe(true);
+			expect(input.originalEligible).toBe(false);
+			expect(webSearchPolicy.getWebSearchHelperScope(meta)).toBeUndefined();
+			expect(upstream.fetchMock).not.toHaveBeenCalled();
+		} finally {
+			spy.mockRestore();
+			intercept.mockRestore();
+		}
+	});
+});
+
 function makeAccount(id = ROUTE_ACCOUNT_ID): Account {
 	return {
 		id,
@@ -155,7 +325,6 @@ function makeAccount(id = ROUTE_ACCOUNT_ID): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -196,7 +365,9 @@ function makeRegistry(
 	);
 }
 
-function makeCapabilityRegistry() {
+function makeCapabilityRegistry(
+	profileOverrides: Record<string, unknown> = {},
+) {
 	return new ModelRouteSessionRegistry(
 		parseModelRouteProfiles(
 			JSON.stringify([
@@ -208,6 +379,7 @@ function makeCapabilityRegistry() {
 					defaultEffort: "xhigh",
 					expectedProvider: "test-provider",
 					expectedPhysicalModel: "gpt-5.6-sol",
+					...profileOverrides,
 				},
 			]),
 		),
@@ -297,7 +469,7 @@ function makeContext(
 		runtime: { port: 8080, clientId: "test" },
 		config: {
 			getCodexImplicitRouteEnabled: () =>
-				process.env.CCFLARE_CODEX_IMPLICIT_ROUTE !== "0",
+				process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE !== "0",
 			getUsageThrottlingFiveHourEnabled: () => false,
 			getUsageThrottlingWeeklyEnabled: () => false,
 			getSystemPromptCacheTtl1h: () => false,
@@ -339,7 +511,7 @@ function apiRequest(
 		headers: {
 			"content-type": "application/json",
 			// Carrier fixtures represent the adapter's synthetic requests by default.
-			...(body.__better_ccflare_codex_passthrough
+			...(body.__hov_router_codex_passthrough
 				? { [ADAPTER_SECRET_HEADER]: ADAPTER_SECRET }
 				: {}),
 			...headers,
@@ -425,7 +597,7 @@ describe("Claude Code gateway model route profiles", () => {
 			"claude-sonnet-5",
 			{},
 			{
-				__better_ccflare_codex_passthrough: { model: "gpt-6-astra" },
+				__hov_router_codex_passthrough: { model: "gpt-6-astra" },
 			},
 		);
 		if (marker === undefined) request.headers.delete(ADAPTER_SECRET_HEADER);
@@ -521,8 +693,8 @@ describe("Claude Code gateway model route profiles", () => {
 		"catalog discovery",
 		"resolver self-expiry",
 	] as const)("returns a retryable selection timeout when implicit route %s exceeds its deadline", async (phase) => {
-		const previous = process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS;
-		process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS = "5";
+		const previous = process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS;
+		process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS = "5";
 		const codex = makeAccount("implicit-timeout-codex");
 		codex.provider = "codex";
 		codex.api_key = null;
@@ -554,7 +726,7 @@ describe("Claude Code gateway model route profiles", () => {
 				"claude-sonnet-5",
 				{},
 				{
-					__better_ccflare_codex_passthrough: { model: "gpt-6-astra" },
+					__hov_router_codex_passthrough: { model: "gpt-6-astra" },
 				},
 			);
 
@@ -590,14 +762,14 @@ describe("Claude Code gateway model route profiles", () => {
 				await ensureCodexModelDefaults(codex, harness.ctx);
 			}
 			if (previous === undefined)
-				delete process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS;
-			else process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS = previous;
+				delete process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS;
+			else process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS = previous;
 		}
 	});
 
 	it("leaves ordinary routing active when the implicit route kill switch is off", async () => {
-		const previous = process.env.CCFLARE_CODEX_IMPLICIT_ROUTE;
-		process.env.CCFLARE_CODEX_IMPLICIT_ROUTE = "0";
+		const previous = process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE;
+		process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE = "0";
 		try {
 			const harness = makeContext();
 			const { requests } = installJsonUpstream();
@@ -606,7 +778,7 @@ describe("Claude Code gateway model route profiles", () => {
 				"claude-sonnet-5",
 				{},
 				{
-					__better_ccflare_codex_passthrough: { model: "gpt-6-astra" },
+					__hov_router_codex_passthrough: { model: "gpt-6-astra" },
 				},
 			);
 
@@ -623,8 +795,8 @@ describe("Claude Code gateway model route profiles", () => {
 			});
 		} finally {
 			if (previous === undefined)
-				delete process.env.CCFLARE_CODEX_IMPLICIT_ROUTE;
-			else process.env.CCFLARE_CODEX_IMPLICIT_ROUTE = previous;
+				delete process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE;
+			else process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE = previous;
 		}
 	});
 
@@ -638,7 +810,7 @@ describe("Claude Code gateway model route profiles", () => {
 				"x-claude-code-agent-id": "implicit-child",
 			},
 			{
-				__better_ccflare_codex_passthrough: { model: "gpt-6-astra" },
+				__hov_router_codex_passthrough: { model: "gpt-6-astra" },
 			},
 		);
 
@@ -669,7 +841,7 @@ describe("Claude Code gateway model route profiles", () => {
 			PROFILE_MODEL,
 			{},
 			{
-				__better_ccflare_codex_passthrough: { model: "gpt-6-astra" },
+				__hov_router_codex_passthrough: { model: "gpt-6-astra" },
 			},
 		);
 
@@ -689,7 +861,7 @@ describe("Claude Code gateway model route profiles", () => {
 	});
 
 	it("leaves model discovery byte-identical with the implicit route enabled or disabled", async () => {
-		const previous = process.env.CCFLARE_CODEX_IMPLICIT_ROUTE;
+		const previous = process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE;
 		try {
 			const harness = makeContext(makeCapabilityRegistry());
 			const { fetchMock } = installJsonUpstream();
@@ -697,9 +869,9 @@ describe("Claude Code gateway model route profiles", () => {
 				const request = new Request("https://proxy.local/v1/models");
 				return handleProxy(request, new URL(request.url), harness.ctx, "key-1");
 			};
-			process.env.CCFLARE_CODEX_IMPLICIT_ROUTE = "0";
+			process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE = "0";
 			const before = await discover();
-			process.env.CCFLARE_CODEX_IMPLICIT_ROUTE = "1";
+			process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE = "1";
 			const after = await discover();
 
 			expect(before.status).toBe(200);
@@ -709,8 +881,8 @@ describe("Claude Code gateway model route profiles", () => {
 			expect(fetchMock).toHaveBeenCalledTimes(0);
 		} finally {
 			if (previous === undefined)
-				delete process.env.CCFLARE_CODEX_IMPLICIT_ROUTE;
-			else process.env.CCFLARE_CODEX_IMPLICIT_ROUTE = previous;
+				delete process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE;
+			else process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE = previous;
 		}
 	});
 
@@ -722,7 +894,7 @@ describe("Claude Code gateway model route profiles", () => {
 			"claude-sonnet-5",
 			{},
 			{
-				__better_ccflare_codex_passthrough: { model: "gpt-unknown-physical" },
+				__hov_router_codex_passthrough: { model: "gpt-unknown-physical" },
 			},
 		);
 
@@ -780,12 +952,17 @@ describe("Claude Code gateway model route profiles", () => {
 		});
 	});
 
-	it("discovers only the hinted Sol picker locally without leaking route metadata", async () => {
+	it("discovers only the hinted Sol picker locally, labelled with the model it serves", async () => {
+		const account = makeAccount();
+		account.name = "pro-primary";
+		account.model_mappings = JSON.stringify({ opus: "gpt-5.6-sol" });
 		const harness = makeContext(
 			makeRegistry({
-				expectedPhysicalModel: "physical-model-secret",
+				displayName: "Operator label",
+				expectedPhysicalModel: "gpt-5.6-sol",
 				clientContextWindowHint: "1m",
 			}),
+			{ accounts: [account] },
 		);
 		const { fetchMock } = installJsonUpstream();
 		const request = new Request(
@@ -806,23 +983,23 @@ describe("Claude Code gateway model route profiles", () => {
 			data: [
 				{
 					id: PROFILE_MODEL_1M,
-					display_name: "GPT-5.6 Sol · pro-primary",
-					description:
-						"One pinned account, no fallback · subagents use the same account",
+					display_name: "gpt-5.6-sol (1M)",
+					description: "pro-primary only · subagents too · no fallback",
 				},
 			],
 			has_more: false,
 		});
 		for (const secret of [
 			"must not leak",
+			"Operator label",
 			ROUTE_ACCOUNT_ID,
 			LOGICAL_MODEL,
-			"physical-model-secret",
 		]) {
 			expect(raw).not.toContain(secret);
 		}
 		expect(harness.providerCanHandle).toHaveBeenCalledTimes(0);
-		expect(harness.getAllAccounts).toHaveBeenCalledTimes(0);
+		// One local account read; never a provider or catalog fetch.
+		expect(harness.getAllAccounts).toHaveBeenCalledTimes(1);
 		expect(harness.getActiveComboForFamily).toHaveBeenCalledTimes(0);
 		expect(harness.getAgentPreference).toHaveBeenCalledTimes(0);
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
@@ -859,6 +1036,68 @@ describe("Claude Code gateway model route profiles", () => {
 		);
 		expect(harness.providerCanHandle).toHaveBeenCalledWith("/v1/models");
 		expect(harness.strategySelect).toHaveBeenCalledTimes(1);
+	});
+
+	it("serves the Codex CLI its own catalog from memory ahead of route discovery", async () => {
+		const codex = makeAccount("catalog-codex-account");
+		codex.provider = "codex";
+		codex.api_key = null;
+		codex.access_token = "codex-test-token";
+		codex.expires_at = Date.now() + 3_600_000;
+		const upstreamBody = JSON.stringify({
+			models: [
+				{ slug: "gpt-6.2-sol", visibility: "list", priority: 1 },
+				{ slug: "codex-auto-review", visibility: "hide", priority: 40 },
+			],
+		});
+		globalThis.fetch = (async () =>
+			new Response(upstreamBody, {
+				status: 200,
+				headers: { "content-type": "application/json", etag: '"cat-1"' },
+			})) as unknown as typeof fetch;
+		// The instance handleProxy imports, as the other catalog seeds here use.
+		const listing = await codexModelCatalogModule.getCodexModels(codex.id, {
+			dbOps: { getAccount: async () => codex },
+			refreshInFlight: new Map(),
+		} as unknown as ProxyContext);
+		expect(listing?.source).toBe("live");
+
+		const harness = makeContext(makeRegistry(), { accounts: [codex] });
+		const { fetchMock } = installJsonUpstream();
+		const request = new Request(
+			"https://proxy.local/v1/models?client_version=0.172.0",
+		);
+		const response = await handleProxy(
+			request,
+			new URL(request.url),
+			harness.ctx,
+			"key-1",
+		);
+
+		expect(response.status).toBe(200);
+		expect(response.headers.get("etag")).toBe('"cat-1"');
+		expect(await response.text()).toBe(upstreamBody);
+		expect(fetchMock).toHaveBeenCalledTimes(0);
+		expect(harness.getAllAccounts).toHaveBeenCalledTimes(0);
+		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
+	});
+
+	it("answers the Codex CLI 404 without an upstream call before any catalog is read", async () => {
+		const harness = makeContext(undefined);
+		const { fetchMock } = installJsonUpstream();
+		const request = new Request(
+			"https://proxy.local/v1/models?client_version=0.172.0",
+		);
+		const response = await handleProxy(
+			request,
+			new URL(request.url),
+			harness.ctx,
+			"key-1",
+		);
+
+		expect(response.status).toBe(404);
+		expect(fetchMock).toHaveBeenCalledTimes(0);
+		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
 	});
 
 	it("routes legacy and hinted Sol picker ids through the same profile", async () => {
@@ -917,6 +1156,128 @@ describe("Claude Code gateway model route profiles", () => {
 			expect((await fetchedJson(request)).model).toBe(LOGICAL_MODEL);
 		}
 		expect(harness.strategySelect).not.toHaveBeenCalled();
+	});
+
+	for (const [family, latest] of [
+		["opus", LATEST_OPUS_MODEL],
+		["mythos", LATEST_MYTHOS_MODEL],
+	] as const) {
+		it(`sends the router's latest model in the family a profile names (${family})`, async () => {
+			const harness = makeContext(makeRegistry({ logicalModel: family }));
+			const { requests } = installJsonUpstream();
+			const root = apiRequest("/v1/messages", PROFILE_MODEL, {
+				"x-claude-code-session-id": `family-named-route-session-${family}`,
+			});
+			expect(
+				(await handleProxy(root, new URL(root.url), harness.ctx, "key-1"))
+					.status,
+			).toBe(200);
+
+			expect(requests).toHaveLength(1);
+			expect(requests[0]?.url).toBe(
+				`https://upstream.test/${ROUTE_ACCOUNT_ID}/v1/messages`,
+			);
+			expect((await fetchedJson(requests[0])).model).toBe(latest);
+			expect(harness.strategySelect).not.toHaveBeenCalled();
+		});
+	}
+
+	it("serves a former picker id through its renamed profile and records the new id", async () => {
+		const harness = makeContext(
+			makeRegistry({ id: "sol-renamed", aliases: ["pro-primary-sol"] }),
+		);
+		const { requests } = installJsonUpstream();
+		const sessionId = "renamed-route-session";
+		const root = apiRequest("/v1/messages", PROFILE_MODEL, {
+			"x-claude-code-session-id": sessionId,
+		});
+		expect(
+			(await handleProxy(root, new URL(root.url), harness.ctx, "key-1")).status,
+		).toBe(200);
+		const child = apiRequest("/v1/messages", PROFILE_MODEL, {
+			"x-claude-code-session-id": sessionId,
+			"x-claude-code-agent-id": "renamed-route-child",
+		});
+		expect(
+			(await handleProxy(child, new URL(child.url), harness.ctx, "key-1"))
+				.status,
+		).toBe(200);
+
+		expect(requests).toHaveLength(2);
+		for (const request of requests) {
+			expect(request.url).toBe(
+				`https://upstream.test/${ROUTE_ACCOUNT_ID}/v1/messages`,
+			);
+			expect((await fetchedJson(request)).model).toBe(LOGICAL_MODEL);
+		}
+		expect(getServedAccountObservation(sessionId)).toMatchObject({
+			accountId: ROUTE_ACCOUNT_ID,
+			routeProfileId: "sol-renamed",
+			models: { requestedModel: PROFILE_MODEL },
+		});
+		expect(harness.strategySelect).not.toHaveBeenCalled();
+		clearSession(sessionId);
+	});
+
+	it("follows a live lane edit on the next request, and fails closed once the lane is deleted (#971)", async () => {
+		const registry = makeRegistry();
+		const harness = makeContext(registry, {
+			accounts: [makeAccount(), makeAccount(SECOND_ROUTE_ACCOUNT_ID)],
+		});
+		const { requests } = installJsonUpstream();
+		const sessionId = "live-edit-session";
+		const send = (model: string, agentId?: string) => {
+			const request = apiRequest("/v1/messages", model, {
+				"x-claude-code-session-id": sessionId,
+				...(agentId ? { "x-claude-code-agent-id": agentId } : {}),
+			});
+			return handleProxy(request, new URL(request.url), harness.ctx, "key-1");
+		};
+		const firstUrl = `https://upstream.test/${ROUTE_ACCOUNT_ID}/v1/messages`;
+		const editedUrl = `https://upstream.test/${SECOND_ROUTE_ACCOUNT_ID}/v1/messages`;
+
+		expect((await send(PROFILE_MODEL)).status).toBe(200);
+		expect(requests.map((request) => request.url)).toEqual([firstUrl]);
+
+		// What PUT /api/route-profiles does to the live registry: same lane id,
+		// new account. No restart, no new registry.
+		registry.setProfiles(
+			parseModelRouteProfiles(
+				JSON.stringify([
+					{
+						id: "pro-primary-sol",
+						displayName: "GPT-5.6 Sol · second account",
+						accountId: SECOND_ROUTE_ACCOUNT_ID,
+						logicalModel: LOGICAL_MODEL,
+						defaultEffort: "xhigh",
+						expectedProvider: "test-provider",
+					},
+				]),
+			),
+		);
+		// A subagent of the session bound before the edit follows the edited lane
+		// at once, before any root request re-binds the session.
+		expect((await send(CHILD_MODEL, "live-edit-child")).status).toBe(200);
+		expect((await send(PROFILE_MODEL)).status).toBe(200);
+		expect(requests.map((request) => request.url)).toEqual([
+			firstUrl,
+			editedUrl,
+			editedUrl,
+		]);
+		expect(getServedAccountObservation(sessionId)).toMatchObject({
+			accountId: SECOND_ROUTE_ACCOUNT_ID,
+			routeProfileId: "pro-primary-sol",
+		});
+
+		registry.setProfiles([]);
+		const removed = await send(PROFILE_MODEL);
+		expect(removed.status).toBe(503);
+		expect(await removed.json()).toMatchObject({
+			error: { type: "model_route_unavailable", reason: "unknown_profile" },
+		});
+		expect(requests).toHaveLength(3);
+		expect(harness.strategySelect).not.toHaveBeenCalled();
+		clearSession(sessionId);
 	});
 
 	it("rewrites an explicit route, pins its account, defaults effort, and records provenance", async () => {
@@ -1833,7 +2194,7 @@ describe("Claude Code gateway model route profiles", () => {
 		const child = apiRequest("/v1/messages", PROFILE_MODEL, {
 			...session,
 			"x-claude-code-agent-id": "claude-code-child",
-			"x-better-ccflare-agent-id": "preferred-header-agent",
+			"x-hov-router-agent-id": "preferred-header-agent",
 		});
 		expect(
 			(await handleProxy(child, new URL(child.url), harness.ctx, "key-1"))
@@ -1867,7 +2228,7 @@ describe("Claude Code gateway model route profiles", () => {
 		const child = apiRequest("/v1/messages", CHILD_MODEL, {
 			...session,
 			"x-claude-code-agent-id": "effective-same-picker-child",
-			"x-better-ccflare-agent-id": "same-picker-preference",
+			"x-hov-router-agent-id": "same-picker-preference",
 		});
 		expect(
 			(await handleProxy(child, new URL(child.url), harness.ctx, "key-1"))
@@ -1900,7 +2261,7 @@ describe("Claude Code gateway model route profiles", () => {
 		const child = apiRequest("/v1/messages", CHILD_MODEL, {
 			...session,
 			"x-claude-code-agent-id": "effective-conflicting-picker-child",
-			"x-better-ccflare-agent-id": "conflicting-picker-preference",
+			"x-hov-router-agent-id": "conflicting-picker-preference",
 		});
 		const response = await handleProxy(
 			child,
@@ -1941,7 +2302,7 @@ describe("Claude Code gateway model route profiles", () => {
 		const child = apiRequest("/v1/messages", CHILD_MODEL, {
 			...session,
 			"x-claude-code-agent-id": "effective-unknown-picker-child",
-			"x-better-ccflare-agent-id": "unknown-picker-preference",
+			"x-hov-router-agent-id": "unknown-picker-preference",
 		});
 		const response = await handleProxy(
 			child,
@@ -1983,7 +2344,7 @@ describe("Claude Code gateway model route profiles", () => {
 		harness.getAgentPreference.mockResolvedValue({ model: PROFILE_MODEL });
 		const nativeRoot = apiRequest("/v1/messages", CHILD_MODEL, {
 			...session,
-			"x-better-ccflare-agent-id": "injected-picker-preference",
+			"x-hov-router-agent-id": "injected-picker-preference",
 		});
 		const rejected = await handleProxy(
 			nativeRoot,
@@ -2026,7 +2387,7 @@ describe("Claude Code gateway model route profiles", () => {
 		};
 		const root = apiRequest("/v1/messages", PROFILE_MODEL, {
 			...session,
-			"x-better-ccflare-agent-id": "native-rewrite-preference",
+			"x-hov-router-agent-id": "native-rewrite-preference",
 		});
 		expect(
 			(await handleProxy(root, new URL(root.url), harness.ctx, "key-1")).status,
@@ -2193,6 +2554,59 @@ describe("Claude Code gateway model route profiles", () => {
 		});
 		expect(harness.getAllAccounts).not.toHaveBeenCalled();
 		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("holds a picker child until the startup binding restore settles, then routes it to the restored profile", async () => {
+		const registry = makeRegistry();
+		const fallback = makeAccount("normal-route");
+		const harness = makeContext(registry, {
+			accounts: [makeAccount(), fallback],
+			normalAccountId: fallback.id,
+		});
+		const { fetchMock, requests } = installJsonUpstream();
+		type History = Awaited<
+			ReturnType<RouteBindingHistoryReader["listRouteBindingSessions"]>
+		>;
+		let deliver!: (history: History) => void;
+		const reads = [
+			new Promise<History>((resolve) => {
+				deliver = resolve;
+			}),
+		];
+		const reader: RouteBindingHistoryReader = {
+			listRouteBindingSessions: async () => (await reads.shift()) ?? [],
+		};
+		const restoring = restoreModelRouteBindings({ registry, reader });
+		// The same child the previous test refuses as unbound, sent by the
+		// session the replaced process had bound before the deploy.
+		const child = apiRequest("/v1/messages", PROFILE_MODEL, {
+			"x-claude-code-session-id": "restored-session",
+			"x-claude-code-agent-id": "child-after-deploy",
+		});
+		const pending = handleProxy(
+			child,
+			new URL(child.url),
+			harness.ctx,
+			"key-1",
+		);
+		for (let turn = 0; turn < 20; turn++)
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(harness.getAllAccounts).not.toHaveBeenCalled();
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		deliver([
+			{
+				apiKeyId: "key-1",
+				sessionId: "restored-session",
+				routeProfileId: "pro-primary-sol",
+				lastStartedAt: Date.now() - 60_000,
+			},
+		]);
+		expect((await restoring)?.bindingsRestored).toBe(1);
+		const response = await pending;
+		expect(response.status).toBe(200);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
 	});
 
 	it("isolates identical Claude sessions by authenticated api key id", async () => {
@@ -2376,6 +2790,8 @@ describe("Claude Code gateway model route profiles", () => {
 			type: "force_route_unavailable",
 			reason: "not_found",
 		});
+		expect(response.headers.get("x-should-retry")).toBe("false");
+		expect(payload.error.message).toContain("choose another model with /model");
 		expect(payload.error).not.toHaveProperty("account_id");
 		expect(JSON.stringify(payload)).not.toContain(ROUTE_ACCOUNT_ID);
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
@@ -2386,7 +2802,7 @@ describe("Claude Code gateway model route profiles", () => {
 		const harness = makeContext(makeRegistry());
 		const { fetchMock } = installJsonUpstream();
 		const request = apiRequest("/v1/messages", PROFILE_MODEL, {
-			"x-better-ccflare-account-id": "some-other-account",
+			"x-hov-router-account-id": "some-other-account",
 		});
 		const response = await handleProxy(
 			request,
@@ -2403,10 +2819,132 @@ describe("Claude Code gateway model route profiles", () => {
 			type: "force_route_unavailable",
 			reason: "conflicting_force_route",
 		});
+		expect(response.headers.get("x-should-retry")).toBe("false");
 		expect(payload.error).not.toHaveProperty("account_id");
 		expect(JSON.stringify(payload)).not.toContain(ROUTE_ACCOUNT_ID);
 		expect(harness.getAllAccounts).toHaveBeenCalledTimes(0);
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
+		expect(fetchMock).toHaveBeenCalledTimes(0);
+	});
+
+	it.each([
+		["manual", "manual", "false"],
+		["needs-reauthentication", "oauth_invalid_grant", "false"],
+		["overage", "overage", null],
+		["peak-hours", "peak_hours", null],
+	] as const)("tells the client whether a %s pause on an exact route is worth retrying", async (_label, pauseReason, shouldRetry) => {
+		const routed = makeAccount();
+		routed.paused = true;
+		routed.pause_reason = pauseReason;
+		const harness = makeContext(makeRegistry(), { accounts: [routed] });
+		const { fetchMock } = installJsonUpstream();
+		const request = apiRequest("/v1/messages", PROFILE_MODEL);
+
+		const response = await handleProxy(
+			request,
+			new URL(request.url),
+			harness.ctx,
+			"key-1",
+		);
+
+		expect(response.status).toBe(503);
+		expect(response.headers.get("x-should-retry")).toBe(shouldRetry);
+		const payload = (await response.json()) as {
+			error: Record<string, unknown>;
+		};
+		expect(payload.error).toMatchObject({
+			type: "force_route_unavailable",
+			reason: "paused",
+		});
+		expect(String(payload.error.message).includes("/model")).toBe(
+			shouldRetry === "false",
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(0);
+	});
+
+	it.each([
+		["a weekly window spent until days from now", "weekly_all", 72, "false"],
+		["a session window resetting within hours", "session", 2, null],
+	] as const)("tells the client whether %s on an exact route is worth retrying", async (_label, kind, hoursUntilReset, shouldRetry) => {
+		const routed = makeAccount();
+		const resetAt = new Date(Date.now() + hoursUntilReset * 60 * 60 * 1000);
+		usageCache.set(routed.id, {
+			spend: { enabled: false },
+			limits: [
+				{
+					kind,
+					percent: 100,
+					resets_at: resetAt.toISOString(),
+					scope: null,
+					is_active: true,
+				},
+			],
+		} as never);
+		const harness = makeContext(makeRegistry(), { accounts: [routed] });
+		const { fetchMock } = installJsonUpstream();
+		const request = apiRequest("/v1/messages", PROFILE_MODEL);
+
+		const response = await handleProxy(
+			request,
+			new URL(request.url),
+			harness.ctx,
+			"key-1",
+		);
+
+		expect(response.status).toBe(503);
+		expect(response.headers.get("x-should-retry")).toBe(shouldRetry);
+		const payload = (await response.json()) as {
+			error: Record<string, unknown>;
+		};
+		expect(payload.error).toMatchObject({
+			type: "force_route_unavailable",
+			reason: "account_capacity_exhausted",
+		});
+		const message = String(payload.error.message);
+		expect(
+			message.includes(`resets ${resetAt.toISOString()} at the earliest`),
+		).toBe(shouldRetry === "false");
+		expect(message.includes("choose another model with /model")).toBe(
+			shouldRetry === "false",
+		);
+		expect(payload.error).not.toHaveProperty("account_id");
+		expect(JSON.stringify(payload)).not.toContain(ROUTE_ACCOUNT_ID);
+		for (const [name, value] of response.headers) {
+			expect(`${name}: ${value}`).not.toContain(ROUTE_ACCOUNT_ID);
+		}
+		expect(fetchMock).toHaveBeenCalledTimes(0);
+	});
+
+	it.each([
+		["every candidate is paused by an operator", ["manual", "manual"], "false"],
+		["one candidate's pause clears on its own", ["manual", "overage"], null],
+	] as const)("tells the client whether a capability pool is worth retrying when %s", async (_label, pauseReasons, shouldRetry) => {
+		const accounts = pauseReasons.map((pauseReason, index) => {
+			const account = makeAccount(`paused-capability-${index}`);
+			account.paused = true;
+			account.pause_reason = pauseReason;
+			account.model_mappings = JSON.stringify({ opus: "gpt-5.6-sol" });
+			return account;
+		});
+		const harness = makeContext(makeCapabilityRegistry(), { accounts });
+		harness.strategySelect.mockImplementation(
+			(candidates: Account[]) => candidates,
+		);
+		const { fetchMock } = installJsonUpstream();
+		const request = apiRequest("/v1/messages", CAPABILITY_PROFILE_MODEL);
+
+		const response = await handleProxy(
+			request,
+			new URL(request.url),
+			harness.ctx,
+			"key-1",
+		);
+
+		expect(response.status).toBe(503);
+		expect(await response.json()).toMatchObject({
+			error: { type: "force_route_unavailable", reason: "paused" },
+		});
+		expect(response.headers.get("x-should-retry")).toBe(shouldRetry);
 		expect(fetchMock).toHaveBeenCalledTimes(0);
 	});
 
@@ -2459,7 +2997,7 @@ describe("Claude Code gateway model route profiles", () => {
 		const harness = makeContext(makeRegistry());
 		const { fetchMock } = installJsonUpstream();
 		const request = apiRequest("/v1/messages", CHILD_MODEL, {
-			"x-better-ccflare-account-id": "public-missing-account",
+			"x-hov-router-account-id": "public-missing-account",
 		});
 		const response = await handleProxy(
 			request,
@@ -2529,6 +3067,7 @@ describe("Claude Code gateway model route profiles", () => {
 		);
 
 		expect(response.status).toBe(503);
+		expect(response.headers.get("x-should-retry")).toBe("false");
 		expect(await response.json()).toMatchObject({
 			error: { reason: "model_mapping_mismatch" },
 		});
@@ -2803,9 +3342,9 @@ describe("Claude Code gateway model route profiles", () => {
 				homeAction: "initial_commit",
 			},
 		});
-		expect(
-			firstChildResponse.headers.get("x-better-ccflare-route-fallback"),
-		).toBe("profile_requested_model");
+		expect(firstChildResponse.headers.get("x-hov-router-route-fallback")).toBe(
+			"profile_requested_model",
+		);
 		const firstChildUrl = requests[1]?.url;
 		expect(firstChildUrl).toBeString();
 		if (firstChildUrl?.includes(`/${ROUTE_ACCOUNT_ID}/`)) {
@@ -2962,8 +3501,11 @@ describe("catalog-role Codex route profiles", () => {
 		);
 	}
 
-	function makeRoleContext(accounts: Account[]) {
-		const harness = makeContext(makeRoleRegistry(), { accounts });
+	function makeRoleContext(
+		accounts: Account[],
+		registry: ModelRouteSessionRegistry = makeRoleRegistry(),
+	) {
+		const harness = makeContext(registry, { accounts });
 		harness.strategySelect.mockImplementation(
 			(candidates: Account[]) => candidates,
 		);
@@ -2976,6 +3518,8 @@ describe("catalog-role Codex route profiles", () => {
 
 	function installCodexRoleUpstream(
 		initial: readonly string[] = NEXT_GENERATION,
+		/** Answers the Nth (1-based) response request; undefined sends the default success. */
+		respond?: (attempt: number) => Response | undefined,
 	) {
 		let catalog: readonly string[] = initial;
 		let catalogFailure: "rejects" | "hangs" | null = null;
@@ -3007,6 +3551,8 @@ describe("catalog-role Codex route profiles", () => {
 					});
 				}
 				responses.push(request.clone());
+				const answer = respond?.(responses.length);
+				if (answer) return answer;
 				return new Response(
 					`event: response.completed\ndata: ${JSON.stringify({
 						type: "response.completed",
@@ -3084,6 +3630,87 @@ describe("catalog-role Codex route profiles", () => {
 		);
 	}
 
+	it.each([
+		{ label: "explicit max", reasoning: { effort: "max" }, expected: "max" },
+		{ label: "no effort", reasoning: undefined, expected: "xhigh" },
+		{
+			label: "summary only",
+			reasoning: { summary: "auto" },
+			expected: "xhigh",
+		},
+		{
+			label: "invalid effort",
+			reasoning: { effort: "extreme" },
+			expected: null,
+		},
+	])("uses $label from a Responses request on a Codex pool with a default", async ({
+		reasoning,
+		expected,
+	}) => {
+		const account = makeRoleAccount("responses-effort-codex");
+		account.model_mappings = JSON.stringify({ opus: "gpt-5.6-sol" });
+		const registry = makeCapabilityRegistry({ expectedProvider: "codex" });
+		const harness = makeRoleContext([account], registry);
+		const upstream = installCodexRoleUpstream(["gpt-5.6-sol"]);
+		await publish(upstream, account, harness.ctx, ["gpt-5.6-sol"]);
+		const request = new Request("https://proxy.local/v1/responses", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				model: CAPABILITY_PROFILE_MODEL,
+				input: "hello",
+				reasoning,
+			}),
+		});
+		const transform = CodexProvider.prototype.transformRequestBody;
+		const failures: unknown[] = [];
+		// The routing envelope may omit the resolver's specific validation error.
+		const transformSpy =
+			expected === null
+				? spyOn(
+						CodexProvider.prototype,
+						"transformRequestBody",
+					).mockImplementation(async function (this: CodexProvider, ...args) {
+						try {
+							return await transform.apply(this, args);
+						} catch (error) {
+							failures.push(error);
+							throw error;
+						}
+					})
+				: undefined;
+		try {
+			const response = await handleResponsesRequest(
+				request,
+				new URL(request.url),
+				(syntheticRequest, url) =>
+					handleProxy(syntheticRequest, url, harness.ctx, "key-1"),
+				harness.ctx,
+				"key-1",
+			);
+			const responseText = await response.text();
+			if (expected === null) {
+				expect(response.ok, responseText).toBe(false);
+				expect(upstream.responses).toHaveLength(0);
+				expect(failures).toContainEqual(
+					expect.objectContaining({
+						code: "VALIDATION_ERROR",
+						field: "reasoning.effort",
+						message: expect.stringContaining("reasoning.effort must be one of"),
+					}),
+				);
+				return;
+			}
+			expect(response.status, responseText).toBe(200);
+			expect(await upstreamModels(upstream.responses)).toEqual(["gpt-5.6-sol"]);
+			expect(await fetchedJson(upstream.responses[0])).toMatchObject({
+				reasoning: { effort: expected },
+			});
+		} finally {
+			transformSpy?.mockRestore();
+		}
+	});
+
 	describe("plain Codex admission without a route profile", () => {
 		it("resolves a cold account's live catalog frontier for a family request on the first request", async () => {
 			const account = makeRoleAccount("cold-plain-codex-account");
@@ -3107,7 +3734,7 @@ describe("catalog-role Codex route profiles", () => {
 			harness.ctx.dbOps.getAccount = mock(async (id: string) =>
 				id === account.id ? account : null,
 			);
-			const upstream = installCodexRoleUpstream(NEXT_GENERATION);
+			const upstream = installCodexRoleUpstream(REORDERED);
 			expect(codexModelCatalogModule.getKnownCodexModels(account.id)).toBe(
 				null,
 			);
@@ -3120,8 +3747,8 @@ describe("catalog-role Codex route profiles", () => {
 			const first = await send(harness.ctx, "claude-sonnet-4-5");
 			expect(first.response.status, first.text).toBe(200);
 
-			// deriveFamilyDefaults maps sonnet to the catalog's second entry
-			// (priority order: gpt-7-sol), never the compiled DEFAULT_MODEL_MAP
+			// deriveFamilyDefaults maps sonnet to the catalog's newest Sol
+			// (gpt-7-sol), never the compiled DEFAULT_MODEL_MAP
 			// fallback ("gpt-5.3-codex"), proving hasExactPreAdmissionModelIdentity
 			// correctly awaited ensureCodexModelDefaults before admission bound the
 			// attempt's physical model on this, the account's first request.
@@ -3357,16 +3984,16 @@ describe("catalog-role Codex route profiles", () => {
 				() => send(harness.ctx, CHILD_MODEL, child),
 			);
 			expect(racing.response.status, racing.text).toBe(200);
-			expect(
-				racing.response.headers.get("x-better-ccflare-route-fallback"),
-			).toBe("profile_root_model");
+			expect(racing.response.headers.get("x-hov-router-route-fallback")).toBe(
+				"profile_root_model",
+			);
 
 			// The refreshed catalog governs the next descendant request.
 			const later = await send(harness.ctx, CHILD_MODEL, child);
 			expect(later.response.status, later.text).toBe(200);
-			expect(
-				later.response.headers.get("x-better-ccflare-route-fallback"),
-			).toBe("profile_root_model");
+			expect(later.response.headers.get("x-hov-router-route-fallback")).toBe(
+				"profile_root_model",
+			);
 
 			expect(await upstreamModels(upstream.responses)).toEqual([
 				"gpt-7-nova",
@@ -3395,13 +4022,13 @@ describe("catalog-role Codex route profiles", () => {
 			);
 
 			expect(racing.response.status, racing.text).toBe(200);
-			expect(
-				racing.response.headers.get("x-better-ccflare-route-fallback"),
-			).toBe("profile_requested_model");
+			expect(racing.response.headers.get("x-hov-router-route-fallback")).toBe(
+				"profile_requested_model",
+			);
 			expect(await upstreamModels(upstream.responses)).toEqual([
 				"gpt-7-nova",
-				// Sonnet's role in the live catalog, never the carried opus target.
-				"gpt-7-luna",
+				// Haiku's role in the live catalog (the Sol line), never the carried opus target.
+				"gpt-7-sol",
 			]);
 		});
 
@@ -3435,9 +4062,9 @@ describe("catalog-role Codex route profiles", () => {
 			const global = await send(harness.ctx, CHILD_MODEL, child);
 
 			expect(global.response.status, global.text).toBe(200);
-			expect(
-				global.response.headers.get("x-better-ccflare-route-fallback"),
-			).toBe("global_requested_model");
+			expect(global.response.headers.get("x-hov-router-route-fallback")).toBe(
+				"global_requested_model",
+			);
 			expect(upstream.responses).toHaveLength(2);
 			expect(new URL(upstream.responses[0]?.url ?? "").pathname).toEndWith(
 				"/codex/responses",
@@ -3479,18 +4106,23 @@ describe("catalog-role Codex route profiles", () => {
 	it.each([
 		{
 			reason: "catalog_role_mismatch",
+			// The account's own mapping disagrees with its catalog: configuration.
+			shouldRetry: "false",
 			arrange: (account: Account) => {
 				account.model_mappings = JSON.stringify({ opus: "gpt-7-luna" });
 			},
 		},
 		{
 			reason: "catalog_role_unavailable",
+			// A cold catalog loads on a later request.
+			shouldRetry: null,
 			arrange: (account: Account) => {
 				codexModelCatalogModule.clearCodexModelCacheForAccount(account.id);
 			},
 		},
 	] as const)("fails an exact role route closed with force_route_$reason", async ({
 		reason,
+		shouldRetry,
 		arrange,
 	}) => {
 		const account = makeRoleAccount();
@@ -3505,9 +4137,10 @@ describe("catalog-role Codex route profiles", () => {
 		const failed = await send(harness.ctx, ROLE_PICKER);
 
 		expect(failed.response.status).toBe(503);
-		expect(failed.response.headers.get("x-better-ccflare-force-route")).toBe(
+		expect(failed.response.headers.get("x-hov-router-force-route")).toBe(
 			"unavailable",
 		);
+		expect(failed.response.headers.get("x-should-retry")).toBe(shouldRetry);
 		const payload = JSON.parse(failed.text) as {
 			error: Record<string, unknown>;
 		};
@@ -3550,6 +4183,34 @@ describe("catalog-role Codex route profiles", () => {
 		expect(usageHandleEnd.mock.calls.at(-1)?.[0]).toMatchObject({
 			error: "force_route_catalog_role_unavailable",
 		});
+	});
+
+	it.each([
+		["every candidate's mapping disagrees with its catalog", false, "false"],
+		["another candidate's own catalog has not loaded", true, null],
+	] as const)("tells the client whether a role pool mismatch is worth retrying when %s", async (_label, withColdCandidate, shouldRetry) => {
+		const pinnedAway = makeRoleAccount("role-pool-retry-pinned-away");
+		pinnedAway.model_mappings = JSON.stringify({ opus: "gpt-7-luna" });
+		const cold = makeRoleAccount("role-pool-retry-cold");
+		const harness = makeRoleContext(
+			withColdCandidate ? [pinnedAway, cold] : [pinnedAway],
+		);
+		const upstream = installCodexRoleUpstream();
+		await publish(upstream, pinnedAway, harness.ctx, NEXT_GENERATION);
+		// The cold candidate's request-time read of its own listing fails.
+		upstream.failCatalog("rejects");
+
+		const failed = await send(harness.ctx, ROLE_POOL_PICKER);
+
+		expect(failed.response.status).toBe(503);
+		expect(JSON.parse(failed.text)).toMatchObject({
+			error: {
+				type: "force_route_unavailable",
+				reason: "catalog_role_mismatch",
+			},
+		});
+		expect(failed.response.headers.get("x-should-retry")).toBe(shouldRetry);
+		expect(upstream.responses).toHaveLength(0);
 	});
 
 	it("reports each catalog-role fail-closed route on the Codex catalog event bus", async () => {
@@ -3595,8 +4256,63 @@ describe("catalog-role Codex route profiles", () => {
 		}
 	});
 
-	it("discovers role pickers like any other profile without leaking route metadata", async () => {
-		const harness = makeRoleContext([makeRoleAccount()]);
+	it("relabels role pickers from each account's own catalog, following a reorder", async () => {
+		const account = makeRoleAccount();
+		account.name = "codex-role";
+		const harness = makeRoleContext([account]);
+		const upstream = installCodexRoleUpstream();
+		const labels = async () => {
+			const request = new Request("https://proxy.local/v1/models");
+			const response = await handleProxy(
+				request,
+				new URL(request.url),
+				harness.ctx,
+				"key-1",
+			);
+			const body = (await response.json()) as {
+				data: Array<{ id: string; display_name: string }>;
+			};
+			return body.data.map((model) => model.display_name);
+		};
+
+		await publish(upstream, account, harness.ctx, NEXT_GENERATION);
+		expect(await labels()).toEqual([
+			"gpt-7-nova · codex-role",
+			"gpt-7-nova · codex pool",
+		]);
+
+		// OpenAI reordering its priorities moves the opus role to another model;
+		// the picker follows with no config edit.
+		await publish(upstream, account, harness.ctx, REORDERED);
+		expect(await labels()).toEqual([
+			"gpt-7-sol · codex-role",
+			"gpt-7-sol · codex pool",
+		]);
+		const catalogReads = upstream.catalogReads.length;
+		await labels();
+		expect(upstream.catalogReads).toHaveLength(catalogReads);
+	});
+
+	it("hides a role picker whose account is paused", async () => {
+		const account = makeRoleAccount();
+		account.paused = true;
+		const harness = makeRoleContext([account]);
+		installCodexRoleUpstream();
+		const request = new Request("https://proxy.local/v1/models");
+		const response = await handleProxy(
+			request,
+			new URL(request.url),
+			harness.ctx,
+			"key-1",
+		);
+		expect(await response.json()).toEqual({ data: [], has_more: false });
+	});
+
+	it("discovers cold role pickers by their operator labels without leaking route metadata", async () => {
+		// Production account names are never their ids; the id stays a checked secret.
+		const account = makeRoleAccount();
+		account.name = "codex-role";
+		const harness = makeRoleContext([account]);
 		const { fetchMock } = installCodexRoleUpstream();
 		const request = new Request("https://proxy.local/v1/models");
 
@@ -3614,14 +4330,13 @@ describe("catalog-role Codex route profiles", () => {
 				{
 					id: ROLE_PICKER,
 					display_name: "Codex · opus",
-					description:
-						"One pinned account, no fallback · subagents use the same account",
+					description: "codex-role only · subagents too · no fallback",
 				},
 				{
 					id: ROLE_POOL_PICKER,
 					display_name: "Codex pool · opus",
 					description:
-						"Pool of matching accounts, load-balancer order, then error · subagents fall back to normal routing",
+						"codex pool · subagents try the pool first · no fallback",
 				},
 			],
 			has_more: false,
@@ -3635,7 +4350,423 @@ describe("catalog-role Codex route profiles", () => {
 			expect(raw).not.toContain(secret);
 		}
 		expect(fetchMock).not.toHaveBeenCalled();
-		expect(harness.getAllAccounts).not.toHaveBeenCalled();
+		expect(harness.getAllAccounts).toHaveBeenCalledTimes(1);
+	});
+
+	describe("line pools", () => {
+		// A future release is eligible on this account. Sol tops
+		// the listing, so the sonnet slot (index 1) holds Astra; the sonnet
+		// family default follows the Sol line and no longer reads that slot.
+		const SOL_FIRST = ["gpt-7.2-sol", "gpt-6-astra", "gpt-5.6-mini"] as const;
+		const LINE_PICKER = "claude-bccf-route-pro-primary-sol";
+
+		function makeLineContext(accounts: Account[]) {
+			const registry = new ModelRouteSessionRegistry(
+				parseModelRouteProfiles(
+					JSON.stringify([
+						{
+							id: "pro-primary-sol",
+							displayName: "Sol pool",
+							selection: "capability",
+							logicalModel: "claude-sonnet-5",
+							expectedProvider: "codex",
+							physicalModelPolicy: "line",
+							line: "gpt-sol",
+						},
+					]),
+				),
+			);
+			const harness = makeContext(registry, { accounts });
+			harness.strategySelect.mockImplementation(
+				(candidates: Account[]) => candidates,
+			);
+			harness.ctx.dbOps.getAccount = mock(
+				async (id: string) =>
+					accounts.find((account) => account.id === id) ?? null,
+			);
+			return harness;
+		}
+
+		it.each([
+			{ admission: "off" },
+			{ admission: "on" },
+		] as const)("sends the line's model, not the sonnet slot, with context admission $admission", async ({
+			admission,
+		}) => {
+			const previous = process.env.HOV_ROUTER_CONTEXT_ADMISSION;
+			if (admission === "on") process.env.HOV_ROUTER_CONTEXT_ADMISSION = "1";
+			else delete process.env.HOV_ROUTER_CONTEXT_ADMISSION;
+			try {
+				const account = makeRoleAccount(`line-pool-admission-${admission}`);
+				const harness = makeLineContext([account]);
+				const upstream = installCodexRoleUpstream();
+				await publish(upstream, account, harness.ctx, SOL_FIRST);
+				expect(
+					codexModelCatalogModule.getCodexCatalogRoleTarget(
+						account.id,
+						"sonnet",
+					),
+				).toBe("gpt-7.2-sol");
+
+				const routed = await send(harness.ctx, LINE_PICKER);
+
+				expect(routed.response.status, routed.text).toBe(200);
+				expect(await upstreamModels(upstream.responses)).toEqual([
+					"gpt-7.2-sol",
+				]);
+			} finally {
+				if (previous === undefined)
+					delete process.env.HOV_ROUTER_CONTEXT_ADMISSION;
+				else process.env.HOV_ROUTER_CONTEXT_ADMISSION = previous;
+			}
+		});
+
+		it("primes a cold own catalog and sends the line's model on the first request", async () => {
+			const account = makeRoleAccount("line-pool-cold");
+			account.access_token = "token-line-pool-cold";
+			const harness = makeLineContext([account]);
+			const upstream = installCodexRoleUpstream(SOL_FIRST);
+			expect(codexModelCatalogModule.getKnownCodexModels(account.id)).toBe(
+				null,
+			);
+
+			const first = await send(harness.ctx, LINE_PICKER);
+
+			expect(first.response.status, first.text).toBe(200);
+			expect(upstream.catalogReads).toEqual([`Bearer ${account.access_token}`]);
+			expect(await upstreamModels(upstream.responses)).toEqual(["gpt-7.2-sol"]);
+		});
+
+		it("keeps a same-family native child on the line's model", async () => {
+			const account = makeRoleAccount("line-pool-child");
+			const harness = makeLineContext([account]);
+			const upstream = installCodexRoleUpstream();
+			await publish(upstream, account, harness.ctx, SOL_FIRST);
+			const session = { "x-claude-code-session-id": "line-pool-lineage" };
+
+			const root = await send(harness.ctx, LINE_PICKER, session);
+			expect(root.response.status, root.text).toBe(200);
+			const child = await send(harness.ctx, CHILD_MODEL, {
+				...session,
+				"x-claude-code-agent-id": "line-pool-native-child",
+			});
+			expect(child.response.status, child.text).toBe(200);
+
+			expect(await upstreamModels(upstream.responses)).toEqual([
+				"gpt-7.2-sol",
+				"gpt-7.2-sol",
+			]);
+		});
+
+		describe("a child of another family on a line pool", () => {
+			// OpenAI's 2026-12-15 order: the previous Astra moved into the sonnet
+			// slot (index 1) ahead of the newest Sol.
+			const ASTRA_REORDERED = [
+				"gpt-6.3-astra",
+				"gpt-6.2-astra",
+				"gpt-6.2-sol",
+			] as const;
+			const ASTRA_PICKER = "claude-bccf-route-codex-pool-astra";
+
+			function makeAstraLineContext(accounts: Account[]) {
+				const registry = new ModelRouteSessionRegistry(
+					parseModelRouteProfiles(
+						JSON.stringify([
+							{
+								id: "codex-pool-astra",
+								displayName: "Astra pool",
+								selection: "capability",
+								logicalModel: "claude-opus-5",
+								expectedProvider: "codex",
+								physicalModelPolicy: "line",
+								line: "gpt-astra",
+							},
+						]),
+					),
+				);
+				const harness = makeContext(registry, { accounts });
+				harness.strategySelect.mockImplementation(
+					(candidates: Account[]) => candidates,
+				);
+				harness.ctx.dbOps.getAccount = mock(
+					async (id: string) =>
+						accounts.find((account) => account.id === id) ?? null,
+				);
+				return harness;
+			}
+
+			async function sendRootThenChild(
+				lineage: string,
+				catalog: readonly string[],
+				childModel: string,
+			) {
+				const account = makeRoleAccount(lineage);
+				const harness = makeAstraLineContext([account]);
+				const upstream = installCodexRoleUpstream();
+				await publish(upstream, account, harness.ctx, catalog);
+				const session = { "x-claude-code-session-id": lineage };
+
+				const root = await send(harness.ctx, ASTRA_PICKER, session);
+				expect(root.response.status, root.text).toBe(200);
+				const child = await send(harness.ctx, childModel, {
+					...session,
+					"x-claude-code-agent-id": `${lineage}-child`,
+				});
+				expect(child.response.status, child.text).toBe(200);
+				return { account, models: await upstreamModels(upstream.responses) };
+			}
+
+			it("sends a sonnet child the newest Sol, which the sonnet family default now also names", async () => {
+				const { account, models } = await sendRootThenChild(
+					"astra-line-sonnet-child",
+					ASTRA_REORDERED,
+					CHILD_MODEL,
+				);
+				expect(
+					codexModelCatalogModule.getCodexCatalogRoleTarget(
+						account.id,
+						"sonnet",
+					),
+				).toBe("gpt-6.2-sol");
+				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-sol"]);
+			});
+
+			it("falls back to the sonnet slot when the account lists no Sol", async () => {
+				const { models } = await sendRootThenChild(
+					"astra-line-sonnet-child-no-sol",
+					["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-luna"],
+					CHILD_MODEL,
+				);
+				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-astra"]);
+			});
+
+			it("sends a haiku child the newest Sol, the line haiku follows", async () => {
+				const { models } = await sendRootThenChild(
+					"astra-line-haiku-child",
+					["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-luna", "gpt-6.2-sol"],
+					"claude-haiku-4-5",
+				);
+				expect(models).toEqual(["gpt-6.3-astra", "gpt-6.2-sol"]);
+			});
+
+			it("binds Sol for a sonnet child that lands on an account whose catalog was not loaded", async () => {
+				const warm = makeRoleAccount("astra-line-warm");
+				const cold = makeRoleAccount("astra-line-cold");
+				cold.access_token = "codex-test-token-cold";
+				const harness = makeAstraLineContext([warm, cold]);
+				const upstream = installCodexRoleUpstream(ASTRA_REORDERED);
+				await publish(upstream, warm, harness.ctx, ASTRA_REORDERED);
+				expect(codexModelCatalogModule.getKnownCodexModels(cold.id)).toBe(null);
+				const session = { "x-claude-code-session-id": "astra-line-cold" };
+
+				harness.strategySelect.mockImplementation((candidates: Account[]) =>
+					candidates.filter((account) => account.id === warm.id),
+				);
+				const root = await send(harness.ctx, ASTRA_PICKER, session);
+				expect(root.response.status, root.text).toBe(200);
+				harness.strategySelect.mockImplementation((candidates: Account[]) =>
+					candidates.filter((account) => account.id === cold.id),
+				);
+				const child = await send(harness.ctx, CHILD_MODEL, {
+					...session,
+					"x-claude-code-agent-id": "astra-line-cold-child",
+				});
+				expect(child.response.status, child.text).toBe(200);
+
+				expect(await upstreamModels(upstream.responses)).toEqual([
+					"gpt-6.3-astra",
+					"gpt-6.2-sol",
+				]);
+				expect(upstream.responses[1]?.headers.get("authorization")).toContain(
+					"codex-test-token-cold",
+				);
+			});
+
+			it("keeps Sol when Codex replays a sonnet child after rejecting retained reasoning", async () => {
+				const account = makeRoleAccount("astra-line-child-replay");
+				const harness = makeAstraLineContext([account]);
+				const upstream = installCodexRoleUpstream(ASTRA_REORDERED, (attempt) =>
+					attempt === 2
+						? Response.json(
+								{
+									error: {
+										message:
+											"The encrypted content for item rs_bound could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
+									},
+								},
+								{ status: 400 },
+							)
+						: undefined,
+				);
+				await publish(upstream, account, harness.ctx, ASTRA_REORDERED);
+				const session = { "x-claude-code-session-id": "astra-line-replay" };
+
+				const root = await send(harness.ctx, ASTRA_PICKER, session);
+				expect(root.response.status, root.text).toBe(200);
+				const child = await send(
+					harness.ctx,
+					CHILD_MODEL,
+					{ ...session, "x-claude-code-agent-id": "astra-line-replay-child" },
+					{
+						messages: [
+							{ role: "user", content: "initial" },
+							{
+								role: "assistant",
+								content: [
+									{ type: "text", text: "before" },
+									{
+										type: "redacted_thinking",
+										data: "bccfr1.rs_bound.encrypted-payload",
+									},
+									{ type: "text", text: "after" },
+								],
+							},
+							{ role: "user", content: "continue" },
+						],
+					},
+				);
+				expect(child.response.status, child.text).toBe(200);
+
+				expect(await upstreamModels(upstream.responses)).toEqual([
+					"gpt-6.3-astra",
+					"gpt-6.2-sol",
+					"gpt-6.2-sol",
+				]);
+			});
+		});
+
+		it("keeps the line's model when Codex replays after rejecting retained reasoning", async () => {
+			// The replay runs the provider transform again, which on its own maps
+			// the request to the account's sonnet slot (Astra). The replay must still
+			// send the model the attempt was admitted with.
+			const account = makeRoleAccount("line-pool-reasoning-replay");
+			const harness = makeLineContext([account]);
+			const upstream = installCodexRoleUpstream(NEXT_GENERATION, (attempt) =>
+				attempt === 1
+					? Response.json(
+							{
+								error: {
+									message:
+										"The encrypted content for item rs_bound could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
+								},
+							},
+							{ status: 400 },
+						)
+					: undefined,
+			);
+			await publish(upstream, account, harness.ctx, SOL_FIRST);
+
+			const routed = await send(
+				harness.ctx,
+				LINE_PICKER,
+				{},
+				{
+					messages: [
+						{ role: "user", content: "initial" },
+						{
+							role: "assistant",
+							content: [
+								{ type: "text", text: "before" },
+								{
+									type: "redacted_thinking",
+									data: "bccfr1.rs_bound.encrypted-payload",
+								},
+								{ type: "text", text: "after" },
+							],
+						},
+						{ role: "user", content: "continue" },
+					],
+				},
+			);
+
+			expect(routed.response.status, routed.text).toBe(200);
+			expect(await upstreamModels(upstream.responses)).toEqual([
+				"gpt-7.2-sol",
+				"gpt-7.2-sol",
+			]);
+			const replay = await fetchedJson(upstream.responses[1]?.clone());
+			expect(
+				(replay.input as Array<{ type?: string }>).some(
+					(item) => item.type === "reasoning",
+				),
+			).toBe(false);
+		});
+
+		it("keeps the line's model when Codex retries after rejecting cache_control", async () => {
+			// Same hazard as the reasoning replay: the retry re-runs the provider
+			// transform, which alone maps the request to the sonnet slot (Astra).
+			const account = makeRoleAccount("line-pool-cache-control-retry");
+			const harness = makeLineContext([account]);
+			const upstream = installCodexRoleUpstream(NEXT_GENERATION, (attempt) =>
+				attempt === 1
+					? Response.json(
+							{
+								error: {
+									message: "cache_control: Extra inputs are not permitted",
+								},
+							},
+							{ status: 400 },
+						)
+					: undefined,
+			);
+			await publish(upstream, account, harness.ctx, SOL_FIRST);
+
+			const routed = await send(harness.ctx, LINE_PICKER);
+
+			expect(routed.response.status, routed.text).toBe(200);
+			expect(await upstreamModels(upstream.responses)).toEqual([
+				"gpt-7.2-sol",
+				"gpt-7.2-sol",
+			]);
+		});
+
+		it("fails closed without a retry hint when no own catalog lists the line", async () => {
+			const account = makeRoleAccount("line-pool-lacking");
+			const harness = makeLineContext([account]);
+			const upstream = installCodexRoleUpstream();
+			await publish(upstream, account, harness.ctx, [
+				"gpt-6-astra",
+				"gpt-5.6-mini",
+			]);
+
+			const failed = await send(harness.ctx, LINE_PICKER);
+
+			expect(failed.response.status).toBe(503);
+			expect(failed.response.headers.get("x-should-retry")).toBe("false");
+			expect(JSON.parse(failed.text).error).toMatchObject({
+				type: "force_route_unavailable",
+				reason: "catalog_role_mismatch",
+			});
+			expect(upstream.responses).toHaveLength(0);
+		});
+
+		it("labels the picker with the line's model and hides it once no catalog lists the line", async () => {
+			const account = makeRoleAccount("line-pool-label");
+			const harness = makeLineContext([account]);
+			const upstream = installCodexRoleUpstream();
+			const labels = async () => {
+				const request = new Request("https://proxy.local/v1/models");
+				const response = await handleProxy(
+					request,
+					new URL(request.url),
+					harness.ctx,
+					"key-1",
+				);
+				const body = (await response.json()) as {
+					data: Array<{ id: string; display_name: string }>;
+				};
+				return body.data.map((model) => model.display_name);
+			};
+
+			await publish(upstream, account, harness.ctx, SOL_FIRST);
+			expect(await labels()).toEqual(["gpt-7.2-sol"]);
+
+			await publish(upstream, account, harness.ctx, [
+				"gpt-6-astra",
+				"gpt-5.6-mini",
+			]);
+			expect(await labels()).toEqual([]);
+		});
 	});
 
 	describe("request-time priming of cold own catalogs", () => {
@@ -3653,14 +4784,14 @@ describe("catalog-role Codex route profiles", () => {
 			timeoutMs: string,
 			run: () => Promise<T>,
 		): Promise<T> {
-			const previous = process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS;
-			process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS = timeoutMs;
+			const previous = process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS;
+			process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS = timeoutMs;
 			try {
 				return await run();
 			} finally {
 				if (previous === undefined)
-					delete process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS;
-				else process.env.CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS = previous;
+					delete process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS;
+				else process.env.HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS = previous;
 			}
 		}
 
@@ -3715,6 +4846,58 @@ describe("catalog-role Codex route profiles", () => {
 					.sort(),
 			).toEqual([first.id, second.id].sort());
 			expect(await upstreamModels(upstream.responses)).toEqual(["gpt-7-nova"]);
+		});
+
+		// After a deploy, a session's first request can be a stock-model child of a
+		// binding restored from history, before any root has warmed the catalog.
+		// The child carries the profile's policy but no picker id of its own. A
+		// pool admits it on its root's catalog role, so it needs the prime; an
+		// exact route does not hold a stock child to the catalog and stays a
+		// regression guard.
+		it.each([
+			["exact-account", "codex-opus", [ROLE_ACCOUNT_ID]],
+			[
+				"capability-pool",
+				"codex-opus-pool",
+				["restored-pool-first", "restored-pool-second"],
+			],
+		] as const)("serves a restored session's stock-model child on a cold %s role route", async (_shape, profileId, accountIds) => {
+			const accounts = accountIds.map((id) => coldRoleAccount(id));
+			const registry = makeRoleRegistry();
+			const harness = makeRoleContext(accounts, registry);
+			const upstream = installCodexRoleUpstream();
+			const sessionId = `restored-${profileId}`;
+			const restored = await restoreModelRouteBindings({
+				registry,
+				reader: {
+					listRouteBindingSessions: async () => [
+						{
+							apiKeyId: "key-1",
+							sessionId,
+							routeProfileId: profileId,
+							lastStartedAt: Date.now() - 60_000,
+						},
+					],
+				},
+			});
+			expect(restored?.bindingsRestored).toBe(1);
+			for (const account of accounts) {
+				expect(codexModelCatalogModule.getKnownCodexModels(account.id)).toBe(
+					null,
+				);
+			}
+
+			const child = await send(harness.ctx, CHILD_MODEL, {
+				"x-claude-code-session-id": sessionId,
+				"x-claude-code-agent-id": "restored-stock-child",
+			});
+
+			expect(child.response.status, child.text).toBe(200);
+			expect([...upstream.catalogReads].sort()).toEqual(
+				accounts.map(bearer).sort(),
+			);
+			// The stock child keeps its own family's role in the account's catalog.
+			expect(await upstreamModels(upstream.responses)).toEqual(["gpt-7-sol"]);
 		});
 
 		it.each([
@@ -3856,7 +5039,7 @@ describe("catalog-role Codex route profiles", () => {
 			expect(codexModelCatalogModule.getKnownCodexModels(codex.id)).toBe(null);
 		});
 
-		it("never primes for a descendant of an exact-policy pool, a descendant of a catalog-role pool, or an unbound child", async () => {
+		it("never primes for a descendant of an exact-policy pool or an unbound child, and primes for a descendant of a catalog-role pool", async () => {
 			const codex = coldRoleAccount("exact-pool-descendant-codex");
 			codex.model_mappings = JSON.stringify({ opus: "gpt-7-nova" });
 			const normal = makeAccount("exact-pool-descendant-normal");
@@ -3924,8 +5107,9 @@ describe("catalog-role Codex route profiles", () => {
 			expect(upstream.catalogReads).toEqual([bearer(codex), bearer(codex)]);
 
 			// A catalog-role pool root primes its cold candidate ahead of selection.
-			// Only roots prime: a descendant meeting the pool cold under a live
-			// lineage binding reads nothing and fails closed.
+			// So does a descendant: the pool admits it on the root's catalog role,
+			// and a binding can outlive the process that primed it (bindings are
+			// restored at boot), so a descendant can meet the pool cold.
 			const roleSession = {
 				"x-claude-code-session-id": "role-pool-descendant",
 			};
@@ -3933,23 +5117,27 @@ describe("catalog-role Codex route profiles", () => {
 			expect(roleRoot.response.status, roleRoot.text).toBe(200);
 			expect(readsAtSelection).toEqual([0, 1, 2, 3]);
 			codexModelCatalogModule.clearCodexModelCacheForAccount(codex.id);
+			const sentBeforeDescendant = upstream.responses.length;
 			const roleDescendant = await send(harness.ctx, CHILD_MODEL, {
 				...roleSession,
 				"x-claude-code-agent-id": "role-pool-descendant-child",
 			});
-			expect(roleDescendant.response.status).toBe(503);
-			expect(JSON.parse(roleDescendant.text)).toMatchObject({
-				error: {
-					type: "force_route_unavailable",
-					reason: "catalog_role_unavailable",
-				},
-			});
+			expect(roleDescendant.response.status, roleDescendant.text).toBe(200);
+			// The fourth read landed before the descendant's selection.
+			expect(readsAtSelection).toEqual([0, 1, 2, 3, 4]);
 			expect(upstream.catalogReads).toEqual([
 				bearer(codex),
 				bearer(codex),
 				bearer(codex),
+				bearer(codex),
 			]);
-			expect(codexModelCatalogModule.getKnownCodexModels(codex.id)).toBe(null);
+			expect(codexModelCatalogModule.getKnownCodexModels(codex.id)).not.toBe(
+				null,
+			);
+			// The stock child takes its own family's role from the fresh listing.
+			expect(
+				await upstreamModels(upstream.responses.slice(sentBeforeDescendant)),
+			).toEqual(["gpt-7-sol"]);
 		});
 
 		it("primes only refresh-eligible Codex candidates of a role pool", async () => {
@@ -3991,5 +5179,814 @@ describe("catalog-role Codex route profiles", () => {
 			expect(upstream.catalogReads).toEqual([]);
 			expect(upstream.responses).toHaveLength(0);
 		});
+	});
+});
+
+describe("adapter route side requests (#1178)", () => {
+	const SIDE_MODEL = "claude-opus-5-5";
+	const CLAUDE_CODE = { "user-agent": "claude-cli/2.1.340 (external, cli)" };
+	const TOOL = {
+		name: "Bash",
+		description: "Run a command",
+		input_schema: { type: "object", properties: {} },
+	};
+	const CALLER = "api-key-id:key-1";
+	const sideRegistry = (
+		options?: ConstructorParameters<typeof ModelRouteSessionRegistry>[1],
+	) =>
+		makeRegistry(
+			{ exclusiveAccount: true, sideRequests: { model: SIDE_MODEL } },
+			options,
+		);
+	const setup = (registry = sideRegistry()) => {
+		const fallback = makeAccount("normal-route");
+		const harness = makeContext(registry, {
+			accounts: [makeAccount(), fallback],
+			normalAccountId: fallback.id,
+		});
+		return { harness, registry, ...installJsonUpstream() };
+	};
+	const send = async (
+		harness: ReturnType<typeof makeContext>,
+		request: Request,
+	) =>
+		(await handleProxy(request, new URL(request.url), harness.ctx, "key-1"))
+			.status;
+	const bound = (registry: ModelRouteSessionRegistry, sessionId: string) =>
+		registry.peekProfile({
+			callerIdentity: CALLER,
+			requestModel: null,
+			sessionId,
+			isSubagent: true,
+		})?.id;
+
+	it("routes only opted-in compaction to Sonnet without changing the session binding or force route", async () => {
+		const sessionId = "compact-only-session";
+		const headers = { ...CLAUDE_CODE, "x-claude-code-session-id": sessionId };
+		const registry = makeTwoProfileRegistry({
+			sideRequests: { compactModel: "sonnet" },
+		});
+		const fallback = makeAccount("normal-route");
+		const harness = makeContext(registry, {
+			accounts: [makeAccount(), makeAccount(SECOND_ROUTE_ACCOUNT_ID), fallback],
+			normalAccountId: fallback.id,
+		});
+		const { requests } = installJsonUpstream();
+		const picker = "claude-bccf-route-second-route";
+		const compact = {
+			messages: [
+				{
+					role: "user",
+					content:
+						"Your task is to create a detailed summary of the conversation.",
+				},
+			],
+		};
+		const call = (model: string, body: Record<string, unknown>, extra = {}) =>
+			send(
+				harness,
+				apiRequest("/v1/messages", model, { ...headers, ...extra }, body),
+			);
+
+		expect(await call(PROFILE_MODEL, compact)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+		expect(bound(registry, sessionId)).toBe("pro-primary-sol");
+
+		expect(await call(picker, compact)).toBe(200);
+		expect(requests[1]?.url).toContain("/normal-route/");
+		const body = await fetchedJson(requests[1]);
+		expect(body.model).toBe("claude-sonnet-5-5");
+		expect(body.output_config).toBeUndefined();
+		expect(bound(registry, sessionId)).toBe("pro-primary-sol");
+
+		expect(
+			await call(picker, compact, { "x-claude-code-agent-id": "child" }),
+		).toBe(503);
+		expect(
+			await call(picker, compact, {
+				"x-hov-router-account-id": ROUTE_ACCOUNT_ID,
+			}),
+		).toBe(503);
+		expect(requests).toHaveLength(2);
+
+		expect(await call(picker, { tools: [] })).toBe(200);
+		expect(requests[2]?.url).toContain(`/${SECOND_ROUTE_ACCOUNT_ID}/`);
+		expect(bound(registry, sessionId)).toBe("second-route");
+		expect(
+			await call(picker, compact, { "x-claude-code-agent-id": "child" }),
+		).toBe(200);
+		expect(requests[3]?.url).toContain(`/${SECOND_ROUTE_ACCOUNT_ID}/`);
+	});
+
+	it("checks the actual compact envelope before dispatch, never clipping the final prompt", async () => {
+		const { harness, requests } = setup(
+			makeRegistry({ sideRequests: { compactModel: "sonnet" } }),
+		);
+		const compact = (suffix: string) =>
+			apiRequest("/v1/messages", PROFILE_MODEL, CLAUDE_CODE, {
+				tools: [TOOL],
+				messages: [
+					{ role: "user", content: "Keep the deployment local." },
+					{ role: "assistant", content: "界".repeat(700_000) },
+					{
+						role: "user",
+						content: `Your task is to create a detailed summary of the conversation. ${suffix}`,
+					},
+				],
+			});
+		const impossible = compact("界".repeat(700_000));
+		const response = await handleProxy(
+			impossible,
+			new URL(impossible.url),
+			harness.ctx,
+			"key-1",
+		);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { code: "context_length_exceeded" },
+		});
+		expect(requests).toHaveLength(0);
+		expect(await send(harness, compact("Preserve this exact ending."))).toBe(
+			200,
+		);
+		expect(requests).toHaveLength(1);
+		const body = await fetchedJson(requests[0]);
+		expect(body.model).toBe("claude-sonnet-5-5");
+		expect(body.tools).toBeUndefined();
+		const messages = JSON.stringify(body.messages);
+		expect(messages).toContain("Keep the deployment local.");
+		expect(messages).toContain("Preserve this exact ending.");
+		expect(messages).not.toContain("界");
+	});
+
+	it("keeps Astra pool availability out of its opted-in compaction path", async () => {
+		const registry = makeRegistry({
+			id: "astra",
+			accountId: undefined,
+			selection: "capability",
+			expectedProvider: "codex",
+			physicalModelPolicy: "line",
+			line: "gpt-astra",
+			sideRequests: { compactModel: "sonnet" },
+		});
+		// No Codex accounts: the Astra picker should still serve compaction through Sonnet.
+		const { harness, requests } = setup(registry);
+		const picker = "claude-bccf-route-astra";
+		const messages = [
+			{
+				role: "user",
+				content: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.",
+			},
+		];
+		const compact = apiRequest("/v1/messages", picker, CLAUDE_CODE, {
+			messages,
+			tools: [],
+		});
+		expect(await send(harness, compact)).toBe(200);
+		expect(requests[0]?.url).toContain("/normal-route/");
+		expect(await fetchedJson(requests[0])).toMatchObject({
+			model: "claude-sonnet-5-5",
+		});
+
+		const main = apiRequest("/v1/messages", picker, CLAUDE_CODE, {
+			tools: [TOOL],
+		});
+		expect(await send(harness, main)).toBe(503);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("sends a tool-less Claude Code request naming the picker to ordinary routing", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest(
+			"/v1/messages",
+			PROFILE_MODEL,
+			{ ...CLAUDE_CODE, "x-claude-code-session-id": "reader-session" },
+			{ tools: [], thinking: { type: "adaptive" } },
+		);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.url).toBe(
+			"https://upstream.test/normal-route/v1/messages",
+		);
+		const body = await fetchedJson(requests[0]);
+		expect(body).toMatchObject({
+			model: SIDE_MODEL,
+			thinking: { type: "adaptive" },
+		});
+		// The profile's defaultEffort belongs to the route, not to its helpers.
+		expect(body.output_config).toBeUndefined();
+		expect(harness.strategySelect).toHaveBeenCalledTimes(1);
+		// The reservation keeps ordinary routing off the adapter's account.
+		expect(
+			harness.strategySelect.mock.calls[0]?.[0].map((account) => account.id),
+		).toEqual(["normal-route"]);
+		// Selection sees an ordinary request for the side model; the picker id
+		// survives only as the original model.
+		const meta = (
+			harness.strategySelect.mock.calls[0] as unknown as [
+				Account[],
+				RequestMeta,
+			]
+		)[1];
+		expect(meta).toMatchObject({
+			originalModel: PROFILE_MODEL,
+			appliedModel: SIDE_MODEL,
+			requestedLogicalModel: SIDE_MODEL,
+		});
+		expect(meta.routeProfileId ?? null).toBeNull();
+	});
+
+	it("routes a request with no session header the same way", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest("/v1/messages", PROFILE_MODEL, CLAUDE_CODE, {
+			output_config: { format: { type: "json_schema", schema: {} } },
+		});
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain("/normal-route/");
+		expect(await fetchedJson(requests[0])).toMatchObject({ model: SIDE_MODEL });
+	});
+
+	it.each([
+		{ label: "a main-thread turn", body: { tools: [TOOL] } },
+		{
+			label: "a main-thread turn quoting recap mid-sentence",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content:
+							'Why did "The user stepped away and is coming back." appear?',
+					},
+				],
+			},
+		},
+		{
+			label: "a main-thread turn quoting compaction mid-sentence",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content:
+							'Explain "Your task is to create a detailed summary of the conversation" in logs.',
+					},
+				],
+			},
+		},
+	])("keeps $label on the route", async ({ body }) => {
+		const { harness, requests } = setup();
+		const request = apiRequest(
+			"/v1/messages",
+			PROFILE_MODEL,
+			{ ...CLAUDE_CODE, "x-claude-code-session-id": "kept-session" },
+			body,
+		);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+		expect(await fetchedJson(requests[0])).toMatchObject({
+			model: LOGICAL_MODEL,
+		});
+		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
+	});
+
+	it("routes session title and fork_recap to helperModel, and fork_compact to agentModel by default or compactModel when configured, with safe fork distillation", async () => {
+		const HELPER_MODEL = "claude-haiku-5-5";
+		const AGENT_MODEL = "claude-sonnet-5-5";
+		const COMPACT_MODEL = "claude-opus-5-5";
+		const { harness, registry, requests } = setup(
+			makeRegistry({
+				exclusiveAccount: true,
+				sideRequests: {
+					helperModel: HELPER_MODEL,
+					agentModel: AGENT_MODEL,
+				},
+			}),
+		);
+		const session = {
+			...CLAUDE_CODE,
+			"x-claude-code-session-id": "s-forks",
+		};
+		const billingSystem = [
+			{
+				type: "text",
+				text: "x-anthropic-billing-header: cc_version=2.1.341; cc_entrypoint=cli;",
+			},
+			{
+				type: "text",
+				text: "You are Claude Code, Anthropic's official CLI for Claude.",
+			},
+		];
+
+		// Establish main-thread binding
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL],
+				}),
+			),
+		).toBe(200);
+		expect(bound(registry, "s-forks")).toBe("pro-primary-sol");
+
+		// 1. Session title -> helperModel
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					output_config: {
+						format: {
+							type: "json_schema",
+							schema: { properties: { title: { type: "string" } } },
+						},
+					},
+					messages: [{ role: "user", content: "<session>fix auth</session>" }],
+				}),
+			),
+		).toBe(200);
+
+		// 2. Main-thread fork_recap -> helperModel, distilled
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL, { type: "web_search_20250305", name: "web_search" }],
+					tool_choice: { type: "auto" },
+					thinking: { type: "adaptive" },
+					output_config: { effort: "xhigh" },
+					context_management: {
+						edits: [{ type: "clear_thinking_20251015" }],
+					},
+					messages: [
+						{ role: "user", content: "Inspect auth.ts" },
+						{
+							role: "assistant",
+							content: [
+								{ type: "thinking", thinking: "checking", signature: "" },
+								{
+									type: "tool_use",
+									id: "tu_1",
+									name: "Read",
+									input: { file_path: "src/auth.ts" },
+								},
+							],
+						},
+						{
+							role: "user",
+							content: [
+								{
+									type: "tool_result",
+									tool_use_id: "tu_1",
+									content: "export const ok = true;",
+								},
+							],
+						},
+						{
+							role: "assistant",
+							content: [{ type: "text", text: "Looks good." }],
+						},
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: "The user stepped away and is coming back. Recap in under 40 words.",
+								},
+							],
+						},
+					],
+				}),
+			),
+		).toBe(200);
+
+		// 3. Main-thread fork_compact -> agentModel by default (when compactModel omitted), distilled with PreCompact preserved verbatim
+		const preCompactNote =
+			"Preserve these in the summary, verbatim: PR #1216 branch agy-taxonomy";
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL],
+					tool_choice: { type: "auto" },
+					thinking: { type: "adaptive" },
+					output_config: { effort: "xhigh" },
+					context_management: {
+						edits: [{ type: "clear_thinking_20251015" }],
+					},
+					messages: [
+						{ role: "user", content: "Build parity" },
+						{ role: "assistant", content: "Working on it." },
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation.",
+								},
+								{ type: "text", text: preCompactNote },
+							],
+						},
+					],
+				}),
+			),
+		).toBe(200);
+
+		expect(requests.slice(1).map((r) => r.url)).toEqual([
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+		]);
+
+		const titleBody = await fetchedJson(requests[1]);
+		expect(titleBody.model).toBe(HELPER_MODEL);
+
+		const recapBody = await fetchedJson(requests[2]);
+		expect(recapBody.model).toBe(HELPER_MODEL);
+		expect(recapBody.system).toEqual(billingSystem);
+		expect(recapBody.tools).toBeUndefined();
+		expect(recapBody.tool_choice).toBeUndefined();
+		expect(recapBody.thinking).toBeUndefined();
+		expect(recapBody.output_config).toBeUndefined();
+		expect(recapBody.context_management).toBeUndefined();
+		const recapMessagesStr = JSON.stringify(recapBody.messages);
+		expect(recapMessagesStr).not.toContain('"type":"tool_use"');
+		expect(recapMessagesStr).not.toContain('"type":"tool_result"');
+		expect(recapMessagesStr).toContain("Read(src/auth.ts)");
+
+		const compactBody = await fetchedJson(requests[3]);
+		expect(compactBody.model).toBe(AGENT_MODEL);
+		expect(compactBody.system).toEqual(billingSystem);
+		expect(compactBody.tools).toBeUndefined();
+		expect(compactBody.tool_choice).toBeUndefined();
+		expect(compactBody.thinking).toBeUndefined();
+		expect(compactBody.output_config).toBeUndefined();
+		expect(compactBody.context_management).toBeUndefined();
+		expect(JSON.stringify(compactBody.messages)).toContain(preCompactNote);
+		expect(bound(registry, "s-forks")).toBe("pro-primary-sol");
+
+		// 4. Dedicated compactModel overrides agentModel specifically for fork_compact
+		const explicit = setup(
+			makeRegistry({
+				exclusiveAccount: true,
+				sideRequests: {
+					helperModel: HELPER_MODEL,
+					agentModel: AGENT_MODEL,
+					compactModel: COMPACT_MODEL,
+				},
+			}),
+		);
+		expect(
+			await send(
+				explicit.harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					system: billingSystem,
+					tools: [TOOL],
+					messages: [
+						{ role: "user", content: "Build parity" },
+						{ role: "assistant", content: "Working on it." },
+						{
+							role: "user",
+							content: [
+								{
+									type: "text",
+									text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nYour task is to create a detailed summary of the conversation.",
+								},
+								{ type: "text", text: preCompactNote },
+							],
+						},
+					],
+				}),
+			),
+		).toBe(200);
+		const explicitCompactBody = await fetchedJson(explicit.requests[0]);
+		expect(explicitCompactBody.model).toBe(COMPACT_MODEL);
+		expect(explicitCompactBody.tools).toBeUndefined();
+		expect(JSON.stringify(explicitCompactBody.messages)).toContain(
+			preCompactNote,
+		);
+	});
+
+	it("routes tool-less helpers to helperModel and subagents or structured-output tool runs to agentModel", async () => {
+		const HELPER_MODEL = "claude-haiku-5-5";
+		const AGENT_MODEL = "claude-sonnet-5-5";
+		const { harness, registry, requests } = setup(
+			makeRegistry({
+				exclusiveAccount: true,
+				sideRequests: {
+					helperModel: HELPER_MODEL,
+					agentModel: AGENT_MODEL,
+				},
+			}),
+		);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-split" };
+
+		// Establish a main-thread binding first.
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+		expect(bound(registry, "s-split")).toBe("pro-primary-sol");
+
+		// 1. Stateless tool-less helper -> helperModel
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					tools: [],
+					output_config: { format: { type: "json_schema", schema: {} } },
+				}),
+			),
+		).toBe(200);
+
+		// 2. Structured-output headless run with tools -> agentModel
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, {
+					tools: [TOOL],
+					output_config: { format: { type: "json_schema", schema: {} } },
+				}),
+			),
+		).toBe(200);
+
+		// 3. Picker-inheriting subagent -> agentModel
+		expect(
+			await send(
+				harness,
+				apiRequest(
+					"/v1/messages",
+					PROFILE_MODEL,
+					{ ...session, "x-claude-code-agent-id": "split-child-picker" },
+					{ tools: [TOOL] },
+				),
+			),
+		).toBe(200);
+
+		// 4. Stock-model subagent -> preserves its own requested stock model
+		expect(
+			await send(
+				harness,
+				apiRequest(
+					"/v1/messages",
+					CHILD_MODEL,
+					{ ...session, "x-claude-code-agent-id": "split-child-stock" },
+					{ tools: [TOOL] },
+				),
+			),
+		).toBe(200);
+
+		expect(requests.slice(1).map((r) => r.url)).toEqual([
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+		]);
+		expect(await fetchedJson(requests[1])).toMatchObject({
+			model: HELPER_MODEL,
+		});
+		expect(await fetchedJson(requests[2])).toMatchObject({
+			model: AGENT_MODEL,
+		});
+		expect(await fetchedJson(requests[3])).toMatchObject({
+			model: AGENT_MODEL,
+		});
+		expect(await fetchedJson(requests[4])).toMatchObject({
+			model: CHILD_MODEL,
+		});
+		expect(bound(registry, "s-split")).toBe("pro-primary-sol");
+	});
+
+	it("keeps a tool-less request on the route without Claude Code's user agent", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest("/v1/messages", PROFILE_MODEL, {
+			"user-agent": "curl/8.5.0",
+		});
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+	});
+
+	it.each([
+		{ label: "a tool-less request", body: {} },
+		{
+			label: "a session title",
+			body: {
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: { properties: { title: { type: "string" } } },
+					},
+				},
+			},
+		},
+		{
+			label: "a fork_recap request",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content: "The user stepped away and is coming back.",
+					},
+				],
+			},
+		},
+		{
+			label: "a fork_compact request",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content:
+							"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nSummarize.",
+					},
+				],
+			},
+		},
+	])("keeps $label untouched on a profile without sideRequests", async ({
+		body,
+	}) => {
+		const { harness, requests } = setup(
+			makeRegistry({ exclusiveAccount: true }),
+		);
+		const request = apiRequest(
+			"/v1/messages",
+			PROFILE_MODEL,
+			CLAUDE_CODE,
+			body,
+		);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+		if ("tools" in body) {
+			expect((await fetchedJson(requests[0])).tools).toEqual([TOOL]);
+		}
+	});
+
+	it("never moves a token count", async () => {
+		const { harness, requests } = setup();
+		const request = apiRequest(
+			"/v1/messages/count_tokens",
+			PROFILE_MODEL,
+			CLAUDE_CODE,
+		);
+
+		expect(await send(harness, request)).toBe(200);
+		expect(requests[0]?.url).toContain(`/${ROUTE_ACCOUNT_ID}/`);
+	});
+
+	it("neither binds nor clears the session", async () => {
+		const { harness, registry } = setup();
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-bind" };
+		const side = () =>
+			apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [] });
+
+		expect(await send(harness, side())).toBe(200);
+		expect(bound(registry, "s-bind")).toBeUndefined();
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+		expect(bound(registry, "s-bind")).toBe("pro-primary-sol");
+		expect(await send(harness, side())).toBe(200);
+		expect(bound(registry, "s-bind")).toBe("pro-primary-sol");
+	});
+
+	it("sends subagents of a bound session to ordinary routing without refreshing the binding", async () => {
+		const clock = makeClock();
+		const { harness, registry, requests } = setup(
+			sideRegistry({ ttlMs: 1_000, now: clock.now }),
+		);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-child" };
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+
+		clock.advance(999);
+		for (const [agentId, model] of [
+			["stock-child", CHILD_MODEL],
+			["picker-child", PROFILE_MODEL],
+		]) {
+			expect(
+				await send(
+					harness,
+					apiRequest(
+						"/v1/messages",
+						model as string,
+						{ ...session, "x-claude-code-agent-id": agentId as string },
+						{ tools: [TOOL] },
+					),
+				),
+			).toBe(200);
+		}
+		expect(requests.slice(1).map((request) => request.url)).toEqual([
+			"https://upstream.test/normal-route/v1/messages",
+			"https://upstream.test/normal-route/v1/messages",
+		]);
+		expect(await fetchedJson(requests[1])).toMatchObject({
+			model: CHILD_MODEL,
+		});
+		expect(await fetchedJson(requests[2])).toMatchObject({ model: SIDE_MODEL });
+		expect(
+			harness.strategySelect.mock.calls.map((call) =>
+				call[0].map((account) => account.id),
+			),
+		).toEqual([["normal-route"], ["normal-route"]]);
+
+		clock.advance(1);
+		expect(bound(registry, "s-child")).toBeUndefined();
+	});
+
+	it("leaves an inherited subagent's binding refresh alone on a profile without sideRequests", async () => {
+		const clock = makeClock();
+		const { harness, registry, requests } = setup(
+			makeRegistry(
+				{ exclusiveAccount: true },
+				{ ttlMs: 1_000, now: clock.now },
+			),
+		);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-plain" };
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+		clock.advance(999);
+		expect(
+			await send(
+				harness,
+				apiRequest(
+					"/v1/messages",
+					CHILD_MODEL,
+					{ ...session, "x-claude-code-agent-id": "plain-child" },
+					{ tools: [] },
+				),
+			),
+		).toBe(200);
+		clock.advance(1);
+
+		expect(requests.every((r) => r.url.includes(`/${ROUTE_ACCOUNT_ID}/`))).toBe(
+			true,
+		);
+		expect(bound(registry, "s-plain")).toBe("pro-primary-sol");
+	});
+
+	it("does not move a subagent that names another lane's picker", async () => {
+		const registry = new ModelRouteSessionRegistry(
+			parseModelRouteProfiles(
+				JSON.stringify([
+					{
+						id: "pro-primary-sol",
+						displayName: "Side lane",
+						accountId: ROUTE_ACCOUNT_ID,
+						logicalModel: LOGICAL_MODEL,
+						exclusiveAccount: true,
+						sideRequests: { model: SIDE_MODEL },
+					},
+					{
+						id: "second-route",
+						displayName: "Second route",
+						accountId: SECOND_ROUTE_ACCOUNT_ID,
+						logicalModel: "claude-fable-5",
+					},
+				]),
+			),
+		);
+		const { harness, requests } = setup(registry);
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-other" };
+		expect(
+			await send(
+				harness,
+				apiRequest("/v1/messages", PROFILE_MODEL, session, { tools: [TOOL] }),
+			),
+		).toBe(200);
+
+		const status = await send(
+			harness,
+			apiRequest(
+				"/v1/messages",
+				SECOND_PROFILE_MODEL,
+				{ ...session, "x-claude-code-agent-id": "other-lane-child" },
+				{ tools: [TOOL] },
+			),
+		);
+		expect(status).not.toBe(200);
+		expect(requests).toHaveLength(1);
 	});
 });

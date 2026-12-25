@@ -7,7 +7,7 @@ import {
 	CardTitle,
 } from "../ui/card";
 import { HelpPopover } from "../ui/help-popover";
-import { Switch } from "../ui/switch";
+import { SwitchHitArea } from "../ui/switch-row";
 
 export const COMBOS_ENABLED_PATH = "/api/config/combos-enabled";
 
@@ -28,7 +28,7 @@ export function CombosIntroCard() {
 				<div className="flex items-start justify-between gap-4">
 					<div className="space-y-1.5">
 						<CardTitle className="flex items-center gap-2">
-							Combos
+							Use combos for routing
 							<HelpPopover label="How a combo decides which account and model to use">
 								<p>
 									A combo is a list of accounts, in order, tied to one Claude
@@ -66,7 +66,7 @@ export function CombosIntroCard() {
 						<span className="text-sm text-muted-foreground">
 							{enabled ? "On" : "Off"}
 						</span>
-						<Switch
+						<SwitchHitArea
 							checked={enabled}
 							disabled={busy}
 							onCheckedChange={(next) => saveFlag.mutate(next)}
@@ -83,7 +83,7 @@ export function CombosIntroCard() {
 					</p>
 				)}
 				{saveFlag.isError && (
-					<p className="text-destructive">
+					<p className="text-destructive" role="alert">
 						Could not save the setting. Try again.
 					</p>
 				)}

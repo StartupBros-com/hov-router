@@ -1,6 +1,6 @@
-# Contributing to better-ccflare
+# Contributing to HoV Router
 
-Welcome to better-ccflare! We're thrilled that you're interested in contributing to our Claude load balancer project. This document provides guidelines and instructions for contributing to the project.
+Welcome to HoV Router (formerly hov-router)! We're thrilled that you're interested in contributing to our Claude load balancer project. This document provides guidelines and instructions for contributing to the project.
 
 ## Table of Contents
 
@@ -18,7 +18,7 @@ Welcome to better-ccflare! We're thrilled that you're interested in contributing
 
 ## Welcome & Code of Conduct
 
-First off, thank you for considering contributing to better-ccflare! We welcome contributions from everyone, regardless of their background or experience level.
+First off, thank you for considering contributing to HoV Router! We welcome contributions from everyone, regardless of their background or experience level.
 
 ### Our Pledge
 
@@ -64,13 +64,13 @@ Before you begin, ensure you have the following installed:
 
 2. **Clone your fork**:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/better-ccflare.git
-   cd better-ccflare
+   git clone https://github.com/YOUR_USERNAME/hov-router.git
+   cd hov-router
    ```
 
 3. **Add the upstream remote**:
    ```bash
-   git remote add upstream https://github.com/ORIGINAL_OWNER/better-ccflare.git
+   git remote add upstream https://github.com/StartupBros-com/hov-router.git
    ```
 
 4. **Install dependencies**:
@@ -113,37 +113,31 @@ The following environment variables can be used during development:
 **First time setup**: Make sure you've run `bun run build` at least once (see step 5 above).
 
 ```bash
-# Start the server in development mode with hot reload
+# Start the server with hot reload
 bun run dev:server
 
-# In another terminal, start the CLI
-bun run dev:cli
-
-# Or start the CLI interface
+# In another terminal, run the CLI from source
 bun run cli
-
-# Or work on the dashboard (rebuilds on changes)
-bun run dev:dashboard
 ```
 
-**Note**: If you're making changes to the dashboard, use `bun run dev:dashboard` for hot reloading. For other changes, you may need to run `bun run build:dashboard` or `bun run build:cli` to see your changes reflected.
+**Note**: The server serves the dashboard bundle that `bun run build:dashboard` writes to `packages/dashboard-web/dist/`, and the dashboard calls the API on the same origin, so there is no standalone dashboard dev server. After changing dashboard code, re-run `bun run build:dashboard` and restart the server. Run `bun run build:cli` to rebuild the compiled CLI binary.
 
 ### Running Tests
 
-**Note**: The project is currently in the process of setting up a comprehensive test suite. Test infrastructure is not yet implemented.
-
-When implemented, tests will use Bun's built-in test runner:
+Tests use Bun's built-in test runner. Most live beside the code they test, as `*.test.ts` files or in `__tests__/` directories; a few cross-package suites live under `tests/`.
 
 ```bash
+# Run one test file (preferred while iterating)
+bun test packages/core/src/__tests__/errors.test.ts
+
+# Run every test in a package
+bun test packages/core
+
 # Run all tests
 bun test
-
-# Run tests in watch mode
-bun test --watch
-
-# Run tests for a specific package
-bun test packages/core
 ```
+
+Run changed suites one file at a time: a full `bun test` batch can show cross-file mock-isolation failures that do not occur when a file runs alone. In a fresh checkout or worktree, run `bun run build:cli` once first; it generates the gitignored database worker modules some suites import.
 
 ### Important Post-Change Commands
 
@@ -163,10 +157,32 @@ bun run format
 ### Bumping the Bun toolchain
 
 `.bun-version` is the single source of truth: every CI workflow that installs Bun reads it via
-`bun-version-file` and asserts the installed `bun --version` matches (#321). To bump it, edit
-`.bun-version` to the exact new version, run `bun test tests/bun-toolchain-pin.test.ts`, and open a
-PR; the merge gate on that PR is the proof the new version passes. Never restore
-`bun-version: latest` in a workflow: the pin test fails the gate if it comes back.
+`bun-version-file` and asserts the installed `bun --version` matches (#321).
+
+`.bun-version` alone does not decide which Bun builds a binary. `bun-plugin-tailwind`
+peer-depends on `bun`, so `bun install` links the npm `bun` package into `node_modules/.bin`,
+and `bun run` puts that first on `PATH`. Every nested `bun` in a package script therefore runs
+it, including the `bun build --compile` that embeds a runtime in every binary we ship. The root
+`package.json` pins it with an exact `devDependencies.bun`. It must be a devDependency:
+`overrides` does not reach an auto-installed peer, which is how `bun.lock` sat at 1.3.11 through
+earlier bumps (#491).
+
+To bump, in one PR:
+
+1. Edit `.bun-version` to the exact new version.
+2. Set `devDependencies.bun` in the root `package.json` to the same version.
+3. Set `ARG BUN_VERSION` in the `Dockerfile` and `constraints.bun` in `renovate.json` to the
+   same version. Renovate rewrites `bun.lock` with the Bun that `constraints.bun` names; without
+   it, Renovate would use the newest release that `engines.bun` allows.
+4. Run `bun install` to move `bun.lock`'s `bun@` and `@oven/bun-*` entries. Review the lock
+   diff, since a non-frozen install also re-resolves `latest` specifiers such as `@types/bun`.
+5. Run `bun test tests/bun-toolchain-pin.test.ts packages/core/src/dockerfile-provenance.test.ts`.
+   They fail unless every pin agrees.
+
+The merge gate on that PR is the proof the new version passes. `scripts/deploy-hov-router.sh` then
+refuses any build whose toolchain or embedded runtime (`BUN_BE_BUN=1 <binary> --version`)
+differs from `.bun-version`. Never restore `bun-version: latest` in a workflow: the pin test
+fails the gate if it comes back.
 
 ### Repository Agent Instructions
 
@@ -176,14 +192,13 @@ When contributing, document major architectural changes or new patterns in `AGEN
 
 ## Project Structure
 
-better-ccflare is organized as a Bun monorepo with clear separation of concerns:
+HoV Router is organized as a Bun monorepo with clear separation of concerns:
 
 ```
-better-ccflare/
+hov-router/
 ├── apps/                    # Deployable applications
 │   ├── cli/                # Command-line interface
-│   ├── lander/            # Static landing page
-│   ├── server/            # Main HTTP server
+│   └── server/            # Main HTTP server
 ├── packages/              # Shared libraries
 │   ├── cli-commands/      # CLI command implementations
 │   ├── config/            # Configuration management
@@ -211,8 +226,10 @@ better-ccflare/
 
 ### Package Naming Convention
 
-- Apps: Simple names (e.g., `server`, `cli`, `lander`)
-- Packages: Prefixed with `@better-ccflare/` (e.g., `@better-ccflare/core`, `@better-ccflare/database`)
+- Apps: Simple names (e.g., `server`, `cli`)
+- Packages: Prefixed with `@hov-router/` (e.g., `@hov-router/core`, `@hov-router/database`)
+
+New names use HoV Router naming: `hov-router`, `HOV_ROUTER_*`, `x-hov-router-*` and `@hov-router/*`. Do not add a `ccflare` name. Release 8.0.0 renamed the inherited ones ([#1056](https://github.com/StartupBros-com/hov-router/issues/1056)) and refuses them at startup.
 
 ## Coding Standards
 
@@ -307,7 +324,7 @@ bun run lint
 
 1. **Import Order** (automatically organized by Biome):
    - External packages
-   - Internal packages (`@better-ccflare/*`)
+   - Internal packages (`@hov-router/*`)
    - Relative imports
    - Type imports
 
@@ -318,10 +335,10 @@ bun run lint
 
    ```typescript
    // Good
-   import { Database } from '@better-ccflare/database';
-   import { LoadBalancer } from '@better-ccflare/load-balancer';
+   import { Database } from '@hov-router/database';
+   import { LoadBalancer } from '@hov-router/load-balancer';
    import { formatDate } from './utils';
-   import type { Account } from '@better-ccflare/types';
+   import type { Account } from '@hov-router/types';
    
    // Bad
    import { Database } from '../../../packages/database/src';
@@ -357,7 +374,7 @@ We follow the [Conventional Commits](https://www.conventionalcommits.org/) speci
 ### Scope
 
 The scope should be the package or app name:
-- `server`, `cli`, `lander`
+- `server`, `cli`
 - `core`, `database`, `proxy`, `load-balancer`, etc.
 
 ### Examples
@@ -369,7 +386,7 @@ Enhances the session-based strategy to better handle failover scenarios
 while maintaining session affinity. This reduces rate limit occurrences
 and improves overall reliability.
 
-Closes #123
+Refs #123
 
 ---
 
@@ -462,37 +479,20 @@ Add screenshots for UI changes.
 - [ ] Any dependent changes have been merged and published
 
 ## Related Issues
-Closes #(issue number)
+Refs #(issue number)
 ```
 
-### Claude Code Review
-
-This repository includes an automated Claude code review system that can be triggered in two ways:
-
-1. **Automatic Review**: Runs automatically when a new pull request is opened
-2. **Manual Review**: Can be manually triggered by contributors by commenting `/claude-review` on the PR
-
-The manual trigger is only available to:
-- Repository members and collaborators
-- Users who are organization members
-- The pull request author
-
-Example manual trigger comment:
-```
-/claude-review
-```
-
-This will initiate a Claude code review of your pull request changes.
+Use `Refs`, not `Closes` or `Fixes`: merging never deploys this project, so a closing keyword would close the issue before the fix is live. A maintainer closes the issue once the fix is live and, if someone outside the project reported it, that reporter confirms it works for them.
 
 ### Review Process
 
 1. **Manual Checks**: Run `bun run lint`, `bun run typecheck`, and `bun run format` locally
-2. **Code Review**: At least one maintainer must review and approve
+2. **Code Review**: A maintainer may review; `main` requires the two checks below, not an approving review
 3. **Testing**: Reviewer may ask for additional tests or manual testing
 4. **Documentation**: Ensure docs are updated if needed
-5. **Merge**: Maintainer will merge using "Squash and merge"
+5. **Merge**: A maintainer merges a PR from outside the project with a merge commit, so your commits and authorship stay in history; maintainers' own PRs are squash-merged
 
-**Note**: CI/CD is not yet implemented. Contributors must ensure all checks pass locally before submitting PRs. There is also no PR template in the repository yet - please follow the template provided in this guide when creating PRs.
+**Note**: Every pull request runs two required checks, `managed-routing-foundation` (`.github/workflows/managed-routing-postgres.yml`, which splits the test files over 8 machines and passes only when every part does) and `prepare` (`.github/workflows/prepare-router-artifacts.yml`). A branch need not be up to date with `main` to merge; both checks run again on `main` after each merge. `prepare` also fails a pull request whose squash commit release-please cannot parse, and re-runs when you edit the title or description ([how to fix it](hov-router-releases.md#squash-commits-release-please-can-parse)). Run the local checks above before pushing. The repository has no PR template file; follow the template in this guide.
 
 ### After PR is Merged
 
@@ -502,11 +502,11 @@ This will initiate a Claude code review of your pull request changes.
 
 ## Testing Guidelines
 
-**Current Status**: Test infrastructure is not yet implemented. This section describes the planned testing approach.
+See [Running Tests](#running-tests) for how to run them.
 
-### Future Test Structure
+### Test Structure
 
-Tests will be co-located with the code they test:
+Tests live beside the code they test, either as `*.test.ts` files next to the module or in a `__tests__/` directory:
 
 ```
 packages/core/
@@ -518,7 +518,7 @@ packages/core/
 └── package.json
 ```
 
-### Writing Tests (Future Implementation)
+### Writing Tests
 
 1. **Unit Tests**
    - Test individual functions and classes
@@ -528,7 +528,7 @@ packages/core/
 
    ```typescript
    import { describe, it, expect, mock } from 'bun:test';
-   import { calculateAccountWeight } from './utils';
+   import { calculateAccountPriority } from './utils';
    
    describe('calculateAccountPriority', () => {
      it('should return priority 0 for primary accounts', () => {
@@ -662,44 +662,17 @@ We use semantic versioning (SemVer):
 
 ### Release Workflow
 
-1. **Prepare Release**
-   ```bash
-   # Update version in package.json files
-   # Create/Update CHANGELOG.md (if not exists, create following Keep a Changelog format)
-   git checkout -b release/vX.Y.Z
-   ```
+Release-please drafts each release, and nothing publishes one automatically. Never edit a version number, write `CHANGELOG.md` entries or push a release tag by hand.
 
-2. **Create Release PR**
-   - Title: `Release vX.Y.Z`
-   - Include changelog in description
-   - Get approval from maintainers
+1. Give each commit a conventional prefix (see [Commit Message Format](#commit-message-format)). The prefix decides the next version: `fix:` gives a patch, `feat:` a minor, and `!` or a `BREAKING CHANGE` footer a major. `docs:`, `chore:`, `test:` and `style:` alone produce no release.
+2. After the foundation gate passes on `main`, release-please keeps one release pull request open with the next version and its `CHANGELOG.md` entries.
+3. Merging that pull request tags the release and stages a verified **draft** GitHub release. Each verified draft is published as it is cut, after the [pre-publish checks](hov-router-releases.md#publishing-a-verified-draft); a new major version waits for the operator's go.
 
-3. **Merge and Tag**
-   ```bash
-   git checkout main
-   git pull upstream main
-   git tag -a vX.Y.Z -m "Release version X.Y.Z"
-   git push upstream vX.Y.Z
-   ```
-
-4. **Create GitHub Release**
-   - Use the tag
-   - Copy changelog entries
-   - Attach built binaries if applicable
-
-5. **Post-Release**
-   - Announce in discussions/Discord
-   - Update documentation site
-   - Monitor for issues
-
-**Note**: There is no CHANGELOG.md file in the repository yet. When implementing releases, create and maintain a CHANGELOG.md file following the [Keep a Changelog](https://keepachangelog.com/) format.
+The full policy is in [HoV Router release automation](hov-router-releases.md).
 
 ### Emergency Patches
 
-For critical fixes:
-1. Create patch from the release tag
-2. Follow expedited review process
-3. Release as patch version
+Land the fix on `main` as a `fix:` pull request with an expedited review. release-please then proposes it as a patch release like any other change.
 
 ## Getting Help
 
@@ -724,12 +697,12 @@ Contributors are recognized in:
 The CLI functionality provides explicit commands for all operations. Use `bun run cli` with command-line flags:
 
 ```bash
-# If better-ccflare is not installed globally, use:
+# If the hov-router command is not installed globally, use:
 # bun run cli [options]
-# or build and run with: bun run better-ccflare
+# or build and run with: bun run hov-router
 
 # Add a new account
-bun run cli --add-account <name> --mode <max|console|zai|openai-compatible> --priority <number>
+bun run cli --add-account <name> --mode <claude-oauth|console|zai|openai-compatible> --priority <number>
 
 # List all accounts
 bun run cli --list
@@ -749,9 +722,6 @@ bun run cli --clear-history
 
 # View statistics (JSON output)
 bun run cli --stats
-
-# Stream logs
-bun run cli --logs [N]  # Show N lines of history then follow
 
 # Analyze database performance
 bun run cli --analyze
@@ -782,11 +752,8 @@ bun run dev:server
 ### Working with the Dashboard
 
 ```bash
-# Build the dashboard
+# Build the dashboard (the server serves this bundle; restart it after a rebuild)
 bun run build:dashboard
-
-# Run dashboard in development mode
-bun run dev:dashboard
 ```
 
 ### Working with the CLI
@@ -795,7 +762,7 @@ bun run dev:dashboard
 # Run the CLI application
 bun run cli
 # or (builds first, then runs)
-bun run better-ccflare
+bun run hov-router
 
 # Build the CLI
 bun run build:cli
@@ -810,14 +777,13 @@ bun run build
 # Build specific applications
 bun run build:dashboard
 bun run build:cli
-bun run build:lander
 ```
 
 ### Troubleshooting Common Issues
 
 1. **TypeScript errors**: Run `bun run typecheck` to identify issues
 2. **Formatting issues**: Run `bun run format` to auto-fix
-3. **Import errors**: Ensure you're using workspace imports (`@better-ccflare/*`) for cross-package dependencies
+3. **Import errors**: Ensure you're using workspace imports (`@hov-router/*`) for cross-package dependencies
 4. **Database issues**: The SQLite database is created automatically in the data directory
 
-Thank you for contributing to better-ccflare! Your efforts help make Claude AI more accessible to everyone.
+Thank you for contributing to HoV Router! Your efforts help make Claude AI more accessible to everyone.

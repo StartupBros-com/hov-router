@@ -62,8 +62,6 @@ export interface ProviderModelDefaultOverrideInput {
  */
 export type CodexAccountFamilySource =
 	| "account_mapping_pin"
-	| "custom_endpoint_mapping"
-	| "model_fallbacks"
 	| "environment_mapping"
 	| "global_provider_override"
 	| "account_catalog"
@@ -255,13 +253,6 @@ export async function fetchProviderModelDefaultsResponse(): Promise<ProviderMode
 	if (identity) response.codexClientIdentity = identity;
 
 	return response;
-}
-
-/** Default model map for all providers. Malformed input becomes an empty list. */
-export async function fetchProviderModelDefaults(): Promise<
-	ProviderModelDefaults[]
-> {
-	return (await fetchProviderModelDefaultsResponse()).providers;
 }
 
 /**

@@ -1,8 +1,8 @@
-# better-ccflare Data Flow Documentation
+# HoV Router Data Flow Documentation
 
 ## Overview
 
-better-ccflare is a load balancer proxy for Claude API that distributes requests across multiple OAuth accounts to avoid rate limiting. This document details the complete data flow through the system, including request lifecycle, error handling, token refresh, rate limit management, and streaming response capture.
+HoV Router is a load balancer proxy for Claude API that distributes requests across multiple OAuth accounts to avoid rate limiting. This document details the complete data flow through the system, including request lifecycle, error handling, token refresh, rate limit management, and streaming response capture.
 
 ## Table of Contents
 
@@ -22,7 +22,7 @@ better-ccflare is a load balancer proxy for Claude API that distributes requests
 
 ## Architecture Overview
 
-better-ccflare uses a modular architecture with the following key components:
+HoV Router uses a modular architecture with the following key components:
 
 - **Server**: Main HTTP server handling routing between API, dashboard, and proxy requests
 - **Proxy**: Core request forwarding logic with retry, rate limiting, and usage tracking
@@ -36,9 +36,9 @@ better-ccflare uses a modular architecture with the following key components:
 
 ## Overview of Request Lifecycle
 
-The request lifecycle in better-ccflare follows these main stages:
+The request lifecycle in HoV Router follows these main stages:
 
-1. **Request Reception**: Client sends request to better-ccflare server
+1. **Request Reception**: Client sends request to the HoV Router server
 2. **Route Determination**: Server checks if it's an API request, dashboard request, or proxy request
 3. **Request Body Preparation**: Request body is buffered for potential modification and reuse
 4. **Agent Interception**: System detects agent usage in system prompts and modifies model preference if configured
@@ -57,7 +57,7 @@ The request lifecycle in better-ccflare follows these main stages:
 ```mermaid
 sequenceDiagram
     participant Client
-    participant Server as better-ccflare Server
+    participant Server as hov-router Server
     participant Router as API Router
     participant LoadBalancer as Load Balancer
     participant Proxy
@@ -359,7 +359,6 @@ sequenceDiagram
 sequenceDiagram
     participant ResponseHandler
     participant Worker as Post-Processor Worker
-    participant TokenEncoder as Tiktoken Encoder
     participant AsyncWriter
     participant DB
 
@@ -392,9 +391,7 @@ sequenceDiagram
         else content_block_start
             Worker->>Worker: Record firstTokenTimestamp
         else content_block_delta
-            Worker->>TokenEncoder: encode(delta text)
-            TokenEncoder-->>Worker: Token count
-            Worker->>Worker: Update outputTokensComputed
+            Note over Worker: No per-delta token count; output tokens come from the usage payloads
         else message_delta with usage
             Worker->>Worker: Update providerFinalOutputTokens
             Worker->>Worker: Record lastTokenTimestamp
@@ -539,7 +536,7 @@ flowchart LR
     subgraph "Per Request Updates (via AsyncDbWriter)"
         A[Request Start] --> B[enqueue: updateAccountUsage]
         B --> C{Response Type}
-        C -->|Success| D[enqueue: saveRequest<br/>success=true]
+        C -->|Success| D[enqueue: saveRequest<br/>success=true, tokens, cost]
         C -->|Rate Limited| E[enqueue: markAccountRateLimited<br/>+ saveRequest]
         C -->|Error| F[enqueue: saveRequest<br/>with error]
         
@@ -549,9 +546,6 @@ flowchart LR
         
         D --> H[enqueue: updateAccountRateLimitMeta]
         E --> H
-        
-        D --> I[extractUsageInfo]
-        I --> J[enqueue: updateRequestUsage<br/>with cost/tokens]
         
         D --> K[extractTierInfo]
         K --> L[enqueue: updateAccountTier]
@@ -673,11 +667,7 @@ sequenceDiagram
         Request->>AsyncWriter: enqueue(updateAccountTier)
     end
     
-    alt Streaming Response
-        Note over Request: Response sent to client
-        Request->>AsyncWriter: enqueue(updateRequestUsage)
-        Note over AsyncWriter: Usage data queued after extraction
-    end
+    Note over Request,AsyncWriter: The usage collector enqueues saveRequest once the response ends. It carries the token counts and cost, and nothing writes them again.
     
     Note over AsyncWriter,DB: Background Processing (every 100ms)
     
@@ -736,7 +726,7 @@ flowchart TD
 
 ## Summary
 
-The better-ccflare data flow is designed to:
+The HoV Router data flow is designed to:
 
 1. **Maximize availability** through multiple account rotation and retry logic
 2. **Prevent stampedes** with singleton token refresh promises

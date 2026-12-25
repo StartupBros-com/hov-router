@@ -1,12 +1,22 @@
-import { getModelFamily } from "@better-ccflare/core";
-import type { RoutePhysicalModelPolicy } from "@better-ccflare/types";
+import {
+	CODEX_MODEL_LINES,
+	getModelFamily,
+	isRouteOnlyClaudeModelId,
+	resolveRouteProfileModelAlias,
+} from "@hov-router/core";
+import type {
+	QualityApprovedLine,
+	RoutePhysicalModelPolicy,
+} from "@hov-router/types";
 
 export const MODEL_ROUTE_PROFILES_ENV =
-	"CCFLARE_MODEL_ROUTE_PROFILES_JSON" as const;
+	"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON" as const;
 export const MODEL_ROUTE_PROFILE_MODEL_PREFIX = "claude-bccf-route-" as const;
 
 const MAX_PROFILES = 32;
 const MAX_ID_LENGTH = 48;
+const MAX_ALIASES = 8;
+const PROFILE_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MAX_DISPLAY_NAME_LENGTH = 120;
 const MAX_DESCRIPTION_LENGTH = 500;
 const MAX_ACCOUNT_ID_LENGTH = 128;
@@ -17,6 +27,7 @@ const DEFAULT_MAX_ENTRIES = 10_000;
 
 const PROFILE_KEYS = new Set([
 	"id",
+	"aliases",
 	"displayName",
 	"description",
 	"accountId",
@@ -30,8 +41,15 @@ const PROFILE_KEYS = new Set([
 	"maxOutputTokens",
 	"clientContextWindowHint",
 	"physicalModelPolicy",
+	"line",
+	"webSearchHelper",
+	"sideRequests",
 ]);
 
+// Not the full request vocabulary: a profile default is written into requests
+// for whatever account the profile routes to, and only the Codex adapter clamps
+// effort. `ultra` is a Codex level that an Anthropic login would get verbatim
+// and reject, so a profile cannot default to it; a client may still send it.
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ModelRouteEffort = (typeof EFFORTS)[number];
@@ -42,7 +60,10 @@ export type ModelRouteEffort = (typeof EFFORTS)[number];
  * `catalog-role` follows whatever model sits at `logicalModel`'s family role
  * in each Codex account's own catalog, so a new model generation needs no
  * config edit. The role is always derived from `logicalModel`; there is no
- * separate role key that could disagree with it.
+ * separate role key that could disagree with it. `line` follows the newest
+ * supported model of one quality line (`gpt-sol`, `gpt-astra`) in each
+ * account's own catalog, however OpenAI ranks it; a new generation of the line
+ * is followed once it joins the curated supported identities.
  */
 export type ModelRoutePhysicalModelPolicy = RoutePhysicalModelPolicy;
 
@@ -62,6 +83,8 @@ export interface ModelRouteProfile {
 	readonly publicModelId: string;
 	/** Client-facing route ID advertised by local model discovery. */
 	readonly discoveryModelId: string;
+	/** Former ids still accepted as picker ids after a rename; never advertised. */
+	readonly aliases?: readonly string[];
 	readonly displayName: string;
 	readonly description?: string;
 	readonly accountId?: string;
@@ -80,7 +103,62 @@ export interface ModelRouteProfile {
 	readonly clientContextWindowHint?: "1m";
 	/** Present only when configured; absent means `exact`. */
 	readonly physicalModelPolicy?: ModelRoutePhysicalModelPolicy;
+	/** The quality line a `line` policy follows; present only with that policy. */
+	readonly line?: QualityApprovedLine;
+	/** Explicit native search exception; ordinary inference keeps the exact route. */
+	readonly webSearchHelper?: WebSearchHelperPolicy;
+	/**
+	 * Stock-model routing for Claude Code compaction, or for all side requests
+	 * on an exact profile that reserves its account.
+	 */
+	readonly sideRequests?: SideRequestPolicy;
 }
+
+export type SideRequestPolicy =
+	| {
+			/** Stock model id applied to helpers, compactions, and agents; never a picker id. */
+			readonly model: string;
+	  }
+	| {
+			/** Stock model id for stateless tool-less helpers, titles, and recaps (e.g. `haiku`). */
+			readonly helperModel: string;
+			/** Stock model id for subagents and structured-output tool runs (e.g. `sonnet`). */
+			readonly agentModel: string;
+			/**
+			 * Optional dedicated stock model id for main-thread compaction forks
+			 * (`fork_compact`, e.g. `opus` or `sonnet`). Defaults to `agentModel`
+			 * when omitted so compaction never degrades to micro-helper tiers.
+			 */
+			readonly compactModel?: string;
+	  }
+	| { readonly compactModel: string };
+
+export function isCompactOnlySideRequestPolicy(
+	policy: SideRequestPolicy,
+): policy is { readonly compactModel: string } {
+	return !("model" in policy) && !("helperModel" in policy);
+}
+
+export function resolveSideRequestModel(
+	policy: SideRequestPolicy,
+	kind: "helper" | "compact" | "agent",
+): string | null {
+	if (isCompactOnlySideRequestPolicy(policy))
+		return kind === "compact" ? policy.compactModel : null;
+	if ("model" in policy) return policy.model;
+	if (kind === "helper") return policy.helperModel;
+	if (kind === "compact") return policy.compactModel ?? policy.agentModel;
+	return policy.agentModel;
+}
+
+/** Any first-party Anthropic OAuth account, in the load balancer's order. */
+export const ANTHROPIC_SUBSCRIPTION_HELPER_POOL =
+	"anthropic-subscription" as const;
+
+/** Named accounts, or the whole subscription pool; never both. */
+export type WebSearchHelperPolicy =
+	| { readonly accountIds: readonly string[] }
+	| { readonly accounts: typeof ANTHROPIC_SUBSCRIPTION_HELPER_POOL };
 
 export type BoundedModelRouteProfile = ModelRouteProfile & {
 	readonly contextWindow: number;
@@ -95,20 +173,88 @@ export function isBoundedModelRouteProfile(
 	);
 }
 
+/** Claude Code cuts a picker description at 100 characters. */
+const MAX_PICKER_DESCRIPTION_LENGTH = 100;
+
 /**
- * One-line picker description of a profile's routing flow, generated from its
- * kind only. Discovery must never expose the operator description, account id,
- * logical or physical model, or the catalog-role policy, so none feed this.
+ * Cut picker text to `max` UTF-16 units, ending in "…", without leaving half
+ * of a surrogate pair (an emoji in an account name) before the ellipsis.
+ */
+export function clipPickerText(value: string, max: number): string {
+	if (value.length <= max) return value;
+	let head = value.slice(0, max - 1);
+	if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
+	return `${head.trimEnd()}…`;
+}
+
+/**
+ * One-line picker description: where the lane runs, then its routing flow,
+ * joined by " · ". Claude Code keeps only the first " · " segment on the row
+ * in a narrow terminal, so placement leads. The title, generated in
+ * model-route-discovery.ts, names only the served model.
+ *
+ * Generated from the profile's kind plus, in live discovery, the exact
+ * account's name, which the title carried before; never the operator
+ * description, an account id, a model or the catalog-role policy. The static
+ * fallback rows pass no name and get a generic placement.
  * Pool order is the global load-balancer strategy's, not account priority.
  */
 export function describeModelRouteProfileFlow(
 	profile: ModelRouteProfile,
+	accountName: string | null = null,
+): string {
+	return clipPickerText(
+		`${describePlacement(profile, accountName)} · ${describeFlow(profile)}`,
+		MAX_PICKER_DESCRIPTION_LENGTH,
+	);
+}
+
+function describePlacement(
+	profile: ModelRouteProfile,
+	accountName: string | null,
 ): string {
 	if (profile.selection === "capability")
-		return "Pool of matching accounts, load-balancer order, then error · subagents fall back to normal routing";
+		return `${profile.expectedProvider ?? "account"} pool`;
+	const account = accountName?.replace(/\s+/g, " ").trim() || "one account";
+	// Search helpers and side requests may run elsewhere, so these never claim "only".
+	return profile.webSearchHelper || profile.sideRequests
+		? `inference on ${account}`
+		: `${account} only`;
+}
+
+function describeFlow(profile: ModelRouteProfile): string {
+	const routeFlow = describeInferenceFlow(profile);
+	const policy = profile.sideRequests;
+	return policy && isCompactOnlySideRequestPolicy(policy)
+		? `compact uses ${policy.compactModel} · ${routeFlow}`
+		: routeFlow;
+}
+
+function describeInferenceFlow(profile: ModelRouteProfile): string {
+	if (profile.selection === "capability")
+		return "subagents try the pool first · no fallback";
+	if (
+		profile.sideRequests &&
+		!isCompactOnlySideRequestPolicy(profile.sideRequests)
+	) {
+		const helper = resolveSideRequestModel(profile.sideRequests, "helper");
+		const compact = resolveSideRequestModel(profile.sideRequests, "compact");
+		const agent = resolveSideRequestModel(profile.sideRequests, "agent");
+		if (helper === agent && compact === agent) {
+			return `subagents and helpers use ${helper}`;
+		}
+		if (compact === agent) {
+			return `helpers use ${helper} · subagents use ${agent}`;
+		}
+		return `helpers use ${helper} · compact uses ${compact} · subagents use ${agent}`;
+	}
 	if (isBoundedModelRouteProfile(profile))
-		return "One pinned account, size-capped requests, no fallback · subagents use the same account";
-	return "One pinned account, no fallback · subagents use the same account";
+		return "size-capped · subagents too · no fallback";
+	if (profile.webSearchHelper)
+		return "accounts" in profile.webSearchHelper
+			? "subagents too · search may use subscription accounts"
+			: "subagents too · search may use approved accounts";
+	return "subagents too · no fallback";
 }
 
 function configError(message: string): Error {
@@ -122,6 +268,129 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 		!Array.isArray(value) &&
 		Object.getPrototypeOf(value) === Object.prototype
 	);
+}
+
+function parseWebSearchHelperPolicy(
+	policy: unknown,
+	index: number,
+): WebSearchHelperPolicy {
+	if (!isPlainObject(policy) || Object.keys(policy).length !== 1) {
+		throw configError(
+			`profile ${index} webSearchHelper requires exactly one of accountIds or accounts`,
+		);
+	}
+	if ("accounts" in policy) {
+		if (policy.accounts !== ANTHROPIC_SUBSCRIPTION_HELPER_POOL) {
+			throw configError(
+				`profile ${index} webSearchHelper accounts must be "${ANTHROPIC_SUBSCRIPTION_HELPER_POOL}"`,
+			);
+		}
+		return Object.freeze({ accounts: ANTHROPIC_SUBSCRIPTION_HELPER_POOL });
+	}
+	if (!Array.isArray(policy.accountIds) || policy.accountIds.length === 0) {
+		throw configError(
+			`profile ${index} webSearchHelper requires a non-empty accountIds list`,
+		);
+	}
+	const accountIds = policy.accountIds.map((value: unknown) => {
+		if (
+			typeof value !== "string" ||
+			!value.trim() ||
+			value.trim().length > MAX_ACCOUNT_ID_LENGTH
+		) {
+			throw configError(
+				`profile ${index} webSearchHelper accountIds must contain non-empty account IDs`,
+			);
+		}
+		return value.trim();
+	});
+	if (new Set(accountIds).size !== accountIds.length) {
+		throw configError(
+			`profile ${index} webSearchHelper accountIds must be unique`,
+		);
+	}
+	return Object.freeze({ accountIds: Object.freeze(accountIds) });
+}
+
+function parseSideRequestModel(
+	raw: unknown,
+	field: string,
+	index: number,
+): string {
+	const written = typeof raw === "string" ? raw.trim() : "";
+	if (!written || written.length > MAX_MODEL_ID_LENGTH) {
+		throw configError(
+			`profile ${index} sideRequests ${field} must be 1-${MAX_MODEL_ID_LENGTH} characters`,
+		);
+	}
+	if (written.startsWith(MODEL_ROUTE_PROFILE_MODEL_PREFIX)) {
+		throw configError(
+			`profile ${index} sideRequests ${field} must be a stock model, not a picker id`,
+		);
+	}
+	const model = resolveRouteProfileModelAlias(written);
+	// A route-only family is served only through a profile, never the pool.
+	if (isRouteOnlyClaudeModelId(model)) {
+		throw configError(
+			`profile ${index} sideRequests ${field} ${written} is route-only; ordinary routing cannot serve it`,
+		);
+	}
+	return model;
+}
+
+function parseSideRequestPolicy(
+	policy: unknown,
+	index: number,
+): SideRequestPolicy {
+	const invalidPolicy = () =>
+		configError(
+			`profile ${index} sideRequests requires { compactModel }, { model }, or { helperModel, agentModel, compactModel? }`,
+		);
+	if (!isPlainObject(policy)) throw invalidPolicy();
+	const keys = Object.keys(policy);
+	if (keys.length === 1 && "compactModel" in policy) {
+		const compactModel = parseSideRequestModel(
+			policy.compactModel,
+			"compactModel",
+			index,
+		);
+		return Object.freeze({ compactModel });
+	}
+	if (keys.length === 1 && "model" in policy) {
+		const model = parseSideRequestModel(policy.model, "model", index);
+		return Object.freeze({ model });
+	}
+	const allowedSplitKeys = new Set([
+		"helperModel",
+		"agentModel",
+		"compactModel",
+	]);
+	if (
+		"helperModel" in policy &&
+		"agentModel" in policy &&
+		keys.every((key) => allowedSplitKeys.has(key))
+	) {
+		const helperModel = parseSideRequestModel(
+			policy.helperModel,
+			"helperModel",
+			index,
+		);
+		const agentModel = parseSideRequestModel(
+			policy.agentModel,
+			"agentModel",
+			index,
+		);
+		if ("compactModel" in policy) {
+			const compactModel = parseSideRequestModel(
+				policy.compactModel,
+				"compactModel",
+				index,
+			);
+			return Object.freeze({ helperModel, agentModel, compactModel });
+		}
+		return Object.freeze({ helperModel, agentModel });
+	}
+	throw invalidPolicy();
 }
 
 function requiredString(
@@ -179,6 +448,52 @@ function optionalPositiveInteger(
 		);
 	}
 	return value;
+}
+
+function optionalAliases(
+	entry: Record<string, unknown>,
+	index: number,
+): readonly string[] | undefined {
+	if (!("aliases" in entry)) return undefined;
+	const value = entry.aliases;
+	if (
+		!Array.isArray(value) ||
+		value.length === 0 ||
+		value.length > MAX_ALIASES
+	) {
+		throw configError(
+			`profile ${index} field aliases must list 1-${MAX_ALIASES} former ids`,
+		);
+	}
+	return Object.freeze(
+		value.map((alias: unknown) => {
+			if (
+				typeof alias !== "string" ||
+				alias.length > MAX_ID_LENGTH ||
+				!PROFILE_ID_PATTERN.test(alias)
+			) {
+				throw configError(
+					`profile ${index} field aliases must contain lowercase kebab-case slugs of at most ${MAX_ID_LENGTH} characters`,
+				);
+			}
+			return alias;
+		}),
+	);
+}
+
+/**
+ * Every picker id that resolves to the profile: its own id first, then each
+ * alias, each followed by its `[1m]` form when the profile advertises the hint.
+ */
+export function modelRouteProfileModelIds(
+	profile: ModelRouteProfile,
+): readonly string[] {
+	return [profile.id, ...(profile.aliases ?? [])].flatMap((id) => {
+		const modelId = `${MODEL_ROUTE_PROFILE_MODEL_PREFIX}${id}`;
+		return profile.clientContextWindowHint === "1m"
+			? [modelId, `${modelId}[1m]`]
+			: [modelId];
+	});
 }
 
 function optionalClientContextWindowHint(
@@ -242,7 +557,7 @@ export function parseModelRouteProfiles(
 			);
 		}
 		const id = requiredString(candidate, "id", index, MAX_ID_LENGTH);
-		if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) {
+		if (!PROFILE_ID_PATTERN.test(id)) {
 			throw configError(
 				`profile ${index} field id must be a lowercase kebab-case slug`,
 			);
@@ -253,6 +568,14 @@ export function parseModelRouteProfiles(
 		}
 		ids.add(id);
 		publicIds.add(publicModelId);
+		const aliases = optionalAliases(candidate, index);
+		for (const alias of aliases ?? []) {
+			const aliasModelId = `${MODEL_ROUTE_PROFILE_MODEL_PREFIX}${alias}`;
+			if (publicIds.has(aliasModelId)) {
+				throw configError(`duplicate profile or public model id: ${alias}`);
+			}
+			publicIds.add(aliasModelId);
+		}
 
 		const defaultEffortValue = candidate.defaultEffort;
 		let defaultEffort: ModelRouteEffort | undefined;
@@ -348,6 +671,34 @@ export function parseModelRouteProfiles(
 			);
 		}
 
+		let webSearchHelper: ModelRouteProfile["webSearchHelper"];
+		if ("webSearchHelper" in candidate) {
+			if (selection !== undefined || contextWindow !== undefined) {
+				throw configError(
+					`profile ${index} webSearchHelper requires an exact, unbounded profile`,
+				);
+			}
+			webSearchHelper = parseWebSearchHelperPolicy(
+				candidate.webSearchHelper,
+				index,
+			);
+		}
+
+		let sideRequests: ModelRouteProfile["sideRequests"];
+		if ("sideRequests" in candidate) {
+			sideRequests = parseSideRequestPolicy(candidate.sideRequests, index);
+			// The all-tier policies are for adapters whose reserved account must not
+			// be selected again by ordinary routing. Compact-only policies need no reservation.
+			if (
+				!isCompactOnlySideRequestPolicy(sideRequests) &&
+				exclusiveAccount !== true
+			) {
+				throw configError(
+					`profile ${index} sideRequests requires an exact profile with exclusiveAccount true`,
+				);
+			}
+		}
+
 		const expectedProvider = optionalString(
 			candidate,
 			"expectedProvider",
@@ -365,44 +716,68 @@ export function parseModelRouteProfiles(
 		if (physicalModelPolicyValue !== undefined) {
 			if (
 				physicalModelPolicyValue !== "exact" &&
-				physicalModelPolicyValue !== "catalog-role"
+				physicalModelPolicyValue !== "catalog-role" &&
+				physicalModelPolicyValue !== "line"
 			) {
 				throw configError(
-					`profile ${index} field physicalModelPolicy must be exact or catalog-role`,
+					`profile ${index} field physicalModelPolicy must be exact, catalog-role or line`,
 				);
 			}
 			physicalModelPolicy = physicalModelPolicyValue;
 		}
+		let line: QualityApprovedLine | undefined;
+		if (physicalModelPolicy === "line") {
+			const lines = CODEX_MODEL_LINES;
+			line = lines.find((supported) => supported === candidate.line);
+			if (!line) {
+				throw configError(
+					`profile ${index} physicalModelPolicy line requires line ${[...lines].sort().join(" or ")}`,
+				);
+			}
+			// The pool is what binds same-family subagents to the line's model;
+			// an exact-account route would send them the account's family slot.
+			if (selection !== "capability") {
+				throw configError(
+					`profile ${index} physicalModelPolicy line requires selection capability`,
+				);
+			}
+		} else if (candidate.line !== undefined) {
+			throw configError(
+				`profile ${index} field line requires physicalModelPolicy line`,
+			);
+		}
+		const followsCatalog =
+			physicalModelPolicy === "catalog-role" || physicalModelPolicy === "line";
 		if (selection === "capability") {
 			if (!expectedProvider) {
 				throw configError(
 					`profile ${index} capability selection requires expectedProvider`,
 				);
 			}
-			// A catalog-role pool admits accounts by their own catalog evidence,
-			// so it deliberately has no fixed model to require here.
-			if (!expectedPhysicalModel && physicalModelPolicy !== "catalog-role") {
+			// A catalog-role or line pool admits accounts by their own catalog
+			// evidence, so it deliberately has no fixed model to require here.
+			if (!expectedPhysicalModel && !followsCatalog) {
 				throw configError(
 					`profile ${index} capability selection requires expectedPhysicalModel`,
 				);
 			}
 		}
-		if (physicalModelPolicy === "catalog-role") {
+		if (physicalModelPolicy !== undefined && followsCatalog) {
 			if (expectedProvider !== CATALOG_ROLE_PROVIDER) {
 				throw configError(
-					`profile ${index} physicalModelPolicy catalog-role requires expectedProvider ${CATALOG_ROLE_PROVIDER}`,
+					`profile ${index} physicalModelPolicy ${physicalModelPolicy} requires expectedProvider ${CATALOG_ROLE_PROVIDER}`,
 				);
 			}
 			if (expectedPhysicalModel !== undefined) {
 				throw configError(
-					`profile ${index} physicalModelPolicy catalog-role must omit expectedPhysicalModel`,
+					`profile ${index} physicalModelPolicy ${physicalModelPolicy} must omit expectedPhysicalModel`,
 				);
 			}
 			// The model moves with the catalog, so a fixed capacity claim would
 			// silently go stale; capacity comes from the catalog snapshot instead.
 			if (contextWindow !== undefined || maxOutputTokens !== undefined) {
 				throw configError(
-					`profile ${index} physicalModelPolicy catalog-role must omit contextWindow and maxOutputTokens`,
+					`profile ${index} physicalModelPolicy ${physicalModelPolicy} must omit contextWindow and maxOutputTokens`,
 				);
 			}
 			const roleLogicalModel = requiredString(
@@ -413,9 +788,38 @@ export function parseModelRouteProfiles(
 			);
 			if (getModelFamily(roleLogicalModel) === null) {
 				throw configError(
-					`profile ${index} physicalModelPolicy catalog-role requires a logicalModel in the fable, opus, sonnet or haiku family`,
+					`profile ${index} physicalModelPolicy ${physicalModelPolicy} requires a logicalModel in the fable, opus, sonnet or haiku family`,
 				);
 			}
+		}
+
+		const writtenLogicalModel = requiredString(
+			candidate,
+			"logicalModel",
+			index,
+			MAX_MODEL_ID_LENGTH,
+		);
+		// A bare family name ("opus", "mythos") on a profile that does not follow a
+		// catalog means "this family's current model". Resolve it here, so every
+		// reader of logicalModel sees a concrete id and no bare alias is ever sent
+		// upstream; ModelRouteProfileController parses the same text again when
+		// a family's newest model changes, so the lane follows the release. A
+		// catalog-following profile keeps its value: there it only names the role
+		// or line the catalog fills in.
+		const logicalModel = followsCatalog
+			? writtenLogicalModel
+			: resolveRouteProfileModelAlias(writtenLogicalModel);
+		// A route-only family (Mythos) is served only to accounts holding a
+		// grant, so its bare name needs a route pinned to one account; a pool
+		// would spread it across every account of the provider.
+		if (
+			selection === "capability" &&
+			logicalModel !== writtenLogicalModel &&
+			isRouteOnlyClaudeModelId(logicalModel)
+		) {
+			throw configError(
+				`profile ${index} logicalModel ${writtenLogicalModel} requires an accountId; a capability pool cannot serve a route-only model`,
+			);
 		}
 
 		const discoveryModelId =
@@ -424,6 +828,7 @@ export function parseModelRouteProfiles(
 			id,
 			publicModelId,
 			discoveryModelId,
+			...(aliases === undefined ? {} : { aliases }),
 			displayName: requiredString(
 				candidate,
 				"displayName",
@@ -444,25 +849,61 @@ export function parseModelRouteProfiles(
 			...(clientContextWindowHint === undefined
 				? {}
 				: { clientContextWindowHint }),
-			logicalModel: requiredString(
-				candidate,
-				"logicalModel",
-				index,
-				MAX_MODEL_ID_LENGTH,
-			),
+			logicalModel,
 			defaultEffort,
 			expectedProvider,
 			expectedPhysicalModel,
 			// Added only when configured so existing profiles stay byte-identical.
 			...(physicalModelPolicy === undefined ? {} : { physicalModelPolicy }),
+			...(line === undefined ? {} : { line }),
+			...(webSearchHelper === undefined ? {} : { webSearchHelper }),
+			...(sideRequests === undefined ? {} : { sideRequests }),
 		};
-		return profile;
+		return Object.freeze(profile);
 	});
 }
 
 interface ModelRouteSessionState {
 	readonly profile: ModelRouteProfile;
 	readonly touchedAt: number;
+}
+
+interface ModelRouteProfileIndex {
+	readonly profilesById: ReadonlyMap<string, ModelRouteProfile>;
+	/** Each lane under its id and every alias (a former id it still answers to). */
+	readonly profilesByIdOrAlias: ReadonlyMap<string, ModelRouteProfile>;
+	readonly profilesByPublicModelId: ReadonlyMap<string, ModelRouteProfile>;
+	readonly profileOnlyAccountIds: ReadonlySet<string>;
+}
+
+function indexModelRouteProfiles(
+	profiles: readonly ModelRouteProfile[],
+): ModelRouteProfileIndex {
+	const profileOnlyAccountIds = new Set<string>();
+	const profilesByPublicModelId = new Map<string, ModelRouteProfile>();
+	const profilesByIdOrAlias = new Map<string, ModelRouteProfile>();
+	for (const profile of profiles) {
+		// The parser keeps ids and aliases unique across the whole set.
+		for (const id of [profile.id, ...(profile.aliases ?? [])]) {
+			profilesByIdOrAlias.set(id, profile);
+		}
+		if (
+			profile.exclusiveAccount &&
+			profile.selection === undefined &&
+			profile.accountId !== undefined
+		) {
+			profileOnlyAccountIds.add(profile.accountId);
+		}
+		for (const modelId of modelRouteProfileModelIds(profile)) {
+			profilesByPublicModelId.set(modelId, profile);
+		}
+	}
+	return {
+		profilesById: new Map(profiles.map((profile) => [profile.id, profile])),
+		profilesByIdOrAlias,
+		profilesByPublicModelId,
+		profileOnlyAccountIds,
+	};
 }
 
 interface ModelRouteRootIntent {
@@ -515,10 +956,45 @@ export type ModelRouteResolution =
 	  }
 	| { readonly kind: "native" };
 
+/** One session's newest committed request, as the request history recorded it. */
+export interface ModelRouteBindingRecord {
+	/** The same stable caller identity the proxy derives for live requests. */
+	readonly callerIdentity: string;
+	readonly sessionId: string;
+	/** Profile id the newest committed request was served under. */
+	readonly routeProfileId: string;
+	/** Start time of that request, which is when its binding was last touched. */
+	readonly lastStartedAt: number;
+}
+
+/**
+ * A boot-time restore of session bindings. Requests wait on
+ * `bindingRestoreGate()` until `openGate()` or `finish()`. `install()` skips a
+ * session that live traffic has bound or cleared, and does nothing once finished.
+ */
+export interface ModelRouteBindingRestoreSession {
+	readonly ttlMs: number;
+	install(records: readonly ModelRouteBindingRecord[]): number;
+	openGate(): void;
+	finish(): void;
+}
+
 export interface ModelRouteSessionRegistryOptions {
 	readonly ttlMs?: number;
 	readonly maxEntries?: number;
 	readonly now?: () => number;
+}
+
+/**
+ * The caller identity the proxy derives for a request authenticated by an API
+ * key. Startup restore keys recorded history with this same function, so a
+ * restored binding matches the live requests that follow.
+ */
+export function apiKeyRouteCallerIdentity(
+	apiKeyId: string | null | undefined,
+): string | null {
+	const id = apiKeyId?.trim();
+	return id ? `api-key-id:${id}` : null;
 }
 
 /**
@@ -527,18 +1003,20 @@ export interface ModelRouteSessionRegistryOptions {
  * session header cannot change another caller's account route.
  */
 export class ModelRouteSessionRegistry {
-	private readonly profilesByPublicModelId: ReadonlyMap<
-		string,
-		ModelRouteProfile
-	>;
-	private readonly profilesById: ReadonlyMap<string, ModelRouteProfile>;
-	private readonly profileOnlyAccountIds: ReadonlySet<string>;
+	// Replaced together by setProfiles when lanes are edited live (#971).
+	private profilesByPublicModelId: ReadonlyMap<string, ModelRouteProfile>;
+	private profilesById: ReadonlyMap<string, ModelRouteProfile>;
+	private profilesByIdOrAlias: ReadonlyMap<string, ModelRouteProfile>;
+	private profileOnlyAccountIds: ReadonlySet<string>;
 	private readonly sessions = new Map<string, ModelRouteSessionState>();
 	private readonly rootIntents = new Map<string, ModelRouteRootIntentState>();
 	private readonly ttlMs: number;
 	private readonly maxEntries: number;
 	private readonly now: () => number;
 	private lastGeneration = 0;
+	private restoreGate: Promise<void> | null = null;
+	/** Sessions that chose a native route while a restore runs; null otherwise. */
+	private nativeDuringRestore: Set<string> | null = null;
 
 	constructor(
 		profiles: readonly ModelRouteProfile[],
@@ -555,28 +1033,36 @@ export class ModelRouteSessionRegistry {
 				"Model route session entry cap must be a positive integer",
 			);
 		}
-		const profileOnlyAccountIds = new Set<string>();
-		for (const profile of profiles) {
-			if (
-				profile.exclusiveAccount &&
-				profile.selection === undefined &&
-				profile.accountId !== undefined
-			) {
-				profileOnlyAccountIds.add(profile.accountId);
+		const index = indexModelRouteProfiles(profiles);
+		this.profilesById = index.profilesById;
+		this.profilesByIdOrAlias = index.profilesByIdOrAlias;
+		this.profilesByPublicModelId = index.profilesByPublicModelId;
+		this.profileOnlyAccountIds = index.profileOnlyAccountIds;
+	}
+
+	/**
+	 * Replace the configured lanes in place (#971). The registry instance, and so
+	 * its bindings, root intents and restore gate, survives the edit. A bound
+	 * session follows its lane's new definition, including a rename that keeps
+	 * the old id as an alias; a binding whose lane was deleted is dropped, as
+	 * when a deploy removes a lane. In-flight requests keep the profile object
+	 * they resolved, and every lookup by its id finds the lane as it is now.
+	 */
+	setProfiles(profiles: readonly ModelRouteProfile[]): void {
+		const index = indexModelRouteProfiles(profiles);
+		this.profilesById = index.profilesById;
+		this.profilesByIdOrAlias = index.profilesByIdOrAlias;
+		this.profilesByPublicModelId = index.profilesByPublicModelId;
+		this.profileOnlyAccountIds = index.profileOnlyAccountIds;
+		// Setting an existing key keeps its position, so recency order survives.
+		for (const [key, state] of this.sessions) {
+			const next = this.currentProfile(state.profile.id);
+			if (!next) {
+				this.sessions.delete(key);
+			} else if (next !== state.profile) {
+				this.sessions.set(key, { ...state, profile: next });
 			}
 		}
-		this.profileOnlyAccountIds = profileOnlyAccountIds;
-		this.profilesById = new Map(
-			profiles.map((profile) => [profile.id, profile]),
-		);
-		const profilesByPublicModelId = new Map<string, ModelRouteProfile>();
-		for (const profile of profiles) {
-			profilesByPublicModelId.set(profile.publicModelId, profile);
-			if (profile.discoveryModelId !== profile.publicModelId) {
-				profilesByPublicModelId.set(profile.discoveryModelId, profile);
-			}
-		}
-		this.profilesByPublicModelId = profilesByPublicModelId;
 	}
 
 	get size(): number {
@@ -591,11 +1077,25 @@ export class ModelRouteSessionRegistry {
 		return this.profilesByPublicModelId.has(modelId);
 	}
 
+	/**
+	 * The lane a profile id names now: the lane with that id, or the lane that
+	 * kept it as an alias when it was renamed. A profile a request captured
+	 * before a live edit (#971) is looked up through this, never by object.
+	 */
+	private currentProfile(profileId: string): ModelRouteProfile | undefined {
+		return this.profilesByIdOrAlias.get(profileId);
+	}
+
+	/** Whether `modelId` is a picker id of the lane `profile` is now. */
 	isPublicModelIdForProfile(
 		modelId: string,
 		profile: ModelRouteProfile,
 	): boolean {
-		return this.profilesByPublicModelId.get(modelId) === profile;
+		const current = this.currentProfile(profile.id);
+		return (
+			current !== undefined &&
+			this.profilesByPublicModelId.get(modelId) === current
+		);
 	}
 
 	isProfileOnlyAccount(accountId: string): boolean {
@@ -610,12 +1110,22 @@ export class ModelRouteSessionRegistry {
 	}
 
 	isExactProfileRouteForAccount(profileId: string, accountId: string): boolean {
-		const profile = this.profilesById.get(profileId);
+		const profile = this.currentProfile(profileId);
 		return (
 			profile !== undefined && this.isExactProfileAccount(profile, accountId)
 		);
 	}
 
+	/** Configured profiles in configuration order. */
+	getProfiles(): readonly ModelRouteProfile[] {
+		return Array.from(this.profilesById.values());
+	}
+
+	/**
+	 * Static rows labelled with the operator's `displayName`. Discovery serves
+	 * live labels from model-route-discovery.ts and falls back to these only
+	 * when it cannot read accounts.
+	 */
 	getDiscoveryModels(): ReadonlyArray<{
 		readonly id: string;
 		readonly display_name: string;
@@ -626,6 +1136,78 @@ export class ModelRouteSessionRegistry {
 			display_name: profile.displayName,
 			description: describeModelRouteProfileFlow(profile),
 		}));
+	}
+
+	/** Pending until a boot-time binding restore lets routing go on; null otherwise. */
+	bindingRestoreGate(): Promise<void> | null {
+		return this.restoreGate;
+	}
+
+	/**
+	 * Start restoring bindings that a previous process held. Returns null when
+	 * no profiles are configured or a restore is already pending.
+	 */
+	beginBindingRestore(): ModelRouteBindingRestoreSession | null {
+		if (!this.hasProfiles || this.nativeDuringRestore !== null) return null;
+		let resolveGate: () => void = () => {};
+		let finished = false;
+		this.nativeDuringRestore = new Set();
+		this.restoreGate = new Promise<void>((resolve) => {
+			resolveGate = resolve;
+		});
+		const openGate = () => {
+			this.restoreGate = null;
+			resolveGate();
+		};
+		return {
+			ttlMs: this.ttlMs,
+			install: (records) =>
+				finished ? 0 : this.installRestoredBindings(records),
+			openGate,
+			finish: () => {
+				if (finished) return;
+				finished = true;
+				this.nativeDuringRestore = null;
+				openGate();
+			},
+		};
+	}
+
+	private installRestoredBindings(
+		records: readonly ModelRouteBindingRecord[],
+	): number {
+		const now = this.now();
+		const newest = new Map<
+			string,
+			{ profile: ModelRouteProfile; touchedAt: number }
+		>();
+		for (const record of records) {
+			const profile = this.currentProfile(record.routeProfileId);
+			const key = this.bindingKey(record.callerIdentity, record.sessionId);
+			if (!profile || !key || !Number.isFinite(record.lastStartedAt)) continue;
+			// Live traffic decided after this process started; never overwrite it.
+			if (this.sessions.has(key) || this.nativeDuringRestore?.has(key))
+				continue;
+			const touchedAt = Math.min(record.lastStartedAt, now);
+			if (now - touchedAt >= this.ttlMs) continue;
+			const current = newest.get(key);
+			if (!current || touchedAt > current.touchedAt) {
+				newest.set(key, { profile, touchedAt });
+			}
+		}
+		// Map insertion order is the recency that eviction follows. History arrives
+		// newest first, so what comes now goes ahead of everything already here,
+		// oldest first, and only as far as there is room.
+		const older = Array.from(newest)
+			.sort(([, a], [, b]) => b.touchedAt - a.touchedAt)
+			.slice(0, Math.max(0, this.maxEntries - this.sessions.size))
+			.reverse();
+		if (older.length === 0) return 0;
+		const present = Array.from(this.sessions);
+		this.sessions.clear();
+		for (const [key, state] of [...older, ...present])
+			this.sessions.set(key, state);
+		return older.length;
 	}
 
 	/**
@@ -680,6 +1262,20 @@ export class ModelRouteSessionRegistry {
 			this.rootIntents.set(key, { entries });
 		}
 		return true;
+	}
+
+	/**
+	 * The profile `resolve` would route this request to, read without
+	 * refreshing a binding or using a root intent. The proxy classifies side
+	 * requests (#1178) against it first, so a request that leaves the profile
+	 * never keeps the session's binding alive.
+	 */
+	peekProfile(input: ModelRouteResolutionInput): ModelRouteProfile | undefined {
+		if (input.isSubagent) {
+			const key = this.bindingKey(input.callerIdentity, input.sessionId);
+			return key ? this.getBinding(key, false) : undefined;
+		}
+		return this.profilesByPublicModelId.get(input.requestModel?.trim() ?? "");
 	}
 
 	resolve(
@@ -766,6 +1362,7 @@ export class ModelRouteSessionRegistry {
 		if (!bindingKey) return;
 		if (!this.isCurrentRootIntent(bindingKey, generation, this.now())) return;
 		this.sessions.delete(bindingKey);
+		this.nativeDuringRestore?.add(bindingKey);
 		// A successful choice makes all earlier pending roots stale. This prevents
 		// an older explicit root from restoring a route after a native switch.
 		this.rootIntents.delete(bindingKey);
@@ -860,7 +1457,14 @@ export class ModelRouteSessionRegistry {
 
 	private setSessionState(key: string, state: ModelRouteSessionState): void {
 		this.sessions.delete(key);
-		this.sessions.set(key, state);
+		// A request resolved before a live edit (#971) binds the lane as it is
+		// now; one whose lane was deleted meanwhile binds nothing.
+		const profile = this.currentProfile(state.profile.id);
+		if (!profile) return;
+		this.sessions.set(
+			key,
+			profile === state.profile ? state : { ...state, profile },
+		);
 	}
 
 	private evictOldestIfFull<T>(map: Map<string, T>): void {

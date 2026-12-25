@@ -8,18 +8,23 @@ import {
 	registerDisposable,
 	ServiceUnavailableError,
 	TokenRefreshError,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
+	type CodexResetConsumeRequest,
+	type CodexResetConsumeResult,
+	chatGptAccountHashOf,
 	getProvider,
 	type TokenRefreshResult,
-} from "@better-ccflare/providers";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/providers";
+import type { Account } from "@hov-router/types";
 import { TOKEN_REFRESH_BACKOFF_MS, TOKEN_SAFETY_WINDOW_MS } from "../constants";
+import { isBackendRetiring } from "./backend-retirement";
 import {
 	clearPendingRotation,
 	getPendingRotation,
 	recordPendingRotation,
+	reservePendingRotationSlot,
 } from "./pending-rotation-registry";
 import { ERROR_MESSAGES, type ProxyContext } from "./proxy-types";
 import {
@@ -83,6 +88,49 @@ async function requireCurrentAccountGeneration(
 	return current;
 }
 
+/**
+ * Stores the paid-period end a refresh's sign-in token reported (#1274), only
+ * while the row still holds the access token this refresh just wrote for this
+ * account generation. The value is display-only, so it is written only when
+ * present and changed, and a failed write is logged without failing the
+ * refresh. It stays out of the token CAS and the pending-rotation outbox on
+ * purpose: a lost write is recovered by the next refresh.
+ *
+ * Returns the stored value, or null when nothing was written. It never touches
+ * the in-memory account: the caller applies the value after its final
+ * generation check, which must come after this await.
+ */
+export async function storeSubscriptionActiveUntil(
+	account: Account,
+	refreshedAccessToken: string,
+	activeUntil: number | null | undefined,
+	ctx: Pick<ProxyContext, "dbOps">,
+): Promise<number | null> {
+	if (
+		typeof activeUntil !== "number" ||
+		!Number.isFinite(activeUntil) ||
+		activeUntil <= 0 ||
+		activeUntil === account.subscription_active_until
+	)
+		return null;
+	try {
+		const stored =
+			await ctx.dbOps.setAccountSubscriptionActiveUntilIfTokenHolds(
+				account.id,
+				account.created_at,
+				refreshedAccessToken,
+				activeUntil,
+			);
+		return stored ? activeUntil : null;
+	} catch (error) {
+		log.warn(
+			`Could not store the subscription period end for ${account.name}`,
+			error,
+		);
+		return null;
+	}
+}
+
 /** Mark an account whose credentials were just re-read by a polling caller. */
 export function markAccountTokensFresh(account: Account): void {
 	freshlyLoadedAccounts.add(account);
@@ -96,18 +144,19 @@ export function markAccountTokensFresh(account: Account): void {
  * Deliberately a positive ALLOWLIST, not a denylist. Several providers carry a
  * `refresh_token` and/or report `supportsOAuth() === true`, yet inherit
  * `OpenAICompatibleProvider.refreshToken`, which just echoes `account.refresh_token`
- * back as the access token (no exchange) — Qwen is the notable case. Reactively
- * "refreshing" one of those would overwrite the stored access token with the
- * refresh token and retry upstream with the wrong bearer (credential corruption),
- * so a denylist that forgets one is a security bug. An allowlist fails safe: an
- * unlisted provider simply falls over on 401 as before. `anthropic` and `codex`
- * and `xai` are the providers with a real OAuth refresh; `claude-oauth` is the
- * legacy alias for anthropic OAuth accounts.
+ * back as the access token (no exchange). Reactively "refreshing" one of those
+ * would overwrite the stored access token with the refresh token and retry
+ * upstream with the wrong bearer (credential corruption), so a denylist that
+ * forgets one is a security bug. An allowlist fails safe: an unlisted provider
+ * simply falls over on 401 as before. `anthropic`, `codex`, `qwen`, and `xai`
+ * are the providers with a real OAuth refresh; `claude-oauth` is the legacy
+ * alias for anthropic OAuth accounts.
  */
 const OAUTH_REACTIVE_REFRESH_PROVIDERS: ReadonlySet<string> = new Set([
 	"anthropic",
 	"claude-oauth",
 	"codex",
+	"qwen",
 	"xai",
 ]);
 
@@ -123,6 +172,110 @@ export function canAttemptStaleTokenRefresh(account: Account): boolean {
 		Boolean(account.refresh_token?.trim()) &&
 		!account.api_key?.trim() &&
 		OAUTH_REACTIVE_REFRESH_PROVIDERS.has(account.provider.trim().toLowerCase())
+	);
+}
+
+/**
+ * A refresh that was not attempted because there is no disk space to keep a
+ * rotated refresh token (#827).
+ *
+ * The providers `canAttemptStaleTokenRefresh` lists replace the refresh token
+ * on every refresh, and the old one is spent the moment they answer. If the
+ * database write then fails, the rotation is kept in the account's slot file,
+ * which can only be made while there is space. With no slot and no space, a
+ * refresh would leave the only copy of the new token in memory, and the next
+ * restart would lose the account. So the provider is not called.
+ *
+ * This says nothing about the account: it is never terminal and starts no
+ * backoff. The next call asks the store again, and the store tries a failed
+ * reservation at most once every few seconds, so refreshes resume shortly
+ * after space returns.
+ */
+export class RefreshStorageUnavailableError extends ServiceUnavailableError {
+	constructor(accountName: string) {
+		super(
+			`Token refresh for account ${accountName} was not attempted: there is no disk space to keep a rotated refresh token`,
+			"token-refresh-storage",
+		);
+	}
+}
+
+/** What a pass over the accounts' pending rotation slots did. */
+export interface PendingRotationSlotReservations {
+	reserved: number;
+	storageFull: number;
+	failed: number;
+}
+
+/**
+ * Make the slot of every account whose refresh rotates the refresh token
+ * (#827). The server runs this at start. A refresh asks for its own slot when
+ * the account has none, but a slot can only be made while there is space, so
+ * an account that gets one now keeps refreshing after the disk fills.
+ *
+ * Never throws and never stops a start. An account left without a slot has
+ * its refreshes refused until one can be made (`RefreshStorageUnavailableError`).
+ */
+export async function reservePendingRotationSlots(
+	loadAccounts: () => Promise<Account[]>,
+): Promise<PendingRotationSlotReservations> {
+	const result = { reserved: 0, storageFull: 0, failed: 0 };
+	try {
+		const noSpace: string[] = [];
+		const faulted: string[] = [];
+		let fault: unknown;
+		for (const account of await loadAccounts()) {
+			if (!canAttemptStaleTokenRefresh(account)) continue;
+			const reservation = await reservePendingRotationSlot(account.id);
+			if (reservation.status === "unavailable") return result;
+			if (reservation.status === "reserved") {
+				result.reserved += 1;
+			} else if (reservation.status === "storage_full") {
+				result.storageFull += 1;
+				noSpace.push(account.name);
+			} else {
+				result.failed += 1;
+				faulted.push(account.name);
+				fault ??= reservation.error;
+			}
+		}
+		if (noSpace.length > 0) {
+			log.warn(
+				`No disk space for the pending rotation slot of ${noSpace.length} account(s) (${noSpace.join(", ")}); their token refreshes are refused until a slot can be made`,
+			);
+		}
+		if (faulted.length > 0) {
+			log.warn(
+				`Could not make the pending rotation slot of ${faulted.length} account(s) (${faulted.join(", ")}); their token refreshes go ahead without one`,
+				fault,
+			);
+		}
+	} catch (error) {
+		log.warn(
+			"Could not reserve pending rotation slots; each token refresh asks for its own",
+			error,
+		);
+	}
+	return result;
+}
+
+/**
+ * The expiry of the stored token last served to each account because its
+ * refresh was refused, so that is said once for a token and not once for every
+ * request. Bounded because account ids are user data.
+ */
+const MAX_STORED_TOKEN_SERVED_ENTRIES = 1_000;
+const storedTokenServedUntil = new Map<string, number>();
+
+function noteStoredTokenServed(account: Account, expiresAt: number): void {
+	if (storedTokenServedUntil.get(account.id) === expiresAt) return;
+	storedTokenServedUntil.set(account.id, expiresAt);
+	if (storedTokenServedUntil.size > MAX_STORED_TOKEN_SERVED_ENTRIES) {
+		const oldest = storedTokenServedUntil.keys().next().value;
+		if (oldest !== undefined) storedTokenServedUntil.delete(oldest);
+	}
+	log.warn(
+		`Token refresh for account ${account.name} was put off for lack of disk space; serving its stored token, which expires at ${new Date(expiresAt).toISOString()}`,
 	);
 }
 
@@ -202,65 +355,6 @@ export function isTerminalTokenRefreshFailure(error: unknown): boolean {
 		}
 	}
 	return false;
-}
-
-/**
- * Definitive dead-refresh-token signals. Providers preserve the machine-readable
- * OAuth error code verbatim in their thrown message (invalid_grant /
- * invalid_refresh_token from the RFC-6749 grant flow, refresh_token_reused from
- * Codex's rotating-token reuse guard). Only these are definitive; transient
- * failures (network / 5xx / timeout) never carry them, so a false positive that
- * pulls the account from routing until a manual re-auth cannot occur from them.
- */
-const DEFINITIVE_AUTH_FAILURE_RE =
-	/invalid_grant|invalid_refresh_token|refresh_token_reused/i;
-
-function stripAccountFraming(message: string, accountName: string): string {
-	if (!accountName) return message;
-	return message.split(`account ${accountName}`).join("account");
-}
-
-function extractCodeSegment(message: string, accountName: string): string {
-	const stripped = stripAccountFraming(message, accountName);
-	const firstSep = stripped.indexOf(": ");
-	if (firstSep === -1) return stripped;
-	const afterFraming = stripped.slice(firstSep + 2);
-	const secondSep = afterFraming.indexOf(": ");
-	return secondSep === -1 ? afterFraming : afterFraming.slice(0, secondSep);
-}
-
-export function isDefinitiveAuthFailure(
-	message: string,
-	accountName: string,
-): boolean {
-	return DEFINITIVE_AUTH_FAILURE_RE.test(
-		extractCodeSegment(message, accountName),
-	);
-}
-
-export function extractAuthFailureReason(
-	message: string,
-	accountName: string,
-): string | null {
-	const codeSegment = extractCodeSegment(message, accountName);
-	const match = DEFINITIVE_AUTH_FAILURE_RE.exec(codeSegment);
-	if (match) return match[0].toLowerCase();
-
-	// Codex's typed rotating-token error puts the machine code before the
-	// `for account ...` framing, unlike its ordinary HTTP error path. Restrict
-	// this fallback to that prefix so a code-like phrase in a description cannot
-	// fabricate a terminal-auth classification.
-	const stripped = stripAccountFraming(message, accountName);
-	const accountFrame = stripped.indexOf(" for account");
-	if (accountFrame !== -1) {
-		const prefixMatch = DEFINITIVE_AUTH_FAILURE_RE.exec(
-			stripped.slice(0, accountFrame),
-		);
-		if (prefixMatch?.[0].toLowerCase() === "refresh_token_reused") {
-			return "refresh_token_reused";
-		}
-	}
-	return null;
 }
 
 // Keep the refresh credential identity alongside a wrapped failure without
@@ -400,96 +494,6 @@ export async function pauseAccountForUpstreamAuthFailure(
 	} catch (pauseErr) {
 		log.error(
 			`Failed to quarantine account ${account.name} after upstream 401:`,
-			pauseErr,
-		);
-		return false;
-	}
-}
-
-/**
- * If `error` is a terminal OAuth refresh failure (revoked/invalid refresh token),
- * pause the account with the dedicated `oauth_invalid_grant` reason so the load
- * balancer fails over and the account is flagged for re-auth. Guarded on the
- * account still being active *and* still holding the refresh token that failed,
- * so it never clobbers a manual pause or re-pauses a freshly re-authenticated
- * account. Detection accepts only a typed `OAuthRefreshTokenError` or an
- * explicit structured OAuth machine code, including structured evidence in a
- * legacy error context. Human-readable Error messages cannot trigger a durable
- * pause. Returns true if it paused.
- *
- * Shared by every refresh path: `refreshAccessTokenSafe` (real requests) and
- * the proactive Codex refresher in the auto-refresh scheduler.
- */
-export async function pauseAccountForReauthIfInvalidGrant(
-	error: unknown,
-	account: {
-		id: string;
-		name: string;
-		provider: string;
-		refresh_token: string | null;
-		created_at?: number;
-	},
-	dbOps: ReauthPauser,
-	/** Refresh-token snapshot captured before the provider call. */
-	expectedRefreshToken?: string | null,
-): Promise<boolean> {
-	const structuredTerminal = isStructuredInvalidGrant(error);
-	const contextOriginalError =
-		typeof error === "object" &&
-		error !== null &&
-		typeof (error as { context?: unknown }).context === "object" &&
-		(error as { context: { originalError?: unknown } }).context !== null
-			? (error as { context: { originalError?: unknown } }).context
-					.originalError
-			: undefined;
-	const isInvalidGrant =
-		error instanceof OAuthRefreshTokenError ||
-		structuredTerminal ||
-		isStructuredInvalidGrant(contextOriginalError);
-	if (!isInvalidGrant) return false;
-	if (typeof dbOps.pauseAccountIfActive !== "function") return false;
-	try {
-		const refreshTokenForCas =
-			expectedRefreshToken === undefined
-				? account.refresh_token
-				: expectedRefreshToken;
-		const paused =
-			account.created_at === undefined
-				? await dbOps.pauseAccountIfActive(
-						account.id,
-						PAUSE_REASON_NEEDS_REAUTH,
-						refreshTokenForCas?.trim() ? refreshTokenForCas : undefined,
-					)
-				: await dbOps.pauseAccountIfActive(
-						account.id,
-						PAUSE_REASON_NEEDS_REAUTH,
-						refreshTokenForCas?.trim() ? refreshTokenForCas : undefined,
-						account.created_at,
-					);
-		if (paused) {
-			log.error(
-				`Account "${account.name}" PAUSED — OAuth refresh token rejected (needs re-authentication). Reauthenticate the account; it will auto-resume on success.`,
-			);
-			try {
-				authFailureEvents.emit("event", {
-					accountId: account.id,
-					accountName: account.name,
-					provider: account.provider,
-					reason: PAUSE_REASON_NEEDS_REAUTH,
-				});
-			} catch (eventErr) {
-				// Alerting is best-effort and must not change the result of a pause
-				// that has already committed successfully.
-				log.error(
-					`Failed to publish auth-failure event for account ${account.name}:`,
-					eventErr,
-				);
-			}
-		}
-		return paused;
-	} catch (pauseErr) {
-		log.error(
-			`Failed to pause account ${account.name} after invalid_grant:`,
 			pauseErr,
 		);
 		return false;
@@ -655,6 +659,15 @@ async function adoptDbTokensIfFresher(
 	const memIssuedAt = account.refresh_token_issued_at ?? null;
 	const dbRefreshTokenNotOlder =
 		memIssuedAt === null || (dbIssuedAt !== null && dbIssuedAt >= memIssuedAt);
+	// A rotation that is still waiting to be stored was made with the refresh
+	// token the row holds, so that token is spent. Taking it back from the row
+	// would send it to the provider a second time (#827): a disk that stays
+	// full for longer than an access token lasts gets here.
+	const unstoredRotation = getPendingRotation(account.id, account.created_at);
+	const dbRefreshTokenSpent =
+		unstoredRotation !== undefined &&
+		Boolean(unstoredRotation.refreshToken) &&
+		dbAccount.refresh_token === unstoredRotation.attemptedRefreshToken;
 	if (
 		dbTokenValid &&
 		typeof dbAccount.expires_at === "number" &&
@@ -662,7 +675,11 @@ async function adoptDbTokensIfFresher(
 	) {
 		account.access_token = dbAccount.access_token;
 		account.expires_at = dbAccount.expires_at;
-		if (dbAccount.refresh_token && dbRefreshTokenNotOlder) {
+		if (
+			dbAccount.refresh_token &&
+			dbRefreshTokenNotOlder &&
+			!dbRefreshTokenSpent
+		) {
 			account.refresh_token = dbAccount.refresh_token;
 			account.refresh_token_issued_at = dbAccount.refresh_token_issued_at;
 		}
@@ -673,7 +690,8 @@ async function adoptDbTokensIfFresher(
 	if (
 		dbAccount.refresh_token &&
 		dbAccount.refresh_token !== account.refresh_token &&
-		dbRefreshTokenNotOlder
+		dbRefreshTokenNotOlder &&
+		!dbRefreshTokenSpent
 	) {
 		account.refresh_token = dbAccount.refresh_token;
 		account.refresh_token_issued_at = dbAccount.refresh_token_issued_at;
@@ -695,10 +713,10 @@ export async function refreshAccessTokenSafe(
 ): Promise<string> {
 	// (finding 5) Join an in-flight refresh FIRST — before backoff — so a
 	// concurrent caller shares the outcome instead of failing on a backoff
-	// seeded by an earlier, unrelated failure (e.g. the auto-refresh
-	// scheduler registers its own in-flight promise into this same map;
-	// a request-triggered caller must join that refresh, not bounce off a
-	// stale backoff record for the account).
+	// seeded by an earlier, unrelated failure (e.g. another caller has
+	// registered its in-flight promise into this same map; a request-triggered
+	// caller must join that refresh, not bounce off a stale backoff record for
+	// the account).
 	const inFlight = getRefreshInFlightForAccount(ctx, account);
 	if (inFlight) {
 		// A compatible promise still may have outlived its row. Verify the durable
@@ -797,13 +815,19 @@ export async function refreshAccessTokenSafe(
 		backoffCounters.delete(account.id);
 	}
 
-	// The caller's account object may be a stale snapshot (the auto-refresh
-	// scheduler builds one from a loop-start SELECT). Re-read the row and adopt
-	// fresher credentials before initiating a refresh — refreshing with an
+	// The caller's account object may be a stale snapshot, read before a
+	// concurrent rotation landed. Re-read the row and adopt fresher
+	// credentials before initiating a refresh — refreshing with an
 	// already-rotated refresh token produces a false-definitive invalid_grant.
 	if (!getRefreshInFlightForAccount(ctx, account)) {
 		const adopted = await adoptDbTokensIfFresher(account, ctx);
 		if (adopted) return adopted;
+	}
+
+	if (isBackendRetiring()) {
+		throw new ServiceUnavailableError(
+			"Backend retiring; OAuth refresh belongs to the replacement process",
+		);
 	}
 
 	// Check if a refresh is already in progress for this exact generation.
@@ -818,9 +842,34 @@ export async function refreshAccessTokenSafe(
 		// failure condemned a superseded token, not the account.
 		const attemptedRefreshToken = account.refresh_token;
 
+		// A provider that rotates the refresh token needs somewhere to keep the
+		// new one before it is asked for it (#827). The reservation is the first
+		// link of the shared promise, not an await above: the promise must be
+		// created and installed in this same tick, and callers that join it must
+		// not each make their own reservation.
+		//
+		// The list of rotating providers fails open here: one missing from it
+		// gets no slot and no refusal, and refreshes as it did before. Every
+		// other provider starts with the provider call, exactly as before.
+		const providerRefresh: Promise<TokenRefreshResult> =
+			canAttemptStaleTokenRefresh(account)
+				? reservePendingRotationSlot(account.id).then((reservation) => {
+						if (reservation.status === "storage_full") {
+							throw new RefreshStorageUnavailableError(account.name);
+						}
+						if (reservation.status === "failed") {
+							// A fault in the store must not become an auth outage.
+							log.warn(
+								`Could not reserve a pending rotation slot for account ${account.name}; refreshing anyway`,
+								reservation.error,
+							);
+						}
+						return provider.refreshToken(account, ctx.runtime.clientId);
+					})
+				: provider.refreshToken(account, ctx.runtime.clientId);
+
 		// Create a new refresh promise and store it
-		const refreshPromise = provider
-			.refreshToken(account, ctx.runtime.clientId)
+		const refreshPromise = providerRefresh
 			.then(async (result: TokenRefreshResult) => {
 				// The provider call may have awaited through a delete/recreate. Do not
 				// persist, queue, or return credentials after that generation boundary.
@@ -837,6 +886,8 @@ export async function refreshAccessTokenSafe(
 				// the general in-memory update further down so the live
 				// `account` object never installs the losing credentials.
 				let adoptAuthoritative = false;
+				// True only when this refresh's own credentials reached the row.
+				let persistedHere = false;
 				// Token this call resolves with — defaults to the just-minted
 				// (possibly losing) refresh result; overwritten below if the
 				// adopted DB row's access token is itself servable, since the
@@ -844,32 +895,58 @@ export async function refreshAccessTokenSafe(
 				// winning manual re-auth.
 				let resolveWithToken = result.accessToken;
 				try {
-					let persisted: boolean;
-					if (attemptedRefreshToken) {
-						persisted =
-							await ctx.dbOps.updateAccountTokensIfRefreshTokenMatches(
-								account.id,
-								attemptedRefreshToken,
-								result.accessToken,
-								result.expiresAt,
-								result.refreshToken,
-								account.created_at,
-							);
-					} else {
-						// (round-3 item 4) Null-safe CAS: an account that refreshed
-						// without a refresh token must not blind-overwrite
-						// credentials a concurrent manual re-auth may have just
-						// written.
-						persisted = await ctx.dbOps.updateAccountTokensIfRefreshTokenAbsent(
-							account.id,
-							result.accessToken,
-							result.expiresAt,
-							result.refreshToken,
-							account.created_at,
-						);
+					const storeIfRowHolds = (
+						expectedRefreshToken: string | null | undefined,
+					): Promise<boolean> =>
+						expectedRefreshToken
+							? ctx.dbOps.updateAccountTokensIfRefreshTokenMatches(
+									account.id,
+									expectedRefreshToken,
+									result.accessToken,
+									result.expiresAt,
+									result.refreshToken,
+									account.created_at,
+								)
+							: // (round-3 item 4) Null-safe CAS: an account that refreshed
+								// without a refresh token must not blind-overwrite
+								// credentials a concurrent manual re-auth may have just
+								// written.
+								ctx.dbOps.updateAccountTokensIfRefreshTokenAbsent(
+									account.id,
+									result.accessToken,
+									result.expiresAt,
+									result.refreshToken,
+									account.created_at,
+								);
+					// This refresh may have spent the refresh token of a rotation
+					// that is still waiting to be stored (#827). The row was never
+					// told about that rotation, so it holds the token the chain
+					// started from, and comparing against the spent token alone
+					// would match nothing and drop the only token the provider
+					// still accepts. The chain's first token is tried first: a
+					// store of the waiting rotation that lands in between leaves
+					// the spent token in the row, and the second write matches it.
+					// The other order loses the rotation to that same store.
+					const unstoredRotation = getPendingRotation(
+						account.id,
+						account.created_at,
+					);
+					const spentRefreshToken = attemptedRefreshToken ?? "";
+					const chainStartsFromAnotherToken =
+						unstoredRotation !== undefined &&
+						spentRefreshToken ===
+							(unstoredRotation.refreshToken ??
+								unstoredRotation.attemptedRefreshToken) &&
+						unstoredRotation.attemptedRefreshToken !== spentRefreshToken;
+					let persisted =
+						chainStartsFromAnotherToken &&
+						(await storeIfRowHolds(unstoredRotation.attemptedRefreshToken));
+					if (!persisted) {
+						persisted = await storeIfRowHolds(attemptedRefreshToken);
 					}
 					if (persisted) {
 						clearPendingRotation(account.id, account.created_at);
+						persistedHere = true;
 					} else {
 						log.warn(
 							`Skipped persisting refreshed tokens for ${account.name}: refresh token changed underneath (superseded by a newer rotation or manual re-auth) — adopting the authoritative DB credentials instead`,
@@ -928,8 +1005,21 @@ export async function refreshAccessTokenSafe(
 					);
 				}
 
-				// Every branch above awaited either persistence or outbox I/O. Verify
-				// once more before exposing a token or mutating this stale snapshot.
+				// Display-only paid-period end (#1274), stored only behind this
+				// refresh's own token write. It awaits the database, so it runs
+				// before the final generation check below, never after it.
+				const storedSubscriptionEnd = persistedHere
+					? await storeSubscriptionActiveUntil(
+							account,
+							result.accessToken,
+							result.subscriptionActiveUntil,
+							ctx,
+						)
+					: null;
+
+				// Every branch above awaited persistence, outbox or metadata I/O.
+				// Verify once more before exposing a token or mutating this stale
+				// snapshot.
 				await requireCurrentAccountGeneration(account, ctx);
 
 				// Update the live in-memory account object immediately
@@ -943,6 +1033,9 @@ export async function refreshAccessTokenSafe(
 					if (result.refreshToken) {
 						account.refresh_token = result.refreshToken;
 					}
+				}
+				if (storedSubscriptionEnd !== null) {
+					account.subscription_active_until = storedSubscriptionEnd;
 				}
 				account.last_used = Date.now();
 
@@ -963,6 +1056,9 @@ export async function refreshAccessTokenSafe(
 				// awaited CAS/outbox step. It must escape unchanged rather than be
 				// counted, wrapped, or mistaken for a provider failure below.
 				if (error instanceof StaleAccountGenerationError) throw error;
+				// The provider was never called, so there is no failure to count,
+				// back off from or blame on the account.
+				if (error instanceof RefreshStorageUnavailableError) throw error;
 
 				// Provider failures are ID-keyed in the legacy backoff maps, so prove
 				// this request still owns the durable row before changing any state or
@@ -1176,8 +1272,9 @@ export async function refreshAccessTokenSafe(
 // Global registry for account refresh clearing functions
 const refreshClearers: Map<string, (accountId: string) => void> = new Map();
 
-// Global registry for auto-refresh-scheduler tracking clearing functions
-const autoRefreshTrackingClearers: Map<string, (accountId: string) => void> =
+// Global registry for per-server account-removal tracking clearers (each
+// server retires its usage polling for the removed account).
+const accountRemovalTrackingClearers: Map<string, (accountId: string) => void> =
 	new Map();
 
 // Global registry for usage polling restart functions
@@ -1271,10 +1368,26 @@ export function unregisterCodexUsageRefresher(serverId: string): void {
  * first successful outcome — we never fan-out because every call costs a
  * real codex request. Concurrent callers for the same accountId share a
  * single in-flight promise.
+ *
+ * With `awaitInFlight`, a refresh already in flight is awaited first and not
+ * reused, for callers that just changed what Codex will report and need a
+ * read that started after the change.
  */
 export async function refreshCodexUsageForAccount(
 	accountId: string,
+	options: { awaitInFlight?: boolean } = {},
 ): Promise<CodexUsageRefreshOutcome> {
+	if (options.awaitInFlight) {
+		const stale = codexUsageInflight.get(accountId);
+		if (stale) {
+			await stale.catch(() => undefined);
+			// A refresh started after the stale one settled began after the
+			// caller's change, so joining it is fine; the stale one never is.
+			if (codexUsageInflight.get(accountId) === stale) {
+				codexUsageInflight.delete(accountId);
+			}
+		}
+	}
 	const existing = codexUsageInflight.get(accountId);
 	if (existing) {
 		log.debug(`Reusing in-flight codex usage refresh for account ${accountId}`);
@@ -1326,6 +1439,136 @@ export async function refreshCodexUsageForAccount(
 	return promise;
 }
 
+/** Why a redemption request never left this process. */
+export type CodexResetNotSentReason =
+	| "no_redeemer"
+	| "account_not_found"
+	| "not_codex"
+	| "custom_endpoint"
+	| "token_unavailable"
+	/** The token names another ChatGPT account than the request was confirmed for. */
+	| "account_changed";
+
+/**
+ * `sent: false` guarantees nothing reached OpenAI. `sent: true` carries what
+ * the consume call learned, which may itself be unclear (timeout, network).
+ */
+export type CodexResetRedeemDispatch =
+	| { sent: false; reason: CodexResetNotSentReason }
+	| { sent: true; result: CodexResetConsumeResult };
+
+/**
+ * `expectedChatGptAccountHash` is the ChatGPT account the request was
+ * confirmed for. The redeemer sends only while the token it would send names
+ * that same account (`codexTokenNamesAccount`).
+ */
+export type CodexResetRedeemer = (
+	accountId: string,
+	request: CodexResetConsumeRequest,
+	expectedChatGptAccountHash: string | null,
+) => Promise<CodexResetRedeemDispatch>;
+
+/**
+ * Whether `accessToken` names the ChatGPT account hashed as `expected`. Two
+ * nulls match: neither side names an account. Any other difference does not.
+ */
+export function codexTokenNamesAccount(
+	accessToken: string,
+	expected: string | null,
+): boolean {
+	return chatGptAccountHashOf(accessToken) === expected;
+}
+
+// One slot, unlike the usage refreshers: a redemption is an irreversible
+// spend, so dispatch reaches exactly the registered server or nobody.
+let codexResetRedeemer: {
+	serverId: string;
+	redeem: CodexResetRedeemer;
+} | null = null;
+
+/**
+ * Register the server's reset redeemer. It owns token access through the
+ * server's proxy context; a later registration replaces an earlier one.
+ */
+export function registerCodexResetRedeemer(
+	serverId: string,
+	redeem: CodexResetRedeemer,
+): void {
+	codexResetRedeemer = { serverId, redeem };
+}
+
+/** Clear the slot, but only if `serverId` still holds it. */
+export function unregisterCodexResetRedeemer(serverId: string): void {
+	if (codexResetRedeemer?.serverId === serverId) {
+		codexResetRedeemer = null;
+	}
+}
+
+export function hasCodexResetRedeemer(): boolean {
+	return codexResetRedeemer !== null;
+}
+
+/**
+ * Redeem one banked reset through the registered redeemer. Never falls
+ * through to another server. A redeemer that throws may already have sent the
+ * request, so that is reported as an unclear (network) outcome; its message is
+ * never logged because it can carry the token.
+ */
+export async function redeemCodexResetCreditForAccount(
+	accountId: string,
+	request: CodexResetConsumeRequest,
+	expectedChatGptAccountHash: string | null,
+): Promise<CodexResetRedeemDispatch> {
+	const slot = codexResetRedeemer;
+	if (!slot) return { sent: false, reason: "no_redeemer" };
+	try {
+		return await slot.redeem(accountId, request, expectedChatGptAccountHash);
+	} catch {
+		log.warn(
+			`Reset redemption for account ${accountId} threw on server ${slot.serverId}; outcome unclear`,
+		);
+		return { sent: true, result: { kind: "network" } };
+	}
+}
+
+/**
+ * After OpenAI answers a reset redemption with 401, refresh the account's
+ * token so the operator's next attempt sends a new one. getValidAccessToken
+ * keeps returning the rejected token until it nears expiry. Shares the
+ * proxy's reactive-refresh cooldown, so a redemption and a proxied request
+ * never both refresh one account within it. Never throws: a 401 spent
+ * nothing, and the token manager pauses an account whose refresh token was
+ * revoked. Returns whether a refresh completed.
+ */
+export async function refreshTokenAfterRejectedRedemption(
+	account: Account,
+	ctx: ProxyContext,
+	refresh: (
+		account: Account,
+		ctx: ProxyContext,
+	) => Promise<string> = refreshAccessTokenSafe,
+): Promise<boolean> {
+	if (
+		!canAttemptStaleTokenRefresh(account) ||
+		!tryAcquireStaleTokenRefresh(account.id)
+	) {
+		return false;
+	}
+	try {
+		await refresh(account, ctx);
+		log.info(
+			`Reset redemption: refreshed the token for account ${account.name} after OpenAI rejected it`,
+		);
+		return true;
+	} catch {
+		// The error can carry token material; its message is never logged.
+		log.warn(
+			`Reset redemption: could not refresh the token for account ${account.name} after OpenAI rejected it`,
+		);
+		return false;
+	}
+}
+
 /**
  * Register a function to clear refresh cache for a specific account
  * Used by the server to register its refresh clearing capability
@@ -1371,62 +1614,43 @@ export function clearAccountRefreshCache(accountId: string): void {
 }
 
 /**
- * Register a function to clear auto-refresh-scheduler tracking state for a
- * specific account. Used by the server to expose its scheduler's per-account
- * cleanup so account removal doesn't have to wait for the scheduler's next
- * periodic sweep.
+ * Register a function that clears a server's per-account tracking state when
+ * an account is removed. The server registers one that retires its usage
+ * polling for that account.
  */
-export function registerAutoRefreshTrackingClearer(
+export function registerAccountRemovalTrackingClearer(
 	serverId: string,
 	clearer: (accountId: string) => void,
 ): void {
-	autoRefreshTrackingClearers.set(serverId, clearer);
+	accountRemovalTrackingClearers.set(serverId, clearer);
 }
 
 /**
- * Unregister a previously registered auto-refresh tracking clearer.
+ * Unregister a previously registered account-removal tracking clearer.
  */
-export function unregisterAutoRefreshTrackingClearer(serverId: string): void {
-	autoRefreshTrackingClearers.delete(serverId);
+export function unregisterAccountRemovalTrackingClearer(
+	serverId: string,
+): void {
+	accountRemovalTrackingClearers.delete(serverId);
 }
 
 /**
- * Clear auto-refresh-scheduler tracking state for an account across all
- * registered servers.
+ * Clear a removed account's tracking state across all registered servers.
  */
-export function clearAutoRefreshTrackingForAccount(accountId: string): void {
-	for (const [serverId, clearer] of autoRefreshTrackingClearers) {
+export function clearAccountRemovalTrackingForAccount(accountId: string): void {
+	for (const [serverId, clearer] of accountRemovalTrackingClearers) {
 		try {
 			clearer(accountId);
 			log.info(
-				`Cleared auto-refresh tracking for account ${accountId} on ${serverId}`,
+				`Cleared account-removal tracking for account ${accountId} on ${serverId}`,
 			);
 		} catch (error) {
 			log.error(
-				`Failed to clear auto-refresh tracking for account ${accountId} on ${serverId}:`,
+				`Failed to clear account-removal tracking for account ${accountId} on ${serverId}:`,
 				error,
 			);
 		}
 	}
-}
-
-/**
- * Internal function to clear refresh cache with specific context
- * This is what the server registers as its clearer function
- */
-function _clearAccountRefreshCacheWithContext(
-	accountId: string,
-	ctx: ProxyContext,
-): void {
-	// Clear any in-flight refresh for this account
-	ctx.refreshInFlight.delete(accountId);
-
-	// Clear refresh failure records and backoff
-	refreshFailures.delete(accountId);
-	backoffCounters.delete(accountId);
-	clearStaleTokenRefreshState(accountId);
-
-	log.info(`Cleared refresh cache for account ${accountId}`);
 }
 
 /**
@@ -1492,5 +1716,28 @@ export async function getValidAccessToken(
 				: "expiring soon";
 
 	log.info(`Token ${reason} for account: ${account.name}`);
-	return await refreshAccessTokenSafe(account, ctx);
+	try {
+		return await refreshAccessTokenSafe(account, ctx);
+	} catch (error) {
+		// A token is renewed well before it expires. When that early refresh is
+		// refused for lack of disk space (#827) the provider normally still
+		// takes the stored token, so the request is sent with it.
+		//
+		// Nothing here knows whether the provider has already turned that token
+		// down. The upstream-401 path asks for its refresh directly, gets the
+		// refusal and moves the request to another account, but it leaves no
+		// mark, so the next request sends the same token and pays the same 401
+		// before moving on. That lasts until a slot can be made or the token
+		// expires.
+		if (
+			error instanceof RefreshStorageUnavailableError &&
+			account.access_token &&
+			typeof account.expires_at === "number" &&
+			account.expires_at > Date.now()
+		) {
+			noteStoredTokenServed(account, account.expires_at);
+			return account.access_token;
+		}
+		throw error;
+	}
 }

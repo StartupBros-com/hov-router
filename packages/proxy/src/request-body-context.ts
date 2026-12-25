@@ -1,34 +1,51 @@
 import {
+	associateBufferParsedJson,
+	detachBufferParsedJson,
+	getBufferParsedJson,
+} from "@hov-router/core";
+import {
 	deriveNativeAnthropicToolRequirement,
 	deriveServerToolRequirement,
-} from "@better-ccflare/providers/server-tool-capabilities";
+} from "@hov-router/providers/server-tool-capabilities";
 import type {
 	NativeAnthropicToolRequirement,
 	ServerToolRequirements,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 export type RequestJsonBody = Record<string, unknown>;
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-function encodeJson(body: RequestJsonBody): ArrayBuffer {
-	const encoded = encoder.encode(JSON.stringify(body));
-	// .buffer may be shared/oversized in some runtimes; slice to exact range
-	return encoded.buffer.slice(
-		encoded.byteOffset,
-		encoded.byteOffset + encoded.byteLength,
-	);
+function encodeJson(body: RequestJsonBody): {
+	buffer: ArrayBuffer;
+	text: string;
+} {
+	const text = JSON.stringify(body);
+	const encoded = encoder.encode(text);
+	// Avoid an extra full-payload copy when the encoded Uint8Array already spans
+	// its backing ArrayBuffer tightly (the common case in Bun and V8).
+	const buffer =
+		encoded.byteOffset === 0 && encoded.byteLength === encoded.buffer.byteLength
+			? (encoded.buffer as ArrayBuffer)
+			: encoded.buffer.slice(
+					encoded.byteOffset,
+					encoded.byteOffset + encoded.byteLength,
+				);
+	return { buffer, text };
 }
 
 export class RequestBodyContext {
 	readonly originalBuffer: ArrayBuffer | null;
 
 	private currentBuffer: ArrayBuffer | null;
+	private serializedText: string | null = null;
+	private compactByteLength: number | null = null;
 	private parsedBody: RequestJsonBody | null = null;
 	private parseAttempted = false;
 	private parseFailed = false;
 	private dirty = false;
+	private sharedParsedBody = false;
 	private serverToolRequirementsFinalized = false;
 	private serverToolRequirements: ServerToolRequirements | undefined;
 	private nativeAnthropicToolRequirementDerived = false;
@@ -61,6 +78,29 @@ export class RequestBodyContext {
 		return context;
 	}
 
+	/**
+	 * Create an isolated sibling context that shares the already-parsed JSON
+	 * object copy-on-write so read-mostly callers (such as agent interception)
+	 * avoid re-decoding and re-parsing the full request buffer while still
+	 * guaranteeing that late mutations on either side never alias into the other.
+	 */
+	forkForReadMostlyMutation(): RequestBodyContext {
+		const currentBuffer = this.getBuffer();
+		const fork = new RequestBodyContext(currentBuffer);
+		fork.serializedText = this.serializedText;
+		fork.compactByteLength = this.compactByteLength;
+		if (this.parseAttempted) {
+			fork.parseAttempted = true;
+			fork.parseFailed = this.parseFailed;
+			if (this.parsedBody) {
+				this.sharedParsedBody = true;
+				fork.sharedParsedBody = true;
+				fork.parsedBody = this.parsedBody;
+			}
+		}
+		return fork;
+	}
+
 	get isDirty(): boolean {
 		return this.dirty;
 	}
@@ -68,6 +108,20 @@ export class RequestBodyContext {
 	get hasParseFailed(): boolean {
 		this.getParsedJson();
 		return this.parseFailed;
+	}
+
+	getSerializedText(): string | null {
+		if (this.dirty) {
+			return null;
+		}
+		return this.serializedText;
+	}
+
+	getCompactByteLength(): number | undefined {
+		if (this.dirty) {
+			return undefined;
+		}
+		return this.compactByteLength ?? undefined;
 	}
 
 	getParsedJson(): Readonly<RequestJsonBody> | null {
@@ -80,6 +134,13 @@ export class RequestBodyContext {
 			return null;
 		}
 
+		const cached = getBufferParsedJson(this.currentBuffer);
+		if (cached) {
+			this.parsedBody = cached;
+			this.sharedParsedBody = true;
+			return this.parsedBody;
+		}
+
 		try {
 			const parsed = JSON.parse(decoder.decode(this.currentBuffer));
 			if (typeof parsed !== "object" || parsed === null) {
@@ -87,6 +148,8 @@ export class RequestBodyContext {
 				return null;
 			}
 			this.parsedBody = parsed as RequestJsonBody;
+			associateBufferParsedJson(this.currentBuffer, this.parsedBody);
+			this.sharedParsedBody = true;
 			return this.parsedBody;
 		} catch {
 			this.parseFailed = true;
@@ -163,7 +226,13 @@ export class RequestBodyContext {
 		}
 		if (!this.parsedBody) return false;
 
-		this.parsedBody.model = model;
+		if (this.sharedParsedBody) {
+			this.parsedBody = { ...this.parsedBody, model };
+			this.sharedParsedBody = false;
+		} else {
+			detachBufferParsedJson(this.currentBuffer);
+			this.parsedBody.model = model;
+		}
 		this.markDirty();
 		return true;
 	}
@@ -174,7 +243,15 @@ export class RequestBodyContext {
 		const body =
 			this.parsedBody ?? (this.getParsedJson() as RequestJsonBody | null);
 		if (!body) return false;
-		fn(body);
+		if (this.sharedParsedBody) {
+			const cloned = structuredClone(body);
+			this.parsedBody = cloned;
+			this.sharedParsedBody = false;
+			fn(cloned);
+		} else {
+			detachBufferParsedJson(this.currentBuffer);
+			fn(body);
+		}
 		this.markDirty();
 		return true;
 	}
@@ -182,6 +259,8 @@ export class RequestBodyContext {
 	markDirty(): void {
 		this.assertServerToolRequirementsMutable();
 		this.dirty = true;
+		this.serializedText = null;
+		this.compactByteLength = null;
 	}
 
 	getBuffer(): ArrayBuffer | null {
@@ -193,8 +272,13 @@ export class RequestBodyContext {
 			return this.currentBuffer;
 		}
 
-		this.currentBuffer = encodeJson(this.parsedBody);
+		const encoded = encodeJson(this.parsedBody);
+		this.currentBuffer = encoded.buffer;
+		this.serializedText = encoded.text;
+		this.compactByteLength = encoded.buffer.byteLength;
 		this.dirty = false;
+		associateBufferParsedJson(this.currentBuffer, this.parsedBody);
+		this.sharedParsedBody = true;
 		return this.currentBuffer;
 	}
 
@@ -206,9 +290,12 @@ export class RequestBodyContext {
 		const body = this.getParsedJson();
 		if (!body) return null;
 
-		return RequestBodyContext.fromParsed(this.getBuffer(), {
+		const child = RequestBodyContext.fromParsed(this.getBuffer(), {
 			...body,
 			model,
 		});
+		this.sharedParsedBody = true;
+		child.sharedParsedBody = true;
+		return child;
 	}
 }

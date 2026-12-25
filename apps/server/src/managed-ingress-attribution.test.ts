@@ -4,8 +4,8 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AsyncDbWriter, DatabaseFactory } from "@better-ccflare/database";
-import type { RequestMeta, RequestResponse } from "@better-ccflare/types";
+import { AsyncDbWriter, DatabaseFactory } from "@hov-router/database";
+import type { RequestMeta, RequestResponse } from "@hov-router/types";
 import { RoutingAttemptLedger } from "../../../packages/proxy/src/handlers/routing-attempt-ledger";
 import {
 	getRequestLifecycleCoordinator,
@@ -18,14 +18,14 @@ import {
 	monotonicNowNs,
 	registerManagedTerminal,
 	signManagedTiming,
-} from "../../../scripts/ccflare-managed-timing.mjs";
+} from "../../../scripts/hov-router-managed-timing.mjs";
 import { createManagedIngress } from "./managed-ingress";
 
 test.each([
 	"accepted",
 	"earlier_semantic",
 ])("real collector %s first terminal persists through later cancellation", async (mode) => {
-	const dir = mkdtempSync(join(tmpdir(), "ccflare-managed-attribution-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-managed-attribution-"));
 	DatabaseFactory.initialize(join(dir, "fixture.db"));
 	const db = DatabaseFactory.getInstance(),
 		writer = new AsyncDbWriter();
@@ -59,7 +59,7 @@ test.each([
 			method: "POST",
 			body: "{}",
 			headers: {
-				"x-better-ccflare-managed-timing": signManagedTiming(
+				"x-hov-router-managed-timing": signManagedTiming(
 					timing,
 					binding,
 					secret,
@@ -110,7 +110,6 @@ test.each([
 					isStream: true,
 					providerName: "codex",
 					accountBillingType: null,
-					accountAutoPauseOnOverageEnabled: null,
 					accountName: null,
 					agentUsed: null,
 					comboName: null,

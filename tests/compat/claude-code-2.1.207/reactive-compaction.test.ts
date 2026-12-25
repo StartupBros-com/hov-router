@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { estimateAnthropicAdmissionTokens } from "../../../packages/providers/src/request-capabilities";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import type { ProxyContext } from "../../../packages/proxy/src/handlers";
 import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -196,7 +196,6 @@ function makeCodexAccount(credentialReads: { count: number }): Account {
 		custom_endpoint: null,
 		model_mappings: JSON.stringify({ sonnet: "gpt-5.3-codex-spark" }),
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		rate_limited_reason: null,
@@ -307,7 +306,7 @@ async function createAdmissionScenario(): Promise<ScenarioContext> {
 						`Trigger occupancy ${occupiedTokens} did not exceed warmup ${largestWarmup}`,
 					);
 				}
-				process.env.CCFLARE_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW = String(
+				process.env.HOV_ROUTER_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW = String(
 					Math.floor((largestWarmup + occupiedTokens) / 2),
 				);
 			} else if (!summarySeen && !serialized.includes(triggerSentinel)) {
@@ -436,16 +435,17 @@ async function readTranscript(context: ScenarioContext): Promise<string> {
 }
 
 describe("Claude Code 2.1.207 reactive compaction compatibility", () => {
-	compatTest("recovers through actual better-ccflare context admission and a fake Codex upstream", async () => {
+	compatTest("recovers through actual hov-router context admission and a fake Codex upstream", async () => {
 		await assertCompatibleBinary();
-		const savedAdmission = process.env.CCFLARE_CONTEXT_ADMISSION;
-		const savedWindow = process.env.CCFLARE_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW;
-		process.env.CCFLARE_CONTEXT_ADMISSION = "1";
-		process.env.CCFLARE_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW = String(
+		const savedAdmission = process.env.HOV_ROUTER_CONTEXT_ADMISSION;
+		const savedWindow = process.env.HOV_ROUTER_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW;
+		process.env.HOV_ROUTER_CONTEXT_ADMISSION = "1";
+		process.env.HOV_ROUTER_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW = String(
 			Number.MAX_SAFE_INTEGER,
 		);
 		try {
 			mock.module("../../../packages/database/src/inline-integrity-check-worker", () => ({ EMBEDDED_INTEGRITY_CHECK_WORKER_CODE: "" }));
+			mock.module("../../../packages/database/src/inline-reader-worker", () => ({ EMBEDDED_READER_WORKER_CODE: "" }));
 			mock.module("../../../packages/database/src/inline-vacuum-worker", () => ({ EMBEDDED_VACUUM_WORKER_CODE: "" }));
 			mock.module("../../../packages/database/src/inline-incremental-vacuum-worker", () => ({ EMBEDDED_INCREMENTAL_VACUUM_WORKER_CODE: "" }));
 			const collector = {
@@ -491,10 +491,10 @@ describe("Claude Code 2.1.207 reactive compaction compatibility", () => {
 			expect(hookLog).toContain('"hook_event_name":"PostCompact"');
 			expect(await readTranscript(context)).toContain('"subtype":"compact_boundary"');
 		} finally {
-			if (savedAdmission === undefined) delete process.env.CCFLARE_CONTEXT_ADMISSION;
-			else process.env.CCFLARE_CONTEXT_ADMISSION = savedAdmission;
-			if (savedWindow === undefined) delete process.env.CCFLARE_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW;
-			else process.env.CCFLARE_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW = savedWindow;
+			if (savedAdmission === undefined) delete process.env.HOV_ROUTER_CONTEXT_ADMISSION;
+			else process.env.HOV_ROUTER_CONTEXT_ADMISSION = savedAdmission;
+			if (savedWindow === undefined) delete process.env.HOV_ROUTER_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW;
+			else process.env.HOV_ROUTER_CONTEXT_ADMISSION_TEST_EFFECTIVE_WINDOW = savedWindow;
 		}
 	}, 120_000);
 

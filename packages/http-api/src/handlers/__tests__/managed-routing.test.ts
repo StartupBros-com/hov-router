@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { usageCache } from "@better-ccflare/providers/usage-cache";
+import type { DatabaseOperations } from "@hov-router/database";
+import { usageCache } from "@hov-router/providers/usage-cache";
 import type {
 	Account,
 	ComboFamilyPolicyChanges,
 	ComboRoutingPolicySnapshot,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { createServerOwnedAccountRoutingFinalizer } from "../../services/account-routing-operations";
 import {
 	createAccountRoutingOverviewHandler,
@@ -67,7 +67,6 @@ function account(id: string, priority = 0): Account {
 		custom_endpoint: "https://must-not-leak.example",
 		model_mappings: JSON.stringify({ opus: "private-physical-model" }),
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: "plan",
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -739,6 +738,35 @@ describe("managed routing HTTP control plane", () => {
 		} finally {
 			usageCache.clearFamilyScopedExhaustion("a", "claude-opus-4-8");
 		}
+	});
+
+	it("shows a model held for extra usage as exhausted, only while the switch is on", async () => {
+		const opusHold = {
+			readingAt: Date.now() - 60_000,
+			holds: [
+				{
+					windowKey: "seven_day_opus",
+					scope: "family" as const,
+					modelFamily: "opus",
+					resetsAtMs: Date.now() + 3_600_000,
+					startedAt: Date.now() - 60_000,
+				},
+			],
+		};
+		const reasons = async (switchOn: boolean) => {
+			const state = statefulDb();
+			state.mutateAccount("a", {
+				auto_pause_on_overage_enabled: switchOn,
+				extra_usage_holds: opusHold,
+			});
+			const response = await createEffectiveRoutingHandler(state.dbOps)("opus");
+			return (await response.json()).data.resolution.members.map(
+				(member: { availability: { reason: string } }) =>
+					member.availability.reason,
+			);
+		};
+		expect(await reasons(true)).toEqual(["model_exhausted", "available"]);
+		expect(await reasons(false)).toEqual(["available", "available"]);
 	});
 
 	describe("Codex credit drain in the effective routing preview", () => {

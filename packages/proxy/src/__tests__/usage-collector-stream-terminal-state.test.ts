@@ -19,8 +19,11 @@ import {
 	AsyncDbWriter,
 	DatabaseFactory,
 	type DatabaseOperations,
-} from "@better-ccflare/database";
-import type { RequestResponse } from "@better-ccflare/types";
+} from "@hov-router/database";
+import { SessionAffinityStrategy } from "@hov-router/load-balancer";
+import type { RequestMeta, RequestResponse } from "@hov-router/types";
+import { RoutingAttemptLedger } from "../handlers/routing-attempt-ledger";
+import { getRequestLifecycleCoordinator } from "../routing-terminal-recorder";
 import { UsageCollector } from "../usage-collector";
 import type { EndMessage, StartMessage } from "../worker-messages";
 
@@ -31,8 +34,12 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 	let asyncWriter: AsyncDbWriter;
 	let collector: UsageCollector;
 	let summaries: Map<string, RequestResponse>;
+	const ambientPricingOffline = process.env.CF_PRICING_OFFLINE;
 
 	beforeAll(() => {
+		// Keep pricing offline, so finalizing a request never waits on
+		// outside pricing hosts (#1327).
+		process.env.CF_PRICING_OFFLINE = "1";
 		try {
 			if (existsSync(TEST_DB_PATH)) unlinkSync(TEST_DB_PATH);
 		} catch (error) {
@@ -61,6 +68,11 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 		} catch (error) {
 			console.warn("Failed to clean up test database:", error);
 		}
+		if (ambientPricingOffline === undefined) {
+			delete process.env.CF_PRICING_OFFLINE;
+		} else {
+			process.env.CF_PRICING_OFFLINE = ambientPricingOffline;
+		}
 	});
 
 	function makeStart(requestId: string): StartMessage {
@@ -80,7 +92,6 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 			isStream: true,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,
@@ -90,6 +101,80 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 			failoverAttempts: 0,
 		};
 	}
+
+	test.each([
+		"success",
+		"failure",
+		"client-cancel",
+	] as const)("persists the finalize-time lane through handleEnd's %s branch", async (outcome) => {
+		const requestId = `affinity-${outcome}`;
+		let now = 1_793_346_681_000;
+		const strategy = new SessionAffinityStrategy(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			() => now,
+		);
+		const meta = {
+			id: requestId,
+			clientSessionId: "collector-client",
+		} as RequestMeta;
+		const owner = {
+			candidateId: "account:test-account",
+			accountId: "test-account",
+		};
+		strategy.commitAffinityOwner(meta, owner);
+		const ledger = new RoutingAttemptLedger();
+		ledger.recordPhysicalAttempt({
+			accountId: "test-account",
+			provider: "test",
+		});
+		ledger.observeOutputOrigin("test-account");
+		const coordinator = getRequestLifecycleCoordinator(meta);
+		coordinator.bindRoutingObservation(
+			ledger,
+			(status) => status,
+			() => strategy.exportAffinityLaneRecord(meta),
+		);
+		coordinator.start({ collector, message: makeStart(requestId) });
+		now += 500;
+		strategy.commitAffinityOwner(meta, owner);
+		await coordinator.finalize({
+			type: "end",
+			requestId,
+			success: outcome !== "failure",
+			...(outcome === "failure" ? { error: "upstream_error" } : {}),
+			...(outcome === "client-cancel"
+				? { streamTerminalState: "client_cancelled" as const }
+				: {}),
+		});
+		await collector.drain();
+		const row = await dbOps
+			.getAdapter()
+			.getMain<{ routing_attempt_summary: string }>(
+				"SELECT routing_attempt_summary FROM requests WHERE id = ?",
+				[requestId],
+			);
+		expect(row).not.toBeNull();
+		const saved = JSON.parse(row?.routing_attempt_summary ?? "null");
+		expect(saved.affinityLane).toMatchObject({
+			observedAt: 1_793_346_681_500,
+			owner: {
+				...owner,
+				assignedAt: 1_793_346_681_500,
+				installedBelowBestConfiguredTier: false,
+			},
+		});
+		expect(saved.winnerOrdinal).toBe(outcome === "success" ? 1 : null);
+		expect(saved.terminalCause).toBe(
+			outcome === "success"
+				? null
+				: outcome === "failure"
+					? "upstream_error"
+					: "client_cancelled",
+		);
+	});
 
 	/**
 	 * Drives a full start->end cycle through the REAL collector and returns the
@@ -124,7 +209,7 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 			path: "/v1/responses",
 			providerName: "codex",
 			responseHeaders: {
-				"x-better-ccflare-codex-response-format": "responses-api",
+				"x-hov-router-codex-response-format": "responses-api",
 			},
 		});
 		collector.handleChunk(
@@ -181,7 +266,7 @@ describe("UsageCollector - stream terminal state in the live summary", () => {
 		await collector.drain();
 		const row = await dbOps
 			.getAdapter()
-			.get<{ routing_attempt_summary: string }>(
+			.getMain<{ routing_attempt_summary: string }>(
 				"SELECT routing_attempt_summary FROM requests WHERE id=?",
 				[requestId],
 			);

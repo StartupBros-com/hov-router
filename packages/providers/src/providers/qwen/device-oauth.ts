@@ -1,5 +1,15 @@
+import {
+	getExactOAuthErrorCode,
+	getOAuthErrorCode,
+	MAX_OAUTH_ERROR_INPUT_LENGTH,
+	OAuthRefreshTokenError,
+	readBoundedOAuthResponseText,
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import { generatePKCE } from "../../oauth/pkce";
 import type { PKCEChallenge } from "../../types";
+
+const log = new Logger("QwenDeviceOAuth");
 
 // Qwen OAuth constants (verified against qwen-code repo)
 const DEVICE_CODE_ENDPOINT = "https://chat.qwen.ai/api/v1/oauth2/device/code";
@@ -155,11 +165,20 @@ export async function pollForToken(
 	);
 }
 
+export interface RefreshQwenTokensOptions {
+	accountId?: string;
+	accountName?: string;
+}
+
+const DEFAULT_QWEN_EXPIRES_IN_SECONDS = 6 * 60 * 60;
+
 /**
  * Refresh Qwen OAuth tokens using a refresh token.
+ * Mirrors QwenLM/qwen-code's QwenOAuth2Client.refreshAccessToken() wire format.
  */
 export async function refreshQwenTokens(
 	refreshToken: string,
+	options: RefreshQwenTokensOptions = {},
 ): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
 	const body = new URLSearchParams({
 		grant_type: "refresh_token",
@@ -169,24 +188,96 @@ export async function refreshQwenTokens(
 
 	const response = await fetch(TOKEN_ENDPOINT, {
 		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
+		headers: {
+			"Content-Type": "application/x-www-form-urlencoded",
+			Accept: "application/json",
+		},
 		body: body.toString(),
 	});
 
+	const accountLabel = options.accountName
+		? ` for account ${options.accountName}`
+		: "";
+
 	if (!response.ok) {
-		const error = await response.text();
-		throw new Error(`Token refresh failed: ${response.status} ${error}`);
+		let responseText = "";
+		let responseTextTruncated = false;
+		let errorData: unknown;
+		try {
+			const bounded = await readBoundedOAuthResponseText(response);
+			responseText = bounded.text;
+			responseTextTruncated = bounded.truncated;
+			errorData = JSON.parse(responseText) as unknown;
+		} catch {
+			// Keep refresh errors structured without echoing raw auth bodies.
+		}
+		// A response that hit the bound is not authoritative and must not
+		// quarantine an account.
+		const errorCode = responseTextTruncated
+			? ""
+			: getOAuthErrorCode(errorData) || getExactOAuthErrorCode(responseText);
+		const failureMessage = `Failed to refresh Qwen token${accountLabel}: ${response.status} ${errorCode || "OAuth token endpoint rejected request"}`;
+		if (errorCode && options.accountId) {
+			throw new OAuthRefreshTokenError(
+				options.accountId,
+				failureMessage,
+				errorCode,
+			);
+		}
+		throw new Error(failureMessage);
 	}
 
-	const data = (await response.json()) as {
-		access_token: string;
-		refresh_token?: string;
-		expires_in: number;
-		resource_url?: string;
-	};
+	const bounded = await readBoundedOAuthResponseText(response);
+	if (bounded.truncated) {
+		throw new Error(
+			`Qwen token refresh response${accountLabel} exceeded ${MAX_OAUTH_ERROR_INPUT_LENGTH} bytes`,
+		);
+	}
 
-	console.log("[QwenDeviceOAuth] token response:", {
-		expiresIn: data.expires_in,
+	let data: {
+		access_token?: string;
+		refresh_token?: string;
+		expires_in?: number;
+		resource_url?: string;
+		error?: string;
+		error_description?: string;
+	};
+	try {
+		data = JSON.parse(bounded.text) as typeof data;
+	} catch {
+		throw new Error(
+			`Qwen token refresh response${accountLabel} was not valid JSON`,
+		);
+	}
+
+	if (data && typeof data === "object" && data.error) {
+		const errorCode = getOAuthErrorCode(data);
+		const failureMessage = `Failed to refresh Qwen token${accountLabel}: ${errorCode || data.error}`;
+		if (errorCode && options.accountId) {
+			throw new OAuthRefreshTokenError(
+				options.accountId,
+				failureMessage,
+				errorCode,
+			);
+		}
+		throw new Error(failureMessage);
+	}
+
+	if (!data || typeof data.access_token !== "string" || !data.access_token) {
+		throw new Error(
+			`Qwen token refresh response${accountLabel} did not include an access token`,
+		);
+	}
+
+	const expiresIn =
+		typeof data.expires_in === "number" &&
+		Number.isFinite(data.expires_in) &&
+		data.expires_in > 0
+			? data.expires_in
+			: DEFAULT_QWEN_EXPIRES_IN_SECONDS;
+
+	log.debug(`token response${accountLabel}:`, {
+		expiresIn,
 		hasRefreshToken: !!data.refresh_token,
 		hasResourceUrl: !!data.resource_url,
 		responseKeys: Object.keys(data),
@@ -195,7 +286,7 @@ export async function refreshQwenTokens(
 	return {
 		accessToken: data.access_token,
 		refreshToken: data.refresh_token || refreshToken,
-		expiresIn: data.expires_in,
+		expiresIn,
 	};
 }
 

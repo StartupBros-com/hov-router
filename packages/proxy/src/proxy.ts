@@ -1,4 +1,5 @@
 import {
+	distillClaudeCodeForkRequest,
 	extractClaudeVersion,
 	formatXaiCacheCanary,
 	getModelFamily,
@@ -9,14 +10,13 @@ import {
 	PAUSE_REASON_NEEDS_REAUTH,
 	RequestBodyTooLargeError,
 	requestEvents,
-	resolveBuildProvenance,
 	runForceAccountModelExempt,
 	ServiceUnavailableError,
-	trackClientVersion,
-} from "@better-ccflare/core";
-import { DatabaseFactory } from "@better-ccflare/database";
-import { sanitizeRequestHeaders } from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { reauthInstruction } from "@hov-router/core/reauth-instructions";
+import { DatabaseFactory } from "@hov-router/database";
+import { sanitizeRequestHeaders } from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
 import {
 	CountTokensUnsupportedError,
 	canonicalizeBetaSignature,
@@ -28,7 +28,7 @@ import {
 	isOfficialXaiEndpoint,
 	isXaiCacheNativeEnabled,
 	type RequestObservation,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 import type {
 	Account,
 	NativeAnthropicToolRequirement,
@@ -37,8 +37,8 @@ import type {
 	RoutingSelectionDiagnostics,
 	RoutingSelectionZeroAttemptReason,
 	ServerToolRequirements,
-} from "@better-ccflare/types";
-import { registerManagedTerminal } from "../../../scripts/ccflare-managed-timing.mjs";
+} from "@hov-router/types";
+import { registerManagedTerminal } from "../../../scripts/hov-router-managed-timing.mjs";
 import {
 	type AnthropicDegradedCohortFacts,
 	type AnthropicDegradedRouteInspection,
@@ -57,12 +57,10 @@ import {
 	markAnthropicContextOverflowTerminal,
 } from "./anthropic-precommit-rescue";
 import { cacheBodyStore } from "./cache-body-store";
-import { recordDiagnosisCandidate } from "./cache-diagnosis";
 import {
 	type CachePacingObservation,
 	derivePacingCohortKey,
 	finishPacing,
-	isCodexPacingBypassCandidate,
 	observeCachePacing,
 	recordCachePacingRoute,
 } from "./cache-pacing";
@@ -72,7 +70,6 @@ import {
 	applyClaudeCodeBackgroundMergePolicy,
 	backgroundMergePolicyIncompatibilityResponse,
 } from "./claude-code-background-merge-policy";
-import { adaptAnthropicSsePingsForClaudeCode } from "./claude-code-ping-compat";
 import {
 	deriveClaudeCodeRouteLineage,
 	isClaudeCodeSubagent,
@@ -82,7 +79,18 @@ import {
 	primeCatalogRoleCandidates,
 	resolveImplicitCodexRoute,
 } from "./codex-implicit-route";
-import { reportCatalogRoleRouteFailClosed } from "./codex-model-catalog";
+import {
+	codexClientCatalogResponse,
+	reportCatalogRoleRouteFailClosed,
+} from "./codex-model-catalog";
+import {
+	discardCodexResetDemand,
+	markCodexResetDemandTerminal,
+	publishCodexResetDemand,
+	startCodexResetDemand,
+} from "./codex-reset-demand";
+import { prepareCompactFork } from "./compact-fork";
+import { readForcedAccountHeader } from "./force-account-header";
 import {
 	type AgentInterceptResult,
 	createContextAdmissionTracker,
@@ -136,6 +144,7 @@ import {
 	isImplicitCodexDiscoveryEligible,
 	isNativeQuotaRequestCandidateEligible,
 	isNativeQuotaRouteAllowed,
+	isRestartStableAffinityLane,
 	type NativeRemovalUsageBlockKind,
 	setNativeRemovalUsageGate,
 } from "./handlers/account-selector";
@@ -146,6 +155,7 @@ import {
 	createAnthropicDegradedNoAccountDenial,
 	createBoundedModelRouteAdmissionResponse,
 	createCountTokensUnsupportedResponse,
+	createHostedDispatchTerminalResponse,
 	discardUpstreamBody,
 	isAnthropicDegradedSendDenied,
 	type ProxyWithAccountResult,
@@ -173,12 +183,16 @@ import {
 	createProtectedAnthropicOverloadResponse,
 	getAutomaticAccountCooldownUntil,
 } from "./handlers/routing-terminal";
-import { consumeInternalAutoRefreshAuth } from "./internal-probe-auth";
+import { consumeInternalSchedulerAuth } from "./internal-probe-auth";
+import { listModelRouteDiscoveryModels } from "./model-route-discovery";
 import {
+	apiKeyRouteCallerIdentity,
 	isBoundedModelRouteProfile,
+	isCompactOnlySideRequestPolicy,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	type ModelRouteProfile,
 	type ModelRouteRootIntentInput,
+	resolveSideRequestModel,
 } from "./model-route-profiles";
 import { opaqueRuntimeId } from "./opaque-runtime-id";
 import {
@@ -187,6 +201,15 @@ import {
 	runWithPreTransportDeadline,
 } from "./pre-transport-deadline";
 import { extractProjectAttributionFromRequest } from "./project-attribution";
+import {
+	classifyClaudeCodeRequest,
+	sideRequestClassForKind,
+} from "./route-side-requests";
+import {
+	type RouterTrace,
+	routerTraces,
+	startRouterTrace,
+} from "./router-otlp";
 import {
 	getRequestLifecycleCoordinator,
 	recordRoutingTerminalRequest,
@@ -211,6 +234,12 @@ import {
 	tryGetUsageCollector,
 	type UsageCollectorHealth,
 } from "./usage-collector";
+import {
+	authorizeWebSearchHelper,
+	getWebSearchHelperScope,
+	hasWebSearchHelperDispatched,
+	isFreshWebSearchHelper,
+} from "./websearch-helper-policy";
 
 export type { ProxyContext } from "./handlers";
 
@@ -235,7 +264,7 @@ function modelRouteUnavailableResponse(
 			status: 503,
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-model-route": "unavailable",
+				"x-hov-router-model-route": "unavailable",
 			},
 		},
 	);
@@ -259,24 +288,37 @@ function requestBodyTooLargeResponse(): Response {
 
 function forceRouteUnavailableResponse(
 	error: ForceRouteUnavailableError,
-	revealAccountId: boolean,
+	routeProfile: boolean,
 ): Response {
+	const headers: Record<string, string> = {
+		"content-type": "application/json",
+		"x-hov-router-force-route": "unavailable",
+	};
+	let message = error.message;
+	if (!error.retryable) {
+		// Clients such as Claude Code retry a 503 about ten times before showing
+		// it. This one cannot clear until an operator acts or a far usage reset
+		// passes, so say so at once.
+		headers["x-should-retry"] = "false";
+		if (error.reopensAt !== null) {
+			message += `. Its usage limit resets ${new Date(error.reopensAt).toISOString()} at the earliest; retrying will not help before then`;
+			message += routeProfile ? "; choose another model with /model." : ".";
+		} else {
+			message += routeProfile
+				? ". Retrying will not help until an operator changes this route or its account; choose another model with /model."
+				: ". Retrying will not help until an operator changes this account or the request's routing headers.";
+		}
+	}
 	return new Response(
 		JSON.stringify({
 			error: {
 				type: "force_route_unavailable",
-				message: error.message,
-				...(revealAccountId ? { account_id: error.accountId } : {}),
+				message,
+				...(routeProfile ? {} : { account_id: error.accountId }),
 				reason: error.reason,
 			},
 		}),
-		{
-			status: 503,
-			headers: {
-				"content-type": "application/json",
-				"x-better-ccflare-force-route": "unavailable",
-			},
-		},
+		{ status: 503, headers },
 	);
 }
 
@@ -300,7 +342,8 @@ function routeCallerIdentity(
 	req: Request,
 	apiKeyId?: string | null,
 ): string | null {
-	if (apiKeyId?.trim()) return `api-key-id:${apiKeyId.trim()}`;
+	const byApiKey = apiKeyRouteCallerIdentity(apiKeyId);
+	if (byApiKey) return byApiKey;
 	const credential =
 		req.headers.get("authorization") ?? req.headers.get("x-api-key");
 	if (credential?.trim()) {
@@ -338,6 +381,7 @@ export function isHelperShapedServerToolPreview(
 function applyExplicitModelRoute(
 	bodyContext: RequestBodyContext,
 	profile: ModelRouteProfile,
+	trustCodexResponsesEffort: boolean,
 ): void {
 	bodyContext.setModel(profile.logicalModel);
 	if (!profile.defaultEffort) return;
@@ -350,9 +394,20 @@ function applyExplicitModelRoute(
 			typeof body.reasoning === "object" && body.reasoning !== null
 				? (body.reasoning as Record<string, unknown>)
 				: null;
+		// The Responses adapter keeps the caller's effort in the Codex carrier
+		// until provider conversion. A profile default must not conflict with it.
+		const codexReasoning = trustCodexResponsesEffort
+			? (
+					body.__hov_router_codex_passthrough as
+						| { reasoning?: { effort?: unknown } | null }
+						| null
+						| undefined
+				)?.reasoning
+			: undefined;
 		if (
 			(outputConfig && "effort" in outputConfig) ||
-			(reasoning && "effort" in reasoning)
+			(reasoning && "effort" in reasoning) ||
+			codexReasoning?.effort !== undefined
 		) {
 			return;
 		}
@@ -673,19 +728,34 @@ export function handleProxy(
 					isResponsesAdapterRequest(req.headers, ctx),
 				)
 			: undefined;
+	const trace = startRouterTrace(req.headers, req.signal);
 	const run = () =>
-		handleProxyImpl(req, url, ctx, apiKeyId, apiKeyName, observation);
-	return forwardObservedRequest(observation, () =>
+		handleProxyImpl(req, url, ctx, apiKeyId, apiKeyName, observation, trace);
+	const response = forwardObservedRequest(observation, () =>
 		isInternalProbe(req.headers, ctx) ? runForceAccountModelExempt(run) : run(),
+	);
+	if (!trace) return response;
+	return response.then(
+		(resolved) => {
+			if (!trace.lifecycleStarted)
+				trace.end(
+					req.signal.aborted
+						? "client_cancelled"
+						: resolved.status >= 400
+							? "error"
+							: "headers",
+					resolved.status,
+				);
+			return resolved;
+		},
+		(error) => {
+			trace.end(req.signal.aborted ? "client_cancelled" : "error");
+			throw error;
+		},
 	);
 }
 
-import { captureAutoRequestRequirements } from "@better-ccflare/providers";
-import {
-	reserveQualityIngress,
-	routeQualityRequest,
-	withdrawQualityIngress,
-} from "./quality-route-candidates";
+import { retiredQualityRouteResponse } from "./retired-quality-route";
 
 async function handleProxyImpl(
 	req: Request,
@@ -694,8 +764,8 @@ async function handleProxyImpl(
 	apiKeyId?: string | null,
 	apiKeyName?: string | null,
 	observation?: RequestObservation,
+	trace?: RouterTrace,
 ): Promise<Response> {
-	reserveQualityIngress(req, url, ctx, apiKeyId);
 	// Reserve root intent synchronously, before body buffering or agent
 	// interception can await and invert same-session request order. Discovery,
 	// unrelated paths, children, credentialless callers, and zero-profile
@@ -725,6 +795,7 @@ async function handleProxyImpl(
 				undefined,
 				telemetry,
 				observation,
+				trace,
 			);
 		} else {
 			const activation = createAnthropicPreCommitRescueActivation();
@@ -750,8 +821,9 @@ async function handleProxyImpl(
 				routeContext,
 				telemetry,
 				observation,
+				trace,
 			);
-			const coordinatedResponse = await coordinateAnthropicPreCommitRescue({
+			response = await coordinateAnthropicPreCommitRescue({
 				response: routedResponse,
 				activation: activation.promise,
 				config: rescueConfig,
@@ -766,12 +838,8 @@ async function handleProxyImpl(
 					}
 				},
 			});
-			response = adaptAnthropicSsePingsForClaudeCode(
-				req,
-				url,
-				coordinatedResponse,
-			);
 		}
+		publishCodexResetDemand(ctx.dbOps, response, req.signal);
 		return telemetry.tracker
 			? trackDegradedResponseTerminal(response, telemetry.tracker)
 			: response;
@@ -795,8 +863,11 @@ async function handleProxyImpl(
 			rootIntentInput,
 			rootIntentGeneration,
 		);
-		await withdrawQualityIngress(req, ctx);
 	}
+}
+
+interface RoutingCancellationHistory {
+	record?: () => Promise<void>;
 }
 
 async function handleProxyCore(
@@ -809,7 +880,9 @@ async function handleProxyCore(
 	anthropicPreCommitRescue?: AnthropicPreCommitRescueRouteContext,
 	degradedTelemetry?: DegradedTelemetryHolder,
 	observation?: RequestObservation,
+	trace?: RouterTrace,
 ): Promise<Response> {
+	const cancellationHistory: RoutingCancellationHistory = {};
 	try {
 		return await handleProxyCoreImpl(
 			req,
@@ -821,6 +894,8 @@ async function handleProxyCore(
 			anthropicPreCommitRescue,
 			degradedTelemetry,
 			observation,
+			cancellationHistory,
+			trace,
 		);
 	} catch (error) {
 		if (!(error instanceof PhysicalAttemptBudgetExceededError)) throw error;
@@ -835,6 +910,20 @@ async function handleProxyCore(
 			nextLanePresent: error.nextLaneKey !== null,
 		});
 		return error.terminalize();
+	} finally {
+		// Routing may finish without forwardToClient ever claiming analytics (a
+		// rejected fetch or discarded prepared candidate). Only the caller signal
+		// owns this fallback, never an internal rescue/hedge cancellation.
+		if (req.signal.aborted) {
+			try {
+				// Claim synchronously, but never hold the response for telemetry I/O.
+				void cancellationHistory.record?.().catch((error) => {
+					log.error("Failed to record pre-forward caller cancellation", error);
+				});
+			} catch (error) {
+				log.error("Failed to record pre-forward caller cancellation", error);
+			}
+		}
 	}
 }
 
@@ -848,84 +937,63 @@ async function handleProxyCoreImpl(
 	anthropicPreCommitRescue?: AnthropicPreCommitRescueRouteContext,
 	degradedTelemetry?: DegradedTelemetryHolder,
 	observation?: RequestObservation,
+	cancellationHistory?: RoutingCancellationHistory,
+	trace?: RouterTrace,
 ): Promise<Response> {
 	// Consume the private scheduler credential before any request inspection,
 	// metadata construction, logging, cache staging, or upstream forwarding.
 	// Two internal-probe trust mechanisms currently coexist: our own
-	// randomBytes(32)/timingSafeEqual credential (consumeInternalAutoRefreshAuth,
+	// randomBytes(32)/timingSafeEqual credential (consumeInternalSchedulerAuth,
 	// delete-before-compare above) and isInternalProbe's process-local
 	// ctx.internalProbeSecret (a crypto.randomUUID() minted in server.ts),
 	// which request-handler.ts/response-processor.ts/proxy-operations.ts already
 	// rely on for the same schedulers' probe requests. Either one, backed by its
 	// matching secret, is sufficient here — an unverified marker alone never is.
-	const trustedInternalScheduler = consumeInternalAutoRefreshAuth(req.headers);
-	const trustedInternalAutoRefresh =
-		(trustedInternalScheduler &&
-			req.headers.get("x-better-ccflare-auto-refresh") === "true") ||
-		isInternalProbe(req.headers, ctx, "auto-refresh");
+	const trustedInternalScheduler = consumeInternalSchedulerAuth(req.headers);
 	const trustedInternalKeepalive =
 		(trustedInternalScheduler &&
-			req.headers.get("x-better-ccflare-keepalive") === "true") ||
-		isInternalProbe(req.headers, ctx, "keepalive");
-	// The public marker is meaningful only after internal authentication. Remove
-	// spoofed markers so they cannot suppress pacing, analytics, or cache staging.
-	if (!trustedInternalAutoRefresh) {
-		req.headers.delete("x-better-ccflare-auto-refresh");
-	}
+			req.headers.get("x-hov-router-keepalive") === "true") ||
+		isInternalProbe(req.headers, ctx);
+	// The auto-refresh marker is trusted nowhere: delete it at ingress so it
+	// cannot suppress pacing or analytics, or reach an upstream.
+	req.headers.delete("x-hov-router-auto-refresh");
+	// The keepalive and session-bypass markers are meaningful only after
+	// internal authentication. Remove spoofed markers so they cannot suppress
+	// pacing, cache staging, or session tracking.
 	if (!trustedInternalKeepalive) {
-		req.headers.delete("x-better-ccflare-keepalive");
+		req.headers.delete("x-hov-router-keepalive");
+		req.headers.delete("x-hov-router-bypass-session");
 		req.headers.delete(CACHE_REPLAY_MODEL_HEADER);
 	}
 
-	// 0. Silently ignore Claude Code internal endpoints (non-critical, not supported by all providers)
-	if (url.pathname === "/api/event_logging/batch") {
-		return new Response(JSON.stringify({ success: true }), {
-			status: 200,
-			headers: { "Content-Type": "application/json" },
-		});
-	}
-
-	// This compatibility endpoint bypasses APIRouter. It is intentionally a
-	// resolver-only subset: no installation inference and no remote lookup.
-	if (url.pathname === "/api/system/package-manager") {
-		const provenance = resolveBuildProvenance();
-		return Response.json({
-			provenance: {
-				identity: provenance.identity,
-				producer: provenance.producer,
-				artifactMode: provenance.artifactMode,
-				proven: provenance.proven,
-				reason: provenance.reason,
-			},
-		});
+	// The Codex CLI fetches its own model catalog from its provider, naming
+	// itself with `client_version`, and decodes only OpenAI's native catalog
+	// shape: neither the route list below nor the provider's OpenAI-list
+	// translation. Answer it from the last catalog an account read.
+	if (
+		req.method === "GET" &&
+		url.pathname === "/v1/models" &&
+		url.searchParams.has("client_version")
+	) {
+		return codexClientCatalogResponse();
 	}
 
 	// handleProxy is entered only after the server's authentication layer. These
 	// choices describe intent, not live candidate availability; admission remains
-	// authoritative. Discovery must never refresh catalogs or query providers.
-	const qualityChoices =
-		req.method === "GET" &&
-		url.pathname === "/v1/models" &&
-		ctx.qualityRouteService
-			? (ctx.config?.getQualityRoutingPolicy?.()?.choices ?? []).filter(
-					(choice) => choice.listed,
-				)
-			: [];
+	// authoritative. Discovery must never refresh catalogs or query providers:
+	// route labels come from one local account read plus in-memory catalogs.
 	if (
 		req.method === "GET" &&
 		url.pathname === "/v1/models" &&
-		(ctx.modelRouteSessionRegistry?.hasProfiles || qualityChoices.length > 0)
+		ctx.modelRouteSessionRegistry?.hasProfiles
 	) {
+		const routeModels = await listModelRouteDiscoveryModels(
+			ctx.modelRouteSessionRegistry,
+			() => ctx.dbOps.getAllAccounts(),
+		);
 		return new Response(
 			JSON.stringify({
-				data: [
-					...(ctx.modelRouteSessionRegistry?.getDiscoveryModels() ?? []),
-					...qualityChoices.map((choice) => ({
-						id: choice.publicModelId,
-						display_name: choice.displayName,
-						description: choice.description,
-					})),
-				],
+				data: routeModels,
 				has_more: false,
 			}),
 			{
@@ -938,16 +1006,13 @@ async function handleProxyCoreImpl(
 		);
 	}
 
-	// 1. Track client version from user-agent for use in auto-refresh
-	trackClientVersion(req.headers.get("user-agent"));
-
 	// Claude Code session id (sent since CLI v2.1.86) used to correlate this
 	// chat with its serving account for the status-line badge. Read once here so
 	// every no-account-served exit below can clear the association, degrading the
 	// badge to unknown instead of showing the last healthy account (KTD-5). The
 	// success path records the account in forwardToClient (KTD-1). Synthetic
-	// internal traffic (cache-keepalive replays that carry the original session id,
-	// auto-refresh probes) is excluded via the shared chokepoint so a failed
+	// internal traffic (cache-keepalive replays that carry the original session id)
+	// is excluded via the shared chokepoint so a failed
 	// replay reaching a clear exit can't wipe the active session's real mapping.
 	const sessionId = sessionIdForObservation(req.headers);
 
@@ -968,9 +1033,9 @@ async function handleProxyCoreImpl(
 	}
 	const requestBodyContext = new RequestBodyContext(requestBodyBuffer);
 	const originalParsedBody = requestBodyContext.getParsedJson();
-	let qualityRequirements = ctx.qualityRouteService
-		? captureAutoRequestRequirements(originalParsedBody)
-		: undefined;
+	// Capture before interception: removing history/tools cannot manufacture authority.
+	const originalWebSearchHelperEligible =
+		isFreshWebSearchHelper(originalParsedBody);
 	// Scheduler auth has already been consumed above. Only an explicitly
 	// streaming Anthropic Messages request may activate the outer SSE rescue;
 	// non-streaming callers must retain their eventual JSON status/headers/body,
@@ -985,8 +1050,8 @@ async function handleProxyCoreImpl(
 		url,
 		ctx.guardCorrelationVerifier,
 	);
+	if (trace) routerTraces.set(requestMeta, trace);
 	bindObservedRequestId(observation, requestMeta.id);
-	requestMeta.trustedInternalAutoRefresh = trustedInternalAutoRefresh;
 	requestMeta.routingTrustedKeepalive = trustedInternalKeepalive;
 	requestMeta.routingRequestedLogicalModel =
 		typeof originalParsedBody?.model === "string"
@@ -997,6 +1062,16 @@ async function handleProxyCoreImpl(
 		routingAttemptLedger,
 		(nativeStatus) =>
 			activeAnthropicPreCommitRescue?.isRescueCommitted() ? 200 : nativeStatus,
+		() => {
+			if (
+				!isRestartStableAffinityLane(
+					requestMeta.affinityLaneKey,
+					requestMeta.clientSessionId,
+				)
+			)
+				return null;
+			return ctx.strategy.exportAffinityLaneRecord?.(requestMeta) ?? null;
+		},
 	);
 	const recordLocalRoutingTerminal = (
 		response: Response,
@@ -1012,7 +1087,6 @@ async function handleProxyCoreImpl(
 			upstreamAttempts: routingAttemptLedger.attemptedCount,
 			apiKeyId,
 			apiKeyName,
-			skip: trustedInternalAutoRefresh,
 			onError: (error) => {
 				log.error(
 					`handleEnd failed for ${terminalKind} request ${requestMeta.id}`,
@@ -1022,6 +1096,28 @@ async function handleProxyCoreImpl(
 		});
 		return response;
 	};
+	if (cancellationHistory) {
+		cancellationHistory.record = () => {
+			// A started (including asynchronously finalizing) response owns its
+			// existing chunks, usage, and terminal. Never replace that lifecycle.
+			if (getRequestLifecycleCoordinator(requestMeta).state !== "unclaimed")
+				return Promise.resolve();
+			return recordRoutingTerminalRequest({
+				collector: tryGetUsageCollector(),
+				requestMeta,
+				requestHeaders: req.headers,
+				response: new Response(null, { status: 499 }),
+				providerName: ctx.provider.name,
+				terminalKind: "client_cancelled",
+				upstreamAttempts: routingAttemptLedger.attemptedCount,
+				apiKeyId,
+				apiKeyName,
+				onError: (error) => {
+					log.error(`Cancellation history failed for ${requestMeta.id}`, error);
+				},
+			});
+		};
+	}
 	registerManagedTerminal(req, (cause) => {
 		routingAttemptLedger.recordPhysicalOutcome(cause);
 		recordLocalRoutingTerminal(
@@ -1035,11 +1131,21 @@ async function handleProxyCoreImpl(
 	const createRecordedForceRouteResponse = (
 		error: ForceRouteUnavailableError,
 	): Response => {
+		// Before recording: the recorder ends the request span synchronously.
+		trace?.markRefusal(error.reason);
+		if (error.reason === "helper_admission_unavailable") {
+			return recordLocalRoutingTerminal(
+				createServerToolRoutingErrorResponse(
+					new ServerToolRoutingError({ reason: "temporary_unavailable" }),
+				),
+				"server_tool_temporary_unavailable",
+			);
+		}
 		// Every terminal force-route failure passes through here, so this is
 		// the one place a catalog-role profile's fail-closed is reported.
 		reportCatalogRoleRouteFailClosed(requestMeta.routeProfileId, error);
 		return recordLocalRoutingTerminal(
-			forceRouteUnavailableResponse(error, requestMeta.routeProfileId == null),
+			forceRouteUnavailableResponse(error, requestMeta.routeProfileId != null),
 			`force_route_${error.reason}`,
 		);
 	};
@@ -1105,7 +1211,6 @@ async function handleProxyCoreImpl(
 			upstreamAttempts: routingAttemptLedger.attemptedCount,
 			apiKeyId,
 			apiKeyName,
-			skip: trustedInternalAutoRefresh,
 			onError: (error) => {
 				log.error(
 					`handleEnd failed for ${terminalKind} request ${requestMeta.id}`,
@@ -1121,7 +1226,7 @@ async function handleProxyCoreImpl(
 	const routingSignal = activeAnthropicPreCommitRescue?.signal ?? req.signal;
 	const preTransportDeadlines = getPreTransportDeadlineConfig();
 	let contextAdmissionTracker =
-		process.env.CCFLARE_CONTEXT_ADMISSION === "1" &&
+		process.env.HOV_ROUTER_CONTEXT_ADMISSION === "1" &&
 		url.pathname === "/v1/messages" &&
 		originalParsedBody &&
 		originalParsedBody.max_tokens !== 0
@@ -1143,6 +1248,11 @@ async function handleProxyCoreImpl(
 	const requestModel = requestBodyContext.getModel();
 	const normalizedRequestModel = requestModel?.trim() ?? null;
 	const modelRouteRegistry = ctx.modelRouteSessionRegistry;
+	// After a process replacement, wait for bindings restored from request
+	// history before any route resolution reads them (bounded by the restore
+	// budget; null once settled).
+	const bindingRestoreGate = modelRouteRegistry?.bindingRestoreGate() ?? null;
+	if (bindingRestoreGate !== null) await bindingRestoreGate;
 	const isSubagent = isClaudeCodeSubagent(req.headers);
 	requestMeta.routeLineage = deriveClaudeCodeRouteLineage(req.headers, {
 		callerIdentity: routeCallerIdentity(req, apiKeyId),
@@ -1237,33 +1347,26 @@ async function handleProxyCoreImpl(
 			// must account for the actual request, independently of preservation checks.
 			const normalizedBody = requestBodyContext.getParsedJson();
 			if (normalizedBody) {
+				const compactBytes = requestBodyContext.getCompactByteLength();
 				contextAdmissionTracker = createContextAdmissionTracker(
-					estimateAnthropicAdmissionTokens(normalizedBody),
+					compactBytes !== undefined
+						? estimateAnthropicAdmissionTokens(normalizedBody, compactBytes)
+						: estimateAnthropicAdmissionTokens(normalizedBody),
 					normalizedBody.max_tokens,
 					requestMeta.id,
 				);
 			}
-		}
-		if (policyResult === "replaced" && ctx.qualityRouteService) {
-			// Establish only the authorized edit as the preservation baseline. Use
-			// the original buffer so earlier cache-TTL changes do not acquire a new
-			// exemption from admission. Provider/model/tool checks remain unchanged.
-			const policyBaseline = new RequestBodyContext(requestBodyBuffer);
-			applyClaudeCodeBackgroundMergePolicy(policyBaseline);
-			qualityRequirements = captureAutoRequestRequirements(
-				policyBaseline.getParsedJson(),
-			);
 		}
 	}
 
 	// 4. Intercept and modify request for agent model preferences
 	let agentInterception: AgentInterceptResult;
 	try {
-		// Isolate the interceptor's mutable body context. If its dependencies settle
-		// after our fail-open deadline, they cannot rewrite the request now routing.
-		const interceptionBodyContext = new RequestBodyContext(
-			requestBodyContext.getBuffer(),
-		);
+		// Isolate the interceptor's mutable body context copy-on-write so it
+		// reuses the parsed body without re-parsing, while late mutations after a
+		// fail-open deadline cannot rewrite the request now routing.
+		const interceptionBodyContext =
+			requestBodyContext.forkForReadMostlyMutation();
 		agentInterception = await runWithPreTransportDeadline({
 			phase: "agent_interception",
 			timeoutMs: preTransportDeadlines.agentInterceptionTimeoutMs,
@@ -1317,13 +1420,13 @@ async function handleProxyCoreImpl(
 			: new RequestBodyContext(finalBodyBuffer);
 	requestMeta.agentAttributionSource = agentAttributionSource;
 	const isCountHelper = url.pathname === "/v1/messages/count_tokens";
-	// The quality route runs before profile resolution, so the helper preview is
-	// taken here. A helper-shaped request (a declared hosted server tool and no
-	// client function tools, as Claude Code builds WebSearch) withdraws its own
-	// root-intent reservation below, so no commit path (quality route, explicit
-	// or native) can commit or clear a binding for it and it cannot make a
-	// concurrent root's commit stale; a request that also declares client
-	// functions is a real main-loop turn and keeps its reservation.
+	// The helper preview is taken before profile resolution. A helper-shaped
+	// request (a declared hosted server tool and no client function tools, as
+	// Claude Code builds WebSearch) withdraws its own root-intent reservation
+	// below, so no commit path (explicit or native) can commit or clear a
+	// binding for it and it cannot make a concurrent root's commit stale; a
+	// request that also declares client functions is a real main-loop turn and
+	// keeps its reservation.
 	const serverToolPreview = isCountHelper
 		? undefined
 		: finalRequestBodyContext.previewServerToolRequirements();
@@ -1339,30 +1442,15 @@ async function handleProxyCoreImpl(
 			rootIntentGeneration,
 		);
 	}
-	const qualityResponse = await routeQualityRequest({
-		req,
-		url,
-		ctx,
-		meta: requestMeta,
-		originalBody: originalParsedBody,
-		body: finalRequestBodyContext,
-		apiKeyId,
-		apiKeyName,
-		requirements: qualityRequirements,
-		serverToolQueryPresent: hasServerToolCapabilityQuery(url),
-		onRootAccepted: () =>
-			modelRouteRegistry?.commitNative(
-				{
-					callerIdentity: routeCallerIdentity(req, apiKeyId),
-					sessionId: req.headers.get("x-claude-code-session-id"),
-					requestModel: normalizedRequestModel,
-					isSubagent: false,
-				},
-				{ kind: "native" },
-				rootIntentGeneration,
-			),
-	});
-	if (qualityResponse) return qualityResponse;
+	// A retired Auto quality id is refused before any account is chosen, on
+	// every path, including an id an interceptor rewrote the model to.
+	const retiredQualityResponse = retiredQualityRouteResponse(
+		(originalParsedBody as { model?: unknown } | null)?.model,
+		finalRequestBodyContext.getModel(),
+	);
+	if (retiredQualityResponse) return retiredQualityResponse;
+	const restoreGate = ctx.strategy.affinityRestoreGate?.() ?? null;
+	if (restoreGate !== null) await restoreGate;
 	const effectiveModelAfterInterception =
 		finalRequestBodyContext.getModel()?.trim() ?? null;
 	requestMeta.requestedLogicalModel = effectiveModelAfterInterception;
@@ -1420,11 +1508,97 @@ async function handleProxyCoreImpl(
 		sessionId: req.headers.get("x-claude-code-session-id"),
 		isSubagent: inheritsRouteProfile,
 	};
-	const modelRouteResolution = modelRouteRegistry?.resolve(
-		modelRouteResolutionInput,
-		rootIntentGeneration,
-		{ touchInheritedBinding: !finalRequestBodyContext.hasParseFailed },
-	);
+	// An adapter route sends actual main-thread turns to agy. A profile with
+	// sideRequests sends Claude Code's side traffic (stateless tool-less helpers,
+	// session titles, anchored main-thread recap/compaction forks, and non-main
+	// tool-bearing/subagent turns) to ordinary routing (#1178, #1198, #1216).
+	// The profile is peeked, not resolved, so a side request never refreshes,
+	// commits or clears the session's binding, and it withdraws its own root
+	// reservation as a server-tool helper does. The user-agent check keeps other
+	// clients on the route's own answer; it is not a trust boundary, since any
+	// key may already name a stock model.
+	const sideRequestProfile =
+		url.pathname === "/v1/messages" &&
+		!finalRequestBodyContext.hasParseFailed &&
+		extractClaudeVersion(req.headers.get("user-agent")) !== null
+			? modelRouteRegistry?.peekProfile(modelRouteResolutionInput)
+			: undefined;
+	const sideRequestPolicy = sideRequestProfile?.sideRequests;
+	const compactOnly =
+		sideRequestPolicy !== undefined &&
+		isCompactOnlySideRequestPolicy(sideRequestPolicy);
+	const sideRequestKind =
+		sideRequestProfile !== undefined &&
+		sideRequestPolicy !== undefined &&
+		// The standalone opt-in does not supersede explicit account routing.
+		(!compactOnly || readForcedAccountHeader(req.headers) === null) &&
+		// Another lane's picker keeps its own (refusing) resolution below.
+		(!configuredEffectivePicker ||
+			(effectiveModelAfterInterception !== null &&
+				modelRouteRegistry?.isPublicModelIdForProfile(
+					effectiveModelAfterInterception,
+					sideRequestProfile,
+				) === true))
+			? classifyClaudeCodeRequest(
+					finalRequestBodyContext.getParsedJson(),
+					req.headers,
+				)
+			: null;
+	const sideRequestClass =
+		sideRequestKind !== null ? sideRequestClassForKind(sideRequestKind) : null;
+	const sideRequestModel =
+		sideRequestPolicy !== undefined &&
+		sideRequestClass !== null &&
+		sideRequestClass !== "served"
+			? resolveSideRequestModel(sideRequestPolicy, sideRequestClass)
+			: null;
+	if (sideRequestModel !== null) {
+		modelRouteRegistry?.cancelRootIntent(
+			{
+				callerIdentity: routeCallerIdentity(req, apiKeyId),
+				sessionId: req.headers.get("x-claude-code-session-id"),
+				isSubagent,
+			},
+			rootIntentGeneration,
+		);
+		// Honor a stock model named by a subagent. Compact-only policy, by
+		// definition, never selects a subagent. Budget against the model we send.
+		const rewriteModel = configuredEffectivePicker || compactOnly;
+		const destination = rewriteModel
+			? sideRequestModel
+			: (effectiveModelAfterInterception ?? sideRequestModel);
+		if (
+			sideRequestKind === "fork_recap" ||
+			sideRequestKind === "fork_compact"
+		) {
+			let overflow: Response | null = null;
+			finalRequestBodyContext.mutateParsedJson((body) => {
+				if (sideRequestKind === "fork_compact")
+					overflow = prepareCompactFork(body, destination);
+				else distillClaudeCodeForkRequest(body, "fork_recap");
+			});
+			if (overflow) return overflow;
+		}
+		if (rewriteModel) {
+			finalRequestBodyContext.setModel(sideRequestModel);
+			appliedModel = sideRequestModel;
+			// Diagnostics then read as an ordinary request for this model; the
+			// picker id stays in originalModel.
+			requestMeta.requestedLogicalModel = sideRequestModel;
+		}
+		finalBodyBuffer = finalRequestBodyContext.getBuffer();
+		log.info(
+			`Route profile ${sideRequestProfile?.id}: side request (${sideRequestClass}/${sideRequestKind}) goes to ordinary routing as ${appliedModel}`,
+		);
+	}
+	const modelRouteResolution =
+		sideRequestModel !== null
+			? undefined
+			: modelRouteRegistry?.resolve(
+					modelRouteResolutionInput,
+					rootIntentGeneration,
+					{ touchInheritedBinding: !finalRequestBodyContext.hasParseFailed },
+				);
 	// A native root remains native even if an agent preference injects a reserved
 	// picker after /model selection. Resolve first so the authoritative native
 	// intent clears the binding, then fail locally before the picker can escape.
@@ -1449,6 +1623,7 @@ async function handleProxyCoreImpl(
 			profile.expectedPhysicalModel ?? null;
 		requestMeta.routeProfilePhysicalModelPolicy =
 			profile.physicalModelPolicy ?? null;
+		requestMeta.routeProfileLine = profile.line ?? null;
 		requestMeta.routeExpectedProvider = profile.expectedProvider;
 		freezeRoutingDecisionConstraints(requestMeta);
 		const inheritedPickerModel =
@@ -1473,7 +1648,12 @@ async function handleProxyCoreImpl(
 			if (isServerToolHelper) {
 				finalRequestBodyContext.setModel(profile.logicalModel);
 			} else {
-				applyExplicitModelRoute(finalRequestBodyContext, profile);
+				applyExplicitModelRoute(
+					finalRequestBodyContext,
+					profile,
+					profile.expectedProvider === "codex" &&
+						isResponsesAdapterRequest(req.headers, ctx),
+				);
 			}
 			finalBodyBuffer = finalRequestBodyContext.getBuffer();
 			appliedModel = profile.logicalModel;
@@ -1521,7 +1701,7 @@ async function handleProxyCoreImpl(
 				: "no_eligible_candidates";
 		const forcedRoute =
 			requestMeta.forcedAccountId != null ||
-			requestMeta.headers?.has("x-better-ccflare-account-id") === true;
+			readForcedAccountHeader(requestMeta.headers) !== null;
 		return {
 			mode: existing?.mode ?? ctx.implicitFallbackPolicy?.mode ?? "off",
 			structuralCandidateCount,
@@ -1595,7 +1775,7 @@ async function handleProxyCoreImpl(
 		isResponsesAdapterRequest(req.headers, ctx) &&
 		codexPhysicalModel !== null &&
 		(ctx.config.getCodexImplicitRouteEnabled?.() ??
-			process.env.CCFLARE_CODEX_IMPLICIT_ROUTE !== "0")
+			process.env.HOV_ROUTER_CODEX_IMPLICIT_ROUTE !== "0")
 	) {
 		if (requestMeta.routeLineage?.kind !== "root") {
 			return modelRouteUnavailableResponse(
@@ -1633,8 +1813,7 @@ async function handleProxyCoreImpl(
 									)
 								)
 									return false;
-								if (trustedInternalAutoRefresh || trustedInternalKeepalive)
-									return true;
+								if (trustedInternalKeepalive) return true;
 								const now = Date.now();
 								return (
 									(getPredictiveThrottleUntil(
@@ -1807,6 +1986,15 @@ async function handleProxyCoreImpl(
 		}
 	}
 	const finalParsedBody = finalRequestBodyContext.getParsedJson();
+	if (!isCountHelper) {
+		authorizeWebSearchHelper(requestMeta, {
+			originalEligible: originalWebSearchHelperEligible,
+			body: finalParsedBody,
+			resolution: modelRouteResolution,
+			// Presence, not value: an empty header also disables the helper (#645).
+			publicForceAccount: req.headers.has("x-hov-router-account-id"),
+		});
+	}
 	const potentialAnthropicCohortFacts =
 		derivePotentialAnthropicOAuthCohortFacts({
 			ctx,
@@ -1832,7 +2020,16 @@ async function handleProxyCoreImpl(
 						? new Uint8Array(finalBodyBuffer)
 						: new Uint8Array(0),
 					estimateInputTokens: finalParsedBody
-						? () => estimateAnthropicAdmissionTokens(finalParsedBody)
+						? () => {
+								const compactBytes =
+									finalRequestBodyContext.getCompactByteLength();
+								return compactBytes !== undefined
+									? estimateAnthropicAdmissionTokens(
+											finalParsedBody,
+											compactBytes,
+										)
+									: estimateAnthropicAdmissionTokens(finalParsedBody);
+							}
 						: undefined,
 					config: anthropicDegradedMode.config,
 				})
@@ -1962,16 +2159,21 @@ async function handleProxyCoreImpl(
 		}
 	}
 
-	// 5b'. A catalog-role rung admits a Codex account only on its own catalog
-	// listing, and those live in memory: every process start is cold until the
-	// refresh heartbeat's first tick. Prime cold candidates here, as the implicit
-	// Codex route does, bounded by the account-selection deadline and the
-	// routing signal. Selection stays fetch-free, so a prime that fails or runs
-	// out of time leaves the account cold and the route fails closed with
-	// catalog_role_unavailable. Exact-policy and non-profile requests skip this.
+	// 5b'. A catalog-role or line rung admits a Codex account only on its own
+	// catalog listing, and those live in memory: every process start is cold
+	// until the refresh heartbeat's first tick. Prime cold candidates here, as
+	// the implicit Codex route does, bounded by the account-selection deadline
+	// and the routing signal. Selection stays fetch-free, so a prime that fails
+	// or runs out of time leaves the account cold and the route fails closed
+	// with catalog_role_unavailable. The gate reads the profile's policy, the
+	// field selection holds a capability pool to: an inherited stock-model
+	// child (such as a subagent of a binding restored at boot) carries no
+	// request policy of its own, yet its pool still admits on the catalog.
+	// Exact-policy and non-profile requests skip this.
 	if (
 		modelRouteResolution?.kind === "route" &&
-		requestMeta.routePhysicalModelPolicy === "catalog-role"
+		(requestMeta.routeProfilePhysicalModelPolicy === "catalog-role" ||
+			requestMeta.routeProfilePhysicalModelPolicy === "line")
 	) {
 		const primeDeadlineAt =
 			Date.now() + preTransportDeadlines.accountSelectionTimeoutMs;
@@ -2003,19 +2205,13 @@ async function handleProxyCoreImpl(
 		}
 	}
 
-	// 5c. Cache pacing and the Codex-only bypass canary. Non-candidate controls
-	// retain the original wait-before-selection ordering. Candidates select
-	// early; after usage throttling, only a first usable Codex route bypasses.
-	// A candidate resolving elsewhere is paced before any upstream call and
-	// reselected afterward so Anthropic never receives stale or unpaced traffic.
+	// 5c. Cache pacing waits before account selection, so routing sees the
+	// availability and cooldowns that hold after the wait.
 	const pacingEligible =
-		url.pathname === "/v1/messages" &&
-		!trustedInternalKeepalive &&
-		!trustedInternalAutoRefresh;
+		url.pathname === "/v1/messages" && !trustedInternalKeepalive;
 	const pacingCohortKey = pacingEligible
 		? derivePacingCohortKey(requestMeta.clientSessionId, parsedBody)
 		: null;
-	const canaryCandidate = isCodexPacingBypassCandidate(pacingCohortKey);
 	requestMeta.codexPacingCohortId = pacingCohortKey?.slice(0, 16) ?? null;
 	const effectiveModel = resolveEffectiveModel(appliedModel, requestModel);
 	const syntheticProbe = trustedInternalKeepalive;
@@ -2026,7 +2222,7 @@ async function handleProxyCoreImpl(
 	setNativeRemovalUsageGate(
 		requestMeta,
 		(account, model): NativeRemovalUsageBlockKind | null => {
-			if (trustedInternalAutoRefresh || trustedInternalKeepalive) return null;
+			if (trustedInternalKeepalive) return null;
 			const now = Date.now();
 			const comboRouted = requestMeta.comboName != null;
 			const candidateModel = comboRouted
@@ -2109,26 +2305,36 @@ async function handleProxyCoreImpl(
 			requestMeta.codexPacingReleaseReason = observation?.releaseReason ?? null;
 			return observation;
 		};
-	let pacingBypassed = false;
-	// Immutable assignment. Effective action may become crossover-paced, but
-	// route cohort attribution must remain treatment, not control.
-	const assignedCodexPacingBypass = canaryCandidate;
 	let selectedAccounts: Account[] | null = null;
 
-	if (!canaryCandidate && pacingEligible) {
-		pacingObservation = await observeAndRecordPacing();
-	}
 	if (pacingEligible) {
+		pacingObservation = await observeAndRecordPacing();
 		warnOnLookbackRisk(parsedBody, requestMeta.clientSessionId);
-		recordDiagnosisCandidate(
-			requestMeta.clientSessionId,
-			finalBodyBuffer,
-			req.headers,
-		);
 	}
 
-	// 6. Controls select after pacing. Candidates select here so the bypass
-	// decision can use the first actually available, usage-throttled account.
+	// Track only actual inference requests. Selection (including combo fallbacks)
+	// can accumulate evidence, but only an opted-in preflight terminal marks it.
+	if (
+		!syntheticProbe &&
+		req.method === "POST" &&
+		url.pathname === "/v1/messages" &&
+		!requestMeta.serverToolRequirements &&
+		!requestMeta.nativeAnthropicToolRequirement &&
+		requestMeta.routeLineage?.kind !== "helper" &&
+		requestMeta.routeLineage?.kind !== "descendant"
+	) {
+		startCodexResetDemand(ctx.dbOps, requestMeta, () => ({
+			fiveHourEnabled: ctx.config.getUsageThrottlingFiveHourEnabled(),
+			weeklyEnabled: ctx.config.getUsageThrottlingWeeklyEnabled(),
+		}));
+	}
+	const markResetDemand = (response: Response): Response => {
+		if (!routingSignal.aborted)
+			markCodexResetDemandTerminal(requestMeta, response);
+		return response;
+	};
+
+	// 6. Select after pacing.
 	try {
 		selectedAccounts = await selectAccountsWithDeadline();
 	} catch (error) {
@@ -2164,9 +2370,12 @@ async function handleProxyCoreImpl(
 					failClosedReason: error.reason,
 				})}`,
 			);
+			const response = createRecordedForceRouteResponse(error);
 			return finishPacing(
 				pacingObservation?.slot ?? null,
-				createRecordedForceRouteResponse(error),
+				error.reason === "account_capacity_exhausted"
+					? markResetDemand(response)
+					: response,
 			);
 		}
 		if (serverToolRequirements) {
@@ -2202,23 +2411,15 @@ async function handleProxyCoreImpl(
 		return true;
 	};
 	const applyUsageThrottling = (accounts: Account[]) => {
-		// Internal synthetic probes (auto-refresh window-reset checks, cache
-		// keepalive replays) must never be usage-throttled. They exist
-		// specifically to hit the real endpoint and observe state changes
-		// (window resets, recovered accounts) — the same reason
-		// selectAccountsForRequest already lets them bypass pause/rate-limit
-		// checks (see account-selector.ts's isAutoRefreshBypass). Without this
-		// exemption, a throttled-but-healthy account's own synthetic probe gets
-		// our own 529 back; the auto-refresh scheduler then misreads that as an
-		// endpoint failure and counts it toward its consecutive-failure pause
-		// threshold (recordRefreshFailure), auto-pausing a healthy account the
-		// instant its usage window resets and the scheduler re-probes it.
-		// trustedInternalAutoRefresh/trustedInternalKeepalive already fold in
-		// both internal-probe trust mechanisms (see the comment where they're
-		// computed above), so they're the single canonical trust signal here —
+		// Cache keepalive replays must never be usage-throttled. Without this
+		// exemption, a throttled-but-healthy account's own synthetic replay gets
+		// our own 529 back.
+		// trustedInternalKeepalive already folds in both internal-probe trust
+		// mechanisms (see the comment where it is computed above), so it is the
+		// single canonical trust signal here —
 		// consistent with how they gate pacing, session tracking, and cache
 		// staging elsewhere in this function.
-		if (trustedInternalAutoRefresh || trustedInternalKeepalive) {
+		if (trustedInternalKeepalive) {
 			return {
 				available: accounts,
 				predictivelyThrottled: [] as Account[],
@@ -2367,7 +2568,6 @@ async function handleProxyCoreImpl(
 				isStream: false,
 				providerName: ctx.provider.name,
 				accountBillingType: null,
-				accountAutoPauseOnOverageEnabled: 0,
 				accountName: null,
 				agentUsed: agentUsed || null,
 				clientSessionId: requestMeta.clientSessionId ?? null,
@@ -2405,83 +2605,15 @@ async function handleProxyCoreImpl(
 		return disabledFallbackResponse;
 	};
 
-	let {
+	const {
 		available: accounts,
 		predictivelyThrottled: throttledAccounts,
 		reactivelyDepletedAccounts,
 	} = applyUsageThrottlingAndRecord(selectedAccounts);
 
-	if (canaryCandidate && accounts[0]?.provider === "codex") {
-		pacingBypassed = true;
-	} else if (canaryCandidate && pacingEligible) {
-		// This candidate did not resolve to a usable Codex route. Pace before any
-		// upstream call, then discard the pre-wait selection and route again so
-		// Anthropic availability/cooldowns are fresh after the wait.
-		pacingObservation = await observeAndRecordPacing();
-		try {
-			selectedAccounts = await selectAccountsWithDeadline();
-		} catch (error) {
-			if (error instanceof PreTransportPhaseTimeoutError) {
-				return accountSelectionTimeoutResponse(pacingObservation?.slot ?? null);
-			}
-			if (error instanceof CountTokensUnsupportedError) {
-				return finishPacing(
-					pacingObservation?.slot ?? null,
-					recordLocalRoutingTerminal(
-						createCountTokensUnsupportedResponse(error.providers),
-						"count_tokens_unsupported",
-					),
-				);
-			}
-			if (error instanceof ServerToolRoutingError) {
-				return finishPacing(
-					pacingObservation?.slot ?? null,
-					createUnservedServerToolRoutingErrorResponse(error),
-				);
-			}
-			if (error instanceof ForceRouteUnavailableError) {
-				log.warn(
-					`Grok cache canary ${formatXaiCacheCanary({
-						requestId: requestMeta.id,
-						accountId: error.accountId,
-						officialEndpoint: true,
-						keyPresent: false,
-						identityFingerprint:
-							requestMeta.xaiCacheIdentityFingerprint ?? undefined,
-						prefixFingerprint:
-							requestMeta.xaiCachePrefixFingerprint ?? undefined,
-						cacheOutcome: "fail_closed",
-						failClosedReason: error.reason,
-					})}`,
-				);
-				return finishPacing(
-					pacingObservation?.slot ?? null,
-					createRecordedForceRouteResponse(error),
-				);
-			}
-			if (serverToolRequirements) {
-				return finishPacing(
-					pacingObservation?.slot ?? null,
-					createUnservedServerToolRoutingErrorResponse(
-						new ServerToolRoutingError({
-							reason: "temporary_unavailable",
-							capabilitySummary: requestMeta.serverToolCapabilitySummary,
-						}),
-					),
-				);
-			}
-			pacingObservation?.slot?.abandon();
-			throw error;
-		}
-		({
-			available: accounts,
-			predictivelyThrottled: throttledAccounts,
-			reactivelyDepletedAccounts,
-		} = applyUsageThrottlingAndRecord(selectedAccounts));
-	}
 	const selectedCapacityDeferredRoutes =
 		getCapacityDeferredModelRoutes(requestMeta);
-	let pacingSlot = pacingObservation?.slot ?? null;
+	const pacingSlot = pacingObservation?.slot ?? null;
 	// A route-profile constraint violation discovered while materializing a
 	// candidate's attempt plan (pre-transport, before any upstream send) is
 	// that candidate's failure alone — it says nothing about a sibling
@@ -2517,7 +2649,6 @@ async function handleProxyCoreImpl(
 				upstreamAttempts: error.physicalAttempts,
 				apiKeyId,
 				apiKeyName,
-				skip: trustedInternalAutoRefresh,
 				onError: (recordError) => {
 					log.error(
 						`handleEnd failed for physical_attempt_budget_exhausted request ${requestMeta.id}`,
@@ -2528,20 +2659,9 @@ async function handleProxyCoreImpl(
 			return finishPacing(pacingSlot, terminalResponse);
 		},
 	});
-	let crossoverPacingRestored = false;
-	requestMeta.codexPacingCanary = pacingEligible
-		? canaryCandidate
-			? "bypass"
-			: "control"
-		: null;
-	requestMeta.codexPacingAction = pacingEligible
-		? pacingBypassed
-			? "bypassed"
-			: "paced"
-		: null;
 	const requestedForcedAccountId =
 		requestMeta.forcedAccountId?.trim() ||
-		req.headers.get("x-better-ccflare-account-id")?.trim() ||
+		readForcedAccountHeader(req.headers) ||
 		null;
 	const successfullyForceRouted =
 		requestedForcedAccountId !== null &&
@@ -2830,7 +2950,9 @@ async function handleProxyCoreImpl(
 		if (requestMeta.comboName && isComboFallbackDisabled(ctx, requestMeta)) {
 			return finishPacing(
 				pacingSlot,
-				await returnComboSessionFallbackDisabled(requestMeta.comboName, 0),
+				markResetDemand(
+					await returnComboSessionFallbackDisabled(requestMeta.comboName, 0),
+				),
 			);
 		}
 
@@ -2867,7 +2989,6 @@ async function handleProxyCoreImpl(
 		if (
 			effectiveModel &&
 			isForceAccountModelEnabled(ctx) &&
-			!trustedInternalAutoRefresh &&
 			!trustedInternalKeepalive
 		) {
 			return finishPacing(
@@ -2890,7 +3011,7 @@ async function handleProxyCoreImpl(
 			requestMeta.routingSelectionDiagnostics.structuralCandidateCount > 0 &&
 			requestMeta.routingSelectionDiagnostics.eligibleCandidateCount === 0;
 		if (
-			process.env.CCFLARE_PASSTHROUGH_ON_EMPTY_POOL === "1" &&
+			process.env.HOV_ROUTER_PASSTHROUGH_ON_EMPTY_POOL === "1" &&
 			!policyExcludedByImplicitFallback
 		) {
 			// An unauthenticated passthrough cannot supply independent account
@@ -2952,6 +3073,7 @@ async function handleProxyCoreImpl(
 				requestMeta.nativeAnthropicToolRequirement != null,
 			);
 		} catch (error) {
+			discardCodexResetDemand(requestMeta);
 			log.error("Failed to load terminal account state", error);
 		}
 		const routingSelectionDiagnostics = getRoutingSelectionDiagnostics(
@@ -2974,12 +3096,12 @@ async function handleProxyCoreImpl(
 		}
 		log.error(`Routing terminal: ${terminal.kind}`);
 
-		// Skip request-log staging for synthetic auto-refresh probes that
-		// 503 because their target account is on a known cooldown. Logging
-		// these as user-facing 503s inflates the dashboard fail-rate without
-		// reflecting any real client impact (issue #199, bug 2). The keepalive
-		// scheduler already gets the equivalent treatment via its loop-prevention
-		// header path; this brings auto-refresh in line.
+		// Skip request-log staging for synthetic internal probes that 503
+		// because their target account is on a known cooldown. Logging these
+		// as user-facing 503s inflates the dashboard fail-rate without
+		// reflecting any real client impact (issue #199, bug 2). Added for
+		// the since-removed auto-refresh probes; cache-keepalive replays are
+		// the internal probes that remain.
 		void recordRoutingTerminalRequest({
 			collector: tryGetUsageCollector(),
 			requestMeta,
@@ -2990,7 +3112,6 @@ async function handleProxyCoreImpl(
 			upstreamAttempts: 0,
 			apiKeyId,
 			apiKeyName,
-			skip: trustedInternalAutoRefresh,
 			onError: (error) => {
 				log.error(
 					`handleEnd failed for ${terminal.kind} request ${requestMeta.id}`,
@@ -3000,7 +3121,7 @@ async function handleProxyCoreImpl(
 		});
 
 		// (Session badge already cleared at the top of this block.)
-		return finishPacing(pacingSlot, terminal.response);
+		return finishPacing(pacingSlot, markResetDemand(terminal.response));
 	}
 
 	// A helper-shaped request withdrew its reservation at classification, so the
@@ -3223,7 +3344,8 @@ async function handleProxyCoreImpl(
 		return {
 			routeCandidateId: candidateId,
 			prepareFinalResponse: true,
-			implicitFallbacksEnabled: nativeContext === null,
+			implicitFallbacksEnabled:
+				nativeContext === null && !getWebSearchHelperScope(requestMeta),
 			nativeQuotaAdmission: nativeContext
 				? nativeAdmissionFor(
 						account,
@@ -3241,14 +3363,15 @@ async function handleProxyCoreImpl(
 			// account/model-specific implicit-fallback discovery state immediately
 			// before each real fetch and semantic gate.
 			isFinalSemanticAttempt: () =>
-				currentlyFinalSemanticRoute && deferredModelRoutes.length === 0,
+				!!getWebSearchHelperScope(requestMeta) ||
+				(currentlyFinalSemanticRoute && deferredModelRoutes.length === 0),
 			canReplayContextOverflow: () =>
 				!currentlyFinalSemanticRoute ||
 				deferredModelRoutes.length > 0 ||
 				(comboName !== null && !isComboFallbackDisabled(ctx, requestMeta)),
 			anthropicPreCommitRescue: activeAnthropicPreCommitRescue,
 			deferImplicitFallback: (model, fallbackRank) => {
-				if (nativeContext) return;
+				if (nativeContext || getWebSearchHelperScope(requestMeta)) return;
 				deferModelRoute(
 					account,
 					model,
@@ -3337,11 +3460,6 @@ async function handleProxyCoreImpl(
 		// Caller cancellation owns the terminal even when an earlier route left a
 		// retained upstream response. Key this to the request signal rather than an
 		// HTTP status: an upstream provider is allowed to return its own 499.
-		if (candidate.disposition === "irreversible_no_replay") {
-			await routingAttemptLedger.discardTerminalResponse();
-			if (candidate.response.ok) commitSuccessfulCandidateHome();
-			return { response: await candidate.commit(), candidateWon: true };
-		}
 		if (candidate.response.ok && candidate.canSupersedeRetainedTerminal()) {
 			await routingAttemptLedger.discardTerminalResponse();
 			// Commit after arbitration but before forwardToClient captures route-home
@@ -3369,6 +3487,7 @@ async function handleProxyCoreImpl(
 		account: Account,
 		candidateId: string,
 	): void => {
+		if (getWebSearchHelperScope(requestMeta)) return;
 		requestMeta.routeHomeAction =
 			ctx.strategy.commitDescendantAffinityOwner?.(requestMeta, {
 				candidateId,
@@ -3640,18 +3759,11 @@ async function handleProxyCoreImpl(
 				route.account,
 				route.candidateId,
 			);
-			recordCachePacingRoute(
-				pacingObservation,
-				{
-					accountId: route.account.id,
-					accountName: route.account.name,
-					provider: route.account.provider,
-				},
-				{
-					candidate: pacingEligible,
-					assignedBypass: assignedCodexPacingBypass,
-				},
-			);
+			recordCachePacingRoute(pacingObservation, {
+				accountId: route.account.id,
+				accountName: route.account.name,
+				provider: route.account.provider,
+			});
 		}
 		return finishPacing(pacingSlot, settled.response);
 	};
@@ -3683,10 +3795,9 @@ async function handleProxyCoreImpl(
 		};
 
 		const now = Date.now();
-		const predictiveThrottleUntil =
-			trustedInternalAutoRefresh || trustedInternalKeepalive
-				? null
-				: getPredictiveThrottleUntil(route.account, route.model, now);
+		const predictiveThrottleUntil = trustedInternalKeepalive
+			? null
+			: getPredictiveThrottleUntil(route.account, route.model, now);
 		observeRoutingSelectionCandidate(
 			requestMeta,
 			"usage_throttle",
@@ -3729,17 +3840,6 @@ async function handleProxyCoreImpl(
 			}
 			return null;
 		}
-		if (
-			pacingBypassed &&
-			!crossoverPacingRestored &&
-			route.account.provider !== "codex"
-		) {
-			pacingObservation = await observeAndRecordPacing();
-			pacingSlot = pacingObservation?.slot ?? null;
-			crossoverPacingRestored = true;
-			pacingBypassed = false;
-			requestMeta.codexPacingAction = "crossover-paced";
-		}
 
 		const probeAdmission = getRateLimitProbeAdmission(route.account);
 		if (probeAdmission === "suppressed") {
@@ -3768,20 +3868,6 @@ async function handleProxyCoreImpl(
 	};
 
 	for (let i = 0; i < accounts.length; i++) {
-		// A Codex treatment may fail over to Anthropic. Before the first
-		// non-Codex attempt, restore pacing so no crossover sends Anthropic
-		// traffic unpaced. The route is still marked as a crossover, not treatment.
-		if (
-			pacingBypassed &&
-			!crossoverPacingRestored &&
-			accounts[i].provider !== "codex"
-		) {
-			pacingObservation = await observeAndRecordPacing();
-			pacingSlot = pacingObservation?.slot ?? null;
-			crossoverPacingRestored = true;
-			pacingBypassed = false;
-			requestMeta.codexPacingAction = "crossover-paced";
-		}
 		// Candidate metadata is the general execution sidecar. Combo slot state
 		// remains the attribution source for combo-specific observability.
 		const selectedCandidate = selectedRouteCandidates[i];
@@ -3949,21 +4035,18 @@ async function handleProxyCoreImpl(
 			if (settled) {
 				if (settled.candidateWon) {
 					recordXaiAffinityIfServed(settled.response, accounts[i], candidateId);
-					recordCachePacingRoute(
-						pacingObservation,
-						{
-							accountId: accounts[i].id,
-							accountName: accounts[i].name,
-							provider: accounts[i].provider,
-						},
-						{
-							candidate: pacingEligible,
-							assignedBypass: assignedCodexPacingBypass,
-						},
-					);
+					recordCachePacingRoute(pacingObservation, {
+						accountId: accounts[i].id,
+						accountName: accounts[i].name,
+						provider: accounts[i].provider,
+					});
 				}
 				return finishPacing(pacingSlot, settled.response);
 			}
+		}
+		if (hasWebSearchHelperDispatched(requestMeta)) {
+			await routingAttemptLedger.discardTerminalResponse();
+			return finishPacing(pacingSlot, createHostedDispatchTerminalResponse());
 		}
 		const preferredResponse = await attemptPreferredContextOverflowRoute(
 			accounts
@@ -4096,18 +4179,11 @@ async function handleProxyCoreImpl(
 			if (settled) {
 				if (settled.candidateWon) {
 					recordXaiAffinityIfServed(settled.response, accounts[i], candidateId);
-					recordCachePacingRoute(
-						pacingObservation,
-						{
-							accountId: accounts[i].id,
-							accountName: accounts[i].name,
-							provider: accounts[i].provider,
-						},
-						{
-							candidate: pacingEligible,
-							assignedBypass: assignedCodexPacingBypass,
-						},
-					);
+					recordCachePacingRoute(pacingObservation, {
+						accountId: accounts[i].id,
+						accountName: accounts[i].name,
+						provider: accounts[i].provider,
+					});
 				}
 				return finishPacing(pacingSlot, settled.response);
 			}
@@ -4260,17 +4336,6 @@ async function handleProxyCoreImpl(
 			);
 			let anyFallbackAttempted = false;
 			for (let i = 0; i < fallbackAccounts.length; i++) {
-				if (
-					pacingBypassed &&
-					!crossoverPacingRestored &&
-					fallbackAccounts[i].provider !== "codex"
-				) {
-					pacingObservation = await observeAndRecordPacing();
-					pacingSlot = pacingObservation?.slot ?? null;
-					crossoverPacingRestored = true;
-					pacingBypassed = false;
-					requestMeta.codexPacingAction = "crossover-paced";
-				}
 				const probeAdmission = getRateLimitProbeAdmission(fallbackAccounts[i]);
 				if (probeAdmission === "suppressed") {
 					if (contextAdmissionTracker) {
@@ -4372,18 +4437,11 @@ async function handleProxyCoreImpl(
 								fallbackAccount,
 								candidateId,
 							);
-							recordCachePacingRoute(
-								pacingObservation,
-								{
-									accountId: fallbackAccount.id,
-									accountName: fallbackAccount.name,
-									provider: fallbackAccount.provider,
-								},
-								{
-									candidate: pacingEligible,
-									assignedBypass: assignedCodexPacingBypass,
-								},
-							);
+							recordCachePacingRoute(pacingObservation, {
+								accountId: fallbackAccount.id,
+								accountName: fallbackAccount.name,
+								provider: fallbackAccount.provider,
+							});
 						}
 						return finishPacing(pacingSlot, settled.response);
 					}
@@ -4486,18 +4544,11 @@ async function handleProxyCoreImpl(
 								fallbackAccount,
 								candidateId,
 							);
-							recordCachePacingRoute(
-								pacingObservation,
-								{
-									accountId: fallbackAccount.id,
-									accountName: fallbackAccount.name,
-									provider: fallbackAccount.provider,
-								},
-								{
-									candidate: pacingEligible,
-									assignedBypass: assignedCodexPacingBypass,
-								},
-							);
+							recordCachePacingRoute(pacingObservation, {
+								accountId: fallbackAccount.id,
+								accountName: fallbackAccount.name,
+								provider: fallbackAccount.provider,
+							});
 						}
 						return finishPacing(pacingSlot, settled.response);
 					}
@@ -4677,10 +4728,9 @@ async function handleProxyCoreImpl(
 			)
 				return false;
 			const now = Date.now();
-			const predictiveThrottleUntil =
-				trustedInternalAutoRefresh || trustedInternalKeepalive
-					? null
-					: getPredictiveThrottleUntil(route.account, route.model, now);
+			const predictiveThrottleUntil = trustedInternalKeepalive
+				? null
+				: getPredictiveThrottleUntil(route.account, route.model, now);
 			observeRoutingSelectionCandidate(
 				requestMeta,
 				"usage_throttle",
@@ -4735,10 +4785,9 @@ async function handleProxyCoreImpl(
 			requestMeta.comboName = route.comboName;
 			requestMeta.comboSlotIndex = route.comboSlotIndex;
 			const now = Date.now();
-			const predictiveThrottleUntil =
-				trustedInternalAutoRefresh || trustedInternalKeepalive
-					? null
-					: getPredictiveThrottleUntil(route.account, route.model, now);
+			const predictiveThrottleUntil = trustedInternalKeepalive
+				? null
+				: getPredictiveThrottleUntil(route.account, route.model, now);
 			observeRoutingSelectionCandidate(
 				requestMeta,
 				"usage_throttle",
@@ -4779,17 +4828,6 @@ async function handleProxyCoreImpl(
 					contextAdmissionTracker.nonCapacitySkipCount++;
 				}
 				continue;
-			}
-			if (
-				pacingBypassed &&
-				!crossoverPacingRestored &&
-				route.account.provider !== "codex"
-			) {
-				pacingObservation = await observeAndRecordPacing();
-				pacingSlot = pacingObservation?.slot ?? null;
-				crossoverPacingRestored = true;
-				pacingBypassed = false;
-				requestMeta.codexPacingAction = "crossover-paced";
 			}
 
 			// Snapshot finality before acquiring this route's probe lease. The current
@@ -4896,7 +4934,7 @@ async function handleProxyCoreImpl(
 			);
 		}
 		log.warn(
-			`All combo slots and queued model routes failed for combo "${disabledComboSessionFallbackName}", session fallback disabled by CCFLARE_DISABLE_COMBO_SESSION_FALLBACK`,
+			`All combo slots and queued model routes failed for combo "${disabledComboSessionFallbackName}", combo session fallback is off`,
 		);
 		return finishPacing(
 			pacingSlot,
@@ -5039,7 +5077,6 @@ async function handleProxyCoreImpl(
 			upstreamAttempts: 0,
 			apiKeyId,
 			apiKeyName,
-			skip: trustedInternalAutoRefresh,
 			onError: (error) => {
 				log.error(
 					`handleEnd failed for context_length_exceeded request ${requestMeta.id}`,
@@ -5066,19 +5103,17 @@ async function handleProxyCoreImpl(
 	);
 
 	if (needsReauth.length > 0) {
-		// Quote account names to prevent command injection (defense-in-depth)
-		const reauthCommands = needsReauth
-			.map(
-				(acc) =>
-					`bun run cli --reauthenticate "${acc.name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`,
-			)
+		// Each account gets its own provider's way back in; a CLI command in
+		// it shell-quotes the name (defense-in-depth).
+		const reauthSteps = needsReauth
+			.map((acc) => `${acc.name}: ${reauthInstruction(acc.provider, acc.name)}`)
 			.join("\n  ");
 		cacheBodyStore.discardStaged(requestMeta.id);
 		pacingSlot?.abandon();
 		// All candidates failed, no account served — degrade the badge (KTD-5).
 		if (sessionId) clearSession(sessionId, requestMeta.timestamp);
 		throw new ServiceUnavailableError(
-			`All accounts failed to proxy the request. OAuth tokens have expired for accounts: ${needsReauth.map((acc) => acc.name).join(", ")}.\n\nPlease re-authenticate:\n  ${reauthCommands}`,
+			`All accounts failed to proxy the request. OAuth tokens have expired for accounts: ${needsReauth.map((acc) => acc.name).join(", ")}.\n\nPlease re-authenticate:\n  ${reauthSteps}`,
 			ctx.provider.name,
 		);
 	}
@@ -5129,7 +5164,6 @@ async function handleProxyCoreImpl(
 		upstreamAttempts: actualUpstreamAttempts,
 		apiKeyId,
 		apiKeyName,
-		skip: trustedInternalAutoRefresh,
 		onError: (error) => {
 			log.error(
 				`handleEnd failed for ${terminal.kind} request ${requestMeta.id}`,

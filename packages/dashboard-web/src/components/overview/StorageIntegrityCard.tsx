@@ -1,3 +1,4 @@
+import { COMMAND_NAME } from "@hov-router/core/product-identity";
 import {
 	AlertTriangle,
 	CheckCircle,
@@ -8,6 +9,7 @@ import {
 import type { ReactElement } from "react";
 import { useState } from "react";
 import { useStorageInfo, useTriggerIntegrityCheck } from "../../hooks/queries";
+import { useApiError } from "../../hooks/useApiError";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -17,6 +19,8 @@ import {
 	CardHeader,
 	CardTitle,
 } from "../ui/card";
+import { ErrorState, LoadingState } from "../ui/state";
+import { StatusPill } from "../ui/status-pill";
 
 function formatRelative(iso: string | null): string {
 	if (!iso) return "never";
@@ -30,7 +34,8 @@ function formatRelative(iso: string | null): string {
 }
 
 export function StorageIntegrityCard() {
-	const { data, isLoading, error } = useStorageInfo();
+	const { data, isError, error, refetch } = useStorageInfo();
+	const { formatError } = useApiError();
 	const triggerCheck = useTriggerIntegrityCheck();
 	const [lastTriggeredKind, setLastTriggeredKind] = useState<
 		"quick" | "full" | null
@@ -85,11 +90,7 @@ export function StorageIntegrityCard() {
 		if (data?.last_quick_skip_reason) {
 			description += " — quick check timed out (skipped)";
 		}
-		badgeNode = (
-			<Badge variant="default" className="bg-success">
-				Healthy
-			</Badge>
-		);
+		badgeNode = <StatusPill tone="success">Healthy</StatusPill>;
 	} else {
 		tone = "warn";
 		icon = <AlertTriangle className="h-5 w-5 text-warning" />;
@@ -117,12 +118,17 @@ export function StorageIntegrityCard() {
 				</CardDescription>
 			</CardHeader>
 			<CardContent>
-				{isLoading ? (
-					<div className="text-sm text-muted-foreground">Loading…</div>
-				) : error ? (
-					<div className="text-sm text-destructive">
-						Failed to load storage status.
-					</div>
+				{data === undefined ? (
+					isError ? (
+						<ErrorState
+							size="inline"
+							title="Storage status could not load"
+							message={formatError(error)}
+							onRetry={() => void refetch()}
+						/>
+					) : (
+						<LoadingState size="inline" label="Loading storage status" />
+					)
 				) : (
 					<div className="space-y-4">
 						<div
@@ -175,7 +181,7 @@ export function StorageIntegrityCard() {
 							</div>
 						</dl>
 
-						<div className="flex gap-2">
+						<div className="flex flex-wrap gap-2">
 							<Button
 								variant="outline"
 								size="sm"
@@ -231,7 +237,7 @@ export function StorageIntegrityBanner() {
 				</p>
 				<p className="text-muted-foreground">
 					{data?.last_integrity_error ??
-						"See server logs and run `bun run cli --doctor` for details."}
+						`See server logs and run \`${COMMAND_NAME} --doctor\` for details.`}
 				</p>
 			</div>
 		</div>

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import type { Account, RequestMeta } from "@hov-router/types";
 import { proxyWithAccount } from "../proxy-operations";
 import type { ProxyContext } from "../proxy-types";
 
@@ -48,7 +48,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: "https://upstream.local/v1",
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -77,13 +76,16 @@ function makeRequestBody() {
 	return new TextEncoder().encode(body).buffer;
 }
 
-function error529() {
+function error529(extraHeaders?: Record<string, string>) {
 	return new Response(
 		JSON.stringify({
 			type: "error",
 			error: { type: "overloaded_error", message: "Overloaded" },
 		}),
-		{ status: 529, headers: { "Content-Type": "application/json" } },
+		{
+			status: 529,
+			headers: { "Content-Type": "application/json", ...extraHeaders },
+		},
 	);
 }
 
@@ -153,7 +155,7 @@ function makeProxyContext(provider: unknown): ProxyContext {
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -194,19 +196,19 @@ describe("proxyWithAccount — reset-less 529 in-place retry gate", () => {
 	let originalFetch: typeof globalThis.fetch;
 	const savedEnv: Record<string, string | undefined> = {};
 	const ENV_KEYS = [
-		"CCFLARE_OVERLOAD_RETRY_ENABLED",
-		"CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS",
-		"CCFLARE_OVERLOAD_RETRY_BASE_MS",
-		"CCFLARE_OVERLOAD_RETRY_MAX_MS",
+		"HOV_ROUTER_OVERLOAD_RETRY_ENABLED",
+		"HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS",
+		"HOV_ROUTER_OVERLOAD_RETRY_BASE_MS",
+		"HOV_ROUTER_OVERLOAD_RETRY_MAX_MS",
 	];
 
 	beforeEach(() => {
 		originalFetch = globalThis.fetch;
 		for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
-		process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = "true";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = "true";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
 	});
 
 	afterEach(() => {
@@ -227,7 +229,7 @@ describe("proxyWithAccount — reset-less 529 in-place retry gate", () => {
 	});
 
 	it("honors the full retry budget on persistent reset-less 529s", async () => {
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
 		let fetchCount = 0;
 		await run(zaiLikeProvider(), async () => {
 			fetchCount++;
@@ -243,5 +245,27 @@ describe("proxyWithAccount — reset-less 529 in-place retry gate", () => {
 			return error529();
 		});
 		expect(fetchCount).toBe(1);
+	});
+
+	it("does not retry in place when the 529 sets x-should-retry: false", async () => {
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		let fetchCount = 0;
+		await run(zaiLikeProvider(), async () => {
+			fetchCount++;
+			return error529({ "x-should-retry": "false" });
+		});
+		expect(fetchCount).toBe(1);
+	});
+
+	it("stops retrying in place if a subsequent 529 sets x-should-retry: false", async () => {
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		let fetchCount = 0;
+		await run(zaiLikeProvider(), async () => {
+			fetchCount++;
+			return fetchCount === 1
+				? error529()
+				: error529({ "x-should-retry": "false" });
+		});
+		expect(fetchCount).toBe(2);
 	});
 });

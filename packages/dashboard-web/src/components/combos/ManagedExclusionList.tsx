@@ -1,7 +1,4 @@
-import type {
-	ComboFamily,
-	ComboMembershipExclusion,
-} from "@better-ccflare/types";
+import type { ComboFamily, ComboMembershipExclusion } from "@hov-router/types";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -122,7 +119,7 @@ export function ManagedExclusionList({
 								{isExcluded && (
 									<Button
 										variant="outline"
-										size="sm"
+										size="touch-sm"
 										onClick={() => onRestore(target)}
 										disabled={mutationPending || isPending}
 										aria-label={`Restore ${decision.account_name} to ${label} managed routing`}
@@ -167,7 +164,7 @@ export function ManagedExclusionList({
 							</div>
 							<Button
 								variant="outline"
-								size="sm"
+								size="touch-sm"
 								onClick={() => onRestore(target)}
 								disabled={mutationPending || isPending}
 								aria-label={`Restore ${accountName} to ${label} managed routing`}

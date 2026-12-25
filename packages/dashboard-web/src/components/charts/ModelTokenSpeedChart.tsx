@@ -1,5 +1,4 @@
-import { getModelShortName } from "@better-ccflare/core";
-import { formatTokensPerSecond } from "@better-ccflare/ui-common";
+import { formatTokensPerSecond } from "@hov-router/ui-common";
 import {
 	Bar,
 	BarChart,
@@ -7,13 +6,17 @@ import {
 	Cell,
 	ErrorBar,
 	ResponsiveContainer,
-	Tooltip,
 	XAxis,
 	YAxis,
 } from "recharts";
-import { CHART_PROPS, COLORS } from "../../constants";
+import { CHART_PROPS } from "../../constants";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { formatCompactNumber } from "../../lib/chart-utils";
+import { Skeleton } from "../ui/skeleton";
+import { PHONE_MODEL_AXIS_HEIGHT, phoneModelLabel } from "./axis-labels";
+import { ChartTooltip } from "./ChartTooltip";
 import { getTooltipStyles } from "./chart-utils";
+import { getModelColor } from "./model-colors";
 
 interface ModelTokenSpeedData {
 	model: string;
@@ -28,17 +31,6 @@ interface ModelTokenSpeedChartProps {
 	height?: number;
 }
 
-// Model-based color palette
-const MODEL_COLORS: Record<string, string> = {
-	"claude-3.5-sonnet": COLORS.purple,
-	"claude-3.5-haiku": COLORS.success,
-	"claude-3-opus": COLORS.blue,
-	"claude-opus-4": COLORS.pink,
-	"claude-opus-4.1": COLORS.indigo,
-	"claude-sonnet-4": COLORS.cyan,
-	"claude-sonnet-4.5": COLORS.purple,
-};
-
 function tokenSpeedTooltipFormatter(value: number, name: string) {
 	if (name === "avgSpeed") {
 		return [formatTokensPerSecond(value), "Avg Speed"];
@@ -50,39 +42,32 @@ function tokenSpeedLabelFormatter(label: string) {
 	return `Model: ${label}`;
 }
 
-function getModelColor(model: string): string {
-	// Try to find color by short name first
-	const shortName = getModelShortName(model);
-	if (MODEL_COLORS[shortName]) return MODEL_COLORS[shortName];
-
-	// Check for exact match
-	if (MODEL_COLORS[model]) return MODEL_COLORS[model];
-
-	// Check for partial matches
-	for (const [key, color] of Object.entries(MODEL_COLORS)) {
-		if (model.includes(key) || key.includes(model)) {
-			return color;
-		}
-	}
-
-	// Default color
-	return COLORS.primary;
-}
+const DESKTOP_MODEL_AXIS_HEIGHT = 80;
 
 export function ModelTokenSpeedChart({
 	data,
 	loading = false,
 	height = 300,
 }: ModelTokenSpeedChartProps) {
-	if (loading) {
-		return (
-			<div className="flex items-center justify-center" style={{ height }}>
-				<div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent" />
-			</div>
-		);
-	}
+	// On a phone the 60 px left margin and the rotated axis title left the
+	// plot 88 px of a 238 px chart. Below sm both go, and the model names
+	// stand upright; the chart grows by the deeper axis so the plot keeps its
+	// height. The tooltip still names the model and its units.
+	const isWide = useMediaQuery("(min-width: 640px)");
+	const modelAxisHeight = isWide
+		? DESKTOP_MODEL_AXIS_HEIGHT
+		: PHONE_MODEL_AXIS_HEIGHT;
+	const chartHeight = height + modelAxisHeight - DESKTOP_MODEL_AXIS_HEIGHT;
 
-	// Filter out models without token speed data and prepare chart data
+	if (loading)
+		return (
+			<Skeleton
+				style={{ height }}
+				role="status"
+				aria-label="Loading model token speeds"
+			/>
+		);
+
 	const chartData = data
 		.filter((d) => d.avgTokensPerSecond !== null && d.avgTokensPerSecond > 0)
 		.map((d) => ({
@@ -94,7 +79,7 @@ export function ModelTokenSpeedChart({
 			errorLower: (d.avgTokensPerSecond || 0) - (d.minTokensPerSecond || 0),
 			errorUpper: (d.maxTokensPerSecond || 0) - (d.avgTokensPerSecond || 0),
 		}))
-		.sort((a, b) => b.avgSpeed - a.avgSpeed); // Sort by average speed
+		.sort((a, b) => b.avgSpeed - a.avgSpeed);
 
 	if (chartData.length === 0) {
 		return (
@@ -108,37 +93,52 @@ export function ModelTokenSpeedChart({
 	}
 
 	return (
-		<ResponsiveContainer width="100%" height={height}>
+		<ResponsiveContainer width="100%" height={chartHeight}>
 			<BarChart
 				data={chartData}
-				margin={{ top: 20, right: 30, left: 60, bottom: 80 }}
+				margin={
+					isWide
+						? { top: 20, right: 30, left: 60, bottom: 80 }
+						: { top: 20, right: 8, left: 0, bottom: 80 }
+				}
 			>
 				<CartesianGrid
+					stroke={CHART_PROPS.gridStroke}
 					strokeDasharray={CHART_PROPS.strokeDasharray}
 					className={CHART_PROPS.gridClassName}
 				/>
 				<XAxis
+					stroke={CHART_PROPS.axisStroke}
 					dataKey="model"
 					fontSize={12}
-					angle={-45}
+					angle={isWide ? -45 : -90}
 					textAnchor="end"
-					height={80}
+					height={modelAxisHeight}
+					tickFormatter={isWide ? undefined : phoneModelLabel}
 					interval={0}
 				/>
 				<YAxis
+					stroke={CHART_PROPS.axisStroke}
 					fontSize={12}
 					tickFormatter={formatCompactNumber}
-					label={{
-						value: "Tokens/Second",
-						angle: -90,
-						position: "insideLeft",
-						style: {
-							textAnchor: "middle",
-							fontSize: 12,
-						},
-					}}
+					label={
+						isWide
+							? {
+									fill: CHART_PROPS.axisStroke,
+									value: "Tokens/Second",
+									angle: -90,
+									position: "insideLeft",
+									style: {
+										textAnchor: "middle",
+										fontSize: 12,
+									},
+								}
+							: undefined
+					}
 				/>
-				<Tooltip
+				<ChartTooltip
+					itemStyle={{ color: "var(--popover-foreground)" }}
+					cursor={{ fill: CHART_PROPS.cursorFill }}
 					contentStyle={getTooltipStyles("default")}
 					// biome-ignore lint/suspicious/noExplicitAny: recharts v3.8 widened Formatter to include undefined
 					formatter={tokenSpeedTooltipFormatter as any}
@@ -153,6 +153,7 @@ export function ModelTokenSpeedChart({
 						/>
 					))}
 					<ErrorBar
+						stroke={CHART_PROPS.axisStroke}
 						dataKey="errorLower"
 						width={4}
 						strokeOpacity={0.5}

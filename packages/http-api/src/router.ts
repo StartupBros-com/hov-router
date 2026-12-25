@@ -1,27 +1,32 @@
-import { validateNumber } from "@better-ccflare/core";
+import { resolveBuildProvenance, validateNumber } from "@hov-router/core";
 import {
 	BadRequest,
+	Forbidden,
 	NotFound,
 	ServiceUnavailable,
 	Unauthorized,
-} from "@better-ccflare/errors";
+} from "@hov-router/errors";
 import {
 	getCachePacingRouteStats,
 	getCachePacingStats,
-	handleCacheDiagnosisRequest,
 	readCachePacingMs,
-	readCodexCachePacingSettleMs,
-} from "@better-ccflare/proxy";
+} from "@hov-router/proxy";
+import {
+	apiMethodNotAllowedResponse,
+	apiNotFoundResponse,
+	isApiNamespace,
+} from "./api-namespace";
+import { createAccountPublicValueHandler } from "./handlers/account-public-value";
+import { createAccountRenewalHandler } from "./handlers/account-renewal";
 import {
 	createAccountAddHandler,
 	createAccountAutoFallbackHandler,
 	createAccountAutoPauseOnOverageHandler,
-	createAccountAutoRefreshHandler,
 	createAccountBillingTypeHandler,
+	createAccountCodexAutoRedeemHandler,
 	createAccountCodexCreditDrainHandler,
 	createAccountCustomEndpointUpdateHandler,
 	createAccountForceResetRateLimitHandler,
-	createAccountModelFallbacksUpdateHandler,
 	createAccountModelMappingsUpdateHandler,
 	createAccountPauseHandler,
 	createAccountPeakHoursPauseHandler,
@@ -53,16 +58,18 @@ import {
 	createAgentPreferenceUpdateHandler,
 	createAgentsListHandler,
 	createBulkAgentPreferenceUpdateHandler,
-	createWorkspacesListHandler,
 } from "./handlers/agents";
 import { createAgentUpdateHandler } from "./handlers/agents-update";
 import {
 	createAlertAcknowledgeHandler,
+	createAlertResolveHandler,
+	createAlertSnoozeHandler,
 	createAlertsAcknowledgeAllHandler,
 	createAlertsConfigGetHandler,
 	createAlertsConfigSetHandler,
 	createAlertsHistoryHandler,
 	createAlertsStreamHandler,
+	createAlertsTestWebhookHandler,
 } from "./handlers/alerts";
 import { createAnalyticsHandler } from "./handlers/analytics";
 import {
@@ -74,6 +81,8 @@ import {
 	createApiKeysStatsHandler,
 	createApiKeyUpdateRoleHandler,
 } from "./handlers/api-keys";
+import { createBankedResetsSummaryHandler } from "./handlers/banked-resets";
+import { createCacheParityHandler } from "./handlers/cache-parity";
 import {
 	createCodexModelMigrationApplyHandler,
 	createCodexModelMigrationPreviewHandler,
@@ -106,12 +115,6 @@ import {
 	createRssHandler,
 } from "./handlers/debug";
 import { createHealthHandler } from "./handlers/health";
-import {
-	createAnomalyInsightsHandler,
-	createCacheInsightsHandler,
-	createCacheParityHandler,
-	createContextInsightsHandler,
-} from "./handlers/insights";
 import { createLogsStreamHandler } from "./handlers/logs";
 import { createLogsHistoryHandler } from "./handlers/logs-history";
 import { createCleanupHandler } from "./handlers/maintenance";
@@ -134,25 +137,30 @@ import {
 	createQwenDeviceFlowStatusHandler,
 	createQwenReauthHandler,
 } from "./handlers/oauth";
-import {
-	handleQualityControl,
-	isQualityControlPath,
-} from "./handlers/quality-routes";
+import { createPublicSubscriptionValueHandler } from "./handlers/public-subscription-value";
+import { createAccountRedeemResetHandler } from "./handlers/redeem-reset";
 import {
 	createRequestPayloadHandler,
 	createRequestsDetailHandler,
 	createRequestsSummaryHandler,
 } from "./handlers/requests";
 import { createRequestsStreamHandler } from "./handlers/requests-stream";
+import {
+	createRouteProfilesGetHandler,
+	createRouteProfilesPutHandler,
+} from "./handlers/route-profiles";
 import { createRoutingAttemptsSummaryHandler } from "./handlers/routing-attempts";
 import { createRoutingObservationsHandler } from "./handlers/routing-observations";
 import { createSessionAccountHandler } from "./handlers/sessions";
-import { createStatsHandler, createStatsResetHandler } from "./handlers/stats";
+import {
+	createRecentErrorsHandler,
+	createStatsHandler,
+	createStatsResetHandler,
+} from "./handlers/stats";
 import {
 	createIntegrityCheckHandler,
 	createStorageHandler,
 } from "./handlers/storage";
-import { createSystemInfoHandler } from "./handlers/system";
 import {
 	createAccountTokenHealthHandler,
 	createReauthNeededHandler,
@@ -161,13 +169,27 @@ import {
 import { createUsageHistoryHandler } from "./handlers/usage-history";
 import { createUsageWindowsHandler } from "./handlers/usage-windows";
 import { createVersionCheckHandler } from "./handlers/version";
-import { AuthService } from "./services/auth-service";
+import {
+	findRemovedEndpoint,
+	removedEndpointResponse,
+} from "./removed-endpoints";
+import {
+	type AuthenticationResult,
+	AuthService,
+} from "./services/auth-service";
 import type { DeviceSetupCoordinator } from "./services/device-setup-jobs";
+import type {
+	DashboardIdentityVerifier,
+	ForwardedHostReader,
+} from "./services/tailscale-dashboard-auth";
 import type { APIContext } from "./types";
 import { errorResponse, jsonResponse } from "./utils/http-error";
 
 export interface APIRouterOptions {
 	deviceSetupCoordinator?: DeviceSetupCoordinator;
+	dashboardIdentityVerifier?: DashboardIdentityVerifier;
+	/** The Host a browser sent to the guard, read off a verified guard hop. */
+	forwardedHost?: ForwardedHostReader;
 }
 
 /**
@@ -179,7 +201,10 @@ export class APIRouter {
 		string,
 		(req: Request, url: URL) => Response | Promise<Response>
 	>;
-	private authService: AuthService;
+	/** The process's one AuthService: the proxy fallback goes through
+	 * authorizeProxyRequest on it too. Its per-Request memo is per instance,
+	 * so a second instance counted every proxied request twice (#1075). */
+	readonly authService: AuthService;
 	private qwenStatusHandler: (sessionId: string) => Response;
 	private codexStatusHandler: (sessionId: string) => Response;
 	private deviceSetupCoordinator?: DeviceSetupCoordinator;
@@ -192,6 +217,8 @@ export class APIRouter {
 			context.dbOps,
 			context.internalProbeSecret,
 			context.localControlSecret,
+			options.dashboardIdentityVerifier,
+			options.forwardedHost,
 		);
 		this.qwenStatusHandler = createQwenDeviceFlowStatusHandler();
 		this.codexStatusHandler = createCodexDeviceFlowStatusHandler();
@@ -210,9 +237,12 @@ export class APIRouter {
 			getUsageWorkerHealth,
 			getIntegrityStatus,
 			getAnthropicDegradedHealth,
+			getUpstreamTransportHealth,
 			getRetentionStatus,
+			getFullDiskStatus,
 			getBodyAdmissionHealth,
 			getMemorySnapshot,
+			getHandoff,
 			getStrategy,
 		} = this.context;
 
@@ -222,12 +252,19 @@ export class APIRouter {
 			getUsageWorkerHealth,
 			getIntegrityStatus,
 			getAnthropicDegradedHealth,
+			getUpstreamTransportHealth,
 			getRetentionStatus,
+			getFullDiskStatus,
 			getRoutingHealth: () => getStrategy?.()?.getRoutingHealth?.(),
 			getBodyAdmissionHealth,
 			getMemorySnapshot,
+			getHandoff,
+			getRouteProfilesStatus: () =>
+				this.context.modelRouteProfileController?.getStatus() ??
+				this.context.modelRouteProfilesStatus,
 		});
 		const statsHandler = createStatsHandler(dbOps);
+		const recentErrorsHandler = createRecentErrorsHandler(dbOps);
 		const statsResetHandler = createStatsResetHandler(dbOps);
 		const storageHandler = createStorageHandler(dbOps);
 		const integrityCheckHandler = createIntegrityCheckHandler(dbOps);
@@ -236,6 +273,7 @@ export class APIRouter {
 			config,
 			getStrategy,
 		);
+		const bankedResetsHandler = createBankedResetsSummaryHandler(dbOps);
 		const accountAddHandler = createAccountAddHandler(dbOps, config);
 		const zaiAccountAddHandler = createZaiAccountAddHandler(dbOps);
 		const minimaxAccountAddHandler = createMinimaxAccountAddHandler(dbOps);
@@ -262,7 +300,6 @@ export class APIRouter {
 		const configHandlers = createConfigHandlers(
 			config,
 			this.context.runtime,
-			this.context.modelCatalog,
 			dbOps,
 		);
 		const logsStreamHandler = createLogsStreamHandler();
@@ -272,13 +309,16 @@ export class APIRouter {
 		const analyticsHandler = createAnalyticsHandler(this.context);
 		const usageHistoryHandler = createUsageHistoryHandler(this.context);
 		const usageWindowsHandler = createUsageWindowsHandler(this.context);
-		const cacheInsightsHandler = createCacheInsightsHandler(this.context);
+		const publicSubscriptionValueHandler = createPublicSubscriptionValueHandler(
+			this.context,
+		);
 		const cacheParityHandler = createCacheParityHandler(this.context);
-		const anomalyInsightsHandler = createAnomalyInsightsHandler(this.context);
-		const contextInsightsHandler = createContextInsightsHandler(this.context);
 		const alertsHistoryHandler = createAlertsHistoryHandler(this.context);
 		const alertsConfigGetHandler = createAlertsConfigGetHandler(this.context);
 		const alertsConfigSetHandler = createAlertsConfigSetHandler(this.context);
+		const alertsTestWebhookHandler = createAlertsTestWebhookHandler(
+			this.context,
+		);
 		const alertsAckAllHandler = createAlertsAcknowledgeAllHandler(this.context);
 		const alertsStreamHandler = createAlertsStreamHandler();
 		const oauthInitHandler = createOAuthInitHandler(dbOps);
@@ -303,10 +343,8 @@ export class APIRouter {
 			config,
 		);
 		const agentsHandler = createAgentsListHandler(dbOps);
-		const workspacesHandler = createWorkspacesListHandler();
 		const requestsStreamHandler = createRequestsStreamHandler();
 		const cleanupHandler = createCleanupHandler(dbOps, config);
-		const systemInfoHandler = createSystemInfoHandler();
 		const versionCheckHandler = createVersionCheckHandler();
 
 		// Debug/profiling handlers
@@ -316,18 +354,30 @@ export class APIRouter {
 
 		// API Key handlers
 		const apiKeysListHandler = createApiKeysListHandler(dbOps);
-		const apiKeysGenerateHandler = createApiKeysGenerateHandler(dbOps);
 		const apiKeysStatsHandler = createApiKeysStatsHandler(dbOps);
 
 		// Register routes
 		this.handlers.set("GET:/health", (_req, url) => healthHandler(url));
 		this.handlers.set("GET:/api/stats", (_req, url) => statsHandler(url));
+		this.handlers.set("GET:/api/stats/recent-errors", (_req, url) =>
+			recentErrorsHandler(url),
+		);
 		this.handlers.set("POST:/api/stats/reset", () => statsResetHandler());
 		this.handlers.set("GET:/api/storage", (_req, _url) => storageHandler());
 		this.handlers.set("POST:/api/storage/integrity/check", (req) =>
 			integrityCheckHandler(req),
 		);
 		this.handlers.set("GET:/api/accounts", () => accountsHandler());
+		this.handlers.set("GET:/api/banked-resets", () => bankedResetsHandler());
+		this.handlers.set("GET:/api/reset-advisories", () =>
+			Response.json(
+				this.context.getResetAdvisories?.() ?? {
+					status: "disabled",
+					advisories: [],
+				},
+				{ headers: { "Cache-Control": "no-store" } },
+			),
+		);
 		this.handlers.set("POST:/api/accounts", (req) => accountAddHandler(req));
 		this.handlers.set("POST:/api/accounts/zai", (req) =>
 			zaiAccountAddHandler(req),
@@ -359,11 +409,6 @@ export class APIRouter {
 		);
 		this.handlers.set("POST:/api/accounts/anthropic-compatible", (req) =>
 			anthropicCompatibleAccountAddHandler(req),
-		);
-		// Keep the legacy route as an ingress alias only; both paths persist the
-		// canonical `meta` provider identity through the same handler.
-		this.handlers.set("POST:/api/accounts/muse-spark", (req) =>
-			metaAccountAddHandler(req),
 		);
 		this.handlers.set("POST:/api/accounts/ollama", (req) =>
 			ollamaAccountAddHandler(req),
@@ -476,12 +521,6 @@ export class APIRouter {
 		this.handlers.set("GET:/api/strategies", () =>
 			configHandlers.getStrategies(),
 		);
-		this.handlers.set("GET:/api/config/model", () =>
-			configHandlers.getDefaultAgentModel(),
-		);
-		this.handlers.set("POST:/api/config/model", (req) =>
-			configHandlers.setDefaultAgentModel(req),
-		);
 		this.handlers.set("GET:/api/config/retention", () =>
 			configHandlers.getRetention(),
 		);
@@ -531,7 +570,6 @@ export class APIRouter {
 			configHandlers.setForceAccountModel(req),
 		);
 		this.handlers.set("POST:/api/maintenance/cleanup", () => cleanupHandler());
-		this.handlers.set("GET:/api/system/info", () => systemInfoHandler());
 		this.handlers.set("GET:/api/version/check", () => versionCheckHandler());
 		this.handlers.set("GET:/api/logs/stream", (req) => logsStreamHandler(req));
 		this.handlers.set("GET:/api/logs/history", () => logsHistoryHandler());
@@ -544,32 +582,53 @@ export class APIRouter {
 		this.handlers.set("GET:/api/usage-windows", (_req, url) =>
 			usageWindowsHandler(url.searchParams),
 		);
-		this.handlers.set("GET:/api/insights/cache", (_req, url) =>
-			cacheInsightsHandler(url.searchParams),
+		// Claude Code's non-critical telemetry beacon, answered for every method
+		// the proxy branch it replaces accepted (any).
+		for (const method of [
+			"GET",
+			"POST",
+			"PUT",
+			"PATCH",
+			"DELETE",
+			"HEAD",
+			"OPTIONS",
+		]) {
+			this.handlers.set(`${method}:/api/event_logging/batch`, () =>
+				jsonResponse({ success: true }),
+			);
+		}
+		// Resolver-only provenance: no installation inference, no remote lookup.
+		this.handlers.set("GET:/api/system/package-manager", () => {
+			const provenance = resolveBuildProvenance();
+			return jsonResponse({
+				provenance: {
+					identity: provenance.identity,
+					producer: provenance.producer,
+					artifactMode: provenance.artifactMode,
+					proven: provenance.proven,
+					reason: provenance.reason,
+				},
+			});
+		});
+		this.handlers.set("GET:/api/public/subscription-value", () =>
+			publicSubscriptionValueHandler(),
 		);
-		this.handlers.set("GET:/api/insights/cache-parity", () =>
-			cacheParityHandler(),
-		);
-		this.handlers.set("GET:/api/insights/anomalies", (_req, url) =>
-			anomalyInsightsHandler(url.searchParams),
-		);
-		this.handlers.set("GET:/api/insights/context", (_req, url) =>
-			contextInsightsHandler(url.searchParams),
-		);
-		// Alert routes
-		this.handlers.set("GET:/api/insights/alerts", (_req, url) =>
+		// The cache-parity and alert routes lived under /api/insights until
+		// 7.0.0; the old paths answer 410 (removed-endpoints.ts).
+		this.handlers.set("GET:/api/cache-parity", () => cacheParityHandler());
+		// Alert / Incident routes
+		this.handlers.set("GET:/api/alerts", (_req, url) =>
 			alertsHistoryHandler(url.searchParams),
 		);
-		this.handlers.set("POST:/api/insights/alerts", (req) =>
-			alertsConfigSetHandler(req),
+		this.handlers.set("POST:/api/alerts", (req) => alertsConfigSetHandler(req));
+		this.handlers.set("GET:/api/alerts/config", () => alertsConfigGetHandler());
+		this.handlers.set("POST:/api/alerts/test", () =>
+			alertsTestWebhookHandler(),
 		);
-		this.handlers.set("GET:/api/insights/alerts/config", () =>
-			alertsConfigGetHandler(),
-		);
-		this.handlers.set("POST:/api/insights/alerts/acknowledge-all", () =>
+		this.handlers.set("POST:/api/alerts/acknowledge-all", () =>
 			alertsAckAllHandler(),
 		);
-		this.handlers.set("GET:/api/insights/alerts/stream", (req) =>
+		this.handlers.set("GET:/api/alerts/stream", (req) =>
 			alertsStreamHandler(req),
 		);
 		this.handlers.set("GET:/api/agents", () => agentsHandler());
@@ -580,19 +639,14 @@ export class APIRouter {
 			);
 			return bulkHandler(req);
 		});
-		this.handlers.set("GET:/api/workspaces", () => workspacesHandler());
 
 		// Debug/profiling routes
 		this.handlers.set("GET:/api/debug/heap", () => heapStatsHandler());
 		this.handlers.set("GET:/api/debug/snapshot", () => heapSnapshotHandler());
 		this.handlers.set("GET:/api/debug/rss", () => rssHandler());
-		this.handlers.set("POST:/api/debug/cache-diagnosis", (req) =>
-			handleCacheDiagnosisRequest(req),
-		);
 		this.handlers.set("GET:/api/debug/cache-pacing", () =>
 			Response.json({
 				pacing_ms: readCachePacingMs(),
-				codex_settle_ms: readCodexCachePacingSettleMs(),
 				families: getCachePacingStats(),
 				routes: getCachePacingRouteStats(),
 			}),
@@ -600,9 +654,6 @@ export class APIRouter {
 
 		// API Key routes
 		this.handlers.set("GET:/api/api-keys", () => apiKeysListHandler());
-		this.handlers.set("POST:/api/api-keys", (req) =>
-			apiKeysGenerateHandler(req),
-		);
 		this.handlers.set("GET:/api/api-keys/stats", () => apiKeysStatsHandler());
 
 		// Combo routes
@@ -611,6 +662,21 @@ export class APIRouter {
 		);
 		this.handlers.set("POST:/api/combos", (req) =>
 			createComboCreateHandler(dbOps)(req),
+		);
+
+		// Route lanes (route profiles), edited live (#971)
+		const routeProfilesDeps = {
+			controller: this.context.modelRouteProfileController,
+			listAccounts: async () =>
+				(await dbOps.getAllAccounts()).map(({ id, name }) => ({ id, name })),
+		};
+		this.handlers.set(
+			"GET:/api/route-profiles",
+			createRouteProfilesGetHandler(routeProfilesDeps),
+		);
+		this.handlers.set(
+			"PUT:/api/route-profiles",
+			createRouteProfilesPutHandler(routeProfilesDeps),
 		);
 
 		// Family assignment routes
@@ -636,7 +702,10 @@ export class APIRouter {
 		// Codex pin → automatic migration (read-only preview, guarded apply)
 		this.handlers.set("POST:/api/codex/model-migration/preview", (req) =>
 			createCodexModelMigrationPreviewHandler(dbOps, {
-				routeProfiles: this.context.modelRouteProfiles ?? [],
+				routeProfiles:
+					this.context.modelRouteProfileController?.getProfiles() ??
+					this.context.modelRouteProfiles ??
+					[],
 			})(req),
 		);
 		this.handlers.set("POST:/api/codex/model-migration/apply", (req) =>
@@ -689,29 +758,34 @@ export class APIRouter {
 			);
 		}
 
-		// Authorize the request based on API key role
-		if (authResult.apiKey) {
+		// Every authenticated principal goes through the same role check.
+		if (authResult.role) {
 			const authzResult = await this.authService.authorizeEndpoint(
-				authResult.apiKey,
+				{
+					role: authResult.role,
+					dashboardIdentity: authResult.dashboardIdentity,
+				},
 				path,
 				method,
 			);
 			if (!authzResult.authorized) {
+				const reason = authzResult.reason || "Authorization failed";
 				return errorResponse(
-					Unauthorized(authzResult.reason || "Authorization failed"),
+					authzResult.status === 403 ? Forbidden(reason) : Unauthorized(reason),
 				);
 			}
 		}
 
-		if (isQualityControlPath(path)) {
-			return this.wrapHandler(() =>
-				handleQualityControl(
-					req,
-					path,
-					authResult.apiKeyId,
-					this.context.qualityRouteService,
-				),
-			)(req, url);
+		// A caller signed in by a Tailscale login, with no key, has limits on
+		// key changes (#1084). The key routes below take it from here.
+		const keyCaller = { byLogin: authResult.dashboardIdentity !== undefined };
+
+		if (method === "POST" && path === "/api/api-keys") {
+			const generateHandler = createApiKeysGenerateHandler(this.context.dbOps);
+			return await this.wrapHandler((req) => generateHandler(req, keyCaller))(
+				req,
+				url,
+			);
 		}
 
 		// Stream token minting (#379, #479): needs the authenticated caller's
@@ -722,11 +796,16 @@ export class APIRouter {
 		if (
 			method === "POST" &&
 			(path === "/api/logs/stream/token" ||
-				path === "/api/requests/stream/token")
+				path === "/api/requests/stream/token" ||
+				path === "/api/alerts/stream/token")
 		) {
 			return await this.wrapHandler(() => {
 				const token = this.authService.mintStreamToken(
-					path === "/api/logs/stream/token" ? "logs" : "requests",
+					path === "/api/logs/stream/token"
+						? "logs"
+						: path === "/api/requests/stream/token"
+							? "requests"
+							: "alerts",
 					authResult.apiKeyId,
 				);
 				return jsonResponse({ token });
@@ -737,6 +816,31 @@ export class APIRouter {
 		const handler = this.handlers.get(key);
 		if (handler) {
 			return await this.wrapHandler(handler)(req, url);
+		}
+
+		// Reserve the public namespace terminally. An unmatched method/path
+		// must never reach server.ts's inference proxy fallback, even when
+		// API-key authentication is disabled during local bootstrap.
+		if (path === "/api/public" || path.startsWith("/api/public/")) {
+			return Response.json(
+				{ error: "Not found" },
+				{
+					status: path === "/api/public/subscription-value" ? 405 : 404,
+					headers: {
+						"Cache-Control": "no-store",
+						...(path === "/api/public/subscription-value"
+							? { Allow: "GET" }
+							: {}),
+					},
+				},
+			);
+		}
+
+		// Removed endpoints answer 410 here rather than falling through to
+		// the inference proxy (see removed-endpoints.ts).
+		const removed = findRemovedEndpoint(path);
+		if (removed) {
+			return removedEndpointResponse(removed);
 		}
 
 		// Check for dynamic request payload endpoint
@@ -851,6 +955,45 @@ export class APIRouter {
 				)(req, url);
 			}
 
+			// Automatic use of banked resets (Codex subscription accounts only)
+			if (path.endsWith("/codex-auto-redeem") && method === "POST") {
+				const codexAutoRedeemHandler = createAccountCodexAutoRedeemHandler(
+					this.context.dbOps,
+				);
+				return await this.wrapHandler((req) =>
+					codexAutoRedeemHandler(req, accountId),
+				)(req, url);
+			}
+
+			// Spend one banked Codex reset (Codex subscription accounts only)
+			if (path.endsWith("/redeem-reset") && method === "POST") {
+				const redeemResetHandler = createAccountRedeemResetHandler(
+					this.context.dbOps,
+				);
+				return await this.wrapHandler((req) =>
+					redeemResetHandler(req, accountId),
+				)(req, url);
+			}
+
+			// Account renewal date, set by hand (display-only; #1274)
+			if (path.endsWith("/renewal") && method === "POST") {
+				const renewalHandler = createAccountRenewalHandler(this.context.dbOps);
+				return await this.wrapHandler((req) => renewalHandler(req, accountId))(
+					req,
+					url,
+				);
+			}
+
+			// Account public-value feed publication (admin only; #536)
+			if (path.endsWith("/public-value") && method === "POST") {
+				const publicValueHandler = createAccountPublicValueHandler(
+					this.context.dbOps,
+				);
+				return await this.wrapHandler((req) =>
+					publicValueHandler(req, accountId),
+				)(req, url);
+			}
+
 			// Account peak-hours-pause toggle (Zai accounts only)
 			if (path.endsWith("/peak-hours-pause") && method === "POST") {
 				const peakHoursPauseHandler = createAccountPeakHoursPauseHandler(
@@ -871,16 +1014,6 @@ export class APIRouter {
 				)(req, url);
 			}
 
-			// Account auto-refresh toggle
-			if (path.endsWith("/auto-refresh") && method === "POST") {
-				const autoRefreshHandler = createAccountAutoRefreshHandler(
-					this.context.dbOps,
-				);
-				return await this.wrapHandler((req) =>
-					autoRefreshHandler(req, accountId),
-				)(req, url);
-			}
-
 			// Account custom endpoint update
 			if (path.endsWith("/custom-endpoint") && method === "POST") {
 				const customEndpointHandler = createAccountCustomEndpointUpdateHandler(
@@ -898,16 +1031,6 @@ export class APIRouter {
 				);
 				return await this.wrapHandler((req) =>
 					modelMappingsHandler(req, accountId),
-				)(req, url);
-			}
-
-			// Account model fallbacks update
-			if (path.endsWith("/model-fallbacks") && method === "POST") {
-				const modelFallbacksHandler = createAccountModelFallbacksUpdateHandler(
-					this.context.dbOps,
-				);
-				return await this.wrapHandler((req) =>
-					modelFallbacksHandler(req, accountId),
 				)(req, url);
 			}
 
@@ -980,7 +1103,7 @@ export class APIRouter {
 					this.context.dbOps,
 				);
 				return await this.wrapHandler((req) =>
-					updateRoleHandler(req, keyIdOrName, authResult.apiKeyId),
+					updateRoleHandler(req, keyIdOrName, authResult.apiKeyId, keyCaller),
 				)(req, url);
 			}
 
@@ -988,26 +1111,24 @@ export class APIRouter {
 			if (path.endsWith("/disable") && method === "POST") {
 				const disableHandler = createApiKeyDisableHandler(this.context.dbOps);
 				return await this.wrapHandler((req) =>
-					disableHandler(req, keyIdOrName),
+					disableHandler(req, keyIdOrName, keyCaller),
 				)(req, url);
 			}
 
 			// API key enable
 			if (path.endsWith("/enable") && method === "POST") {
 				const enableHandler = createApiKeyEnableHandler(this.context.dbOps);
-				return await this.wrapHandler((req) => enableHandler(req, keyIdOrName))(
-					req,
-					url,
-				);
+				return await this.wrapHandler((req) =>
+					enableHandler(req, keyIdOrName, keyCaller),
+				)(req, url);
 			}
 
 			// API key delete
 			if (parts.length === 4 && method === "DELETE") {
 				const deleteHandler = createApiKeyDeleteHandler(this.context.dbOps);
-				return await this.wrapHandler((req) => deleteHandler(req, keyIdOrName))(
-					req,
-					url,
-				);
+				return await this.wrapHandler((req) =>
+					deleteHandler(req, keyIdOrName, keyCaller),
+				)(req, url);
 			}
 		}
 
@@ -1107,16 +1228,44 @@ export class APIRouter {
 			}
 		}
 
-		// Alert acknowledge by ID (guard against the static acknowledge-all path)
+		// Incident actions by ID:
+		// - POST /api/alerts/:id                (acknowledge)
+		// - POST /api/alerts/:id/acknowledge    (acknowledge)
+		// - POST /api/alerts/:id/snooze         (snooze / unsnooze)
+		// - POST /api/alerts/:id/resolve        (manual resolve / dismiss)
 		if (
-			path.startsWith("/api/insights/alerts/") &&
+			path.startsWith("/api/alerts/") &&
 			method === "POST" &&
-			!path.endsWith("/acknowledge-all")
+			path !== "/api/alerts/acknowledge-all" &&
+			path !== "/api/alerts/test"
 		) {
-			const alertId = decodeURIComponent(path.split("/")[4] ?? "");
+			const parts = path.split("/");
+			const alertId = decodeURIComponent(parts[3] ?? "");
+			const subAction = parts[4];
 			if (alertId) {
-				const alertAckHandler = createAlertAcknowledgeHandler(this.context);
-				return await this.wrapHandler(() => alertAckHandler(alertId))(req, url);
+				if (
+					parts.length === 4 ||
+					(parts.length === 5 && subAction === "acknowledge")
+				) {
+					const alertAckHandler = createAlertAcknowledgeHandler(this.context);
+					return await this.wrapHandler(() => alertAckHandler(alertId))(
+						req,
+						url,
+					);
+				}
+				if (parts.length === 5 && subAction === "snooze") {
+					const alertSnoozeHandler = createAlertSnoozeHandler(this.context);
+					return await this.wrapHandler((request) =>
+						alertSnoozeHandler(request, alertId),
+					)(req, url);
+				}
+				if (parts.length === 5 && subAction === "resolve") {
+					const alertResolveHandler = createAlertResolveHandler(this.context);
+					return await this.wrapHandler(() => alertResolveHandler(alertId))(
+						req,
+						url,
+					);
+				}
 			}
 		}
 
@@ -1244,7 +1393,88 @@ export class APIRouter {
 			}
 		}
 
-		// No matching route
+		// The /api namespace is terminal: an unmatched path, or a wrong method on
+		// a live route, is answered here and never reaches the inference proxy
+		// (#1054). Everything else is the proxy's. A wrong method on an
+		// exact-match route gets 405 with Allow; the parameterised routes above
+		// dispatch in code, so a wrong method there is a plain 404 rather than an
+		// Allow list kept by hand beside them.
+		if (isApiNamespace(path)) {
+			const allow = this.allowedMethods(path);
+			return allow.length > 0
+				? apiMethodNotAllowedResponse(allow)
+				: apiNotFoundResponse();
+		}
 		return null;
 	}
+
+	private allowedMethods(path: string): string[] {
+		const methods = new Set<string>();
+		for (const key of this.handlers.keys()) {
+			const split = key.indexOf(":");
+			if (key.slice(split + 1) === path) methods.add(key.slice(0, split));
+		}
+		return [...methods].sort();
+	}
+
+	/**
+	 * Authenticate and authorize a request no route answered, before server.ts
+	 * proxies it. The Request was already authenticated by handleRequest on
+	 * this same AuthService, so the memo answers and the key is counted once.
+	 * authenticateProxyRequest, not authenticateRequest: an exemption that
+	 * opened an API route must not carry a keyless request to a provider when
+	 * that route did not match.
+	 */
+	async authorizeProxyRequest(
+		url: URL,
+		req: Request,
+	): Promise<
+		| { allowed: true; auth: AuthenticationResult }
+		| { allowed: false; response: Response }
+	> {
+		const auth = await this.authService.authenticateProxyRequest(
+			req,
+			url.pathname,
+			req.method,
+		);
+		if (!auth.isAuthenticated) {
+			return {
+				allowed: false,
+				response: proxyAuthError(
+					401,
+					"authentication_error",
+					auth.error || "Authentication failed",
+				),
+			};
+		}
+		if (auth.apiKey) {
+			const authz = await this.authService.authorizeEndpoint(
+				auth.apiKey,
+				url.pathname,
+				req.method,
+			);
+			if (!authz.authorized) {
+				return {
+					allowed: false,
+					response: proxyAuthError(
+						403,
+						"authorization_error",
+						authz.reason || "Access denied",
+					),
+				};
+			}
+		}
+		return { allowed: true, auth };
+	}
+}
+
+/** The Anthropic-shaped error body clients of the proxied paths expect. */
+function proxyAuthError(status: 401 | 403, type: string, message: string) {
+	return new Response(
+		JSON.stringify({ type: "error", error: { type, message } }),
+		{
+			status,
+			headers: { "Content-Type": "application/json" },
+		},
+	);
 }

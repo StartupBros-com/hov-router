@@ -14,18 +14,15 @@ class Container {
 	}
 
 	resolve<T>(key: ServiceKey): T {
-		// Check if instance already exists
 		if (this.services.has(key)) {
 			return this.services.get(key) as T;
 		}
 
-		// Check if factory exists
 		const factory = this.factories.get(key);
 		if (!factory) {
 			throw new Error(`Service '${String(key)}' not registered`);
 		}
 
-		// Create instance and cache it (singleton)
 		const instance = factory();
 		this.services.set(key, instance);
 		return instance as T;
@@ -41,5 +38,4 @@ class Container {
 	}
 }
 
-// Global container instance
 export const container = new Container();

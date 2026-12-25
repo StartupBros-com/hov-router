@@ -7,10 +7,9 @@ import {
 	it,
 } from "bun:test";
 import { existsSync, unlinkSync } from "node:fs";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { DatabaseFactory } from "@better-ccflare/database";
+import type { DatabaseOperations } from "@hov-router/database";
+import { DatabaseFactory } from "@hov-router/database";
 import {
-	createAccountModelFallbacksUpdateHandler,
 	createAccountModelMappingsUpdateHandler,
 	createOpenAIAccountAddHandler,
 } from "../accounts";
@@ -45,7 +44,7 @@ async function readMappings(
 	id: string,
 ): Promise<Record<string, unknown> | null> {
 	const db = dbOps.getAdapter();
-	const row = await db.get<{ model_mappings: string | null }>(
+	const row = await db.getMain<{ model_mappings: string | null }>(
 		"SELECT model_mappings FROM accounts WHERE id = ?",
 		[id],
 	);
@@ -65,7 +64,6 @@ function makeRequest(body: unknown): Request {
 describe("createAccountModelMappingsUpdateHandler — replace semantics", () => {
 	let dbOps: DatabaseOperations;
 	let handler: (req: Request, accountId: string) => Promise<Response>;
-	let fallbackHandler: (req: Request, accountId: string) => Promise<Response>;
 	let addHandler: (req: Request) => Promise<Response>;
 
 	beforeAll(() => {
@@ -73,7 +71,6 @@ describe("createAccountModelMappingsUpdateHandler — replace semantics", () => 
 		DatabaseFactory.initialize(TEST_DB_PATH);
 		dbOps = DatabaseFactory.getInstance();
 		handler = createAccountModelMappingsUpdateHandler(dbOps);
-		fallbackHandler = createAccountModelFallbacksUpdateHandler(dbOps);
 		addHandler = createOpenAIAccountAddHandler(dbOps);
 	});
 
@@ -245,23 +242,6 @@ describe("createAccountModelMappingsUpdateHandler — replace semantics", () => 
 		});
 	});
 
-	it("deprecated fallback updates cannot append a 17th candidate", async () => {
-		const candidates = Array.from(
-			{ length: 16 },
-			(_, index) => `model-${index + 1}`,
-		);
-		const id = await insertAccount(dbOps, "fallback-overflow", {
-			sonnet: candidates,
-		});
-		const response = await fallbackHandler(
-			makeRequest({ modelFallbacks: { sonnet: "overflow-fallback" } }),
-			id,
-		);
-
-		expect(response.status).toBe(400);
-		expect(await readMappings(dbOps, id)).toEqual({ sonnet: candidates });
-	});
-
 	it("OpenAI-compatible creation rejects 17 candidates without inserting an account", async () => {
 		const response = await addHandler(
 			new Request("http://localhost/api/accounts/openai-compatible", {
@@ -282,7 +262,7 @@ describe("createAccountModelMappingsUpdateHandler — replace semantics", () => 
 		);
 		const row = await dbOps
 			.getAdapter()
-			.get<{ count: number }>(
+			.getMain<{ count: number }>(
 				"SELECT COUNT(*) AS count FROM accounts WHERE name = ?",
 				["overflow-create"],
 			);

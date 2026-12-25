@@ -7,19 +7,17 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import { ANTHROPIC_DEGRADED_MODE_DEFAULTS } from "@better-ccflare/config";
-import { SessionAffinityStrategy } from "@better-ccflare/load-balancer";
-import { logBus } from "@better-ccflare/logger";
-import type {
-	Account,
-	ComboWithSlots,
-	RequestMeta,
-} from "@better-ccflare/types";
+import { ANTHROPIC_DEGRADED_MODE_DEFAULTS } from "@hov-router/config";
+import { SessionAffinityStrategy } from "@hov-router/load-balancer";
+import { logBus } from "@hov-router/logger";
+import { transformStreamingResponse } from "@hov-router/openai-formats";
+import type { Account, ComboWithSlots, RequestMeta } from "@hov-router/types";
 import {
 	AnthropicDegradedModeCoordinator,
 	buildAnthropicDegradedCohortKey,
 } from "../anthropic-degraded-mode";
 import {
+	ANTHROPIC_PRECOMMIT_COMMITMENT_TIMEOUT_ENV,
 	ANTHROPIC_PRECOMMIT_RESCUE_ACTIVATION_ENV,
 	ANTHROPIC_PRECOMMIT_RESCUE_ACTIVATION_MS,
 	ANTHROPIC_PRECOMMIT_RESCUE_COMMITMENT_DEADLINE_MS,
@@ -32,7 +30,6 @@ import {
 	getAnthropicPreCommitRescueConfig,
 } from "../anthropic-precommit-rescue";
 import {
-	ANTHROPIC_MEANINGFUL_PROGRESS_TIMEOUT_ENV,
 	ANTHROPIC_MEANINGFUL_PROGRESS_TIMEOUT_MS,
 	ANTHROPIC_POST_COMMIT_MEANINGFUL_PROGRESS_TIMEOUT_ENV,
 	ANTHROPIC_POST_COMMIT_MEANINGFUL_PROGRESS_TIMEOUT_MS,
@@ -47,8 +44,6 @@ import {
 import { AnthropicStreamOutcomeTracker } from "../anthropic-stream-outcome";
 import { CacheAffinityOrderer } from "../cache-affinity-orderer";
 import { getCachePacingRouteStats, resetCachePacing } from "../cache-pacing";
-import type { CodexWebSocketReceipt } from "../codex-websocket-transport";
-import { codexWebSocketTransport } from "../codex-websocket-transport";
 import { DegradedOwnerOverlay } from "../degraded-owner-overlay";
 import type { ProxyContext } from "../handlers";
 import {
@@ -56,7 +51,7 @@ import {
 	getRateLimitProbeAdmission,
 	resetRateLimitProbeGatesForTests,
 } from "../handlers/rate-limit-cooldown";
-import { stampInternalAutoRefreshAuth } from "../internal-probe-auth";
+import { stampInternalSchedulerAuth } from "../internal-probe-auth";
 import type { UsageCollector } from "../usage-collector";
 
 // Loading proxy.ts in a focused unit test must not require ignored embedded
@@ -107,9 +102,11 @@ const usageCollectorModule = await import("../usage-collector");
 const {
 	clearDerivedProviderModelDefaults,
 	getProvider,
+	registerProvider,
 	setDerivedProviderModelDefaults,
 	usageCache,
-} = await import("@better-ccflare/providers");
+	XaiProvider,
+} = await import("@hov-router/providers");
 const { clearCodexModelCacheForTests } = await import("../codex-model-catalog");
 const { alignRouteCandidateIds, handleProxy } = await import("../proxy");
 
@@ -118,19 +115,19 @@ const OPUS_SIBLING = "claude-opus-4-8-20260701";
 const FABLE = "claude-fable-5";
 const AUTHORIZED_AGENT_ID = "semantic-failover-route-intent";
 const SESSION = "semantic-failover-session";
-const TIMEOUT_ENV = "CCFLARE_ANTHROPIC_PRECOMMIT_TIMEOUT_MS";
-const MEANINGFUL_PROGRESS_ENV = ANTHROPIC_MEANINGFUL_PROGRESS_TIMEOUT_ENV;
+const TIMEOUT_ENV = "HOV_ROUTER_ANTHROPIC_PRECOMMIT_TIMEOUT_MS";
+const MEANINGFUL_PROGRESS_ENV = ANTHROPIC_PRECOMMIT_COMMITMENT_TIMEOUT_ENV;
 const POST_COMMIT_MEANINGFUL_PROGRESS_ENV =
 	ANTHROPIC_POST_COMMIT_MEANINGFUL_PROGRESS_TIMEOUT_ENV;
-const TERMINAL_GRACE_ENV = "CCFLARE_ANTHROPIC_TERMINAL_GRACE_MS";
-const BUFFER_ENV = "CCFLARE_ANTHROPIC_PRECOMMIT_MAX_BUFFER_BYTES";
-const SUPPRESSION_ENV = "CCFLARE_ANTHROPIC_ROUTE_SUPPRESSION_MS";
+const TERMINAL_GRACE_ENV = "HOV_ROUTER_ANTHROPIC_TERMINAL_GRACE_MS";
+const BUFFER_ENV = "HOV_ROUTER_ANTHROPIC_PRECOMMIT_MAX_BUFFER_BYTES";
+const SUPPRESSION_ENV = "HOV_ROUTER_ANTHROPIC_ROUTE_SUPPRESSION_MS";
 const RESCUE_ACTIVATION_ENV = ANTHROPIC_PRECOMMIT_RESCUE_ACTIVATION_ENV;
 const RESCUE_PING_ENV = ANTHROPIC_PRECOMMIT_RESCUE_PING_INTERVAL_ENV;
 const RESCUE_DEADLINE_ENV = ANTHROPIC_PRECOMMIT_RESCUE_DEADLINE_ENV;
-const CONTEXT_ADMISSION_ENV = "CCFLARE_CONTEXT_ADMISSION";
-const CODEX_PROMPT_CACHE_KEY_ENV = "CCFLARE_CODEX_PROMPT_CACHE_KEY";
-const ACCOUNT_SELECTION_TIMEOUT_ENV = "CCFLARE_ACCOUNT_SELECTION_TIMEOUT_MS";
+const CONTEXT_ADMISSION_ENV = "HOV_ROUTER_CONTEXT_ADMISSION";
+const CODEX_PROMPT_CACHE_KEY_ENV = "HOV_ROUTER_CODEX_PROMPT_CACHE_KEY";
+const ACCOUNT_SELECTION_TIMEOUT_ENV = "HOV_ROUTER_ACCOUNT_SELECTION_TIMEOUT_MS";
 
 const originalFetch = globalThis.fetch;
 const originalEnv = new Map(
@@ -151,7 +148,6 @@ const originalEnv = new Map(
 );
 let restoreUsageCollector = (): void => {};
 let restoreCodexRefreshToken = (): void => {};
-let restoreCodexWebSocket = (): void => {};
 let usageHandleStart = mock((_message: unknown) => undefined);
 let usageHandleChunk = mock(
 	(_requestId: string, _data: Uint8Array) => undefined,
@@ -521,7 +517,6 @@ function makeAccount(id: string): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -891,7 +886,7 @@ function makeRequest(
 		"anthropic-version": "2023-06-01",
 	};
 	if (forcedAccountId) {
-		headers["x-better-ccflare-account-id"] = forcedAccountId;
+		headers["x-hov-router-account-id"] = forcedAccountId;
 	}
 	if (userAgent) headers["user-agent"] = userAgent;
 	return new Request("https://proxy.local/v1/messages", {
@@ -947,7 +942,7 @@ function makeAuthorizedRequest(
 		userAgent,
 	);
 	const headers = new Headers(request.headers);
-	headers.set("x-better-ccflare-agent-id", AUTHORIZED_AGENT_ID);
+	headers.set("x-hov-router-agent-id", AUTHORIZED_AGENT_ID);
 	return new Request(request, { headers });
 }
 
@@ -957,7 +952,7 @@ function makeAuthorizedCustomRequest(body: Record<string, unknown>): Request {
 		headers: {
 			"content-type": "application/json",
 			"anthropic-version": "2023-06-01",
-			"x-better-ccflare-agent-id": AUTHORIZED_AGENT_ID,
+			"x-hov-router-agent-id": AUTHORIZED_AGENT_ID,
 		},
 		body: JSON.stringify({ ...body, model: FABLE }),
 	});
@@ -973,7 +968,7 @@ function makeAuthorizedCodexRequest(
 		headers: {
 			"content-type": "application/json",
 			"anthropic-version": "2023-06-01",
-			"x-better-ccflare-agent-id": AUTHORIZED_AGENT_ID,
+			"x-hov-router-agent-id": AUTHORIZED_AGENT_ID,
 		},
 		body: JSON.stringify({
 			model: FABLE,
@@ -1036,8 +1031,6 @@ afterEach(() => {
 	restoreUsageCollector = (): void => {};
 	restoreCodexRefreshToken();
 	restoreCodexRefreshToken = (): void => {};
-	restoreCodexWebSocket();
-	restoreCodexWebSocket = (): void => {};
 	clearCodexModelCacheForTests();
 	clearDerivedProviderModelDefaults();
 	globalThis.fetch = originalFetch;
@@ -1102,8 +1095,8 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		]);
 		expect(outboundBodies).toHaveLength(2);
 		const [first, retry] = outboundBodies;
-		expect(first.prompt_cache_key).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
-		expect(retry.prompt_cache_key).toMatch(/^ccflare-rescue-[0-9a-f]{48}$/);
+		expect(first.prompt_cache_key).toMatch(/^hov-router-convo-[0-9a-f]{47}$/);
+		expect(retry.prompt_cache_key).toMatch(/^hov-router-rescue-[0-9a-f]{46}$/);
 		expect(retry.prompt_cache_key).not.toBe(first.prompt_cache_key);
 		const { prompt_cache_key: _firstKey, ...firstPayload } = first;
 		const { prompt_cache_key: _retryKey, ...retryPayload } = retry;
@@ -1244,8 +1237,8 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		expect(response.status).toBe(503);
 		expect(outboundKeys).toHaveLength(2);
-		expect(outboundKeys[0]).toMatch(/^ccflare-convo-/);
-		expect(outboundKeys[1]).toMatch(/^ccflare-rescue-/);
+		expect(outboundKeys[0]).toMatch(/^hov-router-convo-/);
+		expect(outboundKeys[1]).toMatch(/^hov-router-rescue-/);
 		expect(payload.error).toMatchObject({
 			code: "route_unavailable",
 			attempted_routes: 1,
@@ -1338,8 +1331,8 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		const request = makeAuthorizedCodexRequest();
 		if (scenario === "synthetic_internal") {
-			request.headers.set("x-better-ccflare-keepalive", "true");
-			stampInternalAutoRefreshAuth(request.headers);
+			request.headers.set("x-hov-router-keepalive", "true");
+			stampInternalSchedulerAuth(request.headers);
 		}
 		const response = await handleProxy(request, new URL(request.url), ctx);
 		await response.text();
@@ -1438,8 +1431,8 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		expect(response.status).toBe(200);
 		expect(outboundKeys).toHaveLength(2);
-		expect(outboundKeys[0]).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
-		expect(outboundKeys[1]).toMatch(/^ccflare-rescue-[0-9a-f]{48}$/);
+		expect(outboundKeys[0]).toMatch(/^hov-router-convo-[0-9a-f]{47}$/);
+		expect(outboundKeys[1]).toMatch(/^hov-router-rescue-[0-9a-f]{46}$/);
 		expect(outboundKeys[1]).not.toBe(outboundKeys[0]);
 		expect(outboundModels[1]).toBe(outboundModels[0]);
 		expect(body).toContain('"text":"codex recovered"');
@@ -1496,8 +1489,8 @@ describe("downstream Anthropic Messages SSE routing", () => {
 	});
 
 	it("routes a precommit Codex context overflow to xAI without penalizing Codex", async () => {
-		const previousXaiCacheNative = process.env.CCFLARE_XAI_CACHE_NATIVE;
-		process.env.CCFLARE_XAI_CACHE_NATIVE = "1";
+		const previousXaiCacheNative = process.env.HOV_ROUTER_XAI_CACHE_NATIVE;
+		process.env.HOV_ROUTER_XAI_CACHE_NATIVE = "1";
 		try {
 			const codex = makeCodexAccount("codex-context-overflow");
 			const xai = makeXaiAccount("xai-context-fallback");
@@ -1566,7 +1559,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			expect(secondBody).toContain('"text":"xai recovered"');
 			expect(thirdBody).toContain('"text":"codex recovered"');
 			expect(xaiConversationIds).toHaveLength(2);
-			expect(xaiConversationIds[0]).toMatch(/^ccflare-xai-[0-9a-f]{48}$/);
+			expect(xaiConversationIds[0]).toMatch(/^hov-router-xai-[0-9a-f]{48}$/);
 			expect(xaiConversationIds[1]).toBe(xaiConversationIds[0]);
 			expect(
 				recordCacheAffinitySuccess.mock.calls.map(
@@ -1587,9 +1580,9 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			expect(codex.consecutive_rate_limits).toBe(0);
 		} finally {
 			if (previousXaiCacheNative === undefined) {
-				delete process.env.CCFLARE_XAI_CACHE_NATIVE;
+				delete process.env.HOV_ROUTER_XAI_CACHE_NATIVE;
 			} else {
-				process.env.CCFLARE_XAI_CACHE_NATIVE = previousXaiCacheNative;
+				process.env.HOV_ROUTER_XAI_CACHE_NATIVE = previousXaiCacheNative;
 			}
 		}
 	});
@@ -2746,77 +2739,6 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		expect(response.headers.get("x-upstream-proof")).toBe(`before-${tailKind}`);
 	});
 
-	it("keeps an irreversible Codex WebSocket terminal ahead of retained overflow", async () => {
-		process.env[CONTEXT_ADMISSION_ENV] = "1";
-		discardedResponses.length = 0;
-		const codex = makeCodexAccount("codex-retained-before-ws-terminal");
-		codex.model_mappings = JSON.stringify({
-			opus: ["gpt-5.3-codex-spark", "gpt-5.6-sol"],
-		});
-		const { ctx } = makeContext([codex], makeCombo([codex]));
-		const routeOrder: string[] = [];
-		let websocketCalls = 0;
-		const receipt: CodexWebSocketReceipt = {
-			connectionId: "conn-post-write-terminal",
-			cohortId: "cohort-post-write-terminal",
-			reused: false,
-			frameWritten: true,
-			stickyHttp: false,
-			markPostWriteFailure: () => {
-				receipt.stickyHttp = true;
-			},
-		};
-		const websocketAttempt = spyOn(
-			codexWebSocketTransport,
-			"tryRequest",
-		).mockImplementation(async (input) => {
-			websocketCalls++;
-			if (websocketCalls === 1) return null;
-			input.onFrameWritten?.(receipt);
-			return {
-				receipt,
-				response: sseResponse(byteStream(codexFailureStream("api_error"))),
-			};
-		});
-		restoreCodexWebSocket = () => websocketAttempt.mockRestore();
-		globalThis.fetch = mock(async (input: RequestInfo | URL) => {
-			const upstreamRequest =
-				input instanceof Request ? input : new Request(input);
-			const body = (await upstreamRequest.clone().json()) as { model: string };
-			routeOrder.push(body.model);
-			return sseResponse(byteStream(codexContextOverflowStream()));
-		}) as unknown as typeof fetch;
-
-		const request = new Request("https://proxy.local/v1/messages", {
-			method: "POST",
-			headers: {
-				"content-type": "application/json",
-				"anthropic-version": "2023-06-01",
-			},
-			body: JSON.stringify({
-				model: MODEL,
-				messages: [{ role: "user", content: "x".repeat(440_000) }],
-				metadata: {
-					user_id: JSON.stringify({ session_id: CODEX_SESSION }),
-				},
-				max_tokens: 50_000,
-				stream: true,
-			}),
-		});
-		const response = await handleProxy(request, new URL(request.url), ctx);
-		const payload = (await response.json()) as { error?: { code?: string } };
-		await new Promise((resolve) => setTimeout(resolve, 0));
-
-		expect(routeOrder).toEqual(["gpt-5.3-codex-spark"]);
-		expect(websocketCalls).toBe(2);
-		expect(response.status).toBe(502);
-		expect(payload.error?.code).toBe("codex_websocket_post_write_error");
-		expect(receipt.stickyHttp).toBe(true);
-		expect(
-			discardedResponses.filter((discarded) => discarded.status === 400),
-		).toHaveLength(1);
-	});
-
 	it.each([
 		{ stream: true, expectedStatus: 200 },
 		{ stream: false, expectedStatus: 400 },
@@ -3635,7 +3557,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			expect(response.headers.get("content-type")).toContain(
 				"text/event-stream",
 			);
-			expect(response.headers.get("x-better-ccflare-precommit-rescue")).toBe(
+			expect(response.headers.get("x-hov-router-precommit-rescue")).toBe(
 				"active",
 			);
 		} else {
@@ -3783,7 +3705,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		const body = await response.text();
 
 		expect(response.status).toBe(200);
-		expect(response.headers.get("x-better-ccflare-precommit-rescue")).toBe(
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBe(
 			"active",
 		);
 		expect(body).toContain('"code":"context_length_exceeded"');
@@ -4002,7 +3924,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		) as unknown as typeof fetch;
 		const baseRequest = makeCodexRequest();
 		const headers = new Headers(baseRequest.headers);
-		headers.set("x-better-ccflare-account-id", codex.id);
+		headers.set("x-hov-router-account-id", codex.id);
 		const request = new Request(baseRequest.url, {
 			method: baseRequest.method,
 			headers,
@@ -4059,7 +3981,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		}) as unknown as typeof fetch;
 		const baseRequest = makeCodexRequest();
 		const headers = new Headers(baseRequest.headers);
-		headers.set("x-better-ccflare-account-id", codex.id);
+		headers.set("x-hov-router-account-id", codex.id);
 		const request = new Request(baseRequest.url, {
 			method: baseRequest.method,
 			headers,
@@ -4075,7 +3997,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		expect(response.status).toBe(200);
 		expect(response.headers.get("content-type")).toContain("text/event-stream");
-		expect(response.headers.get("x-better-ccflare-precommit-rescue")).toBe(
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBe(
 			"active",
 		);
 		expect(body).toEndWith(ANTHROPIC_PRECOMMIT_RESCUE_CONTEXT_OVERFLOW_FRAME);
@@ -4221,8 +4143,8 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		expect(response.status).toBe(503);
 		expect(outboundKeys).toHaveLength(2);
-		expect(outboundKeys[0]).toMatch(/^ccflare-convo-/);
-		expect(outboundKeys[1]).toMatch(/^ccflare-rescue-/);
+		expect(outboundKeys[0]).toMatch(/^hov-router-convo-/);
+		expect(outboundKeys[1]).toMatch(/^hov-router-rescue-/);
 		expect(payload.error).toMatchObject({
 			code: "route_unavailable",
 			attempted_routes: 1,
@@ -4437,20 +4359,17 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			);
 
 			expect(claude.response.status).toBe(200);
-			expect(
-				claude.response.headers.get("x-better-ccflare-precommit-rescue"),
-			).toBe("active");
+			expect(claude.response.headers.get("x-hov-router-precommit-rescue")).toBe(
+				"active",
+			);
 			expect(claude.body).toContain("survived-180s");
 			expect(claude.body).not.toContain(ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME);
-			expect(claude.body).toContain(
-				'event: message\ndata: {"type":"ping"}\n\n',
-			);
-			expect(claude.body).not.toContain("event: ping");
+			expect(claude.body).toContain(ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME);
 			expect(claudeCancelCount).toBe(0);
 
 			expect(generic.response.status).toBe(200);
 			expect(
-				generic.response.headers.get("x-better-ccflare-precommit-rescue"),
+				generic.response.headers.get("x-hov-router-precommit-rescue"),
 			).toBe("active");
 			expect(generic.body).toContain(ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME);
 			expect(generic.body).toContain(ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME);
@@ -4458,7 +4377,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 			expect(silent.response.status).toBe(503);
 			expect(
-				silent.response.headers.get("x-better-ccflare-precommit-rescue"),
+				silent.response.headers.get("x-hov-router-precommit-rescue"),
 			).toBeNull();
 			expect(silent.body).not.toContain(ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME);
 			expect(silentCancelCount).toBe(1);
@@ -4468,7 +4387,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		}
 	}, 10_000);
 
-	it("adapts the outer coordinator's rescue ping for the Claude Code stream iterator", async () => {
+	it("sends Claude Code the outer coordinator's rescue ping first", async () => {
 		process.env[RESCUE_ACTIVATION_ENV] = "5";
 		process.env[RESCUE_PING_ENV] = "1000";
 		process.env[RESCUE_DEADLINE_ENV] = "100";
@@ -4488,15 +4407,15 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		const first = await reader?.read();
 		await reader?.cancel("test complete");
 
-		expect(response.headers.get("x-better-ccflare-precommit-rescue")).toBe(
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBe(
 			"active",
 		);
 		expect(decoder.decode(first?.value)).toBe(
-			'event: message\ndata: {"type":"ping"}\n\n',
+			ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME,
 		);
 	});
 
-	it("keeps analytics on canonical pings while adapting only downstream Claude Code bytes", async () => {
+	it("gives analytics and Claude Code the same canonical pings", async () => {
 		const account = makeAccount("canonical-analytics-ping");
 		const { ctx } = makeContext([account]);
 		const canonicalPing = 'event: ping\ndata: {"type":"ping"}\n\n';
@@ -4522,10 +4441,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		const outcome = new AnthropicStreamOutcomeTracker();
 		for (const bytes of accountedChunks) outcome.push(bytes);
 
-		expect(downstreamBody).toStartWith(
-			'event: message\ndata: {"type":"ping"}\n\n',
-		);
-		expect(downstreamBody).not.toContain(canonicalPing);
+		expect(downstreamBody).toStartWith(canonicalPing);
 		expect(accountedBody).toStartWith(canonicalPing);
 		expect(outcome.finish()).toMatchObject({
 			status: "completed",
@@ -4559,9 +4475,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		expect(strategySelect).toHaveBeenCalledTimes(1);
 		expect(first).toBeInstanceOf(Response);
 		if (!(first instanceof Response)) return;
-		expect(first.headers.get("x-better-ccflare-precommit-rescue")).toBe(
-			"active",
-		);
+		expect(first.headers.get("x-hov-router-precommit-rescue")).toBe("active");
 		expect(providerFetch).not.toHaveBeenCalled();
 		const reader = first.body?.getReader();
 		const ping = await reader?.read();
@@ -4598,9 +4512,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		expect(response.status).toBe(202);
 		expect(response.statusText).toBe("Selection completed");
 		expect(response.headers.get("x-selection-path")).toBe("preserved");
-		expect(
-			response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBeNull();
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBeNull();
 		expect(await response.text()).toBe(expectedBody);
 	});
 
@@ -4629,9 +4541,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		expect(response.status).toBe(202);
 		expect(response.statusText).toBe("Slow response preserved");
 		expect(response.headers.get("x-slow-non-stream")).toBe("preserved");
-		expect(
-			response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBeNull();
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBeNull();
 		expect(await response.text()).toBe(expectedBody);
 	});
 
@@ -4674,9 +4584,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		expect(response.status).toBe(207);
 		expect(response.statusText).toBe("Route preserved");
 		expect(response.headers.get("x-non-messages-path")).toBe("preserved");
-		expect(
-			response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBeNull();
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBeNull();
 		expect(await response.text()).toBe(expectedBody);
 	});
 
@@ -5303,9 +5211,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		expect(fetchCount).toBe(1);
 		expect(body).toContain('"text":"commit xai"');
-		expect(
-			response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBeNull();
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBeNull();
 		expect(reportCandidateFailure).not.toHaveBeenCalled();
 		expect(reportCandidateSuccess).toHaveBeenCalledTimes(1);
 		expect(reportCandidateSuccess.mock.calls[0][1]).toEqual({
@@ -5550,19 +5456,15 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		expect(fetchCount).toBe(0);
 		expect(response.status).toBe(503);
 		expect(response.headers.get("retry-after")).toBe("30");
-		expect(response.headers.get("x-better-ccflare-route-status")).toBe(
+		expect(response.headers.get("x-hov-router-route-status")).toBe(
 			"circuit-open",
 		);
 		// End-to-end counterpart of the routing-terminal unit test: the marker is
 		// what lets the guard hold this request for the advertised reopen delay
 		// instead of failing it once. "route" scope keeps the claim narrower than
 		// whole-pool exhaustion.
-		expect(response.headers.get("x-better-ccflare-pool-status")).toBe(
-			"exhausted",
-		);
-		expect(response.headers.get("x-better-ccflare-recovery-scope")).toBe(
-			"route",
-		);
+		expect(response.headers.get("x-hov-router-pool-status")).toBe("exhausted");
+		expect(response.headers.get("x-hov-router-recovery-scope")).toBe("route");
 		expect(payload.error).toMatchObject({
 			code: "route_unavailable",
 			next_available_at: new Date(retryAt).toISOString(),
@@ -5631,7 +5533,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(179);
 		expect(response.status).toBe(200);
-		expect(response.headers.get("x-better-ccflare-precommit-rescue")).toBe(
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBe(
 			"active",
 		);
 		expect(body).toStartWith(ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME);
@@ -5667,7 +5569,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		const response = await handleProxy(request, new URL(request.url), ctx);
 		const responseElapsedMs = Date.now() - startedAt;
 
-		expect(response.headers.get("x-better-ccflare-precommit-rescue")).toBe(
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBe(
 			"active",
 		);
 		expect(responseElapsedMs).toBeGreaterThanOrEqual(45);
@@ -5722,9 +5624,9 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			);
 		}
 		expect(outcome.response.status).toBe(200);
-		expect(
-			outcome.response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBe("active");
+		expect(outcome.response.headers.get("x-hov-router-precommit-rescue")).toBe(
+			"active",
+		);
 		const reader = outcome.response.body?.getReader();
 		expect(decoder.decode((await reader?.read())?.value)).toBe(
 			ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME,
@@ -5791,9 +5693,9 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			);
 		}
 		expect(outcome.response.status).toBe(200);
-		expect(
-			outcome.response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBe("active");
+		expect(outcome.response.headers.get("x-hov-router-precommit-rescue")).toBe(
+			"active",
+		);
 		const reader = outcome.response.body?.getReader();
 		expect(decoder.decode((await reader?.read())?.value)).toBe(
 			ANTHROPIC_PRECOMMIT_RESCUE_PING_FRAME,
@@ -6059,9 +5961,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		const request = makeRequest();
 		const response = await handleProxy(request, new URL(request.url), ctx);
 
-		expect(
-			response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBeNull();
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBeNull();
 		expect(response.headers.get("x-upstream-fast")).toBe("preserved");
 		expect(await response.text()).toBe(SUCCESS);
 	});
@@ -6100,9 +6000,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			"application/json; charset=utf-8",
 		);
 		expect(response.headers.get("x-upstream-non-stream")).toBe("preserved");
-		expect(
-			response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBeNull();
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBeNull();
 		expect(await response.text()).toBe(expectedBody);
 		expect(reportCandidateFailure).not.toHaveBeenCalled();
 		expect(reportCandidateSuccess).not.toHaveBeenCalled();
@@ -6186,9 +6084,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 
 		const response = await handleProxy(request, new URL(request.url), ctx);
 
-		expect(
-			response.headers.get("x-better-ccflare-precommit-rescue"),
-		).toBeNull();
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBeNull();
 		expect(response.headers.get("x-non-native")).toBe("unchanged");
 		expect(await response.text()).toContain('"text":"recovered"');
 	});
@@ -6415,7 +6311,7 @@ describe("downstream Anthropic Messages SSE routing", () => {
 			expect(response.status).toBe(503);
 			expect(payload.error.type).toBe("service_unavailable");
 			expect(payload.error.code).toBe("route_unavailable");
-			expect(response.headers.get("x-better-ccflare-pool-status")).toBeNull();
+			expect(response.headers.get("x-hov-router-pool-status")).toBeNull();
 		}
 
 		expect(fetchedAccounts).toEqual([first.id, second.id, first.id, second.id]);
@@ -6445,6 +6341,286 @@ describe("downstream Anthropic Messages SSE routing", () => {
 		expect(payload.error.code).toBe("route_unavailable");
 		expect(fetchedAccounts).toEqual([forced.id]);
 		expect(reportCandidateFailure).not.toHaveBeenCalled();
+	});
+
+	describe("openai-compatible slow prefill (issue #504)", () => {
+		// LiteLLM drops oMLX keepalives, so after the translated message_start +
+		// ping a slow prefill is protocol-silent until its first content token.
+		const stallEvents: Array<{ reason: unknown }> = [];
+		const captureStall = (event: { msg: string; data?: unknown }) => {
+			if (event.msg === "anthropic_precommit_stall") {
+				stallEvents.push({
+					reason: (event.data as { reason?: unknown } | undefined)?.reason,
+				});
+			}
+		};
+		beforeEach(() => {
+			stallEvents.length = 0;
+			logBus.on("log", captureStall);
+		});
+		afterEach(() => {
+			logBus.off("log", captureStall);
+		});
+
+		function makeOpenAiCompatibleAccount(id: string): Account {
+			return {
+				...makeAccount(id),
+				provider: "openai-compatible",
+				custom_endpoint: "https://compat.test/v1",
+			};
+		}
+
+		// Emits `first` immediately, stays silent for `silenceMs`, then emits
+		// `rest`. A null `rest` keeps the upstream silent until cancelled.
+		function silentThenStream(
+			first: string,
+			silenceMs: number,
+			rest: string | null,
+			onCancel: () => void,
+		): ReadableStream<Uint8Array> {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			return new ReadableStream({
+				start(controller) {
+					controller.enqueue(encoder.encode(first));
+					if (rest === null) return;
+					timer = setTimeout(() => {
+						try {
+							controller.enqueue(encoder.encode(rest));
+							controller.close();
+						} catch {
+							// Already cancelled by the gate.
+						}
+					}, silenceMs);
+				},
+				cancel() {
+					if (timer !== undefined) clearTimeout(timer);
+					onCancel();
+				},
+			});
+		}
+
+		const OPENAI_TAIL = `data: ${openAiContentChunk("slow prefill done")}\n\ndata: [DONE]\n\n`;
+
+		it("lets a silent prefill longer than the idle timeout reach its first content token", async () => {
+			process.env[TIMEOUT_ENV] = "20";
+			process.env[MEANINGFUL_PROGRESS_ENV] = "2000";
+			const account = makeOpenAiCompatibleAccount("compat-slow-prefill");
+			const { ctx } = makeContext([account]);
+			let cancelCount = 0;
+			globalThis.fetch = mock(async () =>
+				sseResponse(
+					silentThenStream(
+						`data: ${OPENAI_STRUCTURAL_CHUNK}\n\n`,
+						150,
+						OPENAI_TAIL,
+						() => cancelCount++,
+					),
+				),
+			) as unknown as typeof fetch;
+
+			const request = makeRequest(undefined, account.id);
+			const response = await handleProxy(request, new URL(request.url), ctx);
+			const body = await response.text();
+
+			expect(stallEvents).toEqual([]);
+			expect(response.status).toBe(200);
+			expect(body).toContain('"text":"slow prefill done"');
+			expect(cancelCount).toBe(0);
+		});
+
+		it("still times out the same silent shape on a native anthropic account", async () => {
+			process.env[TIMEOUT_ENV] = "20";
+			process.env[MEANINGFUL_PROGRESS_ENV] = "2000";
+			const account = makeAccount("native-slow-prefill");
+			const { ctx } = makeContext([account]);
+			let cancelCount = 0;
+			globalThis.fetch = mock(async () =>
+				sseResponse(
+					silentThenStream(PRELUDE, 150, SUCCESS, () => cancelCount++),
+				),
+			) as unknown as typeof fetch;
+
+			const request = makeRequest(undefined, account.id);
+			const response = await handleProxy(request, new URL(request.url), ctx);
+			await response.text();
+
+			expect(response.status).toBe(503);
+			expect(stallEvents).toEqual([{ reason: "semantic_timeout" }]);
+			expect(cancelCount).toBe(1);
+		});
+
+		it("bounds a contentless openai-compatible stream at the commitment deadline", async () => {
+			process.env[TIMEOUT_ENV] = "20";
+			process.env[MEANINGFUL_PROGRESS_ENV] = "200";
+			const account = makeOpenAiCompatibleAccount("compat-never-content");
+			const { ctx } = makeContext([account]);
+			let cancelCount = 0;
+			globalThis.fetch = mock(async () =>
+				sseResponse(
+					silentThenStream(
+						`data: ${OPENAI_STRUCTURAL_CHUNK}\n\n`,
+						0,
+						null,
+						() => cancelCount++,
+					),
+				),
+			) as unknown as typeof fetch;
+
+			const startedAt = Date.now();
+			const request = makeRequest(undefined, account.id);
+			const response = await handleProxy(request, new URL(request.url), ctx);
+			const body = await response.text();
+			const elapsedMs = Date.now() - startedAt;
+
+			// The tiny shared deadline activates rescue, so the commitment-deadline
+			// failure surfaces as an in-band terminal error rather than a 503.
+			expect(body).toEndWith(ANTHROPIC_PRECOMMIT_RESCUE_ERROR_FRAME);
+			// The commitment deadline owns this failure, not the idle timer. The
+			// gate and the private attempt deadline race at the same instant, so
+			// the gate may or may not log first; it must never log an idle stall.
+			expect(
+				stallEvents.filter(
+					(event) => event.reason !== "meaningful_progress_timeout",
+				),
+			).toEqual([]);
+			expect(cancelCount).toBe(1);
+			// Past the 20ms idle window, so the idle timer really was disabled,
+			// yet well short of an unbounded hang.
+			expect(elapsedMs).toBeGreaterThanOrEqual(150);
+			expect(elapsedMs).toBeLessThan(1500);
+		});
+	});
+
+	describe("translated keepalive pings (issue #638)", () => {
+		// The translator pings during upstream silence and the gate holds those
+		// pings precommit. On a translated provider that keeps the protocol-idle
+		// deadline, they must not stand in for upstream activity.
+		const stallEvents: Array<{ reason: unknown; keepalives: unknown }> = [];
+		const captureStall = (event: { msg: string; data?: unknown }) => {
+			if (event.msg !== "anthropic_precommit_stall") return;
+			const data = event.data as
+				| { reason?: unknown; frameKindCounts?: { keepalive?: unknown } }
+				| undefined;
+			stallEvents.push({
+				reason: data?.reason,
+				keepalives: data?.frameKindCounts?.keepalive,
+			});
+		};
+
+		// Production pings every 25 s; 10 ms keeps the real translator in the
+		// path without a 25 s test.
+		class FastKeepaliveXaiProvider extends XaiProvider {
+			override async processResponse(response: Response): Promise<Response> {
+				return transformStreamingResponse(response, {
+					keepaliveIntervalMs: 10,
+				});
+			}
+		}
+
+		let previousXai: ReturnType<typeof getProvider>;
+		beforeEach(() => {
+			stallEvents.length = 0;
+			logBus.on("log", captureStall);
+			previousXai = getProvider("xai");
+			registerProvider(new FastKeepaliveXaiProvider());
+		});
+		afterEach(() => {
+			logBus.off("log", captureStall);
+			if (previousXai) registerProvider(previousXai);
+		});
+
+		// Emits `first`, then repeats `tick` every `tickMs` (or stays silent when
+		// `tick` is null) until the gate cancels it.
+		function heldOpenStream(
+			first: string,
+			tick: string | null,
+			tickMs: number,
+			onCancel: () => void,
+		): ReadableStream<Uint8Array> {
+			let timer: ReturnType<typeof setInterval> | undefined;
+			return new ReadableStream({
+				start(controller) {
+					controller.enqueue(encoder.encode(first));
+					if (tick === null) return;
+					timer = setInterval(() => {
+						try {
+							controller.enqueue(encoder.encode(tick));
+						} catch {
+							// Already cancelled by the gate.
+						}
+					}, tickMs);
+				},
+				cancel() {
+					if (timer !== undefined) clearInterval(timer);
+					onCancel();
+				},
+			});
+		}
+
+		it("times out a silent xai upstream while translated pings keep flowing", async () => {
+			process.env[TIMEOUT_ENV] = "80";
+			process.env[MEANINGFUL_PROGRESS_ENV] = "1000";
+			const account = makeXaiAccount("xai-silent-after-start");
+			const { ctx } = makeContext([account]);
+			let cancelCount = 0;
+			globalThis.fetch = mock(async () =>
+				sseResponse(
+					heldOpenStream(
+						`data: ${OPENAI_STRUCTURAL_CHUNK}\n\n`,
+						null,
+						0,
+						() => cancelCount++,
+					),
+				),
+			) as unknown as typeof fetch;
+
+			const startedAt = Date.now();
+			const request = makeRequest(undefined, account.id);
+			const response = await handleProxy(request, new URL(request.url), ctx);
+			await response.text();
+			const elapsedMs = Date.now() - startedAt;
+
+			expect(stallEvents.map((event) => event.reason)).toEqual([
+				"semantic_timeout",
+			]);
+			// The message_start ping plus at least two timer pings were held.
+			expect(stallEvents[0]?.keepalives).toBeGreaterThanOrEqual(3);
+			expect(cancelCount).toBe(1);
+			expect(elapsedMs).toBeLessThan(600);
+		});
+
+		it("still lets real upstream pings hold a native anthropic stream open", async () => {
+			process.env[TIMEOUT_ENV] = "80";
+			process.env[MEANINGFUL_PROGRESS_ENV] = "400";
+			const account = makeAccount("native-pinging-upstream");
+			const { ctx } = makeContext([account]);
+			let cancelCount = 0;
+			globalThis.fetch = mock(async () =>
+				sseResponse(
+					heldOpenStream(
+						PRELUDE,
+						'event: ping\ndata: {"type":"ping"}\n\n',
+						10,
+						() => cancelCount++,
+					),
+				),
+			) as unknown as typeof fetch;
+
+			const startedAt = Date.now();
+			const request = makeRequest(undefined, account.id);
+			const response = await handleProxy(request, new URL(request.url), ctx);
+			await response.text();
+			const elapsedMs = Date.now() - startedAt;
+
+			// The progress cap, not the 80 ms idle window, ends this stream. The
+			// gate and the attempt deadline can race at that instant, so the gate
+			// may not log at all; it must never log an idle stall.
+			expect(
+				stallEvents.filter((event) => event.reason === "semantic_timeout"),
+			).toEqual([]);
+			expect(cancelCount).toBe(1);
+			expect(elapsedMs).toBeGreaterThanOrEqual(300);
+		});
 	});
 });
 
@@ -6624,5 +6800,194 @@ describe("route candidate identity reconciliation", () => {
 				],
 			),
 		).toEqual(["combo:c:slot:a0", "combo:c:slot:a1", "combo:c:slot:b"]);
+	});
+});
+
+describe("anthropic_precommit_client_abort observability (#506)", () => {
+	const EVENT = "anthropic_precommit_client_abort";
+	const events: Array<{ msg: string; level?: string; data?: unknown }> = [];
+	const capture = (event: { msg: string; level?: string; data?: unknown }) => {
+		if (event.msg === EVENT) events.push(event);
+	};
+	beforeEach(() => {
+		events.length = 0;
+		logBus.on("log", capture);
+	});
+	afterEach(() => {
+		logBus.off("log", capture);
+	});
+
+	function slowUpstream(
+		started: { resolve: () => void },
+		release?: Promise<void>,
+	): typeof fetch {
+		return mock((input: RequestInfo | URL, init?: RequestInit) => {
+			const signal =
+				init?.signal ?? (input instanceof Request ? input.signal : undefined);
+			started.resolve();
+			return new Promise<Response>((resolve, reject) => {
+				const onAbort = () => reject(new DOMException("aborted", "AbortError"));
+				if (signal?.aborted) return onAbort();
+				signal?.addEventListener("abort", onAbort, { once: true });
+				void release?.then(() => resolve(sseResponse(byteStream(SUCCESS))));
+			});
+		}) as unknown as typeof fetch;
+	}
+
+	async function waitForEvent(): Promise<void> {
+		const deadline = Date.now() + 2000;
+		while (events.length === 0 && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+
+	it("records armed+activated, uncommitted state when the client aborts before the rescue grace", async () => {
+		process.env[RESCUE_ACTIVATION_ENV] = "1000";
+		const account = makeAccount("client-abort-before-grace");
+		const { ctx } = makeContext([account]);
+		let signalStarted!: () => void;
+		const started = new Promise<void>((resolve) => {
+			signalStarted = resolve;
+		});
+		globalThis.fetch = slowUpstream({ resolve: signalStarted });
+		const clientAbort = new AbortController();
+		const request = makeRequest(clientAbort.signal);
+		const routed = handleProxy(request, new URL(request.url), ctx);
+		routed.catch(() => undefined);
+		await started;
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		clientAbort.abort("client gave up");
+		await waitForEvent();
+
+		expect(events).toHaveLength(1);
+		const event = events[0];
+		expect(event.level).toBe("WARN");
+		const data = event.data as Record<string, unknown>;
+		expect(typeof data.requestId).toBe("string");
+		expect(data.accountName).toBe(account.name);
+		expect(data.provider).toBe("anthropic");
+		expect(data.rescueArmed).toBe(true);
+		expect(data.rescueActivated).toBe(true);
+		expect(data.rescueCommitted).toBe(false);
+		expect(data.elapsedMs).toBeGreaterThanOrEqual(30);
+		expect(data.elapsedMs).toBeLessThan(1000);
+		expect(data.rescueActivatedAtMs).toBeGreaterThanOrEqual(0);
+		expect(data.rescueActivatedAtMs).toBeLessThanOrEqual(
+			data.elapsedMs as number,
+		);
+	});
+
+	/**
+	 * Drive a streaming request past the rescue grace so the outer SSE rescue
+	 * commits, then abort the client while routing is still pending upstream.
+	 * Returns the single captured event's data.
+	 */
+	async function abortAfterCommittedRescue(
+		accountId: string,
+	): Promise<Record<string, unknown>> {
+		process.env[RESCUE_ACTIVATION_ENV] = "20";
+		process.env[RESCUE_PING_ENV] = "5";
+		process.env[RESCUE_DEADLINE_ENV] = "5000";
+		const account = makeAccount(accountId);
+		const { ctx } = makeContext([account]);
+		let signalStarted!: () => void;
+		const started = new Promise<void>((resolve) => {
+			signalStarted = resolve;
+		});
+		globalThis.fetch = slowUpstream({ resolve: signalStarted });
+		const clientAbort = new AbortController();
+		const request = makeRequest(clientAbort.signal);
+		const response = await handleProxy(request, new URL(request.url), ctx);
+		await started;
+		expect(response.headers.get("x-hov-router-precommit-rescue")).toBe(
+			"active",
+		);
+		const reader = response.body?.getReader();
+		await reader?.read();
+		clientAbort.abort("client gave up after grace");
+		await waitForEvent();
+		await reader?.cancel("done").catch(() => undefined);
+
+		expect(events).toHaveLength(1);
+		return events[0].data as Record<string, unknown>;
+	}
+
+	it("records committed rescue when the client aborts after the grace", async () => {
+		const data = await abortAfterCommittedRescue("client-abort-after-grace");
+		expect(data.rescueArmed).toBe(true);
+		expect(data.rescueActivated).toBe(true);
+		expect(data.rescueCommitted).toBe(true);
+	});
+
+	it("pro-gate r1 P2-2: the committed-rescue abort event carries rescueCommitted and makes no header-delivery claim", async () => {
+		// markRescueCommitted() fires before the rescue Response is even returned
+		// to the server, so the handler never observes whether headers reached
+		// the client. The event must not dress ownership up as delivery.
+		const data = await abortAfterCommittedRescue(
+			"client-abort-after-grace-no-delivery-claim",
+		);
+		expect(data.rescueCommitted).toBe(true);
+		expect("responseHeadersReturned" in data).toBe(false);
+	});
+
+	it("pro-gate r1 P2-1: a client abort on a route without an armed rescue emits no anthropic_precommit_client_abort", async () => {
+		// stream:false never arms the pre-commit rescue, so proxyWithAccount sees
+		// preCommitRescue === undefined. The 499 exit is still taken (ordinary
+		// client cancellation), but the Anthropic rescue event must stay silent.
+		const account = makeAccount("client-abort-no-rescue-route");
+		const { ctx } = makeContext([account]);
+		let signalStarted!: () => void;
+		const started = new Promise<void>((resolve) => {
+			signalStarted = resolve;
+		});
+		globalThis.fetch = slowUpstream({ resolve: signalStarted });
+		const clientAbort = new AbortController();
+		const request = makeRequest(clientAbort.signal, undefined, false);
+		const routed = handleProxy(request, new URL(request.url), ctx);
+		await started;
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		clientAbort.abort("client gave up on a non-streaming request");
+		const response = await routed;
+		expect(response.status).toBe(499);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(events).toHaveLength(0);
+	});
+
+	it("emits nothing for a request that completes normally", async () => {
+		const account = makeAccount("client-abort-normal-complete");
+		const { ctx } = makeContext([account]);
+		globalThis.fetch = mock(async () =>
+			sseResponse(byteStream(SUCCESS)),
+		) as unknown as typeof fetch;
+		const request = makeRequest();
+		const response = await handleProxy(request, new URL(request.url), ctx);
+		await response.arrayBuffer();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(events).toHaveLength(0);
+	});
+
+	it("emits nothing when the client aborts while a committed response is streaming", async () => {
+		const account = makeAccount("client-abort-mid-stream");
+		const { ctx } = makeContext([account]);
+		const clientAbort = new AbortController();
+		const encoder = new TextEncoder();
+		globalThis.fetch = mock(async () =>
+			sseResponse(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(encoder.encode(SUCCESS.slice(0, 200)));
+					},
+				}),
+			),
+		) as unknown as typeof fetch;
+		const request = makeRequest(clientAbort.signal);
+		const response = await handleProxy(request, new URL(request.url), ctx);
+		const reader = response.body?.getReader();
+		await reader?.read().catch(() => undefined);
+		clientAbort.abort("client left mid-stream");
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		await reader?.cancel("done").catch(() => undefined);
+		expect(events).toHaveLength(0);
 	});
 });

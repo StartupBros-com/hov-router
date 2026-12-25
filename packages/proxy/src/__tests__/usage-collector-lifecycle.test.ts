@@ -7,11 +7,11 @@ import {
 	it,
 	mock,
 } from "bun:test";
-import type { CacheFlightCohortSealReceipt } from "@better-ccflare/core";
-import { logBus } from "@better-ccflare/logger";
-import type { LogEvent } from "@better-ccflare/types";
+import type { CacheFlightCohortSealReceipt } from "@hov-router/core";
+import { logBus } from "@hov-router/logger";
+import type { LogEvent } from "@hov-router/types";
 import { cacheBodyStore } from "../cache-body-store";
-import type { StartMessage } from "../worker-messages";
+import type { EndMessage, StartMessage } from "../worker-messages";
 
 interface PricingTokens {
 	inputTokens?: number;
@@ -46,16 +46,16 @@ const isModelPriced = mock((model: string) => modelPricedImplementation(model));
 // modules imported later in the same test run. Only estimateCostUSD needs
 // interception here (routed through a controllable pricingImplementation per
 // test case).
-const actualCore = await import("@better-ccflare/core");
+const actualCore = await import("@hov-router/core");
 
-mock.module("@better-ccflare/core", () => ({
+mock.module("@hov-router/core", () => ({
 	...actualCore,
 	estimateCostUSD,
 	isModelPriced,
 }));
 
-// Unlike @better-ccflare/core above, this file never touches
-// @better-ccflare/database's real exports at runtime: every test constructs
+// Unlike @hov-router/core above, this file never touches
+// @hov-router/database's real exports at runtime: every test constructs
 // UsageCollector directly with hand-rolled fake dbOps/asyncWriter objects
 // (see makeHarness below), so getUsageCollector()'s internal
 // `new DatabaseOperations()` / `new AsyncDbWriter()` fallback is never
@@ -67,22 +67,33 @@ mock.module("@better-ccflare/core", () => ({
 // beforeAll runs first). Do not reintroduce this mock without also auditing
 // bun's cross-file mock.module ordering.
 
-// Restore @better-ccflare/core once this file's tests finish so later test
+// Restore @hov-router/core once this file's tests finish so later test
 // files in the same process (mock.module has no per-file isolation without
 // --isolate) resolve the real exports again instead of the stub registered
 // above.
 afterAll(() => {
-	mock.module("@better-ccflare/core", () => actualCore);
+	mock.module("@hov-router/core", () => actualCore);
 });
 
 const { UsageCollector } = await import("../usage-collector");
+const { createUnifiedAnthropicSseStream } = await import(
+	"../anthropic-sse-pipeline"
+);
 type UsageCollectorInstance = InstanceType<typeof UsageCollector>;
+const {
+	ANTHROPIC_POST_COMMIT_MEANINGFUL_PROGRESS_TIMEOUT_ENV,
+	ANTHROPIC_PRE_COMMIT_TIMEOUT_ENV,
+	getAnthropicStreamRuntimeConfig,
+} = await import("../anthropic-semantic-preflight");
+const { DEFAULT_GUARD_RESPONSE_IDLE_TIMEOUT_MS } = await import(
+	"../../../../scripts/hov-router-guard.mjs"
+);
 
 const INACTIVITY_TIMEOUT_MS = 2 * 60 * 1000;
 
 interface RecorderWrite {
 	recorderConversationId: string;
-	turn: import("@better-ccflare/core").TurnEvidence;
+	turn: import("@hov-router/core").TurnEvidence;
 	sealReceipt?: CacheFlightCohortSealReceipt | null;
 }
 
@@ -99,7 +110,7 @@ interface TestHarness {
 	}>;
 	summaryCosts: Map<string, number | undefined>;
 	summaries: string[];
-	summaryDetails: import("@better-ccflare/types").RequestResponse[];
+	summaryDetails: import("@hov-router/types").RequestResponse[];
 }
 
 interface HarnessOptions {
@@ -131,6 +142,7 @@ interface TestableCollector {
 	missingStateWarnings: Set<string>;
 	pricingTimeoutMs: number;
 	requests: Map<string, TestRequestState>;
+	timeoutMs: number;
 }
 
 function makeStartMessage(
@@ -152,7 +164,6 @@ function makeStartMessage(
 		isStream: true,
 		providerName: "anthropic",
 		accountBillingType: null,
-		accountAutoPauseOnOverageEnabled: null,
 		accountName: null,
 		agentUsed: null,
 		originalModel: null,
@@ -183,7 +194,7 @@ function createHarness(options: HarnessOptions | boolean = {}): TestHarness {
 	}> = [];
 	const summaryCosts = new Map<string, number | undefined>();
 	const summaries: string[] = [];
-	const summaryDetails: import("@better-ccflare/types").RequestResponse[] = [];
+	const summaryDetails: import("@hov-router/types").RequestResponse[] = [];
 	const pendingWrites = new Set<Promise<void>>();
 
 	const dbOps = {
@@ -203,7 +214,7 @@ function createHarness(options: HarnessOptions | boolean = {}): TestHarness {
 		},
 		async appendCacheFlightRecorderTurn(
 			recorderConversationId: string,
-			turn: import("@better-ccflare/core").TurnEvidence,
+			turn: import("@hov-router/core").TurnEvidence,
 			_recordedAt?: number,
 			sealReceipt?: CacheFlightCohortSealReceipt | null,
 		): Promise<void> {
@@ -545,6 +556,304 @@ describe("UsageCollector request lifecycle", () => {
 				inputTokens: 100,
 				cacheReadInputTokens: 900,
 				cacheCreationInputTokens: 50,
+				outputTokens: 200,
+			});
+		});
+
+		it.each([
+			"\n",
+			"\r\n",
+		])("joins raw SSE data fields within one event (%j)", async (eol) => {
+			const harness = createHarness();
+			collectors.push(harness.collector);
+			const requestId = "multiple-data-fields";
+			harness.collector.handleStart(makeStartMessage(requestId));
+			const stream = [
+				"event: message_start",
+				'data: {"type":"message_start","message":{"model":"test-雪",',
+				": keepalive",
+				'data:"usage":{"input_tokens":7}}}',
+				"",
+				"event: message_delta",
+				'data: {"type":"message_delta",',
+				'data: "usage":{"output_tokens":5}}',
+				"",
+				"",
+			].join(eol);
+			for (const byte of encoder.encode(stream)) {
+				harness.collector.handleChunk(requestId, new Uint8Array([byte]));
+			}
+			await harness.collector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+			});
+			await harness.collector.drain();
+			expect(harness.savedUsages.get(requestId)).toMatchObject({
+				model: "test-雪",
+				inputTokens: 7,
+				outputTokens: 5,
+			});
+		});
+
+		it.each([
+			[
+				"json-only",
+				'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n',
+			],
+			[
+				"repeated label",
+				'event: message_delta\ndata: {"type":"message_delta",\nevent: message_delta\ndata: "usage":{"output_tokens":5}}\n\n',
+			],
+			[
+				"long comment",
+				`event: message_delta\ndata: {"usage":{"output_tokens":5}}\n:${"x".repeat(bufferLimit)}\n\n`,
+			],
+			[
+				"a new named event after an oversized line without a separator",
+				`event: content_block_delta\ndata: ${"x".repeat(bufferLimit)}\nevent: message_delta\ndata: {"usage":{"output_tokens":5}}\n\n`,
+			],
+			[
+				"a final event label after complete data",
+				'event: ping\ndata: {"message":{"usage":{"input_tokens":100,"output_tokens":5}}}\nevent: message_start\n\n',
+			],
+			[
+				"newline at EOF",
+				'event: message_delta\ndata: {"type":"message_delta",\ndata: "usage":{"output_tokens":5}}\n',
+			],
+		])("keeps a raw usage update with %s", async (label, update) => {
+			const harness = createHarness();
+			collectors.push(harness.collector);
+			const requestId = `usage-${label}`;
+			harness.collector.handleStart(makeStartMessage(requestId));
+			harness.collector.handleChunk(
+				requestId,
+				encoder.encode(start() + update),
+			);
+			await harness.collector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+			});
+			await harness.collector.drain();
+			expect(harness.savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
+				outputTokens: 5,
+			});
+		});
+
+		it.each([
+			"chunk",
+			"tail",
+		])("keeps a final delta before a bare stop label in the %s", async (delivery) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `bare-stop-${delivery}`;
+			pricingImplementation = async (_model, tokens) =>
+				tokens.outputTokens ?? 0;
+			collector.handleStart(makeStartMessage(requestId));
+			collector.handleChunk(requestId, encoder.encode(start()));
+			now += 1000;
+			collector.handleChunk(
+				requestId,
+				encoder.encode(
+					frame("content_block_start", { content_block: { type: "text" } }),
+				),
+			);
+			now += 1000;
+			const update =
+				'event: message_delta\ndata: {"usage":{"output_tokens":5}}\nevent: message_stop\n';
+			if (delivery === "chunk")
+				collector.handleChunk(requestId, encoder.encode(update));
+			else collector.handleAnthropicTailLines(requestId, update);
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				outputTokens: 5,
+				costUsd: 5,
+				tokensPerSecond: 5,
+			});
+		});
+
+		it.each([
+			"named",
+			"json-only",
+		])("times %s data at arrival, not at the delayed separator", async (delivery) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `delayed-separator-${delivery}`;
+			collector.handleStart(makeStartMessage(requestId));
+			const send = (text: string) =>
+				collector.handleChunk(requestId, encoder.encode(text));
+			send(start());
+			now += 1000;
+			if (delivery === "named") send("event: content_block_start\n");
+			send(
+				'data: {"type":"content_block_start","content_block":{"type":"text"}}\n',
+			);
+			now += 500;
+			send("\n");
+			now += 500;
+			send(
+				'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n',
+			);
+			now += 2000;
+			send(": keepalive\n\n");
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				outputTokens: 5,
+				tokensPerSecond: 5,
+			});
+		});
+
+		it.each([
+			"separator",
+			"eof",
+			"recovery",
+			"later data",
+			"two events at EOF",
+			"extra newline before two events at EOF",
+			"extra CR",
+			"leading BOM",
+		])("uses the last complete data line for parsed timing: %s", async (ending) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `parsed-clock-${ending}`;
+			collector.handleStart(makeStartMessage(requestId));
+			const block = frame("content_block_start", {
+				content_block: { type: "text" },
+			});
+			const delta = frame("message_delta", {
+				...(ending === "recovery"
+					? { delta: { stop_reason: "end_turn" } }
+					: {}),
+				usage: { output_tokens: 5 },
+			});
+			const timed: [number, string][] = [];
+			if (ending === "leading BOM") {
+				timed.push(
+					[1000, `\uFEFF${block.slice(block.indexOf("data:"), -1)}`],
+					[1500, `\n${start()}`],
+				);
+			} else {
+				const extra = ending === "extra newline before two events at EOF";
+				timed.push(
+					[0, extra ? `${start()}\n` : start()],
+					[1000, block.slice(0, -1)],
+				);
+				if (!extra && ending !== "two events at EOF")
+					timed.push([1500, ": ping\n\n"]);
+			}
+			if (ending === "later data") {
+				timed.push(
+					[2000, 'event: message_delta\ndata: {"usage":\n'],
+					[4000, 'data: {"output_tokens":5}}\n\n'],
+				);
+			} else {
+				timed.push([2000, delta.slice(0, -1)]);
+				if (ending === "extra CR") timed.push([2500, "\r\r\n"]);
+				if (ending === "separator" || ending === "extra CR")
+					timed.push([4000, `: ping\r\n\r\n${frame("message_stop", {})}`]);
+			}
+			const upstream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					for (const [, chunk] of timed)
+						controller.enqueue(encoder.encode(chunk));
+					controller.close();
+				},
+			});
+			const reader = createUnifiedAnthropicSseStream(upstream, {
+				onParsedChunk: (bytes, frames) =>
+					collector.handleChunk(requestId, bytes, frames),
+				onTailLinesFallback: (tail) =>
+					collector.handleAnthropicTailLines(requestId, tail),
+			}).getReader();
+			const t0 = now;
+			for (const [offset, chunk] of timed) {
+				now = t0 + offset;
+				expect((await reader.read()).value).toEqual(encoder.encode(chunk));
+			}
+			now = t0 + 4000;
+			let tail = "";
+			const decoder = new TextDecoder();
+			while (true) {
+				const next = await reader.read();
+				if (next.done) break;
+				tail += decoder.decode(next.value);
+			}
+			if (ending === "recovery") expect(tail).toContain("event: message_stop");
+			else expect(tail).toBe("");
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
+				outputTokens: 5,
+				tokensPerSecond: ending === "later data" ? 5 / 3 : 5,
+			});
+		});
+
+		it.each([
+			"chunk",
+			"tail",
+		])("ignores a large metadata field in the %s", async (delivery) => {
+			const { collector, savedUsages } = harness();
+			const requestId = `long-id-${delivery}`;
+			collector.handleStart(makeStartMessage(requestId));
+			collector.handleChunk(requestId, encoder.encode(start()));
+			const update =
+				'event: message_delta\ndata: {"usage":{"output_tokens":5}}\ni';
+			const rest = `d:${"x".repeat(bufferLimit)}\n\n`;
+			if (delivery === "chunk") {
+				collector.handleChunk(requestId, encoder.encode(update));
+				collector.handleChunk(requestId, encoder.encode(rest));
+			} else collector.handleAnthropicTailLines(requestId, update + rest);
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
+				outputTokens: 5,
+			});
+		});
+
+		it("keeps an untyped start before a bare stop at EOF", async () => {
+			const { collector, savedUsages } = harness();
+			const requestId = "bare-stop-after-start";
+			collector.handleStart(makeStartMessage(requestId));
+			collector.handleChunk(
+				requestId,
+				encoder.encode(
+					'event: message_start\ndata: {"message":{"model":"test-model","usage":{"input_tokens":7}}}\nevent: message_stop\n',
+				),
+			);
+			await collector.handleEnd({ type: "end", requestId, success: true });
+			await collector.drain();
+			expect(savedUsages.get(requestId)).toMatchObject({
+				model: "test-model",
+				inputTokens: 7,
+			});
+		});
+
+		it.each([
+			"",
+			"event: message_start\n",
+			"event: message_delta\n",
+		])("discards a combined overflow through the separator despite label %j", async (label) => {
+			const harness = createHarness();
+			collectors.push(harness.collector);
+			const requestId = "joined-data-overflow";
+			harness.collector.handleStart(makeStartMessage(requestId));
+			const padding = "x".repeat(bufferLimit / 2);
+			const over = `event: message_start\ndata: {"a":"${padding}",\ndata: "b":"${padding}"}\n${label}data: {"message":{"usage":{"input_tokens":999}},"usage":{"input_tokens":999}}\n\n`;
+			harness.collector.handleChunk(
+				requestId,
+				encoder.encode(start() + over + finish),
+			);
+			await harness.collector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+			});
+			await harness.collector.drain();
+			expect(harness.savedUsages.get(requestId)).toMatchObject({
+				inputTokens: 100,
 				outputTokens: 200,
 			});
 		});
@@ -1913,7 +2222,7 @@ describe("UsageCollector request lifecycle", () => {
 
 			it("marks billing incomplete when advisor entries overflow the retained limit", async () => {
 				useDeterministicModelPricing();
-				const { collector, savedUsages } = harness();
+				const { collector, savedUsages, summaryDetails } = harness();
 				const requestId = "stream-advisor-overflow";
 				const advisorLogs = captureAdvisorLogs();
 				// The two entries past the retained limit name their own model.
@@ -1973,13 +2282,19 @@ describe("UsageCollector request lifecycle", () => {
 						cacheCreationInputTokens: 0,
 					},
 				]);
+				// The live summary names each advisor model once, for the
+				// unknown-model drift alert (#774).
+				expect(
+					summaryDetails.find((summary) => summary.id === requestId)
+						?.advisorModels,
+				).toEqual([HAIKU_MODEL, OPUS_MODEL]);
 			});
 
 			it("folds advisor models past the distinct-model limit into the unpriced entry", async () => {
 				useDeterministicModelPricing();
 				modelPricedImplementation = async (model) =>
 					!model.startsWith("advisor-limit-");
-				const { collector, savedUsages } = harness();
+				const { collector, savedUsages, summaryDetails } = harness();
 				const requestId = "stream-advisor-model-limit";
 				const advisorEntries = Array.from({ length: 18 }, (_, index) => ({
 					type: "advisor_message",
@@ -2015,6 +2330,13 @@ describe("UsageCollector request lifecycle", () => {
 						...tokens(index + 1),
 					})),
 				]);
+				// The model-less entry names no model, so it is not listed.
+				expect(
+					summaryDetails.find((summary) => summary.id === requestId)
+						?.advisorModels,
+				).toEqual(
+					Array.from({ length: 16 }, (_, index) => `advisor-limit-${index}`),
+				);
 			});
 
 			it("marks billing incomplete and keeps the executor cost when advisor pricing misses the deadline", async () => {
@@ -4841,6 +5163,169 @@ describe("UsageCollector request lifecycle", () => {
 		expect(markedIncomplete.length).toBeLessThanOrEqual(1024);
 	});
 
+	describe("default usage-state inactivity bound (#634)", () => {
+		// The suite pins a short override; these run on the shipped default,
+		// which must outlast every timer that can still end a live stream.
+		beforeEach(() => {
+			delete process.env.CF_STREAM_TIMEOUT_MS;
+		});
+
+		const encoder = new TextEncoder();
+		const finishChunk = () =>
+			encoder.encode(
+				'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+			);
+
+		// Advance the clock with a sweep every 30 s, as the cleanup interval does.
+		function idle(collector: UsageCollectorInstance, ms: number): void {
+			for (let elapsed = 0; elapsed < ms; ) {
+				const step = Math.min(30_000, ms - elapsed);
+				now += step;
+				elapsed += step;
+				testable(collector).cleanupStaleRequests();
+			}
+		}
+
+		it("records a stream that pauses past a minute and then completes", async () => {
+			const { collector, saveRequestIds, savedUsages } = harness();
+			collector.handleStart(makeStartMessage("paused-stream"));
+			collector.handleChunk("paused-stream", modelBearingChunk());
+
+			idle(collector, 100_000);
+			expect(testable(collector).requests.has("paused-stream")).toBe(true);
+
+			collector.handleChunk("paused-stream", finishChunk());
+			await collector.handleEnd({
+				type: "end",
+				requestId: "paused-stream",
+				success: true,
+				streamTerminalState: "complete",
+			});
+			await collector.drain();
+
+			expect(saveRequestIds).toEqual(["paused-stream"]);
+			expect(savedUsages.get("paused-stream")).toMatchObject({
+				inputTokens: 5,
+				outputTokens: 7,
+			});
+		});
+
+		it("records a non-streaming response whose body takes past a minute", async () => {
+			const { collector, saveRequestIds, savedUsages } = harness();
+			collector.handleStart(
+				makeStartMessage("slow-nonstream", {
+					isStream: false,
+					responseHeaders: { "content-type": "application/json" },
+				}),
+			);
+
+			idle(collector, 100_000);
+
+			await collector.handleEnd({
+				type: "end",
+				requestId: "slow-nonstream",
+				success: true,
+				responseBody: Buffer.from(
+					JSON.stringify({
+						model: "claude-sonnet-4-5-20250929",
+						content: [{ type: "text", text: "ok" }],
+						usage: { input_tokens: 5, output_tokens: 7 },
+					}),
+				).toString("base64"),
+			});
+			await collector.drain();
+
+			expect(saveRequestIds).toEqual(["slow-nonstream"]);
+			expect(savedUsages.get("slow-nonstream")).toMatchObject({
+				inputTokens: 5,
+				outputTokens: 7,
+			});
+		});
+
+		it("records a silent stream that an idle cut ends", async () => {
+			const { collector, saveRequestIds, summaries } = harness();
+			collector.handleStart(makeStartMessage("idle-cut-stream"));
+			collector.handleChunk("idle-cut-stream", modelBearingChunk());
+
+			idle(collector, DEFAULT_GUARD_RESPONSE_IDLE_TIMEOUT_MS + 10_000);
+
+			await collector.handleEnd({
+				type: "end",
+				requestId: "idle-cut-stream",
+				success: false,
+				error: "downstream_cancelled",
+				streamTerminalState: "client_cancelled",
+			});
+			await collector.drain();
+
+			expect(saveRequestIds).toEqual(["idle-cut-stream"]);
+			expect(summaries).toEqual(["idle-cut-stream"]);
+		});
+
+		it("still frees abandoned state once it passes the default", async () => {
+			const { collector, markedIncomplete, recorderWrites } = harness();
+			expect(testable(collector).timeoutMs).toBe(
+				actualCore.TIME_CONSTANTS.STREAM_TIMEOUT_DEFAULT,
+			);
+			collector.handleStart(
+				makeStartMessage("abandoned-stream", {
+					accountId: "xai-account",
+					providerName: "xai",
+					xaiCacheOfficialEndpoint: true,
+					cacheFlightRecorderConversationId: "cfr_abandoned0000000000000000000",
+					cacheFlightRecorderEligible: true,
+				}),
+			);
+
+			now += actualCore.TIME_CONSTANTS.STREAM_TIMEOUT_DEFAULT;
+			testable(collector).cleanupStaleRequests();
+			expect(testable(collector).requests.has("abandoned-stream")).toBe(true);
+
+			now += 1;
+			testable(collector).cleanupStaleRequests();
+			await collector.drain();
+
+			expect(testable(collector).requests.has("abandoned-stream")).toBe(false);
+			expect(recorderWrites).toEqual([]);
+			expect(markedIncomplete).toEqual([
+				{
+					id: "cfr_abandoned0000000000000000000",
+					dropped: true,
+					droppedCount: 1,
+				},
+			]);
+		});
+
+		it("outlasts every timer that can still end a live stream", () => {
+			const previous = [
+				ANTHROPIC_PRE_COMMIT_TIMEOUT_ENV,
+				ANTHROPIC_POST_COMMIT_MEANINGFUL_PROGRESS_TIMEOUT_ENV,
+			].map((name) => [name, process.env[name]] as const);
+			try {
+				// Oversized values clamp to each timer's hard maximum.
+				for (const [name] of previous) {
+					process.env[name] = String(Number.MAX_SAFE_INTEGER);
+				}
+				const config = getAnthropicStreamRuntimeConfig();
+				const bound = actualCore.TIME_CONSTANTS.STREAM_TIMEOUT_DEFAULT;
+
+				expect(bound).toBeGreaterThan(config.semanticTimeoutMs);
+				expect(bound).toBeGreaterThan(
+					config.postCommitMeaningfulProgressTimeoutMs ?? 0,
+				);
+				expect(bound).toBeGreaterThan(
+					actualCore.NETWORK.IDLE_TIMEOUT_MAX * 1000,
+				);
+				expect(bound).toBeGreaterThan(DEFAULT_GUARD_RESPONSE_IDLE_TIMEOUT_MS);
+			} finally {
+				for (const [name, value] of previous) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		});
+	});
+
 	it("retains the capacity safeguard and frees the oldest evicted state", () => {
 		const { collector } = harness(true);
 		const oldestBody = Buffer.from("oldest request").toString("base64");
@@ -4971,8 +5456,8 @@ describe("UsageCollector request lifecycle", () => {
 	// costs nothing and for one the pricing catalogue has never heard of, so
 	// without a separate "can this be priced at all" question an unknown gateway
 	// model is recorded as a confident $0 and reads as confirmed upstream
-	// billing. These pin the distinction on the path Claude Code actually
-	// produces, which is where the provider's own calculateCost never runs.
+	// billing. These pin the distinction in the collector, the one place a
+	// request's cost is computed.
 	describe("unknown-model cost on the generic API-key lane", () => {
 		const GATEWAY_MODEL = "zai/glm-5.2-fast";
 
@@ -5046,6 +5531,92 @@ describe("UsageCollector request lifecycle", () => {
 			// there and must not be rewritten as "unknown".
 			expect(savedUsages.get("local-free")?.costUsd).toBe(0);
 			expect(isModelPriced).not.toHaveBeenCalled();
+		});
+	});
+
+	// #643. The precommit gate holds a tool_use or hidden-thinking block start
+	// until meaningful output arrives, then replays its buffer at once, so the
+	// collector's own first stamp lands at release and the window collapses to
+	// a few milliseconds (thousands of tok/s). The gate or the Codex translator
+	// reports when generation really began; a burst means it was unobservable.
+	describe("generation start reported by the upstream layer (#643)", () => {
+		const T0 = 1_700_000_000_000;
+		const encoder = new TextEncoder();
+		const releasedToolBlock =
+			'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-test","usage":{"input_tokens":5,"output_tokens":0}}}\n\n' +
+			'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}}\n\n' +
+			'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"file_path\\":\\"/a\\"}"}}\n\n';
+		const finalDelta =
+			'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":100}}\n\n';
+
+		async function heldToolTurnRate(
+			requestId: string,
+			generationStart: EndMessage["generationStart"],
+			timing: { firstAt: number; lastAt: number; endAt: number } = {
+				firstAt: 10_000,
+				lastAt: 10_005,
+				endAt: 10_010,
+			},
+		): Promise<number | undefined> {
+			const { collector, savedUsages } = harness();
+			collector.handleStart(makeStartMessage(requestId));
+			now = T0 + timing.firstAt;
+			collector.handleChunk(requestId, encoder.encode(releasedToolBlock));
+			now = T0 + timing.lastAt;
+			collector.handleChunk(requestId, encoder.encode(finalDelta));
+			now = T0 + timing.endAt;
+			await collector.handleEnd({
+				type: "end",
+				requestId,
+				success: true,
+				...(generationStart ? { generationStart } : {}),
+			});
+			await collector.drain();
+			return savedUsages.get(requestId)?.tokensPerSecond;
+		}
+
+		it("uses the whole response time when the only window is too short to measure", async () => {
+			// 100 tokens over the collector's own 5 ms window would read 20,000
+			// tok/s; that window timed a flushed buffer, not the model.
+			const rate = await heldToolTurnRate("held-unmeasured", undefined);
+			expect(rate).toBeCloseTo(100 / 10.01, 6);
+		});
+
+		it("measures a window that reaches the floor", async () => {
+			const rate = await heldToolTurnRate("floor-window", undefined, {
+				firstAt: 10_000,
+				lastAt: 10_100,
+				endAt: 10_110,
+			});
+			expect(rate).toBeCloseTo(1_000, 6);
+		});
+
+		it("starts the window when the held block actually arrived", async () => {
+			const rate = await heldToolTurnRate("held-measured", {
+				startedAt: T0 + 2_000,
+			});
+			expect(rate).toBeCloseTo(100 / 8.005, 6);
+		});
+
+		it("never starts the window before the request itself", async () => {
+			const rate = await heldToolTurnRate("held-before-request", {
+				startedAt: T0 - 5_000,
+			});
+			expect(rate).toBeCloseTo(100 / 10.005, 6);
+		});
+
+		it("keeps the collector's own start when it is the earlier one", async () => {
+			const rate = await heldToolTurnRate(
+				"own-start-earlier",
+				{ startedAt: T0 + 3_000 },
+				{ firstAt: 1_000, lastAt: 5_000, endAt: 5_010 },
+			);
+			expect(rate).toBe(25);
+		});
+
+		it("uses the whole response time for a burst with no observable window", async () => {
+			const rate = await heldToolTurnRate("burst", { burst: true });
+			expect(rate).toBeCloseTo(100 / 10.01, 6);
 		});
 	});
 });

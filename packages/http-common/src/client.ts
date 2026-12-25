@@ -1,4 +1,4 @@
-import { HttpError, parseHttpError } from "@better-ccflare/errors";
+import { HttpError, parseHttpError } from "@hov-router/errors";
 
 export interface RequestOptions extends RequestInit {
 	timeout?: number;
@@ -15,9 +15,6 @@ export interface ClientOptions {
 	retryDelay?: number;
 }
 
-/**
- * Base HTTP client with common functionality
- */
 export class HttpClient {
 	private options: Required<ClientOptions>;
 
@@ -81,7 +78,6 @@ export class HttpClient {
 
 				return (await response.text()) as T;
 			} catch (error) {
-				// Ensure timeout is cleared on error
 				if (timeoutId !== undefined) {
 					clearTimeout(timeoutId);
 				}
@@ -101,7 +97,6 @@ export class HttpClient {
 					});
 				}
 
-				// Retry if we have attempts left
 				if (attempt < retries) {
 					await this.delay(retryDelay * (attempt + 1));
 				}

@@ -1,20 +1,27 @@
-import type { AccountRoutingOverview } from "@better-ccflare/types";
-import { AlertCircle, Plus } from "lucide-react";
-import { useState } from "react";
+import { calendarDateOf, formatCalendarDate } from "@hov-router/core";
+import type { AccountRoutingOverview } from "@hov-router/types";
+import { formatClockTime } from "@hov-router/ui-common";
+import { Plus } from "lucide-react";
+import { useRef, useState } from "react";
 import { type Account, api } from "../api";
 import {
+	ACCOUNT_REAUTH_INVALIDATION,
 	ACCOUNT_ROUTING_INVALIDATION,
 	FULL_MANAGED_ROUTING_INVALIDATION,
+	type ManagedRoutingInvalidationOptions,
 	useAccountRoutingOverview,
 	useAccounts,
+	useAllTokenHealth,
+	useBankedResets,
 	useForceResetRateLimit,
 	useManagedRoutingInvalidation,
 	usePauseAccount,
+	useRedeemReset,
 	useRefreshUsage,
 	useRemoveAccount,
 	useRenameAccount,
+	useResetAdvisories,
 	useResumeAccount,
-	useUpdateAccountAutoRefresh,
 	useUpdateAccountBillingType,
 	useUpdateAccountCustomEndpoint,
 	useUpdateAccountModelMappings,
@@ -27,25 +34,32 @@ import {
 	AccountList,
 	AccountModelMappingsDialog,
 	AccountPriorityDialog,
+	AccountRenewalDialog,
 	AnthropicReauthDialog,
+	BankedResetsSummary,
+	CodexAutoRedeemDialog,
 	CodexReauthDialog,
 	DeleteConfirmationDialog,
+	PublicValueDialog,
 	QwenReauthDialog,
 	RenameAccountDialog,
+	UseResetDialog,
 } from "./accounts";
 import type { AccountCreationIdentity } from "./accounts/AccountAddForm";
 import {
 	type AccountFamilyRoutingState,
 	getAccountFamilyRoutingStates,
 } from "./accounts/account-routing";
-import { Button } from "./ui/button";
 import {
-	Card,
-	CardContent,
-	CardDescription,
-	CardHeader,
-	CardTitle,
-} from "./ui/card";
+	savePublicValue,
+	togglePublicValue,
+} from "./accounts/public-value-actions";
+import { saveRenewalForDialog } from "./accounts/renewal-save";
+import { liveResetTiming } from "./accounts/reset-timing";
+import { PageLoading, RoutePageHeader } from "./page-shell";
+import { Button } from "./ui/button";
+import { Card, CardContent } from "./ui/card";
+import { ErrorState } from "./ui/state";
 
 type AccountCreationClient = Pick<
 	typeof api,
@@ -84,6 +98,105 @@ async function immutableAccountIdentity(
 		onError?.(error);
 	}
 	return { accountId: response.accountId };
+}
+
+type RoutingSettingClient = Pick<
+	typeof api,
+	| "updateAccountAutoFallback"
+	| "updateAccountAutoPauseOnOverage"
+	| "updateAccountCodexCreditDrain"
+	| "updateAccountCodexAutoRedeem"
+	| "updateAccountPeakHoursPause"
+>;
+
+/**
+ * The automatic banked-reset switch's click (#1114). Turning it off writes at
+ * once; turning it on opens the confirm dialog, and only its confirm writes,
+ * because a spent reset cannot be given back. `write` flips the account's
+ * stored value, so the dialog passes back the account it opened with (off).
+ */
+export function createCodexAutoRedeemSwitch(deps: {
+	write: (
+		account: Account,
+		waitForRefill?: boolean,
+		onDemand?: boolean,
+	) => Promise<unknown>;
+	openDialog: (account: Account) => void;
+	closeDialog: () => void;
+}) {
+	return {
+		click: (account: Account): Promise<unknown> => {
+			if (account.codexAutoRedeemEnabled) return deps.write(account);
+			deps.openDialog(account);
+			return Promise.resolve();
+		},
+		confirm: (
+			account: Account,
+			waitForRefill = false,
+			onDemand = false,
+		): Promise<unknown> => {
+			deps.closeDialog();
+			return deps.write(account, waitForRefill, onDemand);
+		},
+	};
+}
+
+/**
+ * The Details switches that change how routing treats an account. After each
+ * write the routing views refresh along with the account records; refetching
+ * accounts alone left the row's routing notices stale (#866).
+ */
+export function createRoutingSettingToggles(
+	client: RoutingSettingClient,
+	invalidate: (options: ManagedRoutingInvalidationOptions) => Promise<unknown>,
+) {
+	const afterWrite = async (write: Promise<unknown>) => {
+		await write;
+		await invalidate(ACCOUNT_ROUTING_INVALIDATION);
+	};
+	return {
+		autoFallback: (account: Account) =>
+			afterWrite(
+				client.updateAccountAutoFallback(
+					account.id,
+					!account.autoFallbackEnabled,
+				),
+			),
+		autoPauseOnOverage: (account: Account) =>
+			afterWrite(
+				client.updateAccountAutoPauseOnOverage(
+					account.id,
+					!account.autoPauseOnOverageEnabled,
+				),
+			),
+		codexCreditDrain: (account: Account) =>
+			afterWrite(
+				client.updateAccountCodexCreditDrain(
+					account.id,
+					!account.codexCreditDrainEnabled,
+				),
+			),
+		codexAutoRedeem: (
+			account: Account,
+			waitForRefill = false,
+			onDemand = false,
+		) =>
+			afterWrite(
+				client.updateAccountCodexAutoRedeem(
+					account.id,
+					!account.codexAutoRedeemEnabled,
+					waitForRefill,
+					onDemand,
+				),
+			),
+		peakHoursPause: (account: Account) =>
+			afterWrite(
+				client.updateAccountPeakHoursPause(
+					account.id,
+					!account.peakHoursPauseEnabled,
+				),
+			),
+	};
 }
 
 export function createAccountCreationCallbacks(
@@ -225,15 +338,45 @@ export function buildRoutingByAccountId(
 	return routingByAccountId;
 }
 
+/** Catch Details setting failures while keeping the page fallback visible. */
+export async function runAccountSetting(
+	accountId: string,
+	operation: () => Promise<unknown>,
+	setSettingsError: (accountId: string, error: string | null) => void,
+	setPageError: (error: string | null) => void,
+	formatError: (error: unknown) => string,
+): Promise<void> {
+	setSettingsError(accountId, null);
+	setPageError(null);
+	try {
+		await operation();
+		setSettingsError(accountId, null);
+	} catch (error) {
+		const message = formatError(error);
+		setSettingsError(accountId, message);
+		setPageError(message);
+	}
+}
+
 export function AccountsTab() {
 	const { formatError } = useApiError();
 	const {
 		data: accounts,
+		dataUpdatedAt: accountsLoadedAt,
 		isLoading: loading,
+		isFetching: accountsFetching,
 		error,
 		refetch: loadAccounts,
 	} = useAccounts();
 	const { data: routingOverview } = useAccountRoutingOverview();
+	const { data: bankedResets } = useBankedResets();
+	const hasOAuthAccounts = Boolean(
+		accounts?.some((account) => account.hasRefreshToken),
+	);
+	const tokenHealthQuery = useAllTokenHealth(hasOAuthAccounts);
+	const advisories = useResetAdvisories();
+	const currentBulletin =
+		error || advisories.isError ? undefined : advisories.data;
 	const routingByAccountId = buildRoutingByAccountId(
 		accounts?.map((account) => account.id) ?? [],
 		routingOverview,
@@ -244,9 +387,9 @@ export function AccountsTab() {
 	const resumeAccount = useResumeAccount();
 	const forceResetRateLimit = useForceResetRateLimit();
 	const refreshUsage = useRefreshUsage();
+	const redeemReset = useRedeemReset();
 	const renameAccount = useRenameAccount();
 	const updatePriority = useUpdateAccountPriority();
-	const updateAutoRefresh = useUpdateAccountAutoRefresh();
 	const updateBillingType = useUpdateAccountBillingType();
 	const updateCustomEndpoint = useUpdateAccountCustomEndpoint();
 	const updateModelMappings = useUpdateAccountModelMappings();
@@ -270,6 +413,19 @@ export function AccountsTab() {
 		isOpen: false,
 		account: null,
 	});
+	const [publicValueDialog, setPublicValueDialog] = useState<{
+		account: Account | null;
+		error: string | null;
+		isSaving: boolean;
+	}>({ account: null, error: null, isSaving: false });
+	const [renewalDialog, setRenewalDialog] = useState<{
+		account: Account | null;
+		error: string | null;
+		isSaving: boolean;
+	}>({ account: null, error: null, isSaving: false });
+	// Bumped on every open and close, so a save that finishes after its dialog
+	// was dismissed cannot close or mark another dialog (#1274).
+	const renewalDialogGeneration = useRef(0);
 	const [priorityDialog, setPriorityDialog] = useState<{
 		isOpen: boolean;
 		account: Account | null;
@@ -312,7 +468,35 @@ export function AccountsTab() {
 		isOpen: false,
 		account: null,
 	});
+	// The account as it was when Use reset was opened. A refetch after the
+	// answer must not unmount the dialog that is showing it.
+	const [useResetAccount, setUseResetAccount] = useState<Account | null>(null);
+	const [autoRedeemAccount, setAutoRedeemAccount] = useState<Account | null>(
+		null,
+	);
 	const [actionError, setActionError] = useState<string | null>(null);
+	const [settingsErrors, setSettingsErrors] = useState<
+		Record<string, string | null>
+	>({});
+	const setSettingsError = (accountId: string, message: string | null) => {
+		setSettingsErrors((previous) => ({ ...previous, [accountId]: message }));
+	};
+	const clearSettingsError = (accountId: string) =>
+		setSettingsError(accountId, null);
+	const runSetting = (account: Account, operation: () => Promise<unknown>) =>
+		runAccountSetting(
+			account.id,
+			operation,
+			setSettingsError,
+			setActionError,
+			formatError,
+		);
+
+	const routingSettingToggles = createRoutingSettingToggles(
+		api,
+		invalidateManagedRouting,
+	);
+
 	const accountCreationCallbacks = createAccountCreationCallbacks(
 		api,
 		() => invalidateManagedRouting(FULL_MANAGED_ROUTING_INVALIDATION),
@@ -498,34 +682,23 @@ export function AccountsTab() {
 	};
 
 	const handleConfirmDelete = async () => {
-		if (confirmDelete.confirmInput !== confirmDelete.accountName) {
-			setActionError(
+		const target = confirmDelete;
+		if (target.confirmInput !== target.accountName)
+			throw new Error(
 				"Account name does not match. Please type the exact account name.",
 			);
-			return;
-		}
-
-		try {
-			const accountId = confirmDelete.accountId;
-			if (!accountId) {
-				setActionError("Missing account id; cannot delete.");
-				return;
-			}
-			await removeAccount.mutateAsync({
-				id: accountId,
-				name: confirmDelete.accountName,
-				confirmInput: confirmDelete.confirmInput,
-			});
-			setConfirmDelete({
-				show: false,
-				accountId: "",
-				accountName: "",
-				confirmInput: "",
-			});
-			setActionError(null);
-		} catch (err) {
-			setActionError(formatError(err));
-		}
+		if (!target.accountId)
+			throw new Error("Missing account id; cannot delete.");
+		await removeAccount.mutateAsync({
+			id: target.accountId,
+			name: target.accountName,
+			confirmInput: target.confirmInput,
+		});
+		setConfirmDelete((current) =>
+			current === target
+				? { show: false, accountId: "", accountName: "", confirmInput: "" }
+				: current,
+		);
 	};
 
 	const handleRename = (account: Account) => {
@@ -534,17 +707,10 @@ export function AccountsTab() {
 
 	const handleConfirmRename = async (newName: string) => {
 		if (!renameDialog.account) return;
-
-		try {
-			await renameAccount.mutateAsync({
-				accountId: renameDialog.account.id,
-				newName,
-			});
-			setRenameDialog({ isOpen: false, account: null });
-			setActionError(null);
-		} catch (err) {
-			setActionError(formatError(err));
-		}
+		await renameAccount.mutateAsync({
+			accountId: renameDialog.account.id,
+			newName,
+		});
 	};
 
 	const handlePauseToggle = async (account: Account) => {
@@ -568,17 +734,20 @@ export function AccountsTab() {
 		}
 	};
 
-	const handleRefreshUsage = async (account: Account) => {
+	const handleRefreshUsage = async (
+		account: Account,
+	): Promise<string | null> => {
 		try {
 			// The endpoint answers 200 even when the refresh failed (`success:
 			// false` plus a reason), so discarding the body makes a failed refresh
 			// indistinguishable from a successful one — the button just appears to
-			// do nothing. Surface the reason while retaining the managed-routing
-			// invalidation performed by the mutation hook.
+			// do nothing. The row that was pressed shows the reason, beside the
+			// usage it tried to refresh; the mutation hook still invalidates
+			// managed routing.
 			const result = await refreshUsage.mutateAsync(account.id);
-			setActionError(result.success ? null : result.message);
+			return result.success ? null : result.message;
 		} catch (err) {
-			setActionError(formatError(err));
+			return formatError(err);
 		}
 	};
 
@@ -595,62 +764,113 @@ export function AccountsTab() {
 		}
 	};
 
-	const handleAutoFallbackToggle = async (account: Account) => {
-		try {
-			await api.updateAccountAutoFallback(
-				account.id,
-				!account.autoFallbackEnabled,
-			);
-			await loadAccounts();
-		} catch (err) {
-			setActionError(formatError(err));
-		}
-	};
+	const handleAutoFallbackToggle = (account: Account) =>
+		runSetting(account, () => routingSettingToggles.autoFallback(account));
 
-	const handleAutoRefreshToggle = async (account: Account) => {
-		try {
-			await updateAutoRefresh.mutateAsync({
-				accountId: account.id,
-				enabled: !account.autoRefreshEnabled,
-			});
-		} catch (err) {
-			setActionError(formatError(err));
-		}
-	};
-
-	const handleBillingTypeToggle = async (account: Account) => {
-		try {
+	const handleBillingTypeToggle = (account: Account) =>
+		runSetting(account, async () => {
 			await updateBillingType.mutateAsync({
 				accountId: account.id,
 				billingType: account.billingType === "plan" ? "api" : "plan",
 			});
+		});
+
+	const handleAutoPauseOnOverageToggle = (account: Account) =>
+		runSetting(account, () =>
+			routingSettingToggles.autoPauseOnOverage(account),
+		);
+
+	const handleCodexCreditDrainToggle = (account: Account) =>
+		runSetting(account, () => routingSettingToggles.codexCreditDrain(account));
+
+	const codexAutoRedeemSwitch = createCodexAutoRedeemSwitch({
+		write: (account, waitForRefill, onDemand) =>
+			runSetting(account, () =>
+				routingSettingToggles.codexAutoRedeem(account, waitForRefill, onDemand),
+			),
+		openDialog: setAutoRedeemAccount,
+		closeDialog: () => setAutoRedeemAccount(null),
+	});
+	const handleCodexAutoRedeemToggle = codexAutoRedeemSwitch.click;
+
+	const handlePublicValueToggle = (account: Account) =>
+		runSetting(account, async () => {
+			const outcome = await togglePublicValue(account, api);
+			if (outcome.kind === "open-dialog") {
+				// Turning on needs a public label first.
+				setPublicValueDialog({ account, error: null, isSaving: false });
+				return;
+			}
+			await loadAccounts();
+			setActionError(null);
+		});
+
+	const handlePublicValueEditLabel = (account: Account) => {
+		setPublicValueDialog({ account, error: null, isSaving: false });
+	};
+
+	const handlePublicValueSave = async (label: string, plan: string | null) => {
+		const account = publicValueDialog.account;
+		if (!account) return;
+		setPublicValueDialog((s) => ({ ...s, error: null, isSaving: true }));
+		const outcome = await savePublicValue(
+			account,
+			label,
+			api,
+			formatError,
+			plan,
+		);
+		if (!outcome.ok) {
+			setPublicValueDialog((s) => ({
+				...s,
+				error: outcome.error,
+				isSaving: false,
+			}));
+			return;
+		}
+		// The write succeeded; close the dialog even if the reload fails.
+		setPublicValueDialog({ account: null, error: null, isSaving: false });
+		try {
+			await loadAccounts();
+			setActionError(null);
 		} catch (err) {
 			setActionError(formatError(err));
 		}
 	};
 
-	const handleAutoPauseOnOverageToggle = async (account: Account) => {
-		try {
-			await api.updateAccountAutoPauseOnOverage(
-				account.id,
-				!account.autoPauseOnOverageEnabled,
-			);
-			await loadAccounts();
-		} catch (err) {
-			setActionError(formatError(err));
-		}
+	const handleRenewalChange = (account: Account) => {
+		renewalDialogGeneration.current += 1;
+		setRenewalDialog({ account, error: null, isSaving: false });
 	};
 
-	const handleCodexCreditDrainToggle = async (account: Account) => {
-		try {
-			await api.updateAccountCodexCreditDrain(
-				account.id,
-				!account.codexCreditDrainEnabled,
-			);
-			await loadAccounts();
-		} catch (err) {
-			setActionError(formatError(err));
-		}
+	const closeRenewalDialog = () => {
+		renewalDialogGeneration.current += 1;
+		setRenewalDialog({ account: null, error: null, isSaving: false });
+	};
+
+	const handleRenewalSave = async (
+		date: string | null,
+		interval: "monthly" | "yearly",
+	) => {
+		const account = renewalDialog.account;
+		if (!account) return;
+		const generation = renewalDialogGeneration.current;
+		await saveRenewalForDialog({
+			account,
+			date,
+			interval,
+			isCurrent: () => renewalDialogGeneration.current === generation,
+			save: (accountId, renewalDate, renewalInterval) =>
+				api.setAccountRenewal(accountId, renewalDate, renewalInterval),
+			setSaving: () =>
+				setRenewalDialog((s) => ({ ...s, error: null, isSaving: true })),
+			showDialogError: (message) =>
+				setRenewalDialog((s) => ({ ...s, error: message, isSaving: false })),
+			closeDialog: closeRenewalDialog,
+			reload: loadAccounts,
+			showPageError: setActionError,
+			formatError,
+		});
 	};
 
 	const handleCustomEndpointChange = (account: Account) => {
@@ -675,7 +895,9 @@ export function AccountsTab() {
 
 	const handleReauthSuccess = async (closeDialog: () => void) => {
 		try {
-			await invalidateManagedRouting(ACCOUNT_ROUTING_INVALIDATION);
+			// A re-login renews the token and can change which models the
+			// server lists for the account.
+			await invalidateManagedRouting(ACCOUNT_REAUTH_INVALIDATION);
 			closeDialog();
 			setActionError(null);
 		} catch (err) {
@@ -683,17 +905,8 @@ export function AccountsTab() {
 		}
 	};
 
-	const handlePeakHoursPauseToggle = async (account: Account) => {
-		try {
-			await api.updateAccountPeakHoursPause(
-				account.id,
-				!account.peakHoursPauseEnabled,
-			);
-			await loadAccounts();
-		} catch (err) {
-			setActionError(formatError(err));
-		}
-	};
+	const handlePeakHoursPauseToggle = (account: Account) =>
+		runSetting(account, () => routingSettingToggles.peakHoursPause(account));
 
 	const handleUpdateCustomEndpoint = async (
 		accountId: string,
@@ -719,47 +932,53 @@ export function AccountsTab() {
 		}
 	};
 
-	if (loading) {
-		return (
-			<Card>
-				<CardContent className="pt-6">
-					<p className="text-muted-foreground">Loading accounts...</p>
-				</CardContent>
-			</Card>
-		);
-	}
-
-	const displayError = error ? formatError(error) : actionError;
+	if (loading) return <PageLoading page="accounts" />;
 
 	return (
 		<div className="space-y-4">
-			{displayError && (
-				<Card className="border-destructive">
-					<CardContent className="pt-6">
-						<div className="flex items-center gap-2">
-							<AlertCircle className="h-4 w-4 text-destructive" />
-							<p className="text-destructive">{displayError}</p>
-						</div>
-					</CardContent>
-				</Card>
-			)}
-
-			<Card>
-				<CardHeader>
-					<div className="flex items-center justify-between">
-						<div>
-							<CardTitle>Accounts</CardTitle>
-							<CardDescription>Manage your Claude accounts</CardDescription>
-						</div>
+			<RoutePageHeader
+				page="accounts"
+				actions={
+					<>
+						<BankedResetsSummary summary={bankedResets} />
 						{!adding && (
-							<Button onClick={() => setAdding(true)} size="sm">
+							<Button
+								onClick={() => setAdding(true)}
+								size="sm"
+								className="min-h-11 text-black hover:text-black"
+							>
 								<Plus className="mr-2 h-4 w-4" />
 								Add Account
 							</Button>
 						)}
-					</div>
-				</CardHeader>
-				<CardContent>
+					</>
+				}
+			/>
+			{error && accounts ? (
+				// A failed background refresh keeps the last accounts on screen.
+				<ErrorState
+					size="inline"
+					title="Couldn't refresh accounts"
+					message={`${formatError(error)} Showing accounts from ${formatClockTime(accountsLoadedAt, Date.now())}.`}
+					onRetry={() => void loadAccounts()}
+					retryDisabled={accountsFetching}
+				/>
+			) : error ? (
+				<ErrorState
+					title="Accounts could not load"
+					message={formatError(error)}
+					onRetry={() => void loadAccounts()}
+					retryDisabled={accountsFetching}
+				/>
+			) : (
+				actionError && (
+					<ErrorState title="Action failed" message={actionError} />
+				)
+			)}
+
+			<Card className="min-w-0 border-0 bg-transparent shadow-none hover:shadow-none">
+				{/* Rows provide their own surfaces; the section stays visually open. */}
+				<CardContent className="space-y-4 p-0">
 					{adding && (
 						<AccountAddForm
 							onAddAccount={handleAddAccount}
@@ -795,32 +1014,46 @@ export function AccountsTab() {
 						/>
 					)}
 
-					<AccountList
-						accounts={accounts}
-						routingByAccountId={routingByAccountId}
-						onPauseToggle={handlePauseToggle}
-						onForceResetRateLimit={handleForceResetRateLimit}
-						onRefreshUsage={handleRefreshUsage}
-						onRemove={handleRemoveAccount}
-						onRename={handleRename}
-						onPriorityChange={handlePriorityChange}
-						onAutoFallbackToggle={handleAutoFallbackToggle}
-						onAutoRefreshToggle={handleAutoRefreshToggle}
-						onBillingTypeToggle={handleBillingTypeToggle}
-						onAutoPauseOnOverageToggle={handleAutoPauseOnOverageToggle}
-						onCodexCreditDrainToggle={handleCodexCreditDrainToggle}
-						onPeakHoursPauseToggle={handlePeakHoursPauseToggle}
-						onCustomEndpointChange={handleCustomEndpointChange}
-						onModelMappingsChange={handleModelMappingsChange}
-						onReauth={handleReauth}
-						onAnthropicReauth={handleAnthropicReauth}
-						onCodexReauth={handleCodexReauth}
-					/>
+					{(accounts || !error) && (
+						<AccountList
+							advisories={advisories.isError ? undefined : advisories.data}
+							settingsErrors={settingsErrors}
+							onClearSettingsError={clearSettingsError}
+							accounts={accounts}
+							routingByAccountId={routingByAccountId}
+							tokenHealthByAccountName={tokenHealthQuery.data}
+							tokenHealthPending={
+								hasOAuthAccounts && tokenHealthQuery.isPending
+							}
+							onPauseToggle={handlePauseToggle}
+							onForceResetRateLimit={handleForceResetRateLimit}
+							onRefreshUsage={handleRefreshUsage}
+							onRemove={handleRemoveAccount}
+							onRename={handleRename}
+							onPriorityChange={handlePriorityChange}
+							onRenewalChange={handleRenewalChange}
+							onAutoFallbackToggle={handleAutoFallbackToggle}
+							onBillingTypeToggle={handleBillingTypeToggle}
+							onAutoPauseOnOverageToggle={handleAutoPauseOnOverageToggle}
+							onCodexCreditDrainToggle={handleCodexCreditDrainToggle}
+							onCodexAutoRedeemToggle={handleCodexAutoRedeemToggle}
+							onPublicValueToggle={handlePublicValueToggle}
+							onPublicValueEditLabel={handlePublicValueEditLabel}
+							onPeakHoursPauseToggle={handlePeakHoursPauseToggle}
+							onCustomEndpointChange={handleCustomEndpointChange}
+							onModelMappingsChange={handleModelMappingsChange}
+							onReauth={handleReauth}
+							onAnthropicReauth={handleAnthropicReauth}
+							onCodexReauth={handleCodexReauth}
+							onUseReset={setUseResetAccount}
+						/>
+					)}
 				</CardContent>
 			</Card>
 
 			{confirmDelete.show && (
 				<DeleteConfirmationDialog
+					key={confirmDelete.accountId}
 					accountName={confirmDelete.accountName}
 					confirmInput={confirmDelete.confirmInput}
 					onConfirmInputChange={(value) =>
@@ -844,23 +1077,75 @@ export function AccountsTab() {
 
 			{renameDialog.isOpen && renameDialog.account && (
 				<RenameAccountDialog
+					key={renameDialog.account.id}
 					isOpen={renameDialog.isOpen}
 					currentName={renameDialog.account.name}
-					onClose={() => setRenameDialog({ isOpen: false, account: null })}
+					onClose={() =>
+						setRenameDialog((current) =>
+							current === renameDialog
+								? { isOpen: false, account: null }
+								: current,
+						)
+					}
 					onRename={handleConfirmRename}
 					isLoading={renameAccount.isPending}
 				/>
 			)}
 
+			{publicValueDialog.account && (
+				<PublicValueDialog
+					isOpen
+					accountName={publicValueDialog.account.name}
+					initialLabel={publicValueDialog.account.publicValueLabel ?? ""}
+					provider={publicValueDialog.account.provider}
+					initialPlan={publicValueDialog.account.publicValuePlan ?? null}
+					error={publicValueDialog.error}
+					isLoading={publicValueDialog.isSaving}
+					onClose={() =>
+						setPublicValueDialog({
+							account: null,
+							error: null,
+							isSaving: false,
+						})
+					}
+					onSave={handlePublicValueSave}
+				/>
+			)}
+
+			{renewalDialog.account && (
+				<AccountRenewalDialog
+					isOpen
+					accountName={renewalDialog.account.name}
+					initialDate={renewalDialog.account.renewalDate ?? null}
+					initialInterval={renewalDialog.account.renewalInterval ?? null}
+					syncedPeriodEnd={
+						typeof renewalDialog.account.subscriptionActiveUntil === "number"
+							? formatCalendarDate(
+									calendarDateOf(renewalDialog.account.subscriptionActiveUntil),
+								)
+							: null
+					}
+					error={renewalDialog.error}
+					isLoading={renewalDialog.isSaving}
+					onClose={closeRenewalDialog}
+					onSave={handleRenewalSave}
+				/>
+			)}
+
 			{priorityDialog.isOpen && priorityDialog.account && (
 				<AccountPriorityDialog
+					key={priorityDialog.account.id}
 					account={priorityDialog.account}
 					isOpen={priorityDialog.isOpen}
 					onOpenChange={(open) =>
-						setPriorityDialog({
-							isOpen: open,
-							account: open ? priorityDialog.account : null,
-						})
+						setPriorityDialog((current) =>
+							current === priorityDialog
+								? {
+										isOpen: open,
+										account: open ? priorityDialog.account : null,
+									}
+								: current,
+						)
 					}
 					onUpdatePriority={handleUpdatePriority}
 				/>
@@ -868,26 +1153,36 @@ export function AccountsTab() {
 
 			{customEndpointDialog.isOpen && customEndpointDialog.account && (
 				<AccountCustomEndpointDialog
+					key={customEndpointDialog.account.id}
 					isOpen={customEndpointDialog.isOpen}
 					account={customEndpointDialog.account}
 					onOpenChange={(open) =>
-						setCustomEndpointDialog({
-							isOpen: open,
-							account: open ? customEndpointDialog.account : null,
-						})
+						setCustomEndpointDialog((current) =>
+							current === customEndpointDialog
+								? {
+										isOpen: open,
+										account: open ? customEndpointDialog.account : null,
+									}
+								: current,
+						)
 					}
 					onUpdateEndpoint={handleUpdateCustomEndpoint}
 				/>
 			)}
 			{modelMappingsDialog.isOpen && modelMappingsDialog.account && (
 				<AccountModelMappingsDialog
+					key={modelMappingsDialog.account.id}
 					isOpen={modelMappingsDialog.isOpen}
 					account={modelMappingsDialog.account}
 					onOpenChange={(open) =>
-						setModelMappingsDialog({
-							isOpen: open,
-							account: open ? modelMappingsDialog.account : null,
-						})
+						setModelMappingsDialog((current) =>
+							current === modelMappingsDialog
+								? {
+										isOpen: open,
+										account: open ? modelMappingsDialog.account : null,
+									}
+								: current,
+						)
 					}
 					onUpdateModelMappings={handleUpdateModelMappings}
 				/>
@@ -924,6 +1219,33 @@ export function AccountsTab() {
 					)
 				}
 			/>
+			{autoRedeemAccount && (
+				<CodexAutoRedeemDialog
+					key={autoRedeemAccount.id}
+					account={autoRedeemAccount}
+					timing={liveResetTiming(autoRedeemAccount, accounts, currentBulletin)}
+					onConfirm={(waitForRefill, onDemand) => {
+						void codexAutoRedeemSwitch.confirm(
+							autoRedeemAccount,
+							waitForRefill,
+							onDemand,
+						);
+					}}
+					onClose={() => setAutoRedeemAccount(null)}
+				/>
+			)}
+			{useResetAccount && (
+				// Keyed by account: each opening mints its own request id.
+				<UseResetDialog
+					key={useResetAccount.id}
+					account={useResetAccount}
+					timing={liveResetTiming(useResetAccount, accounts, currentBulletin)}
+					redeem={(accountId, requestId) =>
+						redeemReset.mutateAsync({ accountId, requestId })
+					}
+					onClose={() => setUseResetAccount(null)}
+				/>
+			)}
 		</div>
 	);
 }

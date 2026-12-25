@@ -5,35 +5,27 @@ node_modules/
 .claude/
 .planning/
 .codex
-ccflare.db
-ccflare.db-wal
-ccflare.db-shm
-better-ccflare.db
-better-ccflare.db-wal
-better-ccflare.db-shm
+# SQLite databases hold account credentials, under any name an install used.
+*.db
 apps/*/dist/
 packages/dashboard-web/dist/
 .DS_Store
 *.log
 tsconfig.tsbuildinfo
 packages/proxy/src/inline-worker.ts
-packages/proxy/src/embedded-tiktoken-wasm.ts
 packages/database/src/inline-vacuum-worker.ts
 packages/database/src/inline-incremental-vacuum-worker.ts
 # Disallow .sh files except in .github/scripts/ and the tracked scripts/ dir
 **/*.sh
 !.github/scripts/*.sh
 !scripts/*.sh
-!scripts/legacy/*.sh
 
-# Build artifacts and test files
-better-ccflare-*
+# Build artifacts and test files. Anchored: tracked docs and scripts also
+# start with hov-router-.
+/hov-router-*
 config.json
 ssl-cert-snakeoil.key
 ssl-cert-snakeoil.pem
-
-# Temporarily ignore auto-refresh scheduler tests due to complex mocking
-packages/proxy/src/auto-refresh-scheduler.test.ts
 
 # Test files
 test_*.sh
@@ -46,4 +38,5 @@ test_*.sh
 docs/superpowers/
 docs/plans/
 packages/database/src/inline-integrity-check-worker.ts
+packages/database/src/inline-reader-worker.ts
 .tmp/

@@ -726,4 +726,46 @@ describe("createAnthropicSemanticLivenessStream", () => {
 		).toBe(ANTHROPIC_SEMANTIC_LIVENESS_ERROR_FRAME);
 		expect(source.cancel).toHaveBeenCalledTimes(1);
 	});
+
+	it("reuses a single armed liveness timer across rapid healthy chunks without per-chunk timer churn", async () => {
+		const setTimeoutSpy = spyOn(globalThis, "setTimeout");
+		const clearTimeoutSpy = spyOn(globalThis, "clearTimeout");
+		const chunks: Uint8Array[] = [];
+		for (let i = 0; i < 200; i++) {
+			chunks.push(encoder.encode(content(`chunk-${i}`)));
+		}
+		chunks.push(encoder.encode(messageStop));
+
+		let idx = 0;
+		const source = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				const chunk = chunks[idx++];
+				if (chunk) controller.enqueue(chunk);
+				else controller.close();
+			},
+		});
+
+		const onTerminalSuccess = mock(() => undefined);
+		try {
+			const reader = createAnthropicSemanticLivenessStream(source, {
+				semanticTimeoutMs: 30_000,
+				onTerminalSuccess,
+			}).getReader();
+			let count = 0;
+			while (true) {
+				const { done } = await reader.read();
+				if (done) break;
+				count++;
+			}
+			expect(count).toBe(201);
+			expect(onTerminalSuccess).toHaveBeenCalledTimes(1);
+			// One timer armed on commitment and cleared once on message_stop —
+			// never 200 setTimeout/clearTimeout pairs.
+			expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+			expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			setTimeoutSpy.mockRestore();
+			clearTimeoutSpy.mockRestore();
+		}
+	});
 });

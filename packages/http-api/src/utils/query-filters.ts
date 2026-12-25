@@ -1,11 +1,9 @@
-import { NO_ACCOUNT_ID } from "@better-ccflare/types";
+import { NO_ACCOUNT_ID } from "@hov-router/types";
 
 /**
- * Shared range + filter parsing for request-analytics style endpoints
- * (/api/analytics, /api/insights/cache).
- *
- * Extracted verbatim from the analytics handler so both endpoints interpret
- * `range`, `accounts`, `models`, `apiKeys` and `status` identically.
+ * Range and filter parsing for request-analytics style endpoints:
+ * /api/analytics reads `range`, `accounts`, `models`, `apiKeys` and `status`
+ * through it, and /api/usage-history reads `range`.
  */
 
 export interface BucketConfig {
@@ -113,9 +111,7 @@ export function buildRequestFilters(
 		// unattributed requests regardless of how they were originally written.
 		//
 		// We branch in JS rather than emitting "? IN (...)" with the bind
-		// parameter on the left side. PostgreSQL leaves an untyped parameter
-		// on the left of IN rejected at Parse time; SQLite's lack of
-		// parameter typing hides this. The presence of the NO_ACCOUNT_ID
+		// parameter on the left side. The presence of the NO_ACCOUNT_ID
 		// sentinel in the filter is known here, so we split it out before
 		// emitting SQL.
 		const includesNoAccount = accountsFilter.includes(NO_ACCOUNT_ID);

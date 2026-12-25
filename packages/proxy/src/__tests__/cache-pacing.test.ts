@@ -1,27 +1,27 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-	acquireCachePacing,
+	createStreamLifecycleController,
+	registerStreamLifecycle,
+} from "@hov-router/core";
+import {
 	CACHE_PACING_MS_ENV,
-	CODEX_CACHE_PACING_SETTLE_MS_ENV,
-	CODEX_PACING_BYPASS_PERCENT_ENV,
 	derivePacingCohortKey,
 	finishPacing,
 	getCachePacingRouteStats,
 	getCachePacingStats,
-	isCodexPacingBypassCandidate,
 	observeCachePacing,
 	readCachePacingMs,
-	readCodexCachePacingSettleMs,
-	readCodexPacingBypassPercent,
 	recordCachePacingRoute,
 	resetCachePacing,
 } from "../cache-pacing";
 
+// Retired in schema 23: the server warns once at startup and nothing reads it.
+const RETIRED_CODEX_SETTLE_MS_ENV = "HOV_ROUTER_CODEX_CACHE_PACING_SETTLE_MS";
+
 afterEach(() => {
 	resetCachePacing();
 	delete process.env[CACHE_PACING_MS_ENV];
-	delete process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV];
-	delete process.env[CODEX_PACING_BYPASS_PERCENT_ENV];
+	delete process.env[RETIRED_CODEX_SETTLE_MS_ENV];
 });
 
 function sseResponse(chunks: string[], delayMs = 0): Response {
@@ -102,37 +102,8 @@ describe("readCachePacingMs", () => {
 	});
 });
 
-describe("readCodexCachePacingSettleMs", () => {
-	test("defaults off, parses unsigned integers strictly, and clamps at ten seconds", () => {
-		expect(readCodexCachePacingSettleMs()).toBe(0);
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "0";
-		expect(readCodexCachePacingSettleMs()).toBe(0);
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "6000";
-		expect(readCodexCachePacingSettleMs()).toBe(6_000);
-		for (const invalid of ["5ms", "1e3", "+5", "-1", "1.5", " 5", "5 "]) {
-			process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = invalid;
-			expect(readCodexCachePacingSettleMs()).toBe(0);
-		}
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "999999";
-		expect(readCodexCachePacingSettleMs()).toBe(10_000);
-	});
-});
-
-describe("Codex pacing bypass cohort", () => {
-	test("defaults off, parses strictly, and clamps to 100", () => {
-		expect(readCodexPacingBypassPercent()).toBe(0);
-		for (const invalid of ["junk", "1e2", "-1", "1.5"]) {
-			process.env[CODEX_PACING_BYPASS_PERCENT_ENV] = invalid;
-			expect(readCodexPacingBypassPercent()).toBe(0);
-		}
-		process.env[CODEX_PACING_BYPASS_PERCENT_ENV] = "17";
-		expect(readCodexPacingBypassPercent()).toBe(17);
-		process.env[CODEX_PACING_BYPASS_PERCENT_ENV] = "999";
-		expect(readCodexPacingBypassPercent()).toBe(100);
-	});
-
-	test("assignment is deterministic by conversation and missing identity stays control", () => {
-		process.env[CACHE_PACING_MS_ENV] = "15000";
+describe("derivePacingCohortKey", () => {
+	test("is stable across a conversation's turns and distinct across siblings", () => {
 		const turn1 = derivePacingCohortKey("session-a", {
 			system: "same system",
 			messages: [{ role: "user", content: "task A" }],
@@ -149,64 +120,15 @@ describe("Codex pacing bypass cohort", () => {
 			system: "same system",
 			messages: [{ role: "user", content: "task B" }],
 		});
+		expect(turn1).toMatch(/^[a-f0-9]{64}$/);
 		expect(turn1).toBe(turn2);
 		expect(sibling).not.toBe(turn1);
 		expect(derivePacingCohortKey(null, { messages: [] })).toBeNull();
-		expect(isCodexPacingBypassCandidate(null, 100)).toBe(false);
-		expect(isCodexPacingBypassCandidate(turn1, 0)).toBe(false);
-		expect(isCodexPacingBypassCandidate(turn1, 100)).toBe(true);
-		const first = isCodexPacingBypassCandidate(turn1, 37);
-		for (let i = 0; i < 20; i++) {
-			expect(isCodexPacingBypassCandidate(turn1, 37)).toBe(first);
-		}
-	});
-
-	test("records treatment, control, and crossovers separately", () => {
-		const codex = {
-			accountId: "pro",
-			accountName: "pro-primary",
-			provider: "codex",
-		};
-		const anthropic = {
-			accountId: "max",
-			accountName: "max-secondary",
-			provider: "anthropic",
-		};
-		recordCachePacingRoute(null, codex, {
-			candidate: true,
-			assignedBypass: true,
-		});
-		const control = {
-			key: "k",
-			role: "leader" as const,
-			waitedMs: 0,
-			releaseReason: null,
-			slot: null,
-		};
-		recordCachePacingRoute(control, codex, {
-			candidate: true,
-			assignedBypass: false,
-		});
-		// The ordinary non-treatment population is also part of control.
-		recordCachePacingRoute(control, codex, {
-			candidate: true,
-			assignedBypass: false,
-		});
-		recordCachePacingRoute(null, anthropic, {
-			candidate: true,
-			assignedBypass: true,
-		});
-
-		const routes = getCachePacingRouteStats();
-		expect(routes.pro.canaryBypassServed).toBe(1);
-		expect(routes.pro.canaryControlServed).toBe(2);
-		expect(routes.pro.canaryCrossovers).toBe(0);
-		expect(routes.max.canaryCrossovers).toBe(1);
-		expect(routes.max.canaryBypassServed).toBe(0);
+		expect(derivePacingCohortKey("session-a", { messages: [] })).toBeNull();
 	});
 });
 
-describe("acquireCachePacing", () => {
+describe("observeCachePacing", () => {
 	test("uses an opaque coordination key and exposes no raw session material", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
 		const rawSession = "raw-private-session-key";
@@ -246,83 +168,57 @@ describe("acquireCachePacing", () => {
 		expect(nullModel?.key).toBe(emptyModel?.key);
 	});
 
-	test("returns null when disabled or session missing", async () => {
-		expect(
-			await acquireCachePacing({ sessionKey: "s1", model: "m" }),
-		).toBeNull();
-		process.env[CACHE_PACING_MS_ENV] = "1000";
-		expect(
-			await acquireCachePacing({ sessionKey: null, model: "m" }),
-		).toBeNull();
-	});
-
 	test("first request leads immediately, follower waits for first body chunk", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
-		const leader = await acquireCachePacing({ sessionKey: "s1", model: "m" });
+		const leader = await observeCachePacing({ sessionKey: "s1", model: "m" });
 		expect(leader).not.toBeNull();
 
 		let followerReleased = false;
-		const followerPromise = acquireCachePacing({
+		const followerPromise = observeCachePacing({
 			sessionKey: "s1",
 			model: "m",
-		}).then((slot) => {
+		}).then((observation) => {
 			followerReleased = true;
-			return slot;
+			return observation;
 		});
 
 		await new Promise((r) => setTimeout(r, 30));
 		expect(followerReleased).toBe(false);
 
 		// Leader's response starts streaming: first chunk releases the follower.
-		const wrapped = finishPacing(leader, sseResponse(["event: a\n\n"], 10));
+		const wrapped = finishPacing(
+			leader?.slot ?? null,
+			sseResponse(["event: a\n\n"], 10),
+		);
 		await wrapped.text();
 
-		const followerSlot = await followerPromise;
+		const followerObservation = await followerPromise;
 		expect(followerReleased).toBe(true);
-		expect(followerSlot).toBeNull();
+		expect(followerObservation?.slot).toBeNull();
 	});
 
 	test("wrapped body passes through byte-identical", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
-		const leader = await acquireCachePacing({ sessionKey: "s2", model: "m" });
-		const wrapped = finishPacing(leader, sseResponse(["hello ", "world"], 1));
+		const leader = await observeCachePacing({ sessionKey: "s2", model: "m" });
+		const wrapped = finishPacing(
+			leader?.slot ?? null,
+			sseResponse(["hello ", "world"], 1),
+		);
 		expect(await wrapped.text()).toBe("hello world");
 		expect(wrapped.headers.get("content-type")).toBe("text/event-stream");
 	});
 
-	test("Anthropic releases a follower at the first chunk even when Codex settling is enabled", async () => {
+	test("Codex releases a follower at the first chunk even with the retired settle env set", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "500";
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "100";
+		process.env[RETIRED_CODEX_SETTLE_MS_ENV] = "200";
 		const leader = await observeCachePacing({
-			sessionKey: "anthropic-first",
-			model: "m",
-		});
-		route(leader, "anthropic");
-		const follower = observeCachePacing({
-			sessionKey: "anthropic-first",
-			model: "m",
-		});
-		const source = controlledResponse();
-		const reader = requireReader(
-			finishPacing(leader?.slot ?? null, source.response),
-		);
-		source.enqueue("first");
-		expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
-		await follower;
-		source.close();
-	});
-
-	test("Codex holds through clean EOF, preserves chunks, then settles before releasing", async () => {
-		process.env[CACHE_PACING_MS_ENV] = "500";
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "60";
-		const leader = await observeCachePacing({
-			sessionKey: "codex-terminal",
-			model: "m",
+			sessionKey: "codex-first",
+			model: "gpt-5.6-sol",
 		});
 		route(leader, "codex");
 		const follower = observeCachePacing({
-			sessionKey: "codex-terminal",
-			model: "m",
+			sessionKey: "codex-first",
+			model: "gpt-5.6-sol",
 		});
 		const source = controlledResponse();
 		const reader = requireReader(
@@ -330,32 +226,17 @@ describe("acquireCachePacing", () => {
 		);
 		source.enqueue("first");
 		expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
-		await wait(15);
-		let followerReleased = false;
-		void follower.then(() => {
-			followerReleased = true;
-		});
-		expect(followerReleased).toBe(false);
-		source.enqueue(" second");
-		expect(new TextDecoder().decode((await reader.read()).value)).toBe(
-			" second",
-		);
+		// Released at the first chunk: well inside the retired 200 ms settle and
+		// the 500 ms cap, with the leader's stream still open.
+		const released = await follower;
+		expect(released?.role).toBe("follower");
+		expect(released?.releaseReason).toBe("leader");
+		expect(released?.waitedMs).toBeLessThan(150);
 		source.close();
-		expect((await reader.read()).done).toBe(true);
-		await wait(25);
-		expect(followerReleased).toBe(false);
-		await follower;
-		expect(
-			getCachePacingRouteStats()["codex-account"].leadersReachedTerminal,
-		).toBe(1);
-		expect(
-			getCachePacingRouteStats()["codex-account"].leadersReleasedAfterSettle,
-		).toBe(1);
 	});
 
 	test("Codex cancellation and stream errors release followers immediately", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "500";
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "200";
 		for (const mode of ["cancel", "error"] as const) {
 			const leader = await observeCachePacing({
 				sessionKey: `codex-${mode}`,
@@ -378,11 +259,16 @@ describe("acquireCachePacing", () => {
 			}
 			await follower;
 		}
+		// The serving route is bound, so leader releases count against it.
+		expect(
+			getCachePacingRouteStats()["codex-account"]
+				.leadersReleasedOnCancelOrError,
+		).toBe(2);
+		expect(getCachePacingStats().other?.leadersReleasedOnCancelOrError).toBe(2);
 	});
 
 	test("bodyless and non-OK responses release Codex leaders immediately", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "500";
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "200";
 		for (const response of [
 			new Response(null, { status: 204 }),
 			new Response("bad", { status: 503 }),
@@ -401,69 +287,29 @@ describe("acquireCachePacing", () => {
 		}
 	});
 
-	test("follower cap bounds a longer Codex settle delay", async () => {
-		process.env[CACHE_PACING_MS_ENV] = "40";
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "200";
-		const leader = await observeCachePacing({
-			sessionKey: "codex-cap",
-			model: "m",
-		});
-		route(leader, "codex");
-		const wrapped = finishPacing(leader?.slot ?? null, sseResponse(["done"]));
-		await wrapped.text();
-		const start = Date.now();
-		await observeCachePacing({ sessionKey: "codex-cap", model: "m" });
-		expect(Date.now() - start).toBeLessThan(150);
-	});
-
-	test("Anthropic winner after Codex intent uses default first-chunk release", async () => {
-		process.env[CACHE_PACING_MS_ENV] = "500";
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "100";
-		const leader = await observeCachePacing({
-			sessionKey: "codex-failover",
-			model: "gpt-5",
-		});
-		route(leader, "anthropic");
-		const follower = observeCachePacing({
-			sessionKey: "codex-failover",
-			model: "gpt-5",
-		});
-		const source = controlledResponse();
-		const reader = requireReader(
-			finishPacing(leader?.slot ?? null, source.response),
-		);
-		source.enqueue("first");
-		await reader.read();
-		await follower;
-		source.close();
-	});
-
-	test("a stale delayed leader cannot delete its replacement", async () => {
+	test("a stale leader that finishes late cannot delete its replacement", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "100";
-		process.env[CODEX_CACHE_PACING_SETTLE_MS_ENV] = "60";
 		let clock = 0;
+		const now = () => clock;
 		const first = await observeCachePacing({
 			sessionKey: "replace",
 			model: "m",
-			now: () => clock,
+			now,
 		});
-		route(first, "codex");
-		const firstResponse = finishPacing(
-			first?.slot ?? null,
-			sseResponse(["done"]),
-		);
-		await firstResponse.text();
+		// Past twice the cap the first leader is stale and gets replaced.
 		clock = 300;
 		const replacement = await observeCachePacing({
 			sessionKey: "replace",
 			model: "m",
-			now: () => clock,
+			now,
 		});
-		await wait(80);
+		expect(replacement?.role).toBe("leader");
+		// The stale leader's stream only now produces its first chunk.
+		await finishPacing(first?.slot ?? null, sseResponse(["done"])).text();
 		const follower = observeCachePacing({
 			sessionKey: "replace",
 			model: "m",
-			now: () => clock,
+			now,
 		});
 		await wait(5);
 		let released = false;
@@ -472,40 +318,42 @@ describe("acquireCachePacing", () => {
 		});
 		expect(released).toBe(false);
 		replacement?.slot?.abandon();
-		await follower;
+		const held = await follower;
+		expect(held?.role).toBe("follower");
+		expect(held?.releaseReason).toBe("leader");
 	});
 
 	test("abandon releases followers immediately", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
-		const leader = await acquireCachePacing({ sessionKey: "s3", model: "m" });
+		const leader = await observeCachePacing({ sessionKey: "s3", model: "m" });
 		const start = Date.now();
-		const followerPromise = acquireCachePacing({
+		const followerPromise = observeCachePacing({
 			sessionKey: "s3",
 			model: "m",
 		});
-		leader?.abandon();
+		leader?.slot?.abandon();
 		await followerPromise;
 		expect(Date.now() - start).toBeLessThan(1_000);
 	});
 
 	test("non-ok leader response abandons instead of wrapping", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
-		const leader = await acquireCachePacing({ sessionKey: "s4", model: "m" });
-		const followerPromise = acquireCachePacing({
+		const leader = await observeCachePacing({ sessionKey: "s4", model: "m" });
+		const followerPromise = observeCachePacing({
 			sessionKey: "s4",
 			model: "m",
 		});
 		const errorResponse = new Response("nope", { status: 503 });
-		const finished = finishPacing(leader, errorResponse);
+		const finished = finishPacing(leader?.slot ?? null, errorResponse);
 		expect(finished.status).toBe(503);
 		await followerPromise; // resolves promptly because abandon fired
 	});
 
 	test("follower releases at the cap when the leader never streams", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "50";
-		await acquireCachePacing({ sessionKey: "s5", model: "m" });
+		await observeCachePacing({ sessionKey: "s5", model: "m" });
 		const start = Date.now();
-		await acquireCachePacing({ sessionKey: "s5", model: "m" });
+		await observeCachePacing({ sessionKey: "s5", model: "m" });
 		const held = Date.now() - start;
 		expect(held).toBeGreaterThanOrEqual(40);
 		expect(held).toBeLessThan(2_000);
@@ -514,9 +362,9 @@ describe("acquireCachePacing", () => {
 	test("different sessions and models do not block each other", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
 		const start = Date.now();
-		await acquireCachePacing({ sessionKey: "s6", model: "m1" });
-		await acquireCachePacing({ sessionKey: "s6", model: "m2" });
-		await acquireCachePacing({ sessionKey: "s7", model: "m1" });
+		await observeCachePacing({ sessionKey: "s6", model: "m1" });
+		await observeCachePacing({ sessionKey: "s6", model: "m2" });
+		await observeCachePacing({ sessionKey: "s7", model: "m1" });
 		expect(Date.now() - start).toBeLessThan(1_000);
 	});
 
@@ -524,7 +372,7 @@ describe("acquireCachePacing", () => {
 		process.env[CACHE_PACING_MS_ENV] = "100";
 		let clock = 1_000_000;
 		const now = () => clock;
-		const first = await acquireCachePacing({
+		const first = await observeCachePacing({
 			sessionKey: "s8",
 			model: "m",
 			now,
@@ -533,7 +381,7 @@ describe("acquireCachePacing", () => {
 		// Advance beyond 2x the cap: the dead leader must not hold newcomers.
 		clock += 500;
 		const start = Date.now();
-		const second = await acquireCachePacing({
+		const second = await observeCachePacing({
 			sessionKey: "s8",
 			model: "m",
 			now,
@@ -547,16 +395,19 @@ describe("acquireCachePacing", () => {
 describe("getCachePacingStats", () => {
 	test("attributes leaders and leader-released followers per family", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
-		const leader = await acquireCachePacing({
+		const leader = await observeCachePacing({
 			sessionKey: "st1",
 			model: "claude-opus-4-8",
 		});
-		const followerPromise = acquireCachePacing({
+		const followerPromise = observeCachePacing({
 			sessionKey: "st1",
 			model: "claude-opus-4-8",
 		});
 		await new Promise((r) => setTimeout(r, 10));
-		const wrapped = finishPacing(leader, sseResponse(["event: a\n\n"], 1));
+		const wrapped = finishPacing(
+			leader?.slot ?? null,
+			sseResponse(["event: a\n\n"], 1),
+		);
 		await wrapped.text();
 		await followerPromise;
 
@@ -571,14 +422,14 @@ describe("getCachePacingStats", () => {
 
 	test("attributes cap releases and abandons, families separated", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "30";
-		await acquireCachePacing({ sessionKey: "st2", model: "gpt-5.6-sol" });
+		await observeCachePacing({ sessionKey: "st2", model: "gpt-5.6-sol" });
 		// Leader never streams: the follower must release at the cap.
-		await acquireCachePacing({ sessionKey: "st2", model: "gpt-5.6-sol" });
-		const abandoned = await acquireCachePacing({
+		await observeCachePacing({ sessionKey: "st2", model: "gpt-5.6-sol" });
+		const abandoned = await observeCachePacing({
 			sessionKey: "st3",
 			model: "gpt-5.6-sol",
 		});
-		abandoned?.abandon();
+		abandoned?.slot?.abandon();
 
 		const stats = getCachePacingStats();
 		expect(stats.openai.leaders).toBe(2);
@@ -630,8 +481,8 @@ describe("getCachePacingStats", () => {
 		expect(routes["acct-pro"].provider).toBe("codex");
 	});
 
-	// Route counters are the Codex-bypass counterfactual: a served Codex
-	// follower's ordinary wait metrics are exactly what bypass would avoid.
+	// Family stats key on the model name; route stats carry the provider that
+	// actually served the request.
 	test("preserves openai family compatibility while routes carry actual provider", async () => {
 		process.env[CACHE_PACING_MS_ENV] = "5000";
 		const observation = await observeCachePacing({
@@ -661,5 +512,96 @@ describe("getCachePacingStats", () => {
 		resetCachePacing();
 		expect(getCachePacingStats()).toEqual({});
 		expect(getCachePacingRouteStats()).toEqual({});
+	});
+
+	test("attaches to StreamLifecycleHandle without adding a ReadableStream wrapper and preserves release semantics", async () => {
+		process.env[CACHE_PACING_MS_ENV] = "5000";
+		const encoder = new TextEncoder();
+
+		// 1. Normal chunk release: same body reference, follower released on chunk 1
+		const leader1 = await observeCachePacing({
+			sessionKey: "lifecycle-ok",
+			model: "claude-sonnet-4-6",
+		});
+		const follower1 = observeCachePacing({
+			sessionKey: "lifecycle-ok",
+			model: "claude-sonnet-4-6",
+		});
+		let pullCount = 0;
+		const lc1 = createStreamLifecycleController(() => {});
+		const body1 = registerStreamLifecycle(
+			new ReadableStream<Uint8Array>(
+				{
+					start(c) {
+						lc1.bindController(c);
+					},
+					pull() {
+						if (pullCount++ === 0) {
+							lc1.emitChunk(encoder.encode("event: a\n\n"));
+						} else {
+							lc1.close();
+						}
+					},
+					cancel(r) {
+						return lc1.cancel(r);
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			lc1.handle,
+		);
+		const resp1 = new Response(body1, {
+			status: 200,
+			headers: { "content-type": "text/event-stream" },
+		});
+		const wrapped1 = finishPacing(leader1?.slot ?? null, resp1);
+		expect(wrapped1).toBe(resp1);
+		expect(wrapped1.body).toBe(body1);
+		expect(await wrapped1.text()).toBe("event: a\n\n");
+		const f1 = await follower1;
+		expect(f1?.releaseReason).toBe("leader");
+		expect(getCachePacingStats().anthropic.leadersReleasedOnCancelOrError).toBe(
+			0,
+		);
+
+		// 2. Cancel before first chunk increments leadersReleasedOnCancelOrError
+		const leader2 = await observeCachePacing({
+			sessionKey: "lifecycle-cancel",
+			model: "claude-sonnet-4-6",
+		});
+		const follower2 = observeCachePacing({
+			sessionKey: "lifecycle-cancel",
+			model: "claude-sonnet-4-6",
+		});
+		let cancelled = false;
+		const lc2 = createStreamLifecycleController(() => {
+			cancelled = true;
+		});
+		const body2 = registerStreamLifecycle(
+			new ReadableStream<Uint8Array>(
+				{
+					start(c) {
+						lc2.bindController(c);
+					},
+					cancel(r) {
+						return lc2.cancel(r);
+					},
+				},
+				{ highWaterMark: 0 },
+			),
+			lc2.handle,
+		);
+		const wrapped2 = finishPacing(
+			leader2?.slot ?? null,
+			new Response(body2, { status: 200 }),
+		);
+		expect(wrapped2.body).toBe(body2);
+		await wrapped2.body?.cancel("client gone");
+		expect(cancelled).toBe(true);
+		const f2 = await follower2;
+		expect(f2?.releaseReason).toBe("leader");
+		expect(getCachePacingStats().anthropic.leadersReleasedOnCancelOrError).toBe(
+			1,
+		);
 	});
 });

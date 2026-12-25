@@ -1,7 +1,7 @@
 /**
  * Tests for CacheKeepaliveScheduler.
  *
- * Strategy: mock.module("@better-ccflare/core") so registerHeartbeat is
+ * Strategy: mock.module("@hov-router/core") so registerHeartbeat is
  * intercepted before the scheduler module is imported.  The mock stores the
  * registered callback so individual tests can invoke it directly, which lets
  * us test sendKeepalives() without relying on real timers.
@@ -10,7 +10,7 @@
  * only registerHeartbeat. mock.module replaces the WHOLE module globally and
  * across file boundaries in Bun — a partial stub here would silently break
  * unrelated exports (e.g. isOverloadReason, computeRateLimitBackoffMs) for
- * every other test file that imports @better-ccflare/core later in the same
+ * every other test file that imports @hov-router/core later in the same
  * run.
  */
 import {
@@ -22,14 +22,14 @@ import {
 	it,
 	mock,
 } from "bun:test";
-import type { Config } from "@better-ccflare/config";
+import type { Config } from "@hov-router/config";
 import type { ProxyContext } from "../proxy";
 
 const originalFetch = globalThis.fetch;
 
 // ---------------------------------------------------------------------------
 // Module mock — must be declared before importing the scheduler so that bun's
-// module resolution picks up the mock when it resolves @better-ccflare/core.
+// module resolution picks up the mock when it resolves @hov-router/core.
 // ---------------------------------------------------------------------------
 
 type HeartbeatOpts = {
@@ -51,18 +51,18 @@ const mockRegisterHeartbeat = mock((opts: HeartbeatOpts) => {
 	return mockUnregister;
 });
 
-const actualCore = await import("@better-ccflare/core");
+const actualCore = await import("@hov-router/core");
 
-mock.module("@better-ccflare/core", () => ({
+mock.module("@hov-router/core", () => ({
 	...actualCore,
 	registerHeartbeat: mockRegisterHeartbeat,
 }));
 
 // Restore the real module once this file's tests finish so later test files
 // in the same process (mock.module has no per-file isolation without
-// --isolate) resolve the real @better-ccflare/core exports again.
+// --isolate) resolve the real @hov-router/core exports again.
 afterAll(() => {
-	mock.module("@better-ccflare/core", () => actualCore);
+	mock.module("@hov-router/core", () => actualCore);
 });
 
 import { cacheBodyStore } from "../cache-body-store";
@@ -79,8 +79,8 @@ import {
 } from "../cache-keepalive-scheduler";
 import { CACHE_REPLAY_MODEL_HEADER } from "../cache-transport-staging";
 import {
-	consumeInternalAutoRefreshAuth,
-	INTERNAL_AUTO_REFRESH_HEADER,
+	consumeInternalSchedulerAuth,
+	INTERNAL_SCHEDULER_AUTH_HEADER,
 } from "../internal-probe-auth";
 
 // ---------------------------------------------------------------------------
@@ -314,7 +314,6 @@ describe("CacheKeepaliveScheduler", () => {
 
 			fireTtlChange(0);
 
-			// The original interval should have been unregistered.
 			expect(mockUnregister).toHaveBeenCalledTimes(1);
 			// No new interval should have been registered.
 			expect(mockRegisterHeartbeat).toHaveBeenCalledTimes(1);
@@ -351,7 +350,6 @@ describe("CacheKeepaliveScheduler", () => {
 
 			fireTtlChange(5); // same value
 
-			// Nothing should have changed.
 			expect(mockUnregister).not.toHaveBeenCalled();
 			expect(mockRegisterHeartbeat).toHaveBeenCalledTimes(1);
 
@@ -470,8 +468,8 @@ describe("CacheKeepaliveScheduler", () => {
 
 			// Verify routing headers were injected.
 			const headers = init?.headers as Headers;
-			expect(headers.get("x-better-ccflare-account-id")).toBe(accountId);
-			expect(headers.get("x-better-ccflare-bypass-session")).toBe("true");
+			expect(headers.get("x-hov-router-account-id")).toBe(accountId);
+			expect(headers.get("x-hov-router-bypass-session")).toBe("true");
 			expect(headers.get("content-type")).toBe("application/json");
 
 			scheduler.stop();
@@ -551,7 +549,7 @@ describe("CacheKeepaliveScheduler", () => {
 					"content-type": "application/json",
 					authorization: "Bearer must-not-survive",
 					"x-api-key": "must-not-survive",
-					"x-better-ccflare-request-id": "must-not-survive",
+					"x-hov-router-request-id": "must-not-survive",
 				}),
 			);
 
@@ -563,12 +561,12 @@ describe("CacheKeepaliveScheduler", () => {
 			expect(capturedHeaders.get(CACHE_REPLAY_MODEL_HEADER)).toBe(
 				"physical-fallback-model",
 			);
-			expect(capturedHeaders.has(INTERNAL_AUTO_REFRESH_HEADER)).toBe(true);
-			expect(consumeInternalAutoRefreshAuth(capturedHeaders)).toBe(true);
-			expect(capturedHeaders.has(INTERNAL_AUTO_REFRESH_HEADER)).toBe(false);
+			expect(capturedHeaders.has(INTERNAL_SCHEDULER_AUTH_HEADER)).toBe(true);
+			expect(consumeInternalSchedulerAuth(capturedHeaders)).toBe(true);
+			expect(capturedHeaders.has(INTERNAL_SCHEDULER_AUTH_HEADER)).toBe(false);
 			expect(capturedHeaders.has("authorization")).toBe(false);
 			expect(capturedHeaders.has("x-api-key")).toBe(false);
-			expect(capturedHeaders.has("x-better-ccflare-request-id")).toBe(false);
+			expect(capturedHeaders.has("x-hov-router-request-id")).toBe(false);
 			expect(JSON.parse(capturedBodyText).model).toBe(
 				"provider-alias-remapped-to-primary",
 			);
@@ -606,7 +604,6 @@ describe("CacheKeepaliveScheduler", () => {
 
 			seedCacheEntry("acc-rate-limited");
 
-			// Should resolve without throwing.
 			await expect(capturedCallback?.()).resolves.toBeUndefined();
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -642,7 +639,6 @@ describe("CacheKeepaliveScheduler", () => {
 			});
 			globalThis.fetch = fetchMock;
 
-			// Set SSL env vars.
 			process.env.SSL_KEY_PATH = "/etc/ssl/key.pem";
 			process.env.SSL_CERT_PATH = "/etc/ssl/cert.pem";
 

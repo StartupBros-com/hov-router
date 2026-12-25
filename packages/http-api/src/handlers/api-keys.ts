@@ -1,15 +1,15 @@
 import {
+	type ApiKeyCaller,
 	deleteApiKey,
 	disableApiKey,
 	enableApiKey,
 	generateApiKey,
-	getApiKey,
 	listApiKeys,
 	updateApiKeyRole,
-} from "@better-ccflare/cli-commands";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { BadRequest, NotFound } from "@better-ccflare/errors";
-import type { ApiKeyGenerationResult } from "@better-ccflare/types";
+} from "@hov-router/cli-commands";
+import type { DatabaseOperations } from "@hov-router/database";
+import { BadRequest } from "@hov-router/errors";
+import type { ApiKeyGenerationResult } from "@hov-router/types";
 import { errorResponse } from "../utils/http-error";
 
 export function createApiKeysListHandler(dbOps: DatabaseOperations) {
@@ -33,7 +33,7 @@ export function createApiKeysListHandler(dbOps: DatabaseOperations) {
 }
 
 export function createApiKeysGenerateHandler(dbOps: DatabaseOperations) {
-	return async (req: Request): Promise<Response> => {
+	return async (req: Request, caller: ApiKeyCaller = {}): Promise<Response> => {
 		try {
 			const body = await req.json();
 			const { name, role = "api-only" } = body;
@@ -51,7 +51,7 @@ export function createApiKeysGenerateHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			const result = await generateApiKey(dbOps, name.trim(), role);
+			const result = await generateApiKey(dbOps, name.trim(), role, caller);
 			const response: ApiKeyGenerationResult = {
 				id: result.id,
 				name: result.name,
@@ -71,33 +71,14 @@ export function createApiKeysGenerateHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-export function createApiKeyGetHandler(dbOps: DatabaseOperations) {
-	return (name: string): Response => {
-		try {
-			const apiKey = getApiKey(dbOps, name);
-			if (!apiKey) {
-				return errorResponse(NotFound(`API key '${name}' not found`));
-			}
-
-			const response = {
-				success: true,
-				data: apiKey,
-			};
-
-			return new Response(JSON.stringify(response), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		} catch (error) {
-			return errorResponse(error);
-		}
-	};
-}
-
 export function createApiKeyDisableHandler(dbOps: DatabaseOperations) {
-	return async (_req: Request, name: string): Promise<Response> => {
+	return async (
+		_req: Request,
+		name: string,
+		caller: ApiKeyCaller = {},
+	): Promise<Response> => {
 		try {
-			await disableApiKey(dbOps, name);
+			await disableApiKey(dbOps, name, caller);
 			const response = {
 				success: true,
 				message: `API key '${name}' disabled successfully`,
@@ -114,9 +95,13 @@ export function createApiKeyDisableHandler(dbOps: DatabaseOperations) {
 }
 
 export function createApiKeyEnableHandler(dbOps: DatabaseOperations) {
-	return async (_req: Request, name: string): Promise<Response> => {
+	return async (
+		_req: Request,
+		name: string,
+		caller: ApiKeyCaller = {},
+	): Promise<Response> => {
 		try {
-			await enableApiKey(dbOps, name);
+			await enableApiKey(dbOps, name, caller);
 			const response = {
 				success: true,
 				message: `API key '${name}' enabled successfully`,
@@ -133,9 +118,13 @@ export function createApiKeyEnableHandler(dbOps: DatabaseOperations) {
 }
 
 export function createApiKeyDeleteHandler(dbOps: DatabaseOperations) {
-	return async (_req: Request, name: string): Promise<Response> => {
+	return async (
+		_req: Request,
+		name: string,
+		caller: ApiKeyCaller = {},
+	): Promise<Response> => {
 		try {
-			await deleteApiKey(dbOps, name);
+			await deleteApiKey(dbOps, name, caller);
 			const response = {
 				success: true,
 				message: `API key '${name}' deleted successfully`,
@@ -182,6 +171,7 @@ export function createApiKeyUpdateRoleHandler(dbOps: DatabaseOperations) {
 		req: Request,
 		keyId: string,
 		currentApiKeyId?: string,
+		caller: ApiKeyCaller = {},
 	): Promise<Response> => {
 		try {
 			const body = await req.json();
@@ -193,7 +183,7 @@ export function createApiKeyUpdateRoleHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			await updateApiKeyRole(dbOps, keyId, role, currentApiKeyId);
+			await updateApiKeyRole(dbOps, keyId, role, currentApiKeyId, caller);
 			const response = {
 				success: true,
 				message: `API key role updated to '${role}' successfully`,

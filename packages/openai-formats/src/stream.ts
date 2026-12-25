@@ -1,7 +1,8 @@
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
+import { encodeToolUseId, readThoughtSignature } from "./gemini";
 import type { TransformStreamContext } from "./types";
-import { normalizeOpenAIInputUsage } from "./usage";
-import { repairTruncatedToolJson } from "./utils";
+import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
+import { mapOpenAIFinishReason } from "./utils";
 
 const log = new Logger("openai-formats");
 
@@ -9,8 +10,62 @@ const SAFE_STREAM_ERROR_TYPE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const SAFE_STREAM_ERROR_CODE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_STREAM_ERROR_MESSAGE_LENGTH = 1_024;
 
+/**
+ * Downstream silence after which a translated stream sends an Anthropic
+ * `ping`. Tool-call arguments are buffered until [DONE], and some upstreams
+ * (oMLX behind LiteLLM) send nothing while a tool call is generated, so a
+ * long tool call would otherwise leave the client with no bytes until the
+ * guard's 120 s body-idle watchdog cuts the stream (#633). Matches the
+ * precommit-rescue ping cadence. Claude Code honours at most 30 consecutive
+ * pings before its 300 s idle floor applies, so 25 s covers ~17.5 min.
+ */
+export const DEFAULT_KEEPALIVE_INTERVAL_MS = 25_000;
+
+/**
+ * Pings stop once the upstream body has been silent this long, so a hung
+ * upstream still trips the guard's idle watchdog. 32k output tokens at
+ * ~44 tok/s is ~12 min; LiteLLM's chat lane stream_timeout is 960 s.
+ */
+export const DEFAULT_KEEPALIVE_MAX_UPSTREAM_SILENCE_MS = 15 * 60_000;
+
+export interface KeepaliveScheduler {
+	now(): number;
+	setInterval(callback: () => void, intervalMs: number): unknown;
+	clearInterval(handle: unknown): void;
+}
+
+const defaultKeepaliveScheduler: KeepaliveScheduler = {
+	now: () => performance.now(),
+	setInterval(callback, intervalMs) {
+		const timer = setInterval(callback, intervalMs);
+		(timer as { unref?: () => void }).unref?.();
+		return timer;
+	},
+	clearInterval(handle) {
+		clearInterval(handle as ReturnType<typeof setInterval>);
+	},
+};
+
+/**
+ * Bun calls the WHATWG transformer `cancel` callback when the readable side
+ * is cancelled or the writable side aborts, but neither lib.dom nor bun-types
+ * declares it yet.
+ */
+type CancellableTransformer<I, O> = Transformer<I, O> & {
+	cancel?: (reason: unknown) => void | PromiseLike<void>;
+};
+
 export interface TransformStreamingResponseOptions {
 	contextWindowForModel?: (model: string) => number | undefined;
+	/**
+	 * Count output as total_tokens - prompt_tokens when that is larger than
+	 * completion_tokens (Gemini leaves thinking tokens out of completion_tokens).
+	 */
+	outputTokensFromTotal?: boolean;
+	/** Non-positive disables the keepalive ping. */
+	keepaliveIntervalMs?: number;
+	keepaliveMaxUpstreamSilenceMs?: number;
+	keepaliveScheduler?: KeepaliveScheduler;
 }
 
 /**
@@ -40,102 +95,109 @@ export function sanitizeHeaders(headers: Headers): Headers {
 }
 
 /**
- * Emit a single content_block_delta event with the complete accumulated JSON.
- * Mirrors qwen-code's StreamingToolCallParser: buffer all chunks, emit at stream end.
+ * Enqueue one complete Anthropic SSE frame (`event: ...\ndata: ...\n\n`) in a
+ * single Uint8Array chunk so downstream zero-alloc fast paths (unified SSE
+ * pipeline) can match without buffering/re-joining.
+ */
+function emitSseEvent(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	event: string,
+	payload: unknown,
+): void {
+	controller.enqueue(
+		encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`),
+	);
+}
+
+const PING_FRAME_BYTES = new TextEncoder().encode(
+	`event: ping\ndata: {"type":"ping"}\n\n`,
+);
+
+function hasAnyKey(record: Record<number, number>): boolean {
+	for (const _ in record) {
+		return true;
+	}
+	return false;
+}
+
+type ValidatedToolArguments =
+	| { valid: true; json: string }
+	| { valid: false; reason: "overflow" | "invalid_json" | "non_object" };
+
+/**
+ * Validate accumulated tool-call arguments at stream end.
+ * Mirrors QwenLM/qwen-code@b754fcab StreamingToolCallParser:
+ * - An empty/whitespace buffer is a legal no-argument tool call, normalized to `{}`.
+ * - Any non-empty buffer must parse as a complete JSON object; truncated,
+ *   unparseable, non-object, or length-overflowed buffers are rejected so a
+ *   partial buffer is never certified as a successful `tool_use` completion.
+ */
+function validateToolCallArguments(
+	accumulated: string,
+	overflowed: boolean,
+): ValidatedToolArguments {
+	if (overflowed) {
+		return { valid: false, reason: "overflow" };
+	}
+	if (accumulated.trim().length === 0) {
+		return { valid: true, json: "{}" };
+	}
+	try {
+		const parsed: unknown = JSON.parse(accumulated);
+		if (
+			typeof parsed !== "object" ||
+			parsed === null ||
+			Array.isArray(parsed)
+		) {
+			return { valid: false, reason: "non_object" };
+		}
+		return { valid: true, json: accumulated };
+	} catch {
+		return { valid: false, reason: "invalid_json" };
+	}
+}
+
+/**
+ * Emit a single content_block_delta event with validated complete JSON.
  */
 function emitToolCallJson(
 	controller: TransformStreamDefaultController,
 	encoder: TextEncoder,
 	index: number,
-	accumulated: string,
+	validJson: string,
 ) {
-	const repair = repairTruncatedToolJson(accumulated);
-	const finalJson = accumulated + repair;
-
-	// Validate the result is parseable JSON
-	try {
-		JSON.parse(finalJson);
-	} catch {
-		log.warn(
-			`Tool call JSON at index ${index} still invalid after repair: ${finalJson.slice(0, 200)}`,
-		);
-	}
-
 	const contentBlockDelta = {
 		type: "content_block_delta",
 		index,
 		delta: {
 			type: "input_json_delta",
-			partial_json: finalJson,
+			partial_json: validJson,
 		},
 	};
-	controller.enqueue(encoder.encode(`event: content_block_delta\n`));
-	controller.enqueue(
-		encoder.encode(`data: ${JSON.stringify(contentBlockDelta)}\n\n`),
-	);
+	emitSseEvent(controller, encoder, "content_block_delta", contentBlockDelta);
 }
 
 /**
- * Emit content_block_stop, message_delta, and message_stop events.
- * Shared between [DONE] handler and flush handler.
- *
- * @param toolCallBlockIndices - Maps OpenAI tool_call delta index → Anthropic block index.
- *   Pass null when stopReason is "end_turn" (text-only response).
- * @param endTurnBlockIndex - Anthropic block index to close when stopReason is "end_turn".
- *   May be a text block or a thinking block depending on the stream pattern.
+ * Emit message_delta and message_stop events. Callers close every open content
+ * block before calling this so every stop_reason (`end_turn`, `max_tokens`,
+ * `tool_use`, etc.) preserves strict Anthropic block lifecycle ordering.
  */
 function emitStreamEnd(
 	controller: TransformStreamDefaultController,
 	encoder: TextEncoder,
 	contextWindowSize: number | undefined,
-	stopReason: "tool_use" | "end_turn",
+	stopReason: string,
 	promptTokens: number | undefined,
 	completionTokens: number,
-	toolCallBlockIndices: Record<number, number> | null,
 	cacheReadInputTokens: number | undefined,
 	cacheCreationInputTokens: number | undefined,
-	endTurnBlockIndex = 0,
 ) {
 	const normalizedInput = normalizeOpenAIInputUsage(
 		promptTokens,
 		cacheReadInputTokens,
 		cacheCreationInputTokens,
 	);
-
-	// Send content_block_stop for all blocks
-	if (toolCallBlockIndices) {
-		// Tool call blocks — use Anthropic block indices (not OpenAI tool_call indices)
-		for (const anthropicIdx of Object.values(toolCallBlockIndices)) {
-			const contentBlockStop = {
-				type: "content_block_stop",
-				index: anthropicIdx,
-			};
-			controller.enqueue(
-				encoder.encode(`event: content_block_stop
-`),
-			);
-			controller.enqueue(
-				encoder.encode(`data: ${JSON.stringify(contentBlockStop)}
-
-`),
-			);
-		}
-	} else if (stopReason === "end_turn") {
-		// Text or thinking block — use the assigned Anthropic block index
-		const contentBlockStop = {
-			type: "content_block_stop",
-			index: endTurnBlockIndex,
-		};
-		controller.enqueue(
-			encoder.encode(`event: content_block_stop
-`),
-		);
-		controller.enqueue(
-			encoder.encode(`data: ${JSON.stringify(contentBlockStop)}
-
-`),
-		);
-	}
 
 	// Send message_delta with appropriate stop_reason
 	const advertisedContextWindow =
@@ -181,19 +243,13 @@ function emitStreamEnd(
 				}
 			: {}),
 	};
-	controller.enqueue(encoder.encode(`event: message_delta\n`));
-	controller.enqueue(
-		encoder.encode(`data: ${JSON.stringify(messageDelta)}\n\n`),
-	);
+	emitSseEvent(controller, encoder, "message_delta", messageDelta);
 
 	// Send message_stop
 	const messageStop = {
 		type: "message_stop",
 	};
-	controller.enqueue(encoder.encode(`event: message_stop\n`));
-	controller.enqueue(
-		encoder.encode(`data: ${JSON.stringify(messageStop)}\n\n`),
-	);
+	emitSseEvent(controller, encoder, "message_stop", messageStop);
 }
 
 function emitMessageStart(
@@ -219,13 +275,34 @@ function emitMessageStart(
 			},
 		},
 	};
-	controller.enqueue(encoder.encode(`event: message_start\n`));
-	controller.enqueue(
-		encoder.encode(`data: ${JSON.stringify(messageStart)}\n\n`),
-	);
-	const ping = { type: "ping" };
-	controller.enqueue(encoder.encode(`event: ping\n`));
-	controller.enqueue(encoder.encode(`data: ${JSON.stringify(ping)}\n\n`));
+	emitSseEvent(controller, encoder, "message_start", messageStart);
+	emitPing(controller);
+}
+
+function emitPing(controller: TransformStreamDefaultController): void {
+	controller.enqueue(PING_FRAME_BYTES);
+}
+
+/** Record each downstream write so the keepalive pings only into silence. */
+function trackDownstreamWrites(
+	controller: TransformStreamDefaultController<Uint8Array>,
+	onWrite: () => void,
+): TransformStreamDefaultController<Uint8Array> {
+	return {
+		get desiredSize() {
+			return controller.desiredSize;
+		},
+		enqueue(chunk) {
+			onWrite();
+			controller.enqueue(chunk);
+		},
+		error(reason) {
+			controller.error(reason);
+		},
+		terminate() {
+			controller.terminate();
+		},
+	};
 }
 
 function emitContentBlockStop(
@@ -234,10 +311,177 @@ function emitContentBlockStop(
 	index: number,
 ): void {
 	const contentBlockStop = { type: "content_block_stop", index };
-	controller.enqueue(encoder.encode(`event: content_block_stop\n`));
-	controller.enqueue(
-		encoder.encode(`data: ${JSON.stringify(contentBlockStop)}\n\n`),
+	emitSseEvent(controller, encoder, "content_block_stop", contentBlockStop);
+}
+
+function closeOpenBlock(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	context: TransformStreamContext,
+): void {
+	if (!context.openBlock) return;
+	emitContentBlockStop(controller, encoder, context.openBlock.index);
+	context.openBlock = null;
+}
+
+function emitContentBlockStart(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	index: number,
+	kind: "thinking" | "text",
+): void {
+	const contentBlockStart = {
+		type: "content_block_start",
+		index,
+		content_block:
+			kind === "thinking"
+				? { type: "thinking", thinking: "" }
+				: { type: "text", text: "" },
+	};
+	emitSseEvent(controller, encoder, "content_block_start", contentBlockStart);
+}
+
+function emitContentBlockDelta(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	index: number,
+	kind: "thinking" | "text",
+	value: string,
+): void {
+	const contentBlockDelta = {
+		type: "content_block_delta",
+		index,
+		delta:
+			kind === "thinking"
+				? { type: "thinking_delta", thinking: value }
+				: { type: "text_delta", text: value },
+	};
+	emitSseEvent(controller, encoder, "content_block_delta", contentBlockDelta);
+}
+
+/**
+ * Emit a thinking or text delta, opening a fresh block at the next monotonic
+ * index whenever the open block is of the other kind (or none is open).
+ * Reasoning providers can switch back and forth within one response (e.g. a
+ * leading "\n" of content, then reasoning, then the answer). A delta must never
+ * target a block that was already stopped: Claude Code aborts the stream on it.
+ *
+ * Once a tool_use block has started it stays open until its buffered arguments
+ * are emitted at stream end, and an Anthropic stream completes each block
+ * before the next one starts, so thinking/text arriving after that point is
+ * deferred and replayed by replayDeferredBlocks after the tool blocks close.
+ */
+function emitContentDelta(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	context: TransformStreamContext,
+	kind: "thinking" | "text",
+	value: string,
+): void {
+	if (hasAnyKey(context.toolCallBlockIndices)) {
+		const last = context.deferredBlocks.at(-1);
+		if (last?.kind === kind) {
+			last.content += value;
+		} else {
+			context.deferredBlocks.push({ kind, content: value });
+		}
+		return;
+	}
+
+	if (context.openBlock?.kind !== kind) {
+		closeOpenBlock(controller, encoder, context);
+		const index = context.nextBlockIndex++;
+		context.openBlock = { kind, index };
+		emitContentBlockStart(controller, encoder, index, kind);
+	}
+
+	emitContentBlockDelta(
+		controller,
+		encoder,
+		context.openBlock.index,
+		kind,
+		value,
 	);
+}
+
+function isCompleteToolArguments(buffer: string): boolean {
+	if (!buffer.trim()) return true;
+	try {
+		JSON.parse(buffer);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The accumulator slot for one streamed tool-call delta, by the collision
+ * rule of qwen-code's StreamingToolCallParser (QwenLM/qwen-code 4ef193f0): a
+ * known id keeps its slot; a new id at a provider index whose slot already
+ * holds a different, complete call takes the lowest free slot, and later
+ * id-less deltas at that provider index follow it. Everything else keeps the
+ * provider index, as before.
+ */
+function resolveToolCallSlot(
+	context: TransformStreamContext,
+	providerIdx: number,
+	id: string | undefined,
+): number {
+	if (!id) return context.toolCallIndexRemaps[providerIdx] ?? providerIdx;
+	const known = context.toolCallIdSlots[id];
+	if (known !== undefined) return known;
+	let slot = providerIdx;
+	const occupant = context.toolCallSlotIds[providerIdx];
+	if (occupant !== undefined && occupant !== id) {
+		if (
+			isCompleteToolArguments(context.toolCallAccumulators[providerIdx] ?? "")
+		) {
+			slot = 0;
+			while (context.toolCallAccumulators[slot] !== undefined) slot++;
+			context.toolCallIndexRemaps[providerIdx] = slot;
+		} else {
+			log.warn(
+				`Tool call ${id} reuses index ${providerIdx} while another call there is incomplete`,
+			);
+		}
+	}
+	context.toolCallIdSlots[id] = slot;
+	return slot;
+}
+
+/**
+ * tool_use blocks as [openaiIdx, anthropicIdx] pairs in Anthropic block order.
+ * Object iteration order is OpenAI tool_call index order, which only matches
+ * block (arrival) order when the provider numbers its tool calls ascending.
+ */
+function toolCallBlocksInOrder(
+	context: TransformStreamContext,
+): Array<[number, number]> {
+	return Object.entries(context.toolCallBlockIndices)
+		.map(([openaiIdx, anthropicIdx]): [number, number] => [
+			Number.parseInt(openaiIdx, 10),
+			anthropicIdx,
+		])
+		.sort((a, b) => a[1] - b[1]);
+}
+
+/**
+ * Replay thinking/text deferred behind open tool_use blocks as fresh,
+ * sequential blocks (start, one delta, stop each). Call only after every
+ * tool_use block has been closed.
+ */
+function replayDeferredBlocks(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	context: TransformStreamContext,
+): void {
+	for (const { kind, content } of context.deferredBlocks) {
+		const index = context.nextBlockIndex++;
+		emitContentBlockStart(controller, encoder, index, kind);
+		emitContentBlockDelta(controller, encoder, index, kind, content);
+		emitContentBlockStop(controller, encoder, index);
+	}
+	context.deferredBlocks = [];
 }
 
 function emitStreamError(
@@ -246,22 +490,18 @@ function emitStreamError(
 	context: TransformStreamContext,
 	errorValue: unknown,
 ): void {
-	if (context.terminalErrorSeen) return;
+	if (context.terminalErrorSeen || context.terminalEmitted) return;
 	emitMessageStart(controller, encoder, context);
 
-	// Close any blocks that were opened before the provider reported the error;
-	// never follow the error with a synthetic message_delta/message_stop pair.
-	if (context.hasSentThinkingBlockStart && !context.thinkingBlockClosed) {
-		emitContentBlockStop(controller, encoder, context.thinkingBlockIndex);
-		context.thinkingBlockClosed = true;
-	}
-	if (context.hasSentContentBlockStart && !context.textBlockClosed) {
-		emitContentBlockStop(controller, encoder, context.textBlockIndex);
-		context.textBlockClosed = true;
-	}
-	for (const anthropicIndex of Object.values(context.toolCallBlockIndices)) {
+	// Close any blocks that were opened before the provider reported the error
+	// and replay content held behind them, so every block is complete before
+	// the error; never follow the error with a synthetic message_delta/
+	// message_stop pair.
+	closeOpenBlock(controller, encoder, context);
+	for (const [, anthropicIndex] of toolCallBlocksInOrder(context)) {
 		emitContentBlockStop(controller, encoder, anthropicIndex);
 	}
+	replayDeferredBlocks(controller, encoder, context);
 
 	const error =
 		typeof errorValue === "object" && errorValue !== null
@@ -283,9 +523,178 @@ function emitStreamError(
 			...(code ? { code } : {}),
 		},
 	};
-	controller.enqueue(encoder.encode(`event: error\n`));
-	controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+	emitSseEvent(controller, encoder, "error", payload);
 	context.terminalErrorSeen = true;
+	context.terminalEmitted = true;
+}
+
+/**
+ * Emit the terminal Anthropic SSE boundary (`message_delta` + `message_stop`
+ * or `error`) from tracked upstream evidence. Guarantees at most one terminal
+ * event per stream, maps explicit `finish_reason` via `mapOpenAIFinishReason`,
+ * refuses to certify partial/truncated tool JSON or EOF without completion
+ * evidence, and preserves sentinel-free providers that sent an explicit finish.
+ */
+function finalizeStream(
+	controller: TransformStreamDefaultController,
+	encoder: TextEncoder,
+	context: TransformStreamContext,
+	trigger: "done" | "eof",
+): void {
+	if (context.terminalEmitted || context.terminalErrorSeen) {
+		return;
+	}
+
+	const explicitFinishReason = context.finishReason;
+
+	// Clean or abrupt EOF with neither `[DONE]` nor an explicit `finish_reason`:
+	// never manufacture `end_turn` or `tool_use`.
+	if (trigger === "eof" && explicitFinishReason === undefined) {
+		if (!context.hasSentStart) {
+			return;
+		}
+		log.warn(
+			"Stream ended at EOF without finish_reason or [DONE] — surfacing abrupt_stream_eof",
+		);
+		emitStreamError(controller, encoder, context, {
+			type: "abrupt_stream_eof",
+			message: "Upstream stream ended before a completion signal.",
+		});
+		return;
+	}
+
+	const toolBlocks = toolCallBlocksInOrder(context);
+	const hasToolBlocks = toolBlocks.length > 0;
+
+	if (hasToolBlocks) {
+		const validatedTools = toolBlocks.map(([openaiIdx, anthropicIdx]) => {
+			const accumulated = context.toolCallAccumulators[openaiIdx] ?? "";
+			const overflowed = context.toolCallOverflowed[openaiIdx] === true;
+			const result = validateToolCallArguments(accumulated, overflowed);
+			return {
+				openaiIdx,
+				anthropicIdx,
+				valid: result.valid,
+				json: result.valid ? result.json : undefined,
+			};
+		});
+		const hasInvalidTool = validatedTools.some((t) => !t.valid);
+
+		// Explicit length truncation is a valid protocol completion with
+		// `stop_reason: "max_tokens"` (never `"tool_use"` or `"end_turn"`).
+		// Frame all open blocks cleanly without fabricating repaired JSON for
+		// truncated tool arguments.
+		if (explicitFinishReason === "length") {
+			closeOpenBlock(controller, encoder, context);
+			for (const tool of validatedTools) {
+				if (tool.valid && tool.json !== undefined) {
+					emitToolCallJson(controller, encoder, tool.anthropicIdx, tool.json);
+				}
+				emitContentBlockStop(controller, encoder, tool.anthropicIdx);
+			}
+			replayDeferredBlocks(controller, encoder, context);
+			emitStreamEnd(
+				controller,
+				encoder,
+				context.contextWindowSize,
+				"max_tokens",
+				context.promptTokens,
+				context.completionTokens,
+				context.cacheReadInputTokens,
+				context.cacheCreationInputTokens,
+			);
+			context.terminalEmitted = true;
+			return;
+		}
+
+		// Never certify partial/truncated/overflowed tool JSON as a successful
+		// `tool_use` completion, even if upstream sent `finish_reason: "tool_calls"`
+		// or `[DONE]`.
+		if (hasInvalidTool) {
+			log.warn(
+				"Refusing tool_use completion with incomplete or invalid tool call JSON",
+			);
+			emitStreamError(controller, encoder, context, {
+				type: "incomplete_tool_call",
+				message:
+					"Upstream tool call arguments were incomplete or invalid JSON.",
+			});
+			return;
+		}
+
+		closeOpenBlock(controller, encoder, context);
+		for (const tool of validatedTools) {
+			if (tool.json !== undefined) {
+				emitToolCallJson(controller, encoder, tool.anthropicIdx, tool.json);
+			}
+			emitContentBlockStop(controller, encoder, tool.anthropicIdx);
+		}
+		replayDeferredBlocks(controller, encoder, context);
+		// Parity with non-streaming converters.ts: Gemini finishes tool-calling
+		// turns with `finish_reason: "stop"`, which maps to `tool_use` when valid
+		// tool calls were assembled; other explicit reasons map via
+		// `mapOpenAIFinishReason`.
+		const stopReason =
+			!explicitFinishReason || explicitFinishReason === "stop"
+				? "tool_use"
+				: mapOpenAIFinishReason(explicitFinishReason);
+		emitStreamEnd(
+			controller,
+			encoder,
+			context.contextWindowSize,
+			stopReason,
+			context.promptTokens,
+			context.completionTokens,
+			context.cacheReadInputTokens,
+			context.cacheCreationInputTokens,
+		);
+		context.terminalEmitted = true;
+		return;
+	}
+
+	if (
+		explicitFinishReason === "tool_calls" ||
+		explicitFinishReason === "function_call"
+	) {
+		log.warn(
+			`Upstream signaled finish_reason=${explicitFinishReason} with zero valid tool calls`,
+		);
+		emitStreamError(controller, encoder, context, {
+			type: "incomplete_tool_call",
+			message: "Upstream signaled tool_calls without any valid tool call.",
+		});
+		return;
+	}
+
+	if (context.openBlock) {
+		closeOpenBlock(controller, encoder, context);
+		emitStreamEnd(
+			controller,
+			encoder,
+			context.contextWindowSize,
+			mapOpenAIFinishReason(explicitFinishReason),
+			context.promptTokens,
+			context.completionTokens,
+			context.cacheReadInputTokens,
+			context.cacheCreationInputTokens,
+		);
+		context.terminalEmitted = true;
+		return;
+	}
+
+	if (context.hasSentStart && explicitFinishReason !== undefined) {
+		emitStreamEnd(
+			controller,
+			encoder,
+			context.contextWindowSize,
+			mapOpenAIFinishReason(explicitFinishReason),
+			context.promptTokens,
+			context.completionTokens,
+			context.cacheReadInputTokens,
+			context.cacheCreationInputTokens,
+		);
+		context.terminalEmitted = true;
+	}
 }
 
 /**
@@ -311,9 +720,271 @@ export function transformStreamingResponse(
 	// handler object) so it can be fully typed without `any` — the DOM lib's
 	// Transformer callbacks don't allow attaching arbitrary properties to `this`.
 	let streamContext: TransformStreamContext | null = null;
+
+	const scheduler = options.keepaliveScheduler ?? defaultKeepaliveScheduler;
+	const keepaliveIntervalMs =
+		options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_INTERVAL_MS;
+	const keepaliveMaxUpstreamSilenceMs =
+		options.keepaliveMaxUpstreamSilenceMs ??
+		DEFAULT_KEEPALIVE_MAX_UPSTREAM_SILENCE_MS;
+	let keepaliveTimer: unknown;
+	let lastUpstreamChunkAt = 0;
+	let lastDownstreamWriteAt = 0;
+	let downstream: TransformStreamDefaultController<Uint8Array> | null = null;
+	let cancelled = false;
+	const stopKeepalive = () => {
+		if (keepaliveTimer === undefined) return;
+		scheduler.clearInterval(keepaliveTimer);
+		keepaliveTimer = undefined;
+	};
+	const sendKeepalivePing = () => {
+		const context = streamContext;
+		if (
+			cancelled ||
+			!downstream ||
+			!context?.hasSentStart ||
+			context.terminalEmitted ||
+			context.terminalErrorSeen
+		) {
+			return;
+		}
+		const now = scheduler.now();
+		if (now - lastDownstreamWriteAt < keepaliveIntervalMs) return;
+		if (now - lastUpstreamChunkAt > keepaliveMaxUpstreamSilenceMs) return;
+		try {
+			emitPing(downstream);
+		} catch {
+			// The readable side is closed or errored; nothing can be sent.
+			stopKeepalive();
+		}
+	};
+
+	const processSseLine = (
+		rawLine: string,
+		controller: TransformStreamDefaultController<Uint8Array>,
+	): void => {
+		if (cancelled) return;
+		const context = streamContext;
+		if (!context) return;
+		const trimmed = rawLine.trim();
+		if (!trimmed.startsWith("data:")) return;
+
+		const dataStr = trimmed.slice(5).trim();
+
+		// Handle [DONE] marker
+		if (dataStr === "[DONE]") {
+			stopKeepalive();
+			context.doneSeen = true;
+			finalizeStream(controller, encoder, context, "done");
+			streamContext = null;
+			return;
+		}
+
+		// Parse OpenAI chunk
+		try {
+			const data = JSON.parse(dataStr);
+			if (context.terminalEmitted || context.terminalErrorSeen) return;
+
+			// Extract model from first chunk
+			if (!context.hasStarted && typeof data.model === "string") {
+				context.extractedModel = data.model;
+				context.contextWindowSize = options.contextWindowForModel?.(data.model);
+				context.hasStarted = true;
+			}
+
+			// OpenAI-compatible providers can send an error object inside an
+			// nominally successful SSE transport. Surface it as an Anthropic
+			// terminal error instead of manufacturing a normal completion.
+			if (data.error !== null && typeof data.error === "object") {
+				emitStreamError(controller, encoder, context, data.error);
+				stopKeepalive();
+				return;
+			}
+
+			// Extract usage data if present (typically in last chunk before [DONE],
+			// or after finish_reason on a choices: [] chunk).
+			if (data.usage) {
+				if (data.usage.prompt_tokens !== undefined) {
+					context.promptTokens = data.usage.prompt_tokens;
+				}
+				if (data.usage.completion_tokens !== undefined) {
+					context.completionTokens = data.usage.completion_tokens;
+				}
+				if (context.outputTokensFromTotal) {
+					context.completionTokens = resolveOpenAIOutputTokens(
+						{
+							prompt_tokens: context.promptTokens,
+							completion_tokens: context.completionTokens,
+							total_tokens: data.usage.total_tokens,
+						},
+						true,
+					);
+				}
+				// Extract cache statistics from prompt_tokens_details (Qwen/DashScope)
+				if (data.usage.prompt_tokens_details) {
+					const details = data.usage.prompt_tokens_details as {
+						cache_creation_input_tokens?: number;
+						cached_tokens?: number;
+					};
+					if (details.cache_creation_input_tokens !== undefined) {
+						context.cacheCreationInputTokens =
+							details.cache_creation_input_tokens;
+					}
+					if (details.cached_tokens !== undefined) {
+						context.cacheReadInputTokens = details.cached_tokens;
+					}
+				}
+			}
+
+			// Send message_start on the first ordinary chunk.
+			emitMessageStart(controller, encoder, context);
+
+			const choice = data.choices?.[0];
+			const delta = choice?.delta;
+
+			// reasoning_content, content and tool_calls can all share one
+			// delta. Handle thinking and text first so a combined delta
+			// yields thinking, text, tool_use, the non-streaming
+			// converter's order for the same message.
+			if (delta?.reasoning_content) {
+				emitContentDelta(
+					controller,
+					encoder,
+					context,
+					"thinking",
+					delta.reasoning_content,
+				);
+			}
+			if (delta?.content) {
+				emitContentDelta(controller, encoder, context, "text", delta.content);
+			}
+
+			// Handle tool call deltas — always buffer, never emit
+			if (delta?.tool_calls) {
+				for (const toolCall of delta.tool_calls) {
+					// Gemini sends no index: each of its calls arrives whole in
+					// one delta. Like qwen-code, take 0 and let the slot rules
+					// below keep several such calls apart.
+					const providerIdx = toolCall.index ?? 0;
+
+					// Validate tool call index bounds
+					if (
+						!Number.isSafeInteger(providerIdx) ||
+						providerIdx < 0 ||
+						providerIdx >= context.maxToolCallIndex
+					) {
+						log.warn(
+							`Invalid tool call index: ${providerIdx} (max: ${context.maxToolCallIndex})`,
+						);
+						continue;
+					}
+					const idx = resolveToolCallSlot(context, providerIdx, toolCall.id);
+					if (idx >= context.maxToolCallIndex) {
+						log.warn(
+							`Tool call slot ${idx} exceeds max ${context.maxToolCallIndex}`,
+						);
+						continue;
+					}
+
+					// Send content_block_start on first tool call chunk.
+					// Assign a monotonic Anthropic block index — do NOT reuse the
+					// OpenAI tool_call delta index, which always starts at 0 and
+					// would collide with a text content block also at index 0.
+					if (context.toolCallAccumulators[idx] === undefined) {
+						if (!toolCall.id || !toolCall.function?.name) {
+							log.warn(`Missing tool call id or name for index: ${idx}`);
+							continue;
+						}
+						context.encounteredToolCall = true;
+						// Close the open thinking/text block before the tool block
+						closeOpenBlock(controller, encoder, context);
+						context.toolCallAccumulators[idx] = "";
+						context.toolCallSlotIds[idx] = toolCall.id;
+						const anthropicBlockIdx = context.nextBlockIndex++;
+						context.toolCallBlockIndices[idx] = anthropicBlockIdx;
+						const contentBlockStart = {
+							type: "content_block_start",
+							index: anthropicBlockIdx,
+							content_block: {
+								type: "tool_use",
+								// A Gemini thought signature rides in the id
+								// Claude Code sees (see gemini.ts).
+								id: encodeToolUseId(
+									toolCall.id,
+									readThoughtSignature(toolCall),
+								),
+								name: toolCall.function.name,
+								input: {},
+							},
+						};
+						emitSseEvent(
+							controller,
+							encoder,
+							"content_block_start",
+							contentBlockStart,
+						);
+					}
+
+					// Buffer argument chunk with cumulative maxToolCallLength
+					// enforcement (mirrors qwen-code's StreamingToolCallParser:
+					// currentBuffer + chunk, emit complete JSON at stream end).
+					if (context.toolCallOverflowed[idx]) {
+						continue;
+					}
+					const newArgs = toolCall.function?.arguments || "";
+					const prevArgs = context.toolCallAccumulators[idx] || "";
+					const nextLen = prevArgs.length + newArgs.length;
+					if (nextLen > context.maxToolCallLength) {
+						log.warn(
+							`Tool call arguments exceed max length for index ${idx} (${nextLen}/${context.maxToolCallLength})`,
+						);
+						context.toolCallOverflowed[idx] = true;
+						continue;
+					}
+					context.toolCallAccumulators[idx] = prevArgs + newArgs;
+				}
+			}
+
+			// Record explicit upstream finish_reason without finalizing early so
+			// trailing usage chunks arriving before [DONE] / EOF are preserved.
+			const rawFinishReason = choice?.finish_reason;
+			if (typeof rawFinishReason === "string" && rawFinishReason.length > 0) {
+				if (rawFinishReason === "error" || rawFinishReason === "error_finish") {
+					const errorMessage =
+						typeof delta?.content === "string" && delta.content.trim()
+							? delta.content.trim()
+							: `Upstream finished with ${rawFinishReason}`;
+					emitStreamError(controller, encoder, context, {
+						type: "api_error",
+						code: rawFinishReason,
+						message: errorMessage,
+					});
+					stopKeepalive();
+					return;
+				}
+				if (context.finishReason === undefined) {
+					context.finishReason = rawFinishReason;
+				}
+			}
+		} catch (_parseError) {
+			// Ignore JSON parse errors for malformed chunks
+		}
+	};
+
 	const transformedBody = response.body.pipeThrough(
 		new TransformStream<Uint8Array, Uint8Array>({
-			start(_controller) {
+			start(rawController) {
+				downstream = trackDownstreamWrites(rawController, () => {
+					lastDownstreamWriteAt = scheduler.now();
+				});
+				lastUpstreamChunkAt = scheduler.now();
+				lastDownstreamWriteAt = lastUpstreamChunkAt;
+				if (Number.isFinite(keepaliveIntervalMs) && keepaliveIntervalMs > 0) {
+					keepaliveTimer = scheduler.setInterval(
+						sendKeepalivePing,
+						keepaliveIntervalMs,
+					);
+				}
 				// Initialize context object for streaming state
 				streamContext = {
 					buffer: "",
@@ -321,484 +992,102 @@ export function transformStreamingResponse(
 					extractedModel: "unknown",
 					contextWindowSize: undefined,
 					hasSentStart: false,
-					hasSentContentBlockStart: false,
-					hasSentThinkingBlockStart: false,
-					thinkingBlockClosed: false,
-					textBlockClosed: false,
-					thinkingBlockIndex: 0,
-					textBlockIndex: 0,
+					openBlock: null,
+					deferredBlocks: [],
 					promptTokens: undefined,
 					completionTokens: 0,
 					encounteredToolCall: false,
+					finishReason: undefined,
+					doneSeen: false,
+					terminalEmitted: false,
 					terminalErrorSeen: false,
 					toolCallAccumulators: {},
+					toolCallOverflowed: {},
 					nextBlockIndex: 0,
 					toolCallBlockIndices: {},
+					toolCallIdSlots: {},
+					toolCallSlotIds: {},
+					toolCallIndexRemaps: {},
+					outputTokensFromTotal: options.outputTokensFromTotal === true,
 					maxToolCallLength: 1_000_000,
 					maxToolCallIndex: 100,
 				};
 			},
-			transform(chunk, controller) {
+			transform(chunk, rawController) {
+				if (cancelled) return;
+				lastUpstreamChunkAt = scheduler.now();
+				const controller = downstream ?? rawController;
 				try {
 					if (!streamContext) {
-						log.error("TransformStream context not initialized");
 						return;
 					}
-					// Bind to a non-null local so TypeScript's null-narrowing holds for
-					// the rest of this call. The outer `streamContext` is itself
-					// reassigned later in this same function (on [DONE]) and in
-					// `flush`, which would otherwise widen it back to `T | null` at
-					// every use below.
+					const decoded = decoder.decode(chunk, { stream: true });
+					if (!decoded) return;
 					const context = streamContext;
-					// Decode the chunk and add to buffer
-					context.buffer += decoder.decode(chunk, { stream: true });
-					const lines = context.buffer.split("\n");
-					// Keep incomplete line in buffer
-					context.buffer = lines.pop() || "";
-
-					for (const line of lines) {
-						const trimmed = line.trim();
-						if (!trimmed?.startsWith("data:")) continue;
-
-						const dataStr = trimmed.slice(5).trim();
-
-						// Handle [DONE] marker
-						if (dataStr === "[DONE]") {
-							if (context.terminalErrorSeen) {
-								streamContext = null;
-								continue;
-							}
-							if (context.encounteredToolCall) {
-								// Emit buffered JSON for all tool calls, then stop events.
-								// Use Anthropic block indices (from toolCallBlockIndices), not OpenAI tool_call indices.
-								for (const [openaiIdx, anthropicIdx] of Object.entries(
-									context.toolCallBlockIndices,
-								)) {
-									const numIdx = Number.parseInt(openaiIdx, 10);
-									const accumulated =
-										context.toolCallAccumulators[numIdx] || "";
-									emitToolCallJson(
-										controller,
-										encoder,
-										anthropicIdx,
-										accumulated,
-									);
-								}
-								emitStreamEnd(
-									controller,
-									encoder,
-									context.contextWindowSize,
-									"tool_use",
-									context.promptTokens,
-									context.completionTokens,
-									context.toolCallBlockIndices,
-									context.cacheReadInputTokens,
-									context.cacheCreationInputTokens,
-								);
-							} else if (context.hasSentContentBlockStart) {
-								// If text block was closed mid-stream (content→thinking transition),
-								// close the thinking block instead
-								const lastBlockIndex = context.textBlockClosed
-									? context.thinkingBlockIndex
-									: context.textBlockIndex;
-								emitStreamEnd(
-									controller,
-									encoder,
-									context.contextWindowSize,
-									"end_turn",
-									context.promptTokens,
-									context.completionTokens,
-									null,
-									context.cacheReadInputTokens,
-									context.cacheCreationInputTokens,
-									lastBlockIndex,
-								);
-							} else if (context.hasSentThinkingBlockStart) {
-								// Reasoning-only stream: emitStreamEnd closes block via end_turn branch
-								emitStreamEnd(
-									controller,
-									encoder,
-									context.contextWindowSize,
-									"end_turn",
-									context.promptTokens,
-									context.completionTokens,
-									null,
-									context.cacheReadInputTokens,
-									context.cacheCreationInputTokens,
-									context.thinkingBlockIndex,
-								);
-							}
-
-							// Cleanup entire context after stream completion
-							streamContext = null;
-							continue;
+					// Linear indexOf scan avoids re-scanning accumulated prefix on every
+					// TCP chunk when a long data line spans multiple chunks, and avoids
+					// split() array allocation.
+					const nlInChunk = decoded.indexOf("\n");
+					if (nlInChunk === -1) {
+						context.buffer += decoded;
+						return;
+					}
+					const firstLine = context.buffer + decoded.slice(0, nlInChunk);
+					context.buffer = "";
+					processSseLine(firstLine, controller);
+					let pos = nlInChunk + 1;
+					while (pos < decoded.length) {
+						if (cancelled || !streamContext) return;
+						const nextNl = decoded.indexOf("\n", pos);
+						if (nextNl === -1) {
+							streamContext.buffer = decoded.slice(pos);
+							break;
 						}
-
-						// Parse OpenAI chunk
-						try {
-							const data = JSON.parse(dataStr);
-							if (context.terminalErrorSeen) continue;
-
-							// Extract model from first chunk
-							if (!context.hasStarted && typeof data.model === "string") {
-								context.extractedModel = data.model;
-								context.contextWindowSize = options.contextWindowForModel?.(
-									data.model,
-								);
-								context.hasStarted = true;
-							}
-
-							// OpenAI-compatible providers can send an error object inside an
-							// nominally successful SSE transport. Surface it as an Anthropic
-							// terminal error instead of manufacturing a normal completion.
-							if (data.error !== null && typeof data.error === "object") {
-								emitStreamError(controller, encoder, context, data.error);
-								continue;
-							}
-
-							// Extract usage data if present (typically in last chunk before [DONE])
-							if (data.usage) {
-								if (data.usage.prompt_tokens !== undefined) {
-									context.promptTokens = data.usage.prompt_tokens;
-								}
-								if (data.usage.completion_tokens !== undefined) {
-									context.completionTokens = data.usage.completion_tokens;
-								}
-								// Extract cache statistics from prompt_tokens_details (Qwen/DashScope)
-								if (data.usage.prompt_tokens_details) {
-									const details = data.usage.prompt_tokens_details as {
-										cache_creation_input_tokens?: number;
-										cached_tokens?: number;
-									};
-									if (details.cache_creation_input_tokens !== undefined) {
-										context.cacheCreationInputTokens =
-											details.cache_creation_input_tokens;
-									}
-									if (details.cached_tokens !== undefined) {
-										context.cacheReadInputTokens = details.cached_tokens;
-									}
-								}
-							}
-
-							// Send message_start on the first ordinary chunk.
-							emitMessageStart(controller, encoder, context);
-
-							const delta = data.choices?.[0]?.delta;
-
-							// Handle tool call deltas — always buffer, never emit
-							if (delta?.tool_calls) {
-								for (const toolCall of delta.tool_calls) {
-									context.encounteredToolCall = true;
-									const idx = toolCall.index;
-
-									// Validate tool call index bounds
-									if (
-										typeof idx !== "number" ||
-										idx < 0 ||
-										idx >= context.maxToolCallIndex
-									) {
-										log.warn(
-											`Invalid tool call index: ${idx} (max: ${context.maxToolCallIndex})`,
-										);
-										continue;
-									}
-
-									// Send content_block_start on first tool call chunk.
-									// Assign a monotonic Anthropic block index — do NOT reuse the
-									// OpenAI tool_call delta index, which always starts at 0 and
-									// would collide with a text content block also at index 0.
-									if (context.toolCallAccumulators[idx] === undefined) {
-										if (!toolCall.id || !toolCall.function?.name) {
-											log.warn(
-												`Missing tool call id or name for index: ${idx}`,
-											);
-											continue;
-										}
-										// Close thinking block before first tool block if not already closed
-										if (
-											context.hasSentThinkingBlockStart &&
-											!context.thinkingBlockClosed
-										) {
-											context.thinkingBlockClosed = true;
-											const thinkingStop = {
-												type: "content_block_stop",
-												index: context.thinkingBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(
-													`data: ${JSON.stringify(thinkingStop)}\n\n`,
-												),
-											);
-										}
-										// Close text block before first tool block if not already closed
-										if (
-											context.hasSentContentBlockStart &&
-											!context.textBlockClosed
-										) {
-											context.textBlockClosed = true;
-											const textStop = {
-												type: "content_block_stop",
-												index: context.textBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(`data: ${JSON.stringify(textStop)}\n\n`),
-											);
-										}
-										context.toolCallAccumulators[idx] = "";
-										const anthropicBlockIdx = context.nextBlockIndex++;
-										context.toolCallBlockIndices[idx] = anthropicBlockIdx;
-										const contentBlockStart = {
-											type: "content_block_start",
-											index: anthropicBlockIdx,
-											content_block: {
-												type: "tool_use",
-												id: toolCall.id,
-												name: toolCall.function.name,
-												input: {},
-											},
-										};
-										controller.enqueue(
-											encoder.encode(`event: content_block_start\n`),
-										);
-										controller.enqueue(
-											encoder.encode(
-												`data: ${JSON.stringify(contentBlockStart)}\n\n`,
-											),
-										);
-									}
-
-									// Buffer argument chunk (mirrors qwen-code's StreamingToolCallParser:
-									// currentBuffer + chunk, emit complete JSON at stream end)
-									const newArgs = toolCall.function?.arguments || "";
-									if (newArgs.length > context.maxToolCallLength) {
-										log.warn(
-											`Tool call arguments exceed max length for index ${idx} (${newArgs.length}/${context.maxToolCallLength})`,
-										);
-										continue;
-									}
-									context.toolCallAccumulators[idx] =
-										(context.toolCallAccumulators[idx] || "") + newArgs;
-								}
-							} else {
-								// reasoning_content and content can coexist in one delta — handle both
-								if (delta?.reasoning_content) {
-									// DeepSeek/reasoning providers emit reasoning_content before text.
-									// Map to Anthropic thinking block using monotonic nextBlockIndex.
-									if (!context.hasSentThinkingBlockStart) {
-										context.hasSentThinkingBlockStart = true;
-										// Close text block first if one was already emitted
-										if (
-											context.hasSentContentBlockStart &&
-											!context.textBlockClosed
-										) {
-											context.textBlockClosed = true;
-											const textStop = {
-												type: "content_block_stop",
-												index: context.textBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(`data: ${JSON.stringify(textStop)}\n\n`),
-											);
-										}
-										context.thinkingBlockIndex = context.nextBlockIndex++;
-										const thinkingBlockStart = {
-											type: "content_block_start",
-											index: context.thinkingBlockIndex,
-											content_block: {
-												type: "thinking",
-												thinking: "",
-											},
-										};
-										controller.enqueue(
-											encoder.encode(`event: content_block_start\n`),
-										);
-										controller.enqueue(
-											encoder.encode(
-												`data: ${JSON.stringify(thinkingBlockStart)}\n\n`,
-											),
-										);
-									}
-
-									const thinkingDelta = {
-										type: "content_block_delta",
-										index: context.thinkingBlockIndex,
-										delta: {
-											type: "thinking_delta",
-											thinking: delta.reasoning_content,
-										},
-									};
-									controller.enqueue(
-										encoder.encode(`event: content_block_delta\n`),
-									);
-									controller.enqueue(
-										encoder.encode(
-											`data: ${JSON.stringify(thinkingDelta)}\n\n`,
-										),
-									);
-								}
-								if (delta?.content) {
-									// Send content_block_start on first content.
-									// Use the monotonic nextBlockIndex so the text block index
-									// never collides with any tool_use blocks.
-									if (!context.hasSentContentBlockStart) {
-										context.hasSentContentBlockStart = true;
-										context.textBlockIndex = context.nextBlockIndex++;
-
-										// Close thinking block first if one was emitted
-										if (
-											context.hasSentThinkingBlockStart &&
-											!context.thinkingBlockClosed
-										) {
-											context.thinkingBlockClosed = true;
-											const thinkingStop = {
-												type: "content_block_stop",
-												index: context.thinkingBlockIndex,
-											};
-											controller.enqueue(
-												encoder.encode(`event: content_block_stop\n`),
-											);
-											controller.enqueue(
-												encoder.encode(
-													`data: ${JSON.stringify(thinkingStop)}\n\n`,
-												),
-											);
-										}
-
-										const contentBlockStart = {
-											type: "content_block_start",
-											index: context.textBlockIndex,
-											content_block: {
-												type: "text",
-												text: "",
-											},
-										};
-										controller.enqueue(
-											encoder.encode(`event: content_block_start\n`),
-										);
-										controller.enqueue(
-											encoder.encode(
-												`data: ${JSON.stringify(contentBlockStart)}\n\n`,
-											),
-										);
-									}
-
-									// Send content delta
-									const contentBlockDelta = {
-										type: "content_block_delta",
-										index: context.textBlockIndex,
-										delta: {
-											type: "text_delta",
-											text: delta.content,
-										},
-									};
-									controller.enqueue(
-										encoder.encode(`event: content_block_delta\n`),
-									);
-									controller.enqueue(
-										encoder.encode(
-											`data: ${JSON.stringify(contentBlockDelta)}\n\n`,
-										),
-									);
-								}
-							}
-						} catch (_parseError) {
-							// Ignore JSON parse errors for malformed chunks
-						}
+						processSseLine(decoded.slice(pos, nextNl), controller);
+						pos = nextNl + 1;
 					}
 				} catch (error) {
 					log.error("Error in transform:", error);
 				}
 			},
-			flush(controller) {
-				if (!streamContext) return;
-				// Bind to a non-null local so TypeScript's null-narrowing holds for
-				// the rest of this call (see `transform` above for why).
-				const context = streamContext;
-				if (context.terminalErrorSeen) {
+			flush(rawController) {
+				stopKeepalive();
+				if (cancelled || !streamContext) {
 					streamContext = null;
 					return;
 				}
-
-				// Stream ended without [DONE] (e.g. timeout/truncation).
-				// Emit buffered JSON + stop events so the client gets a valid response.
-				if (
-					context.encounteredToolCall &&
-					Object.keys(context.toolCallAccumulators).length > 0
-				) {
-					log.warn(
-						"Stream terminated without [DONE] — emitting buffered tool calls + stop events",
-					);
-					for (const [openaiIdx, anthropicIdx] of Object.entries(
-						context.toolCallBlockIndices,
-					)) {
-						const numIdx = Number.parseInt(openaiIdx, 10);
-						const accumulated = context.toolCallAccumulators[numIdx] || "";
-						emitToolCallJson(controller, encoder, anthropicIdx, accumulated);
+				const controller = downstream ?? rawController;
+				// Flush any remaining UTF-8 bytes and non-newline-terminated trailing
+				// SSE line before evaluating terminal evidence so trailing finish_reason,
+				// usage, or [DONE] frames are never dropped.
+				const tailDecoded = decoder.decode();
+				const trailing = streamContext.buffer + tailDecoded;
+				streamContext.buffer = "";
+				if (trailing.length > 0) {
+					let pos = 0;
+					while (pos < trailing.length && streamContext && !cancelled) {
+						const nextNl = trailing.indexOf("\n", pos);
+						if (nextNl === -1) {
+							processSseLine(trailing.slice(pos), controller);
+							break;
+						}
+						processSseLine(trailing.slice(pos, nextNl), controller);
+						pos = nextNl + 1;
 					}
-					emitStreamEnd(
-						controller,
-						encoder,
-						context.contextWindowSize,
-						"tool_use",
-						context.promptTokens,
-						context.completionTokens,
-						context.toolCallBlockIndices,
-						context.cacheReadInputTokens,
-						context.cacheCreationInputTokens,
-					);
-				} else if (
-					context.hasSentContentBlockStart &&
-					!context.encounteredToolCall
-				) {
-					log.warn(
-						"Stream terminated without [DONE] — closing last open block",
-					);
-					const lastBlockIndex = context.textBlockClosed
-						? context.thinkingBlockIndex
-						: context.textBlockIndex;
-					emitStreamEnd(
-						controller,
-						encoder,
-						context.contextWindowSize,
-						"end_turn",
-						context.promptTokens,
-						context.completionTokens,
-						null,
-						context.cacheReadInputTokens,
-						context.cacheCreationInputTokens,
-						lastBlockIndex,
-					);
-				} else if (context.hasSentThinkingBlockStart) {
-					log.warn(
-						"Stream terminated without [DONE] — closing reasoning-only thinking block",
-					);
-					// emitStreamEnd closes the block via end_turn branch — no manual emit needed
-					emitStreamEnd(
-						controller,
-						encoder,
-						context.contextWindowSize,
-						"end_turn",
-						context.promptTokens,
-						context.completionTokens,
-						null,
-						context.cacheReadInputTokens,
-						context.cacheCreationInputTokens,
-						context.thinkingBlockIndex,
-					);
 				}
-
+				if (cancelled || !streamContext) {
+					streamContext = null;
+					return;
+				}
+				finalizeStream(controller, encoder, streamContext, "eof");
 				streamContext = null;
 			},
-		}),
+			cancel() {
+				cancelled = true;
+				stopKeepalive();
+				streamContext = null;
+			},
+		} as CancellableTransformer<Uint8Array, Uint8Array>),
 	);
 
 	return new Response(transformedBody, {

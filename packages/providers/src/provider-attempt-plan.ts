@@ -1,16 +1,13 @@
-import type { Account, ServerToolReplayAtom } from "@better-ccflare/types";
+import type { Account, ServerToolReplayAtom } from "@hov-router/types";
 import type {
 	CacheReplayModelStrategy,
 	Provider,
 	ProviderAttemptDataRetryPolicy,
-	ProviderAttemptNoExecutionDecision,
-	ProviderAttemptNoExecutionSnapshot,
 	ProviderAttemptPlan,
 	ProviderAttemptPlanContext,
 	ProviderPathCapability,
 	ProviderServerToolHistoryProjector,
 	ProviderServerToolReplayIssuer,
-	ProviderUsageInfo,
 	RateLimitInfo,
 } from "./types";
 
@@ -60,13 +57,6 @@ const REPLAY_ATOMS = new Set<ServerToolReplayAtom>([
 	"proxy-evidence-v1",
 ]);
 const MAX_CUSTOM_RETRY_ATTEMPTS = 16;
-export const MAX_PROVIDER_NO_EXECUTION_BODY_BYTES = 64 * 1024;
-const PROVIDER_NO_EXECUTION_SNAPSHOT_BRAND = Symbol(
-	"ProviderAttemptNoExecutionSnapshot",
-);
-const PROVIDER_NO_EXECUTION_SNAPSHOTS = new WeakSet<object>();
-const EXECUTING_OR_AMBIGUOUS: ProviderAttemptNoExecutionDecision =
-	Object.freeze({ decision: "executing_or_ambiguous" });
 const NO_DATA_RETRY: ProviderAttemptDataRetryPolicy = Object.freeze({
 	mode: "none",
 	maxAttempts: 0,
@@ -88,8 +78,6 @@ interface CapturedProviderDescriptor {
 	readonly parseRateLimitFromBody: Provider["parseRateLimitFromBody"];
 	readonly isStreamingResponse: Provider["isStreamingResponse"];
 	readonly extractTierInfo: Provider["extractTierInfo"];
-	readonly extractUsageInfo: Provider["extractUsageInfo"];
-	readonly parseUsage: Provider["parseUsage"];
 }
 
 type ValidatedProviderAttemptPlanContext = Readonly<{
@@ -259,13 +247,6 @@ function captureProviderDescriptor(
 	const extractTierInfo = optionalFunction<
 		NonNullable<Provider["extractTierInfo"]>
 	>(provider.extractTierInfo, "extractTierInfo");
-	const extractUsageInfo = optionalFunction<
-		NonNullable<Provider["extractUsageInfo"]>
-	>(provider.extractUsageInfo, "extractUsageInfo");
-	const parseUsage = optionalFunction<NonNullable<Provider["parseUsage"]>>(
-		provider.parseUsage,
-		"parseUsage",
-	);
 
 	return Object.freeze({
 		providerName,
@@ -284,8 +265,6 @@ function captureProviderDescriptor(
 		parseRateLimitFromBody,
 		isStreamingResponse,
 		extractTierInfo,
-		extractUsageInfo,
-		parseUsage,
 	});
 }
 
@@ -307,9 +286,7 @@ function requireStableProviderDescriptor(
 		current.parseRateLimit !== expected.parseRateLimit ||
 		current.parseRateLimitFromBody !== expected.parseRateLimitFromBody ||
 		current.isStreamingResponse !== expected.isStreamingResponse ||
-		current.extractTierInfo !== expected.extractTierInfo ||
-		current.extractUsageInfo !== expected.extractUsageInfo ||
-		current.parseUsage !== expected.parseUsage
+		current.extractTierInfo !== expected.extractTierInfo
 	) {
 		throw new TypeError("Provider attempt descriptor changed during planning");
 	}
@@ -345,103 +322,6 @@ function normalizeTargetUrl(
 		throw new TypeError("Invalid provider attempt plan targetUrl");
 	}
 	return targetUrl;
-}
-
-function normalizeNoExecutionDecision(
-	value: unknown,
-): ProviderAttemptNoExecutionDecision {
-	if (!isRecord(value)) {
-		throw new TypeError("Invalid provider no-execution decision");
-	}
-	if (value.decision === "executing_or_ambiguous") {
-		return EXECUTING_OR_AMBIGUOUS;
-	}
-	if (value.decision === "proven_no_execution") {
-		return Object.freeze({
-			decision: "proven_no_execution",
-			reason: requireNonEmptyString(value.reason, "no-execution reason"),
-		});
-	}
-	throw new TypeError("Invalid provider no-execution decision");
-}
-
-function normalizeNoExecutionHeaders(
-	headersInit: HeadersInit,
-): readonly (readonly [name: string, value: string])[] {
-	const headers = new Headers(headersInit);
-	const entries: Array<readonly [string, string]> = [];
-	headers.forEach((value, name) => {
-		entries.push(Object.freeze([name, value] as const));
-	});
-	entries.sort(([leftName, leftValue], [rightName, rightValue]) => {
-		const nameOrder = leftName.localeCompare(rightName);
-		return nameOrder === 0 ? leftValue.localeCompare(rightValue) : nameOrder;
-	});
-	return Object.freeze(entries);
-}
-
-/**
- * Canonicalize already-bounded response metadata without retaining or reading
- * a live Response. Callers must choose and record truncation before invoking
- * provider-owned classification.
- */
-export function createProviderAttemptNoExecutionSnapshot(input: {
-	readonly status: number;
-	readonly headers: HeadersInit;
-	readonly bodyText: string;
-	readonly bodyTruncated: boolean;
-}): ProviderAttemptNoExecutionSnapshot {
-	if (!isRecord(input)) {
-		throw new TypeError("Invalid provider no-execution snapshot");
-	}
-	if (
-		!Number.isInteger(input.status) ||
-		input.status < 100 ||
-		input.status > 599
-	) {
-		throw new TypeError("Invalid provider no-execution snapshot status");
-	}
-	if (typeof input.bodyText !== "string") {
-		throw new TypeError("Invalid provider no-execution snapshot body");
-	}
-	if (
-		new TextEncoder().encode(input.bodyText).byteLength >
-		MAX_PROVIDER_NO_EXECUTION_BODY_BYTES
-	) {
-		throw new TypeError("Provider no-execution snapshot body exceeds limit");
-	}
-	if (typeof input.bodyTruncated !== "boolean") {
-		throw new TypeError("Invalid provider no-execution snapshot truncation");
-	}
-
-	const snapshot = {
-		status: input.status,
-		headers: normalizeNoExecutionHeaders(input.headers),
-		bodyText: input.bodyText,
-		bodyTruncated: input.bodyTruncated,
-		[PROVIDER_NO_EXECUTION_SNAPSHOT_BRAND]: true,
-	};
-	PROVIDER_NO_EXECUTION_SNAPSHOTS.add(snapshot);
-	return Object.freeze(
-		snapshot,
-	) as unknown as ProviderAttemptNoExecutionSnapshot;
-}
-
-function requireNoExecutionSnapshot(
-	value: unknown,
-): asserts value is ProviderAttemptNoExecutionSnapshot {
-	if (
-		!isRecord(value) ||
-		(
-			value as UnknownRecord & {
-				[PROVIDER_NO_EXECUTION_SNAPSHOT_BRAND]?: unknown;
-			}
-		)[PROVIDER_NO_EXECUTION_SNAPSHOT_BRAND] !== true ||
-		!PROVIDER_NO_EXECUTION_SNAPSHOTS.has(value) ||
-		!Object.isFrozen(value)
-	) {
-		throw new TypeError("Invalid provider no-execution snapshot brand");
-	}
 }
 
 function isThenable(value: unknown): boolean {
@@ -627,7 +507,6 @@ function createScalarAccountView(account: Account): Account {
 		custom_endpoint: readAccountNullableString(account, "custom_endpoint"),
 		model_mappings: readAccountNullableString(account, "model_mappings"),
 		cross_region_mode: readAccountNullableString(account, "cross_region_mode"),
-		model_fallbacks: readAccountNullableString(account, "model_fallbacks"),
 		billing_type: readAccountNullableString(account, "billing_type"),
 		pause_reason: readAccountNullableString(account, "pause_reason"),
 		refresh_token_issued_at: readAccountNullableNumber(
@@ -794,9 +673,6 @@ function materializeCustomPlan(
 		throw new TypeError("Provider attempt plan context mismatch");
 	}
 
-	const rawClassifier = requireFunction<
-		(snapshot: ProviderAttemptNoExecutionSnapshot) => unknown
-	>(candidate.classifyNoExecution, "classifyNoExecution");
 	const rawPrepareHeaders = requireFunction<
 		(headers: Headers, accessToken?: string, apiKey?: string) => Headers
 	>(candidate.prepareHeaders, "prepareHeaders");
@@ -818,12 +694,6 @@ function materializeCustomPlan(
 	const rawExtractTierInfo = optionalFunction<
 		(response: Response) => Promise<number | null>
 	>(candidate.extractTierInfo, "extractTierInfo");
-	const rawExtractUsageInfo = optionalFunction<
-		(response: Response) => Promise<ProviderUsageInfo | null>
-	>(candidate.extractUsageInfo, "extractUsageInfo");
-	const rawParseUsage = optionalFunction<
-		(response: Response) => Promise<ProviderUsageInfo | null>
-	>(candidate.parseUsage, "parseUsage");
 
 	let plan: ProviderAttemptPlan;
 	plan = {
@@ -835,12 +705,6 @@ function materializeCustomPlan(
 		inputReplayMode,
 		outputReplayMode,
 		dataRetryPolicy: normalizeDataRetryPolicy(candidate.dataRetryPolicy),
-		classifyNoExecution: async (snapshot) => {
-			requireNoExecutionSnapshot(snapshot);
-			return normalizeNoExecutionDecision(
-				await Reflect.apply(rawClassifier, plan, [snapshot]),
-			);
-		},
 		cacheReplayModelStrategy: normalizeCacheReplayModelStrategy(
 			candidate.cacheReplayModelStrategy,
 		),
@@ -874,18 +738,6 @@ function materializeCustomPlan(
 						Reflect.apply(rawExtractTierInfo, plan, [response]),
 				}
 			: {}),
-		...(rawExtractUsageInfo
-			? {
-					extractUsageInfo: (response: Response) =>
-						Reflect.apply(rawExtractUsageInfo, plan, [response]),
-				}
-			: {}),
-		...(rawParseUsage
-			? {
-					parseUsage: (response: Response) =>
-						Reflect.apply(rawParseUsage, plan, [response]),
-				}
-			: {}),
 	};
 	return Object.freeze(plan);
 }
@@ -908,8 +760,6 @@ function materializeLegacyPlan(
 		parseRateLimitFromBody,
 		isStreamingResponse,
 		extractTierInfo,
-		extractUsageInfo,
-		parseUsage,
 	} = providerDescriptor;
 
 	let targetUrl: string;
@@ -961,10 +811,6 @@ function materializeLegacyPlan(
 		inputReplayMode: context.inputReplayMode,
 		outputReplayMode: context.outputReplayMode,
 		dataRetryPolicy: NO_DATA_RETRY,
-		classifyNoExecution: async (snapshot) => {
-			requireNoExecutionSnapshot(snapshot);
-			return EXECUTING_OR_AMBIGUOUS;
-		},
 		cacheReplayModelStrategy: providerDescriptor.cacheReplayModelStrategy,
 		prepareHeaders: (headers, accessToken, apiKey) =>
 			Reflect.apply(prepareHeaders, provider, [
@@ -1009,18 +855,6 @@ function materializeLegacyPlan(
 			? {
 					extractTierInfo: (response: Response) =>
 						Reflect.apply(extractTierInfo, provider, [response]),
-				}
-			: {}),
-		...(extractUsageInfo
-			? {
-					extractUsageInfo: (response: Response) =>
-						Reflect.apply(extractUsageInfo, provider, [response]),
-				}
-			: {}),
-		...(parseUsage
-			? {
-					parseUsage: (response: Response) =>
-						Reflect.apply(parseUsage, provider, [response]),
 				}
 			: {}),
 	};

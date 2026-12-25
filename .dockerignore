@@ -57,3 +57,12 @@ azure-pipelines.yml
 tmp
 temp
 *.tmp
+
+# Agent worktrees (full repo copies), tests and benchmarks are not needed to
+# build the image.
+.claude
+.worktrees
+**/__tests__
+**/*.test.ts
+tests
+bench

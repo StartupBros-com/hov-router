@@ -147,9 +147,7 @@ describe("injectSystemCacheTtl", () => {
 			system: Array<{ cache_control: { ttl?: string } }>;
 			messages: Array<{ content: Array<{ cache_control: { ttl?: string } }> }>;
 		};
-		// System block gets the ttl
 		expect(body.system[0].cache_control.ttl).toBe("1h");
-		// Message content block is untouched
 		expect(body.messages[0].content[0].cache_control.ttl).toBeUndefined();
 	});
 

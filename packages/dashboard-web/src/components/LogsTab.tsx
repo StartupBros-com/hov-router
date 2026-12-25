@@ -1,7 +1,12 @@
 import { Pause, Play, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type LogEntry } from "../api";
 import { useLogHistory } from "../hooks/queries";
+import { useApiError } from "../hooks/useApiError";
+import { logLevelLabel, logLevelTone } from "../lib/log-level";
+import type { StatusTone } from "../lib/request-status";
+import { cn } from "../lib/utils";
+import { RoutePageHeader } from "./page-shell";
 import { Button } from "./ui/button";
 import {
 	Card,
@@ -10,9 +15,24 @@ import {
 	CardHeader,
 	CardTitle,
 } from "./ui/card";
+import { EventTime } from "./ui/event-time";
+import { EmptyState, ErrorState, LoadingState } from "./ui/state";
+import { StatusPill } from "./ui/status-pill";
+
+/** Text colour for each level tone; a pill per line would crowd 1,000 lines. */
+const LEVEL_TEXT: Record<StatusTone, string> = {
+	danger: "text-(--danger)",
+	warning: "text-(--warning)",
+	info: "text-(--info)",
+	success: "text-(--success)",
+	neutral: "text-muted-foreground",
+};
+
+type KeyedLogEntry = { seq: number; entry: LogEntry };
 
 export function LogsTab() {
-	const [logs, setLogs] = useState<LogEntry[]>([]);
+	const [liveLogs, setLogs] = useState<KeyedLogEntry[] | null>(null);
+	const nextSeqRef = useRef(0);
 	const [paused, setPaused] = useState(false);
 	const [autoScroll, setAutoScroll] = useState(true);
 	const eventSourceRef = useRef<EventSource | null>(null);
@@ -48,8 +68,8 @@ export function LogsTab() {
 			streamingRef.current && generationRef.current === generation;
 		api
 			.streamLogs((log: LogEntry) => {
-				setLogs((prev) => [...prev.slice(-999), log]); // Keep last 1000 logs
-				// Auto-scroll to bottom when new log arrives
+				const keyed: KeyedLogEntry = { seq: ++nextSeqRef.current, entry: log };
+				setLogs((prev) => [...(prev ?? []).slice(-999), keyed]); // Keep last 1000 logs
 				if (autoScroll && logsEndRef.current) {
 					// Clear any pending scroll timeout to prevent accumulation
 					if (scrollTimeoutRef.current) {
@@ -105,7 +125,6 @@ export function LogsTab() {
 			eventSourceRef.current.close();
 			eventSourceRef.current = null;
 		}
-		// Clear any pending scroll timeout
 		if (scrollTimeoutRef.current) {
 			clearTimeout(scrollTimeoutRef.current);
 			scrollTimeoutRef.current = null;
@@ -113,14 +132,26 @@ export function LogsTab() {
 	}, []);
 
 	// Load historical logs on mount
-	const { data: history, isLoading: loading, error } = useLogHistory();
+	const {
+		data: history,
+		isLoading: loading,
+		error,
+		isError,
+		refetch,
+	} = useLogHistory();
+	const { formatError } = useApiError();
+	const historyEntries = useMemo<KeyedLogEntry[]>(
+		() =>
+			history ? history.map((entry, idx) => ({ seq: idx + 1, entry })) : [],
+		[history],
+	);
+	const logs = liveLogs ?? historyEntries;
 
 	useEffect(() => {
 		if (history) {
-			setLogs(history);
-			// Auto-scroll to bottom after loading history
+			nextSeqRef.current = Math.max(nextSeqRef.current, historyEntries.length);
+			setLogs(historyEntries);
 			if (autoScroll && logsEndRef.current) {
-				// Clear any pending scroll timeout
 				if (scrollTimeoutRef.current) {
 					clearTimeout(scrollTimeoutRef.current);
 				}
@@ -130,7 +161,7 @@ export function LogsTab() {
 				}, 0);
 			}
 		}
-	}, [history, autoScroll]);
+	}, [history, historyEntries, autoScroll]);
 
 	useEffect(() => {
 		if (!paused && !loading) {
@@ -161,103 +192,106 @@ export function LogsTab() {
 		setPaused(!paused);
 	};
 
-	const getLogColor = (level: string | undefined) => {
-		if (!level) return "";
-		switch (level.toUpperCase()) {
-			case "ERROR":
-				return "text-destructive";
-			case "WARN":
-				return "text-yellow-600";
-			case "INFO":
-				return "text-green-600";
-			case "DEBUG":
-				return "text-muted-foreground";
-			default:
-				return "";
-		}
-	};
-
-	const formatTimestamp = (ts: number) => {
-		return new Date(ts).toLocaleTimeString();
-	};
-
 	return (
-		<Card>
-			<CardHeader>
-				<div className="flex items-center justify-between">
-					<div>
-						<CardTitle>Live Logs</CardTitle>
-						<CardDescription>
-							Real-time log stream {paused && "(Paused)"}
-						</CardDescription>
+		<div className="space-y-4">
+			<RoutePageHeader page="logs" />
+			<Card>
+				<CardHeader>
+					<div className="flex flex-wrap items-center justify-between gap-2">
+						<div>
+							<CardTitle className="flex items-center gap-2">
+								Live Logs
+								{paused && <StatusPill tone="warning">Paused</StatusPill>}
+							</CardTitle>
+							<CardDescription>Real-time log stream</CardDescription>
+						</div>
+						<div className="flex gap-2">
+							<Button onClick={togglePause} variant="outline" size="touch-sm">
+								{paused ? (
+									<>
+										<Play aria-hidden="true" />
+										Resume
+									</>
+								) : (
+									<>
+										<Pause aria-hidden="true" />
+										Pause
+									</>
+								)}
+							</Button>
+							<Button onClick={clearLogs} variant="outline" size="touch-sm">
+								<Trash2 aria-hidden="true" />
+								Clear
+							</Button>
+						</div>
 					</div>
-					<div className="flex gap-2">
-						<Button onClick={togglePause} variant="outline" size="sm">
-							{paused ? (
-								<>
-									<Play className="mr-2 h-4 w-4" />
-									Resume
-								</>
+				</CardHeader>
+				<CardContent>
+					<section
+						aria-label="Log lines"
+						// biome-ignore lint/a11y/noNoninteractiveTabindex: the lines hold nothing focusable, so without a tab stop a keyboard user cannot scroll them (WCAG 2.1.1, axe scrollable-region-focusable)
+						tabIndex={0}
+						className="space-y-1 max-h-[500px] overflow-y-auto rounded-md text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+					>
+						{history === undefined ? (
+							isError ? (
+								<ErrorState
+									size="inline"
+									title="Logs could not load"
+									message={formatError(error)}
+									onRetry={() => void refetch()}
+								/>
 							) : (
-								<>
-									<Pause className="mr-2 h-4 w-4" />
-									Pause
-								</>
-							)}
-						</Button>
-						<Button onClick={clearLogs} variant="outline" size="sm">
-							<Trash2 className="mr-2 h-4 w-4" />
-							Clear
-						</Button>
+								<LoadingState size="inline" label="Loading logs" />
+							)
+						) : logs.length === 0 ? (
+							<EmptyState size="inline" title="No logs yet" />
+						) : (
+							logs.map(({ seq, entry: log }) => (
+								<div
+									key={seq}
+									className="flex flex-wrap items-baseline gap-x-2 font-mono"
+								>
+									<EventTime
+										value={log.ts}
+										className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground"
+									/>
+									<span
+										data-tone={logLevelTone(log.level)}
+										className={cn(
+											"min-w-[7ch] shrink-0 font-medium",
+											LEVEL_TEXT[logLevelTone(log.level)],
+										)}
+									>
+										{logLevelLabel(log.level)}
+									</span>
+									<span className="min-w-0 basis-full break-words sm:flex-1">
+										{log.msg}
+									</span>
+								</div>
+							))
+						)}
+						<div ref={logsEndRef} />
+					</section>
+					<div className="mt-4 flex items-center gap-2">
+						<input
+							type="checkbox"
+							id="autoscroll"
+							checked={autoScroll}
+							onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+								setAutoScroll((e.target as HTMLInputElement).checked)
+							}
+							className="rounded border-input"
+						/>
+						<label
+							htmlFor="autoscroll"
+							className="inline-flex min-h-11 items-center text-sm text-muted-foreground"
+						>
+							Auto-scroll to bottom
+						</label>
 					</div>
-				</div>
-			</CardHeader>
-			<CardContent>
-				<div className="space-y-1 max-h-[500px] overflow-y-auto font-mono text-sm">
-					{loading ? (
-						<p className="text-muted-foreground">Loading logs...</p>
-					) : error ? (
-						<p className="text-destructive">
-							Error: {error instanceof Error ? error.message : String(error)}
-						</p>
-					) : logs.length === 0 ? (
-						<p className="text-muted-foreground">No logs yet...</p>
-					) : (
-						logs.map((log, i) => (
-							<div
-								key={
-									// biome-ignore lint/suspicious/noArrayIndexKey: append-only log buffer; LogEvent has no per-event id and ts is not unique across same-ms bursts
-									`${log.ts}-${i}`
-								}
-								className="flex gap-2"
-							>
-								<span className="text-muted-foreground">
-									{formatTimestamp(log.ts)}
-								</span>
-								<span className={`font-medium ${getLogColor(log.level)}`}>
-									[{log.level || "LOG"}]
-								</span>
-								<span className="flex-1">{log.msg}</span>
-							</div>
-						))
-					)}
-					<div ref={logsEndRef} />
-				</div>
-				<div className="mt-4 flex items-center gap-2">
-					<input
-						type="checkbox"
-						id="autoscroll"
-						checked={autoScroll}
-						onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-							setAutoScroll((e.target as HTMLInputElement).checked)
-						}
-						className="rounded border-gray-300"
-					/>
-					<label htmlFor="autoscroll" className="text-sm text-muted-foreground">
-						Auto-scroll to bottom
-					</label>
-				</div>
-			</CardContent>
-		</Card>
+				</CardContent>
+			</Card>
+		</div>
 	);
 }

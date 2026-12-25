@@ -7,27 +7,22 @@
  * to the last known-good cache — and ultimately to the bundled
  * `CLAUDE_MODEL_IDS` list — if a live fetch is unavailable.
  */
-import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	BUNDLED_MODELS_AS_OF,
 	CLAUDE_MODEL_IDS,
 	getModelDisplayName,
+	getRouterCacheDir,
 	registerHeartbeat,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
-	AUTO_CATALOG_MAX_AGE_MS,
-	type AutoCatalogEvidence,
 	type AutoModelCapabilities,
-	createAutoCatalogEvidence,
 	getProvider,
-	isAutoCatalogEvidenceCurrent,
 	normalizeAutoModelCapabilities,
-} from "@better-ccflare/providers";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/providers";
+import type { Account } from "@hov-router/types";
 import type { ProxyContext } from "./handlers/proxy-types";
 import { getValidAccessToken } from "./handlers/token-manager";
 
@@ -38,6 +33,10 @@ export interface ModelCatalogEntry {
 	id: string;
 	displayName: string;
 	createdAt: string | null;
+	/** Anthropic's model line (e.g. "opus"), when the API reports one. */
+	line?: string;
+	/** Anthropic's lifecycle state ("active", "deprecated", ...), when reported. */
+	lifecycle?: string;
 }
 
 export interface ModelCatalog {
@@ -64,6 +63,8 @@ interface AnthropicModelsPageResponse {
 		id: string;
 		display_name?: string;
 		created_at?: string;
+		line?: unknown;
+		lifecycle?: unknown;
 		max_input_tokens?: unknown;
 		max_tokens?: unknown;
 		capabilities?: unknown;
@@ -73,117 +74,6 @@ interface AnthropicModelsPageResponse {
 	last_id?: string | null;
 }
 
-const nativeOwnEvidence = new Map<string, AutoCatalogEvidence>();
-const nativeEvidenceGeneration = new Map<string, number>();
-const nativeCredentialFingerprint = new Map<string, string>();
-let nextNativeEvidenceGeneration = 0;
-/**
- * Wait signal only: the newest in-flight native acquisition per account. It never
- * carries results, credentials or ownership; callers must still validate owned
- * evidence themselves. The promise resolves (never rejects) when it settles.
- */
-const pendingNativeAcquisitions = new Map<
-	string,
-	{ generation: number; settled: Promise<void>; wake: () => void }
->();
-
-/** Thrown when a newer lookup for the same account superseded this one. */
-export class NativeCatalogObsoleteGenerationError extends Error {
-	constructor() {
-		super("obsolete native catalog generation");
-		this.name = "NativeCatalogObsoleteGenerationError";
-	}
-}
-
-/** Resolves when the newest in-flight native acquisition for the account settles. */
-export function getPendingNativeCatalogAcquisition(
-	accountId: string,
-): Promise<void> | undefined {
-	return pendingNativeAcquisitions.get(accountId)?.settled;
-}
-const nativeOwnerEpoch = new Map<string, number>();
-const nativeOwners = new WeakMap<
-	AutoCatalogEvidence,
-	{ fingerprint: string; createdAt: number; epoch: number }
->();
-
-/** Server-resolved credentials only; this API does not mint client proof tokens. */
-export interface AutoResolvedCredentials {
-	readonly account: Pick<
-		Account,
-		"id" | "provider" | "api_key" | "created_at" | "custom_endpoint"
-	>;
-	readonly accessToken: string | null;
-}
-function nativeFingerprint(selected: AutoResolvedCredentials): string {
-	return createHash("sha256")
-		.update(
-			JSON.stringify([
-				selected.account.provider,
-				selected.accessToken,
-				selected.account.api_key,
-				selected.account.custom_endpoint,
-			]),
-		)
-		.digest("hex");
-}
-
-/** No IO. Recheck after the LAST credential-preparation await and immediately
- * before transport. Only source-owned snapshots from the same account incarnation
- * and credential are accepted; same-content renewal does not invalidate a target.
- * Raw credentials and private fingerprints never enter public provenance.
- */
-export function validateNativeAutoCatalogCredentials(
-	evidence: AutoCatalogEvidence | null,
-	selected: AutoResolvedCredentials,
-): boolean {
-	const current = getNativeAutoCatalogEvidence(selected.account.id);
-	const owner = evidence && nativeOwners.get(evidence);
-	const currentOwner = current && nativeOwners.get(current);
-	return Boolean(
-		evidence &&
-			isAutoCatalogEvidenceCurrent(evidence) &&
-			current &&
-			owner &&
-			currentOwner &&
-			evidence.accountId === selected.account.id &&
-			evidence.revision === current.revision &&
-			owner.epoch === currentOwner.epoch &&
-			owner.createdAt === selected.account.created_at &&
-			currentOwner.createdAt === selected.account.created_at &&
-			owner.fingerprint === currentOwner.fingerprint &&
-			owner.fingerprint === nativeFingerprint(selected),
-	);
-}
-
-/** Fresh process-local owned evidence only; the global disk catalog is advisory.
- * Account ID alone does not validate the selected dispatch credential epoch.
- */
-export function getNativeAutoCatalogEvidence(
-	accountId: string,
-	/** Diagnostic compilation only; admission still checks freshness. */
-	includeStale = false,
-): AutoCatalogEvidence | null {
-	const evidence = nativeOwnEvidence.get(accountId) ?? null;
-	return includeStale || isAutoCatalogEvidenceCurrent(evidence)
-		? evidence
-		: null;
-}
-
-/** Integrators must call on account deletion/replacement, before reusing its ID. */
-export function clearNativeAutoCatalogEvidence(accountId: string): void {
-	nativeOwnEvidence.delete(accountId);
-	nativeOwnerEpoch.set(accountId, (nativeOwnerEpoch.get(accountId) ?? 0) + 1);
-	nativeCredentialFingerprint.delete(accountId);
-	nativeEvidenceGeneration.set(accountId, ++nextNativeEvidenceGeneration);
-	// The fenced lookup can never publish for the new incarnation, so release
-	// its waiters now instead of letting them spend their budget on it. The old
-	// worker's generation fence is unchanged; its later release() is a no-op.
-	const pending = pendingNativeAcquisitions.get(accountId);
-	pendingNativeAcquisitions.delete(accountId);
-	pending?.wake();
-}
-
 function nativeEntry(
 	raw: AnthropicModelsPageResponse["data"][number],
 ): ModelCatalogEntry {
@@ -191,47 +81,14 @@ function nativeEntry(
 		id: raw.id,
 		displayName: raw.display_name || raw.id,
 		createdAt: raw.created_at ?? null,
+		...(typeof raw.line === "string" ? { line: raw.line } : {}),
+		...(typeof raw.lifecycle === "string" ? { lifecycle: raw.lifecycle } : {}),
 		...(Object.hasOwn(raw, "max_input_tokens") ||
 		Object.hasOwn(raw, "max_tokens") ||
 		Object.hasOwn(raw, "capabilities")
 			? { capabilities: normalizeAutoModelCapabilities("anthropic", raw) }
 			: {}),
 	};
-}
-
-/** Returns false when a newer lookup/deletion superseded this generation. */
-function publishNativeEvidence(
-	selected: AutoResolvedCredentials,
-	models: ModelCatalogEntry[],
-	generation: number,
-): boolean {
-	const accountId = selected.account.id;
-	if (nativeEvidenceGeneration.get(accountId) !== generation) return false;
-	const fetchedAt = Date.now();
-	// One refresh interval, capped at the native default, without scheduler jitter
-	// or retry grace. Disabling refresh does not grant unbounded validity.
-	const intervalMs = getRefreshHours() * 60 * 60_000;
-	const validityMs = Math.min(
-		intervalMs || AUTO_CATALOG_MAX_AGE_MS.anthropic,
-		AUTO_CATALOG_MAX_AGE_MS.anthropic,
-	);
-	const evidence = createAutoCatalogEvidence({
-		fetchedAt,
-		expiresAt: fetchedAt + Math.floor(validityMs),
-		accountId,
-		provider: "anthropic",
-		source: "live",
-		models,
-	});
-	if (evidence) {
-		nativeOwners.set(evidence, {
-			fingerprint: nativeFingerprint(selected),
-			createdAt: selected.account.created_at,
-			epoch: nativeOwnerEpoch.get(accountId) ?? 0,
-		});
-		nativeOwnEvidence.set(accountId, evidence);
-	}
-	return true;
 }
 
 const MAX_PAGES = 5;
@@ -245,10 +102,9 @@ const ANTHROPIC_ACCOUNT_PROVIDERS = new Set([
 	"claude-console-api",
 ]);
 
-// API-key ("console") accounts are the sanctioned surface for recurring,
-// non-interactive traffic. OAuth accounts are only added to the eligible
-// pool when explicitly opted in (manual refresh, or the OAuth-auto-refresh
-// config flag) — see `selectEligibleAccount`.
+// Scheduled catalog lookups use Console API-key accounts by default.
+// Manual refreshes and the scheduled OAuth opt-in also allow OAuth accounts
+// as a fallback — see `selectEligibleAccount`.
 const CONSOLE_ONLY_PROVIDERS = new Set(["claude-console-api"]);
 
 /** Upper bound on the random jitter added on top of the refresh interval. */
@@ -262,10 +118,7 @@ const MAX_INITIAL_DELAY_MS = 120_000;
 const DEFAULT_TICK_SECONDS = 15 * 60;
 
 function getCacheDir(): string {
-	return (
-		process.env.BETTER_CCFLARE_MODELS_CACHE_DIR ||
-		join(tmpdir(), "better-ccflare")
-	);
+	return getRouterCacheDir();
 }
 
 function getCachePath(): string {
@@ -273,14 +126,14 @@ function getCachePath(): string {
 }
 
 function getRefreshHours(): number {
-	const raw = process.env.BETTER_CCFLARE_MODELS_REFRESH_HOURS;
+	const raw = process.env.HOV_ROUTER_MODELS_REFRESH_HOURS;
 	if (raw === undefined) return 168;
 	const parsed = Number(raw);
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : 168;
 }
 
 function isOffline(): boolean {
-	return process.env.BETTER_CCFLARE_MODELS_OFFLINE === "1";
+	return process.env.HOV_ROUTER_MODELS_OFFLINE === "1";
 }
 
 function fallbackCatalog(): ModelCatalog {
@@ -309,7 +162,7 @@ async function ensureCacheDir(): Promise<void> {
 	try {
 		await fs.mkdir(getCacheDir(), { recursive: true });
 	} catch (error) {
-		log.warn("Failed to create model catalog cache directory: %s", error);
+		log.warn("Failed to create model catalog cache directory", error);
 	}
 }
 
@@ -331,7 +184,7 @@ async function saveToDisk(catalog: ModelCatalog): Promise<void> {
 		await ensureCacheDir();
 		await fs.writeFile(getCachePath(), JSON.stringify(catalog, null, 2));
 	} catch (error) {
-		log.warn("Failed to save model catalog cache: %s", error);
+		log.warn("Failed to save model catalog cache", error);
 	}
 }
 
@@ -352,8 +205,7 @@ function computeNextRefreshAt(fetchedAt: number, intervalMs: number): number {
  * provider="anthropic" account pointed at a third-party/compatible endpoint
  * would otherwise have its foreign model list persisted as the "live"
  * Anthropic catalog). By default only `claude-console-api` (API-key) accounts
- * are eligible — recurring background traffic against a consumer OAuth
- * account risks an account flag/ban, so OAuth accounts only join the pool
+ * are eligible for scheduled lookups. OAuth accounts only join the pool
  * when `allowOAuth` is set (manual refresh, or the OAuth-auto-refresh opt-in
  * for scheduled refreshes). Console accounts always win over OAuth accounts;
  * ties break on the lowest `priority` number (mirrors account-selector
@@ -370,8 +222,7 @@ function selectEligibleAccount(
 		(a) => providers.has(a.provider) && !a.paused && !a.custom_endpoint,
 	);
 	if (eligible.length === 0) return null;
-	// Console accounts win over OAuth accounts regardless of priority (the
-	// ban-risk-motivated preference), then lowest `priority` number wins.
+	// Prefer a Console key; compare priority only within the same kind.
 	return eligible.reduce((best, current) => {
 		const bestIsConsole = best.provider === "claude-console-api";
 		const currentIsConsole = current.provider === "claude-console-api";
@@ -382,33 +233,17 @@ function selectEligibleAccount(
 	});
 }
 
-/** Optional request-scoped gate applied to freshly loaded accounts. */
-export type NativeCatalogAccountEligible = (account: Account) => boolean;
-
-export class NativeCatalogAccountIneligibleError extends Error {
-	constructor() {
-		super("Native catalog account is not eligible for this request");
-		this.name = "NativeCatalogAccountIneligibleError";
-	}
-}
-
 /**
  * Fetch the live list of models from Anthropic's `/v1/models` endpoint using
  * an active account's credentials. Paginates via `after_id` up to
  * `MAX_PAGES` pages defensively. One ten-second deadline covers the entire
  * lookup, including response bodies and pagination; callers may cancel early.
- * A targeted lookup (`accountId`) exists only to publish owned evidence, so if
- * a newer lookup or deletion supersedes it before publication it throws
- * `NativeCatalogObsoleteGenerationError` rather than resolving; untargeted
- * lookups still resolve with the fetched models.
  */
 export async function fetchLiveModels(
 	ctx: ProxyContext,
 	options?: {
 		allowOAuth?: boolean;
-		accountId?: string;
 		signal?: AbortSignal;
-		accountEligible?: NativeCatalogAccountEligible;
 	},
 ): Promise<ModelCatalogEntry[]> {
 	options?.signal?.throwIfAborted();
@@ -432,7 +267,7 @@ export async function fetchLiveModels(
 		// Also bound awaits that do not honor AbortSignal (e.g. account lookup).
 		// The worker checks the signal after each await before any further effects.
 		return await Promise.race([
-			fetchLiveModelsUntilAborted(ctx, { ...options, signal }),
+			acquireNativeCatalog(ctx, options?.allowOAuth ?? false, signal),
 			cancelled,
 		]);
 	} finally {
@@ -441,112 +276,26 @@ export async function fetchLiveModels(
 	}
 }
 
-async function fetchLiveModelsUntilAborted(
-	ctx: ProxyContext,
-	options: {
-		allowOAuth?: boolean;
-		accountId?: string;
-		signal: AbortSignal;
-		accountEligible?: NativeCatalogAccountEligible;
-	},
-): Promise<ModelCatalogEntry[]> {
-	const { signal } = options;
-	signal.throwIfAborted();
-	// Reserve before the first await: deletion or a newer lookup must fence us.
-	const generation = ++nextNativeEvidenceGeneration;
-	let settle!: () => void;
-	const settled = new Promise<void>((resolve) => {
-		settle = resolve;
-	});
-	const registered = new Set<string>();
-	// Idempotent: runs on abort (the worker may be stuck in an uncancellable
-	// await) and again on settle, so waiters are never left on a dead entry.
-	const release = () => {
-		for (const id of registered) {
-			if (pendingNativeAcquisitions.get(id)?.generation === generation)
-				pendingNativeAcquisitions.delete(id);
-		}
-		registered.clear();
-		settle();
-	};
-	signal.addEventListener("abort", release, { once: true });
-	const register = (accountId: string) => {
-		// An aborted call must not publish a wait signal nothing would release.
-		if (signal.aborted) return;
-		// Never replace a newer lookup's entry: waiters must keep seeing it.
-		if (
-			(pendingNativeAcquisitions.get(accountId)?.generation ?? 0) > generation
-		)
-			return;
-		pendingNativeAcquisitions.set(accountId, {
-			generation,
-			settled,
-			wake: settle,
-		});
-		registered.add(accountId);
-	};
-	if (options.accountId) register(options.accountId);
-	try {
-		return await acquireNativeCatalog(ctx, options, generation, register);
-	} finally {
-		signal.removeEventListener("abort", release);
-		release();
-	}
-}
-
 async function acquireNativeCatalog(
 	ctx: ProxyContext,
-	options: {
-		allowOAuth?: boolean;
-		accountId?: string;
-		signal: AbortSignal;
-		accountEligible?: NativeCatalogAccountEligible;
-	},
-	generation: number,
-	register: (accountId: string) => void,
+	allowOAuth: boolean,
+	signal: AbortSignal,
 ): Promise<ModelCatalogEntry[]> {
-	const { signal } = options;
-	const allowOAuth = options?.allowOAuth ?? false;
-	let accounts: Account[];
-	if (options?.accountId) {
-		const target = await ctx.dbOps.getAccount(options.accountId);
-		accounts = target?.id === options.accountId ? [target] : [];
-	} else {
-		accounts = await ctx.dbOps.getAllAccounts();
-	}
 	signal.throwIfAborted();
-	// Request-scoped eligibility is judged on the freshly loaded rows, before any
-	// generation reservation, token preparation or request for that account.
-	if (options.accountEligible) {
-		const eligible = accounts.filter((a) => options.accountEligible?.(a));
-		if (accounts.length > 0 && eligible.length === 0) {
-			throw new NativeCatalogAccountIneligibleError();
-		}
-		accounts = eligible;
-	}
+	const accounts = await ctx.dbOps.getAllAccounts();
+	signal.throwIfAborted();
 	const account = selectEligibleAccount(accounts, { allowOAuth });
 	if (!account) {
 		throw new Error(
 			allowOAuth
 				? "No active anthropic account available to fetch models"
-				: "No active anthropic account available to fetch models (console/API-key accounts only; set BETTER_CCFLARE_MODELS_OAUTH_REFRESH=1 or use a manual refresh to allow an OAuth account fallback)",
+				: "No active anthropic account available to fetch models (console/API-key accounts only; set HOV_ROUTER_MODELS_OAUTH_REFRESH=1 or use a manual refresh to allow an OAuth account fallback)",
 		);
 	}
 
-	if ((nativeEvidenceGeneration.get(account.id) ?? 0) > generation)
-		throw new NativeCatalogObsoleteGenerationError();
-	nativeEvidenceGeneration.set(account.id, generation);
-	if (!options.accountId) register(account.id);
 	const provider = getProvider(account.provider) || ctx.provider;
 	const accessToken = await getValidAccessToken(account, ctx);
 	signal.throwIfAborted();
-	if (nativeEvidenceGeneration.get(account.id) !== generation)
-		throw new NativeCatalogObsoleteGenerationError();
-	const selected = { account: { ...account }, accessToken };
-	const fingerprint = nativeFingerprint(selected);
-	if (nativeCredentialFingerprint.get(account.id) !== fingerprint)
-		nativeOwnEvidence.delete(account.id);
-	nativeCredentialFingerprint.set(account.id, fingerprint);
 	const headers = provider.prepareHeaders(
 		new Headers(),
 		accessToken,
@@ -583,17 +332,7 @@ async function acquireNativeCatalog(
 			models.push(nativeEntry(m));
 		}
 
-		if (!body.has_more) {
-			// Check and publish are synchronous, so they stay atomic. A targeted
-			// lookup exists only to publish owned evidence: superseded means retry.
-			if (
-				!publishNativeEvidence(selected, models, generation) &&
-				options.accountId
-			)
-				throw new NativeCatalogObsoleteGenerationError();
-			break;
-		}
-		if (!body.last_id) break;
+		if (!body.has_more || !body.last_id) break;
 		afterId = body.last_id;
 	}
 
@@ -618,6 +357,15 @@ export async function getModelCatalog(): Promise<ModelCatalog> {
 	}
 
 	return fallbackCatalog();
+}
+
+/**
+ * The live catalog if one is already in memory, else null. Never does I/O, so
+ * request-path code can call it; a catalog still on disk is not visible until
+ * `getModelCatalog()` has loaded it once.
+ */
+export function getLiveModelCatalogSync(): ModelCatalog | null {
+	return memoryCatalog?.source === "live" ? memoryCatalog : null;
 }
 
 /**
@@ -672,8 +420,7 @@ export async function refreshModelCatalog(
 		const catalog = await getModelCatalog();
 		return {
 			success: false,
-			error:
-				"Model catalog refresh is disabled (BETTER_CCFLARE_MODELS_OFFLINE=1)",
+			error: "Model catalog refresh is disabled (HOV_ROUTER_MODELS_OFFLINE=1)",
 			catalog,
 		};
 	}
@@ -693,8 +440,7 @@ export async function refreshModelCatalog(
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		log.warn(
-			"Model catalog refresh failed, keeping previous cache: %s",
-			message,
+			`Model catalog refresh failed, keeping previous cache: ${message}`,
 		);
 		const catalog = await getModelCatalog();
 		return { success: false, error: message, catalog };
@@ -705,9 +451,9 @@ export async function refreshModelCatalog(
  * Passively capture a `GET /v1/models` response that was already forwarded
  * to a client for some other reason (e.g. a user's own `curl` against the
  * proxy), and fold it into the catalog. This never triggers a new upstream
- * call — it only *observes* traffic that would have happened anyway — so
- * unlike `refreshModelCatalog` it carries no ban-risk trade-off and is not
- * gated by account-eligibility/OAuth-opt-in policy. Never throws: any
+ * call — it only *observes* traffic that would have happened anyway. It is
+ * not gated by the scheduled-refresh OAuth opt-in; provider and endpoint
+ * eligibility checks still apply. Never throws: any
  * failure (offline, wrong provider, malformed body, empty listing) is
  * logged at debug level and treated as a no-op, leaving the existing
  * catalog untouched.
@@ -755,10 +501,6 @@ export async function ingestModelsListing(
 
 		const params = new URLSearchParams(requestQuery ?? "");
 		const isComplete = body.has_more !== true && !params.has("after_id");
-		// Passive responses have no request-start credential/generation fence.
-		// Even a complete response may arrive after deletion or token replacement.
-		// Keep its facts in the advisory catalog, never publish Auto entitlement;
-		// fetchLiveModels is the generation-fenced owned discovery path.
 
 		const existing = await getModelCatalog();
 		let models: ModelCatalogEntry[];
@@ -778,7 +520,7 @@ export async function ingestModelsListing(
 			source: "live",
 		});
 	} catch (error) {
-		log.debug("Passive model catalog capture skipped: %s", error);
+		log.debug("Passive model catalog capture skipped", error);
 	}
 }
 
@@ -789,7 +531,7 @@ const MODEL_CATALOG_REFRESH_INTERVAL_ID = "model-catalog-refresh";
  * on (re)start: adopt the persisted `nextRefreshAt` if present and still
  * within the current interval's bounds; otherwise derive one from the
  * cached `fetchedAt` + interval + jitter (clamping a stale, longer-interval
- * `nextRefreshAt` down if `BETTER_CCFLARE_MODELS_REFRESH_HOURS` was lowered
+ * `nextRefreshAt` down if `HOV_ROUTER_MODELS_REFRESH_HOURS` was lowered
  * since it was computed); `null` means "due immediately".
  */
 async function deriveInitialNextRefreshAt(
@@ -824,7 +566,7 @@ async function deriveInitialNextRefreshAt(
  *  4. On a failed refresh, retries sooner (`min(interval, 6h)`) rather than
  *     waiting out the full interval, so e.g. a newly-added console account
  *     is picked up promptly.
- * Set `BETTER_CCFLARE_MODELS_REFRESH_HOURS=0` to disable entirely.
+ * Set `HOV_ROUTER_MODELS_REFRESH_HOURS=0` to disable entirely.
  * `testOverrides` lets tests replace the random initial delay and the
  * 15-minute heartbeat cadence with near-instant values. Returns an
  * unregister function.
@@ -903,10 +645,6 @@ export function initModelCatalogRefresh(
  * Reset internal in-memory state. Intended for test cleanup only.
  */
 export function resetModelCatalogForTest(): void {
-	nativeOwnEvidence.clear();
-	nativeEvidenceGeneration.clear();
-	pendingNativeAcquisitions.clear();
-	nativeCredentialFingerprint.clear();
 	memoryCatalog = null;
 	diskLoadAttempted = false;
 }

@@ -1,4 +1,4 @@
-import "@better-ccflare/core";
+import "@hov-router/core";
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
@@ -47,10 +47,13 @@ describe("AccountRepository — compare-and-set token/requires_reauth writes (ro
 				auto_pause_on_overage_enabled INTEGER DEFAULT 0,
 				peak_hours_pause_enabled INTEGER DEFAULT 0,
 				codex_credit_drain_enabled INTEGER NOT NULL DEFAULT 0,
+				public_value_enabled INTEGER NOT NULL DEFAULT 0,
+				public_value_label TEXT,
+				public_value_id TEXT,
+				public_value_plan TEXT,
 				custom_endpoint TEXT,
 				model_mappings TEXT,
 				cross_region_mode TEXT,
-				model_fallbacks TEXT,
 				billing_type TEXT,
 				pause_reason TEXT,
 				refresh_token_issued_at INTEGER,
@@ -78,7 +81,9 @@ describe("AccountRepository — compare-and-set token/requires_reauth writes (ro
 
 	describe("updateTokensIfRefreshTokenMatches", () => {
 		it("applies the write and returns true when expectedRefreshToken matches, resetting requires_reauth and rotating the refresh token when one is passed", async () => {
-			await repository.setRequiresReauth("account-1", true);
+			db.run("UPDATE accounts SET requires_reauth = 1 WHERE id = ?", [
+				"account-1",
+			]);
 
 			const result = await repository.updateTokensIfRefreshTokenMatches(
 				"account-1",
@@ -98,7 +103,9 @@ describe("AccountRepository — compare-and-set token/requires_reauth writes (ro
 		});
 
 		it("updates access_token/expires_at and resets requires_reauth without touching refresh_token when no new refresh token is passed", async () => {
-			await repository.setRequiresReauth("account-1", true);
+			db.run("UPDATE accounts SET requires_reauth = 1 WHERE id = ?", [
+				"account-1",
+			]);
 
 			const result = await repository.updateTokensIfRefreshTokenMatches(
 				"account-1",
@@ -133,7 +140,9 @@ describe("AccountRepository — compare-and-set token/requires_reauth writes (ro
 		});
 
 		it("returns false when a same-token account ID was replaced with a newer generation", async () => {
-			await repository.setRequiresReauth("account-1", true);
+			db.run("UPDATE accounts SET requires_reauth = 1 WHERE id = ?", [
+				"account-1",
+			]);
 			db.run("UPDATE accounts SET created_at = ? WHERE id = ?", [
 				2,
 				"account-1",
@@ -342,6 +351,24 @@ describe("AccountRepository — compare-and-set token/requires_reauth writes (ro
 
 			expect(result).toBe(false);
 			expect(getRaw("account-1").requires_reauth).toBe(0);
+		});
+
+		it("returns false when requires_reauth is already 1 so repeated failures do not re-emit alerts (#1202)", async () => {
+			expect(
+				await repository.flagRequiresReauthIfTokenMatches(
+					"account-1",
+					"rt-original",
+				),
+			).toBe(true);
+			expect(getRaw("account-1").requires_reauth).toBe(1);
+
+			expect(
+				await repository.flagRequiresReauthIfTokenMatches(
+					"account-1",
+					"rt-original",
+				),
+			).toBe(false);
+			expect(getRaw("account-1").requires_reauth).toBe(1);
 		});
 	});
 

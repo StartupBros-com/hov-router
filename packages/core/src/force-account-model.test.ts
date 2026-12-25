@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import {
 	isForceAccountModelEnabled,
 	isForceAccountModelExempt,
@@ -35,7 +35,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: JSON.stringify({ opus: "gpt-5.6-sol" }),
 		cross_region_mode: null,
-		model_fallbacks: null,
 		...overrides,
 	};
 }
@@ -87,7 +86,7 @@ describe("providerAcceptsClientModel", () => {
 });
 
 /**
- * The exempt scope exists for better-ccflare's own probes. A probe names a
+ * The exempt scope exists for hov-router's own probes. A probe names a
  * compiled-in Claude model for whatever account it is aimed at, so mapping is
  * what makes it land — suppressing mapping there breaks the probe instead of
  * honouring a promise about client requests.

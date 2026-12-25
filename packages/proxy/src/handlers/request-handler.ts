@@ -3,16 +3,18 @@ import {
 	readBoundedRequestBody,
 	TIME_CONSTANTS,
 	ValidationError,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import {
 	GUARD_CORRELATION_SECRET_HEADER,
 	GUARD_REQUEST_ID_HEADER,
 	stripClientForwardingHeaders,
-} from "@better-ccflare/http-common";
-import type { Provider } from "@better-ccflare/providers";
-import { registerResponseDrainTransport } from "@better-ccflare/providers/stream-drain";
-import type { RequestMeta } from "@better-ccflare/types";
+} from "@hov-router/http-common";
+import type { Provider } from "@hov-router/providers";
+import { registerResponseDrainTransport } from "@hov-router/providers/stream-drain";
+import type { RequestMeta } from "@hov-router/types";
 import { chatGptCloudflareCookieJar } from "../chatgpt-cloudflare-cookies";
+import type { RouterTrace } from "../router-otlp";
+import { upstreamTransportTracker } from "../upstream-transport-health";
 import type { GuardCorrelationVerifier } from "./guard-correlation-auth";
 import {
 	ERROR_MESSAGES,
@@ -29,23 +31,26 @@ import {
 function stripInternalControlHeaders(headers: Headers): void {
 	headers.delete(INTERNAL_PROBE_SECRET_HEADER);
 	headers.delete(RESPONSES_ADAPTER_SECRET_HEADER);
-	headers.delete("x-better-ccflare-auto-refresh");
-	headers.delete("x-better-ccflare-keepalive");
+	headers.delete("x-hov-router-internal-auto-refresh-token");
+	headers.delete("x-hov-router-local-control-secret");
+	headers.delete("x-hov-router-auto-refresh");
+	headers.delete("x-hov-router-keepalive");
+	headers.delete("x-hov-router-bypass-session");
 	headers.delete(GUARD_REQUEST_ID_HEADER);
 	headers.delete(GUARD_CORRELATION_SECRET_HEADER);
-	// The rest of this list is every other in-use x-better-ccflare-* internal
+	// The rest of this list is every other in-use x-hov-router-* internal
 	// signalling header read anywhere upstream of this call (account
 	// selection, routing, provider request-shaping): this function runs at
 	// the physical-dispatch boundary, strictly after every such read, on a
 	// disposable Headers copy the caller never sees again -- so stripping
 	// here cannot affect anything already read from the original headers.
-	headers.delete("x-better-ccflare-request-id");
-	headers.delete("x-better-ccflare-request-stream");
-	headers.delete("x-better-ccflare-codex-custom-tools");
-	headers.delete("x-better-ccflare-native-responses");
-	headers.delete("x-better-ccflare-authenticated-caller");
-	headers.delete("x-better-ccflare-exclude-providers");
-	headers.delete("x-better-ccflare-codex-continuation");
+	headers.delete("x-hov-router-request-id");
+	headers.delete("x-hov-router-request-stream");
+	headers.delete("x-hov-router-codex-custom-tools");
+	headers.delete("x-hov-router-native-responses");
+	headers.delete("x-hov-router-authenticated-caller");
+	headers.delete("x-hov-router-exclude-providers");
+	headers.delete("x-hov-router-codex-continuation");
 }
 
 /**
@@ -111,12 +116,31 @@ export async function prepareRequestBody(req: Request): Promise<{
 }
 
 /**
+ * Bun's fetch arms its own 300 s idle timer unless `timeout: false` is passed.
+ * On Bun 1.3.11 that timer cut a header-silent upstream at 300 s, and on a
+ * reused keep-alive socket it counts from when the socket returned to the pool,
+ * so a slow model was dropped at 260-300 s — long before
+ * PROXY_REQUEST_TIMEOUT_MS or the precommit rescue's commitment window (#489).
+ * Disabling it leaves those router deadlines in charge of the header wait.
+ * On 1.3.11 the same timer also reaped a body that went silent after headers,
+ * including one whose reader was only cancelled; without it, that upstream is
+ * held until it closes. Bun 1.4.2 cuts neither phase and closes the socket on
+ * cancel, so the toolchain pin tracked in #489 closes that gap. The option
+ * goes in fetch()'s init argument, where Bun reads it, not on the derived
+ * Request; and bun-types does not declare it, hence the local type.
+ */
+const BUN_FETCH_TIMEOUT_DISABLED: RequestInit & { timeout: false } =
+	Object.freeze({ timeout: false });
+
+/**
  * Makes the actual HTTP request to the provider
  * @param targetUrl - The target URL to fetch
  * @param method - HTTP method
  * @param headers - Request headers
  * @param createBodyStream - Function to create request body stream
  * @param hasBody - Whether the request has a body
+ * @param upstreamLabel - Provider name to report reachability under
+ *   (upstreamTransportTracker); omitted means not reported
  * @returns Promise resolving to the response
  */
 export async function makeProxyRequest(
@@ -126,12 +150,17 @@ export async function makeProxyRequest(
 	createBodyStream?: () => ReadableStream<Uint8Array> | undefined,
 	hasBody?: boolean,
 	signal?: AbortSignal,
+	upstreamLabel?: string,
+	trace?: RouterTrace,
+	privateAttemptId?: string,
+	advisorRejection?: Response,
 ): Promise<Response> {
 	// The header-phase timeout is always armed, independent of any caller
-	// signal, so it can abort the fetch even after headers arrive — a client
-	// that disconnects mid-stream (Claude Code's idle watchdog, Ctrl-C, a
-	// dropped network) would otherwise leak the upstream connection, since
-	// reader.cancel() doesn't close the socket in Bun, only abort() does.
+	// signal, but it bounds only the wait for headers: the finally below
+	// clears it once fetch() resolves. After headers the upstream is released
+	// only by an abort of the caller signal (client disconnect, routing and
+	// commitment deadlines) or of the drain controller below. On Bun 1.3.11
+	// reader.cancel() does not close the socket, only abort() does (#489).
 	const headerTimeoutController = new AbortController();
 	const timeoutId = setTimeout(
 		() => headerTimeoutController.abort(),
@@ -152,6 +181,11 @@ export async function makeProxyRequest(
 	];
 	const effectiveSignal =
 		signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+	// Where a throw came from: only a fetch() rejection says anything about
+	// the upstream path. Header preparation before it and the cookie jar or
+	// drain registration after it are local.
+	let phase: "prepare" | "fetch" | "answered" = "prepare";
+	let endAttempt: ReturnType<RouterTrace["startAttempt"]>;
 
 	try {
 		if (target instanceof Request) {
@@ -165,12 +199,20 @@ export async function makeProxyRequest(
 			stripClientForwardingHeaders(mutableHeaders);
 			chatGptCloudflareCookieJar.applyCookieHeader(targetUrl, mutableHeaders);
 
-			const response = await fetch(
-				new Request(target, {
-					headers: mutableHeaders,
-					signal: effectiveSignal,
-				}),
+			phase = "fetch";
+			const outbound = new Request(target, {
+				headers: mutableHeaders,
+				signal: effectiveSignal,
+			});
+			endAttempt = trace?.startAttempt(
+				upstreamLabel,
+				privateAttemptId,
+				advisorRejection,
 			);
+			const response = await fetch(outbound, BUN_FETCH_TIMEOUT_DISABLED);
+			endAttempt?.(response);
+			phase = "answered";
+			if (upstreamLabel) upstreamTransportTracker.recordResponse(upstreamLabel);
 			chatGptCloudflareCookieJar.captureFromResponse(targetUrl, response);
 			registerResponseDrainTransport(response, responseDrainController);
 			return response;
@@ -183,16 +225,47 @@ export async function makeProxyRequest(
 		stripClientForwardingHeaders(mutableHeaders);
 		chatGptCloudflareCookieJar.applyCookieHeader(target, mutableHeaders);
 
-		const response = await fetch(target, {
+		phase = "fetch";
+		const init = {
+			...BUN_FETCH_TIMEOUT_DISABLED,
 			method,
 			headers: mutableHeaders,
 			body: createBodyStream ? createBodyStream() : undefined,
 			signal: effectiveSignal,
 			...(hasBody ? ({ duplex: "half" } as RequestInit) : {}),
-		});
+		};
+		endAttempt = trace?.startAttempt(
+			upstreamLabel,
+			privateAttemptId,
+			advisorRejection,
+		);
+		const response = await fetch(target, init);
+		endAttempt?.(response);
+		phase = "answered";
+		if (upstreamLabel) upstreamTransportTracker.recordResponse(upstreamLabel);
 		chatGptCloudflareCookieJar.captureFromResponse(target, response);
 		registerResponseDrainTransport(response, responseDrainController);
 		return response;
+	} catch (error) {
+		endAttempt?.(
+			undefined,
+			effectiveSignal.aborted && !headerTimeoutController.signal.aborted,
+		);
+		// A fetch the caller aborted (client gone, routing or commitment
+		// deadline) is neither an answer nor a failure of the path.
+		if (upstreamLabel && phase === "fetch") {
+			if (headerTimeoutController.signal.aborted) {
+				upstreamTransportTracker.recordFailure(upstreamLabel, {
+					code: "header_timeout",
+				});
+			} else if (
+				!signal?.aborted &&
+				!(target instanceof Request && target.signal.aborted)
+			) {
+				upstreamTransportTracker.recordFailure(upstreamLabel, error);
+			}
+		}
+		throw error;
 	} finally {
 		clearTimeout(timeoutId);
 	}

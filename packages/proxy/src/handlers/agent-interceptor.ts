@@ -1,15 +1,15 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { agentRegistry } from "@better-ccflare/agents";
+import { agentRegistry } from "@hov-router/agents";
 import {
 	hasForcedToolChoice,
 	supportsForcedToolChoice,
-} from "@better-ccflare/core";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { Logger } from "@better-ccflare/logger";
-import { validatePath } from "@better-ccflare/security";
-import type { AgentAttributionSource } from "@better-ccflare/types";
+} from "@hov-router/core";
+import type { DatabaseOperations } from "@hov-router/database";
+import { Logger } from "@hov-router/logger";
+import { validatePath } from "@hov-router/security";
+import type { AgentAttributionSource } from "@hov-router/types";
 import { getModelCatalog, type ModelCatalog } from "../model-catalog";
 import { RequestBodyContext } from "../request-body-context";
 
@@ -69,7 +69,7 @@ function declinesForcedToolChoiceRewrite(
  * Detects agent usage and modifies the request body to use the preferred model
  * @param requestBodyBuffer - The buffered request body
  * @param dbOps - Database operations instance
- * @param requestHeaders - Incoming request headers (used for x-anthropic-agent-id)
+ * @param requestHeaders - Incoming request headers (used for x-hov-router-agent-id)
  * @param options.frontmatterModelFallback - When true, fall back to the
  *   agent's frontmatter `model` if no explicit DB preference is configured.
  *   Defaults to false (see `Config.getAgentFrontmatterModelFallback`).
@@ -101,7 +101,6 @@ export async function interceptAndModifyRequest(
 			: new RequestBodyContext(requestBody);
 	const requestBodyBuffer = bodyContext.getBuffer();
 
-	// If no body, nothing to intercept
 	if (!requestBodyBuffer) {
 		return {
 			modifiedBody: null,
@@ -122,7 +121,6 @@ export async function interceptAndModifyRequest(
 			throw new Error("Request body is not valid JSON object");
 		}
 
-		// Extract original model
 		originalModel =
 			typeof parsedBody.model === "string" ? parsedBody.model : null;
 
@@ -130,25 +128,18 @@ export async function interceptAndModifyRequest(
 		// a multi-agent orchestrator, a router, an SDK wrapper — declare which agent
 		// issued the request, so downstream observability tools can attribute usage
 		// per agent. Takes precedence over system-prompt matching; absent = unchanged.
-		// The namespaced `x-better-ccflare-agent-id` header is preferred; the legacy
-		// `x-anthropic-agent-id` header is honored for backward compatibility when
-		// the namespaced header is absent.
 		//
 		// When neither agent header nor a prompt-detected agent is present, fall
 		// back to the Claude Code session id (`x-claude-code-session-id`).
-		// claude-cli emits this header; ccflare has long persisted it as a
+		// claude-cli emits this header; the router has long persisted it as a
 		// request header so no client change is needed. A session id is a
 		// weaker attribution signal than an agent id (multiple agents can
 		// share one session), but it still splits a fleet of unrelated
 		// workers by session and prevents runaway-loop false positives.
 		// `agentAttributionSource` distinguishes the two header paths so the
 		// attribution remains auditable downstream.
-		const namespacedAgentId = requestHeaders
-			?.get("x-better-ccflare-agent-id")
-			?.trim()
-			?.slice(0, 256);
-		const legacyAgentId = requestHeaders
-			?.get("x-anthropic-agent-id")
+		const explicitAgentId = requestHeaders
+			?.get("x-hov-router-agent-id")
 			?.trim()
 			?.slice(0, 256);
 		const sessionHeaderId = requestHeaders
@@ -156,7 +147,6 @@ export async function interceptAndModifyRequest(
 			?.trim()
 			?.slice(0, 256);
 
-		const explicitAgentId = namespacedAgentId || legacyAgentId;
 		if (explicitAgentId) {
 			log.debug(`Agent attributed via explicit header: ${explicitAgentId}`);
 			// Both the header path and the system-prompt path below rewrite the
@@ -211,9 +201,10 @@ export async function interceptAndModifyRequest(
 			if (!sessionHeaderId) return null;
 
 			// Session-id fallback: claude-cli emits x-claude-code-session-id on
-			// every request. We surface it as `agentUsed` so the anomaly
-			// detector can key on per-session identity (issue #367 — distinct
-			// workers sharing one account+model+project no longer collapse).
+			// every request. We surface it as `agentUsed` with source
+			// `session_header` so the Requests list and request details can
+			// show which Claude Code session sent a request; the dashboard's
+			// lib/attribution.ts renders it as a session, not an agent.
 			// A session id is NOT an agent id, so model-preference lookup and
 			// model rewrite are deliberately skipped here; the body passes
 			// through unchanged.
@@ -248,7 +239,6 @@ export async function interceptAndModifyRequest(
 		if (systemPrompt.includes("CLAUDE.md")) {
 			log.debug("System prompt contains CLAUDE.md reference");
 
-			// Look specifically for the Contents pattern
 			if (systemPrompt.includes("Contents of")) {
 				const contentsIndex = systemPrompt.indexOf("Contents of");
 				const start = contentsIndex;
@@ -257,7 +247,6 @@ export async function interceptAndModifyRequest(
 				log.debug(`Found 'Contents of' pattern: ${sample}`);
 			} else {
 				log.debug("System prompt does NOT contain 'Contents of' pattern");
-				// Show a sample of what we do have
 				const claudeIndex = systemPrompt.indexOf("CLAUDE.md");
 				const start = Math.max(0, claudeIndex - 50);
 				const end = Math.min(systemPrompt.length, claudeIndex + 50);
@@ -265,7 +254,6 @@ export async function interceptAndModifyRequest(
 				log.debug(`Sample around CLAUDE.md: ...${sample}...`);
 			}
 
-			// Count all CLAUDE.md occurrences
 			const matches = systemPrompt.match(/CLAUDE\.md/g);
 			log.debug(`Total CLAUDE.md occurrences: ${matches ? matches.length : 0}`);
 		}
@@ -278,9 +266,9 @@ export async function interceptAndModifyRequest(
 		// workspace list still loads via AgentRegistry.initialize() so already-
 		// registered workspaces continue to work; this only stops NEW workspaces
 		// from being auto-registered from request bodies. Mirrors the pattern
-		// used by `BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS` in packages/agents.
+		// used by `HOV_ROUTER_DISCOVER_PLUGIN_AGENTS` in packages/agents.
 		const extraDirs =
-			process.env.BETTER_CCFLARE_AGENT_WORKSPACE_AUTODISCOVER === "true"
+			process.env.HOV_ROUTER_AGENT_WORKSPACE_AUTODISCOVER === "true"
 				? extractAgentDirectories(systemPrompt)
 				: [];
 		log.debug(
@@ -307,7 +295,6 @@ export async function interceptAndModifyRequest(
 		const detectedAgent = await agentRegistry.findAgentByPrompt(systemPrompt);
 
 		if (!detectedAgent) {
-			// No agent detected
 			const fallback = sessionFallback();
 			if (fallback) return fallback;
 			return {
@@ -385,7 +372,6 @@ export async function interceptAndModifyRequest(
 			};
 		}
 
-		// Modify the request body with the preferred model
 		log.debug(`Modifying model from ${originalModel} to ${preferredModel}`);
 		bodyContext.setModel(preferredModel);
 
@@ -478,7 +464,6 @@ function extractSystemPrompt(requestBody: RequestBody): string | null {
 			`Checking messages array with ${requestBody.messages.length} messages`,
 		);
 
-		// Look for system messages
 		const systemMessage = requestBody.messages.find(
 			(msg) => msg.role === "system",
 		);
@@ -577,9 +562,6 @@ function extractSystemPrompt(requestBody: RequestBody): string | null {
  * - Two regex pattern matches (optimized for typical prompt sizes)
  * - 7-layer security validation per path (cached via security package)
  * - Minimal structured logging for security monitoring
- *
- * For high-traffic production deployments, monitor cache hit rates via
- * security.getValidationCacheSize() to ensure effectiveness.
  *
  * @param systemPrompt - The system prompt text
  * @returns Array of agent directory paths

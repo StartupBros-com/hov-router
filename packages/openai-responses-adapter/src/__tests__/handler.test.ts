@@ -20,12 +20,53 @@ const ANTHROPIC_MESSAGE_BODY = JSON.stringify({
 });
 
 describe("handleResponsesRequest", () => {
+	// Responses-API clients (Codex CLI and other OpenAI SDK harnesses) are not
+	// Claude Code, so their traffic must never reach a Claude subscription login.
+	// The account selector enforces this only because the adapter stamps the
+	// exclusion on every forwarded request; this pins that stamp.
+	it.each([
+		["/v1/responses", "gpt-6-astra", null],
+		["/v1/responses", "claude-sonnet-5-5", null],
+		["/v1/responses/compact", "gpt-6-astra", null],
+		["/v1/responses/compact", "claude-opus-5-5", null],
+		["/v1/responses", "gpt-6-astra", "codex"],
+		["/v1/responses", "claude-sonnet-5-5", ""],
+	])("excludes Anthropic logins on %s for %s (client sent %p)", async (path, model, clientValue) => {
+		const header = "x-hov-router-exclude-providers";
+		let forwardedHeaders: Headers | undefined;
+		const mockHandleProxy: HandleProxyFn = async (request) => {
+			forwardedHeaders = request.headers;
+			return new Response(ANTHROPIC_MESSAGE_BODY, {
+				headers: { "content-type": "application/json" },
+			});
+		};
+		const headers: Record<string, string> = {
+			"content-type": "application/json",
+		};
+		if (clientValue !== null) headers[header] = clientValue;
+		const request = new Request(`http://localhost${path}`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({ model, input: "hello" }),
+		});
+
+		const response = await handleResponsesRequest(
+			request,
+			new URL(request.url),
+			mockHandleProxy,
+			{},
+		);
+
+		expect(response.status).toBe(200);
+		expect(forwardedHeaders?.get(header)).toBe("anthropic-oauth");
+	});
+
 	it.each([
 		"process-secret",
 		"",
 		undefined,
 	])("overwrites a client-supplied adapter marker with the process secret %s", async (internalProbeSecret) => {
-		const marker = "x-better-ccflare-responses-adapter-secret";
+		const marker = "x-hov-router-responses-adapter-secret";
 		let forwardedHeaders: Headers | undefined;
 		const mockHandleProxy: HandleProxyFn = async (request) => {
 			forwardedHeaders = request.headers;
@@ -74,6 +115,52 @@ describe("handleResponsesRequest", () => {
 		const body = await resp.json();
 		expect(body.type).toBe("error");
 		expect(body.error.type).toBe("invalid_request_error");
+	});
+
+	describe("model type guard", () => {
+		const post = (payload: Record<string, unknown>) => {
+			let called = false;
+			const mockHandleProxy: HandleProxyFn = async () => {
+				called = true;
+				return new Response(ANTHROPIC_MESSAGE_BODY, {
+					headers: { "content-type": "application/json" },
+				});
+			};
+			const req = new Request("http://localhost/v1/responses", {
+				method: "POST",
+				body: JSON.stringify(payload),
+				headers: { "Content-Type": "application/json" },
+			});
+			return handleResponsesRequest(
+				req,
+				new URL(req.url),
+				mockHandleProxy,
+				{},
+			).then((resp) => ({ resp, called: () => called }));
+		};
+
+		it.each([
+			["number", 123],
+			["object", { id: "gpt-6" }],
+			["array", ["gpt-6"]],
+			["boolean", true],
+			["null", null],
+		])("rejects a %s model with 400 invalid_request_error", async (_n, model) => {
+			const { resp, called } = await post({ model, input: "hello" });
+			expect(resp.status).toBe(400);
+			const body = await resp.json();
+			expect(body.type).toBe("error");
+			expect(body.error.type).toBe("invalid_request_error");
+			expect(called()).toBe(false);
+		});
+
+		it("still accepts a string model", async () => {
+			const { resp } = await post({
+				model: "claude-haiku-4-5",
+				input: "hello",
+			});
+			expect(resp.status).toBe(200);
+		});
 	});
 
 	test("Test 2: non-streaming path → calls handleProxy with /v1/messages, returns translated response", async () => {
@@ -158,7 +245,7 @@ describe("handleResponsesRequest", () => {
 
 		expect(response.status).toBe(200);
 		expect(forwardedBody).toMatchObject({
-			__better_ccflare_codex_passthrough: {
+			__hov_router_codex_passthrough: {
 				additional_tools: [additionalTools],
 			},
 		});
@@ -190,7 +277,7 @@ describe("handleResponsesRequest", () => {
 				headers: {
 					"Content-Type": "application/json",
 					...(headerValue !== undefined
-						? { "x-better-ccflare-codex-continuation": headerValue }
+						? { "x-hov-router-codex-continuation": headerValue }
 						: {}),
 				},
 			});
@@ -204,7 +291,7 @@ describe("handleResponsesRequest", () => {
 		);
 		expect(
 			(
-				forwardedBody?.__better_ccflare_codex_passthrough as
+				forwardedBody?.__hov_router_codex_passthrough as
 					| Record<string, unknown>
 					| undefined
 			)?.continuation_strategy,
@@ -222,7 +309,7 @@ describe("handleResponsesRequest", () => {
 		);
 		expect(
 			(
-				forwardedBody?.__better_ccflare_codex_passthrough as
+				forwardedBody?.__hov_router_codex_passthrough as
 					| Record<string, unknown>
 					| undefined
 			)?.continuation_strategy,
@@ -238,7 +325,7 @@ describe("handleResponsesRequest", () => {
 		);
 		expect(
 			(
-				forwardedBody?.__better_ccflare_codex_passthrough as
+				forwardedBody?.__hov_router_codex_passthrough as
 					| Record<string, unknown>
 					| undefined
 			)?.continuation_strategy,
@@ -327,6 +414,62 @@ describe("handleResponsesRequest", () => {
 		expect(resp.status).toBe(429);
 	});
 
+	describe("upstream rejection without a content-type (#324)", () => {
+		const post = (upstream: Response) => {
+			const req = new Request("http://localhost/v1/responses", {
+				method: "POST",
+				body: JSON.stringify({ model: "gpt-6-astra", input: "hello" }),
+				headers: { "Content-Type": "application/json" },
+			});
+			return handleResponsesRequest(
+				req,
+				new URL(req.url),
+				async () => upstream,
+				{},
+			);
+		};
+
+		test("relays the provider's message, type, code and param", async () => {
+			const upstream = new Response(
+				JSON.stringify({
+					error: {
+						message: "Unsupported value: 'instructions' is not supported.",
+						type: "invalid_request_error",
+						param: "instructions",
+						code: "unsupported_value",
+					},
+				}),
+				{ status: 400 },
+			);
+			upstream.headers.delete("content-type");
+			expect(upstream.headers.get("content-type")).toBeNull();
+
+			const resp = await post(upstream);
+
+			expect(resp.status).toBe(400);
+			const body = (await resp.json()) as { error: Record<string, unknown> };
+			expect(body.error).toEqual({
+				message: "Unsupported value: 'instructions' is not supported.",
+				type: "invalid_request_error",
+				param: "instructions",
+				code: "unsupported_value",
+			});
+		});
+
+		test("still answers Unknown error for a body that is not an error envelope", async () => {
+			for (const text of ["upstream down", '{"error":"flat"}', "[]"]) {
+				const resp = await post(new Response(text, { status: 502 }));
+				expect(resp.status).toBe(502);
+				const body = (await resp.json()) as { error: Record<string, unknown> };
+				expect(body.error).toEqual({
+					message: "Unknown error",
+					type: "api_error",
+					code: "api_error",
+				});
+			}
+		});
+	});
+
 	test("preserves stable routing error codes and only finite pool recovery headers", async () => {
 		const request = () =>
 			new Request("http://localhost/v1/responses", {
@@ -357,8 +500,8 @@ describe("handleResponsesRequest", () => {
 						headers: {
 							"content-type": "application/json",
 							"retry-after": "60",
-							"x-better-ccflare-pool-status": "exhausted",
-							"x-better-ccflare-recovery-scope": "pool",
+							"x-hov-router-pool-status": "exhausted",
+							"x-hov-router-recovery-scope": "pool",
 						},
 					},
 				),
@@ -370,12 +513,8 @@ describe("handleResponsesRequest", () => {
 		expect(poolBody.error.type).toBe("pool_exhausted");
 		expect(poolBody.error.code).toBe("pool_exhausted");
 		expect(poolResp.headers.get("retry-after")).toBe("60");
-		expect(poolResp.headers.get("x-better-ccflare-pool-status")).toBe(
-			"exhausted",
-		);
-		expect(poolResp.headers.get("x-better-ccflare-recovery-scope")).toBe(
-			"pool",
-		);
+		expect(poolResp.headers.get("x-hov-router-pool-status")).toBe("exhausted");
+		expect(poolResp.headers.get("x-hov-router-recovery-scope")).toBe("pool");
 
 		const modelResp = await handleResponsesRequest(
 			request(),
@@ -397,8 +536,8 @@ describe("handleResponsesRequest", () => {
 							// The proxy's reserved marker pair makes this finite
 							// request-compatible model-pool recovery authoritative.
 							"retry-after": "60",
-							"x-better-ccflare-pool-status": "exhausted",
-							"x-better-ccflare-recovery-scope": "model",
+							"x-hov-router-pool-status": "exhausted",
+							"x-hov-router-recovery-scope": "model",
 						},
 					},
 				),
@@ -410,60 +549,56 @@ describe("handleResponsesRequest", () => {
 		expect(modelBody.error.type).toBe("service_unavailable");
 		expect(modelBody.error.code).toBe("model_pool_exhausted");
 		expect(modelResp.headers.get("retry-after")).toBe("60");
-		expect(modelResp.headers.get("x-better-ccflare-pool-status")).toBe(
-			"exhausted",
-		);
-		expect(modelResp.headers.get("x-better-ccflare-recovery-scope")).toBe(
-			"model",
-		);
+		expect(modelResp.headers.get("x-hov-router-pool-status")).toBe("exhausted");
+		expect(modelResp.headers.get("x-hov-router-recovery-scope")).toBe("model");
 
 		for (const { code, headers: invalidHeaders } of [
 			{
 				code: "model_pool_exhausted",
 				headers: {
 					"retry-after": "0",
-					"x-better-ccflare-pool-status": "exhausted",
-					"x-better-ccflare-recovery-scope": "model",
+					"x-hov-router-pool-status": "exhausted",
+					"x-hov-router-recovery-scope": "model",
 				},
 			},
 			{ code: "model_pool_exhausted", headers: { "retry-after": "60" } },
 			{
 				code: "model_pool_exhausted",
 				headers: {
-					"x-better-ccflare-pool-status": "exhausted",
-					"x-better-ccflare-recovery-scope": "model",
+					"x-hov-router-pool-status": "exhausted",
+					"x-hov-router-recovery-scope": "model",
 				},
 			},
 			{
 				code: "model_pool_exhausted",
 				headers: {
 					"retry-after": "60",
-					"x-better-ccflare-pool-status": "exhausted",
-					"x-better-ccflare-recovery-scope": "pool",
+					"x-hov-router-pool-status": "exhausted",
+					"x-hov-router-recovery-scope": "pool",
 				},
 			},
 			{
 				code: "model_pool_exhausted",
 				headers: {
 					"retry-after": "01",
-					"x-better-ccflare-pool-status": "exhausted",
-					"x-better-ccflare-recovery-scope": "model",
+					"x-hov-router-pool-status": "exhausted",
+					"x-hov-router-recovery-scope": "model",
 				},
 			},
 			{
 				code: "model_pool_exhausted",
 				headers: {
 					"retry-after": "9007199254741",
-					"x-better-ccflare-pool-status": "exhausted",
-					"x-better-ccflare-recovery-scope": "model",
+					"x-hov-router-pool-status": "exhausted",
+					"x-hov-router-recovery-scope": "model",
 				},
 			},
 			{
 				code: "route_unavailable",
 				headers: {
 					"retry-after": "60",
-					"x-better-ccflare-pool-status": "exhausted",
-					"x-better-ccflare-recovery-scope": "model",
+					"x-hov-router-pool-status": "exhausted",
+					"x-hov-router-recovery-scope": "model",
 				},
 			},
 		]) {
@@ -486,10 +621,10 @@ describe("handleResponsesRequest", () => {
 			);
 			expect(invalidModelResp.headers.get("retry-after")).toBeNull();
 			expect(
-				invalidModelResp.headers.get("x-better-ccflare-pool-status"),
+				invalidModelResp.headers.get("x-hov-router-pool-status"),
 			).toBeNull();
 			expect(
-				invalidModelResp.headers.get("x-better-ccflare-recovery-scope"),
+				invalidModelResp.headers.get("x-hov-router-recovery-scope"),
 			).toBeNull();
 		}
 
@@ -510,16 +645,16 @@ describe("handleResponsesRequest", () => {
 						headers: {
 							"content-type": "application/json",
 							"retry-after": "60",
-							"x-better-ccflare-pool-status": "exhausted",
-							"x-better-ccflare-recovery-scope": "model",
+							"x-hov-router-pool-status": "exhausted",
+							"x-hov-router-recovery-scope": "model",
 						},
 					},
 				),
 			{},
 		);
 		expect(non503.headers.get("retry-after")).toBeNull();
-		expect(non503.headers.get("x-better-ccflare-pool-status")).toBeNull();
-		expect(non503.headers.get("x-better-ccflare-recovery-scope")).toBeNull();
+		expect(non503.headers.get("x-hov-router-pool-status")).toBeNull();
+		expect(non503.headers.get("x-hov-router-recovery-scope")).toBeNull();
 	});
 
 	test("Test 4: streaming path → returns a text/event-stream response", async () => {
@@ -627,7 +762,7 @@ describe("handleResponsesRequest", () => {
 				status: 200,
 				headers: {
 					"Content-Type": "text/event-stream",
-					"x-better-ccflare-codex-response-format": "responses-api",
+					"x-hov-router-codex-response-format": "responses-api",
 				},
 			});
 
@@ -655,9 +790,7 @@ describe("handleResponsesRequest", () => {
 		);
 
 		expect(resp.headers.get("content-type")).toContain("text/event-stream");
-		expect(
-			resp.headers.get("x-better-ccflare-codex-response-format"),
-		).toBeNull();
+		expect(resp.headers.get("x-hov-router-codex-response-format")).toBeNull();
 		const rawBody = await resp.text();
 		expect(rawBody).toBe(nativeSseBody);
 	});
@@ -683,7 +816,7 @@ describe("handleResponsesRequest", () => {
 				status: 200,
 				headers: {
 					"Content-Type": "text/event-stream",
-					"x-better-ccflare-codex-response-format": "responses-api",
+					"x-hov-router-codex-response-format": "responses-api",
 				},
 			});
 
@@ -736,7 +869,7 @@ describe("handleResponsesRequest", () => {
 					status: 200,
 					headers: {
 						"Content-Type": "text/event-stream",
-						"x-better-ccflare-codex-response-format": "responses-api",
+						"x-hov-router-codex-response-format": "responses-api",
 					},
 				},
 			);
@@ -787,7 +920,7 @@ describe("handleResponsesRequest", () => {
 				status: 200,
 				headers: {
 					"Content-Type": "text/event-stream",
-					"x-better-ccflare-codex-response-format": "responses-api",
+					"x-hov-router-codex-response-format": "responses-api",
 				},
 			});
 		const req = new Request("http://localhost/v1/responses", {
@@ -831,7 +964,7 @@ describe("handleResponsesRequest", () => {
 				status: 200,
 				headers: {
 					"Content-Type": "text/event-stream",
-					"x-better-ccflare-codex-response-format": "responses-api",
+					"x-hov-router-codex-response-format": "responses-api",
 				},
 			});
 		const req = new Request("http://localhost/v1/responses", {
@@ -1514,7 +1647,7 @@ describe("Responses request body admission", () => {
 			});
 		});
 
-		test("rejects late unsupported system and developer instructions before proxying", async () => {
+		test("rejects late non-text system and developer instructions before proxying", async () => {
 			for (const role of ["system", "developer"]) {
 				const [proxy, calls] = countingProxy();
 				const req = request({
@@ -1542,14 +1675,20 @@ describe("Responses request body admission", () => {
 					type: "error",
 					error: {
 						type: "invalid_request_error",
-						message: `${role} message must appear before conversation content`,
+						message: `${role} message content must be text-only`,
 					},
 				});
 			}
 		});
 
-		test("rejects a system message after conversation content before proxying", async () => {
-			const [proxy, calls] = countingProxy();
+		test("forwards a system message after conversation content as wrapped user text", async () => {
+			let forwarded: { messages?: unknown; system?: unknown } | undefined;
+			const proxy: HandleProxyFn = async (proxyRequest) => {
+				forwarded = (await proxyRequest.json()) as typeof forwarded;
+				return new Response(ANTHROPIC_MESSAGE_BODY, {
+					headers: { "content-type": "application/json" },
+				});
+			};
 			const req = request({
 				model: "claude-haiku-4-5",
 				input: [
@@ -1566,15 +1705,11 @@ describe("Responses request body admission", () => {
 				{},
 			);
 
-			expect(response.status).toBe(400);
-			expect(calls()).toBe(0);
-			expect(await response.json()).toEqual({
-				type: "error",
-				error: {
-					type: "invalid_request_error",
-					message: "system message must appear before conversation content",
-				},
-			});
+			expect(response.status).toBe(200);
+			expect(forwarded?.system).toBeUndefined();
+			expect(JSON.stringify(forwarded?.messages)).toContain(
+				"<system-instructions>\\nlate policy\\n</system-instructions>",
+			);
 		});
 
 		test("drops a hostile non-string message role without throwing", async () => {

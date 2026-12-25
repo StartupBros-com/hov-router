@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { getModelFamily, LATEST_MODEL_BY_FAMILY } from "@better-ccflare/core";
+import { getModelFamily, LATEST_MODEL_BY_FAMILY } from "@hov-router/core";
 import type {
 	ComboFamily,
 	ComboMembershipDecisionView,
@@ -7,7 +7,7 @@ import type {
 	ComboRoutingPreviewResult,
 	EffectiveComboMemberView,
 	EffectiveComboRoutingView,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	familyModelOptions,
 	familyRoutingReasonLabel,
@@ -244,6 +244,7 @@ describe("family conversion preview projection", () => {
 			scope: "family",
 			family: "opus",
 			managed_model: LATEST_MODEL_BY_FAMILY.opus,
+			policy_managed_model: LATEST_MODEL_BY_FAMILY.opus,
 			effective: current,
 			proposals: [
 				{
@@ -254,6 +255,7 @@ describe("family conversion preview projection", () => {
 					route_class: "oauth-subscription",
 					existing_rule_id: null,
 					managed_model: LATEST_MODEL_BY_FAMILY.opus,
+					policy_managed_model: LATEST_MODEL_BY_FAMILY.opus,
 					tier_source: "account_priority",
 					high_confidence: true,
 					selected_by_default: true,
@@ -284,10 +286,10 @@ describe("family model options", () => {
 			{ id: "provider-unclassified-model", displayName: "Other" },
 		];
 		const latestDisplayNames: Record<ComboFamily, string> = {
-			fable: "Claude Fable 5.1",
+			fable: "Claude Fable 5.2",
 			opus: "Claude Opus 5.5",
 			sonnet: "Claude Sonnet 5.5",
-			haiku: "Claude Haiku 4.5",
+			haiku: "Claude Haiku 5.5",
 		};
 
 		for (const family of FAMILIES) {

@@ -19,7 +19,7 @@ function makeConfig(payloadDays = 3, requestDays = 90) {
 	return {
 		getDataRetentionDays: () => payloadDays,
 		getRequestRetentionDays: () => requestDays,
-	} as unknown as import("@better-ccflare/config").Config;
+	} as unknown as import("@hov-router/config").Config;
 }
 
 function makeDbOps(result: {
@@ -32,7 +32,7 @@ function makeDbOps(result: {
 			removedRoutingAttempts: 0,
 			...result,
 		})),
-	} as unknown as import("@better-ccflare/database").DatabaseOperations;
+	} as unknown as import("@hov-router/database").DatabaseOperations;
 }
 
 function makeCompactDbOps(
@@ -54,7 +54,7 @@ function makeCompactDbOps(
 		// the probe.
 		getResolvedDbPath: () => dbPath,
 		compact: mock(async () => result),
-	} as unknown as import("@better-ccflare/database").DatabaseOperations;
+	} as unknown as import("@hov-router/database").DatabaseOperations;
 }
 
 const COMPACT_RESULT = {
@@ -111,7 +111,7 @@ describe("compactDatabase", () => {
 
 	describe("live-service writer-lock guard", () => {
 		it("throws (and does NOT call compact) when another process holds the writer lock", async () => {
-			// Simulate the running better-ccflare server holding the DB
+			// Simulate the running hov-router server holding the DB
 			// writer lock by opening a second connection and starting a
 			// long-running write transaction. The CLI's probe should hit
 			// SQLITE_BUSY and refuse before invoking the worker-backed
@@ -121,7 +121,7 @@ describe("compactDatabase", () => {
 			const os = await import("node:os");
 			const path = await import("node:path");
 			const tmpDir = fs.mkdtempSync(
-				path.join(os.tmpdir(), "ccflare-compact-guard-"),
+				path.join(os.tmpdir(), "hov-router-compact-guard-"),
 			);
 			const dbPath = path.join(tmpDir, "test.db");
 			const blocker = new Database(dbPath, { create: true });
@@ -151,7 +151,7 @@ describe("compactDatabase", () => {
 			const os = await import("node:os");
 			const path = await import("node:path");
 			const tmpDir = fs.mkdtempSync(
-				path.join(os.tmpdir(), "ccflare-compact-ok-"),
+				path.join(os.tmpdir(), "hov-router-compact-ok-"),
 			);
 			const dbPath = path.join(tmpDir, "test.db");
 			const initDb = new Database(dbPath, { create: true });
@@ -184,7 +184,6 @@ describe("clearRequestHistory", () => {
 			expect(dbOps.cleanupOldRequests).toHaveBeenCalledTimes(1);
 			const [payloadMs] = (dbOps.cleanupOldRequests as ReturnType<typeof mock>)
 				.mock.calls[0];
-			// 3 days in milliseconds
 			expect(payloadMs).toBe(3 * 24 * 60 * 60 * 1000);
 		});
 
@@ -197,7 +196,6 @@ describe("clearRequestHistory", () => {
 			const [, requestMs] = (
 				dbOps.cleanupOldRequests as ReturnType<typeof mock>
 			).mock.calls[0];
-			// 90 days in milliseconds
 			expect(requestMs).toBe(90 * 24 * 60 * 60 * 1000);
 		});
 
@@ -269,7 +267,6 @@ describe("clearRequestHistory", () => {
 
 			const result = await clearRequestHistory(dbOps, config);
 
-			// Confirm old shape is absent
 			expect(result).not.toHaveProperty("count");
 		});
 

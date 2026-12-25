@@ -1,24 +1,24 @@
 /**
  * Tests for the internal-probe exemption added to AuthService (issue #216,
- * stage 1). Auto-refresh-scheduler.ts and cache-keepalive-scheduler.ts
- * self-loop over HTTP to `localhost:{port}/v1/messages` (or the cached
- * request's path) to probe/refresh accounts. When API-key auth is enabled,
+ * stage 1). cache-keepalive-scheduler.ts self-loops over HTTP to
+ * `localhost:{port}/v1/messages` (or the cached request's path) to keep
+ * prompt caches warm. When API-key auth is enabled,
  * these synthetic internal requests were 401'd because they never carried an
  * API key — only the process-local internal-probe-secret marker headers
  * already used deeper in the proxy pipeline (see proxy-types.ts
  * isInternalProbe).
  *
  * This suite verifies AuthService.authenticateRequest/isPathExempt now
- * exempts correctly-marked internal probe requests to proxy endpoints
+ * exempts correctly-marked keepalive requests to proxy endpoints
  * (/v1/*, /messages/*) when constructed with a matching internalProbeSecret,
  * and fails closed (still requires an API key) when the secret is wrong,
  * missing, or the marker header is absent.
  */
 import { describe, expect, it } from "bun:test";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import type { DatabaseOperations } from "@hov-router/database";
 import { AuthService } from "../auth-service";
 
-const INTERNAL_PROBE_SECRET_HEADER = "x-better-ccflare-internal-probe-secret";
+const INTERNAL_PROBE_SECRET_HEADER = "x-hov-router-internal-probe-secret";
 const SECRET = "test-internal-probe-secret";
 
 function makeDbOpsWithApiKeys(): DatabaseOperations {
@@ -41,11 +41,11 @@ function makeRequest(
 
 describe("AuthService — internal probe exemption (#216)", () => {
 	describe("auto-refresh marker", () => {
-		it("exempts a request to /v1/messages with matching secret + auto-refresh marker", async () => {
+		it("refuses a request to /v1/messages with matching secret + auto-refresh marker and no key", async () => {
 			const auth = new AuthService(makeDbOpsWithApiKeys(), SECRET);
 			const req = makeRequest("/v1/messages", {
 				[INTERNAL_PROBE_SECRET_HEADER]: SECRET,
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-auto-refresh": "true",
 			});
 
 			const result = await auth.authenticateRequest(
@@ -54,7 +54,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 				"POST",
 			);
 
-			expect(result.isAuthenticated).toBe(true);
+			expect(result.isAuthenticated).toBe(false);
 		});
 	});
 
@@ -63,7 +63,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 			const auth = new AuthService(makeDbOpsWithApiKeys(), SECRET);
 			const req = makeRequest("/v1/messages", {
 				[INTERNAL_PROBE_SECRET_HEADER]: SECRET,
-				"x-better-ccflare-keepalive": "true",
+				"x-hov-router-keepalive": "true",
 			});
 
 			const result = await auth.authenticateRequest(
@@ -79,7 +79,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 			const auth = new AuthService(makeDbOpsWithApiKeys(), SECRET);
 			const req = makeRequest("/v1/messages/count_tokens", {
 				[INTERNAL_PROBE_SECRET_HEADER]: SECRET,
-				"x-better-ccflare-keepalive": "true",
+				"x-hov-router-keepalive": "true",
 			});
 
 			const result = await auth.authenticateRequest(
@@ -96,7 +96,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 			for (const path of ["/v1", "/messages", "/v1beta", "/messages-legacy"]) {
 				const req = makeRequest(path, {
 					[INTERNAL_PROBE_SECRET_HEADER]: SECRET,
-					"x-better-ccflare-keepalive": "true",
+					"x-hov-router-keepalive": "true",
 				});
 				expect(
 					(await auth.authenticateRequest(req, path, "POST")).isAuthenticated,
@@ -110,7 +110,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 			const auth = new AuthService(makeDbOpsWithApiKeys(), SECRET);
 			const req = makeRequest("/v1/messages", {
 				[INTERNAL_PROBE_SECRET_HEADER]: "wrong-secret",
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-keepalive": "true",
 			});
 
 			const result = await auth.authenticateRequest(
@@ -125,7 +125,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 		it("rejects when the secret header is missing entirely", async () => {
 			const auth = new AuthService(makeDbOpsWithApiKeys(), SECRET);
 			const req = makeRequest("/v1/messages", {
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-keepalive": "true",
 			});
 
 			const result = await auth.authenticateRequest(
@@ -156,7 +156,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 			const auth = new AuthService(makeDbOpsWithApiKeys(), undefined);
 			const req = makeRequest("/v1/messages", {
 				[INTERNAL_PROBE_SECRET_HEADER]: "anything",
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-keepalive": "true",
 			});
 
 			const result = await auth.authenticateRequest(
@@ -172,7 +172,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 			const auth = new AuthService(makeDbOpsWithApiKeys(), SECRET);
 			const req = makeRequest("/api/accounts", {
 				[INTERNAL_PROBE_SECRET_HEADER]: SECRET,
-				"x-better-ccflare-auto-refresh": "true",
+				"x-hov-router-keepalive": "true",
 			});
 
 			const result = await auth.authenticateRequest(
@@ -186,7 +186,7 @@ describe("AuthService — internal probe exemption (#216)", () => {
 	});
 
 	describe("local-control-secret exemption for CLI notify endpoints", () => {
-		const LOCAL_CONTROL_SECRET_HEADER = "x-better-ccflare-local-control-secret";
+		const LOCAL_CONTROL_SECRET_HEADER = "x-hov-router-local-control-secret";
 		const CONTROL_SECRET = "test-local-control-secret";
 
 		it("exempts /api/accounts/:id/reload with a matching local-control-secret", async () => {

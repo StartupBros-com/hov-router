@@ -1,10 +1,10 @@
-import type { MessageData } from "@better-ccflare/types";
+import type { MessageData } from "@hov-router/types";
 import {
 	cleanLineNumbers,
 	genMessageKey,
 	parseAssistantMessage,
 	parseRequestMessages,
-} from "@better-ccflare/ui-common";
+} from "@hov-router/ui-common";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Message } from "./conversation";
 
@@ -19,22 +19,18 @@ function ConversationViewComponent({
 }: ConversationViewProps) {
 	const [messages, setMessages] = useState<MessageData[]>([]);
 
-	// Create stable cleanLineNumbers function
 	const cleanLineNumbersCallback = useCallback(cleanLineNumbers, []);
 
-	// Parse request body to extract conversation messages
 	const requestMessages = useMemo(
 		() => parseRequestMessages(requestBody),
 		[requestBody],
 	);
 
-	// Parse streaming response to extract assistant message
 	const assistantMessage = useMemo(
 		() => parseAssistantMessage(responseBody),
 		[responseBody],
 	);
 
-	// Combine messages
 	useEffect(() => {
 		const allMessages: MessageData[] = [...requestMessages];
 		if (assistantMessage) {

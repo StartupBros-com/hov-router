@@ -14,21 +14,21 @@
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import "@better-ccflare/core";
-import type { Config } from "@better-ccflare/config";
+import "@hov-router/core";
+import type { Config } from "@hov-router/config";
 import {
 	BunSqlAdapter,
 	type DatabaseOperations,
 	ensureSchema,
 	runMigrations,
-} from "@better-ccflare/database";
-import { SessionAffinityStrategy } from "@better-ccflare/load-balancer";
+} from "@hov-router/database";
+import { SessionAffinityStrategy } from "@hov-router/load-balancer";
 import type {
 	Account,
 	HealthResponse,
 	RequestMeta,
 	StrategyStore,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { APIRouter } from "../router";
 import type { APIContext } from "../types";
 
@@ -62,7 +62,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -121,10 +120,31 @@ describe("APIRouter — GET /health routing block (#197)", () => {
 			getHealthDetailEnabled: () => false,
 		} as unknown as Config;
 		const alertService = {
-			listAlerts: async () => [],
-			getUnacknowledgedCount: async () => 0,
-			acknowledgeAlert: async () => true,
-			acknowledgeAll: async () => {},
+			list: async () => ({
+				incidents: [],
+				counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+				rules: [],
+				webhook: { configured: false, kind: "none" as const, lastError: null },
+			}),
+			acknowledge: async () => true,
+			acknowledgeAll: async () => 0,
+			snooze: async () => true,
+			resolve: async () => true,
+			getConfig: () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			updateConfig: async () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			testWebhook: async () => ({ ok: true, kind: "none" as const }),
 		};
 
 		const strategy = new SessionAffinityStrategy();
@@ -217,10 +237,31 @@ describe("APIRouter — GET /health routing block (#197)", () => {
 			getHealthDetailEnabled: () => false,
 		} as unknown as Config;
 		const alertService = {
-			listAlerts: async () => [],
-			getUnacknowledgedCount: async () => 0,
-			acknowledgeAlert: async () => true,
-			acknowledgeAll: async () => {},
+			list: async () => ({
+				incidents: [],
+				counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+				rules: [],
+				webhook: { configured: false, kind: "none" as const, lastError: null },
+			}),
+			acknowledge: async () => true,
+			acknowledgeAll: async () => 0,
+			snooze: async () => true,
+			resolve: async () => true,
+			getConfig: () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			updateConfig: async () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			testWebhook: async () => ({ ok: true, kind: "none" as const }),
 		};
 		const context = {
 			db: adapter,

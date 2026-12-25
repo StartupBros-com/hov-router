@@ -4,8 +4,8 @@ import {
 	type ResolvedDistributionProvenance,
 	resolveBuildProvenance,
 	type TrustedUpdateChannel,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import { jsonResponse } from "../utils/http-error";
 
 const log = new Logger("VersionHandler");
@@ -48,6 +48,8 @@ const actions: Record<TrustedUpdateChannel, UpdateAction> = {
 		kind: "command",
 		value: "docker pull ghcr.io/tombii/better-ccflare:latest",
 	},
+	// Upstream builds only (v1:tombii-* provenance). This fork publishes no
+	// npm package, so these name upstream's package, not this product.
 	npm: { kind: "command", value: "npm install -g better-ccflare@latest" },
 	"github-releases": {
 		kind: "url",
@@ -106,9 +108,12 @@ function getGhcrNextPage(linkHeader: string | null): string | null {
 			throw new Error("GHCR returned malformed pagination link");
 		}
 		const parameters = match[2].trim();
+		// An unquoted value excludes `"`, so no value parses both quoted and
+		// unquoted; overlapping branches made a failing match backtrack
+		// exponentially in the number of parameters.
 		if (
 			parameters &&
-			!/^;\s*[A-Za-z][A-Za-z0-9_-]*\s*=\s*(?:"[^"]*"|[^;\s]+)(?:\s*;\s*[A-Za-z][A-Za-z0-9_-]*\s*=\s*(?:"[^"]*"|[^;\s]+))*$/.test(
+			!/^;\s*[A-Za-z][A-Za-z0-9_-]*\s*=\s*(?:"[^"]*"|[^;\s"]+)(?:\s*;\s*[A-Za-z][A-Za-z0-9_-]*\s*=\s*(?:"[^"]*"|[^;\s"]+))*$/.test(
 				parameters,
 			)
 		) {

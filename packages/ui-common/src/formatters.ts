@@ -1,4 +1,4 @@
-import { TIME_CONSTANTS } from "@better-ccflare/core";
+import { TIME_CONSTANTS } from "@hov-router/core";
 
 /**
  * Format duration in milliseconds to human-readable string
@@ -57,13 +57,4 @@ export function formatTimestamp(timestamp: number | string): string {
 export function formatTokensPerSecond(tokensPerSecond?: number | null): string {
 	if (!tokensPerSecond || tokensPerSecond === 0) return "0 tok/s";
 	return `${tokensPerSecond.toFixed(1)} tok/s`;
-}
-
-/**
- * Format billing type label
- */
-export function formatBillingType(billingType?: string): string {
-	if (billingType === "plan") return "Plan";
-	if (billingType === "overage") return "Overage";
-	return "API";
 }

@@ -1,17 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import {
-	clearAllProbeBackoff,
-	PROBE_BACKOFF_PENALTY_THRESHOLD_MS,
-	setProbeBackoff,
-} from "@better-ccflare/core";
-import { SessionDrainSoonestStrategy } from "@better-ccflare/load-balancer";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { SessionDrainSoonestStrategy } from "@hov-router/load-balancer";
 import type {
 	Account,
 	RequestMeta,
 	ResumeResult,
 	RoutingCandidateMetadata,
 	StrategyStore,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 function makeAccount(overrides: Partial<Account> = {}): Account {
 	return {
@@ -39,7 +34,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		...overrides,
 	};
 }
@@ -104,14 +98,9 @@ describe("SessionDrainSoonestStrategy strict mode", () => {
 	let store: MockStrategyStore;
 
 	beforeEach(() => {
-		clearAllProbeBackoff();
 		strategy = new SessionDrainSoonestStrategy(undefined, "strict");
 		store = new MockStrategyStore();
 		strategy.initialize(store);
-	});
-
-	afterEach(() => {
-		clearAllProbeBackoff();
 	});
 
 	it("ranks every request by the earliest weekly reset instead of retaining ordinary client affinity", async () => {
@@ -328,7 +317,7 @@ describe("SessionDrainSoonestStrategy strict mode", () => {
 			[later, agedOut],
 			makeMeta({
 				headers: new Headers({
-					"x-better-ccflare-bypass-session": "true",
+					"x-hov-router-bypass-session": "true",
 				}),
 			}),
 		);
@@ -357,18 +346,5 @@ describe("SessionDrainSoonestStrategy strict mode", () => {
 				(account) => account.id,
 			),
 		).toEqual(["fallback", "early", "late"]);
-	});
-
-	it("penalizes a probe-backed-off account after structural policy ties", async () => {
-		const now = Date.now();
-		const backedOff = makeAccount({ id: "acc-a", name: "acc-a" });
-		const healthy = makeAccount({ id: "acc-z", name: "acc-z" });
-		store.setWeeklyReset("acc-a", now + DAY);
-		store.setWeeklyReset("acc-z", now + DAY);
-		setProbeBackoff(backedOff.id, now + PROBE_BACKOFF_PENALTY_THRESHOLD_MS);
-
-		expect(
-			(await strategy.select([backedOff, healthy], makeMeta()))[0]?.id,
-		).toBe("acc-z");
 	});
 });

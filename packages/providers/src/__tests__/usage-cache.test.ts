@@ -107,13 +107,11 @@ describe("UsageCache - Memory Management", () => {
 				seven_day_opus: { utilization: 80, resets_at: null },
 			};
 
-			// Set cache entry directly with current timestamp
 			mockUsageCache.cache.set(accountId, {
 				data: mockUsageData,
 				timestamp: Date.now(),
 			});
 
-			// Data should be available
 			const freshData = mockUsageCache.get(accountId);
 			expect(freshData).toEqual(mockUsageData);
 
@@ -136,7 +134,6 @@ describe("UsageCache - Memory Management", () => {
 				seven_day_opus: { utilization: 80, resets_at: null },
 			};
 
-			// Set cache entry directly with old timestamp
 			mockUsageCache.cache.set(accountId, {
 				data: mockUsageData,
 				timestamp: Date.now() - 11 * 60 * 1000, // 11 minutes ago
@@ -146,7 +143,6 @@ describe("UsageCache - Memory Management", () => {
 			const staleData = mockUsageCache.get(accountId);
 			expect(staleData).toBeNull();
 
-			// Cache should no longer contain the entry
 			expect(mockUsageCache.cache.has(accountId)).toBe(false);
 		});
 
@@ -159,7 +155,6 @@ describe("UsageCache - Memory Management", () => {
 				seven_day_opus: { utilization: 80, resets_at: null },
 			};
 
-			// Set cache entry directly with old timestamp
 			mockUsageCache.cache.set(accountId, {
 				data: mockUsageData,
 				timestamp: Date.now() - 15 * 60 * 1000, // 15 minutes ago
@@ -169,7 +164,6 @@ describe("UsageCache - Memory Management", () => {
 			const age = mockUsageCache.getAge(accountId);
 			expect(age).toBeNull();
 
-			// Cache should no longer contain the entry
 			expect(mockUsageCache.cache.has(accountId)).toBe(false);
 		});
 
@@ -234,13 +228,11 @@ describe("UsageCache - Memory Management", () => {
 				timestamp: Date.now() - 11 * 60 * 1000,
 			});
 
-			// Verify entry exists before access
 			expect(mockUsageCache.cache.has(accountId)).toBe(true);
 
 			// Access should trigger cleanup
 			const result = mockUsageCache.get(accountId);
 
-			// Should return null and remove entry
 			expect(result).toBeNull();
 			expect(mockUsageCache.cache.has(accountId)).toBe(false);
 		});
@@ -259,13 +251,11 @@ describe("UsageCache - Memory Management", () => {
 				timestamp: Date.now() - 12 * 60 * 1000,
 			});
 
-			// Verify entry exists before access
 			expect(mockUsageCache.cache.has(accountId)).toBe(true);
 
 			// Access should trigger cleanup
 			const age = mockUsageCache.getAge(accountId);
 
-			// Should return null and remove entry
 			expect(age).toBeNull();
 			expect(mockUsageCache.cache.has(accountId)).toBe(false);
 		});
@@ -276,7 +266,6 @@ describe("UsageCache - Memory Management", () => {
 			const accountId1 = "delete-account-1";
 			const accountId2 = "delete-account-2";
 
-			// Set cache entries
 			mockUsageCache.set(accountId1, {
 				five_hour: { utilization: 10, resets_at: null },
 				seven_day: { utilization: 10, resets_at: null },
@@ -290,14 +279,11 @@ describe("UsageCache - Memory Management", () => {
 				seven_day_opus: { utilization: 20, resets_at: null },
 			});
 
-			// Verify both entries exist
 			expect(mockUsageCache.cache.has(accountId1)).toBe(true);
 			expect(mockUsageCache.cache.has(accountId2)).toBe(true);
 
-			// Delete specific entry
 			mockUsageCache.delete(accountId1);
 
-			// Only account1 should be removed
 			expect(mockUsageCache.cache.has(accountId1)).toBe(false);
 			expect(mockUsageCache.cache.has(accountId2)).toBe(true);
 		});
@@ -305,7 +291,6 @@ describe("UsageCache - Memory Management", () => {
 		it("should handle delete() for non-existent accounts gracefully", () => {
 			const nonExistentAccount = "non-existent";
 
-			// Should not throw error
 			expect(() => {
 				mockUsageCache.delete(nonExistentAccount);
 			}).not.toThrow();
@@ -329,7 +314,6 @@ describe("UsageCache - Memory Management", () => {
 				});
 			}
 
-			// Cleanup should not have been called yet
 			expect(cleanupSpy).toHaveBeenCalledTimes(0);
 
 			// Add 1 more entry (100th) - should trigger cleanup
@@ -340,7 +324,6 @@ describe("UsageCache - Memory Management", () => {
 				seven_day_opus: { utilization: 99, resets_at: null },
 			});
 
-			// Cleanup should have been called once
 			expect(cleanupSpy).toHaveBeenCalledTimes(1);
 
 			// Add another 100 entries - should trigger cleanup again
@@ -379,7 +362,6 @@ describe("UsageCache - Memory Management", () => {
 				});
 			}
 
-			// Cache should have 150 entries initially
 			expect(mockUsageCache.cache.size).toBe(150);
 
 			// Use set() method to trigger periodic cleanup at 100 operations
@@ -404,7 +386,6 @@ describe("UsageCache - Memory Management", () => {
 			const accountIdCount = 1000;
 			const _startTime = Date.now();
 
-			// Add many accounts
 			for (let i = 0; i < accountIdCount; i++) {
 				mockUsageCache.set(`load-test-${i}`, {
 					five_hour: { utilization: i % 100, resets_at: null },
@@ -417,7 +398,6 @@ describe("UsageCache - Memory Management", () => {
 				});
 			}
 
-			// Should handle large number of entries
 			expect(mockUsageCache.cache.size).toBe(accountIdCount);
 
 			// Access should be fast even with many entries
@@ -439,7 +419,6 @@ describe("UsageCache - Memory Management", () => {
 			const accountId1 = "clear-test-1";
 			const accountId2 = "clear-test-2";
 
-			// Set up cache entries
 			mockUsageCache.set(accountId1, {
 				five_hour: { utilization: 10, resets_at: null },
 				seven_day: { utilization: 10, resets_at: null },
@@ -453,7 +432,6 @@ describe("UsageCache - Memory Management", () => {
 				seven_day_opus: { utilization: 20, resets_at: null },
 			});
 
-			// Set up polling entries
 			mockUsageCache.startPolling(accountId1, "token1", "anthropic");
 			mockUsageCache.startPolling(accountId2, "token2", "nanogpt");
 
@@ -462,10 +440,8 @@ describe("UsageCache - Memory Management", () => {
 			expect(mockUsageCache.polling.size).toBeGreaterThan(0);
 			expect(mockUsageCache.tokenProviders.size).toBeGreaterThan(0);
 
-			// Clear everything
 			mockUsageCache.clear();
 
-			// All resources should be cleared
 			expect(mockUsageCache.cache.size).toBe(0);
 			expect(mockUsageCache.polling.size).toBe(0);
 			expect(mockUsageCache.tokenProviders.size).toBe(0);
@@ -482,7 +458,6 @@ describe("UsageCache - Memory Management", () => {
 				seven_day_opus: { utilization: 80, resets_at: null },
 			};
 
-			// Set cache entry
 			mockUsageCache.set(accountId, mockUsageData);
 
 			// Age should be recent (less than 1 second)

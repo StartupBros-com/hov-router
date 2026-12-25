@@ -25,7 +25,7 @@ export interface ProviderModel {
 	 */
 	supersededBy?: string | null;
 	/**
-	 * "builtin"/"catalog": ccflare knows this model for the provider.
+	 * "builtin"/"catalog": the router knows this model for the provider.
 	 * "reference": it exists in the provider public catalog — which is NOT a
 	 * promise that the account plan can call it.
 	 */
@@ -123,9 +123,4 @@ export function parseModelList(value: string): string[] {
 
 export function formatModelList(models: string[]): string {
 	return models.join(", ");
-}
-
-/** First model in the list — the one the proxy tries before the others. */
-export function firstModelInList(value: string): string {
-	return parseModelList(value)[0] ?? "";
 }

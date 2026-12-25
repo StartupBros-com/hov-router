@@ -1,16 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	checkAllAccountsHealth,
 	getAccountsNeedingReauth,
-} from "@better-ccflare/proxy";
+} from "@hov-router/proxy";
 import {
 	createAccountTokenHealthHandler,
 	createReauthNeededHandler,
 	createTokenHealthHandler,
 } from "../token-health";
 
-// Mock database operations for testing
 const mockAccounts = [
 	{
 		id: "1",
@@ -39,7 +38,6 @@ const mockAccounts = [
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 	},
@@ -70,7 +68,6 @@ const mockAccounts = [
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 	},
@@ -101,7 +98,6 @@ const mockAccounts = [
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 	},
@@ -114,13 +110,6 @@ const mockDbOps = {
 	createOAuthSession: () => {},
 	getOAuthSession: () => null,
 	deleteOAuthSession: () => {},
-	getDatabase: () => ({
-		prepare: () => ({
-			run: () => {},
-			get: () => null,
-			all: () => [],
-		}),
-	}),
 } as unknown as DatabaseOperations;
 
 describe("Token Health HTTP API Integration", () => {
@@ -147,6 +136,72 @@ describe("Token Health HTTP API Integration", () => {
 				);
 				expect(typeof handler).toBe("function");
 			}).not.toThrow();
+		});
+
+		// The handler used to return the account rows themselves, so any admin
+		// key could read every stored token of an account that needs
+		// re-authentication. The response is health entries only.
+		it("reauth-needed answers with health entries and no stored credential", async () => {
+			const secrets = {
+				refresh_token: "SENTINEL-refresh-7f3a",
+				access_token: "SENTINEL-access-91bc",
+				api_key: "SENTINEL-apikey-c4d2",
+			};
+			const expired = { ...mockAccounts[1], ...secrets };
+			const healthy = {
+				...mockAccounts[0],
+				refresh_token: "SENTINEL-refresh-healthy-55aa",
+				access_token: "SENTINEL-access-healthy-66bb",
+			};
+			const dbOps = {
+				...mockDbOps,
+				getAllAccounts: () => [healthy, expired],
+			} as unknown as DatabaseOperations;
+
+			const response = await createReauthNeededHandler(dbOps)();
+			const text = await response.text();
+			const body = JSON.parse(text) as {
+				success: boolean;
+				data: {
+					accounts: Array<Record<string, unknown>>;
+					count: number;
+					needsReauth: boolean;
+				};
+			};
+
+			expect(body.success).toBe(true);
+			expect(body.data.count).toBe(1);
+			expect(body.data.needsReauth).toBe(true);
+			expect(body.data.accounts).toHaveLength(1);
+			const [entry] = body.data.accounts;
+			expect(entry.accountId).toBe(expired.id);
+			expect(entry.accountName).toBe(expired.name);
+			expect(entry.provider).toBe(expired.provider);
+			expect(entry.status).toBe("expired");
+			expect(entry.requiresReauth).toBe(true);
+			for (const field of [
+				"refresh_token",
+				"access_token",
+				"api_key",
+				"custom_endpoint",
+			]) {
+				expect(entry).not.toHaveProperty(field);
+			}
+			expect(text).not.toContain("SENTINEL");
+		});
+
+		it("reauth-needed reports nothing when every token is healthy", async () => {
+			const dbOps = {
+				...mockDbOps,
+				getAllAccounts: () => [mockAccounts[0], mockAccounts[2]],
+			} as unknown as DatabaseOperations;
+
+			const response = await createReauthNeededHandler(dbOps)();
+			const body = (await response.json()) as {
+				data: { accounts: unknown[]; count: number; needsReauth: boolean };
+			};
+
+			expect(body.data).toEqual({ accounts: [], count: 0, needsReauth: false });
 		});
 	});
 
@@ -229,12 +284,10 @@ describe("Token Health HTTP API Integration", () => {
 		it("should provide consistent health report structure", () => {
 			const healthReport = checkAllAccountsHealth(mockAccounts);
 
-			// Check top-level structure
 			expect(healthReport).toHaveProperty("accounts");
 			expect(healthReport).toHaveProperty("summary");
 			expect(healthReport).toHaveProperty("timestamp");
 
-			// Check summary structure
 			expect(healthReport.summary).toHaveProperty("total");
 			expect(healthReport.summary).toHaveProperty("healthy");
 			expect(healthReport.summary).toHaveProperty("warning");
@@ -317,7 +370,6 @@ describe("Error Handling", () => {
 				custom_endpoint: null,
 				model_mappings: null,
 				cross_region_mode: null,
-				model_fallbacks: null,
 				billing_type: null,
 				pause_reason: null,
 			},

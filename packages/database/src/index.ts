@@ -1,10 +1,10 @@
 // Re-export the DatabaseOperations class
 import { DatabaseOperations } from "./database-operations";
 
-export type { RuntimeConfig } from "@better-ccflare/config";
+export type { RuntimeConfig } from "@hov-router/config";
 export { BunSqlAdapter } from "./adapters/bun-sql-adapter";
-// Re-export other utilities
 export { AsyncDbWriter } from "./async-writer";
+export type { CleanupPacer } from "./cleanup-pacing";
 export type {
 	DatabaseConfig,
 	DatabaseRetryConfig,
@@ -12,7 +12,6 @@ export type {
 export { DatabaseFactory } from "./factory";
 export type { IntegrityCheckKind } from "./integrity-check-runner";
 export { runIntegrityCheckInWorker } from "./integrity-check-runner";
-export { migrateFromCcflare } from "./migrate-from-ccflare";
 export { ensureSchema, runMigrations } from "./migrations";
 export type {
 	HeartbeatRecord,
@@ -36,15 +35,26 @@ export {
 	startHeartbeatLoop,
 	writeHeartbeat,
 } from "./multi-instance-guard";
-export { getLegacyDbPath, resolveDbPath } from "./paths";
+export { resolveDbPath } from "./paths";
 // Public encryption API — only init/status helpers are exported.
 // `encryptPayload`/`decryptPayload` are internal to the database package.
 export {
 	initPayloadEncryption,
 	isEncryptionEnabled,
 } from "./payload-encryption";
-export { analyzeIndexUsage } from "./performance-indexes";
-export type { MarkAccountRateLimitedResult } from "./repositories/account.repository";
+export {
+	analyzeIndexUsage,
+	buildDeferredIndexes,
+	type DeferredIndexBuild,
+} from "./performance-indexes";
+export {
+	assertNotPostgresUrl,
+	PostgresUrlRefusedError,
+} from "./postgres-refusal";
+export type {
+	MarkAccountRateLimitedResult,
+	PublishedPublicValueRow,
+} from "./repositories/account.repository";
 export {
 	type CacheFlightRecorderCounts,
 	type CacheFlightRecorderLookup,
@@ -52,7 +62,20 @@ export {
 	type CacheFlightRecorderTimeline,
 	type MarkIncompleteOptions,
 } from "./repositories/cache-flight-recorder.repository";
-export { CacheHealthRepository } from "./repositories/cache-health.repository";
+export {
+	type CodexResetCreditRow,
+	type CodexResetCreditState,
+	CodexResetCreditsRepository,
+	type CodexResetCreditVanishReason,
+	type CodexWaveSummary,
+} from "./repositories/codex-reset-credits.repository";
+export {
+	type CodexResetRedemptionRow,
+	type CodexResetRedemptionRowState,
+	CodexResetRedemptionsRepository,
+	type InsertPendingResult,
+	OPEN_REDEMPTION_STATES,
+} from "./repositories/codex-reset-redemptions.repository";
 export {
 	type CreateDeviceSetupJobInput,
 	type CreateDeviceSetupJobResult,
@@ -72,27 +95,31 @@ export {
 	type DeviceSetupSafeErrorCode,
 	type DeviceSetupTerminalStatus,
 } from "./repositories/device-setup-job.repository";
+export {
+	type ExternalUsageAffected,
+	type ExternalUsageEvent,
+	ExternalUsageRepository,
+	type ExternalUsageSource,
+} from "./repositories/external-usage.repository";
+export {
+	type ClaimMemberNoticeInput,
+	type MemberNoticeAttemptResult,
+	type MemberNoticeKind,
+	type MemberNoticeRow,
+	MemberNoticesRepository,
+} from "./repositories/member-notices.repository";
 export type {
 	ModelTranslation,
 	SimilarModel,
 } from "./repositories/model-translation.repository";
 // Re-export repository classes
 export { ModelTranslationRepository } from "./repositories/model-translation.repository";
-export {
-	type QualityConversation,
-	type QualityHome,
-	type QualityIngressTicket,
-	type QualityLease,
-	type QualityReplacementAuthority,
-	type QualityRetryInput,
-	QualityRouteError,
-	type QualityRouteLimits,
-	QualityRouteRepository,
-	type QualityRouteState,
-	type QualitySettlement,
-	type QualityTrustedChild,
-} from "./repositories/quality-route.repository";
 export type { AdvisorModelUsage } from "./repositories/request.repository";
+export {
+	RouteProfileConfigRepository,
+	type SaveRouteProfileConfigInput,
+	type StoredRouteProfileConfig,
+} from "./repositories/route-profile-config.repository";
 export {
 	ROUTING_ATTEMPT_SUMMARY_WINDOWS,
 	type RoutingAttemptData,
@@ -113,6 +140,7 @@ export {
 // Re-export repository types
 export type { StatsRepository } from "./repositories/stats.repository";
 export type {
+	EarlyResetCandidate,
 	UsageWindow,
 	UsageWindowGrantType,
 } from "./repositories/usage-windows.repository";
@@ -124,4 +152,17 @@ export {
 	type RoutingAttemptReason,
 	type RoutingAttemptScope,
 } from "./routing-attempt-taxonomy";
+export type {
+	SlowSqlStatement,
+	SqlWindowSummary,
+} from "./sqlite-statement-timing";
+// The start reserve (#827): blocks the server gives back when a start on a
+// full disk cannot open the database.
+export {
+	armStartReserve,
+	START_RESERVE_BYTES,
+	StartOutOfSpaceError,
+	type StartReserveArmResult,
+	startReservePath,
+} from "./start-reserve";
 export { DatabaseOperations };

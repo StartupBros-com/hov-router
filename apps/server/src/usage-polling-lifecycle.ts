@@ -16,10 +16,11 @@ export interface UsagePollingLifecycleOptions<Timer> {
 }
 
 export interface ServerLifecycleUnregistrars {
+	unregisterCodexResetRedeemer(serverId: string): void;
 	unregisterCodexUsageRefresher(serverId: string): void;
 	unregisterPollingRestarter(serverId: string): void;
 	unregisterRefreshClearer(serverId: string): void;
-	unregisterAutoRefreshTrackingClearer(serverId: string): void;
+	unregisterAccountRemovalTrackingClearer(serverId: string): void;
 }
 
 /** Unregister every server-keyed callback before stopping its local owners. */
@@ -27,10 +28,11 @@ export function unregisterServerLifecycleCallbacks(
 	serverId: string,
 	unregistrars: ServerLifecycleUnregistrars,
 ): void {
+	unregistrars.unregisterCodexResetRedeemer(serverId);
 	unregistrars.unregisterCodexUsageRefresher(serverId);
 	unregistrars.unregisterPollingRestarter(serverId);
 	unregistrars.unregisterRefreshClearer(serverId);
-	unregistrars.unregisterAutoRefreshTrackingClearer(serverId);
+	unregistrars.unregisterAccountRemovalTrackingClearer(serverId);
 }
 
 /**
@@ -136,13 +138,11 @@ export async function isCurrentUsagePollingAccount(
 	return current?.created_at === lease.createdAt;
 }
 
-/** Bind deletion cleanup to this server's concrete polling and scheduler owners. */
+/** Bind deletion cleanup to this server's concrete polling owner. */
 export function createUsagePollingTrackingClearer<Timer>(
 	lifecycle: UsagePollingLifecycle<Timer>,
-	scheduler: { clearAccountTracking(accountId: string): void },
 ): (accountId: string) => void {
 	return (accountId) => {
 		lifecycle.retire(accountId);
-		scheduler.clearAccountTracking(accountId);
 	};
 }

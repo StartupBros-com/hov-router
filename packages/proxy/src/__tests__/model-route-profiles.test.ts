@@ -1,9 +1,19 @@
 import { describe, expect, it } from "bun:test";
 import {
+	LATEST_FABLE_MODEL,
+	LATEST_HAIKU_MODEL,
+	LATEST_MYTHOS_MODEL,
+	LATEST_OPUS_MODEL,
+	LATEST_SONNET_MODEL,
+} from "@hov-router/core";
+import {
+	clipPickerText,
 	describeModelRouteProfileFlow,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	ModelRouteSessionRegistry,
+	modelRouteProfileModelIds,
 	parseModelRouteProfiles,
+	resolveSideRequestModel,
 } from "../model-route-profiles";
 
 const PROFILE_JSON = JSON.stringify([
@@ -19,12 +29,10 @@ const PROFILE_JSON = JSON.stringify([
 	},
 ]);
 
-const EXACT_FLOW =
-	"One pinned account, no fallback · subagents use the same account";
+const EXACT_FLOW = "one account only · subagents too · no fallback";
 const BOUNDED_FLOW =
-	"One pinned account, size-capped requests, no fallback · subagents use the same account";
-const POOL_FLOW =
-	"Pool of matching accounts, load-balancer order, then error · subagents fall back to normal routing";
+	"one account only · size-capped · subagents too · no fallback";
+const POOL_FLOW = "codex pool · subagents try the pool first · no fallback";
 
 function profile() {
 	const [configured] = parseModelRouteProfiles(PROFILE_JSON);
@@ -74,6 +82,347 @@ function resolveRequest(
 ) {
 	return registry.resolve(input, rootIntentGeneration);
 }
+
+describe("webSearchHelper profile policy", () => {
+	const parse = (fields: Record<string, unknown>) => {
+		const configured = parseModelRouteProfiles(
+			JSON.stringify([{ ...JSON.parse(PROFILE_JSON)[0], ...fields }]),
+		)[0];
+		if (!configured) throw new Error("Expected configured profile");
+		return configured;
+	};
+
+	it("adds an immutable opt-in without changing the exact route", () => {
+		const configured = parse({
+			webSearchHelper: { accountIds: ["native-a", "native-b"] },
+		});
+		expect(configured.accountId).toBe(profile().accountId);
+		expect(configured.webSearchHelper?.accountIds).toEqual([
+			"native-a",
+			"native-b",
+		]);
+		expect(Object.isFrozen(configured)).toBe(true);
+		expect(Object.isFrozen(configured.webSearchHelper)).toBe(true);
+		expect(Object.isFrozen(configured.webSearchHelper?.accountIds)).toBe(true);
+		expect(describeModelRouteProfileFlow(configured)).toBe(
+			"inference on one account · subagents too · search may use approved accounts",
+		);
+		expect(describeModelRouteProfileFlow(configured)).not.toContain(" only");
+		expect(profile().webSearchHelper).toBeUndefined();
+	});
+
+	it("accepts the subscription pool without naming accounts", () => {
+		const configured = parse({
+			webSearchHelper: { accounts: "anthropic-subscription" },
+		});
+		expect(configured.accountId).toBe(profile().accountId);
+		expect(configured.webSearchHelper).toEqual({
+			accounts: "anthropic-subscription",
+		});
+		expect(Object.isFrozen(configured.webSearchHelper)).toBe(true);
+		expect(describeModelRouteProfileFlow(configured, "chat-gw")).toBe(
+			"inference on chat-gw · subagents too · search may use subscription accounts",
+		);
+	});
+
+	it.each([
+		null,
+		{},
+		{ accountIds: [] },
+		{ accountIds: [""] },
+		{ accountIds: [7] },
+		{ accountIds: ["a", "a"] },
+		{ accountIds: ["a", " a "] },
+		{ accountIds: ["a"], unknown: true },
+		{ accounts: "anthropic" },
+		{ accounts: "" },
+		{ accounts: ["native-a"] },
+		{ accounts: null },
+		{ accounts: "anthropic-subscription", accountIds: ["native-a"] },
+		{ accounts: "anthropic-subscription", unknown: true },
+	])("rejects malformed helper policy %j", (webSearchHelper) => {
+		expect(() => parse({ webSearchHelper })).toThrow("webSearchHelper");
+	});
+
+	it("rejects helper policy on capability and bounded profiles", () => {
+		for (const fields of [
+			{ selection: "capability", accountId: undefined },
+			{ contextWindow: 1000, maxOutputTokens: 100 },
+		]) {
+			for (const webSearchHelper of [
+				{ accountIds: ["native-a"] },
+				{ accounts: "anthropic-subscription" },
+			]) {
+				expect(() => parse({ ...fields, webSearchHelper })).toThrow(
+					"webSearchHelper",
+				);
+			}
+		}
+	});
+});
+
+describe("sideRequests profile policy", () => {
+	const exclusive = { exclusiveAccount: true };
+	const parse = (fields: Record<string, unknown>) => {
+		const configured = parseModelRouteProfiles(
+			JSON.stringify([{ ...JSON.parse(PROFILE_JSON)[0], ...fields }]),
+		)[0];
+		if (!configured) throw new Error("Expected configured profile");
+		return configured;
+	};
+
+	it("adds a frozen side model to an exclusive exact profile", () => {
+		const configured = parse({
+			...exclusive,
+			sideRequests: { model: " claude-opus-5-5 " },
+		});
+		expect(configured.sideRequests).toEqual({ model: "claude-opus-5-5" });
+		expect(Object.isFrozen(configured.sideRequests)).toBe(true);
+		expect(configured.accountId).toBe(profile().accountId);
+		expect(profile().sideRequests).toBeUndefined();
+		expect(describeModelRouteProfileFlow(configured, "agy-neon")).toBe(
+			"inference on agy-neon · subagents and helpers use claude-opus-5-5",
+		);
+	});
+
+	it("resolves a bare family name the way logicalModel does", () => {
+		expect(
+			parse({ ...exclusive, sideRequests: { model: "opus" } }).sideRequests,
+		).toEqual({ model: LATEST_OPUS_MODEL });
+	});
+
+	it("accepts split helperModel, agentModel, and optional compactModel (defaulting compact to agentModel)", () => {
+		const configured = parse({
+			...exclusive,
+			sideRequests: { helperModel: "haiku", agentModel: "sonnet" },
+		});
+		expect(configured.sideRequests).toEqual({
+			helperModel: LATEST_HAIKU_MODEL,
+			agentModel: LATEST_SONNET_MODEL,
+		});
+		expect(Object.isFrozen(configured.sideRequests)).toBe(true);
+		if (!configured.sideRequests) throw new Error("Expected sideRequests");
+		expect(resolveSideRequestModel(configured.sideRequests, "compact")).toBe(
+			LATEST_SONNET_MODEL,
+		);
+		expect(describeModelRouteProfileFlow(configured, "agy-neon")).toBe(
+			`inference on agy-neon · helpers use ${LATEST_HAIKU_MODEL} · subagents use ${LATEST_SONNET_MODEL}`,
+		);
+
+		const withCompact = parse({
+			...exclusive,
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: "opus",
+			},
+		});
+		expect(withCompact.sideRequests).toEqual({
+			helperModel: LATEST_HAIKU_MODEL,
+			agentModel: LATEST_SONNET_MODEL,
+			compactModel: LATEST_OPUS_MODEL,
+		});
+		expect(Object.isFrozen(withCompact.sideRequests)).toBe(true);
+		if (!withCompact.sideRequests) throw new Error("Expected sideRequests");
+		expect(resolveSideRequestModel(withCompact.sideRequests, "compact")).toBe(
+			LATEST_OPUS_MODEL,
+		);
+		expect(describeModelRouteProfileFlow(withCompact, "agy-neon")).toBe(
+			clipPickerText(
+				`inference on agy-neon · helpers use ${LATEST_HAIKU_MODEL} · compact uses ${LATEST_OPUS_MODEL} · subagents use ${LATEST_SONNET_MODEL}`,
+				100,
+			),
+		);
+
+		const sameModel = parse({
+			...exclusive,
+			sideRequests: {
+				helperModel: "claude-sonnet-5-5",
+				agentModel: "claude-sonnet-5-5",
+			},
+		});
+		expect(describeModelRouteProfileFlow(sameModel, "agy-neon")).toBe(
+			"inference on agy-neon · subagents and helpers use claude-sonnet-5-5",
+		);
+	});
+
+	it.each([
+		[{}, "inference on route-account"],
+		[
+			{
+				selection: "capability",
+				accountId: undefined,
+				expectedProvider: "codex",
+				expectedPhysicalModel: undefined,
+				physicalModelPolicy: "line",
+				line: "gpt-astra",
+			},
+			"codex pool",
+		],
+	] as const)("accepts compact-only policy on %j", (fields, placement) => {
+		const configured = parse({
+			...fields,
+			sideRequests: { compactModel: " sonnet " },
+		});
+		const policy = configured.sideRequests;
+		if (!policy) throw new Error("Expected sideRequests");
+		expect(policy).toEqual({ compactModel: LATEST_SONNET_MODEL });
+		expect(Object.isFrozen(policy)).toBe(true);
+		expect(resolveSideRequestModel(policy, "compact")).toBe(
+			LATEST_SONNET_MODEL,
+		);
+		expect(resolveSideRequestModel(policy, "helper")).toBeNull();
+		expect(resolveSideRequestModel(policy, "agent")).toBeNull();
+		expect(
+			describeModelRouteProfileFlow(configured, "route-account"),
+		).toStartWith(`${placement} · compact uses ${LATEST_SONNET_MODEL}`);
+	});
+
+	it.each([
+		{ sideRequests: null },
+		{ sideRequests: {} },
+		{ sideRequests: { model: "" } },
+		{ sideRequests: { model: "   " } },
+		{ sideRequests: { model: 7 } },
+		{ sideRequests: { model: "x".repeat(257) } },
+		{ sideRequests: { model: "claude-opus-5-5", extra: true } },
+		{ sideRequests: { helperModel: "haiku" } },
+		{ sideRequests: { agentModel: "sonnet" } },
+		{ sideRequests: { compactModel: "" } },
+		{ sideRequests: { compactModel: 123 } },
+		{ sideRequests: { compactModel: "sonnet", helperModel: "haiku" } },
+		{ sideRequests: { model: "sonnet", compactModel: "opus" } },
+		{
+			sideRequests: {
+				model: "opus",
+				helperModel: "haiku",
+				agentModel: "sonnet",
+			},
+		},
+		{ sideRequests: { helperModel: "", agentModel: "sonnet" } },
+		{ sideRequests: { helperModel: "haiku", agentModel: "   " } },
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: "",
+			},
+		},
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				compactModel: 123,
+			},
+		},
+		{
+			sideRequests: {
+				helperModel: "haiku",
+				agentModel: "sonnet",
+				extra: true,
+			},
+		},
+		{ sideRequests: ["claude-opus-5-5"] },
+	])("rejects malformed side policy $sideRequests", (fields) => {
+		expect(() => parse({ ...exclusive, ...fields })).toThrow("sideRequests");
+	});
+
+	it("rejects a picker id or a route-only model as the side model", () => {
+		for (const model of [
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}pro-primary-sol`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}other-lane`,
+			"mythos",
+			LATEST_MYTHOS_MODEL,
+		]) {
+			expect(() => parse({ ...exclusive, sideRequests: { model } })).toThrow(
+				"sideRequests",
+			);
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: { helperModel: model, agentModel: "sonnet" },
+				}),
+			).toThrow("sideRequests");
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: { helperModel: "haiku", agentModel: model },
+				}),
+			).toThrow("sideRequests");
+			expect(() =>
+				parse({
+					...exclusive,
+					sideRequests: {
+						helperModel: "haiku",
+						agentModel: "sonnet",
+						compactModel: model,
+					},
+				}),
+			).toThrow("sideRequests");
+		}
+	});
+
+	it("requires an exact profile that reserves its account", () => {
+		for (const fields of [
+			{},
+			{ exclusiveAccount: false },
+			{
+				selection: "capability",
+				accountId: undefined,
+				expectedPhysicalModel: "gpt-5.6-sol",
+			},
+		]) {
+			expect(() =>
+				parse({ ...fields, sideRequests: { model: "claude-opus-5-5" } }),
+			).toThrow("sideRequests");
+		}
+	});
+});
+
+describe("ModelRouteSessionRegistry.peekProfile", () => {
+	const root = (model: string) => ({
+		callerIdentity: "api-key:key-1",
+		requestModel: model,
+		sessionId: "peek-session",
+		isSubagent: false,
+	});
+	const child = {
+		callerIdentity: "api-key:key-1",
+		requestModel: "claude-sonnet-5",
+		sessionId: "peek-session",
+		isSubagent: true,
+	};
+
+	it("names the profile resolve would use, without refreshing the binding", () => {
+		const clock = makeClock();
+		const registry = new ModelRouteSessionRegistry([profile()], {
+			ttlMs: 1_000,
+			now: clock.now,
+		});
+		const picker = profile().publicModelId;
+		expect(registry.peekProfile(root(picker))?.id).toBe(profile().id);
+		expect(registry.peekProfile(root("claude-opus-5"))).toBeUndefined();
+		expect(registry.peekProfile(child)).toBeUndefined();
+
+		resolveAndCommit(registry, root(picker));
+		clock.advance(999);
+		expect(registry.peekProfile(child)?.id).toBe(profile().id);
+		clock.advance(1);
+		// The peek at 999 ms did not extend the binding, so it has expired.
+		expect(registry.peekProfile(child)).toBeUndefined();
+		expect(registry.resolve(child).kind).toBe("native");
+	});
+
+	it("leaves a pending root intent current", () => {
+		const registry = new ModelRouteSessionRegistry([profile()]);
+		const input = root(profile().publicModelId);
+		const generation = registry.beginRootIntent(input);
+		registry.peekProfile(input);
+		const resolution = registry.resolve(input, generation);
+		registry.commitExplicit(input, resolution);
+		expect(registry.peekProfile(child)?.id).toBe(profile().id);
+	});
+});
 
 describe("parseModelRouteProfiles", () => {
 	it("rejects the reserved implicit-codex namespace with a specific error", () => {
@@ -164,7 +513,7 @@ describe("parseModelRouteProfiles", () => {
 				parseModelRouteProfiles(
 					JSON.stringify([{ ...exactProfile, clientContextWindowHint }]),
 				),
-			).toThrow("CCFLARE_MODEL_ROUTE_PROFILES_JSON");
+			).toThrow("HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON");
 		}
 	});
 
@@ -183,7 +532,7 @@ describe("parseModelRouteProfiles", () => {
 					},
 				]),
 			),
-		).toThrow("CCFLARE_MODEL_ROUTE_PROFILES_JSON");
+		).toThrow("HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON");
 	});
 
 	it("parses bounded exclusive settings on an exact-account profile", () => {
@@ -236,7 +585,7 @@ describe("parseModelRouteProfiles", () => {
 		for (const candidate of malformed) {
 			expect(() =>
 				parseModelRouteProfiles(JSON.stringify([candidate])),
-			).toThrow("CCFLARE_MODEL_ROUTE_PROFILES_JSON");
+			).toThrow("HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON");
 		}
 	});
 
@@ -255,7 +604,7 @@ describe("parseModelRouteProfiles", () => {
 					},
 				]),
 			),
-		).toThrow("CCFLARE_MODEL_ROUTE_PROFILES_JSON");
+		).toThrow("HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON");
 	});
 
 	it("rejects bounded fields on capability profiles", () => {
@@ -274,7 +623,7 @@ describe("parseModelRouteProfiles", () => {
 					},
 				]),
 			),
-		).toThrow("CCFLARE_MODEL_ROUTE_PROFILES_JSON");
+		).toThrow("HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON");
 	});
 
 	it("parses a capability profile without pinning an account", () => {
@@ -395,7 +744,7 @@ describe("parseModelRouteProfiles", () => {
 			]),
 		]) {
 			expect(() => parseModelRouteProfiles(input)).toThrow(
-				"CCFLARE_MODEL_ROUTE_PROFILES_JSON",
+				"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON",
 			);
 		}
 	});
@@ -419,6 +768,274 @@ describe("parseModelRouteProfiles", () => {
 				JSON.stringify([makeEntry("same"), makeEntry("same")]),
 			),
 		).toThrow("duplicate");
+	});
+});
+
+describe("route profile aliases", () => {
+	const renamed = {
+		id: "ai-gateway-chat",
+		displayName: "Local gateway chat",
+		accountId: "gateway-account",
+		logicalModel: "claude-opus-5",
+		aliases: ["glm-5-3-flash"],
+	};
+	const parseOne = (fields: Record<string, unknown>) => {
+		const [configured] = parseModelRouteProfiles(JSON.stringify([fields]));
+		if (!configured) throw new Error("Expected the aliased route to parse");
+		return configured;
+	};
+	const explicit = (
+		registry: ModelRouteSessionRegistry,
+		requestModel: string,
+	) =>
+		resolveRequest(registry, {
+			callerIdentity: null,
+			requestModel,
+			sessionId: null,
+			isSubagent: false,
+		});
+
+	it("keeps the former id as an immutable alias of the renamed profile", () => {
+		const configured = parseOne(renamed);
+		expect(configured.id).toBe("ai-gateway-chat");
+		expect(configured.publicModelId).toBe(
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}ai-gateway-chat`,
+		);
+		expect(configured.aliases).toEqual(["glm-5-3-flash"]);
+		expect(Object.isFrozen(configured.aliases)).toBe(true);
+	});
+
+	it("resolves a former picker id to the renamed profile and discovers only the new id", () => {
+		const configured = parseOne(renamed);
+		const registry = new ModelRouteSessionRegistry([configured]);
+		const former = `${MODEL_ROUTE_PROFILE_MODEL_PREFIX}glm-5-3-flash`;
+
+		expect(registry.hasPublicModelId(former)).toBe(true);
+		expect(registry.isPublicModelIdForProfile(former, configured)).toBe(true);
+		expect(explicit(registry, former)).toEqual({
+			kind: "route",
+			source: "explicit",
+			profile: configured,
+			generation: null,
+		});
+		expect(registry.getDiscoveryModels().map((row) => row.id)).toEqual([
+			configured.publicModelId,
+		]);
+	});
+
+	it("binds a session selected by its former id so children inherit the renamed profile", () => {
+		const configured = parseOne(renamed);
+		const registry = new ModelRouteSessionRegistry([configured]);
+		const root = {
+			callerIdentity: "caller",
+			requestModel: `${MODEL_ROUTE_PROFILE_MODEL_PREFIX}glm-5-3-flash`,
+			sessionId: "session",
+			isSubagent: false,
+		};
+		resolveAndCommit(registry, root);
+
+		expect(
+			resolveRequest(registry, {
+				...root,
+				requestModel: "claude-haiku-5-5",
+				isSubagent: true,
+			}),
+		).toEqual({ kind: "route", source: "inherited", profile: configured });
+	});
+
+	it("accepts the 1M form of an alias only when the profile advertises the hint", () => {
+		const former = `${MODEL_ROUTE_PROFILE_MODEL_PREFIX}glm-5-3-flash[1m]`;
+		const hinted = parseOne({ ...renamed, clientContextWindowHint: "1m" });
+		const plain = parseOne(renamed);
+
+		expect(
+			new ModelRouteSessionRegistry([hinted]).hasPublicModelId(former),
+		).toBe(true);
+		expect(
+			new ModelRouteSessionRegistry([plain]).hasPublicModelId(former),
+		).toBe(false);
+		expect(
+			new ModelRouteSessionRegistry([hinted])
+				.getDiscoveryModels()
+				.map((row) => row.id),
+		).toEqual([`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}ai-gateway-chat[1m]`]);
+	});
+
+	it("lists every model id a profile accepts, canonical first", () => {
+		const hinted = parseOne({
+			...renamed,
+			aliases: ["glm-5-3-flash", "local-chat"],
+			clientContextWindowHint: "1m",
+		});
+		expect(modelRouteProfileModelIds(hinted)).toEqual([
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}ai-gateway-chat`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}ai-gateway-chat[1m]`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}glm-5-3-flash`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}glm-5-3-flash[1m]`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}local-chat`,
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}local-chat[1m]`,
+		]);
+		expect(modelRouteProfileModelIds(profile())).toEqual([
+			`${MODEL_ROUTE_PROFILE_MODEL_PREFIX}pro-primary-sol`,
+		]);
+	});
+
+	it("rejects malformed alias lists", () => {
+		for (const aliases of [
+			"glm-5-3-flash",
+			{},
+			null,
+			[],
+			[""],
+			["Glm-5-3-flash"],
+			["glm_5_3_flash"],
+			[" glm-5-3-flash"],
+			["implicit-codex:glm"],
+			["a".repeat(49)],
+			[1],
+			[null],
+			Array.from({ length: 9 }, (_, i) => `former-${i}`),
+		]) {
+			expect(() => parseOne({ ...renamed, aliases })).toThrow(
+				"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON",
+			);
+		}
+	});
+
+	it("rejects an alias that collides with any profile id or alias", () => {
+		const other = {
+			id: "other-route",
+			displayName: "Other",
+			accountId: "other-account",
+			logicalModel: "claude-opus-5",
+		};
+		const collisions = [
+			[{ ...renamed, aliases: ["ai-gateway-chat"] }],
+			[{ ...renamed, aliases: ["glm-5-3-flash", "glm-5-3-flash"] }],
+			[{ ...renamed, aliases: ["other-route"] }, other],
+			[other, { ...renamed, aliases: ["other-route"] }],
+			[renamed, { ...other, id: "glm-5-3-flash" }],
+			[renamed, { ...other, aliases: ["glm-5-3-flash"] }],
+		];
+		for (const config of collisions) {
+			expect(() => parseModelRouteProfiles(JSON.stringify(config))).toThrow(
+				"duplicate",
+			);
+		}
+	});
+});
+
+describe("parseModelRouteProfiles line policy", () => {
+	const linePool = {
+		id: "pro-primary-sol",
+		displayName: "Sol pool",
+		selection: "capability",
+		logicalModel: "claude-sonnet-5",
+		expectedProvider: "codex",
+		clientContextWindowHint: "1m",
+		physicalModelPolicy: "line",
+		line: "gpt-sol",
+	};
+	const PREFIX = "HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0";
+
+	it("accepts a Codex capability pool that follows a model line", () => {
+		const [sol, astra] = parseModelRouteProfiles(
+			JSON.stringify([
+				linePool,
+				{ ...linePool, id: "codex-pool-astra", line: "gpt-astra" },
+			]),
+		);
+
+		expect(sol).toMatchObject({
+			selection: "capability",
+			expectedProvider: "codex",
+			physicalModelPolicy: "line",
+			line: "gpt-sol",
+			discoveryModelId: "claude-bccf-route-pro-primary-sol[1m]",
+		});
+		expect(sol?.expectedPhysicalModel).toBeUndefined();
+		expect(astra).toMatchObject({
+			physicalModelPolicy: "line",
+			line: "gpt-astra",
+		});
+	});
+
+	it("rejects a line without the line policy, and the line policy without a line", () => {
+		const { line: _line, ...withoutLine } = linePool;
+		expect(() =>
+			parseModelRouteProfiles(JSON.stringify([withoutLine])),
+		).toThrow(
+			`${PREFIX} physicalModelPolicy line requires line gpt-astra or gpt-sol`,
+		);
+		for (const physicalModelPolicy of [undefined, "exact", "catalog-role"]) {
+			expect(() =>
+				parseModelRouteProfiles(
+					JSON.stringify([
+						{
+							...linePool,
+							physicalModelPolicy,
+							...(physicalModelPolicy === "exact"
+								? { expectedPhysicalModel: "gpt-6.1-sol" }
+								: {}),
+						},
+					]),
+				),
+			).toThrow(`${PREFIX} field line requires physicalModelPolicy line`);
+		}
+	});
+
+	it("accepts only the Codex lines that have supported identities", () => {
+		for (const line of [
+			"claude-opus",
+			"claude-fable",
+			"gpt-6.1-sol",
+			"sol",
+			"GPT-SOL",
+			"",
+			null,
+			1,
+		]) {
+			expect(() =>
+				parseModelRouteProfiles(JSON.stringify([{ ...linePool, line }])),
+			).toThrow(
+				`${PREFIX} physicalModelPolicy line requires line gpt-astra or gpt-sol`,
+			);
+		}
+	});
+
+	it("keeps a line pool on Codex, without a fixed model or capacity claim", () => {
+		expect(() =>
+			parseModelRouteProfiles(
+				JSON.stringify([{ ...linePool, expectedProvider: "xai" }]),
+			),
+		).toThrow(
+			`${PREFIX} physicalModelPolicy line requires expectedProvider codex`,
+		);
+		expect(() =>
+			parseModelRouteProfiles(
+				JSON.stringify([{ ...linePool, expectedPhysicalModel: "gpt-6.1-sol" }]),
+			),
+		).toThrow(
+			`${PREFIX} physicalModelPolicy line must omit expectedPhysicalModel`,
+		);
+		expect(() =>
+			parseModelRouteProfiles(
+				JSON.stringify([{ ...linePool, logicalModel: "gpt-6.1-sol" }]),
+			),
+		).toThrow(
+			`${PREFIX} physicalModelPolicy line requires a logicalModel in the fable, opus, sonnet or haiku family`,
+		);
+	});
+
+	it("limits the line policy to capability pools", () => {
+		const { selection: _selection, ...exactAccount } = linePool;
+		expect(() =>
+			parseModelRouteProfiles(
+				JSON.stringify([{ ...exactAccount, accountId: "codex-account" }]),
+			),
+		).toThrow(
+			`${PREFIX} physicalModelPolicy line requires selection capability`,
+		);
 	});
 });
 
@@ -569,7 +1186,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 				]),
 			),
 		).toThrow(
-			"CCFLARE_MODEL_ROUTE_PROFILES_JSON: profile 0 capability selection requires expectedPhysicalModel",
+			"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0 capability selection requires expectedPhysicalModel",
 		);
 	});
 
@@ -592,7 +1209,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 					JSON.stringify([{ ...roleProfile, physicalModelPolicy }]),
 				),
 			).toThrow(
-				"CCFLARE_MODEL_ROUTE_PROFILES_JSON: profile 0 field physicalModelPolicy must be exact or catalog-role",
+				"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0 field physicalModelPolicy must be exact, catalog-role or line",
 			);
 		}
 	});
@@ -608,7 +1225,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 			expect(() =>
 				parseModelRouteProfiles(JSON.stringify([candidate])),
 			).toThrow(
-				"CCFLARE_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role requires expectedProvider codex",
+				"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role requires expectedProvider codex",
 			);
 		}
 	});
@@ -619,7 +1236,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 		expect(() =>
 			parseModelRouteProfiles(JSON.stringify([withoutProvider])),
 		).toThrow(
-			"CCFLARE_MODEL_ROUTE_PROFILES_JSON: profile 0 capability selection requires expectedProvider",
+			"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0 capability selection requires expectedProvider",
 		);
 	});
 
@@ -631,7 +1248,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 			expect(() =>
 				parseModelRouteProfiles(JSON.stringify([candidate])),
 			).toThrow(
-				"CCFLARE_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role must omit expectedPhysicalModel",
+				"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role must omit expectedPhysicalModel",
 			);
 		}
 	});
@@ -644,7 +1261,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 				]),
 			),
 		).toThrow(
-			"CCFLARE_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role must omit contextWindow and maxOutputTokens",
+			"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role must omit contextWindow and maxOutputTokens",
 		);
 		for (const candidate of [
 			{ ...roleProfile, contextWindow: 272_000 },
@@ -657,7 +1274,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 		]) {
 			expect(() =>
 				parseModelRouteProfiles(JSON.stringify([candidate])),
-			).toThrow("CCFLARE_MODEL_ROUTE_PROFILES_JSON");
+			).toThrow("HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON");
 		}
 	});
 
@@ -668,7 +1285,7 @@ describe("parseModelRouteProfiles physicalModelPolicy", () => {
 					JSON.stringify([{ ...roleProfile, logicalModel }]),
 				),
 			).toThrow(
-				"CCFLARE_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role requires a logicalModel in the fable, opus, sonnet or haiku family",
+				"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON: profile 0 physicalModelPolicy catalog-role requires a logicalModel in the fable, opus, sonnet or haiku family",
 			);
 		}
 		for (const logicalModel of [
@@ -1818,5 +2435,727 @@ describe("describeModelRouteProfileFlow", () => {
 		]) {
 			expect(JSON.stringify(discovered)).not.toContain(secret);
 		}
+	});
+
+	it("leads with the account a live row runs on, on one line within Claude Code's 100 characters", () => {
+		const [exact] = parseModelRouteProfiles(
+			JSON.stringify([{ ...base, id: "a", accountId: "acct-secret" }]),
+		);
+		if (!exact) throw new Error("Expected the profile to parse");
+		expect(describeModelRouteProfileFlow(exact, "max-primary-bros")).toBe(
+			"max-primary-bros only · subagents too · no fallback",
+		);
+		const long = describeModelRouteProfileFlow(
+			exact,
+			`max\r\n\t${"x".repeat(200)}`,
+		);
+		expect(long.length).toBeLessThanOrEqual(100);
+		expect(long).not.toMatch(/[\r\n\t]/);
+		expect(long.startsWith("max x")).toBe(true);
+		expect(long.endsWith("…")).toBe(true);
+
+		// An emoji straddling the cut is dropped whole, never split in half.
+		const emoji = describeModelRouteProfileFlow(exact, `${"a".repeat(98)}😀`);
+		expect(emoji).toBe(`${"a".repeat(98)}…`);
+		expect(emoji).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+	});
+});
+
+describe("ModelRouteSessionRegistry binding restore", () => {
+	const child = (sessionId: string, requestModel: string) => ({
+		callerIdentity: "caller",
+		requestModel,
+		sessionId,
+		isSubagent: true,
+	});
+	const record = (
+		sessionId: string,
+		routeProfileId: string,
+		lastStartedAt: number,
+	) => ({ callerIdentity: "caller", sessionId, routeProfileId, lastStartedAt });
+
+	it("restores a bound session so picker and stock children keep its route", () => {
+		const configured = profile();
+		const clock = makeClock(10_000);
+		const registry = new ModelRouteSessionRegistry([configured], {
+			now: clock.now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+
+		expect(restore.install([record("session", configured.id, 9_000)])).toBe(1);
+		restore.finish();
+
+		expect(
+			resolveRequest(registry, child("session", configured.publicModelId)),
+		).toEqual({ kind: "route", source: "inherited", profile: configured });
+		expect(
+			resolveRequest(registry, child("session", "claude-sonnet-4-5")),
+		).toEqual({ kind: "route", source: "inherited", profile: configured });
+	});
+
+	it("restores nothing for implicit Codex or unknown profile ids", () => {
+		const configured = profile();
+		const registry = new ModelRouteSessionRegistry([configured], {
+			now: makeClock(10_000).now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+
+		expect(
+			restore.install([
+				record("implicit", "implicit-codex:acct", 9_000),
+				record("unknown", "retired-route", 9_000),
+			]),
+		).toBe(0);
+		restore.finish();
+
+		expect(registry.size).toBe(0);
+		expect(
+			resolveRequest(registry, child("unknown", configured.publicModelId)),
+		).toEqual({ kind: "unavailable", reason: "unbound_child_profile" });
+		expect(
+			resolveRequest(registry, child("implicit", "claude-sonnet-4-5")),
+		).toEqual({ kind: "native" });
+	});
+
+	it("keeps the original activity time so a restored binding expires on schedule", () => {
+		const configured = profile();
+		const clock = makeClock(10_000);
+		const registry = new ModelRouteSessionRegistry([configured], {
+			ttlMs: 1_000,
+			now: clock.now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+
+		expect(
+			restore.install([
+				record("expired", configured.id, 9_000),
+				record("live", configured.id, 9_001),
+			]),
+		).toBe(1);
+		restore.finish();
+
+		expect(
+			resolveRequest(registry, child("expired", "claude-sonnet-4-5")),
+		).toEqual({ kind: "native" });
+		expect(
+			registry.resolve(child("live", "claude-sonnet-4-5"), null, {
+				touchInheritedBinding: false,
+			}),
+		).toMatchObject({ kind: "route", source: "inherited" });
+		clock.advance(1);
+		expect(
+			resolveRequest(registry, child("live", "claude-sonnet-4-5")),
+		).toEqual({ kind: "native" });
+	});
+
+	it("installs nothing once the restore has finished", () => {
+		const configured = profile();
+		const registry = new ModelRouteSessionRegistry([configured], {
+			now: makeClock(10_000).now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+		restore.finish();
+
+		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
+		expect(
+			resolveRequest(registry, child("session", configured.publicModelId)),
+		).toEqual({ kind: "unavailable", reason: "unbound_child_profile" });
+	});
+
+	it("never replaces a binding that live traffic already committed", () => {
+		const configured = profile();
+		const alternate = alternateProfile();
+		const registry = new ModelRouteSessionRegistry([configured, alternate], {
+			now: makeClock(10_000).now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+		resolveAndCommit(registry, {
+			callerIdentity: "caller",
+			requestModel: alternate.publicModelId,
+			sessionId: "session",
+			isSubagent: false,
+		});
+
+		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
+		restore.finish();
+		expect(
+			resolveRequest(registry, child("session", "claude-sonnet-4-5")),
+		).toEqual({ kind: "route", source: "inherited", profile: alternate });
+	});
+
+	it("never rebinds a session that switched to a native route during the restore", () => {
+		const configured = profile();
+		const registry = new ModelRouteSessionRegistry([configured], {
+			now: makeClock(10_000).now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+		restore.openGate();
+		const root = {
+			callerIdentity: "caller",
+			requestModel: "claude-sonnet-4-5",
+			sessionId: "session",
+			isSubagent: false,
+		};
+		const intent = registry.beginRootIntent(root);
+		registry.commitNative(
+			root,
+			registry.resolve(root, null, { rootIntentGeneration: intent }),
+			intent,
+		);
+
+		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
+		restore.finish();
+		expect(registry.size).toBe(0);
+	});
+
+	it("keeps the newest sessions within the entry cap, in recency order", () => {
+		const configured = profile();
+		const clock = makeClock(10_000);
+		const registry = new ModelRouteSessionRegistry([configured], {
+			maxEntries: 2,
+			now: clock.now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+
+		// History arrives newest first, one slice at a time.
+		expect(restore.install([record("newest", configured.id, 9_300)])).toBe(1);
+		expect(
+			restore.install([
+				record("oldest", configured.id, 9_100),
+				record("middle", configured.id, 9_200),
+			]),
+		).toBe(1);
+		restore.finish();
+		expect(
+			resolveRequest(registry, child("oldest", "claude-sonnet-4-5")),
+		).toEqual({ kind: "native" });
+
+		// A new live binding evicts the least recently active restored session.
+		resolveAndCommit(registry, {
+			callerIdentity: "caller",
+			requestModel: configured.publicModelId,
+			sessionId: "fresh",
+			isSubagent: false,
+		});
+		expect(
+			resolveRequest(registry, child("middle", "claude-sonnet-4-5")),
+		).toEqual({ kind: "native" });
+		expect(
+			resolveRequest(registry, child("newest", "claude-sonnet-4-5")),
+		).toMatchObject({ kind: "route", source: "inherited" });
+	});
+
+	it("restores a session recorded under a former id to the renamed profile", () => {
+		const [renamed] = parseModelRouteProfiles(
+			JSON.stringify([
+				{
+					id: "ai-gateway-chat",
+					displayName: "Local gateway chat",
+					accountId: "gateway-account",
+					logicalModel: "claude-opus-5",
+					aliases: ["glm-5-3-flash"],
+				},
+			]),
+		);
+		if (!renamed) throw new Error("Expected the aliased route to parse");
+		const registry = new ModelRouteSessionRegistry([renamed], {
+			now: makeClock(10_000).now,
+		});
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+
+		expect(restore.install([record("session", "glm-5-3-flash", 9_000)])).toBe(
+			1,
+		);
+		restore.finish();
+		expect(
+			resolveRequest(registry, child("session", "claude-sonnet-4-5")),
+		).toEqual({ kind: "route", source: "inherited", profile: renamed });
+	});
+
+	it("exposes a gate that opens when the restore finishes", async () => {
+		const configured = profile();
+		const registry = new ModelRouteSessionRegistry([configured]);
+		expect(registry.bindingRestoreGate()).toBeNull();
+
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+		const gate = registry.bindingRestoreGate();
+		expect(gate).toBeInstanceOf(Promise);
+		expect(registry.beginBindingRestore()).toBeNull();
+
+		let opened = false;
+		void gate?.then(() => {
+			opened = true;
+		});
+		await Promise.resolve();
+		expect(opened).toBe(false);
+
+		restore.finish();
+		restore.finish();
+		await gate;
+		expect(opened).toBe(true);
+		expect(registry.bindingRestoreGate()).toBeNull();
+	});
+
+	it("starts no restore when no route profiles are configured", () => {
+		const registry = new ModelRouteSessionRegistry([]);
+		expect(registry.beginBindingRestore()).toBeNull();
+		expect(registry.bindingRestoreGate()).toBeNull();
+	});
+});
+
+describe("parseModelRouteProfiles family names", () => {
+	const exactAnthropic = {
+		displayName: "Opus · CVP primary",
+		accountId: "max-primary-id",
+		expectedProvider: "anthropic",
+	};
+
+	it("resolves a bare family name on an exact profile to the router's latest model in that family", () => {
+		const parsed = parseModelRouteProfiles(
+			JSON.stringify([
+				{ ...exactAnthropic, id: "cvp-opus", logicalModel: "opus" },
+				{ ...exactAnthropic, id: "cvp-fable", logicalModel: " Fable " },
+				{ ...exactAnthropic, id: "cvp-sonnet", logicalModel: "SONNET" },
+				{ ...exactAnthropic, id: "cvp-haiku", logicalModel: "haiku" },
+			]),
+		);
+		expect(parsed.map((configured) => configured.logicalModel)).toEqual([
+			LATEST_OPUS_MODEL,
+			LATEST_FABLE_MODEL,
+			LATEST_SONNET_MODEL,
+			LATEST_HAIKU_MODEL,
+		]);
+	});
+
+	it("resolves a bare mythos to the router's latest Mythos, a family only a route profile can name", () => {
+		const parsed = parseModelRouteProfiles(
+			JSON.stringify([
+				{ ...exactAnthropic, id: "cvp-mythos", logicalModel: "mythos" },
+				{ ...exactAnthropic, id: "cvp-mythos-cased", logicalModel: " Mythos " },
+			]),
+		);
+		expect(parsed.map((configured) => configured.logicalModel)).toEqual([
+			LATEST_MYTHOS_MODEL,
+			LATEST_MYTHOS_MODEL,
+		]);
+	});
+
+	it("resolves a family name on an exact capability pool too", () => {
+		const [configured] = parseModelRouteProfiles(
+			JSON.stringify([
+				{
+					id: "gateway-pool",
+					displayName: "Gateway pool",
+					selection: "capability",
+					logicalModel: "sonnet",
+					expectedProvider: "openai-compatible",
+					expectedPhysicalModel: "chat",
+				},
+			]),
+		);
+		expect(configured?.logicalModel).toBe(LATEST_SONNET_MODEL);
+	});
+
+	it("rejects a bare mythos on a capability pool, which would spread it across every account of the provider", () => {
+		expect(() =>
+			parseModelRouteProfiles(
+				JSON.stringify([
+					{
+						id: "mythos-pool",
+						displayName: "Mythos pool",
+						selection: "capability",
+						logicalModel: "mythos",
+						expectedProvider: "anthropic",
+						expectedPhysicalModel: "claude-mythos-5-2",
+					},
+				]),
+			),
+		).toThrow("profile 0 logicalModel mythos requires an accountId");
+	});
+
+	it("keeps a concrete, major-version or non-Claude model id exactly as written", () => {
+		const written = [
+			"claude-opus-5-5",
+			"claude-opus-5",
+			"claude-mythos-5-2",
+			"opus-latest",
+			"grok-4",
+		];
+		const parsed = parseModelRouteProfiles(
+			JSON.stringify(
+				written.map((logicalModel, index) => ({
+					...exactAnthropic,
+					id: `written-${index}`,
+					logicalModel,
+				})),
+			),
+		);
+		expect(parsed.map((configured) => configured.logicalModel)).toEqual(
+			written,
+		);
+	});
+
+	it("leaves a catalog-following profile's family signal alone", () => {
+		const parsed = parseModelRouteProfiles(
+			JSON.stringify([
+				{
+					id: "codex-opus-role",
+					displayName: "Codex pool · opus role",
+					selection: "capability",
+					logicalModel: "opus",
+					expectedProvider: "codex",
+					physicalModelPolicy: "catalog-role",
+				},
+				{
+					id: "codex-sol-line",
+					displayName: "Codex pool · Sol line",
+					selection: "capability",
+					logicalModel: "claude-sonnet-5",
+					expectedProvider: "codex",
+					physicalModelPolicy: "line",
+					line: "gpt-sol",
+				},
+			]),
+		);
+		expect(parsed.map((configured) => configured.logicalModel)).toEqual([
+			"opus",
+			"claude-sonnet-5",
+		]);
+	});
+});
+
+describe("ModelRouteSessionRegistry.setProfiles (#971)", () => {
+	const ACCOUNT_A = "aaaaaaaa-0000-4000-8000-000000000001";
+	const ACCOUNT_B = "bbbbbbbb-0000-4000-8000-000000000002";
+	const lanes = (...entries: Record<string, unknown>[]) =>
+		parseModelRouteProfiles(JSON.stringify(entries));
+	const lane = (fields: Record<string, unknown> = {}) => ({
+		id: "cvp-opus",
+		displayName: "CVP Opus",
+		accountId: ACCOUNT_A,
+		logicalModel: "opus",
+		...fields,
+	});
+	const root = (registry: ModelRouteSessionRegistry, requestModel: string) => {
+		const input = {
+			callerIdentity: "api-key:one",
+			requestModel,
+			sessionId: "session-a",
+			isSubagent: false,
+		};
+		const resolution = resolveRequest(registry, input);
+		registry.commitExplicit(input, resolution);
+		return resolution;
+	};
+	const child = (registry: ModelRouteSessionRegistry) =>
+		resolveRequest(registry, {
+			callerIdentity: "api-key:one",
+			requestModel: "claude-sonnet-5-5",
+			sessionId: "session-a",
+			isSubagent: true,
+		});
+
+	it("adds and removes picker ids, and flips hasProfiles both ways", () => {
+		const registry = new ModelRouteSessionRegistry([]);
+		expect(registry.hasProfiles).toBe(false);
+		expect(
+			registry.beginRootIntent({
+				callerIdentity: "api-key:one",
+				sessionId: "session-a",
+				isSubagent: false,
+			}),
+		).toBeNull();
+
+		registry.setProfiles(lanes(lane()));
+		expect(registry.hasProfiles).toBe(true);
+		expect(registry.hasPublicModelId("claude-bccf-route-cvp-opus")).toBe(true);
+		expect(registry.getProfiles().map((p) => p.id)).toEqual(["cvp-opus"]);
+		expect(registry.getDiscoveryModels().map((row) => row.id)).toEqual([
+			"claude-bccf-route-cvp-opus",
+		]);
+
+		registry.setProfiles([]);
+		expect(registry.hasProfiles).toBe(false);
+		expect(registry.hasPublicModelId("claude-bccf-route-cvp-opus")).toBe(false);
+		expect(registry.getProfiles()).toEqual([]);
+	});
+
+	it("moves a bound session to the edited lane, so its children follow the new account", () => {
+		const [before] = lanes(lane());
+		if (!before) throw new Error("Expected lane");
+		const registry = new ModelRouteSessionRegistry([before]);
+		root(registry, before.publicModelId);
+		expect(child(registry)).toMatchObject({
+			kind: "route",
+			source: "inherited",
+			profile: { accountId: ACCOUNT_A },
+		});
+
+		const [after] = lanes(lane({ accountId: ACCOUNT_B }));
+		if (!after) throw new Error("Expected edited lane");
+		registry.setProfiles([after]);
+
+		const inherited = child(registry);
+		expect(inherited).toEqual({
+			kind: "route",
+			source: "inherited",
+			profile: after,
+		});
+		expect(registry.size).toBe(1);
+		expect(registry.isExactProfileRouteForAccount("cvp-opus", ACCOUNT_B)).toBe(
+			true,
+		);
+		expect(registry.isExactProfileRouteForAccount("cvp-opus", ACCOUNT_A)).toBe(
+			false,
+		);
+	});
+
+	it("drops a binding whose lane was deleted, and fails a child that still names it", () => {
+		const configured = lanes(
+			lane(),
+			lane({ id: "cvp-mythos", logicalModel: "mythos" }),
+		);
+		const registry = new ModelRouteSessionRegistry(configured);
+		root(registry, "claude-bccf-route-cvp-opus");
+		expect(registry.size).toBe(1);
+
+		registry.setProfiles(configured.filter((p) => p.id !== "cvp-opus"));
+		expect(registry.size).toBe(0);
+		// The deleted picker id is no longer configured, so the proxy refuses it
+		// before resolution (proxy.ts reserved-prefix checks).
+		expect(registry.hasPublicModelId("claude-bccf-route-cvp-opus")).toBe(false);
+		// A stock-model child of that session is unbound, as after a deploy that
+		// removed the lane.
+		expect(child(registry)).toEqual({ kind: "native" });
+		// A child naming a lane that still exists, with no binding, stays refused.
+		expect(
+			resolveRequest(registry, {
+				callerIdentity: "api-key:one",
+				requestModel: "claude-bccf-route-cvp-mythos",
+				sessionId: "session-a",
+				isSubagent: true,
+			}),
+		).toEqual({ kind: "unavailable", reason: "unbound_child_profile" });
+	});
+
+	it("binds the edited lane when a root resolved before the edit commits after it", () => {
+		const [before] = lanes(lane());
+		if (!before) throw new Error("Expected lane");
+		const registry = new ModelRouteSessionRegistry([before]);
+		const input = {
+			callerIdentity: "api-key:one",
+			requestModel: before.publicModelId,
+			sessionId: "session-a",
+			isSubagent: false,
+		};
+		const resolution = resolveRequest(registry, input);
+		expect(resolution).toMatchObject({ kind: "route", profile: before });
+
+		const [after] = lanes(lane({ accountId: ACCOUNT_B }));
+		if (!after) throw new Error("Expected edited lane");
+		registry.setProfiles([after]);
+		// The request was admitted on the old definition and commits after the edit.
+		registry.commitExplicit(input, resolution);
+
+		expect(child(registry)).toEqual({
+			kind: "route",
+			source: "inherited",
+			profile: after,
+		});
+	});
+
+	it("binds nothing when a root resolved before its lane was deleted commits after it", () => {
+		const [before] = lanes(lane());
+		if (!before) throw new Error("Expected lane");
+		const registry = new ModelRouteSessionRegistry([before]);
+		const input = {
+			callerIdentity: "api-key:one",
+			requestModel: before.publicModelId,
+			sessionId: "session-a",
+			isSubagent: false,
+		};
+		const resolution = resolveRequest(registry, input);
+		registry.setProfiles([]);
+		registry.commitExplicit(input, resolution);
+
+		expect(registry.size).toBe(0);
+		expect(child(registry)).toEqual({ kind: "native" });
+	});
+
+	it("keeps a binding when its lane is renamed with the old id kept as an alias", () => {
+		const [before] = lanes(lane({ exclusiveAccount: true }));
+		if (!before) throw new Error("Expected lane");
+		const registry = new ModelRouteSessionRegistry([before]);
+		root(registry, before.publicModelId);
+
+		const [renamed] = lanes(
+			lane({
+				id: "cvp-opus-max",
+				aliases: ["cvp-opus"],
+				exclusiveAccount: true,
+			}),
+		);
+		if (!renamed) throw new Error("Expected renamed lane");
+		registry.setProfiles([renamed]);
+
+		expect(registry.size).toBe(1);
+		expect(child(registry)).toEqual({
+			kind: "route",
+			source: "inherited",
+			profile: renamed,
+		});
+		// A child still naming the former picker id inherits the renamed lane.
+		expect(
+			resolveRequest(registry, {
+				callerIdentity: "api-key:one",
+				requestModel: "claude-bccf-route-cvp-opus",
+				sessionId: "session-a",
+				isSubagent: true,
+			}),
+		).toEqual({ kind: "route", source: "inherited", profile: renamed });
+		expect(
+			registry.isPublicModelIdForProfile("claude-bccf-route-cvp-opus", before),
+		).toBe(true);
+	});
+
+	it("binds the renamed lane when a root resolved before the rename commits after it", () => {
+		const [before] = lanes(lane());
+		if (!before) throw new Error("Expected lane");
+		const registry = new ModelRouteSessionRegistry([before]);
+		const input = {
+			callerIdentity: "api-key:one",
+			requestModel: before.publicModelId,
+			sessionId: "session-a",
+			isSubagent: false,
+		};
+		const resolution = resolveRequest(registry, input);
+		const [renamed] = lanes(
+			lane({ id: "cvp-opus-max", aliases: ["cvp-opus"] }),
+		);
+		if (!renamed) throw new Error("Expected renamed lane");
+		registry.setProfiles([renamed]);
+		registry.commitExplicit(input, resolution);
+
+		expect(child(registry)).toEqual({
+			kind: "route",
+			source: "inherited",
+			profile: renamed,
+		});
+	});
+
+	it("drops a binding when a rename does not keep the old id as an alias", () => {
+		const [before] = lanes(lane());
+		if (!before) throw new Error("Expected lane");
+		const registry = new ModelRouteSessionRegistry([before]);
+		root(registry, before.publicModelId);
+
+		const [renamed] = lanes(lane({ id: "cvp-opus-max" }));
+		if (!renamed) throw new Error("Expected renamed lane");
+		registry.setProfiles([renamed]);
+
+		expect(registry.size).toBe(0);
+		expect(child(registry)).toEqual({ kind: "native" });
+	});
+
+	it("restores a binding to the lane as it is now, and skips a deleted lane", () => {
+		const [opus, mythos] = lanes(
+			lane(),
+			lane({ id: "cvp-mythos", logicalModel: "mythos" }),
+		);
+		if (!opus || !mythos) throw new Error("Expected lanes");
+		const registry = new ModelRouteSessionRegistry([opus, mythos]);
+		const restore = registry.beginBindingRestore();
+		if (!restore) throw new Error("Expected a restore session");
+		const [edited] = lanes(lane({ accountId: ACCOUNT_B }));
+		if (!edited) throw new Error("Expected edited lane");
+		registry.setProfiles([edited]);
+		expect(
+			restore.install([
+				{
+					callerIdentity: "api-key:one",
+					sessionId: "session-a",
+					routeProfileId: "cvp-opus",
+					lastStartedAt: Date.now(),
+				},
+				{
+					callerIdentity: "api-key:one",
+					sessionId: "session-b",
+					routeProfileId: "cvp-mythos",
+					lastStartedAt: Date.now(),
+				},
+			]),
+		).toBe(1);
+		restore.finish();
+		expect(child(registry)).toEqual({
+			kind: "route",
+			source: "inherited",
+			profile: edited,
+		});
+	});
+
+	it("matches a profile captured before a swap by id, not by object", () => {
+		const [before] = lanes(lane());
+		if (!before) throw new Error("Expected lane");
+		const registry = new ModelRouteSessionRegistry([before]);
+		const [after] = lanes(lane({ displayName: "CVP Opus (renamed)" }));
+		if (!after) throw new Error("Expected edited lane");
+		registry.setProfiles([after]);
+		expect(
+			registry.isPublicModelIdForProfile("claude-bccf-route-cvp-opus", before),
+		).toBe(true);
+		expect(
+			registry.isPublicModelIdForProfile("claude-bccf-route-other", before),
+		).toBe(false);
+	});
+
+	it("updates which accounts are reserved for lanes", () => {
+		const registry = new ModelRouteSessionRegistry(lanes(lane()));
+		expect(registry.isProfileOnlyAccount(ACCOUNT_A)).toBe(false);
+		registry.setProfiles(lanes(lane({ exclusiveAccount: true })));
+		expect(registry.isProfileOnlyAccount(ACCOUNT_A)).toBe(true);
+		registry.setProfiles(
+			lanes(lane({ exclusiveAccount: true, accountId: ACCOUNT_B })),
+		);
+		expect(registry.isProfileOnlyAccount(ACCOUNT_A)).toBe(false);
+		expect(registry.isProfileOnlyAccount(ACCOUNT_B)).toBe(true);
+	});
+
+	it("keeps binding recency, so the least recently used session is still evicted first", () => {
+		const configured = lanes(lane());
+		const registry = new ModelRouteSessionRegistry(configured, {
+			maxEntries: 2,
+		});
+		const commit = (sessionId: string) => {
+			const input = {
+				callerIdentity: "api-key:one",
+				requestModel: "claude-bccf-route-cvp-opus",
+				sessionId,
+				isSubagent: false,
+			};
+			registry.commitExplicit(input, resolveRequest(registry, input));
+		};
+		commit("older");
+		commit("newer");
+		registry.setProfiles(lanes(lane({ displayName: "edited" })));
+		commit("newest");
+		const inheritsFor = (sessionId: string) =>
+			resolveRequest(registry, {
+				callerIdentity: "api-key:one",
+				requestModel: "claude-sonnet-5-5",
+				sessionId,
+				isSubagent: true,
+			}).kind;
+		expect(inheritsFor("older")).toBe("native");
+		expect(inheritsFor("newer")).toBe("route");
+		expect(inheritsFor("newest")).toBe("route");
 	});
 });

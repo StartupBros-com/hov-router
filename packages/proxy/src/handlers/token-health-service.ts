@@ -1,5 +1,6 @@
-import { Logger } from "@better-ccflare/logger";
-import type { Account } from "@better-ccflare/types";
+import { reauthInstruction } from "@hov-router/core/reauth-instructions";
+import { Logger } from "@hov-router/logger";
+import type { Account } from "@hov-router/types";
 import { REFRESH_TOKEN_HEALTH_CHECK_INTERVAL_MS } from "../constants";
 import {
 	checkAllAccountsHealth,
@@ -35,11 +36,15 @@ export function createTokenHealthService(): TokenHealthService {
 			if (needsReauth.length > 0) {
 				log.warn(`🔄 ${needsReauth.length} account(s) need re-authentication:`);
 				needsReauth.forEach((account) => {
-					log.warn(`  - ${account.name} (${account.provider})`);
+					const instruction = reauthInstruction(
+						account.provider,
+						account.name,
+						{
+							hasRefreshToken: !!account.refresh_token,
+						},
+					);
+					log.warn(`  - ${account.name} (${account.provider}): ${instruction}`);
 				});
-				log.warn(
-					"Run 'bun run cli --reauth-needed' to see details and get re-authentication commands.",
-				);
 			}
 
 			// Log summary statistics
@@ -78,10 +83,8 @@ export function createTokenHealthService(): TokenHealthService {
 			`Starting token health checks (interval: ${REFRESH_TOKEN_HEALTH_CHECK_INTERVAL_MS / 1000 / 60 / 60} hours)`,
 		);
 
-		// Perform initial health check
 		performHealthCheck(getAccounts);
 
-		// Schedule periodic health checks
 		healthCheckInterval = setInterval(() => {
 			performHealthCheck(getAccounts);
 		}, REFRESH_TOKEN_HEALTH_CHECK_INTERVAL_MS);

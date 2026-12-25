@@ -6,8 +6,8 @@ import type {
 	RateLimitReason,
 	RecentErrorGroup,
 	SessionStats,
-} from "@better-ccflare/types";
-import { NO_ACCOUNT_ID } from "@better-ccflare/types";
+} from "@hov-router/types";
+import { NO_ACCOUNT_ID } from "@hov-router/types";
 import type { BunSqlAdapter } from "../adapters/bun-sql-adapter";
 
 export interface AccountStats {
@@ -40,7 +40,7 @@ export class StatsRepository {
 	 */
 	async getAggregatedStats(sinceMs?: number): Promise<AggregatedStats> {
 		const since = sinceMs ?? Date.now() - 30 * 24 * 60 * 60 * 1000;
-		const stats = await this.adapter.get<{
+		const stats = await this.adapter.getOffThread<{
 			totalRequests: unknown;
 			successfulRequests: unknown;
 			avgResponseTime: unknown;
@@ -64,6 +64,7 @@ export class StatsRepository {
 			FROM requests
 			WHERE timestamp > ?`,
 			[since],
+			"bulk",
 		);
 
 		const s = stats ?? {};
@@ -114,7 +115,7 @@ export class StatsRepository {
 		limit = 10,
 		includeUnauthenticated = true,
 	): Promise<AccountStats[]> {
-		if (includeUnauthenticated && this.adapter.isSQLite) {
+		if (includeUnauthenticated) {
 			return this.getSQLiteLifetimeAccountStats(limit);
 		}
 
@@ -127,7 +128,7 @@ export class StatsRepository {
 		}>;
 
 		if (includeUnauthenticated) {
-			accountStats = await this.adapter.query<{
+			accountStats = await this.adapter.queryMain<{
 				id: string;
 				name: string;
 				requestCount: number;
@@ -149,7 +150,7 @@ export class StatsRepository {
 				[NO_ACCOUNT_ID, NO_ACCOUNT_ID, limit],
 			);
 		} else {
-			accountStats = await this.adapter.query<{
+			accountStats = await this.adapter.queryMain<{
 				id: string;
 				name: string;
 				requestCount: number;
@@ -186,18 +187,12 @@ export class StatsRepository {
 		//
 		// The SELECT still maps NULL to NO_ACCOUNT_ID via COALESCE, and GROUP BY 1
 		// references that output column instead of repeating the expression with
-		// another bind parameter. BunSqlAdapter's placeholder renumberer assigns
-		// each bare `?` a fresh $N independently, so SELECT / GROUP BY would
-		// otherwise render as COALESCE(..., $1) / COALESCE(..., $2).
-		// PostgreSQL treats those as distinct expression trees and rejects the
-		// query with SQLSTATE 42803 ("column ... must appear in the GROUP BY
-		// clause"). SQLite does not enforce that, which is why the SQLite-only
-		// test suite passed.
+		// another bind parameter.
 		const includesNoAccount = accountIds.includes(NO_ACCOUNT_ID);
 		const accountPredicate = includesNoAccount
 			? `(account_used IN (${placeholders}) OR account_used IS NULL)`
 			: `account_used IN (${placeholders})`;
-		const successRates = await this.adapter.query<{
+		const successRates = await this.adapter.queryMain<{
 			accountId: string;
 			total: number;
 			successful: number;
@@ -222,7 +217,6 @@ export class StatsRepository {
 			]),
 		);
 
-		// Combine the data
 		return accountStats.map((acc) => ({
 			name: acc.name,
 			requestCount: Number(acc.requestCount),
@@ -246,7 +240,7 @@ export class StatsRepository {
 		// a real account has that id and a different name. Sum rates by id before
 		// filtering/limiting display groups: a hidden group containing only
 		// legacy NULL request ids can still contribute to the shared rate.
-		const rows = await this.adapter.query<{
+		const rows = await this.adapter.queryOffThread<{
 			name: string;
 			requestCount: unknown;
 			totalRequests: unknown;
@@ -284,6 +278,7 @@ export class StatsRepository {
 			ORDER BY request_count DESC
 			LIMIT ?`,
 			[NO_ACCOUNT_ID, NO_ACCOUNT_ID, NO_ACCOUNT_ID, NO_ACCOUNT_ID, limit],
+			"bulk",
 		);
 		return rows.map((row) => ({
 			name: row.name,
@@ -298,11 +293,8 @@ export class StatsRepository {
 		}));
 	}
 
-	/**
-	 * Get count of active accounts
-	 */
 	async getActiveAccountCount(): Promise<number> {
-		const result = await this.adapter.get<{ count: unknown }>(
+		const result = await this.adapter.getMain<{ count: unknown }>(
 			"SELECT COUNT(*) as count FROM accounts WHERE request_count > 0",
 		);
 		return Number(result?.count) || 0;
@@ -322,7 +314,7 @@ export class StatsRepository {
 		sinceMs: number,
 		limit = 10,
 	): Promise<RecentErrorGroup[]> {
-		const rows = await this.adapter.query<{
+		const rows = await this.adapter.queryOffThread<{
 			latest_request_id: unknown;
 			latest_timestamp: unknown;
 			error_code: unknown;
@@ -386,6 +378,7 @@ export class StatsRepository {
 			)
 			ORDER BY r.timestamp DESC, r.id`,
 			[NO_ACCOUNT_ID, sinceMs, limit, NO_ACCOUNT_ID, NO_ACCOUNT_ID],
+			"bulk",
 		);
 
 		return rows.map((row) => {
@@ -432,7 +425,7 @@ export class StatsRepository {
 	async getTopModels(
 		limit = 5,
 	): Promise<Array<{ model: string; count: number; percentage: number }>> {
-		const rows = await this.adapter.query<{
+		const rows = await this.adapter.queryOffThread<{
 			model: string;
 			count: unknown;
 			percentage: unknown;
@@ -456,6 +449,7 @@ export class StatsRepository {
 			ORDER BY mc.count DESC
 			LIMIT ?`,
 			[limit],
+			"bulk",
 		);
 		return rows.map((r) => ({
 			model: r.model,
@@ -476,7 +470,7 @@ export class StatsRepository {
 		}>
 	> {
 		// Single GROUP BY pass: request count and success count together.
-		const rawStats = await this.adapter.query<{
+		const rawStats = await this.adapter.queryMain<{
 			id: string;
 			name: string;
 			requests: number;
@@ -517,14 +511,11 @@ export class StatsRepository {
 			]),
 		);
 
-		// Combine the data
 		return rawStats.map((key) => ({
 			id: key.id,
 			name: key.name,
-			// Bun.SQL returns COUNT(*) as a JavaScript string on PostgreSQL
-			// (BIGINT is stringified, see Bun#22188). The companion
-			// successRateMap already coerces with Number(); requests needs the
-			// same treatment so `toBe(2)` assertions hold on both dialects.
+			// The companion successRateMap already coerces with Number();
+			// requests needs the same treatment.
 			requests: Number(key.requests) || 0,
 			successRate: successRateMap.get(key.id) || 0,
 		}));
@@ -554,7 +545,9 @@ export class StatsRepository {
 			a.session_start,
 		]);
 
-		const rows = await this.adapter.query<{
+		// The accounts page waits on this read, so it stays off the bulk reader,
+		// where it queued behind multi-minute analytics scans (#709).
+		const rows = await this.adapter.queryOffThread<{
 			account_used: string;
 			requests: unknown;
 			input_tokens: unknown;
@@ -577,6 +570,7 @@ export class StatsRepository {
 			WHERE ${clauses}
 			GROUP BY account_used`,
 			params,
+			"interactive",
 		);
 
 		return new Map(

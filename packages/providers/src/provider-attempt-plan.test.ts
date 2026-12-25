@@ -2,16 +2,11 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Account, ServerToolReplayAtom } from "@better-ccflare/types";
-import {
-	createProviderAttemptNoExecutionSnapshot,
-	MAX_PROVIDER_NO_EXECUTION_BODY_BYTES,
-	materializeProviderAttemptPlan,
-} from "./provider-attempt-plan";
+import type { Account, ServerToolReplayAtom } from "@hov-router/types";
+import { materializeProviderAttemptPlan } from "./provider-attempt-plan";
 import { CodexProvider } from "./providers/codex/provider";
 import type {
 	Provider,
-	ProviderAttemptNoExecutionSnapshot,
 	ProviderAttemptPlan,
 	ProviderAttemptPlanContext,
 	ProviderServerToolHistoryProjector,
@@ -57,7 +52,6 @@ function accountFixture(): Account {
 		}),
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -135,10 +129,6 @@ function customPlan(
 		inputReplayMode: ["proxy-evidence-v1"],
 		outputReplayMode: ["proxy-evidence-v1"],
 		dataRetryPolicy: { mode: "reuse-same-plan", maxAttempts: 2 },
-		classifyNoExecution: async () => ({
-			decision: "proven_no_execution",
-			reason: "fixture_rejection",
-		}),
 		cacheReplayModelStrategy: "transformed-body",
 		prepareHeaders: (headers) => new Headers(headers),
 		transformRequestBody: async (request) => request,
@@ -146,18 +136,16 @@ function customPlan(
 		parseRateLimit: () => ({ isRateLimited: false }),
 		isStreamingResponse: () => false,
 		extractTierInfo: async () => null,
-		extractUsageInfo: async () => null,
-		parseUsage: async () => null,
 		...overrides,
 	};
 }
 
 describe("materializeProviderAttemptPlan", () => {
 	test("Codex model attempts pair their URL and headers before later file changes", () => {
-		const dir = mkdtempSync(join(tmpdir(), "ccflare-plan-identity-"));
+		const dir = mkdtempSync(join(tmpdir(), "hov-router-plan-identity-"));
 		const file = join(dir, "verified.json");
-		const oldPath = process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE;
-		const oldVersion = process.env.CCFLARE_CODEX_CLIENT_VERSION;
+		const oldPath = process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE;
+		const oldVersion = process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 		const record = (version: string) =>
 			JSON.stringify({
 				schemaVersion: 1,
@@ -166,8 +154,8 @@ describe("materializeProviderAttemptPlan", () => {
 				verifiedAt: new Date(Date.now() - 60_000).toISOString(),
 			});
 		try {
-			delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
-			process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE = file;
+			delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
+			process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE = file;
 			writeFileSync(file, record("0.170.0"));
 			const provider = new CodexProvider();
 			const codexContext = context(
@@ -184,7 +172,7 @@ describe("materializeProviderAttemptPlan", () => {
 				new Headers({
 					Version: "client-injected",
 					"User-Agent": "client-injected",
-					"x-better-ccflare-codex-client-version": "999.0.0",
+					"x-hov-router-codex-client-version": "999.0.0",
 				}),
 				"token",
 			);
@@ -195,9 +183,7 @@ describe("materializeProviderAttemptPlan", () => {
 			expect(firstHeaders.get("User-Agent")).toBe(
 				"codex-cli/0.170.0 (Windows 10.0.26100; x64)",
 			);
-			expect(
-				firstHeaders.get("x-better-ccflare-codex-client-version"),
-			).toBeNull();
+			expect(firstHeaders.get("x-hov-router-codex-client-version")).toBeNull();
 			// materializeProviderAttemptPlan goes through CodexProvider's own
 			// captureAttemptIdentity, which calls resolveCodexClientIdentity()
 			// with no injectable clock (always the real Date.now()). The
@@ -216,11 +202,11 @@ describe("materializeProviderAttemptPlan", () => {
 		} finally {
 			setSystemTime();
 			if (oldPath === undefined)
-				delete process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE;
-			else process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE = oldPath;
+				delete process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE;
+			else process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE = oldPath;
 			if (oldVersion === undefined)
-				delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
-			else process.env.CCFLARE_CODEX_CLIENT_VERSION = oldVersion;
+				delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
+			else process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = oldVersion;
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
@@ -688,14 +674,6 @@ describe("materializeProviderAttemptPlan", () => {
 				thisValues.push(this);
 				return 4;
 			},
-			async extractUsageInfo() {
-				thisValues.push(this);
-				return { totalTokens: 9 };
-			},
-			async parseUsage() {
-				thisValues.push(this);
-				return { outputTokens: 2 };
-			},
 		});
 
 		const plan = materializeProviderAttemptPlan(
@@ -738,12 +716,6 @@ describe("materializeProviderAttemptPlan", () => {
 		});
 		expect(plan.isStreamingResponse?.(new Response())).toBe(true);
 		expect(await plan.extractTierInfo?.(new Response())).toBe(4);
-		expect(await plan.extractUsageInfo?.(new Response())).toEqual({
-			totalTokens: 9,
-		});
-		expect(await plan.parseUsage?.(new Response())).toEqual({
-			outputTokens: 2,
-		});
 		expect(thisValues.every((value) => value === provider)).toBe(true);
 	});
 
@@ -952,19 +924,6 @@ describe("materializeProviderAttemptPlan", () => {
 		expect(legacyHookCalls).toBe(0);
 		expect(plan.targetUrl).toBe("https://custom.invalid/v1/responses");
 		expect(plan.cacheReplayModelStrategy).toBe("transformed-body");
-		expect(
-			await plan.classifyNoExecution(
-				createProviderAttemptNoExecutionSnapshot({
-					status: 400,
-					headers: {},
-					bodyText: "unsupported",
-					bodyTruncated: false,
-				}),
-			),
-		).toEqual({
-			decision: "proven_no_execution",
-			reason: "fixture_rejection",
-		});
 		expectDeeplyFrozen(plan);
 	});
 
@@ -1270,110 +1229,7 @@ describe("materializeProviderAttemptPlan", () => {
 		}
 	});
 
-	test("creates canonical deeply frozen snapshots at the UTF-8 body limit", () => {
-		const bodyText = "a".repeat(MAX_PROVIDER_NO_EXECUTION_BODY_BYTES);
-		const snapshot = createProviderAttemptNoExecutionSnapshot({
-			status: 400,
-			headers: [
-				["X-Zeta", " two "],
-				["x-alpha", "one"],
-			],
-			bodyText,
-			bodyTruncated: false,
-		});
-
-		expect(snapshot).toMatchObject({
-			status: 400,
-			headers: [
-				["x-alpha", "one"],
-				["x-zeta", "two"],
-			],
-			bodyText,
-			bodyTruncated: false,
-		});
-		expectDeeplyFrozen(snapshot);
-		expect(() =>
-			createProviderAttemptNoExecutionSnapshot({
-				status: 400,
-				headers: {},
-				bodyText: `${bodyText}a`,
-				bodyTruncated: true,
-			}),
-		).toThrow();
-		for (const invalid of [
-			{ status: 99, bodyTruncated: false },
-			{ status: 600, bodyTruncated: false },
-			{ status: 400.5, bodyTruncated: false },
-			{ status: 400, bodyTruncated: "false" },
-		]) {
-			expect(() =>
-				createProviderAttemptNoExecutionSnapshot({
-					status: invalid.status,
-					headers: {},
-					bodyText: "invalid",
-					bodyTruncated: invalid.bodyTruncated as boolean,
-				}),
-			).toThrow();
-		}
-	});
-
-	test("rejects unbranded classifier metadata before custom hooks and never consumes a Response", async () => {
-		let classifierCalls = 0;
-		let classifierInput: ProviderAttemptNoExecutionSnapshot | undefined;
-		const provider = baseProvider({
-			name: "custom",
-			createAttemptPlan: () =>
-				customPlan({
-					classifyNoExecution: async (snapshot) => {
-						classifierCalls += 1;
-						classifierInput = snapshot;
-						return {
-							decision: "proven_no_execution",
-							reason: snapshot.bodyText,
-						};
-					},
-				}),
-		});
-		const plan = materializeProviderAttemptPlan(
-			provider,
-			context(accountFixture(), {
-				physicalModel: "gpt-5.6-sol",
-				capabilityProofKey: "proof:custom",
-				inputReplayMode: ["proxy-evidence-v1"],
-				outputReplayMode: ["proxy-evidence-v1"],
-			}),
-		);
-		const forged = Object.freeze({
-			status: 400,
-			headers: Object.freeze([]),
-			bodyText: "forged",
-			bodyTruncated: false,
-		}) as unknown as ProviderAttemptNoExecutionSnapshot;
-
-		await expect(plan.classifyNoExecution(forged)).rejects.toThrow();
-		expect(classifierCalls).toBe(0);
-
-		const response = new Response("still-readable", {
-			status: 400,
-			headers: { "x-fixture": "yes" },
-		});
-		const snapshot = createProviderAttemptNoExecutionSnapshot({
-			status: response.status,
-			headers: response.headers,
-			bodyText: "still-readable",
-			bodyTruncated: false,
-		});
-		expect(await plan.classifyNoExecution(snapshot)).toEqual({
-			decision: "proven_no_execution",
-			reason: "still-readable",
-		});
-		expect(classifierCalls).toBe(1);
-		expect(classifierInput).toBe(snapshot);
-		expect(response.bodyUsed).toBe(false);
-		expect(await response.text()).toBe("still-readable");
-	});
-
-	test("uses conservative legacy retry and no-execution defaults", async () => {
+	test("uses a conservative legacy retry default", () => {
 		const plan = materializeProviderAttemptPlan(
 			baseProvider(),
 			context(accountFixture(), {
@@ -1383,35 +1239,5 @@ describe("materializeProviderAttemptPlan", () => {
 		);
 
 		expect(plan.dataRetryPolicy).toEqual({ mode: "none", maxAttempts: 0 });
-		for (const snapshot of [
-			createProviderAttemptNoExecutionSnapshot({
-				status: 400,
-				headers: {},
-				bodyText: "unsupported tool",
-				bodyTruncated: false,
-			}),
-			createProviderAttemptNoExecutionSnapshot({
-				status: 429,
-				headers: {},
-				bodyText: "rate limited",
-				bodyTruncated: false,
-			}),
-			createProviderAttemptNoExecutionSnapshot({
-				status: 529,
-				headers: {},
-				bodyText: "overloaded",
-				bodyTruncated: false,
-			}),
-			createProviderAttemptNoExecutionSnapshot({
-				status: 307,
-				headers: { location: "https://other.invalid" },
-				bodyText: "",
-				bodyTruncated: false,
-			}),
-		]) {
-			expect(await plan.classifyNoExecution(snapshot)).toEqual({
-				decision: "executing_or_ambiguous",
-			});
-		}
 	});
 });

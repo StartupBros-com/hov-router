@@ -1,4 +1,4 @@
-import type { CleanupResponse } from "@better-ccflare/types";
+import type { CleanupResponse } from "@hov-router/types";
 import { useEffect, useState } from "react";
 import {
 	useCleanupNow,
@@ -14,7 +14,8 @@ import {
 	CardTitle,
 } from "../ui/card";
 import { Input } from "../ui/input";
-import { Switch } from "../ui/switch";
+import { Label } from "../ui/label";
+import { SwitchRow } from "../ui/switch-row";
 
 export function DataRetentionCleanupSummary({
 	cleanup,
@@ -68,10 +69,16 @@ export function DataRetentionCard() {
 				</CardDescription>
 			</CardHeader>
 			<CardContent className="space-y-3">
-				<div className="flex items-center gap-2">
+				<div className="flex flex-wrap items-center gap-2">
 					<div className="flex items-center gap-2">
-						<span className="text-sm font-medium w-28">Payloads</span>
+						<Label
+							htmlFor="retention-payload-days"
+							className="inline-flex min-h-11 w-28 items-center"
+						>
+							Payloads
+						</Label>
 						<Input
+							id="retention-payload-days"
 							type="number"
 							min={1}
 							max={365}
@@ -79,12 +86,13 @@ export function DataRetentionCard() {
 							onChange={(e) =>
 								setPayloadDays(parseInt(e.target.value || "0", 10))
 							}
-							className="w-24"
+							className="h-11 w-24"
 						/>
 						<span className="text-sm text-muted-foreground">days</span>
 					</div>
 					<Button
-						size="sm"
+						size="touch-sm"
+						aria-label="Save payload retention"
 						disabled={disabled || !validPayload}
 						onClick={() => setRetention.mutate({ payloadDays })}
 					>
@@ -92,10 +100,16 @@ export function DataRetentionCard() {
 					</Button>
 				</div>
 
-				<div className="flex items-center gap-2 pt-2">
+				<div className="flex flex-wrap items-center gap-2 pt-2">
 					<div className="flex items-center gap-2">
-						<span className="text-sm font-medium w-28">Requests</span>
+						<Label
+							htmlFor="retention-request-days"
+							className="inline-flex min-h-11 w-28 items-center"
+						>
+							Requests
+						</Label>
 						<Input
+							id="retention-request-days"
 							type="number"
 							min={1}
 							max={3650}
@@ -103,12 +117,13 @@ export function DataRetentionCard() {
 							onChange={(e) =>
 								setRequestDays(parseInt(e.target.value || "0", 10))
 							}
-							className="w-24"
+							className="h-11 w-24"
 						/>
 						<span className="text-sm text-muted-foreground">days</span>
 					</div>
 					<Button
-						size="sm"
+						size="touch-sm"
+						aria-label="Save request retention"
 						disabled={disabled || !validRequests}
 						onClick={() => setRetention.mutate({ requestDays })}
 					>
@@ -116,33 +131,47 @@ export function DataRetentionCard() {
 					</Button>
 				</div>
 
-				<div className="flex items-center justify-between pt-2 pb-1">
-					<div>
-						<p className="text-sm font-medium">Store message payloads</p>
-						<p className="text-xs text-muted-foreground">
-							Stores full request/response bodies (conversation text, images) in
-							the database. Disable to reduce database size and lower memory
-							pressure — token counts, costs, and analytics are always saved
-							regardless.
-						</p>
-						<p className="text-xs text-amber-500 mt-0.5">
-							Warning: storing payloads can significantly grow the database size
-							over time.
-						</p>
-					</div>
-					<Switch
+				<div className="flex items-center gap-3">
+					<SwitchRow
+						id="retention-store-payloads"
+						className="flex-1 pt-2 pb-1"
+						label="Store message payloads"
+						description={
+							<>
+								<p className="text-xs text-muted-foreground">
+									Stores full request/response bodies (conversation text,
+									images) in the database. Disable to reduce database size and
+									lower memory pressure — token counts, costs, and analytics are
+									always saved regardless.
+								</p>
+								<p className="text-xs text-(--warning) mt-0.5">
+									Warning: storing payloads can significantly grow the database
+									size over time.
+								</p>
+							</>
+						}
 						checked={data?.storePayloads ?? true}
 						disabled={isLoading || setRetention.isPending}
 						onCheckedChange={(checked) =>
 							setRetention.mutate({ storePayloads: checked })
 						}
 					/>
+					<span className="text-sm text-muted-foreground">
+						{(data?.storePayloads ?? true) ? "Enabled" : "Disabled"}
+					</span>
 				</div>
+
+				{setRetention.isError && (
+					<p role="alert" className="text-xs text-destructive">
+						Could not save the retention settings. The previous values are still
+						in effect.
+					</p>
+				)}
 
 				<div className="pt-1 flex items-center gap-2">
 					<Button
 						variant="secondary"
-						size="sm"
+						size="touch-sm"
 						onClick={() => cleanupNow.mutate()}
 						disabled={cleanupNow.isPending}
 					>
@@ -151,7 +180,7 @@ export function DataRetentionCard() {
 				</div>
 
 				{cleanupNow.isError && (
-					<p className="text-xs text-destructive">
+					<p role="alert" className="text-xs text-destructive">
 						Operation timed out — for large databases this may take several
 						minutes. Check server logs.
 					</p>

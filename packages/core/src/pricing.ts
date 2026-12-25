@@ -1,8 +1,13 @@
-import { promises as fs, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { promises as fs, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { getRouterCacheDir } from "./cache-dir";
+import { catalogSectionForModel } from "./catalog-diff";
 import { TIME_CONSTANTS } from "./constants";
-import { CLAUDE_MODEL_IDS, MODEL_DISPLAY_NAMES } from "./models";
+import {
+	CLAUDE_MODEL_IDS,
+	MODEL_DISPLAY_NAMES,
+	ROUTE_ONLY_CLAUDE_MODEL_IDS,
+} from "./models";
 
 export interface TokenBreakdown {
 	inputTokens?: number;
@@ -60,6 +65,10 @@ export interface ModelDef {
 	limit?: { context?: number; input?: number; output?: number };
 	/** ISO date (YYYY-MM or YYYY-MM-DD) the model was released, when known. */
 	release_date?: string;
+	/** models.dev model line (e.g. "claude-opus"), when published. */
+	family?: string;
+	/** models.dev lifecycle marker ("alpha", "beta" or "deprecated"), when set. */
+	status?: string;
 	/** Whether the model supports tool calling, when the catalogue declares it. */
 	tool_call?: boolean;
 }
@@ -84,6 +93,28 @@ const BUNDLED_PRICING: ApiResponse = {
 					output: 5,
 					cache_read: 0.1,
 					cache_write: 1.25,
+				},
+			},
+			// Haiku 5.5: base rate applies to prompts up to 100,000 tokens; above
+			// that the whole request prices at the tier. Source:
+			// https://platform.claude.com/docs/en/about-claude/pricing
+			[CLAUDE_MODEL_IDS.HAIKU_5_5]: {
+				id: CLAUDE_MODEL_IDS.HAIKU_5_5,
+				name: MODEL_DISPLAY_NAMES[CLAUDE_MODEL_IDS.HAIKU_5_5],
+				cost: {
+					input: 0.1,
+					output: 0.5,
+					cache_read: 0.01,
+					cache_write: 0.125,
+					tiers: [
+						{
+							input: 0.5,
+							output: 2.5,
+							cache_read: 0.05,
+							cache_write: 0.625,
+							tier: { type: "context", size: 100_000 },
+						},
+					],
 				},
 			},
 			[CLAUDE_MODEL_IDS.SONNET_4]: {
@@ -134,7 +165,8 @@ const BUNDLED_PRICING: ApiResponse = {
 				cost: {
 					input: 2,
 					output: 10,
-					cache_read: 0.2,
+					// Cache hits on Opus 5.5 and Sonnet 5.5 are 0.05x base input (pricing page footnote 2).
+					cache_read: 0.1,
 					cache_write: 2.5,
 				},
 			},
@@ -237,6 +269,33 @@ const BUNDLED_PRICING: ApiResponse = {
 					cache_read: 0.25,
 					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
 					cache_write: 12.5,
+					// Source: https://platform.claude.com/docs/en/about-claude/pricing
+				},
+			},
+			[CLAUDE_MODEL_IDS.FABLE_5_2]: {
+				id: CLAUDE_MODEL_IDS.FABLE_5_2,
+				name: MODEL_DISPLAY_NAMES[CLAUDE_MODEL_IDS.FABLE_5_2],
+				cost: {
+					input: 8,
+					output: 40,
+					cache_read: 0.2,
+					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					cache_write: 10,
+					// Source: https://platform.claude.com/docs/en/about-claude/pricing
+				},
+			},
+			// Mythos 5.2 lists at the same rates as Fable 5.2 (Mythos 5.1 and 5
+			// likewise match Fable 5.1 and 5). models.dev's anthropic section
+			// does not list Mythos, so this entry is its only price.
+			[ROUTE_ONLY_CLAUDE_MODEL_IDS.MYTHOS_5_2]: {
+				id: ROUTE_ONLY_CLAUDE_MODEL_IDS.MYTHOS_5_2,
+				name: MODEL_DISPLAY_NAMES[ROUTE_ONLY_CLAUDE_MODEL_IDS.MYTHOS_5_2],
+				cost: {
+					input: 8,
+					output: 40,
+					cache_read: 0.2,
+					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					cache_write: 10,
 					// Source: https://platform.claude.com/docs/en/about-claude/pricing
 				},
 			},
@@ -371,12 +430,16 @@ BUNDLED_PRICING.deepseek = {
 	},
 };
 
+/**
+ * Matches `@hov-router/logger`'s `Logger`, which server.ts passes in: a
+ * message printed verbatim plus at most one data value. It fills in no printf
+ * placeholders and drops any further argument, so put values in the message.
+ */
 interface Logger {
-	warn(message: string, ...args: unknown[]): void;
-	debug(message: string, ...args: unknown[]): void;
+	warn(message: string, data?: unknown): void;
+	debug(message: string, data?: unknown): void;
 }
 
-// Interface for NanoGPT API response
 interface NanoGPTModelPricing {
 	prompt: number; // input cost per million tokens
 	completion: number; // output cost per million tokens
@@ -397,14 +460,25 @@ interface NanoGPTApiResponse {
 
 const MODELS_DEV_FETCH_TIMEOUT_MS = 10_000;
 
-// Cache constants for NanoGPT pricing
-export const NANOGPT_CACHE_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
+/** Quiet time after a catalogue load or first-sight attempt before another. */
+const FIRST_SIGHT_REFRESH_FLOOR_MS = 5 * 60 * 1000;
 
-// In-memory cache for nanogpt pricing
+export const NANOGPT_CACHE_DURATION_MS = 24 * 60 * 60 * 1000;
+/** Backoff window after a failed NanoGPT fetch so an outage never stalls every request. */
+export const NANOGPT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
+
 let nanogptPricingCache: ApiResponse | null = null;
 let nanogptPricingLastFetch = 0;
+let nanogptPricingLastFailure = 0;
 // Promise to prevent multiple concurrent fetches
 let nanogptPricingFetchPromise: Promise<ApiResponse | null> | null = null;
+
+interface IndexedModelEntry {
+	model: ModelDef;
+	tiers: ModelCostTier[];
+}
+
+const EMPTY_TIERS: ModelCostTier[] = [];
 
 /**
  * Listeners notified whenever `PriceCatalogue.getPricing()` performs an actual
@@ -419,24 +493,39 @@ let nanogptPricingFetchPromise: Promise<ApiResponse | null> | null = null;
  * test isolation, and a subscriber's registration must survive that swap or
  * every test after the first would silently stop deriving anything.
  */
-const catalogLoadedListeners = new Set<(data: ApiResponse) => void>();
+/**
+ * Which tier of `getPricing()`'s chain produced a load: a fresh models.dev
+ * fetch, the on-disk cache of an earlier fetch, or the bundled table.
+ */
+export type PricingCatalogLoadSource = "remote" | "disk" | "bundled";
+
+export type PricingCatalogLoadedListener = (
+	data: ApiResponse,
+	source: PricingCatalogLoadSource,
+) => void;
+
+const catalogLoadedListeners = new Set<PricingCatalogLoadedListener>();
 
 /**
  * Subscribe to catalogue loads. Returns an unsubscribe function.
  * A throwing listener is caught and ignored - a subscriber bug must never
- * break pricing for every other caller.
+ * break pricing for every other caller. An async listener must catch its
+ * own rejections: only a synchronous throw is caught here.
  */
 export function onPricingCatalogLoaded(
-	listener: (data: ApiResponse) => void,
+	listener: PricingCatalogLoadedListener,
 ): () => void {
 	catalogLoadedListeners.add(listener);
 	return () => catalogLoadedListeners.delete(listener);
 }
 
-function notifyCatalogLoaded(data: ApiResponse): void {
+function notifyCatalogLoaded(
+	data: ApiResponse,
+	source: PricingCatalogLoadSource,
+): void {
 	for (const listener of catalogLoadedListeners) {
 		try {
-			listener(data);
+			listener(data, source);
 		} catch {
 			// A subscriber's derivation bug must never break pricing itself.
 		}
@@ -446,7 +535,21 @@ function notifyCatalogLoaded(data: ApiResponse): void {
 class PriceCatalogue {
 	private static instance: PriceCatalogue;
 	private priceData: ApiResponse | null = null;
+	private priceDataSource: PricingCatalogLoadSource | null = null;
+	/** Cached merged view (priceData + latest nanogptPricing) and O(1) model index. */
+	private mergedData: ApiResponse | null = null;
+	private indexedNanoGPT: ApiResponse | null = null;
+	private modelIndex: Map<string, IndexedModelEntry> | null = null;
+	/** Cached synchronous disk snapshot validated by mtimeMs + size. */
+	private diskSnapshotCache: {
+		mtimeMs: number;
+		size: number;
+		data: ApiResponse;
+	} | null = null;
 	private lastFetch = 0;
+	private lastFirstSightAttempt = 0;
+	/** When each id last started a first-sight refresh (noteUnknownModel). */
+	private firstSightAttempts = new Map<string, number>();
 	private remoteFetchPromise: Promise<ApiResponse | null> | null = null;
 	private warnedModels = new Set<string>();
 	private warnedRatesUnknownModels = new Set<string>();
@@ -466,7 +569,7 @@ class PriceCatalogue {
 	}
 
 	private getCacheDir(): string {
-		return join(tmpdir(), "better-ccflare");
+		return getRouterCacheDir();
 	}
 
 	private getCachePath(): string {
@@ -496,15 +599,30 @@ class PriceCatalogue {
 	 */
 	getCatalogSnapshotSync(): PricingCatalogSnapshot {
 		if (this.priceData) {
-			return { data: this.priceData, source: "memory" };
+			return { data: this.mergedData ?? this.priceData, source: "memory" };
 		}
 		try {
-			const raw = readFileSync(this.getCachePath(), "utf-8");
+			const cachePath = this.getCachePath();
+			const stats = statSync(cachePath);
+			if (
+				this.diskSnapshotCache &&
+				this.diskSnapshotCache.mtimeMs === stats.mtimeMs &&
+				this.diskSnapshotCache.size === stats.size
+			) {
+				return { data: this.diskSnapshotCache.data, source: "disk" };
+			}
+			const raw = readFileSync(cachePath, "utf-8");
 			const parsed = JSON.parse(raw) as ApiResponse;
 			if (parsed && typeof parsed === "object") {
+				this.diskSnapshotCache = {
+					mtimeMs: stats.mtimeMs,
+					size: stats.size,
+					data: parsed,
+				};
 				return { data: parsed, source: "disk" };
 			}
 		} catch {
+			this.diskSnapshotCache = null;
 			// No disk cache, or it is unreadable/corrupt - fall through.
 		}
 		return { data: BUNDLED_PRICING, source: "bundled" };
@@ -514,7 +632,7 @@ class PriceCatalogue {
 		try {
 			await fs.mkdir(this.getCacheDir(), { recursive: true });
 		} catch (error) {
-			this.logger?.warn("Failed to create cache directory: %s", error);
+			this.logger?.warn("Failed to create cache directory", error);
 		}
 	}
 
@@ -532,17 +650,31 @@ class PriceCatalogue {
 		// re-published (often at different rates) under reseller sections
 		// elsewhere in the catalogue - putting them first here means
 		// findModel()'s first-match-wins scan sees the canonical entry
-		// before any reseller duplicate.
-		const preferredProviders = ["zai", "anthropic", "openai"];
+		// before any reseller duplicate. List every first-party vendor the
+		// router can route to, not just the ones a collision has already hit
+		// (#254 openai, #1132 google, #1150 xai). Vendors come before the
+		// clouds that also host other vendors' models (mistral, alibaba,
+		// meta), so a hosted copy never outranks the vendor's own entry.
+		const preferredProviders = [
+			"zai",
+			"anthropic",
+			"openai",
+			"google",
+			"xai",
+			"deepseek",
+			"moonshotai",
+			"minimax",
+			"mistral",
+			"alibaba",
+			"meta",
+		];
 
-		// First, add preferred providers from remote data
 		for (const providerName of preferredProviders) {
 			if (remote[providerName]) {
 				merged[providerName] = remote[providerName];
 			}
 		}
 
-		// Then add remaining providers from remote data, filtering out problematic ones
 		for (const [providerName, providerData] of Object.entries(remote)) {
 			if (
 				!merged[providerName] &&
@@ -552,21 +684,17 @@ class PriceCatalogue {
 			}
 		}
 
-		// For each provider in bundled pricing, ensure it exists in merged data
 		for (const [providerName, providerData] of Object.entries(bundled)) {
 			if (!merged[providerName]) {
 				this.logger?.warn(
-					"Provider %s not found in remote pricing, using bundled data",
-					providerName,
+					`Provider ${providerName} not found in remote pricing, using bundled data`,
 				);
 				merged[providerName] = providerData;
 			} else if (providerData.models) {
-				// Merge models from bundled into remote data
 				if (!merged[providerName].models) {
 					merged[providerName].models = {};
 				}
 
-				// Add any missing models from bundled data
 				let addedModels = 0;
 				for (const [modelId, modelData] of Object.entries(
 					providerData.models,
@@ -579,9 +707,7 @@ class PriceCatalogue {
 
 				if (addedModels > 0) {
 					this.logger?.debug(
-						"Added %d missing models for provider %s from bundled pricing",
-						addedModels,
-						providerName,
+						`Added ${addedModels} missing models for provider ${providerName} from bundled pricing`,
 					);
 				}
 			}
@@ -590,24 +716,14 @@ class PriceCatalogue {
 		return merged;
 	}
 
-	/**
-	 * Merge nanogpt pricing data into the main pricing data
-	 */
 	private mergeNanoGPTPricing(
 		data: ApiResponse | null,
 		nanogptPricing: ApiResponse | null,
 	): ApiResponse {
 		if (!nanogptPricing?.nanogpt?.models) {
-			// Return a deep copy to avoid potential mutation of original data
-			if (!data) {
-				// If data is null, return the bundled pricing as fallback
-				return structuredClone
-					? structuredClone(BUNDLED_PRICING)
-					: JSON.parse(JSON.stringify(BUNDLED_PRICING));
-			}
-			return structuredClone
-				? structuredClone(data)
-				: JSON.parse(JSON.stringify(data));
+			// Callers treat the catalogue as read-only; never structuredClone a 12 MiB
+			// models.dev document on every pricing lookup.
+			return data ?? BUNDLED_PRICING;
 		}
 
 		return {
@@ -620,6 +736,17 @@ class PriceCatalogue {
 				},
 			},
 		};
+	}
+
+	private updateMergedIndex(
+		baseData: ApiResponse,
+		nanogptPricing: ApiResponse | null,
+	): ApiResponse {
+		const merged = this.mergeNanoGPTPricing(baseData, nanogptPricing);
+		this.mergedData = merged;
+		this.indexedNanoGPT = nanogptPricing;
+		this.modelIndex = buildModelIndex(merged);
+		return merged;
 	}
 
 	/**
@@ -640,8 +767,7 @@ class PriceCatalogue {
 
 		if (problematicPatterns.some((pattern) => pattern.test(providerName))) {
 			this.logger?.debug(
-				"Filtering out provider %s due to problematic name pattern",
-				providerName,
+				`Filtering out provider ${providerName} due to problematic name pattern`,
 			);
 			return true;
 		}
@@ -668,8 +794,7 @@ class PriceCatalogue {
 
 				if (allZeroCost) {
 					this.logger?.debug(
-						"Filtering out provider %s because all models have zero cost",
-						providerName,
+						`Filtering out provider ${providerName} because all models have zero cost`,
 					);
 					return true;
 				}
@@ -701,7 +826,7 @@ class PriceCatalogue {
 			const cachePath = this.getCachePath();
 			await fs.writeFile(cachePath, JSON.stringify(data, null, 2));
 		} catch (error) {
-			this.logger?.warn("Failed to save pricing cache: %s", error);
+			this.logger?.warn("Failed to save pricing cache", error);
 		}
 	}
 
@@ -741,7 +866,7 @@ class PriceCatalogue {
 			await this.saveToCache(data);
 			return data;
 		} catch (error) {
-			this.logger?.warn("Failed to fetch pricing data: %s", error);
+			this.logger?.warn("Failed to fetch pricing data", error);
 			return null;
 		} finally {
 			clearTimeout(timeoutId);
@@ -749,56 +874,141 @@ class PriceCatalogue {
 	}
 
 	async getPricing(): Promise<ApiResponse> {
-		// Return cached data if available
 		if (
 			this.priceData &&
 			Date.now() - this.lastFetch < this.getCacheDurationMs()
 		) {
-			const nanogptPricing = await getCachedNanoGPTPricing(this.logger || null);
-			return this.mergeNanoGPTPricing(this.priceData, nanogptPricing);
+			const cachedNano = tryGetFreshNanoGPTPricingSync();
+			const nanogptPricing = cachedNano.hit
+				? cachedNano.data
+				: await getCachedNanoGPTPricing(this.logger || null);
+			if (
+				this.mergedData &&
+				this.modelIndex &&
+				this.indexedNanoGPT === nanogptPricing
+			) {
+				return this.mergedData;
+			}
+			return this.updateMergedIndex(this.priceData, nanogptPricing);
 		}
 
 		// Always attempt to fetch fresh pricing first (once per process start)
 		let data = await this.fetchRemote();
+		let source: PricingCatalogLoadSource = "remote";
 
-		// If remote fetch failed (offline or error), fall back to disk cache
 		if (!data) {
 			data = await this.loadFromCache();
+			source = "disk";
 		}
+		if (!data) source = "bundled";
 
-		// If we have remote data, merge it with bundled pricing to ensure we have all models
-		if (data) {
-			data = this.mergePricingData(data, BUNDLED_PRICING);
-		} else {
-			// Fall back to bundled pricing - create a deep copy to avoid mutation
-			data = structuredClone
-				? structuredClone(BUNDLED_PRICING)
-				: JSON.parse(JSON.stringify(BUNDLED_PRICING));
+		return this.commitLoad(data, source, { scheduled: true });
+	}
+
+	async getModelIndex(): Promise<Map<string, IndexedModelEntry>> {
+		if (
+			this.priceData &&
+			this.modelIndex &&
+			Date.now() - this.lastFetch < this.getCacheDurationMs()
+		) {
+			const cachedNano = tryGetFreshNanoGPTPricingSync();
+			if (cachedNano.hit && cachedNano.data === this.indexedNanoGPT) {
+				return this.modelIndex;
+			}
 		}
+		await this.getPricing();
+		return this.modelIndex ?? new Map();
+	}
 
-		// Merge nanogpt pricing once
+	/**
+	 * Publish one load: merge the bundled and NanoGPT tables, then notify.
+	 * Only a scheduled load restarts the refresh clock, so a first-sight
+	 * refetch never pushes the next scheduled refresh later.
+	 */
+	private async commitLoad(
+		loaded: ApiResponse | null,
+		source: PricingCatalogLoadSource,
+		{ scheduled }: { scheduled: boolean },
+	): Promise<ApiResponse> {
+		const data: ApiResponse = loaded
+			? this.mergePricingData(loaded, BUNDLED_PRICING)
+			: BUNDLED_PRICING;
+
 		const nanogptPricing = await getCachedNanoGPTPricing(this.logger || null);
-		const finalData = this.mergeNanoGPTPricing(data, nanogptPricing);
+		const finalData = this.updateMergedIndex(data, nanogptPricing);
 
 		this.priceData = finalData;
-		this.lastFetch = Date.now();
-		notifyCatalogLoaded(finalData);
+		this.priceDataSource = source;
+		this.diskSnapshotCache = null;
+		if (scheduled) this.lastFetch = Date.now();
+		notifyCatalogLoaded(finalData, source);
 		return finalData;
+	}
+
+	/**
+	 * A lookup named a first-party model (catalogue id shape) that the loaded
+	 * catalogue lacks. models.dev can list a release before the next scheduled
+	 * refresh, so fetch it again now (#774): at most once per id between
+	 * scheduled loads, and never within FIRST_SIGHT_REFRESH_FLOOR_MS of the
+	 * last load or attempt. Fire-and-forget: the lookup that missed answers from the
+	 * current catalogue and is never held up.
+	 */
+	noteUnknownModel(modelId: string): void {
+		if (process.env.CF_PRICING_OFFLINE === "1") return;
+		if (!this.priceData || catalogSectionForModel(modelId) === null) return;
+		const now = Date.now();
+		const lastActivity = Math.max(this.lastFetch, this.lastFirstSightAttempt);
+		if (now - lastActivity < FIRST_SIGHT_REFRESH_FLOOR_MS) return;
+		const attemptedAt = this.firstSightAttempts.get(modelId);
+		if (attemptedAt !== undefined && attemptedAt >= this.lastFetch) return;
+		// Attempts from before the last scheduled load are spent; the floor
+		// keeps the rest to at most 12 an hour.
+		for (const [id, at] of this.firstSightAttempts) {
+			if (at < this.lastFetch) this.firstSightAttempts.delete(id);
+		}
+		this.firstSightAttempts.set(modelId, now);
+		this.lastFirstSightAttempt = now;
+		void this.refreshForFirstSight(modelId).catch((error) => {
+			this.logger?.warn("First-sight pricing refresh failed", error);
+		});
+	}
+
+	private async refreshForFirstSight(modelId: string): Promise<void> {
+		const data = await this.fetchRemote();
+		if (!data) return;
+		const finalData = await this.commitLoad(data, "remote", {
+			scheduled: false,
+		});
+		const listed = Object.values(finalData).some(
+			(provider) => provider?.models?.[modelId],
+		);
+		this.logger?.debug(
+			listed
+				? `Pricing catalogue refreshed: models.dev now lists ${modelId}`
+				: `Pricing catalogue refreshed: models.dev does not list ${modelId} yet`,
+		);
+	}
+
+	/** The most recent completed load and its source, or null before the first. */
+	getLoadedCatalog(): {
+		data: ApiResponse;
+		source: PricingCatalogLoadSource;
+	} | null {
+		if (!this.priceData || !this.priceDataSource) return null;
+		return { data: this.priceData, source: this.priceDataSource };
 	}
 
 	warnOnce(modelId: string, error?: Error | string): void {
 		if (!this.warnedModels.has(modelId)) {
 			this.warnedModels.add(modelId);
 			if (error) {
+				const reason = error instanceof Error ? error.message : error;
 				this.logger?.warn(
-					"Price for model %s not found - cost set to 0 (reason: %s)",
-					modelId,
-					error instanceof Error ? error.message : error,
+					`Price for model ${modelId} not found - cost set to 0 (reason: ${reason})`,
 				);
 			} else {
 				this.logger?.warn(
-					"Price for model %s not found - cost set to 0",
-					modelId,
+					`Price for model ${modelId} not found - cost set to 0`,
 				);
 			}
 		}
@@ -812,8 +1022,7 @@ class PriceCatalogue {
 		if (this.warnedRatesUnknownModels.has(modelId)) return;
 		this.warnedRatesUnknownModels.add(modelId);
 		this.logger?.warn(
-			"Price for model %s not found - cache savings reported as unknown",
-			modelId,
+			`Price for model ${modelId} not found - cache savings reported as unknown`,
 		);
 	}
 
@@ -873,7 +1082,6 @@ export async function fetchNanoGPTPricingData(
 		}
 		const data: NanoGPTApiResponse = await response.json();
 
-		// Convert NanoGPT pricing format to our internal format
 		const nanogptModels: Record<string, ModelDef> = {};
 
 		for (const model of data.data) {
@@ -895,12 +1103,10 @@ export async function fetchNanoGPTPricingData(
 		};
 
 		logger?.debug(
-			"Successfully fetched and converted NanoGPT pricing data for %d models",
-			Object.keys(nanogptPricing.nanogpt?.models || {}).length,
+			`Successfully fetched and converted NanoGPT pricing data for ${Object.keys(nanogptPricing.nanogpt?.models || {}).length} models`,
 		);
 		return nanogptPricing;
 	} catch (error) {
-		// Check if the error was due to timeout
 		if ((error as Error).name === "AbortError") {
 			logger?.warn("NanoGPT pricing fetch timed out after 10 seconds");
 		} else {
@@ -912,24 +1118,46 @@ export async function fetchNanoGPTPricingData(
 	}
 }
 
+function tryGetFreshNanoGPTPricingSync():
+	| { hit: true; data: ApiResponse | null }
+	| { hit: false } {
+	const now = Date.now();
+	if (
+		nanogptPricingCache &&
+		now - nanogptPricingLastFetch < NANOGPT_CACHE_DURATION_MS
+	) {
+		return { hit: true, data: nanogptPricingCache };
+	}
+	if (
+		nanogptPricingLastFailure > 0 &&
+		now - nanogptPricingLastFailure < NANOGPT_FAILURE_COOLDOWN_MS
+	) {
+		return { hit: true, data: nanogptPricingCache };
+	}
+	return { hit: false };
+}
+
 /**
  * Get cached nanogpt pricing data with automatic refresh if needed
  */
 export async function getCachedNanoGPTPricing(
 	logger: Logger | null = null,
 ): Promise<ApiResponse | null> {
-	const cacheDurationMs = NANOGPT_CACHE_DURATION_MS; // 24 hours in milliseconds
+	const cached = tryGetFreshNanoGPTPricingSync();
+	if (cached.hit) {
+		if (cached.data) {
+			logger?.debug("Using cached NanoGPT pricing data");
+		}
+		return cached.data;
+	}
 
-	// Check if we have cached data and it's still fresh
-	if (
-		nanogptPricingCache &&
-		Date.now() - nanogptPricingLastFetch < cacheDurationMs
-	) {
-		logger?.debug("Using cached NanoGPT pricing data");
+	// Offline means no pricing request at all, the same switch that keeps the
+	// catalogue off models.dev. Every catalogue load awaits this function, so a
+	// fetch here held up the first priced request of an offline Router (#1327).
+	if (process.env.CF_PRICING_OFFLINE === "1") {
 		return nanogptPricingCache;
 	}
 
-	// If there's already a fetch in progress, return the same promise
 	if (nanogptPricingFetchPromise) {
 		logger?.debug("Waiting for ongoing NanoGPT pricing fetch to complete");
 		return nanogptPricingFetchPromise;
@@ -942,16 +1170,19 @@ export async function getCachedNanoGPTPricing(
 			if (freshData) {
 				nanogptPricingCache = freshData;
 				nanogptPricingLastFetch = Date.now();
+				nanogptPricingLastFailure = 0;
 				logger?.debug("Successfully updated NanoGPT pricing cache");
-			} else if (nanogptPricingCache) {
-				// If fetch failed but we have cached data, use the old cached data
-				logger?.warn(
-					"Failed to fetch fresh NanoGPT pricing data, using stale cache",
-				);
 			} else {
-				logger?.warn(
-					"Failed to fetch fresh NanoGPT pricing data and no cache available",
-				);
+				nanogptPricingLastFailure = Date.now();
+				if (nanogptPricingCache) {
+					logger?.warn(
+						"Failed to fetch fresh NanoGPT pricing data, using stale cache",
+					);
+				} else {
+					logger?.warn(
+						"Failed to fetch fresh NanoGPT pricing data and no cache available",
+					);
+				}
 			}
 			return nanogptPricingCache;
 		} finally {
@@ -964,7 +1195,6 @@ export async function getCachedNanoGPTPricing(
 	return fetchPromise;
 }
 
-// Variable to store the refresh interval timer
 let nanogptRefreshInterval: NodeJS.Timeout | null = null;
 
 /**
@@ -975,19 +1205,25 @@ export async function initializeNanoGPTPricingRefresh(
 	logger: Logger | null = null,
 ): Promise<void> {
 	if (nanogptRefreshInterval) {
-		// Already initialized
+		return;
+	}
+
+	// Offline never fetches, so a refresh timer would only re-arm every minute
+	// doing nothing (#1327).
+	if (process.env.CF_PRICING_OFFLINE === "1") {
+		logger?.debug(
+			"CF_PRICING_OFFLINE=1: NanoGPT pricing refresh not scheduled",
+		);
 		return;
 	}
 
 	logger?.debug("Initializing NanoGPT pricing refresh mechanism");
 
-	// Fetch initial pricing data
 	await getCachedNanoGPTPricing(logger);
 
 	// Schedule the refresh to happen just before cache expires to avoid stale data windows
 	// We'll use a timeout that recalculates the delay each time based on the actual cache last fetch time
 	const scheduleNextRefresh = () => {
-		// Calculate how long until the cache expires
 		const timeUntilExpiration =
 			nanogptPricingLastFetch + NANOGPT_CACHE_DURATION_MS - Date.now();
 
@@ -996,12 +1232,10 @@ export async function initializeNanoGPTPricingRefresh(
 		nanogptRefreshInterval = setTimeout(async () => {
 			logger?.debug("Running scheduled NanoGPT pricing refresh");
 			await getCachedNanoGPTPricing(logger);
-			// Schedule the next refresh after this one completes
 			scheduleNextRefresh();
 		}, delay);
 	};
 
-	// Schedule the first refresh
 	scheduleNextRefresh();
 
 	logger?.debug(
@@ -1009,12 +1243,8 @@ export async function initializeNanoGPTPricingRefresh(
 	);
 }
 
-/**
- * Stop the nanogpt pricing refresh mechanism
- */
 export function stopNanoGPTPricingRefresh(): void {
 	if (nanogptRefreshInterval) {
-		// Clear the setTimeout that's used for refresh scheduling
 		clearTimeout(nanogptRefreshInterval);
 		nanogptRefreshInterval = null;
 	}
@@ -1027,6 +1257,7 @@ export function stopNanoGPTPricingRefresh(): void {
 export function resetNanoGPTPricingCacheForTest(): void {
 	nanogptPricingCache = null;
 	nanogptPricingLastFetch = 0;
+	nanogptPricingLastFailure = 0;
 	nanogptPricingFetchPromise = null;
 	stopNanoGPTPricingRefresh();
 
@@ -1059,9 +1290,6 @@ export async function initializeNanoGPTPricingIfAccountsExist(
 	}
 }
 
-/**
- * Set the logger for pricing warnings
- */
 export function setPricingLogger(logger: Logger): void {
 	PriceCatalogue.get().setLogger(logger);
 }
@@ -1082,6 +1310,38 @@ export function getPricingCatalogSnapshotSync(): PricingCatalogSnapshot {
 	return PriceCatalogue.get().getCatalogSnapshotSync();
 }
 
+/**
+ * The catalogue from the most recent completed `getPricing()` load and which
+ * source answered it, or `null` before any load in this process. Never loads.
+ */
+export function getLoadedPricingCatalog(): {
+	data: ApiResponse;
+	source: PricingCatalogLoadSource;
+} | null {
+	return PriceCatalogue.get().getLoadedCatalog();
+}
+
+/**
+ * Load the catalogue now (if it is not already warm), so its listeners run
+ * without waiting for the first priced request. Never throws.
+ */
+export async function warmPricingCatalog(): Promise<void> {
+	try {
+		await PriceCatalogue.get().getPricing();
+	} catch {
+		// Pricing has its own fallbacks; a failed warm-up changes nothing.
+	}
+}
+
+/**
+ * A copy of the price sheet compiled into this build (the fallback used when
+ * neither models.dev nor the disk cache answers). For checks that compare the
+ * build's own tables with each other, never for pricing a request.
+ */
+export function getBundledPricingCatalog(): ApiResponse {
+	return structuredClone(BUNDLED_PRICING);
+}
+
 export interface CatalogModelSummary {
 	id: string;
 	/** models.dev `limit.context`, when published. */
@@ -1090,6 +1350,10 @@ export interface CatalogModelSummary {
 	releaseDate?: string;
 	/** models.dev `tool_call`, when the catalogue declares it. */
 	toolCall?: boolean;
+	/** models.dev `family` (e.g. "claude-opus"), when published. */
+	family?: string;
+	/** models.dev `status` ("alpha", "beta", "deprecated", ...), when set. */
+	status?: string;
 	cost?: ModelCost;
 }
 
@@ -1113,6 +1377,8 @@ export function getCatalogModelSummaries(
 				typeof def?.limit?.context === "number" ? def.limit.context : undefined,
 			releaseDate: def?.release_date,
 			toolCall: def?.tool_call,
+			family: typeof def?.family === "string" ? def.family : undefined,
+			status: typeof def?.status === "string" ? def.status : undefined,
 			cost: def?.cost,
 		}));
 	} catch {
@@ -1165,19 +1431,46 @@ export async function listCatalogueModels(
 }
 
 /**
+ * Build a first-match-wins model index with pre-normalized pricing tiers.
+ * Preserves the exact provider priority order of Object.values(merged).
+ */
+function buildModelIndex(merged: ApiResponse): Map<string, IndexedModelEntry> {
+	const index = new Map<string, IndexedModelEntry>();
+	for (const provider of Object.values(merged)) {
+		const models = provider?.models;
+		if (!models) continue;
+		for (const [modelId, modelDef] of Object.entries(models)) {
+			if (!modelDef || index.has(modelId)) continue;
+			index.set(modelId, {
+				model: modelDef,
+				tiers: modelDef.cost ? normalizeTiers(modelDef.cost) : EMPTY_TIERS,
+			});
+		}
+	}
+	return index;
+}
+
+/**
+ * Find an indexed model definition + pre-normalized tiers in O(1).
+ */
+async function findIndexedModel(
+	modelId: string,
+): Promise<IndexedModelEntry | null> {
+	const catalogue = PriceCatalogue.get();
+	const index = await catalogue.getModelIndex();
+	const entry = index.get(modelId);
+	if (entry) return entry;
+
+	catalogue.noteUnknownModel(modelId);
+	return null;
+}
+
+/**
  * Find a model definition in the pricing catalogue across all providers
  */
 async function findModel(modelId: string): Promise<ModelDef | null> {
-	const pricing = await PriceCatalogue.get().getPricing();
-
-	// Search all providers for the model
-	for (const provider of Object.values(pricing)) {
-		if (provider.models?.[modelId]) {
-			return provider.models[modelId];
-		}
-	}
-
-	return null;
+	const entry = await findIndexedModel(modelId);
+	return entry ? entry.model : null;
 }
 
 /**
@@ -1231,50 +1524,31 @@ function selectApplicableTier(
 }
 
 /**
- * Get the cost rate for a specific model and token type
+ * Resolve the per-token cost rate for a specific token kind from an indexed
+ * model cost and its pre-selected long-context tier.
  *
  * When `totalPromptTokens` (input + cache_read + cache_creation) exceeds a
  * published long-context tier threshold, the WHOLE request prices at that
  * tier's rates for every token kind - not just the tokens above the
- * threshold. models.dev's schema and docs are silent on whole-request vs.
- * excess-only billing; this matches xAI's and Anthropic's published
- * long-context pricing (both bill the entire request at the higher tier once
- * the threshold is crossed), so it is the safer default absent a documented
- * alternative. A tier that omits a given kind (e.g. no distinct cache_write)
+ * threshold. A tier that omits a given kind (e.g. no distinct cache_write)
  * falls back to the model's flat rate for that kind only.
  *
  * @returns Cost in dollars per token (NOT per million)
- * @throws If model or cost type is unknown
+ * @throws If the cost kind is undefined
  */
-async function getCostRate(
+function resolveRatePerToken(
 	modelId: string,
+	cost: ModelCost,
+	applicableTier: ModelCostTier | undefined,
 	kind: "input" | "output" | "cache_read" | "cache_write",
-	totalPromptTokens = 0,
-): Promise<number> {
-	const model = await findModel(modelId);
-	if (!model) {
-		throw new Error(`Model ${modelId} not found in pricing catalogue`);
-	}
-	if (!model.cost) {
-		throw new Error(`Model ${modelId} has no cost information`);
-	}
-
-	const tiers = normalizeTiers(model.cost);
-	const applicableTier =
-		tiers.length > 0
-			? selectApplicableTier(tiers, totalPromptTokens)
-			: undefined;
-
+): number {
 	const costPerMillion =
-		applicableTier?.[kind] !== undefined
-			? applicableTier[kind]
-			: model.cost[kind];
+		applicableTier?.[kind] !== undefined ? applicableTier[kind] : cost[kind];
 
 	if (costPerMillion === undefined) {
 		throw new Error(`Model ${modelId} has no ${kind} cost`);
 	}
 
-	// Convert from per-million to per-token
 	return costPerMillion / 1_000_000;
 }
 
@@ -1323,10 +1597,26 @@ export async function estimateCostUSD(
 	modelId: string,
 	tokens: TokenBreakdown,
 ): Promise<number> {
+	if (
+		!tokens.inputTokens &&
+		!tokens.outputTokens &&
+		!tokens.cacheReadInputTokens &&
+		!tokens.cacheCreationInputTokens
+	) {
+		return 0;
+	}
+
 	const catalogue = PriceCatalogue.get();
 
 	try {
-		let totalCost = 0;
+		const entry = await findIndexedModel(modelId);
+		if (!entry) {
+			throw new Error(`Model ${modelId} not found in pricing catalogue`);
+		}
+		const cost = entry.model.cost;
+		if (!cost) {
+			throw new Error(`Model ${modelId} has no cost information`);
+		}
 
 		// "Prompt" tokens for long-context tier selection: input + everything
 		// cached, regardless of whether this call is billing that cache
@@ -1338,24 +1628,35 @@ export async function estimateCostUSD(
 			(tokens.cacheReadInputTokens ?? 0) +
 			(tokens.cacheCreationInputTokens ?? 0);
 
+		const applicableTier =
+			entry.tiers.length > 0
+				? selectApplicableTier(entry.tiers, totalPromptTokens)
+				: undefined;
+
+		let totalCost = 0;
+
 		if (tokens.inputTokens) {
-			const rate = await getCostRate(modelId, "input", totalPromptTokens);
-			totalCost += tokens.inputTokens * rate;
+			totalCost +=
+				tokens.inputTokens *
+				resolveRatePerToken(modelId, cost, applicableTier, "input");
 		}
 
 		if (tokens.outputTokens) {
-			const rate = await getCostRate(modelId, "output", totalPromptTokens);
-			totalCost += tokens.outputTokens * rate;
+			totalCost +=
+				tokens.outputTokens *
+				resolveRatePerToken(modelId, cost, applicableTier, "output");
 		}
 
 		if (tokens.cacheReadInputTokens) {
-			const rate = await getCostRate(modelId, "cache_read", totalPromptTokens);
-			totalCost += tokens.cacheReadInputTokens * rate;
+			totalCost +=
+				tokens.cacheReadInputTokens *
+				resolveRatePerToken(modelId, cost, applicableTier, "cache_read");
 		}
 
 		if (tokens.cacheCreationInputTokens) {
-			const rate = await getCostRate(modelId, "cache_write", totalPromptTokens);
-			totalCost += tokens.cacheCreationInputTokens * rate;
+			totalCost +=
+				tokens.cacheCreationInputTokens *
+				resolveRatePerToken(modelId, cost, applicableTier, "cache_write");
 		}
 
 		return totalCost;

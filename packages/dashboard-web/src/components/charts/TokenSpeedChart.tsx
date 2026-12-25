@@ -1,4 +1,4 @@
-import { formatTokensPerSecond } from "@better-ccflare/ui-common";
+import { formatTokensPerSecond } from "@hov-router/ui-common";
 import { COLORS } from "../../constants";
 import { formatCompactNumber } from "../../lib/chart-utils";
 import { BaseAreaChart } from "./BaseAreaChart";
@@ -22,7 +22,6 @@ export function TokenSpeedChart({
 }: TokenSpeedChartProps) {
 	const isLongRange = timeRange === "7d" || timeRange === "30d";
 
-	// Filter out null values for better chart display
 	const filteredData = data.map((point) => ({
 		...point,
 		avgTokensPerSecond: point.avgTokensPerSecond || 0,

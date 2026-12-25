@@ -4,11 +4,13 @@ import {
 	LIST_PRICE_ERAS,
 	priceTokensAtListPrice,
 	VALUE_PRICING_VERSION,
-} from "@better-ccflare/core";
-import { DatabaseOperations, type UsageWindow } from "@better-ccflare/database";
-import type { CanonicalUsageWindow } from "@better-ccflare/types";
-import type { AlertService } from "../alerts";
-import { UsageWindowLedger } from "../usage-window-ledger";
+} from "@hov-router/core";
+import { DatabaseOperations, type UsageWindow } from "@hov-router/database";
+import type { CanonicalUsageWindow } from "@hov-router/types";
+import {
+	type ClosedWindowPricingAlertSink,
+	UsageWindowLedger,
+} from "../usage-window-ledger";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ACCOUNT_ID = "acct-1";
@@ -106,20 +108,27 @@ async function seedAccount(
 		]);
 }
 
-/** Minimal AlertService double for wiring tests below — only
- * evaluateClosedWindow is exercised by UsageWindowLedger, so nothing else
- * on the real class needs a fake. */
-function fakeAlertService(
-	impl: (window: UsageWindow, accountName: string) => Promise<void>,
-): { service: AlertService; calls: Array<[UsageWindow, string]> } {
-	const calls: Array<[UsageWindow, string]> = [];
-	const service = {
-		evaluateClosedWindow: async (window: UsageWindow, accountName: string) => {
-			calls.push([window, accountName]);
-			await impl(window, accountName);
+/** Minimal ClosedWindowPricingAlertSink double for wiring tests below. */
+function fakePricingAlertSink(
+	pricingImpl: (
+		window: UsageWindow,
+		accountName: string,
+	) => Promise<void> = async () => {},
+): {
+	service: ClosedWindowPricingAlertSink;
+	pricingCalls: Array<[UsageWindow, string]>;
+} {
+	const pricingCalls: Array<[UsageWindow, string]> = [];
+	const service: ClosedWindowPricingAlertSink = {
+		evaluateClosedWindowPricing: async (
+			window: UsageWindow,
+			accountName: string,
+		) => {
+			pricingCalls.push([window, accountName]);
+			await pricingImpl(window, accountName);
 		},
-	} as unknown as AlertService;
-	return { service, calls };
+	};
+	return { service, pricingCalls };
 }
 
 describe("UsageWindowLedger", () => {
@@ -408,6 +417,52 @@ describe("UsageWindowLedger", () => {
 		expect(breakdown["unknown-model-zzz"].valueUsd).toBeNull();
 	});
 
+	it("pro-gate r1 P1: close prices a Haiku 5.5 request over 100k prompt tokens at the long-context tier and persists the subset", async () => {
+		const startedAt = Date.parse("2026-09-01T00:00:00Z");
+		const closedAt = startedAt + 7 * DAY_MS;
+		const opened = await dbOps.openUsageWindow({
+			accountId: ACCOUNT_ID,
+			windowKey: "seven_day",
+			startedAt,
+			resetsAt: closedAt,
+			grantType: "natural",
+		});
+		await seedRequest(dbOps, {
+			id: "haiku-long",
+			timestamp: startedAt + 1_000,
+			model: CLAUDE_MODEL_IDS.HAIKU_5_5,
+			inputTokens: 150_000,
+			outputTokens: 10_000,
+		});
+		await seedRequest(dbOps, {
+			id: "haiku-short",
+			timestamp: startedAt + 2_000,
+			model: CLAUDE_MODEL_IDS.HAIKU_5_5,
+			inputTokens: 10_000,
+			outputTokens: 1_000,
+		});
+
+		expect(await ledger.closeAndValue(opened, closedAt)).toBe(true);
+
+		const [w] = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
+		expect(w.valueUsd).toBeCloseTo(
+			0.1 + (10_000 * 0.1 + 1_000 * 0.5) / 1e6,
+			10,
+		);
+		expect(w.unpricedTokens).toBe(0);
+		const breakdown = w.modelBreakdown as Record<
+			string,
+			{ valueUsd: number | null; longContext?: unknown }
+		>;
+		expect(breakdown[CLAUDE_MODEL_IDS.HAIKU_5_5].longContext).toEqual({
+			requestCount: 1,
+			inputTokens: 150_000,
+			cacheReadInputTokens: 0,
+			cacheCreationInputTokens: 0,
+			outputTokens: 10_000,
+		});
+	});
+
 	it("closeAndValue uses newStartedAtMs (not closedAtMs) as the aggregation upper bound when provided", async () => {
 		const startedAt = Date.parse("2026-08-15T00:00:00Z");
 		const newStartedAt = startedAt + DAY_MS;
@@ -470,9 +525,9 @@ describe("UsageWindowLedger alertService wiring", () => {
 		await dbOps.dispose();
 	});
 
-	it("invokes alertService.evaluateClosedWindow with the closed window and the account's current name after a successful close", async () => {
+	it("invokes evaluateClosedWindowPricing with the closed window and the account's current name after a successful close", async () => {
 		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 
 		const startedAt = Date.parse("2026-08-10T00:00:00Z");
@@ -488,8 +543,8 @@ describe("UsageWindowLedger alertService wiring", () => {
 		const closedOk = await ledger.closeAndValue(opened, closedAt);
 		expect(closedOk).toBe(true);
 
-		expect(calls).toHaveLength(1);
-		const [closedWindow, accountName] = calls[0];
+		expect(pricingCalls).toHaveLength(1);
+		const [closedWindow, accountName] = pricingCalls[0];
 		expect(accountName).toBe("Primary account");
 		expect(closedWindow.id).toBe(opened.id);
 		expect(closedWindow.closedAt).toBe(closedAt);
@@ -498,7 +553,7 @@ describe("UsageWindowLedger alertService wiring", () => {
 
 	it("falls back to the accountId when no accounts row exists", async () => {
 		// No seedAccount call — dbOps.getAccount returns null for an unknown id.
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 
 		const startedAt = Date.parse("2026-08-10T00:00:00Z");
@@ -513,13 +568,13 @@ describe("UsageWindowLedger alertService wiring", () => {
 
 		await ledger.closeAndValue(opened, closedAt);
 
-		expect(calls).toHaveLength(1);
-		expect(calls[0][1]).toBe(ACCOUNT_ID);
+		expect(pricingCalls).toHaveLength(1);
+		expect(pricingCalls[0][1]).toBe(ACCOUNT_ID);
 	});
 
 	it("does not invoke alertService on a no-op close (window already closed)", async () => {
 		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 
 		const startedAt = Date.parse("2026-08-10T00:00:00Z");
@@ -539,13 +594,13 @@ describe("UsageWindowLedger alertService wiring", () => {
 		const secondClose = await ledger.closeAndValue(opened, closedAt + 1_000);
 		expect(secondClose).toBe(false);
 
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 	});
 
 	it("isolates an alertService failure from the close path — closeAndValue still succeeds and does not throw", async () => {
 		await seedAccount(dbOps, { id: ACCOUNT_ID, name: "Primary account" });
-		const { service, calls } = fakeAlertService(async () => {
-			throw new Error("boom: alert evaluation exploded");
+		const { service, pricingCalls } = fakePricingAlertSink(async () => {
+			throw new Error("boom: pricing evaluation exploded");
 		});
 		const ledger = new UsageWindowLedger(dbOps, service);
 
@@ -567,7 +622,7 @@ describe("UsageWindowLedger alertService wiring", () => {
 		).resolves.toBeUndefined();
 
 		expect(closedOk).toBe(true);
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 
 		// The window itself is genuinely closed in the DB despite the alert
 		// failure — the failure isolation must not roll back or skip the close.
@@ -793,8 +848,16 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 	function entry(
 		tokens: { input?: number; cacheRead?: number; output?: number },
 		valueUsd: number | null,
+		longContext?: {
+			requestCount: number;
+			inputTokens: number;
+			cacheReadInputTokens: number;
+			cacheCreationInputTokens: number;
+			outputTokens: number;
+		},
 	) {
 		return {
+			...(longContext ? { longContext } : {}),
 			requestCount: 2,
 			inputTokens: tokens.input ?? 0,
 			cacheReadInputTokens: tokens.cacheRead ?? 0,
@@ -815,6 +878,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 	/** Seeds a closed window straight through the repository, bypassing the
 	 * ledger, so its stored version/values can be arbitrarily stale. */
 	async function seedClosed(opts: {
+		startedAt?: number;
 		resetsAt: number;
 		breakdown: Record<string, ReturnType<typeof entry>> | null;
 		valueUsd: number;
@@ -826,7 +890,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		const opened = await dbOps.openUsageWindow({
 			accountId: ACCOUNT_ID,
 			windowKey: "seven_day",
-			startedAt: STARTED_AT,
+			startedAt: opts.startedAt ?? STARTED_AT,
 			resetsAt: opts.resetsAt,
 			grantType: "natural",
 		});
@@ -848,6 +912,8 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			modelBreakdown: opts.breakdown,
 			unpricedTokens: opts.unpricedTokens ?? 0,
 			projectionVersion: opts.version,
+			pointsUsed: null,
+			counterResets: null,
 		});
 		return opened;
 	}
@@ -900,6 +966,84 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		expect(after.unpricedTokens).toBe(0);
 		expect(after.projectionVersion).toBe(VALUE_PRICING_VERSION);
 		expect(after.closedAt).toBe(w.resetsAt);
+	});
+
+	const HAIKU = CLAUDE_MODEL_IDS.HAIKU_5_5;
+	const HAIKU_LONG = {
+		requestCount: 1,
+		inputTokens: 150_000,
+		cacheReadInputTokens: 0,
+		cacheCreationInputTokens: 0,
+		outputTokens: 10_000,
+	};
+
+	it("pro-gate r1 P1: revaluation reproduces the long-context tier from the stored subset", async () => {
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: {
+				[HAIKU]: {
+					...entry({ input: 150_000, output: 10_000 }, 0.02, HAIKU_LONG),
+					requestCount: 1,
+				},
+			},
+			valueUsd: 0.02,
+			version: "old-version",
+		});
+		const summary = await new UsageWindowLedger(
+			dbOps,
+		).revalueStaleClosedWindows();
+		expect(summary).toMatchObject({ stamped: 1, valueChanged: 1, skipped: 0 });
+		const after = await reload(w.id);
+		expect(after.valueUsd).toBeCloseTo(0.1, 10);
+		expect(after.unpricedTokens).toBe(0);
+	});
+
+	it("pro-gate r1 P1: revaluing a breakdown stored before the split prices a tiered model as unpriced, not at the base tier", async () => {
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: {
+				[HAIKU]: {
+					...entry({ input: 150_000, output: 10_000 }, 0.02),
+					requestCount: 1,
+				},
+			},
+			valueUsd: 0.02,
+			version: "old-version",
+		});
+		const summary = await new UsageWindowLedger(
+			dbOps,
+		).revalueStaleClosedWindows();
+		expect(summary).toMatchObject({ stamped: 1, skipped: 0 });
+		const after = await reload(w.id);
+		expect(after.valueUsd).toBe(0);
+		expect(after.unpricedTokens).toBe(160_000);
+		const breakdown = after.modelBreakdown as Record<
+			string,
+			{ valueUsd: number | null }
+		>;
+		expect(breakdown[HAIKU].valueUsd).toBeNull();
+	});
+
+	it("pro-gate r1 P1: revaluation rejects a malformed longContext as a malformed breakdown", async () => {
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: {
+				[HAIKU]: {
+					...entry({ input: 150_000, output: 10_000 }, 0.02),
+					requestCount: 1,
+					longContext: "x",
+				} as unknown as ReturnType<typeof entry>,
+			},
+			valueUsd: 0.02,
+			version: "old-version",
+		});
+		const summary = await new UsageWindowLedger(
+			dbOps,
+		).revalueStaleClosedWindows();
+		expect(summary).toMatchObject({ scanned: 1, stamped: 0, skipped: 1 });
+		const after = await reload(w.id);
+		expect(after.valueUsd).toBe(0.02);
+		expect(after.projectionVersion).toBe("old-version");
 	});
 
 	it("leaves a window already at the current version untouched", async () => {
@@ -1033,7 +1177,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		});
 		expect(summary.valueDeltaUsd).toBeCloseTo(TERRA_CURRENT - 9.99, 9);
 		const adapter = dbOps.getAdapter();
-		const raw = await adapter.get<{
+		const raw = await adapter.getMain<{
 			model_breakdown: string;
 			projection_version: string;
 		}>(
@@ -1122,7 +1266,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 	}
 
 	async function countStaleClosed(): Promise<number> {
-		const row = await dbOps.getAdapter().get<{ n: number }>(
+		const row = await dbOps.getAdapter().getMain<{ n: number }>(
 			`SELECT COUNT(*) AS n FROM usage_windows
 			 WHERE closed_at IS NOT NULL AND projection_version IS DISTINCT FROM ?`,
 			[VALUE_PRICING_VERSION],
@@ -1160,7 +1304,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			return realRevalue(id, input, expected);
 		});
 		const staleAtEvaluation: number[] = [];
-		const { service, calls } = fakeAlertService(async () => {
+		const { service, pricingCalls } = fakePricingAlertSink(async () => {
 			staleAtEvaluation.push(await countStaleClosed());
 		});
 		const ledger = new UsageWindowLedger(dbOps, service);
@@ -1172,7 +1316,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			await Bun.sleep(20);
 			// The close itself is written; only its evaluation waits.
 			expect((await reload(next.id)).closedAt).toBe(STARTED_AT + 10 * DAY_MS);
-			expect(calls).toHaveLength(0);
+			expect(pricingCalls).toHaveLength(0);
 			release();
 			expect(await closing).toBe(true);
 			expect((await pass).stamped).toBe(3);
@@ -1180,7 +1324,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			release();
 			revalueSpy.mockRestore();
 		}
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 		expect(staleAtEvaluation).toEqual([0]);
 	});
 
@@ -1189,7 +1333,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			dbOps,
 			"listClosedWindowsNotAtProjectionVersion",
 		).mockRejectedValue(new Error("database is locked"));
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const ledger = new UsageWindowLedger(dbOps, service);
 		try {
 			await expect(ledger.revalueStaleClosedWindows()).rejects.toThrow(
@@ -1202,7 +1346,7 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		expect(await ledger.closeAndValue(next, STARTED_AT + 7 * DAY_MS)).toBe(
 			true,
 		);
-		expect(calls).toHaveLength(1);
+		expect(pricingCalls).toHaveLength(1);
 	});
 
 	it("does not apply when projection_version changed between list and update", async () => {
@@ -1247,13 +1391,13 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			valueUsd: 9.99,
 			version: "old-version",
 		});
-		const { service, calls } = fakeAlertService(async () => {});
+		const { service, pricingCalls } = fakePricingAlertSink();
 		const summary = await new UsageWindowLedger(
 			dbOps,
 			service,
 		).revalueStaleClosedWindows();
 		expect(summary.stamped).toBe(1);
-		expect(calls).toHaveLength(0);
+		expect(pricingCalls).toHaveLength(0);
 	});
 
 	it("re-prices a production-shaped breakdown: empty-model entry, cache writes, key order", async () => {
@@ -1339,30 +1483,417 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		});
 	});
 
-	it("prices a model that was unpriced at the old version and drops unpriced_tokens", async () => {
-		const unpriced = 1_000_000 + 1_000_000 + 100_000;
+	it.each([
+		{ model: TERRA, tokens: entry(terraTokens, null), expected: TERRA_CURRENT },
+		{
+			model: "gpt-6.2-astra",
+			tokens: {
+				...entry(
+					{ input: 1_000_000, cacheRead: 1_000_000, output: 1_000_000 },
+					null,
+				),
+				cacheCreationInputTokens: 1_000_000,
+			},
+			expected: 58.4,
+		},
+		{
+			model: "gpt-6.2-sol",
+			tokens: {
+				...entry(
+					{ input: 1_000_000, cacheRead: 1_000_000, output: 1_000_000 },
+					null,
+				),
+				cacheCreationInputTokens: 1_000_000,
+			},
+			expected: 14.6,
+		},
+	])("revalues previously unpriced $model from its stored breakdown", async ({
+		model,
+		tokens,
+		expected,
+	}) => {
+		// This window opens before GPT-6.2 launches, but closes after it.
+		const startedAt = Date.parse("2026-11-16T00:00:00Z");
+		const unpriced =
+			tokens.inputTokens +
+			tokens.cacheReadInputTokens +
+			tokens.cacheCreationInputTokens +
+			tokens.outputTokens;
 		const w = await seedClosed({
-			resetsAt: STARTED_AT + 7 * DAY_MS,
+			startedAt,
+			resetsAt: startedAt + 7 * DAY_MS,
 			breakdown: {
-				[TERRA]: entry(terraTokens, null),
+				[model]: tokens,
 				[LUNA]: entry(lunaTokens, LUNA_VALUE),
 			},
 			valueUsd: LUNA_VALUE,
 			unpricedTokens: unpriced,
-			version: "old-version",
+			version: "2026-11-10.2",
 		});
-		const summary = await new UsageWindowLedger(
-			dbOps,
-		).revalueStaleClosedWindows();
-		expect(summary.valueChanged).toBe(1);
-		expect(summary.valueDeltaUsd).toBeCloseTo(TERRA_CURRENT, 9);
+		const ledger = new UsageWindowLedger(dbOps);
+		const summary = await ledger.revalueStaleClosedWindows();
+		expect(summary).toMatchObject({ stamped: 1, valueChanged: 1, skipped: 0 });
+		expect(summary.valueDeltaUsd).toBeCloseTo(expected, 9);
 		const after = await reload(w.id);
 		expect(after.unpricedTokens).toBe(0);
-		expect(after.valueUsd).toBeCloseTo(TERRA_CURRENT + LUNA_VALUE, 9);
+		expect(after.valueUsd).toBeCloseTo(expected + LUNA_VALUE, 9);
+		expect(after.projectionVersion).toBe(VALUE_PRICING_VERSION);
 		const breakdown = after.modelBreakdown as Record<
 			string,
 			ReturnType<typeof entry>
 		>;
-		expect(breakdown[TERRA].valueUsd).toBeCloseTo(TERRA_CURRENT, 9);
+		expect(breakdown[model]).toEqual({
+			...tokens,
+			valueUsd: expect.closeTo(expected, 9),
+		});
+		expect(breakdown[LUNA]).toEqual(entry(lunaTokens, LUNA_VALUE));
+		expect(await ledger.revalueStaleClosedWindows()).toMatchObject({
+			scanned: 0,
+			stamped: 0,
+			valueChanged: 0,
+		});
+		expect(await reload(w.id)).toEqual(after);
+	});
+});
+
+describe("UsageWindowLedger limit cycles", () => {
+	let dbOps: DatabaseOperations;
+	const T0 = Date.parse("2026-09-01T00:00:00Z");
+	const RESETS_A = T0 + 7 * DAY_MS;
+	const RESETS_B = RESETS_A + 7 * DAY_MS;
+
+	beforeEach(() => {
+		dbOps = new DatabaseOperations(":memory:", { walMode: false });
+	});
+
+	afterEach(async () => {
+		await dbOps.dispose();
+	});
+
+	/** Writes a poll the way the poller does: snapshot row, then the ledger. */
+	async function poll(
+		ledger: UsageWindowLedger,
+		at: number,
+		utilization: number,
+		resetsAtMs: number,
+	): Promise<void> {
+		const windows = [sevenDay(utilization, resetsAtMs)];
+		await dbOps
+			.getUsageHistoryRepository()
+			.recordSnapshot(ACCOUNT_ID, windows, at);
+		await ledger.observeSnapshot(ACCOUNT_ID, windows, at);
+	}
+
+	const closedWindows = async () =>
+		(await dbOps.listUsageWindows({ accountId: ACCOUNT_ID })).filter(
+			(w) => w.closedAt !== null,
+		);
+
+	/** A reading of the previous window, so the account's retained history
+	 * reaches back past the start of the window under test. */
+	async function coverWindowStart() {
+		await dbOps
+			.getUsageHistoryRepository()
+			.recordSnapshot(ACCOUNT_ID, [sevenDay(95, T0)], T0 - 60_000);
+	}
+
+	it("records points and resets from the readings of the window when it closes", async () => {
+		const ledger = new UsageWindowLedger(dbOps);
+		await coverWindowStart();
+		const readings = [10, 40, 80, 100, 3, 5, 9, 12, 30, 70];
+		for (const [i, utilization] of readings.entries()) {
+			await poll(ledger, T0 + (i + 1) * 60_000, utilization, RESETS_A);
+		}
+		// The poll that sees the next window: its reading belongs to RESETS_B.
+		await poll(ledger, T0 + 11 * 60_000, 2, RESETS_B);
+
+		const [closed] = await closedWindows();
+		expect(closed.resetsAt).toBe(RESETS_A);
+		expect(closed.counterResets).toBe(1);
+		// 100 for the first cycle, then 70 - 3 from the new baseline.
+		expect(closed.pointsUsed).toBe(167);
+	});
+
+	it("closes with NULL limit cycles when the readings cannot be read", async () => {
+		const ledger = new UsageWindowLedger(dbOps);
+		await poll(ledger, T0 + 60_000, 10, RESETS_A);
+		await poll(ledger, T0 + 120_000, 50, RESETS_A);
+		const read = spyOn(dbOps, "getUsageWindowReadings").mockRejectedValue(
+			new Error("readings unavailable"),
+		);
+		try {
+			await poll(ledger, T0 + 180_000, 2, RESETS_B);
+		} finally {
+			read.mockRestore();
+		}
+		const [closed] = await closedWindows();
+		expect(closed.resetsAt).toBe(RESETS_A);
+		expect(closed.pointsUsed).toBeNull();
+		expect(closed.counterResets).toBeNull();
+		expect(closed.valueUsd).not.toBeNull();
+	});
+
+	it("closes with NULL limit cycles when the window has no readings", async () => {
+		const ledger = new UsageWindowLedger(dbOps);
+		const opened = await dbOps.openUsageWindow({
+			accountId: ACCOUNT_ID,
+			windowKey: "seven_day",
+			startedAt: T0,
+			resetsAt: RESETS_A,
+			grantType: "first_observed",
+		});
+		expect(await ledger.closeAndValue(opened, T0 + 1000)).toBe(true);
+		const [closed] = await closedWindows();
+		expect(closed.pointsUsed).toBeNull();
+		expect(closed.counterResets).toBeNull();
+	});
+
+	it("closes with NULL limit cycles when retention pruned the window's early readings", async () => {
+		const pollAll = async (ledger: UsageWindowLedger) => {
+			for (const [i, utilization] of [10, 80, 0, 5, 10].entries()) {
+				await poll(ledger, T0 + (i + 1) * 60_000, utilization, RESETS_A);
+			}
+		};
+
+		await coverWindowStart();
+		const complete = new UsageWindowLedger(dbOps);
+		await pollAll(complete);
+		await poll(complete, T0 + 6 * 60_000, 2, RESETS_B);
+		const [measured] = await closedWindows();
+		expect(measured.pointsUsed).toBe(90);
+		expect(measured.counterResets).toBe(1);
+
+		await dbOps.dispose();
+		dbOps = new DatabaseOperations(":memory:", { walMode: false });
+		await coverWindowStart();
+		const pruned = new UsageWindowLedger(dbOps);
+		await pollAll(pruned);
+		// Retention removes everything before the third reading while the
+		// window is still open; what remains ([0, 5, 10]) hides the reset.
+		await dbOps.pruneUsageSnapshots(T0 + 3 * 60_000);
+		await poll(pruned, T0 + 6 * 60_000, 2, RESETS_B);
+		const [closed] = await closedWindows();
+		expect(closed.resetsAt).toBe(RESETS_A);
+		expect(closed.pointsUsed).toBeNull();
+		expect(closed.counterResets).toBeNull();
+		expect(closed.valueUsd).not.toBeNull();
+		expect(await pruned.measureClosedWindowLimitCycles()).toEqual({
+			measured: 0,
+			empty: 0,
+			failed: 0,
+		});
+	});
+
+	it("closes a first-observed window whose readings begin after its start with NULL limit cycles", async () => {
+		const ledger = new UsageWindowLedger(dbOps);
+		for (const [i, utilization] of [35, 60, 90].entries()) {
+			await poll(ledger, T0 + DAY_MS + i * 60_000, utilization, RESETS_A);
+		}
+		await poll(ledger, T0 + DAY_MS + 3 * 60_000, 2, RESETS_B);
+		const [closed] = await closedWindows();
+		expect(closed.grantType).toBe("first_observed");
+		expect(closed.startedAt).toBe(T0);
+		expect(closed.pointsUsed).toBeNull();
+		expect(closed.counterResets).toBeNull();
+	});
+
+	async function seedClosedWithoutCycles(
+		startedAt: number,
+		resetsAt: number,
+		closedAt: number,
+	): Promise<UsageWindow> {
+		const opened = await dbOps.openUsageWindow({
+			accountId: ACCOUNT_ID,
+			windowKey: "seven_day",
+			startedAt,
+			resetsAt,
+			grantType: "natural",
+		});
+		await dbOps.closeUsageWindow(opened.id, {
+			closedAt,
+			valueUsd: 0,
+			inputTokens: 0,
+			cacheReadInputTokens: 0,
+			cacheCreationInputTokens: 0,
+			outputTokens: 0,
+			requestCount: 0,
+			modelBreakdown: {},
+			unpricedTokens: 0,
+			projectionVersion: VALUE_PRICING_VERSION,
+			pointsUsed: null,
+			counterResets: null,
+		});
+		return opened;
+	}
+
+	async function record(at: number, utilization: number, resetsAt: number) {
+		await dbOps
+			.getUsageHistoryRepository()
+			.recordSnapshot(ACCOUNT_ID, [sevenDay(utilization, resetsAt)], at);
+	}
+
+	it("the startup pass fills a closed window and skips one already measured", async () => {
+		await record(T0, 20, RESETS_A);
+		await record(T0 + 2000, 60, RESETS_A);
+		await record(T0 + 3000, 5, RESETS_A);
+		await record(T0 + 4000, 8, RESETS_A);
+		await record(T0 + 5000, 12, RESETS_A);
+		await record(T0 + 5500, 30, RESETS_A);
+		const pending = await seedClosedWithoutCycles(T0, RESETS_A, T0 + 6000);
+
+		const measuredOpen = await dbOps.openUsageWindow({
+			accountId: ACCOUNT_ID,
+			windowKey: "seven_day",
+			startedAt: T0 + 7000,
+			resetsAt: RESETS_B,
+			grantType: "natural",
+		});
+		await record(T0 + 8000, 50, RESETS_B);
+		await dbOps.closeUsageWindow(measuredOpen.id, {
+			closedAt: T0 + 9000,
+			valueUsd: 0,
+			inputTokens: 0,
+			cacheReadInputTokens: 0,
+			cacheCreationInputTokens: 0,
+			outputTokens: 0,
+			requestCount: 0,
+			modelBreakdown: {},
+			unpricedTokens: 0,
+			projectionVersion: VALUE_PRICING_VERSION,
+			pointsUsed: 777,
+			counterResets: 4,
+		});
+
+		const ledger = new UsageWindowLedger(dbOps);
+		expect(await ledger.measureClosedWindowLimitCycles()).toEqual({
+			measured: 1,
+			empty: 0,
+			failed: 0,
+		});
+		const all = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
+		const filled = all.find((w) => w.id === pending.id);
+		// 60 for the first cycle, then 30 - 5 from the new baseline.
+		expect(filled?.pointsUsed).toBe(85);
+		expect(filled?.counterResets).toBe(1);
+		const untouched = all.find((w) => w.id === measuredOpen.id);
+		expect(untouched?.pointsUsed).toBe(777);
+		expect(untouched?.counterResets).toBe(4);
+
+		expect(await ledger.measureClosedWindowLimitCycles()).toEqual({
+			measured: 0,
+			empty: 0,
+			failed: 0,
+		});
+	});
+
+	it("the startup pass leaves a window with no readings NULL and one failure never stops it", async () => {
+		await record(T0, 10, RESETS_A);
+		await record(T0 + 3000, 30, RESETS_A);
+		await record(T0 + 4000, 45, RESETS_A);
+		// Its only reading belongs to another cluster, so it has none of its own.
+		const empty = await seedClosedWithoutCycles(
+			T0,
+			RESETS_A + 60 * 60_000,
+			T0 + 1000,
+		);
+		const ok = await seedClosedWithoutCycles(T0 + 2000, RESETS_A, T0 + 6000);
+
+		const ledger = new UsageWindowLedger(dbOps);
+		expect(await ledger.measureClosedWindowLimitCycles()).toEqual({
+			measured: 1,
+			empty: 1,
+			failed: 0,
+		});
+		let all = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
+		expect(all.find((w) => w.id === empty.id)?.pointsUsed).toBeNull();
+		expect(all.find((w) => w.id === ok.id)?.pointsUsed).toBe(45);
+
+		// A read failure on one window is counted and does not stop the pass.
+		const real = dbOps.getUsageWindowReadings.bind(dbOps);
+		const flaky = spyOn(dbOps, "getUsageWindowReadings").mockImplementation(
+			async (accountId, windowKey, resetsAt, ...rest) => {
+				if (resetsAt === RESETS_B) throw new Error("boom");
+				return real(accountId, windowKey, resetsAt, ...rest);
+			},
+		);
+		try {
+			const bad = await seedClosedWithoutCycles(T0 + 7000, RESETS_B, T0 + 8000);
+			await record(T0 + 7500, 15, RESETS_B);
+			const good = await seedClosedWithoutCycles(
+				T0 + 3000,
+				RESETS_A + 2 * 60 * 60_000,
+				T0 + 5000,
+			);
+			expect(await ledger.measureClosedWindowLimitCycles()).toEqual({
+				measured: 0,
+				empty: 2,
+				failed: 1,
+			});
+			all = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
+			expect(all.find((w) => w.id === bad.id)?.pointsUsed).toBeNull();
+			expect(all.find((w) => w.id === good.id)?.pointsUsed).toBeNull();
+		} finally {
+			flaky.mockRestore();
+		}
+	});
+
+	it("skips both startup passes when the bulk reader fails, without reading on the main connection (#1042)", async () => {
+		await record(T0, 10, RESETS_A);
+		await record(T0 + 3000, 30, RESETS_A);
+		const pending = await seedClosedWithoutCycles(T0, RESETS_A, T0 + 6000);
+		const adapter = dbOps.getAdapter();
+		const unavailable = new Error("off-thread bulk reader closed");
+		adapter.setOffThreadReader(
+			{
+				all: async () => {
+					throw unavailable;
+				},
+				get: async () => {
+					throw unavailable;
+				},
+			},
+			"bulk",
+		);
+		const queryMain = spyOn(adapter, "queryMain");
+		const getMain = spyOn(adapter, "getMain");
+		const ledger = new UsageWindowLedger(dbOps);
+		try {
+			// server.ts logs the rejection; the pass runs again at the next start.
+			await expect(ledger.measureClosedWindowLimitCycles()).rejects.toBe(
+				unavailable,
+			);
+			await expect(ledger.revalueStaleClosedWindows()).rejects.toBe(
+				unavailable,
+			);
+			expect(queryMain).not.toHaveBeenCalled();
+			expect(getMain).not.toHaveBeenCalled();
+		} finally {
+			adapter.setOffThreadReader(undefined, "bulk");
+			queryMain.mockRestore();
+			getMain.mockRestore();
+		}
+		let all = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
+		expect(all.find((w) => w.id === pending.id)?.pointsUsed).toBeNull();
+
+		expect(await ledger.measureClosedWindowLimitCycles()).toEqual({
+			measured: 1,
+			empty: 0,
+			failed: 0,
+		});
+		all = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
+		expect(all.find((w) => w.id === pending.id)?.pointsUsed).toBe(30);
+	});
+
+	it("skips windows that began before the oldest retained snapshot", async () => {
+		await record(T0 + 5000, 50, RESETS_A);
+		const older = await seedClosedWithoutCycles(T0, RESETS_A, T0 + 6000);
+		const ledger = new UsageWindowLedger(dbOps);
+		expect(await ledger.measureClosedWindowLimitCycles()).toEqual({
+			measured: 0,
+			empty: 0,
+			failed: 0,
+		});
+		const all = await dbOps.listUsageWindows({ accountId: ACCOUNT_ID });
+		expect(all.find((w) => w.id === older.id)?.pointsUsed).toBeNull();
 	});
 });

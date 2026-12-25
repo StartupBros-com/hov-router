@@ -1,10 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { UsageWindow } from "@better-ccflare/database";
-import { DatabaseOperations } from "@better-ccflare/database";
-import { UsageWindowLedger } from "@better-ccflare/http-api";
-import type { Account, CanonicalUsageWindow } from "@better-ccflare/types";
+import type { UsageWindow } from "@hov-router/database";
+import { DatabaseOperations } from "@hov-router/database";
+import { UsageWindowLedger } from "@hov-router/http-api";
+import type { Account, CanonicalUsageWindow } from "@hov-router/types";
 
 /**
  * Mirrors UsageWindowLedger's private `LEDGER_WINDOW_KEY` (issue #252, task
@@ -67,21 +67,15 @@ interface DryRunClone {
  * the real write path (the ledger genuinely opens/updates/closes/prices
  * windows) without ever touching the source database.
  *
- * VACUUM INTO instead of a transaction rollback: BunSqlAdapter.transaction()
- * is a documented no-op for SQLite — it runs its callback entirely outside
- * any real transaction — so a rollback-based approach would provide no
- * isolation here. VACUUM INTO works from both a file-backed and an
- * in-memory source database; only PostgreSQL has no equivalent.
+ * VACUUM INTO instead of a transaction rollback: the rebuild writes once per
+ * replayed snapshot through the usage-window ledger, and the adapter has no
+ * transaction that spans those writes, so there is nothing to roll back.
+ * VACUUM INTO works from both a file-backed and an in-memory source database.
  */
 async function cloneForDryRun(
 	source: DatabaseOperations,
 ): Promise<DryRunClone> {
-	if (!source.isSQLite) {
-		throw new Error(
-			"--dry-run is only supported against SQLite (no VACUUM INTO clone path for PostgreSQL).",
-		);
-	}
-	const dir = mkdtempSync(join(tmpdir(), "ccflare-rebuild-windows-dryrun-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-rebuild-windows-dryrun-"));
 	const clonePath = join(dir, "clone.db");
 	source.getAdapter().getSQLiteDb().exec("VACUUM INTO ?", [clonePath]);
 	const cloneDbOps = new DatabaseOperations(clonePath, { walMode: false });

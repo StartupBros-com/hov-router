@@ -1,8 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type {
-	Account,
-	RoutingSelectionDiagnostics,
-} from "@better-ccflare/types";
+import type { Account, RoutingSelectionDiagnostics } from "@hov-router/types";
 import type { RoutingCapacityContext } from "../account-selector";
 import type { RequestRateLimitOutcome } from "../rate-limit-scope";
 import {
@@ -43,7 +40,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -191,10 +187,10 @@ describe("routing terminal responses", () => {
 		expect(terminal.response.status).toBe(401);
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-recovery-scope"),
+			terminal.response.headers.get("x-hov-router-recovery-scope"),
 		).toBeNull();
 		const parsed = await body(terminal.response);
 		expect(parsed.type).toBe("error");
@@ -251,7 +247,7 @@ describe("routing terminal responses", () => {
 
 		expect(terminal.kind).toBe("route_unavailable");
 		expect(terminal.response.headers.get("retry-after")).toBe("31");
-		expect(terminal.response.headers.get("x-better-ccflare-route-status")).toBe(
+		expect(terminal.response.headers.get("x-hov-router-route-status")).toBe(
 			"circuit-open",
 		);
 		// The marker authorizes a bounded guard retry; the scope keeps the claim
@@ -260,12 +256,12 @@ describe("routing terminal responses", () => {
 		// Without the marker the guard reads finite recovery as absent and fails
 		// the request once, which is what turned a transient upstream blip into a
 		// bare 503 whenever the pool was down to a single routable account.
-		expect(terminal.response.headers.get("x-better-ccflare-pool-status")).toBe(
+		expect(terminal.response.headers.get("x-hov-router-pool-status")).toBe(
 			"exhausted",
 		);
-		expect(
-			terminal.response.headers.get("x-better-ccflare-recovery-scope"),
-		).toBe("route");
+		expect(terminal.response.headers.get("x-hov-router-recovery-scope")).toBe(
+			"route",
+		);
 		const parsed = await body(terminal.response);
 		expect(parsed.error.code).toBe("route_unavailable");
 		expect(parsed.error.next_available_at).toBe(
@@ -297,10 +293,10 @@ describe("routing terminal responses", () => {
 		expect(terminal.kind).toBe("route_unavailable");
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-recovery-scope"),
+			terminal.response.headers.get("x-hov-router-recovery-scope"),
 		).toBeNull();
 		const parsed = await body(terminal.response);
 		expect(parsed.error.code).toBe("route_unavailable");
@@ -392,10 +388,10 @@ describe("routing terminal responses", () => {
 		expect(terminal.kind).toBe("route_unavailable");
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-route-status"),
+			terminal.response.headers.get("x-hov-router-route-status"),
 		).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 	});
 
@@ -436,13 +432,13 @@ describe("routing terminal responses", () => {
 		expect(terminal.kind).toBe("route_unavailable");
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-route-status"),
+			terminal.response.headers.get("x-hov-router-route-status"),
 		).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-recovery-scope"),
+			terminal.response.headers.get("x-hov-router-recovery-scope"),
 		).toBeNull();
 		const parsed = await body(terminal.response);
 		expect(parsed.error).toMatchObject({
@@ -494,12 +490,12 @@ describe("routing terminal responses", () => {
 		expect(terminal.kind).toBe("model_pool_exhausted");
 		expect(terminal.response.status).toBe(503);
 		expect(terminal.response.headers.get("retry-after")).toBe("61");
-		expect(terminal.response.headers.get("x-better-ccflare-pool-status")).toBe(
+		expect(terminal.response.headers.get("x-hov-router-pool-status")).toBe(
 			"exhausted",
 		);
-		expect(
-			terminal.response.headers.get("x-better-ccflare-recovery-scope"),
-		).toBe("model");
+		expect(terminal.response.headers.get("x-hov-router-recovery-scope")).toBe(
+			"model",
+		);
 		const parsed = await body(terminal.response);
 		expect(parsed.type).toBe("error");
 		expect(parsed.error.type).toBe("service_unavailable");
@@ -546,7 +542,7 @@ describe("routing terminal responses", () => {
 			});
 
 			expect(response.headers.get("retry-after")).toBeNull();
-			expect(response.headers.get("x-better-ccflare-pool-status")).toBeNull();
+			expect(response.headers.get("x-hov-router-pool-status")).toBeNull();
 			const parsed = await body(response);
 			expect(parsed.error.code).toBe("model_pool_exhausted");
 			expect("next_available_at" in parsed.error).toBe(false);
@@ -564,12 +560,8 @@ describe("routing terminal responses", () => {
 		});
 
 		expect(response.headers.get("retry-after")).toBe("46");
-		expect(response.headers.get("x-better-ccflare-pool-status")).toBe(
-			"exhausted",
-		);
-		expect(response.headers.get("x-better-ccflare-recovery-scope")).toBe(
-			"model",
-		);
+		expect(response.headers.get("x-hov-router-pool-status")).toBe("exhausted");
+		expect(response.headers.get("x-hov-router-recovery-scope")).toBe("model");
 		const parsed = await body(response);
 		expect(parsed.error.next_available_at).toBe(
 			new Date(recoveryAt).toISOString(),
@@ -589,7 +581,7 @@ describe("routing terminal responses", () => {
 		expect("next_available_at" in parsed.error).toBe(false);
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 	});
 
@@ -634,12 +626,12 @@ describe("routing terminal responses", () => {
 			new Date(now + 90_000).toISOString(),
 		);
 		expect(terminal.response.headers.get("retry-after")).toBe("90");
-		expect(terminal.response.headers.get("x-better-ccflare-pool-status")).toBe(
+		expect(terminal.response.headers.get("x-hov-router-pool-status")).toBe(
 			"exhausted",
 		);
-		expect(
-			terminal.response.headers.get("x-better-ccflare-recovery-scope"),
-		).toBe("model");
+		expect(terminal.response.headers.get("x-hov-router-recovery-scope")).toBe(
+			"model",
+		);
 		expect("attempted_routes" in parsed.error).toBe(false);
 		expect("routing_diagnostics" in parsed.error).toBe(false);
 	});
@@ -711,7 +703,7 @@ describe("routing terminal responses", () => {
 
 		expect(terminal.kind).toBe("pool_exhausted");
 		expect(terminal.response.headers.get("retry-after")).toBe("60");
-		expect(terminal.response.headers.get("x-better-ccflare-pool-status")).toBe(
+		expect(terminal.response.headers.get("x-hov-router-pool-status")).toBe(
 			"exhausted",
 		);
 		const parsed = await body(terminal.response);
@@ -764,7 +756,7 @@ describe("routing terminal responses", () => {
 		expect(terminal.kind).toBe("route_unavailable");
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 		const parsed = await body(terminal.response);
 		expect(parsed.error.code).toBe("route_unavailable");
@@ -801,12 +793,12 @@ describe("routing terminal responses", () => {
 
 		expect(terminal.kind).toBe("pool_exhausted");
 		expect(terminal.response.headers.get("retry-after")).toBe("3600");
-		expect(terminal.response.headers.get("x-better-ccflare-pool-status")).toBe(
+		expect(terminal.response.headers.get("x-hov-router-pool-status")).toBe(
 			"exhausted",
 		);
-		expect(
-			terminal.response.headers.get("x-better-ccflare-recovery-scope"),
-		).toBe("pool");
+		expect(terminal.response.headers.get("x-hov-router-recovery-scope")).toBe(
+			"pool",
+		);
 		const parsed = await body(terminal.response);
 		expect(parsed.error.type).toBe("pool_exhausted");
 		expect(parsed.error.code).toBe("pool_exhausted");
@@ -931,7 +923,7 @@ describe("routing terminal responses", () => {
 		expect(terminal.kind).toBe("route_unavailable");
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 		const parsed = await body(terminal.response);
 		expect(parsed.error.code).toBe("route_unavailable");
@@ -966,7 +958,7 @@ describe("routing terminal responses", () => {
 			expect(terminal.kind).toBe("route_unavailable");
 			expect(terminal.response.headers.get("retry-after")).toBeNull();
 			expect(
-				terminal.response.headers.get("x-better-ccflare-pool-status"),
+				terminal.response.headers.get("x-hov-router-pool-status"),
 			).toBeNull();
 			const parsed = await body(terminal.response);
 			expect(parsed.error.code).toBe("route_unavailable");
@@ -1110,7 +1102,7 @@ describe("routing terminal responses", () => {
 
 		expect(terminal.kind).toBe("pool_exhausted");
 		expect(terminal.response.headers.get("retry-after")).toBe("60");
-		expect(terminal.response.headers.get("x-better-ccflare-pool-status")).toBe(
+		expect(terminal.response.headers.get("x-hov-router-pool-status")).toBe(
 			"exhausted",
 		);
 		const parsed = await body(terminal.response);
@@ -1193,7 +1185,7 @@ describe("routing terminal responses", () => {
 		expect(terminal.kind).toBe("route_unavailable");
 		expect(terminal.response.headers.get("retry-after")).toBeNull();
 		expect(
-			terminal.response.headers.get("x-better-ccflare-pool-status"),
+			terminal.response.headers.get("x-hov-router-pool-status"),
 		).toBeNull();
 		const parsed = await body(terminal.response);
 		expect(parsed.error.code).toBe("route_unavailable");
@@ -1257,7 +1249,7 @@ describe("request-compatible terminal inventory", () => {
 			makeAccount({ id: "codex", provider: "codex" }),
 		];
 		const headers = new Headers({
-			"x-better-ccflare-exclude-providers": "anthropic-oauth",
+			"x-hov-router-exclude-providers": "anthropic-oauth",
 		});
 
 		expect(
@@ -1265,6 +1257,40 @@ describe("request-compatible terminal inventory", () => {
 				(account) => account.id,
 			),
 		).toEqual(["anthropic-key", "codex"]);
+	});
+
+	it("treats an Anthropic login with no refresh token and no API key as a login", () => {
+		// An OAuth row whose refresh token was cleared (or never stored) is
+		// still a subscription login, not an API-key account.
+		const accounts = [
+			makeAccount({
+				id: "anthropic-cleared",
+				provider: "anthropic",
+				refresh_token: null as never,
+				api_key: null,
+			}),
+			makeAccount({
+				id: "anthropic-empty-key",
+				provider: "anthropic",
+				refresh_token: null as never,
+				api_key: "  ",
+			}),
+			makeAccount({
+				id: "anthropic-key",
+				provider: "anthropic",
+				refresh_token: null as never,
+				api_key: "key",
+			}),
+		];
+		const headers = new Headers({
+			"x-hov-router-exclude-providers": "anthropic-oauth",
+		});
+
+		expect(
+			filterRequestCompatibleAccounts(accounts, headers).map(
+				(account) => account.id,
+			),
+		).toEqual(["anthropic-key"]);
 	});
 });
 
@@ -1357,7 +1383,7 @@ describe("terminal account refresh merge", () => {
 		const excluded = filterRequestCompatibleAccounts(
 			[refreshed],
 			new Headers({
-				"x-better-ccflare-exclude-providers": "codex",
+				"x-hov-router-exclude-providers": "codex",
 			}),
 		);
 
@@ -1477,9 +1503,9 @@ describe("protected Anthropic overload terminal", () => {
 			traceparent: "00-secret",
 			tracestate: "vendor=secret",
 			"transfer-encoding": "chunked",
-			"x-better-ccflare-guard-request-id": "guard-secret",
-			"x-better-ccflare-pool-status": "exhausted",
-			"x-better-ccflare-recovery-scope": "pool",
+			"x-hov-router-guard-request-id": "guard-secret",
+			"x-hov-router-pool-status": "exhausted",
+			"x-hov-router-recovery-scope": "pool",
 			"x-provider-echo": "secret",
 			"content-type": "application/json; charset=utf-8",
 			"retry-after": "5",
@@ -1502,8 +1528,8 @@ describe("protected Anthropic overload terminal", () => {
 		expect(response.headers.get("content-type")).toBe("application/json");
 		expect(response.headers.get("retry-after")).toBe("10");
 		expect(response.headers.get("x-request-id")).toBeNull();
-		expect(response.headers.get("x-better-ccflare-pool-status")).toBeNull();
-		expect(response.headers.get("x-better-ccflare-recovery-scope")).toBeNull();
+		expect(response.headers.get("x-hov-router-pool-status")).toBeNull();
+		expect(response.headers.get("x-hov-router-recovery-scope")).toBeNull();
 	});
 
 	it.each([

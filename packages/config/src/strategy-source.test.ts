@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { StrategyName } from "@better-ccflare/core";
+import { StrategyName } from "@hov-router/core";
 import { Config } from "./index";
 
 function makeConfig(): { config: Config; cleanup: () => void } {
-	const dir = mkdtempSync(join(tmpdir(), "better-ccflare-config-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-config-"));
 	return {
 		config: new Config(join(dir, "config.json")),
 		cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -26,7 +26,7 @@ function makeConfigFromRawFile(raw: Record<string, unknown>): {
 	config: Config;
 	cleanup: () => void;
 } {
-	const dir = mkdtempSync(join(tmpdir(), "better-ccflare-config-"));
+	const dir = mkdtempSync(join(tmpdir(), "hov-router-config-"));
 	const configPath = join(dir, "config.json");
 	writeFileSync(configPath, JSON.stringify(raw), "utf8");
 	return {

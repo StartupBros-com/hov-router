@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { createHash } from "node:crypto";
 import {
 	CODEX_WHAM_USAGE_ENDPOINT,
 	CODEX_WHAM_USAGE_FALLBACK_ENDPOINT,
+	chatGptAccountHashOf,
 	extractChatGptAccountId,
+	extractChatGptSubscriptionActiveUntil,
 	fetchCodexUsageData,
+	hashChatGptAccountId,
+	mapWhamUsageResponse,
 	resetCodexUsageEndpointForTest,
 } from "./api-usage";
 
@@ -27,6 +32,62 @@ const ACCOUNT_TOKEN = makeAccessToken({
 	},
 });
 const NO_CLAIM_TOKEN = makeAccessToken({ sub: "user-1" });
+
+describe("extractChatGptSubscriptionActiveUntil", () => {
+	const idToken = (auth: Record<string, unknown>) =>
+		makeAccessToken({ "https://api.openai.com/auth": auth });
+
+	it("reads the ISO period end as epoch ms, as ChatGPT sign-in tokens carry it", () => {
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({
+					chatgpt_plan_type: "pro",
+					chatgpt_subscription_active_start: "2026-08-12T19:52:32+00:00",
+					chatgpt_subscription_active_until: "2026-10-13T00:04:09+00:00",
+					chatgpt_subscription_last_checked: "2026-10-03T21:50:47.738288+00:00",
+				}),
+			),
+		).toBe(Date.UTC(2026, 9, 13, 0, 4, 9));
+	});
+
+	it("returns null when the claim is missing, null or not a date", () => {
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_plan_type: "free" }),
+			),
+		).toBeNull();
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_subscription_active_until: null }),
+			),
+		).toBeNull();
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_subscription_active_until: "soon" }),
+			),
+		).toBeNull();
+		// Only the ISO shape has been seen; anything else is ignored, not guessed.
+		expect(
+			extractChatGptSubscriptionActiveUntil(
+				idToken({ chatgpt_subscription_active_until: 1_792_195_449 }),
+			),
+		).toBeNull();
+		expect(extractChatGptSubscriptionActiveUntil(NO_CLAIM_TOKEN)).toBeNull();
+	});
+
+	it("never throws on a missing or malformed token", () => {
+		for (const token of [
+			undefined,
+			null,
+			"",
+			"not-a-jwt",
+			"a.!!!not-base64!!!.c",
+			"a.b.c.d",
+		]) {
+			expect(extractChatGptSubscriptionActiveUntil(token)).toBeNull();
+		}
+	});
+});
 
 describe("extractChatGptAccountId", () => {
 	it("extracts the chatgpt_account_id claim from a valid JWT", () => {
@@ -72,19 +133,36 @@ describe("extractChatGptAccountId", () => {
 	});
 });
 
+describe("ChatGPT account hashes", () => {
+	it("hashes the account id with SHA-256 so the id itself is never stored", () => {
+		expect(hashChatGptAccountId("acct-123")).toBe(
+			createHash("sha256").update("acct-123").digest("hex"),
+		);
+		expect(hashChatGptAccountId("acct-123")).not.toContain("acct-123");
+	});
+
+	it("hashes the account a token names, and gives null for a token that names none", () => {
+		expect(chatGptAccountHashOf(ACCOUNT_TOKEN)).toBe(
+			hashChatGptAccountId("acct-123"),
+		);
+		expect(chatGptAccountHashOf(NO_CLAIM_TOKEN)).toBeNull();
+		expect(chatGptAccountHashOf("not-a-jwt")).toBeNull();
+	});
+});
+
 describe("fetchCodexUsageData", () => {
 	it("keeps the same Codex user agent on a 404 fallback after identity changes", async () => {
-		const oldVersion = process.env.CCFLARE_CODEX_CLIENT_VERSION;
+		const oldVersion = process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 		const agents: string[] = [];
 		const previousFetch = globalThis.fetch;
 		try {
 			resetCodexUsageEndpointForTest();
-			process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.171.0";
+			process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.171.0";
 			globalThis.fetch = (async (input, init) => {
 				const request = new Request(input, init);
 				agents.push(request.headers.get("User-Agent") ?? "");
 				if (agents.length === 1) {
-					process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.172.0";
+					process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.172.0";
 					return new Response(null, { status: 404 });
 				}
 				return Response.json({
@@ -100,8 +178,8 @@ describe("fetchCodexUsageData", () => {
 			globalThis.fetch = previousFetch;
 			resetCodexUsageEndpointForTest();
 			if (oldVersion === undefined)
-				delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
-			else process.env.CCFLARE_CODEX_CLIENT_VERSION = oldVersion;
+				delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
+			else process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = oldVersion;
 		}
 	});
 	let originalFetch: typeof fetch;
@@ -378,6 +456,28 @@ describe("fetchCodexUsageData", () => {
 		expect((await fetchCodexUsageData(ACCOUNT_TOKEN)).data).toBeNull();
 	});
 
+	it("keeps reset counts from a recognized windowless response", async () => {
+		globalThis.fetch = mock(async () =>
+			Response.json({
+				rate_limit: { allowed: true, limit_reached: false },
+				rate_limit_reset_credits: {
+					available_count: 2,
+					applicable_available_count: 2,
+				},
+			}),
+		) as unknown as typeof fetch;
+		const result = await fetchCodexUsageData(
+			ACCOUNT_TOKEN,
+			undefined,
+			"acct-123",
+		);
+		expect(result.data?.reset_credits_available_count).toBe(2);
+		expect(result.data?.reset_credits_applicable_count).toBe(2);
+		expect(result.data?.reset_credits_present).toBe(true);
+		expect(result.data?.five_hour).toBeUndefined();
+		expect((await fetchCodexUsageData(ACCOUNT_TOKEN)).data).toBeNull();
+	});
+
 	it("retries at the flipped path on a 404 and succeeds within the same call", async () => {
 		const calls: string[] = [];
 		const fetchMock = mock(async (input: RequestInfo | URL) => {
@@ -576,5 +676,113 @@ describe("fetchCodexUsageData", () => {
 		await fetchCodexUsageData(NO_CLAIM_TOKEN);
 
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("mapWhamUsageResponse reset credit counts", () => {
+	const windowed = { rate_limit: { primary_window: { used_percent: 10 } } };
+	const keys = [
+		"reset_credits_available_count",
+		"reset_credits_applicable_count",
+		"reset_credits_present",
+	];
+
+	it("maps both counts and the presence flag", () => {
+		const data = mapWhamUsageResponse({
+			...windowed,
+			rate_limit_reset_credits: {
+				available_count: 2,
+				applicable_available_count: 2,
+			},
+		});
+		expect(data?.reset_credits_available_count).toBe(2);
+		expect(data?.reset_credits_applicable_count).toBe(2);
+		expect(data?.reset_credits_present).toBe(true);
+	});
+
+	it("maps a missing applicable count to null, not 0", () => {
+		const data = mapWhamUsageResponse({
+			...windowed,
+			rate_limit_reset_credits: { available_count: 3 },
+		});
+		expect(data?.reset_credits_available_count).toBe(3);
+		expect(data?.reset_credits_applicable_count).toBeNull();
+		expect(data?.reset_credits_present).toBe(true);
+	});
+
+	it("keeps a genuine zero", () => {
+		const data = mapWhamUsageResponse({
+			...windowed,
+			rate_limit_reset_credits: {
+				available_count: 2,
+				applicable_available_count: 0,
+			},
+		});
+		expect(data?.reset_credits_applicable_count).toBe(0);
+	});
+
+	it.each([
+		[1.5],
+		["2"],
+		[-1],
+		[Number.NaN],
+		[null],
+	])("maps %p to null", (bad) => {
+		const data = mapWhamUsageResponse({
+			...windowed,
+			rate_limit_reset_credits: {
+				available_count: bad,
+				applicable_available_count: bad,
+			},
+		} as never);
+		expect(data?.reset_credits_available_count).toBeNull();
+		expect(data?.reset_credits_applicable_count).toBeNull();
+		expect(data?.reset_credits_present).toBe(true);
+	});
+
+	it.each([
+		[undefined],
+		[null],
+		["x"],
+		[[]],
+	])("sets none of the keys when the object is %p", (value) => {
+		const data = mapWhamUsageResponse({
+			...windowed,
+			rate_limit_reset_credits: value,
+		} as never);
+		for (const key of keys) expect(key in (data ?? {})).toBe(false);
+	});
+});
+
+describe("fetchCodexUsageData request headers", () => {
+	it("sends exactly bearer, accept, user agent and both account headers", async () => {
+		const previousFetch = globalThis.fetch;
+		let seen: Record<string, string> = {};
+		try {
+			resetCodexUsageEndpointForTest();
+			globalThis.fetch = (async (_input, init) => {
+				seen = Object.fromEntries(
+					new Headers(init?.headers as HeadersInit).entries(),
+				);
+				return Response.json({
+					rate_limit: { primary_window: { used_percent: 1 } },
+				});
+			}) as typeof globalThis.fetch;
+			await fetchCodexUsageData(ACCOUNT_TOKEN);
+			expect(Object.keys(seen).sort()).toEqual([
+				"accept",
+				"authorization",
+				"chatgpt-account-id",
+				"user-agent",
+				"x-account-id",
+			]);
+			expect(seen.authorization).toBe(`Bearer ${ACCOUNT_TOKEN}`);
+			expect(seen["chatgpt-account-id"]).toBe("acct-123");
+			expect(seen["x-account-id"]).toBe("acct-123");
+			expect(seen.accept).toBe("application/json");
+		} finally {
+			globalThis.fetch = previousFetch;
+			resetCodexUsageEndpointForTest();
+		}
 	});
 });

@@ -1,74 +1,76 @@
 import { getGitSha, getVersionSync } from "./version";
 
 // Defined only in release/package builds. `typeof` keeps source execution safe.
-declare const __CCFLARE_BUILD_PROVENANCE_VERSION__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_DISTRIBUTION__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_PRODUCER__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_ARTIFACT_MODE__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_UPDATE_CHANNEL__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_GIT_SHA__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_GIT_REF__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_SOURCE_SHA__: string | undefined;
-declare const __CCFLARE_BUILD_PROVENANCE_SOURCE_REF__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_VERSION__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_DISTRIBUTION__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_PRODUCER__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_ARTIFACT_MODE__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_UPDATE_CHANNEL__:
+	| string
+	| undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_GIT_SHA__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_GIT_REF__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_SOURCE_SHA__: string | undefined;
+declare const __HOV_ROUTER_BUILD_PROVENANCE_SOURCE_REF__: string | undefined;
 
 function embeddedString(value: string | undefined): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
 const EMBEDDED_BUILD_PROVENANCE = Object.freeze({
-	CCFLARE_VERSION: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_VERSION__ === "undefined"
+	HOV_ROUTER_VERSION: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_VERSION__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_VERSION__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_VERSION__,
 	),
-	CCFLARE_DISTRIBUTION: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_DISTRIBUTION__ === "undefined"
+	HOV_ROUTER_DISTRIBUTION: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_DISTRIBUTION__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_DISTRIBUTION__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_DISTRIBUTION__,
 	),
-	CCFLARE_PRODUCER: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_PRODUCER__ === "undefined"
+	HOV_ROUTER_PRODUCER: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_PRODUCER__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_PRODUCER__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_PRODUCER__,
 	),
-	CCFLARE_ARTIFACT_MODE: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_ARTIFACT_MODE__ === "undefined"
+	HOV_ROUTER_ARTIFACT_MODE: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_ARTIFACT_MODE__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_ARTIFACT_MODE__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_ARTIFACT_MODE__,
 	),
-	CCFLARE_UPDATE_CHANNEL: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_UPDATE_CHANNEL__ === "undefined"
+	HOV_ROUTER_UPDATE_CHANNEL: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_UPDATE_CHANNEL__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_UPDATE_CHANNEL__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_UPDATE_CHANNEL__,
 	),
-	CCFLARE_GIT_SHA: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_GIT_SHA__ === "undefined"
+	HOV_ROUTER_GIT_SHA: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_GIT_SHA__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_GIT_SHA__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_GIT_SHA__,
 	),
-	CCFLARE_GIT_REF: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_GIT_REF__ === "undefined"
+	HOV_ROUTER_GIT_REF: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_GIT_REF__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_GIT_REF__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_GIT_REF__,
 	),
-	CCFLARE_SOURCE_SHA: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_SOURCE_SHA__ === "undefined"
+	HOV_ROUTER_SOURCE_SHA: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_SOURCE_SHA__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_SOURCE_SHA__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_SOURCE_SHA__,
 	),
-	CCFLARE_SOURCE_REF: embeddedString(
-		typeof __CCFLARE_BUILD_PROVENANCE_SOURCE_REF__ === "undefined"
+	HOV_ROUTER_SOURCE_REF: embeddedString(
+		typeof __HOV_ROUTER_BUILD_PROVENANCE_SOURCE_REF__ === "undefined"
 			? undefined
-			: __CCFLARE_BUILD_PROVENANCE_SOURCE_REF__,
+			: __HOV_ROUTER_BUILD_PROVENANCE_SOURCE_REF__,
 	),
 });
 
 function hasRuntimeDistribution(env: Env): boolean {
-	return env.CCFLARE_DISTRIBUTION !== undefined;
+	return env.HOV_ROUTER_DISTRIBUTION !== undefined;
 }
 
 function hasEmbeddedDistribution(): boolean {
-	return EMBEDDED_BUILD_PROVENANCE.CCFLARE_DISTRIBUTION !== undefined;
+	return EMBEDDED_BUILD_PROVENANCE.HOV_ROUTER_DISTRIBUTION !== undefined;
 }
 
 function runtimeOrEmbedded(
@@ -87,16 +89,11 @@ function provenanceVersion(env: Env): string {
 	// A runtime distribution must carry its own version, and an embedded release
 	// tuple must use its embedded version. Neither may blend mutable fields into
 	// the other; source builds retain their established runtime fallback chain.
-	if (hasRuntimeDistribution(env)) return env.CCFLARE_VERSION ?? "unknown";
+	if (hasRuntimeDistribution(env)) return env.HOV_ROUTER_VERSION ?? "unknown";
 	if (hasEmbeddedDistribution()) {
-		return EMBEDDED_BUILD_PROVENANCE.CCFLARE_VERSION ?? "unknown";
+		return EMBEDDED_BUILD_PROVENANCE.HOV_ROUTER_VERSION ?? "unknown";
 	}
-	return (
-		env.CCFLARE_VERSION ??
-		env.BETTER_CCFLARE_VERSION ??
-		env.npm_package_version ??
-		"unknown"
-	);
+	return env.HOV_ROUTER_VERSION ?? env.npm_package_version ?? "unknown";
 }
 
 export type DistributionProducer = "startupbros" | "tombii";
@@ -117,6 +114,39 @@ export interface DistributionIdentity {
 }
 
 const DISTRIBUTION_CATALOGUE = Object.freeze({
+	"v1:startupbros-hov-router-binary": {
+		schemaVersion: "v1",
+		token: "v1:startupbros-hov-router-binary",
+		producer: "startupbros",
+		artifactMode: "binary",
+		updateChannel: null,
+		actionable: false,
+	},
+	"v1:startupbros-hov-router-package": {
+		schemaVersion: "v1",
+		token: "v1:startupbros-hov-router-package",
+		producer: "startupbros",
+		artifactMode: "package",
+		updateChannel: null,
+		actionable: false,
+	},
+	// Embedded in published v3.6.2 through v3.7.1; keep recognizing them.
+	"v1:startupbros-wstack-router-binary": {
+		schemaVersion: "v1",
+		token: "v1:startupbros-wstack-router-binary",
+		producer: "startupbros",
+		artifactMode: "binary",
+		updateChannel: null,
+		actionable: false,
+	},
+	"v1:startupbros-wstack-router-package": {
+		schemaVersion: "v1",
+		token: "v1:startupbros-wstack-router-package",
+		producer: "startupbros",
+		artifactMode: "package",
+		updateChannel: null,
+		actionable: false,
+	},
 	"v1:startupbros-managed-source": {
 		schemaVersion: "v1",
 		token: "v1:startupbros-managed-source",
@@ -205,10 +235,17 @@ function rawOrUnknown(value: string | undefined): string {
 	return value ?? "unknown";
 }
 
+function requiresReleaseTag(identity: DistributionIdentity): boolean {
+	return (
+		identity.token !== "v1:startupbros-managed-source" &&
+		identity.token !== "v1:startupbros-docker-image"
+	);
+}
+
 function sourceRefFor(identity: DistributionIdentity, version: string): string {
-	return identity.producer === "startupbros"
-		? "refs/heads/main"
-		: `refs/tags/v${version}`;
+	return requiresReleaseTag(identity)
+		? `refs/tags/v${version}`
+		: "refs/heads/main";
 }
 
 /**
@@ -223,7 +260,7 @@ export function isTrustedDistributionProvenance(
 	const identity = parseDistributionIdentity(provenance.raw ?? undefined);
 	return (
 		identity !== null &&
-		(!identity.actionable || STABLE_RELEASE_VERSION.test(version)) &&
+		(!requiresReleaseTag(identity) || STABLE_RELEASE_VERSION.test(version)) &&
 		provenance.proven === true &&
 		provenance.identity === identity.token &&
 		provenance.schemaVersion === identity.schemaVersion &&
@@ -267,18 +304,18 @@ function invalid(
 export function resolveBuildProvenance(
 	env: Env = process.env,
 ): ResolvedDistributionProvenance {
-	const raw = runtimeOrEmbedded(env, "CCFLARE_DISTRIBUTION");
+	const raw = runtimeOrEmbedded(env, "HOV_ROUTER_DISTRIBUTION");
 	const identity = parseDistributionIdentity(raw);
 	if (!identity) return invalid(raw, "unknown_distribution");
 
 	const version = provenanceVersion(env);
-	const sourceSha = runtimeOrEmbedded(env, "CCFLARE_GIT_SHA");
-	const sourceRef = runtimeOrEmbedded(env, "CCFLARE_GIT_REF");
-	const sourceEvidenceSha = runtimeOrEmbedded(env, "CCFLARE_SOURCE_SHA");
-	const sourceEvidenceRef = runtimeOrEmbedded(env, "CCFLARE_SOURCE_REF");
-	const producer = runtimeOrEmbedded(env, "CCFLARE_PRODUCER");
-	const artifactMode = runtimeOrEmbedded(env, "CCFLARE_ARTIFACT_MODE");
-	const updateChannel = runtimeOrEmbedded(env, "CCFLARE_UPDATE_CHANNEL");
+	const sourceSha = runtimeOrEmbedded(env, "HOV_ROUTER_GIT_SHA");
+	const sourceRef = runtimeOrEmbedded(env, "HOV_ROUTER_GIT_REF");
+	const sourceEvidenceSha = runtimeOrEmbedded(env, "HOV_ROUTER_SOURCE_SHA");
+	const sourceEvidenceRef = runtimeOrEmbedded(env, "HOV_ROUTER_SOURCE_REF");
+	const producer = runtimeOrEmbedded(env, "HOV_ROUTER_PRODUCER");
+	const artifactMode = runtimeOrEmbedded(env, "HOV_ROUTER_ARTIFACT_MODE");
+	const updateChannel = runtimeOrEmbedded(env, "HOV_ROUTER_UPDATE_CHANNEL");
 	if (sourceSha === undefined)
 		return invalid(raw, "missing_source_sha", identity);
 	if (!FULL_LOWERCASE_SHA.test(sourceSha)) {
@@ -286,7 +323,7 @@ export function resolveBuildProvenance(
 	}
 	if (sourceRef === undefined)
 		return invalid(raw, "missing_source_ref", identity);
-	if (identity.producer === "tombii" && !STABLE_RELEASE_VERSION.test(version)) {
+	if (requiresReleaseTag(identity) && !STABLE_RELEASE_VERSION.test(version)) {
 		return invalid(raw, "invalid_release_version", identity);
 	}
 	if (sourceEvidenceSha === undefined) {
@@ -348,9 +385,9 @@ export function readDockerBuildProvenance(
 	const version = provenanceVersion(env);
 	return {
 		version,
-		git_sha: rawOrUnknown(runtimeOrEmbedded(env, "CCFLARE_GIT_SHA")),
-		git_ref: rawOrUnknown(runtimeOrEmbedded(env, "CCFLARE_GIT_REF")),
-		build_date: rawOrUnknown(env.CCFLARE_BUILD_DATE),
+		git_sha: rawOrUnknown(runtimeOrEmbedded(env, "HOV_ROUTER_GIT_SHA")),
+		git_ref: rawOrUnknown(runtimeOrEmbedded(env, "HOV_ROUTER_GIT_REF")),
+		build_date: rawOrUnknown(env.HOV_ROUTER_BUILD_DATE),
 		distribution: resolveBuildProvenance(env),
 	};
 }

@@ -1,17 +1,32 @@
+import { PROCESS_STARTED_AT_MS } from "@hov-router/core";
 import {
 	MAX_ROUTING_ATTEMPT_SNAPSHOTS,
 	type RequestRoutingAttemptSummary,
+	type RoutingAffinityLaneRecord,
 	type RoutingPhysicalAttempt,
 	type RoutingStreamEvidence,
 	sanitizeRequestRoutingAttemptSummary,
 	sanitizeRoutingDecision,
 	sanitizeRoutingStreamEvidence,
 	toRoutingAttemptCause,
-} from "@better-ccflare/types/request";
+} from "@hov-router/types/request";
 import type {
 	DegradedModePhysicalAttemptKind,
 	DegradedModeRequestTracker,
 } from "../anthropic-degraded-observability";
+
+/**
+ * The routing cause for a terminal END error. A forwarded upstream HTTP
+ * failure (`upstream_http_<status>…`, written by the response handler, #756)
+ * is an upstream error; anything else keeps the closed-enum mapping.
+ */
+function terminalErrorCause(
+	error: string | undefined,
+): NonNullable<RoutingPhysicalAttempt["cause"]> {
+	return error?.startsWith("upstream_http_")
+		? "upstream_error"
+		: toRoutingAttemptCause(error);
+}
 
 function normalizeConcreteModel(
 	model: string | null | undefined,
@@ -186,7 +201,7 @@ export class RoutingAttemptLedger {
 	> | null = null;
 	/** First local decision belongs to the terminal owner; sanitize before retaining. */
 	observeRoutingDecision(
-		decision: import("@better-ccflare/types/request").RoutingDecision,
+		decision: import("@hov-router/types/request").RoutingDecision,
 	): void {
 		this.routingDecisionObservation ??= sanitizeRoutingDecision(decision);
 	}
@@ -303,6 +318,9 @@ export class RoutingAttemptLedger {
 		error?: string;
 		nativeStatus: number;
 		wireStatus: number;
+		webSearchHelper?: RequestRoutingAttemptSummary["webSearchHelper"];
+		affinityLane?: RoutingAffinityLaneRecord | null;
+		trace?: RequestRoutingAttemptSummary["trace"];
 	}): RequestRoutingAttemptSummary | null {
 		const last = this.latestObservation;
 		const selectedCause =
@@ -313,9 +331,9 @@ export class RoutingAttemptLedger {
 				? last.cause
 				: this.routingDecisionObservation !== null &&
 						this.physicalAttempts === 0 &&
-						toRoutingAttemptCause(input.error) === "unknown"
+						terminalErrorCause(input.error) === "unknown"
 					? "routing_rejected"
-					: toRoutingAttemptCause(input.error);
+					: terminalErrorCause(input.error);
 		if (last?.outcome === "pending")
 			this.recordPhysicalOutcome(
 				input.success ? null : selectedCause,
@@ -326,6 +344,12 @@ export class RoutingAttemptLedger {
 						: "failed",
 			);
 		return sanitizeRequestRoutingAttemptSummary({
+			...(input.webSearchHelper
+				? { webSearchHelper: input.webSearchHelper }
+				: {}),
+			processStartedAt: PROCESS_STARTED_AT_MS,
+			...(input.affinityLane ? { affinityLane: input.affinityLane } : {}),
+			...(input.trace ? { trace: input.trace } : {}),
 			version: 1,
 			...(this.routingDecisionObservation
 				? {
@@ -581,6 +605,22 @@ export class RoutingAttemptLedger {
 	/** Prevent every later sibling-model route for an account-wide failure. */
 	blockAccount(accountId: string): void {
 		this.blockedAccounts.add(accountId);
+	}
+
+	private subscriptionWindowlessRejection = false;
+
+	/**
+	 * Anthropic answered this request with a windowless 429 on a subscription
+	 * account. Production never saw another subscription account accept a
+	 * request rejected this way (0 of 16,016 between 2026-10-16 and 11-20,
+	 * #916), so the request's remaining subscription candidates are skipped.
+	 */
+	markSubscriptionWindowlessRejection(): void {
+		this.subscriptionWindowlessRejection = true;
+	}
+
+	get hasSubscriptionWindowlessRejection(): boolean {
+		return this.subscriptionWindowlessRejection;
 	}
 
 	/** Record a definitive upstream auth result before the account is blocked. */

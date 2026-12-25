@@ -9,8 +9,8 @@ import { describe, expect, it } from "bun:test";
 import {
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	OAuthRefreshTokenError,
-} from "@better-ccflare/core";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/core";
+import type { Account } from "@hov-router/types";
 import { CodexProvider } from "./provider";
 
 function mockFetchOnce(response: {
@@ -68,7 +68,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -179,6 +178,69 @@ describe("CodexProvider.refreshToken — invalid_grant detection", () => {
 			await expect(
 				provider.refreshToken(makeAccount(), "test-client"),
 			).rejects.toThrow(/did not include an access token/);
+		} finally {
+			restore();
+		}
+	});
+});
+
+describe("CodexProvider.refreshToken — subscription period end (#1274)", () => {
+	const jwt = (claims: Record<string, unknown>) =>
+		[
+			Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url"),
+			Buffer.from(JSON.stringify(claims)).toString("base64url"),
+			"sig",
+		].join(".");
+
+	it("returns the id_token's chatgpt_subscription_active_until as epoch ms", async () => {
+		const restore = mockFetchOnce({
+			ok: true,
+			status: 200,
+			statusText: "OK",
+			json: async () => ({
+				access_token: "at-new",
+				refresh_token: "rt-new",
+				expires_in: 3600,
+				id_token: jwt({
+					"https://api.openai.com/auth": {
+						chatgpt_subscription_active_until: "2026-10-13T00:04:09+00:00",
+					},
+				}),
+			}),
+		});
+		try {
+			const result = await new CodexProvider().refreshToken(
+				makeAccount(),
+				"test-client",
+			);
+			expect(result.accessToken).toBe("at-new");
+			expect(result.refreshToken).toBe("rt-new");
+			expect(result.subscriptionActiveUntil).toBe(
+				Date.UTC(2026, 9, 13, 0, 4, 9),
+			);
+		} finally {
+			restore();
+		}
+	});
+
+	it("returns null when the response has no id_token", async () => {
+		const restore = mockFetchOnce({
+			ok: true,
+			status: 200,
+			statusText: "OK",
+			json: async () => ({
+				access_token: "at-new",
+				refresh_token: "rt-new",
+				expires_in: 3600,
+			}),
+		});
+		try {
+			const result = await new CodexProvider().refreshToken(
+				makeAccount(),
+				"test-client",
+			);
+			expect(result.accessToken).toBe("at-new");
+			expect(result.subscriptionActiveUntil).toBeNull();
 		} finally {
 			restore();
 		}

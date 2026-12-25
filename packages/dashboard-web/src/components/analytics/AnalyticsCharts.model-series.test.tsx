@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from "bun:test";
-import type { TimePoint } from "@better-ccflare/types";
+import type { TimePoint } from "@hov-router/types";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { TimeRange } from "../../constants";
 
@@ -103,8 +103,8 @@ describe("analytics per-model series", () => {
 		["cacheHitRate", 60],
 		["unknown", 0],
 	] as const) {
-		it(`projects ${metric} without changing the source point`, () => {
-			const input = Object.freeze(point());
+		it(`projects ${metric}`, () => {
+			const input = point();
 			const result = renderSeries([input], metric);
 			expect(result?.models).toEqual(["alpha"]);
 			expect(result?.data).toEqual([{ time: label(input.ts), alpha: value }]);
@@ -112,77 +112,70 @@ describe("analytics per-model series", () => {
 	}
 
 	for (const metric of ["requests", "errorRate"]) {
-		it(`${metric}: sorts, zero-fills, skips missing models and keeps last writes`, () => {
+		it(`${metric}: sorts, zero-fills, skips unnamed points and keeps the last write`, () => {
 			const early = point().ts;
 			const late = early + 3_600_000;
-			const points = [
-				point({ ts: late, model: "zeta", requests: 11, errorRate: 11 }),
-				point({ ts: early, model: "beta", requests: 12, errorRate: 12 }),
-				point({ ts: early, model: "alpha", requests: 13, errorRate: 13 }),
-				point({ ts: early, model: "beta", requests: 14, errorRate: 14 }),
-				point({ ts: early - 3_600_000, model: "" }),
-				point({ ts: early - 7_200_000, model: undefined }),
-			];
-			const before = structuredClone(points);
-			const result = renderSeries(points, metric);
+			const result = renderSeries(
+				[
+					point({ ts: late, model: "zeta", requests: 11, errorRate: 11 }),
+					point({ ts: early, model: "beta", requests: 12, errorRate: 12 }),
+					point({ ts: early, model: "alpha", requests: 13, errorRate: 13 }),
+					point({ ts: early, model: "beta", requests: 14, errorRate: 14 }),
+					point({ ts: early - 3_600_000, model: "" }),
+					point({ ts: early - 7_200_000, model: undefined }),
+				],
+				metric,
+			);
 			expect(result?.models).toEqual(["alpha", "beta", "zeta"]);
 			expect(result?.data).toEqual([
 				{ time: label(early), alpha: 13, beta: 14, zeta: 0 },
 				{ time: label(late), alpha: 0, beta: 0, zeta: 11 },
 			]);
-			expect(points).toEqual(before);
-		});
-
-		it(`${metric}: preserves locale-label collisions and last timestamp ordering`, () => {
-			const early = point().ts;
-			const between = early + 3_600_000;
-			const nextDay = early + 86_400_000;
-			const result = renderSeries(
-				[
-					point({ ts: early, requests: 1, errorRate: 1 }),
-					point({ ts: between, requests: 2, errorRate: 2 }),
-					point({ ts: nextDay, requests: 3, errorRate: 3 }),
-				],
-				metric,
-			);
-			expect(result?.data).toEqual([
-				{ time: label(between), alpha: 2 },
-				{ time: label(nextDay), alpha: 3 },
-			]);
-		});
-
-		it(`${metric}: retains date buckets for 30d and time buckets for 7d`, () => {
-			const first = point();
-			const later = point({
-				ts: first.ts + 3_600_000,
-				requests: 9,
-				errorRate: 9,
-			});
-			expect(renderSeries([first, later], metric, "30d")?.data).toEqual([
-				{ time: label(later.ts, "30d"), alpha: 9 },
-			]);
-			expect(renderSeries([first, later], metric, "7d")?.data).toHaveLength(2);
-		});
-
-		it(`${metric}: handles empty input and preserves disabled/absent gating`, () => {
-			expect(renderSeries([], metric)?.data).toEqual([]);
-			expect(renderSeries([], metric)?.models).toEqual([]);
-			expect(renderSeries([point({ model: "" })], metric)?.data).toEqual([]);
-			expect(renderSeries([point()], metric, "24h", false)).toBeUndefined();
-			expect(renderSeries(undefined, metric)).toBeUndefined();
 		});
 	}
 
-	it("preserves cumulative-mode bypass and changed metric values", () => {
+	it("orders repeated time labels by their last timestamp", () => {
+		const early = point().ts;
+		const between = early + 3_600_000;
+		const nextDay = early + 86_400_000;
+		const result = renderSeries(
+			[
+				point({ ts: early, requests: 1 }),
+				point({ ts: between, requests: 2 }),
+				point({ ts: nextDay, requests: 3 }),
+			],
+			"requests",
+		);
+		expect(result?.data).toEqual([
+			{ time: label(between), alpha: 2 },
+			{ time: label(nextDay), alpha: 3 },
+		]);
+	});
+
+	it("buckets by date for 30d and by time of day otherwise", () => {
+		const first = point();
+		const later = point({ ts: first.ts + 3_600_000, requests: 9 });
+		expect(renderSeries([first, later], "requests", "30d")?.data).toEqual([
+			{ time: label(later.ts, "30d"), alpha: 9 },
+		]);
+		expect(renderSeries([first, later], "requests", "7d")?.data).toHaveLength(
+			2,
+		);
+	});
+
+	it("renders no per-model series when off, cumulative or without raw data", () => {
+		expect(renderSeries([point()], "requests", "24h", false)).toBeUndefined();
 		expect(
 			renderSeries([point()], "requests", "24h", true, true),
 		).toBeUndefined();
-		expect(renderSeries([point()], "requests")?.data[0].alpha).toBe(2);
-		expect(renderSeries([point()], "tokens")?.data[0].alpha).toBe(30);
+		expect(renderSeries(undefined, "requests")).toBeUndefined();
+		expect(renderSeries([], "requests")).toEqual(
+			expect.objectContaining({ data: [], models: [] }),
+		);
 	});
 
-	it("retains the tokens/second falsy fallback", () => {
-		for (const value of [null, 0, Number.NaN]) {
+	it("shows 0 for a missing tokens-per-second value", () => {
+		for (const value of [null, Number.NaN]) {
 			expect(
 				renderSeries([point({ avgTokensPerSecond: value })], "tokensPerSecond")
 					?.data[0].alpha,

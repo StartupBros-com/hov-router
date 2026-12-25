@@ -2,25 +2,16 @@
 
 ## Overview
 
-better-ccflare supports two database backends:
+HoV Router stores its data in SQLite (via `bun:sqlite`), a zero-configuration embedded database. SQLite is the only backend. PostgreSQL support was removed; a PostgreSQL `DATABASE_URL` is refused at startup. See [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed).
 
-- **SQLite** (default) — zero-configuration, embedded, great for single-node deployments
-- **PostgreSQL** — set `DATABASE_URL` to a `postgresql://` connection string; required for Kubernetes / multi-pod deployments where pods cannot safely share a SQLite file
+### Database file
 
-Both backends use [Bun's built-in SQL client (`Bun.SQL`)](https://bun.sh/docs/api/sql) — a zero-dependency, first-party unified API that covers SQLite and PostgreSQL with the same interface. No external npm database drivers are required.
-
-### Backend Selection
-
-| Backend | Trigger | Notes |
-|---------|---------|-------|
-| SQLite | `DATABASE_URL` not set (or starts with `sqlite://`) | Default; database file at `~/.config/better-ccflare/better-ccflare.db` or `BETTER_CCFLARE_DB_PATH` |
-| PostgreSQL | `DATABASE_URL` starts with `postgres://` or `postgresql://` | Shared database for multi-pod; full schema created on first start |
+The database file is `~/.config/hov-router/hov-router.db` (platform config directory) unless `HOV_ROUTER_DB_PATH` points elsewhere. `DATABASE_URL` does not choose the file and is not used.
 
 ### Key Features
 - **Zero-configuration** deployment with SQLite
-- **PostgreSQL support** for Kubernetes multi-pod deployments
-- **Automatic migrations** to handle schema evolution on both backends
-- **Unified async API** using `Bun.SQL` — same code path for SQLite and PostgreSQL
+- **Automatic migrations** to handle schema evolution
+- **Async API** over `bun:sqlite` through `BunSqlAdapter`
 - **Comprehensive indexing** for fast query performance
 - **Foreign key constraints** for data integrity
 - **Asynchronous write operations** for improved performance
@@ -62,7 +53,7 @@ erDiagram
         TEXT account_used FK "Account ID used (nullable)"
         INTEGER status_code "HTTP response status"
         BOOLEAN success "Request success flag"
-        TEXT error_message "Error details if failed"
+        TEXT error_message "Terminal cause if failed"
         INTEGER response_time_ms "Response latency"
         INTEGER failover_attempts "Number of retry attempts"
         TEXT model "AI model used"
@@ -128,9 +119,12 @@ The `accounts` table stores OAuth account information and usage statistics for l
 | `session_request_count` | INTEGER | DEFAULT 0* | Requests in current session |
 | `paused` | INTEGER | DEFAULT 0* | 1 if account is paused, 0 if active |
 | `rate_limit_reset` | INTEGER | NULL* | Next rate limit window reset time |
-| `rate_limit_reset_at` | INTEGER | NULL* | Unix timestamp when `rate_limit_reset` was last written; guards the compare-and-set stale-reset clear described in [Automatic Recovery](auto-refresh.md#troubleshooting) |
+| `rate_limit_reset_at` | INTEGER | NULL* | Unix timestamp when `rate_limit_reset` was last written; guards the compare-and-set stale-reset clear described in [session-drain-soonest](routing-architecture.md#session-drain-soonest-sessiondrainsooneststrategy) |
 | `rate_limit_status` | TEXT | NULL* | Current rate limit status message |
 | `rate_limit_remaining` | INTEGER | NULL* | Remaining requests in current window |
+| `renewal_date` | TEXT | NULL* | A `YYYY-MM-DD` date the subscription renews, set by hand; display only |
+| `renewal_interval` | TEXT | NULL* | `monthly` or `yearly` for `renewal_date`; NULL reads as monthly and is cleared with the date |
+| `subscription_active_until` | INTEGER | NULL* | Paid-period end (Unix ms) from the ChatGPT sign-in token of a Codex account, written at sign-in and refresh; never erased by a token without it; display only |
 
 *Note: Columns marked with * are added via migrations and may not exist in databases created before the migration was introduced.
 
@@ -147,7 +141,7 @@ The `requests` table logs all proxied requests for analytics and debugging.
 | `account_used` | TEXT | NULL | Account ID that handled the request |
 | `status_code` | INTEGER | NULL | HTTP response status code |
 | `success` | BOOLEAN | NULL | 1 for success, 0 for failure |
-| `error_message` | TEXT | NULL | Error details if request failed |
+| `error_message` | TEXT | NULL | The failed request's [terminal cause](../CONCEPTS.md#terminal-cause): the router's terminal kind, or the last routing attempt's cause. Not the error code in the client's reply; Recent Errors groups by it |
 | `response_time_ms` | INTEGER | NULL | Total response time in milliseconds |
 | `failover_attempts` | INTEGER | DEFAULT 0 | Number of retry attempts |
 | `model` | TEXT | NULL* | AI model used (e.g., claude-3-sonnet) |
@@ -173,14 +167,15 @@ The `requests` table logs all proxied requests for analytics and debugging.
 - `idx_requests_model_timestamp` on `model, timestamp DESC` WHERE `model IS NOT NULL` for model analytics
 - `idx_requests_success_timestamp` on `success, timestamp DESC` for success rate calculations
 - `idx_requests_account_timestamp` on `account_used, timestamp DESC` for per-account analytics
-- `idx_requests_cost_model` on `cost_usd, model, timestamp DESC` WHERE `cost_usd > 0 AND model IS NOT NULL` for cost analysis
-- `idx_requests_response_time` on `model, response_time_ms` WHERE `response_time_ms IS NOT NULL AND model IS NOT NULL` for response time analysis
-- `idx_requests_tokens` on `timestamp DESC, total_tokens` WHERE `total_tokens > 0` for token usage analysis
-- `idx_requests_api_key` on `api_key_id` WHERE `api_key_id IS NOT NULL` for API key filtering
-- `idx_requests_api_key_timestamp` on `api_key_id, timestamp DESC` WHERE `api_key_id IS NOT NULL` for API key analytics
-- `idx_requests_api_key` on `api_key_id` WHERE `api_key_id IS NOT NULL` for API key filtering
-- `idx_requests_api_key_timestamp` on `api_key_id, timestamp DESC` WHERE `api_key_id IS NOT NULL` for API key analytics with time-based queries
+- `idx_requests_api_key_timestamp` on `api_key_id, timestamp DESC` WHERE `api_key_id IS NOT NULL` for API key filtering and time-based API key analytics
 - `idx_requests_project_timestamp` on `project, timestamp DESC` WHERE `project IS NOT NULL` for project-scoped analytics
+- `idx_requests_account_valuation` on `account_used, timestamp DESC, path, billing_type, model, input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens, advisor_usage`, which holds every column usage-window valuation reads, so the public value feed never reads a request row (#959)
+
+Startup creates `idx_requests_account_valuation` only while `requests` spans at most 100,000 rowids. CREATE INDEX reads the whole table under the write lock before the backend answers `/health`, and the runner restarts a backend that is not ready within 60 s, which rolls the build back. On a larger table, startup logs a warning to `app.log` and valuation reads through `idx_requests_account_timestamp`, as before, until [`--build-indexes`](cli.md#--build-indexes) builds the index.
+
+Migrations drop `idx_requests_account_used` (on `account_used`) and `idx_requests_api_key` (on `api_key_id`), which earlier releases created: the `account_used, timestamp DESC` and `api_key_id, timestamp DESC` indexes start with the same column and serve every query they did.
+
+Migrations also drop four indexes earlier releases created that no query uses: `idx_requests_cost_model` (`cost_usd, model, timestamp DESC`), `idx_requests_response_time` (`model, response_time_ms`), `idx_requests_tokens` (`timestamp DESC, total_tokens`) and `idx_requests_billing_type_timestamp` (`billing_type, timestamp DESC`). Planning every query in the repository that reads `requests` against production's schema and statistics chose none of them, apart from one illustrative query in the `bun run analyze` dev script (#762).
 
 ### request_payloads Table
 
@@ -223,17 +218,15 @@ The `agent_preferences` table stores user-defined model preferences for specific
 | `model` | TEXT | NOT NULL | Preferred model for this agent |
 | `updated_at` | INTEGER | NOT NULL | Unix timestamp of last update |
 
-### strategies Table (Not Yet Implemented)
+### strategies Table (Unused)
 
-**Note**: The codebase references a `strategies` table through the `StrategyRepository`, but this table is not currently created in the schema. When implemented, it would store:
+The schema still creates an inherited `strategies` table so existing databases keep their shape, but no code reads or writes it. The load-balancing strategy lives in the config file (`lb_strategy`) and the `LB_STRATEGY` environment variable, not in this table.
 
 | Column | Type | Constraints | Description |
 |--------|------|-------------|-------------|
 | `name` | TEXT | PRIMARY KEY | Strategy identifier |
 | `config` | TEXT | NOT NULL | JSON configuration for the strategy |
 | `updated_at` | INTEGER | NOT NULL | Unix timestamp of last update |
-
-This table would be used for storing custom load balancing strategies and routing configurations.
 
 ## Migration System
 
@@ -246,21 +239,11 @@ The database uses an incremental migration system that:
 
 ### Migration Process
 
-**SQLite:**
 ```typescript
 // Migration execution order (sync, at startup):
 1. ensureSchema(adapter)      // Creates base tables via bun:sqlite
 2. runMigrations(adapter)     // Applies incremental column additions
 ```
-
-**PostgreSQL:**
-```typescript
-// Migration execution order (async, at startup via getInstanceAsync()):
-1. ensureSchemaPg(adapter)    // CREATE TABLE IF NOT EXISTS for all tables
-2. runMigrationsPg(adapter)   // information_schema column checks + ALTER TABLE
-```
-
-Schema inspection for PostgreSQL uses `information_schema.columns` (ANSI standard) rather than SQLite's `PRAGMA table_info`, so the migration code is completely separate and portable.
 
 Key migrations include:
 - Rate limiting columns (`rate_limited_until`, `rate_limit_status`, etc.)
@@ -276,14 +259,16 @@ Key migrations include:
 ### Core Components
 
 #### BunSqlAdapter
-Thin wrapper around `Bun.SQL` (for PostgreSQL) and `bun:sqlite` (for SQLite) that provides a unified async interface:
-- `query<R>(sql, params)` — SELECT returning multiple rows
-- `get<R>(sql, params)` — SELECT returning one row or `null`
-- `run(sql, params)` — INSERT/UPDATE/DELETE with no return value
-- `runWithChanges(sql, params)` — INSERT/UPDATE/DELETE returning affected-row count
-- `transaction(fn)` — wraps `fn` in a database transaction (async for both backends)
-- `unsafe(sql)` — raw DDL / PRAGMA execution
-- `isSQLite: boolean` — flag for backend-specific conditional logic
+Thin wrapper around `bun:sqlite` that provides an async interface:
+- `queryOffThread<R>(sql, params, lane)` and `getOffThread<R>(sql, params, lane)`: SELECT on a reader thread, returning every row or one row (or `null`). `lane` is `"interactive"` for a read a page or request waits on and `"bulk"` for scans and background work. There is no default.
+- `queryMain<R>(sql, params)` and `getMain<R>(sql, params)`: SELECT on the main connection, whose thread also relays every live stream. The reads left here are small lookups kept on the main connection on purpose; moving them off the thread was evaluated and declined (#1042). Aggregates and scans use `queryOffThread` with a lane.
+- `run(sql, params)`: INSERT/UPDATE/DELETE with no return value
+- `runWithChanges(sql, params)`: INSERT/UPDATE/DELETE returning the affected-row count
+- `runReturningOne<R>(sql, params)`: one DML statement with a `RETURNING` clause
+- `runBatchWithChanges(statements)`: a fixed DML batch, atomically. It is the only multi-statement write; there is no general transaction.
+- `unsafe(sql)`: raw DDL / PRAGMA execution
+
+Writes go through the off-thread writer when one is attached.
 
 #### DatabaseOperations
 The main database access layer that implements both `StrategyStore` and `Disposable` interfaces:
@@ -291,13 +276,10 @@ The main database access layer that implements both `StrategyStore` and `Disposa
 - All public methods are `async` and return Promises
 - `getAdapter()` — returns the `BunSqlAdapter` for direct SQL access
 - Supports runtime configuration injection for session management
-- Works with both SQLite and PostgreSQL via `BunSqlAdapter`
 
 #### DatabaseFactory
 Singleton pattern implementation for global database instance management:
-- `getInstance()` — synchronous (SQLite only, for CLI usage)
-- `getInstanceAsync()` — async factory that also runs PostgreSQL schema initialization
-- Detects `DATABASE_URL` env var to select backend
+- `getInstance()` — opens the SQLite database; refuses a PostgreSQL `DATABASE_URL` before opening any file
 - Integrates with the dependency injection container
 
 #### AsyncDbWriter
@@ -312,7 +294,6 @@ The database uses a clean Repository Pattern with the following repositories:
 - **AccountRepository**: Manages all account-related operations
 - **RequestRepository**: Handles request logging and analytics queries
 - **OAuthRepository**: Manages OAuth session storage and cleanup
-- **StrategyRepository**: Handles strategy configuration storage (pending table implementation)
 - **StatsRepository**: Provides consolidated statistics and analytics
 - **AgentPreferenceRepository**: Manages agent-specific model preferences
 
@@ -334,55 +315,27 @@ const db = container.resolve<DatabaseOperations>(SERVICE_KEYS.Database);
 
 ## Database Location and Configuration
 
-### SQLite (default)
+### SQLite
 
 The database file is stored in a platform-specific configuration directory:
 
-- **macOS**: `~/Library/Application Support/better-ccflare/better-ccflare.db`
-- **Linux**: `~/.config/better-ccflare/better-ccflare.db`
-- **Windows**: `%APPDATA%\better-ccflare\better-ccflare.db`
+- **macOS**: `~/Library/Application Support/hov-router/hov-router.db`
+- **Linux**: `~/.config/hov-router/hov-router.db`
+- **Windows**: `%APPDATA%\hov-router\hov-router.db`
 
-You can override the default location using the `BETTER_CCFLARE_DB_PATH` environment variable:
-
-```bash
-export BETTER_CCFLARE_DB_PATH=/custom/path/to/database.db
-```
-
-### PostgreSQL
-
-Set `DATABASE_URL` to use PostgreSQL instead of SQLite:
+You can override the default location using the `HOV_ROUTER_DB_PATH` environment variable:
 
 ```bash
-export DATABASE_URL=postgresql://ccflare_user:secret@localhost:5432/ccflare
+export HOV_ROUTER_DB_PATH=/custom/path/to/database.db
 ```
 
-The full schema is created automatically on first startup (`CREATE TABLE IF NOT EXISTS ...`). Column migrations are applied automatically using `information_schema` checks, so upgrading an existing deployment is seamless.
+`DATABASE_URL` is not used to choose the file. A `DATABASE_URL` starting with `postgres://` or `postgresql://` is refused at startup; see [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed). Any other value is ignored.
 
-**When to use PostgreSQL:**
-- Kubernetes deployments with multiple replicas (pods cannot share a SQLite file)
-- Environments where you already operate a PostgreSQL cluster
-- High-write-concurrency scenarios benefiting from PostgreSQL connection pooling
-
-#### PostgreSQL Connection Tuning
-
-These environment variables only apply when `DATABASE_URL` points to PostgreSQL:
+### Cleanup batch size
 
 | Variable | Default | Description |
 |----------|---------|--------------|
-| `BETTER_CCFLARE_DB_POOL_MAX` | `10` | Maximum number of pooled connections |
-| `BETTER_CCFLARE_DB_IDLE_TIMEOUT` | `0` (disabled) | Seconds before an idle pooled connection is closed |
-| `BETTER_CCFLARE_DB_STATEMENT_TIMEOUT` | `7000` | Server-side `statement_timeout` in milliseconds. Clamped to stay below the client-side query timeout (see `BETTER_CCFLARE_DB_CLIENT_TIMEOUT`, default 8000ms) so PostgreSQL cancels and frees the connection before the client gives up; invalid or out-of-range values fall back to the default |
-| `BETTER_CCFLARE_DB_CLIENT_TIMEOUT` | `8000` | Client-side query timeout in milliseconds for PostgreSQL — the `statement_timeout` ceiling above is derived from this value minus 1000ms. Raising this also raises that ceiling (#412) |
-| `BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE` | `200` | Row batch size per DELETE statement during retention cleanup — lower this if rows are large (e.g. big JSON payloads) and cleanup batches are timing out (#412) |
-| `BETTER_CCFLARE_DB_PG_PREPARE` | `false` | Set to `true` to enable named prepared statement caching. Left disabled by default to avoid a known class of bugs in Bun's native PostgreSQL driver ([oven-sh/bun#16774](https://github.com/oven-sh/bun/issues/16774)) where concurrent queries sharing a pooled connection can corrupt binary integer decoding under load |
-
-```bash
-export BETTER_CCFLARE_DB_POOL_MAX=20
-export BETTER_CCFLARE_DB_IDLE_TIMEOUT=30
-export BETTER_CCFLARE_DB_STATEMENT_TIMEOUT=5000
-export BETTER_CCFLARE_DB_CLIENT_TIMEOUT=8000
-export BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE=200
-```
+| `HOV_ROUTER_DB_CLEANUP_BATCH_SIZE` | `200` | Row batch size per DELETE statement during retention cleanup. Lower it if rows are large (e.g. big JSON payloads) and cleanup batches are slow (#412) |
 
 ### Runtime Configuration
 
@@ -467,18 +420,12 @@ The database includes comprehensive performance indexes that are automatically a
 - `idx_requests_model_timestamp` on `model, timestamp DESC` WHERE `model IS NOT NULL` - For model analytics
 - `idx_requests_success_timestamp` on `success, timestamp DESC` - For success rate calculations
 - `idx_requests_account_timestamp` on `account_used, timestamp DESC` - For per-account analytics
-- `idx_requests_cost_model` on `cost_usd, model, timestamp DESC` WHERE `cost_usd > 0 AND model IS NOT NULL` - For cost analysis
-- `idx_requests_response_time` on `model, response_time_ms` WHERE `response_time_ms IS NOT NULL AND model IS NOT NULL` - For response time analysis (p95 calculations)
-- `idx_requests_tokens` on `timestamp DESC, total_tokens` WHERE `total_tokens > 0` - For token usage analysis
+- `idx_requests_account_valuation` - Covers usage-window valuation; startup builds it only on a small table (see [requests Table](#requests-table))
 
 **OAuth Sessions Table Indexes:**
 - `idx_oauth_sessions_expires` on `expires_at` - For efficient cleanup of expired sessions
 
 ## Performance Considerations
-
-### PostgreSQL
-
-When using `DATABASE_URL`, Bun.SQL manages a built-in connection pool automatically. No additional configuration is required. PostgreSQL is well-suited for high-concurrency write loads and Kubernetes deployments where multiple pods share a single database.
 
 ### SQLite Optimization
 
@@ -521,7 +468,7 @@ The server performs automatic cleanup once at startup, then hourly for the lifet
 
 You can change retention windows via environment variables, the config file, or the dashboard (Overview → Data Retention). A manual "Clean up now" action is also available for use between the hourly ticks.
 
-Deletes are batched (200 rows per statement by default, looped until exhausted) rather than issued as one unbounded `DELETE`, so cleanup keeps working on tables large enough to exceed PostgreSQL's `statement_timeout` (see `BETTER_CCFLARE_DB_STATEMENT_TIMEOUT` above) instead of failing permanently. The batch size is configurable via `BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE` — lower it further if rows are large (e.g. TOASTed JSON payloads) and batches are still timing out (#412). Batches on `usage_snapshots` — which has no unique surrogate key — bound each statement by physical row identity (SQLite `rowid` / PostgreSQL `ctid`) rather than by its natural key, so a batch of duplicate-keyed rows can't expand into an unbounded delete.
+Deletes are batched (200 rows per statement by default, looped until exhausted) rather than issued as one unbounded `DELETE`, so cleanup keeps working on tables large enough that a single delete would hold the write lock for too long. The batch size is configurable via `HOV_ROUTER_DB_CLEANUP_BATCH_SIZE` — lower it further if rows are large (e.g. big JSON payloads) and batches are still slow (#412). Batches on `usage_snapshots` — which has no unique surrogate key — bound each statement by physical row identity (SQLite `rowid`) rather than by its natural key, so a batch of duplicate-keyed rows can't expand into an unbounded delete.
 
 1. **Payload Storage**: Batched cleanup of old payloads, plus orphaned payloads left behind by deleted requests:
 ```sql
@@ -546,13 +493,8 @@ DELETE FROM requests WHERE id IN (
 
 3. **Usage History**: Batched cleanup of old usage snapshots, bounded by physical row identity:
 ```sql
--- SQLite
 DELETE FROM usage_snapshots WHERE rowid IN (
   SELECT rowid FROM usage_snapshots WHERE timestamp < ? LIMIT 200
-);
--- PostgreSQL
-DELETE FROM usage_snapshots WHERE ctid IN (
-  SELECT ctid FROM usage_snapshots WHERE timestamp < ? LIMIT 200
 );
 ```
 
@@ -586,10 +528,8 @@ The dashboard exposes a "Compact database" button that runs these for you. Expec
 #### Request Tracking
 - `saveRequestMeta(id, method, path, accountUsed, statusCode, timestamp?)`: Save basic request metadata
 - `saveRequest(id, method, path, ...)`: Log request with full metadata including usage and agent info
-- `updateRequestUsage(requestId, usage)`: Update token usage after request completion
 - `saveRequestPayload(id, data)`: Store request/response JSON
 - `getRequestPayload(id)`: Retrieve specific payload
-- `listRequestPayloads(limit?)`: List recent payloads
 - `listRequestPayloadsWithAccountNames(limit?)`: List payloads with account names
 
 #### OAuth Session Management
@@ -606,11 +546,8 @@ The dashboard exposes a "Compact database" button that runs these for you. Expec
 
 #### Analytics and Reporting
 - `getRecentRequests(limit?)`: Get recent request history
-- `getRequestStats(since?)`: Get aggregate request statistics
-- `aggregateStats(rangeMs?)`: Get comprehensive analytics data
-- `getRecentErrors(limit?)`: List recent error messages
-- `getTopModels(limit?)`: Get most used models
-- `getRequestsByAccount(since?)`: Get per-account request breakdown
+
+Dashboard statistics (aggregates, top models, recent errors) come from `StatsRepository` and the `/api/stats` handlers, not from `DatabaseOperations`.
 
 ## CLI Commands
 
@@ -619,7 +556,7 @@ The database can be managed through CLI commands:
 ### Account Management
 ```bash
 # Add a new account
-bun cli add <name> [--mode <max|console>] [--priority <0-100>]
+bun cli add <name> [--mode <claude-oauth|console>] [--priority <0-100>]
 
 # List all accounts with status
 bun cli list
@@ -647,20 +584,23 @@ These commands directly interact with the database through the `DatabaseOperatio
 
 ### Backup Strategies
 
-1. **File-based Backup**: Simple copy of the SQLite file when the application is stopped:
+1. **File-based Backup**: Copy the SQLite file only when the application is stopped. The database runs in WAL mode, so copy any `-wal` and `-shm` files alongside it; a `-wal` left by an unclean shutdown holds committed transactions the `.db` file alone does not:
 ```bash
-cp better-ccflare.db better-ccflare.db.backup
+cp hov-router.db hov-router.db.backup
+[ -f hov-router.db-wal ] && cp hov-router.db-wal hov-router.db.backup-wal
+[ -f hov-router.db-shm ] && cp hov-router.db-shm hov-router.db.backup-shm
 ```
 
-2. **Online Backup**: Use SQLite's backup API for hot backups:
-```sql
-VACUUM INTO 'backup.db';
-```
-
-3. **Automated Backups**: Schedule regular backups using cron or system schedulers:
+2. **Online Backup**: While the server is running, use `VACUUM INTO`. It writes one consistent, compacted snapshot in a single read transaction, and the target file must not already exist. The snapshot holds the same plaintext tokens as the database, but SQLite creates it with the default `0644` mode under a typical umask, so set `umask 077` first to make it owner-only:
 ```bash
-# Daily backup with rotation
-0 2 * * * cp /path/to/better-ccflare.db /backups/better-ccflare-$(date +\%Y\%m\%d).db
+(umask 077 && sqlite3 hov-router.db ".timeout 30000" "VACUUM INTO 'hov-router-snapshot.db'")
+```
+Do not use the sqlite3 `.backup` command on a running server. SQLite restarts an online backup whenever another connection writes to the source, and the proxy writes continuously, so a large `.backup` can run for hours without finishing. The snapshot is written in rollback-journal mode; when the server opens a restored copy, `configureSqlite` switches it back to WAL unless `walMode` is disabled.
+
+3. **Automated Backups**: Schedule the same `VACUUM INTO` command with cron or a system scheduler, giving each run a new dated target and keeping the same `umask 077`:
+```bash
+# Daily snapshot (cron needs % escaped as \%)
+0 2 * * * umask 077 && sqlite3 /path/to/hov-router.db ".timeout 30000" "VACUUM INTO '/backups/hov-router-$(date +\%Y\%m\%d).db'"
 ```
 
 ### Maintenance Operations
@@ -719,9 +659,9 @@ Key metrics to monitor:
    - Using OS-level file encryption
    - Restricting file permissions
 
-2. **Access Control**: Ensure proper file permissions:
+2. **Access Control**: At startup the server sets `0600` on the database, its `-wal`, `-shm` and `-journal` files, and any `hov-router.db.backup.*` file beside it, including the backup a migration writes. A database directory it creates gets `0700`; an existing directory is left as it is. A failed `chmod` logs a warning and does not stop startup, and nothing is changed on Windows. Copies or snapshots kept anywhere else are yours to protect: create them under `umask 077`, as in the backup commands above, and restrict an existing data directory yourself:
 ```bash
-chmod 600 better-ccflare.db
+chmod 700 ~/.config/hov-router
 ```
 
 3. **SQL Injection**: The codebase uses parameterized queries throughout, providing protection against SQL injection.
@@ -744,13 +684,6 @@ chmod 600 better-ccflare.db
 
 8. **Analytics Tables**: Create pre-aggregated tables for common analytics queries.
 
-9. **Strategies Table**: Implement the `strategies` table that is referenced in the codebase but not yet created in the schema. This table would store:
-   - Strategy configurations for load balancing algorithms
-   - Custom routing rules
-   - Performance tuning parameters
+9. **Streaming Backups**: Implement streaming backups to cloud storage providers.
 
-10. **Connection Pooling**: Built-in for PostgreSQL via `Bun.SQL`; not applicable for SQLite.
-
-11. **Streaming Backups**: Implement streaming backups to cloud storage providers.
-
-12. **Request Archival**: Implement automatic archival of old request data to separate tables or external storage.
+10. **Request Archival**: Implement automatic archival of old request data to separate tables or external storage.

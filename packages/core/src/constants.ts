@@ -1,9 +1,9 @@
 /**
- * Centralized constants for the better-ccflare application
+ * Centralized constants for the hov-router application
  * All magic numbers should be defined here to improve maintainability
  */
 
-import type { RateLimitReason } from "@better-ccflare/types";
+import type { RateLimitReason } from "@hov-router/types";
 
 // Time constants (all in milliseconds)
 export const TIME_CONSTANTS = {
@@ -14,21 +14,21 @@ export const TIME_CONSTANTS = {
 	DAY: 24 * 60 * 60 * 1000,
 
 	// Session durations - specifically for Anthropic usage windows
-	ANTHROPIC_SESSION_DURATION_DEFAULT: 5 * 60 * 60 * 1000, // 5 hours - default for Anthropic provider session tracking
-	ANTHROPIC_SESSION_DURATION_FALLBACK: 1 * 60 * 60 * 1000, // 1 hour - fallback for Anthropic provider
-	/**
-	 * @deprecated Use ANTHROPIC_SESSION_DURATION_DEFAULT instead.
-	 * This constant is kept for backward compatibility only and should not be used in new code.
-	 */
-	SESSION_DURATION_DEFAULT: 5 * 60 * 60 * 1000, // 5 hours - kept for backward compatibility - new code should use ANTHROPIC_SESSION_DURATION_DEFAULT
+	ANTHROPIC_SESSION_DURATION_DEFAULT: 5 * 60 * 60 * 1000,
+	ANTHROPIC_SESSION_DURATION_FALLBACK: 1 * 60 * 60 * 1000,
 
 	// Timeouts
-	STREAM_TIMEOUT_DEFAULT: 1000 * 60 * 1, // 1 minute
+	// 15 minutes. Usage state with no activity for this long is dropped as
+	// abandoned, so it must outlast every timer that can still end a live
+	// stream (guard response idle cut, Anthropic post-commit liveness max of
+	// 10 minutes, Bun idleTimeout); otherwise their ends find no state and the
+	// request row is lost (#634).
+	STREAM_TIMEOUT_DEFAULT: 1000 * 60 * 15,
 	STREAM_READ_TIMEOUT_MS: 60000, // 60 seconds - overall timeout for stream reads
 	STREAM_OPERATION_TIMEOUT_MS: 30000, // 30 seconds - timeout per read operation
 
 	OAUTH_STATE_TTL: 10, // 10 minutes (stored separately as minutes)
-	RETRY_DELAY_DEFAULT: 1000, // 1 second
+	RETRY_DELAY_DEFAULT: 1000,
 	PROXY_REQUEST_TIMEOUT_MS: 30 * 60 * 1000, // 30 minutes — covers long agent calls
 
 	// Cache durations
@@ -46,13 +46,13 @@ export const TIME_CONSTANTS = {
 	// Real upstream rate-limit replies ship a retry-after / reset
 	// header and use the precise value from the header — those flows
 	// are unaffected by this default.
-	// Override at runtime via CCFLARE_DEFAULT_COOLDOWN_NO_RESET_MS.
-	DEFAULT_RATE_LIMIT_NO_RESET_COOLDOWN_MS: 60 * 1000, // 60s
+	// Override at runtime via HOV_ROUTER_DEFAULT_COOLDOWN_NO_RESET_MS.
+	DEFAULT_RATE_LIMIT_NO_RESET_COOLDOWN_MS: 60 * 1000,
 
 	// Adaptive rate-limit cooldown with exponential backoff.
 	// Cooldown for streak of n consecutive 429s = BASE * 2^(n-1), capped at MAX.
-	// Override at runtime via CCFLARE_RATE_LIMIT_BACKOFF_BASE_MS /
-	// CCFLARE_RATE_LIMIT_BACKOFF_MAX_MS / CCFLARE_RATE_LIMIT_RESET_STABILITY_MS.
+	// Override at runtime via HOV_ROUTER_RATE_LIMIT_BACKOFF_BASE_MS /
+	// HOV_ROUTER_RATE_LIMIT_BACKOFF_MAX_MS / HOV_ROUTER_RATE_LIMIT_RESET_STABILITY_MS.
 	RATE_LIMIT_BACKOFF_BASE_MS: 30 * 1000, // 30s: cooldown for the 1st 429 in a streak
 	RATE_LIMIT_BACKOFF_MAX_MS: 5 * 60 * 1000, // 5min: ceiling for the exponential ramp
 	RATE_LIMIT_RESET_STABILITY_MS: 5 * 60 * 1000, // 5min: healthy operation needed to reset the streak counter
@@ -61,8 +61,8 @@ export const TIME_CONSTANTS = {
 	// far-future reset (Anthropic 5h/weekly usage-window limits), we bench until
 	// that reset instead of re-probing every ~5min — but never longer than this,
 	// so a stale/oversized hint can't idle an account indefinitely.
-	// Override at runtime via CCFLARE_RATE_LIMIT_MAX_COOLDOWN_MS.
-	RATE_LIMIT_MAX_COOLDOWN_MS: 12 * 60 * 60 * 1000, // 12h
+	// Override at runtime via HOV_ROUTER_RATE_LIMIT_MAX_COOLDOWN_MS.
+	RATE_LIMIT_MAX_COOLDOWN_MS: 12 * 60 * 60 * 1000,
 
 	// Anti-thrash window for session/cache affinity upgrades (matches the
 	// Anthropic prompt-cache lifetime). When a session's mapping is upgraded
@@ -70,8 +70,8 @@ export const TIME_CONSTANTS = {
 	// within this window, further upgrades for the session are suppressed for
 	// the remainder of the window instead of re-attempting the flapping owner
 	// on every cooldown cycle. Override at runtime via
-	// CCFLARE_SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS.
-	SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS: 5 * 60 * 1000, // 5min
+	// HOV_ROUTER_SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS.
+	SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS: 5 * 60 * 1000,
 
 	// Fixed cooldown applied when an upstream returns 529 (overloaded_error)
 	// with NO retry-after / reset hint. A 529 is a transient upstream SERVER
@@ -102,8 +102,8 @@ export const TIME_CONSTANTS = {
 	//   fallback). The gate suppresses nothing in that case; the short 10s
 	//   value is the only thing bounding how often that ungated path
 	//   re-hits the account during an overload storm.
-	// Override at runtime via CCFLARE_OVERLOAD_COOLDOWN_MS.
-	OVERLOAD_COOLDOWN_MS: 10 * 1000, // 10s
+	// Override at runtime via HOV_ROUTER_OVERLOAD_COOLDOWN_MS.
+	OVERLOAD_COOLDOWN_MS: 10 * 1000,
 
 	// Cap on a 529-with-reset cooldown duration. A 529-with-reset honors
 	// Anthropic's own retry-after value (min(resetTime, now + cap)), but that
@@ -116,8 +116,8 @@ export const TIME_CONSTANTS = {
 	// repo's established "no usable signal" answer. A real, short retry-after
 	// (≤ 60s) is still honored literally; only a multi-hour unified-reset
 	// value gets capped down to this bound.
-	// Override at runtime via CCFLARE_OVERLOAD_WITH_RESET_MAX_MS.
-	OVERLOAD_WITH_RESET_MAX_MS: 60 * 1000, // 60s
+	// Override at runtime via HOV_ROUTER_OVERLOAD_WITH_RESET_MAX_MS.
+	OVERLOAD_WITH_RESET_MAX_MS: 60 * 1000,
 } as const;
 
 /**
@@ -143,18 +143,18 @@ function readDurationOverrideMs(
 /**
  * Compute exponential-backoff cooldown (ms) for a given streak depth.
  *   backoff = BASE * 2^(consecutiveCount - 1), capped at MAX.
- * Reads BASE/MAX from env (CCFLARE_RATE_LIMIT_BACKOFF_BASE_MS /
- * CCFLARE_RATE_LIMIT_BACKOFF_MAX_MS), falling back to TIME_CONSTANTS
+ * Reads BASE/MAX from env (HOV_ROUTER_RATE_LIMIT_BACKOFF_BASE_MS /
+ * HOV_ROUTER_RATE_LIMIT_BACKOFF_MAX_MS), falling back to TIME_CONSTANTS
  * for anything that is not a positive finite duration.
  */
 export function computeRateLimitBackoffMs(consecutiveCount: number): number {
 	const count = Math.max(1, consecutiveCount);
 	const base = readDurationOverrideMs(
-		process.env.CCFLARE_RATE_LIMIT_BACKOFF_BASE_MS,
+		process.env.HOV_ROUTER_RATE_LIMIT_BACKOFF_BASE_MS,
 		TIME_CONSTANTS.RATE_LIMIT_BACKOFF_BASE_MS,
 	);
 	const max = readDurationOverrideMs(
-		process.env.CCFLARE_RATE_LIMIT_BACKOFF_MAX_MS,
+		process.env.HOV_ROUTER_RATE_LIMIT_BACKOFF_MAX_MS,
 		TIME_CONSTANTS.RATE_LIMIT_BACKOFF_MAX_MS,
 	);
 	// Guard against overflow: 2^53 is JS safe-integer limit.
@@ -164,29 +164,29 @@ export function computeRateLimitBackoffMs(consecutiveCount: number): number {
 
 /**
  * Read the stability-reset window (ms) for the consecutive_rate_limits counter.
- * Reads CCFLARE_RATE_LIMIT_RESET_STABILITY_MS from env.
+ * Reads HOV_ROUTER_RATE_LIMIT_RESET_STABILITY_MS from env.
  */
 export function getRateLimitResetStabilityMs(): number {
 	return readDurationOverrideMs(
-		process.env.CCFLARE_RATE_LIMIT_RESET_STABILITY_MS,
+		process.env.HOV_ROUTER_RATE_LIMIT_RESET_STABILITY_MS,
 		TIME_CONSTANTS.RATE_LIMIT_RESET_STABILITY_MS,
 	);
 }
 
 /**
  * Read the fixed 529-overload cooldown (ms).
- * Reads CCFLARE_OVERLOAD_COOLDOWN_MS from env.
+ * Reads HOV_ROUTER_OVERLOAD_COOLDOWN_MS from env.
  */
 export function computeOverloadCooldownMs(): number {
 	return readDurationOverrideMs(
-		process.env.CCFLARE_OVERLOAD_COOLDOWN_MS,
+		process.env.HOV_ROUTER_OVERLOAD_COOLDOWN_MS,
 		TIME_CONSTANTS.OVERLOAD_COOLDOWN_MS,
 	);
 }
 
 /**
  * Read the cap (ms) on a 529-with-reset cooldown duration.
- * Reads CCFLARE_OVERLOAD_WITH_RESET_MAX_MS from env.
+ * Reads HOV_ROUTER_OVERLOAD_WITH_RESET_MAX_MS from env.
  *
  * This value is applied as `min(resetTime, now + cap)`, so it is the only
  * clamp standing between a 529 that carries an anthropic-ratelimit-unified-reset
@@ -195,7 +195,7 @@ export function computeOverloadCooldownMs(): number {
  */
 export function computeOverloadWithResetCapMs(): number {
 	return readDurationOverrideMs(
-		process.env.CCFLARE_OVERLOAD_WITH_RESET_MAX_MS,
+		process.env.HOV_ROUTER_OVERLOAD_WITH_RESET_MAX_MS,
 		TIME_CONSTANTS.OVERLOAD_WITH_RESET_MAX_MS,
 	);
 }
@@ -215,22 +215,22 @@ export function isOverloadReason(reason: RateLimitReason): boolean {
 
 /**
  * Read the safety ceiling (ms) for an upstream-reset-driven cooldown.
- * Reads CCFLARE_RATE_LIMIT_MAX_COOLDOWN_MS from env.
+ * Reads HOV_ROUTER_RATE_LIMIT_MAX_COOLDOWN_MS from env.
  * Uses || (not ??) so 0/NaN env values fall through to the default.
  */
 export function getRateLimitMaxCooldownMs(): number {
-	const raw = Number(process.env.CCFLARE_RATE_LIMIT_MAX_COOLDOWN_MS);
+	const raw = Number(process.env.HOV_ROUTER_RATE_LIMIT_MAX_COOLDOWN_MS);
 	return raw || TIME_CONSTANTS.RATE_LIMIT_MAX_COOLDOWN_MS;
 }
 
 /**
  * Read the anti-thrash suppression window (ms) for session/cache affinity
- * upgrades. Reads CCFLARE_SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS from env.
+ * upgrades. Reads HOV_ROUTER_SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS from env.
  * Uses || (not ??) so 0/NaN env values fall through to the default.
  */
 export function getSessionAffinityAntiThrashWindowMs(): number {
 	const raw = Number(
-		process.env.CCFLARE_SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS,
+		process.env.HOV_ROUTER_SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS,
 	);
 	return raw || TIME_CONSTANTS.SESSION_AFFINITY_ANTI_THRASH_WINDOW_MS;
 }
@@ -264,15 +264,39 @@ export function resolveCooldownUntil(opts: {
 	return Math.min(opts.resetTime, opts.now + opts.maxCooldownMs);
 }
 
+const OVERLOAD_RETRY_MAX_ATTEMPTS_DEFAULT = 2;
+const OVERLOAD_RETRY_MAX_ATTEMPTS_CAP = 10;
+
+/**
+ * Parse HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS into a finite integer in
+ * [1, OVERLOAD_RETRY_MAX_ATTEMPTS_CAP].
+ *
+ * The retry loops spin on `attempt < maxAttempts` while the upstream keeps
+ * returning 529/5xx, so an unclamped value is not a tuning knob: "Infinity"
+ * parses truthy and retries forever, and a fractional value gives a surprising
+ * count. 0 and negatives are not a way to disable the retry either; the kill
+ * switch is HOV_ROUTER_OVERLOAD_RETRY_ENABLED=false. Anything below 1 or
+ * non-finite falls back to the default.
+ */
+function readRetryMaxAttempts(raw: string | undefined): number {
+	if (raw === undefined || raw.trim() === "")
+		return OVERLOAD_RETRY_MAX_ATTEMPTS_DEFAULT;
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed)) return OVERLOAD_RETRY_MAX_ATTEMPTS_DEFAULT;
+	const truncated = Math.trunc(parsed);
+	if (truncated < 1) return OVERLOAD_RETRY_MAX_ATTEMPTS_DEFAULT;
+	return Math.min(truncated, OVERLOAD_RETRY_MAX_ATTEMPTS_CAP);
+}
+
 /**
  * Configuration for in-place retry of reset-less 529 (overloaded_error) responses.
  * Used by proxyWithAccount before applying account cooldown.
  *
  * Env knobs:
- *   CCFLARE_OVERLOAD_RETRY_ENABLED      — set to "false" to disable (default: true)
- *   CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS — max in-place attempts (default: 2)
- *   CCFLARE_OVERLOAD_RETRY_BASE_MS      — jitter backoff base delay ms (default: 750)
- *   CCFLARE_OVERLOAD_RETRY_MAX_MS       — jitter backoff ceiling ms (default: 3000)
+ *   HOV_ROUTER_OVERLOAD_RETRY_ENABLED      — set to "false" to disable (default: true)
+ *   HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS — max in-place attempts, integer 1-10 (default: 2)
+ *   HOV_ROUTER_OVERLOAD_RETRY_BASE_MS      — jitter backoff base delay ms (default: 750)
+ *   HOV_ROUTER_OVERLOAD_RETRY_MAX_MS       — jitter backoff ceiling ms (default: 3000)
  */
 export function getOverloadRetryConfig(): {
 	enabled: boolean;
@@ -280,13 +304,13 @@ export function getOverloadRetryConfig(): {
 	baseMs: number;
 	maxMs: number;
 } {
-	const enabled = process.env.CCFLARE_OVERLOAD_RETRY_ENABLED !== "false";
-	// maxAttempts: 0 is not useful (use ENABLED=false to disable), so || is correct.
-	const maxAttempts =
-		Number(process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS) || 2;
+	const enabled = process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED !== "false";
+	const maxAttempts = readRetryMaxAttempts(
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS,
+	);
 	// baseMs/maxMs: 0 is valid (zero delay for tests), so use explicit finite check.
-	const rawBase = Number(process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS);
-	const rawMax = Number(process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS);
+	const rawBase = Number(process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS);
+	const rawMax = Number(process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS);
 	const baseMs = Number.isFinite(rawBase) && rawBase >= 0 ? rawBase : 750;
 	const maxMs = Number.isFinite(rawMax) && rawMax >= 0 ? rawMax : 3000;
 	return { enabled, maxAttempts, baseMs, maxMs };
@@ -299,12 +323,12 @@ export function getOverloadRetryConfig(): {
  * that never emits a terminal frame) must not be able to hang the retry
  * loop forever: past this bound the drain is abandoned and the reader is
  * cancelled instead.
- * Override at runtime via CCFLARE_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS.
+ * Override at runtime via HOV_ROUTER_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS.
  * Falls back to TIME_CONSTANTS.STREAM_OPERATION_TIMEOUT_MS.
  * Uses an explicit finite check (not ||) so 0 is a valid override for tests.
  */
 export function getInPlaceRetryDrainTimeoutMs(): number {
-	const raw = Number(process.env.CCFLARE_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS);
+	const raw = Number(process.env.HOV_ROUTER_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS);
 	return Number.isFinite(raw) && raw >= 0
 		? raw
 		: TIME_CONSTANTS.STREAM_OPERATION_TIMEOUT_MS;
@@ -316,32 +340,12 @@ export const BUFFER_SIZES = {
 	STREAM_USAGE_BUFFER_KB: 64,
 	STREAM_USAGE_BUFFER_BYTES: 64 * 1024,
 
-	// Stream body max size
 	STREAM_BODY_MAX_KB: 256,
 	STREAM_BODY_MAX_BYTES: 256 * 1024, // 256KB default
 
-	// Anthropic provider stream cap
-	ANTHROPIC_STREAM_CAP_BYTES: 32768, // 32KB
-
-	// Stream tee default max bytes
 	STREAM_TEE_MAX_BYTES: 1024 * 1024, // 1MB
 
-	// Log file size
 	LOG_FILE_MAX_SIZE: 10 * 1024 * 1024, // 10MB
-
-	// SSE frame buffer caps (packages/core/src/sse-frame-buffer.ts).
-	// Deliberately reuse existing byte values instead of picking new
-	// arbitrary numbers: a single complete SSE frame is capped at the same
-	// size as the stream usage buffer, while an unterminated buffered tail
-	// (no delimiter seen yet) is allowed to grow up to the max request body
-	// size before it is treated as a runaway stream.
-	// Legacy values with no remaining production consumer: the last two
-	// call sites (the Codex provider and the OpenAI Responses adapter)
-	// migrated to the explicitly named policy constants below. Kept only
-	// as the historical defaults exercised by sse-frame-buffer.test.ts's
-	// base-behavior tests; new code must use the policy constants below.
-	SSE_FRAME_MAX_BYTES: 64 * 1024, // Matches STREAM_USAGE_BUFFER_BYTES
-	SSE_BUFFER_MAX_BYTES: 4 * 1024 * 1024, // Matches MAX_REQUEST_BODY_BYTES (usage-collector.ts / response-handler.ts)
 
 	// Stream resource policies. Each cap below bounds one distinct kind of
 	// resource growth (see StreamResourceLimitKind in sse-frame-buffer.ts)

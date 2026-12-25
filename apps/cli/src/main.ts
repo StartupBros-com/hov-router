@@ -1,23 +1,27 @@
 #!/usr/bin/env bun
+import { refuseRetiredNames } from "@hov-router/config/retired-names";
 import { loadCliDotenv } from "./startup-env";
+import { unknownArgumentLines } from "./unknown-argument";
 
 // Source runs retain the script-directory fallback. Compiled startup has already
 // loaded the same fallbacks using its physical executable, before app imports.
 loadCliDotenv(process.argv[1]);
+// The compiled entry refuses before importing this module. Importing CLI helpers
+// is not startup and must not inspect the caller's storage or terminate it.
+if (import.meta.main) refuseRetiredNames();
 
-import type { CreatedAccountIdentity } from "@better-ccflare/cli-commands";
-import { getManagedRoutingHelpText } from "@better-ccflare/cli-commands/help";
-import { createManagedRoutingClient } from "@better-ccflare/cli-commands/managed-routing-client";
+import type { CreatedAccountIdentity } from "@hov-router/cli-commands";
+import { getManagedRoutingHelpText } from "@hov-router/cli-commands/help";
+import { createManagedRoutingClient } from "@hov-router/cli-commands/managed-routing-client";
 import {
 	executeManagedRoutingCliCommand,
 	handlePostCreateManagedRouting,
 	type ManagedRoutingCliCommand,
 	ManagedRoutingCliUsageError,
 	parseManagedRoutingCliCommand,
-} from "@better-ccflare/cli-commands/runner";
-import { Config } from "@better-ccflare/config";
+} from "@hov-router/cli-commands/runner";
+import { Config } from "@hov-router/config";
 import {
-	CLAUDE_MODEL_IDS,
 	getGitSha,
 	getVersionSync,
 	installOutboundProxy,
@@ -26,15 +30,16 @@ import {
 	NETWORK,
 	resolveFamilyAliasModel,
 	shutdown,
-} from "@better-ccflare/core";
-import { container, SERVICE_KEYS } from "@better-ccflare/core-di";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { COMMAND_NAME, PRODUCT_NAME } from "@hov-router/core/product-identity";
+import { container, SERVICE_KEYS } from "@hov-router/core-di";
+import type { DatabaseOperations } from "@hov-router/database";
+import { Logger } from "@hov-router/logger";
 import type {
 	ComboFamily,
 	FamilyAliasPolicyApplyResult,
 	FamilyAliasPolicyPreview,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 /**
  * Single source of truth for the account modes accepted by
@@ -128,9 +133,9 @@ function formatModeUsageLines(): string[] {
  */
 export function renderHelpText(version: string): string {
 	return `
-🎯 better-ccflare v${version} - Load Balancer for Claude
+🎯 ${PRODUCT_NAME} v${version} - Load Balancer for Claude
 
-Usage: better-ccflare [options]
+Usage: ${COMMAND_NAME} [options]
 
 Options:
   --version, -v       Show version number
@@ -145,20 +150,19 @@ ${formatModeHelpBreakdown()}
     --priority <number>   Account priority (default: 0)
   --list               List all accounts
   --remove <name>      Remove an account
-  --reauthenticate <name> Re-authenticate an account (preserves metadata)
+  --reauthenticate <name> Re-authenticate an Anthropic, Qwen or xAI account (preserves metadata; Codex: use the dashboard)
   --pause <name>       Pause an account
   --resume <name>      Resume an account
   --force-reset-rate-limit <name> Force-clear stale rate-limit lock for an account
   --set-priority <name> <priority>  Set account priority
+  --set-renewal <name> <YYYY-MM-DD|none> [monthly|yearly]
+                       Set or clear the date an account's subscription renews (display only)
 
 ${getManagedRoutingHelpText()}
 
-  --quality-routing-status <session>  Read this key's quality-routing status (JSON)
-  --quality-routing-retry-preferred <session>  Mark preferred intent pending; sends no inference
-    --origin <loopback-origin> --credential-env <ENV_NAME>  Required; existing inference key only
-                       Ambient HTTP(S)_PROXY / ALL_PROXY must be unset; redirects are refused
-
+  --scan-external-codex Scan configured Codex rollout/cloud sources once (--json supported)
   --analyze            Analyze database performance
+  --build-indexes      Build the request indexes startup skips on a large database
   --repair-db          Check and repair database integrity
   --doctor             Run database integrity check and storage diagnostics
   --doctor-full        Run exhaustive integrity check (slower)
@@ -181,8 +185,6 @@ ${getManagedRoutingHelpText()}
     --since <date>        Only replay snapshots at/after this date (YYYY-MM-DD)
     --dry-run              Report what would change; write nothing
   --compact            Compact database (WAL checkpoint + VACUUM)
-  --get-model          Show current default agent model
-  --set-model <model>  Set default agent model (opus-4 or sonnet-4)
 
 API Key Management:
   --generate-api-key <name>  Generate a new API key
@@ -191,27 +193,38 @@ API Key Management:
   --disable-api-key <name>   Disable an API key
   --enable-api-key <name>    Enable a disabled API key
   --delete-api-key <name>    Delete an API key permanently
+  --setup-claude-code <name> Create a key and write it into Claude Code's settings
+    --base-url <url>         The router address Claude Code should use (required
+                             unless --enroll is given)
+    --enroll <https-url>     Create an API-only key on the router at this
+                             Tailscale address, signing in with this device's login
+    --claude-settings <path> Settings file to write (default:
+                             $CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json)
+    --admin                  Grant admin privileges (dashboard access); not
+                             with --enroll
 
 Debugging:
   --show-config              Show all configuration variables with their sources
   --help, -h                 Show this help message
 
 Examples:
-  better-ccflare --serve                # Start server
-  better-ccflare --serve --ssl-key /path/to/key.pem --ssl-cert /path/to/cert.pem  # Start server with HTTPS
-  better-ccflare --add-account work --mode claude-oauth --priority 0  # Add account
-  better-ccflare --add-account my-bedrock --mode bedrock --profile default  # Add Bedrock account
-  better-ccflare --reauthenticate work  # Re-authenticate account (preserves metadata)
-  better-ccflare --force-reset-rate-limit work  # Force-clear stale rate-limit lock
-  better-ccflare --pause work           # Pause account
-  better-ccflare --analyze              # Run performance analysis
-  better-ccflare --rebuild-windows --dry-run  # Preview rebuilt usage windows without writing
-  better-ccflare --rebuild-windows --since 2026-08-01  # Rebuild windows from a start date
-  better-ccflare --stats                # View stats
-  better-ccflare --generate-api-key "My App"  # Generate API-only key
-  better-ccflare --generate-api-key "Admin Key" --admin  # Generate admin key
-  better-ccflare --list-api-keys               # List all API keys
-  better-ccflare --disable-api-key "My App"    # Disable an API key
+  ${COMMAND_NAME} --serve                # Start server
+  ${COMMAND_NAME} --serve --ssl-key /path/to/key.pem --ssl-cert /path/to/cert.pem  # Start server with HTTPS
+  ${COMMAND_NAME} --add-account work --mode claude-oauth --priority 0  # Add account
+  ${COMMAND_NAME} --add-account my-bedrock --mode bedrock --profile default  # Add Bedrock account
+  ${COMMAND_NAME} --reauthenticate work  # Re-authenticate account (preserves metadata)
+  ${COMMAND_NAME} --force-reset-rate-limit work  # Force-clear stale rate-limit lock
+  ${COMMAND_NAME} --pause work           # Pause account
+  ${COMMAND_NAME} --analyze              # Run performance analysis
+  ${COMMAND_NAME} --rebuild-windows --dry-run  # Preview rebuilt usage windows without writing
+  ${COMMAND_NAME} --rebuild-windows --since 2026-08-01  # Rebuild windows from a start date
+  ${COMMAND_NAME} --stats                # View stats
+  ${COMMAND_NAME} --generate-api-key "My App"  # Generate API-only key
+  ${COMMAND_NAME} --generate-api-key "Admin Key" --admin  # Generate admin key
+  ${COMMAND_NAME} --list-api-keys               # List all API keys
+  ${COMMAND_NAME} --disable-api-key "My App"    # Disable an API key
+  ${COMMAND_NAME} --setup-claude-code laptop --base-url http://localhost:8080  # Connect Claude Code on this machine
+  ${COMMAND_NAME} --setup-claude-code laptop --enroll https://router.example.ts.net  # Connect from another tailnet device
 `;
 }
 
@@ -226,7 +239,7 @@ export function renderAddAccountModeUsageError(): string {
 		...formatModeUsageLines(),
 		"",
 		"Example:",
-		"  better-ccflare --add-account work --mode claude-oauth --priority 0",
+		`  ${COMMAND_NAME} --add-account work --mode claude-oauth --priority 0`,
 	].join("\n");
 }
 
@@ -248,8 +261,11 @@ interface ParsedArgs {
 	pause: string | null;
 	resume: string | null;
 	setPriority: [string, number] | null;
+	setRenewal: [string, string, string | null] | null;
 	reauthenticate: string | null;
 	analyze: boolean;
+	buildIndexes: boolean;
+	scanExternalCodex: boolean;
 	repairDb: boolean;
 	doctor: boolean;
 	doctorFull: boolean;
@@ -263,13 +279,15 @@ interface ParsedArgs {
 	rebuildWindowsSince: number | null;
 	rebuildWindowsDryRun: boolean;
 	compact: boolean;
-	getModel: boolean;
-	setModel: string | null;
 	generateApiKey: string | null;
 	listApiKeys: boolean;
 	disableApiKey: string | null;
 	enableApiKey: string | null;
 	deleteApiKey: string | null;
+	setupClaudeCode: string | null;
+	enroll: string | null;
+	baseUrl: string | null;
+	claudeSettings: string | null;
 	forceResetRateLimit: string | null;
 	showConfig: boolean;
 	admin: boolean;
@@ -282,18 +300,17 @@ interface ParsedArgs {
 	yes: boolean;
 }
 
-// When the long-running server starts, its own SIGINT/SIGTERM handlers
-// (apps/server) own shutdown: they drain in-flight requests before exit.
+// When the long-running server or the Antigravity adapter starts, its own
+// SIGINT/SIGTERM handlers own shutdown: they drain in-flight work before exit.
 // The CLI-level handlers must then stand down; otherwise exitGracefully()
 // races the server's drain, disposes the same resources concurrently, and
 // its process.exit() severs active streams mid-response.
 let serverOwnsShutdown = false;
 
-/**
- * Helper function to start server with unified environment variable handling
- */
 async function startServerWithConfig(args: ParsedArgs, config: Config) {
-	const { default: startServer } = await import("@better-ccflare/server");
+	const { default: startServer, exitOnFailedStart } = await import(
+		"@hov-router/server"
+	);
 	serverOwnsShutdown = true;
 	const runtime = config.getRuntime();
 
@@ -302,24 +319,23 @@ async function startServerWithConfig(args: ParsedArgs, config: Config) {
 	const sslKeyPath = args.sslKey || process.env.SSL_KEY_PATH;
 	const sslCertPath = args.sslCert || process.env.SSL_CERT_PATH;
 
-	// Update URL display based on whether SSL is enabled
 	const protocol = sslKeyPath && sslCertPath ? "https" : "http";
 	console.log(`Server will be available at ${protocol}://localhost:${port}`);
 	console.log(
 		`Dashboard will be available at ${protocol}://localhost:${port}/dashboard`,
 	);
 
+	// Not awaited: the caller keeps the process alive. A start that fails
+	// exits with a status that tells the runner whether the disk was full
+	// (#827); before, it was a rejection nobody handled and always exit 1.
 	startServer({
 		port,
 		withDashboard: true,
 		sslKeyPath,
 		sslCertPath,
-	});
+	}).catch(exitOnFailedStart);
 }
 
-/**
- * Helper function to exit gracefully with proper cleanup
- */
 async function exitGracefully(code: 0 | 1 | 2 = 0): Promise<never> {
 	try {
 		await shutdown();
@@ -336,9 +352,6 @@ function fastExit(code: 0 | 1 | 2 = 0): never {
 	process.exit(code);
 }
 
-/**
- * Helper function to suggest similar mode values for common typos
- */
 function getModeSuggestions(
 	input: string,
 	validModes: readonly string[],
@@ -346,20 +359,17 @@ function getModeSuggestions(
 	const suggestions: string[] = [];
 
 	for (const mode of validModes) {
-		// Check for exact case-insensitive match
 		if (mode.toLowerCase() === input.toLowerCase()) {
-			continue; // Skip if it's the same (case-insensitive)
+			continue;
 		}
 
-		// Check for simple typos using edit distance
 		const distance = levenshteinDistance(input, mode);
 		if (distance <= 2) {
-			// Allow up to 2 character differences
 			suggestions.push(mode);
 		}
 	}
 
-	return suggestions.slice(0, 3); // Return up to 3 suggestions
+	return suggestions.slice(0, 3);
 }
 
 /**
@@ -367,8 +377,8 @@ function getModeSuggestions(
  */
 function displayConfigInfo(parsed: ParsedArgs, config: Config): void {
 	const runtime = config.getRuntime();
-	const { getPlatformConfigDir } = require("@better-ccflare/config");
-	const { resolveDbPath } = require("@better-ccflare/database");
+	const { getPlatformConfigDir } = require("@hov-router/config");
+	const { resolveDbPath } = require("@hov-router/database");
 
 	interface ConfigItem {
 		name: string;
@@ -407,9 +417,9 @@ function displayConfigInfo(parsed: ParsedArgs, config: Config): void {
 
 	configItems.push({
 		name: "Host",
-		value: process.env.BETTER_CCFLARE_HOST || "0.0.0.0",
-		source: process.env.BETTER_CCFLARE_HOST
-			? "Environment (BETTER_CCFLARE_HOST)"
+		value: process.env.HOV_ROUTER_HOST || "0.0.0.0",
+		source: process.env.HOV_ROUTER_HOST
+			? "Environment (HOV_ROUTER_HOST)"
 			: "Default",
 		description: "Server binding host",
 	});
@@ -439,9 +449,9 @@ function displayConfigInfo(parsed: ParsedArgs, config: Config): void {
 	// Database Configuration
 	configItems.push({
 		name: "Database Path",
-		value: process.env.BETTER_CCFLARE_DB_PATH || resolveDbPath(),
-		source: process.env.BETTER_CCFLARE_DB_PATH
-			? "Environment (BETTER_CCFLARE_DB_PATH)"
+		value: process.env.HOV_ROUTER_DB_PATH || resolveDbPath(),
+		source: process.env.HOV_ROUTER_DB_PATH
+			? "Environment (HOV_ROUTER_DB_PATH)"
 			: "Default",
 		description: "SQLite database file path",
 	});
@@ -502,18 +512,6 @@ function displayConfigInfo(parsed: ParsedArgs, config: Config): void {
 		description: "Retry backoff multiplier",
 	});
 
-	// Agent Configuration
-	configItems.push({
-		name: "Default Agent Model",
-		value: config.getDefaultAgentModel(),
-		source: process.env.DEFAULT_AGENT_MODEL
-			? "Environment (DEFAULT_AGENT_MODEL)"
-			: config.get("default_agent_model")
-				? "Config file"
-				: "Default",
-		description: "Default Claude model for agents",
-	});
-
 	// Data Retention
 	configItems.push({
 		name: "Data Retention",
@@ -567,7 +565,7 @@ function displayConfigInfo(parsed: ParsedArgs, config: Config): void {
 	// Print configuration
 	const version = getVersionSync();
 	console.log(`
-⚙️  better-ccflare v${version} - Configuration
+⚙️  ${PRODUCT_NAME} v${version} - Configuration
 
 Configuration Precedence: CLI arguments > Environment variables > Config file > Defaults
 
@@ -610,7 +608,7 @@ function parseArgs(args: string[]): ParsedArgs {
 	const parsed: ParsedArgs = {
 		version: false,
 		help: false,
-		serve: false, // Keep for backwards compatibility but treat as no-op
+		serve: false, // Start the HTTP server when --serve is supplied
 		port: null,
 		sslKey: null,
 		sslCert: null,
@@ -625,8 +623,11 @@ function parseArgs(args: string[]): ParsedArgs {
 		pause: null,
 		resume: null,
 		setPriority: null,
+		setRenewal: null,
 		reauthenticate: null,
 		analyze: false,
+		buildIndexes: false,
+		scanExternalCodex: false,
 		repairDb: false,
 		doctor: false,
 		doctorFull: false,
@@ -640,13 +641,15 @@ function parseArgs(args: string[]): ParsedArgs {
 		rebuildWindowsSince: null,
 		rebuildWindowsDryRun: false,
 		compact: false,
-		getModel: false,
-		setModel: null,
 		generateApiKey: null,
 		listApiKeys: false,
 		disableApiKey: null,
 		enableApiKey: null,
 		deleteApiKey: null,
+		setupClaudeCode: null,
+		enroll: null,
+		baseUrl: null,
+		claudeSettings: null,
 		forceResetRateLimit: null,
 		showConfig: false,
 		admin: false,
@@ -719,15 +722,7 @@ function parseArgs(args: string[]): ParsedArgs {
 					console.error("❌ --mode requires a value");
 					fastExit(1);
 				}
-				let modeValue = args[++i] as AccountMode | "max";
-
-				// Handle deprecated "max" mode with warning
-				if (modeValue === "max") {
-					console.warn(
-						'⚠️  Mode "max" is deprecated. Please use "claude-oauth" instead.',
-					);
-					modeValue = "claude-oauth";
-				}
+				const modeValue = args[++i] as AccountMode;
 
 				if (!ACCOUNT_MODES.includes(modeValue)) {
 					console.error(`❌ Invalid mode: ${modeValue}`);
@@ -741,25 +736,25 @@ function parseArgs(args: string[]): ParsedArgs {
 
 					console.error("\nExamples:");
 					console.error(
-						"  bun run cli --add-account my-account --mode claude-oauth --priority 0",
+						`  ${COMMAND_NAME} --add-account my-account --mode claude-oauth --priority 0`,
 					);
 					console.error(
-						"  bun run cli --add-account api-key-account --mode console --priority 10",
+						`  ${COMMAND_NAME} --add-account api-key-account --mode console --priority 10`,
 					);
 					console.error(
-						"  bun run cli --add-account zai-account --mode zai --priority 20",
+						`  ${COMMAND_NAME} --add-account zai-account --mode zai --priority 20`,
 					);
 					console.error(
-						"  bun run cli --add-account minimax-account --mode minimax --priority 30",
+						`  ${COMMAND_NAME} --add-account minimax-account --mode minimax --priority 30`,
 					);
 					console.error(
-						"  bun run cli --add-account openai-account --mode openai-compatible --priority 40",
+						`  ${COMMAND_NAME} --add-account openai-account --mode openai-compatible --priority 40`,
 					);
 					console.error(
-						"  bun run cli --add-account anthropic-account --mode anthropic-compatible --priority 50",
+						`  ${COMMAND_NAME} --add-account anthropic-account --mode anthropic-compatible --priority 50`,
 					);
 					console.error(
-						"  bun run cli --add-account bedrock-account --mode bedrock --profile default",
+						`  ${COMMAND_NAME} --add-account bedrock-account --mode bedrock --profile default`,
 					);
 
 					fastExit(1);
@@ -848,8 +843,34 @@ function parseArgs(args: string[]): ParsedArgs {
 				parsed.setPriority = [name, priority];
 				break;
 			}
+			case "--set-renewal": {
+				if (
+					i + 2 >= args.length ||
+					args[i + 1].startsWith("--") ||
+					args[i + 2].startsWith("--")
+				) {
+					console.error(
+						"❌ --set-renewal requires an account name and a date (YYYY-MM-DD, or none)",
+					);
+					fastExit(1);
+				}
+				const name = args[++i];
+				const date = args[++i];
+				const interval =
+					i + 1 < args.length && !args[i + 1].startsWith("--")
+						? args[++i]
+						: null;
+				parsed.setRenewal = [name, date, interval];
+				break;
+			}
+			case "--scan-external-codex":
+				parsed.scanExternalCodex = true;
+				break;
 			case "--analyze":
 				parsed.analyze = true;
+				break;
+			case "--build-indexes":
+				parsed.buildIndexes = true;
 				break;
 			case "--repair-db":
 				parsed.repairDb = true;
@@ -940,16 +961,6 @@ function parseArgs(args: string[]): ParsedArgs {
 			case "--compact":
 				parsed.compact = true;
 				break;
-			case "--get-model":
-				parsed.getModel = true;
-				break;
-			case "--set-model":
-				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
-					console.error("❌ --set-model requires a model name");
-					fastExit(1);
-				}
-				parsed.setModel = args[++i];
-				break;
 			case "--generate-api-key":
 				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
 					console.error("❌ --generate-api-key requires a name");
@@ -984,6 +995,34 @@ function parseArgs(args: string[]): ParsedArgs {
 				}
 				parsed.deleteApiKey = args[++i];
 				break;
+			case "--setup-claude-code":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --setup-claude-code requires a key name");
+					fastExit(1);
+				}
+				parsed.setupClaudeCode = args[++i];
+				break;
+			case "--enroll":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --enroll requires the router's Tailscale address");
+					fastExit(1);
+				}
+				parsed.enroll = args[++i];
+				break;
+			case "--base-url":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --base-url requires the router's address");
+					fastExit(1);
+				}
+				parsed.baseUrl = args[++i];
+				break;
+			case "--claude-settings":
+				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+					console.error("❌ --claude-settings requires a file path");
+					fastExit(1);
+				}
+				parsed.claudeSettings = args[++i];
+				break;
 			case "--reauthenticate":
 				if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
 					console.error("❌ --reauthenticate requires an account name");
@@ -1001,6 +1040,15 @@ function parseArgs(args: string[]): ParsedArgs {
 			case "--show-config":
 				parsed.showConfig = true;
 				break;
+			case "--smol":
+				// docs/systemd.md ships `ExecStart=... --smol --serve`; Bun consumes
+				// the flag, so the CLI accepts it and ignores it.
+				break;
+			default:
+				// An unknown token used to be skipped, and the no-argument path then
+				// started the server, so a typo such as `--lsit` booted a proxy.
+				for (const line of unknownArgumentLines(arg)) console.error(line);
+				fastExit(1);
 		}
 	}
 
@@ -1171,7 +1219,7 @@ export async function convertFamilyPolicyAliasesViaLocalControl(options: {
 			redirect: "error",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-local-control-secret": options.localControlSecret,
+				"x-hov-router-local-control-secret": options.localControlSecret,
 			},
 			...(body === undefined ? {} : { body: JSON.stringify(body) }),
 		});
@@ -1235,8 +1283,86 @@ export async function convertFamilyPolicyAliasesViaLocalControl(options: {
 	).data as FamilyAliasPolicyApplyResult;
 }
 
+/**
+ * Validates --setup-claude-code before the CLI opens the database. With
+ * --enroll it runs the whole command here and exits: it talks only to the
+ * user's own router over Tailscale, so it needs no database and must not go
+ * through the outbound proxy. Otherwise returns what the local setup needs.
+ */
+async function prepareClaudeCodeSetup(parsed: ParsedArgs): Promise<{
+	name: string;
+	admin: boolean;
+	baseUrl: string;
+	settingsPath: string;
+} | null> {
+	if (!parsed.setupClaudeCode) {
+		if (parsed.enroll || parsed.baseUrl || parsed.claudeSettings) {
+			console.error(
+				"❌ --enroll, --base-url and --claude-settings go with --setup-claude-code",
+			);
+			fastExit(1);
+		}
+		return null;
+	}
+	const {
+		defaultClaudeSettingsPath,
+		enrollClaudeCode,
+		formatClaudeCodeSetupResult,
+		parseRouterBaseUrl,
+	} = await import("@hov-router/cli-commands");
+	const { resolve } = await import("node:path");
+	const settingsPath = parsed.claudeSettings
+		? resolve(parsed.claudeSettings)
+		: defaultClaudeSettingsPath();
+	try {
+		const baseUrl = parsed.baseUrl
+			? parseRouterBaseUrl(parsed.baseUrl)
+			: undefined;
+		if (parsed.enroll) {
+			if (parsed.admin) {
+				console.error(
+					"❌ --admin does not go with --enroll: a Tailscale login can create only API-only keys. Create admin keys on the router's host with --generate-api-key <name> --admin",
+				);
+				fastExit(1);
+			}
+			const result = await enrollClaudeCode({
+				routerUrl: parsed.enroll,
+				name: parsed.setupClaudeCode,
+				baseUrl,
+				settingsPath,
+			});
+			console.log(formatClaudeCodeSetupResult(result));
+			fastExit(0);
+		}
+		if (!baseUrl) {
+			console.error(
+				"❌ --setup-claude-code needs --base-url: the address Claude Code should use for this router, such as http://localhost:8080 (on a managed install, the guard's port)",
+			);
+			fastExit(1);
+		}
+		return {
+			name: parsed.setupClaudeCode,
+			admin: parsed.admin,
+			baseUrl,
+			settingsPath,
+		};
+	} catch (error) {
+		console.error(
+			`❌ Failed to set up Claude Code: ${error instanceof Error ? error.message : String(error)}`,
+		);
+		fastExit(1);
+	}
+}
+
 async function main() {
 	const args = process.argv.slice(2);
+	// A subcommand of its own: the Antigravity adapter is a long-running local process, not a router flag.
+	if (args[0] === "agy-adapter") {
+		const { runAgyAdapterCli } = await import("@hov-router/agy-adapter");
+		serverOwnsShutdown = true;
+		await runAgyAdapterCli(args.slice(1));
+		return;
+	}
 	// Used by Docker release verification; emit no decoration or fallback value
 	// before parsing commands or initializing any application services.
 	if (args.includes("--git-sha")) {
@@ -1250,26 +1376,14 @@ async function main() {
 		fastExit(0);
 		return;
 	}
-	// Local quality controls never initialize the DB, look up credentials, or
-	// start a server. The only authority is the explicitly named inference key.
+	// The parser ignores unknown flags, so a script still calling a removed
+	// --quality-routing-* control would otherwise fall through to another command.
 	if (args.some((arg) => arg.startsWith("--quality-routing"))) {
-		try {
-			const { parseQualityRouteCommand, runQualityRouteCommand } = await import(
-				"./quality-route-control"
-			);
-			const command = parseQualityRouteCommand(args);
-			if (!command) throw new Error("Invalid quality-routing command.");
-			const result = await runQualityRouteCommand(command);
-			console.log(JSON.stringify(result.data));
-			fastExit(result.exitCode);
-			return;
-		} catch {
-			console.error(
-				"Invalid quality-routing command. Use --quality-routing-status <session> or --quality-routing-retry-preferred <session> --origin <loopback-origin> --credential-env <ENV_NAME>.",
-			);
-			fastExit(2);
-			return;
-		}
+		console.error(
+			"The --quality-routing-* commands were removed with the Auto quality lane.",
+		);
+		fastExit(2);
+		return;
 	}
 	const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 	let routingCommand: ManagedRoutingCliCommand | null;
@@ -1299,6 +1413,10 @@ async function main() {
 		}
 	}
 	const parsed = parseArgs(args);
+	if (parsed.scanExternalCodex && parsed.json) {
+		const { setConsoleLogging } = await import("@hov-router/logger");
+		setConsoleLogging(false);
+	}
 	const recorderRequested =
 		args.includes("--cache-flight-recorder-report") ||
 		parsed.cacheFlightRecorderHealth;
@@ -1308,9 +1426,9 @@ async function main() {
 			cacheFlightRecorderError,
 			isValidCacheFlightRecorderId,
 			runCacheFlightRecorderCommand,
-		} = await import("@better-ccflare/cli-commands");
+		} = await import("@hov-router/cli-commands");
 		const { isCacheFlightRecorderEnabled } = await import(
-			"@better-ccflare/providers"
+			"@hov-router/providers"
 		);
 		const invalidReportId =
 			args.includes("--cache-flight-recorder-report") &&
@@ -1329,11 +1447,13 @@ async function main() {
 			fastExit(2);
 		}
 
+		const { DatabaseFactory, PostgresUrlRefusedError } = await import(
+			"@hov-router/database"
+		);
 		try {
 			const config = new Config();
-			const { DatabaseFactory } = await import("@better-ccflare/database");
-			DatabaseFactory.initialize(undefined, undefined, false);
-			const dbOps = await DatabaseFactory.getInstanceAsync(false);
+			DatabaseFactory.initialize();
+			const dbOps = await DatabaseFactory.getInstanceAsync();
 			const options = parsed.cacheFlightRecorderReport
 				? {
 						action: "report" as const,
@@ -1346,8 +1466,12 @@ async function main() {
 				retentionHours: config.getCacheFlightRecorderRetentionHours(),
 			});
 			await exitGracefully(exitCode);
-		} catch {
-			console.error("Cache flight recorder operation failed");
+		} catch (error) {
+			console.error(
+				error instanceof PostgresUrlRefusedError
+					? `Error: ${error.message}`
+					: "Cache flight recorder operation failed",
+			);
 			if (parsed.json)
 				console.log(cacheFlightRecorderError("operational_failure"));
 			await exitGracefully(1);
@@ -1358,7 +1482,7 @@ async function main() {
 	if (parsed.version) {
 		// Use sync version to avoid async overhead
 		const version = getVersionSync();
-		console.log(`better-ccflare v${version}`);
+		console.log(`${PRODUCT_NAME} v${version}`);
 		fastExit(0);
 		return;
 	}
@@ -1464,50 +1588,12 @@ async function main() {
 		}
 	}
 
-	// Handle commands that don't need database or DI initialization
-	if (parsed.getModel || parsed.setModel) {
-		// Initialize only config for these simple commands
-		const config = new Config();
-
-		if (parsed.getModel) {
-			const model = config.getDefaultAgentModel();
-			console.log(`Current default agent model: ${model}`);
-			fastExit(0);
-			return;
-		}
-
-		if (parsed.setModel) {
-			// Validate the model
-			const modelMap: Record<string, string> = {
-				"opus-4": CLAUDE_MODEL_IDS.OPUS_4,
-				"sonnet-4": CLAUDE_MODEL_IDS.SONNET_4,
-				"opus-4.1": CLAUDE_MODEL_IDS.OPUS_4_1,
-				"opus-5": CLAUDE_MODEL_IDS.OPUS_5,
-				"opus-5.5": CLAUDE_MODEL_IDS.OPUS_5_5,
-				"sonnet-4.5": CLAUDE_MODEL_IDS.SONNET_4_5,
-				"sonnet-4.6": CLAUDE_MODEL_IDS.SONNET_4_6,
-				"sonnet-5": CLAUDE_MODEL_IDS.SONNET_5,
-				"sonnet-5.5": CLAUDE_MODEL_IDS.SONNET_5_5,
-			};
-
-			const fullModel = modelMap[parsed.setModel];
-			if (!fullModel) {
-				console.error(`❌ Invalid model: ${parsed.setModel}`);
-				console.error(`Valid models: ${Object.keys(modelMap).join(", ")}`);
-				fastExit(1);
-				return;
-			}
-
-			config.setDefaultAgentModel(fullModel);
-			console.log(`✅ Default agent model set to: ${fullModel}`);
-			fastExit(0);
-			return;
-		}
-	}
+	const claudeCodeSetup = await prepareClaudeCodeSetup(parsed);
 
 	const {
 		addAccount,
 		analyzePerformance,
+		buildIndexes,
 		clearRequestHistory,
 		compactDatabase,
 		deleteApiKey,
@@ -1517,7 +1603,6 @@ async function main() {
 		formatClearRequestHistoryResult,
 		formatApiKeyForDisplay,
 		formatApiKeyGenerationResult,
-		formatRebuildWindowsReport,
 		generateApiKey,
 		getAccountsList,
 		getApiKeyStats,
@@ -1525,38 +1610,68 @@ async function main() {
 		listApiKeys,
 		pauseAccount,
 		reauthenticateAccount,
-		rebuildWindows: runRebuildWindows,
 		removeAccount,
 		resetAllStats,
 		resumeAccount,
 		runDoctor,
 		setAccountPriority,
+		setAccountRenewal,
+		describeAccountRenewal,
 		stdPromptAdapter,
-	} = await import("@better-ccflare/cli-commands");
-	const { parseBedrockConfig } = await import("@better-ccflare/providers");
+	} = await import("@hov-router/cli-commands");
+	const { parseBedrockConfig } = await import("@hov-router/providers");
 
 	// Initialize DI container and services for commands that need them
 	const cliConfig = new Config();
 	container.registerInstance(SERVICE_KEYS.Config, cliConfig);
 	container.registerInstance(SERVICE_KEYS.Logger, new Logger("CLI"));
-	const { DatabaseFactory } = await import("@better-ccflare/database");
+	const { DatabaseFactory } = await import("@hov-router/database");
 
 	// Route CLI outbound fetches (OAuth exchange, API key validation, etc.)
 	// through the configured forward proxy, same as the server process.
 	installOutboundProxy(() => cliConfig.getOutboundProxy());
 
-	// Initialize database factory with minimal configuration for CLI commands
-	// CLI commands don't need expensive integrity checks
-	DatabaseFactory.initialize(undefined, undefined, false);
-	const dbOps = DatabaseFactory.getInstance(false);
-	container.registerInstance(SERVICE_KEYS.Database, dbOps);
-
-	// Handle non-interactive commands
+	// The server opens the database itself with its runtime config, so --serve
+	// must start before the CLI opens it unconfigured below (#606).
 	if (parsed.serve) {
 		const config = new Config();
 		await startServerWithConfig(parsed, config);
 		// Keep process alive
 		await new Promise(() => {});
+		return;
+	}
+
+	// Initialize database factory with minimal configuration for CLI commands
+	// CLI commands don't need expensive integrity checks
+	DatabaseFactory.initialize();
+	const dbOps = DatabaseFactory.getInstance();
+	container.registerInstance(SERVICE_KEYS.Database, dbOps);
+
+	// Handle non-interactive commands
+
+	if (parsed.scanExternalCodex) {
+		const { ExternalUsageRepository } = await import("@hov-router/database");
+		const { ExternalCodexScanner, UsageWindowLedger } = await import(
+			"@hov-router/http-api"
+		);
+		const repository = new ExternalUsageRepository(dbOps.getAdapter());
+		const ledger = new UsageWindowLedger(dbOps);
+		const scanner = new ExternalCodexScanner(repository, (affected) =>
+			ledger.reaggregateClosedWindows(affected),
+		);
+		const summary = await scanner.scan(
+			{
+				homes: cliConfig.getExternalCodexHomes(),
+				cloudRoots: cliConfig.getExternalCodexCloudRoots(),
+				invalidCloudRoots: cliConfig.getInvalidExternalCodexCloudRoots(),
+			},
+			await dbOps.getAllAccounts(),
+		);
+		const rows = await repository.report();
+		process.stdout.write(
+			`${JSON.stringify({ summary, models: rows, exclusions: ["Pre-tracking usage has no subscription window", "Unattributed rows are reported but excluded from Window Value", "Credit-paid usage is not separated"] }, null, parsed.json ? undefined : 2)}\n`,
+		);
+		await exitGracefully(0);
 		return;
 	}
 
@@ -1607,9 +1722,7 @@ async function main() {
 
 			if (needsInteractiveAuth) {
 				// Use real prompt adapter for OAuth - needs user to paste auth code
-				const { stdPromptAdapter } = await import(
-					"@better-ccflare/cli-commands"
-				);
+				const { stdPromptAdapter } = await import("@hov-router/cli-commands");
 				createdAccount = await addAccount(dbOps, new Config(), {
 					name: parsed.addAccount,
 					mode,
@@ -1621,7 +1734,7 @@ async function main() {
 				if (!parsed.profile) {
 					console.error("❌ --profile flag is required for bedrock mode");
 					console.error(
-						"Example: bun run cli --add-account my-bedrock --mode bedrock --profile default",
+						`Example: ${COMMAND_NAME} --add-account my-bedrock --mode bedrock --profile default`,
 					);
 					await exitGracefully(1);
 				}
@@ -1659,9 +1772,7 @@ async function main() {
 				mode === "openai-compatible"
 			) {
 				// These modes need interactive prompts for endpoint + API key
-				const { stdPromptAdapter } = await import(
-					"@better-ccflare/cli-commands"
-				);
+				const { stdPromptAdapter } = await import("@hov-router/cli-commands");
 				createdAccount = await addAccount(dbOps, new Config(), {
 					name: parsed.addAccount,
 					mode,
@@ -1673,16 +1784,14 @@ async function main() {
 				// For API key accounts, get the API key from environment or prompt
 				let apiKey =
 					process.env[
-						`BETTER_CCFLARE_API_KEY_${parsed.addAccount.toUpperCase()}`
+						`HOV_ROUTER_API_KEY_${parsed.addAccount.toUpperCase()}`
 					] ||
 					process.env[`API_KEY_${parsed.addAccount.toUpperCase()}`] ||
 					"";
 
 				if (!apiKey) {
 					// Prompt for API key if not in environment
-					const { stdPromptAdapter } = await import(
-						"@better-ccflare/cli-commands"
-					);
+					const { stdPromptAdapter } = await import("@hov-router/cli-commands");
 					apiKey = await stdPromptAdapter.input(
 						`Enter API key for ${parsed.addAccount}: `,
 					);
@@ -1740,8 +1849,9 @@ async function main() {
 						return;
 					}
 				}
+				const renewal = describeAccountRenewal(acc, Date.now());
 				console.log(
-					`  - ${acc.name} (${acc.mode} mode, priority ${acc.priority})`,
+					`  - ${acc.name} (${acc.mode} mode, priority ${acc.priority})${renewal ? ` · ${renewal}` : ""}`,
 				);
 			});
 		}
@@ -1861,6 +1971,29 @@ async function main() {
 		await exitGracefully(0);
 	}
 
+	if (parsed.setRenewal) {
+		const [name, date, interval] = parsed.setRenewal;
+		const result = await setAccountRenewal(dbOps, name, date, interval);
+		console.log(result.message);
+		await exitGracefully(result.success ? 0 : 1);
+	}
+
+	if (claudeCodeSetup) {
+		const { formatClaudeCodeSetupResult, setupClaudeCodeLocal } = await import(
+			"@hov-router/cli-commands"
+		);
+		try {
+			const result = await setupClaudeCodeLocal(dbOps, claudeCodeSetup);
+			console.log(formatClaudeCodeSetupResult(result));
+			await exitGracefully(0);
+		} catch (error: unknown) {
+			const errorMessage =
+				error instanceof Error ? error.message : String(error);
+			console.error(`❌ Failed to set up Claude Code: ${errorMessage}`);
+			await exitGracefully(1);
+		}
+	}
+
 	// API Key management commands
 	if (parsed.generateApiKey) {
 		try {
@@ -1943,6 +2076,18 @@ async function main() {
 		await exitGracefully(0);
 	}
 
+	if (parsed.buildIndexes) {
+		try {
+			buildIndexes(dbOps);
+			await exitGracefully(0);
+		} catch (error: unknown) {
+			const errorMessage =
+				error instanceof Error ? error.message : String(error);
+			console.error(`❌ Failed to build indexes: ${errorMessage}`);
+			await exitGracefully(1);
+		}
+	}
+
 	if (parsed.repairDb) {
 		await handleRepairCommand(dbOps);
 		await exitGracefully(0);
@@ -1962,7 +2107,10 @@ async function main() {
 	}
 
 	if (parsed.rebuildWindows) {
-		const result = await runRebuildWindows(dbOps, {
+		const { formatRebuildWindowsReport, rebuildWindows } = await import(
+			"@hov-router/cli-commands/rebuild-windows"
+		);
+		const result = await rebuildWindows(dbOps, {
 			sinceMs: parsed.rebuildWindowsSince ?? undefined,
 			dryRun: parsed.rebuildWindowsDryRun,
 		});
@@ -1971,7 +2119,7 @@ async function main() {
 	}
 
 	// Default: Start server if no command specified
-	console.log("Starting better-ccflare server...");
+	console.log(`Starting ${PRODUCT_NAME} server...`);
 	const config = new Config();
 	await startServerWithConfig(parsed, config);
 
@@ -1980,13 +2128,12 @@ async function main() {
 }
 
 export function startCli() {
-	// Run main and handle errors
 	main().catch(async (error) => {
 		console.error("Error:", error.message);
 		await exitGracefully(1);
 	});
 
-	// Handle process termination. When the server is running it owns shutdown
+	// Handle process termination. A running server or adapter owns shutdown
 	// (see serverOwnsShutdown); these handlers cover short-lived CLI commands.
 	process.on("SIGINT", async () => {
 		if (serverOwnsShutdown) return;

@@ -7,7 +7,8 @@ import {
 	LATEST_HAIKU_MODEL,
 	LATEST_OPUS_MODEL,
 	LATEST_SONNET_MODEL,
-} from "@better-ccflare/core";
+	registerLatestModelResolver,
+} from "@hov-router/core";
 import { AgentRegistry } from "../discovery";
 import { WorkspacePersistence } from "../workspace-persistence";
 
@@ -44,7 +45,7 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 	> {
 		const registry = new AgentRegistry(
 			undefined,
-			// Never touch the real ~/.better-ccflare/workspaces.json from tests.
+			// Never touch the real ~/.hov-router/workspaces.json from tests.
 			new WorkspacePersistence({
 				workspacesFile: path.join(tmpDir, "test-workspaces.json"),
 			}),
@@ -59,6 +60,23 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 		if (!agent) throw new Error(`Agent ${id} not found among loaded agents`);
 		return agent;
 	}
+
+	describe("model shorthand aliases follow the latest-model resolver", () => {
+		afterEach(() => registerLatestModelResolver(null));
+
+		for (const shorthand of ["sonnet", "opus", "fable", "haiku"] as const) {
+			it(`model: ${shorthand} resolves to the resolver's model`, async () => {
+				registerLatestModelResolver((family) => `claude-${family}-9-9`);
+				writeAgent(
+					`agent-resolved-${shorthand}.md`,
+					`name: Agent ${shorthand}\ndescription: test agent\nmodel: ${shorthand}`,
+					"You are a test agent.",
+				);
+				const agent = await findAgentById(`agent-resolved-${shorthand}`);
+				expect(agent.model).toBe(`claude-${shorthand}-9-9`);
+			});
+		}
+	});
 
 	describe("model shorthand aliases resolve to LATEST_* constants", () => {
 		const cases: Array<{ shorthand: string; expected: string }> = [
@@ -131,6 +149,32 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 		expect(agent.model).toBe(LATEST_OPUS_MODEL);
 	});
 
+	// Files written on Windows (CRLF, sometimes a UTF-8 BOM) used to fail with
+	// "missing required fields (name, description)": each frontmatter line kept
+	// its trailing \r, so no `key: value` line matched.
+	it("loads a CRLF agent file", async () => {
+		fs.writeFileSync(
+			path.join(agentsDir, "agent-crlf.md"),
+			"---\r\nname: CRLF Agent\r\ndescription: written on Windows\r\nmodel: opus\r\n---\r\n\r\nYou are a test agent.\r\nSecond line.\r\n",
+		);
+		const agent = await findAgentById("agent-crlf");
+		expect(agent.name).toBe("CRLF Agent");
+		expect(agent.description).toBe("written on Windows");
+		expect(agent.model).toBe(LATEST_OPUS_MODEL);
+		expect(agent.systemPrompt).not.toContain("\r");
+		expect(agent.systemPrompt).toContain("You are a test agent.\nSecond line.");
+	});
+
+	it("loads an agent file that starts with a UTF-8 BOM", async () => {
+		fs.writeFileSync(
+			path.join(agentsDir, "agent-bom.md"),
+			"﻿---\r\nname: BOM Agent\r\ndescription: has a BOM\r\n---\r\n\r\nYou are a test agent.\r\n",
+		);
+		const agent = await findAgentById("agent-bom");
+		expect(agent.name).toBe("BOM Agent");
+		expect(agent.description).toBe("has a BOM");
+	});
+
 	it("invalid/garbage model value → null, no throw", async () => {
 		writeAgent(
 			"agent-garbage.md",
@@ -150,20 +194,18 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 			);
 			const registry = new AgentRegistry(
 				undefined,
-				// Never touch the real ~/.better-ccflare/workspaces.json from tests.
+				// Never touch the real ~/.hov-router/workspaces.json from tests.
 				new WorkspacePersistence({
 					workspacesFile: path.join(tmpDir, "test-workspaces.json"),
 				}),
 			);
 			await registry.registerWorkspace(tmpDir);
 
-			// Sanity: the agent was actually loaded.
 			const agents = await registry.getAgents();
 			const loaded = agents.find((a) => a.id.endsWith(":agent-empty-body"));
 			expect(loaded).toBeDefined();
 			expect(loaded?.systemPrompt).toBe("");
 
-			// It must not match any prompt, including an empty one.
 			expect(await registry.findAgentByPrompt("")).toBeUndefined();
 			expect(
 				await registry.findAgentByPrompt("Some arbitrary system prompt text"),
@@ -178,7 +220,7 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 			);
 			const registry = new AgentRegistry(
 				undefined,
-				// Never touch the real ~/.better-ccflare/workspaces.json from tests.
+				// Never touch the real ~/.hov-router/workspaces.json from tests.
 				new WorkspacePersistence({
 					workspacesFile: path.join(tmpDir, "test-workspaces.json"),
 				}),
@@ -202,7 +244,7 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 			);
 			const registry = new AgentRegistry(
 				undefined,
-				// Never touch the real ~/.better-ccflare/workspaces.json from tests.
+				// Never touch the real ~/.hov-router/workspaces.json from tests.
 				new WorkspacePersistence({
 					workspacesFile: path.join(tmpDir, "test-workspaces.json"),
 				}),
@@ -228,7 +270,7 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 			);
 			const registry = new AgentRegistry(
 				undefined,
-				// Never touch the real ~/.better-ccflare/workspaces.json from tests.
+				// Never touch the real ~/.hov-router/workspaces.json from tests.
 				new WorkspacePersistence({
 					workspacesFile: path.join(tmpDir, "test-workspaces.json"),
 				}),
@@ -257,7 +299,7 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 			);
 			const registry = new AgentRegistry(
 				undefined,
-				// Never touch the real ~/.better-ccflare/workspaces.json from tests.
+				// Never touch the real ~/.hov-router/workspaces.json from tests.
 				new WorkspacePersistence({
 					workspacesFile: path.join(tmpDir, "test-workspaces.json"),
 				}),
@@ -276,5 +318,52 @@ describe("AgentRegistry — model parsing and empty-prompt guard", () => {
 			const fileContent = fs.readFileSync(agent.filePath, "utf-8");
 			expect(fileContent).toMatch(/^model: claude-sonnet-5$/m);
 		});
+
+		// The edit path re-parses the file itself. Without the same CRLF/BOM
+		// normalization as loading, no key parsed, and the rewrite kept only the
+		// updated keys: name and description were erased from the file.
+		const windowsFiles: Array<{ label: string; content: string }> = [
+			{
+				label: "CRLF",
+				content:
+					"---\r\nname: CRLF Edit Agent\r\ndescription: written on Windows\r\nmodel: opus\r\n---\r\n\r\nYou are a test agent.\r\n",
+			},
+			{
+				label: "BOM + CRLF",
+				content:
+					"\uFEFF---\r\nname: CRLF Edit Agent\r\ndescription: written on Windows\r\nmodel: opus\r\n---\r\n\r\nYou are a test agent.\r\n",
+			},
+		];
+
+		for (const { label, content } of windowsFiles) {
+			it(`keeps name and description when editing a ${label} agent file`, async () => {
+				fs.writeFileSync(path.join(agentsDir, "agent-crlf-edit.md"), content);
+				const registry = new AgentRegistry(
+					undefined,
+					// Never touch the real ~/.hov-router/workspaces.json from tests.
+					new WorkspacePersistence({
+						workspacesFile: path.join(tmpDir, "test-workspaces.json"),
+					}),
+				);
+				await registry.registerWorkspace(tmpDir);
+				const agent = (await registry.getAgents()).find((a) =>
+					a.id.endsWith(":agent-crlf-edit"),
+				);
+				if (!agent) throw new Error("fixture agent not found");
+
+				const updated = await registry.updateAgent(agent.id, {
+					model: "claude-sonnet-5",
+				});
+
+				expect(updated.name).toBe("CRLF Edit Agent");
+				expect(updated.description).toBe("written on Windows");
+				expect(updated.model).toBe("claude-sonnet-5");
+				expect(updated.systemPrompt).toBe("You are a test agent.");
+				const fileContent = fs.readFileSync(agent.filePath, "utf-8");
+				expect(fileContent).toMatch(/^name: CRLF Edit Agent$/m);
+				expect(fileContent).toMatch(/^description: written on Windows$/m);
+				expect(fileContent).toMatch(/^model: claude-sonnet-5$/m);
+			});
+		}
 	});
 });

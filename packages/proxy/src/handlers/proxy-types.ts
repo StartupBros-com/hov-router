@@ -3,13 +3,10 @@ import type {
 	Config,
 	ImplicitFallbackPolicyConfig,
 	RuntimeConfig,
-} from "@better-ccflare/config";
-import type {
-	AsyncDbWriter,
-	DatabaseOperations,
-} from "@better-ccflare/database";
-import type { Provider } from "@better-ccflare/providers";
-import type { LoadBalancingStrategy } from "@better-ccflare/types";
+} from "@hov-router/config";
+import type { AsyncDbWriter, DatabaseOperations } from "@hov-router/database";
+import type { Provider } from "@hov-router/providers";
+import type { LoadBalancingStrategy } from "@hov-router/types";
 import type { AnthropicDegradedModeCoordinator } from "../anthropic-degraded-mode";
 import type { DegradedModeObservability } from "../anthropic-degraded-observability";
 import type { CacheAffinityOrderer } from "../cache-affinity-orderer";
@@ -20,8 +17,6 @@ import type { ServerToolReplayRuntimeState } from "../server-tool-replay-runtime
 import type { GuardCorrelationVerifier } from "./guard-correlation-auth";
 
 export interface ProxyContext {
-	/** Explicit service injection only; absent until U6 server activation. */
-	qualityRouteService?: import("../quality-route-service").QualityRouteService;
 	strategy: LoadBalancingStrategy;
 	cacheAffinityOrderer?: CacheAffinityOrderer;
 	/** Process-local producer for immutable cache-flight cohort receipts. */
@@ -78,11 +73,11 @@ export const HEADERS = {
 
 /** Header carrying the process-local secret that gates internal-probe markers */
 export const INTERNAL_PROBE_SECRET_HEADER =
-	"x-better-ccflare-internal-probe-secret";
+	"x-hov-router-internal-probe-secret";
 
 /** Process-local authentication for the Responses adapter's synthetic request. */
 export const RESPONSES_ADAPTER_SECRET_HEADER =
-	"x-better-ccflare-responses-adapter-secret";
+	"x-hov-router-responses-adapter-secret";
 
 export function isResponsesAdapterRequest(
 	headers: Headers | null | undefined,
@@ -102,23 +97,17 @@ export function isResponsesAdapterRequest(
 }
 
 /**
- * Determines whether a request is a legitimate internal probe (auto-refresh
- * or cache-keepalive) rather than an external client forging the marker
- * headers. Requires the process-local secret to match in addition to the
- * marker header(s).
+ * Determines whether a request is a legitimate cache-keepalive replay rather
+ * than an external client forging the marker header. Requires the
+ * process-local secret to match in addition to the keepalive marker. The
+ * auto-refresh marker is never trusted.
  */
 export function isInternalProbe(
 	headers: Headers | null | undefined,
 	ctx: Pick<ProxyContext, "internalProbeSecret">,
-	marker: "auto-refresh" | "keepalive" | "any" = "any",
 ): boolean {
 	if (!headers || !ctx.internalProbeSecret) return false;
 	if (headers.get(INTERNAL_PROBE_SECRET_HEADER) !== ctx.internalProbeSecret)
 		return false;
-	const hasAutoRefresh =
-		headers.get("x-better-ccflare-auto-refresh") === "true";
-	const hasKeepalive = headers.get("x-better-ccflare-keepalive") === "true";
-	if (marker === "auto-refresh") return hasAutoRefresh;
-	if (marker === "keepalive") return hasKeepalive;
-	return hasAutoRefresh || hasKeepalive;
+	return headers.get("x-hov-router-keepalive") === "true";
 }

@@ -1,0 +1,165 @@
+name: HoV Router Release Coordinator
+
+# Draft-only coordinator. It never publishes a release, package or image.
+# Release PRs use a repository-scoped App token; missing App configuration fails
+# that job without changing repository policy or blocking independent draft retries.
+on:
+  workflow_run:
+    workflows: ["Managed Routing Foundation Gate"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "Merged release PR source SHA for an explicit draft retry"
+        required: true
+        type: string
+      version:
+        description: "Stable version without v prefix for the draft retry"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: hov-router-release-coordinator
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    # Mirror packages/core/src/router-repository.ts; fixture tests enforce parity.
+    if: (github.repository == 'StartupBros/hov-router' || github.repository == 'StartupBros-com/hov-router') && github.repository_id == '1278801682'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.event.outputs.sha }}
+      version: ${{ steps.event.outputs.version }}
+      repository: ${{ steps.event.outputs.repository }}
+      repository-name: ${{ steps.event.outputs.repository-name }}
+      repository-owner: ${{ steps.event.outputs.repository-owner }}
+    steps:
+      - name: Checkout trusted main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+          no-cache: true
+          token: ''
+      - name: Verify the installed Bun matches .bun-version
+        run: test "$(bun --version)" = "$(tr -d '[:space:]' < .bun-version)"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Validate exact trigger
+        id: event
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          result="$(bun --no-env-file run scripts/router-release-assets.ts coordinator-event)"
+          printf 'sha=%s\n' "$(jq -r .sha <<<"$result")" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$(jq -r '.version // ""' <<<"$result")" >> "$GITHUB_OUTPUT"
+          printf 'repository=%s\n' "$(jq -er .repository <<<"$result")" >> "$GITHUB_OUTPUT"
+          printf 'repository-name=%s\n' "$(jq -er .repositoryName <<<"$result")" >> "$GITHUB_OUTPUT"
+          printf 'repository-owner=%s\n' "$(jq -er .repositoryOwner <<<"$result")" >> "$GITHUB_OUTPUT"
+
+  pull-requests:
+    # Exact current main only; an explicit draft retry never touches release PRs.
+    needs: guard
+    if: (github.repository == 'StartupBros/hov-router' || github.repository == 'StartupBros-com/hov-router') && github.repository_id == '1278801682' && github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+          no-cache: true
+          token: ''
+      - name: Verify the installed Bun matches .bun-version
+        run: test "$(bun --version)" = "$(tr -d '[:space:]' < .bun-version)"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Mint repository-scoped release App token
+        id: release-app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.ROUTER_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ROUTER_RELEASE_APP_PRIVATE_KEY }}
+          # The validated owner: the App must be installed for whichever owner
+          # holds the repository (StartupBros-com since the 2026-11-20 move, #911).
+          owner: ${{ needs.guard.outputs.repository-owner }}
+          repositories: ${{ needs.guard.outputs.repository-name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: read
+      - name: Reconcile release pull requests
+        env:
+          GITHUB_TOKEN: ${{ steps.release-app.outputs.token }}
+          ROUTER_REPOSITORY: ${{ needs.guard.outputs.repository }}
+          ROUTER_SHA: ${{ needs.guard.outputs.sha }}
+        run: bun --no-env-file run scripts/router-release.ts reconcile-pr "$ROUTER_REPOSITORY" "$ROUTER_SHA"
+
+  drafts:
+    # A failed PR step (for example missing App configuration) must not hide an already merged release.
+    needs: [guard, pull-requests]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && (github.repository == 'StartupBros/hov-router' || github.repository == 'StartupBros-com/hov-router') && github.repository_id == '1278801682' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Checkout trusted main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+          no-cache: true
+          token: ''
+      - name: Verify the installed Bun matches .bun-version
+        run: test "$(bun --version)" = "$(tr -d '[:space:]' < .bun-version)"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Reconcile drafts and dispatch tag-bound artifact runs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          ROUTER_REPOSITORY: ${{ needs.guard.outputs.repository }}
+          ROUTER_SHA: ${{ needs.guard.outputs.sha }}
+          ROUTER_VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ROUTER_VERSION" ]; then
+            selection="$(jq -nc --arg v "$ROUTER_VERSION" --arg s "$ROUTER_SHA" '[{version:$v,sha:$s}]')"
+          else
+            candidates="$(bun --no-env-file run scripts/router-release.ts candidates "$ROUTER_REPOSITORY" "$ROUTER_SHA")"
+            selection="$(jq -c '[.releases[] | {version, sha}]' <<<"$candidates")"
+          fi
+          while IFS= read -r release; do
+            version="$(jq -r .version <<<"$release")"
+            source="$(jq -r .sha <<<"$release")"
+            draft="$(bun --no-env-file run scripts/router-release.ts draft "$ROUTER_REPOSITORY" "$source" "$version" "refs/tags/v$version")"
+            release_id="$(jq -r .releaseId <<<"$draft")"
+            repository="$(jq -er .repository <<<"$draft")"
+            # Dispatch at the tag so the OIDC commit/ref are the release identity, never main.
+            gh workflow run router-release-artifacts.yml --repo "$repository" --ref "v$version" \
+              -f source_sha="$source" -f version="$version" -f release_id="$release_id"
+          done < <(jq -c '.[]' <<<"$selection")

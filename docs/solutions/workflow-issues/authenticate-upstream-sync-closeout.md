@@ -31,6 +31,8 @@ tags:
 
 # Authenticate upstream sync closeout against the locally reviewed result
 
+> **Retired 2026-11-03.** Wholesale upstream merges ended ([UPSTREAM.md](../../../UPSTREAM.md)), and `scripts/verify-upstream-sync-ledger.ts` was removed. The script and the `UPSTREAM.md` protocol this note cites are last present at commit `337c80cd`. The note stays as the record of how the v3.5.70 and v3.5.78 merges were verified.
+
 ## Context
 
 An upstream release closeout is a provenance and behavior proof, not a version bump or a claim that a conflict-free merge was safe. PR #288 shipped the v3.5.70 integration. Its final locally reviewed result contains a dedicated two-parent integration merge; those object IDs are useful topology examples, but the durable shipment reference is PR #288. Here, “reviewed” means the completed local review-fix rounds recorded in the PR, not a GitHub approval review.
@@ -51,7 +53,7 @@ Earlier synchronization sessions showed why the final object matters (session hi
 
 5. **Make checkpoints incremental and replayable.** Capture pre-merge derivation, open-merge/rerere state, focused red-to-green proofs, parent-delta review, final validator output, and a refreshed-main check. The final validator compares the inventory rerere applications with an authoritative capture and requires a complete capture state (`scripts/verify-upstream-sync-ledger.ts:1340-1384`). In a clean clone, fetch the exact annotated tag ref before replaying the validator; the merge commit does not carry the tag ref.
 
-6. **Sweep callers and test doubles in addition to typechecking.** The root TypeScript configuration excludes tests (`tsconfig.json:30-31`), so typecheck cannot validate test call sites or manual `mock.module` barrels. Use a byte-safe caller search because committed NUL bytes can make ordinary grep silently skip files. Then run every affected suite in an isolated process. PR #288's first CI run failed because a hand-built `@better-ccflare/http-api` mock omitted the new `classifyAuthPath` export; adding the mock export and the lifecycle suite to replayable test evidence closed the gap.
+6. **Sweep callers and test doubles in addition to typechecking.** The root TypeScript configuration excludes tests (`tsconfig.json:30-31`), so typecheck cannot validate test call sites or manual `mock.module` barrels. Use a byte-safe caller search because committed NUL bytes can make ordinary grep silently skip files. Then run every affected suite in an isolated process. PR #288's first CI run failed because a hand-built `@hov-router/http-api` mock omitted the new `classifyAuthPath` export; adding the mock export and the lifecycle suite to replayable test evidence closed the gap.
 
 7. **Close against the reviewed result and current main.** Run the final inventory/ledger/rerere check, semantic-oracle tests, lint, typecheck, format, and both-parent review. Then prove the reviewed result is reachable from the current default branch. A post-integration review fix is acceptable only when the original two-parent integration remains reachable and the final review covers the descendant.
 
@@ -101,7 +103,7 @@ The committed manifest records this as a schema-v2 check of tag identity, exact 
 
 ```bash
 git show -s --format=%P 60005baa
-gh pr view 288 --repo StartupBros-com/better-ccflare --json state,mergeCommit
+gh pr view 288 --repo StartupBros-com/hov-router --json state,mergeCommit
 git merge-base --is-ancestor 60005baa origin/main
 ```
 

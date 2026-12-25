@@ -1,5 +1,7 @@
 # Migration Guide: Version 2 to Version 3
 
+> This guide covers the upstream better-ccflare v2 to v3 transition (the `better-ccflare` npm package). The npm commands below are upstream commands. HoV Router is a continuation of upstream and publishes no npm package; see [reference.md](reference.md#install-from-source) for installing it.
+
 This guide covers the important changes and migration steps when upgrading from better-ccflare version 2.x to version 3.x.
 
 ## Overview
@@ -88,10 +90,11 @@ No breaking changes to the public API. All endpoints continue to work as before.
 
 ### 1. Backup Your Database
 
-Before upgrading, create a backup of your database:
+Before upgrading, create a backup of your database. `VACUUM INTO` takes a consistent snapshot even while the server is running; a plain `cp` of a running WAL-mode database can miss committed changes still in the `-wal` file:
 
 ```bash
-cp ~/.config/better-ccflare/better-ccflare.db ~/.config/better-ccflare/better-ccflare.db.backup
+sqlite3 ~/.config/better-ccflare/better-ccflare.db ".timeout 30000" \
+  "VACUUM INTO '$HOME/.config/better-ccflare/better-ccflare.db.backup-$(date +%Y%m%d-%H%M%S)'"
 ```
 
 ### 2. Update to Version 3
@@ -180,5 +183,5 @@ If you encounter issues during migration:
 
 1. Check the logs for error messages
 2. Verify your database backup exists
-3. Consult the [GitHub Issues](https://github.com/tombii/better-ccflare/issues) page
+3. Consult the [GitHub Issues](https://github.com/StartupBros-com/hov-router/issues) page
 4. Create a new issue if needed with your version information and error details

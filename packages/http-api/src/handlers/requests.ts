@@ -1,8 +1,8 @@
-import type {
-	BunSqlAdapter,
-	DatabaseOperations,
-} from "@better-ccflare/database";
-import { jsonResponse } from "@better-ccflare/http-common";
+import type { BunSqlAdapter, DatabaseOperations } from "@hov-router/database";
+import {
+	jsonResponse,
+	redactPersistedRequestHeaders,
+} from "@hov-router/http-common";
 // Subpath, not the package barrel: these are RUNTIME imports, and evaluating
 // the barrel first trips the documented types↔core cycle (see the header of
 // packages/types/src/request.ts). `types/request` imports nothing.
@@ -12,11 +12,34 @@ import {
 	toProjectAttributionSource,
 	toRouteProvenance,
 	toStreamTerminalState,
-} from "@better-ccflare/types/request";
+} from "@hov-router/types/request";
 import type { RequestResponse } from "../types";
 
 const MAX_BODY_PREVIEW_BYTES = 256 * 1024; // 256KB - match response body cap to preserve full conversation history
 const MAX_REQUEST_DETAILS_LIMIT = 50;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Redact sensitive/internal headers from a stored payload's `request.headers`
+ * object on read so legacy DB rows persisted before a header was added to
+ * `sanitizeRequestHeaders` can never leak internal secrets via the API.
+ */
+function redactPayloadRequestHeaders<T extends Record<string, unknown>>(
+	payload: T,
+): T {
+	if (!isPlainRecord(payload.request)) return payload;
+	if (!isPlainRecord(payload.request.headers)) return payload;
+	return {
+		...payload,
+		request: {
+			...payload.request,
+			headers: redactPersistedRequestHeaders(payload.request.headers),
+		},
+	};
+}
 
 function truncateBase64(body: unknown): {
 	body: string | null;
@@ -40,12 +63,11 @@ function truncateBase64(body: unknown): {
 	}
 }
 
-/**
- * Create a requests summary handler (existing functionality)
- */
 export function createRequestsSummaryHandler(db: BunSqlAdapter) {
 	return async (limit: number = 50): Promise<Response> => {
-		const requests = await db.query<{
+		// On the interactive reader: under disk pressure this page read took up to
+		// 5.7 s on the main thread, stalling every stream for that long (#1013).
+		const requests = await db.queryOffThread<{
 			id: string;
 			timestamp: number;
 			method: string;
@@ -97,6 +119,7 @@ export function createRequestsSummaryHandler(db: BunSqlAdapter) {
 			LIMIT ?
 		`,
 			[limit],
+			"interactive",
 		);
 
 		const response: RequestResponse[] = requests.map((request) => ({
@@ -166,10 +189,9 @@ export function createRequestsDetailHandler(dbOps: DatabaseOperations) {
 		const rows = await dbOps.listRequestPayloadsWithAccountNames(safeLimit);
 		const parsed = rows.map((r) => {
 			try {
-				const data = (r.json ? JSON.parse(r.json) : {}) as Record<
-					string,
-					unknown
-				>;
+				const data = redactPayloadRequestHeaders(
+					(r.json ? JSON.parse(r.json) : {}) as Record<string, unknown>,
+				);
 
 				const request = data.request as
 					| { body?: string | null; truncated?: boolean }
@@ -257,14 +279,17 @@ export function createRequestPayloadHandler(dbOps: DatabaseOperations) {
 		}
 
 		if (typeof payload === "object" && !Array.isArray(payload)) {
+			const safePayload = redactPayloadRequestHeaders(
+				payload as Record<string, unknown>,
+			);
 			const row = await dbOps
 				.getAdapter()
-				.get<{ quality_decision: string | null }>(
+				.getMain<{ quality_decision: string | null }>(
 					"SELECT quality_decision FROM requests WHERE id = ?",
 					[requestId],
 				);
 			return jsonResponse({
-				...payload,
+				...safePayload,
 				qualityDecision: sanitizeQualityDecision(row?.quality_decision),
 			});
 		}

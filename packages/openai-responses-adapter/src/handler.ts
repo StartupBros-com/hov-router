@@ -6,15 +6,15 @@ import {
 	RequestBodyTooLargeError,
 	readBoundedRequestBody,
 	serializeBoundedJson,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
 	RECOVERY_SCOPE_HEADER,
 	RECOVERY_STATUS_EXHAUSTED,
 	RECOVERY_STATUS_HEADER,
 	recoveryScopeForCode,
-} from "@better-ccflare/types/routing-recovery";
-import { inheritManagedRequest } from "../../../scripts/ccflare-managed-timing.mjs";
+} from "@hov-router/types/routing-recovery";
+import { inheritManagedRequest } from "../../../scripts/hov-router-managed-timing.mjs";
 import {
 	MAX_RESPONSES_CONTENT_PARTS,
 	MAX_RESPONSES_INPUT_ITEMS,
@@ -32,18 +32,17 @@ const log = new Logger("openai-responses-adapter");
 
 // Mirrors packages/proxy/src/handlers/proxy-types.ts to avoid an adapter ->
 // proxy dependency. Keep the dedicated header value in sync with that constant.
-const RESPONSES_ADAPTER_SECRET_HEADER =
-	"x-better-ccflare-responses-adapter-secret";
+const RESPONSES_ADAPTER_SECRET_HEADER = "x-hov-router-responses-adapter-secret";
 
 // Mirrors CODEX_CONTINUATION_HEADER in
 // packages/providers/src/providers/codex/provider.ts, to avoid an adapter ->
 // providers dependency. This is a client-facing opt-in only: the adapter
 // reads it and, if present with this exact value, carries a same-named
 // `continuation_strategy` flag inside the already-trust-gated
-// `__better_ccflare_codex_passthrough` carrier. The Codex provider treats
+// `__hov_router_codex_passthrough` carrier. The Codex provider treats
 // that flag as opt-in only -- it never trusts a client-supplied
 // `previous_response_id` value itself (see the request body handling below).
-const CODEX_CONTINUATION_HEADER = "x-better-ccflare-codex-continuation";
+const CODEX_CONTINUATION_HEADER = "x-hov-router-codex-continuation";
 const CODEX_CONTINUATION_STRATEGY_PREVIOUS_RESPONSE_ID = "previous_response_id";
 
 const TERMINAL_RESPONSE_EVENT_TYPES = new Set([
@@ -91,7 +90,7 @@ function extractTerminalNativeResponse(
 const SESSION_UUID_RE =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const RESPONSES_SESSION_ID_DOMAIN =
-	"better-ccflare:responses-session-identity:v1\0";
+	"hov-router:responses-session-identity:v1\0";
 interface ResponsesHandlerOptions {
 	/** Internal test seam; production always uses the canonical request limit. */
 	requestBodyLimit?: number;
@@ -397,6 +396,12 @@ export async function handleResponsesRequest(
 			],
 		};
 	}
+	// A missing model is left to the downstream handling unchanged; only a
+	// present non-string model is a client error (it would otherwise crash the
+	// translator's model.toLowerCase()).
+	if (body.model !== undefined && typeof body.model !== "string") {
+		return openAiRequestError(400, "model must be a string");
+	}
 	if (body.input.length > MAX_RESPONSES_INPUT_ITEMS) {
 		return openAiRequestError(413, "Too many input items");
 	}
@@ -488,10 +493,8 @@ export async function handleResponsesRequest(
 	if (body.parallel_tool_calls !== undefined)
 		codexPassthrough.parallel_tool_calls = body.parallel_tool_calls;
 	if (body.store !== undefined) codexPassthrough.store = body.store;
-	// Opt-in only: this header selects the response-id continuation strategy
-	// (KTD6/KTD7/KTD13) for this request's lane. Any other value, or absence
-	// of the header, leaves `continuation_strategy` unset and the Codex
-	// provider falls back to its existing turn-state continuation.
+	// Explicit opt-in selects response-id continuation for this lane. Other
+	// values leave the strategy unset and preserve full-history requests.
 	if (
 		req.headers.get(CODEX_CONTINUATION_HEADER) ===
 		CODEX_CONTINUATION_STRATEGY_PREVIOUS_RESPONSE_ID
@@ -508,9 +511,9 @@ export async function handleResponsesRequest(
 	if (Object.keys(codexPassthrough).length > 0) {
 		(
 			anthropicBody as typeof anthropicBody & {
-				__better_ccflare_codex_passthrough?: Record<string, unknown>;
+				__hov_router_codex_passthrough?: Record<string, unknown>;
 			}
-		).__better_ccflare_codex_passthrough = codexPassthrough;
+		).__hov_router_codex_passthrough = codexPassthrough;
 	}
 
 	// 5. Keep translated request serialization within the same canonical budget.
@@ -553,7 +556,7 @@ export async function handleResponsesRequest(
 	}
 	// claude-oauth accounts use Claude's OAuth tokens — Anthropic bans them
 	// when used outside Claude CLI. Always exclude from Codex CLI traffic.
-	syntheticHeaders.set("x-better-ccflare-exclude-providers", "anthropic-oauth");
+	syntheticHeaders.set("x-hov-router-exclude-providers", "anthropic-oauth");
 	const adapterSecret =
 		typeof ctx === "object" &&
 		ctx !== null &&
@@ -620,36 +623,44 @@ export async function handleResponsesRequest(
 			};
 		};
 		let stableCode = "api_error";
-		const contentType = anthropicResp.headers.get("content-type") ?? "";
-		if (contentType.includes("application/json")) {
-			try {
-				const anthropicError = (await anthropicResp.json()) as {
+		// Read the error envelope whatever the content-type says. A Codex HTTP
+		// error reaches here without one (the provider passes the upstream
+		// response through), and gating on `application/json` turned every such
+		// rejection into "Unknown error", hiding the provider's reason (#324).
+		let anthropicError:
+			| {
 					type?: string;
 					error?: Record<string, unknown> & {
 						type?: string;
 						code?: string;
 						message?: string;
 					};
-				};
-				const errType = anthropicError?.error?.type ?? "api_error";
-				stableCode = anthropicError?.error?.code ?? errType;
-				errorBody = {
-					error: {
-						...anthropicError?.error,
-						message: anthropicError?.error?.message ?? "Unknown error",
-						type: errType,
-						code: stableCode,
-					},
-				};
-			} catch {
-				errorBody = {
-					error: {
-						message: "Unknown error",
-						type: "api_error",
-						code: "api_error",
-					},
-				};
+			  }
+			| undefined;
+		try {
+			const parsed: unknown = JSON.parse(await anthropicResp.text());
+			if (
+				typeof parsed === "object" &&
+				parsed !== null &&
+				typeof (parsed as { error?: unknown }).error === "object" &&
+				(parsed as { error?: unknown }).error !== null
+			) {
+				anthropicError = parsed as typeof anthropicError;
 			}
+		} catch {
+			anthropicError = undefined;
+		}
+		if (anthropicError) {
+			const errType = anthropicError.error?.type ?? "api_error";
+			stableCode = anthropicError.error?.code ?? errType;
+			errorBody = {
+				error: {
+					...anthropicError.error,
+					message: anthropicError.error?.message ?? "Unknown error",
+					type: errType,
+					code: stableCode,
+				},
+			};
 		} else {
 			errorBody = {
 				error: {
@@ -691,12 +702,12 @@ export async function handleResponsesRequest(
 	// through the Anthropic translator: streaming callers require raw SSE and
 	// non-stream callers require the terminal response object.
 	const responseFormat = anthropicResp.headers.get(
-		"x-better-ccflare-codex-response-format",
+		"x-hov-router-codex-response-format",
 	);
 	if (responseFormat === "responses-api") {
 		if (body.stream) {
 			const headers = new Headers(anthropicResp.headers);
-			headers.delete("x-better-ccflare-codex-response-format");
+			headers.delete("x-hov-router-codex-response-format");
 			return new Response(anthropicResp.body, {
 				status: anthropicResp.status,
 				headers,

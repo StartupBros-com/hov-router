@@ -1,5 +1,5 @@
-import { StrategyName } from "@better-ccflare/core";
-import type { RoutingAttemptSummaryResponse } from "@better-ccflare/types";
+import { StrategyName } from "@hov-router/core";
+import type { RoutingAttemptSummaryResponse } from "@hov-router/types";
 import {
 	useModelCapacityRouting,
 	useRoutingAttemptSummary,
@@ -7,7 +7,7 @@ import {
 	useSetStrategy,
 	useStrategy,
 } from "../../hooks/queries";
-import { Badge } from "../ui/badge";
+import { useApiError } from "../../hooks/useApiError";
 import {
 	Card,
 	CardContent,
@@ -23,24 +23,25 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "../ui/select";
+import { EmptyState, ErrorState, LoadingState } from "../ui/state";
+import { StatusPill } from "../ui/status-pill";
 import { Switch } from "../ui/switch";
+import { getErrorMeta } from "./system-status/errorCodeMeta";
 
-// Only session-class strategies are offered from the dashboard. Per-request
-// spreading strategies (least-used, session-affinity) can trip Claude's
-// anti-abuse systems and get accounts banned, so they remain deliberately
-// hidden even though StrategyName defines them. Values come from the shared
-// StrategyName enum so this list cannot drift from the authoritative values.
-const STRATEGY_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
-	{ label: "Session", value: StrategyName.Session },
-	{
-		label: "Session — drain soonest",
-		value: StrategyName.SessionDrainSoonest,
-	},
-	{
-		label: "Session — drain soonest (strict)",
-		value: StrategyName.SessionDrainSoonestStrict,
-	},
-];
+const STRATEGY_OPTIONS: ReadonlyArray<{ label: string; value: StrategyName }> =
+	[
+		{ label: "Session", value: StrategyName.Session },
+		{ label: "Session affinity", value: StrategyName.SessionAffinity },
+		{ label: "Least used", value: StrategyName.LeastUsed },
+		{
+			label: "Session — drain soonest",
+			value: StrategyName.SessionDrainSoonest,
+		},
+		{
+			label: "Session — drain soonest (strict)",
+			value: StrategyName.SessionDrainSoonestStrict,
+		},
+	];
 
 export interface StrategySelectItem {
 	label: string;
@@ -48,19 +49,7 @@ export interface StrategySelectItem {
 	disabled?: boolean;
 }
 
-/**
- * Build the strategy Select's item list. The dashboard only offers the
- * session-class strategies above, but the server's effective strategy
- * (getStrategy()) can be any StrategyName value — settable via
- * LB_STRATEGY, an older config file, or a hand-edited one. An out-of-list
- * value used to leave the Select's trigger blank with no indication it was
- * active, and selecting a listed option would silently overwrite it
- * with no recovery path (routing-settings-ui-2026-07-20 review, rank 1).
- * When the current strategy isn't one of the listed options, it is
- * appended as a disabled item labelled "<value> (current)" so its state is
- * visible without being re-selectable; the deliberate options stay
- * selectable.
- */
+// Show an unknown server value without offering to save it.
 export function getStrategySelectItems(
 	strategy: string,
 ): readonly StrategySelectItem[] {
@@ -75,7 +64,8 @@ export function getStrategySelectItems(
 }
 
 export type RoutingAttemptSummaryViewState =
-	| { status: "loading" | "error" }
+	| { status: "loading" }
+	| { status: "error"; message?: string }
 	| { status: "success"; data: RoutingAttemptSummaryResponse };
 
 export interface RoutingCardViewProps {
@@ -88,6 +78,14 @@ export interface RoutingCardViewProps {
 	onCapacityChange: (mode: "off" | "exhausted") => void;
 	capacityDisabled: boolean;
 	routingAttempts?: RoutingAttemptSummaryViewState;
+	/** When given, the attempts error state offers Retry. */
+	onRetryRoutingAttempts?: () => void;
+	/** Keeps Retry visible but disabled while a retry is fetching. */
+	retryRoutingAttemptsDisabled?: boolean;
+	/** True while the last strategy save has failed. */
+	strategySaveFailed?: boolean;
+	/** True while the last capacity-routing save has failed. */
+	capacitySaveFailed?: boolean;
 }
 
 /**
@@ -105,6 +103,10 @@ export function RoutingCardView({
 	onCapacityChange,
 	capacityDisabled,
 	routingAttempts = { status: "loading" },
+	onRetryRoutingAttempts,
+	retryRoutingAttemptsDisabled,
+	strategySaveFailed,
+	capacitySaveFailed,
 }: RoutingCardViewProps) {
 	const strategyEnvLocked = strategySource === "env";
 	const capacityEnvLocked = capacitySource === "env";
@@ -125,20 +127,20 @@ export function RoutingCardView({
 						<div className="flex items-center gap-2">
 							<Label htmlFor="routing-strategy">Load-balancing strategy</Label>
 							{strategyEnvLocked && (
-								<Badge
-									variant="outline"
+								<StatusPill
+									tone="warning"
 									title="Set by the LB_STRATEGY environment variable; change the env var to edit this."
 								>
 									env-locked
-								</Badge>
+								</StatusPill>
 							)}
 						</div>
 						<div className="text-sm text-muted-foreground">
-							<span className="font-medium">Session</span> keeps each client on
-							one account for the session duration.{" "}
-							<span className="font-medium">Session — drain soonest</span> is
-							sticky: its affinity owner is never preempted; weekly-reset
-							ranking only orders fresh selection and failover.{" "}
+							<span className="font-medium">Session</span> reuses one
+							account-level session across clients.{" "}
+							<span className="font-medium">Session — drain soonest</span> keeps
+							its owner while affinity and routing policy allow; weekly-reset
+							ranking orders fresh selection and failover.{" "}
 							<span className="font-medium">
 								Session — drain soonest (strict)
 							</span>{" "}
@@ -147,17 +149,24 @@ export function RoutingCardView({
 							explicit owner-retention and route-circuit decisions remain
 							authoritative.
 						</div>
+						{strategyEnvLocked && (
+							<p className="text-xs text-muted-foreground">
+								Set by the LB_STRATEGY environment variable; change the env var
+								to edit this.
+							</p>
+						)}
 						<Select
 							disabled={strategyDisabled || strategyEnvLocked}
 							value={strategy}
 							onValueChange={onStrategyChange}
 						>
-							<SelectTrigger id="routing-strategy" className="w-64">
+							<SelectTrigger id="routing-strategy" className="h-11 w-64">
 								<SelectValue placeholder="Select strategy..." />
 							</SelectTrigger>
 							<SelectContent>
 								{strategyItems.map((opt) => (
 									<SelectItem
+										className="min-h-11"
 										key={opt.value}
 										value={opt.value}
 										disabled={opt.disabled}
@@ -168,42 +177,69 @@ export function RoutingCardView({
 							</SelectContent>
 						</Select>
 						<div className="text-xs text-muted-foreground">
-							⚠️ Only session-class strategies are shown. Strategies that spread
-							individual requests across accounts can trigger Claude's
-							anti-abuse systems and risk account bans.
+							Session affinity keeps a client on its eligible account for cache
+							reuse. Least used considers utilization and recent picks on each
+							request, spreading bursts but potentially losing cache hits.
 						</div>
+						{strategySaveFailed && (
+							<p role="alert" className="text-xs text-destructive">
+								Could not save the load-balancing strategy. The previous setting
+								is still in effect.
+							</p>
+						)}
 					</div>
 
 					<div className="flex items-center justify-between gap-3">
-						<div className="space-y-1">
+						<div className="min-w-0 space-y-1">
 							<div className="flex items-center gap-2">
-								<Label htmlFor="routing-capacity">
+								<Label
+									htmlFor="routing-capacity"
+									className="inline-flex min-h-11 items-center"
+								>
 									Model-scoped capacity routing
 								</Label>
 								{capacityEnvLocked && (
-									<Badge
-										variant="outline"
+									<StatusPill
+										tone="warning"
 										title="Set by the MODEL_SCOPED_CAPACITY_ROUTING environment variable; change the env var to edit this."
 									>
 										env-locked
-									</Badge>
+									</StatusPill>
 								)}
 							</div>
-							<div className="text-sm text-muted-foreground">
-								Exhausted per-model accounts are skipped; remaining eligible
-								accounts can still handle the request. A retryable 503
-								model_pool_exhausted occurs only if capacity filtering leaves no
-								eligible account instead of guaranteed-failure retries.
+							<div className="break-words text-sm text-muted-foreground">
+								Accounts with no capacity left for the requested model are
+								skipped, and the remaining accounts still handle the request. If
+								none are left, the request fails with a retryable 503
+								(model_pool_exhausted) instead of retrying accounts that are
+								certain to fail.
 							</div>
+							{capacityEnvLocked && (
+								<p className="text-xs text-muted-foreground">
+									Set by the MODEL_SCOPED_CAPACITY_ROUTING environment variable;
+									change the env var to edit this.
+								</p>
+							)}
+							{capacitySaveFailed && (
+								<p role="alert" className="text-xs text-destructive">
+									Could not save the model-scoped capacity routing setting. The
+									previous setting is still in effect.
+								</p>
+							)}
 						</div>
-						<Switch
-							id="routing-capacity"
-							disabled={capacityDisabled || capacityEnvLocked}
-							checked={capacityMode === "exhausted"}
-							onCheckedChange={(checked) =>
-								onCapacityChange(checked ? "exhausted" : "off")
-							}
-						/>
+						<div className="flex shrink-0 items-center gap-3">
+							<Switch
+								id="routing-capacity"
+								disabled={capacityDisabled || capacityEnvLocked}
+								checked={capacityMode === "exhausted"}
+								onCheckedChange={(checked) =>
+									onCapacityChange(checked ? "exhausted" : "off")
+								}
+							/>
+							<span className="text-sm text-muted-foreground">
+								{capacityMode === "exhausted" ? "Enabled" : "Disabled"}
+							</span>
+						</div>
 					</div>
 
 					<section
@@ -211,12 +247,12 @@ export function RoutingCardView({
 						aria-labelledby="routing-attempt-summary-heading"
 					>
 						<div className="space-y-1">
-							<h4
+							<h3
 								id="routing-attempt-summary-heading"
 								className="text-sm font-medium"
 							>
 								Routing attempts (last 24 hours)
-							</h4>
+							</h3>
 							<p className="text-xs text-muted-foreground">
 								These are upstream routing events, not terminal client failures.
 								Telemetry is post-deployment only; historical routing attempts
@@ -224,23 +260,29 @@ export function RoutingCardView({
 							</p>
 						</div>
 						{routingAttempts.status === "loading" && (
-							<p className="text-sm text-muted-foreground" role="status">
-								Loading routing-attempt summary…
-							</p>
+							<LoadingState
+								size="inline"
+								label="Loading routing-attempt summary"
+							/>
 						)}
 						{routingAttempts.status === "error" && (
-							<p className="text-sm text-muted-foreground" role="alert">
-								Routing-attempt summary is unavailable.
-							</p>
+							<ErrorState
+								size="inline"
+								title="Routing-attempt summary could not load"
+								message={routingAttempts.message}
+								onRetry={onRetryRoutingAttempts}
+								retryDisabled={retryRoutingAttemptsDisabled}
+							/>
 						)}
 						{routingAttempts.status === "success" &&
 							(routingAttempts.data.totalAttempts === 0 ? (
-								<p className="text-sm text-muted-foreground">
-									No upstream routing attempts in this window.
-								</p>
+								<EmptyState
+									size="inline"
+									title="No upstream routing attempts in this window."
+								/>
 							) : (
 								<div className="space-y-2 text-sm">
-									<p>
+									<p className="tabular-nums">
 										{routingAttempts.data.totalAttempts} attempts across{" "}
 										{routingAttempts.data.distinctRequests} logical requests
 									</p>
@@ -266,8 +308,8 @@ export function RoutingCardView({
 									>
 										{routingAttempts.data.byReasonScope.map((row) => (
 											<li key={`${row.reason}:${row.scope}`}>
-												<span className="font-medium">
-													{row.reason} · {row.scope}
+												<span className="font-medium" title={row.reason}>
+													{getErrorMeta(row.reason).title} · {row.scope}
 												</span>{" "}
 												{row.attemptCount} attempts; {row.recoveredRequests}{" "}
 												recovered; {row.terminalFailureRequests} terminal
@@ -286,6 +328,7 @@ export function RoutingCardView({
 }
 
 export function RoutingCard() {
+	const { formatError } = useApiError();
 	const { data: strategyData, isLoading: strategyLoading } = useStrategy();
 	const setStrategy = useSetStrategy();
 	const { data: capacity, isLoading: capacityLoading } =
@@ -293,10 +336,10 @@ export function RoutingCard() {
 	const setCapacity = useSetModelCapacityRouting();
 	const routingAttempts = useRoutingAttemptSummary("24h");
 	const routingAttemptsView: RoutingAttemptSummaryViewState =
-		routingAttempts.isError
-			? { status: "error" }
-			: routingAttempts.data
-				? { status: "success", data: routingAttempts.data }
+		routingAttempts.data !== undefined
+			? { status: "success", data: routingAttempts.data }
+			: routingAttempts.isError
+				? { status: "error", message: formatError(routingAttempts.error) }
 				: { status: "loading" };
 
 	return (
@@ -310,6 +353,10 @@ export function RoutingCard() {
 			onCapacityChange={(mode) => setCapacity.mutate(mode)}
 			capacityDisabled={capacityLoading || setCapacity.isPending}
 			routingAttempts={routingAttemptsView}
+			onRetryRoutingAttempts={() => routingAttempts.refetch()}
+			retryRoutingAttemptsDisabled={routingAttempts.isFetching}
+			strategySaveFailed={setStrategy.isError}
+			capacitySaveFailed={setCapacity.isError}
 		/>
 	);
 }

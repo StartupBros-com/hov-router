@@ -5,7 +5,7 @@
 ### Currently Supported Providers
 - **Anthropic** - Single provider with two modes:
   - **console mode**: Standard Claude API (console.anthropic.com)
-  - **max mode**: Claude Code (claude.ai)
+  - **claude-oauth mode**: Claude Code (claude.ai)
 - **Vertex AI** - Google Cloud's Claude on Vertex AI:
   - Uses Google Cloud authentication (gcloud or service accounts)
   - Supports all Claude models via Vertex AI
@@ -40,13 +40,11 @@
   - Supports custom endpoints (local/LAN/self-hosted)
   - No real API key required
 - **Ollama Cloud** - Hosted Ollama at ollama.com:
-  - Uses Ollama Cloud's `/api/chat` endpoint
+  - Forwards Anthropic-format `/v1/messages` requests to `https://ollama.com` without format conversion
   - Model mapping required (e.g., `claude-sonnet-4-6` → `deepseek-v4-flash:cloud`)
   - Bearer token authentication via API key
-  - Converts Anthropic-format requests to Ollama native `/api/chat` format
-  - Converts NDJSON streaming responses back to Anthropic SSE
 - **Meta** (`meta`) - Meta Model API at `https://api.meta.ai`:
-  - `meta` is the canonical provider identifier; legacy `muse-spark` is accepted only for server-side HTTP ingress compatibility
+  - `meta` is the provider identifier; `POST /api/accounts/muse-spark` answers `410 Gone` from 7.0.0, so add accounts with `POST /api/accounts/meta`
   - Anthropic-compatible Messages endpoint (`/v1/messages`, `/v1/messages/count_tokens`)
   - Models `muse-spark-1.2` (default), `muse-spark-1.1`, `muse-spark-1.2-contributor`
   - Bearer token authentication via API key
@@ -84,13 +82,13 @@
 
 ## Overview
 
-The better-ccflare providers system is a modular architecture designed to support multiple AI service providers through a unified interface. Currently, it implements support for Anthropic's services through a single provider that can operate in two modes:
+The HoV Router providers system is a modular architecture designed to support multiple AI service providers through a unified interface. Currently, it implements support for Anthropic's services through a single provider that can operate in two modes:
 
 ### Supported Providers
 
 1. **Anthropic Provider** - Provides access to:
    - **Claude API** (console mode) - Standard API access via console.anthropic.com
-   - **Claude Code** (max mode) - Enhanced access via claude.ai
+   - **Claude Code** (claude-oauth mode) - Enhanced access via claude.ai
    - OAuth authentication with PKCE security
    - Token health monitoring with automatic refresh (30-minute buffer)
 
@@ -105,7 +103,7 @@ The better-ccflare providers system is a modular architecture designed to suppor
 3. **NanoGPT Provider** - Provides access to:
    - **NanoGPT API** - High-performance GPT models with competitive pricing
    - Supports GLM-4.5, GLM-4.5-Air, GLM-4.6, and GLM-4.6-Air models
-   - Dynamic pricing fetch with 24-hour cache from nano-gpt.com API
+   - Dynamic pricing fetch with 24-hour cache from nano-gpt.com API (skipped when `CF_PRICING_OFFLINE=1`)
    - API key authentication
    - Full Anthropic-compatible API format
 
@@ -146,14 +144,13 @@ The better-ccflare providers system is a modular architecture designed to suppor
 
 10. **Ollama Cloud Provider** - Provides access to:
    - **Ollama Cloud hosted API** at ollama.com
-   - Converts Anthropic-format requests to Ollama native `/api/chat` format
-   - NDJSON streaming responses converted back to Anthropic SSE
+   - Forwards Anthropic-format `/v1/messages` requests unchanged; no format conversion
    - Bearer token authentication via API key
    - Model mapping required (configured via `model_mappings` on account)
 
 11. **Meta Provider** (`meta`) - Provides access to:
     - **Meta Model API** at `https://api.meta.ai` via its Anthropic-compatible Messages endpoint
-    - `meta` is the canonical provider identifier. Legacy `muse-spark` is server-side HTTP ingress compatibility only; it is not the provider identifier to configure.
+    - `meta` is the provider identifier. The old `POST /api/accounts/muse-spark` route answers `410 Gone` from 7.0.0; use `POST /api/accounts/meta`.
     - Models `muse-spark-1.2` (default), `muse-spark-1.1`, and `muse-spark-1.2-contributor`
     - 1,048,576-token context window; 131,072-token maximum output
     - Bearer token authentication (`Authorization: Bearer`), not `x-api-key`
@@ -297,7 +294,7 @@ getOAuthConfig(mode: "console" | "claude-oauth" = "console"): OAuthConfig {
 
 **Mode Differences:**
 - **console mode**: Uses the standard Claude API via console.anthropic.com
-- **max mode**: Uses Claude Code via claude.ai for enhanced capabilities
+- **claude-oauth mode**: Uses Claude Code via claude.ai for enhanced capabilities
 - Both modes use the same API endpoint (api.anthropic.com) for actual requests
 
 **Client ID Configuration:**
@@ -318,9 +315,8 @@ The ZaiProvider extends the BaseProvider class and implements Z.ai-specific func
 
 1. **API Key Authentication**: Uses `x-api-key` header instead of OAuth
 2. **No Tier Information**: Returns null from `extractTierInfo()` - no tier information is used
-3. **Usage Extraction**: Parses token usage from both streaming and non-streaming responses (similar to Anthropic)
-4. **Request Routing**: Routes all requests to `https://api.z.ai/api/anthropic`
-5. **Compatible Response Format**: Z.ai responses follow the same format as Anthropic's API
+3. **Request Routing**: Routes all requests to `https://api.z.ai/api/anthropic`
+4. **Compatible Response Format**: Z.ai responses follow the same format as Anthropic's API
 
 ### Z.ai Request Routing
 
@@ -353,13 +349,19 @@ prepareHeaders(headers: Headers, accessToken?: string, apiKey?: string): Headers
 
 The API key is stored in the `api_key` field of the account record for consistency with the authentication system.
 
+### Z.ai Peak-Hours Pause
+
+A zai account can be paused automatically during Z.ai's peak hours: Monday to Friday, 14:00-18:00 Singapore time (UTC+8). It is off by default and set per account, from the peak-hours toggle on a zai account in the dashboard or with `POST /api/accounts/:id/peak-hours-pause` and `{"enabled": 1}` (or `0`). Any other provider gets a `400`.
+
+A job in `packages/proxy/src/zai-peak-hours-pause.ts` runs once at startup and then every minute. During peak hours it pauses each opted-in account that is not already paused, with `pause_reason = 'peak_hours'`. Outside them it resumes only accounts whose `pause_reason` is still `peak_hours`, so a manual pause or any other pause is never lifted. Turning the setting off lifts a peak-hours pause at once.
+
 ## DeepSeekProvider Implementation
 
 The `DeepSeekProvider` (`deepseek`) extends `BaseAnthropicCompatibleProvider` and targets DeepSeek's native Anthropic-compatible API at `https://api.deepseek.com`. It uses an API key in the `x-api-key` header and preserves Claude request model IDs so DeepSeek can apply its server-side family remapping. `deepseek-v4-flash` is a response usage/cost-attribution fallback when DeepSeek omits the response model; it does not rewrite outbound request model. It inherits the same request/response compatibility pattern as Minimax, and account-specific `model_mappings` remain available when an explicit mapping is required.
 
 ## MetaProvider Implementation
 
-The MetaProvider (`meta`) extends `BaseAnthropicCompatibleProvider` and serves Meta models through the Meta Model API. The legacy `muse-spark` name is retained only as server-side HTTP ingress compatibility; model IDs such as `muse-spark-1.2` are unchanged.
+The MetaProvider (`meta`) extends `BaseAnthropicCompatibleProvider` and serves Meta models through the Meta Model API. Model IDs such as `muse-spark-1.2` keep their names.
 
 ### Key Features
 
@@ -479,15 +481,12 @@ export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
 
 #### Step 2: Add Vertex AI Account
 
+The CLI's `--mode` list does not include `vertex-ai`, so add the account from the dashboard (**Add Account**, then **Vertex AI (Google Cloud)**) or with the HTTP API, which requires `projectId` and `region`:
+
 ```bash
-# Using environment variables (recommended)
-export ANTHROPIC_VERTEX_PROJECT_ID=your-project-id
-export CLOUD_ML_REGION=global
-
-bun run cli --add-account vertex-claude --mode vertex-ai --priority 0
-
-# Or enter details interactively
-bun run cli --add-account vertex-claude --mode vertex-ai
+curl -X POST http://localhost:8080/api/accounts/vertex-ai \
+  -H "Content-Type: application/json" \
+  -d '{"name": "vertex-claude", "projectId": "your-project-id", "region": "global", "priority": 0}'
 ```
 
 #### Step 3: Test the Account
@@ -536,7 +535,7 @@ The `OpenAICompatibleProvider` (registered as `"openai-compatible"`) enables ful
 
 ### Architecture
 ```
-Anthropic Client → better-ccflare Proxy → OpenAI Provider (OpenRouter, etc.) → Transformed Response → Client
+Anthropic Client → hov-router Proxy → OpenAI Provider (OpenRouter, etc.) → Transformed Response → Client
 ```
 - **Path conversion**: `/v1/messages` → `/v1/chat/completions`
 - **Model mapping**: `claude-3-haiku` → `openai/gpt-5-mini` (via `model-mapping.ts`)
@@ -582,10 +581,26 @@ refreshToken(account): { accessToken: apiKey, expiresAt: +1yr }
 
 ### Error Handling
 - `parseRateLimit()`: Always `isRateLimited: false` (handles 429 inline)
-- Usage extraction from final chunk
+- Usage: the converter copies the final chunk's OpenAI usage into the Anthropic stream, where the usage collector reads it
 
 ### Tool Calling
 Full support: Anthropic `tools` ↔ OpenAI `tools`, streaming args accumulated.
+
+### Gemini through Google's OpenAI-compatible endpoint
+An `openai-compatible` account whose endpoint host is `generativelanguage.googleapis.com` gets Gemini handling. There is no separate provider name. Set the endpoint to `https://generativelanguage.googleapis.com/v1beta/openai` and the API key to a Gemini API key, which Google bills per token to the key's Cloud project. Do not put a Gemini subscription login (Antigravity, Gemini CLI) behind Router: Google's FAQ for those plans does not permit exporting their credentials, proxying them as a raw model, or pooling them.
+
+Changes made only for that host:
+- **URL:** Router appends `/chat/completions` to the endpoint as given, with no `/v1` and no query string. Google answers HTTP 400 to any query parameter it does not know, including Claude Code's `?beta=true`.
+- **Effort:** Router sends the flat `reasoning_effort` field, since Google answers 400 to the nested `reasoning` object. `max` and `ultra` become `xhigh`, the highest level Gemini accepts, and `minimal` becomes `low`, since `gemini-4-neon` answers 400 to it.
+- **Thought signatures:** Gemini signs each tool call (`extra_content.google.thought_signature`) and answers 400 when the next request leaves the signature off. Router keeps it inside the tool_use id it gives the client (`<id>__hrts__<base64url>`) and puts it back on the outbound call. A message whose tool calls carry no signature, such as history from another model, gets Google's documented placeholder `skip_thought_signature_validator` on its first call. Every other upstream gets the id with the suffix removed, at the one transform every send passes through, so a conversation can move off Gemini without its tool history: Bedrock, for one, drops a tool pair whose id is over 64 characters.
+- **Usage:** `completion_tokens` leaves out thinking tokens, so output tokens are counted as `total_tokens - prompt_tokens` when that is larger.
+
+Changes that apply to every OpenAI-compatible upstream, found on Gemini:
+- Streamed tool calls without an `index` take slots by the qwen-code rule (a new id at an occupied slot moves to the lowest free slot once the occupant's arguments parse). Tool calls that end with `finish_reason: "stop"` report `stop_reason: "tool_use"`.
+- An error object wrapped in a one-element array, as Google sends it, is unwrapped so the client sees the upstream message.
+- Cost comes from the models.dev `google` section, which wins over reseller copies of the same model id.
+
+To keep the key out of the pool, give the account an [exact-account route profile](configuration.md#bounded-exact-account-profiles) with `"exclusiveAccount": true`, `"expectedProvider": "openai-compatible"` and `"expectedPhysicalModel": "gemini-4-neon"`; Claude Code then picks it as `claude-bccf-route-<id>`. Claude Code's WebSearch tool does not run on this adapter; see [Subscription WebSearch helper opt-in](configuration.md#subscription-websearch-helper-opt-in).
 
 ### CLI Testing (OpenRouter free model)
 ```bash
@@ -615,12 +630,13 @@ The `XaiProvider` (registered as `"xai"`) extends `OpenAICompatibleProvider`, re
 
 1. **OAuth Authentication**: Unlike most OpenAI-compatible accounts (API-key only), xAI supports OAuth via a refresh-token grant against `auth.x.ai/oauth2/token`. `refreshToken()` posts `grant_type=refresh_token` with the account's stored refresh token and a fixed client ID (`XAI_DEFAULT_CLIENT_ID`), and preserves the OAuth server's machine-readable error code (e.g. `invalid_grant`) ahead of the human description so the token manager can detect a dead refresh token and prompt re-auth.
 2. **Request Routing**: `buildUrl()` targets `https://api.x.ai/v1` by default (`XAI_DEFAULT_ENDPOINT`), or a validated `account.custom_endpoint`. It converts `/v1/messages` to `/v1/chat/completions` the same way the base OpenAI-compatible provider does.
-3. **Default Model Mapping**: All four Claude families (opus, sonnet, haiku, fable) map to `grok-4.7` by default (`XAI_MODEL_MAPPINGS`, compiled at build time). This map is registered as a live-editable "provider model default" factory (`registerProviderModelDefaultFactory("xai", ...)`), so it can be overridden globally via the config-driven override layer — gated behind `CCFLARE_MODEL_DEFAULTS_PROVIDERS` (see `docs/configuration.md`). Note that gate covers only the operator-override editing surface; it does not gate the derived/factory layers below. `beforeConvert()` injects the resolved mapping onto the account only when the account has no explicit `model_mappings` — an account's own pin is never cleared or modified by any of the layers below it, so removing a pin post-deploy falls through to whatever the current derived (or factory) default is at that moment, not to the value that was compiled in when the pin was first set. That fall-through happens only when the request is converted. A route profile's `expectedPhysicalModel` guard runs earlier, at account selection, against the account's own `model_mappings`. So remove a pinned account's mapping only after dropping (or updating) any `expectedPhysicalModel` on profiles that name that account, or those profiles fail closed; see `docs/solutions/integration-issues/route-profile-expected-physical-model-checked-before-provider-defaults.md`.
+3. **Default Model Mapping**: All four Claude families (opus, sonnet, haiku, fable) map to `grok-4.7` by default (`XAI_MODEL_MAPPINGS`, compiled at build time). This map is registered as a live-editable "provider model default" factory (`registerProviderModelDefaultFactory("xai", ...)`), so it can be overridden globally via the config-driven override layer — gated behind `HOV_ROUTER_MODEL_DEFAULTS_PROVIDERS` (see `docs/configuration.md`). Note that gate covers only the operator-override editing surface; it does not gate the derived/factory layers below. `beforeConvert()` injects the resolved mapping onto the account only when the account has no explicit `model_mappings` — an account's own pin is never cleared or modified by any of the layers below it, so removing a pin post-deploy falls through to whatever the current derived (or factory) default is at that moment, not to the value that was compiled in when the pin was first set. That fall-through happens only when the request is converted. A route profile's `expectedPhysicalModel` guard runs earlier, at account selection, against the account's own `model_mappings`. So remove a pinned account's mapping only after dropping (or updating) any `expectedPhysicalModel` on profiles that name that account, or those profiles fail closed; see `docs/solutions/integration-issues/route-profile-expected-physical-model-checked-before-provider-defaults.md`.
    - **Catalog-derived override (`packages/providers/src/providers/xai/catalog-defaults.ts`)**: on every models.dev catalog load (see item 7 below), `deriveXaiCatalogDefaults()` picks the newest "bare" release id matching `/^grok-\d+(\.\d+)?$/` (e.g. `grok-5`, not `grok-5-fast-beta`) by the catalog's `release_date` field — a plain string comparison, deliberately not a parsed version-number comparison, so a decoy id that merely *looks* numerically larger (`grok-4.20`) can't outrank a genuinely newer release. Entries with no `release_date` or explicitly marked `tool_call: false` are excluded; `tool_call` left unset is not evidence of `false` and does not exclude an entry. The pick is monotonic — a candidate older than the already-accepted one is ignored outright, so a transient or stale catalog load can never roll xai's default backward — and is published via `setDerivedProviderWideModelDefaults("xai", ...)`, which sits below an account's own derived listing (there is none for xai) but above the compiled `XAI_MODEL_MAPPINGS` factory default in `resolveProviderModelDefault`'s precedence chain. A change logs once at `warn`, naming the old and new model. This derivation is purely reactive to an actual catalog load happening somewhere in the process (dashboard model listing, cost estimation, etc.) — there is deliberately no eager warmup at import time, so a process that never triggers a catalog load keeps the compiled default until one does.
 4. **Streaming Usage Chunk**: `afterConvert()` sets `stream_options.include_usage = true` on streamed requests so xAI returns a final usage chunk, improving token accounting.
-5. **Cache-Native Conversation Affinity (opt-in)**: When `CCFLARE_XAI_CACHE_NATIVE=1`, the proxy derives a privacy-safe conversation id from the client's Claude session id (one-way SHA-256 hash, raw session id never leaves the process) and attaches it as the `x-grok-conv-id` header on requests to `api.x.ai`, with sticky account affinity so a conversation keeps landing on the account that owns its upstream cache partition. This is fully documented in `docs/configuration.md` (env var) and `docs/api-http.md` (header/routing behavior); the implementation lives in `packages/providers/src/providers/xai/cache-native.ts` and is wired into `packages/proxy/src/handlers/account-selector.ts` and `packages/proxy/src/proxy.ts`. The feature is a strict no-op (never sends the header, never influences routing) unless explicitly enabled, and only applies when the account targets xAI's official `api.x.ai` host — custom/proxy xAI endpoints are excluded since conv-id partitioning is only meaningful against xAI's own cache.
+5. **Cache-Native Conversation Affinity (opt-in)**: When `HOV_ROUTER_XAI_CACHE_NATIVE=1`, the proxy derives a privacy-safe conversation id from the client's Claude session id (one-way SHA-256 hash, raw session id never leaves the process) and attaches it as the `x-grok-conv-id` header on requests to `api.x.ai`, with sticky account affinity so a conversation keeps landing on the account that owns its upstream cache partition. This is fully documented in `docs/configuration.md` (env var) and `docs/api-http.md` (header/routing behavior); the implementation lives in `packages/providers/src/providers/xai/cache-native.ts` and is wired into `packages/proxy/src/handlers/account-selector.ts` and `packages/proxy/src/proxy.ts`. The feature is a strict no-op (never sends the header, never influences routing) unless explicitly enabled, and only applies when the account targets xAI's official `api.x.ai` host — custom/proxy xAI endpoints are excluded since conv-id partitioning is only meaningful against xAI's own cache.
 6. **Context window advertisement**: Grok 4.5, 4.6, and 4.7 have a 500,000-token xAI window in the bundled fallback table (`packages/core/src/xai.ts`). `resolveXaiContextWindow()` is catalog-first, though: it consults the most recently loaded models.dev "xai" section (via the synchronous `getCatalogModelSummaries("xai")`, exact id then longest-id-prefix match) before ever falling back to the bundled table, and rejects a catalog `limit.context` value outside a [8,000, 10,000,000] sanity bound as a data error rather than trusting it verbatim. This means a new xAI release's window is picked up from the catalog with no code change, as long as models.dev publishes it under the model's own id or an id-prefixed variant. For official `api.x.ai` accounts, the OpenAI→Anthropic stream transform attaches Codex-shaped `message_delta.context_window` (`context_window_size`) with whichever window resolved, so Claude Code autocompacts before that hard stop. Custom xAI-compatible endpoints do not inherit this limit, and original `grok-4` is not treated as 500k.
 7. **Long-context tier pricing (`packages/core/src/pricing.ts`)**: when a model's total prompt tokens (input + cache_read + cache_creation) exceed a models.dev-published long-context tier threshold, `estimateCostUSD()` prices the *whole* request at that tier's rates for every token kind, not just the excess — matching xAI's and Anthropic's own published long-context pricing convention (models.dev's schema and docs are silent on whole-request vs. excess-only billing, so this is the documented default rather than an assumption). The resolver prefers a model's explicit `cost.tiers` array over the legacy `cost.context_over_200k` field when both are present (the latter is models.dev's own mechanically-generated mirror of a single `tiers` entry with `size >= 200_000`); a tier that doesn't define a particular cost kind (e.g. no distinct tiered `cache_write` rate) falls back to the model's flat rate for that kind only. A model with no tiers at all prices exactly as before this feature shipped.
+8. **Billing label**: a request to an xAI account is recorded as `plan`, like the other subscription providers, because the account signs in with Grok CLI OAuth and draws on Grok Build credits that reset weekly. The label is the provider's `defaultBillingType` in `packages/types/src/provider-config.ts`, and it applies only when the account sets no billing type. It is a label, not a price: `cost_usd` stays the list-price estimate. The recorder has no xAI overage signal, so a request xAI serves from extra credits beyond the weekly pool is also recorded as `plan`.
 
 ## CodexProvider Implementation
 
@@ -636,15 +652,15 @@ The `CodexProvider` (registered as `"codex"`) extends `BaseProvider` directly ra
 2. **Request Format Conversion**: `transformRequestBody()` converts Anthropic `/v1/messages` request bodies into the Responses API's `input` array of `CodexMessage` / `function_call` / `function_call_output` items — a structurally different shape from Anthropic's `messages` array (tool calls and their results are top-level input items rather than nested content blocks). System/developer roles collapse to `system`, and structured (non-text) tool-result blocks larger than 8,192 characters are replaced with a size marker to avoid bloating context and destroying prompt-cache reuse.
 3. **Response Format Conversion**: `processResponse()` converts the Responses API's SSE event stream back into Anthropic-shaped SSE (`transformStreamingResponse`) or, for clients that requested a non-streaming response, buffers and converts it into a single Anthropic JSON message (`transformSseResponseToJson`) — Codex always streams upstream regardless of what the client asked for.
 4. **Synthetic `count_tokens` Endpoint**: Codex has no native token-counting endpoint. Requests to `/v1/messages/count_tokens` are intercepted and answered locally with a conservative character-based estimate (`CODEX_SYNTHETIC_COUNT_TOKENS_URL`), rather than being forwarded upstream.
-5. **Default Model Mapping Derived Live, Not Compiled**: `mapModel()` resolves each Claude family (opus/sonnet/haiku/fable) through `resolveProviderModelDefault("codex", family, accountId)`. Unlike other providers, Codex's factory default map is largely superseded at runtime: `packages/proxy/src/codex-model-catalog.ts` fetches the account's own model listing from `chatgpt.com/backend-api/codex/models` and derives a per-account family → model map from it (`deriveFamilyDefaults`), because the compiled guess (`gpt-5.3-codex` for opus/sonnet) 400s on ChatGPT-subscription accounts that don't support that model. See `docs/configuration.md` for the full precedence chain and the `CCFLARE_MODEL_DEFAULTS_PROVIDERS` override layer.
-6. **Reasoning Effort & Prompt Caching**: Requests carry a `reasoning.effort` resolved via `resolveReasoningEffort()`, and — enabled by default, opt-out via `CCFLARE_CODEX_PROMPT_CACHE_KEY=0` — a derived `prompt_cache_key` (session + instructions + first input item, hashed) attached only when the account resolves to OpenAI's own `chatgpt.com`/`api.openai.com` hosts. See `docs/configuration.md` for both env vars.
+5. **Default Model Mapping Derived Live, Not Compiled**: `mapModel()` resolves each Claude family (opus/sonnet/haiku/fable) through `resolveProviderModelDefault("codex", family, accountId)`. Unlike other providers, Codex's factory default map is largely superseded at runtime: `packages/proxy/src/codex-model-catalog.ts` fetches the account's own model listing from `chatgpt.com/backend-api/codex/models` and derives a per-account family → model map from it (`deriveFamilyDefaults`), because the compiled guess (`gpt-5.3-codex` for opus/sonnet) 400s on ChatGPT-subscription accounts that don't support that model. See `docs/configuration.md` for the full precedence chain and the `HOV_ROUTER_MODEL_DEFAULTS_PROVIDERS` override layer.
+6. **Reasoning Effort & Prompt Caching**: Requests carry a `reasoning.effort` resolved via `resolveReasoningEffort()`, and — enabled by default, opt-out via `HOV_ROUTER_CODEX_PROMPT_CACHE_KEY=0` — a derived `prompt_cache_key` (session + instructions + first input item, hashed) attached only when the account resolves to OpenAI's own `chatgpt.com`/`api.openai.com` hosts. See `docs/configuration.md` for both env vars.
 7. **Rate Limit Detection**: `parseRateLimit()` reads Codex's `x-codex-primary-reset-at` / `x-codex-secondary-reset-at` (and legacy `x-codex-5h-reset-at` / `x-codex-7d-reset-at`) headers, using the soonest reset time; only HTTP 429 is treated as a hard rate limit.
 8. **On-Demand Usage Probe (the dashboard refresh button)**: Codex has no free usage endpoint — `supportsUsageTracking` is `false` and there is no polling, so the card's quota bars normally only update when real traffic happens to carry the `x-codex-*` headers. `POST /api/accounts/:id/refresh-usage` fills that gap by sending one deliberately minimal `/responses` request (a single `.`, `instructions: "ping"`, `stream: true`, `store: false`) and cancelling the body as soon as the headers are read (`packages/providers/src/providers/codex/on-demand-fetch.ts`). Three choices in that request are non-obvious and each fixed a real failure:
    - **The model comes from the account's own listing, not from a constant.** An unknown model name is rejected *before* quota accounting, so a stale name returns a 400 with **no** `x-codex-*` headers at all and the refresh has nothing to report — which is exactly how a hardcoded `gpt-5-codex` broke it on ChatGPT-subscription accounts. `lowestTierCodexModel()` reads the same listing that feeds the family mapping. `CODEX_PING_MODEL` remains only as the blind fallback for an account whose listing has never been readable.
    - **It pings the weakest listed model, not the frontier one.** The headers report the *subscription's* windows, not the model's, so the frontier model buys nothing here and costs the most per ping. `normalize()` sorts by OpenAI's own `priority`, so position is the tier: the last entry is the weakest, and nothing needs maintenance when OpenAI reshuffles the list. A one-model plan still gets that model.
    - **`reasoning.effort` is pinned to `"low"`.** A body-level parameter the model dislikes is rejected *after* accounting, so the usage headers still arrive — the opposite of the model-name case. `"low"` is the cheapest effort every measured model accepts.
 
-   This probe spends quota, and the button's tooltip says so. It fires only on an explicit click; the periodic probe is a separate mechanism with different rules (see `docs/auto-refresh.md`).
+   This probe spends quota, and the button's tooltip says so. It fires only on an explicit click; nothing sends it on a schedule.
 
 ## QwenProvider Implementation
 
@@ -657,7 +673,7 @@ The `QwenProvider` (registered as `"qwen"`) extends `OpenAICompatibleProvider`, 
 
 1. **Device-Code OAuth Authentication**: Qwen uses an RFC 8628 OAuth 2.0 Device Authorization Grant with PKCE against `chat.qwen.ai` (`initiateDeviceFlow()` / `pollForToken()` / `refreshQwenTokens()` in `device-oauth.ts`) rather than the redirect-based PKCE flow Anthropic uses.
 2. **Fixed Header Set**: `prepareHeaders()` builds a clean header set from scratch (not extending the incoming client headers) — DashScope is sensitive to unexpected headers and can 429 on them. It sets Qwen/DashScope-specific headers (`X-DashScope-CacheControl`, `X-DashScope-AuthType: qwen-oauth`, etc.) plus a fixed set of Stainless-SDK headers (`X-Stainless-Lang`, `X-Stainless-Runtime`, etc.) that `portal.qwen.ai` validates to confirm the request looks like it came from the official OpenAI Node SDK.
-3. **Default Model Mapping**: All four Claude families map to a single `coder-model` (`QWEN_MODEL_MAPPINGS`), registered as a live-editable provider model default factory the same way as xAI, gated behind `CCFLARE_MODEL_DEFAULTS_PROVIDERS`.
+3. **Default Model Mapping**: All four Claude families map to a single `coder-model` (`QWEN_MODEL_MAPPINGS`), registered as a live-editable provider model default factory the same way as xAI, gated behind `HOV_ROUTER_MODEL_DEFAULTS_PROVIDERS`.
 4. **System Prompt Sanitization for Qwen Code Identity**: `afterConvert()` rewrites the converted system message: it swaps the Claude Code identity line for a Qwen Code one, replaces `CLAUDE.md` references with `QWEN.md`, redirects the feedback/help lines to Qwen Code's own commands, and drops lines that reference Claude-specific model names or CLI availability (`sanitizeForQwen()`). It also strips Anthropic billing-header text blocks and enables `vl_high_resolution_images` for vision support.
 5. **Rate Limits Handled Upstream**: `parseRateLimit()` always reports `isRateLimited: false` — Qwen enforces its own quota via inline 403 responses rather than the OpenAI-style rate-limit headers other providers parse.
 6. **Streaming Tool-Call Buffering**: Per this repo's Qwen conventions (mirrored from the `qwen-code` reference implementation), DashScope sends incremental (not cumulative) tool-call argument chunks; the shared OpenAI-compatible streaming transform buffers these and emits complete JSON at stream end rather than assuming cumulative deltas.
@@ -738,7 +754,7 @@ export OPENAI_COMPATIBLE_MODEL_MAPPINGS='{
 
 ### Model Discovery
 
-Beyond the static mapping table above, better-ccflare can ask an OpenAI-compatible endpoint what models it actually serves, at two different points in an account's lifecycle:
+Beyond the static mapping table above, HoV Router can ask an OpenAI-compatible endpoint what models it actually serves, at two different points in an account's lifecycle:
 
 - **Before the account is saved** — the add-account wizard's "Discover models" step calls `POST /api/models/preview` with the credential/endpoint pair the user just typed in, before anything is persisted. This is a one-shot check: it shares no cache or state with the saved-account path below, grants no routing eligibility, and creates nothing. See [`POST /api/models/preview`](api-http.md#post-apimodelspreview).
 - **After the account is saved** — `GET /api/models?provider=openai-compatible&accountId=<id>` returns that account's own live listing, each entry tagged `source: "account"` to distinguish it from the built-in/reference model lists `GET /api/models?provider=<name>` (no `accountId`) falls back to for other providers. See [`GET /api/models`](api-http.md#get-apimodels) for the full scoped-query reference, including the equivalent `provider=codex` listing.
@@ -747,41 +763,21 @@ Both paths call the same underlying OpenAI-compatible `/models` discovery, but t
 
 ### Usage Examples
 
-**OpenRouter:**
+The CLI adds an OpenAI-compatible account interactively. It takes only `--add-account`, `--mode` and `--priority`, then prompts for the API key, the endpoint URL and optional custom model mappings:
+
 ```bash
-better-ccflare --add-account openrouter-account \
-  --provider openai-compatible \
-  --api-key sk-or-v1-... \
-  --endpoint https://openrouter.ai/api/v1 \
-  --priority 10  # Lower priority = higher preference
+hov-router --add-account together-account --mode openai-compatible --priority 20
 ```
 
-**Together AI:**
-```bash
-better-ccflare --add-account together-account \
-  --provider openai-compatible \
-  --api-key ... \
-  --endpoint https://api.together.xyz/v1 \
-  --priority 20  # Higher number = lower preference
-```
+At the endpoint prompt, enter the provider's OpenAI-compatible base URL:
 
-**Local Models (Ollama/LM Studio):**
-```bash
-better-ccflare --add-account local-models \
-  --provider openai-compatible \
-  --api-key dummy-key \
-  --endpoint http://localhost:11434/v1 \
-  --priority 99  # Use as last resort
-```
+| Provider | Endpoint |
+|---|---|
+| OpenRouter | `https://openrouter.ai/api/v1` |
+| Together AI | `https://api.together.xyz/v1` |
+| Local Ollama | `http://localhost:11434/v1` |
 
-**Custom Model Mappings via JSON Configuration:**
-```bash
-# Store custom mappings in custom_endpoint as JSON
-better-ccflare --add-account custom-provider \
-  --provider openai-compatible \
-  --api-key sk-... \
-  --endpoint '{"modelMappings": {"opus": "gpt-4-turbo", "haiku": "gpt-3.5-turbo"}}'
-```
+Lower priority numbers are preferred. For a non-interactive setup, or to supply model mappings as JSON, use `POST /api/accounts/openai-compatible` as the Vercel recipe below does. OpenRouter also has a dedicated account type, added from the dashboard or with `POST /api/accounts/openrouter`; the CLI's `--mode` list does not include it.
 
 ### Usage Example: Vercel AI Gateway catch-all lane
 
@@ -836,7 +832,8 @@ on any failure.
 The CLI's `--add-account <name> --mode openai-compatible` flow is interactive (it
 prompts for API key, endpoint, priority, and model mappings), so for a non-interactive
 rollout use the HTTP API instead. `POST /api/accounts/openai-compatible` accepts the
-full account shape as JSON, including a `paused` field that creates the row already
+full account shape as JSON (every API-key provider's create route takes the same
+`paused` field, see [Creating an account paused](api-http.md#creating-an-account-paused)), including a `paused` field that creates the row already
 paused (`paused = 1`, `pause_reason = 'manual'`):
 
 ```bash
@@ -918,7 +915,7 @@ buildUrl(path: string, query: string): string {
 }
 ```
 
-**Important**: Both console and max modes use the same API endpoint. The mode only affects:
+**Important**: Both console and claude-oauth modes use the same API endpoint. The mode only affects:
 - OAuth authorization flow (which frontend to use)
 - Account priority configuration
 - Rate limits based on subscription type
@@ -927,17 +924,13 @@ buildUrl(path: string, query: string): string {
 
 1. **Token Refresh**: Handles OAuth token refresh automatically with detailed error logging
 2. **Rate Limit Detection**: Distinguishes between hard limits and soft warnings
-3. **Usage Extraction**: Parses token usage from both streaming and non-streaming responses
-   - For streaming: Captures initial usage from `message_start` event (capped at 64KB)
-   - For non-streaming: Extracts complete usage from JSON response
-   - Includes cache token breakdown (cache read, cache creation)
-4. **Rate Limit Status**: Automatically detects rate limit status from response headers
-5. **Header Management**: 
+3. **Rate Limit Status**: Automatically detects rate limit status from response headers
+4. **Header Management**: 
    - Removes compression headers (`accept-encoding`, `content-encoding`)
    - Sanitizes proxy headers using `sanitizeProxyHeaders` utility
    - Adds Bearer token authentication
-6. **Streaming Response Capture**: Captures initial streaming responses for analytics
-7. **Cost Tracking**: Extracts cost information from `anthropic-billing-cost` header
+
+The provider does not read token usage. The usage collector (`packages/proxy/src/usage-collector.ts`) reads it once per request, from the reply body or its stream events, including the cache read and cache creation counts. On a non-streaming Anthropic reply, a finite, non-negative `anthropic-billing-cost` header replaces the cost estimated from the pricing catalogue.
 
 ### Rate Limit Status Types
 
@@ -955,24 +948,6 @@ const SOFT_WARNING_STATUSES = new Set([
   "allowed_warning",
   "queueing_soft"
 ]);
-```
-
-### Usage Information Extraction
-
-The provider extracts detailed usage information from responses:
-
-```typescript
-interface UsageInfo {
-  model?: string;
-  promptTokens?: number;
-  completionTokens?: number;
-  totalTokens?: number;
-  costUsd?: number;
-  inputTokens?: number;
-  cacheReadInputTokens?: number;
-  cacheCreationInputTokens?: number;
-  outputTokens?: number;
-}
 ```
 
 ## Provider Interface
@@ -999,7 +974,6 @@ export interface Provider {
   
   // Optional features
   extractTierInfo?(response: Response): Promise<number | null>;
-  extractUsageInfo?(response: Response): Promise<UsageInfo | null>;
   isStreamingResponse?(response: Response): boolean;
 }
 ```
@@ -1012,11 +986,10 @@ The BaseProvider abstract class provides default implementations for common func
 - **Rate limit parsing**: Checks unified headers first, then falls back to 429 status with retry-after header
 - **Response processing**: Default pass-through implementation
 - **Streaming detection**: Checks for `text/event-stream` or `stream` in content-type header
-- **Usage extraction**: Default returns null (no usage info)
 
 ## Account Priority System
 
-better-ccflare uses an account priority system to control request routing order:
+HoV Router uses an account priority system to control request routing order:
 
 | Priority | Value | Description |
 |----------|-------|-------------|
@@ -1031,9 +1004,9 @@ better-ccflare uses an account priority system to control request routing order:
 Accounts are selected based on their priority value (lower numbers = higher priority). The priority system works with the session-based load balancing strategy:
 
 ```bash
-better-ccflare --add-account primary-account --mode max --priority 0
-better-ccflare --add-account secondary-account --mode max --priority 10
-better-ccflare --add-account backup-account --mode max --priority 50
+hov-router --add-account primary-account --mode claude-oauth --priority 0
+hov-router --add-account secondary-account --mode claude-oauth --priority 10
+hov-router --add-account backup-account --mode claude-oauth --priority 50
 ```
 
 ### Priority-Based Load Balancing
@@ -1104,7 +1077,7 @@ When rate limited, accounts are temporarily blocked:
 The system supports two authentication methods:
 
 1. **OAuth Authentication** (Recommended)
-   - Used for both console and max modes
+   - Used for both console and claude-oauth modes
    - Provides automatic token refresh
    - Better security with short-lived access tokens
    - Supports PKCE for enhanced security
@@ -1133,9 +1106,9 @@ interface Account {
 
 ### Token Refresh Strategy
 
-1. **Proactive Refresh**: Refresh tokens 5 minutes before expiration
+1. **On-use Refresh**: Whenever a request, usage poll or other task needs a token, refresh it if it expires within 30 minutes (`TOKEN_SAFETY_WINDOW_MS`). There is no dedicated refresh job.
 2. **Reactive Refresh**: Refresh on 401 responses
-3. **Retry Logic**: Implement exponential backoff for refresh failures
+3. **Refresh Cooldown**: A failed refresh starts a 60-second cooldown for that account (`TOKEN_REFRESH_BACKOFF_MS`)
 4. **Concurrent Request Handling**: Prevent multiple simultaneous refreshes
 
 ## Adding New Providers
@@ -1216,7 +1189,7 @@ registry.registerProvider(new NewProvider());
 - [ ] Implement all required Provider interface methods
 - [ ] Handle provider-specific headers and authentication
 - [ ] Implement rate limit detection for the provider's format
-- [ ] Add usage tracking if supported by the provider
+- [ ] Return replies in Anthropic format, so the usage collector can read their token usage
 - [ ] Implement OAuth flow if the provider supports it
 - [ ] Add comprehensive error handling
 - [ ] Write unit and integration tests
@@ -1241,7 +1214,7 @@ This section intentionally does not track individual commits — provider code c
 git log --oneline -30 -- packages/providers/
 ```
 
-At a high level, the provider set has grown well beyond the original Anthropic/Vertex/Z.ai/OpenAI-Compatible lineup: xAI, Codex (OpenAI's ChatGPT/Codex Responses API), Qwen, Alibaba Coding Plan, AWS Bedrock, Kilo, and OpenRouter are all now registered (`packages/providers/src/index.ts`). Several providers (xAI, Codex, Qwen) also gained OAuth support and a live-editable default-model-mapping override layer (`CCFLARE_MODEL_DEFAULTS_PROVIDERS`, see `docs/configuration.md`), and Codex's default model map is now derived from the account's own live model listing rather than compiled in.
+At a high level, the provider set has grown well beyond the original Anthropic/Vertex/Z.ai/OpenAI-Compatible lineup: xAI, Codex (OpenAI's ChatGPT/Codex Responses API), Qwen, Alibaba Coding Plan, AWS Bedrock, Kilo, and OpenRouter are all now registered (`packages/providers/src/index.ts`). Several providers (xAI, Codex, Qwen) also gained OAuth support and a live-editable default-model-mapping override layer (`HOV_ROUTER_MODEL_DEFAULTS_PROVIDERS`, see `docs/configuration.md`), and Codex's default model map is now derived from the account's own live model listing rather than compiled in.
 
 ## Future Enhancements
 

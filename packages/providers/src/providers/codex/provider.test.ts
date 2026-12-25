@@ -8,9 +8,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BUFFER_SIZES } from "@better-ccflare/core";
-import { CODEX_LOGICAL_MODEL_FAMILY_HEADER } from "@better-ccflare/http-common";
-import { logBus } from "@better-ccflare/logger";
+import { BUFFER_SIZES } from "@hov-router/core";
+import { CODEX_LOGICAL_MODEL_FAMILY_HEADER } from "@hov-router/http-common";
+import { logBus } from "@hov-router/logger";
 import { setDerivedProviderModelDefaults } from "../../provider-model-defaults";
 import {
 	clearCodexAccountModelContextMetadata,
@@ -26,14 +26,10 @@ import { resolveCodexClientIdentity } from "./client-identity";
 import { fetchCodexUsageOnDemand } from "./on-demand-fetch";
 import {
 	CODEX_SINGLE_ORCHESTRATION_ROOT_ENV,
-	deriveConversationIdentity,
 	resetOrchestrationElectionForTest,
 } from "./orchestration-election";
 import {
-	CODEX_CACHE_KEY_CONTINUITY_PERCENT_ENV,
 	CODEX_CACHE_KEY_MODE_ENV,
-	CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV,
-	CODEX_CACHE_KEY_SESSION_PERCENT_ENV,
 	CODEX_DEFAULT_ENDPOINT,
 	CODEX_PING_MODEL,
 	CODEX_PROMPT_CACHE_KEY_ENV,
@@ -41,22 +37,9 @@ import {
 	CODEX_VERSION,
 	CodexProvider,
 	codexEventCommitsOutput,
-	deriveCodexCacheKeyContinuityBucket,
-	deriveCodexCacheKeySessionBucket,
-	readCodexCacheKeyContinuityPercent,
-	readCodexCacheKeyPrefixShardPercent,
-	readCodexCacheKeySessionPercent,
 	resolveCodexRequestModel,
 } from "./provider";
 import { CODEX_TRACE_DIR_ENV, CODEX_TRACE_HMAC_KEY_ENV } from "./trace";
-import {
-	CODEX_TURN_STATE_ACCOUNT_IDS_ENV,
-	CODEX_TURN_STATE_COHORT_IDS_ENV,
-	CODEX_TURN_STATE_MODELS_ENV,
-	CODEX_TURN_STATE_OBSERVE_ONLY_ENV,
-	CODEX_TURN_STATE_PERCENT_ENV,
-	deriveCodexTurnStateCohortId,
-} from "./turn-state";
 import { parseCodexUsageHeaders } from "./usage";
 
 const sseBody = (lines: string[]) => `${lines.join("\n")}\n`;
@@ -89,21 +72,13 @@ const readTraceRecords = (dir: string): Array<Record<string, unknown>> => {
 		.map((line) => JSON.parse(line) as Record<string, unknown>);
 };
 
-const CODEX_TURN_STATE_ENV_KEYS = [
-	CODEX_TURN_STATE_PERCENT_ENV,
-	CODEX_TURN_STATE_ACCOUNT_IDS_ENV,
-	CODEX_TURN_STATE_MODELS_ENV,
-	CODEX_TURN_STATE_COHORT_IDS_ENV,
-	CODEX_TURN_STATE_OBSERVE_ONLY_ENV,
-] as const;
-
 describe("Codex verified client identity", () => {
 	it("resolves explicit, verified, stale, rollback and path-isolated defaults", () => {
-		const dir = mkdtempSync(join(tmpdir(), "ccflare-identity-"));
+		const dir = mkdtempSync(join(tmpdir(), "hov-router-identity-"));
 		const record = join(dir, "verified.json");
 		const other = join(dir, "other.json");
-		const oldPath = process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE;
-		const oldVersion = process.env.CCFLARE_CODEX_CLIENT_VERSION;
+		const oldPath = process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE;
+		const oldVersion = process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 		// Injected clock for every direct resolveCodexClientIdentity() call
 		// below: the resolver now memoizes a source-path read for READ_CACHE_MS,
 		// so a same-path rewrite must be followed by an advance past that
@@ -117,8 +92,8 @@ describe("Codex verified client identity", () => {
 		const clock = { time: Date.now() };
 		const getNow = () => clock.time;
 		try {
-			process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE = record;
-			delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
+			process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE = record;
+			delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 			writeFileSync(
 				record,
 				JSON.stringify({
@@ -139,12 +114,12 @@ describe("Codex verified client identity", () => {
 			expect(
 				new CodexProvider().prepareHeaders(new Headers()).get("User-Agent"),
 			).toContain("codex-cli/0.160.0");
-			process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.161.0";
+			process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.161.0";
 			expect(resolveCodexClientIdentity(getNow)).toMatchObject({
 				version: "0.161.0",
 				source: "explicit",
 			});
-			delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
+			delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 			writeFileSync(record, "{partial");
 			clock.time += 1_100;
 			expect(resolveCodexClientIdentity(getNow)).toMatchObject({
@@ -166,7 +141,7 @@ describe("Codex verified client identity", () => {
 				version: "0.159.0",
 				fresh: true,
 			});
-			process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE = other;
+			process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE = other;
 			expect(resolveCodexClientIdentity(getNow)).toMatchObject({
 				version: CODEX_VERSION,
 				source: "default",
@@ -226,11 +201,11 @@ describe("Codex verified client identity", () => {
 			});
 		} finally {
 			if (oldPath === undefined)
-				delete process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE;
-			else process.env.CCFLARE_CODEX_VERIFIED_VERSION_FILE = oldPath;
+				delete process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE;
+			else process.env.HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE = oldPath;
 			if (oldVersion === undefined)
-				delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
-			else process.env.CCFLARE_CODEX_CLIENT_VERSION = oldVersion;
+				delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
+			else process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = oldVersion;
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
@@ -258,6 +233,18 @@ describe("CodexProvider release identity", () => {
 			"codex-cli/0.156.0 (Windows 10.0.26100; x64)",
 		);
 		expect(headers.get("originator")).toBe("codex_cli_rs");
+	});
+
+	it("does not forward the Responses Lite header for a body it rebuilt as classic (#324)", () => {
+		const headers = new CodexProvider().prepareHeaders(
+			new Headers({
+				"x-openai-internal-codex-responses-lite": "true",
+				"x-codex-beta-features": "remote_compaction_v2",
+			}),
+			"test-token",
+		);
+		expect(headers.has("x-openai-internal-codex-responses-lite")).toBe(false);
+		expect(headers.get("x-codex-beta-features")).toBe("remote_compaction_v2");
 	});
 });
 
@@ -329,902 +316,176 @@ describe("CodexProvider selected account identity", () => {
 	});
 });
 
+// Retired cache-key canary settings. The server warns once at startup when
+// one is set, and nothing reads them.
+const RETIRED_CODEX_CACHE_KEY_ENVS = [
+	"HOV_ROUTER_CODEX_CACHE_KEY_CONTINUITY_PERCENT",
+	"HOV_ROUTER_CODEX_CACHE_KEY_SESSION_PERCENT",
+	"HOV_ROUTER_CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT",
+] as const;
+
 afterEach(() => {
 	delete process.env[CODEX_PROMPT_CACHE_KEY_ENV];
-	delete process.env[CODEX_CACHE_KEY_CONTINUITY_PERCENT_ENV];
-	delete process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV];
 	delete process.env[CODEX_CACHE_KEY_MODE_ENV];
-	delete process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV];
+	for (const key of RETIRED_CODEX_CACHE_KEY_ENVS) delete process.env[key];
 	delete process.env[CODEX_SINGLE_ORCHESTRATION_ROOT_ENV];
-	delete process.env.CCFLARE_CODEX_REASONING_RETENTION;
+	delete process.env.HOV_ROUTER_CODEX_REASONING_RETENTION;
 	delete process.env[CODEX_TRACE_DIR_ENV];
 	delete process.env[CODEX_TRACE_HMAC_KEY_ENV];
-	for (const key of CODEX_TURN_STATE_ENV_KEYS) delete process.env[key];
 	resetOrchestrationElectionForTest();
 });
 
-describe("CodexProvider HTTP turn state", () => {
-	const turnStateHeader = "x-codex-turn-state";
-	const account = {
-		id: "account-a",
-		name: "codex-test",
-		provider: "codex",
-		custom_endpoint: null,
-		model_mappings: JSON.stringify({ sonnet: "gpt-5.6-sol" }),
-	} as Parameters<CodexProvider["transformRequestBody"]>[1];
-	const sessionId = "11111111-1111-4111-8111-111111111111";
-	const physicalModel = "gpt-5.6-sol";
-	const firstUserText = "inspect the cache";
-	const instructions = "Keep the same turn.";
-	const firstCodexInput = [
-		{
-			role: "user",
-			content: [{ type: "input_text", text: firstUserText }],
-		},
-	];
-	const conversationIdentity = deriveConversationIdentity(
-		sessionId,
-		instructions,
-		firstCodexInput,
-	);
-	if (!conversationIdentity)
-		throw new Error("turn-state fixture has no identity");
-
-	function enableTreatment(): void {
-		process.env[CODEX_TURN_STATE_PERCENT_ENV] = "100";
-		process.env[CODEX_TURN_STATE_ACCOUNT_IDS_ENV] = "account-a";
-		process.env[CODEX_TURN_STATE_MODELS_ENV] = physicalModel;
-		process.env[CODEX_TURN_STATE_COHORT_IDS_ENV] = deriveCodexTurnStateCohortId(
-			{
-				accountId: "account-a",
-				model: physicalModel,
-				conversationIdentity,
-			},
-		);
-	}
-
-	function requestFor(
-		requestId: string,
-		attemptId: string,
-		messages: unknown[],
-		stream: boolean,
-		attemptCause = "initial",
-	): Request {
-		return new Request(CODEX_DEFAULT_ENDPOINT, {
-			method: "POST",
-			headers: {
-				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-attempt-id": attemptId,
-				"x-better-ccflare-attempt-ordinal": "1",
-				"x-better-ccflare-attempt-cause": attemptCause,
-				"x-better-ccflare-final-model": physicalModel,
-			},
-			body: JSON.stringify({
-				model: "claude-sonnet-4-5",
-				max_tokens: 100,
-				stream,
-				system: instructions,
-				metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-				tools: [
-					{
-						name: "search",
-						description: "search",
-						input_schema: { type: "object", properties: {} },
-					},
-				],
-				messages,
-			}),
-		});
-	}
-
-	function toolResponse(
-		requestId: string,
-		attemptId: string,
-		callId: string,
-		turnState: string,
-		stream: boolean,
-	): Response {
-		return new Response(
-			sseBody([
-				...eventLine("response.created", {
-					type: "response.created",
-					response: { id: `resp_${attemptId}`, model: physicalModel },
-				}),
-				...eventLine("response.output_item.added", {
-					type: "response.output_item.added",
-					item: { type: "function_call", call_id: callId, name: "search" },
-					output_index: 0,
-				}),
-				...eventLine("response.function_call_arguments.delta", {
-					type: "response.function_call_arguments.delta",
-					delta: "{}",
-					output_index: 0,
-				}),
-				...eventLine("response.output_item.done", {
-					type: "response.output_item.done",
-					item: { type: "function_call", call_id: callId, name: "search" },
-					output_index: 0,
-				}),
-				...eventLine("response.completed", {
-					type: "response.completed",
-					response: {
-						id: `resp_${attemptId}`,
-						model: physicalModel,
-						usage: {
-							input_tokens: 10,
-							output_tokens: 1,
-							input_tokens_details: { cached_tokens: 0 },
-						},
-					},
-				}),
-			]),
-			{
-				status: 200,
-				headers: {
-					"content-type": "text/event-stream",
-					"x-better-ccflare-request-id": requestId,
-					"x-better-ccflare-attempt-id": attemptId,
-					"x-better-ccflare-final-model": physicalModel,
-					"x-better-ccflare-request-stream": stream ? "true" : "false",
-					[turnStateHeader]: turnState,
-				},
-			},
-		);
-	}
-
-	it("strips an untrusted client turn-state header before conversion", async () => {
-		const provider = new CodexProvider();
-		const prepared = provider.prepareHeaders(
-			new Headers({ [turnStateHeader]: "client-controlled" }),
+describe("CodexProvider header isolation and abandoned attempts", () => {
+	it("strips an untrusted client turn-state header before conversion", () => {
+		const prepared = new CodexProvider().prepareHeaders(
+			new Headers({ "x-codex-turn-state": "client-controlled" }),
 			"access-token",
 		);
-		expect(prepared.get(turnStateHeader)).toBeNull();
+		expect(prepared.get("x-codex-turn-state")).toBeNull();
 	});
-
-	it.each([
-		true,
-		false,
-	])("captures turn state when successful upstream SSE omits content-type and stream=%s", async (stream) => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		const initialMessages = [{ role: "user", content: firstUserText }];
-		await provider.transformRequestBody(
-			requestFor(
-				"missing-type-request-1",
-				"missing-type-attempt-1",
-				initialMessages,
-				stream,
-			),
-			account,
-		);
-		const upstream = toolResponse(
-			"missing-type-request-1",
-			"missing-type-attempt-1",
-			"missing-type-call-1",
-			"missing-type-turn-token",
-			stream,
-		);
-		upstream.headers.delete("content-type");
-		const transformed = await provider.processResponse(upstream, null);
-		expect(transformed.headers.get(turnStateHeader)).toBeNull();
-		await transformed.text();
-
-		const continuation = await provider.transformRequestBody(
-			requestFor(
-				"missing-type-request-2",
-				"missing-type-attempt-2",
-				[
-					...initialMessages,
-					{
-						role: "assistant",
-						content: [
-							{
-								type: "tool_use",
-								id: "missing-type-call-1",
-								name: "search",
-								input: {},
-							},
-						],
-					},
-					{
-						role: "user",
-						content: [
-							{
-								type: "tool_result",
-								tool_use_id: "missing-type-call-1",
-								content: "result",
-							},
-						],
-					},
-				],
-				stream,
-			),
-			account,
-		);
-		expect(continuation.headers.get(turnStateHeader)).toBe(
-			"missing-type-turn-token",
-		);
-	});
-
-	it.each([
-		true,
-		false,
-	])("captures and replays one unchanged same-turn token when stream=%s", async (stream) => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		const initialMessages = [{ role: "user", content: firstUserText }];
-		const initial = await provider.transformRequestBody(
-			requestFor("request-1", "attempt-1", initialMessages, stream),
-			account,
-		);
-		expect(initial.headers.get(turnStateHeader)).toBeNull();
-
-		const firstResponse = await provider.processResponse(
-			toolResponse("request-1", "attempt-1", "call-1", "turn-token-1", stream),
-			null,
-		);
-		expect(firstResponse.headers.get(turnStateHeader)).toBeNull();
-		await firstResponse.text();
-
-		const continuationMessages = [
-			...initialMessages,
-			{
-				role: "assistant",
-				content: [
-					{
-						type: "tool_use",
-						id: "call-1",
-						name: "search",
-						input: {},
-					},
-				],
-			},
-			{
-				role: "user",
-				content: [
-					{
-						type: "tool_result",
-						tool_use_id: "call-1",
-						content: "result",
-					},
-				],
-			},
-		];
-		const continuation = await provider.transformRequestBody(
-			requestFor("request-2", "attempt-2", continuationMessages, stream),
-			account,
-		);
-		expect(continuation.headers.get(turnStateHeader)).toBe("turn-token-1");
-
-		const secondResponse = await provider.processResponse(
-			toolResponse(
-				"request-2",
-				"attempt-2",
-				"call-2",
-				"turn-token-2-must-be-ignored",
-				stream,
-			),
-			null,
-		);
-		await secondResponse.text();
-
-		const nextMessages = [
-			...continuationMessages,
-			{
-				role: "assistant",
-				content: [
-					{
-						type: "tool_use",
-						id: "call-2",
-						name: "search",
-						input: {},
-					},
-				],
-			},
-			{
-				role: "user",
-				content: [
-					{
-						type: "tool_result",
-						tool_use_id: "call-2",
-						content: "next result",
-					},
-				],
-			},
-		];
-		const next = await provider.transformRequestBody(
-			requestFor("request-3", "attempt-3", nextMessages, stream),
-			account,
-		);
-		expect(next.headers.get(turnStateHeader)).toBe("turn-token-1");
-
-		const newTurn = await provider.transformRequestBody(
-			requestFor(
-				"request-4",
-				"attempt-4",
-				[
-					...nextMessages,
-					{ role: "assistant", content: "done" },
-					{ role: "user", content: "new turn" },
-				],
-				stream,
-			),
-			account,
-		);
-		expect(newTurn.headers.get(turnStateHeader)).toBeNull();
-	});
-
-	it("captures and replays a turn whose first user message is a text block array", async () => {
-		// The block-array shape is what ordinary Claude Code traffic sends. If it
-		// is classified as ambiguous lineage the turn is marked ineligible and the
-		// canary never engages on real traffic at all.
-		enableTreatment();
-		const provider = new CodexProvider();
-		const initialMessages = [
-			{ role: "user", content: [{ type: "text", text: firstUserText }] },
-		];
-		const initial = await provider.transformRequestBody(
-			requestFor("array-request-1", "array-attempt-1", initialMessages, true),
-			account,
-		);
-		expect(initial.headers.get(turnStateHeader)).toBeNull();
-
-		const first = await provider.processResponse(
-			toolResponse(
-				"array-request-1",
-				"array-attempt-1",
-				"array-call-1",
-				"array-turn-token",
-				true,
-			),
-			null,
-		);
-		await first.text();
-
-		const continuation = await provider.transformRequestBody(
-			requestFor(
-				"array-request-2",
-				"array-attempt-2",
-				[
-					...initialMessages,
-					{
-						role: "assistant",
-						content: [
-							{
-								type: "tool_use",
-								id: "array-call-1",
-								name: "search",
-								input: {},
-							},
-						],
-					},
-					{
-						role: "user",
-						content: [
-							{
-								type: "tool_result",
-								tool_use_id: "array-call-1",
-								content: "result",
-							},
-						],
-					},
-				],
-				true,
-			),
-			account,
-		);
-		expect(continuation.headers.get(turnStateHeader)).toBe("array-turn-token");
-	});
-
-	it("does not capture turn state when the client disconnects before the terminal frames", async () => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		const initialMessages = [{ role: "user", content: firstUserText }];
-		await provider.transformRequestBody(
-			requestFor("cancel-request-1", "cancel-attempt-1", initialMessages, true),
-			account,
-		);
-
-		const transformed = await provider.processResponse(
-			toolResponse(
-				"cancel-request-1",
-				"cancel-attempt-1",
-				"cancel-call-1",
-				"cancelled-turn-token",
-				true,
-			),
-			null,
-		);
-		const body = transformed.body;
-		if (!body) throw new Error("expected a streaming downstream body");
-		const reader = body.getReader();
-		const decoder = new TextDecoder();
-		let seen = "";
-		let sawTerminalDelta = false;
-		// Stop reading the instant message_delta lands and cancel before the
-		// transform can enqueue message_stop. This is the exact window the fix
-		// covers: the turn has reached its terminal event upstream, but the
-		// client never receives the completed response.
-		while (!sawTerminalDelta) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			seen += decoder.decode(value, { stream: true });
-			sawTerminalDelta = seen.includes("event: message_delta");
-		}
-		expect(sawTerminalDelta).toBe(true);
-		expect(seen).not.toContain("event: message_stop");
-		// Synchronous with the read that drained message_delta, so the transform
-		// observes the cancellation before its next enqueue.
-		await reader.cancel("client disconnected");
-
-		// The turn never completed downstream, so its token must not become
-		// replayable state for the next physical request.
-		const continuation = await provider.transformRequestBody(
-			requestFor(
-				"cancel-request-2",
-				"cancel-attempt-2",
-				[
-					...initialMessages,
-					{
-						role: "assistant",
-						content: [
-							{
-								type: "tool_use",
-								id: "cancel-call-1",
-								name: "search",
-								input: {},
-							},
-						],
-					},
-					{
-						role: "user",
-						content: [
-							{
-								type: "tool_result",
-								tool_use_id: "cancel-call-1",
-								content: "result",
-							},
-						],
-					},
-				],
-				true,
-			),
-			account,
-		);
-		expect(continuation.headers.get(turnStateHeader)).toBeNull();
-	});
-});
-
-describe("CodexProvider HTTP turn-state failure paths", () => {
-	const turnStateHeader = "x-codex-turn-state";
-	const account = {
-		id: "account-a",
-		name: "codex-test",
-		provider: "codex",
-		custom_endpoint: null,
-		model_mappings: JSON.stringify({ sonnet: "gpt-5.6-sol" }),
-	} as Parameters<CodexProvider["transformRequestBody"]>[1];
-	const sessionId = "11111111-1111-4111-8111-111111111111";
-	const physicalModel = "gpt-5.6-sol";
-	const firstUserText = "inspect the cache";
-	const instructions = "Keep the same turn.";
-	const conversationIdentity = deriveConversationIdentity(
-		sessionId,
-		instructions,
-		[
-			{
-				role: "user",
-				content: [{ type: "input_text", text: firstUserText }],
-			},
-		],
-	);
-	if (!conversationIdentity)
-		throw new Error("turn-state fixture has no identity");
-
-	function enableTreatment(): void {
-		process.env[CODEX_TURN_STATE_PERCENT_ENV] = "100";
-		process.env[CODEX_TURN_STATE_ACCOUNT_IDS_ENV] = account.id;
-		process.env[CODEX_TURN_STATE_MODELS_ENV] = physicalModel;
-		process.env[CODEX_TURN_STATE_COHORT_IDS_ENV] = deriveCodexTurnStateCohortId(
-			{
-				accountId: account.id,
-				model: physicalModel,
-				conversationIdentity,
-			},
-		);
-	}
-
-	function requestFor(
-		requestId: string,
-		attemptId: string,
-		messages: unknown[],
-		attemptCause = "initial",
-	): Request {
-		return new Request(CODEX_DEFAULT_ENDPOINT, {
+	it("strips the client header through transformRequestBody", async () => {
+		const request = new Request("http://localhost/v1/messages", {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-attempt-id": attemptId,
-				"x-better-ccflare-attempt-ordinal": "1",
-				"x-better-ccflare-attempt-cause": attemptCause,
-				"x-better-ccflare-final-model": physicalModel,
+				"x-codex-turn-state": "client-controlled",
 			},
 			body: JSON.stringify({
-				model: "claude-sonnet-4-5",
-				max_tokens: 100,
-				stream: true,
-				system: instructions,
-				metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-				tools: [
-					{
-						name: "search",
-						description: "search",
-						input_schema: { type: "object", properties: {} },
-					},
-				],
-				messages,
+				model: "gpt-5.4",
+				messages: [{ role: "user", content: "hello" }],
+				max_tokens: 10,
 			}),
 		});
-	}
-
-	function rawSseResponse(
-		requestId: string,
-		attemptId: string,
-		lines: string[],
-		turnState?: string,
-	): Response {
-		const headers = new Headers({
-			"content-type": "text/event-stream",
-			"x-better-ccflare-request-id": requestId,
-			"x-better-ccflare-attempt-id": attemptId,
-			"x-better-ccflare-final-model": physicalModel,
-			"x-better-ccflare-request-stream": "true",
-		});
-		if (turnState !== undefined) headers.set(turnStateHeader, turnState);
-		return new Response(sseBody(lines), { status: 200, headers });
-	}
-
-	function callEvents(callId: string, outputIndex = 0): string[] {
-		return [
-			...eventLine("response.output_item.added", {
-				type: "response.output_item.added",
-				item: { type: "function_call", call_id: callId, name: "search" },
-				output_index: outputIndex,
-			}),
-			...eventLine("response.output_item.done", {
-				type: "response.output_item.done",
-				item: { type: "function_call", call_id: callId, name: "search" },
-				output_index: outputIndex,
-			}),
-		];
-	}
-
-	function continuationMessages(callId: string): unknown[] {
-		return [
-			{ role: "user", content: firstUserText },
-			{
-				role: "assistant",
-				content: [{ type: "tool_use", id: callId, name: "search", input: {} }],
-			},
-			{
-				role: "user",
-				content: [
-					{
-						type: "tool_result",
-						tool_use_id: callId,
-						content: "result",
-					},
-				],
-			},
-		];
-	}
-
-	async function seedTurnState(
-		provider: CodexProvider,
-		callId: string,
-	): Promise<void> {
-		await provider.transformRequestBody(
-			requestFor("request-seed", "attempt-seed", [
-				{ role: "user", content: firstUserText },
-			]),
-			account,
-		);
-		const response = await provider.processResponse(
-			rawSseResponse(
-				"request-seed",
-				"attempt-seed",
-				[
-					...callEvents(callId),
-					...eventLine("response.completed", {
-						type: "response.completed",
-						response: { model: physicalModel },
-					}),
-				],
-				"turn-token-seed",
-			),
-			null,
-		);
-		await response.text();
-	}
-
-	it.each([
-		["missing-token", "call-missing", undefined, "complete"],
-		["oversized-token", "call-oversized", "x".repeat(4_097), "complete"],
-		["duplicate-calls", "call-duplicate", "turn-token", "duplicate"],
-		["incomplete-call", "call-incomplete", "turn-token", "incomplete"],
-		["upstream-failure", "call-failed", "turn-token", "failed"],
-		["abrupt-eof", "call-abrupt", "turn-token", "abrupt"],
-	] as const)("fails closed for %s", async (suffix, callId, responseToken, outcome) => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		const requestId = `request-${suffix}`;
-		const attemptId = `attempt-${suffix}`;
-		await provider.transformRequestBody(
-			requestFor(requestId, attemptId, [
-				{ role: "user", content: firstUserText },
-			]),
-			account,
-		);
-		const events =
-			outcome === "failed"
-				? eventLine("response.failed", {
-						type: "response.failed",
-						response: { model: physicalModel, error: { message: "failed" } },
-					})
-				: outcome === "abrupt"
-					? []
-					: [
-							...(outcome === "incomplete"
-								? callEvents(callId).slice(0, 3)
-								: callEvents(callId)),
-							...(outcome === "duplicate" ? callEvents(callId, 1) : []),
-							...eventLine("response.completed", {
-								type: "response.completed",
-								response: { model: physicalModel },
-							}),
-						];
-		const transformed = await provider.processResponse(
-			rawSseResponse(requestId, attemptId, events, responseToken),
-			null,
-		);
-		await transformed.text();
-		const continuation = await provider.transformRequestBody(
-			requestFor(
-				`${requestId}-continuation`,
-				`${attemptId}-continuation`,
-				continuationMessages(callId),
-			),
-			account,
-		);
-		expect(continuation.headers.get(turnStateHeader)).toBeNull();
+		const transformed = await new CodexProvider().transformRequestBody(request);
+		expect(transformed.headers.get("x-codex-turn-state")).toBeNull();
 	});
-
-	it("fails closed when a completion carries a different call id than its start", async () => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		const requestId = "request-mismatched-call";
-		const attemptId = "attempt-mismatched-call";
-		await provider.transformRequestBody(
-			requestFor(requestId, attemptId, [
-				{ role: "user", content: firstUserText },
-			]),
-			account,
-		);
-		const transformed = await provider.processResponse(
-			rawSseResponse(
-				requestId,
-				attemptId,
-				[
-					...eventLine("response.output_item.added", {
-						type: "response.output_item.added",
-						item: {
-							type: "function_call",
-							call_id: "call-started",
-							name: "search",
-						},
-						output_index: 0,
-					}),
-					// Same output index, different call: only the index is used to pair
-					// these events, so the lineage would record the started id.
-					...eventLine("response.output_item.done", {
-						type: "response.output_item.done",
-						item: {
-							type: "function_call",
-							call_id: "call-completed",
-							name: "search",
-						},
-						output_index: 0,
-					}),
-					...eventLine("response.completed", {
-						type: "response.completed",
-						response: { model: physicalModel },
-					}),
-				],
-				"turn-token",
-			),
-			null,
-		);
-		await transformed.text();
-
-		// The client was told the call was "call-started", so it returns that id and
-		// the lineage matches -- while upstream completed a different call. Capturing
-		// here would let that continuation replay a token minted for another turn.
-		const continuation = await provider.transformRequestBody(
-			requestFor(
-				`${requestId}-continuation`,
-				`${attemptId}-continuation`,
-				continuationMessages("call-started"),
-			),
-			account,
-		);
-		expect(continuation.headers.get(turnStateHeader)).toBeNull();
-	});
-
-	it("fails closed when one parallel tool call never completes", async () => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		const requestId = "request-partial-parallel";
-		const attemptId = "attempt-partial-parallel";
-		await provider.transformRequestBody(
-			requestFor(requestId, attemptId, [
-				{ role: "user", content: firstUserText },
-			]),
-			account,
-		);
-		const transformed = await provider.processResponse(
-			rawSseResponse(
-				requestId,
-				attemptId,
-				[
-					...callEvents("call-done", 0),
-					// Announced to the client, never completed upstream.
-					...callEvents("call-open", 1).slice(0, 3),
-					...eventLine("response.completed", {
-						type: "response.completed",
-						response: { model: physicalModel },
-					}),
-				],
-				"turn-token",
-			),
-			null,
-		);
-		await transformed.text();
-
-		// The client was handed both tool calls, so a lineage holding only the
-		// completed one describes a different turn than the one upstream produced.
-		// Capturing it would let a continuation carrying just that call replay a
-		// token minted for the other turn.
-		const continuation = await provider.transformRequestBody(
-			requestFor(
-				`${requestId}-continuation`,
-				`${attemptId}-continuation`,
-				continuationMessages("call-done"),
-			),
-			account,
-		);
-		expect(continuation.headers.get(turnStateHeader)).toBeNull();
-	});
-
-	it("suppresses replay when a Skill result appends a nudge after the tool output", async () => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		await seedTurnState(provider, "call-skill");
-		const continuation = await provider.transformRequestBody(
-			requestFor("request-skill", "attempt-skill", [
-				{ role: "user", content: firstUserText },
-				{
-					role: "assistant",
-					content: [
-						{ type: "tool_use", id: "call-skill", name: "Skill", input: {} },
-					],
-				},
-				{
-					role: "user",
-					content: [
-						{
-							type: "tool_result",
-							tool_use_id: "call-skill",
-							content: "result",
-						},
-					],
-				},
-			]),
-			account,
-		);
-
-		// Conversion appends a continue-now nudge after a final Skill result, so
-		// the request that actually reaches Codex ends with a user message rather
-		// than the tool output its lineage was validated against. The lineage
-		// still matches, which is exactly why the token would otherwise replay.
-		const converted = (await continuation.clone().json()) as {
-			input: Array<Record<string, unknown>>;
-		};
-		expect(converted.input.at(-1)).toMatchObject({ role: "user" });
-		expect(continuation.headers.get(turnStateHeader)).toBeNull();
-	});
-
-	it("reuses an exact lease on a compatible retry", async () => {
-		enableTreatment();
-		const provider = new CodexProvider();
-		await seedTurnState(provider, "call-retry");
-		const messages = continuationMessages("call-retry");
-		const first = await provider.transformRequestBody(
-			requestFor("request-retry", "attempt-retry-1", messages),
-			account,
-		);
-		expect(first.headers.get(turnStateHeader)).toBe("turn-token-seed");
-		const retry = await provider.transformRequestBody(
-			requestFor(
-				"request-retry",
-				"attempt-retry-2",
-				messages,
-				"reasoning_retry",
-			),
-			account,
-		);
-		expect(retry.headers.get(turnStateHeader)).toBe("turn-token-seed");
-	});
-
 	it("releases an abandoned attempt immediately and excludes its trace", async () => {
-		enableTreatment();
-		const traceDir = mkdtempSync(join(tmpdir(), "codex-turn-state-abort-"));
+		const traceDir = mkdtempSync(join(tmpdir(), "codex-attempt-abort-"));
 		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
 		process.env[CODEX_TRACE_HMAC_KEY_ENV] = "test-only-key";
 		const provider = new CodexProvider();
 		try {
-			await seedTurnState(provider, "call-abandoned");
-			const messages = continuationMessages("call-abandoned");
-			const abandoned = await provider.transformRequestBody(
-				requestFor("request-abandoned", "attempt-abandoned", messages),
-				account,
+			const requestFor = (id: string, attempt: string) =>
+				new Request("http://localhost/v1/messages", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-hov-router-request-id": id,
+						"x-hov-router-attempt-id": attempt,
+					},
+					body: JSON.stringify({
+						model: "gpt-5.4",
+						messages: [{ role: "user", content: "hello" }],
+						max_tokens: 10,
+					}),
+				});
+			await provider.transformRequestBody(
+				requestFor("request-abandoned", "attempt-abandoned"),
 			);
-			expect(abandoned.headers.get(turnStateHeader)).toBe("turn-token-seed");
-
-			provider.abortTurnStateAttempt("attempt-abandoned");
-
-			const immediateRetry = await provider.transformRequestBody(
-				requestFor("request-after-abort", "attempt-after-abort", messages),
-				account,
+			provider.abortAttempt("attempt-abandoned");
+			await provider.transformRequestBody(
+				requestFor("request-after-abort", "attempt-after-abort"),
 			);
-			expect(immediateRetry.headers.get(turnStateHeader)).toBe(
-				"turn-token-seed",
-			);
-
 			const records = readTraceRecords(traceDir);
 			expect(
 				records.filter((record) => record.attempt_id === "attempt-abandoned"),
-			).toMatchObject([{ phase: "request" }, { phase: "attempt_aborted" }]);
+			).toMatchObject([
+				{ phase: "request" },
+				{ phase: "attempt_aborted", request_id: "request-abandoned" },
+			]);
 			const report = analyzeCodexCacheExperiments(records as never);
 			expect(
-				report.turnState.rows.reduce((sum, row) => sum + row.requests, 0),
-			).toBe(2);
+				report.pacing.rows.reduce(
+					(sum, row) => sum + row.observedCodexAttempts,
+					0,
+				),
+			).toBe(1);
 		} finally {
 			rmSync(traceDir, { recursive: true, force: true });
 		}
 	});
-
-	it.each([
-		"cache_lane_rescue",
-		"precommit_sse_retry",
-		"account_failover",
-		"model_fallback",
-	] as const)("suppresses %s attempts", async (attemptCause) => {
-		enableTreatment();
+	it("releases a dispatched attempt without annulling its request record", async () => {
+		const traceDir = mkdtempSync(join(tmpdir(), "codex-attempt-release-"));
+		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
+		process.env[CODEX_TRACE_HMAC_KEY_ENV] = "test-only-key";
 		const provider = new CodexProvider();
-		const callId = `call-${attemptCause}`;
-		await seedTurnState(provider, callId);
-		const suppressed = await provider.transformRequestBody(
-			requestFor(
-				`request-${attemptCause}`,
-				`attempt-${attemptCause}`,
-				continuationMessages(callId),
-				attemptCause,
-			),
-			account,
+		try {
+			await provider.transformRequestBody(
+				new Request("http://localhost/v1/messages", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-hov-router-request-id": "request-dispatched",
+						"x-hov-router-attempt-id": "attempt-dispatched",
+					},
+					body: JSON.stringify({
+						model: "gpt-5.4",
+						messages: [{ role: "user", content: "hello" }],
+						max_tokens: 10,
+					}),
+				}),
+			);
+			provider.releaseDispatchedAttempt("attempt-dispatched");
+			provider.releaseDispatchedAttempt("attempt-dispatched");
+			provider.releaseDispatchedAttempt("unknown-attempt");
+			const records = readTraceRecords(traceDir);
+			expect(
+				records.filter((record) => record.phase === "attempt_aborted"),
+			).toEqual([]);
+			expect(
+				records.filter((record) => record.attempt_id === "attempt-dispatched"),
+			).toMatchObject([{ phase: "request" }]);
+		} finally {
+			rmSync(traceDir, { recursive: true, force: true });
+		}
+	});
+	it.each([
+		{
+			name: "an SSE body converted to JSON for a non-streaming client",
+			response: () =>
+				new Response(
+					sseBody([
+						...eventLine("response.created", {
+							response: { id: "resp_json", model: "gpt-5.4" },
+						}),
+						...eventLine("response.completed", {
+							response: {
+								id: "resp_json",
+								model: "gpt-5.4",
+								usage: { input_tokens: 1, output_tokens: 0 },
+							},
+						}),
+					]),
+					{
+						status: 200,
+						headers: {
+							"content-type": "text/event-stream",
+							"x-hov-router-request-stream": "false",
+							"x-codex-turn-state": "private-turn-state",
+						},
+					},
+				),
+		},
+		{
+			name: "an HTTP-level error that never reached an SSE body",
+			response: () =>
+				new Response(JSON.stringify({ error: { message: "boom" } }), {
+					status: 500,
+					headers: {
+						"content-type": "application/json",
+						"x-codex-turn-state": "private-turn-state",
+					},
+				}),
+		},
+	])("strips the upstream turn-state header from $name", async ({
+		response,
+	}) => {
+		const processed = await new CodexProvider().processResponse(
+			response(),
+			null,
 		);
-		expect(suppressed.headers.get(turnStateHeader)).toBeNull();
+		expect(processed.headers.has("x-codex-turn-state")).toBe(false);
+		await processed.text();
 	});
 });
 
@@ -1565,132 +826,6 @@ describe("CodexProvider request conversion", () => {
 		);
 	});
 
-	describe("skill elision", () => {
-		const SKILL_MARKER = "Base directory for this skill: ";
-
-		/** Build marker-bearing text of exactly `totalLength` characters. */
-		function makeSkillText(dir: string, totalLength: number): string {
-			const header = `${SKILL_MARKER}${dir}\n`;
-			const body = "x".repeat(Math.max(0, totalLength - header.length));
-			return header + body;
-		}
-
-		let tmpDir: string;
-		const originalConfigPath = process.env.BETTER_CCFLARE_CONFIG_PATH;
-		const originalBlocked = process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-
-		beforeEach(() => {
-			tmpDir = mkdtempSync(
-				join(tmpdir(), "better-ccflare-skill-elision-codex-"),
-			);
-			process.env.BETTER_CCFLARE_CONFIG_PATH = join(tmpDir, "config.json");
-		});
-
-		afterEach(() => {
-			rmSync(tmpDir, { recursive: true, force: true });
-			if (originalConfigPath === undefined) {
-				delete process.env.BETTER_CCFLARE_CONFIG_PATH;
-			} else {
-				process.env.BETTER_CCFLARE_CONFIG_PATH = originalConfigPath;
-			}
-			if (originalBlocked === undefined) {
-				delete process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-			} else {
-				process.env.CCFLARE_SKILL_ELISION_BLOCKED = originalBlocked;
-			}
-		});
-
-		it("elides a blocked skill bundle before Codex input conversion", async () => {
-			process.env.CCFLARE_SKILL_ELISION_BLOCKED = "ce-plan";
-			const bundleText = makeSkillText("ce-plan", 12_000);
-			const provider = new CodexProvider();
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					model: "claude-3-7-sonnet",
-					max_tokens: 10,
-					messages: [
-						{
-							role: "user",
-							content: [{ type: "text", text: bundleText }],
-						},
-					],
-				}),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				undefined,
-			);
-			const body = await transformed.json();
-			const serializedInput = JSON.stringify(body.input);
-
-			expect(serializedInput).not.toContain(bundleText);
-			expect(serializedInput).toContain("[better-ccflare]");
-		});
-
-		it("elides the skill bundle text while still firing the Skill continuation nudge", async () => {
-			process.env.CCFLARE_SKILL_ELISION_BLOCKED = "ce-plan";
-			const bundleText = makeSkillText("ce-plan", 12_000);
-			const provider = new CodexProvider();
-			const request = new Request("https://example.com/v1/messages", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					model: "claude-3-7-sonnet",
-					max_tokens: 10,
-					messages: [
-						{ role: "user", content: "load /ce-plan" },
-						{
-							role: "assistant",
-							content: [
-								{
-									type: "tool_use",
-									id: "call_skill_1",
-									name: "Skill",
-									input: { skill: "ce-plan" },
-								},
-							],
-						},
-						{
-							role: "user",
-							content: [
-								{
-									type: "tool_result",
-									tool_use_id: "call_skill_1",
-									content: [
-										{ type: "text", text: "Successfully loaded skill" },
-									],
-								},
-								{ type: "text", text: bundleText },
-							],
-						},
-					],
-				}),
-			});
-
-			const transformed = await provider.transformRequestBody(
-				request,
-				undefined,
-			);
-			const body = await transformed.json();
-
-			expect(body.input).toContainEqual({
-				role: "user",
-				content: [
-					{
-						type: "input_text",
-						text: "The requested Skill tool has loaded additional instructions. Continue the user's original request now, applying those instructions. Do not wait for another user message.",
-					},
-				],
-			});
-			const serializedInput = JSON.stringify(body.input);
-			expect(serializedInput).not.toContain(bundleText);
-			expect(serializedInput).toContain("[better-ccflare]");
-		});
-	});
-
 	it("forwards xhigh reasoning effort to Codex unchanged", async () => {
 		const provider = new CodexProvider();
 		const request = new Request("https://example.com/v1/messages", {
@@ -1911,7 +1046,7 @@ describe("CodexProvider request conversion", () => {
 	});
 
 	it("restores legacy request behavior when reasoning retention is disabled", async () => {
-		process.env.CCFLARE_CODEX_REASONING_RETENTION = "0";
+		process.env.HOV_ROUTER_CODEX_REASONING_RETENTION = "0";
 		const provider = new CodexProvider();
 		const request = new Request("https://example.com/v1/messages", {
 			method: "POST",
@@ -2180,6 +1315,176 @@ describe("CodexProvider request conversion", () => {
 		expect(body.output_config).toBeUndefined();
 	});
 
+	it("translates Anthropic output_config.format json_schema into Responses text.format", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: {
+					effort: "low",
+					format: {
+						type: "json_schema",
+						schema: {
+							$schema: "https://json-schema.org/draft/2020-12/schema",
+							type: "object",
+							properties: {
+								status: { type: "string", enum: ["working", "done"] },
+							},
+							required: ["status"],
+							additionalProperties: false,
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Classify status" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.reasoning).toEqual({ effort: "low" });
+		expect(body.output_config).toBeUndefined();
+		expect(body.text).toEqual({
+			format: {
+				type: "json_schema",
+				name: "response",
+				strict: true,
+				schema: {
+					type: "object",
+					properties: {
+						status: { type: "string", enum: ["working", "done"] },
+					},
+					required: ["status"],
+					additionalProperties: false,
+				},
+			},
+		});
+	});
+
+	it("sets strict: false on Codex text.format when json_schema has optional fields or omits additionalProperties", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: {
+					format: {
+						type: "json_schema",
+						name: "verdict_schema",
+						schema: {
+							type: "object",
+							properties: {
+								verdict: { type: "string" },
+								detail: { type: "string" },
+							},
+							required: ["verdict"],
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Judge" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toEqual({
+			format: {
+				type: "json_schema",
+				name: "verdict_schema",
+				strict: false,
+				schema: {
+					type: "object",
+					properties: {
+						verdict: { type: "string" },
+						detail: { type: "string" },
+					},
+					required: ["verdict"],
+				},
+			},
+		});
+	});
+
+	it("omits Codex text when output_config.format is absent or non-json_schema", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				output_config: { format: { type: "text" } },
+				messages: [{ role: "user", content: "Hi" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toBeUndefined();
+	});
+
+	it("preserves explicit passthrough text over output_config.format on Codex", async () => {
+		const provider = new CodexProvider();
+		const account = {
+			model_mappings: JSON.stringify({ haiku: "gpt-5.4-mini" }),
+		} as Parameters<typeof provider.transformRequestBody>[1];
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "haiku",
+			},
+			body: JSON.stringify({
+				model: "claude-haiku-5-5",
+				max_tokens: 200,
+				__hov_router_codex_passthrough: {
+					text: { verbosity: "low" },
+				},
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							properties: { a: { type: "string" } },
+							required: ["a"],
+							additionalProperties: false,
+						},
+					},
+				},
+				messages: [{ role: "user", content: "Hi" }],
+			}),
+		});
+
+		const transformed = await provider.transformRequestBody(request, account);
+		const body = await transformed.json();
+
+		expect(body.text).toEqual({ verbosity: "low" });
+	});
+
 	it("uses captured account-local catalog efforts without changing explicit requests after refresh", async () => {
 		const account = {
 			id: "reasoning-first",
@@ -2214,7 +1519,7 @@ describe("CodexProvider request conversion", () => {
 					headers: {
 						"content-type": "application/json",
 						[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "fable",
-						"x-better-ccflare-final-model": "gpt-6-wide",
+						"x-hov-router-final-model": "gpt-6-wide",
 					},
 					body: JSON.stringify({
 						model: "claude-fable-5",
@@ -2240,6 +1545,84 @@ describe("CodexProvider request conversion", () => {
 			);
 			expect((await automatic.clone().json()).reasoning).toEqual({
 				effort: "high",
+			});
+		} finally {
+			clearCodexAccountModelContextMetadata(account.id);
+		}
+	});
+
+	it("sends ultra where the account's catalog advertises it and clamps it where it does not", async () => {
+		const account = {
+			id: "reasoning-ultra",
+			model_mappings: null,
+		} as NonNullable<Parameters<CodexProvider["transformRequestBody"]>[1]>;
+		const noContext = {
+			contextWindow: 272_000,
+			maxContextWindow: 4_000_000,
+			effectiveContextPercent: 95,
+		};
+		setCodexAccountModelContextMetadata(account.id, [
+			{
+				id: "gpt-7-nova",
+				...noContext,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "ultra"],
+				defaultReasoningEffort: "medium",
+			},
+			{
+				id: "gpt-7-lumen",
+				...noContext,
+				supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+				defaultReasoningEffort: "medium",
+			},
+		]);
+		try {
+			const provider = new CodexProvider();
+			const sent = async (physicalModel: string, effort: string) => {
+				const request = new Request("https://example.com/v1/messages", {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						"x-hov-router-final-model": physicalModel,
+					},
+					body: JSON.stringify({
+						model: physicalModel,
+						max_tokens: 100,
+						reasoning: { effort },
+						messages: [{ role: "user", content: "Hello" }],
+					}),
+				});
+				const body = await provider.transformRequestBody(request, account);
+				return (await body.clone().json()).reasoning;
+			};
+			expect(await sent("gpt-7-nova", "ultra")).toEqual({ effort: "ultra" });
+			// The catalog list, not a pass-through, decides: nova lists no max.
+			expect(await sent("gpt-7-nova", "max")).toEqual({ effort: "xhigh" });
+			expect(await sent("gpt-7-lumen", "ultra")).toEqual({ effort: "xhigh" });
+
+			// A /v1/responses request reaches the provider with its reasoning in
+			// the adapter's Codex passthrough rather than on the message body.
+			const responses = new Request("https://example.com/v1/messages", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-hov-router-final-model": "gpt-7-nova",
+				},
+				body: JSON.stringify({
+					model: "gpt-7-nova",
+					max_tokens: 100,
+					messages: [{ role: "user", content: "Hello" }],
+					__hov_router_codex_passthrough: {
+						model: "gpt-7-nova",
+						reasoning: { effort: "ultra" },
+					},
+				}),
+			});
+			const responsesBody = await provider.transformRequestBody(
+				responses,
+				account,
+			);
+			expect((await responsesBody.clone().json()).reasoning).toEqual({
+				effort: "ultra",
 			});
 		} finally {
 			clearCodexAccountModelContextMetadata(account.id);
@@ -2307,7 +1690,7 @@ describe("CodexProvider request conversion", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-final-model": finalModel,
+				"x-hov-router-final-model": finalModel,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -2331,7 +1714,7 @@ describe("CodexProvider request conversion", () => {
 				headers: {
 					"content-type": "application/json",
 					[CODEX_LOGICAL_MODEL_FAMILY_HEADER]: "fable",
-					"x-better-ccflare-final-model": finalModel,
+					"x-hov-router-final-model": finalModel,
 				},
 				body: JSON.stringify({
 					model: "claude-fable-5",
@@ -2630,13 +2013,13 @@ describe("CodexProvider request conversion", () => {
 		const transformed = await provider.transformRequestBody(request);
 		const body = await transformed.json();
 
-		expect(transformed.headers.get("x-better-ccflare-synthetic-response")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-response")).toBe(
 			"true",
 		);
-		expect(transformed.headers.get("x-better-ccflare-synthetic-status")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-status")).toBe(
 			"400",
 		);
-		expect(transformed.url).toBe("https://better-ccflare.local/codex/response");
+		expect(transformed.url).toBe("https://hov-router.local/codex/response");
 		expect(body).toEqual({
 			type: "error",
 			error: {
@@ -2661,10 +2044,10 @@ describe("CodexProvider request conversion", () => {
 		const transformed = await provider.transformRequestBody(request);
 		const body = await transformed.json();
 
-		expect(transformed.headers.get("x-better-ccflare-synthetic-response")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-response")).toBe(
 			"true",
 		);
-		expect(transformed.headers.get("x-better-ccflare-synthetic-status")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-status")).toBe(
 			"400",
 		);
 		expect(body).toEqual({
@@ -3100,7 +2483,7 @@ describe("CodexProvider.processResponse", () => {
 		it(`transfers the exact drain transport through the ${contentType ?? "missing content-type"} streaming transform`, async () => {
 			const provider = new CodexProvider();
 			const headers = new Headers({
-				"x-better-ccflare-request-stream": "true",
+				"x-hov-router-request-stream": "true",
 			});
 			if (contentType) headers.set("content-type", contentType);
 			const upstream = new Response(
@@ -3143,7 +2526,9 @@ describe("CodexProvider.processResponse", () => {
 
 	it("throttles response.in_progress pings, reopens after one second, and resets per stream", async () => {
 		const provider = new CodexProvider();
-		const nowValues = [10_000, 10_999, 11_000, 11_100];
+		// One clock read per event, in order: each stream's response.created
+		// stamps once (#643), then each response.in_progress.
+		const nowValues = [9_500, 10_000, 10_999, 11_000, 11_050, 11_100];
 		const nowSpy = spyOn(Date, "now").mockImplementation(
 			() => nowValues.shift() ?? 11_100,
 		);
@@ -3232,7 +2617,7 @@ describe("CodexProvider.processResponse", () => {
 			upstreamResponse,
 			null,
 			undefined,
-			{ hosted: true },
+			undefined,
 		);
 		const reader = transformed.body?.getReader();
 		if (!reader) throw new Error("transformed response has no body");
@@ -4236,7 +3621,7 @@ describe("CodexProvider.processResponse", () => {
 	});
 
 	it("restores legacy response behavior when reasoning retention is disabled", async () => {
-		process.env.CCFLARE_CODEX_REASONING_RETENTION = "0";
+		process.env.HOV_ROUTER_CODEX_REASONING_RETENTION = "0";
 		const provider = new CodexProvider();
 		const upstreamBody = sseBody([
 			...eventLine("response.created", {
@@ -4652,7 +4037,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -4686,8 +4071,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -4773,7 +4158,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": "req_crlf_1",
+				"x-hov-router-request-id": "req_crlf_1",
 			},
 		});
 
@@ -4798,7 +4183,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -4844,8 +4229,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -4888,7 +4273,7 @@ describe("CodexProvider.processResponse", () => {
 					method: "POST",
 					headers: {
 						"content-type": "application/json",
-						"x-better-ccflare-request-id": requestId,
+						"x-hov-router-request-id": requestId,
 					},
 					body: JSON.stringify({
 						model: "claude-sonnet-4-5",
@@ -4927,8 +4312,8 @@ describe("CodexProvider.processResponse", () => {
 					status: 200,
 					headers: {
 						"content-type": "text/event-stream",
-						"x-better-ccflare-request-id": requestId,
-						"x-better-ccflare-request-stream": "false",
+						"x-hov-router-request-id": requestId,
+						"x-hov-router-request-stream": "false",
 					},
 				}),
 				null,
@@ -4947,7 +4332,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -4999,8 +4384,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -5027,7 +4412,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -5079,8 +4464,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -5106,7 +4491,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -5165,8 +4550,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -5192,7 +4577,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -5256,8 +4641,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "true",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "true",
 			},
 		});
 
@@ -5303,7 +4688,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": "req_never_registered_null_strip",
+				"x-hov-router-request-id": "req_never_registered_null_strip",
 			},
 		});
 
@@ -5321,7 +4706,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -5372,8 +4757,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -5434,7 +4819,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": "req_never_registered_cache_miss",
+				"x-hov-router-request-id": "req_never_registered_cache_miss",
 			},
 		});
 
@@ -5453,7 +4838,7 @@ describe("CodexProvider.processResponse", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-request-id": requestId,
+				"x-hov-router-request-id": requestId,
 			},
 			body: JSON.stringify({
 				model: "claude-sonnet-4-5",
@@ -5506,8 +4891,8 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-id": requestId,
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-id": requestId,
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -5678,7 +5063,7 @@ describe("CodexProvider.processResponse", () => {
 				status: 200,
 				headers: {
 					"content-type": "text/event-stream",
-					"x-better-ccflare-request-stream": "false",
+					"x-hov-router-request-stream": "false",
 				},
 			}),
 			null,
@@ -5689,8 +5074,8 @@ describe("CodexProvider.processResponse", () => {
 		expect(payload.usage.cache_read_input_tokens).toBe(8);
 	});
 
-	it("reports the effective context window when CCFLARE_CODEX_EFFECTIVE_CONTEXT=1", async () => {
-		process.env.CCFLARE_CODEX_EFFECTIVE_CONTEXT = "1";
+	it("reports the effective context window when HOV_ROUTER_CODEX_EFFECTIVE_CONTEXT=1", async () => {
+		process.env.HOV_ROUTER_CODEX_EFFECTIVE_CONTEXT = "1";
 		try {
 			const provider = new CodexProvider();
 			const upstreamBody = sseBody([
@@ -5719,7 +5104,7 @@ describe("CodexProvider.processResponse", () => {
 			// 872000 * 95% effective = 828400
 			expect(messageDeltaLine).toContain('"context_window_size":828400');
 		} finally {
-			delete process.env.CCFLARE_CODEX_EFFECTIVE_CONTEXT;
+			delete process.env.HOV_ROUTER_CODEX_EFFECTIVE_CONTEXT;
 		}
 	});
 
@@ -6058,7 +5443,9 @@ describe("CodexProvider.processResponse", () => {
 				},
 			});
 
-			await (await provider.processResponse(response, null)).text();
+			const processed = await provider.processResponse(response, null);
+			expect(processed.headers.has("x-codex-turn-state")).toBe(false);
+			await processed.text();
 			const rawTrace = readFileSync(
 				join(
 					traceDir,
@@ -6073,10 +5460,8 @@ describe("CodexProvider.processResponse", () => {
 			);
 
 			expect(record).toMatchObject({
-				codex_turn_state_present: true,
 				response_id_present: true,
 			});
-			expect(record?.codex_turn_state_hmac).toBeString();
 			expect(record?.response_id_hmac).toBeString();
 			expect(rawTrace).not.toContain("private-turn-state");
 			expect(rawTrace).not.toContain("private-response-id");
@@ -6185,8 +5570,8 @@ describe("CodexProvider.processResponse", () => {
 			const response = new Response(upstreamBody, {
 				status: 200,
 				headers: {
-					"x-better-ccflare-request-id": requestId,
-					"x-better-ccflare-request-stream": "true",
+					"x-hov-router-request-id": requestId,
+					"x-hov-router-request-stream": "true",
 				},
 			});
 
@@ -6223,8 +5608,8 @@ describe("CodexProvider.processResponse", () => {
 			const response = new Response(upstreamBody, {
 				status: 200,
 				headers: {
-					"x-better-ccflare-request-id": requestId,
-					"x-better-ccflare-request-stream": "false",
+					"x-hov-router-request-id": requestId,
+					"x-hov-router-request-stream": "false",
 				},
 			});
 
@@ -6279,7 +5664,7 @@ describe("CodexProvider.processResponse", () => {
 
 		const response = new Response(upstreamBody, {
 			status: 200,
-			headers: { "x-better-ccflare-request-stream": "false" },
+			headers: { "x-hov-router-request-stream": "false" },
 		});
 
 		const transformed = await provider.processResponse(response, null);
@@ -6392,7 +5777,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -6456,7 +5841,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -6491,7 +5876,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -6522,7 +5907,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -6554,7 +5939,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -6584,7 +5969,7 @@ describe("CodexProvider.processResponse", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -6771,8 +6156,8 @@ describe("CodexProvider.processResponse", () => {
 				status: 200,
 				headers: {
 					"content-type": "text/event-stream",
-					"x-better-ccflare-request-id": "logical-abrupt",
-					"x-better-ccflare-attempt-id": "attempt-abrupt",
+					"x-hov-router-request-id": "logical-abrupt",
+					"x-hov-router-attempt-id": "attempt-abrupt",
 				},
 			});
 
@@ -6814,9 +6199,9 @@ describe("CodexProvider.processResponse", () => {
 				status: 200,
 				headers: {
 					"content-type": "text/event-stream",
-					"x-better-ccflare-request-id": "logical-empty",
-					"x-better-ccflare-attempt-id": "attempt-empty",
-					"x-better-ccflare-final-model": "gpt-5.4-mini",
+					"x-hov-router-request-id": "logical-empty",
+					"x-hov-router-attempt-id": "attempt-empty",
+					"x-hov-router-final-model": "gpt-5.4-mini",
 				},
 			});
 
@@ -6864,8 +6249,8 @@ describe("CodexProvider.processResponse", () => {
 			const upstreamResponse = new Response(upstream, {
 				headers: {
 					"content-type": "text/event-stream",
-					"x-better-ccflare-request-id": "logical-cancel",
-					"x-better-ccflare-attempt-id": "attempt-cancel",
+					"x-hov-router-request-id": "logical-cancel",
+					"x-hov-router-attempt-id": "attempt-cancel",
 				},
 			});
 			const transportAbort = new AbortController();
@@ -6919,8 +6304,8 @@ describe("CodexProvider.processResponse", () => {
 						status: 200,
 						headers: {
 							"content-type": "text/event-stream",
-							"x-better-ccflare-request-id": "logical-race",
-							"x-better-ccflare-attempt-id": "attempt-race",
+							"x-hov-router-request-id": "logical-race",
+							"x-hov-router-attempt-id": "attempt-race",
 						},
 					},
 				),
@@ -6969,8 +6354,8 @@ describe("CodexProvider.processResponse", () => {
 			new Response(upstream, {
 				headers: {
 					"content-type": "text/event-stream",
-					"x-better-ccflare-request-id": "logical-backpressure",
-					"x-better-ccflare-attempt-id": "attempt-backpressure",
+					"x-hov-router-request-id": "logical-backpressure",
+					"x-hov-router-attempt-id": "attempt-backpressure",
 				},
 			}),
 			null,
@@ -7003,8 +6388,8 @@ describe("CodexProvider.processResponse", () => {
 				new Response(upstream, {
 					headers: {
 						"content-type": "text/event-stream",
-						"x-better-ccflare-request-id": "logical-read-error",
-						"x-better-ccflare-attempt-id": "attempt-read-error",
+						"x-hov-router-request-id": "logical-read-error",
+						"x-hov-router-attempt-id": "attempt-read-error",
 					},
 				}),
 				null,
@@ -7315,7 +6700,7 @@ describe("codexEventCommitsOutput", () => {
 			response: new Response(stream, {
 				headers: {
 					"content-type": "text/event-stream",
-					"x-better-ccflare-request-id": "commit-predicate-corpus",
+					"x-hov-router-request-id": "commit-predicate-corpus",
 				},
 			}),
 			push: (lines: string[]) => {
@@ -7946,7 +7331,7 @@ describe("CodexProvider upstream error code classification", () => {
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -8028,7 +7413,7 @@ describe("CodexProvider upstream error code classification", () => {
 			statusText: `Upstream ${transportStatus}`,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-better-ccflare-request-stream": "false",
+				"x-hov-router-request-stream": "false",
 			},
 		});
 
@@ -8057,7 +7442,7 @@ describe("CodexProvider upstream error code classification", () => {
 				status: 200,
 				headers: {
 					"content-type": "text/event-stream",
-					"x-better-ccflare-request-stream": "false",
+					"x-hov-router-request-stream": "false",
 				},
 			},
 		);
@@ -8080,7 +7465,7 @@ describe("CodexProvider.transformRequestBody", () => {
 				model: "claude-3-7-sonnet",
 				max_tokens: 10,
 				messages: [{ role: "user", content: "hello" }],
-				__better_ccflare_codex_passthrough: { model: "gpt-5.4-mini" },
+				__hov_router_codex_passthrough: { model: "gpt-5.4-mini" },
 			}),
 		});
 
@@ -8088,7 +7473,7 @@ describe("CodexProvider.transformRequestBody", () => {
 		const body = (await transformed.json()) as Record<string, unknown>;
 
 		expect(body.model).toBe("gpt-5.3-codex");
-		expect(body).not.toHaveProperty("__better_ccflare_codex_passthrough");
+		expect(body).not.toHaveProperty("__hov_router_codex_passthrough");
 	});
 
 	it("uses a native Responses model ahead of an advisory family default", async () => {
@@ -8109,7 +7494,7 @@ describe("CodexProvider.transformRequestBody", () => {
 				model: "claude-3-7-sonnet",
 				max_tokens: 10,
 				messages: [{ role: "user", content: "hello" }],
-				__better_ccflare_codex_passthrough: { model: "gpt-5.4-mini" },
+				__hov_router_codex_passthrough: { model: "gpt-5.4-mini" },
 			}),
 		});
 
@@ -8137,10 +7522,10 @@ describe("CodexProvider.transformRequestBody", () => {
 		expect(transformed.headers.get("content-type")).toContain(
 			"application/json",
 		);
-		expect(transformed.headers.get("x-better-ccflare-synthetic-response")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-response")).toBe(
 			"true",
 		);
-		expect(transformed.headers.get("x-better-ccflare-synthetic-status")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-status")).toBe(
 			"200",
 		);
 		expect(body.input_tokens).toBeNumber();
@@ -8171,10 +7556,10 @@ describe("CodexProvider.transformRequestBody", () => {
 			);
 			const body = await transformed.json();
 
-			expect(
-				transformed.headers.get("x-better-ccflare-synthetic-response"),
-			).toBe("true");
-			expect(transformed.headers.get("x-better-ccflare-synthetic-status")).toBe(
+			expect(transformed.headers.get("x-hov-router-synthetic-response")).toBe(
+				"true",
+			);
+			expect(transformed.headers.get("x-hov-router-synthetic-status")).toBe(
 				"501",
 			);
 			expect(body).toEqual({
@@ -8182,7 +7567,7 @@ describe("CodexProvider.transformRequestBody", () => {
 				error: {
 					type: "not_implemented_error",
 					message:
-						"Codex does not support count_tokens; synthetic estimates are disabled (CCFLARE_CODEX_SYNTHETIC_COUNT_TOKENS=0).",
+						"Codex does not support count_tokens; synthetic estimates are disabled (HOV_ROUTER_CODEX_SYNTHETIC_COUNT_TOKENS=0).",
 				},
 			});
 		} finally {
@@ -8215,7 +7600,7 @@ describe("CodexProvider.transformRequestBody", () => {
 			);
 			const body = await transformed.json();
 
-			expect(transformed.headers.get("x-better-ccflare-synthetic-status")).toBe(
+			expect(transformed.headers.get("x-hov-router-synthetic-status")).toBe(
 				"200",
 			);
 			expect(body.input_tokens).toBeNumber();
@@ -8260,10 +7645,10 @@ describe("CodexProvider.transformRequestBody", () => {
 		const transformed = await provider.transformRequestBody(request, undefined);
 		const body = await transformed.json();
 
-		expect(transformed.headers.get("x-better-ccflare-synthetic-response")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-response")).toBe(
 			"true",
 		);
-		expect(transformed.headers.get("x-better-ccflare-synthetic-status")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-status")).toBe(
 			"400",
 		);
 		expect(body).toEqual({
@@ -8287,10 +7672,10 @@ describe("CodexProvider.transformRequestBody", () => {
 		const transformed = await provider.transformRequestBody(request, undefined);
 		const body = await transformed.json();
 
-		expect(transformed.headers.get("x-better-ccflare-synthetic-response")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-response")).toBe(
 			"true",
 		);
-		expect(transformed.headers.get("x-better-ccflare-synthetic-status")).toBe(
+		expect(transformed.headers.get("x-hov-router-synthetic-status")).toBe(
 			"400",
 		);
 		expect(body.error.message).toBe(
@@ -8631,7 +8016,7 @@ describe("CodexProvider.transformRequestBody", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-attributed-agent": "true",
+				"x-hov-router-attributed-agent": "true",
 			},
 			body: JSON.stringify({
 				model: "claude-opus-4-8",
@@ -8673,7 +8058,7 @@ describe("CodexProvider.transformRequestBody", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-attributed-agent": "true",
+				"x-hov-router-attributed-agent": "true",
 			},
 			body: JSON.stringify({
 				model: "claude-opus-4-8",
@@ -8784,55 +8169,107 @@ describe("CodexProvider.transformRequestBody", () => {
 		);
 	});
 
-	it("elects one stable orchestration root per session independently of prompt caching", async () => {
+	// One finished tool call, so an unmatched conversation is rejected for sharing
+	// no call id with the root, not for having none.
+	const orchestrationTurn = (opening: string, callId: string) => [
+		{ role: "user", content: opening },
+		{
+			role: "assistant",
+			content: [{ type: "tool_use", id: callId, name: "Read", input: {} }],
+		},
+		{
+			role: "user",
+			content: [{ type: "tool_result", tool_use_id: callId, content: "ok" }],
+		},
+	];
+
+	it.each([
+		{
+			change: "a client update rewrote the instructions",
+			system: "client v2",
+			messages: orchestrationTurn("start the task", "call_first"),
+		},
+		{
+			change: "compaction left no tool call in common",
+			system: "client v1",
+			messages: orchestrationTurn("summary of the work so far", "call_later"),
+		},
+		{
+			change: "both changed at once",
+			system: "client v2",
+			messages: orchestrationTurn("summary of the work so far", "call_later"),
+		},
+	])("keeps Agent/Task for a main conversation after $change", async (next) => {
 		const provider = new CodexProvider();
-		const sessionId = "11111111-1111-4111-8111-111111111111";
-		const transform = async (content: string, includeTools = true) => {
+		const sessionId = "55555555-5555-4555-8555-555555555555";
+		const send = async (
+			requestId: string,
+			turn: { system: string; messages: unknown[] },
+		) => {
 			const transformed = await provider.transformRequestBody(
 				new Request("https://example.com/v1/messages", {
 					method: "POST",
-					headers: { "content-type": "application/json" },
+					headers: {
+						"content-type": "application/json",
+						"x-hov-router-request-id": requestId,
+					},
 					body: JSON.stringify({
 						model: "claude-opus-4-8",
 						max_tokens: 10,
 						metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-						messages: [{ role: "user", content }],
-						...(includeTools
-							? {
-									tools: ["Agent", "Task", "Read"].map((name) => ({
-										name,
-										input_schema: { type: "object" },
-									})),
-								}
-							: {}),
+						system: turn.system,
+						messages: turn.messages,
+						tools: ["Agent", "Task", "Read"].map((name) => ({
+							name,
+							input_schema: { type: "object" },
+						})),
 					}),
 				}),
 			);
-			return transformed.json();
+			const body = await transformed.json();
+			return {
+				tools: body.tools.map((tool: { name: string }) => tool.name),
+				cacheKey: body.prompt_cache_key,
+			};
+		};
+		const first = {
+			system: "client v1",
+			messages: orchestrationTurn("start the task", "call_first"),
 		};
 
-		process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "0";
-		const root = await transform("root task");
-		await transform("tool-less turn", false);
-		const sibling = await transform("sibling task");
-		const stableRoot = await transform("root task");
-		const stableSibling = await transform("sibling task");
+		const traceDir = mkdtempSync(join(tmpdir(), "codex-trace-"));
+		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
+		try {
+			const root = await send("root", first);
+			const changed = await send("changed", next);
+			const rootAgain = await send("root-again", first);
 
-		expect(root.prompt_cache_key).toBeUndefined();
-		expect(root.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Agent",
-			"Task",
-			"Read",
-		]);
-		expect(sibling.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Read",
-		]);
-		expect(stableRoot.tools.map((tool: { name: string }) => tool.name)).toEqual(
-			["Agent", "Task", "Read"],
-		);
-		expect(
-			stableSibling.tools.map((tool: { name: string }) => tool.name),
-		).toEqual(["Read"]);
+			expect(root.tools).toEqual(["Agent", "Task", "Read"]);
+			expect(changed.tools).toEqual(["Agent", "Task", "Read"]);
+			expect(rootAgain.tools).toEqual(["Agent", "Task", "Read"]);
+
+			// The election still decides cache identity: an unmatched conversation
+			// gets its own key and leaves the root's alone.
+			expect(root.cacheKey).toBeString();
+			expect(changed.cacheKey).toBeString();
+			expect(changed.cacheKey).not.toBe(root.cacheKey);
+			expect(rootAgain.cacheKey).toBe(root.cacheKey);
+
+			const record = readTraceRecords(traceDir).find(
+				(entry) => entry.phase === "request" && entry.request_id === "changed",
+			);
+			expect(record).toMatchObject({
+				orchestration_admission: "non_root",
+				orchestration_basis: "rejected",
+				orchestration_demotion_observed: true,
+				cache_key_continuity_applied: false,
+				filtered_tool_names: [],
+			});
+			expect(record?.elapsed_ms_since_root).toBeGreaterThanOrEqual(0);
+		} finally {
+			delete process.env[CODEX_TRACE_DIR_ENV];
+			rmSync(traceDir, { recursive: true, force: true });
+		}
 	});
 
 	it("keeps Agent/Task for a compaction-shaped follow-up turn via shared call_id lineage", async () => {
@@ -8901,10 +8338,13 @@ describe("CodexProvider.transformRequestBody", () => {
 
 		const traceDir = mkdtempSync(join(tmpdir(), "codex-trace-"));
 		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
-		let compacted: { tools: Array<{ name: string }> };
+		let compacted: {
+			tools: Array<{ name: string }>;
+			prompt_cache_key?: string;
+		};
 		try {
 			compacted = await send(compactedMessages, {
-				"x-better-ccflare-request-id": "compacted-follow-up",
+				"x-hov-router-request-id": "compacted-follow-up",
 			});
 			const requestTrace = readTraceRecords(traceDir).find(
 				(record) =>
@@ -8916,14 +8356,20 @@ describe("CodexProvider.transformRequestBody", () => {
 			// recorded lineage and is admitted as root (basis: lineage_match), not
 			// demoted.
 			expect(requestTrace).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				orchestration_admission: "root",
 				orchestration_basis: "lineage_match",
 				cache_key_continuity_basis: "lineage_match",
-				cache_key_continuity_applied: false,
-				canonical_conversation_id: null,
+				cache_key_continuity_applied: true,
 				orchestration_demotion_observed: false,
 			});
+			// Continuity is always on, so the lineage match also carries the
+			// root's canonical identity, and with it the root's cache key.
+			expect(requestTrace?.canonical_conversation_id).toBeString();
+			expect(requestTrace?.canonical_conversation_id).toBe(
+				requestTrace?.continuity_evidence_id,
+			);
+			expect(compacted.prompt_cache_key).toBe(root.prompt_cache_key);
 			expect(requestTrace?.elapsed_ms_since_root).toBeNull();
 		} finally {
 			delete process.env[CODEX_TRACE_DIR_ENV];
@@ -8940,157 +8386,60 @@ describe("CodexProvider.transformRequestBody", () => {
 		]);
 	});
 
-	it("rejects a same-session sibling turn whose call_id lineage does not overlap the elected root", async () => {
+	it("only an exact zero turns off root cache continuity", async () => {
 		const provider = new CodexProvider();
-		const sessionId = "55555555-5555-4555-8555-555555555555";
-		const tools = ["Agent", "Task", "Read"].map((name) => ({
-			name,
-			input_schema: { type: "object" },
-		}));
-		const send = async (
-			messages: unknown[],
-			headers: Record<string, string> = {},
-		) => {
-			const transformed = await provider.transformRequestBody(
-				new Request("https://example.com/v1/messages", {
-					method: "POST",
-					headers: { "content-type": "application/json", ...headers },
-					body: JSON.stringify({
-						model: "claude-opus-4-8",
-						max_tokens: 10,
-						metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-						messages,
-						tools,
-					}),
-				}),
-			);
-			return transformed.json();
-		};
-
-		const rootMessages = [
-			{ role: "user", content: "start the task" },
+		const callAndResult = [
 			{
 				role: "assistant",
-				content: [
-					{
-						type: "tool_use",
-						id: "root-call",
-						name: "Agent",
-						input: { prompt: "look into it" },
-					},
-				],
+				content: [{ type: "tool_use", id: "call-1", name: "Read", input: {} }],
 			},
 			{
 				role: "user",
 				content: [
-					{
-						type: "tool_result",
-						tool_use_id: "root-call",
-						content: "findings",
-					},
+					{ type: "tool_result", tool_use_id: "call-1", content: "file" },
 				],
 			},
 		];
-		const root = await send(rootMessages);
-		expect(root.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Agent",
-			"Task",
-			"Read",
-		]);
-
-		// A same-session sibling turn with its own, unrelated call_id: same
-		// instructions, same session, but no lineage overlap with the elected
-		// root and a different derived identity (different first input item).
-		const siblingMessages = [
-			{ role: "user", content: "spawn a sibling task" },
-			{
-				role: "assistant",
-				content: [
-					{
-						type: "tool_use",
-						id: "sibling-call",
-						name: "Agent",
-						input: { prompt: "unrelated" },
-					},
-				],
-			},
-			{
-				role: "user",
-				content: [
-					{
-						type: "tool_result",
-						tool_use_id: "sibling-call",
-						content: "unrelated findings",
-					},
-				],
-			},
-		];
-
-		const traceDir = mkdtempSync(join(tmpdir(), "codex-trace-"));
-		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
-		let sibling: { tools: Array<{ name: string }> };
-		try {
-			sibling = await send(siblingMessages, {
-				"x-better-ccflare-request-id": "unrelated-sibling",
-			});
-			const requestTrace = readTraceRecords(traceDir).find(
-				(record) =>
-					record.phase === "request" &&
-					record.request_id === "unrelated-sibling",
-			);
-			expect(requestTrace).toMatchObject({
-				orchestration_admission: "non_root",
-				orchestration_basis: "rejected",
-				orchestration_demotion_observed: true,
-			});
-			expect(requestTrace?.elapsed_ms_since_root).toBeTypeOf("number");
-			expect(
-				requestTrace?.elapsed_ms_since_root as number,
-			).toBeGreaterThanOrEqual(0);
-		} finally {
-			delete process.env[CODEX_TRACE_DIR_ENV];
-			rmSync(traceDir, { recursive: true, force: true });
-		}
-
-		expect(sibling.tools.map((tool: { name: string }) => tool.name)).toEqual([
-			"Read",
-		]);
-	});
-
-	it("only an exact zero disables orchestration election", async () => {
-		const provider = new CodexProvider();
-		const sessionId = "22222222-2222-4222-8222-222222222222";
-		const transform = async (content: string) => {
-			const transformed = await provider.transformRequestBody(
-				new Request("https://example.com/v1/messages", {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify({
-						model: "claude-opus-4-8",
-						max_tokens: 10,
-						metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
-						messages: [{ role: "user", content }],
-						tools: ["Agent", "Task"].map((name) => ({
-							name,
-							input_schema: { type: "object" },
-						})),
+		// Same session and instructions, new first message, one shared call: the
+		// shape the election recognizes as the root continuing after compaction.
+		const keysFor = async (sessionId: string) => {
+			const keys: unknown[] = [];
+			for (const opening of ["start the task", "summary so far"]) {
+				const transformed = await provider.transformRequestBody(
+					new Request("https://example.com/v1/messages", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							model: "claude-opus-4-8",
+							max_tokens: 10,
+							metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
+							messages: [{ role: "user", content: opening }, ...callAndResult],
+							tools: ["Agent", "Read"].map((name) => ({
+								name,
+								input_schema: { type: "object" },
+							})),
+						}),
 					}),
-				}),
-			);
-			return transformed.json();
+				);
+				const body = await transformed.json();
+				expect(body.tools).toHaveLength(2);
+				expect(body.prompt_cache_key).toBeString();
+				keys.push(body.prompt_cache_key);
+			}
+			return keys;
 		};
 
 		process.env[CODEX_SINGLE_ORCHESTRATION_ROOT_ENV] = "0";
-		const disabledA = await transform("a");
-		const disabledB = await transform("b");
-		expect(disabledA.tools).toHaveLength(2);
-		expect(disabledB.tools).toHaveLength(2);
+		const [offBefore, offAfter] = await keysFor(
+			"22222222-2222-4222-8222-222222222222",
+		);
+		expect(offAfter).not.toBe(offBefore);
 
 		process.env[CODEX_SINGLE_ORCHESTRATION_ROOT_ENV] = "false";
-		const root = await transform("c");
-		const sibling = await transform("d");
-		expect(root.tools).toHaveLength(2);
-		expect(sibling.tools).toHaveLength(0);
+		const [onBefore, onAfter] = await keysFor(
+			"33333333-3333-4333-8333-333333333333",
+		);
+		expect(onAfter).toBe(onBefore);
 	});
 
 	it("filters current Agent and Task tools for attributed descendants only", async () => {
@@ -9133,9 +8482,7 @@ describe("CodexProvider.transformRequestBody", () => {
 					method: "POST",
 					headers: {
 						"content-type": "application/json",
-						...(attributed
-							? { "x-better-ccflare-attributed-agent": "true" }
-							: {}),
+						...(attributed ? { "x-hov-router-attributed-agent": "true" } : {}),
 					},
 					body: JSON.stringify(payload),
 				}),
@@ -9156,8 +8503,8 @@ describe("CodexProvider.transformRequestBody", () => {
 					method: "POST",
 					headers: {
 						"content-type": "application/json",
-						"x-better-ccflare-attributed-agent": "true",
-						"x-better-ccflare-request-id": "descendant-trace",
+						"x-hov-router-attributed-agent": "true",
+						"x-hov-router-request-id": "descendant-trace",
 					},
 					body: JSON.stringify(payload),
 				}),
@@ -9166,7 +8513,7 @@ describe("CodexProvider.transformRequestBody", () => {
 				(record) => record.phase === "request",
 			);
 			expect(requestTrace).toMatchObject({
-				trace_schema_version: 22,
+				trace_schema_version: 24,
 				orchestration_admission: "attributed_descendant",
 				orchestration_basis: null,
 				is_descendant: true,
@@ -9179,9 +8526,7 @@ describe("CodexProvider.transformRequestBody", () => {
 			rmSync(traceDir, { recursive: true, force: true });
 		}
 		const descendantBody = await descendant.json();
-		expect(
-			descendant.headers.get("x-better-ccflare-attributed-agent"),
-		).toBeNull();
+		expect(descendant.headers.get("x-hov-router-attributed-agent")).toBeNull();
 		expect(
 			descendantBody.tools.map((tool: { name: string }) => tool.name),
 		).toEqual(["Read"]);
@@ -9214,9 +8559,7 @@ describe("CodexProvider.transformRequestBody", () => {
 					method: "POST",
 					headers: {
 						"content-type": "application/json",
-						...(attributed
-							? { "x-better-ccflare-attributed-agent": "true" }
-							: {}),
+						...(attributed ? { "x-hov-router-attributed-agent": "true" } : {}),
 					},
 					body: JSON.stringify({
 						model: "claude-opus-4-8",
@@ -9259,7 +8602,7 @@ describe("CodexProvider.transformRequestBody", () => {
 			method: "POST",
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-attributed-agent": "true",
+				"x-hov-router-attributed-agent": "true",
 			},
 			body: JSON.stringify({
 				model: "claude-opus-4-8",
@@ -9281,9 +8624,8 @@ describe("CodexProvider.transformRequestBody", () => {
 		);
 	});
 
-	describe("session cache-key canary", () => {
+	describe("prompt cache key selection", () => {
 		const sessionA = "11111111-1111-4111-8111-111111111111";
-		const sessionB = "22222222-2222-4222-8222-222222222222";
 		const transform = async (
 			sessionId: string,
 			content = "task A",
@@ -9311,118 +8653,44 @@ describe("CodexProvider.transformRequestBody", () => {
 				.then((response) => response.json());
 		};
 
-		it.each([
-			[undefined, 0],
-			["", 0],
-			["0", 0],
-			["37", 37],
-			["100", 100],
-			["101", 100],
-			["999", 100],
-			["-1", 0],
-			["+1", 0],
-			["1.5", 0],
-			["1e2", 0],
-			[" 10", 0],
-			["10 ", 0],
-			["nope", 0],
-		] as const)("strictly parses session percentage %p", (raw, expected) => {
-			expect(readCodexCacheKeySessionPercent(raw)).toBe(expected);
-		});
-
-		it.each([
-			[undefined, 0],
-			["", 0],
-			["0", 0],
-			["37", 37],
-			["100", 100],
-			["101", 100],
-			["999", 100],
-			["-1", 0],
-			["+1", 0],
-			["1.5", 0],
-			["1e2", 0],
-			[" 10", 0],
-			["10 ", 0],
-			["nope", 0],
-		] as const)("strictly parses prefix-shard percentage %p", (raw, expected) => {
-			expect(readCodexCacheKeyPrefixShardPercent(raw)).toBe(expected);
-		});
-
-		it("strictly parses the continuity percentage and keeps its bucket stable", () => {
-			for (const [raw, expected] of [
-				[undefined, 0],
-				["", 0],
-				["0", 0],
-				["37", 37],
-				["100", 100],
-				["101", 100],
-				["-1", 0],
-				["1.5", 0],
-				[" 10", 0],
-				["nope", 0],
-			] as const) {
-				expect(readCodexCacheKeyContinuityPercent(raw)).toBe(expected);
-			}
-			expect(deriveCodexCacheKeyContinuityBucket(sessionA)).toBe(
-				deriveCodexCacheKeyContinuityBucket(sessionA.toUpperCase()),
-			);
-		});
-
-		it("uses stable domain-separated bucket fixtures and normalizes UUID case", () => {
-			expect(deriveCodexCacheKeySessionBucket(sessionA)).toBe(39);
-			expect(deriveCodexCacheKeySessionBucket(sessionB)).toBe(31);
-			expect(deriveCodexCacheKeySessionBucket(sessionA.toUpperCase())).toBe(
-				deriveCodexCacheKeySessionBucket(sessionA),
-			);
-		});
-
-		it("keeps 0 percent in conversation mode and 100 percent in session mode", async () => {
+		it("ignores the retired cache-key canary percentages", async () => {
 			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "0";
-			const control = await transform(sessionA);
-			expect(control.prompt_cache_key).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
-
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "100";
-			const treatment = await transform(sessionA);
-			expect(treatment.prompt_cache_key).toMatch(
-				/^ccflare-session-[0-9a-f]{48}$/,
-			);
-		});
-
-		it("assigns fixed sessions on opposite sides of a deterministic boundary", async () => {
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "35";
-			const control = await transform(sessionA);
-			const treatment = await transform(sessionB);
-			expect(control.prompt_cache_key).toMatch(/^ccflare-convo-/);
-			expect(treatment.prompt_cache_key).toMatch(/^ccflare-session-/);
-		});
-
-		it("keeps assignment stable across turns, providers, restarts, and sibling conversations", async () => {
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "35";
-			const first = await transform(sessionA, "task A");
-			const later = await transform(
+			const baseline = await transform(sessionA);
+			const officialBaseline = await transform(
 				sessionA,
 				"task A",
 				"shared system prompt",
-				[
-					{ role: "user", content: "task A" },
-					{ role: "assistant", content: "working" },
-					{ role: "user", content: "continue" },
-				],
+				undefined,
+				undefined,
+				undefined,
+				{},
+				CODEX_DEFAULT_ENDPOINT,
 			);
-			const sibling = await transform(sessionA, "task B");
-			expect(first.prompt_cache_key).toMatch(/^ccflare-convo-/);
-			expect(later.prompt_cache_key).toBe(first.prompt_cache_key);
-			expect(sibling.prompt_cache_key).toMatch(/^ccflare-convo-/);
-			expect(sibling.prompt_cache_key).not.toBe(first.prompt_cache_key);
+			process.env.HOV_ROUTER_CODEX_CACHE_KEY_SESSION_PERCENT = "100";
+			process.env.HOV_ROUTER_CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT = "100";
+			process.env.HOV_ROUTER_CODEX_CACHE_KEY_CONTINUITY_PERCENT = "0";
+			expect(await transform(sessionA)).toEqual(baseline);
+			expect(
+				await transform(
+					sessionA,
+					"task A",
+					"shared system prompt",
+					undefined,
+					undefined,
+					undefined,
+					{},
+					CODEX_DEFAULT_ENDPOINT,
+				),
+			).toEqual(officialBaseline);
+			expect(officialBaseline.prompt_cache_key).toMatch(
+				/^hov-router-convo-[0-9a-f]{47}$/,
+			);
 		});
 
-		it("reuses and traces the canonical root key for treated compaction continuations only", async () => {
+		it("reuses and traces the canonical root key for compaction continuations", async () => {
 			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_CONTINUITY_PERCENT_ENV] = "100";
+			// Continuity is always on: the retired percentage cannot turn it off.
+			process.env.HOV_ROUTER_CODEX_CACHE_KEY_CONTINUITY_PERCENT = "0";
 			const traceDir = mkdtempSync(join(tmpdir(), "codex-continuity-trace-"));
 			process.env[CODEX_TRACE_DIR_ENV] = traceDir;
 			const tools = [{ name: "Agent", input_schema: { type: "object" } }];
@@ -9446,96 +8714,76 @@ describe("CodexProvider.transformRequestBody", () => {
 				rootMessages[2],
 				{ role: "user", content: "continue" },
 			];
-			const treatedRoot = await transform(
-				sessionA,
-				"start",
-				"shared system prompt",
-				rootMessages,
-				undefined,
-				tools,
-				{ "x-better-ccflare-request-id": "treated-root" },
-			);
-			const treatedCompacted = await transform(
-				sessionA,
-				"continue",
-				"shared system prompt",
-				compactedMessages,
-				undefined,
-				tools,
-				{ "x-better-ccflare-request-id": "treated-compacted" },
-			);
-			expect(treatedCompacted.prompt_cache_key).toBe(
-				treatedRoot.prompt_cache_key,
-			);
-			const treatedRecords = readTraceRecords(traceDir).filter(
-				(record) => record.phase === "request",
-			);
-			const treatedRootTrace = treatedRecords.find(
-				(record) => record.request_id === "treated-root",
-			);
-			const treatedCompactedTrace = treatedRecords.find(
-				(record) => record.request_id === "treated-compacted",
-			);
-			expect(treatedRootTrace).toMatchObject({
-				trace_schema_version: 22,
-				cache_key_continuity_applied: true,
-			});
-			expect(treatedCompactedTrace).toMatchObject({
-				trace_schema_version: 22,
-				cache_key_continuity_basis: "lineage_match",
-				cache_key_continuity_applied: true,
-			});
-			expect(treatedRootTrace?.continuity_evidence_id).toBeString();
-			expect(treatedCompactedTrace?.continuity_evidence_id).toBe(
-				treatedRootTrace?.continuity_evidence_id,
-			);
-			expect(treatedRootTrace?.canonical_conversation_id).toBe(
-				treatedRootTrace?.continuity_evidence_id,
-			);
-			expect(treatedCompactedTrace?.canonical_conversation_id).toBe(
-				treatedRootTrace?.canonical_conversation_id,
-			);
+			try {
+				const root = await transform(
+					sessionA,
+					"start",
+					"shared system prompt",
+					rootMessages,
+					undefined,
+					tools,
+					{ "x-hov-router-request-id": "continuity-root" },
+				);
+				const compacted = await transform(
+					sessionA,
+					"continue",
+					"shared system prompt",
+					compactedMessages,
+					undefined,
+					tools,
+					{ "x-hov-router-request-id": "continuity-compacted" },
+				);
+				expect(compacted.prompt_cache_key).toBe(root.prompt_cache_key);
+				const records = readTraceRecords(traceDir).filter(
+					(record) => record.phase === "request",
+				);
+				const rootTrace = records.find(
+					(record) => record.request_id === "continuity-root",
+				);
+				const compactedTrace = records.find(
+					(record) => record.request_id === "continuity-compacted",
+				);
+				expect(rootTrace).toMatchObject({
+					trace_schema_version: 24,
+					cache_key_continuity_applied: true,
+				});
+				expect(compactedTrace).toMatchObject({
+					trace_schema_version: 24,
+					cache_key_continuity_basis: "lineage_match",
+					cache_key_continuity_applied: true,
+				});
+				expect(rootTrace?.continuity_evidence_id).toBeString();
+				expect(compactedTrace?.continuity_evidence_id).toBe(
+					rootTrace?.continuity_evidence_id,
+				);
+				expect(rootTrace?.canonical_conversation_id).toBe(
+					rootTrace?.continuity_evidence_id,
+				);
+				expect(compactedTrace?.canonical_conversation_id).toBe(
+					rootTrace?.canonical_conversation_id,
+				);
 
-			delete process.env[CODEX_TRACE_DIR_ENV];
-			rmSync(traceDir, { recursive: true, force: true });
-			process.env[CODEX_CACHE_KEY_CONTINUITY_PERCENT_ENV] = "0";
-			resetOrchestrationElectionForTest();
-			const controlRoot = await transform(
-				sessionA,
-				"start",
-				"shared system prompt",
-				rootMessages,
-				undefined,
-				tools,
-			);
-			const controlCompacted = await transform(
-				sessionA,
-				"continue",
-				"shared system prompt",
-				compactedMessages,
-				undefined,
-				tools,
-			);
-			expect(controlCompacted.prompt_cache_key).not.toBe(
-				controlRoot.prompt_cache_key,
-			);
+				// With no root on record, the same compacted turn keeps the key
+				// derived from its own first input item.
+				resetOrchestrationElectionForTest();
+				const unmatched = await transform(
+					sessionA,
+					"continue",
+					"shared system prompt",
+					compactedMessages,
+					undefined,
+					tools,
+				);
+				expect(unmatched.prompt_cache_key).toMatch(/^hov-router-convo-/);
+				expect(unmatched.prompt_cache_key).not.toBe(root.prompt_cache_key);
+			} finally {
+				delete process.env[CODEX_TRACE_DIR_ENV];
+				rmSync(traceDir, { recursive: true, force: true });
+			}
 		});
 
-		it("shares one session key across sibling conversations in treatment", async () => {
+		it("session mode marks continuity inapplicable in traces", async () => {
 			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "100";
-			const first = await transform(sessionA, "task A");
-			const sibling = await transform(
-				sessionA,
-				"task B",
-				"other system prompt",
-			);
-			expect(sibling.prompt_cache_key).toBe(first.prompt_cache_key);
-		});
-
-		it("gives the explicit session override precedence and marks continuity inapplicable", async () => {
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "0";
 			process.env[CODEX_CACHE_KEY_MODE_ENV] = "session";
 			const traceDir = mkdtempSync(join(tmpdir(), "codex-session-trace-"));
 			process.env[CODEX_TRACE_DIR_ENV] = traceDir;
@@ -9547,9 +8795,9 @@ describe("CodexProvider.transformRequestBody", () => {
 					undefined,
 					undefined,
 					undefined,
-					{ "x-better-ccflare-request-id": "session-mode" },
+					{ "x-hov-router-request-id": "session-mode" },
 				);
-				expect(body.prompt_cache_key).toMatch(/^ccflare-session-/);
+				expect(body.prompt_cache_key).toMatch(/^hov-router-session-/);
 				const trace = readTraceRecords(traceDir).find(
 					(record) => record.request_id === "session-mode",
 				);
@@ -9566,255 +8814,14 @@ describe("CodexProvider.transformRequestBody", () => {
 			}
 		});
 
-		it("preserves the session-key empty-input fallback", async () => {
+		it("falls back to the session key when there is no input", async () => {
 			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "0";
 			const body = await transform(sessionA, "", "shared system prompt", []);
-			expect(body.prompt_cache_key).toMatch(/^ccflare-session-/);
+			expect(body.prompt_cache_key).toMatch(/^hov-router-session-/);
 		});
 
-		it("keeps zero percent byte-for-byte compatible with the unset canary", async () => {
-			const baseline = await transform(sessionA);
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "0";
-			const explicitZero = await transform(sessionA);
-			expect(explicitZero).toEqual(baseline);
-		});
-
-		it("keeps zero prefix-shard byte-for-byte compatible and emits a digest on the official endpoint", async () => {
+		it("attaches the key only at OpenAI prompt-cache endpoints", async () => {
 			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			const baseline = await transform(
-				sessionA,
-				"task A",
-				"shared system prompt",
-				undefined,
-				undefined,
-				undefined,
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "0";
-			const explicitZero = await transform(
-				sessionA,
-				"task A",
-				"shared system prompt",
-				undefined,
-				undefined,
-				undefined,
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			expect(explicitZero).toEqual(baseline);
-			expect(baseline.prompt_cache_key).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
-
-			delete process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV];
-			const emptyToolsBaseline = await transform(
-				sessionA,
-				"task A",
-				"shared system prompt",
-				undefined,
-				undefined,
-				[],
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "0";
-			const emptyToolsZero = await transform(
-				sessionA,
-				"task A",
-				"shared system prompt",
-				undefined,
-				undefined,
-				[],
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			expect(emptyToolsZero).toEqual(emptyToolsBaseline);
-			expect(emptyToolsBaseline.tools).toBeUndefined();
-
-			process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "100";
-			const treated = await transform(
-				sessionA,
-				"task A",
-				"shared system prompt",
-				undefined,
-				undefined,
-				undefined,
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			expect(treated.prompt_cache_key).toMatch(/^[0-9a-f]{64}$/);
-		});
-
-		it("labels prefix-shard treatment separately in privacy-safe traces", async () => {
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "100";
-			const traceDir = mkdtempSync(join(tmpdir(), "codex-prefix-shard-trace-"));
-			process.env[CODEX_TRACE_DIR_ENV] = traceDir;
-			try {
-				await transform(
-					sessionA,
-					"cold sibling task",
-					"shared system prompt",
-					undefined,
-					undefined,
-					undefined,
-					{ "x-better-ccflare-request-id": "prefix-shard-treatment" },
-					CODEX_DEFAULT_ENDPOINT,
-				);
-				const trace = readTraceRecords(traceDir).find(
-					(record) => record.request_id === "prefix-shard-treatment",
-				);
-				expect(trace).toMatchObject({
-					cache_key_mode: "conversation",
-					cache_key_assignment: "conversation",
-					cache_key_assignment_source: "prefix_shard",
-				});
-			} finally {
-				delete process.env[CODEX_TRACE_DIR_ENV];
-				rmSync(traceDir, { recursive: true, force: true });
-			}
-		});
-
-		it("reuses one of eight shared prefix keys only for matching deterministic shards", async () => {
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "100";
-			const keys = new Map<string, string[]>();
-			for (let index = 0; index < 96; index++) {
-				const content = `sibling conversation ${index}`;
-				const body = await transform(
-					sessionA,
-					content,
-					"shared system prompt",
-					undefined,
-					undefined,
-					undefined,
-					{},
-					CODEX_DEFAULT_ENDPOINT,
-				);
-				const key = body.prompt_cache_key as string;
-				expect(key).toMatch(/^[0-9a-f]{64}$/);
-				keys.set(key, [...(keys.get(key) ?? []), content]);
-			}
-			expect(keys.size).toBe(8);
-
-			const [sharedKey, conversations] = [...keys.entries()].find(
-				([, values]) => values.length > 1,
-			) ?? ["", []];
-			expect(conversations.length).toBeGreaterThan(1);
-			for (const content of conversations) {
-				const body = await transform(
-					sessionA,
-					content,
-					"shared system prompt",
-					undefined,
-					undefined,
-					undefined,
-					{},
-					CODEX_DEFAULT_ENDPOINT,
-				);
-				expect(body.prompt_cache_key).toBe(sharedKey);
-			}
-			const distinctKey = [...keys.keys()].find((key) => key !== sharedKey);
-			expect(distinctKey).toBeDefined();
-		});
-
-		it("keeps a treated conversation stable and rotates its shared key on prefix changes", async () => {
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "100";
-			const baseArgs = [
-				sessionA,
-				"first task",
-				"shared system prompt",
-				undefined,
-				undefined,
-				undefined,
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			] as const;
-			const first = await transform(...baseArgs);
-			const later = await transform(
-				sessionA,
-				"first task",
-				"shared system prompt",
-				[
-					{ role: "user", content: "first task" },
-					{ role: "assistant", content: "working" },
-					{ role: "user", content: "continue" },
-				],
-				undefined,
-				undefined,
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			expect(later.prompt_cache_key).toBe(first.prompt_cache_key);
-
-			const instructions = await transform(
-				sessionA,
-				"first task",
-				"different system prompt",
-				undefined,
-				undefined,
-				undefined,
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			const absentTools = await transform(...baseArgs);
-			const emptyTools = await transform(
-				sessionA,
-				"first task",
-				"shared system prompt",
-				undefined,
-				undefined,
-				[],
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			const changedTool = await transform(
-				sessionA,
-				"first task",
-				"shared system prompt",
-				undefined,
-				undefined,
-				[
-					{
-						name: "Lookup",
-						description: "Lookup a value",
-						input_schema: {
-							type: "object",
-							properties: { id: { type: "string" } },
-						},
-					},
-				],
-				{},
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			const changedModel = await transform(
-				sessionA,
-				"first task",
-				"shared system prompt",
-				undefined,
-				undefined,
-				undefined,
-				{ "x-better-ccflare-final-model": "gpt-5.5" },
-				CODEX_DEFAULT_ENDPOINT,
-			);
-			expect(instructions.prompt_cache_key).not.toBe(
-				absentTools.prompt_cache_key,
-			);
-			expect(emptyTools.prompt_cache_key).not.toBe(
-				absentTools.prompt_cache_key,
-			);
-			expect(changedTool.prompt_cache_key).not.toBe(
-				absentTools.prompt_cache_key,
-			);
-			expect(changedModel.prompt_cache_key).not.toBe(
-				absentTools.prompt_cache_key,
-			);
-		});
-
-		it("limits treatment to conversation-mode requests at the exact Codex subscription endpoint", async () => {
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-			process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "100";
 			const official = await transform(
 				sessionA,
 				"task A",
@@ -9865,8 +8872,10 @@ describe("CodexProvider.transformRequestBody", () => {
 				{},
 				lookalikeEndpoint,
 			);
-			expect(official.prompt_cache_key).toMatch(/^[0-9a-f]{64}$/);
-			expect(api.prompt_cache_key).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
+			expect(official.prompt_cache_key).toMatch(
+				/^hov-router-convo-[0-9a-f]{47}$/,
+			);
+			expect(api.prompt_cache_key).toMatch(/^hov-router-convo-[0-9a-f]{47}$/);
 			expect(custom.prompt_cache_key).toBeUndefined();
 			expect(lookalike.prompt_cache_key).toBeUndefined();
 
@@ -9884,42 +8893,10 @@ describe("CodexProvider.transformRequestBody", () => {
 						CODEX_DEFAULT_ENDPOINT,
 					)
 				).prompt_cache_key,
-			).toMatch(/^ccflare-session-[0-9a-f]{48}$/);
-			delete process.env[CODEX_CACHE_KEY_MODE_ENV];
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "100";
-			expect(
-				(
-					await transform(
-						sessionA,
-						"task A",
-						"shared system prompt",
-						undefined,
-						undefined,
-						undefined,
-						{},
-						CODEX_DEFAULT_ENDPOINT,
-					)
-				).prompt_cache_key,
-			).toMatch(/^ccflare-session-[0-9a-f]{48}$/);
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "0";
-			expect(
-				(
-					await transform(
-						sessionA,
-						"",
-						"shared system prompt",
-						[],
-						undefined,
-						undefined,
-						{},
-						CODEX_DEFAULT_ENDPOINT,
-					)
-				).prompt_cache_key,
-			).toMatch(/^ccflare-session-[0-9a-f]{48}$/);
+			).toMatch(/^hov-router-session-[0-9a-f]{45}$/);
 		});
 
 		it("re-evaluates endpoint eligibility for the selected account", async () => {
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "100";
 			const eligible = await transform(sessionA);
 			const customAccount = {
 				name: "custom-codex",
@@ -9932,17 +8909,11 @@ describe("CodexProvider.transformRequestBody", () => {
 				undefined,
 				customAccount,
 			);
-			expect(eligible.prompt_cache_key).toMatch(/^ccflare-session-/);
+			expect(eligible.prompt_cache_key).toMatch(/^hov-router-convo-/);
 			expect(ineligible.prompt_cache_key).toBeUndefined();
 		});
 
-		it("does not assign malformed metadata or bypass explicit disable", async () => {
-			process.env[CODEX_CACHE_KEY_SESSION_PERCENT_ENV] = "100";
-			process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "0";
-			const disabled = await transform(sessionA);
-			expect(disabled.prompt_cache_key).toBeUndefined();
-
-			delete process.env[CODEX_PROMPT_CACHE_KEY_ENV];
+		it("omits the key for a session id that is not a UUID", async () => {
 			const malformed = await transform("not-a-uuid");
 			expect(malformed.prompt_cache_key).toBeUndefined();
 		});
@@ -9967,12 +8938,11 @@ describe("CodexProvider.transformRequestBody", () => {
 
 		const transformed = await provider.transformRequestBody(request);
 		const body = await transformed.json();
-		expect(body.prompt_cache_key).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
+		expect(body.prompt_cache_key).toMatch(/^hov-router-convo-[0-9a-f]{47}$/);
 	});
 
 	it("rotates only an official subscription cache key for a cache-lane rescue", async () => {
 		process.env[CODEX_PROMPT_CACHE_KEY_ENV] = "1";
-		process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "100";
 		const provider = new CodexProvider();
 		const payload = JSON.stringify({
 			model: "claude-opus-4-8",
@@ -9994,10 +8964,10 @@ describe("CodexProvider.transformRequestBody", () => {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
-					"x-better-ccflare-request-id": requestId,
-					"x-better-ccflare-attempt-id": `${cause}-attempt`,
-					"x-better-ccflare-attempt-ordinal": cause === "initial" ? "1" : "2",
-					"x-better-ccflare-attempt-cause": cause,
+					"x-hov-router-request-id": requestId,
+					"x-hov-router-attempt-id": `${cause}-attempt`,
+					"x-hov-router-attempt-ordinal": cause === "initial" ? "1" : "2",
+					"x-hov-router-attempt-cause": cause,
 				},
 				body: payload,
 			});
@@ -10020,9 +8990,9 @@ describe("CodexProvider.transformRequestBody", () => {
 			"logical-request-b",
 		);
 
-		expect(initial.prompt_cache_key).toMatch(/^[0-9a-f]{64}$/);
+		expect(initial.prompt_cache_key).toMatch(/^hov-router-convo-[0-9a-f]{47}$/);
 		expect(repeatedInitial.prompt_cache_key).toBe(initial.prompt_cache_key);
-		expect(rescue.prompt_cache_key).toMatch(/^ccflare-rescue-[0-9a-f]{48}$/);
+		expect(rescue.prompt_cache_key).toMatch(/^hov-router-rescue-[0-9a-f]{46}$/);
 		expect(rescue.prompt_cache_key).not.toBe(initial.prompt_cache_key);
 		expect(repeatedRescue.prompt_cache_key).toBe(rescue.prompt_cache_key);
 		expect(otherRequestRescue.prompt_cache_key).not.toBe(
@@ -10050,10 +9020,10 @@ describe("CodexProvider.transformRequestBody", () => {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
-					"x-better-ccflare-request-id": "logical-rescue",
-					"x-better-ccflare-attempt-id": "physical-rescue",
-					"x-better-ccflare-attempt-ordinal": "2",
-					"x-better-ccflare-attempt-cause": "cache_lane_rescue",
+					"x-hov-router-request-id": "logical-rescue",
+					"x-hov-router-attempt-id": "physical-rescue",
+					"x-hov-router-attempt-ordinal": "2",
+					"x-hov-router-attempt-cause": "cache_lane_rescue",
 				},
 				body: JSON.stringify({
 					model: "claude-opus-4-8",
@@ -10086,7 +9056,6 @@ describe("CodexProvider.transformRequestBody", () => {
 	});
 
 	it("rotates and traces a precommit SSE retry under its own attempt cause", async () => {
-		process.env[CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT_ENV] = "100";
 		const traceDir = mkdtempSync(join(tmpdir(), "codex-trace-"));
 		process.env[CODEX_TRACE_DIR_ENV] = traceDir;
 		const payload = JSON.stringify({
@@ -10107,10 +9076,10 @@ describe("CodexProvider.transformRequestBody", () => {
 				method: "POST",
 				headers: {
 					"content-type": "application/json",
-					"x-better-ccflare-request-id": "logical-sse-retry",
-					"x-better-ccflare-attempt-id": attemptId,
-					"x-better-ccflare-attempt-ordinal": cause === "initial" ? "1" : "2",
-					"x-better-ccflare-attempt-cause": cause,
+					"x-hov-router-request-id": "logical-sse-retry",
+					"x-hov-router-attempt-id": attemptId,
+					"x-hov-router-attempt-ordinal": cause === "initial" ? "1" : "2",
+					"x-hov-router-attempt-cause": cause,
 				},
 				body: payload,
 			});
@@ -10128,8 +9097,12 @@ describe("CodexProvider.transformRequestBody", () => {
 				"physical-sse-retry",
 			);
 
-			expect(initial.prompt_cache_key).toMatch(/^[0-9a-f]{64}$/);
-			expect(retry.prompt_cache_key).toMatch(/^ccflare-rescue-[0-9a-f]{48}$/);
+			expect(initial.prompt_cache_key).toMatch(
+				/^hov-router-convo-[0-9a-f]{47}$/,
+			);
+			expect(retry.prompt_cache_key).toMatch(
+				/^hov-router-rescue-[0-9a-f]{46}$/,
+			);
 			expect(retry.prompt_cache_key).not.toBe(initial.prompt_cache_key);
 			const retryRecord = readTraceRecords(traceDir).find(
 				(candidate) => candidate.attempt_id === "physical-sse-retry",
@@ -10222,7 +9195,7 @@ describe("CodexProvider.transformRequestBody", () => {
 		const repeated = await transform("11111111-1111-4111-8111-111111111111");
 		const different = await transform("22222222-2222-4222-8222-222222222222");
 
-		expect(first.prompt_cache_key).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
+		expect(first.prompt_cache_key).toMatch(/^hov-router-convo-[0-9a-f]{47}$/);
 		expect(repeated.prompt_cache_key).toBe(first.prompt_cache_key);
 		expect(different.prompt_cache_key).not.toBe(first.prompt_cache_key);
 		expect(first.prompt_cache_key).not.toContain("11111111");
@@ -10274,7 +9247,7 @@ describe("CodexProvider.transformRequestBody", () => {
 			messages: [{ role: "user", content: "task A" }],
 		});
 
-		expect(turn1.prompt_cache_key).toMatch(/^ccflare-convo-[0-9a-f]{48}$/);
+		expect(turn1.prompt_cache_key).toMatch(/^hov-router-convo-[0-9a-f]{47}$/);
 		expect(turn2.prompt_cache_key).toBe(turn1.prompt_cache_key);
 		expect(sibling.prompt_cache_key).not.toBe(turn1.prompt_cache_key);
 		expect(otherAgent.prompt_cache_key).not.toBe(turn1.prompt_cache_key);
@@ -10306,7 +9279,7 @@ describe("CodexProvider.transformRequestBody", () => {
 		const first = await transform("task A");
 		const other = await transform("completely different task");
 
-		expect(first.prompt_cache_key).toMatch(/^ccflare-session-[0-9a-f]{48}$/);
+		expect(first.prompt_cache_key).toMatch(/^hov-router-session-[0-9a-f]{45}$/);
 		expect(other.prompt_cache_key).toBe(first.prompt_cache_key);
 	});
 
@@ -10391,8 +9364,64 @@ describe("parseCodexUsageHeaders", () => {
 
 		expect(parseCodexUsageHeaders(headers)).toEqual({
 			five_hour: { utilization: 12, resets_at: null },
-			seven_day: { utilization: 0, resets_at: null },
+			// Upstream reported no weekly window, so the slot is null rather than a
+			// fabricated zero.
+			seven_day: null,
 		});
+	});
+});
+
+describe("parseCodexUsageHeaders absent windows", () => {
+	const bothWindows = () =>
+		new Headers({
+			"x-codex-primary-used-percent": "11",
+			"x-codex-primary-window-minutes": "10080",
+			"x-codex-primary-reset-at": "1775000000",
+			"x-codex-secondary-used-percent": "4",
+			"x-codex-secondary-window-minutes": "300",
+			"x-codex-secondary-reset-at": "1774600000",
+		});
+
+	const weeklyOnly = () =>
+		new Headers({
+			"x-codex-primary-used-percent": "87",
+			"x-codex-primary-window-minutes": "10080",
+			"x-codex-primary-reset-at": "1775000000",
+		});
+
+	it("reports both windows when upstream reported both", () => {
+		const usage = parseCodexUsageHeaders(bothWindows());
+		expect(usage?.five_hour).toEqual({
+			utilization: 4,
+			resets_at: new Date(1774600000 * 1000).toISOString(),
+		});
+		expect(usage?.seven_day).toEqual({
+			utilization: 11,
+			resets_at: new Date(1775000000 * 1000).toISOString(),
+		});
+	});
+
+	it("leaves five_hour null when upstream reported only the weekly window", () => {
+		const usage = parseCodexUsageHeaders(weeklyOnly());
+		expect(usage?.five_hour).toBeNull();
+		expect(usage?.seven_day).toEqual({
+			utilization: 87,
+			resets_at: new Date(1775000000 * 1000).toISOString(),
+		});
+	});
+
+	it("keeps both keys present so the usage-throttling shape guard still matches", () => {
+		const usage = parseCodexUsageHeaders(weeklyOnly());
+		expect(usage).not.toBeNull();
+		expect("five_hour" in (usage as object)).toBe(true);
+		expect("seven_day" in (usage as object)).toBe(true);
+	});
+
+	it("does not fabricate a window from a non-zero defaultUtilization", () => {
+		const usage = parseCodexUsageHeaders(weeklyOnly(), {
+			defaultUtilization: 100,
+		});
+		expect(usage?.five_hour).toBeNull();
 	});
 });
 
@@ -10419,10 +9448,10 @@ describe("parseCodexUsageHeaders reset-after handling", () => {
 describe("fetchCodexUsageOnDemand", () => {
 	it("uses the resolved explicit identity for both version and user agent", async () => {
 		const originalFetch = globalThis.fetch;
-		const previous = process.env.CCFLARE_CODEX_CLIENT_VERSION;
+		const previous = process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 		let headers: Headers | undefined;
 		try {
-			process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.171.0";
+			process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.171.0";
 			globalThis.fetch = (async (input, init) => {
 				headers = new Request(input, init).headers;
 				return new Response(null, { status: 200 });
@@ -10435,8 +9464,8 @@ describe("fetchCodexUsageOnDemand", () => {
 		} finally {
 			globalThis.fetch = originalFetch;
 			if (previous === undefined)
-				delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
-			else process.env.CCFLARE_CODEX_CLIENT_VERSION = previous;
+				delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
+			else process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = previous;
 		}
 	});
 	let originalFetch: typeof fetch;
@@ -10873,7 +9902,7 @@ describe("CodexProvider.observeRequest", () => {
 		const observation = provider.observeRequest?.(new Headers(), false);
 		const refusalResponse = new Response("refused", {
 			status: 503,
-			headers: { "x-better-ccflare-pool-status": "exhausted" },
+			headers: { "x-hov-router-pool-status": "exhausted" },
 		});
 		const observed = observation?.response(refusalResponse);
 		expect(observed).toBe(refusalResponse);
@@ -10894,7 +9923,7 @@ describe("CodexProvider.observeRequest", () => {
 			exhausted?.response(
 				new Response(null, {
 					status: 503,
-					headers: { "x-better-ccflare-pool-status": "exhausted" },
+					headers: { "x-hov-router-pool-status": "exhausted" },
 				}),
 			);
 

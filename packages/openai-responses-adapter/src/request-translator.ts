@@ -1,11 +1,10 @@
 import {
 	CLAUDE_MODEL_IDS,
-	LATEST_HAIKU_MODEL,
-	LATEST_OPUS_MODEL,
-	LATEST_SONNET_MODEL,
+	latestModelForFamily,
 	supportsForcedToolChoice,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
+import { flattenToolHistory, parseBase64DataUrl } from "./inbound-compat";
 import type {
 	AnthropicContent,
 	AnthropicMessage,
@@ -44,14 +43,14 @@ function mapGptModelToClaudeFamily(
 	if (!lower.startsWith("gpt-")) return model;
 	if (lower.endsWith("-pro"))
 		return forcedToolCompatible(
-			LATEST_OPUS_MODEL,
+			latestModelForFamily("opus"),
 			CLAUDE_MODEL_IDS.OPUS_5,
 			forcedToolChoice,
 		);
 	if (lower.endsWith("-mini") || lower.endsWith("-nano"))
-		return LATEST_HAIKU_MODEL;
+		return latestModelForFamily("haiku");
 	return forcedToolCompatible(
-		LATEST_SONNET_MODEL,
+		latestModelForFamily("sonnet"),
 		CLAUDE_MODEL_IDS.SONNET_5,
 		forcedToolChoice,
 	);
@@ -230,16 +229,16 @@ function translateContentItem(c: {
 		const imageUrl = c.image_url;
 		if (typeof imageUrl === "string") {
 			const trimmed = imageUrl.trim();
-			const dataUrlMatch = /^data:([^;]+);base64,(.+)$/.exec(trimmed);
-			if (dataUrlMatch) {
+			const dataUrl = parseBase64DataUrl(trimmed);
+			if (dataUrl) {
 				return {
 					ok: true,
 					block: {
 						type: "image",
 						source: {
 							type: "base64",
-							media_type: dataUrlMatch[1],
-							data: dataUrlMatch[2],
+							media_type: dataUrl.mediaType,
+							data: dataUrl.data,
 						},
 					},
 				};
@@ -266,6 +265,38 @@ function translateContentItem(c: {
 	}
 
 	return { ok: false, reason: `unknown content type "${c.type}"` };
+}
+
+// A tool output arrives as a string or as content parts. Parts are joined into
+// one string, which is the form every downstream path keeps: copied as parts,
+// an `input_text` part is not an Anthropic block, so the Codex provider and
+// flattenToolHistory both dropped it, the model never saw the result, and
+// Codex CLI's Lite tool loop called the same tool until it was killed (#324).
+// An image part keeps a placeholder, as translateContentItem does for a
+// file_id image; a part of an unknown type is named, never sent as-is.
+function translateToolOutput(output: unknown): string {
+	if (typeof output === "string") return output;
+	if (!Array.isArray(output)) return "";
+	const texts: string[] = [];
+	for (const part of output) {
+		if (part === null || typeof part !== "object" || Array.isArray(part)) {
+			continue;
+		}
+		const p = part as { type?: unknown; text?: unknown };
+		if (
+			(p.type === "input_text" || p.type === "output_text") &&
+			typeof p.text === "string"
+		) {
+			if (p.text !== "") texts.push(p.text);
+		} else if (p.type === "input_image") {
+			texts.push("[image content omitted]");
+		} else {
+			texts.push(
+				`[${typeof p.type === "string" ? p.type : "unknown"} content omitted]`,
+			);
+		}
+	}
+	return texts.join("\n");
 }
 
 function translateInstructionContent(
@@ -324,6 +355,16 @@ function mergeConsecutiveSameRole(
 			merged.push({ role: msg.role, content: [...msg.content] });
 		}
 	}
+	// Anthropic requires a user turn that answers tool_use blocks to open with
+	// the matching tool_result blocks, so keep results ahead of any other text
+	// merged into the same turn (for example a late instruction).
+	for (const msg of merged) {
+		if (msg.role !== "user") continue;
+		msg.content = [
+			...msg.content.filter((block) => block.type === "tool_result"),
+			...msg.content.filter((block) => block.type !== "tool_result"),
+		];
+	}
 	return merged;
 }
 
@@ -365,6 +406,28 @@ export function translateRequestToAnthropic(
 		if (warnCount <= MAX_REQUEST_WARNS) logger.warn(msg);
 	};
 
+	// Late system/developer text waiting for a safe place in the history. A user
+	// message directly after an assistant tool_use must open with its
+	// tool_results, so while results are still owed the instruction waits and is
+	// appended after the next user-role message instead of splitting the pair.
+	const pendingLateInstructions: AnthropicContent[] = [];
+	const flushLateInstructions = () => {
+		if (pendingLateInstructions.length === 0) return;
+		const last = messages[messages.length - 1];
+		if (
+			last?.role === "assistant" &&
+			last.content.some((block) => block.type === "tool_use")
+		) {
+			return;
+		}
+		messages.push({ role: "user", content: [...pendingLateInstructions] });
+		pendingLateInstructions.length = 0;
+	};
+	const pushUserMessage = (message: AnthropicMessage) => {
+		messages.push(message);
+		flushLateInstructions();
+	};
+
 	for (const rawItem of req.input as unknown[]) {
 		if (
 			rawItem === null ||
@@ -400,13 +463,11 @@ export function translateRequestToAnthropic(
 			// shape fails closed for instructions, but ordinary messages keep the
 			// existing drop-with-warn behavior.
 			const isInstruction = role === "system" || role === "developer";
-			// Check position before content filtering so an unsupported late
-			// instruction cannot silently disappear from the conversation.
-			if (isInstruction && messages.length > 0) {
-				throw new InvalidInstructionError(
-					`${role} message must appear before conversation content`,
-				);
-			}
+			// A system/developer message after conversation content cannot go to
+			// the top-level system prompt without reordering it, so it is carried
+			// forward as wrapped user text at its position (below). Content
+			// validation still fails closed for it, so it never silently vanishes.
+			const isLateInstruction = isInstruction && messages.length > 0;
 
 			let parts: unknown[];
 			if (typeof item.content === "string") {
@@ -426,7 +487,16 @@ export function translateRequestToAnthropic(
 			}
 
 			if (isInstruction) {
-				instructionBlocks.push(...translateInstructionContent(role, parts));
+				const texts = translateInstructionContent(role, parts);
+				if (isLateInstruction) {
+					pendingLateInstructions.push({
+						type: "text",
+						text: `<${role}-instructions>\n${texts.join("\n\n")}\n</${role}-instructions>`,
+					});
+					flushLateInstructions();
+				} else {
+					instructionBlocks.push(...texts);
+				}
 				continue;
 			}
 
@@ -477,7 +547,8 @@ export function translateRequestToAnthropic(
 				continue;
 			}
 
-			messages.push({ role, content });
+			if (role === "user") pushUserMessage({ role, content });
+			else messages.push({ role, content });
 			continue;
 		}
 
@@ -546,13 +617,13 @@ export function translateRequestToAnthropic(
 				continue;
 			}
 			consumedResultIds.add(toolUseId);
-			messages.push({
+			pushUserMessage({
 				role: "user",
 				content: [
 					{
 						type: "tool_result",
 						tool_use_id: mapToolId(toolUseId),
-						content: item.output,
+						content: translateToolOutput(item.output),
 					},
 				],
 			});
@@ -617,7 +688,7 @@ export function translateRequestToAnthropic(
 				continue;
 			}
 			consumedResultIds.add(toolUseId);
-			messages.push({
+			pushUserMessage({
 				role: "user",
 				content: [
 					{
@@ -694,13 +765,13 @@ export function translateRequestToAnthropic(
 			}
 			if (textParts.length > 0) {
 				const text = `[agent message from ${item.author} to ${item.recipient}]: ${textParts.join("\n\n")}`;
-				messages.push({ role: "user", content: [{ type: "text", text }] });
+				pushUserMessage({ role: "user", content: [{ type: "text", text }] });
 				continue;
 			}
 			if (encryptedCount > 0) {
 				// A real encrypted part was present but undecodable — surface that
 				// something was received rather than dropping it silently.
-				messages.push({
+				pushUserMessage({
 					role: "user",
 					content: [{ type: "text", text: "(sub-agent message received)" }],
 				});
@@ -749,6 +820,10 @@ export function translateRequestToAnthropic(
 		);
 	}
 
+	if (pendingLateInstructions.length > 0) {
+		// No user turn followed the owed tool results; emit what is left.
+		messages.push({ role: "user", content: [...pendingLateInstructions] });
+	}
 	const mergedMessages = mergeConsecutiveSameRole(messages);
 
 	const translatedTools =
@@ -764,7 +839,11 @@ export function translateRequestToAnthropic(
 
 	const result: AnthropicRequest = {
 		model: mapGptModelToClaudeFamily(req.model, forcedToolChoice),
-		messages: mergedMessages,
+		// Anthropic 400s tool_use/tool_result history when no tools are defined.
+		messages:
+			translatedTools.length === 0
+				? flattenToolHistory(mergedMessages)
+				: mergedMessages,
 		max_tokens: req.max_output_tokens ?? 4096,
 	};
 

@@ -1,5 +1,5 @@
-import { getModelDisplayName } from "@better-ccflare/core";
-import type { Agent } from "@better-ccflare/types";
+import { getModelDisplayName } from "@hov-router/core";
+import type { Agent } from "@hov-router/types";
 import {
 	AGENT_DEFAULT_MODEL_SENTINEL,
 	useUpdateAgentPreference,
@@ -48,15 +48,23 @@ export function AgentModelPreferenceSelect({
 				: { label: "Agent default — session model", badgeLabel: "Inherited" };
 
 	return (
-		<ModelSelect
-			value={modelSelectValue}
-			onValueChange={(value) =>
-				updatePreference.mutate({ agentId: agent.id, model: value })
-			}
-			disabled={updatePreference.isPending}
-			placeholder="Inherit (session model)"
-			triggerClassName={triggerClassName}
-			defaultItem={modelDefaultItem}
-		/>
+		<div className="space-y-1">
+			<ModelSelect
+				value={modelSelectValue}
+				onValueChange={(value) =>
+					updatePreference.mutate({ agentId: agent.id, model: value })
+				}
+				disabled={updatePreference.isPending}
+				placeholder="Inherit (session model)"
+				triggerClassName={triggerClassName}
+				ariaLabel={`Model Preference for ${agent.name}`}
+				defaultItem={modelDefaultItem}
+			/>
+			{updatePreference.isError && (
+				<p role="alert" className="text-xs text-destructive">
+					Could not save the model preference.
+				</p>
+			)}
+		</div>
 	);
 }

@@ -1,12 +1,8 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
-import type {
-	Account,
-	ComboWithSlots,
-	RequestMeta,
-} from "@better-ccflare/types";
+import type { Account, ComboWithSlots, RequestMeta } from "@hov-router/types";
 import type { ProxyContext } from "../proxy-types";
 
-const { usageCache } = await import("@better-ccflare/providers");
+const { usageCache } = await import("@hov-router/providers");
 const {
 	getCapacityDeferredModelRoutes,
 	getComboSlotInfo,
@@ -44,7 +40,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		...overrides,
 	};
 }
@@ -250,7 +245,7 @@ describe("selectAccountsForRequest — model-scoped capacity routing", () => {
 			selectAccountsForRequest(
 				makeRequestMeta({
 					headers: new Headers({
-						"x-better-ccflare-account-id": account.id,
+						"x-hov-router-account-id": account.id,
 					}),
 				}),
 				makeCtx({ accounts: [account], mode: "off" }),
@@ -516,7 +511,7 @@ describe("native quota wait combo isolation", () => {
 		);
 		expect(meta.comboName).toBe("Fable Combo");
 		const forced = makeRequestMeta({
-			headers: new Headers({ "x-better-ccflare-account-id": account.id }),
+			headers: new Headers({ "x-hov-router-account-id": account.id }),
 		});
 		expect(
 			await selectAccountsForRequest(forced, ctx, "claude-fable-5"),
@@ -564,5 +559,58 @@ describe("native quota wait combo isolation", () => {
 			after.routingCandidates?.map((candidate) => candidate.modelOverride),
 		).toEqual(["claude-fable-5"]);
 		expect(after.routingCandidateCatalog).toHaveLength(2);
+	});
+
+	it("keeps a Fable route held for extra usage out of the combo while the reading says extra usage is on", async () => {
+		const reset = Date.now() + 2 * 3_600_000;
+		const held = makeAccount({
+			id: "native-held",
+			auto_pause_on_overage_enabled: true,
+			extra_usage_holds: {
+				readingAt: Date.now() - 60_000,
+				holds: [
+					{
+						windowKey: "seven_day_fable",
+						scope: "family",
+						modelFamily: "fable",
+						resetsAtMs: reset,
+						startedAt: Date.now() - 60_000,
+					},
+				],
+			},
+		});
+		const ready = makeAccount({ id: "native-held-peer" });
+		// Edited from familyUsage: Fable spent with extra usage on, which
+		// native admission otherwise admits because Anthropic bills past it.
+		cacheUsage(held.id, {
+			spend: { enabled: true },
+			limits: [
+				{
+					kind: "weekly_scoped",
+					percent: 100,
+					resets_at: new Date(reset).toISOString(),
+					is_active: true,
+					scope: { model: { id: null, display_name: "Fable" }, surface: null },
+				},
+			],
+		});
+		familyUsage(ready.id, 30);
+		const { ctx } = nativeSetup([held, ready]);
+		const meta = makeRequestMeta();
+		expect(await selectAccountsForRequest(meta, ctx, "claude-fable-5")).toEqual(
+			[ready],
+		);
+		expect(
+			getRoutingCapacityContext(meta)?.exclusions.find(
+				(entry) =>
+					entry.accountId === held.id && entry.model === "claude-fable-5",
+			)?.exclusions,
+		).toMatchObject([
+			{
+				source: "extra_usage_hold",
+				window: "seven_day_fable",
+				resetAtMs: reset,
+			},
+		]);
 	});
 });

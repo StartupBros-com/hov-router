@@ -1,13 +1,14 @@
+import { BUFFER_SIZES, SseFrameBuffer, SseLimitError } from "@hov-router/core";
 import {
-	BUFFER_SIZES,
-	SseFrameBuffer,
-	SseLimitError,
-} from "@better-ccflare/core";
-import { readStreamEvidence } from "@better-ccflare/providers/stream-evidence";
+	attachGenerationStartReader,
+	generationStartFromReads,
+	readGenerationStart,
+	readStreamEvidence,
+} from "@hov-router/providers/stream-evidence";
 import {
 	type RoutingStreamEvidence,
 	sanitizeRoutingStreamEvidence,
-} from "@better-ccflare/types/request";
+} from "@hov-router/types/request";
 import {
 	ANTHROPIC_PRECOMMIT_COMMITMENT_TIMEOUT_ENV,
 	ANTHROPIC_PRECOMMIT_RESCUE_COMMITMENT_DEADLINE_MS,
@@ -56,17 +57,15 @@ export const ANTHROPIC_PRE_COMMIT_MAX_BUFFERED_BYTES =
 export const ANTHROPIC_PRE_COMMIT_ROUTE_SUPPRESSION_MS = 15 * 1000;
 
 export const ANTHROPIC_PRE_COMMIT_TIMEOUT_ENV =
-	"CCFLARE_ANTHROPIC_PRECOMMIT_TIMEOUT_MS";
-export const ANTHROPIC_MEANINGFUL_PROGRESS_TIMEOUT_ENV =
-	ANTHROPIC_PRECOMMIT_COMMITMENT_TIMEOUT_ENV;
+	"HOV_ROUTER_ANTHROPIC_PRECOMMIT_TIMEOUT_MS";
 export const ANTHROPIC_POST_COMMIT_MEANINGFUL_PROGRESS_TIMEOUT_ENV =
-	"CCFLARE_ANTHROPIC_POSTCOMMIT_MEANINGFUL_PROGRESS_TIMEOUT_MS";
+	"HOV_ROUTER_ANTHROPIC_POSTCOMMIT_MEANINGFUL_PROGRESS_TIMEOUT_MS";
 export const ANTHROPIC_TERMINAL_GRACE_ENV =
-	"CCFLARE_ANTHROPIC_TERMINAL_GRACE_MS";
+	"HOV_ROUTER_ANTHROPIC_TERMINAL_GRACE_MS";
 export const ANTHROPIC_PRE_COMMIT_MAX_BUFFER_ENV =
-	"CCFLARE_ANTHROPIC_PRECOMMIT_MAX_BUFFER_BYTES";
+	"HOV_ROUTER_ANTHROPIC_PRECOMMIT_MAX_BUFFER_BYTES";
 export const ANTHROPIC_ROUTE_SUPPRESSION_ENV =
-	"CCFLARE_ANTHROPIC_ROUTE_SUPPRESSION_MS";
+	"HOV_ROUTER_ANTHROPIC_ROUTE_SUPPRESSION_MS";
 
 const MAX_SEMANTIC_TIMEOUT_MS = 10 * 60 * 1000;
 // Explicit overrides may target clients with longer watchdogs. Routed requests
@@ -140,7 +139,7 @@ export function getAnthropicStreamRuntimeConfig(): AnthropicStreamRuntimeConfig 
 			MAX_SEMANTIC_TIMEOUT_MS,
 		),
 		meaningfulProgressTimeoutMs: boundedEnvInteger(
-			ANTHROPIC_MEANINGFUL_PROGRESS_TIMEOUT_ENV,
+			ANTHROPIC_PRECOMMIT_COMMITMENT_TIMEOUT_ENV,
 			ANTHROPIC_MEANINGFUL_PROGRESS_TIMEOUT_MS,
 			MAX_MEANINGFUL_PROGRESS_TIMEOUT_MS,
 		),
@@ -190,6 +189,30 @@ export function isDownstreamAnthropicMessagesSse({
 			?.toLowerCase()
 			.includes("text/event-stream") === true
 	);
+}
+
+/**
+ * Upstream keepalives do not survive LiteLLM plus SSE translation, so protocol
+ * idleness is not evidence of a dead upstream on this provider; only the
+ * commitment deadline bounds a slow prefill.
+ */
+export function isProtocolIdleExemptProvider(provider: string): boolean {
+	return provider === "openai-compatible";
+}
+
+const TRANSLATED_SSE_PROVIDERS: ReadonlySet<string> = new Set([
+	"openai-compatible",
+	"kilo",
+	"qwen",
+	"xai",
+]);
+
+/**
+ * Providers whose downstream SSE the openai-formats translator synthesizes. Its
+ * pings come from a local timer, so they are not evidence of a live upstream.
+ */
+export function isTranslatedSseProvider(provider: string): boolean {
+	return TRANSLATED_SSE_PROVIDERS.has(provider);
 }
 
 /** Native-provider refinement for raw-response header/cooldown policy only. */
@@ -271,25 +294,6 @@ export class AnthropicPreCommitStallError extends Error {
 	}
 }
 
-export type AnthropicPreCommitWebSocketFailureCategory =
-	| "semantic_stall"
-	| "post_write_error";
-
-/**
- * Preserve the post-write WebSocket classification used by both stream
- * cancellation and the outer proxy retry boundary.
- */
-export function classifyAnthropicPreCommitWebSocketFailure(
-	error: unknown,
-): AnthropicPreCommitWebSocketFailureCategory | null {
-	if (!(error instanceof AnthropicPreCommitStallError)) return null;
-	return error.errorType === undefined &&
-		(error.reason === "semantic_timeout" ||
-			error.reason === "meaningful_progress_timeout")
-		? "semantic_stall"
-		: "post_write_error";
-}
-
 /** A safely retryable HTTP-200 Anthropic SSE error before any bytes escaped. */
 export class AnthropicPreCommitTransientError extends AnthropicPreCommitStallError {
 	declare readonly errorType: AnthropicTransientSseErrorType;
@@ -347,6 +351,12 @@ export interface AnthropicSemanticPreflightOptions {
 	 * write. The absolute commitment deadline remains mandatory and finite.
 	 */
 	disableProtocolIdleTimeout?: boolean;
+	/**
+	 * Count `ping` frames as protocol activity (default true). Pass false when a
+	 * local translator synthesizes the pings, so they cannot hold a silent
+	 * upstream past the protocol-idle boundary.
+	 */
+	keepaliveIsProtocolActivity?: boolean;
 	/** Per-call progress cap for standalone gates without a shared deadline. */
 	meaningfulProgressTimeoutMs?: number;
 	/** Absolute request-wide commitment boundary shared across serial routes. */
@@ -361,6 +371,30 @@ export interface AnthropicSemanticPreflightOptions {
 	requireAuthoritativeContextOverflow?: boolean;
 	/** Cancel preflight without reporting a provider/account route failure. */
 	signal?: AbortSignal;
+	/**
+	 * Date the start of generation from this gate's own reads (#643). Set it
+	 * only when each upstream read is a network read (see
+	 * gateReadsAreNetworkReads); otherwise the gate forwards whatever reading
+	 * the upstream layer attached, because a translator's synchronous writes
+	 * would make every response look like a burst.
+	 */
+	measureGenerationStart?: boolean;
+}
+
+/**
+ * True when the gate receives the provider's network reads unchanged: the
+ * anthropic provider passes the body through for Anthropic SDK clients, which
+ * always send anthropic-version. For other clients it rewrites the stream line
+ * by line, and other providers translate or rewrite it, so one network read
+ * can reach the gate as many reads.
+ */
+export function gateReadsAreNetworkReads(
+	providerName: string,
+	requestHeaders: Headers,
+): boolean {
+	return (
+		providerName === "anthropic" && requestHeaders.has("anthropic-version")
+	);
 }
 
 type ByteReadResult = Awaited<
@@ -382,13 +416,51 @@ function boundedAgeMs(timestamp: number | null): number | null {
 	return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Date.now() - timestamp));
 }
 
+export interface ReleasedStreamSource {
+	readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+	readonly bufferedChunks: Uint8Array[];
+	readonly onUpstreamValueRead: () => void;
+}
+
+interface ReleasedStreamEntry {
+	readonly source: ReleasedStreamSource;
+	used: boolean;
+}
+
+const releasedStreamSources = new WeakMap<
+	ReadableStream<Uint8Array>,
+	ReleasedStreamEntry
+>();
+
+/**
+ * Claim the underlying reader and pre-buffered chunks from a preflight
+ * released stream before any consumer reads from it, allowing the downstream
+ * SSE pipeline to read directly from the upstream fetch reader with zero
+ * intermediate `ReadableStream` hop.
+ */
+export function claimReleasedStreamSource(
+	stream: ReadableStream<Uint8Array>,
+): ReleasedStreamSource | null {
+	if (stream.locked) return null;
+	const entry = releasedStreamSources.get(stream);
+	if (!entry || entry.used) return null;
+	entry.used = true;
+	releasedStreamSources.delete(stream);
+	return entry.source;
+}
+
 function createReleasedStream(
 	reader: ReadableStreamDefaultReader<Uint8Array>,
 	bufferedChunks: Uint8Array[],
+	onUpstreamValueRead: () => void,
 ): ReadableStream<Uint8Array> {
 	let bufferedIndex = 0;
 	let finalized = false;
 	let cancelPromise: Promise<void> | null = null;
+	const entry: ReleasedStreamEntry = {
+		source: { reader, bufferedChunks, onUpstreamValueRead },
+		used: false,
+	};
 
 	const cancelOnce = (reason: unknown): Promise<void> => {
 		if (cancelPromise) return cancelPromise;
@@ -400,36 +472,44 @@ function createReleasedStream(
 		return cancelPromise;
 	};
 
-	return new ReadableStream<Uint8Array>({
-		async pull(controller) {
-			if (finalized) return;
-			if (bufferedIndex < bufferedChunks.length) {
-				controller.enqueue(bufferedChunks[bufferedIndex++]);
-				return;
-			}
-
-			try {
-				const { value, done } = await reader.read();
+	const stream = new ReadableStream<Uint8Array>(
+		{
+			async pull(controller) {
+				entry.used = true;
 				if (finalized) return;
-				if (done) {
-					finalized = true;
-					controller.close();
+				if (bufferedIndex < bufferedChunks.length) {
+					controller.enqueue(bufferedChunks[bufferedIndex++]);
 					return;
 				}
-				controller.enqueue(value);
-			} catch (error) {
+
+				try {
+					const { value, done } = await reader.read();
+					if (finalized) return;
+					if (done) {
+						finalized = true;
+						controller.close();
+						return;
+					}
+					onUpstreamValueRead();
+					controller.enqueue(value);
+				} catch (error) {
+					if (finalized) return;
+					finalized = true;
+					controller.error(error);
+				}
+			},
+
+			cancel(reason) {
+				entry.used = true;
 				if (finalized) return;
 				finalized = true;
-				controller.error(error);
-			}
+				return cancelOnce(reason);
+			},
 		},
-
-		cancel(reason) {
-			if (finalized) return;
-			finalized = true;
-			return cancelOnce(reason);
-		},
-	});
+		{ highWaterMark: 0 },
+	);
+	releasedStreamSources.set(stream, entry);
+	return stream;
 }
 
 function readBefore(
@@ -524,6 +604,8 @@ export async function gateAnthropicSsePreCommit(
 	const startedAt = Date.now();
 	const protocolIdleTimeoutEnabled =
 		options.disableProtocolIdleTimeout !== true;
+	const keepaliveIsProtocolActivity =
+		options.keepaliveIsProtocolActivity !== false;
 	let protocolIdleDeadline = protocolIdleTimeoutEnabled
 		? startedAt + semanticTimeoutMs
 		: Number.POSITIVE_INFINITY;
@@ -540,6 +622,21 @@ export async function gateAnthropicSsePreCommit(
 	let terminalEvidenceSeen = false;
 	let terminalDeadline: number | undefined;
 	let cancelPromise: Promise<void> | null = null;
+	// #643: upstream value reads, before and after release, and the read that
+	// carried the first generated output. A tool call's start carries its
+	// generated name. A thinking block counts from its start, because its
+	// summarized text arrives in one burst when the thinking ends. Any other
+	// block counts from its first visible token, or from its start when it
+	// closes with none.
+	let valueReads = 0;
+	let currentReadAt = startedAt;
+	let generationStartedAt: number | null = null;
+	let generationStartRead = 0;
+	let openBlockStartedAt: number | null = null;
+	let openBlockStartRead = 0;
+	const countValueRead = (): void => {
+		valueReads = Math.min(Number.MAX_SAFE_INTEGER, valueReads + 1);
+	};
 
 	let observationPublished = false;
 	const observe = (gateOutcome: RoutingStreamEvidence["gateOutcome"]): void => {
@@ -676,7 +773,29 @@ export async function gateAnthropicSsePreCommit(
 		framesSeen = Math.min(Number.MAX_SAFE_INTEGER, framesSeen + 1);
 		const classification = classifyAnthropicSseFrame(frame);
 		incrementAnthropicSseFrameKindCount(frameKindCounts, classification.kind);
-		if (classification.validProtocolActivity) {
+		if (generationStartedAt === null) {
+			if (
+				classification.kind === "meaningful" ||
+				classification.contentBlock === "tool_use_start" ||
+				classification.contentBlock === "thinking_start"
+			) {
+				generationStartedAt = currentReadAt;
+				generationStartRead = valueReads;
+			} else if (classification.contentBlock === "start") {
+				openBlockStartedAt = currentReadAt;
+				openBlockStartRead = valueReads;
+			} else if (
+				classification.contentBlock === "stop" &&
+				openBlockStartedAt !== null
+			) {
+				generationStartedAt = openBlockStartedAt;
+				generationStartRead = openBlockStartRead;
+			}
+		}
+		if (
+			classification.validProtocolActivity &&
+			(keepaliveIsProtocolActivity || classification.kind !== "keepalive")
+		) {
 			validProtocolFramesSeen = Math.min(
 				Number.MAX_SAFE_INTEGER,
 				validProtocolFramesSeen + 1,
@@ -769,6 +888,8 @@ export async function gateAnthropicSsePreCommit(
 			return fail("upstream_eof");
 		}
 
+		countValueRead();
+		currentReadAt = Date.now();
 		bufferedBytes += readResult.value.byteLength;
 		if (bufferedBytes > maxBufferedBytes) {
 			return fail("buffer_limit", maxBufferedBytes);
@@ -787,7 +908,21 @@ export async function gateAnthropicSsePreCommit(
 
 		if (frames.some(applyFrameDecision)) {
 			observe("committed");
-			return createReleasedStream(reader, bufferedChunks);
+			const released = createReleasedStream(
+				reader,
+				bufferedChunks,
+				countValueRead,
+			);
+			attachGenerationStartReader(released, () =>
+				options.measureGenerationStart
+					? generationStartFromReads(
+							generationStartedAt,
+							generationStartRead,
+							valueReads,
+						)
+					: readGenerationStart(upstream),
+			);
+			return released;
 		}
 	}
 }

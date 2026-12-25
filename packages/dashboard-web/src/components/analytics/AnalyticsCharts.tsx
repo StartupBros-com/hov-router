@@ -1,9 +1,5 @@
-import type { TimePoint } from "@better-ccflare/types";
-import {
-	formatCost,
-	formatNumber,
-	formatTokens,
-} from "@better-ccflare/ui-common";
+import type { TimePoint } from "@hov-router/types";
+import { formatCost, formatTokens } from "@hov-router/ui-common";
 import { useState } from "react";
 import {
 	Area,
@@ -11,13 +7,13 @@ import {
 	CartesianGrid,
 	Legend,
 	ResponsiveContainer,
-	Tooltip,
 	XAxis,
 	YAxis,
 } from "recharts";
 import {
 	CHART_HEIGHTS,
 	CHART_PROPS,
+	CHART_TOOLTIP_STYLE,
 	COLORS,
 	type TimeRange,
 } from "../../constants";
@@ -27,15 +23,14 @@ import {
 } from "../../lib/chart-utils";
 import {
 	BaseAreaChart,
-	BaseBarChart,
 	BaseLineChart,
-	ModelPerformanceChart,
 	MultiModelChart,
 	RequestVolumeChart,
 	ResponseTimeChart,
 	TokenSpeedChart,
 	TokenUsageChart,
 } from "../charts";
+import { ChartTooltip } from "../charts/ChartTooltip";
 import { Badge } from "../ui/badge";
 import {
 	Card,
@@ -92,7 +87,6 @@ export function MainMetricsChart({
 	modelBreakdown = false,
 	onModelBreakdownChange,
 }: MainMetricsChartProps) {
-	// Process data for multi-model chart if model breakdown is enabled (not in cumulative mode)
 	const processedMultiModelData =
 		rawTimeSeries && modelBreakdown && viewMode !== "cumulative"
 			? buildModelTimeSeries(rawTimeSeries, timeRange, (point) => {
@@ -116,7 +110,7 @@ export function MainMetricsChart({
 	return (
 		<Card>
 			<CardHeader>
-				<div className="flex items-center justify-between">
+				<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 					<div>
 						<CardTitle>Traffic Analytics</CardTitle>
 						<CardDescription>
@@ -127,7 +121,7 @@ export function MainMetricsChart({
 									: "Request volume and performance metrics over time"}
 						</CardDescription>
 					</div>
-					<div className="flex items-center gap-4">
+					<div className="flex flex-wrap items-center gap-4">
 						{viewMode !== "cumulative" && (
 							<div className="flex items-center gap-2">
 								<Switch
@@ -141,7 +135,7 @@ export function MainMetricsChart({
 							</div>
 						)}
 						<Select value={selectedMetric} onValueChange={setSelectedMetric}>
-							<SelectTrigger className="w-40">
+							<SelectTrigger className="w-40" aria-label="Chart metric">
 								<SelectValue />
 							</SelectTrigger>
 							<SelectContent>
@@ -157,7 +151,6 @@ export function MainMetricsChart({
 			</CardHeader>
 			<CardContent>
 				{(() => {
-					// Show multi-model chart if breakdown is enabled
 					if (modelBreakdown && processedMultiModelData) {
 						return (
 							<MultiModelChart
@@ -178,7 +171,6 @@ export function MainMetricsChart({
 						);
 					}
 
-					// Otherwise show normal charts
 					const commonProps = {
 						data,
 						loading,
@@ -220,12 +212,12 @@ export function MainMetricsChart({
 											>
 												<stop
 													offset="0%"
-													stopColor="#14b8a6"
+													stopColor={COLORS.teal}
 													stopOpacity={0.9}
 												/>
 												<stop
 													offset="100%"
-													stopColor="#14b8a6"
+													stopColor={COLORS.teal}
 													stopOpacity={0.1}
 												/>
 											</linearGradient>
@@ -238,21 +230,23 @@ export function MainMetricsChart({
 											>
 												<stop
 													offset="0%"
-													stopColor="#f97316"
+													stopColor={COLORS.orange}
 													stopOpacity={0.9}
 												/>
 												<stop
 													offset="100%"
-													stopColor="#f97316"
+													stopColor={COLORS.orange}
 													stopOpacity={0.1}
 												/>
 											</linearGradient>
 										</defs>
 										<CartesianGrid
+											stroke={CHART_PROPS.gridStroke}
 											strokeDasharray={CHART_PROPS.strokeDasharray}
 											className={CHART_PROPS.gridClassName}
 										/>
 										<XAxis
+											stroke={CHART_PROPS.axisStroke}
 											dataKey="time"
 											className="text-xs"
 											angle={isLongRange ? -45 : 0}
@@ -260,21 +254,25 @@ export function MainMetricsChart({
 											height={isLongRange ? 60 : 30}
 										/>
 										<YAxis
+											stroke={CHART_PROPS.axisStroke}
 											className="text-xs"
 											tickFormatter={formatCompactCurrency}
 										/>
-										<Tooltip
+										<ChartTooltip
+											cursor={{ stroke: CHART_PROPS.cursorStroke }}
 											// biome-ignore lint/suspicious/noExplicitAny: recharts v3.8 widened Formatter to include undefined
 											formatter={costFormatter as any}
+											contentStyle={CHART_TOOLTIP_STYLE.default}
 											// biome-ignore lint/suspicious/noExplicitAny: recharts v3.8 widened labelFormatter label to ReactNode
 											labelFormatter={costLabelFormatter as any}
 										/>
 										<Legend height={36} />
 										<Area
+											activeDot={{ stroke: CHART_PROPS.surfaceStroke }}
 											type="monotone"
 											dataKey="planCost"
 											name="Plan Cost"
-											stroke="#14b8a6"
+											stroke={COLORS.teal}
 											strokeWidth={strokeW}
 											fillOpacity={1}
 											fill="url(#colorPlanCost)"
@@ -282,10 +280,11 @@ export function MainMetricsChart({
 											animationDuration={1000}
 										/>
 										<Area
+											activeDot={{ stroke: CHART_PROPS.surfaceStroke }}
 											type="monotone"
 											dataKey="apiCost"
 											name="API/Overage Cost"
-											stroke="#f97316"
+											stroke={COLORS.orange}
 											strokeWidth={strokeW}
 											fillOpacity={1}
 											fill="url(#colorApiCost)"
@@ -353,7 +352,6 @@ export function PerformanceIndicatorsChart({
 }: PerformanceIndicatorsChartProps) {
 	const [currentMetric, setCurrentMetric] = useState(selectedMetric);
 
-	// Process data for multi-model chart if model breakdown is enabled
 	const processedMultiModelData =
 		rawTimeSeries && modelBreakdown
 			? buildModelTimeSeries(rawTimeSeries, timeRange, (point) =>
@@ -364,7 +362,7 @@ export function PerformanceIndicatorsChart({
 	return (
 		<Card>
 			<CardHeader>
-				<div className="flex items-center justify-between">
+				<div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
 					<div>
 						<CardTitle>Performance Indicators</CardTitle>
 						<CardDescription>
@@ -380,7 +378,7 @@ export function PerformanceIndicatorsChart({
 								setCurrentMetric(value as "errorRate" | "cacheHitRate")
 							}
 						>
-							<SelectTrigger className="w-36">
+							<SelectTrigger className="w-36" aria-label="Performance metric">
 								<SelectValue />
 							</SelectTrigger>
 							<SelectContent>
@@ -500,71 +498,6 @@ export function TokenUsageBreakdown({
 	);
 }
 
-interface ModelComparisonChartsProps {
-	modelPerformance: Array<{
-		model: string;
-		avgTime: number;
-		p95Time: number;
-		errorRate: number;
-	}>;
-	costByModel: Array<{ model: string; cost: number; requests: number }>;
-	loading: boolean;
-	timeRange: TimeRange;
-}
-
-export function ModelComparisonCharts({
-	modelPerformance,
-	costByModel,
-	loading,
-	timeRange,
-}: ModelComparisonChartsProps) {
-	return (
-		<div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-			{/* Model Performance */}
-			<Card>
-				<CardHeader>
-					<CardTitle>Model Performance Comparison</CardTitle>
-					<CardDescription>
-						Response times and error rates by model
-					</CardDescription>
-				</CardHeader>
-				<CardContent>
-					<ModelPerformanceChart
-						data={modelPerformance}
-						loading={loading}
-						height={CHART_HEIGHTS.medium}
-					/>
-				</CardContent>
-			</Card>
-
-			{/* Cost by Model */}
-			<Card>
-				<CardHeader>
-					<CardTitle>Cost Analysis by Model</CardTitle>
-					<CardDescription>
-						Top models by cost in the last {timeRange}
-					</CardDescription>
-				</CardHeader>
-				<CardContent>
-					<BaseBarChart
-						data={costByModel}
-						bars={{ dataKey: "cost", radius: [0, 4, 4, 0] }}
-						xAxisKey="model"
-						loading={loading}
-						height="medium"
-						layout="vertical"
-						yAxisWidth={120}
-						tooltipFormatter={(value, name) => {
-							if (name === "cost") return [formatCost(Number(value)), "Cost"];
-							return [formatNumber(value as number), "Requests"];
-						}}
-					/>
-				</CardContent>
-			</Card>
-		</div>
-	);
-}
-
 interface CumulativeGrowthChartProps {
 	data: ChartData[];
 }
@@ -618,12 +551,12 @@ export function CumulativeGrowthChart({ data }: CumulativeGrowthChartProps) {
 						</defs>
 						<CartesianGrid
 							strokeDasharray={CHART_PROPS.strokeDasharray}
-							stroke="rgba(255,255,255,0.1)"
+							stroke={CHART_PROPS.gridStroke}
 						/>
 						<XAxis
 							dataKey="time"
 							className="text-xs"
-							stroke="rgba(255,255,255,0.5)"
+							stroke={CHART_PROPS.axisStroke}
 						/>
 						<YAxis
 							yAxisId="tokens"
@@ -638,11 +571,11 @@ export function CumulativeGrowthChart({ data }: CumulativeGrowthChartProps) {
 							stroke={COLORS.warning}
 							tickFormatter={formatCompactCurrency}
 						/>
-						<Tooltip
+						<ChartTooltip
+							cursor={{ stroke: CHART_PROPS.cursorStroke }}
 							labelClassName="font-bold"
 							contentStyle={{
-								backgroundColor: "rgba(0,0,0,0.8)",
-								border: "1px solid rgba(255,255,255,0.2)",
+								...CHART_TOOLTIP_STYLE.default,
 								borderRadius: "8px",
 								backdropFilter: "blur(8px)",
 							}}
@@ -658,6 +591,7 @@ export function CumulativeGrowthChart({ data }: CumulativeGrowthChartProps) {
 							}}
 						/>
 						<Area
+							activeDot={{ stroke: CHART_PROPS.surfaceStroke }}
 							yAxisId="tokens"
 							type="monotone"
 							dataKey="tokens"
@@ -669,6 +603,7 @@ export function CumulativeGrowthChart({ data }: CumulativeGrowthChartProps) {
 							name="Total Tokens"
 						/>
 						<Area
+							activeDot={{ stroke: CHART_PROPS.surfaceStroke }}
 							yAxisId="cost"
 							type="monotone"
 							dataKey="cost"
@@ -733,15 +668,7 @@ export function CumulativeTokenComposition({
 															: COLORS.warning
 											} 100%)`,
 										}}
-									>
-										<div className="flex items-center justify-center h-full">
-											{width > 10 && (
-												<span className="text-white font-medium text-xs">
-													{item.percentage}%
-												</span>
-											)}
-										</div>
-									</div>
+									></div>
 								);
 							});
 						})()}
@@ -766,6 +693,9 @@ export function CumulativeTokenComposition({
 									<p className="text-xs text-muted-foreground">{item.type}</p>
 									<p className="text-sm font-medium">
 										{formatTokens(item.value)}
+										<span className="ml-1 text-xs font-normal text-muted-foreground">
+											{item.percentage}%
+										</span>
 									</p>
 								</div>
 							</div>

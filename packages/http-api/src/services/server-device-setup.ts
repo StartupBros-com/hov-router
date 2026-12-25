@@ -1,12 +1,12 @@
-import type { DatabaseOperations } from "@better-ccflare/database";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	initiateCodexDeviceFlow,
 	pollCodexForToken,
-} from "@better-ccflare/providers/codex";
+} from "@hov-router/providers/codex";
 import {
 	initiateDeviceFlow as initiateQwenDeviceFlow,
 	pollForToken as pollQwenForToken,
-} from "@better-ccflare/providers/qwen";
+} from "@hov-router/providers/qwen";
 import { createServerOwnedAccountRoutingFinalizer } from "./account-routing-operations";
 import {
 	createDeviceSetupCoordinator,
@@ -28,6 +28,20 @@ function authorizationFailure(error: unknown): Error & { code: string } {
 			? "authorization_interrupted"
 			: "authorization_failed";
 	return Object.assign(new Error("Device authorization failed"), { code });
+}
+
+/**
+ * The paid-period end a Codex sign-in reported (#1274), or null. A display
+ * value, so an odd one is dropped rather than failing the authorization.
+ */
+function subscriptionActiveUntilOf(credential: unknown): number | null {
+	const value =
+		credential && typeof credential === "object"
+			? (credential as Record<string, unknown>).subscription_active_until
+			: undefined;
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.trunc(value)
+		: null;
 }
 
 function requireDeviceCredential(value: unknown): {
@@ -150,7 +164,7 @@ export function createServerDeviceSetupCoordinator(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
 					expires_at, created_at, request_count, total_requests, priority,
-					custom_endpoint, model_mappings, model_fallbacks
+					custom_endpoint, model_mappings, subscription_active_until
 				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
 				[
 					accountId,
@@ -164,7 +178,7 @@ export function createServerDeviceSetupCoordinator(
 					priority,
 					customEndpoint,
 					null,
-					null,
+					provider === "codex" ? subscriptionActiveUntilOf(credential) : null,
 				],
 			);
 		},
@@ -172,7 +186,7 @@ export function createServerDeviceSetupCoordinator(
 			Boolean(
 				await dbOps
 					.getAdapter()
-					.get<{ id: string }>("SELECT id FROM accounts WHERE id = ?", [
+					.getMain<{ id: string }>("SELECT id FROM accounts WHERE id = ?", [
 						accountId,
 					]),
 			),

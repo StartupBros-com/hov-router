@@ -1,12 +1,12 @@
-import type { Config } from "@better-ccflare/config";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import type { Config } from "@hov-router/config";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	generatePKCE,
 	getOAuthProvider,
 	type OAuthProviderConfig,
 	type OAuthTokens,
 	type PKCEChallenge,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 
 export interface BeginOptions {
 	name: string;
@@ -35,29 +35,16 @@ export interface AccountCreated {
 	id: string;
 	name: string;
 	provider: "anthropic" | "claude-console-api";
-	authType: "oauth" | "api_key"; // Track authentication type
+	authType: "oauth" | "api_key";
 }
 
 /**
  * SQLite surfaces a UNIQUE-constraint violation as an Error whose message
- * contains "UNIQUE constraint failed:". PostgreSQL (via Bun.SQL) surfaces
- * the same condition as SQLSTATE 23505 (unique_violation) on `.code`, with
- * a message that does NOT contain the SQLite string — so both must be
- * checked for this to work on either database backend.
+ * contains "UNIQUE constraint failed:".
  */
-const PG_UNIQUE_VIOLATION = "23505";
-
 function isUniqueConstraintError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if (error.message.includes("UNIQUE constraint failed")) return true;
-	const code = (error as { code?: string }).code;
-	return code === PG_UNIQUE_VIOLATION;
-}
-
-export interface OAuthFlowResult {
-	success: boolean;
-	message: string;
-	data?: AccountCreated;
+	return error.message.includes("UNIQUE constraint failed");
 }
 
 /**
@@ -98,13 +85,11 @@ export class OAuthFlow {
 			}
 		}
 
-		// Get OAuth provider
 		const oauthProvider = getOAuthProvider("anthropic");
 		if (!oauthProvider) {
 			throw new Error("Anthropic OAuth provider not found");
 		}
 
-		// Generate PKCE challenge
 		const pkce = await generatePKCE();
 
 		// Get OAuth config with runtime client ID
@@ -112,10 +97,8 @@ export class OAuthFlow {
 		const oauthConfig = oauthProvider.getOAuthConfig(mode);
 		oauthConfig.clientId = runtime.clientId;
 
-		// Generate auth URL
 		const authUrl = oauthProvider.generateAuthUrl(oauthConfig, pkce);
 
-		// Create session ID for this OAuth flow
 		const sessionId = crypto.randomUUID();
 
 		// NOTE: OAuthFlow itself does not persist the session.
@@ -153,13 +136,11 @@ export class OAuthFlow {
 	): Promise<AccountCreated> {
 		const { code, name, priority = 0, customEndpoint } = opts;
 
-		// Get OAuth provider
 		const oauthProvider = getOAuthProvider("anthropic");
 		if (!oauthProvider) {
 			throw new Error("Anthropic OAuth provider not found");
 		}
 
-		// Exchange authorization code for tokens
 		const tokens = await oauthProvider.exchangeCode(
 			code,
 			flowData.pkce.verifier,
@@ -210,13 +191,11 @@ export class OAuthFlow {
 			throw new Error("Account id is required for re-authentication");
 		}
 
-		// Get OAuth provider
 		const oauthProvider = getOAuthProvider("anthropic");
 		if (!oauthProvider) {
 			throw new Error("Anthropic OAuth provider not found");
 		}
 
-		// Exchange authorization code for tokens
 		const tokens = await oauthProvider.exchangeCode(
 			code,
 			flowData.pkce.verifier,

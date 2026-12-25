@@ -5,50 +5,112 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+	--success: oklch(52.7% 0.154 150.069);
+	--success-soft: oklch(96.2% 0.044 156.743);
+	--success-solid: oklch(62.7% 0.194 149.214);
+	--warning: oklch(55.5% 0.163 48.998);
+	--warning-solid: oklch(76.9% 0.188 70.08);
+	--info: oklch(48.8% 0.243 264.376);
+	--danger: oklch(50.5% 0.213 27.518);
+	--danger-solid: oklch(63.7% 0.237 25.331);
+	--success-solid-foreground: oklch(26.6% 0.065 152.934);
+	--warning-soft: oklch(76.9% 0.188 70.08 / 0.1);
+	--warning-solid-foreground: oklch(27.9% 0.077 45.635);
+	--info-soft: oklch(62.3% 0.214 259.815 / 0.1);
+	--danger-soft: color-mix(in oklab, var(--destructive) 10%, transparent);
+
 	--background: hsl(0 0% 100%);
 	--foreground: hsl(240 10% 3.9%);
 	--card: hsl(0 0% 100%);
 	--card-foreground: hsl(240 10% 3.9%);
 	--popover: hsl(0 0% 100%);
 	--popover-foreground: hsl(240 10% 3.9%);
-	--primary: hsl(24 89% 56%); /* ccflare Orange #F38020 */
-	--primary-foreground: hsl(0 0% 100%);
+	--primary: hsl(24 89% 56%); /* Brand orange #F38020 */
+	--primary-foreground: hsl(0 0% 0%);
 	--secondary: hsl(240 4.8% 95.9%);
 	--secondary-foreground: hsl(240 5.9% 10%);
 	--muted: hsl(240 4.8% 95.9%);
-	--muted-foreground: hsl(240 3.8% 46.1%);
-	--accent: hsl(24 89% 56%); /* ccflare Orange */
-	--accent-foreground: hsl(0 0% 100%);
-	--destructive: hsl(0 84.2% 60.2%);
+	--muted-foreground: hsl(240 3.8% 44%);
+	--accent: hsl(24 89% 56%); /* Brand orange */
+	--accent-foreground: hsl(0 0% 0%);
+	--destructive: hsl(0 72% 45%);
 	--destructive-foreground: hsl(0 0% 98%);
 	--border: hsl(240 5.9% 90%);
 	--input: hsl(240 5.9% 90%);
-	--ring: hsl(24 89% 56%); /* ccflare Orange */
+	--ring: hsl(24 89% 56%); /* Brand orange */
 	--radius: 0.375rem;
 	--cf-orange: #f38020;
+
+	/* Chart series: the 600 shade where the 500 shade is under 3:1 on the card */
+	--chart-primary: #ea580c;
+	--chart-success: #059669;
+	--chart-warning: #d97706;
+	--chart-error: #ef4444;
+	--chart-blue: #3b82f6;
+	--chart-purple: #8b5cf6;
+	--chart-pink: #ec4899;
+	--chart-indigo: #6366f1;
+	--chart-cyan: #0891b2;
+	--chart-teal: #0d9488;
+	--chart-orange: #ea580c;
+	--chart-grid: var(--border);
+	--chart-axis: var(--muted-foreground);
+	/* Light mode never draws text in orange: no orange reaches 4.5:1 on the
+	   active-nav tint. Orange stays on fills and icons; links keep their underline. */
+	--primary-text: var(--foreground);
 }
 
 .dark {
-	--background: hsl(220 13% 8%); /* Dark background like ccflare */
+	--success: oklch(79.2% 0.209 151.711);
+	--success-soft: oklch(39.3% 0.095 152.535 / 0.2);
+	--success-solid: oklch(72.3% 0.219 149.579);
+	--warning: oklch(82.8% 0.189 84.429);
+	--warning-solid: oklch(82.8% 0.189 84.429);
+	--info: oklch(70.7% 0.165 254.624);
+	--danger: oklch(70.4% 0.191 22.216);
+	--danger-solid: oklch(70.4% 0.191 22.216);
+	--success-solid-foreground: oklch(26.6% 0.065 152.934);
+	--warning-soft: oklch(76.9% 0.188 70.08 / 0.1);
+	--warning-solid-foreground: oklch(27.9% 0.077 45.635);
+	--info-soft: oklch(62.3% 0.214 259.815 / 0.1);
+	--danger-soft: color-mix(in oklab, var(--destructive) 10%, transparent);
+
+	--background: hsl(220 13% 8%); /* Dark background */
 	--foreground: hsl(0 0% 95%);
 	--card: hsl(220 13% 12%);
 	--card-foreground: hsl(0 0% 95%);
 	--popover: hsl(220 13% 12%);
 	--popover-foreground: hsl(0 0% 95%);
-	--primary: hsl(24 89% 56%); /* ccflare Orange */
-	--primary-foreground: hsl(0 0% 100%);
+	--primary: hsl(24 89% 56%); /* Brand orange */
+	--primary-foreground: hsl(0 0% 0%);
 	--secondary: hsl(220 13% 18%);
 	--secondary-foreground: hsl(0 0% 95%);
 	--muted: hsl(220 13% 18%);
-	--muted-foreground: hsl(220 9% 55%);
-	--accent: hsl(24 89% 56%); /* ccflare Orange */
-	--accent-foreground: hsl(0 0% 100%);
+	--muted-foreground: hsl(220 9% 60%);
+	--accent: hsl(24 89% 56%); /* Brand orange */
+	--accent-foreground: hsl(0 0% 0%);
 	--destructive: hsl(0 84.2% 60.2%);
 	--destructive-foreground: hsl(0 0% 98%);
 	--border: hsl(220 13% 20%);
 	--input: hsl(220 13% 18%);
-	--ring: hsl(24 89% 56%); /* ccflare Orange */
+	--ring: hsl(24 89% 56%); /* Brand orange */
 	--cf-orange: #f38020;
+
+	--chart-primary: #f38020;
+	--chart-success: #10b981;
+	--chart-warning: #f59e0b;
+	--chart-error: #ef4444;
+	--chart-blue: #3b82f6;
+	--chart-purple: #8b5cf6;
+	--chart-pink: #ec4899;
+	--chart-indigo: #6366f1;
+	--chart-cyan: #06b6d4;
+	--chart-teal: #14b8a6;
+	--chart-orange: #f97316;
+	--chart-grid: var(--border);
+	--chart-axis: var(--muted-foreground);
+	/* --primary lightened 2 points: plain --primary is 4.49:1 on the hovered nav tint */
+	--primary-text: hsl(24 89% 58%);
 }
 
 @theme inline {
@@ -60,6 +122,7 @@
 	--color-popover-foreground: var(--popover-foreground);
 	--color-primary: var(--primary);
 	--color-primary-foreground: var(--primary-foreground);
+	--color-primary-text: var(--primary-text);
 	--color-secondary: var(--secondary);
 	--color-secondary-foreground: var(--secondary-foreground);
 	--color-muted: var(--muted);
@@ -71,30 +134,23 @@
 	--color-border: var(--border);
 	--color-input: var(--input);
 	--color-ring: var(--ring);
+	/* Chart series colours as utilities (bg-chart-primary/80, text-chart-purple)
+	   for chart marks drawn in HTML rather than SVG. */
+	--color-chart-primary: var(--chart-primary);
+	--color-chart-success: var(--chart-success);
+	--color-chart-warning: var(--chart-warning);
+	--color-chart-error: var(--chart-error);
+	--color-chart-blue: var(--chart-blue);
+	--color-chart-purple: var(--chart-purple);
+	--color-chart-pink: var(--chart-pink);
+	--color-chart-indigo: var(--chart-indigo);
+	--color-chart-cyan: var(--chart-cyan);
+	--color-chart-teal: var(--chart-teal);
+	--color-chart-orange: var(--chart-orange);
 	--radius-sm: calc(var(--radius) - 4px);
 	--radius-md: calc(var(--radius) - 2px);
 	--radius-lg: var(--radius);
 	--radius-xl: calc(var(--radius) + 4px);
-	--animate-accordion-down: accordion-down 0.2s ease-out;
-	--animate-accordion-up: accordion-up 0.2s ease-out;
-
-	@keyframes accordion-down {
-		from {
-			height: 0;
-		}
-		to {
-			height: var(--radix-accordion-content-height);
-		}
-	}
-
-	@keyframes accordion-up {
-		from {
-			height: var(--radix-accordion-content-height);
-		}
-		to {
-			height: 0;
-		}
-	}
 }
 
 @layer base {
@@ -131,24 +187,23 @@
 		overflow: visible;
 	}
 
+	/*
+	 * A tooltip that appears again slides from where it last was (recharts
+	 * animates its transform), and on the way it can reach past the chart's
+	 * right edge. On a phone that makes the whole page wider, and the page
+	 * stays zoomed out after the tooltip settles. Clip sideways overflow at the
+	 * chart: a settled tooltip always fits inside it (ChartTooltip caps its
+	 * width), and nothing is clipped vertically.
+	 */
+	.recharts-responsive-container {
+		overflow-x: clip;
+	}
+
 	/* Smooth transitions for theme switching */
 	* {
 		transition:
 			background-color 0.2s ease-in-out,
 			border-color 0.2s ease-in-out;
-	}
-
-	/* Glass morphism effects */
-	.glass {
-		@apply bg-background/80 backdrop-blur-md;
-	}
-
-	/* Gradient text */
-	.gradient-text {
-		background: linear-gradient(135deg, var(--cf-orange) 0%, #f97316 100%);
-		-webkit-background-clip: text;
-		-webkit-text-fill-color: transparent;
-		background-clip: text;
 	}
 
 	/* Card hover effects */
@@ -158,19 +213,19 @@
 
 	/* Success/Error/Warning colors */
 	.text-success {
-		@apply text-green-600 dark:text-green-400;
+		color: var(--success);
 	}
 
 	.text-warning {
-		@apply text-yellow-600 dark:text-yellow-400;
+		color: var(--warning);
 	}
 
 	.bg-success {
-		@apply bg-green-100 dark:bg-green-900/20;
+		background-color: var(--success-soft);
 	}
 
 	.bg-warning {
-		@apply bg-yellow-100 dark:bg-yellow-900/20;
+		background-color: var(--warning-soft);
 	}
 
 	/*
@@ -180,10 +235,10 @@
 	 * the solid .bg-destructive it sits next to.
 	 */
 	.bg-success-solid {
-		@apply bg-green-600 dark:bg-green-500;
+		background-color: var(--success-solid);
 	}
 
 	.bg-warning-solid {
-		@apply bg-yellow-500 dark:bg-yellow-400;
+		background-color: var(--warning-solid);
 	}
 }

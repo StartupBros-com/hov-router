@@ -2,13 +2,17 @@ import crypto from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import * as cliCommands from "@better-ccflare/cli-commands";
-import type { Config } from "@better-ccflare/config";
+import * as cliCommands from "@hov-router/cli-commands";
+import type { Config } from "@hov-router/config";
 import {
+	deriveExtraUsageHolds,
+	liveExtraUsageHolds,
 	normalizeProviderUsageWindows,
 	PAUSE_REASON_NEEDS_REAUTH,
 	patterns,
 	REAUTHENTICATION_REQUIRED_CODE,
+	rejectRetiredModelMappingInput,
+	resolveExtraUsageState,
 	sanitizers,
 	validateAndSanitizeModelMappings,
 	validateBoolean,
@@ -17,51 +21,75 @@ import {
 	validateNumber,
 	validatePriority,
 	validateString,
-} from "@better-ccflare/core";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { ValidationError } from "@better-ccflare/errors";
+	validateVertexProjectId,
+	validateVertexRegion,
+} from "@hov-router/core";
+import type { DatabaseOperations } from "@hov-router/database";
+import { ValidationError } from "@hov-router/errors";
 import {
 	BadRequest,
 	errorResponse,
 	InternalServerError,
 	jsonResponse,
 	NotFound,
-} from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
 import {
 	type AnyUsageData,
 	fetchUsageData,
 	getRepresentativeUtilization,
 	getRepresentativeUtilizationForProvider,
 	getRepresentativeWindow,
+	hasAwsCredentialsProfile,
+	isCodexSubscriptionEndpoint,
 	META_DEFAULT_ENDPOINT,
 	parseCodexUsageHeaders,
+	readAwsConfigRegion,
+	resolveCodexEndpoint,
 	type UsageData,
+	type UsageSnapshot,
 	usageCache,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 import {
 	clearAccountRefreshCache,
-	clearAutoRefreshTrackingForAccount,
+	clearAccountRemovalTrackingForAccount,
 	clearCodexModelCacheForAccount,
-	clearNativeAutoCatalogEvidence,
 	clearOpenAICompatibleModelCacheForAccount,
 	clearPendingRotationForDeletedAccount,
 	getBindingConstraint,
 	getUsageThrottleStatus,
 	refreshCodexUsageForAccount,
 	restartUsagePollingForAccount,
-} from "@better-ccflare/proxy";
-import { isCodexCreditDrainActive } from "@better-ccflare/proxy/usage-throttling";
+} from "@hov-router/proxy";
+import {
+	DEFAULT_CAPACITY_SNAPSHOT_FRESHNESS_MS,
+	isCodexCreditDrainActive,
+} from "@hov-router/proxy/usage-throttling";
 import type {
 	Account,
 	AnthropicUsageData,
+	BankedResets,
+	ExtraUsageHoldState,
 	FullUsageData,
 	LoadBalancingStrategy,
 	RateLimitReason,
-} from "@better-ccflare/types";
-import { requiresSessionDurationTracking } from "@better-ccflare/types";
+	SessionStats,
+} from "@hov-router/types";
+import {
+	parseExtraUsageHoldState,
+	requiresSessionDurationTracking,
+} from "@hov-router/types";
+import { forgetDemand } from "../services/codex-demand";
+import {
+	bumpPublicRosterGeneration,
+	runExclusiveRosterWrite,
+} from "../services/public-subscription-roster";
 import type { AccountResponse } from "../types";
 import { accountCreatedResponse } from "../utils/account-created-response";
+import { isJsonRequest } from "../utils/json-request";
+import { createLastGoodCache } from "../utils/last-good-cache";
+import { labelRevealsAccount } from "./account-public-value";
+import { loadBankedResets } from "./banked-resets";
 import {
 	computeRateLimitStatusDisplay,
 	getRepresentativeUsageResetMs,
@@ -70,11 +98,38 @@ import {
 
 const log = new Logger("AccountsHandler");
 
+/**
+ * How long GET /api/accounts waits on a read from the interactive reader
+ * before answering without it (#1013). On a saturated disk the session-totals
+ * aggregate took up to 119 s while the dashboard gives the request 30 s, and
+ * the reader runs one read at a time, so each poll queued another behind it.
+ * The read keeps running and serves a later poll when it lands.
+ */
+const SLOW_READ_WAIT_MS = 2_000;
+/** Session totals younger than this are answered without a new read. */
+const SESSION_STATS_FRESH_MS = 15_000;
+/** Older session totals are never shown; the row says they are unavailable. */
+const SESSION_STATS_MAX_AGE_MS = 10 * 60_000;
+/** A Codex usage recovery from stored payloads is reused for this long. */
+const CODEX_PAYLOAD_FRESH_MS = 60_000;
+/** Matches the usage cache TTL the recovered value is also written to. */
+const CODEX_PAYLOAD_MAX_AGE_MS = 10 * 60_000;
+
+/** One account's session totals as the response reports them. */
+interface SessionStatsRead {
+	stats: SessionStats | null;
+	asOf: number | null;
+	unavailable: boolean;
+}
+
+/** One session-totals read: the session each account was read for, and its totals. */
+interface SessionStatsSnapshot {
+	sessionStartById: Map<string, number>;
+	stats: Map<string, SessionStats>;
+}
+
 const RATE_LIMIT_REASONS = new Set<RateLimitReason>([
 	"upstream_429_with_reset",
-	// Kept for backwards-compat with DB rows written by ccflare ≤ v3.5.x;
-	// new code emits `upstream_429_no_reset_probe_cooldown` instead.
-	"upstream_429_no_reset_default_5h",
 	"upstream_429_no_reset_probe_cooldown",
 	"upstream_402_payment_required",
 	"model_fallback_429",
@@ -187,6 +242,97 @@ function normalizeCodexUsageData(
 		: null;
 }
 
+/** One stored window, in the shape usage readings carry. */
+type StoredUsageWindow = { utilization: number; resets_at: string | null };
+
+/**
+ * Rebuild a display reading from the latest stored snapshot of each window key
+ * given (null when none is usable). Deliberately NOT written back to
+ * usageCache: the cache stands for "fresh enough to serve as current" and feeds
+ * routing, pacing and /health, while a snapshot can be days old. The card shows
+ * the percentage without an age label (product decision), so it must at least
+ * not shadow fresher data on the next request.
+ *
+ * A window whose stored reset has already passed has rolled over and how much
+ * was used since is unknown, so it is left out (the caller treats a missing
+ * window as unknown) rather than reporting its old percentage. This matches
+ * normalizeCodexUsageData. getLatestUsageSnapshot already returns null for a
+ * closed window. A failed read logs a warning and yields null.
+ */
+async function readStoredUsageWindows(
+	dbOps: DatabaseOperations,
+	accountId: string,
+	accountName: string,
+	windowKeys: readonly string[],
+): Promise<Record<string, StoredUsageWindow> | null> {
+	try {
+		const snapshots = await Promise.all(
+			windowKeys.map((key) => dbOps.getLatestUsageSnapshot(accountId, key)),
+		);
+		const now = Date.now();
+		const windows: Record<string, StoredUsageWindow> = {};
+		snapshots.forEach((snapshot, index) => {
+			if (!snapshot) return;
+			if (snapshot.resetsAt != null && snapshot.resetsAt <= now) return;
+			windows[windowKeys[index]] = {
+				utilization: snapshot.utilization,
+				resets_at:
+					snapshot.resetsAt == null
+						? null
+						: new Date(snapshot.resetsAt).toISOString(),
+			};
+		});
+		return Object.keys(windows).length > 0 ? windows : null;
+	} catch (error) {
+		log.warn(
+			`Failed to read usage history for ${accountName}:`,
+			error instanceof Error ? error.message : String(error),
+		);
+		return null;
+	}
+}
+
+/**
+ * Window keys usage_snapshots holds for a Claude login: the flat windows
+ * normalizeProviderUsageWindows records (five_hour, seven_day and every
+ * seven_day_* key). five_hour is not read: production stores none and an
+ * absent window is shown as unknown. Per-model weekly keys that exist only as
+ * limits[] entries are open-ended and not listed.
+ */
+const ANTHROPIC_STORED_WEEKLY_KEYS = [
+	"seven_day",
+	"seven_day_fable",
+	"seven_day_opus",
+	"seven_day_sonnet",
+	"seven_day_oauth_apps",
+] as const;
+
+/**
+ * A Claude login's last stored usage, for when the cache has no fresh reading
+ * (after a restart until the first poll, or a usage-fetch outage longer than
+ * the cache TTL). Without it the row says "Usage unavailable" and a spent
+ * account falls back to its stored header status instead of usage_exhausted.
+ */
+async function getPersistedAnthropicUsage(
+	dbOps: DatabaseOperations,
+	accountId: string,
+	accountName: string,
+): Promise<FullUsageData | null> {
+	const stored = await readStoredUsageWindows(
+		dbOps,
+		accountId,
+		accountName,
+		ANTHROPIC_STORED_WEEKLY_KEYS,
+	);
+	if (!stored) return null;
+	log.debug(`Recovered Claude usage from history for ${accountName}`);
+	return {
+		five_hour: { ...UNKNOWN_WINDOW },
+		seven_day: { ...UNKNOWN_WINDOW },
+		...stored,
+	} as unknown as FullUsageData;
+}
+
 /**
  * Best available Codex usage, in descending order of freshness:
  *   1. the in-memory cache (10-minute TTL, empty after a restart)
@@ -198,14 +344,18 @@ function normalizeCodexUsageData(
  * Step 3 exists because Codex has no usage-polling endpoint: without it the
  * weekly percentage — the window that actually limits the account — is gone
  * after a restart or a quiet day, and the card shows an empty bar.
+ *
+ * Step 2 goes through `recoverFromPayloads`, which bounds the wait (#1013): a
+ * quiet account's cache empties after 10 minutes, and from then on every
+ * accounts poll would queue another payload read on the interactive reader.
  */
 async function getCachedOrPersistedCodexUsage(
 	dbOps: DatabaseOperations,
 	accountId: string,
 	accountName: string,
 	cacheData: FullUsageData | null,
+	recoverFromPayloads: CodexPayloadRecovery,
 ): Promise<FullUsageData | null> {
-	const db = dbOps.getAdapter();
 	if (cacheData) {
 		const normalizedCache = normalizeCodexUsageData(
 			cacheData as CodexUsageInput,
@@ -214,15 +364,78 @@ async function getCachedOrPersistedCodexUsage(
 			return normalizedCache;
 		}
 	}
-	const rows = await db.query<{ json: string; timestamp: number | null }>(
-		`SELECT rp.json, COALESCE(rp.timestamp, r.timestamp) as timestamp
-		 FROM request_payloads rp
-		 JOIN requests r ON rp.id = r.id
-		 WHERE r.account_used = ?
-		 ORDER BY r.timestamp DESC
-		 LIMIT 20`,
-		[accountId],
-	);
+
+	const recovered = await recoverFromPayloads(accountId, accountName);
+	if (recovered) return recovered;
+
+	// Last resort: the durable weekly snapshot (see readStoredUsageWindows).
+	const stored = await readStoredUsageWindows(dbOps, accountId, accountName, [
+		"seven_day",
+	]);
+	if (stored) {
+		const normalizedSnapshot = normalizeCodexUsageData({
+			five_hour: { ...UNKNOWN_WINDOW },
+			seven_day: stored.seven_day,
+		});
+		if (normalizedSnapshot) {
+			log.debug(`Recovered Codex weekly usage from history for ${accountName}`);
+			return normalizedSnapshot;
+		}
+	}
+
+	return null;
+}
+
+type CodexPayloadRecovery = (
+	accountId: string,
+	accountName: string,
+) => Promise<FullUsageData | null>;
+
+/**
+ * Codex usage reparsed from the headers of the account's most recent stored
+ * payloads, or null. A recovered value is also written to the usage cache.
+ */
+async function recoverCodexUsageFromPayloads(
+	dbOps: DatabaseOperations,
+	accountId: string,
+	accountName: string,
+): Promise<FullUsageData | null> {
+	const db = dbOps.getAdapter();
+	// On the reader thread (#606). After a restart the cache is empty, and on the
+	// main thread this read of a cold page cache was the top statement in the
+	// event-loop stall (19-86 s) that froze the proxy at every backend start.
+	// The accounts page waits on it, so it uses the interactive reader (#709).
+	// With no payloads stored (payload storage off, or all pruned) the walk
+	// below would read the account's whole request index to find nothing.
+	let rows: { json: string; timestamp: number | null }[] = [];
+	try {
+		const anyPayload = await db.getOffThread<{ present: number }>(
+			"SELECT 1 AS present FROM request_payloads LIMIT 1",
+			[],
+			"interactive",
+		);
+		if (anyPayload)
+			rows = await db.queryOffThread<{
+				json: string;
+				timestamp: number | null;
+			}>(
+				`SELECT rp.json, COALESCE(rp.timestamp, r.timestamp) as timestamp
+			 FROM request_payloads rp
+			 JOIN requests r ON rp.id = r.id
+			 WHERE r.account_used = ?
+			 ORDER BY r.timestamp DESC
+			 LIMIT 20`,
+				[accountId],
+				"interactive",
+			);
+	} catch (error) {
+		// Thrown, not answered as "no payloads": the caller's cache must not keep
+		// a failed read. The caller logs it and falls back to the weekly snapshot.
+		throw new Error(
+			`Failed to read stored payloads for ${accountName}: ${error instanceof Error ? error.message : String(error)}`,
+			{ cause: error },
+		);
+	}
 
 	for (const row of rows) {
 		if (!row.json || !row.timestamp) continue;
@@ -250,7 +463,10 @@ async function getCachedOrPersistedCodexUsage(
 			// The cache's window type still declares `utilization: number`, while a
 			// normalized window may legitimately be unknown (null). Storing it is
 			// intended: every reader re-normalizes, and null renders as N/A.
-			usageCache.set(accountId, normalizedUsage as AnyUsageData);
+			// The read may land after the request stopped waiting; usage the proxy
+			// recorded meanwhile is newer than these stored headers and stays.
+			if (!usageCache.get(accountId))
+				usageCache.set(accountId, normalizedUsage as AnyUsageData);
 			log.debug(`Recovered Codex usage from stored payload for ${accountName}`);
 			return normalizedUsage;
 		} catch (error) {
@@ -261,49 +477,167 @@ async function getCachedOrPersistedCodexUsage(
 		}
 	}
 
-	// Last resort: the durable weekly snapshot. Deliberately NOT written back to
-	// usageCache — the cache stands for "fresh enough to serve as current", and a
-	// snapshot can be days old. The card shows the percentage without an age
-	// label (product decision), so it must at least not shadow fresher data on the
-	// next request.
-	try {
-		const snapshot = await dbOps.getLatestUsageSnapshot(accountId, "seven_day");
-		if (snapshot) {
-			const normalizedSnapshot = normalizeCodexUsageData({
-				five_hour: { ...UNKNOWN_WINDOW },
-				seven_day: {
-					utilization: snapshot.utilization,
-					resets_at:
-						snapshot.resetsAt == null
-							? null
-							: new Date(snapshot.resetsAt).toISOString(),
-				},
-			});
-			if (normalizedSnapshot) {
-				log.debug(
-					`Recovered Codex weekly usage from history for ${accountName}`,
-				);
-				return normalizedSnapshot;
-			}
-		}
-	} catch (error) {
-		log.warn(
-			`Failed to read Codex usage history for ${accountName}:`,
-			error instanceof Error ? error.message : String(error),
-		);
-	}
-
 	return null;
 }
 
 /**
- * Create an accounts list handler
+ * What the account row and the setup agent read about a Claude login's extra
+ * usage: the setting from its cached reading, and the holds that stop routing
+ * to it. Holds are listed only while the switch is on, as only then do they
+ * stop routing.
  */
+function extraUsageFields(
+	account: {
+		auto_pause_on_overage_enabled: 0 | 1;
+		paused: 0 | 1;
+		pause_reason: string | null;
+		extra_usage_holds: string | null;
+		overage_billed_at: number | null;
+		overage_billed_family: string | null;
+	},
+	reading: UsageSnapshot | null,
+	now: number,
+): Pick<
+	AccountResponse,
+	"extraUsage" | "extraUsageHolds" | "extraUsageBilledHold"
+> {
+	const switchOn = account.auto_pause_on_overage_enabled === 1;
+	const readingAt = reading?.observedAt ?? null;
+	return {
+		extraUsage: {
+			state: resolveExtraUsageState(
+				reading?.data ?? null,
+				readingAt,
+				now,
+				DEFAULT_CAPACITY_SNAPSHOT_FRESHNESS_MS,
+			),
+			readingAt,
+		},
+		extraUsageHolds: switchOn
+			? liveExtraUsageHolds(
+					parseExtraUsageHoldState(account.extra_usage_holds),
+					now,
+				)
+			: [],
+		extraUsageBilledHold:
+			switchOn && account.paused === 1 && account.pause_reason === "overage"
+				? {
+						billedAt:
+							account.overage_billed_at != null
+								? Number(account.overage_billed_at)
+								: null,
+						family: account.overage_billed_family ?? null,
+					}
+				: null,
+	};
+}
+
 export function createAccountsListHandler(
 	dbOps: DatabaseOperations,
 	config: Config,
 	getStrategy?: () => LoadBalancingStrategy | null,
+	{ slowReadWaitMs = SLOW_READ_WAIT_MS }: { slowReadWaitMs?: number } = {},
 ) {
+	const sessionStatsReads = createLastGoodCache<SessionStatsSnapshot>({
+		freshMs: SESSION_STATS_FRESH_MS,
+		maxAgeMs: SESSION_STATS_MAX_AGE_MS,
+	});
+	const codexPayloadReads = createLastGoodCache<FullUsageData | null>({
+		freshMs: CODEX_PAYLOAD_FRESH_MS,
+		maxAgeMs: CODEX_PAYLOAD_MAX_AGE_MS,
+	});
+	const recoverCodexPayloads: CodexPayloadRecovery = async (
+		accountId,
+		accountName,
+	) => {
+		// A busy or failed reader must not fail the whole accounts list; the
+		// durable snapshot still answers.
+		const read = await codexPayloadReads
+			.get(
+				accountId,
+				() => recoverCodexUsageFromPayloads(dbOps, accountId, accountName),
+				{ waitMs: slowReadWaitMs },
+			)
+			.catch((error: unknown) => {
+				log.warn(
+					`${error instanceof Error ? error.message : String(error)}; answering from the weekly snapshot`,
+				);
+				return undefined;
+			});
+		if (read?.error)
+			log.warn(
+				`${read.error instanceof Error ? read.error.message : String(read.error)}; answering from usage read ${Math.round((Date.now() - read.asOf) / 1000)}s ago`,
+			);
+		else if (read === null)
+			log.warn(
+				`Stored-payload usage read for ${accountName} still running after ${slowReadWaitMs}ms; answering from the weekly snapshot`,
+			);
+		return read?.value ?? null;
+	};
+
+	/**
+	 * Session totals for every account in a session. One read runs at a time;
+	 * a slow one answers with the last totals read for the same session, or
+	 * marks the account unavailable. Never zeros in place of a missing read.
+	 */
+	async function readSessionStats(
+		inSession: Array<{ id: string; session_start: number }>,
+	): Promise<Map<string, SessionStatsRead>> {
+		const result = new Map<string, SessionStatsRead>();
+		if (inSession.length === 0) return result;
+		const read = await sessionStatsReads
+			.get(
+				"session-stats",
+				async () => ({
+					sessionStartById: new Map(
+						inSession.map((a) => [a.id, a.session_start]),
+					),
+					stats: await dbOps.getStatsRepository().getSessionStats(inSession),
+				}),
+				{
+					waitMs: slowReadWaitMs,
+					covers: (snapshot) =>
+						inSession.every(
+							(a) => snapshot.sessionStartById.get(a.id) === a.session_start,
+						),
+				},
+			)
+			.catch((error: unknown) => {
+				log.warn(
+					"Failed to read session totals:",
+					error instanceof Error ? error.message : String(error),
+				);
+				return null;
+			});
+		if (!read)
+			log.warn(
+				`Session totals unavailable (read failed or still running after ${slowReadWaitMs}ms); listing accounts without them`,
+			);
+		else if (read.error)
+			log.warn(
+				`Failed to read session totals (${read.error instanceof Error ? read.error.message : String(read.error)}); serving totals from ${Math.round((Date.now() - read.asOf) / 1000)}s ago`,
+			);
+		else if (!read.fresh)
+			log.warn(
+				`Session totals read still running; serving totals from ${Math.round((Date.now() - read.asOf) / 1000)}s ago`,
+			);
+		for (const account of inSession) {
+			const readForThisSession =
+				read?.value.sessionStartById.get(account.id) === account.session_start;
+			result.set(
+				account.id,
+				read && readForThisSession
+					? {
+							stats: read.value.stats.get(account.id) ?? null,
+							asOf: read.asOf,
+							unavailable: false,
+						}
+					: { stats: null, asOf: null, unavailable: true },
+			);
+		}
+		return result;
+	}
+
 	return async (): Promise<Response> => {
 		const db = dbOps.getAdapter();
 		const now = Date.now();
@@ -311,7 +645,7 @@ export function createAccountsListHandler(
 
 		const strategy = getStrategy?.() ?? null;
 
-		const accounts = await db.query<{
+		const accounts = await db.queryMain<{
 			id: string;
 			name: string;
 			provider: string | null;
@@ -336,16 +670,26 @@ export function createAccountsListHandler(
 			rate_limited: 0 | 1;
 			session_info: string | null;
 			auto_fallback_enabled: 0 | 1;
-			auto_refresh_enabled: 0 | 1;
 			auto_pause_on_overage_enabled: 0 | 1;
 			peak_hours_pause_enabled: 0 | 1;
 			codex_credit_drain_enabled: 0 | 1;
+			codex_auto_redeem_enabled: 0 | 1;
+			codex_auto_redeem_wait_for_refill: 0 | 1;
+			codex_auto_redeem_on_demand: 0 | 1;
+			public_value_enabled: 0 | 1;
+			public_value_label: string | null;
+			public_value_plan: string | null;
+			renewal_date: string | null;
+			renewal_interval: string | null;
+			subscription_active_until: number | null;
 			custom_endpoint: string | null;
 			model_mappings: string | null;
 			cross_region_mode: string | null;
-			model_fallbacks: string | null;
 			billing_type: string | null;
 			pause_reason: string | null;
+			extra_usage_holds: string | null;
+			overage_billed_at: number | null;
+			overage_billed_family: string | null;
 		}>(
 			`
 				SELECT
@@ -370,17 +714,27 @@ export function createAccountsListHandler(
 					COALESCE(paused, 0) as paused,
 					COALESCE(priority, 0) as priority,
 					COALESCE(auto_fallback_enabled, 0) as auto_fallback_enabled,
-					COALESCE(auto_refresh_enabled, 0) as auto_refresh_enabled,
 					custom_endpoint,
 					COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 					COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 					COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+					COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
+					codex_auto_redeem_wait_for_refill,
+					codex_auto_redeem_on_demand,
+					COALESCE(public_value_enabled, 0) as public_value_enabled,
+					public_value_label,
+					public_value_plan,
+					renewal_date,
+					renewal_interval,
+					subscription_active_until,
 
 					model_mappings,
 					cross_region_mode,
-					model_fallbacks,
 					billing_type,
 					pause_reason,
+					extra_usage_holds,
+					overage_billed_at,
+					overage_billed_family,
 					-- API-key accounts never expire: expires_at is NULL (no expiry),
 					-- not 0 (already expired). Treat NULL as valid so a freshly
 					-- created static-key account does not immediately list as expired.
@@ -437,18 +791,26 @@ export function createAccountsListHandler(
 				)
 			: null;
 
-		// Fetch session-window token stats only for providers with session-based limits
-		const sessionStatsMap = await dbOps
-			.getStatsRepository()
-			.getSessionStats(
-				accounts
-					.filter((a) => requiresSessionDurationTracking(a.provider ?? ""))
-					.map((a) => ({
-						id: a.id,
-						session_start: a.session_start ? Number(a.session_start) : null,
-					})),
-			)
-			.catch(() => new Map());
+		// Session-window token totals only for providers with session-based limits
+		const sessionStatsById = await readSessionStats(
+			accounts
+				.filter(
+					(a) =>
+						requiresSessionDurationTracking(a.provider ?? "") &&
+						a.session_start,
+				)
+				.map((a) => ({ id: a.id, session_start: Number(a.session_start) })),
+		);
+
+		const bankedResetsById = await loadBankedResets(dbOps, accounts, now).catch(
+			(error) => {
+				log.warn(
+					"Failed to read banked resets:",
+					error instanceof Error ? error.message : String(error),
+				);
+				return new Map<string, BankedResets>();
+			},
+		);
 
 		const response: AccountResponse[] = await Promise.all(
 			accounts.map(async (account) => {
@@ -462,6 +824,13 @@ export function createAccountsListHandler(
 						account.id,
 						account.name,
 						usageData,
+						recoverCodexPayloads,
+					);
+				} else if (account.provider === "anthropic" && !usageData) {
+					usageData = await getPersistedAnthropicUsage(
+						dbOps,
+						account.id,
+						account.name,
 					);
 				}
 				let usageUtilization: number | null = null;
@@ -492,7 +861,6 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "nanogpt" && usageData) {
-					// NanoGPT usage data - type guard to check it's NanoGPTUsageData
 					const isNanoGPTData =
 						"active" in usageData &&
 						"daily" in usageData &&
@@ -502,7 +870,7 @@ export function createAccountsListHandler(
 							const {
 								getRepresentativeNanoGPTUtilization,
 								getRepresentativeNanoGPTWindow,
-							} = require("@better-ccflare/providers");
+							} = require("@hov-router/providers");
 							usageUtilization = getRepresentativeNanoGPTUtilization(usageData);
 							usageWindow = getRepresentativeNanoGPTWindow(usageData);
 							fullUsageData = usageData as FullUsageData;
@@ -514,7 +882,6 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "zai" && usageData) {
-					// Zai usage data - type guard to check it's ZaiUsageData
 					const isZaiData =
 						"time_limit" in usageData || "tokens_limit" in usageData;
 					if (isZaiData) {
@@ -522,7 +889,7 @@ export function createAccountsListHandler(
 							const {
 								getRepresentativeZaiUtilization,
 								getRepresentativeZaiWindow,
-							} = require("@better-ccflare/providers");
+							} = require("@hov-router/providers");
 							usageUtilization = getRepresentativeZaiUtilization(usageData);
 							usageWindow = getRepresentativeZaiWindow(usageData);
 							fullUsageData = usageData as FullUsageData;
@@ -534,14 +901,13 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "kilo" && usageData) {
-					// Kilo usage data - type guard to check it's KiloUsageData
 					const isKiloData = "remainingUsd" in usageData;
 					if (isKiloData) {
 						try {
 							const {
 								getRepresentativeKiloUtilization,
 								getRepresentativeKiloWindow,
-							} = require("@better-ccflare/providers");
+							} = require("@hov-router/providers");
 							usageUtilization = getRepresentativeKiloUtilization(usageData);
 							usageWindow = getRepresentativeKiloWindow(usageData);
 							fullUsageData = usageData as FullUsageData;
@@ -553,7 +919,6 @@ export function createAccountsListHandler(
 						}
 					}
 				} else if (account.provider === "alibaba-coding-plan" && usageData) {
-					// Alibaba Coding Plan usage data - type guard to check it's AlibabaCodingPlanUsageData
 					const isAlibabaData =
 						"five_hour" in usageData && "weekly" in usageData;
 					if (isAlibabaData) {
@@ -561,7 +926,7 @@ export function createAccountsListHandler(
 							const {
 								getRepresentativeAlibabaCodingPlanUtilization,
 								getRepresentativeAlibabaCodingPlanWindow,
-							} = require("@better-ccflare/providers");
+							} = require("@hov-router/providers");
 							usageUtilization =
 								getRepresentativeAlibabaCodingPlanUtilization(usageData);
 							usageWindow = getRepresentativeAlibabaCodingPlanWindow(usageData);
@@ -581,7 +946,7 @@ export function createAccountsListHandler(
 							const {
 								getRepresentativeXaiUtilization,
 								getRepresentativeXaiWindow,
-							} = require("@better-ccflare/providers");
+							} = require("@hov-router/providers");
 							usageUtilization = getRepresentativeXaiUtilization(usageData);
 							usageWindow = getRepresentativeXaiWindow(usageData);
 							fullUsageData = usageData as FullUsageData;
@@ -601,7 +966,7 @@ export function createAccountsListHandler(
 							const {
 								getRepresentativeMinimaxUtilization,
 								getRepresentativeMinimaxWindow,
-							} = require("@better-ccflare/providers");
+							} = require("@hov-router/providers");
 							usageUtilization = getRepresentativeMinimaxUtilization(usageData);
 							usageWindow = getRepresentativeMinimaxWindow(usageData);
 							fullUsageData = usageData as FullUsageData;
@@ -698,36 +1063,11 @@ export function createAccountsListHandler(
 				if (account.model_mappings) {
 					try {
 						const parsed = JSON.parse(account.model_mappings);
-						// Handle both formats: direct mappings or wrapped in modelMappings
-						modelMappings = parsed.modelMappings || parsed || null;
+						// Stored mappings are flat.
+						modelMappings = parsed || null;
 					} catch {
 						// If parsing fails, ignore model mappings
 						modelMappings = null;
-					}
-				} else if (
-					account.provider === "openai-compatible" &&
-					account.custom_endpoint
-				) {
-					// Also try parsing from custom_endpoint for backwards compatibility
-					try {
-						const parsed = JSON.parse(account.custom_endpoint);
-						if (parsed.modelMappings) {
-							modelMappings = parsed.modelMappings;
-						}
-					} catch {
-						// If parsing fails, ignore model mappings
-						modelMappings = null;
-					}
-				}
-
-				// Parse model fallbacks for all providers
-				let modelFallbacks: { [key: string]: string } | null = null;
-				if (account.model_fallbacks) {
-					try {
-						const parsed = JSON.parse(account.model_fallbacks);
-						modelFallbacks = parsed.modelFallbacks || parsed || null;
-					} catch {
-						modelFallbacks = null;
 					}
 				}
 
@@ -768,13 +1108,33 @@ export function createAccountsListHandler(
 							: null,
 					sessionInfo: account.session_info || "",
 					autoFallbackEnabled: account.auto_fallback_enabled === 1,
-					autoRefreshEnabled: account.auto_refresh_enabled === 1,
 					autoPauseOnOverageEnabled:
 						account.auto_pause_on_overage_enabled === 1,
+					...(account.provider === "anthropic"
+						? extraUsageFields(account, usageCache.getSnapshot(account.id), now)
+						: {}),
 					peakHoursPauseEnabled: account.peak_hours_pause_enabled === 1,
 					codexCreditDrainEnabled: account.codex_credit_drain_enabled === 1,
+					codexAutoRedeemEnabled:
+						Number(account.codex_auto_redeem_enabled) === 1,
+					codexAutoRedeemWaitForRefill:
+						Number(account.codex_auto_redeem_wait_for_refill) === 1,
+					codexAutoRedeemOnDemand:
+						Number(account.codex_auto_redeem_on_demand) === 1,
+					publicValueEnabled: Number(account.public_value_enabled) === 1,
+					publicValueLabel: account.public_value_label ?? null,
+					publicValuePlan: account.public_value_plan ?? null,
+					renewalDate: account.renewal_date ?? null,
+					renewalInterval: account.renewal_interval ?? null,
+					subscriptionActiveUntil:
+						account.subscription_active_until == null
+							? null
+							: Number(account.subscription_active_until),
 					codexCreditDrainActive: creditDrainActive,
 					codexCreditDrainServing: creditDrainServing,
+					...(bankedResetsById.has(account.id)
+						? { bankedResets: bankedResetsById.get(account.id) }
+						: {}),
 					customEndpoint: account.custom_endpoint,
 					modelMappings,
 					usageUtilization,
@@ -790,15 +1150,18 @@ export function createAccountsListHandler(
 						: null,
 					usageData: fullUsageData, // Full usage data for UI
 					usageRateLimitedUntil: usageCache.getRateLimitedUntil(account.id),
+					usageOrgRefusedAt: usageCache.getOrgRefusedAt(account.id),
 					usageThrottledUntil,
 					usageThrottledWindows,
 					hasRefreshToken:
 						!!account.refresh_token &&
 						account.refresh_token !== account.access_token, // API-key providers store key in both fields
 					crossRegionMode: account.cross_region_mode,
-					modelFallbacks,
 					billingType: account.billing_type,
-					sessionStats: sessionStatsMap.get(account.id) ?? null,
+					sessionStats: sessionStatsById.get(account.id)?.stats ?? null,
+					sessionStatsAsOf: sessionStatsById.get(account.id)?.asOf ?? null,
+					sessionStatsUnavailable:
+						sessionStatsById.get(account.id)?.unavailable ?? false,
 					isPrimary: account.id === primaryId,
 				};
 			}),
@@ -808,13 +1171,11 @@ export function createAccountsListHandler(
 	};
 }
 
-/**
- * Create an account priority update handler
- */
 export function createAccountPriorityUpdateHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
 			// Validate priority input using the centralized validation function
 			// Check if priority is provided (required)
@@ -823,9 +1184,8 @@ export function createAccountPriorityUpdateHandler(dbOps: DatabaseOperations) {
 			}
 			const priority = validatePriority(body.priority, "priority");
 
-			// Check if account exists
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ id: string }>(
+			const account = await db.getMain<{ id: string }>(
 				"SELECT id FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -834,7 +1194,7 @@ export function createAccountPriorityUpdateHandler(dbOps: DatabaseOperations) {
 				return errorResponse(NotFound("Account not found"));
 			}
 
-			dbOps.updateAccountPriority(accountId, priority);
+			await dbOps.updateAccountPriority(accountId, priority);
 
 			return jsonResponse({ success: true, priority });
 		} catch (_error) {
@@ -869,7 +1229,7 @@ async function assertAccountNameAvailable(
 	customEndpoint: string | null,
 ): Promise<Response | null> {
 	const db = dbOps.getAdapter();
-	const existing = await db.get<{ id: string }>(
+	const existing = await db.getMain<{ id: string }>(
 		`SELECT id FROM accounts
 		 WHERE name = ?
 		   AND provider = ?
@@ -884,13 +1244,9 @@ async function assertAccountNameAvailable(
 
 /**
  * SQLite surfaces a UNIQUE-constraint violation as an Error whose message
- * contains "UNIQUE constraint failed:". PostgreSQL (via Bun.SQL) surfaces
- * the same condition as SQLSTATE 23505 (unique_violation) on `.code`, with
- * a message like `duplicate key value violates unique constraint "..."` —
- * it does NOT contain the SQLite string, so both must be checked. Map
- * either to the same BadRequest the pre-check returns so callers see a
- * consistent 400 regardless of which side of the race the second add
- * loses on, and regardless of which database backend is in use.
+ * contains "UNIQUE constraint failed:". Map it to the same BadRequest the
+ * pre-check returns so callers see a consistent 400 regardless of which
+ * side of the race the second add loses on.
  *
  * Keeping the pre-check is intentional: it gives a clean 400 for the
  * common sequential case without a wasted INSERT round-trip, and lets
@@ -901,13 +1257,9 @@ async function assertAccountNameAvailable(
  * future async adapters, or any INSERT site that bypasses the pre-check
  * — cli-commands, oauth-flow, dashboard-web, etc.).
  */
-const PG_UNIQUE_VIOLATION = "23505";
-
 function isUniqueConstraintError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if (error.message.includes("UNIQUE constraint failed")) return true;
-	const code = (error as { code?: string }).code;
-	return code === PG_UNIQUE_VIOLATION;
+	return error.message.includes("UNIQUE constraint failed");
 }
 
 /**
@@ -922,8 +1274,8 @@ export function createAccountAddHandler(
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -938,7 +1290,6 @@ export function createAccountAddHandler(
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate tokens
 			const accessToken = validateString(body.accessToken, "accessToken", {
 				required: true,
 				minLength: 1,
@@ -955,13 +1306,11 @@ export function createAccountAddHandler(
 				);
 			}
 
-			// Validate provider
 			const provider =
 				validateString(body.provider, "provider", {
 					allowedValues: ["anthropic"] as const,
 				}) || "anthropic";
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -1072,8 +1421,8 @@ export function createAccountRemoveHandler(dbOps: DatabaseOperations) {
 		try {
 			// Parse and validate confirmation
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate confirmation string
 			const confirm = validateString(body.confirm, "confirm", {
 				required: true,
 			});
@@ -1082,7 +1431,7 @@ export function createAccountRemoveHandler(dbOps: DatabaseOperations) {
 			// the actual stored name (defence-in-depth: a typo in the URL
 			// segment should fail with 404, not silently succeed).
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string }>(
+			const account = await db.getMain<{ name: string }>(
 				"SELECT name FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -1111,21 +1460,23 @@ export function createAccountRemoveHandler(dbOps: DatabaseOperations) {
 			// otherwise the poll loop keeps rescheduling itself forever.
 			usageCache.stopPolling(accountId);
 
+			// A removed account must leave the public value feed immediately, not
+			// when its 60 s cache entry expires.
+			bumpPublicRosterGeneration();
+
 			// Also clear token-manager state (in-flight refresh, failure/backoff
 			// counters) for the removed account — otherwise it lingers until the
 			// 5-minute TTL sweep or the 1000-entry cap evicts it.
 			clearAccountRefreshCache(accountId);
 
-			// And clear auto-refresh-scheduler tracking state — otherwise it
-			// lingers until the scheduler's next periodic cleanup sweep (up to
-			// 60s later) or server shutdown.
-			clearAutoRefreshTrackingForAccount(accountId);
+			// And retire every server's usage polling for the removed account —
+			// otherwise its timers keep firing until server shutdown.
+			clearAccountRemovalTrackingForAccount(accountId);
 
-			// Retire catalog evidence and any in-flight discovery for this exact id.
+			// Retire cached model lists and any in-flight discovery for this exact id.
 			// A same-ID replacement must fetch its own model list rather than inherit
 			// state published by the deleted account's pending request.
 			clearCodexModelCacheForAccount(accountId);
-			clearNativeAutoCatalogEvidence(accountId);
 			clearOpenAICompatibleModelCacheForAccount(accountId);
 
 			// Clear provider usage and account-scoped depletion evidence only after
@@ -1148,15 +1499,12 @@ export function createAccountRemoveHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account pause handler
- */
 export function createAccountPauseHandler(dbOps: DatabaseOperations) {
 	return async (_req: Request, accountId: string): Promise<Response> => {
 		try {
 			// Get account name by ID
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string }>(
+			const account = await db.getMain<{ name: string }>(
 				"SELECT name FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -1183,15 +1531,12 @@ export function createAccountPauseHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account resume handler
- */
 export function createAccountResumeHandler(dbOps: DatabaseOperations) {
 	return async (_req: Request, accountId: string): Promise<Response> => {
 		try {
 			// Get account name by ID
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string }>(
+			const account = await db.getMain<{ name: string }>(
 				"SELECT name FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -1226,15 +1571,12 @@ export function createAccountResumeHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account rename handler
- */
 export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate new name
 			const newName = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1251,7 +1593,7 @@ export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 
 			// Check if account exists
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string }>(
+			const account = await db.getMain<{ name: string }>(
 				"SELECT name FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -1261,7 +1603,7 @@ export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Check if new name is already taken
-			const existingAccount = await db.get<{ id: string }>(
+			const existingAccount = await db.getMain<{ id: string }>(
 				"SELECT id FROM accounts WHERE name = ? AND id != ?",
 				[newName, accountId],
 			);
@@ -1272,8 +1614,34 @@ export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			// Rename the account
-			dbOps.renameAccount(accountId, newName);
+			// Serialise with public-value writes: a rename must never leave a
+			// published account whose public label reveals its new name.
+			const refused = await runExclusiveRosterWrite(async () => {
+				const current = await dbOps.getAccount(accountId);
+				if (!current) return errorResponse(NotFound("Account not found"));
+				const published = current.public_value_enabled === true;
+				if (
+					published &&
+					(typeof current.public_value_label !== "string" ||
+						labelRevealsAccount(current.public_value_label, {
+							id: current.id,
+							name: newName,
+						}))
+				)
+					return errorResponse(
+						BadRequest(
+							"Cannot rename a published account to a name contained in its public label. Change or unpublish the label first.",
+						),
+					);
+				if (published) bumpPublicRosterGeneration();
+				try {
+					await dbOps.renameAccount(accountId, newName);
+				} finally {
+					if (published) bumpPublicRosterGeneration();
+				}
+				return null;
+			});
+			if (refused) return refused;
 
 			return jsonResponse({
 				success: true,
@@ -1290,14 +1658,25 @@ export function createAccountRenameHandler(dbOps: DatabaseOperations) {
 }
 
 /**
- * Create a z.ai account add handler
+ * Validate the optional `paused` flag of an API-key account-create body and
+ * return the `paused` / `pause_reason` column values for the same INSERT that
+ * creates the row, so a paused account never exists in a routable state.
+ * Omitted means unpaused. A non-boolean value throws a ValidationError (400).
  */
+function parseCreatePaused(body: Record<string, unknown>): {
+	paused: 0 | 1;
+	pauseReason: "manual" | null;
+} {
+	const paused = validateBoolean(body.paused, "paused") ?? false;
+	return { paused: paused ? 1 : 0, pauseReason: paused ? "manual" : null };
+}
+
 export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1312,7 +1691,6 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -1322,7 +1700,6 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -1330,7 +1707,6 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 					integer: true,
 				}) || 0;
 
-			// Validate custom endpoint
 			const customEndpoint = validateString(
 				body.customEndpoint || null,
 				"customEndpoint",
@@ -1361,6 +1737,8 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create z.ai account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 
@@ -1379,22 +1757,25 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
 					"zai",
+					// The key lives in api_key only, as the CLI and the
+					// OpenAI-compatible handler store it. Mirroring it into the token
+					// columns left the boot migration a row to rewrite, and a start
+					// must not need a disk write (#827).
 					apiKey,
-					apiKey, // Use API key as refresh token for consistency with CLI
-					apiKey, // Use API key as access token
-					now + 365 * 24 * 60 * 60 * 1000, // 1 year from now
 					now,
 					0,
 					0,
 					priority,
 					customEndpoint || null,
 					modelMappingsJson,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -1402,8 +1783,7 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added z.ai account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -1411,7 +1791,7 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 				total_requests: number;
 				last_used: number | null;
 				created_at: number;
-				expires_at: number;
+				expires_at: number | null;
 				refresh_token: string;
 				paused: number;
 			}>(
@@ -1444,7 +1824,10 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 					paused: account.paused === 1,
 					priority: priority,
 					tokenStatus: "valid" as const,
-					tokenExpiresAt: new Date(account.expires_at).toISOString(),
+					// A static key never expires: expires_at is NULL in this row shape.
+					tokenExpiresAt: account.expires_at
+						? new Date(account.expires_at).toISOString()
+						: null,
 					rateLimitStatus: "OK",
 					rateLimitReset: null,
 					rateLimitRemaining: null,
@@ -1469,15 +1852,12 @@ export function createZaiAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an OpenAI-compatible account add handler
- */
 export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1492,7 +1872,6 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -1525,7 +1904,6 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Endpoint URL is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -1547,7 +1925,8 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 			// quarantine recipe (PR #236): create the account already paused so
 			// it cannot receive traffic until it has been canaried. Defaults to
 			// false (the historical behaviour — row is immediately route-eligible).
-			const createPaused = validateBoolean(body.paused, "paused") ?? false;
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 
 			// Create account
 			const accountId = crypto.randomUUID();
@@ -1585,8 +1964,8 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					customEndpoint,
 					finalModelMappings,
-					createPaused ? 1 : 0,
-					createPaused ? "manual" : null,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -1594,8 +1973,7 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added OpenAI-compatible account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -1664,15 +2042,12 @@ export function createOpenAIAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create a Minimax account add handler
- */
 export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1687,29 +2062,9 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate project ID
-			const projectId = validateString(body.projectId, "projectId", {
-				required: true,
-				minLength: 1,
-				transform: sanitizers.trim,
-			});
+			const projectId = validateVertexProjectId(body.projectId, "projectId");
+			const region = validateVertexRegion(body.region, "region");
 
-			if (!projectId) {
-				return errorResponse(BadRequest("Project ID is required"));
-			}
-
-			// Validate region
-			const region = validateString(body.region, "region", {
-				required: true,
-				minLength: 1,
-				transform: sanitizers.trim,
-			});
-
-			if (!region) {
-				return errorResponse(BadRequest("Region is required"));
-			}
-
-			// Validate priority
 			const priority = validatePriority(body.priority);
 
 			// Store project ID and region in custom_endpoint as JSON
@@ -1719,6 +2074,8 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 			});
 
 			// Create Vertex AI account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -1734,8 +2091,8 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -1749,6 +2106,8 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 					0,
 					priority,
 					vertexConfig,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -1756,8 +2115,7 @@ export function createVertexAIAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Vertex AI account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -1822,8 +2180,8 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -1838,7 +2196,6 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -1848,7 +2205,6 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -1857,6 +2213,8 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				}) || 0;
 
 			// Create Minimax account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -1872,21 +2230,24 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
 					"minimax",
+					// The key lives in api_key only, as the CLI and the
+					// OpenAI-compatible handler store it. Mirroring it into the token
+					// columns left the boot migration a row to rewrite, and a start
+					// must not need a disk write (#827).
 					apiKey,
-					apiKey, // Use API key as refresh token for consistency with CLI
-					apiKey, // Use API key as access token
-					now + 365 * 24 * 60 * 60 * 1000, // 1 year from now
 					now,
 					0,
 					0,
 					priority,
 					null, // No custom endpoint for Minimax
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -1894,8 +2255,7 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Minimax account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -1903,7 +2263,7 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 				total_requests: number;
 				last_used: number | null;
 				created_at: number;
-				expires_at: number;
+				expires_at: number | null;
 				refresh_token: string;
 				paused: number;
 			}>(
@@ -1936,7 +2296,10 @@ export function createMinimaxAccountAddHandler(dbOps: DatabaseOperations) {
 					paused: account.paused === 1,
 					priority: priority,
 					tokenStatus: "valid" as const,
-					tokenExpiresAt: new Date(account.expires_at).toISOString(),
+					// A static key never expires: expires_at is NULL in this row shape.
+					tokenExpiresAt: account.expires_at
+						? new Date(account.expires_at).toISOString()
+						: null,
 					rateLimitStatus: "OK",
 					rateLimitReset: null,
 					rateLimitRemaining: null,
@@ -1966,6 +2329,7 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2008,6 +2372,8 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 				}
 			}
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const endpoint = "https://api.deepseek.com/anthropic";
@@ -2023,8 +2389,8 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2036,6 +2402,8 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					endpoint,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2049,7 +2417,7 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 					totalRequests: 0,
 					lastUsed: null,
 					created: new Date(now).toISOString(),
-					paused: false,
+					paused: createPaused === 1,
 					priority,
 					tokenStatus: "valid" as const,
 					tokenExpiresAt: new Date(
@@ -2080,14 +2448,11 @@ export function createDeepseekAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create a NanoGPT account add handler
- */
 export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
-			// Validate account name
+			rejectRetiredModelMappingInput(body);
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2100,7 +2465,6 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 			if (!name) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -2108,7 +2472,6 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 			if (!apiKey) {
 				return errorResponse(BadRequest("API key is required"));
 			}
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -2158,6 +2521,8 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 				}
 			}
 			// Create NanoGPT account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2173,8 +2538,8 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2189,13 +2554,14 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					customEndpoint || null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 			log.info(
 				`Successfully added NanoGPT account: ${name} (Priority ${priority})`,
 			);
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -2262,17 +2628,14 @@ export function createNanoGPTAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an Anthropic-compatible account add handler
- */
 export function createAnthropicCompatibleAccountAddHandler(
 	dbOps: DatabaseOperations,
 ) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2287,7 +2650,6 @@ export function createAnthropicCompatibleAccountAddHandler(
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -2297,7 +2659,6 @@ export function createAnthropicCompatibleAccountAddHandler(
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -2336,6 +2697,8 @@ export function createAnthropicCompatibleAccountAddHandler(
 			}
 
 			// Create Anthropic-compatible account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2351,22 +2714,25 @@ export function createAnthropicCompatibleAccountAddHandler(
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
 					"anthropic-compatible",
+					// The key lives in api_key only, as the CLI and the
+					// OpenAI-compatible handler store it. Mirroring it into the token
+					// columns left the boot migration a row to rewrite, and a start
+					// must not need a disk write (#827).
 					apiKey,
-					apiKey, // Use API key as refresh token for consistency with CLI
-					apiKey, // Use API key as access token
-					now + 365 * 24 * 60 * 60 * 1000, // 1 year from now
 					now,
 					0,
 					0,
 					priority,
 					customEndpoint || null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2374,8 +2740,7 @@ export function createAnthropicCompatibleAccountAddHandler(
 				`Successfully added Anthropic-compatible account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -2383,7 +2748,7 @@ export function createAnthropicCompatibleAccountAddHandler(
 				total_requests: number;
 				last_used: number | null;
 				created_at: number;
-				expires_at: number;
+				expires_at: number | null;
 				refresh_token: string;
 				paused: number;
 			}>(
@@ -2416,7 +2781,10 @@ export function createAnthropicCompatibleAccountAddHandler(
 					paused: account.paused === 1,
 					priority: priority,
 					tokenStatus: "valid" as const,
-					tokenExpiresAt: new Date(account.expires_at).toISOString(),
+					// A static key never expires: expires_at is NULL in this row shape.
+					tokenExpiresAt: account.expires_at
+						? new Date(account.expires_at).toISOString()
+						: null,
 					rateLimitStatus: "OK",
 					rateLimitReset: null,
 					rateLimitRemaining: null,
@@ -2449,8 +2817,8 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 		let name: string | undefined;
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -2465,7 +2833,6 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -2475,7 +2842,6 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -2515,6 +2881,8 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create Meta account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2530,8 +2898,8 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2550,6 +2918,8 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					endpoint,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2557,8 +2927,7 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Meta account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -2627,13 +2996,11 @@ export function createMetaAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an Ollama account add handler
- */
 export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
 			const name = validateString(body.name, "name", {
 				required: true,
@@ -2686,6 +3053,8 @@ export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 			// Ollama doesn't require an API key; use a placeholder
 			const apiKey = "ollama";
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2701,8 +3070,8 @@ export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2717,6 +3086,8 @@ export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					customEndpoint || null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2724,7 +3095,7 @@ export function createOllamaAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Ollama account: ${name} (Priority ${priority})`,
 			);
 
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -2794,6 +3165,7 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
 			const name = validateString(body.name, "name", {
 				required: true,
@@ -2836,6 +3208,8 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 				modelMappings = JSON.stringify(validatedMappings);
 			}
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -2851,8 +3225,8 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -2867,6 +3241,8 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					"https://ollama.com",
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -2874,7 +3250,7 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Ollama Cloud account: ${name} (Priority ${priority})`,
 			);
 
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -2940,15 +3316,12 @@ export function createOllamaCloudAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account auto-fallback toggle handler
- */
 export function createAccountAutoFallbackHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate enabled parameter
 			const enabled = validateNumber(body.enabled, "enabled", {
 				required: true,
 				allowedValues: [0, 1] as const,
@@ -2960,7 +3333,7 @@ export function createAccountAutoFallbackHandler(dbOps: DatabaseOperations) {
 
 			// Check if account exists
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string; provider: string }>(
+			const account = await db.getMain<{ name: string; provider: string }>(
 				"SELECT name, provider FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -2976,8 +3349,7 @@ export function createAccountAutoFallbackHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			// Update auto-fallback setting
-			dbOps.setAutoFallbackEnabled(accountId, enabled === 1);
+			await dbOps.setAutoFallbackEnabled(accountId, enabled === 1);
 
 			const action = enabled === 1 ? "enabled" : "disabled";
 
@@ -3000,7 +3372,7 @@ export function createAccountAutoFallbackHandler(dbOps: DatabaseOperations) {
 /**
  * Create a Codex credit-drain toggle handler (Codex accounts only).
  *
- * Enabling lets ccflare keep routing to the account after its subscription
+ * Enabling lets the router keep routing to the account after its subscription
  * window is spent, so OpenAI serves it from purchased credits. Routing only
  * honors the flag while fresh poll-verified credit evidence exists.
  */
@@ -3010,6 +3382,7 @@ export function createAccountCodexCreditDrainHandler(
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
 			const enabled = validateNumber(body.enabled, "enabled", {
 				required: true,
@@ -3021,7 +3394,7 @@ export function createAccountCodexCreditDrainHandler(
 			}
 
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string; provider: string }>(
+			const account = await db.getMain<{ name: string; provider: string }>(
 				"SELECT name, provider FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -3057,16 +3430,136 @@ export function createAccountCodexCreditDrainHandler(
 }
 
 /**
- * Create an account auto-pause-on-overage toggle handler
+ * POST /api/accounts/:id/codex-auto-redeem — body
+ * `{ enabled: 0 | 1, waitForRefill?: 0 | 1, onDemand?: 0 | 1 }`.
+ *
+ * Turning it on lets the router use one banked reset by itself once the
+ * account's weekly window is full (#1114). Only Codex subscription accounts
+ * hold banked resets. Turning it off never undoes a request already sent.
+ * Like redeem-reset, only an application/json request is taken: the switch
+ * is standing permission to spend, and a cross-site page cannot send JSON
+ * without a CORS preflight this server never answers.
  */
+export function createAccountCodexAutoRedeemHandler(dbOps: DatabaseOperations) {
+	return async (req: Request, accountId: string): Promise<Response> => {
+		if (!isJsonRequest(req)) {
+			return jsonResponse(
+				{ error: "Send the request as application/json." },
+				415,
+			);
+		}
+		try {
+			let body: {
+				enabled?: unknown;
+				waitForRefill?: unknown;
+				onDemand?: unknown;
+			};
+			try {
+				body = await req.json();
+			} catch {
+				return errorResponse(BadRequest("The body must be JSON"));
+			}
+			if (!body || typeof body !== "object") {
+				return errorResponse(BadRequest("Enabled field is required (0 or 1)"));
+			}
+			rejectRetiredModelMappingInput(body);
+
+			const enabled = validateNumber(body.enabled, "enabled", {
+				required: true,
+				allowedValues: [0, 1] as const,
+			});
+
+			if (enabled === undefined) {
+				return errorResponse(BadRequest("Enabled field is required (0 or 1)"));
+			}
+
+			for (const field of ["waitForRefill", "onDemand"] as const) {
+				const value = body[field];
+				if (
+					value !== undefined &&
+					value !== 0 &&
+					!(value === 1 && enabled === 1)
+				) {
+					return errorResponse(
+						BadRequest(
+							`${field} must be 0 or 1 and requires automatic use to be on when set to 1`,
+						),
+					);
+				}
+			}
+			const waitForRefill = body.waitForRefill === 1;
+			const onDemand = body.onDemand === 1;
+			if (waitForRefill && onDemand) {
+				return errorResponse(
+					BadRequest("waitForRefill and onDemand are mutually exclusive"),
+				);
+			}
+			const account = await dbOps.getAdapter().getMain<{
+				name: string;
+				provider: string;
+				custom_endpoint: string | null;
+			}>("SELECT name, provider, custom_endpoint FROM accounts WHERE id = ?", [
+				accountId,
+			]);
+
+			if (!account) {
+				return errorResponse(NotFound("Account not found"));
+			}
+
+			if (
+				account.provider !== "codex" ||
+				!isCodexSubscriptionEndpoint(
+					resolveCodexEndpoint(account.custom_endpoint, account.name),
+				)
+			) {
+				return errorResponse(
+					BadRequest("Only Codex subscription accounts hold banked resets"),
+				);
+			}
+
+			await dbOps.setCodexAutoRedeemEnabled(
+				accountId,
+				enabled === 1,
+				waitForRefill,
+				onDemand,
+			);
+			forgetDemand(dbOps, accountId);
+
+			return jsonResponse({
+				success: true,
+				message: `Automatic use of banked resets turned ${enabled === 1 ? "on" : "off"} for account '${account.name}'`,
+				codexAutoRedeemEnabled: enabled === 1,
+				codexAutoRedeemWaitForRefill: waitForRefill,
+				codexAutoRedeemOnDemand: onDemand,
+			});
+		} catch (error) {
+			log.error("Account codex-auto-redeem toggle error:", error);
+			return errorResponse(
+				error instanceof Error
+					? error
+					: new Error("Failed to change automatic use of banked resets"),
+			);
+		}
+	};
+}
+
 export function createAccountAutoPauseOnOverageHandler(
 	dbOps: DatabaseOperations,
+	deps: {
+		getUsageSnapshot?: (
+			accountId: string,
+		) => { data: unknown; observedAt: number } | null;
+		now?: () => number;
+	} = {},
 ) {
+	const getUsageSnapshot =
+		deps.getUsageSnapshot ?? ((id: string) => usageCache.getSnapshot(id));
+	const now = deps.now ?? Date.now;
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate enabled parameter
 			const enabled = validateNumber(body.enabled, "enabled", {
 				required: true,
 				allowedValues: [0, 1] as const,
@@ -3078,7 +3571,7 @@ export function createAccountAutoPauseOnOverageHandler(
 
 			// Check if account exists
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string; provider: string }>(
+			const account = await db.getMain<{ name: string; provider: string }>(
 				"SELECT name, provider FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -3096,8 +3589,30 @@ export function createAccountAutoPauseOnOverageHandler(
 				);
 			}
 
-			// Update auto-pause-on-overage setting
-			dbOps.setAutoPauseOnOverageEnabled(accountId, enabled === 1);
+			// This setting is the extra-usage switch. Turning it on holds the
+			// limits a recent cached reading already shows spent, so the login is
+			// not sent a request Anthropic would bill before the next poll; an
+			// older reading (or none) starts no hold. Nothing here contacts
+			// Anthropic, and posting the stored value again changes nothing.
+			let holdsOnEnable: ExtraUsageHoldState | null = null;
+			if (enabled === 1) {
+				const snapshot = getUsageSnapshot(accountId);
+				if (
+					snapshot &&
+					now() - snapshot.observedAt <= DEFAULT_CAPACITY_SNAPSHOT_FRESHNESS_MS
+				) {
+					holdsOnEnable = deriveExtraUsageHolds(
+						null,
+						normalizeProviderUsageWindows(snapshot.data, "anthropic"),
+						snapshot.observedAt,
+					);
+				}
+			}
+			await dbOps.setAutoPauseOnOverageEnabled(
+				accountId,
+				enabled === 1,
+				holdsOnEnable,
+			);
 
 			const action = enabled === 1 ? "enabled" : "disabled";
 
@@ -3124,8 +3639,8 @@ export function createAccountPeakHoursPauseHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate enabled parameter
 			const enabled = validateNumber(body.enabled, "enabled", {
 				required: true,
 				allowedValues: [0, 1] as const,
@@ -3137,7 +3652,7 @@ export function createAccountPeakHoursPauseHandler(dbOps: DatabaseOperations) {
 
 			// Check if account exists
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string; provider: string }>(
+			const account = await db.getMain<{ name: string; provider: string }>(
 				"SELECT name, provider FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -3153,7 +3668,6 @@ export function createAccountPeakHoursPauseHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			// Update peak-hours-pause setting
 			await dbOps.setPeakHoursPauseEnabled(accountId, enabled === 1);
 
 			// Immediate resume when disabling — don't make users wait for scheduler
@@ -3182,13 +3696,11 @@ export function createAccountPeakHoursPauseHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account billing type handler
- */
 export function createAccountBillingTypeHandler(dbOps: DatabaseOperations) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
 			const billingType = validateString(body.billingType, "billingType", {
 				required: true,
@@ -3203,7 +3715,7 @@ export function createAccountBillingTypeHandler(dbOps: DatabaseOperations) {
 
 			// Check if account exists
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string; provider: string }>(
+			const account = await db.getMain<{ name: string; provider: string }>(
 				"SELECT name, provider FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -3246,83 +3758,14 @@ export function createAccountBillingTypeHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an account auto-refresh toggle handler
- */
-export function createAccountAutoRefreshHandler(dbOps: DatabaseOperations) {
-	return async (req: Request, accountId: string): Promise<Response> => {
-		try {
-			const body = await req.json();
-
-			// Validate enabled parameter
-			const enabled = validateNumber(body.enabled, "enabled", {
-				required: true,
-				allowedValues: [0, 1] as const,
-			});
-
-			if (enabled === undefined) {
-				return errorResponse(BadRequest("Enabled field is required (0 or 1)"));
-			}
-
-			// Check if account exists
-			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string; provider: string }>(
-				"SELECT name, provider FROM accounts WHERE id = ?",
-				[accountId],
-			);
-
-			if (!account) {
-				return errorResponse(NotFound("Account not found"));
-			}
-
-			// Check if account provider supports auto-refresh (session-window based providers)
-			if (
-				account.provider !== "anthropic" &&
-				account.provider !== "codex" &&
-				account.provider !== "zai"
-			) {
-				return errorResponse(
-					BadRequest(
-						"Auto-refresh is only available for Anthropic, Codex, and Zai accounts",
-					),
-				);
-			}
-
-			// Update auto-refresh setting
-			await db.run(
-				"UPDATE accounts SET auto_refresh_enabled = ? WHERE id = ?",
-				[enabled, accountId],
-			);
-
-			const action = enabled === 1 ? "enabled" : "disabled";
-
-			return jsonResponse({
-				success: true,
-				message: `Auto-refresh ${action} for account '${account.name}'`,
-				autoRefreshEnabled: enabled === 1,
-			});
-		} catch (error) {
-			log.error("Account auto-refresh toggle error:", error);
-			return errorResponse(
-				error instanceof Error
-					? error
-					: new Error("Failed to toggle auto-refresh"),
-			);
-		}
-	};
-}
-
-/**
- * Create an account custom endpoint update handler
- */
 export function createAccountCustomEndpointUpdateHandler(
 	dbOps: DatabaseOperations,
 ) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate custom endpoint
 			const customEndpoint = validateString(
 				body.customEndpoint,
 				"customEndpoint",
@@ -3344,7 +3787,7 @@ export function createAccountCustomEndpointUpdateHandler(
 			);
 
 			const adapter = dbOps.getAdapter();
-			const account = await adapter.get<{
+			const account = await adapter.getMain<{
 				provider: string;
 			}>("SELECT provider FROM accounts WHERE id = ?", [accountId]);
 
@@ -3388,19 +3831,17 @@ export function createAccountCustomEndpointUpdateHandler(
 	};
 }
 
-/**
- * Create an account model mappings update handler
- */
 export function createAccountModelMappingsUpdateHandler(
 	dbOps: DatabaseOperations,
 ) {
 	return async (req: Request, accountId: string): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
 			// Get account to verify it supports model mappings
 			const db = dbOps.getAdapter();
-			const account = await db.get<{
+			const account = await db.getMain<{
 				provider: string;
 				custom_endpoint: string | null;
 			}>("SELECT provider, custom_endpoint FROM accounts WHERE id = ?", [
@@ -3448,123 +3889,6 @@ export function createAccountModelMappingsUpdateHandler(
 }
 
 /**
- * Create an account model fallbacks update handler.
- * @deprecated Fallbacks are now merged into model_mappings as arrays.
- * This handler appends fallback models to existing model_mappings arrays.
- */
-export function createAccountModelFallbacksUpdateHandler(
-	dbOps: DatabaseOperations,
-) {
-	return async (req: Request, accountId: string): Promise<Response> => {
-		try {
-			const body = await req.json();
-
-			const db = dbOps.getAdapter();
-			const account = await db.get<{ id: string }>(
-				"SELECT id FROM accounts WHERE id = ?",
-				[accountId],
-			);
-
-			if (!account) {
-				return errorResponse(NotFound("Account not found"));
-			}
-
-			// Validate fallbacks input. This deprecated endpoint only accepts one
-			// fallback string per key, even though the shared mapping validator also
-			// supports arrays for the replacement endpoint.
-			const validatedFallbacks = validateModelMappings(
-				body.modelFallbacks ?? {},
-				"modelFallbacks",
-			);
-			for (const value of Object.values(validatedFallbacks)) {
-				if (Array.isArray(value)) {
-					throw BadRequest(
-						"All model fallback values must be non-empty strings",
-					);
-				}
-			}
-
-			// Get existing model_mappings and merge fallbacks into them
-			let existingMappings: Record<string, string | string[]> = {};
-			const result = await db.get<{ model_mappings: string | null }>(
-				"SELECT model_mappings FROM accounts WHERE id = ?",
-				[accountId],
-			);
-
-			if (result?.model_mappings) {
-				try {
-					const parsed = JSON.parse(result.model_mappings) as unknown;
-					existingMappings = validateModelMappings(
-						parsed &&
-							typeof parsed === "object" &&
-							!Array.isArray(parsed) &&
-							"modelMappings" in parsed
-							? (parsed as { modelMappings: unknown }).modelMappings
-							: parsed,
-						"storedModelMappings",
-					);
-				} catch {
-					throw BadRequest(
-						"Existing model mappings are invalid; replace them before adding fallbacks",
-					);
-				}
-			}
-
-			// Merge: for each fallback, append to existing mapping array
-			for (const [modelType, fallbackValue] of Object.entries(
-				validatedFallbacks,
-			)) {
-				const existing = existingMappings[modelType];
-				const fallback = (fallbackValue as string).trim();
-
-				if (typeof existing === "string") {
-					// Promote single string to array with fallback appended
-					existingMappings[modelType] = [existing, fallback];
-				} else if (Array.isArray(existing)) {
-					if (!existing.includes(fallback)) {
-						existingMappings[modelType] = [...existing, fallback];
-					}
-				} else {
-					existingMappings[modelType] = fallback;
-				}
-			}
-
-			existingMappings = validateModelMappings(
-				existingMappings,
-				"modelMappings",
-			);
-
-			const finalMappings =
-				Object.keys(existingMappings).length > 0
-					? JSON.stringify(existingMappings)
-					: null;
-
-			await db.run(
-				"UPDATE accounts SET model_mappings = ?, model_fallbacks = NULL WHERE id = ?",
-				[finalMappings, accountId],
-			);
-
-			log.info(
-				`Merged model fallbacks into model_mappings for account ${accountId}`,
-			);
-
-			return jsonResponse({
-				success: true,
-				message: "Model fallbacks merged into model mappings",
-				modelMappings: existingMappings,
-			});
-		} catch (error) {
-			log.error("Account model fallbacks update error:", error);
-			return errorResponse(
-				error instanceof Error
-					? error
-					: new Error("Failed to update model fallbacks"),
-			);
-		}
-	};
-}
-
-/**
  * Create an account force-reset rate limit handler
  * Clears rate limit lock fields and triggers immediate usage refresh when possible.
  */
@@ -3574,7 +3898,7 @@ export function createAccountForceResetRateLimitHandler(
 	return async (_req: Request, accountId: string): Promise<Response> => {
 		try {
 			const db = dbOps.getAdapter();
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -3606,12 +3930,21 @@ export function createAccountForceResetRateLimitHandler(
 			// other providers (Zai, NanoGPT) use different endpoints handled by their own fetchers.
 			// This bypasses token refresh, but is acceptable since this path only runs when
 			// no active polling exists and the token is likely fresh from recent proxy requests.
+			// A live usage retry-after (recorded before, or by the refresh just
+			// above) skips it: a second request would only restart the lockout (#869).
 			if (
 				!usagePollTriggered &&
 				account.provider === "anthropic" &&
-				account.access_token
+				account.access_token &&
+				usageCache.getRateLimitedUntil(accountId) === null
 			) {
-				const { data: usageData } = await fetchUsageData(account.access_token);
+				const startedAt = Date.now();
+				const result = await fetchUsageData(account.access_token);
+				const { data: usageData, retryAfterMs } = result;
+				usageCache.noteOrgUsageCheck(accountId, result, startedAt);
+				if (retryAfterMs != null) {
+					usageCache.recordUsageRetryAfter(accountId, retryAfterMs);
+				}
 				if (usageData) {
 					usageCache.set(account.id, usageData);
 					dbOps
@@ -3658,7 +3991,7 @@ export function createAccountReloadHandler(dbOps: DatabaseOperations) {
 		try {
 			// Check if account exists
 			const db = dbOps.getAdapter();
-			const account = await db.get<{ name: string; provider: string }>(
+			const account = await db.getMain<{ name: string; provider: string }>(
 				"SELECT name, provider FROM accounts WHERE id = ?",
 				[accountId],
 			);
@@ -3674,7 +4007,6 @@ export function createAccountReloadHandler(dbOps: DatabaseOperations) {
 				);
 			}
 
-			// Clear refresh cache for this account
 			clearAccountRefreshCache(accountId);
 
 			// Clear usage cache for this account to prevent memory leaks
@@ -3707,9 +4039,7 @@ function checkAwsProfileExists(profile: string): boolean {
 			return false;
 		}
 		const content = readFileSync(credentialsPath, "utf-8");
-		// Match [profile] section header (handles default and named profiles)
-		const profileRegex = new RegExp(`^\\[${profile}\\]`, "m");
-		return profileRegex.test(content);
+		return hasAwsCredentialsProfile(content, profile);
 	} catch {
 		return false;
 	}
@@ -3726,14 +4056,7 @@ function readAwsRegion(profile: string): string | null {
 			return null;
 		}
 		const content = readFileSync(configPath, "utf-8");
-		// In ~/.aws/config, the default profile is [default], named profiles are [profile <name>]
-		const sectionHeader =
-			profile === "default" ? "\\[default\\]" : `\\[profile ${profile}\\]`;
-		const sectionRegex = new RegExp(`${sectionHeader}[\\s\\S]*?(?=\\[|$)`);
-		const sectionMatch = content.match(sectionRegex);
-		if (!sectionMatch) return null;
-		const regionMatch = sectionMatch[0].match(/^region\s*=\s*(.+)$/m);
-		return regionMatch ? regionMatch[1].trim() : null;
+		return readAwsConfigRegion(content, profile);
 	} catch {
 		return null;
 	}
@@ -3778,15 +4101,12 @@ export function createAwsProfilesListHandler() {
 	};
 }
 
-/**
- * Create a Bedrock account add handler
- */
 export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -3801,7 +4121,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate profile
 			const profile = validateString(body.profile, "profile", {
 				required: true,
 				minLength: 1,
@@ -3812,7 +4131,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("AWS profile is required"));
 			}
 
-			// Validate region
 			const region = validateString(body.region, "region", {
 				required: true,
 				minLength: 1,
@@ -3823,7 +4141,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Region is required"));
 			}
 
-			// Validate priority
 			const priority = validatePriority(body.priority);
 
 			// Validate cross_region_mode
@@ -3856,7 +4173,6 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				modelMappings = JSON.stringify({ custom: customModel });
 			}
 
-			// Check if AWS profile exists
 			if (!checkAwsProfileExists(profile)) {
 				return errorResponse(
 					BadRequest(
@@ -3869,6 +4185,8 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 			const bedrockConfig = `bedrock:${profile}:${region}`;
 
 			// Create Bedrock account directly in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const oneYearFromNow = now + 365 * 24 * 60 * 60 * 1000; // 1 year expiry
@@ -3884,8 +4202,8 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, cross_region_mode, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, cross_region_mode, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -3901,6 +4219,8 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 					bedrockConfig,
 					crossRegionMode,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -3908,8 +4228,7 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Bedrock account: ${name} (Priority ${priority})`,
 			);
 
-			// Get the created account for response
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -3966,15 +4285,12 @@ export function createBedrockAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create a Kilo Gateway account add handler
- */
 export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -3989,7 +4305,6 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -3999,7 +4314,6 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -4027,6 +4341,8 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create Kilo account in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -4042,8 +4358,8 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -4058,6 +4374,8 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					null,
 					validatedModelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -4065,7 +4383,7 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added Kilo Gateway account: ${name} (Priority ${priority})`,
 			);
 
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -4126,15 +4444,13 @@ export function createKiloAccountAddHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-/**
- * Create an Alibaba Coding Plan account add handler
- */
 export function createAlibabaCodingPlanAccountAddHandler(
 	dbOps: DatabaseOperations,
 ) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
 			const name = validateString(body.name, "name", {
 				required: true,
@@ -4184,6 +4500,8 @@ export function createAlibabaCodingPlanAccountAddHandler(
 				}
 			}
 
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -4199,8 +4517,8 @@ export function createAlibabaCodingPlanAccountAddHandler(
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -4215,6 +4533,8 @@ export function createAlibabaCodingPlanAccountAddHandler(
 					priority,
 					null,
 					validatedModelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -4222,7 +4542,7 @@ export function createAlibabaCodingPlanAccountAddHandler(
 				`Successfully added Alibaba Coding Plan account: ${name} (Priority ${priority})`,
 			);
 
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -4283,15 +4603,12 @@ export function createAlibabaCodingPlanAccountAddHandler(
 	};
 }
 
-/**
- * Create an OpenRouter account add handler
- */
 export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 	return async (req: Request): Promise<Response> => {
 		try {
 			const body = await req.json();
+			rejectRetiredModelMappingInput(body);
 
-			// Validate account name
 			const name = validateString(body.name, "name", {
 				required: true,
 				minLength: 1,
@@ -4306,7 +4623,6 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("Account name is required"));
 			}
 
-			// Validate API key
 			const apiKey = validateString(body.apiKey, "apiKey", {
 				required: true,
 				minLength: 1,
@@ -4316,7 +4632,6 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 				return errorResponse(BadRequest("API key is required"));
 			}
 
-			// Validate priority
 			const priority =
 				validateNumber(body.priority, "priority", {
 					min: 0,
@@ -4347,6 +4662,8 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 			}
 
 			// Create OpenRouter account in database
+			const { paused: createPaused, pauseReason: createPauseReason } =
+				parseCreatePaused(body);
 			const accountId = crypto.randomUUID();
 			const now = Date.now();
 			const db = dbOps.getAdapter();
@@ -4362,8 +4679,8 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 			await db.run(
 				`INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token,
-					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					expires_at, created_at, request_count, total_requests, priority, custom_endpoint, model_mappings, paused, pause_reason
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				[
 					accountId,
 					name,
@@ -4378,6 +4695,8 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 					priority,
 					null,
 					modelMappings,
+					createPaused,
+					createPauseReason,
 				],
 			);
 
@@ -4385,7 +4704,7 @@ export function createOpenRouterAccountAddHandler(dbOps: DatabaseOperations) {
 				`Successfully added OpenRouter account: ${name} (Priority ${priority})`,
 			);
 
-			const account = await db.get<{
+			const account = await db.getMain<{
 				id: string;
 				name: string;
 				provider: string;
@@ -4499,8 +4818,23 @@ export function createAccountRefreshUsageHandler(dbOps: DatabaseOperations) {
 			}
 
 			clearAccountRefreshCache(accountId);
+			const refreshStartedAt = Date.now();
+			// The restart resolves once the new poll has registered, so this
+			// refresh joins its first usage fetch and the reply waits for it.
 			const pollingRestarted = await restartUsagePollingForAccount(accountId);
 			const cacheRefreshed = await usageCache.refreshNow(accountId);
+			const usageLockedUntil = cacheRefreshed
+				? null
+				: usageCache.getRateLimitedUntil(accountId);
+			// Only this refresh's own check, refused by Anthropic for the
+			// organization (#941). An older refusal stays on record through a
+			// 5xx, a 429 or a check that never ran, and then says nothing about
+			// this attempt.
+			const usageOrgRefusedAt = cacheRefreshed
+				? null
+				: usageCache.getOrgRefusedAt(accountId);
+			const usageOrgRefused =
+				usageOrgRefusedAt !== null && usageOrgRefusedAt >= refreshStartedAt;
 
 			log.info(
 				`Usage refresh requested for account '${account.name}' (polling restarted: ${pollingRestarted}, cache refreshed: ${cacheRefreshed})`,
@@ -4508,11 +4842,15 @@ export function createAccountRefreshUsageHandler(dbOps: DatabaseOperations) {
 
 			return jsonResponse({
 				success: true,
-				message: pollingRestarted
-					? `Usage polling restarted for account '${account.name}'. Fresh usage data is now available.`
-					: cacheRefreshed
-						? `Usage cache refreshed for account '${account.name}'.`
-						: `Polling could not be restarted for account '${account.name}' — usage data may not update.`,
+				message: cacheRefreshed
+					? `Usage refreshed for account '${account.name}'.`
+					: usageOrgRefused
+						? `Anthropic refused the latest usage check for account '${account.name}' for its organization (403 permission_error). Check billing and Claude Code access on claude.ai; the card shows Anthropic refused until a usage check is accepted.`
+						: pollingRestarted && usageLockedUntil !== null
+							? `The usage endpoint asked the router to wait until ${new Date(usageLockedUntil).toISOString()} for account '${account.name}'; usage updates then.`
+							: pollingRestarted
+								? `Usage polling restarted for account '${account.name}', but the first usage fetch did not finish; usage updates on the next poll.`
+								: `Polling could not be restarted for account '${account.name}' — usage data may not update.`,
 				pollingRestarted,
 				cacheRefreshed,
 			});

@@ -1,10 +1,13 @@
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 import {
 	type Account,
 	type AccountRow,
+	type ExtraUsageHoldInputs,
+	type ExtraUsageHoldState,
+	parseExtraUsageHoldState,
 	type RateLimitReason,
 	toAccount,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { BaseRepository } from "./base.repository";
 
 const log = new Logger("AccountRepository");
@@ -32,9 +35,18 @@ export interface ClearedRateLimit {
 	provider: string;
 }
 
+export interface PublishedPublicValueRow {
+	id: string;
+	name: string;
+	created_at: number;
+	public_value_label: string | null;
+	public_value_id: string | null;
+	public_value_plan: string | null;
+}
+
 export class AccountRepository extends BaseRepository<Account> {
 	async findAll(): Promise<Account[]> {
-		const rows = await this.query<AccountRow>(`
+		const rows = await this.queryMain<AccountRow>(`
 			SELECT
 				id, name, provider, api_key, refresh_token, access_token,
 				expires_at, created_at, last_used, request_count, total_requests,
@@ -48,14 +60,26 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
+				codex_auto_redeem_wait_for_refill,
+				codex_auto_redeem_on_demand,
+				COALESCE(public_value_enabled, 0) as public_value_enabled,
+				public_value_label,
+				public_value_id,
+				public_value_plan,
+				renewal_date,
+				renewal_interval,
+				subscription_active_until,
 				custom_endpoint,
 				model_mappings,
 				cross_region_mode,
-				model_fallbacks,
 				billing_type,
 				pause_reason,
 				refresh_token_issued_at,
-				COALESCE(consecutive_rate_limits, 0) as consecutive_rate_limits
+				COALESCE(consecutive_rate_limits, 0) as consecutive_rate_limits,
+				extra_usage_holds,
+				overage_billed_at,
+				overage_billed_family
 			FROM accounts
 			ORDER BY priority DESC
 		`);
@@ -63,7 +87,7 @@ export class AccountRepository extends BaseRepository<Account> {
 	}
 
 	async findById(accountId: string): Promise<Account | null> {
-		const row = await this.get<AccountRow>(
+		const row = await this.getMain<AccountRow>(
 			`
 			SELECT
 				id, name, provider, api_key, refresh_token, access_token,
@@ -78,14 +102,26 @@ export class AccountRepository extends BaseRepository<Account> {
 				COALESCE(auto_pause_on_overage_enabled, 0) as auto_pause_on_overage_enabled,
 				COALESCE(peak_hours_pause_enabled, 0) as peak_hours_pause_enabled,
 				COALESCE(codex_credit_drain_enabled, 0) as codex_credit_drain_enabled,
+				COALESCE(codex_auto_redeem_enabled, 0) as codex_auto_redeem_enabled,
+				codex_auto_redeem_wait_for_refill,
+				codex_auto_redeem_on_demand,
+				COALESCE(public_value_enabled, 0) as public_value_enabled,
+				public_value_label,
+				public_value_id,
+				public_value_plan,
+				renewal_date,
+				renewal_interval,
+				subscription_active_until,
 				custom_endpoint,
 				model_mappings,
 				cross_region_mode,
-				model_fallbacks,
 				billing_type,
 				pause_reason,
 				refresh_token_issued_at,
-				COALESCE(consecutive_rate_limits, 0) as consecutive_rate_limits
+				COALESCE(consecutive_rate_limits, 0) as consecutive_rate_limits,
+				extra_usage_holds,
+				overage_billed_at,
+				overage_billed_family
 			FROM accounts
 			WHERE id = ?
 		`,
@@ -113,14 +149,6 @@ export class AccountRepository extends BaseRepository<Account> {
 				[accessToken, expiresAt, accountId],
 			);
 		}
-	}
-
-	/** Compatibility alias retained for upstream repository tests and callers. */
-	async setRequiresReauth(accountId: string, value: boolean): Promise<void> {
-		await this.run(`UPDATE accounts SET requires_reauth = ? WHERE id = ?`, [
-			value ? 1 : 0,
-			accountId,
-		]);
 	}
 
 	async updateTokensIfRefreshTokenMatches(
@@ -205,7 +233,7 @@ export class AccountRepository extends BaseRepository<Account> {
 		const generationClause =
 			expectedCreatedAt === undefined ? "" : " AND created_at = ?";
 		const changes = await this.runWithChanges(
-			`UPDATE accounts SET requires_reauth = 1 WHERE id = ? AND refresh_token = ?${generationClause}`,
+			`UPDATE accounts SET requires_reauth = 1 WHERE id = ? AND refresh_token = ? AND COALESCE(requires_reauth, 0) = 0${generationClause}`,
 			expectedCreatedAt === undefined
 				? [accountId, expectedRefreshToken]
 				: [accountId, expectedRefreshToken, expectedCreatedAt],
@@ -256,7 +284,7 @@ export class AccountRepository extends BaseRepository<Account> {
 	 * `rate_limited_until` / `rate_limited_reason` only advance when the new
 	 * `until` is strictly later than whatever is already persisted (a
 	 * portable MAX-style clamp, expressed as CASE so it works identically on
-	 * SQLite and PostgreSQL). This guards against a stale/delayed concurrent
+	 * SQLite). This guards against a stale/delayed concurrent
 	 * writer (e.g. a slow retry of an earlier observation) landing after a
 	 * fresher, longer cooldown and shortening it back down. The reason stays
 	 * paired with whichever `until` value wins the clamp, never overwritten
@@ -309,7 +337,7 @@ export class AccountRepository extends BaseRepository<Account> {
 			// while the DB silently keeps the old one. This mirrors the in-process
 			// guard but covers the cross-request DB race that guard can't see. A
 			// plain WHERE predicate (not GREATEST/MAX) so the same SQL runs
-			// unchanged on both SQLite and PostgreSQL.
+			// unchanged.
 			const changes = await this.runWithChanges(
 				`UPDATE accounts
            SET rate_limited_until      = ?,
@@ -330,11 +358,11 @@ export class AccountRepository extends BaseRepository<Account> {
 				// in rate-limit-cooldown.ts) receives `applied` below and logs the
 				// correct outcome for its own event instead of asserting a cause.
 				log.warn(
-					`[ccflare] account=${accountId} rate_limited_write_skipped reason=${reason} candidate_until=${new Date(until).toISOString()} — guarded write skipped: existing rate_limited_until is later, or the row is absent`,
+					`[hov-router] account=${accountId} rate_limited_write_skipped reason=${reason} candidate_until=${new Date(until).toISOString()} — guarded write skipped: existing rate_limited_until is later, or the row is absent`,
 				);
 			}
 		}
-		const row = await this.get<{ consecutive_rate_limits: number }>(
+		const row = await this.getMain<{ consecutive_rate_limits: number }>(
 			`SELECT consecutive_rate_limits FROM accounts WHERE id = ?`,
 			[accountId],
 		);
@@ -417,6 +445,33 @@ export class AccountRepository extends BaseRepository<Account> {
 				consecutive_rate_limits = 0
 			 WHERE id = ?${generationClause}`,
 			params,
+		);
+	}
+
+	/**
+	 * `clearRateLimitState`, applied only to a cooldown whose latest
+	 * observation came before `observedBefore`. A rate limit seen at or after
+	 * that time keeps its cooldown; a pause is never touched.
+	 */
+	async clearRateLimitStateObservedBefore(
+		accountId: string,
+		observedBefore: number,
+	): Promise<number> {
+		return this.runWithChanges(
+			`UPDATE accounts
+			 SET
+			 	rate_limited_until = NULL,
+			 	rate_limited_reason = NULL,
+			 	rate_limited_at = NULL,
+			 	rate_limit_reset = NULL,
+			 	rate_limit_reset_at = NULL,
+			 	rate_limit_status = NULL,
+				rate_limit_remaining = NULL,
+				consecutive_rate_limits = 0
+			 WHERE id = ?
+			   AND rate_limited_until IS NOT NULL
+			   AND (rate_limited_at IS NULL OR rate_limited_at < ?)`,
+			[accountId, observedBefore],
 		);
 	}
 
@@ -509,10 +564,7 @@ export class AccountRepository extends BaseRepository<Account> {
 	 * `IS DISTINCT FROM` (rather than `!=`) is required so a legacy row that
 	 * is paused with a NULL reason is still treated as resumable instead of
 	 * being NULL-swallowed by a plain inequality comparison. `IS DISTINCT
-	 * FROM` is NULL-safe on both backends: SQLite >= 3.39 and PostgreSQL.
-	 * Plain `IS NOT` is SQLite-only syntax (a unary null-check operator
-	 * there) and is a hard syntax error against PostgreSQL, so it cannot be
-	 * used here now that this guard also runs against the PG adapter.
+	 * FROM` is NULL-safe on SQLite >= 3.39.
 	 *
 	 * Returns `resumed: true` when this call cleared the pause, or
 	 * `resumed: false` with the account's current `pause_reason` (null when
@@ -530,7 +582,7 @@ export class AccountRepository extends BaseRepository<Account> {
 		if (changes > 0) {
 			return { resumed: true, pauseReason: null };
 		}
-		const row = await this.get<{ pause_reason: string | null }>(
+		const row = await this.getMain<{ pause_reason: string | null }>(
 			`SELECT pause_reason FROM accounts WHERE id = ?`,
 			[accountId],
 		);
@@ -575,6 +627,49 @@ export class AccountRepository extends BaseRepository<Account> {
 		]);
 	}
 
+	/**
+	 * Sets or clears the operator's renewal date. Callers validate the date
+	 * (`YYYY-MM-DD`) and interval; a null date clears both.
+	 */
+	async setRenewal(
+		accountId: string,
+		renewalDate: string | null,
+		renewalInterval: string | null,
+	): Promise<void> {
+		await this.run(
+			`UPDATE accounts SET renewal_date = ?, renewal_interval = ? WHERE id = ?`,
+			[renewalDate, renewalDate === null ? null : renewalInterval, accountId],
+		);
+	}
+
+	/**
+	 * Store the paid-period end a token refresh reported (#1274), only while
+	 * the row still holds that refresh's credentials: the same account
+	 * generation and the access token the refresh just wrote. A re-auth, a
+	 * newer rotation or a replacement account leaves the row alone. Only a
+	 * positive, finite value is written, so a token without the claim never
+	 * erases one already stored. Returns whether the row was written.
+	 */
+	async setSubscriptionActiveUntilIfTokenHolds(
+		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
+		activeUntil: number,
+	): Promise<boolean> {
+		if (!Number.isFinite(activeUntil) || activeUntil <= 0) return false;
+		const changes = await this.runWithChanges(
+			`UPDATE accounts SET subscription_active_until = ?
+			 WHERE id = ? AND created_at = ? AND access_token = ?`,
+			[
+				Math.trunc(activeUntil),
+				accountId,
+				expectedCreatedAt,
+				expectedAccessToken,
+			],
+		);
+		return changes > 0;
+	}
+
 	async setAutoFallbackEnabled(
 		accountId: string,
 		enabled: boolean,
@@ -585,14 +680,183 @@ export class AccountRepository extends BaseRepository<Account> {
 		);
 	}
 
+	/**
+	 * Change the extra-usage switch (stored as auto_pause_on_overage_enabled),
+	 * acting only on a real change of the stored value so posting the current
+	 * value again changes nothing.
+	 *
+	 * Off from on clears the holds from readings and the billed columns and
+	 * ends an `overage` pause; any other pause keeps its reason. On from off
+	 * stores `holdsOnEnable` (holds derived from a recent cached reading, or
+	 * null) and leaves an existing `overage` pause in place.
+	 *
+	 * Returns true when the stored value changed.
+	 */
 	async setAutoPauseOnOverageEnabled(
 		accountId: string,
 		enabled: boolean,
-	): Promise<void> {
-		await this.run(
-			`UPDATE accounts SET auto_pause_on_overage_enabled = ? WHERE id = ?`,
-			[enabled ? 1 : 0, accountId],
+		holdsOnEnable: ExtraUsageHoldState | null = null,
+	): Promise<boolean> {
+		if (enabled) {
+			const changes = await this.runWithChanges(
+				`UPDATE accounts SET auto_pause_on_overage_enabled = 1, extra_usage_holds = ?
+				 WHERE id = ? AND COALESCE(auto_pause_on_overage_enabled, 0) = 0`,
+				[holdsOnEnable ? JSON.stringify(holdsOnEnable) : null, accountId],
+			);
+			return changes > 0;
+		}
+		const changes = await this.runWithChanges(
+			`UPDATE accounts SET
+				auto_pause_on_overage_enabled = 0,
+				extra_usage_holds = NULL,
+				overage_billed_at = NULL,
+				overage_billed_family = NULL,
+				paused = CASE WHEN pause_reason = 'overage' THEN 0 ELSE paused END,
+				pause_reason = CASE WHEN pause_reason = 'overage' THEN NULL ELSE pause_reason END
+			 WHERE id = ? AND COALESCE(auto_pause_on_overage_enabled, 0) = 1`,
+			[accountId],
 		);
+		return changes > 0;
+	}
+
+	/**
+	 * Hold a login on every model after Anthropic billed a response as extra
+	 * usage: the `overage` pause plus the billed time and family. Applies only
+	 * while the switch is on and the login is not paused for another reason, so
+	 * a manual pause keeps its reason.
+	 *
+	 * On a login already held this way the billed time moves to the later
+	 * response, and the family is kept only when both responses share it. A
+	 * pause from before the billed columns existed keeps a NULL time and family,
+	 * so no later reading can end it.
+	 *
+	 * Returns true when the row was written.
+	 */
+	async holdForBilledResponse(
+		accountId: string,
+		billedAt: number,
+		family: string | null,
+	): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`UPDATE accounts SET
+				overage_billed_at = CASE
+					WHEN COALESCE(paused, 0) = 0 THEN ?
+					WHEN overage_billed_at IS NULL THEN NULL
+					ELSE MAX(overage_billed_at, ?)
+				END,
+				overage_billed_family = CASE
+					WHEN COALESCE(paused, 0) = 0 THEN ?
+					WHEN overage_billed_at IS NOT NULL AND overage_billed_family IS ? THEN overage_billed_family
+					ELSE NULL
+				END,
+				paused = 1,
+				pause_reason = 'overage'
+			 WHERE id = ?
+				AND COALESCE(auto_pause_on_overage_enabled, 0) = 1
+				AND (COALESCE(paused, 0) = 0 OR pause_reason = 'overage')`,
+			[billedAt, billedAt, family, family, accountId],
+		);
+		return changes > 0;
+	}
+
+	/** The columns the extra-usage hold step and the send-time check read, fresh by id. */
+	async getExtraUsageHoldInputs(
+		accountId: string,
+	): Promise<ExtraUsageHoldInputs | null> {
+		const row = await this.getMain<{
+			provider: string | null;
+			created_at: number;
+			switch_on: number;
+			extra_usage_holds: string | null;
+			paused: number;
+			pause_reason: string | null;
+			overage_billed_at: number | null;
+			overage_billed_family: string | null;
+		}>(
+			`SELECT provider, created_at,
+				COALESCE(auto_pause_on_overage_enabled, 0) AS switch_on,
+				extra_usage_holds, COALESCE(paused, 0) AS paused, pause_reason,
+				overage_billed_at, overage_billed_family
+			 FROM accounts WHERE id = ?`,
+			[accountId],
+		);
+		if (!row) return null;
+		return {
+			provider: row.provider ?? "anthropic",
+			createdAt: Number(row.created_at),
+			switchOn: row.switch_on === 1,
+			holds: parseExtraUsageHoldState(row.extra_usage_holds),
+			paused: row.paused === 1,
+			pauseReason: row.pause_reason,
+			overageBilledAt:
+				row.overage_billed_at === null ? null : Number(row.overage_billed_at),
+			overageBilledFamily: row.overage_billed_family,
+		};
+	}
+
+	/**
+	 * Store the holds a usage reading derived. Guarded on the switch being on,
+	 * on the account generation when `expectedCreatedAt` is given, and on the
+	 * stored reading time: a reading older than the one that last wrote the
+	 * holds never replaces them.
+	 *
+	 * With `narrowBilled`, the same statement also ends an `overage` pause whose
+	 * billed time and family are still the ones the reading was judged
+	 * against, so the reading's hold replaces the hold on every model. A
+	 * billed response written since keeps the pause: a later one moves the
+	 * time, and one in the same millisecond for another family clears the
+	 * family.
+	 *
+	 * Returns true when the row was written.
+	 */
+	async writeExtraUsageHolds(
+		accountId: string,
+		state: ExtraUsageHoldState,
+		options: {
+			expectedCreatedAt?: number;
+			narrowBilled?: { billedAt: number; family: string | null };
+		} = {},
+	): Promise<boolean> {
+		const { expectedCreatedAt, narrowBilled } = options;
+		const stillBilled =
+			"pause_reason = 'overage' AND overage_billed_at = ? AND overage_billed_family IS ?";
+		const narrowSet =
+			narrowBilled === undefined
+				? ""
+				: `,
+				paused = CASE WHEN ${stillBilled} THEN 0 ELSE paused END,
+				pause_reason = CASE WHEN ${stillBilled} THEN NULL ELSE pause_reason END`;
+		const narrowParams =
+			narrowBilled === undefined
+				? []
+				: [
+						narrowBilled.billedAt,
+						narrowBilled.family,
+						narrowBilled.billedAt,
+						narrowBilled.family,
+					];
+		const generationClause =
+			expectedCreatedAt === undefined ? "" : " AND created_at = ?";
+		const generationParams =
+			expectedCreatedAt === undefined ? [] : [expectedCreatedAt];
+		const changes = await this.runWithChanges(
+			`UPDATE accounts SET extra_usage_holds = ?${narrowSet}
+			 WHERE id = ?
+				AND COALESCE(auto_pause_on_overage_enabled, 0) = 1
+				AND COALESCE(
+					CASE WHEN json_valid(extra_usage_holds)
+						THEN json_extract(extra_usage_holds, '$.readingAt') END,
+					-1
+				) <= ?${generationClause}`,
+			[
+				JSON.stringify(state),
+				...narrowParams,
+				accountId,
+				state.readingAt,
+				...generationParams,
+			],
+		);
+		return changes > 0;
 	}
 
 	async setCodexCreditDrainEnabled(
@@ -603,6 +867,86 @@ export class AccountRepository extends BaseRepository<Account> {
 			`UPDATE accounts SET codex_credit_drain_enabled = ? WHERE id = ?`,
 			[enabled ? 1 : 0, accountId],
 		);
+	}
+
+	async setCodexAutoRedeemEnabled(
+		accountId: string,
+		enabled: boolean,
+		waitForRefill = false,
+		onDemand = false,
+	): Promise<void> {
+		if (enabled && waitForRefill && onDemand) {
+			throw new Error("waitForRefill and onDemand are mutually exclusive");
+		}
+		await this.run(
+			`UPDATE accounts SET codex_auto_redeem_enabled = ?, codex_auto_redeem_wait_for_refill = ?, codex_auto_redeem_on_demand = ? WHERE id = ?`,
+			[
+				enabled ? 1 : 0,
+				enabled && waitForRefill ? 1 : 0,
+				enabled && onDemand ? 1 : 0,
+				accountId,
+			],
+		);
+	}
+
+	/** Published accounts for the public value feed (at most `limit`, unordered). */
+	async listPublishedPublicValue(
+		limit: number,
+	): Promise<PublishedPublicValueRow[]> {
+		return this.queryMain<PublishedPublicValueRow>(
+			`SELECT id, name, created_at, public_value_label, public_value_id, public_value_plan
+			 FROM accounts WHERE COALESCE(public_value_enabled, 0) = 1 LIMIT ?`,
+			[limit],
+		);
+	}
+
+	/**
+	 * Writes the public-value columns together; the caller has validated them.
+	 * Publishing is one conditional UPDATE so the published-account cap and
+	 * case-insensitive label uniqueness are enforced by the database write
+	 * itself, even across processes. Returns false when nothing changed (the
+	 * account is missing or a cap/label condition refused the write).
+	 */
+	async setPublicValue(
+		accountId: string,
+		value: {
+			enabled: boolean;
+			label: string | null;
+			publicId: string | null;
+			/** Catalog key, null to clear; undefined keeps the stored plan. */
+			plan?: string | null;
+		},
+		maxPublished = 16,
+	): Promise<boolean> {
+		const planSql = value.plan === undefined ? "" : ", public_value_plan = ?";
+		const planParams = value.plan === undefined ? [] : [value.plan];
+		if (!value.enabled) {
+			const changes = await this.runWithChanges(
+				`UPDATE accounts SET public_value_enabled = 0, public_value_label = ?, public_value_id = ?${planSql} WHERE id = ?`,
+				[value.label, value.publicId, ...planParams, accountId],
+			);
+			return changes > 0;
+		}
+		const publish = {
+			sql: `UPDATE accounts SET public_value_enabled = 1, public_value_label = ?, public_value_id = ?${planSql}
+			 WHERE id = ?
+			 AND (SELECT COUNT(*) FROM accounts WHERE COALESCE(public_value_enabled, 0) = 1 AND id <> ?) < ?
+			 AND NOT EXISTS (SELECT 1 FROM accounts WHERE COALESCE(public_value_enabled, 0) = 1 AND id <> ? AND lower(public_value_label) = lower(?))`,
+			params: [
+				value.label,
+				value.publicId,
+				...planParams,
+				accountId,
+				accountId,
+				maxPublished,
+				accountId,
+				value.label,
+			],
+		};
+		// SQLite admits one writer at a time, and an autocommit UPDATE takes
+		// the write lock before its subqueries read, so they see every
+		// committed publish.
+		return (await this.runWithChanges(publish.sql, publish.params)) > 0;
 	}
 
 	async setBillingType(
@@ -635,7 +979,7 @@ export class AccountRepository extends BaseRepository<Account> {
 		// worst case is one row reported as "cleared" without an actual
 		// write — recordSuccess is idempotent for an already-closed circuit
 		// entry, so the breaker converges correctly.
-		const cleared = await this.query<ClearedRateLimit>(
+		const cleared = await this.queryMain<ClearedRateLimit>(
 			`SELECT id, provider FROM accounts WHERE rate_limited_until <= ?`,
 			[now],
 		);
@@ -647,11 +991,8 @@ export class AccountRepository extends BaseRepository<Account> {
 		return cleared;
 	}
 
-	/**
-	 * Check if there are any accounts for a specific provider
-	 */
 	async hasAccountsForProvider(provider: string): Promise<boolean> {
-		const result = await this.get<{ count: number }>(
+		const result = await this.getMain<{ count: number }>(
 			`SELECT COUNT(*) as count FROM accounts WHERE provider = ?`,
 			[provider],
 		);

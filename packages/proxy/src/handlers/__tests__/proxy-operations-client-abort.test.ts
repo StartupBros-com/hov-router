@@ -7,12 +7,13 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import type { Account, RequestMeta } from "@hov-router/types";
 import { AnthropicDegradedResponseLifecycle } from "../../anthropic-degraded-response-lifecycle";
 import { ANTHROPIC_DRAIN_DEADLINE_MS } from "../../anthropic-terminal-recovery";
 import type { AnthropicDegradedRequestSendState } from "../proxy-operations";
 import type { ProxyContext } from "../proxy-types";
 
+const usageCollectorModule = await import("../../usage-collector");
 const { proxyWithAccount } = await import("../proxy-operations");
 
 /**
@@ -52,7 +53,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: "https://openrouter.ai/api/v1",
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -101,7 +101,7 @@ function makeProxyContext(
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -272,6 +272,15 @@ describe("proxyWithAccount: client abort signal reaches the upstream fetch", () 
 			},
 		) as unknown as typeof globalThis.fetch;
 
+		const collectorSpy = spyOn(
+			usageCollectorModule,
+			"getUsageCollector",
+		).mockReturnValue({
+			handleStart: mock(() => undefined),
+			handleChunk: mock(() => undefined),
+			handleEnd: mock(() => Promise.resolve()),
+		} as unknown as usageCollectorModule.UsageCollector);
+
 		try {
 			const bodyBuffer = makeRequestBody();
 			const req = new Request("https://proxy.local/v1/messages", {
@@ -279,8 +288,6 @@ describe("proxyWithAccount: client abort signal reaches the upstream fetch", () 
 				body: bodyBuffer,
 				headers: {
 					"Content-Type": "application/json",
-					"x-better-ccflare-auto-refresh": "true",
-					"x-better-ccflare-internal-probe-secret": "test-secret",
 				},
 			});
 			const ctx = makeProxyContext();
@@ -310,6 +317,7 @@ describe("proxyWithAccount: client abort signal reaches the upstream fetch", () 
 			// this exact signal's live abort sources, not an unrelated controller.
 			expect(upstreamSignal?.aborted).toBe(true);
 		} finally {
+			collectorSpy.mockRestore();
 			timeoutSpy.mockRestore();
 		}
 	});

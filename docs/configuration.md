@@ -1,6 +1,6 @@
-# better-ccflare Configuration Guide
+# HoV Router Configuration Guide
 
-This guide covers all configuration options for better-ccflare, including file-based configuration, environment variables, and runtime API updates.
+This guide covers all configuration options for HoV Router, including file-based configuration, environment variables, and runtime API updates.
 
 ## Table of Contents
 
@@ -9,6 +9,7 @@ This guide covers all configuration options for better-ccflare, including file-b
 - [Configuration File Format](#configuration-file-format)
 - [Configuration Options](#configuration-options)
 - [Environment Variables](#environment-variables)
+- [External Codex Usage](#external-codex-usage)
 - [Service-Lifetime Cohort Seal](#service-lifetime-cohort-seal)
 - [Claude Code Model Route Profiles](#claude-code-model-route-profiles)
 - [Anthropic Degraded Mode](#anthropic-degraded-mode)
@@ -25,20 +26,20 @@ This guide covers all configuration options for better-ccflare, including file-b
 
 ## Configuration Overview
 
-better-ccflare uses a flexible configuration system that supports:
+HoV Router uses a flexible configuration system that supports:
 
 - **File-based configuration**: JSON configuration file for persistent settings
 - **Environment variables**: Override configuration for deployment flexibility
 - **Runtime updates**: Modify certain settings via API without restart
 
-Configuration is managed through the `@better-ccflare/config` package, which provides automatic loading, validation, and change notifications.
+Configuration is managed through the `@hov-router/config` package, which provides automatic loading, validation, and change notifications.
 
 ## Configuration Precedence
 
 Configuration values are resolved in the following order (highest to lowest priority):
 
 1. **Environment variables** - Always take precedence when set
-2. **Configuration file** - Values from `~/.config/better-ccflare/better-ccflare.json` (or custom path)
+2. **Configuration file** - Values from `~/.config/hov-router/hov-router.json` (or custom path)
 3. **Default values** - Built-in defaults when no other value is specified
 
 ### Special Cases
@@ -51,9 +52,9 @@ Configuration values are resolved in the following order (highest to lowest prio
 
 The configuration file is stored at:
 
-- **Linux/macOS**: `~/.config/better-ccflare/better-ccflare.json` (or `$XDG_CONFIG_HOME/better-ccflare/better-ccflare.json`)
-- **Windows**: `%LOCALAPPDATA%\better-ccflare\better-ccflare.json` (or `%APPDATA%\better-ccflare\better-ccflare.json`)
-- **Custom path**: Set via `better-ccflare_CONFIG_PATH` environment variable
+- **Linux/macOS**: `~/.config/hov-router/hov-router.json` (or `$XDG_CONFIG_HOME/hov-router/hov-router.json`)
+- **Windows**: `%LOCALAPPDATA%\hov-router\hov-router.json` (or `%APPDATA%\hov-router\hov-router.json`)
+- **Custom path**: Set via `HOV_ROUTER_CONFIG_PATH` environment variable
 
 ### File Structure
 
@@ -75,25 +76,24 @@ The configuration file is stored at:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `lb_strategy` | string | `"session"` | Load balancing strategy. Supported values are `"session"` (default), `"session-affinity"`, `"session-drain-soonest"` (an opt-in affinity-preserving drain policy), and `"least-used"`. Prefer a session-based strategy for OAuth accounts; per-request spreading can trigger provider anti-abuse systems |
+| `lb_strategy` | string | `"session"` | Load balancing strategy; see [available strategies](load-balancing.md#available-strategies) |
 | `client_id` | string | `"9d1c250a-e61b-44d9-88ed-5944d1962f5e"` | OAuth client ID for authentication |
-| `retry_attempts` | number | `3` | Maximum number of retry attempts for failed requests |
-| `retry_delay_ms` | number | `1000` | Initial delay in milliseconds between retry attempts |
-| `retry_backoff` | number | `2` | Exponential backoff multiplier for retry delays |
-| `session_duration_ms` | number | `18000000` (5 hours) | Session persistence duration in milliseconds |
+| `retry_attempts` | number | `3` | Maximum number of retry attempts for failed requests. Whole number from `0` to `10` |
+| `retry_delay_ms` | number | `1000` | Initial delay in milliseconds between retry attempts. Whole number from `0` to `30000` |
+| `retry_backoff` | number | `2` | Exponential backoff multiplier for retry delays. From `1` to `5` |
+| `session_duration_ms` | number | `18000000` (5 hours) | Session persistence duration in milliseconds. `0` turns session stickiness off; a negative or non-numeric value uses the default and logs a warning |
+
+At startup, a retry value outside its range is moved to the nearest bound, and a fractional `retry_attempts` or `retry_delay_ms` is rounded down. A value that is not a number uses the default. Each adjustment logs a warning naming the setting, the value received and the value applied. The same rules apply whether the value comes from the config file or from `RETRY_ATTEMPTS`, `RETRY_DELAY_MS` or `RETRY_BACKOFF`.
 | `port` | number | `8080` | HTTP server port |
 | `model_scoped_capacity_routing` | `"off"` \| `"exhausted"` | `"off"` | Per-model-family capacity exclusion mode. `"off"` leaves account selection unchanged; `"exhausted"` enables fail-open exclusion for exhausted model-family capacity. `MODEL_SCOPED_CAPACITY_ROUTING` takes precedence when it contains a valid value. |
+| `external_codex_homes` | string | unset | Comma-separated Codex home directories whose CLI/Desktop rollouts count toward Codex Window Value. See [External Codex Usage](#external-codex-usage) |
+| `external_codex_cloud_roots` | string | unset | Comma-separated `account-name=path` pairs mapping a Codex account to a cloud usage collector directory. See [External Codex Usage](#external-codex-usage) |
 
 ### Load Balancing Strategy
 
-⚠️ **WARNING**: Prefer `session`, `session-affinity`, or the opt-in `session-drain-soonest` for Anthropic OAuth traffic because they preserve account stickiness. `least-used` can spread individual requests across accounts and may trigger Claude's anti-abuse systems; reserve it for providers and credentials where per-request balancing is safe. `session-drain-soonest` uses quota-aware fresh-session/failover ordering within the authorized structural routing class. Existing eligible Codex owners and temporary fallbacks also retain affinity across same-tier/rung quota-pressure changes and usage-window rollovers, while account session counters still reset. Explicit retain-owner, exclusions, route circuits, and better-tier/rung recovery remain authoritative. Other providers and `session-drain-soonest-strict` keep their existing behavior; see [affinity lifetime limits](load-balancing.md#account-and-client-stickiness).
+Choose `session-affinity` when each client should reuse its account's prompt cache. `least-used` ranks each request independently, trading cache locality for utilization balancing. `session-drain-soonest` uses quota-aware fresh-session/failover ordering within the authorized structural routing class. Existing eligible Codex owners and temporary fallbacks also retain affinity across same-tier/rung quota-pressure changes and usage-window rollovers, while account session counters still reset. Explicit retain-owner, exclusions, route circuits, and better-tier/rung recovery remain authoritative. An existing Anthropic owner gets a bounded warm-cache hold across the same change (see [Drain ordering](load-balancing.md#drain-ordering)). Other providers and `session-drain-soonest-strict` keep their existing behavior; see [affinity lifetime limits](load-balancing.md#account-and-client-stickiness).
 
-| Strategy | Description | Use Case |
-|----------|-------------|----------|
-| `session` | Maintains client-account affinity for session duration, with automatic alignment to Anthropic OAuth usage window resets | Default and recommended - mimics natural usage patterns and optimizes resource utilization |
-| `session-affinity` | Maintains independent client-to-account affinity while preserving automatic failover and session expiry | Multiple concurrent clients that need sticky routing without sharing one global active account |
-| `session-drain-soonest` | Opt-in session-affinity variant. Structural routing classes remain authoritative; within one authorized class, eligible auto-fallback candidates are considered first, then candidates rank by earliest known future all-model weekly reset, priority, and utilization. Unknown or stale resets fail open; explicit retain-owner and route-circuit decisions remain authoritative | OAuth pools where weekly capacity should be consumed before it expires while preserving per-client/lane stickiness |
-| `least-used` | Orders available accounts by utilization rather than maintaining sticky OAuth sessions | API-key and compatible-provider pools where per-request spreading is explicitly acceptable |
+The [available-strategies table](load-balancing.md#available-strategies) is the operator reference for all registered values and their trade-offs. `session` remains the installation default; the effective value on an existing server may differ.
 
 ### Logging Configuration (Environment Only)
 
@@ -101,7 +101,7 @@ The configuration file is stored at:
 |----------|------|---------|-------------|
 | `LOG_LEVEL` | string | `"INFO"` | Logging level: `DEBUG`, `INFO`, `WARN`, `ERROR` |
 | `LOG_FORMAT` | string | `"pretty"` | Log format: `"pretty"` or `"json"` |
-| `better-ccflare_DEBUG` | string | - | Set to `"1"` to enable debug mode with console output |
+| `HOV_ROUTER_DEBUG` | string | - | Set to `"1"` to enable debug mode with console output |
 
 ## Environment Variables
 
@@ -118,7 +118,9 @@ The configuration file is stored at:
 | `PORT` | `port` | number | `PORT=3000` |
 | `DATA_RETENTION_DAYS` | `data_retention_days` | number | `DATA_RETENTION_DAYS=3` (payloads) |
 | `REQUEST_RETENTION_DAYS` | `request_retention_days` | number | `REQUEST_RETENTION_DAYS=90` (metadata) |
-| `better-ccflare_CONFIG_PATH` | - | string | `better-ccflare_CONFIG_PATH=/etc/better-ccflare.json` |
+| `HOV_ROUTER_EXTERNAL_CODEX_HOMES` | `external_codex_homes` | string (comma-separated paths) | `HOV_ROUTER_EXTERNAL_CODEX_HOMES=/home/me/.codex` |
+| `HOV_ROUTER_EXTERNAL_CODEX_CLOUD_ROOTS` | `external_codex_cloud_roots` | string (comma-separated `account=path`) | `HOV_ROUTER_EXTERNAL_CODEX_CLOUD_ROOTS=codex-main=/srv/codex-cloud/codex` |
+| `HOV_ROUTER_CONFIG_PATH` | - | string | `HOV_ROUTER_CONFIG_PATH=/etc/hov-router.json` |
 
 ### Additional Environment Variables
 
@@ -128,148 +130,171 @@ These environment variables are not stored in the configuration file and must be
 |----------|-------------|---------|---------|
 | `LOG_LEVEL` | Set logging verbosity (DEBUG, INFO, WARN, ERROR) | `INFO` | `LOG_LEVEL=DEBUG` |
 | `LOG_FORMAT` | Set log output format (pretty, json) | `pretty` | `LOG_FORMAT=json` |
-| `better-ccflare_DEBUG` | Enable debug mode with console output | - | `better-ccflare_DEBUG=1` |
-| `better-ccflare_DB_PATH` | Custom database file path (SQLite only) | Platform-specific | `better-ccflare_DB_PATH=/var/lib/better-ccflare/db.sqlite` |
-| `DATABASE_URL` | Use PostgreSQL instead of SQLite. Set to a `postgresql://` or `postgres://` connection string. When set, `better-ccflare_DB_PATH` is ignored. | - | `DATABASE_URL=postgresql://user:pass@localhost:5432/ccflare` |
+| `HOV_ROUTER_DEBUG` | Enable debug mode with console output | - | `HOV_ROUTER_DEBUG=1` |
+| `HOV_ROUTER_DB_PATH` | Custom database file path | Platform-specific | `HOV_ROUTER_DB_PATH=/var/lib/hov-router/db.sqlite` |
+| `DATABASE_URL` | Not used. A value starting with `postgres://` or `postgresql://` is refused at startup (see [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed)); any other value is ignored. | - | - |
 | `CF_PRICING_REFRESH_HOURS` | Hours between pricing data refreshes | `24` | `CF_PRICING_REFRESH_HOURS=12` |
-| `CF_PRICING_OFFLINE` | Disable online pricing updates | - | `CF_PRICING_OFFLINE=1` |
+| `CF_PRICING_OFFLINE` | Disable online pricing updates, NanoGPT's price list included. Offline, a NanoGPT model is priced only if the cached or bundled catalogue lists it; otherwise its requests are recorded at zero cost | - | `CF_PRICING_OFFLINE=1` |
 | `CF_PRICING_TIMEOUT_MS` | Pricing estimate deadline in milliseconds. Accepts integers from `1` through `60000`; unset or invalid values fall back to `5000` | `5000` | `CF_PRICING_TIMEOUT_MS=10000` |
-| `BETTER_CCFLARE_MODELS_REFRESH_HOURS` | Hours between scheduled model catalog refreshes; `0` disables scheduled refresh entirely | `168` (7 days) | `BETTER_CCFLARE_MODELS_REFRESH_HOURS=48` |
-| `BETTER_CCFLARE_MODELS_OFFLINE` | Disable scheduled/manual model catalog refresh **and** passive `/v1/models` capture | - | `BETTER_CCFLARE_MODELS_OFFLINE=1` |
-| `BETTER_CCFLARE_MODELS_CACHE_DIR` | Directory for the persisted model catalog cache file. Use a persistent directory (not a tmpdir that's wiped on restart) to keep the refresh schedule stable across restarts | Platform tmp dir | `BETTER_CCFLARE_MODELS_CACHE_DIR=/var/lib/better-ccflare` |
-| `BETTER_CCFLARE_MODELS_OAUTH_REFRESH` | Allow OAuth accounts as a fallback source for *scheduled* model catalog refreshes when no console/API-key account is eligible. Same as the `model_catalog_oauth_refresh_enabled` config file field; env var takes precedence. Manual refreshes (`POST /api/models/refresh`) always allow the OAuth fallback regardless of this setting | - (console-only) | `BETTER_CCFLARE_MODELS_OAUTH_REFRESH=1` |
-| `CCFLARE_MODEL_ROUTE_PROFILES_JSON` | Restart-scoped Claude Code `/model` route profiles. The value is a strict JSON array; malformed nonblank input prevents startup | unset (disabled) | See [Claude Code Model Route Profiles](#claude-code-model-route-profiles) |
-| `BETTER_CCFLARE_HOST` | Server binding host | `0.0.0.0` | `BETTER_CCFLARE_HOST=127.0.0.1` (localhost-only) |
+| `HOV_ROUTER_MODELS_REFRESH_HOURS` | Hours between scheduled model catalog refreshes; `0` disables scheduled refresh entirely | `168` (7 days) | `HOV_ROUTER_MODELS_REFRESH_HOURS=48` |
+| `HOV_ROUTER_MODELS_OFFLINE` | Disable scheduled/manual model catalog refresh **and** passive `/v1/models` capture | - | `HOV_ROUTER_MODELS_OFFLINE=1` |
+| `HOV_ROUTER_MODELS_CACHE_DIR` | Directory for the persisted model catalog cache (`anthropic-models.json`) and the models.dev pricing cache (`models.dev.json`). Bare family aliases (`opus`) follow the newest active model in the live catalog, else models.dev, else the compiled constant | Router config directory | `HOV_ROUTER_MODELS_CACHE_DIR=/var/lib/hov-router` |
+| `HOV_ROUTER_MODELS_OAUTH_REFRESH` | Allow OAuth accounts as a fallback source for *scheduled* model catalog refreshes when no console/API-key account is eligible. Same as the `model_catalog_oauth_refresh_enabled` config file field; env var takes precedence. Manual refreshes (`POST /api/models/refresh`) always allow the OAuth fallback regardless of this setting | - (console-only) | `HOV_ROUTER_MODELS_OAUTH_REFRESH=1` |
+| `HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON` | Claude Code `/model` route profiles as a strict JSON array; malformed nonblank input prevents startup. Read only until the first start stores the profiles in the database; after that it is ignored and the lanes are edited live | unset (disabled) | See [Claude Code Model Route Profiles](#claude-code-model-route-profiles) |
+| `HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE` | Absolute path to a file holding the same JSON array. A file that cannot be used falls back to the last copy that loaded. Like the JSON variable, read only until the first start stores the profiles in the database. Setting both this and a nonblank `HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON` prevents startup | unset | See [Profiles in a file](#profiles-in-a-file) |
+| `HOV_ROUTER_HOST` | Server binding host | `0.0.0.0` | `HOV_ROUTER_HOST=127.0.0.1` (localhost-only) |
+| `HOV_ROUTER_SHUTDOWN_DRAIN_MS` | How long, in milliseconds, the server waits on SIGTERM for in-flight responses to finish before closing them; it then has 15 s more for cleanup. Digits only, capped at `900000`; other values fall back to the default. Your service manager's stop timeout must be longer than this value plus 15 s (see [Docker: stopping the container](docker.md#stopping-the-container)) | `60000` | `HOV_ROUTER_SHUTDOWN_DRAIN_MS=120000` |
 | `SSL_KEY_PATH` / `SSL_CERT_PATH` | SSL private key / certificate paths for HTTPS | - | `SSL_KEY_PATH=/path/to/key.pem` |
-| `CCFLARE_OVERLOAD_RETRY_ENABLED` | In-place retry of Anthropic 529 "no reset" overloads before falling back to account cooldown | `true` | `CCFLARE_OVERLOAD_RETRY_ENABLED=false` |
-| `CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS` | Total attempts including the original request | `2` | `CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS=3` |
-| `CCFLARE_OVERLOAD_RETRY_BASE_MS` | Overload retry backoff base in ms; `0` = no sleep | `750` | `CCFLARE_OVERLOAD_RETRY_BASE_MS=500` |
-| `CCFLARE_OVERLOAD_RETRY_MAX_MS` | Overload retry backoff ceiling in ms | `3000` | `CCFLARE_OVERLOAD_RETRY_MAX_MS=5000` |
-| `CCFLARE_OVERLOAD_COOLDOWN_MS` | Fixed per-account cooldown after a 529 (overloaded) response with no Retry-After header. Unlike 429 cooldowns it never ramps with a streak; pairs with a single-flight recovery probe that admits exactly one request once the cooldown expires, as long as another account is available to defer to — if every account in the pool is currently suppressed, the request runs ungated instead | `10000` (10s) | `CCFLARE_OVERLOAD_COOLDOWN_MS=15000` |
-| `CCFLARE_OVERLOAD_WITH_RESET_MAX_MS` | Cap on a 529-with-reset cooldown duration (`min(resetTime, now + cap)`). Guards against a multi-hour quota-window reset header (`anthropic-ratelimit-unified-reset`) being mistaken for a short, real retry-after | `60000` (60s) | `CCFLARE_OVERLOAD_WITH_RESET_MAX_MS=120000` |
-| `CCFLARE_RATE_LIMIT_BACKOFF_BASE_MS` | Base delay for adaptive per-account 429 cooldown backoff | `30000` (30s) | `CCFLARE_RATE_LIMIT_BACKOFF_BASE_MS=15000` |
-| `CCFLARE_RATE_LIMIT_BACKOFF_MAX_MS` | Ceiling for adaptive per-account 429 cooldown backoff | `300000` (5min) | `CCFLARE_RATE_LIMIT_BACKOFF_MAX_MS=600000` |
-| `CCFLARE_RATE_LIMIT_RESET_STABILITY_MS` | Window after which a clean streak resets the consecutive-429 counter | `300000` (5min) | `CCFLARE_RATE_LIMIT_RESET_STABILITY_MS=600000` |
+| `HOV_ROUTER_OVERLOAD_RETRY_ENABLED` | In-place retry of Anthropic 529 "no reset" overloads before falling back to account cooldown | `true` | `HOV_ROUTER_OVERLOAD_RETRY_ENABLED=false` |
+| `HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS` | Total attempts including the original request: a whole number from 1 to 10. A fraction is truncated, a value above 10 is capped at 10, and anything below 1 or not a finite number uses the default. To turn the retry off, set `HOV_ROUTER_OVERLOAD_RETRY_ENABLED=false` | `2` | `HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS=3` |
+| `HOV_ROUTER_OVERLOAD_RETRY_BASE_MS` | Overload retry backoff base in ms; `0` = no sleep | `750` | `HOV_ROUTER_OVERLOAD_RETRY_BASE_MS=500` |
+| `HOV_ROUTER_OVERLOAD_RETRY_MAX_MS` | Overload retry backoff ceiling in ms | `3000` | `HOV_ROUTER_OVERLOAD_RETRY_MAX_MS=5000` |
+| `HOV_ROUTER_OVERLOAD_COOLDOWN_MS` | Fixed per-account cooldown after a 529 (overloaded) response with no Retry-After header. Unlike 429 cooldowns it never ramps with a streak; pairs with a single-flight recovery probe that admits exactly one request once the cooldown expires, as long as another account is available to defer to — if every account in the pool is currently suppressed, the request runs ungated instead | `10000` (10s) | `HOV_ROUTER_OVERLOAD_COOLDOWN_MS=15000` |
+| `HOV_ROUTER_OVERLOAD_WITH_RESET_MAX_MS` | Cap on a 529-with-reset cooldown duration (`min(resetTime, now + cap)`). Guards against a multi-hour quota-window reset header (`anthropic-ratelimit-unified-reset`) being mistaken for a short, real retry-after | `60000` (60s) | `HOV_ROUTER_OVERLOAD_WITH_RESET_MAX_MS=120000` |
+| `HOV_ROUTER_RATE_LIMIT_BACKOFF_BASE_MS` | Base delay for adaptive per-account 429 cooldown backoff | `30000` (30s) | `HOV_ROUTER_RATE_LIMIT_BACKOFF_BASE_MS=15000` |
+| `HOV_ROUTER_RATE_LIMIT_BACKOFF_MAX_MS` | Ceiling for adaptive per-account 429 cooldown backoff | `300000` (5min) | `HOV_ROUTER_RATE_LIMIT_BACKOFF_MAX_MS=600000` |
+| `HOV_ROUTER_RATE_LIMIT_RESET_STABILITY_MS` | Window after which a clean streak resets the consecutive-429 counter | `300000` (5min) | `HOV_ROUTER_RATE_LIMIT_RESET_STABILITY_MS=600000` |
 | `HEALTH_DETAIL_ENABLED` | Expose per-account status on `GET /health?detail=1` | `false` | `HEALTH_DETAIL_ENABLED=true` |
-| `CCFLARE_DISABLE_COMBO_SESSION_FALLBACK` | **Legacy.** The setting now lives in Settings → Advanced → Combo Session Fallback and is read from the config file only. This variable is adopted once at boot when the config field is absent, then ignored. It inverts on adoption because the setting expresses whether fallthrough is *allowed*. Blocking fallthrough is the default for new installs | adopted once, then ignored | `CCFLARE_DISABLE_COMBO_SESSION_FALLBACK=true` |
 | — (no env var) | Whether saved combos take part in routing at all. Config-file-only (`combos_enabled`), default off; the Combos tab remains visible and this switch controls routing only. Manage via Settings → Advanced → Combos or `GET`/`POST /api/config/combos-enabled` | `false` | n/a — config file or API only |
 | — (no env var) | Whether the model requested by a client must be the model sent upstream (`force_account_model`), skipping combos, agent model preferences, and provider default-model mapping | `false` | n/a — config file or API only |
-| `MODEL_SCOPED_CAPACITY_ROUTING` | `off` suppresses family/model snapshots and reactive blockers for ordinary, capability, combo, and fallback lanes; account-wide availability blockers remain, and exact forced routes still fail closed. `exhausted` skips an account for a request when its weekly per-model-family cap (`limits[] kind=weekly_scoped`, e.g. a Fable/Opus/Sonnet-specific quota) is at/above 100% with a future reset AND overage cannot serve the account (`spend`/`extra_usage` signal unavailable; unknown or available fails open). Observed `out_of_credits` 429s additionally sideline the (account, family) pair for 5 minutes to bridge telemetry lag. When the model-scoped filter removes every account from an otherwise non-empty candidate pool, the fork returns retryable HTTP `503` JSON: `type: error`, `error.type: service_unavailable`, `error.code: model_pool_exhausted`. When a finite model recovery is known, the response may also include capped `Retry-After`, `x-better-ccflare-pool-status: exhausted`, and `x-better-ccflare-recovery-scope: model`; `Retry-After` is not guaranteed. Telemetry can lag up to the poll interval; with polling degraded, expect one probe 429 per family every ~5 minutes. Same as the `model_scoped_capacity_routing` config-file field; a valid environment value takes precedence and locks the dashboard setting read-only. | `off` | `MODEL_SCOPED_CAPACITY_ROUTING=exhausted` |
-| `CCFLARE_IMPLICIT_FALLBACK_MODE` | Restart-scoped policy for implicit normal/combo fallback. `observe` reports what enforcement would exclude; `enforce` removes denied route classes. Explicit forced and capability-profile routes are outside this policy | `off` | `CCFLARE_IMPLICIT_FALLBACK_MODE=observe` |
-| `CCFLARE_IMPLICIT_FALLBACK_ALLOWED_CLASSES` | Comma-separated route classes that are explicit exceptions to the active denial set: `oauth-subscription`, `api-key`, `local`, or `cloud-credential` | empty | `CCFLARE_IMPLICIT_FALLBACK_ALLOWED_CLASSES=oauth-subscription,local` |
-| `CCFLARE_IMPLICIT_FALLBACK_DENIED_CLASSES` | Comma-separated route classes to deny for implicit fallback. In `observe`/`enforce`, `api-key` and `cloud-credential` are denied by default unless allowed explicitly | empty (plus active defaults) | `CCFLARE_IMPLICIT_FALLBACK_DENIED_CLASSES=api-key,cloud-credential` |
+| `MODEL_SCOPED_CAPACITY_ROUTING` | `off` suppresses family/model snapshots and reactive blockers for ordinary, capability, combo, and fallback lanes; account-wide availability blockers remain, and exact forced routes still fail closed. `exhausted` skips an account for a request when its weekly per-model-family cap (`limits[] kind=weekly_scoped`, e.g. a Fable/Opus/Sonnet-specific quota) is at/above 100% with a future reset AND overage cannot serve the account (`spend`/`extra_usage` signal unavailable; unknown or available fails open). Observed `out_of_credits` 429s additionally sideline the (account, family) pair for 5 minutes to bridge telemetry lag. When the model-scoped filter removes every account from an otherwise non-empty candidate pool, the fork returns retryable HTTP `503` JSON: `type: error`, `error.type: service_unavailable`, `error.code: model_pool_exhausted`. When a finite model recovery is known, the response may also include capped `Retry-After`, `x-hov-router-pool-status: exhausted`, and `x-hov-router-recovery-scope: model`; `Retry-After` is not guaranteed. Telemetry can lag up to the poll interval; with polling degraded, expect one probe 429 per family every ~5 minutes. Same as the `model_scoped_capacity_routing` config-file field; a valid environment value takes precedence and locks the dashboard setting read-only. | `off` | `MODEL_SCOPED_CAPACITY_ROUTING=exhausted` |
+| `HOV_ROUTER_IMPLICIT_FALLBACK_MODE` | Restart-scoped policy for implicit normal/combo fallback. `observe` reports what enforcement would exclude; `enforce` removes denied route classes. Explicit forced and capability-profile routes are outside this policy | `off` | `HOV_ROUTER_IMPLICIT_FALLBACK_MODE=observe` |
+| `HOV_ROUTER_IMPLICIT_FALLBACK_ALLOWED_CLASSES` | Comma-separated route classes that are explicit exceptions to the active denial set: `oauth-subscription`, `api-key`, `local`, or `cloud-credential` | empty | `HOV_ROUTER_IMPLICIT_FALLBACK_ALLOWED_CLASSES=oauth-subscription,local` |
+| `HOV_ROUTER_IMPLICIT_FALLBACK_DENIED_CLASSES` | Comma-separated route classes to deny for implicit fallback. In `observe`/`enforce`, `api-key` and `cloud-credential` are denied by default unless allowed explicitly | empty (plus active defaults) | `HOV_ROUTER_IMPLICIT_FALLBACK_DENIED_CLASSES=api-key,cloud-credential` |
 | `GUARD_MAX_REQUEST_BODY_BYTES` | Maximum request wire body retained by the front guard before it returns a local 413. Limited requests acquire guard admission before body buffering; valid values are 1 KiB–32 MiB | `33554432` (32 MiB) | `GUARD_MAX_REQUEST_BODY_BYTES=16777216` (16 MiB) |
 | `GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES` | Aggregate weighted reservation budget for guarded request bodies. Must be at least twice `GUARD_MAX_REQUEST_BODY_BYTES` and no more than 256 MiB | `268435456` (256 MiB) | `GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES=33554432` (32 MiB; requires request limit ≤16 MiB) |
+| `GUARD_MAX_ACTIVE` | Upstream permits: how many limited requests the front guard sends to the proxy at once. Read at guard start. Through the managed runner, `HOV_ROUTER_GUARD_MAX_ACTIVE` overrides it | `4` (`12` through the managed runner) | `GUARD_MAX_ACTIVE=24` |
+| `GUARD_MAX_ACTIVE_FILE` | Path of a file holding one integer from 1 to 256 (or to `GUARD_MAX_ACTIVE`, if larger). The guard re-reads it every two seconds and runs as if it had started with that `GUARD_MAX_ACTIVE`, so the limit can change without a restart. Without the file, `GUARD_MAX_ACTIVE` applies | unset | `GUARD_MAX_ACTIVE_FILE=/var/lib/hov-router/max-active` |
 | `GUARD_MAX_BODY_READERS` | Maximum concurrent bounded request-body readers. This independent cardinality pool is separate from the aggregate reservation budget and upstream permits, so operators may tune it without weakening byte bounds | `8` (or `2 * GUARD_MAX_ACTIVE`, whichever is larger; hard max 256) | `GUARD_MAX_BODY_READERS=16` |
-| `CCFLARE_MAX_BUFFERED_REQUEST_BODY_BYTES` | Bun proxy process-local weighted body-admission budget. Valid values are 256 MiB–1 GiB; it is independent of the front guard's encoded-buffer budget. The managed production pin is 1 GiB (`1073741824`) | `268435456` (256 MiB) | `CCFLARE_MAX_BUFFERED_REQUEST_BODY_BYTES=536870912` |
-| `CCFLARE_MAX_BODY_ADMISSION_QUEUE` | Maximum FIFO waiters for Bun proxy body admission. Valid values are 0–5000; `0` rejects immediately when the weighted budget is full | `500` | `CCFLARE_MAX_BODY_ADMISSION_QUEUE=100` |
+| `HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES` | Bun proxy process-local weighted body-admission budget. Valid values are 256 MiB–1 GiB; it is independent of the front guard's encoded-buffer budget. The managed production pin is 1 GiB (`1073741824`) | `268435456` (256 MiB) | `HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES=536870912` |
+| `HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE` | Maximum FIFO waiters for Bun proxy body admission. Valid values are 0–5000; `0` rejects immediately when the weighted budget is full | `500` | `HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE=100` |
 | `GUARD_REQUEST_DRAIN_TIMEOUT_MS` | Maximum time the guard spends draining a rejected or oversized upload before it destroys the request socket. Prevents stalled clients from pinning file descriptors | `10000` (10s; range 1s-60s) | `GUARD_REQUEST_DRAIN_TIMEOUT_MS=5000` |
-| `CCFLARE_ENABLE_HEADING_PROJECT_ATTRIBUTION` | When project attribution finds no `x-better-ccflare-project`/`x-project` header and no workspace path in the system prompt, it can fall back to the first eligible H1 heading (`# Heading`) in the system prompt. This heading is usually client boilerplate rather than a real project identifier, so this fallback is off by default | `false` | `CCFLARE_ENABLE_HEADING_PROJECT_ATTRIBUTION=true` |
-| `BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS` | Discover agents distributed by Claude Code plugins (reads `~/.claude/plugins/installed_plugins.json`) | `false` | `BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS=true` |
+| `HOV_ROUTER_ENABLE_HEADING_PROJECT_ATTRIBUTION` | When project attribution finds no `x-hov-router-project` header, no project folder reported by Claude Code and no workspace path in the system prompt, it can fall back to the first eligible H1 heading (`# Heading`) in the system prompt. This heading is usually client boilerplate rather than a real project identifier, so this fallback is off by default | `false` | `HOV_ROUTER_ENABLE_HEADING_PROJECT_ATTRIBUTION=true` |
+| `HOV_ROUTER_DISCOVER_PLUGIN_AGENTS` | Discover agents distributed by Claude Code plugins (reads `~/.claude/plugins/installed_plugins.json`) | `false` | `HOV_ROUTER_DISCOVER_PLUGIN_AGENTS=true` |
 | `STORE_PAYLOADS` | Set to `false` to stop storing request/response bodies (token counts, cost, model, status, and timing are still recorded) | `true` | `STORE_PAYLOADS=false` |
 | `PAYLOAD_ENCRYPTION_KEY` | AES-256-GCM key encrypting `request_payloads` at rest. 64-char hex (32 bytes), generate with `openssl rand -hex 32`. Unset = plaintext storage. Losing the key makes encrypted rows unreadable; read once at process start (and per Bun worker), so rotation needs a re-encrypt migration (not yet built) | - (plaintext) | `PAYLOAD_ENCRYPTION_KEY=$(openssl rand -hex 32)` |
-| `CCFLARE_CODEX_PROMPT_CACHE_KEY` | Enabled by default: attach an OpenAI `prompt_cache_key` to converted Codex requests, per [OpenAI's prompt-caching guidance](https://platform.openai.com/docs/guides/prompt-caching) for GPT-5.6-family models. Only applies when the account's resolved endpoint is OpenAI's own `chatgpt.com` / `api.openai.com` — custom/self-hosted OpenAI-compatible endpoints and native Anthropic accounts are unaffected regardless of this setting. Set to `0` to opt out | `1` | `CCFLARE_CODEX_PROMPT_CACHE_KEY=0` |
-| `CCFLARE_CODEX_AFFINITY_HEADERS` | Enabled by default: send the ChatGPT subscription backend's prompt-cache affinity headers on every converted Codex request and WebSocket handshake — `session-id` and `thread-id` set to the request's `prompt_cache_key`, plus `x-codex-routing-hint: model=<physical model>`. The backend derives cache affinity from the `session-id` header, exactly as the official Codex CLI sends it (openai/codex `core/src/client.rs`); with only the body key, byte-identical continuations on one account measured ~45% zero-cache in Sept 2026 while the CLI stayed above 93%. A native `/v1/responses` client's own `session-id`/`thread-id` are preserved; legacy `/v1/messages` clients cannot supply them. The routing hint always follows the proxy's resolved physical model. Off the exact subscription endpoint the headers are left untouched. Set to `0` to restore pass-through behavior | `1` | `CCFLARE_CODEX_AFFINITY_HEADERS=0` |
-| `CCFLARE_CODEX_CACHE_KEY_MODE` | Cache key granularity when the above is enabled. `conversation` keys off session id + instructions + first input item, stable per conversation turn and distinct per subagent, so concurrent subagent fan-out does not thrash one OpenAI cache machine. `session` explicitly uses one coarse key per session, shared by all subagents in it. Independent of `LB_STRATEGY`/`SESSION_DURATION_MS`, which pick the upstream *account* for a session rather than the OpenAI-side cache key | `conversation` | `CCFLARE_CODEX_CACHE_KEY_MODE=session` |
-| `CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT` | Compatibility canary for comparing conversation and session cache-key modes on eligible OpenAI endpoints. Session-wide keys concentrated unrelated agent fan-out and are retired as a parity mechanism; keep this at `0` outside targeted diagnostics. Only unsigned base-10 integers are accepted, values above `100` clamp, and an explicit `CCFLARE_CODEX_CACHE_KEY_MODE=session` still takes precedence | `0` | `CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT=10` |
-| `CCFLARE_CODEX_CACHE_KEY_CONTINUITY_PERCENT` | Default-off deterministic canary for reusing the bounded orchestration root cache identity across safe conversation continuations such as context compaction. Only unsigned base-10 integers are accepted; malformed values become `0`, and valid values above `100` clamp to `100`. Treatment requires conversation mode, an eligible official OpenAI/Codex endpoint, unchanged orchestration instructions, and validated overlapping `function_call`/`function_call_output` lineage. It never merges rejected siblings, attributed descendants, unrelated instructions, custom endpoints, or explicit session-mode traffic | `0` | `CCFLARE_CODEX_CACHE_KEY_CONTINUITY_PERCENT=10` |
-| `CCFLARE_CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT` | Compatibility canary for sharing a SHA-256-only `prompt_cache_key` by physical model, converted instructions/tools, and one of eight deterministic shards. Warmed natural traffic reached 86.16% reuse at no more than 13 requests/minute/key, so this is retired as a parity mechanism and stays at `0` unless a new backend contract justifies re-testing. It applies only to the exact ChatGPT subscription endpoint | `0` | `CCFLARE_CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT=10` |
-| `CCFLARE_CODEX_CACHE_PACING_SETTLE_MS` | Compatibility control for an extra hold after clean Codex response EOF. A 6-second natural-traffic treatment reached 85.13% reuse versus 87.36% matched control, so terminal settle is retired as a parity mechanism and stays at `0`. The normal `CCFLARE_CACHE_PACING_MS` follower cap remains authoritative; values above `10000` clamp to `10000` | `0` | `CCFLARE_CODEX_CACHE_PACING_SETTLE_MS=6000` |
-| `CCFLARE_CODEX_GPT56_EXPLICIT_CACHE_BREAKPOINT_PERCENT` | Default-off treatment that marks a historical stable GPT-5.6 input block. The ChatGPT subscription endpoint rejected 26/26 Sol/Terra treatments, so keep this at `0`; account/model/endpoint-scoped suppression and one pre-content marker-free retry remain as compatibility protection. Re-test only after the private endpoint accepts the documented marker on naturally initiated traffic | `0` | `CCFLARE_CODEX_GPT56_EXPLICIT_CACHE_BREAKPOINT_PERCENT=10` |
-| `CCFLARE_CODEX_MESSAGES_CONTINUATION` | Opt-in: let the Codex provider retain server-owned Responses continuation (`previous_response_id`) while serving Anthropic `/v1/messages` clients, instead of replaying the full translated conversation history every turn. Requires an authenticated API key, a selected account, and a nonempty prompt cache key; state is partitioned by account, model, authenticated caller, session, and protocol, so a Messages-lane checkpoint can never leak into native `/v1/responses` traffic. Ambiguous, failed, expired, or cancelled turns never create or reuse a checkpoint, a rejected `previous_response_id` triggers a one-time full-history repair rather than looping, and the switch never changes model selection, fallback policy, or `store:false`. See [README](../README.md#-codex-messages-lane-continuation-opt-in-off-by-default) for details | unset (off) | `CCFLARE_CODEX_MESSAGES_CONTINUATION=1` |
-| `CCFLARE_CODEX_MESSAGES_CONTINUATION_MODELS` | Restricts the above bridge to an exact, comma-separated allowlist of resolved model names. Unset enables all models (when the switch above is on); an empty string enables none | unset (all models) | `CCFLARE_CODEX_MESSAGES_CONTINUATION_MODELS=gpt-6-astra,gpt-5.6-sol` |
+| `HOV_ROUTER_CODEX_PROMPT_CACHE_KEY` | Enabled by default: attach an OpenAI `prompt_cache_key` to converted Codex requests, per [OpenAI's prompt-caching guidance](https://platform.openai.com/docs/guides/prompt-caching) for GPT-5.6-family models. Only applies when the account's resolved endpoint is OpenAI's own `chatgpt.com` / `api.openai.com` — custom/self-hosted OpenAI-compatible endpoints and native Anthropic accounts are unaffected regardless of this setting. Set to `0` to opt out | `1` | `HOV_ROUTER_CODEX_PROMPT_CACHE_KEY=0` |
+| `HOV_ROUTER_CODEX_AFFINITY_HEADERS` | Enabled by default: send the ChatGPT subscription backend's prompt-cache affinity headers on every converted Codex request — `session-id` and `thread-id` set to the request's `prompt_cache_key`, plus `x-codex-routing-hint: model=<physical model>`. The backend derives cache affinity from the `session-id` header, exactly as the official Codex CLI sends it (openai/codex `core/src/client.rs`); with only the body key, byte-identical continuations on one account measured ~45% zero-cache in Sept 2026 while the CLI stayed above 93%. A native `/v1/responses` client's own `session-id`/`thread-id` are preserved; legacy `/v1/messages` clients cannot supply them. The routing hint always follows the proxy's resolved physical model. Off the exact subscription endpoint the headers are left untouched. Set to `0` to restore pass-through behavior | `1` | `HOV_ROUTER_CODEX_AFFINITY_HEADERS=0` |
+| `HOV_ROUTER_CODEX_CACHE_KEY_MODE` | Cache key granularity when the above is enabled. `conversation` keys off session id + instructions + first input item, stable per conversation turn and distinct per subagent, so concurrent subagent fan-out does not thrash one OpenAI cache machine. A continuation of the session's orchestration root, such as a turn after context compaction, keeps the root's key ([continuity](#codex-cache-key-continuity)). `session` explicitly uses one coarse key per session, shared by all subagents in it. Independent of `LB_STRATEGY`/`SESSION_DURATION_MS`, which pick the upstream *account* for a session rather than the OpenAI-side cache key | `conversation` | `HOV_ROUTER_CODEX_CACHE_KEY_MODE=session` |
+| `HOV_ROUTER_CODEX_CACHE_KEY_CONTINUITY_PERCENT` | Removed: cache-key continuity is always on in conversation mode (see [Codex cache-key continuity](#codex-cache-key-continuity)). The variable is ignored | — | — |
+| `HOV_ROUTER_CODEX_CACHE_KEY_SESSION_PERCENT`, `HOV_ROUTER_CODEX_CACHE_KEY_PREFIX_SHARD_PERCENT`, `HOV_ROUTER_CODEX_CACHE_PACING_SETTLE_MS`, `HOV_ROUTER_CODEX_PACING_BYPASS_PERCENT`, `HOV_ROUTER_CODEX_GPT56_EXPLICIT_CACHE_BREAKPOINT_PERCENT` | Removed Codex cache experiments: session-wide keys, prefix-sharded keys, a hold after Codex response EOF, a pacing-bypass arm, and a GPT-5.6 explicit cache breakpoint. All five were off at `0` in production and none was kept as a parity mechanism (see [Codex cache parity ownership](#codex-cache-parity-ownership)); Codex requests now always get the `0` behavior. The variables are ignored | — | — |
+| `HOV_ROUTER_CODEX_MESSAGES_CONTINUATION` | Opt-in: let the Codex provider retain server-owned Responses continuation (`previous_response_id`) while serving Anthropic `/v1/messages` clients, instead of replaying the full translated conversation history every turn. Requires an authenticated API key, a selected account, and a nonempty prompt cache key; state is partitioned by account, model, authenticated caller, session, and protocol, so a Messages-lane checkpoint can never leak into native `/v1/responses` traffic. Ambiguous, failed, expired, or cancelled turns never create or reuse a checkpoint, a rejected `previous_response_id` triggers a one-time full-history repair rather than looping, and the switch never changes model selection, fallback policy, or `store:false`. See [technical reference](reference.md#codex-messages-lane-continuation-opt-in-off-by-default) for details | unset (off) | `HOV_ROUTER_CODEX_MESSAGES_CONTINUATION=1` |
+| `HOV_ROUTER_CODEX_MESSAGES_CONTINUATION_MODELS` | Restricts the above bridge to an exact, comma-separated allowlist of resolved model names. Unset enables all models (when the switch above is on); an empty string enables none | unset (all models) | `HOV_ROUTER_CODEX_MESSAGES_CONTINUATION_MODELS=gpt-6-astra,gpt-5.6-sol` |
+| `HOV_ROUTER_CODEX_TRACE_DIR` | Directory for Codex trace records, one `codex-trace-YYYY-MM-DD.jsonl` file per UTC day. Records are request and response summaries without prompt content; `HOV_ROUTER_CODEX_TRACE_FULL=1` also embeds full request bodies. Writes are best-effort and never affect the request | unset (tracing off) | `HOV_ROUTER_CODEX_TRACE_DIR=/var/lib/hov-router/codex-traces` |
+| `HOV_ROUTER_CODEX_TRACE_RETENTION_DAYS` | Days of Codex trace files to keep. The first record written each UTC day deletes daily trace files dated more than this many days earlier; other files in the directory are left alone. `0` keeps every file; a value that is not a whole number uses the default | `7` | `HOV_ROUTER_CODEX_TRACE_RETENTION_DAYS=30` |
 
-### Codex cache pacing settle compatibility
+### Cache pacing
 
-The proxy still binds terminal behavior after successful routing using the actual winning provider, preserves first-chunk release for every non-Codex winner, releases immediately on cancellation/error, and bounds the hold by the existing liveness failsafe. This surface remains for targeted diagnosis, not staged promotion. Roll back with `CCFLARE_CODEX_CACHE_PACING_SETTLE_MS=0` and restart.
+`HOV_ROUTER_CACHE_PACING_MS` turns on cache pacing for `/v1/messages`. While a request for a session and model is in flight, a later request for the same pair waits before it selects an account, so it can read the cache entry the first one is writing. The first request releases its followers at its first response chunk, whatever provider served it, and immediately on cancellation or error. The setting caps each follower's wait, and a leader slot that never finishes is released after twice the cap. Unset or `0` disables pacing, and internal keepalive requests are never paced. The Codex-only hold after response EOF (`HOV_ROUTER_CODEX_CACHE_PACING_SETTLE_MS`) was removed.
 
 ### Codex cache parity ownership
 
-`GET /api/insights/cache-parity` is the read-only operator surface. Its rolling seven-day verdict is authoritative; the 24-hour window is advisory. It reports additive durable usage as logical-final scope and keeps schema-20 physical-attempt pacing/cache analysis separate. A nonzero global keepalive TTL makes the durable verdict `insufficient_evidence` until synthetic request origin is persisted.
+`GET /api/cache-parity` is the read-only operator surface. Its rolling seven-day verdict is authoritative; the 24-hour window is advisory. It reports additive durable usage as logical-final scope and keeps schema-20 physical-attempt pacing/cache analysis separate. A nonzero global keepalive TTL makes the durable verdict `insufficient_evidence` until synthetic request origin is persisted.
 
-The response's `driftReport` field diffs the live policy snapshot against the declared defaults in `packages/http-api/src/services/cache-parity-expectations.ts` (which mirrors the KEEP/DEFER/RETIRE table below) and reports whether the measured floor — 75% weighted cache-read, 12% zero-hit ceiling for Codex follow-ups — is currently held (retuned in #233/#238 for real drift margin against the 79.1% / 9.1% achieved level). A lever that differs from its declared default shows up as a `deviations` entry; `CCFLARE_CODEX_TURN_STATE_PERCENT=50` ships pre-acknowledged citing #199, so it reports as a known, owned deviation rather than an anomaly. Any other nonzero lever reports unacknowledged until it is either retired back to its default or added to that file's acknowledgement map with an owning issue.
+The response's `driftReport` field diffs the live policy snapshot against the declared defaults in `packages/http-api/src/services/cache-parity-expectations.ts` (which mirrors the KEEP/DEFER/RETIRE table below). It no longer carries the 75% weighted / 12% zero-hit Codex follow-up floor or its `floor` and `floorHeld` fields: nothing read them. A lever that differs from its declared default shows up as a `deviations` entry and reports unacknowledged until it is either retired back to its default or added to that file's acknowledgement map with an owning issue. The snapshot and the declared defaults hold only the live levers: `promptCacheKeyEnabled`, `cacheKeyMode`, `pacingMs`, `globalKeepaliveTtlMinutes` and `xaiCacheKeepaliveTtlMinutes`. The removed levers (session keys, prefix sharding, the continuity percentage, terminal settle, pacing bypass, the GPT-5.6 explicit breakpoint, WebSocket transport and turn-state replay) were reported at fixed values through 6.x and left the response in 7.0.0 ([migration note](hov-router-migration.md#codex-lever-fields-removed)).
 
 | Lever | State | Permanent contract or re-entry condition |
 |---|---|---|
-| Conversation `prompt_cache_key`, exact-account/session affinity, ordinary 60-second first-chunk pacing | KEEP | Preserve on the Claude Code → better-ccflare → ChatGPT subscription path |
+| Conversation `prompt_cache_key`, exact-account/session affinity, ordinary 60-second first-chunk pacing | KEEP | Preserve on the Claude Code → HoV Router → ChatGPT subscription path |
 | `session-id`/`thread-id` affinity headers carrying the conversation `prompt_cache_key`, plus `x-codex-routing-hint` | KEEP | The subscription backend derives cache affinity from the `session-id` header (official Codex CLI contract); the body key alone stopped holding a warm machine in Sept 2026. Schema-21 traces record `affinity_session_identity` / `affinity_routing_hint` per request |
-| Bounded orchestration continuity | KEEP | Apply only after identity or exact tool-lineage admission rejects siblings and unrelated instructions |
+| Bounded orchestration continuity | KEEP | Always on in conversation mode. Applies only after identity or exact tool-lineage admission rejects siblings and unrelated instructions |
 | Source-correct metrics and physical model/account/turn/gap/context reporting | KEEP | Durable additive usage uses `read / (uncached + read + write)`; cache-inclusive traces use `read / total_input` |
 | Pacing role, wait, and release receipts | KEEP | Schema-20 traces classify leader, follower/leader release, follower/cap release, or unknown without changing requests |
-| Explicit GPT-5.6 stable boundary | DEFER | Re-open only when the private subscription endpoint accepts the documented marker on naturally initiated Sol and Terra traffic |
+| Explicit GPT-5.6 stable boundary | REMOVED | The ChatGPT subscription endpoint rejected 26/26 Sol and Terra treatments. The treatment, its per-scope suppression, and its marker-free retry are gone, and `HOV_ROUTER_CODEX_GPT56_EXPLICIT_CACHE_BREAKPOINT_PERCENT` is ignored. Re-opening needs new code, once the endpoint accepts the documented marker on naturally initiated Sol and Terra traffic |
 | Backend publication, replica consistency, and cross-thread cache lineage | DEFER | Requires an OpenAI backend change or documented affinity/lineage contract |
-| Session keys, prefix sharding, active WebSocket locality, turn-state replay as parity, terminal settle | RETIRE | Compatibility surfaces remain default-off; re-open only with a new causal backend contract, not another percentage or shard count |
+| Session keys, prefix sharding, terminal settle, pacing bypass | REMOVED | Session keys, prefix sharding, and terminal settle measured no better than the KEEP baseline; the pacing bypass was a diagnostic arm with no parity claim. The code is gone and the settings are ignored. Re-open only with a new causal backend contract, not another percentage or shard count |
+| Turn-state replay as parity | REMOVED | Replay was removed; client and upstream headers are still stripped |
+| Active WebSocket locality | REMOVED | Natural traffic measured 75.43% cache reuse, worse than HTTP. The transport and its `HOV_ROUTER_CODEX_WS_*` settings are gone; Codex requests always go over HTTP |
 | Retry after a successful zero-cache response; Codex CLI compaction/fork/side work | RETIRE | Successful tool-bearing requests are not replay-safe, and Codex CLI is outside this production path |
 
-### Codex cache-key continuity rollout
+### Codex cache-key continuity
 
-`CCFLARE_CODEX_CACHE_KEY_CONTINUITY_PERCENT` is intentionally independent of `CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT`: it changes only the conversation identity selected after the existing bounded orchestration election accepts a continuation. The default is `0`, so existing conversation-key behavior is unchanged. The election state is process-local, bounded, and cleared on restart; it is not a durable identity registry and does not authorize cache reuse from a read-only snapshot.
+In conversation mode on an eligible OpenAI endpoint, a request that continues the session's elected orchestration root keeps the root's cache identity instead of its own derived one, so a turn after context compaction, for example, keeps reading the root's OpenAI cache. Only requests that offer `Agent` or `Task` and are not attributed descendants take part in the election. A request continues the root when its derived identity is one the root already holds (`identity_match`), or when its orchestration instructions are unchanged and its `function_call`/`function_call_output` lineage overlaps the root's (`lineage_match`). Continuity never merges rejected siblings, attributed descendants, unrelated instructions, custom endpoints, or session-mode traffic. The election state is process-local, bounded, and cleared on restart; it is not a durable identity registry and does not authorize cache reuse from a read-only snapshot.
 
-The opt-in Codex JSONL trace records categorical continuity evidence plus whether the canonical identity was actually applied. `lineage_match` means validated continuity evidence was present; it does not by itself mean the canary selected the canonical cache key. A bounded `continuity_evidence_id` sequences those validated turns, while `canonical_conversation_id` is emitted only for applied treatment. The analyzer therefore keeps derived control compaction turns together, counts their key rotations, and reports rows by application (`canonical`, `derived`, or `unknown`), basis, safe model family, observed turn/gap band, cache-read and cache-write measurements, effective-key concentration, joined responses, and unknown measurements. It never adds prompts, instructions, raw call IDs, raw session UUIDs, credentials, or full cache keys to this provenance output. Existing legacy traces without schema-17 application fields remain readable but are conservatively classified as unknown.
+Continuity used to be gated by `HOV_ROUTER_CODEX_CACHE_KEY_CONTINUITY_PERCENT`, which production ran at `100`; that variable is now ignored. Its default was `0`, so an install that never set it ran without continuity and now gets it on upgrade, with nothing logged. To turn continuity off, use one of the existing switches: `HOV_ROUTER_CODEX_CACHE_KEY_MODE=session` (one key per session, no continuity), `HOV_ROUTER_CODEX_PROMPT_CACHE_KEY=0` (no prompt cache key at all), or `HOV_ROUTER_CODEX_SINGLE_ORCHESTRATION_ROOT=0` (no root election). `HOV_ROUTER_CODEX_SINGLE_ORCHESTRATION_ROOT=0` is the closest to the old `0`: each request keeps its own conversation key.
 
-Use a staged rollout on naturally initiated, authorized Codex traffic:
+The opt-in Codex JSONL trace records categorical continuity evidence plus whether the canonical identity was applied. In conversation mode, `cache_key_continuity_applied` is true whenever the election admits the request as the session's root, and `canonical_conversation_id` is emitted only then. That includes the root's own first turn, whose basis is recorded as `derived`; the outbound key differs from the request's own derived key only when its identity is not the root's. A bounded `continuity_evidence_id` sequences validated turns. The analyzer keeps compaction turns together, counts their key rotations, and reports rows by application (`canonical`, `derived`, or `unknown`), basis, safe model family, observed turn/gap band, cache-read and cache-write measurements, effective-key concentration, joined responses, and unknown measurements. It never adds prompts, instructions, raw call IDs, raw session UUIDs, credentials, or full cache keys to this provenance output. Traces written before continuity was always on can show `lineage_match` turns with `derived` application, from installs that left the old percentage at `0`. Legacy traces without schema-17 application fields remain readable but are conservatively classified as unknown.
 
-1. Keep the setting at `0` while collecting a baseline trace. Confirm trace joins are healthy and record the control's cache-read ratio, positive-hit rate, zero-hit count, and effective-key concentration.
-2. Enable a small deterministic treatment cohort, such as `10`, while retaining a permanent `0`-cohort control. Compare `lineage_match` continuations with `derived` conversation traffic by model and turn/gap band; require more cache reads without higher error/fallback rates or sibling-contamination evidence.
-3. Before expanding, confirm `keysOver15RequestsPerMinute` remains `0` for the continuity rows and that `maxRequestsPerKeyMinute` does not create a sustained hotspot. Treat missing or ambiguous joins and unavailable usage as unknown, not as cache misses.
-4. Expand only after the compacted-continuation evidence is consistently favorable. The setting does not change retry/rescue-key rotation, WebSocket identity, database schemas, or dashboard analytics.
+Validate Codex continuity with focused fixtures or naturally initiated authorized Codex turns. A single Claude route check does not exercise Codex turn continuity.
 
-Rollback is fail-safe: set `CCFLARE_CODEX_CACHE_KEY_CONTINUITY_PERCENT=0` and restart the process. No migration or data cleanup is required; restart also clears the process-local continuity state. Do not validate this feature with scripted traffic against Anthropic-backed or Codex accounts; use focused fixtures or naturally initiated authorized traffic instead.
+A client-sent `x-codex-turn-state` is dropped before the request goes upstream, and an upstream copy is never returned to clients.
 
-| `CCFLARE_CODEX_TURN_STATE_PERCENT` | Default-off compatibility percentage for the official Codex HTTP same-turn sticky-routing contract. Measured replay was null as a parity lever; use only for narrow protocol diagnosis. Account/model/cohort gates remain mandatory, malformed values become `0`, and values above `100` clamp | `0` | `CCFLARE_CODEX_TURN_STATE_PERCENT=100` |
-| `CCFLARE_CODEX_TURN_STATE_ACCOUNT_IDS` | Comma-separated exact account IDs eligible for observe/control/treatment attribution. Empty means no accounts are eligible | empty | `CCFLARE_CODEX_TURN_STATE_ACCOUNT_IDS=account-uuid` |
-| `CCFLARE_CODEX_TURN_STATE_MODELS` | Comma-separated exact physical Codex model allowlist, matched case-insensitively. Empty means no models are eligible | empty | `CCFLARE_CODEX_TURN_STATE_MODELS=gpt-5.6-sol` |
-| `CCFLARE_CODEX_TURN_STATE_COHORT_IDS` | Comma-separated exact opaque 16-hex cohort IDs discovered through observe-only telemetry. A percentage-selected cohort that is not listed remains token-free control; an empty list permits no treatment | empty | `CCFLARE_CODEX_TURN_STATE_COHORT_IDS=0123456789abcdef` |
-| `CCFLARE_CODEX_TURN_STATE_OBSERVE_ONLY` | Set exactly to `1` or `true` to emit bounded eligible cohort/action telemetry without retaining a token or tool lineage and without changing requests. Account and model allowlists are still required | unset | `CCFLARE_CODEX_TURN_STATE_OBSERVE_ONLY=1` |
-| `CCFLARE_CODEX_TURN_STATE_COHORT_SENTINEL` (value `*` inside `CCFLARE_CODEX_TURN_STATE_COHORT_IDS`) | A cohort is scoped to one conversation, so it does not exist until that conversation is already running and it dies with it — naming one in advance enrols nothing, which makes the exact-cohort gate unusable for a forward-looking rollout. Setting the allowlist to `*` opts in to letting the deterministic percentage select cohorts instead. Deliberately a distinct token rather than "empty means all": an **empty allowlist still means no treatment**, which is what makes shipping dark safe. Account and model allowlists, the percentage, and observe-only all still gate ahead of it | empty | `CCFLARE_CODEX_TURN_STATE_COHORT_IDS=*` |
-| `CCFLARE_CODEX_TURN_STATE_MAX_ENTRIES` | Combined process-local ceiling across generation, pending-turn, and attempt records. Only unsigned integers from 1 through 10,000 are accepted; invalid or out-of-range values use the default. Eviction suppresses replay rather than request handling | `2048` | `CCFLARE_CODEX_TURN_STATE_MAX_ENTRIES=1024` |
-| `CCFLARE_CODEX_TURN_STATE_IDLE_TTL_MS` | Idle expiry for all process-local turn-state bookkeeping. Only unsigned integers from 1 ms through 24 hours are accepted; invalid or out-of-range values use the default. Active requests are not interrupted | `1800000` (30min) | `CCFLARE_CODEX_TURN_STATE_IDLE_TTL_MS=900000` |
+The cache-experiment analyzer's top-level `promptKeyConcentration` reports pressure across every physical attempt of every logical sample, excluding abandoned attempts. It applies the 15 requests/minute/key guard over one sliding 60-second window per key and never prints key text.
 
-### Codex HTTP same-turn sticky-routing compatibility
-
-`x-codex-turn-state` is not a conversation identifier or a durable `previous_response_id`. It follows the official Codex per-turn contract: the first successful tool-use response may supply one token; that exact first token is replayed only on matching tool-result continuations and compatible physical retries in the same logical turn; a new user turn starts without it. Later response tokens cannot replace the first token. Successful `end_turn`, `max_tokens`, and `refusal` terminals retire the state.
-
-The scope is exact account ID + lowercase physical model + the existing privacy-safe selected conversation identity. Continuation requires exact equality with the bounded tool-call lineage in the latest user message. Mixed latest-user content, malformed or duplicate IDs, more than 64 IDs, IDs over 512 UTF-8 bytes, and response tokens over 4 KiB fail closed. One logical request leases a pending lineage; a concurrent request cannot consume it. A lease is held only while that request still has an attempt in flight, so once its last attempt reaches a terminal or is abandoned the claim is released and a later retry is never suppressed by a request that can no longer act. State is process-local, bounded, idle-expiring, and cleared on restart.
-
-The canary applies only to the official ChatGPT-subscription Responses endpoint. A trusted replay-bearing request is forced onto the ordinary HTTP transport and is never offered to the persistent WebSocket lane. Keep WebSocket treatment disabled while evaluating this canary. Client-supplied turn-state headers are removed before conversion, and the provider removes the upstream header from downstream streaming and non-streaming responses.
-
-| Situation | Turn-state behavior |
-|---|---|
-| Initial request or new user turn | Advance the scoped generation, clear pending state, and send no token |
-| Exact latest-user tool-result continuation | Treatment replays the immutable first token; control records only that it would replay |
-| `thinking_retry`, `reasoning_retry`, `cache_control_retry`, `prompt_cache_breakpoint_retry`, `overload_529`, or `other_retry` | Reuse only the exact same logical-request lease on the same account/model/conversation |
-| `cache_lane_rescue` or `precommit_sse_retry` | Invalidate and suppress, preserving rescue cache-key rotation |
-| `account_failover` or `model_fallback` | Invalidate and suppress; a token never crosses the physical account/model boundary |
-| Custom endpoint, hosted-search request, synthetic count request, missing binding, ambiguous lineage, expiry, eviction, or concurrent lease | No replay; scoped state is invalidated where a safe scope exists |
-| Converted input appended after the matching tool output, such as the continue-now nudge added after a final Skill result | No replay; the request that reaches Codex is no longer an exact same-turn continuation even though its lineage matches. The tail of the converted body is checked, so any future append is covered without naming it |
-| Error, abrupt EOF, cancellation, malformed/incomplete tool call, or stale generation | Never capture or advance state; only a compatible retry of an existing exact lease may continue |
-| Tool calls announced to the client that do not pair exactly with a completed call — one of several parallel calls left open at the terminal, a completion without a matching start, a completion whose call ID differs from the one its start announced, a reused or absent output index | Never capture. A lineage covering only the completed calls, or recording the announced ID for a different completed call, would look exact while describing a different turn than upstream produced |
-| Entry-cap eviction removing the generation, pending turn, or attempt a replay decision just rested on | No replay. The cap is a hard bound and can drop in-flight state, so the token is withheld rather than sent with nothing left to track it to a terminal |
-| Transport failure after the request reached the wire, such as a socket, TLS, timeout, or abort error with no response | Release the attempt so it stops holding its request's lease, but keep and refresh the pending turn: the official contract's answer to an unknown send is to replay the same token on a compatible retry. Refreshing matters when the attempt ran past the idle TTL — once the attempt is removed, the next sweep would otherwise expire the retained token immediately using its pre-attempt timestamp. No `attempt_aborted` record is written, because the request really was sent |
-
-Treatment retains the raw token only in bounded process memory. Observe mode retains no token or lineage; control shadow state retains only token presence and domain-separated call-ID fingerprints. Schema-18 Codex traces store bounded arm/action/terminal categories, an opaque cohort, and keyed token HMACs for request/response matching. A request record is written while the body is transformed, which is before route claiming, so a candidate that is then abandoned — a duplicate route claim, a superseded fallback, or a commitment budget expiring before dispatch — is annulled by an `attempt_aborted` record carrying only the request and attempt IDs its request record already held. An abandoned candidate also rolls back the account and model it stamped as the request's last route, so the next attempt that does reach the wire is not attributed as a fallback from a route that never sent. Hosted-search requests are reported without registering an attempt at all, because hosted responses finalize through their own processor and would otherwise leave an attempt that no terminal can resolve. Analysis drops both records, so requests-per-key pressure, fallback totals, and final-attempt attribution count only attempts that reached the wire. Those turn-state fields never carry the raw token, raw call IDs, lineage sets, session/account IDs, or full cache keys. That guarantee covers the turn-state telemetry only. The separate opt-in `CCFLARE_CODEX_TRACE_FULL=1` mode embeds complete Anthropic and Codex request bodies in the same records, and those bodies do contain raw tool-call IDs, `metadata.user_id` session data, and the full prompt cache key. Full-trace mode records bodies rather than headers, so it never gains the raw turn-state token, but treat its output as sensitive and leave it off for rollout review. The cache-experiment analyzer reports only aggregate treatment/control cache, error, retry, latency, context/gap, HMAC-match, and prompt-key-concentration metrics.
-
-If this compatibility path needs diagnosis, use only naturally initiated authorized Codex traffic and obtain fresh operator approval before observe-only or treatment. Keep WebSocket treatment off, scope one exact account/model/cohort, and read key pressure from the report-wide `prompt_key_concentration` summary rather than partitioned rows. Do not use a favorable result to claim or promote cache parity. Roll back by setting `CCFLARE_CODEX_TURN_STATE_PERCENT=0`, clearing `CCFLARE_CODEX_TURN_STATE_COHORT_IDS`, and restarting; no migration or data cleanup is required.
-
-| `CCFLARE_CODEX_WS_PERCENT` | Default-off transport compatibility canary for the official ChatGPT-subscription Responses WebSocket. Natural traffic measured 75.43% cache reuse, worse than HTTP, so active WebSocket locality is retired as a parity mechanism. Assignment remains stable per account/cache key and requires account/model allowlists for targeted non-parity diagnostics | `0` | `CCFLARE_CODEX_WS_PERCENT=10` |
-| `CCFLARE_CODEX_WS_ACCOUNT_IDS` | Comma-separated exact account IDs eligible for the WebSocket canary. Empty means no accounts are eligible | empty | `CCFLARE_CODEX_WS_ACCOUNT_IDS=account-uuid` |
-| `CCFLARE_CODEX_WS_MODELS` | Comma-separated physical Codex model allowlist for the WebSocket canary, matched case-insensitively. Empty means no models are eligible | empty | `CCFLARE_CODEX_WS_MODELS=gpt-5.6-sol` |
-| `CCFLARE_CODEX_WS_OBSERVE_ONLY` | Set exactly to `1` or `true` to discover privacy-safe eligible conversation cohort IDs while keeping every request on HTTP. No WebSocket is opened, and idle canary sockets are retired. Account and model allowlists are still required | unset | `CCFLARE_CODEX_WS_OBSERVE_ONLY=1` |
-| `CCFLARE_CODEX_WS_COHORT_IDS` | Optional comma-separated allowlist of opaque, restart-stable cohort IDs emitted by observe-only telemetry. When set, non-listed cohorts remain on HTTP before percentage assignment. Use this with `CCFLARE_CODEX_WS_PERCENT=100` to enroll only explicitly selected natural-traffic cohorts instead of relying on a low percentage across a small population | empty | `CCFLARE_CODEX_WS_COHORT_IDS=0123456789abcdef` |
-| `CCFLARE_CODEX_WS_MAX_GLOBAL` | Maximum open plus opening canary WebSocket connections process-wide | `32` | `CCFLARE_CODEX_WS_MAX_GLOBAL=8` |
-| `CCFLARE_CODEX_WS_MAX_PER_ACCOUNT` | Maximum open plus opening canary WebSocket connections for one account | `8` | `CCFLARE_CODEX_WS_MAX_PER_ACCOUNT=4` |
-| `CCFLARE_CODEX_WS_IDLE_TTL_MS` | Retire an idle canary connection after this duration; active requests are never interrupted by TTL cleanup | `300000` | `CCFLARE_CODEX_WS_IDLE_TTL_MS=120000` |
-| `CCFLARE_CODEX_WS_MAX_AGE_MS` | Retire a canary connection at this age, capped below the upstream 55-minute maximum; active requests finish first | `3240000` | `CCFLARE_CODEX_WS_MAX_AGE_MS=1800000` |
-| `CCFLARE_CODEX_WS_TELEMETRY_WARN` | Default-off telemetry escalation for scoped dogfood canaries. Set exactly to `1` or `true` (case-insensitive) to emit privacy-safe `codex_ws_transport` observations at WARN so a WARN-pinned journal can join `requestId`/`attemptId` to Codex cache traces; otherwise observations remain INFO | unset | `CCFLARE_CODEX_WS_TELEMETRY_WARN=1` |
+| Variable | Description | Default | Example |
+|---|---|---|---|
+| `HOV_ROUTER_CODEX_TURN_STATE_PERCENT`, `HOV_ROUTER_CODEX_TURN_STATE_ACCOUNT_IDS`, `HOV_ROUTER_CODEX_TURN_STATE_MODELS`, `HOV_ROUTER_CODEX_TURN_STATE_COHORT_IDS`, `HOV_ROUTER_CODEX_TURN_STATE_OBSERVE_ONLY`, `HOV_ROUTER_CODEX_TURN_STATE_MAX_ENTRIES`, `HOV_ROUTER_CODEX_TURN_STATE_IDLE_TTL_MS` | Removed: HTTP turn-state replay. Ignored | — | — |
+| `HOV_ROUTER_CODEX_WS_*` | Removed with the Codex WebSocket transport, which measured worse cache reuse than HTTP. Codex requests always go over HTTP. These variables are ignored | — | — |
 | `CF_STREAM_USAGE_BUFFER_KB` | Stream usage buffer size in KB | `64` | `CF_STREAM_USAGE_BUFFER_KB=128` |
-| `CF_STREAM_TIMEOUT_MS` | Stream processing timeout in milliseconds | `60000` (1 minute) | `CF_STREAM_TIMEOUT_MS=120000` |
-| `BETTER_CCFLARE_OUTBOUND_PROXY` | Routes all outbound HTTP(S) traffic through a forward proxy | unset | `BETTER_CCFLARE_OUTBOUND_PROXY=http://127.0.0.1:3636` |
-| `CCFLARE_MODEL_DEFAULTS_PROVIDERS` | Comma-separated list of providers whose model-default map is editable via `POST /api/config/provider-model-defaults` and the dashboard's Advanced Settings card. Gates only the override *surface* — every provider's built-in factory map keeps translating models regardless | `codex` | `CCFLARE_MODEL_DEFAULTS_PROVIDERS=codex,xai,qwen` |
-| `CCFLARE_CODEX_IMPLICIT_ROUTE` | Admits physical Codex model IDs on `/v1/responses` through a request-time Codex capability route, preserving the requested wire model. Enabled by default; only the literal value `0` disables it. Explicit operator profiles take precedence; model discovery and session binding behavior are unchanged. See [Implicit Codex routes](./routing-architecture.md#implicit-codex-routes) | `1` (on) | `CCFLARE_CODEX_IMPLICIT_ROUTE=0` |
-| `CCFLARE_CODEX_CLIENT_VERSION` | Explicit Codex client version (strict `X.Y.Z`) that the Codex provider advertises in inference `Version`/`User-Agent` headers and in the account catalog query. Takes precedence over the verified record below. An invalid value is ignored and resolution falls through to the record and then to the compiled version. The identity then reports `invalid_explicit`, unless a problem with the record takes its place: a missing, invalid or stale record, or a bad path. The effective version and its source (`explicit`, `verified` or `default`) appear as `codexClientIdentity` in `GET /api/config/provider-model-defaults` | unset (the adapter's compiled version) | `CCFLARE_CODEX_CLIENT_VERSION=0.157.1` |
-| `CCFLARE_CODEX_VERIFIED_VERSION_FILE` | Absolute path to a verified Codex CLI version record that a managed updater writes after each verified CLI promotion. The record is a regular file of at most 4 KiB: `{"schemaVersion":1,"packageName":"@openai/codex","version":"X.Y.Z","verifiedAt":"<UTC>Z"}`. It is only read: the proxy never runs the CLI, and a symlink is rejected. It is re-read at most once per second, so a promotion applies without a restart. A record that goes missing or invalid after a valid read keeps the last valid version within the same process. After a restart with the record still missing or invalid, it falls back to the compiled version. One older than 30 days is still used but reported as not fresh. While set, a stale or unreadable record raises `codex_identity_record_stale` (see [Codex catalog alerts](#codex-catalog-alerts)). Ignored when a valid `CCFLARE_CODEX_CLIENT_VERSION` is set; see [systemd](systemd.md#codex-client-identity-drop-in) for the production drop-in | unset | `CCFLARE_CODEX_VERIFIED_VERSION_FILE=/home/<user>/.local/state/codex-update/verified-version.json` |
-| `CCFLARE_XAI_CACHE_NATIVE` | Opt-in: derive a privacy-safe conversation id from the client's Claude session id and attach it as `x-grok-conv-id` on requests to `api.x.ai`, with sticky account affinity so a conversation stays on the account owning its upstream cache partition. Byte-for-byte no-op when unset | unset (off) | `CCFLARE_XAI_CACHE_NATIVE=1` |
+| `CF_STREAM_TIMEOUT_MS` | How long a request's usage state may go without activity before it is dropped as abandoned, in milliseconds. A dropped request never gets its row. Keep it above `GUARD_RESPONSE_IDLE_TIMEOUT_MS` and `HOV_ROUTER_ANTHROPIC_PRECOMMIT_TIMEOUT_MS`, or streams those timers cut lose their rows | `900000` (15 minutes) | `CF_STREAM_TIMEOUT_MS=1800000` |
+| `HOV_ROUTER_OUTBOUND_PROXY` | Routes all outbound HTTP(S) traffic through a forward proxy | unset | `HOV_ROUTER_OUTBOUND_PROXY=http://127.0.0.1:3636` |
+| `HOV_ROUTER_MODEL_DEFAULTS_PROVIDERS` | Comma-separated list of providers whose model-default map is editable via `POST /api/config/provider-model-defaults` and the dashboard's Advanced Settings card. Gates only the override *surface* — every provider's built-in factory map keeps translating models regardless | `codex` | `HOV_ROUTER_MODEL_DEFAULTS_PROVIDERS=codex,xai,qwen` |
+| `HOV_ROUTER_CODEX_IMPLICIT_ROUTE` | Admits physical Codex model IDs on `/v1/responses` through a request-time Codex capability route, preserving the requested wire model. Enabled by default; only the literal value `0` disables it. Explicit operator profiles take precedence; model discovery and session binding behavior are unchanged. See [Implicit Codex routes](./routing-architecture.md#implicit-codex-routes) | `1` (on) | `HOV_ROUTER_CODEX_IMPLICIT_ROUTE=0` |
+| `HOV_ROUTER_CODEX_CLIENT_VERSION` | Explicit Codex client version (strict `X.Y.Z`) that the Codex provider advertises in inference `Version`/`User-Agent` headers and in the account catalog query. Takes precedence over the verified record below. An invalid value is ignored and resolution falls through to the record and then to the compiled version. The identity then reports `invalid_explicit`, unless a problem with the record takes its place: a missing, invalid or stale record, or a bad path. The effective version and its source (`explicit`, `verified` or `default`) appear as `codexClientIdentity` in `GET /api/config/provider-model-defaults` | unset (the adapter's compiled version) | `HOV_ROUTER_CODEX_CLIENT_VERSION=0.157.1` |
+| `HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE` | Absolute path to a verified Codex CLI version record that a managed updater writes after each verified CLI promotion. The record is a regular file of at most 4 KiB: `{"schemaVersion":1,"packageName":"@openai/codex","version":"X.Y.Z","verifiedAt":"<UTC>Z"}`. It is only read: the proxy never runs the CLI, and a symlink is rejected. It is re-read at most once per second, so a promotion applies without a restart. A record that goes missing or invalid after a valid read keeps the last valid version within the same process. After a restart with the record still missing or invalid, it falls back to the compiled version. One older than 30 days is still used but reported as not fresh. While set, a stale or unreadable record opens a `codex.identity_stale` incident (see [Alerts and Incident Engine](#alerts)). Ignored when a valid `HOV_ROUTER_CODEX_CLIENT_VERSION` is set; see [systemd](systemd.md#codex-client-identity-drop-in) for the production drop-in | unset | `HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE=/home/<user>/.local/state/codex-update/verified-version.json` |
+| `HOV_ROUTER_XAI_CACHE_NATIVE` | Opt-in: derive a privacy-safe conversation id from the client's Claude session id and attach it as `x-grok-conv-id` on requests to `api.x.ai`, with sticky account affinity so a conversation stays on the account owning its upstream cache partition. Byte-for-byte no-op when unset | unset (off) | `HOV_ROUTER_XAI_CACHE_NATIVE=1` |
 | `CODEX_FIVE_HOUR_WINDOW_ENABLED` | Whether Codex accounts on this install still report a 5-hour usage window alongside the weekly one. Defaults to `false`: OpenAI removed the 5-hour limit for Plus, Business and Pro on 2026-07-12 ([announcement](https://x.com/thsottiaux/status/2076365965915467978), never added to the Codex changelog; user-visible report in [openai/codex#32791](https://github.com/openai/codex/issues/32791)), so the `x-codex-*` response headers carry the weekly window alone. With the flag off, Codex session expiry follows whichever usage window the account actually reports; set it to `true` to restore the earlier behaviour, which tracks the 5-hour window specifically and treats a weekly rollover as no rollover at all. The removal was announced as temporary, which is why this is a switch rather than a new built-in assumption. Scope: the flag selects the window the rollover detector watches in the proxy; it does not reach the load-balancer's session expiry, which reads the single `rate_limit_reset` column and cannot tell which window wrote it — so with the flag on and no 5-hour window reported, a session still ends at the weekly boundary. Same as the `codex_five_hour_window_enabled` config file field; env var takes precedence | `false` | `CODEX_FIVE_HOUR_WINDOW_ENABLED=true` |
+
+## External Codex Usage
+
+Codex subscription usage that never passes through the proxy (Codex CLI, Codex Desktop,
+and Codex cloud tasks) can be counted in each Codex account's seven-day Window Value.
+Both settings are unset by default, which leaves scanning off.
+
+- `external_codex_homes` lists Codex home directories. Each home's `sessions/` and
+  `archived_sessions/` trees (or the home itself when neither exists) are scanned for
+  `.jsonl` and `.jsonl.zst` rollouts. A file whose name starts with `auth`,
+  `credential(s)` or `secret(s)` followed by `.`, `-`, `_` or nothing (for example
+  `auth.jsonl`) is never read. Parsing and replay suppression mirror ccusage v20.0.19.
+- `external_codex_cloud_roots` maps a Codex account name to a cloud usage collector
+  directory. Rows from that directory belong to that account. An entry whose account
+  name is missing or matches more than one Codex account is skipped, and so is a
+  malformed entry; each is reported in the scan summary's `skippedCloudRoots`.
+
+Usage the proxy already counted is skipped. Codex records the model provider in each
+rollout's `session_meta`. A rollout whose provider is anything but `openai` (older
+rollouts name none) went to a custom endpoint, so none of its usage is counted. Nor is
+usage under a route-profile model (`claude-bccf-route-…`), whatever the provider.
+Rows already stored from such a rollout are removed the next time its file changes.
+Codex pointed at the proxy with `openai_base_url` or `OPENAI_BASE_URL` can still record
+the provider as `openai`, and its usage under a plain model name then reads as direct
+usage. Give the proxy its own `[model_providers.<name>]` block instead (see
+[Codex CLI as a Client](reference.md#codex-cli-as-a-client)), or leave that home out of
+`external_codex_homes`.
+
+When either setting is present, the server scans 30 seconds after startup and every
+5 minutes afterwards. `hov-router --scan-external-codex [--json]` runs one scan
+and prints the summary plus a per-model, per-account report. A database lease keeps
+the server and the CLI from scanning at the same time. Unchanged files are skipped
+on later scans.
+
+Rollout rows are attributed by the primary rate-limit reset recorded with each event:
+
+1. **exact**: exactly one Codex account has a seven-day window resetting at that second.
+   Two or more exact matches leave the row unattributed.
+2. **near**: when no account resets at exactly that second, exactly one account resets
+   within two seconds of it.
+3. **vote**: an event without a usable reset takes the strict-majority account of
+   its session's exact and near rows. A tie leaves a new row unattributed and keeps
+   an earlier vote unchanged.
+
+A cloud root's account mapping is explicit, so it outranks all three: when a cloud
+event matches a row already attributed by exact, near or vote, the row moves to the
+mapped account and both accounts' closed windows are rebuilt. If two cloud roots
+mapped to different accounts claim the same event, the row is left unattributed
+for good (basis `conflict`), no later claim or vote re-attributes it, and the scan
+summary counts it in `rowsCloudConflict`.
+
+Rows that match no account, or more than one, are stored and reported but excluded
+from Window Value. So is usage from before the first tracked window. Usage paid with
+credits is not separated from subscription usage.
+
+When attributed rows land in an already-closed window, that window is re-aggregated.
+A window keeps its stored value instead when its proxy half can no longer be
+recomputed: it starts before the oldest retained proxy request (see
+`request_retention_days`), or fewer of that account's proxy requests are retained
+for its range than the close counted. The scan summary counts these as
+`windowsSkippedRetention`. A window's `requestCount` counts proxy requests only.
 
 ## Service-Lifetime Cohort Seal
 
@@ -281,13 +306,13 @@ There is no independent seal flag. A seal receipt follows the existing recorder 
 
 | Setting | Default | Operator contract |
 |---|---:|---|
-| `CCFLARE_CACHE_FLIGHT_RECORDER` | unset (disabled) | `1` enables privacy-safe recorder IDs and turn capture. Other values, including `true`, are disabled |
-| `CCFLARE_XAI_CACHE_NATIVE` | unset (disabled) | `1` enables the native xAI cache path. Other values, including `true`, are disabled |
+| `HOV_ROUTER_CACHE_FLIGHT_RECORDER` | unset (disabled) | `1` enables privacy-safe recorder IDs and turn capture. Other values, including `true`, are disabled |
+| `HOV_ROUTER_XAI_CACHE_NATIVE` | unset (disabled) | `1` enables the native xAI cache path. Other values, including `true`, are disabled |
 | `CACHE_FLIGHT_RECORDER_RETENTION_HOURS` / `cache_flight_recorder_retention_hours` | `72` | Retains recorder evidence for 1–336 hours; the environment value takes precedence and values are clamped to that range |
 | `CACHE_KEEPALIVE_TTL_MINUTES` / `cache_keepalive_ttl_minutes` | `0` | Captured global keepalive input, clamped to 0–60 minutes; `0` is disabled |
-| `CCFLARE_XAI_CACHE_KEEPALIVE_TTL_MINUTES` / `xai_cache_keepalive_ttl_minutes` | `0` | Captured official-xAI override, clamped to 0–60 minutes; a positive value overrides the global TTL for xAI, otherwise xAI inherits a positive global TTL |
+| `HOV_ROUTER_XAI_CACHE_KEEPALIVE_TTL_MINUTES` / `xai_cache_keepalive_ttl_minutes` | `0` | Captured official-xAI override, clamped to 0–60 minutes; a positive value overrides the global TTL for xAI, otherwise xAI inherits a positive global TTL |
 
-A receipt is issued only for a delivered recorder observation when both opt-ins are active, the attempt is for `/v1/messages`, the recorder derived an opaque conversation ID, and the final serving account/provider is xAI on the official xAI endpoint. `CCFLARE_CACHE_FLIGHT_RECORDER=1` can record an otherwise eligible turn while native cache is disabled; that turn remains unsealed. When either opt-in is inactive or the request is ineligible, no seal is issued and the existing provider, routing, cache, and keepalive behavior is unchanged.
+A receipt is issued only for a delivered recorder observation when both opt-ins are active, the attempt is for `/v1/messages`, the recorder derived an opaque conversation ID, and the final serving account/provider is xAI on the official xAI endpoint. `HOV_ROUTER_CACHE_FLIGHT_RECORDER=1` can record an otherwise eligible turn while native cache is disabled; that turn remains unsealed. When either opt-in is inactive or the request is ineligible, no seal is issued and the existing provider, routing, cache, and keepalive behavior is unchanged.
 
 ### Service epochs and observation partitions
 
@@ -319,7 +344,7 @@ The cohort analysis shows:
 
 `crossCohortMetric` and `cachePolicyRecommendation` are explicitly `null` in every report. Cohort output is descriptive evidence: never pool incompatible cohorts or infer a cache-policy change across them.
 
-`--cache-flight-recorder-health` is recorder-wide rather than conversation-specific. Its `enabled` field reflects `CCFLARE_CACHE_FLIGHT_RECORDER`, not the combined seal gate. Count units and persistence ratings are:
+`--cache-flight-recorder-health` is recorder-wide rather than conversation-specific. Its `enabled` field reflects `HOV_ROUTER_CACHE_FLIGHT_RECORDER`, not the combined seal gate. Count units and persistence ratings are:
 
 | Health field | Unit or rule |
 |---|---|
@@ -350,20 +375,20 @@ These guarantees apply to the seal additions. Existing legacy recorder report fi
 ### Runtime verification safety
 
 > [!CAUTION]
-> Current builds treat `x-better-ccflare-account-id` as an exact-account, fail-closed route: a conflicting directive, missing or unavailable target, lookup failure, provider exclusion, or exhausted account/model capacity fails before transport instead of entering ordinary account selection. Verify the runtime build before relying on that contract. For evidence-boundary testing, the header is still only an attribution assertion—not the sole isolation boundary—and does not replace disposable catalog isolation.
+> Current builds treat `x-hov-router-account-id` as an exact-account, fail-closed route: a conflicting directive, missing or unavailable target, lookup failure, provider exclusion, or exhausted account/model capacity fails before transport instead of entering ordinary account selection. Verify the runtime build before relying on that contract. For evidence-boundary testing, the header is still only an attribution assertion—not the sole isolation boundary—and does not replace disposable catalog isolation.
 
 Live runtime verification may proceed only after proving, before startup and before transport, that the **complete disposable account catalog contains exactly one available approved official-xAI non-Anthropic fixture**. Use a disposable database and runtime, never a normal user or production catalog. If any Anthropic account is present, the intended target is unavailable, or no safe official-xAI non-Anthropic fixture exists, skip the smoke test before sending a proxy request.
 
-Only after that preflight may the request carry `x-better-ccflare-account-id` for attribution. Afterward, verify the persisted serving account and provider match the approved fixture, then compare the human and JSON conversation report boundaries and contributors. A force-route header alone is never evidence that the safe account served the request.
+Only after that preflight may the request carry `x-hov-router-account-id` for attribution. Afterward, verify the persisted serving account and provider match the approved fixture, then compare the human and JSON conversation report boundaries and contributors. A force-route header alone is never evidence that the safe account served the request.
 
 ## Claude Code Model Route Profiles
 
-`CCFLARE_MODEL_ROUTE_PROFILES_JSON` adds operator-defined routes to Claude Code's native `/model` picker. A profile can retain the legacy exact-account behavior or use an additive capability pool that resolves an eligible account at request time. The setting is read once at process start. Unset or whitespace-only input configures no profiles and preserves the existing `/v1/models` pass-through behavior. A nonblank value must be valid and conform to the schema below; malformed JSON, unknown fields, duplicate IDs, or invalid values abort startup instead of silently disabling an intended route.
+Route profiles (lanes) add operator-defined routes to Claude Code's native `/model` picker. A profile can retain the legacy exact-account behavior or use an additive capability pool that resolves an eligible account at request time. The router keeps them in its database and you edit them live through the API, with no restart or deploy (see [Edit lanes live](#edit-lanes-live)). `HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON` and `HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE` seed them: the first start of a build with database lanes stores what either one holds, and later starts ignore both. With nothing stored and neither variable set, no profiles are configured and `/v1/models` passes through as before. Every set must be valid and conform to the schema below; malformed JSON, unknown fields, duplicate IDs, or invalid values are refused instead of silently disabling an intended route.
 
 The value is a JSON array with at most 32 objects. This example deliberately uses placeholder account and model values:
 
 ```bash
-CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
+HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
   {
     "id": "premium-reasoning",
     "displayName": "Premium reasoning route",
@@ -381,7 +406,7 @@ To let one picker entry use every current and future account that serves the sam
 provider/model capability, omit `accountId` and set `selection` to `capability`:
 
 ```bash
-CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
+HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
   {
     "id": "pro-primary-sol",
     "displayName": "GPT 5.6 Sol pool",
@@ -398,9 +423,9 @@ CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
 
 Capability profiles are evaluated against the live account catalog on every request. An account joins the root-capable pool when its provider matches `expectedProvider` and the first physical model produced by its mapping for the root `logicalModel` matches `expectedPhysicalModel`. The normal strategy, availability checks, and model or account capacity checks then order and filter that matching set.
 
-An explicit root selection remains exact to that capability and fails closed if the root-capable pool cannot serve it. Descendant agents are availability-oriented before dispatch: they try their requested logical model inside the root-capable pool, then the profile root model inside that pool, then the requested stock Claude model through ordinary same-model routing. A mapped provider cannot enter the global rung merely because it is available. The first successful descendant route becomes that child/model lane's process-local home and remains sticky until it is unavailable; priority edits and preferred-route recovery do not move a healthy child.
+An explicit root selection remains exact to that capability and fails closed if the root-capable pool cannot serve it. Descendant agents are availability-oriented before dispatch: they try their requested logical model inside the root-capable pool, then the profile root model inside that pool, then the requested stock Claude model through ordinary same-model routing. A mapped provider cannot enter the global rung merely because it is available. Under `session-affinity` and sticky `session-drain-soonest`, the first successful descendant route becomes that child/model lane's process-local home and remains sticky until it is unavailable; priority edits and preferred-route recovery do not move a healthy child. The default `session` strategy and `least-used` install no child home, and neither does `session-drain-soonest-strict` except while Anthropic degraded mode `enforce` retains a native Anthropic OAuth owner for that lane: each child turn is ordered by that strategy within the same rung plan.
 
-A same-session provider-owned WebSearch helper without a child marker inherits the active capability profile and uses its exact proven server-tool route first. If that soft capability pool is unavailable before hosted dispatch, the helper may use the global proven capability lane. Exact-account, public force-routed, and bounded routes never escape their hard boundary. Once a hosted tool is dispatched, better-ccflare does not replay it through another lane within that inbound request.
+A same-session provider-owned WebSearch helper without a child marker inherits the active capability profile and uses its exact proven server-tool route first. If that soft capability pool is unavailable before hosted dispatch, the helper may use the global proven capability lane. Exact-account, public force-routed, and bounded routes never escape their hard boundary. Once a hosted tool is dispatched, HoV Router does not replay it through another lane within that inbound request.
 
 Adding a new account later therefore requires no profile edit, provided its provider and root mapping satisfy the same capability predicate. Route fallback, served model, and re-pin provenance is exposed through response metadata and authenticated request history; account and candidate identifiers remain operator-only.
 
@@ -411,6 +436,34 @@ model ID that Claude Code has saved, keep its `id` and replace `accountId` with
 same picker against every currently eligible matching account; no session or
 account UUID is copied into the public discovery response.
 
+### Edit lanes live
+
+The lanes live in the router's database as one JSON array with a revision number (#971). Edit them on the dashboard's **Route Lanes** page, or read and replace them through the API; every `/api/*` route needs an admin API key once any key exists.
+
+- **On the dashboard.** The Route Lanes page lists each lane with its picker model id, account and the model its family name stands for today. **Add lane** and **Edit** use a form with an account picker and keep every field the form does not show. **Edit as JSON** shows the whole set as written, for those fields and for capability lanes. **Delete** asks first. Each save sends the whole set at the revision the dialog opened with, so if someone saved in between, the dialog says nothing was saved and you reopen it to edit the lanes as they are now.
+
+- **Read.** `GET /api/route-profiles` returns, under `data` (the body is `{"success": true, "data": {...}}`), `revision`, `profiles` (the array exactly as written, family names such as `"logicalModel": "mythos"` kept), `lanes` (each lane resolved: its picker model ids, account name, and the model a family name stands for today), `status` (what `/health` reports) and `warnings` (a lane whose `accountId` matches no account).
+- **Replace.** `PUT /api/route-profiles` with `{"revision": <the revision you read>, "profiles": [...]}` replaces the whole set. Use revision `0` when nothing is stored yet. The set must pass the same checks as at startup and be at most 256 KiB, or the router answers `400` with the reason and changes nothing. If someone saved in between, the answer is `409` with the current revision in `details.revision`: read again and reapply your edit. Send `"profiles": []` to remove every lane.
+- **It takes effect at once.** The next request uses the new lanes, with no restart. `/v1/models` lists them on the next call and `/health` within 2 seconds. A session already bound to a lane follows that lane's new definition on its next request, its subagents included; a session whose lane you deleted gets the usual `model_route_unavailable` answer until it picks another model. A request already in flight finishes on the account it started on; if it binds its session when it completes, it binds the lane as it is now, or nothing if the lane is gone.
+- **Several backends.** During a backend-only deploy the old and new backend share the database. Each one checks the stored revision every 5 seconds, on every `GET`, and when a `PUT` finds the revision moved, so an edit made through either reaches both.
+- **Where they came from.** `/health` reports `routeProfiles` with `source: "database"`, the stored `revision` and the `sha256` of the stored text. When `HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE` or `HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON` is still set, `ignored` names it (`file` or `env`) and the backend log says so at start. That is informational: the variable can stay as a rollback source (see below).
+- **A stored set this build cannot read.** If a newer build stored a field this build does not know, this build refuses to start rather than serve no lanes, so a deploy's health gate rejects it. A running backend that sees such a revision keeps serving the lanes it has and logs the reason.
+
+On the first start of a build with database lanes, a profiles file or JSON variable is copied into the database byte for byte as revision 1, so the `sha256` in `/health` stays the file's. That happens only when the file loaded cleanly; a file served from its last good copy is not stored, and the next start tries again. If two backends start at once, the first to store wins and the other serves what it stored.
+
+### Profiles in a file
+
+`HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE` names a file holding the same JSON array, as an alternative to `HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON`. Set only one of the two; both at once prevents startup. Since #971 either one only seeds the database on the first start (see [Edit lanes live](#edit-lanes-live)); the rest of this section is how the file behaves until then, and on a build from before #971.
+
+The backend reads the file each time it starts. Under the production guard that includes a backend-only deploy, so an edit takes effect without a full restart. A value in the service environment, by contrast, reaches the backend only when the whole unit restarts. To load an edit, run `scripts/deploy-hov-router.sh`; with `main` unchanged it rebuilds the same commit and hands off to a new backend. The runner's memory recycle and a deploy rollback also start a backend, so either can load an edit before you deploy.
+
+- **Path and permissions.** The path must be absolute and must not be a symlink or anything but a regular file. It must be owned by root or by the user the router runs as, and group and others must not be able to write it, since it decides which account traffic goes to. On a systemd host a good choice is `/etc/hov-router/model-route-profiles.json`, owned by root with a group the router's user belongs to, mode `0640`, so only root can edit it and the backend can read it. An empty file is an error; write `[]` for no profiles.
+- **Replace it whole.** A backend can start at any moment (a memory recycle), so write the new version beside it and move it into place rather than editing in place: `sudo install -o root -g <router-group> -m 0640 new.json /etc/hov-router/model-route-profiles.json`, where `<router-group>` is that group.
+- **A broken edit falls back.** Each load that succeeds keeps a copy at `<config dir>/model-route-profiles.last-good.json`, private to the router's user. If the file is missing, unreadable, wrongly owned or permitted, or invalid, the backend serves that last good copy and logs the reason. If there is no copy for that path, startup fails as with the environment variable. This keeps a typo from taking routing down at the next unattended memory recycle.
+- **Check what is loaded.** The deploy prints a `route profiles:` line after `health: VERIFIED` and warns when the file was not loaded or no fallback copy could be saved; the deploy itself still succeeds. `/health` reports `routeProfiles` with `source` (`database`, `file`, `env` or `none`), `status`, `count`, the `sha256` of the profiles in force, for a file `fallbackReady`, and for the database `revision` and `ignored`. Compare that `sha256` with `sha256sum` of the file. `status: "last_good"` means the file was not used; the reason is in the backend log (`journalctl -u hov-router.service`), not in `/health`, which anyone who can reach the port can read.
+- **Rolling back past database lanes.** A build from before #971 never reads the database table; it reads the file or JSON variable again. Before pinning or rolling back to such a build, write the current lanes into the file (the `data.profiles` array from `GET /api/route-profiles`, installed as above) and keep `HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE` set, then roll back. When you come forward again, the stored lanes win over the file: apply any edit you made to the file meanwhile through the API. A deploy's own automatic rollback after the first deploy of database lanes is safe, because the file still holds what was imported.
+- **Rolling back past this feature.** A build from before #960 ignores `HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE` and starts with no profiles. Before pinning or rolling back to such a build, put the profiles back in `HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON` (the unit's environment file) and restart the whole unit, then roll back. A deploy's own automatic rollback returns to the build it replaced, which reads the file once the switch is made.
+
 ### Catalog-role Codex profiles
 
 An `expectedPhysicalModel` is a fixed string, so a pool or pinned route that
@@ -419,7 +472,7 @@ names one has to be edited and restarted for every new model generation. Set
 the profile's role in each Codex account's own model catalog:
 
 ```bash
-CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
+HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
   {
     "id": "codex-opus",
     "displayName": "Codex · opus",
@@ -447,10 +500,13 @@ CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
 ]'
 ```
 
-- **The role comes from `logicalModel`.** Its Claude family picks a position in
-  the account's catalog, which the provider already orders frontier first:
-  `fable` and `opus` take the first model, `sonnet` the second, and `haiku` the
-  third. A shorter catalog falls back to its last model. There is no separate
+- **The role comes from `logicalModel`.** Its Claude family follows a model
+  line in the account's own catalog and takes the newest model of that line by
+  version number: `fable` and `opus` the newest Astra, `sonnet` and `haiku` the
+  newest Sol. Catalog order plays no part. A family whose line the catalog lacks
+  falls back to a catalog slot (`fable` and `opus` the first model, `sonnet` the
+  second, `haiku` the third, clamped to the last model) and raises a
+  `codex.family_line_missing` incident until the line returns. There is no separate
   role field that could disagree with `logicalModel`, and a `logicalModel`
   outside those four families is rejected at startup.
 - **Only the account's own catalog counts.** An account qualifies only when it
@@ -464,8 +520,7 @@ CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
   background, so they qualify only after ordinary traffic has read their own
   listing.
 - **Every model the route could send must be the role target.** The check
-  covers the account's `model_mappings` (including fallback arrays and legacy
-  `model_fallbacks`), `OPENAI_COMPATIBLE_MODEL_MAPPINGS`, and the global
+  covers the account's `model_mappings` (including fallback arrays), `OPENAI_COMPATIBLE_MODEL_MAPPINGS`, and the global
   provider default override. A pin that differs keeps that account out. A pin
   that happens to equal the target is admitted, and a pin for another family
   does not matter.
@@ -492,48 +547,131 @@ Two failure reasons are specific to this policy. Both follow the existing
 | `catalog_role_unavailable` | The account (or, for a pool, every candidate) has no role target from its own catalog |
 | `catalog_role_mismatch` | The account has a role target, but a mapping, fallback, environment mapping, or provider override would send a different model |
 
+### Line Codex profiles
+
+A catalog-role pool takes its family's default, which follows a model line
+(Astra for `fable` and `opus`, Sol for `sonnet` and `haiku`), so a reorder of
+OpenAI's listing does not move it. Only a family whose line is missing from the
+catalog falls back to a catalog slot, and a reorder can then change what that
+family serves. A `line` pool is independent of the family default. Set
+`physicalModelPolicy: "line"` and a `line` to follow a named model line
+instead:
+
+```bash
+HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
+  {
+    "id": "codex-sol",
+    "displayName": "Sol pool",
+    "selection": "capability",
+    "logicalModel": "claude-sonnet-5",
+    "expectedProvider": "codex",
+    "physicalModelPolicy": "line",
+    "line": "gpt-sol"
+  },
+  {
+    "id": "codex-astra",
+    "displayName": "Astra pool",
+    "selection": "capability",
+    "logicalModel": "claude-opus-5",
+    "expectedProvider": "codex",
+    "physicalModelPolicy": "line",
+    "line": "gpt-astra"
+  }
+]'
+```
+
+- **`line` names the model, not a position.** It is `gpt-sol` or `gpt-astra`.
+  Each account sends the newest supported model of that line that its own
+  catalog lists, wherever OpenAI ranks it. The own-catalog rules above apply
+  unchanged: borrowed listings never count, a cold account is primed once at
+  request time, and an attempt keeps the model it was admitted with.
+- **Mappings are not consulted.** The profile names the model, so an account
+  whose `model_mappings` pin the family elsewhere is still admitted and sent
+  the line's model on this route. Its other routes keep using the pin.
+- **Pools only.** `line` requires `selection: "capability"`, because the pool is
+  what keeps same-family Claude Code subagents on the line's model. It also
+  requires `expectedProvider: "codex"`, a `logicalModel` in the fable, opus,
+  sonnet or haiku family, and no `expectedPhysicalModel`, `contextWindow` or
+  `maxOutputTokens`. The family in `logicalModel` only decides which subagent
+  requests stay on the route; it does not choose the model.
+- **New numeric versions follow automatically.** The shared family resolver
+  recognizes canonical `gpt-<numeric-version>-astra` and
+  `gpt-<numeric-version>-sol` IDs in each account's own visible catalog. It
+  compares numeric components (`6.10` is newer than `6.2`), not catalog rank,
+  and needs no per-release source edit or deployment. Hidden entries, preview
+  or date suffixes, aliases, malformed versions and other families are not
+  guessed into the line. A new naming convention needs a resolver update;
+  a new numeric generation does not. Provider replacement hints cannot switch
+  the family. Capability checks and intentional exact-model requests are
+  unchanged.
+- **Availability is account-local.** An account that lists only an older
+  version can still serve it. Discovery labels the versions actually available
+  across the pool, and request records retain the selected physical model.
+  Existing catalog refresh and last-good behavior apply; a failed refresh does
+  not make old evidence fresh or prove that every account has a new release.
+
+Line profiles reuse the catalog-role failure reasons.
+`catalog_role_unavailable` means no candidate has read its own catalog yet,
+and a retry may succeed. `catalog_role_mismatch` means every own catalog that
+has loaded lists no supported model of the line. Once every candidate's own
+catalog has loaded, that 503 carries `x-should-retry: false`, and discovery
+hides the row until a catalog lists the line again.
+
 Picker IDs are chosen by the operator and stay `claude-bccf-route-<id>`, so
 role-named IDs such as `codex-opus` keep working across model generations.
-Discovery lists catalog-role profiles exactly like other profiles. Existing
+Discovery lists catalog-role profiles like other profiles, labelled with the
+model at the role in each account's own catalog. Existing
 profiles without `physicalModelPolicy` behave as `"exact"`: their parsing,
 routing, error reasons, and saved picker IDs are unchanged.
 
 | Field | Required | Contract |
 |---|---:|---|
-| `id` | yes | Unique lowercase kebab-case slug, up to 48 characters. better-ccflare generates the reserved public model ID `claude-bccf-route-<id>`; clients cannot configure a different public ID |
-| `displayName` | yes | Picker label, 1–120 characters |
-| `description` | no | Operator-facing description, up to 500 characters. It is never returned by discovery; the picker description is generated from the profile kind instead |
+| `id` | yes | Unique lowercase kebab-case slug, up to 48 characters. HoV Router generates the reserved public model ID `claude-bccf-route-<id>`; clients cannot configure a different public ID |
+| `aliases` | no | Former `id` values that still resolve to this profile, so a session or setting that saved `claude-bccf-route-<old-id>` keeps working after a rename. A list of 1–8 slugs, each following the `id` rules exactly (no surrounding spaces) and unused by any profile's `id` or alias. The `[1m]` form is accepted only when the profile sets `clientContextWindowHint`. Discovery lists only the `id`, and requests record the `id`. Remove an alias once nothing sends it |
+| `displayName` | yes | Fallback picker label, 1–120 characters. Discovery labels each row with the model it serves (see [Claude Code `/model` setup](#claude-code-model-setup)); this label shows only while that model is unknown, for example before Codex catalogs load after a restart |
+| `description` | no | Operator-facing description, up to 500 characters. It is never returned by discovery; the picker description is generated from the profile kind and, for an exact lane, its account's name instead |
 | `selection` | no | Set to `capability` for a live matching-account pool. When omitted, the profile retains legacy exact-account selection |
 | `accountId` | conditional | Required for legacy profiles; omit it for `selection: "capability"`. It is never returned by the discovery endpoint |
-| `logicalModel` | yes | Claude request model written on an explicit root selection before the account's normal model mapping is applied |
+| `logicalModel` | yes | Claude request model written on an explicit root selection before the account's normal model mapping is applied. On a profile that does not follow a catalog, a bare family name (`opus`, `fable`, `sonnet` or `haiku`) resolves to the router's newest model in that family, the same answer combo family aliases get (the live Anthropic model list when fresh, else models.dev, else the build's own table). When that answer changes, lanes stored in the database follow it within one revision-watch tick (5 seconds) with no restart and no config edit; lanes from `HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON` or `HOV_ROUTER_MODEL_ROUTE_PROFILES_FILE` follow at the next restart. A concrete id such as `claude-opus-5-5` stays pinned. `mythos` resolves the same way, but only on a profile pinned to one `accountId`. Anthropic serves Mythos only to accounts with a Cyber Verification grant, so the router keeps it out of combo families, model validation and the model catalog, and a capability pool that names it fails to load. On a first-party Anthropic account the picker row is labelled with the Mythos it serves. A `catalog-role` or `line` profile keeps the value as written |
 | `defaultEffort` | no | Default used only when the request omits effort. Accepted values: `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; an explicit client effort always wins |
 | `expectedProvider` | capability: yes; legacy: no | Lowercase provider guard. Capability profiles use it to build the candidate pool; legacy profiles fail closed if the pinned account differs |
-| `physicalModelPolicy` | no | `exact` (the default when omitted) or `catalog-role`. `catalog-role` requires `expectedProvider: "codex"`, a `logicalModel` in the fable, opus, sonnet or haiku family, and no `expectedPhysicalModel`, `contextWindow` or `maxOutputTokens`; see [Catalog-role Codex profiles](#catalog-role-codex-profiles) |
-| `expectedPhysicalModel` | capability: yes, unless `physicalModelPolicy` is `catalog-role` (then forbidden); legacy: no | Guard for the first physical model produced by the account's mapping for `logicalModel`. Capability profiles use it as the pool predicate; legacy profiles fail closed if the pinned account differs. The guard reads the account's own configured `model_mappings`, not a provider default filled in later (for example xAI's catalog-derived default). Changing or clearing a pinned account's mapping without updating this field therefore fails every request on the profile. Omit it on a legacy profile that should follow the provider's newest model; see `docs/solutions/integration-issues/route-profile-expected-physical-model-checked-before-provider-defaults.md` |
+| `physicalModelPolicy` | no | `exact` (the default when omitted), `catalog-role` or `line`. Both non-exact policies require `expectedProvider: "codex"`, a `logicalModel` in the fable, opus, sonnet or haiku family, and no `expectedPhysicalModel`, `contextWindow` or `maxOutputTokens`; `line` also requires `selection: "capability"` and a `line`. See [Catalog-role Codex profiles](#catalog-role-codex-profiles) and [Line Codex profiles](#line-codex-profiles) |
+| `line` | with `physicalModelPolicy: "line"` only | `gpt-sol` or `gpt-astra`: the model line the pool follows in each account's own catalog |
+| `expectedPhysicalModel` | capability: yes, unless `physicalModelPolicy` is `catalog-role` or `line` (then forbidden); legacy: no | Guard for the first physical model produced by the account's mapping for `logicalModel`. Capability profiles use it as the pool predicate; legacy profiles fail closed if the pinned account differs. The guard reads the account's own configured `model_mappings`, not a provider default filled in later (for example xAI's catalog-derived default). Changing or clearing a pinned account's mapping without updating this field therefore fails every request on the profile. Omit it on a legacy profile that should follow the provider's newest model; see `docs/solutions/integration-issues/route-profile-expected-physical-model-checked-before-provider-defaults.md` |
 | `exclusiveAccount` | no | Exact-account profiles only; defaults to `false`. When `true`, reserves the named account for exact configured route profiles that name it |
 | `contextWindow` | no | Exact-account profiles only; required with `maxOutputTokens`. Positive integer total context bound |
 | `maxOutputTokens` | no | Exact-account profiles only; required with `contextWindow`. Positive integer less than `contextWindow`; caps request output |
 | `clientContextWindowHint` | no | Only `"1m"` is accepted. It is a Claude Code context-classification hint and is invalid with bounded `contextWindow` or `maxOutputTokens` |
+| `webSearchHelper` | no | Exact-account, unbounded profiles only: invalid with `selection`, `contextWindow` or `maxOutputTokens`. An object with exactly one field: `accountIds`, a non-empty list of unique account IDs allowed to serve this profile's standalone WebSearch helpers, or `"accounts": "anthropic-subscription"`, which allows every first-party Anthropic subscription account that passes the same checks. Never returned by discovery. See [Subscription WebSearch helper opt-in](#subscription-websearch-helper-opt-in) |
+| `sideRequests` | no | `{ "compactModel": "sonnet" }` opts in only Claude Code compaction on any configured profile, including exact-account and capability profiles such as Astra. `{ "model": "<stock-model>" }` and `{ "helperModel": "<stock-model>", "agentModel": "<stock-model>", "compactModel"?: "<stock-model>" }` are all-tier policies and still require an exact-account profile with `exclusiveAccount: true`. See [Claude Code side requests](#claude-code-side-requests). |
 
-At startup, better-ccflare logs only the configured profile count, never the JSON, account IDs, logical models, or physical models. Legacy profiles name exact account IDs, so keep those values in a protected environment file or service-manager credential rather than committing a real deployment value. Capability profiles contain no account IDs, but their provider/model constraints are still operational configuration and should be protected accordingly.
+At startup, HoV Router logs only the configured profile count, never the JSON, account IDs, logical models, or physical models. Legacy profiles name exact account IDs, so keep those values in a protected environment file or service-manager credential rather than committing a real deployment value. Capability profiles contain no account IDs, but their provider/model constraints are still operational configuration and should be protected accordingly.
+
+### Claude Code side requests
+
+Add `"sideRequests": { "compactModel": "sonnet" }` to a profile to send only its anchored Claude Code compaction forks (`/compact`, auto-compaction, or precompact) to ordinary Sonnet routing, including configured family Combos. Compaction may arrive with or without tools; structured-output requests, subagents, and prompts that merely quote the marker do not qualify. Main turns, titles, recaps, other helpers, token counts, and requests with an explicit force-account header keep their existing routing. A compaction served this way does not change or refresh the session's profile binding.
+
+For an exclusive exact-account profile, the shorthand `model` sends all side-request tiers to one model. With a split policy, `helperModel` serves ordinary tool-less requests, titles and away recaps; `agentModel` serves subagents and tool-bearing structured-output requests, while keeping any stock model a subagent explicitly named. `compactModel` overrides `agentModel` only for compaction. Main turns, token counts, and clients without Claude Code's user agent are unaffected. Without an opt-in, the Antigravity adapter keeps its own local title and tool-bearing fork fallbacks.
+
+All three policy forms take stock model IDs or bare families (`haiku`, `sonnet`, `opus`, `fable`), never picker IDs or route-only models such as Mythos. Rerouted recaps and compactions are distilled before dispatch. The profile's `defaultEffort` is not applied to rerouted requests. The Claude Code user-agent check is not a trust boundary: a caller with a router key can already name a stock model. Remove the standalone policy before rolling back to a build that requires a shorthand or split policy; builds that predate `sideRequests` require removing the field entirely, and 8.4.0 does not accept `compactModel` on a split policy.
 
 ### Bounded exact-account profiles
 
-`exclusiveAccount`, `contextWindow`, and `maxOutputTokens` are optional additions to an exact-account profile. `exclusiveAccount` defaults to `false`; it is invalid on capability profiles. When it is `true`, normal routing, combo routing, capability profiles, and public `x-better-ccflare-account-id` force routes cannot reach that account. Only an exact configured route profile that names the account can select it. Manual pause, rate-limit, and capacity checks remain authoritative, so selecting the profile does not bypass an unavailable account.
+`exclusiveAccount`, `contextWindow`, and `maxOutputTokens` are optional additions to an exact-account profile. `exclusiveAccount` defaults to `false`; it is invalid on capability profiles. When it is `true`, normal routing, combo routing, capability profiles, and public `x-hov-router-account-id` force routes cannot reach that account. Only an exact configured route profile that names the account can select it. Manual pause, rate-limit, and capacity checks remain authoritative, so selecting the profile does not bypass an unavailable account.
 
-`contextWindow` and `maxOutputTokens` must either both be absent or both be positive integers, and `maxOutputTokens` must be less than `contextWindow`. Their fixed input limit is derived as `contextWindow - maxOutputTokens`; it is not configured separately. For a bounded profile, better-ccflare clamps a larger client `max_tokens` value to `maxOutputTokens` (while preserving a smaller valid value), estimates the complete serialized Anthropic request envelope conservatively, and reserves the full configured output cap. A malformed or unestimable request, an input estimate above the derived limit, or a total above `contextWindow` fails closed before account selection, with no fallback. The nominal context window of a model does not override an operator's profile bound.
+`contextWindow` and `maxOutputTokens` must either both be absent or both be positive integers, and `maxOutputTokens` must be less than `contextWindow`. Their fixed input limit is derived as `contextWindow - maxOutputTokens`; it is not configured separately. For a bounded profile, HoV Router clamps a larger client `max_tokens` value to `maxOutputTokens` (while preserving a smaller valid value), estimates the complete serialized Anthropic request envelope conservatively, and reserves the full configured output cap. A malformed or unestimable request, an input estimate above the derived limit, or a total above `contextWindow` fails closed before account selection, with no fallback. The nominal context window of a model does not override an operator's profile bound.
 
 Bounded profiles reject requests using deferred custom tools. Use a native Anthropic route instead, or start a fresh non-Anthropic client with `ENABLE_TOOL_SEARCH=0`; do not reuse a client session that has already declared deferred tools.
 
 For example, the complete environment value for the bounded GLM route is:
 
 ```bash
-CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
+HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
   {
     "id": "glm-5-2-bounded-v1",
     "displayName": "GLM-5.2 Local: 2.5k input, 4k output, no deferred tools",
     "description": "Mac Studio local champion; calibrated 2.5k input / 4k output; no deferred tools; no fallback",
-    "accountId": "59d5d8b1-fe47-44e7-b47b-171b0c902b0c",
+    "accountId": "00000000-0000-4000-8000-000000000001",
     "logicalModel": "claude-fable-5",
     "expectedProvider": "anthropic-compatible",
     "expectedPhysicalModel": "local-champion",
@@ -546,21 +684,79 @@ CCFLARE_MODEL_ROUTE_PROFILES_JSON='[
 
 This profile has a fixed 2,500-token input limit, a 4,000-token output cap, and a 6,500-token total envelope. That limit is calibrated for the current 440 GB DQ4plus-q8 champion on a 512 GB M3 Ultra: unique 1.5k–2.5k envelopes reached semantic output in 17–23 seconds, while 3k took 37 seconds, 4k took 60 seconds, and 8k took 108 seconds. Treat this as an emergency focused-worker route, not a normal Claude Code daily-driver profile; raise it only under a new versioned profile after runtime or model changes pass the same cold-prefix gate. The deployment account ID shown here is protected operational configuration: do not commit real deployment IDs to a public configuration file. This repository is private, but use the same protected-environment or service-manager credential posture for deployed values. If other profiles exist, include this object in the same complete JSON array rather than replacing them or supplying the object alone. Its public picker ID is `claude-bccf-route-glm-5-2-bounded-v1`.
 
+### Subscription WebSearch helper opt-in
+
+An exact-account profile whose account cannot run Claude Code's hosted WebSearch tool refuses every WebSearch helper. When the account uses the built-in OpenAI-compatible adapter, which only converts client function tools, the refusal is permanent: HTTP 400 `server_tool_force_route_unavailable` with `x-should-retry: false`. `webSearchHelper` lets that profile send only its standalone WebSearch helpers to approved first-party Anthropic subscription accounts, while ordinary root and subagent inference stays on the profile's own account:
+
+```bash
+HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON='[
+  {
+    "id": "local-chat",
+    "displayName": "Local chat",
+    "accountId": "<local-account-id>",
+    "logicalModel": "claude-sonnet-4-5",
+    "expectedProvider": "openai-compatible",
+    "expectedPhysicalModel": "chat",
+    "exclusiveAccount": true,
+    "webSearchHelper": { "accounts": "anthropic-subscription" }
+  }
+]'
+```
+
+`"accounts": "anthropic-subscription"` lets any first-party Anthropic subscription account serve the helpers, in the order the load-balancing strategy (`lb_strategy`) gives them, so accounts added, paused or exhausted later need no configuration change. To restrict helpers to named accounts instead, use `"webSearchHelper": { "accountIds": ["<approved-anthropic-oauth-account-id>"] }`. A profile sets one form or the other, never both. The configuration names the profile, not the model behind it, so swapping the local model leaves the option in place.
+
+The helper is sent to the approved account with the profile's `logicalModel`, so that model must be in the fable, opus, sonnet or haiku family. An account in either form serves a helper only while all of these hold, checked at selection and again immediately before the send:
+
+- It is a first-party Anthropic OAuth account: no custom endpoint, no API key, a refresh token, and the same access token the usage poll observed.
+- The router's own usage poll observed it less than 180 seconds ago, the relevant subscription allowance remains, and provider-side extra usage is explicitly disabled. Unknown or enabled extra usage, passive header observations, spend grants and credit-drain settings never admit it.
+- It is available and not excluded or reserved by another profile's `exclusiveAccount`.
+
+Only a fresh standalone helper qualifies: one user text message and one valid `web_search_20250305` declaration, with no client tools and no assistant, search or replay history, both as received and after request rewriting. A public `x-hov-router-account-id` header disables the opt-in for that request. When no account qualifies, for example because every subscription account has exhausted its allowance, the helper gets a temporary 503 `route_unavailable`, never a paid fallback, and the response names no account.
+
+Helpers from one client session prefer the account that last served that session's helpers, in a lane separate from the session's ordinary inference; every helper still passes the checks above. A revoked candidate can yield to another qualifying account before the send. Once a send starts, the helper is never retried on the same or another account, and an ambiguous outcome returns 502 `server_tool_dispatch_terminal`. An upstream 429 or 529 reaches the client once and puts that account on the usual rate-limit cooldown, so the next helper selects a different account. That rule covers one inbound request; it is not exactly-once execution across client retries. The extra-usage check is an observation, not an atomic provider guarantee. With named accounts, verify extra usage is disabled on every listed account before enabling the option and keep it disabled. With the subscription pool, an account whose poll shows extra usage enabled or unknown is skipped rather than refused outright, so turning extra usage on for one account removes it from the pool instead of making helpers spend.
+
+Adding this field to a deployed configuration is a separate, approved activation step; merging or deploying the code changes nothing until it is configured. To roll back, remove `webSearchHelper` from the profile through the same protected configuration path and restart the service; helpers on an OpenAI-compatible profile then return the permanent 400 above. Routing semantics are in [routing-architecture.md](routing-architecture.md#exact-profile-subscription-websearch-helpers).
+
 ### Claude Code `/model` setup
 
-Point Claude Code's Anthropic base URL and authentication at better-ccflare as usual, then enable [gateway model discovery](https://code.claude.com/docs/en/llm-gateway):
+Point Claude Code's Anthropic base URL and authentication at HoV Router as usual, then enable [gateway model discovery](https://code.claude.com/docs/en/llm-gateway):
 
 ```bash
 CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 ```
 
-When at least one route profile is configured, authenticated `GET /v1/models` requests are answered locally with one preferred public model ID and display name for each profile. Each entry carries the ID, the display name and a generated one-line `description` of its priority flow. Profile descriptions are generated from the profile kind only, never from the operator `description`, account ID or model names: an exact profile reads `One pinned account, no fallback · subagents use the same account`; a bounded exact profile reads `One pinned account, size-capped requests, no fallback · subagents use the same account`; a `capability` pool reads `Pool of matching accounts, load-balancer order, then error · subagents fall back to normal routing`. The subagent clause describes a bound session. Pool subagents try the pool first, then ordinary same-model routing, as described for descendant agents above. A root request that carries no caller and session identity saves no binding, so its subagents route natively. Claude Code shows the description under the label, collapses whitespace, cuts it at 100 characters, and shows "From gateway" when it is absent (observed in Claude Code 2.1.288). Discovery metadata is not enforcement: it does not select an account, impose profile bounds, or contact an upstream provider. Claude Code labels these entries as gateway models in `/model`.
+Claude Code runs discovery only when it holds an API-key-style credential: `ANTHROPIC_AUTH_TOKEN`, an `apiKeyHelper`, or an API key. A claude.ai subscription login is none of these. A router key sent through `ANTHROPIC_CUSTOM_HEADERS` is applied after that check, so it does not count either. With that setup, discovery skips silently and `/model` keeps whatever rows are already cached in `~/.claude/cache/gateway-models.json`. An `apiKeyHelper` passes the check, but it makes every session a non-subscriber session, which turns off claude.ai connectors and the plan-usage panel.
 
-Every profile keeps the stable legacy ID `claude-bccf-route-<id>`. For a profile with `clientContextWindowHint: "1m"`, discovery instead emits the preferred ID `claude-bccf-route-<id>[1m]`; better-ccflare accepts both exact spellings for that profile, but emits only the preferred row. Claude Code strips `[1m]` before API transport, while better-ccflare also accepts the suffixed spelling verbatim for protocol robustness. This opt-in is a Claude Code client context-classification hint, not a provider-capacity claim or admission enforcement.
+To see whether discovery ran:
+
+1. Start a fresh `claude --debug-file <path>`.
+2. Exit without sending a prompt.
+3. Look in the file for `[gatewayDiscovery] cached N models` or `[gatewayDiscovery] skipped: no credential`.
+
+Discovery runs once at startup, so new or relabelled rows appear from the next fresh `claude` process. A route without a picker row stays usable: type `/model claude-bccf-route-<id>`. This behaviour was read from Claude Code 2.1.299, and the credential check is unchanged in 2.1.310. [The picker troubleshooting learning](solutions/integration-issues/claude-code-model-picker-wrong-labels-and-frozen-discovery-cache.md) covers workarounds and their costs.
+
+When at least one route profile is configured, authenticated `GET /v1/models` requests are answered locally with one preferred public model ID and display name for each profile that can currently run.
+
+Each display name, the row's title in `/model`, says what the route serves right now: the served model alone, such as `Claude Mythos 5.2` or `GPT-6.1-Sol (1M)`. The served model is the Codex catalog's own display name for Codex rows, the Claude display name for a Claude model, and the raw model ID otherwise, and a `clientContextWindowHint: "1m"` row adds `(1M)` after the model. When pool accounts disagree, every distinct model is listed. Where the route runs leads the row's description instead (below). When two rows would get the same title, each gets ` · <where>` back, for example `Claude Opus 5.5 · max-primary` and `Claude Opus 5.5 · max-spare`. `<where>` is the exact account's name (`one account` when the name is blank), or `<provider> pool` for a `capability` profile. Two lanes serving the same model from the same place, such as two `codex` pools on one model, still read the same, and so do two rows showing the same operator `displayName` while their model is unknown. A catalog reorder, a new model generation or a remapped account therefore relabels the picker with no configuration change. The operator `displayName` appears only while the served model is unknown, for example before Codex catalogs load after a restart.
+
+A row is left out when its account is paused or missing, when the account can never pass the profile's provider and model constraints, or, for a pool, when no account remains. Rate limits and reauthentication do not hide a row. Labels come from one local account read and in-memory catalogs; discovery never refreshes a catalog or contacts a provider. If the account read fails, discovery serves the operator labels and hides nothing. An account mapped to an upstream alias, such as a LiteLLM model group named `chat`, shows the alias, because the router cannot see what the alias resolves to; map the account to the concrete model ID to show that instead.
+
+Each entry also carries a generated one-line `description`: where the route runs, then its routing flow, joined by ` · `. Where comes first because Claude Code keeps only the first ` · ` segment on the row in a terminal narrower than 60 columns and shows the rest below it. Descriptions are generated from the profile kind and, in live discovery, the exact account's name, never from the operator `description`, an account ID or model names:
+
+- an exact profile reads `<account> only · subagents too · no fallback`;
+- a bounded exact profile reads `<account> only · size-capped · subagents too · no fallback`;
+- a `capability` pool reads `<provider> pool · subagents try the pool first · no fallback`;
+- a profile with `webSearchHelper` reads `inference on <account> · subagents too · search may use subscription accounts`, or `approved accounts` for an `accountIds` list;
+- a profile with a shorthand or split `sideRequests` policy reads `inference on <account> · subagents and helpers use <model>` (or `helpers use <helperModel> · subagents use <agentModel>` when split);
+- a compact-only profile keeps its placement, then says `compact uses <compactModel>` before its ordinary routing description.
+
+The static rows served when the account read fails say `one account` in place of the name. "No fallback" means the route fails instead of switching to another account or model. The subagent clause describes a bound session. Pool subagents try the pool first, then ordinary same-model routing, as described for descendant agents above. A root request that carries no caller and session identity saves no binding, so its subagents route natively. Claude Code shows the description dimmed beside the title, collapses whitespace, cuts it at 100 characters (the router clips to the same limit), and shows "From gateway" when it is absent (observed in Claude Code 2.1.288; the row layout was read from 2.1.330). The title is also what the status line receives as `model.display_name`. `/status` shows the raw `claude-bccf-route-<id>` instead, which the router cannot change. Discovery metadata is not enforcement: it does not select an account, impose profile bounds, or contact an upstream provider. Claude Code labels these entries as gateway models in `/model`.
+
+Every profile keeps the stable legacy ID `claude-bccf-route-<id>`. For a profile with `clientContextWindowHint: "1m"`, discovery instead emits the preferred ID `claude-bccf-route-<id>[1m]`; HoV Router accepts both exact spellings for that profile, but emits only the preferred row. Claude Code strips `[1m]` before API transport, while the router also accepts the suffixed spelling verbatim for protocol robustness. This opt-in is a Claude Code client context-classification hint, not a provider-capacity claim or admission enforcement.
 
 Keep `autoCompactWindow` below independently verified effective provider capacity. For the current Sol route, the configured 800,000-token compaction target is below its 828,400-token effective capacity; the raw catalog maximum is 872,000 tokens.
 
-The route-profile JSON is restart-scoped: changing it requires a restart. Removing `clientContextWindowHint` makes discovery return the unsuffixed legacy ID again, while that legacy ID remains stable throughout.
+Lane edits apply on the next request with no restart (see [Edit lanes live](#edit-lanes-live)); Claude Code shows changed picker rows from its next fresh process. Removing `clientContextWindowHint` makes discovery return the unsuffixed legacy ID again, while that legacy ID remains stable throughout.
 
 Reserved IDs normally remain intentionally opaque to Claude Code's built-in model-family inference. The `clientContextWindowHint: "1m"` suffix is the opt-in exception, motivated by Claude Code 2.1.243's unknown-alias fallback. To expose effort, `xhigh`, and `max` controls for one discovered profile, pair that same public ID with Claude Code's [custom model option](https://code.claude.com/docs/en/model-config):
 
@@ -573,9 +769,11 @@ ANTHROPIC_CUSTOM_MODEL_OPTION_SUPPORTED_CAPABILITIES=effort,xhigh_effort,max_eff
 
 Gateway discovery can list multiple profiles; Claude Code's custom-model variables describe one option. Pairing the exact same ID augments that discovered row with the declared capabilities instead of creating a different route. `xhigh` and `max` remain explicit picker/request overrides: choosing the route does not silently force `max`, and `defaultEffort` applies only when Claude Code sends no effort.
 
-Selecting a profile on a root agent pins only that authenticated caller's Claude Code session tree. Legacy profiles inherit the exact account. Capability profiles inherit the root capability predicate (provider plus root logical/physical mapping), then use each child request's own model for capacity and dispatch; children cannot broaden the pool to accounts that do not satisfy the root predicate. Other sessions continue through ordinary better-ccflare routing. Switching the same root session back to a native Claude model clears its profile binding on the next root request.
+Selecting a profile on a root agent pins only that authenticated caller's Claude Code session tree. Legacy profiles inherit the exact account. Capability profiles inherit the root capability predicate (provider plus root logical/physical mapping), then use each child request's own model for capacity and dispatch; children cannot broaden the pool to accounts that do not satisfy the root predicate. Other sessions continue through ordinary HoV Router routing. Switching the same root session back to a native Claude model clears its profile binding on the next root request.
 
-Bindings are process-local, bounded, and restart-scoped. Their TTL matches `session_duration_ms`, and a restart clears every binding. Missing, paused, unavailable, rate-limited, or quota-exhausted exact accounts fail closed; capability profiles fail closed when no matching candidate remains, without falling back outside the profile. Configured provider and physical-model guards also fail closed (including the catalog-role reasons `catalog_role_unavailable` and `catalog_role_mismatch`), as does a conflicting `x-better-ccflare-account-id` header. Matching is exact: an OpenRouter account mapped to `fusion`, for example, does not satisfy a capability profile expecting provider `codex` and physical model `gpt-5.6-sol`. See [Account Routing Architecture](./routing-architecture.md#claude-code-model-route-profiles) for the request flow and inheritance boundary.
+Bindings are process-local and bounded. Their TTL matches `session_duration_ms`. A restart restores API-key callers' bindings from recent request history, best-effort; requests wait for that read at most 3 seconds, the newest sessions come back first, and a failed read keeps what it had already restored. Missing, paused, unavailable, rate-limited, or quota-exhausted exact accounts fail closed; capability profiles fail closed when no matching candidate remains, without falling back outside the profile. Configured provider and physical-model guards also fail closed (including the catalog-role reasons `catalog_role_unavailable` and `catalog_role_mismatch`), as does a conflicting `x-hov-router-account-id` header. Matching is exact: an OpenRouter account mapped to `fusion`, for example, does not satisfy a capability profile expecting provider `codex` and physical model `gpt-5.6-sol`. See [Account Routing Architecture](./routing-architecture.md#claude-code-model-route-profiles) for the request flow and inheritance boundary.
+
+When retrying the same request cannot succeed, the 503 also carries `x-should-retry: false`, so Claude Code shows the error at once instead of retrying it about ten times, and the message tells the user to choose another model with `/model`. That covers a missing account, an account paused manually, by the failure threshold, or waiting for reauthentication (every candidate, for a pool), an excluded provider, a provider or physical-model guard, `catalog_role_mismatch`, and a conflicting header. It also covers an exact account whose spent usage limit the provider reports as resetting more than 6 hours away, typically a weekly window, and an exact account benched by a rate limit whose provider-stated reset is more than 6 hours away: the message names the earliest reset time instead, and since an early limit reset can reopen the account sooner, resend after one. Pauses that clear on their own (overage, peak hours, a rate-limit window, or no recorded reason), rate limits that end within 6 hours or come from the Router's own cooldown, exhausted capacity that resets within 6 hours or at an unknown time, exhausted capacity in a capability pool, a failed lookup and `catalog_role_unavailable` send no retry instruction, and neither does a pool mismatch while another candidate's catalog has not loaded.
 
 ## Anthropic Degraded Mode
 
@@ -591,18 +789,18 @@ Environment values take precedence over the matching configuration-file fields. 
 
 | Environment variable | Configuration-file field | Default | Accepted value or bound |
 |---|---|---:|---|
-| `CCFLARE_ANTHROPIC_DEGRADED_MODE` | `anthropic_degraded_mode` | `off` | `off`, `observe`, or `enforce` |
-| `CCFLARE_ANTHROPIC_DEGRADED_LARGE_REQUEST_TOKENS` | `anthropic_degraded_large_request_tokens` | `100000` | `10000`–`2000000` tokens |
-| `CCFLARE_ANTHROPIC_DEGRADED_LARGE_REQUEST_BYTES` | `anthropic_degraded_large_request_bytes` | `262144` | `65536`–`16777216` bytes |
-| `CCFLARE_ANTHROPIC_DEGRADED_EVIDENCE_WINDOW_MS` | `anthropic_degraded_evidence_window_ms` | `30000` | `5000`–`300000` ms |
-| `CCFLARE_ANTHROPIC_DEGRADED_QUORUM` | `anthropic_degraded_quorum` | `2` | `2`–`8` distinct underlying accounts |
-| `CCFLARE_ANTHROPIC_DEGRADED_RETRY_MIN_MS` | `anthropic_degraded_retry_min_ms` | `5000` | `1000`–`60000` ms |
-| `CCFLARE_ANTHROPIC_DEGRADED_RETRY_FALLBACK_MS` | `anthropic_degraded_retry_fallback_ms` | `10000` | `1000`–`300000` ms |
-| `CCFLARE_ANTHROPIC_DEGRADED_RETRY_MAX_MS` | `anthropic_degraded_retry_max_ms` | `60000` | `5000`–`300000` ms |
-| `CCFLARE_ANTHROPIC_DEGRADED_RECOVERY_WINDOW_MS` | `anthropic_degraded_recovery_window_ms` | `30000` | `5000`–`300000` ms |
-| `CCFLARE_ANTHROPIC_DEGRADED_PROBE_LEASE_MS` | `anthropic_degraded_probe_lease_ms` | `600000` | `60000`–`900000` ms |
-| `CCFLARE_ANTHROPIC_DEGRADED_MAX_COHORTS` | `anthropic_degraded_max_cohorts` | `1024` | `1`–`10000` retained cohorts |
-| `CCFLARE_ANTHROPIC_DEGRADED_DIAGNOSTICS` | `anthropic_degraded_diagnostics_enabled` | `false` | Environment: `true`/`1` or `false`/`0`; file: JSON boolean |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_MODE` | `anthropic_degraded_mode` | `off` | `off`, `observe`, or `enforce` |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_LARGE_REQUEST_TOKENS` | `anthropic_degraded_large_request_tokens` | `100000` | `10000`–`2000000` tokens |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_LARGE_REQUEST_BYTES` | `anthropic_degraded_large_request_bytes` | `262144` | `65536`–`16777216` bytes |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_EVIDENCE_WINDOW_MS` | `anthropic_degraded_evidence_window_ms` | `30000` | `5000`–`300000` ms |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_QUORUM` | `anthropic_degraded_quorum` | `2` | `2`–`8` distinct underlying accounts |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_RETRY_MIN_MS` | `anthropic_degraded_retry_min_ms` | `5000` | `1000`–`60000` ms |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_RETRY_FALLBACK_MS` | `anthropic_degraded_retry_fallback_ms` | `10000` | `1000`–`300000` ms |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_RETRY_MAX_MS` | `anthropic_degraded_retry_max_ms` | `60000` | `5000`–`300000` ms |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_RECOVERY_WINDOW_MS` | `anthropic_degraded_recovery_window_ms` | `30000` | `5000`–`300000` ms |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_PROBE_LEASE_MS` | `anthropic_degraded_probe_lease_ms` | `600000` | `60000`–`900000` ms |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_MAX_COHORTS` | `anthropic_degraded_max_cohorts` | `1024` | `1`–`10000` retained cohorts |
+| `HOV_ROUTER_ANTHROPIC_DEGRADED_DIAGNOSTICS` | `anthropic_degraded_diagnostics_enabled` | `false` | Environment: `true`/`1` or `false`/`0`; file: JSON boolean |
 
 The retry values must also satisfy `retry min <= retry fallback <= retry max`. If the mode or any numeric policy setting is malformed, out of range, or violates that relationship, the entire policy resolves atomically to the built-in defaults (including mode `off`) and writes a warning. It never runs with a partially accepted policy. An invalid diagnostic flag separately leaves detailed diagnostics off and writes a warning.
 
@@ -624,20 +822,11 @@ Health never exposes exact request sizes, per-cohort/account/owner identifiers, 
 
 ### Detailed diagnostics
 
-`CCFLARE_ANTHROPIC_DEGRADED_DIAGNOSTICS=true` enables bounded, privacy-safe structured events after the next restart. The default is `false`. Each accepted line is written to stdout as JSON with `event: "anthropic_degraded_mode"` and is captured by journald in the production unit. Event kinds cover request risk, physical attempts, would-suppress/suppress decisions, quorum/probe/owner transitions, and terminal outcomes. Exact bounded byte/token estimates and boot-scoped opaque joins appear only in this stream.
+`HOV_ROUTER_ANTHROPIC_DEGRADED_DIAGNOSTICS=true` enables bounded, privacy-safe structured events after the next restart. The default is `false`. Each accepted line is written to stdout as JSON with `event: "anthropic_degraded_mode"` and is captured by journald in the production unit. Event kinds cover request risk, physical attempts, would-suppress/suppress decisions, quorum/probe/owner transitions, and terminal outcomes. Exact bounded byte/token estimates and boot-scoped opaque joins appear only in this stream.
 
 Detailed events never include prompts, reasoning, tool payloads, response bodies, credentials, raw account or session identifiers, endpoint URLs, or arbitrary serialized errors. Delivery is bounded and nonblocking; dropped events increment `droppedEvents` and cannot affect routing or lease cleanup. The application provides no public HTTP endpoint or queryable history for these records.
 
 Enable diagnostics only for a bounded observation window after verifying who can read the service journal and that journald has explicit size and time retention. See [Journal access and retention](./systemd.md#journal-access-and-retention). Disable diagnostics and restart when the window ends.
-
-For a WebSocket cache canary, export the bounded service journal window as JSONL and join it to the matching Codex trace. The analyzer accepts direct transport observations, logger JSON, and `journalctl -o json` records; it excludes duplicate or ambiguous identities and prints aggregate-only output:
-
-```sh
-journalctl -u ccflare-stack.service --since "2026-07-22 12:00:00 UTC" --until "2026-07-22 12:30:00 UTC" -o json > /tmp/codex-ws-observations.jsonl
-bun run packages/providers/src/providers/codex/analyze-trace.ts --cache-experiments --ws-observations /tmp/codex-ws-observations.jsonl /path/to/codex-trace-2026-07-22.jsonl
-```
-
-The raw journal export still contains ephemeral join identities and must be protected and deleted after analysis. The formatted report never emits request or attempt IDs, cohort hashes, account IDs, endpoints, model strings, prompts, or unknown action values.
 
 Model-family capacity handling is integrated into account selection and does not require a standalone feature flag. Fresh Anthropic `limits[]` telemetry is interpreted by scope: exhausted `session` and `weekly_all` windows exclude the account, while an exhausted `weekly_scoped` row excludes only requests for the matching model family when paid overage is confirmed unavailable. Stale, malformed, unrelated, or incomplete scoped telemetry fails open, and observed upstream capacity responses provide short-lived reactive evidence while telemetry catches up.
 
@@ -660,9 +849,9 @@ Route classes are derived from provider and credential shape, not from secret va
 | `local` | Local Ollama routes. |
 | `cloud-credential` | Cloud-credential routes such as Bedrock or Vertex AI. |
 
-`CCFLARE_IMPLICIT_FALLBACK_ALLOWED_CLASSES` and `CCFLARE_IMPLICIT_FALLBACK_DENIED_CLASSES` accept comma-separated, case-insensitive class names (duplicates are ignored). In an active mode, the conservative default denial set is `api-key,cloud-credential`; an allowed class removes that class from the denial set, and a denied class adds to it. The allowed list is therefore an exception list, not an exclusive allowlist. Malformed modes or class names resolve the entire policy to the built-in `off` policy and write a warning. The equivalent file fields are `implicit_fallback_mode`, `implicit_fallback_allowed_classes`, and `implicit_fallback_denied_classes`; environment values win per field.
+`HOV_ROUTER_IMPLICIT_FALLBACK_ALLOWED_CLASSES` and `HOV_ROUTER_IMPLICIT_FALLBACK_DENIED_CLASSES` accept comma-separated, case-insensitive class names (duplicates are ignored). In an active mode, the conservative default denial set is `api-key,cloud-credential`; an allowed class removes that class from the denial set, and a denied class adds to it. The allowed list is therefore an exception list, not an exclusive allowlist. Malformed modes or class names resolve the entire policy to the built-in `off` policy and write a warning. The equivalent file fields are `implicit_fallback_mode`, `implicit_fallback_allowed_classes`, and `implicit_fallback_denied_classes`; environment values win per field.
 
-The policy applies only to **implicit** normal and combo fallback. An explicit `x-better-ccflare-account-id` route, an exact model route profile, and a capability model route profile retain their own fail-closed admission and bypass this drain policy. This lets an operator stop accidental OpenRouter/API-key spillover while preserving intentional, explicitly selected routes.
+The policy applies only to **implicit** normal and combo fallback. An explicit `x-hov-router-account-id` route, an exact model route profile, and a capability model route profile retain their own fail-closed admission and bypass this drain policy. This lets an operator stop accidental OpenRouter/API-key spillover while preserving intentional, explicitly selected routes.
 
 ### Safe production activation example
 
@@ -670,12 +859,12 @@ For a deployment that should keep OAuth and local routes in the implicit pool wh
 
 ```sh
 # Stage first: no routing behavior changes, only policy observations.
-export CCFLARE_IMPLICIT_FALLBACK_MODE=observe
-export CCFLARE_IMPLICIT_FALLBACK_ALLOWED_CLASSES=oauth-subscription,local
-export CCFLARE_IMPLICIT_FALLBACK_DENIED_CLASSES=api-key,cloud-credential
+export HOV_ROUTER_IMPLICIT_FALLBACK_MODE=observe
+export HOV_ROUTER_IMPLICIT_FALLBACK_ALLOWED_CLASSES=oauth-subscription,local
+export HOV_ROUTER_IMPLICIT_FALLBACK_DENIED_CLASSES=api-key,cloud-credential
 
 # After review, switch the same environment to:
-# export CCFLARE_IMPLICIT_FALLBACK_MODE=enforce
+# export HOV_ROUTER_IMPLICIT_FALLBACK_MODE=enforce
 ```
 
 OpenRouter accounts classify as `api-key` and are consequently excluded from **implicit** fallback in the enforced example. OAuth and local accounts remain eligible. An explicit force route or capability profile can still select its declared route by design.
@@ -686,21 +875,38 @@ After an activation restart, inspect the service journal for the rate-limited te
 
 The front guard exposes its effective body limits and bounded counters at `GET /_guard/health`; monitor root and `runtime.limits` `maxRequestBodyBytes` and `maxBufferedRequestBodyBytes`, plus root `maxBodyReaders`, `requestDrainTimeoutMs`, `active`, `queued`, `bodyReaders`, `draining`, and `counters.oversizedRequestBodies`/`counters.requestDrainTimeouts`. Root `bodyReaders.reservationLimitBytes`, `reservedBytes`, and `reservedBytesPeak` show the aggregate budget, current reservation, and high-water mark. Useful journal terms are `guard_request_body_too_large`, `guard_request_drain_timeout`, `guard_queue_full`, `guard_body_reader_queue_full`, `guard_admission_error`, and `guard_draining`. These records contain bounded metadata only; request bodies and credentials are not logged.
 
-To roll back the drain, set `CCFLARE_IMPLICIT_FALLBACK_MODE=off` in the service environment and **restart** the process (run `systemctl daemon-reload` first if a systemd drop-in changed). Restarting clears the process-local policy snapshot and diagnostics; it does not alter account data or current production state outside that restart.
+To roll back the drain, set `HOV_ROUTER_IMPLICIT_FALLBACK_MODE=off` in the service environment and **restart** the process (run `systemctl daemon-reload` first if a systemd drop-in changed). Restarting clears the process-local policy snapshot and diagnostics; it does not alter account data or current production state outside that restart.
 
 ## Guard Request-Body and Admission Limits
 
 `GUARD_MAX_REQUEST_BODY_BYTES` bounds the request **wire** body retained by the local front guard. The managed deployment sets **32 MiB** (`33,554,432` bytes); valid values are 1 KiB through 32 MiB. `GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES` is the separate aggregate reservation budget, managed at **256 MiB** (`268,435,456` bytes). It may not exceed 256 MiB and must remain at least twice the per-request limit. At the defaults, the 256 MiB budget admits four worst-case 32 MiB bodies because each reserves 64 MiB. Invalid, missing, or incompatible settings are rejected before a managed restart. A declared `Content-Length` above the wire limit is rejected before buffering. Chunked or misleading uploads are counted as bytes arrive and stopped at that same limit; the guard drains the remainder so keep-alive parsing stays synchronized. The client receives `413` with error type `guard_request_body_too_large`.
 
-For limited inference paths (`/v1/messages` except `count_tokens`, and `/v1/complete`), the guard first reserves fair admission **before** attaching body listeners or buffering bytes. A valid `Content-Length` reserves twice its declared size (weighted admission); missing, chunked, invalid, or misleading lengths reserve twice the full per-request limit. The aggregate reservation prevents the retained-body total from exceeding its budget. `GUARD_MAX_BODY_READERS` is an independent reader-cardinality limit, not a managed pin: it and the byte budget can be tuned separately. A completed body keeps its reader slot until it acquires an upstream permit. Waiting readers are FIFO, so a large reservation at the head can intentionally block smaller later uploads until enough aggregate budget is released; this preserves fairness rather than bypassing the queue. Queue-full, shutdown, and abort decisions therefore happen before an unadmitted request can consume an aggregate body buffer. Other paths still receive the wire-size bound but do not consume a limited-path admission slot.
+For limited inference paths (`/v1/messages` except `count_tokens`, and `/v1/complete`), the guard first reserves fair admission **before** attaching body listeners or buffering bytes. A valid `Content-Length` reserves twice its declared size (weighted admission); missing, chunked, invalid, or misleading lengths reserve twice the full per-request limit. The aggregate reservation prevents the retained-body total from exceeding its budget. `GUARD_MAX_BODY_READERS` is an independent reader-cardinality limit, not a managed pin: it and the byte budget can be tuned separately. A completed body keeps its reader slot until it acquires an upstream permit.
 
-The OpenAI Responses endpoint applies the same 32 MiB bound to both the encoded request body and its decoded `gzip`, `deflate`, or `zstd` representation; compressed expansion cannot bypass the wire limit. Rejected, oversized, invalid-target, and shutdown uploads are drained only for the configured drain window (`GUARD_REQUEST_DRAIN_TIMEOUT_MS`). If the client does not finish, the guard destroys that request socket and emits `guard_request_drain_timeout`; this prevents a stalled peer from pinning a keep-alive connection or file descriptor indefinitely.
+Both the upstream-permit queue (`GUARD_MAX_ACTIVE`) and the body-reader queue share slots fairly between clients. When a slot frees, it goes to the waiter whose client holds the fewest slots of that kind; among equals, the oldest waiter wins, so one client's own requests keep their arrival order. A client is identified, in order, by:
+1. its Claude Code session (`X-Claude-Code-Session-Id`, which subagents send with their parent's ID);
+2. else the credential it presented;
+3. else one shared anonymous key.
 
-Both limits are restart-scoped in the guard process. Lower `GUARD_MAX_REQUEST_BODY_BYTES` and `GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES` as a compatible pair: keep the aggregate at least twice the lowered request limit. After a restart, observe naturally arriving authorized traffic rather than generating synthetic traffic, and confirm root and `runtime.limits` `maxRequestBodyBytes`/`maxBufferedRequestBodyBytes` in `/_guard/health`. Use root `bodyReaders.reservationLimitBytes`, `reservedBytes`, and `reservedBytesPeak` to compare the configured budget, current reservations, and high-water mark; correlate 413s with `guard_request_body_too_large` and `counters.oversizedRequestBodies`. No request content is retained in these diagnostics.
+The policy never leaves a slot idle while anyone waits. A busy batch session still gets every slot no other client is waiting for, but it can no longer make an interactive session wait behind its whole backlog. The client header is self-reported, so this shares capacity between well-behaved clients and is not an abuse control.
+
+`proxy_response` events carry `queueKey`, a per-process salted hash with its kind (`session:…`, `credential:…` or `anonymous`), and `queueKeyHeld`, the number of permits that client already held when this one was granted. Abort and deadline events (`client_aborted`, `guard_abort_unknown`, `guard_deadline_exceeded` and the other abort outcomes) carry `queueKey` too. Use them to group queue waits and abandonment by client. `/_guard/health` does not expose them.
+
+A limited request takes a permit for admission and hands it back before the guard reads its body. It then queues for an upstream permit. `queuedMs` on `proxy_response` measures only the wait for that upstream permit, not the initial admission wait or the time spent reading the request body.
+
+You cannot recover the exact time from acceptance to dispatch by subtracting `firstBodyByteMs` from `responseHeadersMs`. The first measures dispatch to the first body chunk; the second measures acceptance to response headers. Their difference misses the gap between headers and the first chunk and can be negative. For example, with dispatch at 20 ms, headers at 50 ms and the first chunk at 80 ms after acceptance, the subtraction gives `50 − 60 = −10 ms`, not 20 ms.
+
+A body-reader pick that does not fit the byte budget still blocks later, smaller uploads until enough aggregate budget is released. This preserves fairness rather than bypassing the queue. Queue-full, shutdown, and abort decisions therefore happen before an unadmitted request can consume an aggregate body buffer. Other paths still receive the wire-size bound but do not consume a limited-path admission slot.
+
+The OpenAI Responses endpoint applies the same 32 MiB bound to both the encoded request body and its decoded `gzip`, `deflate`, or `zstd` representation; compressed expansion cannot bypass the wire limit. Rejected, oversized, invalid-target, and shutdown uploads are drained only for the configured drain window (`GUARD_REQUEST_DRAIN_TIMEOUT_MS`). If the client does not finish, the guard destroys that request socket and emits `guard_request_drain_timeout`; this prevents a stalled peer from pinning a keep-alive connection or file descriptor indefinitely. A request whose client has already disconnected (for example, one that left while queued) or whose body has already been read has nothing to drain, so it does not emit that event.
+
+To change the permit limit while the guard runs, set `GUARD_MAX_ACTIVE_FILE` before starting it, then write the new number to that file. Write a temporary file and rename it over the old one, so the guard never reads half a number. `GUARD_MAX_BODY_READERS` and `GUARD_MAX_RECOVERY_WAITS` follow at their defaults for the new limit; one you set yourself stays put, and a body-reader pool smaller than the permit limit caps it. Root `maxActive` in `/_guard/health` shows the limit in force, and `runtime.limits.maxActive` keeps the one the guard started with; each change logs `guard_max_active_changed`. Raising the limit admits waiters at once. Lowering it cuts nothing off: open requests finish, and no new one is admitted until fewer than the new limit are open. Deleting the file returns to `GUARD_MAX_ACTIVE`. A file that cannot be read, or holds anything but an allowed integer, leaves the current limit in place and logs `guard_max_active_rejected`.
+
+Both request-body limits are restart-scoped in the guard process. Lower `GUARD_MAX_REQUEST_BODY_BYTES` and `GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES` as a compatible pair: keep the aggregate at least twice the lowered request limit. After a restart, observe naturally arriving authorized traffic rather than generating synthetic traffic, and confirm root and `runtime.limits` `maxRequestBodyBytes`/`maxBufferedRequestBodyBytes` in `/_guard/health`. Use root `bodyReaders.reservationLimitBytes`, `reservedBytes`, and `reservedBytesPeak` to compare the configured budget, current reservations, and high-water mark; correlate 413s with `guard_request_body_too_large` and `counters.oversizedRequestBodies`. No request content is retained in these diagnostics.
 
 ### Bun Proxy Body Admission
 
-The Bun proxy has a separate, process-local admission controller for authenticated body-bearing proxy routes. `CCFLARE_MAX_BUFFERED_REQUEST_BODY_BYTES` defaults to **256 MiB** (`268435456` bytes) and accepts only 256 MiB–1 GiB; the managed production deployment pins it to **1 GiB** (`1073741824` bytes). `CCFLARE_MAX_BODY_ADMISSION_QUEUE` defaults to **500** and accepts 0–5000. These settings neither share a reservation nor form a lock with the Node guard's 256 MiB encoded-buffer budget: each process protects its own work independently.
+The Bun proxy has a separate, process-local admission controller for authenticated body-bearing proxy routes. `HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES` defaults to **256 MiB** (`268435456` bytes) and accepts only 256 MiB–1 GiB; the managed production deployment pins it to **1 GiB** (`1073741824` bytes). `HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE` defaults to **500** and accepts 0–5000. These settings neither share a reservation nor form a lock with the Node guard's 256 MiB encoded-buffer budget: each process protects its own work independently.
 
 Before a proxy handler reads a request body, Bun reserves a fixed conservative weight of **8×** a canonical unencoded/`identity` `Content-Length`, up to the 32 MiB request limit. Zero reserves zero. Missing, chunked, malformed, over-limit, compressed, and unknown-encoding metadata — and any caller that must hold the full worst case up front, such as the OpenAI Responses routes while read, decompress, parse, and translate are in flight — instead reserve the worst case: `8 × 32 MiB = 256 MiB`, capped at the configured budget rather than claiming its entirety. At the managed **1 GiB** pin, that worst-case reservation admits four concurrent worst-case requests before a fifth queues; at 24-way concurrency the same 1 GiB budget admits roughly **5.3 MiB** bodies concurrently. The multiplier bounds weighted admitted work, not heap or RSS; it is an admission weight, not a direct measurement. Exact request-size enforcement remains with the downstream body readers.
 
@@ -708,9 +914,9 @@ Admission is FIFO: a request at the head may intentionally block smaller later b
 
 ## Outbound Proxy
 
-better-ccflare can route all of its outbound HTTP(S) traffic — provider requests, OAuth flows, usage polling, and webhooks — through an explicit forward proxy using HTTP CONNECT. This is useful for enterprises that want every egress connection from better-ccflare to pass through a security/inspection proxy.
+HoV Router can route all of its outbound HTTP(S) traffic — provider requests, OAuth flows, usage polling, and webhooks — through an explicit forward proxy using HTTP CONNECT. This is useful for enterprises that want every egress connection from the router to pass through a security/inspection proxy.
 
-Configure it via the `BETTER_CCFLARE_OUTBOUND_PROXY` environment variable (or the equivalent `outbound_proxy` config file key); env var takes precedence over the config file value, matching the pattern used elsewhere in this doc. A dedicated variable is used instead of the conventional `HTTPS_PROXY`/`HTTP_PROXY` because those affect every process on the machine by convention — a dedicated variable lets operators scope the proxy to just this application (e.g. via MDM/provisioning) without redirecting traffic for every other tool.
+Configure it via the `HOV_ROUTER_OUTBOUND_PROXY` environment variable (or the equivalent `outbound_proxy` config file key); env var takes precedence over the config file value, matching the pattern used elsewhere in this doc. A dedicated variable is used instead of the conventional `HTTPS_PROXY`/`HTTP_PROXY` because those affect every process on the machine by convention — a dedicated variable lets operators scope the proxy to just this application (e.g. via MDM/provisioning) without redirecting traffic for every other tool.
 
 Loopback destinations (`localhost`, `127.0.0.0/8` addresses, `::1`) are always exempt and never routed through the configured proxy, so local testing setups (e.g. a local Ollama or LiteLLM instance) keep working unaffected.
 
@@ -718,173 +924,181 @@ If the forward proxy performs TLS interception (MITM), such as an LLM security/i
 
 This setting operates at the transport layer and is unrelated to a per-account `custom_endpoint`, which is a URL/routing-level override rather than a proxy.
 
-Coverage spans both the running server process and CLI-only commands that never start the server (e.g. `better-ccflare --add-account`, `--reauthenticate`) — account management and OAuth flows invoked directly from the CLI are proxied the same way; the one carve-out is the embedded database-maintenance worker threads, which run in their own global scope outside this wrapper, but they make no outbound HTTP requests themselves so no traffic escapes unproxied through them.
+Coverage spans both the running server process and CLI-only commands that never start the server (e.g. `hov-router --add-account`, `--reauthenticate`) — account management and OAuth flows invoked directly from the CLI are proxied the same way; the one carve-out is the embedded database-maintenance worker threads, which run in their own global scope outside this wrapper, but they make no outbound HTTP requests themselves so no traffic escapes unproxied through them.
 
 ## Alerts
 
-better-ccflare can emit threshold and anomaly alerts and deliver them via webhook and the dashboard. Alerts are persisted to the same database as requests and deduplicated per cooldown bucket; persistence is best-effort — a database failure is logged and skipped rather than failing the request or crashing the proxy. All `ALERT_*` env vars have equivalent config-file fields (`alert_daily_spend_usd`, `alert_tokens_per_hour`, `alert_request_tokens`, `alert_anomaly_enabled`, `alert_anomaly_interval_minutes`, `alert_cooldown_minutes`, `alert_webhook_url`, `alert_webhook_types`); env vars take precedence.
+HoV Router runs a **stateful Incident Engine** backed by the SQLite `incidents` table. Instead of appending a new log row every hour while a problem continues, each standing condition maps to **one durable incident** keyed by a deterministic fingerprint (`rule_id:scope`). A partial unique index (`WHERE status IN ('pending', 'open')`) guarantees at most one open incident per fingerprint, surviving process restarts.
+
+Each incident moves through `pending` (optional hold-down) → `open` → `resolved`. Level-triggered probes reconcile pool, account, runtime, storage, and catalog state every 30 seconds (plus on usage polls and catalog refreshes), automatically resolving incidents as soon as the underlying condition clears.
+
+All `ALERT_*` environment variables have equivalent lowercase config-file fields (`alert_webhook_url`, `alert_rule_overrides`, `alert_daily_spend_usd`, `alert_tokens_per_hour`, `alert_request_tokens`); environment variables take precedence.
 
 | Variable | Purpose | Default | Example |
 |----------|---------|---------|---------|
-| `ALERT_DAILY_SPEND_USD` | Fire a warning alert when aggregate spend since local midnight meets or exceeds this USD amount. Clamped to `[0, 1000000]`; `0` disables | `0` | `ALERT_DAILY_SPEND_USD=25` |
-| `ALERT_TOKENS_PER_HOUR` | Fire a warning alert when total tokens consumed in the trailing hour meets or exceeds this count. `0` disables | `0` | `ALERT_TOKENS_PER_HOUR=500000` |
-| `ALERT_REQUEST_TOKENS` | Fire a critical alert when a single request's total token count meets or exceeds this value. `0` disables | `0` | `ALERT_REQUEST_TOKENS=200000` |
-| `ALERT_ANOMALY_ENABLED` | Run periodic anomaly detection over recent requests (token outliers, output blowups, runaway loops, model misrouting). Accepts `1`/`true`/`0`/`false` | `false` | `ALERT_ANOMALY_ENABLED=true` |
-| `ALERT_ANOMALY_INTERVAL_MINUTES` | Cadence of anomaly-detection sweeps, in minutes. Clamped to `[5, 1440]` | `15` | `ALERT_ANOMALY_INTERVAL_MINUTES=30` |
-| `ALERT_ANOMALY_LOOP_MIN_REQUESTS` | Minimum request count in the detection window before the runaway-loop detector will flag a burst, keyed per account + model + project + agent (with the `x-claude-code-session-id` header as an attribution fallback). Set above the rate a single legitimate worker reaches in the window so a true loop (50+ req/min) stands out. Clamped to `[5, 1000]` | `25` | `ALERT_ANOMALY_LOOP_MIN_REQUESTS=50` |
-| `ALERT_COOLDOWN_MINUTES` | Per-alert-type-and-scope cooldown bucket size in minutes — within a bucket, only the first alert is persisted and delivered (no SSE storms or duplicate webhooks). Clamped to `[1, 1440]` | `60` | `ALERT_COOLDOWN_MINUTES=120` |
-| `ALERT_WEBHOOK_URL` | `http(s)` URL to receive `POST` deliveries of alert payloads (see "Webhook delivery" below for the body shape). Unset = no webhook delivery. Must be a valid URL or the setter rejects it | unset | `ALERT_WEBHOOK_URL=https://example.com/alerts` |
-| `ALERT_WEBHOOK_TYPES` | Comma-separated webhook allowlist. A nonempty parsed list admits exactly the named types, including quiet and opt-in types. An empty parsed list for a recognized Discord webhook suppresses cache-efficiency observations (opening, critical, and recovery) and unknown-model catalog observations; monitoring-blindness alerts (including cache telemetry gaps and recovery), urgent/auth/capacity alerts, and actual stale-policy rewrite warnings remain eligible. A generic non-Discord destination with an empty parsed list admits all types except `codex_role_target_changed` and `codex_pin_superseded`; these two informational types remain opt-in for Discord too. Unknown type names are rejected when the setting is written | unset (destination-specific defaults) | `ALERT_WEBHOOK_TYPES=auth_failure,model_routing_drift` |
+| `ALERT_WEBHOOK_URL` | `http(s)` URL for outbound incident notifications (see [Webhook delivery](#webhook-delivery)). Unset = dashboard-only | unset | `ALERT_WEBHOOK_URL=https://discord.com/api/webhooks/...` |
+| `ALERT_RULE_OVERRIDES` | Sparse JSON object overriding specific rules to `"page"`, `"advisory"`, or `"off"` (replaces `ALERT_WEBHOOK_TYPES`). Unknown rule IDs or invalid tiers are rejected when written | `{}` | `ALERT_RULE_OVERRIDES='{"catalog.new_model":"page","codex.catalog_stale":"advisory"}'` |
+| `ALERT_DAILY_SPEND_USD` | Activates `budget.daily_spend` when aggregate spend since local midnight meets or exceeds this USD amount. Clamped to `[0, 1000000]`; `0` disables | `0` | `ALERT_DAILY_SPEND_USD=25` |
+| `ALERT_TOKENS_PER_HOUR` | Activates `budget.tokens_per_hour` when trailing 1-hour tokens meet or exceed this count; `0` disables | `0` | `ALERT_TOKENS_PER_HOUR=500000` |
+| `ALERT_REQUEST_TOKENS` | Activates `budget.request_tokens` when a single request's total tokens meet or exceed this count; `0` disables | `0` | `ALERT_REQUEST_TOKENS=200000` |
 
-An explicitly empty `ALERT_WEBHOOK_TYPES` environment variable overrides the saved file value and parses as an empty list; only an unset environment variable falls back to the file's `alert_webhook_types`. Webhook admission does not suppress alert history or dashboard SSE; history persistence remains best-effort as described above.
+### Three notification planes
 
-In addition to threshold alerts, an `auth_failure` alert (severity `critical`) fires automatically when an OAuth account's refresh token fails definitively (e.g. `invalid_grant`) and the account is marked `requires_reauth`. It is deduplicated by the same cooldown bucket as the threshold alerts.
+Every rule belongs to one of three tiers (customizable per rule in `/alerts` → **Rules** or via `ALERT_RULE_OVERRIDES`):
 
-"Scope" for the anomaly detectors (`anomaly_token_outlier`, `anomaly_output_blowup`, `anomaly_runaway_loop`) is the account/model pairing the anomaly was detected on, not the individual request — two outlier spikes on the same account and model within one cooldown bucket collapse into a single delivered alert, while a spike on a different account or model always gets its own bucket, even within the same window.
+1. **`page`** — urgent, actionable failures. Drives the sidebar Alerts badge (`counts.attention` = open, unacknowledged, unsnoozed `page` incidents), appears in `/alerts` → **Active**, and notifies the configured webhook.
+2. **`advisory`** — maintenance and catalog items (new models, era price mismatches, unpriced closed windows, Combos routing reviews, data retention failures). Shown in `/alerts` → **Advisories** without incrementing the nav badge or paging Discord.
+3. **`off`** — disabled. Existing open incidents for a rule turned `off` are resolved automatically.
 
-Alerts are listed on the dashboard and via the API; unacknowledged counts surface in `/health`. Persistence uses dialect-appropriate conflict handling (`INSERT OR IGNORE` on SQLite, `ON CONFLICT (id) DO NOTHING` on PostgreSQL), so alerts work identically on both backends.
+### Built-in incident rules
 
-### Recorded cache health
+| Rule ID | Default tier | Hold-down | Auto-resolves | Condition |
+|---------|--------------|-----------|---------------|-----------|
+| `account.auth_required` | `page` | `0` | Yes | OAuth refresh failed terminally (`requires_reauth = 1`), or the provider answered an account's API key with `401` at least three times over at least a minute and accepted it on no request in between; the account stays in rotation, and the next request on which the key is accepted resolves it. Escalates to `critical` if it removes the last routable account in the pool |
+| `account.org_refused` | `page` | `0` | Yes | Anthropic returned `403 permission_error` (`oauth_not_allowed_for_organization`) on traffic or usage poll |
+| `account.payment_required` | `page` | `0` | Yes | Upstream rejected requests with HTTP `402 Payment Required` |
+| `pool.exhausted` | `page` | `5m` | Yes | Every non-paused account in an active provider pool is unavailable (exhausted, cooling down, or broken) |
+| `route.failed_closed` | `page` | `0` | Yes | A catalog-role or approved-line route profile refused a request because no account had a matching catalog target |
+| `route.silent_downgrade` | `page` | `0` | No | A combo override downgraded the family's canonical latest model to an older model in the same family |
+| `upstream.unreachable` | `page` | `2m` | Yes | Consecutive transport failures reaching an upstream provider from this host. While open, inhibits per-account pages for that provider |
+| `storage.corrupted` | `page` | `0` | Yes | Scheduled SQLite integrity check reported `corrupt` |
+| `storage.disk_full` | `page` | `0` | Yes | Host disk full: start reserve spent or log-file write failures |
+| `runtime.writer_unhealthy` | `page` | `1m` | Yes | Async database writer or usage worker reported an unhealthy/error state |
+| `integration.member_notice_failed` | `page` | `0` | Yes | Member notice receiver refused a signed notice (for example `401` signature mismatch); resolves automatically on the next successful delivery |
+| `codex.pin_unavailable` | `page` | `0` | Yes | A Codex account pins a family to a model absent from its own fresh catalog |
+| `codex.family_line_missing` | `page` | `0` | Yes | A Codex account's own catalog lacks the model line a Claude family follows, so that family takes a catalog slot |
+| `codex.catalog_stale` | `page` | `0` | Yes | A Codex account's own catalog is past freshness (4 refresh intervals) and its latest refresh failed |
+| `codex.identity_stale` | `page` | `0` | Yes | `HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE` is stale (>30d), missing, or unreadable (ignored when `HOV_ROUTER_CODEX_CLIENT_VERSION` is set) |
+| `telemetry.cache_gap` | `page` | `0` | Yes | Native-cache requests dropped below 80% recorded usage coverage on ≥15 recent requests after healthy prior reporting (monitoring blindness only, never low cache reuse) |
+| `catalog.new_model` | `advisory` | `0` | Yes | `models.dev` lists a newly released first-party model missing from `CLAUDE_MODEL_IDS`, `LIST_PRICE_ERAS`, or Codex lines (filtering `*-healthcare` variants) |
+| `catalog.unknown_model` | `advisory` | `0` | Yes | Requests, responses, or advisor calls referenced a Claude model ID absent from `CLAUDE_MODEL_IDS` (one incident per model ID) |
+| `catalog.era_rate_mismatch` | `advisory` | `0` | Yes | Bundled `LIST_PRICE_ERAS` rates disagree with `models.dev` |
+| `catalog.unpriced_window` | `advisory` | `0` | Yes | A closed usage window has tokens for a model `LIST_PRICE_ERAS` could not price |
+| `account.routing_review` | `advisory` | `0` | Yes | An account has a pending Combos managed-routing decision |
+| `storage.retention_failed` | `advisory` | `0` | Yes | Latest hourly data-retention pass exited with an error |
+| `budget.daily_spend` | `off` (auto-`page` when threshold > 0) | `0` | Yes | Daily estimated spend met or exceeded `ALERT_DAILY_SPEND_USD` |
+| `budget.tokens_per_hour` | `off` (auto-`page` when threshold > 0) | `0` | Yes | Rolling 1-hour tokens met or exceeded `ALERT_TOKENS_PER_HOUR` |
+| `budget.request_tokens` | `off` (auto-`page` when threshold > 0) | `0` | No | Single request total tokens met or exceeded `ALERT_REQUEST_TOKENS` |
 
-Cache monitoring defaults to enabled in the application, independently of `ALERT_ANOMALY_ENABLED`. Implementation or merge does not change the running service; production rollout requires a separate approved deployment from main. Keep the existing webhook destination and any nonempty `ALERT_WEBHOOK_TYPES` or saved `alert_webhook_types` unchanged during implementation. For a recognized Discord webhook, an empty parsed allowlist keeps `cache_efficiency_low`, `cache_efficiency_critical`, and efficiency recovery quiet, while `cache_telemetry_gap` and telemetry recovery (`cache_efficiency_recovered`) remain eligible. A nonempty exact allowlist can opt into any of these four type names; naming the shared `cache_efficiency_recovered` type includes both efficiency and telemetry recoveries. A generic non-Discord destination with an empty parsed list admits all four types.
-
-| Variable | Purpose | Default |
-|----------|---------|---------|
-| `ALERT_CACHE_HEALTH_ENABLED` | Background evaluation on/off; accepts `1`/`true`/`0`/`false` | `true` |
-| `ALERT_CACHE_HEALTH_THRESHOLD_PERCENT` | Warning threshold for recorded input-token reuse; integer clamped to `[1, 100]` | `90` |
-| `ALERT_CACHE_HEALTH_DURATION_MINUTES` | Consecutive qualified evidence duration; rounded up to a whole ten-minute bucket and clamped to `[10, 1440]` | `30` |
-| `ALERT_CACHE_HEALTH_MIN_REQUESTS` | Minimum successful measured requests per reuse bucket, or eligible completions per telemetry bucket; integer clamped to `[1, 1000000]` | `10` |
-| `ALERT_CACHE_HEALTH_MIN_INPUT_TOKENS` | Minimum total input tokens per reuse bucket; integer clamped to `[1, 1000000000]` | `100000` |
-| `ALERT_CACHE_HEALTH_REMINDER_MINUTES` | Elapsed time between reminders while fresh bad traffic continues; integer clamped to `[1, 43200]` | `360` |
-
-The corresponding file keys are lowercase (for example, `alert_cache_health_duration_minutes`). Environment values take precedence. Invalid or nonfinite numeric settings fall back to the shared policy default; finite numbers are clamped and fractional values are rounded down, except duration, which rounds up to a whole bucket. The `/api/insights/alerts/config` payload exposes optional `cacheHealthEnabled`, `cacheHealthThresholdPercent`, `cacheHealthDurationMinutes`, `cacheHealthMinRequests`, `cacheHealthMinInputTokens`, and `cacheHealthReminderMinutes`. Older clients and partial updates preserve omitted cache settings without saving environment overrides into those fields.
-
-Every five minutes the service examines up to three completed ten-minute buckets, with a two-minute settlement delay. Buckets are processed chronologically once per account generation/provider/physical model and per provider/physical model. The physical model prefers recorded response usage over routing fallbacks. State and alert history are committed together; only the winning evaluator publishes. Persisted streaks support durations longer than the thirty-minute catchup bound. Restarting does not replay older traffic, and missing buckets break incomplete streaks without recovering an active incident. Policy changes reset incompatible incomplete streaks. No cache scan is performed on an inference request.
-
-Recorded reuse is the unrounded, token-weighted ratio `cache_read / (uncached_input + cache_read + cache_creation)`, expressed as a percent. It is not an average of request percentages or the fraction of requests with any cache hit. A default reuse bucket needs at least ten measured successful requests, 100,000 total input tokens, and 90% usable stored-usage coverage. Coverage is measured requests divided by eligible successful completions; unavailable and invalid stored usage reduce coverage. Failed, cancelled, truncated, internal keepalive, and known zero-input requests are excluded. NULL values remain unavailable except for protocol-specific absent cache-write counters that normalize to zero. Historical rows without a recorded account generation are unclassified rather than attributed to a potentially recreated account.
-
-Three qualifying buckets below 90% open a warning. A scope with two earlier qualifying healthy buckets within 24 hours can instead open or escalate to critical after one qualifying bucket below `min(50, warning threshold)` that also has at least 30 measured requests; thinner buckets below that threshold still count toward the warning streak. Reuse recovers after two qualifying buckets at `min(100, warning threshold + 2)` or better. Telemetry has an independent incident: after a prior reporting baseline of at least 95% coverage, three buckets below 80% stored coverage open a gap alert, each requiring at least ten eligible completions but no measured-token floor. Two buckets with at least ten eligible completions and at least 90% coverage recover that gap; restored records can still show poor reuse. No traffic is never recovery. An incident has one opening, at most one escalation, fresh-traffic reminders no sooner than six elapsed hours by default, and one recovery. Acknowledging an alert is not recovery.
-
-Native Anthropic, Codex, and official xAI cache routes are eligible without requiring a previous hit. Other routes enroll after recorded positive reuse; that enrollment carries into subsequent all-zero buckets. Unsupported zero-only routes stay unclassified. Providers aggregate eligible account buckets before applying sample floors, so several small accounts can qualify together. A redundant single-account provider opening is suppressed when that account is already covered. Suppression does not leave an invisible active provider incident; new multi-account problems can still open, and an earlier real provider opening retains its recovery notification.
-
-Messages include account display names, provider, model, the UTC evidence window, request/token counts, recorded reuse, zero-hit share, and stored coverage. They contain no prompts or session identifiers. Sparse traffic, first-turn misses and cold traffic may not qualify; these sample and time guards do not prove a warmed prefix. Some adapters synthesize numeric compatibility zeros when cache fields are absent, so a recorded zero cannot distinguish a true miss from missing upstream cache telemetry. A telemetry alert means **cache usage is unavailable in request records**, not that the upstream stopped reporting. Neither alert proves a cache-backend cause.
-
-History persistence is not a delivery receipt. Webhooks remain best effort, with no outbox or delivery replay after an outage. Stop, disable, and reconfiguration invalidate pending evaluations and cancel pending cache webhook fetches. An atomic database batch already admitted can finish before awaited shutdown completes; an invalidated evaluation cannot publish it. A transport failure can therefore leave an alert in dashboard history without a delivered Discord message.
-
-### Codex catalog alerts
-
-Six alert types report on each Codex account's own model catalog, its family pins (fable, opus, sonnet, haiku), [catalog-role route profiles](#catalog-role-codex-profiles), and the verified Codex CLI version record. Messages carry account names, family names, route-profile ids, and model slugs; never credentials, file paths, or emails.
-
-| Type | Severity | Fires when | Dedup | Empty allowlist delivers |
-|------|----------|------------|-------|--------------------------|
-| `codex_role_target_changed` | `info` | A successful read of an account's own catalog puts a different model at a family's role than the previous own catalog in this process did. Unpinned families follow the new target | Content-addressed: once per account, family, and new target | No (opt-in) |
-| `codex_pin_superseded` | `info` | A family pinned on the account names a model the account's own fresh catalog still offers but no longer puts at that role | Content-addressed: once per account, family, pin, and role target | No (opt-in) |
-| `codex_pin_unavailable` | `warning` | A family pinned on the account names a model absent from the account's own fresh catalog; that family's requests on the account may fail until the pin changes | Content-addressed: once per account, family, and pin | Yes |
-| `codex_catalog_stale` | `warning` | The account's last successful own catalog is older than four refresh intervals (one hour at the 15-minute cadence) **and** its latest refresh attempt failed. Routing keeps serving the last-good catalog. An account that never loaded a catalog of its own is not reported. Checked once per refresh cycle | Cooldown bucket per account | Yes |
-| `codex_route_role_unavailable` | `warning` | A catalog-role route profile failed closed and refused the request: no own-catalog role target exists yet (`catalog_role_unavailable`), or the account's effective mapping pins a different model than the role target (`catalog_role_mismatch`) | At most one report per minute per profile, account, and reason, then a cooldown bucket per that scope | Yes |
-| `codex_identity_record_stale` | `warning` | Only when `CCFLARE_CODEX_VERIFIED_VERSION_FILE` is set: the record is older than its 30-day freshness window, missing, unreadable, or the configured path is not absolute, meaning the managed updater has stalled. A valid explicit `CCFLARE_CODEX_CLIENT_VERSION` takes precedence over the record and suppresses this alert. Checked once per refresh cycle | Cooldown bucket per failure kind | Yes |
-
-Content-addressed alerts derive their id from the state itself, so a standing condition is recorded and delivered once rather than on every 15-minute republication; only a change in the fields its Dedup cell lists produces a new alert. An intentional pin is never an error just because a newer model exists: a superseded pin is `info`, and only a pin the catalog no longer offers is a `warning`.
-
-Catalogs are held in memory only. The first own-catalog read after a restart, or after an account is recreated, is a baseline, so a role target that changed across a restart is not alerted (#387). Pin alerts are still evaluated on that first read.
-
-An empty `ALERT_WEBHOOK_TYPES` delivers the four warning types and keeps the two `info` types in the dashboard, SSE stream, and alert history. An operator with a non-empty allowlist must add `codex_pin_unavailable`, `codex_catalog_stale`, `codex_route_role_unavailable`, and `codex_identity_record_stale` to receive them by webhook, plus either `info` type if wanted.
+**Noise-suppression guarantees:**
+- **Hold-down (`for`):** transient blips on `pool.exhausted` (5m), `upstream.unreachable` (2m), and `runtime.writer_unhealthy` (1m) stay `pending` and never page if they recover before the hold-down expires.
+- **Inhibition:** when `upstream.unreachable` is open for a provider, per-account pages for that provider are suppressed until upstream reachability returns.
+- **Flap grace:** re-opening the same fingerprint inside its reopen grace window (15–60 minutes) updates the incident in SQLite without re-paging Discord.
+- **No per-account utilization spam:** individual account 5-hour/7-day utilization ceilings are normal load-balancing behavior and do not page; only whole-pool exhaustion (`pool.exhausted`) pages.
+- **Retired settings:** legacy keys (`alert_webhook_types`, `alert_cooldown_minutes`, `alert_cache_health_*`, `alert_usage_window_*`, `alert_anomaly_*`) and their `ALERT_*` env vars remain inert on disk and are ignored without startup failure. See [Stateful Incident Engine](hov-router-migration.md#stateful-incident-engine).
 
 ### Webhook delivery
 
-Every webhook `POST` carries an explicit `User-Agent: better-ccflare-alerts/1.0` header (some receivers, including Discord, reject generic default user agents). Delivery is fire-and-forget with a ten-second timeout and never fails the request that triggered the alert; a non-2xx response is logged as a warning with the status code but never with the URL, since a webhook URL — Discord's especially — embeds a bearer-equivalent secret token. Network exception text is also omitted because it can contain the URL.
+Every webhook `POST` or `PATCH` carries `User-Agent: hov-router-alerts/1.0`, retries up to 3 attempts on `429` (honoring `Retry-After`) or `5xx`/network failures with a 10-second timeout, and records any persistent delivery error on the incident and in `GET /api/alerts` (`webhook.lastError`) so silent webhook failures surface in the dashboard. Webhook URLs and secrets are never written to logs or error messages.
 
-If `ALERT_WEBHOOK_URL` resolves to a Discord webhook endpoint (host `discord.com`, `discordapp.com`, `ptb.discord.com`, or `canary.discord.com`, path starting with `/api/webhooks/`), the body is shaped for Discord instead of the generic form: `{ "content": "...", "allowed_mentions": { "parse": [] } }`. `content` is a human-readable Markdown rendering with bold severity and condition, the affected account/model, impact, action, and guidance for finding evidence in the dashboard or server logs. The original raw observation remains in alert history, subject to best-effort persistence. Discord content is capped at 2000 codepoints (Discord's hard limit); a longer message is cut and the cut point states how many characters were omitted.
+- **Discord webhooks** (`discord.com`, `discordapp.com`, `ptb.discord.com`, `canary.discord.com` under `/api/webhooks/`): sent with `POST ?wait=true` using structured, color-coded Discord embeds (`username: "HoV Router"`, `allowed_mentions: { parse: [] }`), with UUIDs and `@everyone`/`@here` mentions sanitized. The returned `message.id` is stored on the incident so severity escalations and auto-resolutions **edit the original Discord message in place** (`PATCH /messages/<id>`) instead of posting duplicate channel clutter. If the message was deleted (`404`), the engine falls back cleanly to a fresh `POST`.
+- **Generic webhooks:** receive structured JSON payloads `{ "type": "incident", "event": "opened" | "updated" | "resolved", "incident": { ... } }`.
+- **Test delivery:** `POST /api/alerts/test` (or **Send test alert** in `/alerts` → **Rules**) sends a synthetic test embed/payload and returns HTTP status and error details without opening a real incident.
 
-Any other URL keeps the original body shape, `{ "type": "alert", "alert": { ... } }`, unchanged.
+### Local reset announcements
+
+Off by default. Choose one source in the server environment or `hov-router.json`:
+
+- Offline: `HOV_ROUTER_RESET_ADVISORIES_FILE` (`reset_advisories_file`), an absolute path on the server.
+- Signed HTTPS: `HOV_ROUTER_RESET_ADVISORIES_URL` (`reset_advisories_url`) and `HOV_ROUTER_RESET_ADVISORIES_PUBLIC_KEY` (`reset_advisories_public_key`), an independently obtained Ed25519 public key. There is no default publisher.
+
+Environment values override each setting, including an empty string to clear it. Clear all three to turn the feature off. Restart after changes. See [format, privacy, observations and withdrawal](reset-advisories.md).
+
+### Member notices
+
+Member notices are reset events for HoV members: new banked resets, a wave of banked resets about to expire, and weekly limits that appear to have reset early. The router detects them and sends each one, signed, to a receiver you run. House of Vibe's receiver stores the event, holds it for an operator's review, and then posts the member message with the vendor's help link. The router never posts to Discord itself. An event names only its kind, the provider (`codex` or `claude`), when it was detected, the wave's expiry and the lead time. It never names an account, an email, a count or an address.
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `MEMBER_NOTICE_WEBHOOK_URL` | `https` address of the receiver's intake route. Unset or empty means member notices are off. The config file key is `member_notice_webhook_url` | unset |
+| `MEMBER_NOTICE_SIGNING_SECRET` | The secret each request is signed with. The receiver holds the same value. The config file key is `member_notice_signing_secret` | unset |
+
+For both, the environment variable wins over the config file key, including when it is set to an empty value. Neither has an API or dashboard setter, and the settings API never returns either value. `GET /api/alerts/config` reports only `memberNotices.state`:
+
+- `off`: no address is set.
+- `invalid_address`: the address is not an `https` URL. This is checked before the secret.
+- `missing_secret`: the address is valid, but no signing secret is set. An empty or blank value counts as unset.
+- `on`: both are set.
+
+In the `invalid_address` and `missing_secret` states the server logs one warning at startup, which names neither value.
+
+A background pass runs every minute, starting 30 seconds after startup. It does nothing while the state is not `on`, so no notice is claimed while the receiver could not receive it.
+
+| Notice | Sent when | Sent at most |
+|--------|-----------|--------------|
+| New banked resets | A wave of Codex banked resets appeared, it holds at least one credit that arrived after the router's first read of that account, and no new credit has joined it for 30 minutes. A wave whose newest credit was first seen more than 24 hours ago is never announced | Once per wave |
+| Expiry reminder | 3 days and 1 day before the earliest expiry in a wave. Each reminder is sent only in the 6 hours after its time arrives, never later | Once per wave and lead time |
+| Early weekly reset | At least two accounts of one provider group (Codex, or Claude across Anthropic API and Claude OAuth accounts) show a weekly window that opened early between 10 and 60 minutes ago. An account's early reset is ignored when a router redemption on it (in any state but refused) or a credit recorded as redeemed happened after the weekly window that ended early began | Once per provider group per 6 hours, also across several router processes sharing one database |
+
+Each event is a JSON object with these fields, in this order:
+
+| Field | Value |
+|-------|-------|
+| `version` | `1` |
+| `noticeKey` | `grant:<wave id>`, `remind:<wave id>:<3d or 1d>` or `early:<codex or claude>:after:<minute or none>`. The receiver should store one event per key |
+| `kind` | `grant`, `reminder` or `early_reset` |
+| `provider` | `codex` or `claude`. New banked resets and expiry reminders are always `codex` |
+| `detectedAt` | ISO 8601 time the router claimed the notice |
+| `waveExpiresAt` | ISO 8601 expiry of the wave, or `null`. Always set for a reminder; `null` for an early reset and for a wave with no expiry |
+| `lead` | `3d` or `1d` for a reminder, otherwise `null` |
+
+The router builds the body when it claims the notice, so every retry sends the same bytes. Each request is signed with a v1 HMAC scheme. `X-Request-Signature` is `v1=` followed by the hex HMAC-SHA256, under the signing secret, of five lines: the method, the address's path, the timestamp, the request id, and the body's SHA-256 in hex. `X-Request-Timestamp` is in milliseconds, `X-Request-Id` is a fresh UUID, and `X-Key-Version` is `1`. A request is signed when it is sent, so a retry carries a new timestamp and request id. The secret itself is never sent. House of Vibe's receiver refuses a request more than 5 minutes old, so the router's clock must be within 5 minutes of the receiver's. Each request carries the same `User-Agent` as alert webhooks and a ten-second timeout.
+
+Each notice is sent once. A pass leases a due notice for 60 seconds, so two passes never send the same one. A `5xx` answer or a network error retries after 1 minute, doubling to at most 30 minutes; House of Vibe's receiver answers `503` until its own secret is set. A `429` waits for its `Retry-After` value. Redirects are not followed. Any other answer stops retrying and opens an `integration.member_notice_failed` incident (default tier `page`, severity `warning`), which resolves automatically once a subsequent notice succeeds. That includes a `3xx`, a `400` (the receiver rejected the body) and a `401` (the receiver refused the signature, usually because the two secrets differ). That incident carries the status code or a fixed reason, never the address, the secret or a response body. A notice that is still undelivered when it expires is dropped without an incident: 24 hours after a new-resets notice is claimed, at the end of a reminder's 6-hour window, and 1 hour after an early-reset notice is claimed. On shutdown the pass starts no further send and waits for a send already in flight to record its result, so a restart does not send that notice again. Logs never contain the address, the secret, an error message or a response body.
+
+The early-reset notice is an inference from usage polls, not a provider announcement, and it misses some resets:
+
+- An account with no usage poll in the window has no window record, so idle accounts are not counted.
+- Only weekly windows are read; a reset of only the 5-hour window is not detected.
+- A genuine early reset in the same weekly window as a redemption on that account is treated as the redemption.
+- Two accounts pair only when both early opens fall in the same 50-minute span (10 to 60 minutes before a pass).
+
+Replaying production usage windows from 2026-08-24 to 2026-10-28 through these rules gives 21 early-reset notices (20 Codex, 1 Claude), about two a week.
 
 ## Database Configuration
 
-better-ccflare supports two database backends:
-
-| Backend | When used | Environment variable |
-|---------|-----------|---------------------|
-| **SQLite** (default) | `DATABASE_URL` is not set, or starts with `sqlite://` | `BETTER_CCFLARE_DB_PATH` (optional path override) |
-| **PostgreSQL** | `DATABASE_URL` starts with `postgres://` or `postgresql://` | `DATABASE_URL=postgresql://user:pass@host:5432/db` |
-
-### SQLite (default)
-
-No configuration required. The database is created automatically in the platform-specific directory (`~/.config/better-ccflare/better-ccflare.db`).
+HoV Router stores its data in SQLite. No configuration is required: the database is created automatically in the platform-specific directory (`~/.config/hov-router/hov-router.db`).
 
 ```bash
 # Optional: store database at a custom path
-export BETTER_CCFLARE_DB_PATH=/var/lib/better-ccflare/better-ccflare.db
+export HOV_ROUTER_DB_PATH=/var/lib/hov-router/hov-router.db
 ```
 
-### PostgreSQL
-
-Set `DATABASE_URL` to a PostgreSQL connection string:
-
-```bash
-export DATABASE_URL=postgresql://ccflare_user:secret@localhost:5432/ccflare
-```
-
-The schema and any missing columns are created automatically on startup. No manual migration steps are required. This backend is recommended for Kubernetes or other multi-pod deployments where multiple instances need to share the same database.
-
-**Connection tuning** (PostgreSQL only — see [database.md](database.md#postgresql-connection-tuning) for details):
+`DATABASE_URL` does not choose the database file. A `DATABASE_URL` starting with `postgres://` or `postgresql://` makes the server stop at startup; see [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BETTER_CCFLARE_DB_POOL_MAX` | `10` | Maximum pooled connections |
-| `BETTER_CCFLARE_DB_IDLE_TIMEOUT` | `0` (disabled) | Seconds before an idle pooled connection is closed |
-| `BETTER_CCFLARE_DB_STATEMENT_TIMEOUT` | `7000` | Server-side statement timeout in milliseconds (clamped below the client-side timeout — see `BETTER_CCFLARE_DB_CLIENT_TIMEOUT`) |
-| `BETTER_CCFLARE_DB_CLIENT_TIMEOUT` | `8000` | Client-side query timeout in milliseconds for PostgreSQL — the `statement_timeout` ceiling is derived from this value minus 1000ms |
-| `BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE` | `200` | Row batch size per DELETE statement during retention cleanup — lower this if rows are large (e.g. big JSON payloads) and cleanup batches are timing out |
-| `BETTER_CCFLARE_DB_PG_PREPARE` | `false` | Set to `true` to re-enable named prepared statement caching |
-
-```yaml
-# Kubernetes Secret example
-apiVersion: v1
-kind: Secret
-metadata:
-  name: better-ccflare-secrets
-type: Opaque
-stringData:
-  database-url: "postgresql://ccflare_user:secret@postgres-svc:5432/ccflare"
-```
-
-```yaml
-# Deployment env reference
-env:
-- name: DATABASE_URL
-  valueFrom:
-    secretKeyRef:
-      name: better-ccflare-secrets
-      key: database-url
-```
+| `HOV_ROUTER_DB_CLEANUP_BATCH_SIZE` | `200` | Row batch size per DELETE statement during retention cleanup. Lower it if rows are large (e.g. big JSON payloads) and cleanup batches are slow |
 
 ## Model Catalog
 
-better-ccflare maintains a cache of the Anthropic model catalog (id, display name, creation date) used to populate model dropdowns in the dashboard (agent preferences, default agent model). It's exposed read-only via `GET /api/models` and force-refreshable via `POST /api/models/refresh` — see [api-http.md](api-http.md#model-catalog) for the endpoint reference. This is the unscoped Anthropic catalog only; per-account live discovery for Codex and OpenAI-compatible accounts (`?provider=&accountId=` and the unsaved-credential preview endpoint) is a separate mechanism — see [Model Discovery](providers.md#model-discovery).
+HoV Router maintains a cache of the Anthropic model catalog (id, display name, creation date) used to populate model dropdowns in the dashboard (agent preferences). It's exposed read-only via `GET /api/models` and force-refreshable via `POST /api/models/refresh` — see [api-http.md](api-http.md#model-catalog) for the endpoint reference. This is the unscoped Anthropic catalog only; per-account live discovery for Codex and OpenAI-compatible accounts (`?provider=&accountId=` and the unsaved-credential preview endpoint) is a separate mechanism — see [Model Discovery](providers.md#model-discovery).
 
 ### Why this isn't fetched from every account
 
-A consumer OAuth account (`claude-oauth` mode) is meant for interactive Claude Code traffic. Recurring background API calls — and the proactive OAuth token refreshes they can trigger — are an atypical automation pattern for that account type and risk a flag or ban. API-key accounts (`console`, `zai`, `minimax`, `muse-spark`, `anthropic-compatible`, `openai-compatible`) are the sanctioned surface for unattended, programmatic requests. Because of this, the model catalog refresh is deliberately restrictive by default:
+A consumer OAuth account (`claude-oauth` mode) is meant for Claude Code traffic. Recurring background API calls made by Router itself — and the proactive OAuth token refreshes they can trigger — are an atypical automation pattern for that account type and risk a flag or ban. API-key accounts (`console`, `zai`, `minimax`, `muse-spark`, `anthropic-compatible`, `openai-compatible`) are the sanctioned surface for unattended, programmatic requests. Because of this, the model catalog refresh is deliberately restrictive by default:
 
-- **Scheduled (automatic) refresh**: only console/API-key accounts are eligible, unless `BETTER_CCFLARE_MODELS_OAUTH_REFRESH=1` (or the `model_catalog_oauth_refresh_enabled` config field) opts in to an OAuth fallback.
-- **Manual refresh** (`POST /api/models/refresh`, human-triggered from the dashboard or `curl`): always allows the OAuth fallback in addition to console accounts, since a one-off manual action doesn't carry the same recurring-automation risk.
+The catalog implementation lists models (`/v1/models`), not inference. It prefers an eligible Anthropic Console API-key account over OAuth regardless of priority and excludes paused accounts and custom endpoints. The following describes its existing behavior, not an exception to the [subscription-account usage rule](../AGENTS.md):
+
+- **Scheduled (automatic) refresh**: only console/API-key accounts are eligible, unless `HOV_ROUTER_MODELS_OAUTH_REFRESH=1` (or the `model_catalog_oauth_refresh_enabled` config field) opts in to an OAuth fallback.
+- **Manual refresh** (`POST /api/models/refresh`, human-triggered from the dashboard or `curl`): always allows the OAuth fallback in addition to console accounts, regardless of the scheduled-refresh setting.
 - If no eligible account exists at all, a refresh (scheduled or manual) is a no-op — the existing cached catalog (live or bundled fallback) is left untouched; it's never emptied or errored out.
 
 ### Refresh cadence
 
-When at least one eligible account exists, the catalog refreshes automatically on a schedule controlled by `BETTER_CCFLARE_MODELS_REFRESH_HOURS` (default **168 hours / 7 days**; `0` disables scheduled refresh). To avoid many independently-restarting instances all hitting Anthropic at the same wall-clock moment, each scheduled refresh is smeared with random jitter (up to 24 hours) on top of the configured interval. Every successful catalog write — scheduled, manual, or passive (see below) — recomputes and persists the next scheduled refresh time, so the schedule stays anchored to the most recent real data rather than drifting.
+When at least one eligible account exists, the catalog refreshes automatically on a schedule controlled by `HOV_ROUTER_MODELS_REFRESH_HOURS` (default **168 hours / 7 days**; `0` disables scheduled refresh). To avoid many independently-restarting instances all hitting Anthropic at the same wall-clock moment, each scheduled refresh is smeared with random jitter (up to 24 hours) on top of the configured interval. Every successful catalog write — scheduled, manual, or passive (see below) — recomputes and persists the next scheduled refresh time, so the schedule stays anchored to the most recent real data rather than drifting.
 
 ### Passive capture
 
-Any successful `GET /v1/models` response proxied through better-ccflare from a console/API-key account (a client calling the pass-through endpoint directly) is also captured into the catalog cache opportunistically, independent of the scheduled/manual refresh paths. This never triggers extra outbound calls — it only observes traffic that was going to happen anyway.
+Any successful `GET /v1/models` response proxied through HoV Router from a console/API-key account (a client calling the pass-through endpoint directly) is also captured into the catalog cache opportunistically, independent of the scheduled/manual refresh paths. This never triggers extra outbound calls — it only observes traffic that was going to happen anyway.
 
 ### Bundled fallback
 
-If no live fetch has ever succeeded (fresh install, no eligible account, or `BETTER_CCFLARE_MODELS_OFFLINE=1`), `GET /api/models` serves a static list bundled with better-ccflare (`CLAUDE_MODEL_IDS` in `packages/core/src/models.ts`). Its response reports `source: "fallback"` and a `fetchedAt` timestamp equal to the bundled list's snapshot date (`BUNDLED_MODELS_AS_OF`), not the current time — this is an intentional, honest "as of `<date>`" provenance rather than a `Date.now()` that would misleadingly imply the list was just fetched. The dashboard surfaces this distinction next to the model catalog's refresh button ("Live model list · fetched ..." vs. "Bundled model list · as of ...").
+If no live fetch has ever succeeded (fresh install, no eligible account, or `HOV_ROUTER_MODELS_OFFLINE=1`), `GET /api/models` serves a static list bundled with HoV Router (`CLAUDE_MODEL_IDS` in `packages/core/src/models.ts`). Its response reports `source: "fallback"` and a `fetchedAt` timestamp equal to the bundled list's snapshot date (`BUNDLED_MODELS_AS_OF`), not the current time — this is an intentional, honest "as of `<date>`" provenance rather than a `Date.now()` that would misleadingly imply the list was just fetched. The dashboard surfaces this distinction next to the model catalog's refresh button ("Live model list · fetched ..." vs. "Bundled model list · as of ...").
 
 ## Editable Provider Model Defaults
 
-When a request has no combo-slot model and no account-level model mapping, better-ccflare falls back to a per-provider, per-family default model map. For most providers that map is compiled in; for Codex it's derived live from the account's own model listing (`chatgpt.com/backend-api/codex/models`), since the compiled guess (`gpt-5.3-codex` for opus/sonnet) 400s on ChatGPT-subscription accounts that don't support it.
+When a request has no combo-slot model and no account-level model mapping, HoV Router falls back to a per-provider, per-family default model map. For most providers that map is compiled in; for Codex it's derived live from the account's own model listing (`chatgpt.com/backend-api/codex/models`), since the compiled guess (`gpt-5.3-codex` for opus/sonnet) 400s on ChatGPT-subscription accounts that don't support it.
 
 Resolution order:
 
@@ -894,21 +1108,21 @@ combo slot model -> account.model_mappings -> global override -> account listing
 
 The **global override** is an editable layer in between: an operator-set default per provider+family that applies when no combo slot or account mapping specifies a model. It's stored in the config file, applied via an in-memory registry populated at boot and refreshed on every `POST`, and takes effect immediately — no restart required. Overrides are merged per family, so setting `codex.opus` never clears `codex.haiku`. Setting a family to an empty string removes its override rather than mapping it to an empty model.
 
-Only `codex` is editable by default. `xai` and `qwen` use the same mechanism but are gated behind `CCFLARE_MODEL_DEFAULTS_PROVIDERS` (see [Additional Environment Variables](#additional-environment-variables)) since they haven't been exercised against real accounts as extensively. Disabling a provider doesn't discard its stored override — it just stops applying until the provider is re-enabled.
+Only `codex` is editable by default. `xai` and `qwen` use the same mechanism but are gated behind `HOV_ROUTER_MODEL_DEFAULTS_PROVIDERS` (see [Additional Environment Variables](#additional-environment-variables)) since they haven't been exercised against real accounts as extensively. Disabling a provider doesn't discard its stored override — it just stops applying until the provider is re-enabled.
 
 Manage this via the dashboard (Settings → Advanced → Provider Model Defaults) or directly through the API — see [api-http.md](api-http.md#get-apiconfigprovider-model-defaults).
 
 ## Force Account Model
 
-`force_account_model` (config file only — no environment variable, off by default) makes better-ccflare serve the model a client asked for, or nothing. With it on:
+`force_account_model` (config file only — no environment variable, off by default) makes HoV Router serve the model a client asked for, or nothing. With it on:
 
 - **Combos are skipped** — no slot model is applied.
 - **Agent model preferences are not applied** — the agent is still attributed, but the rewrite that would send a different model does not happen.
 - **`mapModelName` and `CodexProvider.mapModel` return the model untouched** — the compiled per-provider default map (see [Editable Provider Model Defaults](#editable-provider-model-defaults) above) never substitutes a model, including the global override layer.
-- **Account selection keeps only accounts that can serve the requested model as written.** Codex accounts require their own catalog to list the model; an unprimed catalog does not establish support. Other providers retain their namespace check, since a Claude model id can only travel untranslated to a provider that speaks Claude ids. A request with no eligible account gets a `503` with `error.code: force_account_model_no_account` instead of a substitute — this also applies to a request pinned with `x-better-ccflare-account-id`.
+- **Account selection keeps only accounts that can serve the requested model as written.** Codex accounts require their own catalog to list the model; an unprimed catalog does not establish support. Other providers retain their namespace check, since a Claude model id can only travel untranslated to a provider that speaks Claude ids. A request with no eligible account gets a `503` with `error.code: force_account_model_no_account` instead of a substitute — this also applies to a request pinned with `x-hov-router-account-id`.
 - **Switching accounts to serve the same model is still allowed.** The setting is about the model, not the account, so failover across accounts continues to work.
 
-Internal probes (auto-refresh, keepalive) are exempt: they send a compiled-in model list to whatever account they're checking, independent of what any client asked for, so the switch is treated as off for the lifetime of a verified probe request.
+Verified cache-keepalive probes are exempt: each replays an earlier request to the account that served it, carrying the model that account already resolved, so the switch is treated as off for the lifetime of a verified keepalive request.
 
 This is off by default because it changes what a Claude family model name means for the install: with it on, asking for a Claude model no longer silently reaches an OpenAI-compatible account through a mapping.
 
@@ -941,12 +1155,14 @@ Note: The API response uses camelCase (`sessionDurationMs`) while the configurat
 GET /api/config/strategy
 ```
 
-Response:
+Example response (strategy field):
 ```json
 {
   "strategy": "session"
 }
 ```
+
+The response also includes `strategySource`, describing the effective value's source and whether an environment override locks the setting.
 
 #### Update Strategy
 ```http
@@ -971,16 +1187,7 @@ Response:
 GET /api/strategies
 ```
 
-Response:
-```json
-["session", "least-used", "session-affinity", "session-drain-soonest"]
-```
-
-The `session-drain-soonest` strategy is opt-in. It preserves the current
-session-affinity owner and route/profile class; only a fresh assignment or
-account failover can use a known future `weekly_all`/`seven_day` reset to rank
-candidates. Missing, malformed, or past reset telemetry falls back to the
-ordinary affinity ranking.
+Returns a JSON array of registered strategy names. See [available strategies](load-balancing.md#available-strategies) for the current values and [Drain ordering](load-balancing.md#drain-ordering) for reset, pressure, and owner-retention behavior.
 
 ### Runtime Update Behavior
 
@@ -1058,7 +1265,7 @@ Environment variables:
 export PORT=3000
 export LOG_LEVEL=DEBUG
 export LOG_FORMAT=pretty
-export better-ccflare_DEBUG=1
+export HOV_ROUTER_DEBUG=1
 export RETRY_ATTEMPTS=5
 ```
 
@@ -1108,17 +1315,17 @@ Configuration for optimizing account usage with automatic fallback to higher pri
 # Setup accounts with auto-fallback for optimal usage
 
 # Add primary account with highest priority and auto-fallback enabled
-better-ccflare --add-account primary-account --mode max --priority 0
+hov-router --add-account primary-account --mode claude-oauth --priority 0
 
 # Add secondary accounts with lower priorities
-better-ccflare --add-account secondary-1 --mode max --priority 10
-better-ccflare --add-account secondary-2 --mode max --priority 20
+hov-router --add-account secondary-1 --mode claude-oauth --priority 10
+hov-router --add-account secondary-2 --mode claude-oauth --priority 20
 
 # Add backup account with lowest priority
-better-ccflare --add-account backup --mode console --priority 50
+hov-router --add-account backup --mode console --priority 50
 
 # Enable auto-fallback on primary account (API call)
-ACCOUNT_ID=$(better-ccflare --list | grep "primary-account" | jq -r '.id')
+ACCOUNT_ID=$(hov-router --list | grep "primary-account" | jq -r '.id')
 curl -X POST http://localhost:8080/api/accounts/$ACCOUNT_ID/auto-fallback \
   -H "Content-Type: application/json" \
   -d '{"enabled": 1}'
@@ -1155,7 +1362,7 @@ echo "Backup account (priority 50): emergency fallback"
 
 ```bash
 # Monitor logs for auto-fallback events
-tail -f ~/.local/share/better-ccflare/logs/better-ccflare.log | grep "Auto-fallback"
+tail -f ~/.local/share/hov-router/logs/hov-router.log | grep "Auto-fallback"
 
 # Check account status
 curl http://localhost:8080/api/accounts | jq '.[] | {name, priority, autoFallbackEnabled, rateLimitStatus}'
@@ -1168,12 +1375,12 @@ watch -n 5 'curl -s http://localhost:8080/api/accounts | jq ".[] | select(.autoF
 
 ### Automatic Validation
 
-better-ccflare performs validation on:
+HoV Router performs validation on:
 
 1. **Strategy names**: Must be one of the valid strategy options (validated by `isValidStrategy`)
-2. **Numeric values**: Parsed and validated as integers/floats
+2. **Numeric values**: Parsed and validated as integers/floats; the retry settings are held to their ranges (see the [options table](#complete-options-table))
 3. **Port ranges**: Should be valid port numbers (1-65535)
-4. **File permissions**: Config directory is created with appropriate permissions
+4. **File permissions**: The config file holds credentials, so it is kept owner-only (`0600`) when it is loaded and saved. A config directory the server creates gets `0700`; an existing directory is left as it is. Neither is changed on Windows
 
 ### Validation Errors
 
@@ -1199,24 +1406,24 @@ If migrating from environment variables to file-based configuration:
 
 1. Create the configuration file:
    ```bash
-   mkdir -p ~/.config/better-ccflare
+   mkdir -p ~/.config/hov-router
    ```
 
 2. Export current configuration:
    ```bash
-   curl http://localhost:8080/api/config > ~/.config/better-ccflare/better-ccflare.json
+   curl http://localhost:8080/api/config > ~/.config/hov-router/hov-router.json
    ```
 
 3. Edit and format the file:
    ```bash
-   jq '.' ~/.config/better-ccflare/better-ccflare.json > temp.json && mv temp.json ~/.config/better-ccflare/better-ccflare.json
+   jq '.' ~/.config/hov-router/hov-router.json > temp.json && mv temp.json ~/.config/hov-router/hov-router.json
    ```
 
 ### From Older Versions
 
 #### Pre-1.0 to Current
 
-1. **Configuration location**: Move from `~/.better-ccflare/config.json` to platform-specific paths
+1. **Configuration location**: Move from `~/.hov-router/config.json` to platform-specific paths
 2. **Field naming**: Update any deprecated field names (none currently deprecated)
 3. **Strategy names**: Use one of the supported lowercase values: `"session"`,
    `"least-used"`, `"session-affinity"`, or the opt-in
@@ -1227,7 +1434,7 @@ If migrating from environment variables to file-based configuration:
 Always backup your configuration before upgrades:
 
 ```bash
-cp ~/.config/better-ccflare/better-ccflare.json ~/.config/better-ccflare/better-ccflare.json.backup
+cp ~/.config/hov-router/hov-router.json ~/.config/hov-router/hov-router.json.backup
 ```
 
 ### Rollback Procedure
@@ -1238,80 +1445,17 @@ If issues occur after configuration changes:
 2. **File restoration**: Restore from backup configuration file
 3. **Environment override**: Use environment variables to override problematic settings
 
-## Opt-in Auto quality routing
+## Auto quality routing (removed)
 
-Auto quality routing is **disabled by default**. `quality_routing_policy` in the application config, or its higher-precedence `CCFLARE_QUALITY_ROUTING_POLICY_JSON` environment override, is a strict version-1 policy object. Absence disables it; malformed, duplicate-key, unknown-field or oversized JSON aborts policy loading rather than silently enrolling accounts. Do not use an empty string as a disable switch. Account enrollment is explicit: model mappings, catalog rank, existing route profiles and provider billing enablement do not enroll an account or authorize spending.
-
-The following is **synthetic configuration**, not production activation advice. `synthetic-native` is not a real account ID. It grants no paid overage and proves no provider entitlement:
-
-```json
-{
-  "quality_routing_policy": {
-    "version": 1,
-    "assignments": [
-      { "line": "claude-fable", "lane": "fable", "priority": 0, "upgrade": "same-line-supported" },
-      { "line": "claude-opus", "lane": "opus", "priority": 0, "upgrade": "same-line-supported" },
-      { "line": "claude-sonnet", "lane": "standard", "priority": 0, "upgrade": "same-line-supported" },
-      { "line": "claude-haiku", "lane": "lightweight", "priority": 0, "upgrade": "same-line-supported" }
-    ],
-    "accounts": [
-      { "accountId": "synthetic-native", "provider": "anthropic", "lines": ["claude-fable", "claude-opus", "claude-sonnet", "claude-haiku"], "priority": 0 }
-    ],
-    "fallbacks": [{ "from": "fable", "to": "astra" }, { "from": "astra", "to": "opus" }],
-    "spendGrants": []
-  }
-}
-```
-
-All five top-level fields are required. Assignments specify approved line/lane pairs, nonnegative integer priority and `same-line-supported` or `exact-only` upgrade policy. Accounts specify an exact ID, `anthropic` or `codex`, nonempty assigned lines and priority. Lower priority values sort first; all eligible accounts in a lane are considered before advancing to the permitted suffix. Fallback edges may only advance Fable → Astra → Opus; they cannot invent cross-role fallbacks. The two additional approved assignments are `gpt-astra` → `astra` and `gpt-sol` → `opus`. These are **operator quality-role assignments**, not capability facts or automatic catalog-ordinal roles.
-
-A spend grant, when separately authorized, has exactly `accountId`, `line`, `authorization: "operator-approved"`, and `scope: "outside-subscription"`. It does not replace fresh quota, available paid capacity or model capabilities. Provider-side extra-usage enablement alone never authorizes spend. There is no universal 50% Fable cutoff. Auto quota enforcement remains mandatory even when manual/predictive usage throttles are disabled; family exhaustion is not an account-wide ban. Authoritative inactive generic limits suppress stale flat mirrors.
-
-### Capability and accounting boundaries
-
-Admission uses the selected account's own fresh catalog, exact supported model identity and current transport-credential epoch. Borrowed/shared listings do not prove entitlement. Codex evidence lasts at most 15 minutes; native evidence lasts at most its configured refresh interval capped at 168 hours. Reads and failed refreshes do not renew evidence. Usage evidence must be less than three minutes old. Missing facts remain unknown.
-
-`stock-codex-estimate-v1` is the Codex context estimate, and it mirrors stock `admitConcreteCodexModel`. It uses the same estimate of the original request: the larger of characters/3 and bytes/2, with low confidence. It adds no headroom, reserves the output the final wire carries, and checks against stock's window: `max_context_window` at the advertised effective percent, or 100%. The subscription endpoint deletes `max_output_tokens`, so nothing is reserved there; a custom endpoint that keeps the cap reserves it. An estimated overflow rejects the lane with `context-unsupported`. Stock instead defers a low-confidence overflow to the provider, but every main ladder that reaches a Codex lane has Opus after it, and a provider context error after dispatch is not replayed to a later rung. A worker route pinned to Astra alone has no later rung, so there the skip surfaces as `quality_route_unavailable`. An unknown window admits. Records persisted before #429 carry `local-envelope-v1`: one token per UTF-8 byte of the whole final envelope, `ceil(bytes / 4) + 1024` headroom, the caller's full reserve and the smaller current/maximum window. Auto never truncates content, drops tools, removes thinking or clamps output to make a request fit.
-
-The operator-approved **2026-10-01 `allow-unbounded-output` contract** applies only to enrolled Auto Codex subscription requests. The subscription adapter omits `max_output_tokens`, so the caller's `max_tokens` is not an enforced generation cap, and the provider owns generation length and acceptance. A known catalog ceiling (`outputLimit: {kind: "catalog", tokens: L}`) is model metadata, not a per-request cap: admission rejects a requested `max_tokens` above `L` and a final cap lower than the request. A missing `max_tokens` is admitted, as stock sends it. An absent, explicit-null or malformed catalog ceiling is disclosed as `outputLimit: {kind: "provider-managed", tokens: null}`; stock never reads it. None of this is deployment, activation or spending approval, nor evidence of live provider acceptance.
-
-A native Anthropic target is admitted as stock routing to the same account and model would send it. Only proven rejections remain: the requested model, the forced `tool_choice` guard, a known output ceiling, an unshrunk `max_tokens`, and the hosted-tool materializer. Request shape, modality and context are left to upstream, which validates them exactly as it does for stock.
-
-A Codex target admits what the stock Codex adapter translates deterministically, including its stateful transforms: the Agent/Task orchestration filter, the Skill nudge, a forced StructuredOutput `tool_choice`, skill elision, cache breakpoints, and schema and `tool_use` input sanitizing. Admission checks the original request rather than rebuilding the adapter's output. The final body only has to be a translated Responses body with the same model, an unshrunk cap, and the reasoning effort the pinned catalog evidence resolves. Signed or redacted thinking history, top-level `thinking`, `context_management`, sampling and stop keys, boolean `defer_loading`, and ToolSearch `tool_reference` results are admitted, because the adapter drops or serializes them without losing user content. Auto stays stricter than stock only where the adapter silently loses content, or where the shape is unknown:
-
-- images and documents (dropped, or a placeholder inside a tool result)
-- hosted-tool blocks
-- non-text system blocks
-- unknown block types or top-level keys
-- a `tool_choice` naming an undeclared tool
-- an `output_config` that the adapter's effort resolver rejects
-
-An effort the catalog does not list is admitted, because the adapter clamps it, as it does for stock. The wire effort must match the catalog revision the target was resolved from. That covers both a requested effort's clamp and, when the request names no effort, the adapter's default: `medium`, or `xhigh` for a Fable request on `gpt-5.6-sol`, falling back to the catalog's `default_reasoning_level` when that default is unlisted. The adapter reads a reasoning snapshot that a catalog refresh republishes separately, so a wire effort that disagrees with the pinned evidence skips the lane as `catalog-evidence-stale`.
-
-### Implementation and acceptance status
-
-As of **2026-10-03 UTC**, [#402](https://github.com/StartupBros-com/better-ccflare/pull/402), [#404](https://github.com/StartupBros-com/better-ccflare/pull/404), [#407](https://github.com/StartupBros-com/better-ccflare/pull/407), [#413](https://github.com/StartupBros-com/better-ccflare/pull/413) and [#416](https://github.com/StartupBros-com/better-ccflare/pull/416) are merged. Revision `312ff63dee3d31cd4c8711337d749d9c49dbb512` (v3.5.78) was deployed through the unmodified deployment script. Independent checks matched the installed binary digest and runtime identity; health on ports 8788 and 8789 returned `ok` / `312ff63d`, with the service active/running.
-
-A later, separate approval authorized Auto activation at **04:42:21Z**: six line assignments, eight enrolled accounts, two fallback edges and **zero paid-spend grants**. Authenticated discovery returned ten choices (six preserved manual, four quality); an unused session returned HTTP 404 with exactly `{"status":"unknown"}`, not disabled. Background-merge policy remained enabled. The integrating session verified unchanged before/after checksums for the app config and both profile files. The independent verifier corroborated the app config and route-profile drop-in checksums, but could not read the protected profile environment file. Discovery and policy presence do not prove selected-account eligibility or inference success.
-
-[Issue #398](https://github.com/StartupBros-com/better-ccflare/issues/398) remains open for U8: selected-account eligibility, real interactive tool-rich main-agent/home/worker/fallback acceptance and the actual unwanted picker-row source are still outstanding. No real interactive Auto turn or original affected GPT-5.6 picker UI has been supplied for this acceptance check.
-
-### Activation and reverse-disable
-
-1. Obtain separate deployment/activation approval and selected-account evidence: output-limit semantics (a known ceiling or the explicitly provider-managed unknown Codex ceiling described above), tool support, quota and no-unapproved-spend assurance. Astra/Sol subscription behavior and billing evidence remain external acceptance gates; API documentation or synthetic fixtures do not establish them. Missing native catalog modality/tool facts also remain unknown.
-2. Deploy an approved build from current main using the deployment procedure. A merge does not deploy. Review account enrollment and retain the previous policy/config; do not change client settings, hooks or credentials as an implicit part of activation.
-3. Verify the deployed build identity, authenticated discovery/status and expected routing with authorized interactive use. Scripted Anthropic traffic remains forbidden. Correcting the reported GPT-5.6 picker row requires observing the actual affected UI/source first; no correction has been established by this implementation.
-4. To reverse-disable, remove the new environment override **and** file policy (or restore their prior absent state), then apply the separately authorized normal service configuration/restart procedure. Do not delete routing tables, homes or history; preserve legacy profiles, IDs and mappings. Verify disabled controls and ordinary routing afterward. Removing only the override can reveal an underlying file policy and leave Auto enabled.
-
-Independent installed-binary verification at `312ff63d` passed **17/17 tests (149 assertions)** and **22/22 historical checks**, using `env -i`, `bwrap --unshare-all` and synthetic loopback services. Physical executable-directory dotenv fallback, project fallback, precedence/expansion and credential/transport isolation passed. The compiled retry command exercised lost-response redelivery with identical bodies and one synthetic mutation. This retires the fallback and CLI redelivery smoke gaps, not live-handler persistence or live-provider acceptance. The earlier `0666336e` **21/22, exit 1** result is [dated historical evidence](troubleshooting.md#auto-quality-routing), not the current installed result.
+The opt-in Auto quality lane was removed. [Auto quality lane removed](hov-router-migration.md#auto-quality-lane-removed) says what a client that still requests it now gets. A leftover `quality_routing_policy` in the config file, or a `HOV_ROUTER_QUALITY_ROUTING_POLICY_JSON` environment variable, configures nothing. It is not validated any more, so a policy that an older release refused no longer stops startup. The value stays in the config file when other settings are saved. Delete it whenever convenient.
 
 ## Troubleshooting
 
 ### Common Issues
 
 1. **Configuration not loading**:
-   - Check file permissions: `ls -la ~/.config/better-ccflare/`
-   - Verify JSON syntax: `jq '.' ~/.config/better-ccflare/better-ccflare.json`
+   - Check file permissions: `ls -la ~/.config/hov-router/`
+   - Verify JSON syntax: `jq '.' ~/.config/hov-router/hov-router.json`
    - Check logs for parse errors
 
 2. **Environment variables not working**:
@@ -1329,7 +1473,7 @@ Independent installed-binary verification at `312ff63d` passed **17/17 tests (14
 Enable comprehensive debugging:
 
 ```bash
-export better-ccflare_DEBUG=1
+export HOV_ROUTER_DEBUG=1
 export LOG_LEVEL=DEBUG
 export LOG_FORMAT=json  # For structured logging
 ```

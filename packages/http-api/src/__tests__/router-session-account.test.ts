@@ -13,16 +13,16 @@
  */
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import "@better-ccflare/core";
-import type { Config } from "@better-ccflare/config";
+import "@hov-router/core";
+import type { Config } from "@hov-router/config";
 import {
 	BunSqlAdapter,
 	type DatabaseOperations,
 	ensureSchema,
 	runMigrations,
-} from "@better-ccflare/database";
-import { clearSession, recordServedAccount } from "@better-ccflare/proxy";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/database";
+import { clearSession, recordServedAccount } from "@hov-router/proxy";
+import type { Account } from "@hov-router/types";
 import { APIRouter } from "../router";
 import type { APIContext } from "../types";
 
@@ -47,7 +47,7 @@ describe("APIRouter — GET /api/sessions/:sessionId/account (#318)", () => {
 			countActiveApiKeys: async () => 0,
 			getActiveApiKeys: async () => [],
 			getAllAccounts: async () =>
-				adapter.query<Account>("SELECT * FROM accounts"),
+				adapter.queryMain<Account>("SELECT * FROM accounts"),
 			// createAccountsListHandler (called via the session-account route)
 			// also reads session-window token stats — none in these fixtures.
 			getStatsRepository: () => ({
@@ -59,10 +59,31 @@ describe("APIRouter — GET /api/sessions/:sessionId/account (#318)", () => {
 			getUsageThrottlingWeeklyEnabled: () => false,
 		} as unknown as Config;
 		const alertService = {
-			listAlerts: async () => [],
-			getUnacknowledgedCount: async () => 0,
-			acknowledgeAlert: async () => true,
-			acknowledgeAll: async () => {},
+			list: async () => ({
+				incidents: [],
+				counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+				rules: [],
+				webhook: { configured: false, kind: "none" as const, lastError: null },
+			}),
+			acknowledge: async () => true,
+			acknowledgeAll: async () => 0,
+			snooze: async () => true,
+			resolve: async () => true,
+			getConfig: () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			updateConfig: async () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			testWebhook: async () => ({ ok: true, kind: "none" as const }),
 		};
 		const context = {
 			db: adapter,
@@ -168,10 +189,11 @@ describe("APIRouter — GET /api/sessions/:sessionId/account (#318)", () => {
 		expect(body.data.account?.profileModelId).toBeUndefined();
 	});
 
-	it("does not match a POST to the same path (falls through to 404)", async () => {
+	it("does not match a POST to the same path (local 404)", async () => {
 		const url = new URL("http://localhost/api/sessions/session-abc/account");
 		const req = new Request(url, { method: "POST" });
 		const res = await router.handleRequest(url, req);
-		expect(res).toBeNull();
+		expect(res?.status).toBe(404);
+		expect(await res?.json()).toEqual({ error: "Not found" });
 	});
 });

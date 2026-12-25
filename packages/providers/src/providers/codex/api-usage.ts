@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 import type {
 	UsageData,
 	UsageFetchResult,
@@ -65,6 +65,10 @@ interface WhamUsageResponse {
 		unlimited?: boolean | null;
 	} | null;
 	additional_rate_limits?: unknown;
+	rate_limit_reset_credits?: {
+		available_count?: unknown;
+		applicable_available_count?: unknown;
+	} | null;
 }
 
 type CodexFact<T> = T | null | undefined | "invalid";
@@ -277,32 +281,66 @@ export function getCodexSubscriptionFacts(
  * yield null and the request proceeds without the header.
  */
 export function extractChatGptAccountId(accessToken: string): string | null {
+	const chatgptAccountId =
+		decodeOpenAiAuthClaim(accessToken)?.chatgpt_account_id;
+	return typeof chatgptAccountId === "string" &&
+		/^[\x21-\x7e]+$/.test(chatgptAccountId)
+		? chatgptAccountId
+		: null;
+}
+
+/**
+ * The paid-period end (epoch ms) in a ChatGPT `id_token`'s
+ * `chatgpt_subscription_active_until` claim, an ISO 8601 string such as
+ * `2026-10-13T00:04:09+00:00`. Access tokens do not carry it. The claim is
+ * frozen at sign-in: an `id_token` reissued on refresh repeats the sign-in's
+ * value. Never throws; any other shape yields null.
+ */
+export function extractChatGptSubscriptionActiveUntil(
+	idToken: string | null | undefined,
+): number | null {
+	if (typeof idToken !== "string") return null;
+	const activeUntil =
+		decodeOpenAiAuthClaim(idToken)?.chatgpt_subscription_active_until;
+	if (typeof activeUntil !== "string") return null;
+	const ms = Date.parse(activeUntil);
+	return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/**
+ * The `https://api.openai.com/auth` claim object of a ChatGPT JWT, decoded
+ * without verifying the signature, or null. Never throws.
+ */
+function decodeOpenAiAuthClaim(token: string): Record<string, unknown> | null {
 	try {
-		const segments = accessToken.split(".");
+		const segments = token.split(".");
 		if (segments.length !== 3) return null;
 		const payloadSegment = segments[1];
 		if (!payloadSegment) return null;
 		const json = Buffer.from(payloadSegment, "base64url").toString("utf8");
 		const payload = JSON.parse(json) as Record<string, unknown>;
 		const authClaim = payload["https://api.openai.com/auth"];
-		if (
-			authClaim &&
+		return authClaim &&
 			typeof authClaim === "object" &&
 			!Array.isArray(authClaim)
-		) {
-			const chatgptAccountId = (authClaim as Record<string, unknown>)
-				.chatgpt_account_id;
-			if (
-				typeof chatgptAccountId === "string" &&
-				/^[\x21-\x7e]+$/.test(chatgptAccountId)
-			) {
-				return chatgptAccountId;
-			}
-		}
-		return null;
+			? (authClaim as Record<string, unknown>)
+			: null;
 	} catch {
 		return null;
 	}
+}
+
+/** SHA-256 hex of a ChatGPT account id; the router stores this, not the id. */
+export function hashChatGptAccountId(chatgptAccountId: string): string {
+	return createHash("sha256").update(chatgptAccountId).digest("hex");
+}
+
+/** The hashed ChatGPT account a token names, or null when it names none. */
+export function chatGptAccountHashOf(accessToken: string): string | null {
+	const chatgptAccountId = extractChatGptAccountId(accessToken);
+	return chatgptAccountId === null
+		? null
+		: hashChatGptAccountId(chatgptAccountId);
 }
 
 function toUsageWindow(window: WhamUsageWindow): UsageWindow {
@@ -353,7 +391,7 @@ function coerceCreditsBalance(value: unknown): number | null {
 }
 
 /**
- * Map a `wham/usage` response body onto better-ccflare's provider-agnostic
+ * Map a `wham/usage` response body onto hov-router's provider-agnostic
  * UsageData shape. Mirrors OnWatch's codexPrimaryQuotaName heuristic for
  * deciding whether a lone primary window represents the 5h or 7d window.
  */
@@ -410,19 +448,47 @@ export function mapWhamUsageResponse(
 		data.code_review_resets_at = codeReview.resets_at;
 	}
 
+	applyResetCreditCounts(data, body);
+
 	const facts = subscriptionFacts(body, fiveHour, sevenDay);
 	data.codex_subscription = facts;
 	decodedFacts.set(data, facts);
 	return data;
 }
 
-async function requestWhamUsage(
-	endpoint: string,
+/** Copies banked reset counts onto usage data; a missing or non-object field adds nothing. */
+function applyResetCreditCounts(
+	data: UsageData,
+	body: WhamUsageResponse,
+): void {
+	const resetCredits = body.rate_limit_reset_credits;
+	if (
+		!resetCredits ||
+		typeof resetCredits !== "object" ||
+		Array.isArray(resetCredits)
+	) {
+		return;
+	}
+	data.reset_credits_available_count = nonNegativeIntegerOrNull(
+		resetCredits.available_count,
+	);
+	data.reset_credits_applicable_count = nonNegativeIntegerOrNull(
+		resetCredits.applicable_available_count,
+	);
+	data.reset_credits_present = true;
+}
+
+export function nonNegativeIntegerOrNull(value: unknown): number | null {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0
+		? value
+		: null;
+}
+
+export function buildCodexWhamHeaders(
 	accessToken: string,
 	chatgptAccountId: string | null,
-	signal: AbortSignal,
 	userAgent: string,
-): Promise<Response> {
+): Record<string, string> {
 	const headers: Record<string, string> = {
 		Authorization: `Bearer ${accessToken}`,
 		Accept: "application/json",
@@ -435,9 +501,23 @@ async function requestWhamUsage(
 		headers["chatgpt-account-id"] = chatgptAccountId;
 		headers["X-Account-Id"] = chatgptAccountId;
 	}
+	return headers;
+}
+
+export function getCodexResetCreditsEndpoint(): string {
+	return resolvedUsageEndpoint.replace(/\/usage$/, "/rate-limit-reset-credits");
+}
+
+async function requestWhamUsage(
+	endpoint: string,
+	accessToken: string,
+	chatgptAccountId: string | null,
+	signal: AbortSignal,
+	userAgent: string,
+): Promise<Response> {
 	return fetch(endpoint, {
 		method: "GET",
-		headers,
+		headers: buildCodexWhamHeaders(accessToken, chatgptAccountId, userAgent),
 		signal,
 	});
 }
@@ -540,11 +620,11 @@ export async function fetchCodexUsageData(
 		const hasRateLimitState =
 			typeof body.rate_limit?.allowed === "boolean" ||
 			typeof body.rate_limit?.limit_reached === "boolean";
-		const data =
-			mapWhamUsageResponse(body) ??
-			(accountId && hasRateLimitState
-				? { codex_subscription: subscriptionFacts(body, null, null) }
-				: null);
+		let data = mapWhamUsageResponse(body);
+		if (!data && accountId && hasRateLimitState) {
+			data = { codex_subscription: subscriptionFacts(body, null, null) };
+			applyResetCreditCounts(data, body);
+		}
 		const facts = data && decodedFacts.get(data);
 		if (data && facts && accountId && !controller.signal.aborted) {
 			acquisitions.set(data, {

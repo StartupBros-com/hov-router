@@ -1,12 +1,8 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import type { Config } from "@better-ccflare/config";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import {
-	AnthropicOAuthProvider,
-	generatePKCE,
-} from "@better-ccflare/providers";
+import type { Config } from "@hov-router/config";
+import type { DatabaseOperations } from "@hov-router/database";
+import { AnthropicOAuthProvider, generatePKCE } from "@hov-router/providers";
 
-// Mock database operations for testing
 const _mockDbOps = {
 	getAllAccounts: () => [],
 	createOAuthSession: () => {},
@@ -59,11 +55,9 @@ describe("OAuth Token Health Monitoring Features", () => {
 			expect(claudeUrl).toContain("claude.ai/oauth/authorize");
 			expect(consoleUrl).toContain("console.anthropic.com/oauth/authorize");
 
-			// Both should have PKCE challenge directly in the URL
 			expect(claudeUrl).toContain(`code_challenge=${pkce.challenge}`);
 			expect(consoleUrl).toContain(`code_challenge=${pkce.challenge}`);
 
-			// Both should use S256 method
 			expect(claudeUrl).toContain("code_challenge_method=S256");
 			expect(consoleUrl).toContain("code_challenge_method=S256");
 		});
@@ -76,7 +70,6 @@ describe("OAuth Token Health Monitoring Features", () => {
 
 			const authUrl = oauthProvider.generateAuthUrl(config, pkce);
 
-			// State should be present directly in the URL
 			expect(authUrl).toContain("state=");
 			expect(authUrl).not.toContain(pkce.verifier);
 			expect(authUrl).not.toContain("verifier=");
@@ -90,11 +83,9 @@ describe("OAuth Token Health Monitoring Features", () => {
 			const authUrl1 = oauthProvider.generateAuthUrl(config, pkce1);
 			const authUrl2 = oauthProvider.generateAuthUrl(config, pkce2);
 
-			// Extract state directly from the URL
 			const state1 = new URL(authUrl1).searchParams.get("state");
 			const state2 = new URL(authUrl2).searchParams.get("state");
 
-			// States should be different
 			expect(state1).toBeDefined();
 			expect(state2).toBeDefined();
 			expect(state1).not.toBe(state2);
@@ -149,7 +140,6 @@ describe("OAuth Token Health Monitoring Features", () => {
 				"no-refresh-token",
 			];
 
-			// This test ensures our status constants are consistent
 			validStatuses.forEach((status) => {
 				expect(typeof status).toBe("string");
 				expect(status.length).toBeGreaterThan(0);
@@ -216,24 +206,12 @@ describe("OAuth Token Health Monitoring Features", () => {
 			global.fetch = originalFetch;
 		});
 	});
-
-	describe("6. Backward Compatibility", () => {
-		it("should handle deprecated 'max' mode gracefully", () => {
-			// Test that the old 'max' mode still works (should be treated as 'claude-oauth')
-			const config = oauthProvider.getOAuthConfig("max");
-
-			// Should be treated as claude-oauth
-			expect(config.authorizeUrl).toBe("https://claude.ai/oauth/authorize");
-		});
-	});
 });
 
 describe("CLI Command Integration", () => {
 	it("should have access to token health CLI functions", () => {
-		// This test verifies that the CLI command exports are available
 		expect(() => {
-			// Import should not throw if CLI commands exist
-			require("@better-ccflare/cli-commands");
+			require("@hov-router/cli-commands");
 		}).not.toThrow();
 	});
 });
@@ -255,7 +233,6 @@ describe("4. PKCE and State Security Tests", () => {
 			const state1 = generateState();
 			const state2 = generateState();
 
-			// Verify state properties
 			expect(typeof state1).toBe("string");
 			expect(typeof state2).toBe("string");
 
@@ -263,11 +240,9 @@ describe("4. PKCE and State Security Tests", () => {
 			expect(state1.length).toBe(64);
 			expect(state2.length).toBe(64);
 
-			// Should contain only hex characters
 			expect(state1).toMatch(/^[0-9a-f]+$/);
 			expect(state2).toMatch(/^[0-9a-f]+$/);
 
-			// Should be unique each time
 			expect(state1).not.toBe(state2);
 		});
 
@@ -289,7 +264,6 @@ describe("4. PKCE and State Security Tests", () => {
 			const invalidState = "invalid-state-value";
 			expect(expectedState === invalidState).toBe(false);
 
-			// Empty state should not match
 			expect(expectedState === "").toBe(false);
 
 			// Different valid state should not match
@@ -380,19 +354,16 @@ describe("4. PKCE and State Security Tests", () => {
 			const generatedState = generateStateWithTimestamp();
 			const parsedState = parseOAuthState(generatedState);
 
-			// Should be able to parse the generated state
 			if (parsedState === null) {
 				throw new Error("expected parseOAuthState to decode the state");
 			}
 			expect(parsedState).toHaveProperty("csrfToken");
 			expect(parsedState).toHaveProperty("timestamp");
 
-			// CSRF token should be a valid hex string
 			expect(typeof parsedState.csrfToken).toBe("string");
 			expect(parsedState.csrfToken).toMatch(/^[0-9a-f]+$/);
 			expect(parsedState.csrfToken.length).toBe(64);
 
-			// Timestamp should be a recent number
 			expect(typeof parsedState.timestamp).toBe("number");
 			const now = Date.now();
 			const age = now - parsedState.timestamp;
@@ -404,9 +375,8 @@ describe("4. PKCE and State Security Tests", () => {
 
 describe("HTTP API Integration", () => {
 	it("should be importable", () => {
-		// Verify that the HTTP API module can be imported without errors
 		expect(() => {
-			require("@better-ccflare/http-api");
+			require("@hov-router/http-api");
 		}).not.toThrow();
 	});
 });

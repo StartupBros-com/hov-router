@@ -15,11 +15,11 @@ export type { QualityDecisionRecord } from "./quality-routing";
 export { sanitizeQualityDecision } from "./quality-routing";
 /**
  * This module is deliberately import-free and is re-exported unchanged through
- * the package barrel. `@better-ccflare/types` has a documented runtime cycle
+ * the package barrel. `@hov-router/types` has a documented runtime cycle
  * (`types/agent.ts` → core → `core/strategy.ts` → types, which evaluates
  * `Object.values(StrategyName)` at module scope), so evaluating the barrel
  * first crashes. Runtime consumers of the narrowing helpers below therefore
- * import them via the cycle-free `@better-ccflare/types/request` subpath
+ * import them via the cycle-free `@hov-router/types/request` subpath
  * rather than the barrel.
  */
 
@@ -371,7 +371,50 @@ export interface RoutingPhysicalAttempt {
 	readonly cause: RoutingAttemptCause | null;
 	readonly streamEvidence?: RoutingStreamEvidence | null;
 }
+export interface WebSearchHelperRoutingSummary {
+	readonly sourceProfileId: string | null;
+	readonly source: "explicit" | "inherited";
+	readonly selectedAccountId: string | null;
+	readonly reason:
+		| "subscription_admitted"
+		| "subscription_unavailable"
+		| "admission_changed";
+}
+
+export interface RoutingAffinityLaneOwner {
+	readonly candidateId: string;
+	readonly accountId: string;
+	readonly assignedAt: number;
+	readonly installedBelowBestConfiguredTier: boolean;
+	readonly fallbackCandidateId?: string;
+	readonly upgradedAt?: number;
+	readonly suppressUpgradesUntil?: number;
+	readonly pressureHoldSince?: number;
+}
+
+export interface RoutingAffinityLaneRecord {
+	readonly digest: string;
+	readonly observedAt: number;
+	/** Absence or expiry of an owner is recorded as a tombstone. */
+	readonly owner: RoutingAffinityLaneOwner | null;
+}
+
+/** W3C IDs that tie a request row to the caller's trace. */
+interface RequestTraceIdentity {
+	readonly traceId: string;
+	/** Router's own `hov.router.request` span. */
+	readonly spanId: string;
+	/** The caller's span, for example one model call. */
+	readonly parentSpanId: string;
+}
+
 export interface RequestRoutingAttemptSummary {
+	/** Absent unless span export was on and the request carried a sampled trace. */
+	readonly trace?: RequestTraceIdentity;
+	readonly webSearchHelper?: WebSearchHelperRoutingSummary | null;
+	/** Epoch ms the serving process started; absent on rows written before it was recorded. */
+	readonly processStartedAt?: number | null;
+	readonly affinityLane?: RoutingAffinityLaneRecord;
 	readonly decision?: RoutingDecision | null;
 	readonly decisionGap?: RoutingDecisionGap | null;
 	readonly version: 1;
@@ -440,6 +483,73 @@ function routingTimestamp(value: unknown): number | null {
 		? value
 		: null;
 }
+
+function routingCandidateId(value: unknown): string | null {
+	return typeof value === "string" &&
+		value.length <= 512 &&
+		/^[a-zA-Z0-9_.:/[\]@+%#-]+$/.test(value)
+		? value
+		: null;
+}
+
+/** One boundary for both durable writes and restart restoration. */
+export function sanitizeRoutingAffinityLaneRecord(
+	value: unknown,
+): RoutingAffinityLaneRecord | null {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const source = value as Record<string, unknown>;
+	const observedAt = routingTimestamp(source.observedAt);
+	if (
+		typeof source.digest !== "string" ||
+		!/^[a-f0-9]{64}$/.test(source.digest) ||
+		observedAt === null
+	)
+		return null;
+	const tombstone: RoutingAffinityLaneRecord = {
+		digest: source.digest,
+		observedAt,
+		owner: null,
+	};
+	if (
+		!source.owner ||
+		typeof source.owner !== "object" ||
+		Array.isArray(source.owner)
+	)
+		return tombstone;
+	const owner = source.owner as Record<string, unknown>;
+	const candidateId = routingCandidateId(owner.candidateId);
+	const accountId = routingIdentity(owner.accountId);
+	const assignedAt = routingTimestamp(owner.assignedAt);
+	const fallbackCandidateId = routingCandidateId(owner.fallbackCandidateId);
+	const upgradedAt = routingTimestamp(owner.upgradedAt);
+	const suppressUpgradesUntil = routingTimestamp(owner.suppressUpgradesUntil);
+	const pressureHoldSince = routingTimestamp(owner.pressureHoldSince);
+	if (
+		candidateId === null ||
+		accountId === null ||
+		assignedAt === null ||
+		typeof owner.installedBelowBestConfiguredTier !== "boolean" ||
+		(owner.fallbackCandidateId !== undefined && fallbackCandidateId === null) ||
+		(owner.upgradedAt !== undefined && upgradedAt === null) ||
+		(owner.suppressUpgradesUntil !== undefined &&
+			suppressUpgradesUntil === null) ||
+		(owner.pressureHoldSince !== undefined && pressureHoldSince === null)
+	)
+		return tombstone;
+	return {
+		...tombstone,
+		owner: {
+			candidateId,
+			accountId,
+			assignedAt,
+			installedBelowBestConfiguredTier: owner.installedBelowBestConfiguredTier,
+			...(fallbackCandidateId === null ? {} : { fallbackCandidateId }),
+			...(upgradedAt === null ? {} : { upgradedAt }),
+			...(suppressUpgradesUntil === null ? {} : { suppressUpgradesUntil }),
+			...(pressureHoldSince === null ? {} : { pressureHoldSince }),
+		},
+	};
+}
 function routingStatus(value: unknown): number | null {
 	return typeof value === "number" &&
 		Number.isInteger(value) &&
@@ -448,6 +558,42 @@ function routingStatus(value: unknown): number | null {
 		? value
 		: null;
 }
+export function sanitizeWebSearchHelperRoutingSummary(
+	value: unknown,
+): WebSearchHelperRoutingSummary | null {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const source = value as Record<string, unknown>;
+	if (source.source !== "explicit" && source.source !== "inherited")
+		return null;
+	if (
+		source.reason !== "subscription_admitted" &&
+		source.reason !== "subscription_unavailable" &&
+		source.reason !== "admission_changed"
+	)
+		return null;
+	return {
+		sourceProfileId: routingIdentity(source.sourceProfileId),
+		source: source.source,
+		selectedAccountId: routingIdentity(source.selectedAccountId),
+		reason: source.reason,
+	};
+}
+
+function sanitizeRequestTraceIdentity(
+	value: unknown,
+): RequestTraceIdentity | null {
+	if (!value || typeof value !== "object") return null;
+	const { traceId, spanId, parentSpanId } = value as Record<string, unknown>;
+	const hex = (id: unknown, length: number): id is string =>
+		typeof id === "string" &&
+		id.length === length &&
+		/^[0-9a-f]+$/.test(id) &&
+		/[^0]/.test(id);
+	return hex(traceId, 32) && hex(spanId, 16) && hex(parentSpanId, 16)
+		? { traceId, spanId, parentSpanId }
+		: null;
+}
+
 /** Reject arbitrary fields/events/content at both persistence and read boundaries. */
 export function sanitizeRequestRoutingAttemptSummary(
 	value: unknown,
@@ -528,7 +674,21 @@ export function sanitizeRequestRoutingAttemptSummary(
 		(source.decisionGap === "oversize" || source.decisionGap === "invalid"
 			? source.decisionGap
 			: null);
+	const affinityLane = sanitizeRoutingAffinityLaneRecord(source.affinityLane);
+	const trace = sanitizeRequestTraceIdentity(source.trace);
 	const result: RequestRoutingAttemptSummary = {
+		...(trace === null ? {} : { trace }),
+		...(source.webSearchHelper === undefined
+			? {}
+			: {
+					webSearchHelper: sanitizeWebSearchHelperRoutingSummary(
+						source.webSearchHelper,
+					),
+				}),
+		...(source.processStartedAt === undefined
+			? {}
+			: { processStartedAt: routingTimestamp(source.processStartedAt) }),
+		...(affinityLane === null ? {} : { affinityLane }),
 		...(source.decision === undefined && source.decisionGap === undefined
 			? {}
 			: { decision: decisionResult.decision, decisionGap }),
@@ -601,7 +761,22 @@ export function sanitizeRequestRoutingAttemptSummary(
 			completeness: "partial",
 		};
 	}
-	return bounded;
+	return JSON.stringify(bounded).length > MAX_ROUTING_ATTEMPT_SUMMARY_CHARS
+		? null
+		: bounded;
+}
+
+export function parseRoutingAffinityLaneSummary(text: string): {
+	record: RoutingAffinityLaneRecord;
+	processStartedAt: number | null;
+} | null {
+	const summary = sanitizeRequestRoutingAttemptSummary(text);
+	return summary?.affinityLane
+		? {
+				record: summary.affinityLane,
+				processStartedAt: summary.processStartedAt ?? null,
+			}
+		: null;
 }
 
 export interface RequestRow {
@@ -732,8 +907,14 @@ export interface RequestResponse {
 	// combo_model_override column, so historical `GET /api/requests` reads never
 	// return it. That is sufficient for its consumer, the model-routing drift
 	// alert, which evaluates the live event stream. Persisting it would require
-	// a dual SQLite+Postgres migration per the repo's migration-parity rule.
+	// a SQLite migration for a field no consumer reads back.
 	comboModelOverride?: { from: string; to: string } | null;
+	// Distinct models named by the response's billable advisor iterations, so
+	// the model-routing drift alert can see an advisor on a model the bundled
+	// catalog lacks (#774). LIVE-ONLY like comboModelOverride: set on the
+	// real-time summary event, never returned by historical reads (the
+	// persisted advisor_usage column already carries the per-model tokens).
+	advisorModels?: string[];
 	// Derived from statusCode === 429 server-side so the list view can render
 	// the "Rate Limited" badge without lazy-loading the full payload.
 	rateLimited?: boolean;

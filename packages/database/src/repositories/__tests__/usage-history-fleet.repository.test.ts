@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
-import type { CanonicalUsageWindow } from "@better-ccflare/types";
+import type { CanonicalUsageWindow } from "@hov-router/types";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
 import { ensureSchema, runMigrations } from "../../migrations";
 import { UsageHistoryRepository } from "../usage-history.repository";
@@ -32,8 +32,8 @@ function countingAdapter(db: Database): {
 		params: unknown[];
 		returnedRowCount: number;
 	}[] = [];
-	const realQuery = adapter.query.bind(adapter);
-	adapter.query = (async <R>(sql: string, params?: unknown[]) => {
+	const realQuery = adapter.queryMain.bind(adapter);
+	adapter.queryMain = (async <R>(sql: string, params?: unknown[]) => {
 		count++;
 		const rows = await realQuery<R>(sql, params);
 		observations.push({
@@ -42,7 +42,7 @@ function countingAdapter(db: Database): {
 			returnedRowCount: rows.length,
 		});
 		return rows;
-	}) as typeof adapter.query;
+	}) as typeof adapter.queryMain;
 	return { adapter, queries: () => count, observations: () => observations };
 }
 
@@ -247,13 +247,15 @@ describe("UsageHistoryRepository.getFleetUsageHistory", () => {
 		const observation = observations().at(-1);
 		expect(observation?.params).toHaveLength(5);
 		expect(positionalSlots(observation?.sql ?? "")).toEqual([1, 2, 3, 4, 5]);
-		const plan = await adapter.query<{ detail: string }>(
+		const plan = await adapter.queryMain<{ detail: string }>(
 			`EXPLAIN QUERY PLAN ${observation?.sql ?? ""}`,
 			observation?.params ?? [],
 		);
 		const snapshotSearches = plan
 			.map((row) => row.detail)
-			.filter((detail) => detail.includes("idx_usage_snapshots_acct_win_time"));
+			.filter((detail) =>
+				detail.includes("idx_usage_snapshots_acct_win_time_append_order"),
+			);
 		expect(snapshotSearches.length).toBeGreaterThanOrEqual(2);
 		expect(
 			snapshotSearches.every((detail) =>
@@ -316,9 +318,9 @@ describe("UsageHistoryRepository.getFleetUsageHistory", () => {
 		const { adapter, observations } = countingAdapter(db);
 		const repo = new UsageHistoryRepository(adapter);
 		// UTF-8 byte order is uppercase ASCII, lowercase ASCII, then non-ASCII.
-		// Locale-backed PostgreSQL collations can order the accented id near "e"
-		// instead, selecting a different strict prefix unless both dialects pin
-		// their bytewise collation explicitly.
+		// A locale-aware collation would order the accented id near "e"
+		// instead, selecting a different strict prefix, so the query pins
+		// COLLATE BINARY explicitly.
 		for (const accountId of ["acct-é", "acct-a", "acct-Z"]) {
 			await seed(repo, accountId, "five_hour", [5000]);
 		}

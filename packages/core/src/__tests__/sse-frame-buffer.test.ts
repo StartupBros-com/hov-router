@@ -4,7 +4,7 @@ import {
 	SseFrameBuffer,
 	SseLimitError,
 	StreamResourceLimitError,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 
 const encoder = new TextEncoder();
 
@@ -12,9 +12,8 @@ function makeBuffer(
 	overrides: Partial<{ maxFrameBytes: number; maxBufferBytes: number }> = {},
 ): SseFrameBuffer {
 	return new SseFrameBuffer({
-		maxFrameBytes: overrides.maxFrameBytes ?? BUFFER_SIZES.SSE_FRAME_MAX_BYTES,
-		maxBufferBytes:
-			overrides.maxBufferBytes ?? BUFFER_SIZES.SSE_BUFFER_MAX_BYTES,
+		maxFrameBytes: overrides.maxFrameBytes ?? 64 * 1024,
+		maxBufferBytes: overrides.maxBufferBytes ?? 4 * 1024 * 1024,
 	});
 }
 
@@ -118,8 +117,7 @@ describe("SseFrameBuffer", () => {
 		// No \r or \n anywhere, so no delimiter is ever found and every
 		// byte stays in the buffered, unterminated tail.
 		const chunk = encoder.encode("x".repeat(chunkSize));
-		const chunkCount =
-			Math.ceil(BUFFER_SIZES.SSE_BUFFER_MAX_BYTES / chunkSize) + 2;
+		const chunkCount = Math.ceil((4 * 1024 * 1024) / chunkSize) + 2;
 
 		const start = performance.now();
 		expect(() => {
@@ -258,7 +256,6 @@ describe("SseFrameBuffer resource policies", () => {
 		const capBytes = 40;
 		const buf = makeBuffer({ maxFrameBytes: 1024, maxBufferBytes: capBytes });
 
-		// Fill the tail to exactly the cap with single-byte ASCII characters.
 		const filled = buf.push(encoder.encode("x".repeat(capBytes)));
 		expect(filled).toEqual([]);
 
@@ -300,5 +297,128 @@ describe("SseFrameBuffer resource policies", () => {
 		const err = catchError(() => buf.push(encoder.encode(oversized)));
 		expect(err).toBeInstanceOf(SseLimitError);
 		expect(err).toBeInstanceOf(StreamResourceLimitError);
+	});
+
+	it("matches the TextEncoder + RegExp reference oracle across mixed delimiters, UTF-8 splits, and multi-frame chunks", () => {
+		const refDelimiter = /\r?\n\r?\n/;
+		const refEncoder = new TextEncoder();
+
+		class ReferenceSseFrameBuffer {
+			private buf = "";
+			private readonly decoder = new TextDecoder();
+			constructor(
+				private readonly maxFrameBytes: number,
+				private readonly maxBufferBytes: number,
+			) {}
+			push(chunk: Uint8Array): string[] {
+				this.buf += this.decoder.decode(chunk, { stream: true });
+				const frames: string[] = [];
+				let match = refDelimiter.exec(this.buf);
+				while (match) {
+					const frame = this.buf.slice(0, match.index);
+					const frameBytes = refEncoder.encode(frame).length;
+					if (frameBytes > this.maxFrameBytes) {
+						throw new SseLimitError(
+							"frame",
+							this.maxFrameBytes,
+							frameBytes,
+							"sse_frame",
+						);
+					}
+					frames.push(frame);
+					this.buf = this.buf.slice(match.index + match[0].length);
+					match = refDelimiter.exec(this.buf);
+				}
+				const tailBytes = refEncoder.encode(this.buf).length;
+				if (tailBytes > this.maxBufferBytes) {
+					throw new SseLimitError(
+						"tail",
+						this.maxBufferBytes,
+						tailBytes,
+						"sse_tail",
+					);
+				}
+				return frames;
+			}
+			flush(): string {
+				this.buf += this.decoder.decode();
+				const tailBytes = refEncoder.encode(this.buf).length;
+				if (tailBytes > this.maxBufferBytes) {
+					throw new SseLimitError(
+						"tail",
+						this.maxBufferBytes,
+						tailBytes,
+						"sse_tail",
+					);
+				}
+				const out = this.buf;
+				this.buf = "";
+				return out;
+			}
+		}
+
+		const payloadText = [
+			'event: message_start\ndata: {"id":"m1","emoji":"🚀🔥"}\n\n',
+			'event: content_block_delta\r\ndata: {"text":"café 日本語"}\r\n\r\n',
+			'event: mixed1\ndata: {"a":1}\n\r\n',
+			'event: mixed2\r\ndata: {"b":2}\r\n\n',
+			'event: lone_cr\rdata: {"c":3}\r\r\n\r\n',
+			"\n\n",
+			'event: trailing\ndata: {"partial":true}',
+		].join("");
+		const payloadBytes = encoder.encode(payloadText);
+
+		// 1-byte chunks, multi-frame chunks, and randomized splits
+		let seed = 0x9e3779b9;
+		const nextRand = () => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return seed;
+		};
+		const chunkings: Uint8Array[][] = [
+			[payloadBytes],
+			Array.from({ length: payloadBytes.byteLength }, (_, i) =>
+				payloadBytes.subarray(i, i + 1),
+			),
+		];
+		for (let trial = 0; trial < 40; trial++) {
+			const chunks: Uint8Array[] = [];
+			let off = 0;
+			while (off < payloadBytes.byteLength) {
+				const size = 1 + (nextRand() % 31);
+				chunks.push(payloadBytes.subarray(off, off + size));
+				off += size;
+			}
+			chunkings.push(chunks);
+		}
+
+		for (const chunks of chunkings) {
+			const candidate = makeBuffer({
+				maxFrameBytes: 4096,
+				maxBufferBytes: 4096,
+			});
+			const oracle = new ReferenceSseFrameBuffer(4096, 4096);
+			for (const chunk of chunks) {
+				expect(candidate.push(chunk)).toEqual(oracle.push(chunk));
+			}
+			expect(candidate.flush()).toBe(oracle.flush());
+		}
+
+		// Exact byte-limit parity on multi-byte UTF-8 frames
+		const utf8Frame = encoder.encode('event: u\ndata: "🚀🚀🚀🚀"\n\n');
+		const exactFrameBytes = encoder.encode('event: u\ndata: "🚀🚀🚀🚀"').length;
+		const exactOk = makeBuffer({
+			maxFrameBytes: exactFrameBytes,
+			maxBufferBytes: 4096,
+		});
+		expect(exactOk.push(utf8Frame)).toEqual(['event: u\ndata: "🚀🚀🚀🚀"']);
+
+		const exactFail = makeBuffer({
+			maxFrameBytes: exactFrameBytes - 1,
+			maxBufferBytes: 4096,
+		});
+		const err = catchError(() => exactFail.push(utf8Frame)) as SseLimitError;
+		expect(err).toBeInstanceOf(SseLimitError);
+		expect(err.kind).toBe("sse_frame");
+		expect(err.actualBytes).toBe(exactFrameBytes);
 	});
 });

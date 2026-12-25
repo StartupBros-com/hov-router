@@ -1,4 +1,4 @@
-import { sanitizeSchemaForOpenAI } from "@better-ccflare/openai-formats";
+import { sanitizeSchemaForOpenAI } from "@hov-router/openai-formats";
 import type {
 	ServerToolCapabilityDecision,
 	ServerToolCapabilityProof,
@@ -7,7 +7,7 @@ import type {
 	ServerToolReplayAtom,
 	ServerToolRequirements,
 	ServerToolResponseMode,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	buildServerToolCapabilityTupleKey,
 	deriveServerToolRequirement,
@@ -427,15 +427,6 @@ function inspectHostedToolCandidate(
 		inspectedTools.push({ record: itemField.value, type });
 	}
 	return hasTypedTool ? { body, tools: inspectedTools } : undefined;
-}
-
-/** Detect typed provider-owned tools without matching display names. */
-export function hasCodexServerToolDeclaration(body: unknown): boolean {
-	try {
-		return inspectHostedToolCandidate(body) !== undefined;
-	} catch {
-		return true;
-	}
 }
 
 interface JsonSnapshotState {

@@ -3,12 +3,14 @@ import {
 	CLAUDE_CLI_VERSION,
 	getModelFamily,
 	normalizeProviderUsageWindows,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+	type OrgUsageCheckEvt,
+	orgPermissionDeniedEvents,
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
 	type CanonicalUsageWindow,
 	supportsUsageTracking,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	type AlibabaCodingPlanUsageData,
 	fetchAlibabaCodingPlanUsageData,
@@ -36,6 +38,7 @@ import {
 import {
 	bindCodexUsageObservation,
 	type CodexSubscriptionFacts,
+	chatGptAccountHashOf,
 	fetchCodexUsageData,
 	getCodexSubscriptionFacts,
 	readCodexCreditEvidence,
@@ -149,8 +152,10 @@ export interface UsageSpend {
 export interface UsageData {
 	// Core windows — present on legacy payloads but ABSENT on limits[]-only
 	// payloads (Anthropic is migrating the flat windows into the generic limits[]).
-	five_hour?: UsageWindow;
-	seven_day?: UsageWindow;
+	// `null` is an explicit "upstream did not report this window", distinct from
+	// a reported zero; the key stays present for `"five_hour" in data` guards.
+	five_hour?: UsageWindow | null;
+	seven_day?: UsageWindow | null;
 	seven_day_oauth_apps?: UsageWindow;
 	seven_day_opus?: UsageWindow | null;
 	// New fields from 2025-11 API update (all optional for backward compatibility)
@@ -302,20 +307,53 @@ function getCanonicalActiveWeeklyWindow(
 	);
 }
 
-/** Utilization of the valid, active, account-wide weekly window only. */
-export function extractWeeklyUtilization(
-	data: AnyUsageData,
-	provider: string,
-): number | null {
-	return getCanonicalActiveWeeklyWindow(data, provider)?.utilization ?? null;
-}
-
 /**
  * Fetch usage data from Anthropic's OAuth usage endpoint
  */
 export interface UsageFetchResult {
 	data: UsageData | null;
 	retryAfterMs: number | null; // Set when server returns retry-after on 429
+	/** Set when Anthropic refused the account's organization (#941). */
+	orgRefused?: boolean;
+}
+
+/** The only `details.error_code` seen on a usage-endpoint refusal. */
+const USAGE_ORG_REFUSAL_ERROR_CODE = "oauth_not_allowed_for_organization";
+
+/**
+ * True only for the usage endpoint's organization refusal (#941): a 403 whose
+ * JSON body has `error.type: "permission_error"` and
+ * `error.details.error_code: "oauth_not_allowed_for_organization"`.
+ *
+ * Stricter than the proxy's `isAnthropicOrgPermissionDenied`, which also
+ * accepts a missing code because `/v1/messages` sends none. Every usage
+ * refusal seen (2026-11-16, 2026-11-21) carried the code, and a usage 403
+ * without it can be a token-scope problem, which billing and Claude Code
+ * access on claude.ai would not fix.
+ */
+export function isUsageOrgRefusal(status: number, bodyText: string): boolean {
+	if (status !== 403) return false;
+	try {
+		const json = JSON.parse(bodyText);
+		return (
+			json?.error?.type === "permission_error" &&
+			json?.error?.details?.error_code === USAGE_ORG_REFUSAL_ERROR_CODE
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** Listener failures must never break usage polling. */
+function emitOrgUsageCheck(event: OrgUsageCheckEvt): void {
+	try {
+		orgPermissionDeniedEvents.emit("usage", event);
+	} catch (error) {
+		log.error(
+			`Failed to publish usage org check for account ${event.accountId}:`,
+			error,
+		);
+	}
 }
 
 export async function fetchUsageData(
@@ -368,32 +406,26 @@ export async function fetchUsageData(
 				}
 			}
 
+			let errorBody: string | null = null;
 			try {
-				const errorBody = await response.text();
-				log.error(
-					`Failed to fetch usage data: ${response.status} ${errorMessage}`,
-					{
-						status: response.status,
-						statusText: errorMessage,
-						url: "https://api.anthropic.com/api/oauth/usage",
-						headers: responseHeaders,
-						errorBody: errorBody,
-						timestamp: new Date().toISOString(),
-					},
-				);
+				errorBody = await response.text();
 			} catch {
-				log.error(
-					`Failed to fetch usage data: ${response.status} ${errorMessage}`,
-					{
-						status: response.status,
-						statusText: errorMessage,
-						url: "https://api.anthropic.com/api/oauth/usage",
-						headers: responseHeaders,
-						timestamp: new Date().toISOString(),
-					},
-				);
+				errorBody = null;
 			}
-			return { data: null, retryAfterMs };
+			log.error(
+				`Failed to fetch usage data: ${response.status} ${errorMessage}`,
+				{
+					status: response.status,
+					statusText: errorMessage,
+					url: "https://api.anthropic.com/api/oauth/usage",
+					headers: responseHeaders,
+					...(errorBody !== null ? { errorBody } : {}),
+					timestamp: new Date().toISOString(),
+				},
+			);
+			const orgRefused =
+				errorBody !== null && isUsageOrgRefusal(response.status, errorBody);
+			return { data: null, retryAfterMs, orgRefused };
 		}
 
 		const data = (await response.json()) as UsageData;
@@ -869,6 +901,13 @@ export interface UsageSnapshotPayload {
 	data: AnyUsageData;
 	provider: string;
 	windows: CanonicalUsageWindow[];
+	/**
+	 * Codex only: when the usage request went out. A reading fetched before
+	 * a banked reset was used can still show the old window (#1114).
+	 */
+	fetchStartedAt?: number;
+	/** Local evidence only: identity of the exact token used for this poll. */
+	codexAccountHash?: string | null;
 }
 
 type PollRegistration = {
@@ -902,6 +941,42 @@ class UsageCache {
 	 */
 	private registrations = new Map<string, PollRegistration>();
 	private nextEpoch = 0;
+	#anthropicSubscriptionEvidence = new Map<
+		string,
+		{
+			registration: PollRegistration;
+			entry: { data: AnyUsageData; timestamp: number };
+			fingerprint: string;
+			data: AnyUsageData;
+		}
+	>();
+
+	/** Poll ownership is private; ordinary cache writes cannot authorize dispatch. */
+	getAnthropicSubscriptionEvidence(
+		accountId: string,
+		accessToken: string,
+		customEndpoint?: string | null,
+		now = Date.now(),
+	): UsageSnapshot | null {
+		const proof = this.#anthropicSubscriptionEvidence.get(accountId);
+		if (
+			!proof ||
+			!accessToken ||
+			!this.isCurrent(proof.registration) ||
+			this.cache.get(accountId) !== proof.entry ||
+			(customEndpoint ?? "") !== (proof.registration.customEndpoint ?? "") ||
+			!Number.isFinite(now) ||
+			now < proof.entry.timestamp ||
+			now - proof.entry.timestamp >= 180_000 ||
+			createHash("sha256").update(accessToken).digest("hex") !==
+				proof.fingerprint
+		)
+			return null;
+		return {
+			data: structuredClone(proof.data),
+			observedAt: proof.entry.timestamp,
+		};
+	}
 	#codexAdmissionEvidence = new Map<
 		string,
 		{
@@ -927,7 +1002,26 @@ class UsageCache {
 			acquiredAt: number;
 		}
 	>();
-	private usageRateLimitedUntil = new Map<string, number>(); // Tracks when usage API 429 clears
+	/**
+	 * When each account's usage-endpoint 429 clears (#869). A request sent
+	 * before then draws a fresh retry-after, so no fetch leaves while it is
+	 * live. Only a newer endpoint answer, expiry or `clear()` removes it:
+	 * a polling restart and a token reload's `delete()` keep it. Observed in
+	 * production on 2026-11-16: Anthropic answered `retry-after: 3600`, each
+	 * request inside the wait restarted the full hour, and a poll sent at the
+	 * deadline succeeded, so no padding past the deadline is needed.
+	 */
+	private usageRateLimitedUntil = new Map<string, number>();
+	/**
+	 * When each account's latest usage check was refused by Anthropic for its
+	 * organization (#941). An account nobody routes to still gets usage
+	 * checks, so this is what keeps the card on "Anthropic refused" after the
+	 * router's short bench lapses. Only a check that returns usage or
+	 * `clear()` removes it: a failure that says nothing about the
+	 * organization (5xx, 429, network) keeps it, and so do a polling restart
+	 * and a token reload's `delete()`, like the 429 deadline above.
+	 */
+	private usageOrgRefusedAt = new Map<string, number>();
 	private modelScopedDepletions = new Map<
 		string,
 		Map<string, ModelScopedDepletion>
@@ -945,15 +1039,16 @@ class UsageCache {
 	>();
 
 	/** Keep the fence on the registration so delete/recreate cannot cause ABA. */
-	private invalidateCodexAcquisition(accountId: string): void {
+	private invalidatePollAcquisition(accountId: string): void {
 		const registration = this.registrations.get(accountId);
-		if (registration?.provider === "codex") registration.cacheRevision++;
+		if (registration) registration.cacheRevision++;
 	}
 
 	private deleteCacheEntry(accountId: string): void {
-		this.invalidateCodexAcquisition(accountId);
+		this.invalidatePollAcquisition(accountId);
 		this.cache.delete(accountId);
 		this.#codexAdmissionEvidence.delete(accountId);
+		this.#anthropicSubscriptionEvidence.delete(accountId);
 	}
 
 	/** True only while this exact registration still owns its account. */
@@ -993,6 +1088,15 @@ class UsageCache {
 			return current.promise;
 		}
 
+		const lockedUntil = this.getRateLimitedUntil(registration.accountId);
+		if (lockedUntil !== null) {
+			const retryAfterMs = lockedUntil - Date.now();
+			log.debug(
+				`Usage endpoint asked account ${registration.accountId} to wait ${Math.ceil(retryAfterMs / 1000)}s more; skipping this fetch`,
+			);
+			return Promise.resolve({ success: false, retryAfterMs });
+		}
+
 		const promise = this._doFetchAndCache(registration);
 		this.inFlightFetches.set(registration.accountId, { registration, promise });
 		promise.finally(() => this.clearInFlight(registration, promise));
@@ -1017,7 +1121,7 @@ class UsageCache {
 						this.isCurrent(registration) &&
 						this.cache.get(registration.accountId) === entry,
 				) ?? data;
-			this.invalidateCodexAcquisition(registration.accountId);
+			this.invalidatePollAcquisition(registration.accountId);
 			this.cache.set(registration.accountId, entry);
 			const evidence = readCodexCreditEvidence(
 				entry.data,
@@ -1056,6 +1160,7 @@ class UsageCache {
 	private notifySnapshot(
 		registration: PollRegistration,
 		data: AnyUsageData,
+		codex?: Pick<UsageSnapshotPayload, "fetchStartedAt" | "codexAccountHash">,
 	): void {
 		if (!this.isCurrent(registration)) return;
 		// Normalize once, here, so history persistence and alert evaluation both
@@ -1067,6 +1172,7 @@ class UsageCache {
 			data,
 			provider,
 			windows: normalizeProviderUsageWindows(data, provider),
+			...codex,
 		});
 	}
 
@@ -1202,11 +1308,28 @@ class UsageCache {
 	 * Returns false when no polling/token provider is configured or when the fetch fails.
 	 * A refresh whose registration was stopped or replaced mid-flight reports
 	 * failure rather than publishing a result for a generation that is gone.
+	 *
+	 * A fetch already in flight is normally reused. With `awaitInFlight`, that
+	 * fetch is awaited and a new one runs, for callers that just changed what
+	 * the provider will report and need a read that started after the change.
 	 */
-	async refreshNow(accountId: string): Promise<boolean> {
+	async refreshNow(
+		accountId: string,
+		options: { awaitInFlight?: boolean } = {},
+	): Promise<boolean> {
 		const registration = this.registrations.get(accountId);
 		if (!registration) {
 			return false;
+		}
+
+		if (options.awaitInFlight) {
+			const inFlight = this.inFlightFetches.get(accountId);
+			if (inFlight?.registration === registration) {
+				await inFlight.promise.catch(() => undefined);
+				if (!this.isCurrent(registration)) return false;
+				// Never let the next read join the fetch that predates the caller.
+				this.clearInFlight(registration, inFlight.promise);
+			}
 		}
 
 		const { success } = await this.fetchRegistration(registration);
@@ -1220,6 +1343,32 @@ class UsageCache {
 		const registration = this.registrations.get(accountId);
 		if (!registration) return;
 
+		this.retireRegistration(registration);
+		// Clean up cache entry when polling stops to prevent memory leaks
+		this.deleteCacheEntry(accountId);
+		this.codexCreditEvidence.delete(accountId);
+		// usageRateLimitedUntil stays: a restart that dropped it would fetch at
+		// once and restart the endpoint's lockout (#869).
+		this.modelScopedDepletions.delete(accountId);
+		this.familyScopedDepletions.delete(accountId);
+		log.info(
+			`Stopped usage polling and cleared cache for account ${accountId}`,
+		);
+	}
+
+	/**
+	 * Stop every poll but keep the cached evidence: a retiring backend's
+	 * admitted requests still route on it while its replacement polls.
+	 */
+	stopAllPolling() {
+		for (const registration of [...this.registrations.values()]) {
+			this.retireRegistration(registration);
+		}
+		log.info("Stopped all usage polling; cached usage evidence retained");
+	}
+
+	private retireRegistration(registration: PollRegistration) {
+		const { accountId } = registration;
 		this.registrations.delete(accountId);
 		if (registration.timer) {
 			clearTimeout(registration.timer);
@@ -1229,20 +1378,11 @@ class UsageCache {
 		// the provider fetcher accepts a signal; the identity checks in
 		// _doFetchAndCache remain the correctness guard for fetchers that don't.
 		registration.abortController.abort();
-		// Clean up cache entry when polling stops to prevent memory leaks
-		this.deleteCacheEntry(accountId);
-		this.codexCreditEvidence.delete(accountId);
-		this.usageRateLimitedUntil.delete(accountId);
-		this.modelScopedDepletions.delete(accountId);
-		this.familyScopedDepletions.delete(accountId);
 		// Drop the in-flight entry only if it still belongs to this generation.
 		const inFlight = this.inFlightFetches.get(accountId);
 		if (inFlight?.registration === registration) {
 			this.inFlightFetches.delete(accountId);
 		}
-		log.info(
-			`Stopped usage polling and cleared cache for account ${accountId}`,
-		);
 	}
 
 	private async _doFetchAndCache(
@@ -1250,9 +1390,10 @@ class UsageCache {
 	): Promise<{ success: boolean; retryAfterMs: number | null }> {
 		const { accountId, tokenProvider, provider, customEndpoint } = registration;
 		// Capture before token acquisition: even a write during credential refresh
-		// supersedes this poll. Scope ordering to Codex; other providers are unchanged.
+		// supersedes owned admission evidence. Codex also fences cache publication;
+		// Anthropic retains ordinary cache semantics but cannot mint proof after a write.
 		const cacheRevision = registration.cacheRevision;
-		const canPublishCodex = () =>
+		const canPublishOwnedObservation = () =>
 			this.isCurrent(registration) &&
 			registration.cacheRevision === cacheRevision;
 		try {
@@ -1424,12 +1565,13 @@ class UsageCache {
 				// Codex/ChatGPT subscription usage via the free wham/usage
 				// introspection endpoint — no quota consumed, unlike the
 				// quota-consuming ping in on-demand-fetch.ts.
+				const fetchStartedAt = Date.now();
 				const result = await fetchCodexUsageData(
 					token,
 					registration.abortController.signal,
 					accountId,
 				);
-				if (!canPublishCodex()) {
+				if (!canPublishOwnedObservation()) {
 					// Teardown or any intervening account-local cache mutation wins.
 					// Discard before reset/history callbacks or rate-limit changes.
 					return { success: false, retryAfterMs: null };
@@ -1443,11 +1585,14 @@ class UsageCache {
 						"codex",
 					);
 					// A reset callback may synchronously invalidate or replace the cache.
-					if (!canPublishCodex()) {
+					if (!canPublishOwnedObservation()) {
 						return { success: false, retryAfterMs: null };
 					}
 					this.setRegistrationCache(registration, result.data, token);
-					this.notifySnapshot(registration, result.data);
+					this.notifySnapshot(registration, result.data, {
+						fetchStartedAt,
+						codexAccountHash: chatGptAccountHashOf(token),
+					});
 					const utilization = getRepresentativeUtilization(
 						result.data as UsageData,
 					);
@@ -1468,10 +1613,7 @@ class UsageCache {
 					result.retryAfterMs != null &&
 					result.retryAfterMs > 0
 				) {
-					this.usageRateLimitedUntil.set(
-						accountId,
-						Date.now() + result.retryAfterMs,
-					);
+					this.recordUsageRetryAfter(accountId, result.retryAfterMs);
 				} else if (
 					this.isCurrent(registration) &&
 					result.retryAfterMs == null
@@ -1482,6 +1624,7 @@ class UsageCache {
 				return { success: false, retryAfterMs: result.retryAfterMs };
 			} else {
 				// Default to Anthropic usage data
+				const startedAt = Date.now();
 				const result = await fetchUsageData(
 					token,
 					registration.abortController.signal,
@@ -1489,6 +1632,7 @@ class UsageCache {
 				if (!this.isCurrent(registration)) {
 					return { success: false, retryAfterMs: null };
 				}
+				this.noteOrgUsageCheck(accountId, result, startedAt);
 				if (result.data) {
 					// Snapshot before clearing — needed for the capacity-restored guard below.
 					const wasRateLimited = this.usageRateLimitedUntil.has(accountId);
@@ -1499,7 +1643,20 @@ class UsageCache {
 						result.data,
 						"anthropic",
 					);
+					const canOwnSubscription =
+						canPublishOwnedObservation() &&
+						(provider === "anthropic" || provider === undefined) &&
+						!customEndpoint;
 					this.setRegistrationCache(registration, result.data);
+					const entry = this.cache.get(accountId);
+					if (canOwnSubscription && this.isCurrent(registration) && entry) {
+						this.#anthropicSubscriptionEvidence.set(accountId, {
+							registration,
+							entry,
+							fingerprint: createHash("sha256").update(token).digest("hex"),
+							data: structuredClone(result.data),
+						});
+					}
 					this.notifySnapshot(registration, result.data);
 					const weeklyWindow = getCanonicalActiveWeeklyWindow(
 						result.data,
@@ -1538,10 +1695,7 @@ class UsageCache {
 					result.retryAfterMs != null &&
 					result.retryAfterMs > 0
 				) {
-					this.usageRateLimitedUntil.set(
-						accountId,
-						Date.now() + result.retryAfterMs,
-					);
+					this.recordUsageRetryAfter(accountId, result.retryAfterMs);
 				} else if (
 					this.isCurrent(registration) &&
 					result.retryAfterMs == null
@@ -1801,8 +1955,9 @@ class UsageCache {
 	 * registered but never invoked for them (pro-gate finding).
 	 */
 	private setAuthoritative(accountId: string, data: AnyUsageData): void {
+		this.#anthropicSubscriptionEvidence.delete(accountId);
 		this.#codexAdmissionEvidence.delete(accountId);
-		this.invalidateCodexAcquisition(accountId);
+		this.invalidatePollAcquisition(accountId);
 		this.cache.set(accountId, { data, timestamp: Date.now() });
 		// Ordinary usage snapshots do not prove a recent model+client-beta-specific
 		// out_of_credits condition has cleared, and an older in-flight poll can
@@ -1905,7 +2060,7 @@ class UsageCache {
 		}
 		if (!valid) {
 			this.#codexAdmissionEvidence.delete(accountId);
-			this.invalidateCodexAcquisition(accountId);
+			this.invalidatePollAcquisition(accountId);
 			// Even an unparseable response supersedes direct poll ownership.
 			const entry = this.cache.get(accountId);
 			if (entry) this.cache.set(accountId, { ...entry });
@@ -1921,12 +2076,15 @@ class UsageCache {
 				"credits_balance",
 				"code_review_used_percent",
 				"code_review_resets_at",
+				"reset_credits_available_count",
+				"reset_credits_applicable_count",
+				"reset_credits_present",
 			]) {
 				if (prev[key] !== undefined && merged[key] === undefined)
 					merged[key] = prev[key];
 			}
 		}
-		this.invalidateCodexAcquisition(accountId);
+		this.invalidatePollAcquisition(accountId);
 		this.cache.set(accountId, { data, timestamp: now });
 		const evidence = this.#codexAdmissionEvidence.get(accountId);
 		if (retained && valid && evidence && windows.size > 0) {
@@ -2023,12 +2181,75 @@ class UsageCache {
 	 */
 	getRateLimitedUntil(accountId: string): number | null {
 		const until = this.usageRateLimitedUntil.get(accountId);
-		if (until === undefined) return null;
-		if (Date.now() >= until) {
-			this.usageRateLimitedUntil.delete(accountId);
-			return null;
+		// A pure read. An expired entry stays until this account's next fetch
+		// answers, so that fetch still knows it followed a lockout and can fire
+		// onCapacityRestored; the fetch guard, the proxy and the accounts page
+		// all call this.
+		return until !== undefined && Date.now() < until ? until : null;
+	}
+
+	/**
+	 * When this account's latest usage check was refused by Anthropic for its
+	 * organization (#941), or null when no refusal is on record.
+	 */
+	getOrgRefusedAt(accountId: string): number | null {
+		return this.usageOrgRefusedAt.get(accountId) ?? null;
+	}
+
+	/**
+	 * Record what one Anthropic usage check said about the account's
+	 * organization (#941) and publish it on the org refusal event bus: a
+	 * refusal sets the record, returned usage clears it, and any other
+	 * failure leaves it alone. Polling calls this, and so must any caller
+	 * that fetches Anthropic usage outside polling (the Clear cooldown
+	 * fallback), or the card and alerts miss that check's verdict.
+	 *
+	 * Records are never pruned by registration: Refresh usage stops and
+	 * restarts polling, and pruning in that gap would drop a live refusal.
+	 * One number per account removed while refused lasts until restart.
+	 */
+	noteOrgUsageCheck(
+		accountId: string,
+		result: UsageFetchResult,
+		startedAt: number,
+	): void {
+		const answeredAt = Date.now();
+		if (result.orgRefused) {
+			this.usageOrgRefusedAt.set(accountId, answeredAt);
+			emitOrgUsageCheck({
+				accountId,
+				outcome: "refused",
+				startedAt,
+				answeredAt,
+			});
+		} else if (result.data) {
+			this.usageOrgRefusedAt.delete(accountId);
+			emitOrgUsageCheck({
+				accountId,
+				outcome: "accepted",
+				startedAt,
+				answeredAt,
+			});
 		}
-		return until;
+	}
+
+	/**
+	 * Record a usage-endpoint 429's retry-after for an account. Callers that
+	 * fetch usage outside polling (the Clear cooldown fallback) use this so the
+	 * poller honours their answer too. A non-positive or non-finite duration is
+	 * ignored.
+	 */
+	recordUsageRetryAfter(accountId: string, retryAfterMs: number): void {
+		if (!Number.isFinite(retryAfterMs) || retryAfterMs <= 0) return;
+		const now = Date.now();
+		// Deadlines outlive stopPolling and delete(), so drop expired ones of
+		// accounts no longer polled rather than keep one per removed account
+		// until shutdown. A polled account's entry is its next fetch's to clear.
+		for (const [id, until] of this.usageRateLimitedUntil) {
+			if (until <= now && !this.registrations.has(id))
+				this.usageRateLimitedUntil.delete(id);
+		}
+		this.usageRateLimitedUntil.set(accountId, now + retryAfterMs);
 	}
 
 	/**
@@ -2092,8 +2313,10 @@ class UsageCache {
 		}
 		this.cache.clear();
 		this.#codexAdmissionEvidence.clear();
+		this.#anthropicSubscriptionEvidence.clear();
 		this.codexCreditEvidence.clear();
 		this.usageRateLimitedUntil.clear();
+		this.usageOrgRefusedAt.clear();
 		this.modelScopedDepletions.clear();
 		this.familyScopedDepletions.clear();
 		log.info("Cleared all usage cache and stopped polling");

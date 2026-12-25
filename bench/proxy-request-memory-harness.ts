@@ -25,7 +25,7 @@
  * not enforce allocator or RSS thresholds.
  */
 import { heapStats, heapSize, memoryUsage as jscMemoryUsage } from "bun:jsc";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import {
 	BodyAdmissionController,
 	withBodyAdmission,
@@ -42,6 +42,7 @@ import {
 	prepareRequestBody,
 } from "../packages/proxy/src/handlers/request-handler";
 import { RequestBodyContext } from "../packages/proxy/src/request-body-context";
+import { getRequestLifecycleCoordinator } from "../packages/proxy/src/routing-terminal-recorder";
 import type {
 	RequestBodyUpstreamReadyMessage,
 	RequestBodyUpstreamState,
@@ -879,7 +880,6 @@ function makeMemoryAccount(): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -1054,8 +1054,8 @@ export async function runProxyRequestBodyWorkload(
 					method: "POST",
 					headers: {
 						"content-type": "application/json",
-						"x-better-ccflare-auto-refresh": "true",
-						"x-better-ccflare-internal-probe-secret": "memory-loopback-secret",
+						"x-hov-router-keepalive": "true",
+						"x-hov-router-internal-probe-secret": "memory-loopback-secret",
 					},
 					body: generated,
 				});
@@ -1082,11 +1082,17 @@ export async function runProxyRequestBodyWorkload(
 				}
 				recorder.record("request-body-context-parsed");
 				const requestUrl = new URL(request.url);
+				const requestMeta = createRequestMetadata(request, requestUrl);
+				// This workload measures request-body ownership only. Marking the
+				// request's usage lifecycle as already settled keeps forwardToClient
+				// from doing response lifecycle work (no usage collector, no
+				// analytics writes), which the auto-refresh probe marker used to do.
+				getRequestLifecycleCoordinator(requestMeta).state = "finalized";
 				const response = await proxyWithAccount(
 					request,
 					requestUrl,
 					account,
-					createRequestMetadata(request, requestUrl),
+					requestMeta,
 					prepared.buffer,
 					prepared.createStream,
 					0,

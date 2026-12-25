@@ -1,4 +1,4 @@
-import { TIME_CONSTANTS } from "@better-ccflare/core";
+import { TIME_CONSTANTS } from "@hov-router/core";
 
 /**
  * Records the account selected for response forwarding for a Claude Code
@@ -9,7 +9,7 @@ import { TIME_CONSTANTS } from "@better-ccflare/core";
  *
  * This is live, short-lived state — the read-only foundation for the status-line
  * account badge. It is deliberately in-memory only: the association carries no
- * durable value and a persisted column would force a SQLite + PostgreSQL
+ * durable value and a persisted column would force a SQLite
  * migration for nothing (R3). Bounds mirror {@link SessionAffinityStrategy}: a
  * 5h TTL swept lazily on access (no timers) and a hard entry cap with
  * oldest-entry eviction, so a buggy or adversarial caller streaming distinct
@@ -57,9 +57,9 @@ interface SessionAccountEntry {
 }
 
 export interface SessionModelObservation {
-	/** Client/request model before ccflare policy rewrites, when available. */
+	/** Client/request model before router policy rewrites, when available. */
 	requestedModel: string | null;
-	/** Model after ccflare policy rewrites, before provider transport mapping. */
+	/** Model after router policy rewrites, before provider transport mapping. */
 	appliedModel: string | null;
 	/** Concrete model sent to the successful upstream provider. */
 	upstreamModel: string;
@@ -219,7 +219,7 @@ export class SessionAccountObserver {
 
 /**
  * Process-wide singleton. `packages/http-api` imports the read function directly
- * from `@better-ccflare/proxy`, following the `usageCache` singleton precedent
+ * from `@hov-router/proxy`, following the `usageCache` singleton precedent
  * (KTD-2).
  */
 const observer = new SessionAccountObserver();
@@ -229,16 +229,12 @@ const observer = new SessionAccountObserver();
  * request is synthetic internal traffic that must never mutate the session→
  * account map. Cache-keepalive REPLAYS the original client request (session id
  * and all), force-routed to a specific account, so recording/clearing on it
- * would corrupt the active session's badge; auto-refresh probes carry no session
- * id but are excluded for symmetry. This single chokepoint keeps every observer
+ * would corrupt the active session's badge. This single chokepoint keeps every observer
  * mutation site (forwardToClient, handleProxy exits, the model-not-found direct
  * return) guarding synthetic traffic identically.
  */
 export function sessionIdForObservation(headers: Headers): string | null {
-	if (
-		headers.get("x-better-ccflare-keepalive") === "true" ||
-		headers.get("x-better-ccflare-auto-refresh") === "true"
-	) {
+	if (headers.get("x-hov-router-keepalive") === "true") {
 		return null;
 	}
 	return headers.get("x-claude-code-session-id");

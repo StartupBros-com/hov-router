@@ -1,4 +1,4 @@
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 import type { DatabaseRetryConfig } from "./database-operations";
 
 const logger = new Logger("db-retry");
@@ -14,20 +14,6 @@ const RETRYABLE_SQLITE_ERRORS = [
 ];
 
 /**
- * PostgreSQL error codes / messages that are transient and should trigger retries
- */
-const RETRYABLE_PG_ERRORS = [
-	"ECONNREFUSED",
-	"ECONNRESET",
-	"connection timeout",
-	"too many connections",
-	"deadlock detected",
-	"could not connect",
-	"Connection terminated",
-	"socket hang up",
-];
-
-/**
  * Check if an error is retryable (indicates database lock contention)
  */
 function isRetryableError(error: unknown): boolean {
@@ -39,14 +25,9 @@ function isRetryableError(error: unknown): boolean {
 			? error.code
 			: undefined;
 
-	return (
-		RETRYABLE_SQLITE_ERRORS.some(
-			(retryableError) =>
-				errorMessage.includes(retryableError) || errorCode === retryableError,
-		) ||
-		RETRYABLE_PG_ERRORS.some((retryableError) =>
-			errorMessage.includes(retryableError),
-		)
+	return RETRYABLE_SQLITE_ERRORS.some(
+		(retryableError) =>
+			errorMessage.includes(retryableError) || errorCode === retryableError,
 	);
 }
 
@@ -64,16 +45,10 @@ function calculateDelay(
 	return Math.min(delayWithJitter, config.maxDelayMs);
 }
 
-/**
- * Sleep for the specified number of milliseconds
- */
 function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Synchronous sleep function
- */
 function sleepSync(ms: number): void {
 	// Synchronous sleep using Bun.sleepSync if available, otherwise Node.js fallback
 	if (typeof Bun !== "undefined" && Bun.sleepSync) {
@@ -103,9 +78,6 @@ function sleepSync(ms: number): void {
 	}
 }
 
-/**
- * Synchronous retry logic
- */
 function executeWithRetrySync<T>(
 	operation: () => T,
 	config: Required<DatabaseRetryConfig>,
@@ -117,7 +89,6 @@ function executeWithRetrySync<T>(
 		try {
 			const result = operation();
 
-			// Log successful retry if this wasn't the first attempt
 			if (attempt > 0) {
 				logger.info(`${operationName} succeeded after ${attempt + 1} attempts`);
 			}
@@ -126,7 +97,6 @@ function executeWithRetrySync<T>(
 		} catch (error) {
 			lastError = error;
 
-			// Check if this is a retryable error
 			if (!isRetryableError(error)) {
 				logger.debug(
 					`${operationName} failed with non-retryable error:`,
@@ -135,7 +105,6 @@ function executeWithRetrySync<T>(
 				throw error;
 			}
 
-			// If this was the last attempt, throw the error
 			if (attempt === config.attempts - 1) {
 				logger.error(
 					`${operationName} failed after ${config.attempts} attempts:`,
@@ -144,7 +113,6 @@ function executeWithRetrySync<T>(
 				throw error;
 			}
 
-			// Calculate delay and wait before retry
 			const delay = calculateDelay(attempt, config);
 			logger.warn(
 				`${operationName} failed (attempt ${attempt + 1}/${config.attempts}), retrying in ${delay.toFixed(0)}ms:`,
@@ -173,7 +141,6 @@ async function executeWithRetryAsync<T>(
 		try {
 			const result = await operation();
 
-			// Log successful retry if this wasn't the first attempt
 			if (attempt > 0) {
 				logger.info(`${operationName} succeeded after ${attempt + 1} attempts`);
 			}
@@ -182,7 +149,6 @@ async function executeWithRetryAsync<T>(
 		} catch (error) {
 			lastError = error;
 
-			// Check if this is a retryable error
 			if (!isRetryableError(error)) {
 				logger.debug(
 					`${operationName} failed with non-retryable error:`,
@@ -191,7 +157,6 @@ async function executeWithRetryAsync<T>(
 				throw error;
 			}
 
-			// If this was the last attempt, throw the error
 			if (attempt === config.attempts - 1) {
 				logger.error(
 					`${operationName} failed after ${config.attempts} attempts:`,
@@ -200,7 +165,6 @@ async function executeWithRetryAsync<T>(
 				throw error;
 			}
 
-			// Calculate delay and wait before retry
 			const delay = calculateDelay(attempt, config);
 			logger.warn(
 				`${operationName} failed (attempt ${attempt + 1}/${config.attempts}), retrying in ${delay.toFixed(0)}ms:`,

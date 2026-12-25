@@ -8,10 +8,9 @@ import {
 	PARTITION_DIMENSION_ORDER as CORE_PARTITION_DIMENSION_ORDER,
 	SERVICE_DIMENSION_ORDER as CORE_SERVICE_DIMENSION_ORDER,
 	type TurnEvidence,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
 import { ensureSchema, runMigrations } from "../../migrations";
-import { ensureSchemaPg, runMigrationsPg } from "../../migrations-pg";
 import { CacheFlightRecorderRepository } from "../cache-flight-recorder.repository";
 
 function makeDb(): Database {
@@ -172,68 +171,6 @@ describe("cache flight recorder schema", () => {
 			"cache_flight_recorder_turns",
 		]);
 		db.close();
-	});
-
-	it("creates PostgreSQL recorder tables on fresh installs and upgrades", async () => {
-		const statements: string[] = [];
-		const adapter = {
-			unsafe: async (sql: string) => {
-				statements.push(sql);
-				return [];
-			},
-			// Reports both column and index existence checks as satisfied so
-			// runMigrationsPg's unique-index/dedup migration (unrelated to the
-			// recorder tables this test exercises) sees no duplicate groups to
-			// collapse when its helper reads rows via adapter.unsafe().
-			get: async <T>(sql: string): Promise<T | null> =>
-				sql.includes("information_schema.columns") || sql.includes("pg_indexes")
-					? ({ exists: 1 } as T)
-					: null,
-			run: async () => {},
-		};
-
-		await ensureSchemaPg(adapter as never);
-		expect(
-			statements.some((sql) =>
-				sql.includes(
-					"CREATE TABLE IF NOT EXISTS cache_flight_recorder_conversations",
-				),
-			),
-		).toBe(true);
-		expect(
-			statements.some((sql) =>
-				sql.includes("CREATE TABLE IF NOT EXISTS cache_flight_recorder_turns"),
-			),
-		).toBe(true);
-		expect(
-			statements.some((sql) =>
-				sql.includes(
-					"CREATE TABLE IF NOT EXISTS cache_flight_recorder_tombstones",
-				),
-			),
-		).toBe(true);
-
-		statements.length = 0;
-		await runMigrationsPg(adapter as never);
-		expect(
-			statements.some((sql) =>
-				sql.includes(
-					"CREATE TABLE IF NOT EXISTS cache_flight_recorder_conversations",
-				),
-			),
-		).toBe(true);
-		expect(
-			statements.some((sql) =>
-				sql.includes("CREATE TABLE IF NOT EXISTS cache_flight_recorder_turns"),
-			),
-		).toBe(true);
-		expect(
-			statements.some((sql) =>
-				sql.includes(
-					"CREATE TABLE IF NOT EXISTS cache_flight_recorder_tombstones",
-				),
-			),
-		).toBe(true);
 	});
 });
 
@@ -825,9 +762,9 @@ describe("CacheFlightRecorderRepository", () => {
 		// zero-turn orphans (their only referencing turn is gone) while their
 		// created_at (1_000) is still within the current retention window.
 		// A live append reusing this cached partition/epoch id would be in
-		// exactly this state mid-transaction on PostgreSQL, where the
-		// insert-or-verify batch and this cleanup run as separate
-		// transactions (see bun-sql-adapter.ts runBatchWithChanges).
+		// exactly this state between its insert-or-verify batch and this
+		// cleanup, which run as separate transactions (see bun-sql-adapter.ts
+		// runBatchWithChanges).
 		db.query(
 			`DELETE FROM cache_flight_recorder_turns WHERE recorder_conversation_id = ?`,
 		).run("orphan-guard-id");
@@ -1727,7 +1664,7 @@ describe("CacheFlightRecorderRepository", () => {
 
 	// This repository keeps its own SERVICE_DIMENSION_ORDER / PARTITION_DIMENSION_ORDER
 	// literal arrays (see module scope above) instead of importing
-	// @better-ccflare/core's canonical order, because assertPrivacySafeSealReceipt
+	// @hov-router/core's canonical order, because assertPrivacySafeSealReceipt
 	// must not trust anything the proxy-side capture path computed — including
 	// which order it used. That independence is deliberate, but it means the
 	// two copies can silently drift. expectedServiceUnavailable/
@@ -1739,7 +1676,7 @@ describe("CacheFlightRecorderRepository", () => {
 	// and a receipt using any other order is rejected. That makes order
 	// agreement directly observable through the public appendTurn API without
 	// needing to export this repository's private order constants.
-	it("keeps its own PARTITION_DIMENSION_ORDER positionally aligned with @better-ccflare/core's canonical order", async () => {
+	it("keeps its own PARTITION_DIMENSION_ORDER positionally aligned with @hov-router/core's canonical order", async () => {
 		const db = makeDb();
 		const repo = new CacheFlightRecorderRepository(new BunSqlAdapter(db));
 		await repo.appendTurn(
@@ -1776,7 +1713,7 @@ describe("CacheFlightRecorderRepository", () => {
 		db2.close();
 	});
 
-	it("keeps its own SERVICE_DIMENSION_ORDER positionally aligned with @better-ccflare/core's canonical order", async () => {
+	it("keeps its own SERVICE_DIMENSION_ORDER positionally aligned with @hov-router/core's canonical order", async () => {
 		// seal_contract_version is excluded: an out-of-contract version throws
 		// its own dedicated error before assertExactUnavailable ever runs, so
 		// it can never appear as a declared-unavailable dimension in a receipt

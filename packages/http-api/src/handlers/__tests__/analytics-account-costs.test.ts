@@ -20,7 +20,13 @@ function createContext(additionalDataRows: AdditionalDataRow[]): APIContext {
 	// Call order: 1 = timeSeries query, 2 = additionalData UNION query, 3 = modelPerfData query
 	let callCount = 0;
 	const mockDb = {
-		get: async () => ({
+		getOffThread() {
+			return this.getMain();
+		},
+		queryOffThread(sql: string) {
+			return this.queryMain(sql);
+		},
+		getMain: async () => ({
 			total_requests: 0,
 			success_rate: 0,
 			avg_response_time: 0,
@@ -35,7 +41,7 @@ function createContext(additionalDataRows: AdditionalDataRow[]): APIContext {
 			cache_creation_input_tokens: 0,
 			output_tokens: 0,
 		}),
-		query: async (_sql: string) => {
+		queryMain: async (_sql: string) => {
 			callCount++;
 			if (callCount === 2) {
 				// Second call is the additionalData UNION query

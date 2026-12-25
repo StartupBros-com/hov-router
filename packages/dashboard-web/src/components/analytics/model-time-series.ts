@@ -1,7 +1,7 @@
-import type { TimePoint } from "@better-ccflare/types";
+import type { TimePoint } from "@hov-router/types";
 import type { TimeRange } from "../../constants";
 
-/** Shared per-model chart pivot. Keep locale-label buckets and last-write wins. */
+/** One row per locale time label, one column per model; the last write wins. */
 export function buildModelTimeSeries(
 	points: TimePoint[],
 	timeRange: TimeRange,

@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 
 /**
  * Codex catalog, pin and client-identity conditions observed by the proxy and
- * turned into alerts by AlertService (packages/http-api/src/services/alerts.ts).
+ * turned into incidents by IncidentService (packages/http-api/src/services/incidents/).
  *
  * The bus lives in core for the same reason as auth-failure-events.ts: the
  * proxy must emit without importing http-api, which already depends on the
@@ -40,6 +40,8 @@ export interface CodexOwnCatalogPublishedEvt {
 	models: readonly string[];
 	/** The role target per family, derived exactly as routing derives it. */
 	roleTargets: Readonly<Partial<Record<CodexCatalogFamily, string>>>;
+	/** Families whose model line the catalog lacks, so they took a catalog slot. */
+	slotFallbackFamilies: readonly CodexCatalogFamily[];
 }
 
 /** The last successful own fetch is old and the latest attempt failed. */
@@ -54,7 +56,7 @@ export type CodexRouteRoleFailureReason =
 	| "catalog_role_unavailable"
 	| "catalog_role_mismatch";
 
-/** A catalog-role route profile failed closed. */
+/** A catalog-role or line route profile failed closed. */
 export interface CodexRouteRoleUnavailableEvt {
 	type: "route_role_unavailable";
 	profileId: string;
@@ -74,7 +76,7 @@ export type CodexIdentityRecordError =
 export interface CodexIdentityRecordStaleEvt {
 	type: "identity_record_stale";
 	error: CodexIdentityRecordError;
-	/** The client version ccflare is advertising right now. */
+	/** The client version the router is advertising right now. */
 	version: string;
 	/** When the record that is still in use was verified, if any. */
 	verifiedAt?: string;

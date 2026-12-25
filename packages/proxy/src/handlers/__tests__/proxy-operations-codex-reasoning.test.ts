@@ -2,14 +2,11 @@ import { describe, expect, it, mock, spyOn } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Logger } from "@better-ccflare/logger";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import { Logger } from "@hov-router/logger";
+import type { Account, RequestMeta } from "@hov-router/types";
 import type { ProxyContext } from "../proxy-types";
 
 const usageCollectorModule = await import("../../usage-collector");
-const { codexWebSocketTransport } = await import(
-	"../../codex-websocket-transport"
-);
 const { RoutingAttemptLedger } = await import("../routing-attempt-ledger");
 const {
 	filterCodexReasoningBlocks,
@@ -56,7 +53,6 @@ function makeCodexAccount(): Account {
 		custom_endpoint: null,
 		model_mappings: JSON.stringify({ sonnet: "gpt-5.4" }),
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -83,7 +79,7 @@ function makeProxyContext(): ProxyContext {
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -171,10 +167,6 @@ async function runCodexRecoveryScenario(
 }> {
 	const originalFetch = globalThis.fetch;
 	const outboundBodies: Array<Record<string, unknown>> = [];
-	const websocketAttempt = spyOn(
-		codexWebSocketTransport,
-		"tryRequest",
-	).mockResolvedValue(null);
 	const usageCollector = spyOn(
 		usageCollectorModule,
 		"getUsageCollector",
@@ -220,7 +212,6 @@ async function runCodexRecoveryScenario(
 		};
 	} finally {
 		globalThis.fetch = originalFetch;
-		websocketAttempt.mockRestore();
 		usageCollector.mockRestore();
 	}
 }
@@ -498,16 +489,12 @@ describe("filterCodexReasoningBlocks", () => {
 describe("proxyWithAccount Codex reasoning recovery", () => {
 	it("retries once without retained reasoning while preserving siblings and the physical route", async () => {
 		const originalFetch = globalThis.fetch;
-		const previousTraceDirectory = process.env.CCFLARE_CODEX_TRACE_DIR;
+		const previousTraceDirectory = process.env.HOV_ROUTER_CODEX_TRACE_DIR;
 		const traceDirectory = mkdtempSync(
 			join(tmpdir(), "codex-reasoning-retry-"),
 		);
 		const requestId = "codex-reasoning-retry";
 		const outboundBodies: Array<Record<string, unknown>> = [];
-		const websocketAttempt = spyOn(
-			codexWebSocketTransport,
-			"tryRequest",
-		).mockResolvedValue(null);
 		const usageCollector = spyOn(
 			usageCollectorModule,
 			"getUsageCollector",
@@ -518,7 +505,7 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 		} as never);
 
 		try {
-			process.env.CCFLARE_CODEX_TRACE_DIR = traceDirectory;
+			process.env.HOV_ROUTER_CODEX_TRACE_DIR = traceDirectory;
 			globalThis.fetch = mock(async (input: RequestInfo | URL) => {
 				const request =
 					input instanceof Request ? input : new Request(String(input));
@@ -589,7 +576,6 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 			expect(outboundBodies).toHaveLength(2);
 			expect(response).toBeInstanceOf(Response);
 			expect((response as Response).status).toBe(200);
-			expect(websocketAttempt).toHaveBeenCalledTimes(2);
 			expect(ledger.attemptedCount).toBe(1);
 			expect(ledger.physicalAttemptCount).toBe(2);
 			expect(outboundBodies.map((body) => body.model)).toEqual([
@@ -630,12 +616,11 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 		} finally {
 			globalThis.fetch = originalFetch;
 			if (previousTraceDirectory === undefined) {
-				delete process.env.CCFLARE_CODEX_TRACE_DIR;
+				delete process.env.HOV_ROUTER_CODEX_TRACE_DIR;
 			} else {
-				process.env.CCFLARE_CODEX_TRACE_DIR = previousTraceDirectory;
+				process.env.HOV_ROUTER_CODEX_TRACE_DIR = previousTraceDirectory;
 			}
 			rmSync(traceDirectory, { recursive: true, force: true });
-			websocketAttempt.mockRestore();
 			usageCollector.mockRestore();
 		}
 	});
@@ -705,14 +690,14 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 	});
 
 	it("keeps reasoning stripped through a following cache-control retry", async () => {
-		const previousTraceDirectory = process.env.CCFLARE_CODEX_TRACE_DIR;
+		const previousTraceDirectory = process.env.HOV_ROUTER_CODEX_TRACE_DIR;
 		const traceDirectory = mkdtempSync(
 			join(tmpdir(), "codex-reasoning-cache-control-retry-"),
 		);
 		const requestId = "codex-reasoning-cache-control-retry";
 
 		try {
-			process.env.CCFLARE_CODEX_TRACE_DIR = traceDirectory;
+			process.env.HOV_ROUTER_CODEX_TRACE_DIR = traceDirectory;
 			const scenario = await runCodexRecoveryScenario(
 				requestId,
 				(attempt) => {
@@ -753,25 +738,21 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 			expect(traces.map((trace) => trace.attempt_ordinal)).toEqual([1, 2, 3]);
 		} finally {
 			if (previousTraceDirectory === undefined) {
-				delete process.env.CCFLARE_CODEX_TRACE_DIR;
+				delete process.env.HOV_ROUTER_CODEX_TRACE_DIR;
 			} else {
-				process.env.CCFLARE_CODEX_TRACE_DIR = previousTraceDirectory;
+				process.env.HOV_ROUTER_CODEX_TRACE_DIR = previousTraceDirectory;
 			}
 			rmSync(traceDirectory, { recursive: true, force: true });
 		}
 	});
 	it("keeps reasoning stripped when a model fallback follows the retry", async () => {
 		const originalFetch = globalThis.fetch;
-		const previousTraceDirectory = process.env.CCFLARE_CODEX_TRACE_DIR;
+		const previousTraceDirectory = process.env.HOV_ROUTER_CODEX_TRACE_DIR;
 		const traceDirectory = mkdtempSync(
 			join(tmpdir(), "codex-reasoning-fallback-"),
 		);
 		const requestId = "codex-reasoning-fallback";
 		const outboundBodies: Array<Record<string, unknown>> = [];
-		const websocketAttempt = spyOn(
-			codexWebSocketTransport,
-			"tryRequest",
-		).mockResolvedValue(null);
 		const usageCollector = spyOn(
 			usageCollectorModule,
 			"getUsageCollector",
@@ -782,7 +763,7 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 		} as never);
 
 		try {
-			process.env.CCFLARE_CODEX_TRACE_DIR = traceDirectory;
+			process.env.HOV_ROUTER_CODEX_TRACE_DIR = traceDirectory;
 			// 1: reasoning-verification 400 -> strip+retry.
 			// 2: the stripped retry is rate-limited -> model fallback.
 			// 3: the fallback candidate must NOT carry the stripped block back.
@@ -873,12 +854,11 @@ describe("proxyWithAccount Codex reasoning recovery", () => {
 		} finally {
 			globalThis.fetch = originalFetch;
 			if (previousTraceDirectory === undefined) {
-				delete process.env.CCFLARE_CODEX_TRACE_DIR;
+				delete process.env.HOV_ROUTER_CODEX_TRACE_DIR;
 			} else {
-				process.env.CCFLARE_CODEX_TRACE_DIR = previousTraceDirectory;
+				process.env.HOV_ROUTER_CODEX_TRACE_DIR = previousTraceDirectory;
 			}
 			rmSync(traceDirectory, { recursive: true, force: true });
-			websocketAttempt.mockRestore();
 			usageCollector.mockRestore();
 		}
 	});

@@ -1,16 +1,17 @@
-import { TIME_CONSTANTS } from "@better-ccflare/core";
-import type { DatabaseOperations } from "@better-ccflare/database";
-import { runIntegrityCheckInWorker } from "@better-ccflare/database";
-import { Logger } from "@better-ccflare/logger";
+import { TIME_CONSTANTS } from "@hov-router/core";
+import { COMMAND_NAME } from "@hov-router/core/product-identity";
+import type { DatabaseOperations } from "@hov-router/database";
+import { runIntegrityCheckInWorker } from "@hov-router/database";
+import { Logger } from "@hov-router/logger";
 
 /**
  * Periodic integrity scheduler. Two probes run on independent timers:
  *
- *  - **quick** (`PRAGMA quick_check`) every `CCFLARE_INTEGRITY_CHECK_INTERVAL`
+ *  - **quick** (`PRAGMA quick_check`) every `HOV_ROUTER_INTEGRITY_CHECK_INTERVAL`
  *    hours (default 6). Catches page-structure corruption and most
  *    freelist issues.
  *  - **full** (`PRAGMA integrity_check` + `PRAGMA foreign_key_check`) every
- *    `CCFLARE_FULL_INTEGRITY_CHECK_INTERVAL` hours (default 24). Catches
+ *    `HOV_ROUTER_FULL_INTEGRITY_CHECK_INTERVAL` hours (default 24). Catches
  *    the silent-wrong-results class that `quick_check` misses (index/table
  *    cross-checks, UNIQUE/CHECK, foreign-key violations).
  *
@@ -20,14 +21,18 @@ import { Logger } from "@better-ccflare/logger";
  * JS event loop for tens of seconds (~30 s observed on a 7.6 GiB DB),
  * during which the proxy can't accept connections or flush in-flight
  * streaming responses — downstream sockets get reset and clients see
- * "socket connection was closed unexpectedly". For PostgreSQL or when no
- * SQLite path is resolvable, the probe falls back to a direct
- * `DatabaseOperations` call (lightweight on PG; this branch only exists for
- * the non-SQLite case).
+ * "socket connection was closed unexpectedly". When no SQLite path is
+ * resolvable (for example an in-memory database), the probe falls back to a
+ * direct `DatabaseOperations` call.
  *
  * Mutex: only one probe runs at a time. If a probe is in flight, the next
  * tick logs and skips rather than queueing — checks are idempotent reads,
  * so dropping a tick is harmless.
+ *
+ * The cadence survives restarts: `DatabaseOperations` restores the last
+ * results from a file beside the database, and each probe's first run waits
+ * out the rest of its interval (see {@link firstRunDelayMs}). Before that,
+ * every deploy re-read the whole database twice (#606).
  *
  * Setting either env var to `0` disables that probe; the corresponding
  * status field stays at its last value (or `null` if never run).
@@ -40,7 +45,7 @@ const DEFAULT_FULL_INTERVAL_HOURS = 24;
  * worker timeout (a 27 GiB DB times out), so the scheduler skips it and runs a
  * `quick_check` instead. A timeout is NOT corruption — recording one as such
  * lights a false cross-dashboard "integrity check failed" banner. Override via
- * `CCFLARE_FULL_INTEGRITY_MAX_DB_BYTES` (0 = no limit / never skip).
+ * `HOV_ROUTER_FULL_INTEGRITY_MAX_DB_BYTES` (0 = no limit / never skip).
  */
 const DEFAULT_FULL_INTEGRITY_MAX_DB_BYTES = 16 * 1024 * 1024 * 1024; // 16 GiB
 const QUICK_INITIAL_DELAY_MS = 30 * TIME_CONSTANTS.SECOND;
@@ -48,6 +53,30 @@ const QUICK_INITIAL_DELAY_MS = 30 * TIME_CONSTANTS.SECOND;
  *  migrations, performance index creation) so it doesn't compound with
  *  startup latency. */
 const FULL_INITIAL_DELAY_MS = 30 * TIME_CONSTANTS.MINUTE;
+
+/**
+ * Delay before a probe's first run in this process. The last results are
+ * restored from a file beside the database (#606), so a probe that completed
+ * without finding corruption less than one interval ago waits out the rest of
+ * that interval instead of re-reading the whole database after every deploy.
+ * A skipped probe (no verdict) counts as completed, as it does for the
+ * in-process repeat. A probe that never ran, is overdue, or last found
+ * corruption keeps the startup delay; a clock that moved backwards waits at
+ * most one interval.
+ */
+export function firstRunDelayMs(
+	lastCompletedAt: number | null,
+	lastResult: "ok" | "corrupt" | null,
+	intervalMs: number,
+	startupDelayMs: number,
+	now: number = Date.now(),
+): number {
+	if (lastCompletedAt === null || lastResult === "corrupt") {
+		return startupDelayMs;
+	}
+	const remaining = lastCompletedAt + intervalMs - now;
+	return Math.min(intervalMs, Math.max(startupDelayMs, remaining));
+}
 
 function parseIntervalEnv(
 	envVar: string,
@@ -70,18 +99,18 @@ function parseIntervalEnv(
 /**
  * Resolve the max DB size (bytes) above which the full integrity check is
  * skipped in favour of a quick check. Reads
- * `CCFLARE_FULL_INTEGRITY_MAX_DB_BYTES`: unset/empty → default; positive
+ * `HOV_ROUTER_FULL_INTEGRITY_MAX_DB_BYTES`: unset/empty → default; positive
  * integer → that value; `0` → no limit (never skip, returns +Infinity);
  * anything else → warn + default.
  */
 function resolveMaxFullIntegrityBytes(logger: Logger): number {
-	const raw = process.env.CCFLARE_FULL_INTEGRITY_MAX_DB_BYTES;
+	const raw = process.env.HOV_ROUTER_FULL_INTEGRITY_MAX_DB_BYTES;
 	if (raw === undefined || raw === "")
 		return DEFAULT_FULL_INTEGRITY_MAX_DB_BYTES;
 	const parsed = Number(raw);
 	if (!Number.isInteger(parsed) || parsed < 0) {
 		logger.warn(
-			`Invalid CCFLARE_FULL_INTEGRITY_MAX_DB_BYTES="${raw}", using default ${DEFAULT_FULL_INTEGRITY_MAX_DB_BYTES}`,
+			`Invalid HOV_ROUTER_FULL_INTEGRITY_MAX_DB_BYTES="${raw}", using default ${DEFAULT_FULL_INTEGRITY_MAX_DB_BYTES}`,
 		);
 		return DEFAULT_FULL_INTEGRITY_MAX_DB_BYTES;
 	}
@@ -114,13 +143,13 @@ export function startIntegrityScheduler(
 
 	const quickInterval = resolveOverrideOrEnv(
 		overrides?.quickIntervalHours,
-		"CCFLARE_INTEGRITY_CHECK_INTERVAL",
+		"HOV_ROUTER_INTEGRITY_CHECK_INTERVAL",
 		DEFAULT_QUICK_INTERVAL_HOURS,
 	);
 
 	const fullInterval = resolveOverrideOrEnv(
 		overrides?.fullIntervalHours,
-		"CCFLARE_FULL_INTEGRITY_CHECK_INTERVAL",
+		"HOV_ROUTER_FULL_INTEGRITY_CHECK_INTERVAL",
 		DEFAULT_FULL_INTERVAL_HOURS,
 	);
 
@@ -141,7 +170,7 @@ export function startIntegrityScheduler(
 		} else {
 			logger.error(`Quick integrity check FAILED: ${error}`);
 			logger.error(
-				"Database corruption detected. Run `bun run cli --doctor` for details.",
+				`Database corruption detected. Run \`${COMMAND_NAME} --doctor\` for details.`,
 			);
 		}
 	};
@@ -164,29 +193,73 @@ export function startIntegrityScheduler(
 		} else {
 			logger.error(`Full integrity check FAILED: ${error}`);
 			logger.error(
-				"Database corruption detected. Run `bun run cli --doctor` for details.",
+				`Database corruption detected. Run \`${COMMAND_NAME} --doctor\` for details.`,
 			);
 		}
 	};
 
 	const handles: ReturnType<typeof setTimeout>[] = [];
 	const intervals: ReturnType<typeof setInterval>[] = [];
+	const restored = dbOps.getIntegrityStatus();
+
+	// The repeat starts at the first run, not at boot: started at boot, it
+	// would fire one interval after startup, soon after a deferred first run.
+	const schedule = (
+		kind: "quick" | "full",
+		run: () => Promise<void>,
+		lastCompletedAt: number | null,
+		lastResult: "ok" | "corrupt" | null,
+		interval: number,
+		startupDelay: number,
+	) => {
+		const firstDelay = firstRunDelayMs(
+			lastCompletedAt,
+			lastResult,
+			interval,
+			startupDelay,
+		);
+		if (firstDelay > startupDelay) {
+			logger.info(
+				`The ${kind} integrity check ran recently; next one in ${(
+					firstDelay / TIME_CONSTANTS.HOUR
+				).toFixed(1)}h`,
+			);
+		}
+		handles.push(
+			setTimeout(() => {
+				void run();
+				intervals.push(setInterval(run, interval));
+			}, firstDelay),
+		);
+	};
 
 	if (quickInterval !== null) {
-		handles.push(setTimeout(runQuick, QUICK_INITIAL_DELAY_MS));
-		intervals.push(setInterval(runQuick, quickInterval));
+		schedule(
+			"quick",
+			runQuick,
+			restored.lastQuickCheckAt,
+			restored.lastQuickResult,
+			quickInterval,
+			QUICK_INITIAL_DELAY_MS,
+		);
 	} else {
 		logger.info(
-			"Quick integrity check disabled (CCFLARE_INTEGRITY_CHECK_INTERVAL=0)",
+			"Quick integrity check disabled (HOV_ROUTER_INTEGRITY_CHECK_INTERVAL=0)",
 		);
 	}
 
 	if (fullInterval !== null) {
-		handles.push(setTimeout(runFull, FULL_INITIAL_DELAY_MS));
-		intervals.push(setInterval(runFull, fullInterval));
+		schedule(
+			"full",
+			runFull,
+			restored.lastFullCheckAt,
+			restored.lastFullResult,
+			fullInterval,
+			FULL_INITIAL_DELAY_MS,
+		);
 	} else {
 		logger.info(
-			"Full integrity check disabled (CCFLARE_FULL_INTEGRITY_CHECK_INTERVAL=0)",
+			"Full integrity check disabled (HOV_ROUTER_FULL_INTEGRITY_CHECK_INTERVAL=0)",
 		);
 	}
 
@@ -202,9 +275,8 @@ export function startIntegrityScheduler(
  * mutex via `markIntegrityCheckRunning(kind)`. Routes through the
  * `integrity-check-worker` when a SQLite path is resolvable so the
  * (synchronous) `bun:sqlite` pragma doesn't freeze the proxy event loop;
- * falls back to `DatabaseOperations.run{Quick,Full}IntegrityCheck` for the
- * non-SQLite case (PostgreSQL, or any backend without a file path —
- * lightweight there, so blocking is fine).
+ * falls back to `DatabaseOperations.run{Quick,Full}IntegrityCheck` when
+ * there is no file path (for example an in-memory database).
  *
  * Records the result and (implicitly) releases the mutex via
  * `recordIntegrityResult` (or `recordIntegritySkipped` for size-threshold /
@@ -212,7 +284,7 @@ export function startIntegrityScheduler(
  *
  * Skip semantics (neither is corruption, so both keep the dashboard healthy):
  *  - **Size threshold**: when a `full` check is requested but the DB is over
- *    `CCFLARE_FULL_INTEGRITY_MAX_DB_BYTES`, the full `integrity_check` can't
+ *    `HOV_ROUTER_FULL_INTEGRITY_MAX_DB_BYTES`, the full `integrity_check` can't
  *    finish inside the worker timeout, so we record the full probe as skipped
  *    and run a `quick_check` instead, recording ITS result normally.
  *  - **Worker timeout**: a `!ok && timedOut` worker result is a hung
@@ -259,7 +331,7 @@ async function runCheckLocked(
 					sizeBytes / 1024 / 1024 / 1024
 				).toFixed(1)} GB (> ${(maxBytes / 1024 / 1024 / 1024).toFixed(
 					1,
-				)} GB threshold, CCFLARE_FULL_INTEGRITY_MAX_DB_BYTES); ran quick_check instead`;
+				)} GB threshold, HOV_ROUTER_FULL_INTEGRITY_MAX_DB_BYTES); ran quick_check instead`;
 				logger.warn(reason);
 
 				const quickResult = await runIntegrityCheckInWorker(dbPath, {

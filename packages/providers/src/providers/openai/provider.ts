@@ -1,19 +1,24 @@
+import { getChatTemplateReasoningAccountIds } from "@hov-router/config";
 import {
 	AuthError,
+	attachRequestBodyMetadata,
+	getRequestBodyMetadata,
 	resolveCompatibleEndpoint,
 	ValidationError,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
+	type AnthropicRequest,
 	convertAnthropicPathToOpenAI,
 	convertAnthropicRequestToOpenAI,
 	convertOpenAIResponseToAnthropic,
-	normalizeOpenAIInputUsage,
+	isGeminiOpenAIEndpoint,
 	type OpenAIRequest,
 	sanitizeHeaders,
+	toGeminiReasoningEffort,
 	transformStreamingResponse,
-} from "@better-ccflare/openai-formats";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/openai-formats";
+import type { Account } from "@hov-router/types";
 import { BaseProvider } from "../../base";
 import type {
 	ProviderPathCapability,
@@ -21,15 +26,22 @@ import type {
 	TokenRefreshResult,
 } from "../../types";
 import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "../../utils/skill-elision";
-import {
 	drainReader,
 	transferResponseDrainTransport,
 } from "../../utils/stream-drain";
 
 const log = new Logger("OpenAICompatibleProvider");
+
+/** Rounds up onto the chat template's off/low/high/max ladder; `ultra`, above
+ * its top, takes `max`. */
+const CHAT_TEMPLATE_EFFORT_MAP: Readonly<Record<string, string>> = {
+	low: "low",
+	medium: "high",
+	high: "high",
+	xhigh: "max",
+	max: "max",
+	ultra: "max",
+};
 
 export class OpenAICompatibleProvider extends BaseProvider {
 	name = "openai-compatible";
@@ -103,12 +115,18 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
 		// Convert Anthropic paths to OpenAI-compatible paths
 		// Anthropic: /v1/messages → OpenAI: /v1/chat/completions
+		// Google's endpoint carries its own version (`/v1beta/openai`), so it
+		// takes the path without `/v1`, like an endpoint ending in `/v1`.
+		const gemini = isGeminiOpenAIEndpoint(endpoint);
 		let openaiPath = convertAnthropicPathToOpenAI(path);
-		if (endpoint.endsWith("/v1") && openaiPath.startsWith("/v1/")) {
+		if ((endpoint.endsWith("/v1") || gemini) && openaiPath.startsWith("/v1/")) {
 			openaiPath = openaiPath.replace(/^\/v1/, "");
 		}
 
-		return `${endpoint}${openaiPath}${query}`;
+		// Google binds query parameters to request fields and answers 400 for
+		// unknown ones, such as Claude Code's `?beta=true`. Router
+		// authenticates by header, so Google's endpoint gets no query.
+		return `${endpoint}${openaiPath}${gemini ? "" : query}`;
 	}
 
 	prepareHeaders(
@@ -118,12 +136,16 @@ export class OpenAICompatibleProvider extends BaseProvider {
 	): Headers {
 		const newHeaders = new Headers(headers);
 
-		// SECURITY: Remove client's authorization header when we have provider credentials
-		// to prevent credential leakage. If no credentials provided (passthrough mode),
-		// preserve client's authorization for direct API access.
+		// SECURITY: Remove the client's credentials when we have provider credentials
+		// to prevent credential leakage. A client presents the router's own API key
+		// in either `authorization` or `x-api-key`; an OpenAI-compatible endpoint
+		// ignores the second header, but it still receives it, so both go. If no
+		// credentials provided (passthrough mode), preserve the client's own for
+		// direct API access.
 		// Use explicit undefined checks to handle empty strings correctly.
 		if (_accessToken !== undefined || apiKey !== undefined) {
 			newHeaders.delete("authorization");
+			newHeaders.delete("x-api-key");
 		}
 
 		// OpenAI uses Bearer token authentication with API key
@@ -133,7 +155,6 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			newHeaders.set("Authorization", `Bearer ${_accessToken}`);
 		}
 
-		// Remove host header
 		newHeaders.delete("host");
 
 		// Remove Anthropic-specific headers
@@ -180,11 +201,15 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		// Convert OpenAI response format back to Anthropic format
 		const contentType = response.headers.get("content-type");
 
+		const outputTokensFromTotal = this.isGeminiAccount(account);
+
 		if (contentType?.includes("application/json")) {
 			try {
 				const clone = response.clone();
 				const data = await clone.json();
-				const anthropicData = convertOpenAIResponseToAnthropic(data);
+				const anthropicData = convertOpenAIResponseToAnthropic(data, {
+					outputTokensFromTotal,
+				});
 
 				// Success path: callers receive the converted response, so the
 				// original is discarded here. `clone()` teed the body — leaving
@@ -218,6 +243,7 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			const transformed = transformStreamingResponse(response, {
 				contextWindowForModel: (model) =>
 					this.resolveStreamContextWindow(model, account),
+				outputTokensFromTotal,
 			});
 			transferResponseDrainTransport(response, transformed);
 			return transformed;
@@ -247,12 +273,13 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		}
 
 		try {
-			const rawBody = await request.json();
-			const body = applySkillElision(
-				this.name,
-				rawBody,
-				resolveSkillElisionBlockedSkills(),
-			);
+			const requestMeta = getRequestBodyMetadata(request);
+			const body =
+				requestMeta?.parsed !== undefined
+					? { ...requestMeta.parsed }
+					: requestMeta?.text !== undefined
+						? (JSON.parse(requestMeta.text) as Record<string, unknown>)
+						: ((await request.json()) as Record<string, unknown>);
 
 			// Derive endpoint + model from this request's own account/body — never
 			// from shared instance state. The provider instance is a long-lived
@@ -274,10 +301,12 @@ export class OpenAICompatibleProvider extends BaseProvider {
 					endpoint = resolution.endpoint;
 				}
 			}
+			const gemini = isGeminiOpenAIEndpoint(endpoint);
 			const effectiveAccount = this.beforeConvert(body, account);
 			const openaiBody = convertAnthropicRequestToOpenAI(
-				body,
+				body as unknown as AnthropicRequest,
 				effectiveAccount,
+				{ geminiThoughtSignatures: gemini },
 			);
 			const physicalModel = openaiBody.model;
 			this.afterConvert(openaiBody, endpoint, physicalModel);
@@ -285,15 +314,28 @@ export class OpenAICompatibleProvider extends BaseProvider {
 			// Inject enable_thinking for reasoning models on DashScope
 			this.injectDashScopeReasoning(openaiBody, body, endpoint, physicalModel);
 
+			// Opt-in: route effort through the chat template for allowlisted accounts
+			this.injectChatTemplateReasoning(openaiBody, account);
+
+			if (gemini) this.applyGeminiReasoningEffort(openaiBody);
+
 			const newHeaders = new Headers(request.headers);
 			newHeaders.set("content-type", "application/json");
 			newHeaders.delete("content-length");
 
-			return new Request(request.url, {
-				method: request.method,
-				headers: newHeaders,
-				body: JSON.stringify(openaiBody),
-			});
+			const serializedBody = JSON.stringify(openaiBody);
+			return attachRequestBodyMetadata(
+				new Request(request.url, {
+					method: request.method,
+					headers: newHeaders,
+					body: serializedBody,
+				}),
+				{
+					text: serializedBody,
+					parsed: openaiBody as unknown as Record<string, unknown>,
+					parsedMutable: false,
+				},
+			);
 		} catch (error) {
 			if (error instanceof ValidationError) {
 				throw error;
@@ -306,131 +348,23 @@ export class OpenAICompatibleProvider extends BaseProvider {
 		}
 	}
 
-	async extractUsageInfo(response: Response): Promise<{
-		model?: string;
-		promptTokens?: number;
-		completionTokens?: number;
-		totalTokens?: number;
-		costUsd?: number;
-		inputTokens?: number;
-		cacheReadInputTokens?: number;
-		cacheCreationInputTokens?: number;
-		outputTokens?: number;
-	} | null> {
-		try {
-			const contentType = response.headers.get("content-type");
-
-			// Handle streaming responses (SSE)
-			if (contentType?.includes("text/event-stream")) {
-				// For streaming, we can only extract usage from the final chunk.
-				// Return null without cloning: an unread clone leaves its tee branch
-				// open and retains the native buffer for a body nobody will consume.
-				return null;
-			} else {
-				// Handle non-streaming JSON responses
-				const clone = response.clone();
-				const json = (await clone.json()) as {
-					model?: string;
-					usage?: {
-						prompt_tokens?: number;
-						completion_tokens?: number;
-						total_tokens?: number;
-						prompt_tokens_details?: Record<string, unknown>;
-					};
-				};
-
-				if (!json.usage) return null;
-
-				const rawPromptTokens = json.usage.prompt_tokens;
-				const completionTokens = json.usage.completion_tokens ?? 0;
-
-				// Extract cache statistics from prompt_tokens_details (Qwen/DashScope)
-				const promptTokensDetails = json.usage.prompt_tokens_details as
-					| {
-							cache_creation_input_tokens?: number;
-							cached_tokens?: number;
-					  }
-					| undefined;
-
-				const normalizedInput = normalizeOpenAIInputUsage(
-					rawPromptTokens,
-					promptTokensDetails?.cached_tokens,
-					promptTokensDetails?.cache_creation_input_tokens,
-				);
-				const promptTokens = normalizedInput.totalInputTokens;
-				const totalTokens =
-					json.usage.total_tokens ?? promptTokens + completionTokens;
-
-				// Calculate cost using OpenAI-compatible pricing
-				const costUsd = this.calculateCost(
-					json.model,
-					promptTokens,
-					completionTokens,
-				);
-
-				return {
-					model: json.model,
-					promptTokens,
-					completionTokens,
-					totalTokens,
-					costUsd,
-					inputTokens: normalizedInput.inputTokens,
-					outputTokens: completionTokens,
-					cacheReadInputTokens: normalizedInput.cacheReadInputTokens,
-					cacheCreationInputTokens: normalizedInput.cacheCreationInputTokens,
-				};
-			}
-		} catch {
-			// Ignore parsing errors
-			return null;
-		}
+	private isGeminiAccount(account: Account | null | undefined): boolean {
+		if (!account) return false;
+		const resolution = resolveCompatibleEndpoint(account);
+		return resolution.ok && isGeminiOpenAIEndpoint(resolution.endpoint);
 	}
 
 	/**
-	 * Calculate cost based on model and token usage.
-	 *
-	 * Returns `undefined` when the model has no known price (KTD8/R15): an
-	 * absent value is honestly unknown, while a fallback rate would produce a
-	 * confident wrong number for unknown gateway models. Models with a known
-	 * exact match or a matching known prefix still record a real cost.
+	 * Google's OpenAI-compatible endpoint answers the nested `reasoning` object
+	 * with HTTP 400 ("Unknown name") and reads only the flat
+	 * `reasoning_effort`, whose top value is `xhigh` (it refuses `max`).
+	 * Probed live on gemini-4-neon, 2026-12-06 (#1132).
 	 */
-	protected calculateCost(
-		model?: string,
-		promptTokens: number = 0,
-		completionTokens: number = 0,
-	): number | undefined {
-		if (!model) return 0;
-
-		// Known OpenAI-compatible pricing. There is intentionally no `default`
-		// entry — unknown models record no cost rather than a fabricated
-		// estimate (KTD8/R15).
-		const pricing: Record<string, { input: number; output: number }> = {
-			"gpt-3.5-turbo": { input: 0.0005, output: 0.0015 },
-			"gpt-4": { input: 0.03, output: 0.06 },
-			"gpt-4-turbo": { input: 0.01, output: 0.03 },
-			"gpt-4o": { input: 0.005, output: 0.015 },
-			"gpt-4o-mini": { input: 0.00015, output: 0.0006 },
-		};
-
-		// Find matching pricing (exact match, or a known prefix for variant
-		// models). Unknown models get no pricing — return undefined so the
-		// caller records an absent cost instead of an estimate.
-		let modelPricing: { input: number; output: number } | undefined =
-			pricing[model];
-		if (!modelPricing) {
-			// Try to match a known prefix (e.g., "gpt-4o-*" variant models).
-			const prefix = Object.keys(pricing).find((key) =>
-				model.includes(key.split("*")[0]),
-			);
-			modelPricing = prefix ? pricing[prefix] : undefined;
-		}
-
-		if (!modelPricing) return undefined;
-
-		const inputCost = (promptTokens / 1000) * modelPricing.input;
-		const outputCost = (completionTokens / 1000) * modelPricing.output;
-
-		return Number((inputCost + outputCost).toFixed(6));
+	private applyGeminiReasoningEffort(openaiBody: OpenAIRequest): void {
+		const effort = openaiBody.reasoning?.effort;
+		delete openaiBody.reasoning;
+		if (effort === undefined) return;
+		openaiBody.reasoning_effort = toGeminiReasoningEffort(effort);
 	}
 
 	/**
@@ -545,6 +479,44 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
 		log.debug(
 			`Injected cache_control for ${messagesToCache.length} messages on DashScope endpoint`,
+		);
+	}
+
+	/**
+	 * For allowlisted accounts only, move the resolved reasoning effort from the
+	 * nested OpenAI `reasoning.effort` to request-level
+	 * `chat_template_kwargs.reasoning_effort`. oMLX/vLLM-style servers (e.g.
+	 * GLM behind LiteLLM) ignore nested `reasoning` and honour only the
+	 * chat-template kwarg, whose template accepts off/low/high/max. Efforts are
+	 * rounded UP to that ladder (never lowered). This is opt-in via
+	 * HOV_ROUTER_CHAT_TEMPLATE_REASONING_ACCOUNTS (account IDs) because real OpenAI
+	 * endpoints 400 on unknown request parameters.
+	 */
+	private injectChatTemplateReasoning(
+		openaiBody: OpenAIRequest,
+		account?: Account,
+	): void {
+		if (!account || !getChatTemplateReasoningAccountIds().has(account.id)) {
+			return;
+		}
+		const from = openaiBody.reasoning?.effort;
+		if (from === undefined) return;
+		const to = Object.hasOwn(CHAT_TEMPLATE_EFFORT_MAP, from)
+			? CHAT_TEMPLATE_EFFORT_MAP[from]
+			: undefined;
+		if (to === undefined) {
+			log.debug(
+				`Chat-template reasoning: unmapped effort "${from}" for account ${account.id}; body left unchanged`,
+			);
+			return;
+		}
+		openaiBody.chat_template_kwargs = {
+			...openaiBody.chat_template_kwargs,
+			reasoning_effort: to,
+		};
+		delete openaiBody.reasoning;
+		log.debug(
+			`Chat-template reasoning for account ${account.id}: ${from} -> ${to}`,
 		);
 	}
 

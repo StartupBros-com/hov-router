@@ -1,12 +1,12 @@
 # Systemd Deployment Guide
 
-Production deployment of better-ccflare as a systemd service on Linux.
+Production deployment of HoV Router as a systemd service on Linux.
 
 ## Reference Unit File
 
 ```ini
 [Unit]
-Description=better-ccflare proxy
+Description=hov-router proxy
 After=network-online.target
 Wants=network-online.target
 
@@ -16,42 +16,43 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-User=better-ccflare
-Group=better-ccflare
+User=hov-router
+Group=hov-router
 
 # --- Environment ---
 Environment=PORT=8889
 Environment=BUN_JSC_forceRAMSize=2147483648
 
 # --- Preflight: strip invalid BUN_JSC_* vars before Bun starts ---
-ExecStartPre=/opt/better-ccflare/scripts/preflight-env.sh
+ExecStartPre=/opt/hov-router/scripts/preflight-env.sh
 
 # --- Main process ---
 # --smol enables aggressive GC (the correct way to reduce memory usage)
-ExecStart=/usr/bin/better-ccflare --smol --serve --port 8889
+ExecStart=/usr/bin/hov-router --smol --serve --port 8889
 
 # --- Optional resource-limit hardening example ---
-# Uncomment only after measuring this deployment under its expected load.
-# MemoryMax=3G
-# MemoryHigh=2G
+# Uncomment only after measuring this deployment under its expected load, and
+# set both memory values above its measured peak (see Resource Limits).
+# MemoryMax=<peak plus headroom>
+# MemoryHigh=<above the peak>
 # CPUQuota=200%
 
 # --- Restart policy ---
 Restart=on-failure
 RestartSec=5
-RestartPreventExitStatus=143
+RestartPreventExitStatus=143 78
 
 # --- Security hardening ---
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/better-ccflare
+ReadWritePaths=/var/lib/hov-router
 PrivateTmp=true
 
 # --- Logging ---
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=better-ccflare
+SyslogIdentifier=hov-router
 
 [Install]
 WantedBy=multi-user.target
@@ -59,44 +60,56 @@ WantedBy=multi-user.target
 
 ## Managed Request-Body Policies
 
-The production `ccflare-stack.service` deployment renders its build pin at `/etc/systemd/system/ccflare-stack.service.d/50-pinned-build.conf`. It pins the Node front guard and Bun proxy separately:
+The standalone unit above runs the binary directly. The managed production tree is:
+
+```text
+systemd → shell runner → stable Node ingress owner → selected worker
+                      │                         └→ retiring worker during overlap
+                      └→ Bun backend (one admitting database/routing owner)
+```
+
+The owner holds listeners, authenticated control and shared admission limits. Workers parse HTTP and deliver responses. Worker replacement retains the backend; backend replacement retains the owner and selected worker. Terminal shutdown closes ingress and stops the whole worker family and backend. Keep existing kill/shutdown semantics: full restart still interrupts fresh-request availability.
+
+The deploy-owned pin enables `HOV_ROUTER_GUARD_MANAGED_WORKERS=1` and records `HOV_ROUTER_WORKER_PATH` and `HOV_ROUTER_WORKER_SOURCE_SHA` separately from owner/backend identity. These are managed artifact selections, not new operator settings. The runner reconciles pin and receipt before owner relaunch. First installation requires an approved full restart. Owner/scheduler, runner, schema, listener, shared protocol/timing and environment changes remain full restart, as do mixed or unknown runtime changes. Worker deployment retains the runner's environment; external drop-ins/environment files are not verified by source classification. See [classification and recovery](deployment.md#compatible-worker-classification-and-recovery).
+
+The production `hov-router.service` deployment renders its build pin at `/etc/systemd/system/hov-router.service.d/50-pinned-build.conf`. It pins the Node front guard and Bun proxy separately:
 
 ```ini
 Environment=GUARD_MAX_REQUEST_BODY_BYTES=33554432
 Environment=GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES=268435456
-Environment=CCFLARE_MAX_BUFFERED_REQUEST_BODY_BYTES=1073741824
-Environment=CCFLARE_MAX_BODY_ADMISSION_QUEUE=500
+Environment=HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES=1073741824
+Environment=HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE=500
 ```
 
 `GUARD_MAX_REQUEST_BODY_BYTES` is the 32 MiB request wire limit. `GUARD_MAX_BUFFERED_REQUEST_BODY_BYTES` is the Node guard's 256 MiB **encoded-buffer** reservation budget; it must be no greater than 256 MiB and at least twice the wire limit. At the defaults it admits four worst-case 32 MiB bodies because each reserves 64 MiB. The managed pin intentionally does **not** set `GUARD_MAX_BODY_READERS`: reader cardinality is independent of weighted byte reservations, so an operator override/default remains effective.
 
 A valid guard `Content-Length` reserves twice its declared number of bytes before buffering. Missing, chunked, invalid, or misleading length reserves twice the full 32 MiB limit. Guard reader admission is FIFO, and the independent `GUARD_MAX_BODY_READERS` limit caps active readers.
 
-`CCFLARE_MAX_BUFFERED_REQUEST_BODY_BYTES` is a separate **Bun-process weighted-work** admission budget, valid from 256 MiB through 1 GiB; the managed pin sets it to **1 GiB** (`1073741824`). `CCFLARE_MAX_BODY_ADMISSION_QUEUE` controls its FIFO queue, valid from 0 through 5000. Bun reserves 8× a canonical unencoded/`identity` `Content-Length` (zero reserves zero), up to the 32 MiB request limit. Missing, chunked, malformed, over-limit, compressed, and unknown-encoding metadata — and any handler that must hold the full worst case, such as the OpenAI Responses routes during translation — instead reserve the worst case, `8 × 32 MiB = 256 MiB`, capped at the configured budget rather than the budget's entirety. At the managed 1 GiB pin that combination admits four concurrent worst-case requests before a fifth queues, and roughly 5.3 MiB bodies at 24-way concurrency. This 8× value is conservative admission weighting bounding weighted admitted work, not an exact heap or RSS measurement; downstream readers remain the exact size authority. The Node guard and Bun controller are independent process budgets—there is no bypass header or circular lock.
+`HOV_ROUTER_MAX_BUFFERED_REQUEST_BODY_BYTES` is a separate **Bun-process weighted-work** admission budget, valid from 256 MiB through 1 GiB; the managed pin sets it to **1 GiB** (`1073741824`). `HOV_ROUTER_MAX_BODY_ADMISSION_QUEUE` controls its FIFO queue, valid from 0 through 5000. Bun reserves 8× a canonical unencoded/`identity` `Content-Length` (zero reserves zero), up to the 32 MiB request limit. Missing, chunked, malformed, over-limit, compressed, and unknown-encoding metadata — and any handler that must hold the full worst case, such as the OpenAI Responses routes during translation — instead reserve the worst case, `8 × 32 MiB = 256 MiB`, capped at the configured budget rather than the budget's entirety. At the managed 1 GiB pin that combination admits four concurrent worst-case requests before a fifth queues, and roughly 5.3 MiB bodies at 24-way concurrency. This 8× value is conservative admission weighting bounding weighted admitted work, not an exact heap or RSS measurement; downstream readers remain the exact size authority. The Node guard and Bun controller are independent process budgets—there is no bypass header or circular lock.
 
 Bun rejects queue-full body requests locally with `503` and `Retry-After: 1` before proxy/provider work. It removes aborted queued requests, and a restart clears active leases and queue state. Its response lifetime can outlast handler return, so a reservation releases only when the response body closes, errors, or cancels (or shutdown aborts it).
 
-`deploy-ccflare.sh` validates the rendered pin and, after `systemctl daemon-reload`, validates the **effective merged** `Environment` from systemd. A later operator drop-in can override the values, but missing, partial, non-integer, out-of-range, or incompatible effective values restore the prior managed pin and prevent the service restart. Legacy rollback accepts an older pin only when both Bun admission variables are absent.
+`deploy-hov-router.sh` validates the rendered pin and, after `systemctl daemon-reload`, validates the **effective merged** `Environment` from systemd. A later operator drop-in can override the values, but missing, partial, non-integer, out-of-range, or incompatible effective values restore the prior managed pin and prevent the service restart. Legacy rollback accepts an older pin only when both Bun admission variables are absent.
 
 After a restart, inspect `GET /_guard/health` and `GET /health` on naturally arriving authorized traffic; do not generate synthetic traffic against Anthropic-backed accounts. Guard root and `runtime.limits` must both report `maxRequestBodyBytes` and `maxBufferedRequestBodyBytes`. Root `bodyReaders.reservationLimitBytes`, `reservedBytes`, and `reservedBytesPeak` show the guard aggregate budget, current reservation, and high-water mark. Bun's `runtime.bodyAdmission` reports aggregate configuration, current/peak reservations, active/queued counts, and counters only; it never includes body data, paths, accounts, sessions, or request IDs. The OpenAI Responses endpoint also applies the 32 MiB limit separately to encoded and decoded `gzip`, `deflate`, and `zstd` request bodies.
 
 ## Codex Client Identity Drop-In
 
-By default the Codex provider advertises its compiled client version. To have it follow a managed Codex CLI updater, set `CCFLARE_CODEX_VERIFIED_VERSION_FILE` to the updater's verified-version record. Put it in its own operator drop-in that sorts after the deploy-owned pin:
+By default the Codex provider advertises its compiled client version. To have it follow a managed Codex CLI updater, set `HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE` to the updater's verified-version record. Put it in its own operator drop-in that sorts after the deploy-owned pin:
 
 ```ini
-# /etc/systemd/system/ccflare-stack.service.d/80-codex-verified-version.conf
+# /etc/systemd/system/hov-router.service.d/80-codex-verified-version.conf
 [Service]
-Environment=CCFLARE_CODEX_VERIFIED_VERSION_FILE=/home/<user>/.local/state/codex-update/verified-version.json
+Environment=HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE=/home/<user>/.local/state/codex-update/verified-version.json
 ```
 
-`deploy-ccflare.sh` replaces only `50-pinned-build.conf`, so this drop-in survives deploys. The service user must be able to read the record.
+`deploy-hov-router.sh` replaces only `50-pinned-build.conf`, so this drop-in survives deploys. The service user must be able to read the record.
 
 - **Apply:** run `systemctl daemon-reload` and restart once. Later record updates take effect without a restart.
 - **Confirm:** `GET /api/config/provider-model-defaults` reports `codexClientIdentity.source` as `verified`.
 - **Revert:** removing the drop-in, reloading and restarting returns the service to the compiled version.
 
-The record format and fallback rules are in [configuration](configuration.md) under `CCFLARE_CODEX_VERIFIED_VERSION_FILE`.
+The record format and fallback rules are in [configuration](configuration.md) under `HOV_ROUTER_CODEX_VERIFIED_VERSION_FILE`.
 
 ## Memory Management
 
@@ -105,7 +118,7 @@ The record format and fallback rules are in [configuration](configuration.md) un
 The `--smol` CLI flag is Bun's **supported** mechanism for reducing memory usage. It enables aggressive garbage collection and is safe for production use:
 
 ```ini
-ExecStart=/usr/bin/better-ccflare --smol --serve --port 8889
+ExecStart=/usr/bin/hov-router --smol --serve --port 8889
 ```
 
 This is equivalent to JavaScriptCore's "small heap" mode but exposed through Bun's stable CLI interface.
@@ -143,33 +156,54 @@ The `scripts/preflight-env.sh` script strips invalid `BUN_JSC_*` environment var
 ### Wiring as ExecStartPre
 
 ```ini
-ExecStartPre=/opt/better-ccflare/scripts/preflight-env.sh
-ExecStart=/usr/bin/better-ccflare --smol --serve --port 8889
+ExecStartPre=/opt/hov-router/scripts/preflight-env.sh
+ExecStart=/usr/bin/hov-router --smol --serve --port 8889
 ```
 
 systemd runs `ExecStartPre` before the main process. If a stale or invalid `BUN_JSC_*` variable exists in the environment (from a previous configuration, an inherited environment, or a mistake in the unit file), the preflight script catches it.
 
 ### Sourcing interactively
 
-When running better-ccflare outside systemd, source the script before starting:
+When running HoV Router outside systemd, source the script before starting:
 
 ```sh
-. /opt/better-ccflare/scripts/preflight-env.sh
-exec bun run better-ccflare --smol --serve
+. /opt/hov-router/scripts/preflight-env.sh
+exec bun run hov-router --smol --serve
 ```
 
 ## Resource Limits
 
 ### Memory
 
-The live managed `ccflare-stack.service` deployment does **not** currently set `MemoryMax` or `MemoryHigh`. The following is recommended systemd hardening for operators who have measured their own process envelope; it is not a statement of the live deployment configuration:
+Limits and protection do different jobs. A limit (`MemoryMax`, `MemoryHigh`) bounds the router. Protection (`MemoryLow`) keeps the kernel from reclaiming the router's memory while something else on the host fills RAM. The live managed `hov-router.service` deployment sets no limit; since 2026-11-09 it sets protection, as described below: `MemoryLow=3G` on the service and `4G` on `system.slice`, carried across the 8.0.0 host move.
+
+#### Limits
+
+Measure before you set one. systemd logs a unit's peak when it stops (`journalctl -u hov-router | grep 'memory peak'`), and `memory.peak` in the unit's cgroup holds the peak since it started. Both include page cache. The managed deployment's unit peaked between 2.2 and 4.87 GB a run from 2026-11-04 to 2026-11-29 (4.87 GB on the old unit, 4.67 GB on the new), so no fixed number fits every deployment:
 
 ```ini
-MemoryMax=3G      # Hard kill if exceeded (OOM)
-MemoryHigh=2G     # Kernel applies memory pressure, reclaims pages
+MemoryMax=<peak plus headroom>   # hard limit: the OOM killer ends the process above it
+MemoryHigh=<above the peak>      # the kernel reclaims and throttles the process above it
 ```
 
-Set `MemoryMax` above what the process actually needs. `MemoryHigh` applies back-pressure before the hard limit. Combined with `--smol`, this can keep a measured deployment within predictable bounds.
+A `MemoryHigh` below the peak throttles the router at its busiest, so keep both values above the peak. Combined with `--smol`, this can keep a measured deployment within predictable bounds.
+
+#### Protection on a shared host
+
+The router's own limits do nothing for it when another workload on the host fills memory. The kernel then reclaims the router's pages, and its event loop stalls on the page faults that bring them back. On the managed host in November 2026, the router took 50 or more major faults in about half of its event-loop stalls of 5 seconds or more, but a recount found 67 of 68 such stalls came while the whole host was stalled on I/O, which protection does not fix (see the trade-off below, and [reading a stall line](solutions/performance-issues/read-event-loop-stall-host-fields-before-blaming-sql.md)). `MemoryLow` makes the kernel reclaim unprotected memory first. Set it on the service **and** on its slice:
+
+```sh
+sudo systemctl set-property system.slice MemoryLow=4G
+sudo systemctl set-property hov-router.service MemoryLow=3G
+```
+
+Both are needed because the kernel caps a cgroup's protection at what its ancestors allow ([cgroup v2, `memory.low`](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)), and `system.slice` has none by default. On its own, the service's `MemoryLow` protects nothing. Set the service's value to about its working set under normal load. Set the slice's value to at least the sum of the `MemoryLow` values of the services in it. Unless cgroup2 is mounted with `memory_recursiveprot` (check `/proc/mounts`), a service in the slice without its own `MemoryLow` gets none of the slice's protection.
+
+`set-property` applies at once, with no restart, and writes a drop-in under `/etc/systemd/system.control/` that persists across reboots. To confirm it took, read `memory.low` in `/sys/fs/cgroup/system.slice/` and in the service's directory under it. The `low` line in the service's `memory.events` counts reclaims that reached protected memory anyway. A rising count means the protection was overrun, and the value is too small or the host has run out of unprotected memory.
+
+Production data from 2026-11-26 to 11-29 showed stalls continuing while the protection was never overrun: `low`, `high`, `max` and `oom` stayed at 0 in the unit's `memory.events`. The stalls are host-wide disk stalls during memory pressure, not reclaim of the router's memory. Treat `MemoryLow` as insurance against reclaim, not as a stall fix.
+
+The trade-off is deliberate. Under pressure, the other workloads are swapped or OOM-killed sooner. Protection does not bound them, and it cannot help when the whole host stalls on swap I/O. On a host shared with coding agents, builds or batch jobs, bound those too and run an OOM daemon such as earlyoom or systemd-oomd.
 
 ### CPU
 
@@ -184,7 +218,7 @@ Adjust based on your expected request volume. For most single-proxy deployments,
 ```ini
 Restart=on-failure
 RestartSec=5
-RestartPreventExitStatus=143
+RestartPreventExitStatus=143 78
 StartLimitIntervalSec=300
 StartLimitBurst=5
 ```
@@ -193,21 +227,67 @@ This means:
 
 - systemd restarts the process on failures, including crashes and bounded
   circuit-open exits, but does not restart an intentional SIGTERM exit (143)
+  or a start that refused a name retired in 8.0.0 (78), which a restart
+  would only repeat. The journal lists each old name with its new one; see
+  [Renamed in 8.0.0](hov-router-migration.md#renamed-in-800)
 - It waits 5 seconds between restart attempts
 - If the process fails 5 times within 300 seconds, systemd stops trying and marks the unit as failed
-- After a `StartLimitBurst` failure, manual intervention is required: `systemctl reset-failed better-ccflare && systemctl start better-ccflare`
+- After a `StartLimitBurst` failure, manual intervention is required: `systemctl reset-failed hov-router && systemctl start hov-router`
 
 The managed stack runner exits with status 75 when its internal restart circuit
 opens. That keeps systemd from reporting an active service while the proxy and
 guard children are stopped; `Restart=on-failure` and the `StartLimit*` bounds
 own the outer recovery budget.
 
-For unexpected child failures, `scripts/run-ccflare-stack.sh` uses a separate
+One kind of failure is kept out of that circuit: a start that failed because
+the disk is full. The runner recognizes three such failures. It could not make
+its control directory and the filesystem has no space left, it could not write
+the ownership record (the transaction module exits 28), or the backend's own
+start found no space (the backend exits 28, the errno of `ENOSPC`). It then
+logs `start failed for lack of disk space; waiting for space instead of opening
+the restart circuit`, waits with the usual backoff (30 seconds at most by
+default) and tries again for as long as the disk stays full. Exiting instead
+would hand the restart to systemd, whose start limit leaves the unit failed
+until someone runs `systemctl reset-failed`, long after the space has come
+back. While the runner waits, systemd reports the unit active with no proxy or
+guard children, and the journal gives the reason at every attempt. Any other
+failure is counted as before, and so is every failure after the stack was
+ready or during a deployment or rollback.
+
+The backend exits 28 only for a failure that says the disk is full. An I/O
+error exits 1 and is counted, because a failing device raises one on a disk
+with room. There is one exception: SQLite reports an index it could not
+rebuild at the database open as an I/O error, and the backend takes that for a
+full disk when the database's filesystem has less than 1 MiB available, or
+when that cannot be measured. The `[start] failed because there is no space
+left on the disk` line in the journal gives the bytes that were available.
+
+The runner keeps two sockets and the deploy credential in one control
+directory, made once per runner and kept until the runner stops. The managed
+drop-in sets `RuntimeDirectory=hov-router` and `RuntimeDirectoryMode=0700`,
+so that directory is `/run/hov-router/hov-router-control.*`: `/run` is not on
+the disk, and a runner started while the disk is full can still make it.
+systemd creates `/run/hov-router` for the unit's user before each start and
+removes it at each stop. A runner that is given no runtime directory uses
+`TMPDIR` (`/tmp` by default), as every runner did before.
+
+The deploy listener starts once the stack is ready and writes the record a
+deploy finds it by (`handoff/runtime.json`). On a full disk it writes over the
+last listener's record in place. An install whose disk filled before its first
+record was written has none to write over: the listener then logs `no space to
+record the deploy listener` once and waits for space, while the stack keeps
+serving. Until the record is written a deploy finds no listener and does a full
+restart.
+
+For unexpected child failures, `scripts/run-hov-router.sh` uses a separate
 aggregate cleanup budget: `RUNNER_FAILURE_STOP_BUDGET_MS` defaults to 30 seconds
 and is bounded to 1--120 seconds. It limits how long a stubborn child can delay
 the next restart or circuit decision. This budget applies only to failure
 cleanup; an intentional TERM/INT keeps the full `GUARD_SHUTDOWN_GRACE_MS` plus
 its cushion (605 seconds with the defaults) so in-flight requests can drain.
+A full-restart deploy shortens that drain from outside by cutting the old guard
+`HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default) after it stops listening; see
+[full-restart deploys](deployment.md#full-restart-deploys).
 The runner logs both budgets at startup and when the guard starts. Operators
 may override the failure budget in the service environment, but should keep it
 below the systemd `StartLimitIntervalSec` window.
@@ -259,14 +339,14 @@ Without the preflight script, an invalid `BUN_JSC_*` variable would burn through
 
 ```sh
 # Check journal for the crash
-journalctl -u better-ccflare --no-pager -n 20
+journalctl -u hov-router --no-pager -n 20
 
 # Reset the failed state
-systemctl reset-failed better-ccflare
+systemctl reset-failed hov-router
 
 # Fix the unit file, then reload and start
 systemctl daemon-reload
-systemctl start better-ccflare
+systemctl start hov-router
 ```
 
 ### Forgetting daemon-reload
@@ -275,12 +355,12 @@ After editing a unit file, you must run `systemctl daemon-reload` before restart
 
 ### Running as root
 
-The reference unit file uses a dedicated `better-ccflare` user. Create it:
+The reference unit file uses a dedicated `hov-router` user. Create it:
 
 ```sh
-useradd --system --no-create-home --shell /usr/sbin/nologin better-ccflare
-mkdir -p /var/lib/better-ccflare
-chown better-ccflare:better-ccflare /var/lib/better-ccflare
+useradd --system --no-create-home --shell /usr/sbin/nologin hov-router
+mkdir -p /var/lib/hov-router
+chown hov-router:hov-router /var/lib/hov-router
 ```
 
 ### Database path permissions
@@ -288,14 +368,14 @@ chown better-ccflare:better-ccflare /var/lib/better-ccflare
 If using the default SQLite database, ensure the service user has write access:
 
 ```sh
-mkdir -p /var/lib/better-ccflare
-chown better-ccflare:better-ccflare /var/lib/better-ccflare
+mkdir -p /var/lib/hov-router
+chown hov-router:hov-router /var/lib/hov-router
 ```
 
 Set the database path in the unit file:
 
 ```ini
-Environment=BETTER_CCFLARE_DB_PATH=/var/lib/better-ccflare/better-ccflare.db
+Environment=HOV_ROUTER_DB_PATH=/var/lib/hov-router/hov-router.db
 ```
 
 ## Anthropic Degraded Mode Rollout
@@ -304,19 +384,19 @@ Anthropic degraded mode is restart-scoped and `off` by default. Read [Configurat
 
 ### Topology gate
 
-`enforce` is supported only when all affected traffic reaches one better-ccflare server process and therefore one in-memory coordinator. The standard `ccflare-stack.service` runner starts one guard and one upstream server, which satisfies the process boundary only if no other stack, worker, pod, or replica also receives the traffic.
+`enforce` is supported only when all affected traffic reaches one HoV Router server process and therefore one in-memory coordinator. The standard `hov-router.service` runner starts one ingress owner with serving workers and one admitting upstream server, which satisfies the process boundary only if no other backend stack, pod, or replica also receives the traffic.
 
 Before enforcement:
 
 - Inventory every load-balancer target and service instance, not just the local unit.
 - Confirm one active upstream server process owns all affected routes.
-- Treat SQLite/PostgreSQL as irrelevant to coordination; degraded state is never stored there.
+- Treat the SQLite database as irrelevant to coordination; degraded state is never stored there.
 - Do not enable enforcement across replicas. Two independent coordinators may each elect one natural recovery probe.
 
 The local process check is useful but does not replace the fleet inventory:
 
 ```sh
-systemctl show ccflare-stack.service \
+systemctl show hov-router.service \
   --property=ActiveState \
   --property=SubState \
   --property=MainPID
@@ -327,15 +407,15 @@ systemctl show ccflare-stack.service \
 Set these values in the existing service environment or configuration file:
 
 ```ini
-Environment=CCFLARE_ANTHROPIC_DEGRADED_MODE=off
-Environment=CCFLARE_ANTHROPIC_DEGRADED_DIAGNOSTICS=false
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_MODE=off
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_DIAGNOSTICS=false
 ```
 
 Then restart the complete stack:
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl restart ccflare-stack.service
+sudo systemctl restart hov-router.service
 
 curl -fsS http://127.0.0.1:8788/health |
   jq '{status, git_sha, anthropicDegraded: .runtime.anthropicDegraded}'
@@ -355,7 +435,7 @@ namei -l /var/log/journal /run/log/journal 2>/dev/null
 getfacl -p /var/log/journal /run/log/journal 2>/dev/null
 OPERATOR_USER=alice
 sudo -u "$OPERATOR_USER" journalctl \
-  -u ccflare-stack.service --since -5min --no-pager
+  -u hov-router.service --since -5min --no-pager
 ```
 
 Review the effective journald policy, not only one source file:
@@ -370,7 +450,7 @@ Confirm the active storage mode and explicit site-appropriate size and time boun
 Inspect detailed records in place instead of creating an unmanaged export:
 
 ```sh
-journalctl -u ccflare-stack.service --since -15min -o cat |
+journalctl -u hov-router.service --since -15min -o cat |
   jq -Rc 'fromjson? | select(.event == "anthropic_degraded_mode")'
 ```
 
@@ -381,8 +461,8 @@ These records contain only bounded estimates and boot-scoped opaque identifiers,
 After the baseline and journal checks, set:
 
 ```ini
-Environment=CCFLARE_ANTHROPIC_DEGRADED_MODE=observe
-Environment=CCFLARE_ANTHROPIC_DEGRADED_DIAGNOSTICS=true
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_MODE=observe
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_DIAGNOSTICS=true
 ```
 
 Perform another full-stack restart and confirm a new boot ID, `mode: "observe"`, and `diagnosticsEnabled: true`. Observation starts with empty shadow state; no state from the off baseline is reused.
@@ -405,8 +485,8 @@ Detailed events should reconcile each logical request to its physical attempts, 
 Enable `enforce` only after the topology gate and observation criteria pass. Leave diagnostics off unless a separately approved bounded journal window is still active:
 
 ```ini
-Environment=CCFLARE_ANTHROPIC_DEGRADED_MODE=enforce
-Environment=CCFLARE_ANTHROPIC_DEGRADED_DIAGNOSTICS=false
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_MODE=enforce
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_DIAGNOSTICS=false
 ```
 
 Restart the complete stack and verify the expected SHA, a new boot ID, `mode: "enforce"`, and the intended diagnostic state. The fresh coordinator does not inherit observe evidence. During a real matching overload, monitor cohort state, active probes, send/suppression decisions, terminal outcomes, guard attempts, drops, and saturation. A protected 529 is terminal at the guard and must not produce a guard body replay.
@@ -414,131 +494,72 @@ Restart the complete stack and verify the expected SHA, a new boot ID, `mode: "e
 Rollback is configuration-only:
 
 ```ini
-Environment=CCFLARE_ANTHROPIC_DEGRADED_MODE=off
-Environment=CCFLARE_ANTHROPIC_DEGRADED_DIAGNOSTICS=false
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_MODE=off
+Environment=HOV_ROUTER_ANTHROPIC_DEGRADED_DIAGNOSTICS=false
 ```
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl restart ccflare-stack.service
+sudo systemctl restart hov-router.service
 ```
 
 Verify a new boot ID with `mode: "off"` and `diagnosticsEnabled: false`. The restart clears cohorts, leases, retained/shadow owners, and detailed joins. No database cleanup is required.
 
 ### Full-stack guard correlation
 
-Each full-stack runner invocation internally generates one ephemeral guard-correlation credential and gives it directly to both child processes. It is not operator configuration: do not add it to `.env`, a unit drop-in, command-line arguments, or logs. A full-stack restart rotates it.
+Each full-stack runner invocation internally generates one ephemeral guard-correlation credential and passes it through managed child environments/private IPC. It is not operator configuration: do not add it to `.env`, a unit drop-in, command-line arguments, or logs. A full-stack restart rotates it.
 
 If one child is replaced independently or the two children otherwise disagree, correlation authentication fails closed to local, unjoined attempt accounting. That mismatch does not grant routing authority and must not change provider selection, response bodies, 529 passthrough, or guard retry policy. Restart the full stack to restore joined guard-attempt diagnostics.
 
 ## Codex orchestration safety
 
-Codex routing allows one orchestration-capable conversation per identified Claude Code session. The first conversation that offers `Agent` or `Task` becomes the session root. Other conversation identities in that session keep their normal tools but have current `Agent` and `Task` declarations removed. The election is process-local, expires after five hours of orchestration inactivity, and resets when the service restarts. Concurrent independent orchestration roots in one Claude Code session are intentionally unsupported.
+On Codex routes, a request that Router recognizes as coming from a Claude Code subagent has its current `Agent` and `Task` declarations removed, so a recognized subagent there cannot start further subagents. It recognizes one by Claude Code's agent headers, by `x-hov-router-agent-id`, or by a system prompt that contains a registered agent's prompt; a main conversation started as a registered agent (`claude --agent <name>`) matches the last of these and loses the tools too. Every other conversation keeps both. This filter has no switch.
 
-Containment is enabled by default. For emergency rollback only:
+Claude Code sets its own limits on every route: `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` for nesting and `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` for how many run at once ([environment variables](https://code.claude.com/docs/en/env-vars)); workflow agents and agent-team teammates do not count toward the second. Router can also cap a session's requests with `HOV_ROUTER_SESSION_MAX_REQUESTS_PER_HOUR`, which is off by default.
 
-```ini
-Environment=CCFLARE_CODEX_SINGLE_ORCHESTRATION_ROOT=0
-```
+Router also elects one root conversation per session, which decides only the prompt cache key ([Codex cache-key continuity](configuration.md#codex-cache-key-continuity)). `HOV_ROUTER_CODEX_SINGLE_ORCHESTRATION_ROOT=0` turns that election off. Before this change the election also removed `Agent` and `Task` from every conversation that did not match the root, which included a main conversation whose opening had been rewritten by a client update or by compaction.
 
-This switch disables root election only. Trusted descendant filtering and `CCFLARE_SESSION_MAX_REQUESTS_PER_HOUR` remain active. Remove the override to restore containment.
+### Codex prompt cache keys
 
-### Codex prompt-cache-key canary
-
-The Codex prompt-cache-key canary compares the existing conversation-scoped key with a session-scoped key. Prompt cache keys are enabled by default for OpenAI-owned `chatgpt.com` and `api.openai.com` endpoints, while the session-mode treatment is off by default. The canary assigns each eligible Claude session deterministically, so every validated request in that session remains in the same arm across turns, sibling conversations, provider instances, and service restarts.
-
-Configure the canary percentage in the systemd environment:
-
-```ini
-Environment=CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT=0
-```
-
-`CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT` produces an effective percentage from 0 through 100. Parsing accepts only an unsigned base-10 integer with no sign, fraction, exponent, or surrounding whitespace. Missing, empty, malformed, signed, fractional, exponential, and whitespace-padded values become `0`. Valid integers above `100` clamp to `100`.
-
-Eligible requests must target an OpenAI-owned prompt-cache endpoint and contain valid Claude session metadata. The normalized session UUID is assigned through a domain-separated SHA-256 bucket. Requests outside the configured percentage use the `conversation` control arm, while requests inside it use the `session` treatment arm. Custom or self-hosted OpenAI-compatible endpoints and invalid or missing session metadata are not assigned and emit no prompt cache key.
+Prompt cache keys are enabled by default for OpenAI-owned `chatgpt.com` and `api.openai.com` endpoints. Each key is conversation-scoped: it comes from the Claude session, the instructions, and the first input item, so concurrent subagents in one session do not share one OpenAI cache machine. A validated continuation of the session's orchestration root keeps the root's key; see [Codex cache-key continuity](configuration.md#codex-cache-key-continuity).
 
 Configuration precedence is:
 
-1. `CCFLARE_CODEX_PROMPT_CACHE_KEY=0` is the explicit global opt-out. Unset or other values leave prompt cache keys enabled by default.
-2. The account selected for the transform must resolve to OpenAI's `chatgpt.com` or `api.openai.com` endpoint. Other endpoints are ineligible and emit no key or assignment.
+1. `HOV_ROUTER_CODEX_PROMPT_CACHE_KEY=0` is the explicit global opt-out. Unset or other values leave prompt cache keys enabled by default.
+2. The account selected for the transform must resolve to OpenAI's `chatgpt.com` or `api.openai.com` endpoint. Other endpoints are ineligible and emit no key.
 3. Missing or malformed Claude session metadata remains ineligible and emits no key.
-4. `CCFLARE_CODEX_CACHE_KEY_MODE=session` is an explicit all-session override. It produces a session key and records effective session behavior even if deterministic assignment would select conversation mode.
-5. Without the explicit override, the deterministic canary assignment selects the conversation or session key derivation. Empty transformed input retains the existing session-key fallback; other control requests use conversation mode.
+4. `HOV_ROUTER_CODEX_CACHE_KEY_MODE=session` is an explicit all-session override: one key per session, shared by all of its subagents, with no continuity.
+5. Otherwise requests use conversation keys. Empty transformed input keeps the session-key fallback.
 
-At `0`, eligible traffic retains the current conversation-key behavior. At `100`, all eligible sessions use session keys. Changing the percentage can reclassify sessions near the threshold, so keep it fixed throughout an observation window. Do not use repeated percentage changes as a ramping mechanism within one cohort window.
+The session-key canary that compared the two modes was removed. `HOV_ROUTER_CODEX_CACHE_KEY_SESSION_PERCENT` is ignored, so delete it from the drop-in.
 
 #### Trace schema and analysis
 
-Codex trace schema 9 keeps the schema 8 canary fields and adds physical-attempt identity so retries and failover no longer collapse into one logical request:
+Since schema 9, Codex traces carry physical-attempt identity so retries and failover do not collapse into one logical request:
 
 | Field | Meaning |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `cache_key_assignment` | Intended `conversation` or `session` arm for eligible canary traffic |
-| `cache_key_cohort_id` | Short domain-separated digest of the normalized session UUID for assignment-stability checks |
+| ----------------- | ------- |
 | `conversation_id` | Short digest of the logical conversation identity, independent of the outbound cache key |
-| `cache_key_assignment_source` | `canary`, `explicit_session_override`, or null |
 | `attempt_id` | Unique physical upstream transport identity for one transport attempt |
 | `attempt_ordinal` | One-based physical transport ordinal within the logical `request_id` |
-| `attempt_cause` | Why the attempt was opened: `initial`, `model_fallback`, `overload_529`, `thinking_retry`, `cache_control_retry`, `other_retry`, or `account_failover` |
+| `attempt_cause` | Why the attempt was opened: `initial`, `model_fallback`, `overload_529`, `thinking_retry`, `reasoning_retry`, `cache_control_retry`, `cache_lane_rescue`, `precommit_sse_retry`, `account_failover`, `continuation_repair_retry`, or `other_retry` |
 
-The existing `prompt_cache_key_set`, `prompt_cache_key_id`, and `cache_key_mode` fields remain authoritative for effective behavior. Assignment and effective mode are intentionally separate so the analyzer can report configuration crossovers rather than infer them from key prefixes.
+`prompt_cache_key_set`, `prompt_cache_key_id`, and `cache_key_mode` record the effective key behavior. Traces written while the canary existed also carry `cache_key_assignment`, `cache_key_cohort_id`, and `cache_key_assignment_source`; the analyzer still reads those traces and ignores the three fields.
 
 Join rules for analysis:
 
-1. Prefer unambiguous one-to-one joins on `attempt_id` for schema 9 request/response pairs.
+1. Prefer unambiguous one-to-one joins on `attempt_id` for schema 9 and later request/response pairs.
 2. Accept valid legacy schema 6-8 joins only when both sides lack `attempt_id` and there is exactly one request and one response for that `request_id`.
 3. Exclude orphan responses, duplicate request or response identities, and any ambiguous multi-record `request_id` groups from attempt-inclusive cache stats.
-4. Count assigned requests without a joined terminal as missing terminals rather than client aborts.
+4. Count requests without a joined terminal as missing joins rather than client aborts.
 
-Attempt-inclusive cache stats therefore measure every unambiguous physical transport, while final-response denominators still describe one terminal outcome per logical client request. Schema 6 and 7 records remain in an explicit unassigned compatibility bucket when canary assignment fields are absent.
-
-For each intended arm, the analyzer reports:
-
-- Assigned requests, joined terminal responses, missing-terminal requests, and cache-measured responses
-- Final-response and attempt-inclusive weighted cache reuse using only responses with numeric cache telemetry
-- Cache-positive response rate with its measured denominator
-- Input, output, and cache token totals
-- Aggregate usage availability counts so unavailable totals stay distinct from measured zero
-- Terminal distributions, including errors, refusals, and `max_tokens`
-- Effective-mode distributions and explicit crossover counts
-- Model and account distributions
-- Logical conversation counts
-- First-request and cache-eligible follow-up statistics
-- Observed conversation-turn bands derived from all retained records for each `conversation_id`
-- Rolling hot-key concentration for attempt-aware cache economics
-
-Use intention-to-treat arm comparisons as the primary result. Check effective-mode crossovers, model and account balance, missing terminals, attempt reconciliation, and complete-session coverage before interpreting cache reuse.
+Attempt-inclusive cache stats therefore measure every unambiguous physical transport, while final-response denominators still describe one terminal outcome per logical client request.
 
 #### Privacy
 
-Schema 9 stores only bounded digests, enum values, and physical-attempt identifiers for the canary. It never stores raw session IDs, prompt material, or outbound cache keys. Internal experiment metadata is stripped before upstream transport. Cache token counts and serialized prefix-boundary byte lengths are different units, so trace analysis must not claim an exact provider token-cache boundary from HMAC boundary telemetry.
+These trace fields hold only bounded digests, enum values, and physical-attempt identifiers. They never store raw session IDs, prompt material, or outbound cache keys. Internal routing metadata is stripped before upstream transport. Cache token counts and serialized prefix-boundary byte lengths are different units, so trace analysis must not claim an exact provider token-cache boundary from HMAC boundary telemetry.
 
-Prefix retention and instruction/tool stability require `CCFLARE_CODEX_TRACE_HMAC_KEY`, because summaries written without that key intentionally contain no HMACs. Those comparisons are reported as unavailable rather than changed when HMACs are absent. With a dedicated trace key, traces include bounded cumulative prefix-boundary HMACs and byte lengths, allowing an earlier full input to be compared with the corresponding prefix of a later turn. Old boundaries outside the bounded retention window are also reported as unavailable. The key itself is never written to the trace. Rotate or remove it after the observation window.
-
-#### Rollout and stop conditions
-
-Use this bounded rollout after the schema 9 build is merged and deployed from `refs/heads/main`:
-
-1. Deploy with `CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT=0`. Do not change prompt-key, pacing, routing, model, or orchestration settings.
-2. Verify service health, schema 9 trace coverage, stable cohort IDs, distinct and stable conversation IDs, attempt-aware request-response joins, increasing attempt ordinals across retries and failover, and zero unexpected effective-mode crossovers.
-3. Reconcile physical attempts against logical requests before reading attempt-inclusive reuse. Confirm unambiguous one-to-one joins, legacy compatibility joins, and exclusion of orphans or duplicates.
-4. Set a small treatment cohort, preferably `10` rather than `1` when an overnight window contains only about ten sessions. Keep the percentage fixed for the full observation window.
-5. Compare intention-to-treat weighted reuse for both final-response and attempt-inclusive denominators, cache-positive rate, follow-up-only behavior, available request latency, terminal outcomes, missing-terminal rate, model and account balance, and orchestration containment indicators.
-
-Stop the canary and return the percentage to `0` if errors, refusals, `max_tokens` terminals, missing terminals, containment failures, or unexpected effective-mode crossovers worsen. Also stop if cache reuse shows no credible benefit after enough complete sessions have been observed. An immediate global switch to session mode is outside this rollout.
-
-Rollback requires only restoring conversation assignment and restarting the service:
-
-```ini
-Environment=CCFLARE_CODEX_CACHE_KEY_SESSION_PERCENT=0
-```
-
-```sh
-systemctl daemon-reload
-systemctl restart ccflare-stack.service
-```
-
-Leave `CCFLARE_CODEX_PROMPT_CACHE_KEY` unset to preserve the default-enabled conversation-scoped prompt-cache-key behavior, or retain any existing nonzero value. Remove `CCFLARE_CODEX_CACHE_KEY_MODE=session` if an explicit session override was present, because that override takes precedence over the percentage. If prompt cache keys themselves must be disabled, set `CCFLARE_CODEX_PROMPT_CACHE_KEY=0` as a separate rollback decision.
+Prefix retention and instruction/tool stability require `HOV_ROUTER_CODEX_TRACE_HMAC_KEY`, because summaries written without that key intentionally contain no HMACs. Those comparisons are reported as unavailable rather than changed when HMACs are absent. With a dedicated trace key, traces include bounded cumulative prefix-boundary HMACs and byte lengths, allowing an earlier full input to be compared with the corresponding prefix of a later turn. Old boundaries outside the bounded retention window are also reported as unavailable. The key itself is never written to the trace. Rotate or remove it after the observation window.
 
 Accounts with mature repeated 429 streaks use process-local single-flight recovery probes after cooldown expiry. Journal events are `cooldown_probe_admitted`, `cooldown_probe_suppressed`, `cooldown_probe_recovery_success`, and `cooldown_probe_reapplied`. The upstream reset time remains authoritative; probe gating prevents concurrent re-entry without imposing a longer fixed cooldown.
 
@@ -569,9 +590,12 @@ releasing waiting requests. Already-dispatched requests are never replayed acros
 this boundary. Failed replacements remain fenced while the existing bounded
 restart circuit applies. Terminal TERM/INT still shuts the entire stack down.
 
-This handoff is intentionally limited to watchdog memory recycling. Official
-production deployments still replace the full service through
-`scripts/deploy-ccflare.sh`, including the guard, and can interrupt admission while
-draining. `RUNNER_PERSISTENT_GUARD=0` retains the legacy full-stack recycling path
+Memory recycling always drains the old upstream first. A compatible backend-only
+deployment through `scripts/deploy-hov-router.sh` also keeps the guard. When the
+running backend supports it, the deployment quiesces the old upstream instead of
+draining it: the old process releases its port and finishes its streams while the
+replacement serves (see
+[Retained-ingress backend transactions](deployment.md#retained-ingress-backend-transactions)).
+Lifecycle and schema changes still replace the full service. `RUNNER_PERSISTENT_GUARD=0` retains the legacy full-stack recycling path
 for explicit rollback. The memory threshold, swap accounting, recycle cap, response
 idle controls and request deadlines are unchanged.

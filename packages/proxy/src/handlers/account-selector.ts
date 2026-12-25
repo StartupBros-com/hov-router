@@ -1,33 +1,41 @@
 import type {
 	ImplicitFallbackPolicyConfig,
 	ModelScopedCapacityRoutingMode,
-} from "@better-ccflare/config";
+} from "@hov-router/config";
 import {
+	coveringExtraUsageHolds,
+	extraUsageHoldWindowKind,
 	getConfiguredModelMapping,
 	getModelFamily,
 	getModelList,
 	isAccountAvailable,
+	isAnthropicSubscriptionLogin,
 	isFirstPartyAnthropicAccount,
 	isOfficialXaiEndpoint,
+	PAUSE_REASON_NEEDS_REAUTH,
 	providerAcceptsClientModel,
 	resolveEffectiveComboMembership,
-} from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
-import type { Provider } from "@better-ccflare/providers";
+} from "@hov-router/core";
+import { COMMAND_NAME } from "@hov-router/core/product-identity";
+import { Logger } from "@hov-router/logger";
+import type { Provider } from "@hov-router/providers";
 import {
 	buildServerToolCapabilityProofKey,
 	CountTokensUnsupportedError,
 	canonicalizeBetaSignature,
 	deriveComboRouteClass,
+	getProvider,
 	getProviderPathCapability,
+	isCodexSubscriptionEndpoint,
 	isNativeWebSearchPassthroughEligible,
 	materializeProviderServerToolCapabilityDecision,
 	materializeProviderServerToolCapabilityTuple,
 	resolveAccountLogicalModelCapability,
+	resolveCodexEndpoint,
 	resolveCodexRequestModel,
 	resolveProviderForAccount,
 	usageCache,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 import type {
 	Account,
 	AccountQuotaPressure,
@@ -37,6 +45,8 @@ import type {
 	ComboRouteClass,
 	ComboRoutingPolicySnapshot,
 	ComboSlotInfo,
+	ExtraUsageHold,
+	RateLimitReason,
 	RequestMeta,
 	RoutingCandidateMetadata,
 	RoutingCandidateServerToolCapability,
@@ -44,23 +54,39 @@ import type {
 	RoutingSelectionDiagnostics,
 	ServerToolCapabilityTuple,
 	ServerToolRoutingCapabilitySummary,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { isNativeAnthropicOAuthDegradedModeEligible } from "../anthropic-degraded-eligibility";
 import type {
 	AnthropicDegradedRouteInspection,
 	AnthropicReplayRisk,
 } from "../anthropic-degraded-mode";
-import { accountServesPhysicalModel } from "../codex-implicit-route";
 import {
+	accountServesPhysicalModel,
+	hasKnownCodexPhysicalModel,
+} from "../codex-implicit-route";
+import {
+	getCodexCatalogLineTarget,
 	getCodexCatalogRoleTarget,
 	getKnownCodexModels,
 } from "../codex-model-catalog";
+import {
+	discardCodexResetDemand,
+	isTrackingCodexResetDemand,
+	noteCodexResetExclusion,
+} from "../codex-reset-demand";
+import { readForcedAccountHeader } from "../force-account-header";
 import { evaluateServerToolReplayEligibility } from "../server-tool-replay-eligibility";
 import {
 	createNativeAnthropicToolRoutingError,
 	ServerToolRoutingError,
 	type ServerToolRoutingErrorReason,
 } from "../server-tool-routing-errors";
+import {
+	createWebSearchHelperCandidateMeta,
+	getWebSearchHelperAffinityLane,
+	getWebSearchHelperScope,
+	isWebSearchHelperAccountInScope,
+} from "../websearch-helper-policy";
 import { buildComboMembershipDiagnostics } from "./managed-routing-diagnostics";
 import {
 	evaluateNativeQuotaPolicy,
@@ -85,6 +111,7 @@ import {
 	evaluateHardCapacity,
 	getWeeklyQuotaPressure,
 	type HardCapacityExclusion,
+	isAnthropicSubscriptionHelperAdmitted,
 	isCodexCreditDrainActive,
 } from "./usage-throttling";
 
@@ -126,6 +153,7 @@ type RouteProfileConstraintMeta = Pick<
 	| "routeProfileExpectedPhysicalModel"
 	| "routePhysicalModelPolicy"
 	| "routeProfileLogicalModel"
+	| "routeProfileLine"
 	| "routeCatalogRoleTargetByAccountId"
 >;
 
@@ -159,12 +187,24 @@ function catalogRoleFamily(
 	);
 }
 
+/** Whether a policy takes its target from each account's own Codex catalog. */
+function followsOwnCatalog(
+	policy: RequestMeta["routePhysicalModelPolicy"],
+): policy is "catalog-role" | "line" {
+	return policy === "catalog-role" || policy === "line";
+}
+
 /**
  * The catalog-role policy replaces a fixed expected model with the model at
- * the logical family's role in this Codex account's own catalog. An attempt
- * that carries its admission-time target is judged against that target, never
- * a catalog published after admission; selection passes no carried target and
- * so reads the live own-catalog evidence.
+ * the logical family's role in this Codex account's own catalog; the line
+ * policy with the newest supported model of the profile's line in it. An
+ * attempt that carries its admission-time target is judged against that
+ * target, never a catalog published after admission; selection passes no
+ * carried target and so reads the live own-catalog evidence.
+ *
+ * A line names its model outright, so selection admits on the target alone and
+ * the attempt sends it in place of the account's mapping. A catalog-role target
+ * is only a slot, so the account's effective mapping must already agree.
  */
 function evaluateCatalogRoleConstraint(
 	account: Account,
@@ -180,10 +220,33 @@ function evaluateCatalogRoleConstraint(
 	if (account.provider.trim().toLowerCase() !== "codex") {
 		return { violation: "provider_mismatch", target: null };
 	}
+	const carried = meta.routeCatalogRoleTargetByAccountId?.get(account.id);
+	if (meta.routePhysicalModelPolicy === "line") {
+		const target =
+			carried ??
+			(meta.routeProfileLine
+				? getCodexCatalogLineTarget(account.id, meta.routeProfileLine)
+				: null);
+		if (!target) {
+			// A loaded own catalog without the line will not gain it on retry;
+			// one not loaded yet might.
+			return {
+				violation: getKnownCodexModels(account.id)
+					? "catalog_role_mismatch"
+					: "catalog_role_unavailable",
+				target: null,
+			};
+		}
+		if (concretePhysicalModel === undefined) {
+			return { violation: null, target };
+		}
+		return concretePhysicalModel?.trim() === target
+			? { violation: null, target }
+			: { violation: "catalog_role_mismatch", target };
+	}
 	const family = catalogRoleFamily(logicalModel, meta);
 	const target =
-		meta.routeCatalogRoleTargetByAccountId?.get(account.id) ??
-		(family ? getCodexCatalogRoleTarget(account.id, family) : null);
+		carried ?? (family ? getCodexCatalogRoleTarget(account.id, family) : null);
 	if (!target) return { violation: "catalog_role_unavailable", target: null };
 	const candidates =
 		concretePhysicalModel !== undefined
@@ -243,7 +306,7 @@ function evaluateRouteProfileConstraint(
 		return { violation: "provider_mismatch", catalogRoleTarget: null };
 	}
 
-	if (meta.routePhysicalModelPolicy === "catalog-role") {
+	if (followsOwnCatalog(meta.routePhysicalModelPolicy)) {
 		const evaluation = evaluateCatalogRoleConstraint(
 			account,
 			meta,
@@ -686,6 +749,35 @@ function evaluateCandidateServerToolCapability(input: {
 	}
 }
 
+/** The built-in compatible adapter only converts to Chat Completions function tools.
+ * This is a local adapter limitation, not an inference about an unknown endpoint.
+ * Do not generalize missing proofs/resolvers to structural incompatibility.
+ */
+function isStructurallyIncapablePinnedCandidate(
+	account: Account,
+	routing: RoutingCandidateMetadata,
+	meta: RequestMeta,
+	ctx: ProxyContext,
+): boolean {
+	if (routing.serverToolCapability?.decision === "unsupported") return true;
+	const requirements = meta.serverToolRequirements;
+	if (
+		account.provider !== "openai-compatible" ||
+		!requirements ||
+		requirements.replay.input.length !== 0 ||
+		!isNativeWebSearchPassthroughEligible(requirements, true)
+	)
+		return false;
+	const provider = resolveProviderForAccount(account.provider, ctx.provider);
+	return (
+		provider !== undefined &&
+		provider === getProvider("openai-compatible") &&
+		routing.serverToolCapability?.reason === "tuple_unavailable" &&
+		provider.createServerToolCapabilityTuple === undefined &&
+		provider.resolveServerToolCapability === undefined
+	);
+}
+
 function isServerToolCandidateSemanticallyEligible(
 	candidate: RoutingCandidateMetadata,
 ): boolean {
@@ -806,6 +898,7 @@ export type ForceRouteUnavailableReason =
 	| "catalog_role_unavailable"
 	| "conflicting_force_route"
 	| "lookup_failed"
+	| "helper_admission_unavailable"
 	| "model_capacity_exhausted"
 	| "model_mapping_mismatch"
 	| "not_found"
@@ -814,24 +907,137 @@ export type ForceRouteUnavailableReason =
 	| "provider_mismatch"
 	| "rate_limited_or_unavailable";
 
+/**
+ * Reasons that hold for every retry of the same request: only an operator
+ * editing the route, the account, or the request's headers clears them.
+ * Capacity, rate limits, a cold catalog and a failed lookup can clear between
+ * retries.
+ */
+const CONFIGURATION_FORCE_ROUTE_REASONS: ReadonlySet<ForceRouteUnavailableReason> =
+	new Set([
+		"catalog_role_mismatch",
+		"conflicting_force_route",
+		"model_mapping_mismatch",
+		"not_found",
+		"provider_excluded",
+		"provider_mismatch",
+	]);
+
+/**
+ * True when the account stays unavailable until an operator resumes or
+ * reauthenticates it: a reauth pause or a manual pause.
+ * Overage, peak-hours and rate-limit-window pauses (and an unattributed one)
+ * clear on their own.
+ */
+function needsOperatorToResume(account: Account): boolean {
+	return (
+		account.pause_reason === PAUSE_REASON_NEEDS_REAUTH ||
+		(account.paused && account.pause_reason === "manual")
+	);
+}
+
 /** Thrown when an explicit one-account route cannot use its target. */
 export class ForceRouteUnavailableError extends Error {
 	readonly accountId: string;
 	readonly reason: ForceRouteUnavailableReason;
+	/**
+	 * False when retrying the same request cannot succeed until an operator
+	 * acts, or until a provider-reported usage reset beyond the client's retry
+	 * horizon (`reopensAt`).
+	 */
+	readonly retryable: boolean;
+	/** Earliest time a capacity-closed forced account can serve again, if known. */
+	readonly reopensAt: number | null;
 
-	constructor(accountId: string, reason: ForceRouteUnavailableReason) {
+	constructor(
+		accountId: string,
+		reason: ForceRouteUnavailableReason,
+		options: {
+			readonly retryable?: boolean;
+			readonly reopensAt?: number | null;
+		} = {},
+	) {
 		super(`Force-routed account unavailable: ${reason}`);
 		this.name = "ForceRouteUnavailableError";
 		this.accountId = accountId;
 		this.reason = reason;
+		this.retryable =
+			options.retryable ?? !CONFIGURATION_FORCE_ROUTE_REASONS.has(reason);
+		this.reopensAt = options.reopensAt ?? null;
 	}
+}
+
+/**
+ * How long a client may keep retrying one force-routed request. Claude Code
+ * sessions with the retry watchdog rode out a 4.5-hour pool outage on
+ * 2026-11-19 and resumed, so a reset sooner than this can still be reached by
+ * retrying and stays retryable.
+ */
+export const FORCE_ROUTE_RETRY_HORIZON_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * When a provider-reported reset keeps a capacity-excluded forced account
+ * closed past the retry horizon, the earliest time it can serve again;
+ * otherwise null. The account reopens only after every blocker clears, so the
+ * latest reported reset is a lower bound. Reactive markers are local cooldown
+ * guesses, not provider resets, and never make a route final.
+ */
+export function forceRouteCapacityReopensAt(
+	blockers: readonly RoutingCapacityBlocker[],
+	now: number,
+): number | null {
+	let latest: number | null = null;
+	for (const blocker of blockers) {
+		if (blocker.source === "reactive_marker") continue;
+		const reset = blocker.resetAtMs;
+		if (reset === null || !Number.isFinite(reset)) continue;
+		if (latest === null || reset > latest) latest = reset;
+	}
+	return latest !== null && latest - now > FORCE_ROUTE_RETRY_HORIZON_MS
+		? latest
+		: null;
+}
+
+/**
+ * Bench reasons whose `rate_limited_until` is the Router's own cooldown guess
+ * rather than a reset the provider stated. Like reactive markers in
+ * `forceRouteCapacityReopensAt`, they never make a route final.
+ */
+const LOCAL_COOLDOWN_BENCH_REASONS: ReadonlySet<RateLimitReason> = new Set([
+	"upstream_429_no_reset_probe_cooldown",
+	"upstream_529_overloaded_no_reset",
+	"windowless_429",
+]);
+
+/**
+ * When a forced account is benched until a provider-stated reset past the
+ * retry horizon, that reset; otherwise null. The same rule as
+ * `forceRouteCapacityReopensAt` (#934), for the bench that `isAccountAvailable`
+ * refuses before capacity is evaluated (#1166). The Router's own cooldowns
+ * ramp to minutes (`RATE_LIMIT_BACKOFF_MAX_MS`), so in practice only a
+ * provider reset reaches the horizon; the reason check keeps a long local
+ * override from being reported as a reset.
+ */
+export function forceRouteBenchReopensAt(
+	account: Pick<Account, "rate_limited_until" | "rate_limited_reason">,
+	now: number,
+): number | null {
+	const until = account.rate_limited_until;
+	if (until == null || !Number.isFinite(until)) return null;
+	const reason = account.rate_limited_reason ?? null;
+	if (reason === null || LOCAL_COOLDOWN_BENCH_REASONS.has(reason)) return null;
+	return until - now > FORCE_ROUTE_RETRY_HORIZON_MS ? until : null;
 }
 
 // Module-level WeakMap to store combo slot info per RequestMeta
 const comboSlotInfoMap = new WeakMap<RequestMeta, ComboSlotInfo>();
 
 export interface RoutingCapacityBlocker {
-	readonly source: "usage_snapshot" | "reactive_marker";
+	/**
+	 * `extra_usage_hold`: a stored hold on a Claude login whose extra-usage
+	 * switch is on. It lasts until its reset, whatever the routing mode.
+	 */
+	readonly source: "usage_snapshot" | "reactive_marker" | "extra_usage_hold";
 	readonly scope: "account" | "family" | "model";
 	readonly window: string;
 	readonly windowKind:
@@ -1216,6 +1422,30 @@ function getProtocolFamily(path: string): string {
 	return "other";
 }
 
+export const AFFINITY_LANE_TAGS = {
+	ordinary: "routing-lane-v1",
+	profile: "routing-lane-profile-v1",
+	child: "routing-lane-profile-child-v1",
+} as const;
+
+/** Only ordinary/profile tuples and the client fallback survive a restart. */
+export function isRestartStableAffinityLane(
+	laneKey: string | null | undefined,
+	clientSessionId: string | null | undefined,
+): boolean {
+	if (laneKey == null) return clientSessionId != null;
+	try {
+		const lane: unknown = JSON.parse(laneKey);
+		return (
+			Array.isArray(lane) &&
+			(lane[0] === AFFINITY_LANE_TAGS.ordinary ||
+				lane[0] === AFFINITY_LANE_TAGS.profile)
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Construct the pre-selection owner lane. The client-visible beta signature is
  * canonicalized before inclusion so header ordering cannot split ownership.
@@ -1224,6 +1454,8 @@ export function deriveAffinityLaneKey(
 	meta: RequestMeta,
 	effectiveModel: string | null,
 ): string | null {
+	const helperLane = getWebSearchHelperAffinityLane(meta);
+	if (helperLane) return helperLane;
 	const session = meta.clientSessionId?.trim();
 	const model = effectiveModel?.trim().toLowerCase();
 	if (!session || !model) return null;
@@ -1231,7 +1463,7 @@ export function deriveAffinityLaneKey(
 	const family = getModelFamily(model) ?? "unknown";
 	const beta = canonicalizeBetaSignature(meta.headers?.get("anthropic-beta"));
 	const legacyLane = [
-		"routing-lane-v1",
+		AFFINITY_LANE_TAGS.ordinary,
 		session,
 		getProtocolFamily(path),
 		path,
@@ -1244,7 +1476,7 @@ export function deriveAffinityLaneKey(
 	if (meta.routeLineage?.kind === "descendant") {
 		if (!meta.routeLineage.childHomeKey) return null;
 		return JSON.stringify([
-			"routing-lane-profile-child-v1",
+			AFFINITY_LANE_TAGS.child,
 			routeProfileId,
 			meta.routeLineage.childHomeKey,
 			...legacyLane.slice(1),
@@ -1254,7 +1486,7 @@ export function deriveAffinityLaneKey(
 	// the long-standing ordinary-traffic JSON shape/indexes stable while making
 	// capability pools unable to inherit an owner retained by a native lane.
 	return JSON.stringify([
-		"routing-lane-profile-v1",
+		AFFINITY_LANE_TAGS.profile,
 		routeProfileId,
 		...legacyLane.slice(1),
 	]);
@@ -1284,6 +1516,19 @@ function snapshotBlocker(
 		utilization: exclusion.utilization,
 		resetAtMs: exclusion.resetAtMs,
 		evidenceExpiresAt: exclusion.evidenceExpiresAt,
+	};
+}
+
+function extraUsageHoldBlocker(hold: ExtraUsageHold): RoutingCapacityBlocker {
+	return {
+		source: "extra_usage_hold",
+		scope: hold.scope,
+		window: hold.windowKey,
+		windowKind: extraUsageHoldWindowKind(hold),
+		modelFamily: hold.modelFamily,
+		utilization: null,
+		resetAtMs: hold.resetsAtMs,
+		evidenceExpiresAt: hold.resetsAtMs,
 	};
 }
 
@@ -1347,6 +1592,30 @@ interface CandidateCapacityEvaluationOptions {
 	readonly modelScopedCapacityRouting: ModelScopedCapacityRoutingMode;
 	readonly routeIntent: CapacityRouteIntent;
 	readonly syntheticProbe: boolean;
+	/**
+	 * The request is a count_tokens call, derived once from the request path.
+	 * Where the provider answers it locally (capability "local-advisory") it
+	 * spends nothing upstream, so no capacity blocker applies to that account.
+	 */
+	readonly countTokens: boolean;
+}
+
+function isCountTokensRequest(meta: RequestMeta): boolean {
+	return meta.path === "/v1/messages/count_tokens";
+}
+
+/** A count_tokens the account's provider answers locally, spending no capacity. */
+function spendsNoCapacity(
+	account: Account,
+	options: CandidateCapacityEvaluationOptions,
+): boolean {
+	if (!options.countTokens) return false;
+	const provider = resolveProviderForAccount(account.provider);
+	return (
+		provider !== undefined &&
+		getProviderPathCapability(provider, "/v1/messages/count_tokens").support ===
+			"local-advisory"
+	);
 }
 
 function getModelScopedCapacityRoutingMode(
@@ -1375,13 +1644,12 @@ function evaluateCandidateCapacity(
 	const blockers: RoutingCapacityBlocker[] = [];
 	let quotaPressure: AccountQuotaPressure | null = null;
 	const enforceModelScopedCapacity = enforcesModelScopedCapacity(options);
+	const freeOfCapacity = spendsNoCapacity(account, options);
 
 	if (snapshot) {
-		// Credit drain serves client traffic only: internal probes (auto-refresh,
+		// Credit drain serves client traffic only: internal probes (cache
 		// keepalive) keep the spent-window gate rather than spend credits.
-		const internalProbe =
-			options.syntheticProbe ||
-			options.observationMeta?.trustedInternalAutoRefresh === true;
+		const internalProbe = options.syntheticProbe;
 		const hardCapacity = evaluateHardCapacity(snapshot.data, {
 			requestModel: model,
 			observedAt: snapshot.observedAt,
@@ -1390,14 +1658,16 @@ function evaluateCandidateCapacity(
 			creditDrainActive:
 				!internalProbe && isCodexCreditDrainActive(account, now),
 		});
-		blockers.push(
-			...hardCapacity.exclusions
-				.filter(
-					(exclusion) =>
-						exclusion.scope === "account" || enforceModelScopedCapacity,
-				)
-				.map(snapshotBlocker),
-		);
+		if (!freeOfCapacity) {
+			blockers.push(
+				...hardCapacity.exclusions
+					.filter(
+						(exclusion) =>
+							exclusion.scope === "account" || enforceModelScopedCapacity,
+					)
+					.map(snapshotBlocker),
+			);
+		}
 
 		const pressure = getWeeklyQuotaPressure(snapshot.data, {
 			requestModel: model,
@@ -1425,7 +1695,21 @@ function evaluateCandidateCapacity(
 		}
 	}
 
-	if (!options.syntheticProbe && enforceModelScopedCapacity) {
+	// A stored extra-usage hold applies whatever the routing mode, the route
+	// intent or the probe kind: the login would bill for this model.
+	if (!freeOfCapacity) {
+		blockers.push(
+			...coveringExtraUsageHolds(account, model, now).map(
+				extraUsageHoldBlocker,
+			),
+		);
+	}
+
+	if (
+		!freeOfCapacity &&
+		!options.syntheticProbe &&
+		enforceModelScopedCapacity
+	) {
 		const reactive = getReactiveModelCapacityBlocker(
 			account.id,
 			model,
@@ -1539,6 +1823,7 @@ function resolveCapacityDeferredRoutes(
 }
 
 function candidateExclusion(
+	meta: RequestMeta,
 	account: Account,
 	model: string,
 	evaluation: CandidateCapacityEvaluation,
@@ -1546,7 +1831,7 @@ function candidateExclusion(
 	comboSlotId: string | null = null,
 	comboSlotOrdinal: number | null = null,
 ): RoutingCapacityCandidateExclusion {
-	return {
+	const exclusion: RoutingCapacityCandidateExclusion = {
 		accountId: account.id,
 		accountName: account.name,
 		model,
@@ -1557,6 +1842,44 @@ function candidateExclusion(
 		blockedUntil: evaluation.blockedUntil,
 		exclusions: evaluation.blockers,
 	};
+	if (account.provider === "codex" && isTrackingCodexResetDemand(meta)) {
+		try {
+			const now = Date.now();
+			if (
+				isAccountAvailable(account, now) &&
+				!account.requires_reauth &&
+				(account.access_token || account.refresh_token) &&
+				isCodexSubscriptionEndpoint(
+					resolveCodexEndpoint(account.custom_endpoint, account.name),
+				)
+			) {
+				const catalogTarget = meta.routeCatalogRoleTargetByAccountId?.get(
+					account.id,
+				);
+				const physicalModels = catalogTarget
+					? [catalogTarget]
+					: getConcreteCodexModelList(account, model);
+				const beta = canonicalizeBetaSignature(
+					meta.headers?.get("anthropic-beta"),
+				);
+				if (
+					physicalModels.some((physical) =>
+						hasKnownCodexPhysicalModel(account, physical),
+					)
+				) {
+					const independentBlocker = [model, ...physicalModels].some((id) =>
+						getReactiveModelCapacityBlocker(account.id, id, beta, now),
+					);
+					if (!independentBlocker)
+						noteCodexResetExclusion(meta, exclusion, now);
+				}
+			}
+		} catch {
+			// Optional demand observation must not alter account selection.
+			discardCodexResetDemand(meta);
+		}
+	}
+	return exclusion;
 }
 
 /** Throttle state for the pool-floor alarm, keyed by lane and severity. */
@@ -1610,7 +1933,7 @@ function saveCapacityContext(
 		exclusions,
 		now,
 		approachingThreshold: poolFloorApproachingThreshold(
-			process.env.CCFLARE_POOL_FLOOR_THRESHOLD,
+			process.env.HOV_ROUTER_POOL_FLOOR_THRESHOLD,
 		),
 	});
 }
@@ -1667,7 +1990,13 @@ function prepareNormalRoutingMetadata(
 				if (evaluation.blockers.length > 0) {
 					preliminaryExcludedIds.add(account.id);
 					preliminaryExclusions.push(
-						candidateExclusion(account, effectiveModel, evaluation, "normal"),
+						candidateExclusion(
+							meta,
+							account,
+							effectiveModel,
+							evaluation,
+							"normal",
+						),
 					);
 				}
 			}
@@ -1720,7 +2049,7 @@ function prepareNormalRoutingMetadata(
 		if (evaluation.blockers.length > 0) {
 			excludedIds.add(account.id);
 			exclusions.push(
-				candidateExclusion(account, effectiveModel, evaluation, "normal"),
+				candidateExclusion(meta, account, effectiveModel, evaluation, "normal"),
 			);
 			const accountWide = evaluation.blockers.some(
 				(blocker) => blocker.scope === "account",
@@ -1738,6 +2067,7 @@ function prepareNormalRoutingMetadata(
 			for (const blocked of fallback.blocked) {
 				exclusions.push(
 					candidateExclusion(
+						meta,
 						account,
 						blocked.model,
 						blocked.evaluation,
@@ -1833,7 +2163,13 @@ function finalizeNormalServerToolRoutingMetadata(
 			if (evaluation.blockers.length > 0) {
 				excludedIds.add(account.id);
 				exclusions.push(
-					candidateExclusion(account, effectiveModel, evaluation, "normal"),
+					candidateExclusion(
+						meta,
+						account,
+						effectiveModel,
+						evaluation,
+						"normal",
+					),
 				);
 				const accountWide = evaluation.blockers.some(
 					(blocker) => blocker.scope === "account",
@@ -1850,6 +2186,7 @@ function finalizeNormalServerToolRoutingMetadata(
 				for (const blocked of fallback.blocked) {
 					exclusions.push(
 						candidateExclusion(
+							meta,
 							account,
 							blocked.model,
 							blocked.evaluation,
@@ -2126,7 +2463,7 @@ function getExcludedProviders(
 ): readonly string[] {
 	const excluded =
 		meta.headers
-			?.get("x-better-ccflare-exclude-providers")
+			?.get("x-hov-router-exclude-providers")
 			?.split(",")
 			.map((provider) => provider.trim())
 			.filter(Boolean) ?? [];
@@ -2143,9 +2480,7 @@ function isProviderExcludedForRequest(
 		if (excluded === NATIVE_ANTHROPIC_ONLY_EXCLUSION) {
 			if (!isFirstPartyAnthropicAccount(account)) return true;
 		} else if (excluded === "anthropic-oauth") {
-			if (account.provider === "anthropic" && account.refresh_token != null) {
-				return true;
-			}
+			if (isAnthropicSubscriptionLogin(account)) return true;
 		} else if (account.provider === excluded) {
 			return true;
 		}
@@ -2346,7 +2681,7 @@ export function isImplicitCodexDiscoveryEligible(
 ): boolean {
 	if (
 		meta.forcedAccountId?.trim() ||
-		meta.headers?.get("x-better-ccflare-account-id") ||
+		readForcedAccountHeader(meta.headers) ||
 		!isAccountEligibleForRouteIntent(account, meta, ctx) ||
 		isProviderExcludedForRequest(account, getExcludedProviders(meta))
 	) {
@@ -2378,6 +2713,7 @@ export function isImplicitCodexDiscoveryEligible(
 				modelScopedCapacityRouting: getModelScopedCapacityRoutingMode(ctx),
 				routeIntent: "capability",
 				syntheticProbe,
+				countTokens: isCountTokensRequest(meta),
 			},
 		).blockers.length === 0
 	);
@@ -2453,7 +2789,7 @@ function setImplicitFallbackSelectionDiagnostics(
 	const existing = meta.routingSelectionDiagnostics;
 	const forcedRoute =
 		meta.forcedAccountId != null ||
-		meta.headers?.has("x-better-ccflare-account-id") === true;
+		readForcedAccountHeader(meta.headers) !== null;
 	const exactPolicyExclusion = policy.mode === "enforce" && eligible === 0;
 	const diagnostics: RoutingSelectionDiagnostics = {
 		mode: policy.mode,
@@ -2623,7 +2959,7 @@ function matchesCapabilityRouteProfile(
 ): boolean {
 	const expectedProvider = meta.routeExpectedProvider?.trim().toLowerCase();
 	const logicalModel = meta.routeProfileLogicalModel?.trim();
-	if (meta.routeProfilePhysicalModelPolicy === "catalog-role") {
+	if (followsOwnCatalog(meta.routeProfilePhysicalModelPolicy)) {
 		if (!expectedProvider || !logicalModel) {
 			observeRoutingSelectionCandidate(
 				meta,
@@ -2674,9 +3010,10 @@ function matchesCapabilityRouteProfile(
 }
 
 /**
- * Evaluate the profile's root catalog-role predicate against live own-catalog
- * evidence. Selection never reuses a target carried from an earlier admission,
- * so a re-check after strategy ordering sees any publication in between.
+ * Evaluate the profile's root catalog-role or line predicate against live
+ * own-catalog evidence. Selection never reuses a target carried from an
+ * earlier admission, so a re-check after strategy ordering sees any
+ * publication in between.
  */
 function evaluateRootCatalogRoleConstraint(
 	account: Account,
@@ -2686,7 +3023,7 @@ function evaluateRootCatalogRoleConstraint(
 		account,
 		{
 			...meta,
-			routePhysicalModelPolicy: "catalog-role",
+			routePhysicalModelPolicy: meta.routeProfilePhysicalModelPolicy,
 			routeExpectedPhysicalModel: null,
 			routeCatalogRoleTargetByAccountId: null,
 		},
@@ -2710,20 +3047,28 @@ function recordCatalogRoleAdmission(
 }
 
 /**
- * Why a catalog-role pool admitted nobody: some candidate had its own role
- * target but its effective mapping differs, or no candidate had one at all.
+ * Why a catalog-role or line pool admitted nobody: some candidate's own catalog
+ * had loaded but its mapping differs from the role target (or it lists no
+ * model of the line), or no candidate had a usable own catalog at all.
  */
 function catalogRolePoolViolation(
 	meta: RequestMeta,
+	accountId: string,
 	poolAccounts: readonly Account[],
-): "catalog_role_mismatch" | "catalog_role_unavailable" {
-	return poolAccounts.some(
-		(account) =>
-			evaluateRootCatalogRoleConstraint(account, meta).violation ===
-			"catalog_role_mismatch",
-	)
-		? "catalog_role_mismatch"
-		: "catalog_role_unavailable";
+): ForceRouteUnavailableError {
+	const violations = poolAccounts.map(
+		(account) => evaluateRootCatalogRoleConstraint(account, meta).violation,
+	);
+	if (!violations.includes("catalog_role_mismatch")) {
+		return new ForceRouteUnavailableError(
+			accountId,
+			"catalog_role_unavailable",
+		);
+	}
+	// A candidate whose own catalog has not loaded may admit a later retry.
+	return new ForceRouteUnavailableError(accountId, "catalog_role_mismatch", {
+		retryable: violations.includes("catalog_role_unavailable"),
+	});
 }
 
 function capabilityRouteUnavailable(
@@ -2733,16 +3078,22 @@ function capabilityRouteUnavailable(
 ): ForceRouteUnavailableError {
 	const accountId = meta.routeProfileId?.trim() || "capability-route";
 	if (matchingAccounts.length === 0) {
-		return new ForceRouteUnavailableError(
-			accountId,
+		if (
 			poolAccounts !== undefined &&
-				meta.routeProfilePhysicalModelPolicy === "catalog-role"
-				? catalogRolePoolViolation(meta, poolAccounts)
-				: "model_mapping_mismatch",
-		);
+			followsOwnCatalog(meta.routeProfilePhysicalModelPolicy)
+		) {
+			return catalogRolePoolViolation(meta, accountId, poolAccounts);
+		}
+		// An implicit Codex route proves support from catalog evidence, which a
+		// failed request-time read can leave missing until a later request.
+		return new ForceRouteUnavailableError(accountId, "model_mapping_mismatch", {
+			retryable: meta.routeProfileSelection === "implicit-codex",
+		});
 	}
 	if (matchingAccounts.every((account) => account.paused)) {
-		return new ForceRouteUnavailableError(accountId, "paused");
+		return new ForceRouteUnavailableError(accountId, "paused", {
+			retryable: !matchingAccounts.every(needsOperatorToResume),
+		});
 	}
 	if (
 		meta.hardExcludedAccountIds &&
@@ -2849,6 +3200,7 @@ async function selectCapabilityDescendantAccounts(
 		modelScopedCapacityRouting,
 		routeIntent: "capability",
 		syntheticProbe,
+		countTokens: isCountTokensRequest(meta),
 	};
 	const profileId = meta.routeProfileId?.trim() || "capability-route";
 	const rootModel = meta.routeProfileLogicalModel?.trim();
@@ -2986,12 +3338,14 @@ async function selectCapabilityDescendantAccounts(
 					specification.constraint === "profile" ? "capability" : "ordinary",
 				observationMeta: meta,
 				syntheticProbe,
+				countTokens: isCountTokensRequest(meta),
 			},
 		);
 		routing.quotaPressure = evaluation.quotaPressure;
 		if (evaluation.blockers.length > 0) {
 			exclusions.push(
 				candidateExclusion(
+					meta,
 					specification.account,
 					specification.model,
 					evaluation,
@@ -3053,7 +3407,7 @@ function reportAccountDatabaseError(error: unknown, nativeOwned = false): void {
 	console.error("The database encountered an error while loading accounts.");
 	console.error("This may indicate database corruption or integrity issues.\n");
 	console.error("To diagnose and repair the database, run:");
-	console.error("  bun run cli --repair-db\n");
+	console.error(`  ${COMMAND_NAME} --repair-db\n`);
 	console.error(
 		nativeOwned
 			? "The native combo request will fail closed without upstream transport."
@@ -3081,6 +3435,7 @@ export async function getOrderedAccounts(
 				? "capability"
 				: "ordinary",
 			syntheticProbe,
+			countTokens: isCountTokensRequest(meta),
 		};
 		const loadedAccounts =
 			preloadedAccounts ??
@@ -3207,6 +3562,7 @@ export async function getOrderedAccounts(
 		return affinityOrdered;
 	} catch (error) {
 		capacityDeferredModelRoutesMap.delete(meta);
+		discardCodexResetDemand(meta);
 		if (
 			error instanceof ServerToolRoutingError ||
 			error instanceof CountTokensUnsupportedError
@@ -3218,6 +3574,47 @@ export async function getOrderedAccounts(
 		// This will cause the proxy to fall back to unauthenticated mode
 		return [];
 	}
+}
+
+/** Shared selection / last-moment dispatch predicate; never accepts a public helper bit. */
+export function isWebSearchHelperCandidateAdmitted(
+	meta: RequestMeta,
+	ctx: ProxyContext,
+	account: Account,
+	physicalModel?: string | null,
+	accessToken = account.access_token ?? "",
+): boolean {
+	const scope = getWebSearchHelperScope(meta);
+	if (
+		!scope ||
+		!ctx.modelRouteSessionRegistry?.isPublicModelIdForProfile(
+			scope.profile.publicModelId,
+			scope.profile,
+		) ||
+		// Presence, not value: any public force header, even an empty one,
+		// keeps the subscription helper off (#645 fail-closed opt-in).
+		meta.headers?.has("x-hov-router-account-id") ||
+		!isWebSearchHelperAccountInScope(scope, account.id) ||
+		!isAccountAvailable(account) ||
+		!isFirstPartyAnthropicAccount(account) ||
+		!isAccountEligibleForRouteIntent(account, meta, ctx) ||
+		isProviderExcludedForRequest(account, getExcludedProviders(meta, false)) ||
+		!isNativeWebSearchPassthroughEligible(meta.serverToolRequirements, true)
+	)
+		return false;
+	const provider = resolveProviderForAccount(account.provider, ctx.provider);
+	const model =
+		provider &&
+		previewCandidatePhysicalModel(
+			account,
+			scope.profile.logicalModel,
+			provider,
+		);
+	return (
+		!!model &&
+		(physicalModel === undefined || physicalModel === model) &&
+		isAnthropicSubscriptionHelperAdmitted(account, model, accessToken)
+	);
 }
 
 /**
@@ -3255,6 +3652,7 @@ async function selectAccountsForRequestInternal(
 		modelScopedCapacityRouting,
 		routeIntent,
 		syntheticProbe: options.syntheticProbe === true,
+		countTokens: isCountTokensRequest(meta),
 	});
 	meta.affinityLaneKey = deriveAffinityLaneKey(meta, effectiveModel);
 	meta.hardExcludedAccountIds = null;
@@ -3271,9 +3669,7 @@ async function selectAccountsForRequestInternal(
 	// fail-closed semantics as the public header. Never silently choose between
 	// conflicting directives: doing so would make the selected account depend on
 	// an implementation detail instead of either caller's explicit intent.
-	const publicForcedAccountId = meta.headers?.get(
-		"x-better-ccflare-account-id",
-	);
+	const publicForcedAccountId = readForcedAccountHeader(meta.headers);
 	const serverForcedAccountId = meta.forcedAccountId?.trim();
 	const capabilityProfileRoute = isCapabilityRouteSelection(
 		meta.routeProfileSelection,
@@ -3287,6 +3683,37 @@ async function selectAccountsForRequestInternal(
 			serverForcedAccountId,
 			"conflicting_force_route",
 		);
+	}
+	const helperScope = getWebSearchHelperScope(meta);
+	if (helperScope && !publicForcedAccountId) {
+		const accounts = await loadRoutingInventory(meta, () =>
+			ctx.dbOps.getAllAccounts(),
+		);
+		const candidateMeta = createWebSearchHelperCandidateMeta(meta);
+		const eligible = accounts.filter((account) =>
+			isWebSearchHelperCandidateAdmitted(meta, ctx, account),
+		);
+		// An empty subscription pool is not evidence of a structural tool gap.
+		const selected = eligible.length
+			? await getOrderedAccounts(
+					candidateMeta,
+					ctx,
+					helperScope.profile.logicalModel,
+					false,
+					eligible,
+				)
+			: [];
+		meta.routingCandidateCatalog = candidateMeta.routingCandidateCatalog;
+		meta.routingCandidates = candidateMeta.routingCandidates;
+		meta.serverToolCapabilitySummary =
+			candidateMeta.serverToolCapabilitySummary;
+		const admitted = selected.filter((account) =>
+			isWebSearchHelperCandidateAdmitted(meta, ctx, account),
+		);
+		// Profile routes never disclose the source or approved account ids.
+		if (!admitted.length)
+			throw new ServerToolRoutingError({ reason: "temporary_unavailable" });
+		return admitted;
 	}
 	const forcedAccountId = serverForcedAccountId || publicForcedAccountId;
 	if (capabilityProfileRoute && forcedAccountId) {
@@ -3339,8 +3766,10 @@ async function selectAccountsForRequestInternal(
 				);
 			}
 			setXaiCacheEligibleAccounts(meta, [forcedAccount]);
+			// Header and profile pins alike: an exclusion is the server's rule for
+			// this kind of traffic (the Responses adapter excludes Anthropic OAuth
+			// accounts), so a client's pin header cannot route around it.
 			if (
-				serverForcedAccountId &&
 				isProviderExcludedForRequest(forcedAccount, getExcludedProviders(meta))
 			) {
 				throw new ForceRouteUnavailableError(
@@ -3400,7 +3829,14 @@ async function selectAccountsForRequestInternal(
 						? "invalid_requirement"
 						: meta.serverToolRequirements.unsupported?.length
 							? "unsupported_requirement"
-							: "forced_incapable";
+							: isStructurallyIncapablePinnedCandidate(
+										forcedAccount,
+										forcedRouting,
+										meta,
+										ctx,
+									)
+								? "forced_structurally_incapable"
+								: "forced_incapable";
 					throw new ServerToolRoutingError({
 						reason,
 						accountId: getClientVisibleServerToolAccountId(
@@ -3412,27 +3848,6 @@ async function selectAccountsForRequestInternal(
 				}
 			}
 			{
-				// The auto-refresh scheduler sends authenticated internal probes
-				// to intentionally refresh accounts that are paused due to auto_pause_on_overage,
-				// or to probe accounts that are rate-limited (to detect when the window has reset).
-				// For trusted probes we allow through an overage-paused or rate-limited account
-				// so the scheduler can hit the real endpoint and trigger the window-reset + auto-resume logic.
-				// Only an overage pause qualifies: a manual pause (pause_reason='manual') or a
-				// failure-threshold / peak_hours pause must still win even when the overage feature
-				// flag is enabled, because the auto-resume guard would never un-pause those accounts.
-				// This mirrors the scheduler eligibility query and the sendDummyMessage resume guard
-				// (auto_pause_on_overage_enabled=1 AND pause_reason IN (NULL,'overage')).
-				const isAutoRefreshBypass = meta.trustedInternalAutoRefresh === true;
-				const available = isAccountAvailable(forcedAccount);
-				const isOveragePaused =
-					forcedAccount.paused &&
-					forcedAccount.auto_pause_on_overage_enabled &&
-					(!forcedAccount.pause_reason ||
-						forcedAccount.pause_reason === "overage");
-				const isRateLimited =
-					!available &&
-					!forcedAccount.paused &&
-					!!forcedAccount.rate_limited_until;
 				// Fail closed for every provider: a client that explicitly
 				// force-routes to a specific account id must never be silently
 				// redirected to a *different* account it did not ask for, and must
@@ -3442,12 +3857,19 @@ async function selectAccountsForRequestInternal(
 				// && isOfficialXaiEndpoint); it now applies unconditionally to any
 				// unavailable or capacity-exhausted forced account, regardless of
 				// provider, custom-endpoint status, or the xaiCacheNativeActive flag.
-				const mayProbeUnavailableAccount =
-					isAutoRefreshBypass && (isOveragePaused || isRateLimited);
-				if (!available && !mayProbeUnavailableAccount) {
+				const available = isAccountAvailable(forcedAccount);
+				if (!available) {
+					// A bench until a far provider reset cannot clear while the client
+					// retries, so tell it to stop and when to return.
+					const reopensAt = forcedAccount.paused
+						? null
+						: forceRouteBenchReopensAt(forcedAccount, Date.now());
 					throw new ForceRouteUnavailableError(
 						forcedAccountId,
 						forcedAccount.paused ? "paused" : "rate_limited_or_unavailable",
+						reopensAt === null
+							? { retryable: !needsOperatorToResume(forcedAccount) }
+							: { retryable: false, reopensAt },
 					);
 				}
 
@@ -3464,6 +3886,7 @@ async function selectAccountsForRequestInternal(
 							routeIntent: "force",
 							observationMeta: meta,
 							syntheticProbe: options.syntheticProbe === true,
+							countTokens: isCountTokensRequest(meta),
 						},
 					);
 					meta.quotaPressureByAccountId = evaluation.quotaPressure
@@ -3472,6 +3895,7 @@ async function selectAccountsForRequestInternal(
 					if (evaluation.blockers.length > 0) {
 						meta.hardExcludedAccountIds = new Set([forcedAccount.id]);
 						const exclusion = candidateExclusion(
+							meta,
 							forcedAccount,
 							effectiveModel,
 							evaluation,
@@ -3487,11 +3911,18 @@ async function selectAccountsForRequestInternal(
 						const accountWide = evaluation.blockers.some(
 							(blocker) => blocker.scope === "account",
 						);
+						// A usage reset days away (a spent weekly window) cannot clear
+						// while the client retries, so tell it to stop and when to return.
+						const reopensAt = forceRouteCapacityReopensAt(
+							evaluation.blockers,
+							now,
+						);
 						throw new ForceRouteUnavailableError(
 							forcedAccountId,
 							accountWide
 								? "account_capacity_exhausted"
 								: "model_capacity_exhausted",
+							reopensAt === null ? {} : { retryable: false, reopensAt },
 						);
 					}
 					meta.hardExcludedAccountIds = null;
@@ -3537,7 +3968,7 @@ async function selectAccountsForRequestInternal(
 				"This may indicate database corruption or integrity issues.\n",
 			);
 			console.error("To diagnose and repair the database, run:");
-			console.error("  bun run cli --repair-db\n");
+			console.error(`  ${COMMAND_NAME} --repair-db\n`);
 			console.error("The explicit route will fail closed.");
 			console.error(`${"═".repeat(50)}\n`);
 			// biome-ignore lint/nursery/useErrorCause: Routing failures expose a fixed reason, not raw database errors or query details.
@@ -3598,7 +4029,6 @@ async function selectAccountsForRequestInternal(
 				{
 					provider: Account["provider"];
 					modelMappings: Account["model_mappings"];
-					modelFallbacks: Account["model_fallbacks"];
 					customEndpoint: Account["custom_endpoint"];
 					catalog: ReturnType<typeof getKnownCodexModels>;
 					serves: boolean;
@@ -3613,7 +4043,6 @@ async function selectAccountsForRequestInternal(
 							previous &&
 							previous.provider === account.provider &&
 							previous.modelMappings === account.model_mappings &&
-							previous.modelFallbacks === account.model_fallbacks &&
 							previous.customEndpoint === account.custom_endpoint &&
 							previous.catalog?.models === catalog?.models
 						) {
@@ -3622,7 +4051,6 @@ async function selectAccountsForRequestInternal(
 						const proof = {
 							provider: account.provider,
 							modelMappings: account.model_mappings,
-							modelFallbacks: account.model_fallbacks,
 							customEndpoint: account.custom_endpoint,
 							catalog,
 							serves: false,
@@ -3806,7 +4234,7 @@ async function selectAccountsForRequestInternal(
 		const skipped = accounts.length - filtered.length;
 		if (skipped > 0) {
 			log.warn(
-				`Skipping ${skipped} account(s) excluded for this request type by x-better-ccflare-exclude-providers`,
+				`Skipping ${skipped} account(s) excluded for this request type by x-hov-router-exclude-providers`,
 			);
 		}
 		return filtered;
@@ -4002,6 +4430,7 @@ async function selectAccountsForRequestInternal(
 						modelScopedCapacityRouting,
 						routeIntent: "combo",
 						syntheticProbe: options.syntheticProbe === true,
+						countTokens: isCountTokensRequest(meta),
 					};
 					for (const [ordinal, member] of resolution.members.entries()) {
 						const account = accountMap.get(member.account_id);
@@ -4085,9 +4514,16 @@ async function selectAccountsForRequestInternal(
 								beta,
 								now,
 							);
-							const blockers: RoutingCapacityBlocker[] = (capacity ?? []).map(
-								snapshotBlocker,
-							);
+							// Holds keep the blockers built above; native admission
+							// carries its own copy only to refuse and time the wait.
+							const blockers: RoutingCapacityBlocker[] = [
+								...evaluation.blockers.filter(
+									(blocker) => blocker.source === "extra_usage_hold",
+								),
+								...(capacity ?? [])
+									.filter((row) => row.source !== "extra_usage_hold")
+									.map(snapshotBlocker),
+							];
 							if (exactMarker) {
 								const exact = getReactiveModelCapacityBlocker(
 									account.id,
@@ -4115,6 +4551,7 @@ async function selectAccountsForRequestInternal(
 						if (evaluation.blockers.length > 0) {
 							capacityExclusions.push(
 								candidateExclusion(
+									meta,
 									account,
 									member.logical_model,
 									evaluation,
@@ -4326,7 +4763,7 @@ async function selectAccountsForRequestInternal(
 						setComboSlotInfo(meta, { comboName: combo.name, slots: [] });
 						meta.comboName = combo.name;
 						log.warn(
-							`All ${resolution.members.length} combo candidates unavailable for ${combo.name}, session fallback disabled by CCFLARE_DISABLE_COMBO_SESSION_FALLBACK`,
+							`All ${resolution.members.length} combo candidates unavailable for ${combo.name}, combo session fallback is off`,
 						);
 						if (meta.serverToolRequirements) {
 							throwServerToolCapabilityPoolError(meta);

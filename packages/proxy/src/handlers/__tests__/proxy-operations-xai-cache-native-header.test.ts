@@ -7,9 +7,9 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import { ANTHROPIC_DEGRADED_MODE_DEFAULTS } from "@better-ccflare/config";
-import { CodexProvider, XaiProvider } from "@better-ccflare/providers";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import { ANTHROPIC_DEGRADED_MODE_DEFAULTS } from "@hov-router/config";
+import { CodexProvider, XaiProvider } from "@hov-router/providers";
+import type { Account, RequestMeta } from "@hov-router/types";
 import { AnthropicDegradedModeCoordinator } from "../../anthropic-degraded-mode";
 import { DegradedModeObservability } from "../../anthropic-degraded-observability";
 import { DegradedOwnerOverlay } from "../../degraded-owner-overlay";
@@ -59,7 +59,6 @@ function makeXaiAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -99,7 +98,6 @@ function makeCodexAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -146,7 +144,7 @@ function makeProxyContext(provider: XaiProvider | CodexProvider): ProxyContext {
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -203,7 +201,7 @@ describe("proxyWithAccount — xAI cache-native conv-id header attachment", () =
 
 	async function runXaiRequest(
 		accountOverrides: Partial<Account> = {},
-		convId: string | null = "ccflare-xai-test-conv",
+		convId: string | null = "hov-router-xai-test-conv",
 		requestHeaders?: HeadersInit,
 	) {
 		const bodyBuffer = new TextEncoder().encode(
@@ -248,7 +246,7 @@ describe("proxyWithAccount — xAI cache-native conv-id header attachment", () =
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(fetchedRequest?.url).toBe("https://api.x.ai/v1/chat/completions");
 		expect(fetchedRequest?.headers.get(XAI_CONV_ID_HEADER)).toBe(
-			"ccflare-xai-test-conv",
+			"hov-router-xai-test-conv",
 		);
 	});
 
@@ -277,7 +275,7 @@ describe("proxyWithAccount — xAI cache-native conv-id header attachment", () =
 			}),
 		).buffer;
 		const requestMeta = makeRequestMeta();
-		setXaiConvId(requestMeta, "ccflare-xai-test-conv");
+		setXaiConvId(requestMeta, "hov-router-xai-test-conv");
 		const ctx = makeProxyContext(new CodexProvider());
 		const result = await proxyWithAccount(
 			makeMessagesRequest(bodyBuffer),
@@ -311,7 +309,7 @@ describe("proxyWithAccount — xAI cache-native conv-id header attachment", () =
 	it("strips a client-supplied x-grok-conv-id header for a custom/proxy xai endpoint", async () => {
 		await runXaiRequest(
 			{ custom_endpoint: "https://my-xai-proxy.example.com/v1" },
-			"ccflare-xai-test-conv",
+			"hov-router-xai-test-conv",
 			{ [XAI_CONV_ID_HEADER]: "client-supplied-conv-id" },
 		);
 

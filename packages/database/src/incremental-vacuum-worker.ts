@@ -1,11 +1,11 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { openExistingDatabase } from "./open-existing-database";
 
 /**
  * Dedicated worker for `PRAGMA incremental_vacuum(N)` and the periodic
  * `PRAGMA optimize` + `PRAGMA wal_checkpoint(TRUNCATE)` maintenance tick.
  *
- * Two kinds (discriminated by `kind`, defaulting to "vacuum" for backward
- * compatibility with kind-less messages):
+ * Two maintenance kinds, explicitly discriminated by `kind`:
  *   - "vacuum"   - the original incremental_vacuum behavior (below).
  *   - "optimize" - runs `PRAGMA optimize` + `PRAGMA wal_checkpoint(TRUNCATE)`
  *     with `busy_timeout = 0`. This is the ONLY WAL reclaimer: the main
@@ -48,6 +48,25 @@ import { Database } from "bun:sqlite";
  *    sustained write activity — see the consecutive-skip counter in
  *    `incrementalVacuum()` for the escalation path. (Greptile #230)
  *
+ * Durability: a vacuum request carries the main connection's configured
+ * `synchronous` mode, applied before the PRAGMA. Without it this connection
+ * ran at the compile-time default (FULL), whose commit fsyncs the WAL while
+ * still holding the writer slot: on a local temp file, NORMAL cut a
+ * 16,384-page chunk's median hold from 655 ms to 105 ms
+ * (bench/incremental-vacuum-hold.ts). In WAL mode NORMAL
+ * stays corruption-safe; a power loss can roll the chunk back, which only
+ * leaves its pages on the freelist. A request without the field keeps the
+ * connection default. The optimize kind carries no `synchronous`, so it runs
+ * at the connection default (FULL). Per the pragma docs, a WAL checkpoint
+ * syncs the WAL and the database file the same way at NORMAL and FULL; FULL
+ * only adds a WAL sync to each commit, and this kind commits only on a tick
+ * where `PRAGMA optimize` runs ANALYZE. The difference is unmeasured.
+ *
+ * Opening: both kinds open the existing file only (`openExistingDatabase`,
+ * #668). If the file was deleted under the running backend, each optimize
+ * tick fails with "database file missing at <path>", which the server logs
+ * at WARN every minute, instead of creating an empty file at the path.
+ *
  * Refuses if `auto_vacuum != 2` — the operation is a no-op there and would
  * mask a misconfigured DB. Callers should have gated already via the same
  * check on the main connection, but the worker double-checks since it
@@ -67,14 +86,40 @@ import { Database } from "bun:sqlite";
  */
 const ANALYZE_ANALYSIS_LIMIT = 400;
 
+/**
+ * `PRAGMA optimize` mask. A bare `PRAGMA optimize` only considers tables that
+ * queries on the same connection have used, and this worker opens a fresh
+ * connection every tick, so it never re-analyzed anything: production planned
+ * against sqlite_stat1 written when `requests` held 39k rows, at 2.1M. 0x10000
+ * checks every table; 0x02 runs ANALYZE on those whose size has drifted far
+ * from their stats (SQLite's documented setting for a newly opened connection,
+ * https://sqlite.org/pragma.html#pragma_optimize). Most ticks analyze nothing.
+ * Other open connections, including the main one, keep the statistics they
+ * loaded until they next reload the schema (in practice, the next restart).
+ */
+const OPTIMIZE_MASK = "0x10002";
+
+export type SynchronousMode = "OFF" | "NORMAL" | "FULL";
+
+const SYNCHRONOUS_MODES: ReadonlySet<unknown> = new Set<SynchronousMode>([
+	"OFF",
+	"NORMAL",
+	"FULL",
+]);
+
 export type IncrementalVacuumRequest = (
-	| { kind?: "vacuum"; dbPath: string; pages: number }
+	| {
+			kind: "vacuum";
+			dbPath: string;
+			pages: number;
+			synchronous?: SynchronousMode;
+	  }
 	| { kind: "optimize"; dbPath: string }
 	| { kind: "retire" }
 ) & { generation?: number; jobId?: number };
 
 export type IncrementalVacuumResult =
-	| { ok: true; mode: number }
+	| { ok: true; mode: number; synchronous: number }
 	| { ok: true; skipped: boolean }
 	| { ok: false; error: string };
 
@@ -108,12 +153,24 @@ function isSqliteBusy(err: unknown): boolean {
 function runIncrementalVacuum(
 	dbPath: string,
 	pages: number,
+	synchronous: unknown,
 ): IncrementalVacuumResult {
+	if (synchronous !== undefined && !SYNCHRONOUS_MODES.has(synchronous)) {
+		return {
+			ok: false,
+			error: `Invalid synchronous mode: ${JSON.stringify(synchronous)} (must be OFF, NORMAL, or FULL)`,
+		};
+	}
 	let db: Database | undefined;
 	try {
-		db = new Database(dbPath);
+		db = openExistingDatabase(dbPath);
 		db.exec("PRAGMA busy_timeout = 200");
 		applyWorkerPragmas(db);
+		if (synchronous !== undefined)
+			db.exec(`PRAGMA synchronous = ${synchronous}`);
+		const appliedSynchronous = (
+			db.query("PRAGMA synchronous").get() as { synchronous: number }
+		).synchronous;
 		const mode = (
 			db.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
 		).auto_vacuum;
@@ -124,7 +181,7 @@ function runIncrementalVacuum(
 			};
 		const n = Math.max(1, Math.trunc(Number(pages) || 1));
 		db.exec(`PRAGMA incremental_vacuum(${n})`);
-		return { ok: true, mode };
+		return { ok: true, mode, synchronous: appliedSynchronous };
 	} catch (err) {
 		return {
 			ok: false,
@@ -138,12 +195,12 @@ function runIncrementalVacuum(
 function runOptimize(dbPath: string): IncrementalVacuumResult {
 	let db: Database | undefined;
 	try {
-		db = new Database(dbPath);
+		db = openExistingDatabase(dbPath);
 		// Never park a maintenance worker in a long busy handler during traffic.
 		db.exec("PRAGMA busy_timeout = 0");
 		applyWorkerPragmas(db);
 		db.exec(`PRAGMA analysis_limit = ${ANALYZE_ANALYSIS_LIMIT}`);
-		db.exec("PRAGMA optimize");
+		db.exec(`PRAGMA optimize=${OPTIMIZE_MASK}`);
 		db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
 		return { ok: true, skipped: false };
 	} catch (err) {
@@ -172,9 +229,12 @@ self.onmessage = (event: MessageEvent<IncrementalVacuumRequest>) => {
 	if (retired || !retirementSafe) return;
 	// Synchronous functions complete their finally-close before the result receipt.
 	const result =
-		request.kind === "optimize"
-			? runOptimize(request.dbPath)
-			: runIncrementalVacuum(request.dbPath, request.pages);
+		request.kind === "vacuum"
+			? runIncrementalVacuum(request.dbPath, request.pages, request.synchronous)
+			: request.kind === "optimize"
+				? runOptimize(request.dbPath)
+				: undefined;
+	if (!result) return;
 	self.postMessage({
 		...result,
 		generation: request.generation,

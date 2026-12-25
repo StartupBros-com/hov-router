@@ -3,20 +3,19 @@
  * Handles both streaming and non-streaming responses
  */
 
-import type { CacheFlightCohortSealReceipt } from "@better-ccflare/core";
+import type { CacheFlightCohortSealReceipt } from "@hov-router/core";
+import type { GenerationStart } from "@hov-router/providers/stream-evidence";
 import type {
 	AgentAttributionSource,
 	ProjectAttributionSource,
 	RequestAccountingContext,
 	RouteProvenance,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 // ===== MAIN THREAD → WORKER =====
 
 export interface StartMessage {
-	qualityDecision?:
-		| import("@better-ccflare/types").QualityDecisionRecord
-		| null;
+	qualityDecision?: import("@hov-router/types").QualityDecisionRecord | null;
 	accounting?: RequestAccountingContext;
 	type: "start";
 	messageId: string; // envelope ID for ack tracking
@@ -39,11 +38,8 @@ export interface StartMessage {
 	// Provider info for rate limit parsing
 	providerName: string;
 
-	// Account billing type override (null = use provider heuristic)
+	// Account billing type override (null = the provider's defaultBillingType)
 	accountBillingType: string | null;
-
-	// Account auto-pause-on-overage flag (1 = enabled, 0 = disabled, null = not set)
-	accountAutoPauseOnOverageEnabled: number | null;
 
 	// Account name for logging
 	accountName: string | null;
@@ -139,7 +135,7 @@ export interface ChunkMessage {
 
 export interface EndMessage {
 	routingAttemptSummary?:
-		| import("@better-ccflare/types").RequestRoutingAttemptSummary
+		| import("@hov-router/types").RequestRoutingAttemptSummary
 		| null;
 	type: "end";
 	requestId: string;
@@ -163,6 +159,14 @@ export interface EndMessage {
 		| "truncated"
 		| "client_cancelled"
 		| null;
+	/**
+	 * When generation began, measured by the layer that saw real network reads
+	 * (#643). The precommit gate and the Codex translator can deliver a
+	 * response's first output long after the model produced it, so the usage
+	 * collector's own first-token stamp would inflate tokens per second.
+	 * Absent when nothing measured the stream.
+	 */
+	generationStart?: GenerationStart | null;
 }
 
 export interface ControlMessage {
@@ -201,11 +205,5 @@ export interface ShutdownCompleteMessage {
 
 export interface SummaryMessage {
 	type: "summary";
-	summary: import("@better-ccflare/types").RequestResponse;
+	summary: import("@hov-router/types").RequestResponse;
 }
-
-export type OutgoingWorkerMessage =
-	| ReadyMessage
-	| AckMessage
-	| ShutdownCompleteMessage
-	| SummaryMessage;

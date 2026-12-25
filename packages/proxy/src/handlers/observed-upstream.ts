@@ -1,8 +1,8 @@
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 import type {
 	Provider,
 	UpstreamObservationContext,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 
 const log = new Logger("ObservedUpstream");
 
@@ -30,9 +30,7 @@ export async function forwardObservedUpstream(
 	provider: Provider,
 	request: Request,
 	context: UpstreamObservationContext,
-	dispatch: (
-		markDispatched: (transport: "http" | "websocket") => void,
-	) => Promise<Response>,
+	dispatch: (markDispatched: (transport: "http") => void) => Promise<Response>,
 ): Promise<Response> {
 	let observation:
 		| Awaited<ReturnType<NonNullable<Provider["observeUpstream"]>>>

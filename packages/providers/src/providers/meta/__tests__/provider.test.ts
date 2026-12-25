@@ -1,7 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import {
 	isMetaMessagesPath,
 	isMetaModel,
@@ -40,7 +37,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		peak_hours_pause_enabled: false,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -406,50 +402,6 @@ describe("MetaProvider", () => {
 		});
 	});
 
-	describe("skill elision (Messages sanitizer path)", () => {
-		it("elides a blocked skill bundle before sanitizing the Messages body", async () => {
-			const originalConfigPath = process.env.BETTER_CCFLARE_CONFIG_PATH;
-			const originalBlocked = process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-			const tmpDir = mkdtempSync(
-				join(tmpdir(), "better-ccflare-skill-elision-meta-"),
-			);
-			try {
-				process.env.BETTER_CCFLARE_CONFIG_PATH = join(tmpDir, "config.json");
-				process.env.CCFLARE_SKILL_ELISION_BLOCKED = "some-skill";
-				const bundleText = `Base directory for this skill: /skills/some-skill\n${"x".repeat(12_000)}`;
-				const body = await bodyOf(
-					await provider.transformRequestBody(
-						jsonRequest({
-							model: "muse-spark-1.2",
-							max_tokens: 4096,
-							messages: [
-								{ role: "user", content: [{ type: "text", text: bundleText }] },
-							],
-						}),
-						account,
-					),
-				);
-				const messages = body.messages as Array<{
-					content: Array<{ type: string; text: string }>;
-				}>;
-				expect(messages[0].content[0].text).toContain("[better-ccflare]");
-				expect(messages[0].content[0].text.length).toBeLessThan(200);
-			} finally {
-				rmSync(tmpDir, { recursive: true, force: true });
-				if (originalConfigPath === undefined) {
-					delete process.env.BETTER_CCFLARE_CONFIG_PATH;
-				} else {
-					process.env.BETTER_CCFLARE_CONFIG_PATH = originalConfigPath;
-				}
-				if (originalBlocked === undefined) {
-					delete process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-				} else {
-					process.env.CCFLARE_SKILL_ELISION_BLOCKED = originalBlocked;
-				}
-			}
-		});
-	});
-
 	describe("isMetaMessagesPath", () => {
 		it("matches the Messages surface only", () => {
 			expect(isMetaMessagesPath("https://api.meta.ai/v1/messages")).toBe(true);
@@ -548,28 +500,6 @@ describe("MetaProvider", () => {
 			const info = provider.parseRateLimit(new Response("{}", { status: 200 }));
 			expect(info.isRateLimited).toBe(false);
 			expect(info.remaining).toBeUndefined();
-		});
-	});
-
-	describe("extractUsageInfo", () => {
-		it("reads Anthropic-shaped usage from a JSON response", async () => {
-			const response = new Response(
-				JSON.stringify({
-					model: "muse-spark-1.2",
-					usage: {
-						input_tokens: 100,
-						output_tokens: 50,
-						cache_read_input_tokens: 20,
-					},
-				}),
-				{ headers: { "content-type": "application/json" } },
-			);
-
-			const usage = await provider.extractUsageInfo(response);
-			expect(usage?.model).toBe("muse-spark-1.2");
-			expect(usage?.inputTokens).toBe(100);
-			expect(usage?.outputTokens).toBe(50);
-			expect(usage?.cacheReadInputTokens).toBe(20);
 		});
 	});
 

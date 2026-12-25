@@ -4,8 +4,15 @@
  * Licensed under the CAT Commercial License.
  * See LICENSE.md in the project root for license terms.
  */
-import { getModelFamily, ValidationError } from "@better-ccflare/core";
+import { getModelFamily, ValidationError } from "@hov-router/core";
 
+/**
+ * Every effort value the router accepts, lowest to highest. This is the one
+ * vocabulary: request validation, the Codex catalog gate and route-profile
+ * defaults all read it. Which values a model takes comes from its account's
+ * catalog when primed, else the static tables below. `ultra` is Codex's top
+ * level; a model that does not list it is clamped to its highest level.
+ */
 export const REASONING_EFFORT_VALUES = [
 	"minimal",
 	"low",
@@ -13,6 +20,7 @@ export const REASONING_EFFORT_VALUES = [
 	"high",
 	"xhigh",
 	"max",
+	"ultra",
 ] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORT_VALUES)[number];
 
@@ -23,6 +31,7 @@ const EFFORT_RANK: Record<ReasoningEffort, number> = {
 	high: 3,
 	xhigh: 4,
 	max: 5,
+	ultra: 6,
 };
 
 const CLAUDE_REASONING_EFFORTS: Record<
@@ -203,7 +212,7 @@ export function resolveReasoningEffort(
 
 /**
  * Resolve Anthropic's official effort field while retaining compatibility with
- * the legacy better-ccflare reasoning field. Matching dual values are safe;
+ * the legacy hov-router reasoning field. Matching dual values are safe;
  * conflicting values are rejected instead of silently changing caller intent.
  */
 export function resolveAnthropicReasoningEffort(
@@ -243,11 +252,4 @@ export function resolveAnthropicReasoningEffort(
 		requestedEffort,
 		source: hasOfficialEffort ? "output_config" : "reasoning",
 	};
-}
-
-export function validateReasoningEffort(
-	effort: unknown,
-	models: ReasoningEffortModels,
-): ReasoningEffort | undefined {
-	return resolveReasoningEffort(effort, models).effort;
 }

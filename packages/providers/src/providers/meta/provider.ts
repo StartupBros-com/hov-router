@@ -1,13 +1,9 @@
-import { getModelFamily, mapModelName } from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
-import type { Account, LogicalModelCapability } from "@better-ccflare/types";
+import { getModelFamily, mapModelName } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
+import type { Account, LogicalModelCapability } from "@hov-router/types";
 import type { RateLimitInfo } from "../../types";
 import { stripCodexReasoningRetention } from "../../utils/codex-reasoning-retention";
 import { transformRequestBodyModel } from "../../utils/model-mapping";
-import {
-	applySkillElision,
-	resolveSkillElisionBlockedSkills,
-} from "../../utils/skill-elision";
 import { BaseAnthropicCompatibleProvider } from "../base-anthropic-compatible";
 import { sanitizeMetaRequestBody } from "./request-sanitizer";
 
@@ -220,12 +216,7 @@ export class MetaProvider extends BaseAnthropicCompatibleProvider {
 		// Other JSON endpoints retain their own schema, but still cannot receive
 		// proxy-minted reasoning if they carry a Messages transcript.
 		if (!isMetaMessagesPath(request.url)) {
-			return transformRequestBodyModel(
-				request,
-				undefined,
-				undefined,
-				this.name,
-			);
+			return transformRequestBodyModel(request);
 		}
 
 		// Sanitization changes the body length, so the inbound content-length must
@@ -257,13 +248,8 @@ export class MetaProvider extends BaseAnthropicCompatibleProvider {
 				return rebuild(bytes);
 			}
 
-			const body = applySkillElision(
-				this.name,
-				parsed as Record<string, unknown>,
-				resolveSkillElisionBlockedSkills(),
-			);
 			const { body: reasoningFiltered, strippedCount } =
-				stripCodexReasoningRetention(body);
+				stripCodexReasoningRetention(parsed as Record<string, unknown>);
 
 			if (typeof reasoningFiltered.model === "string") {
 				const mapped = this.resolveModel(reasoningFiltered.model, account);

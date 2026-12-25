@@ -1,7 +1,4 @@
-import {
-	processTokenUsage,
-	type TokenUsageData,
-} from "@better-ccflare/ui-common";
+import { processTokenUsage, type TokenUsageData } from "@hov-router/ui-common";
 import { Badge } from "./ui/badge";
 
 interface RequestCostBadgeProps {
@@ -23,7 +20,7 @@ export function RequestCostBadge({
 	const unknown = summary?.costUsd == null;
 	return (
 		<Badge
-			variant={unknown ? "outline" : "default"}
+			variant={unknown ? "outline" : "secondary"}
 			className={className}
 			title={
 				unknown

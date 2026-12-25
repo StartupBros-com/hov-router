@@ -2,7 +2,7 @@ import {
 	HttpClient,
 	HttpError,
 	type RequestOptions,
-} from "@better-ccflare/http-common";
+} from "@hov-router/http-common";
 import type {
 	AccountResponse,
 	AccountRoutingOverview,
@@ -10,8 +10,7 @@ import type {
 	AgentUpdatePayload,
 	AgentWorkspace,
 	AnalyticsResponse,
-	AnomalyInsightsResponse,
-	CacheInsightsResponse,
+	BankedResetsSummary,
 	CleanupResponse,
 	Combo,
 	ComboExhaustionPolicy,
@@ -24,7 +23,6 @@ import type {
 	ComboSlotCreateInput,
 	ComboSlotUpdateInput,
 	ComboWithSlots,
-	ContextInsightsResponse,
 	DeviceSetupJobView,
 	DeviceSetupRoutingSelection,
 	DeviceSetupStartResult,
@@ -33,21 +31,21 @@ import type {
 	LogEvent,
 	ModelCatalogRefreshResponse,
 	ModelCatalogResponse,
+	RecentErrorGroup,
 	RequestPayload,
 	RequestResponse,
+	ResetAdvisoriesResponse,
 	RoutingAttemptSummaryResponse,
 	RoutingAttemptSummaryWindow,
-	StatsWithAccounts,
 	UsageHistoryResponse,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { API_LIMITS, API_TIMEOUT } from "./constants";
+import { type HealthVerdict, parseHealthVerdict } from "./lib/health-verdict";
+import { type RedeemResetAnswer, sendRedeemReset } from "./lib/redeem-reset";
+import { parseTailscaleDashboardOrigin } from "./lib/tailscale-link";
 
 // Re-export types with dashboard-specific aliases for backward compatibility
-export type Account = AccountResponse & {
-	/** @deprecated Fallbacks are now merged into modelMappings as arrays */
-	modelFallbacks?: { [key: string]: string } | null;
-};
-export type Stats = StatsWithAccounts;
+export type Account = AccountResponse;
 export type LogEntry = LogEvent;
 export type RequestSummary = RequestResponse;
 
@@ -142,7 +140,6 @@ function safeAccountCreateLog(data: object): Record<string, unknown> {
 	};
 }
 
-// Re-export types directly
 export type {
 	Agent,
 	AgentWorkspace,
@@ -150,9 +147,8 @@ export type {
 	RequestResponse,
 	RoutingAttemptSummaryResponse,
 	RoutingAttemptSummaryWindow,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
-// Agent response interface
 export interface AgentsResponse {
 	agents: Agent[];
 	globalAgents: Agent[];
@@ -256,15 +252,8 @@ export interface OpenAICompatibleModelPreviewResponse {
 	fetchedAt: number;
 }
 
-export interface ReauthNeededResponse {
-	success: boolean;
-	data: {
-		accounts: TokenHealthResponse[];
-	};
-}
-
 class API extends HttpClient {
-	private static readonly API_KEY_STORAGE_KEY = "better-ccflare-api-key";
+	private static readonly API_KEY_STORAGE_KEY = "hov-router-api-key";
 
 	private logger = {
 		info: (message: string, ...args: unknown[]) => {
@@ -331,7 +320,6 @@ class API extends HttpClient {
 
 		if (apiKey) {
 			this.logger.debug("Including API key in request to:", url);
-			// Merge API key into headers
 			const headers = {
 				...((options.headers as Record<string, string>) || {}),
 				"x-api-key": apiKey,
@@ -344,7 +332,6 @@ class API extends HttpClient {
 		try {
 			return await super.request<T>(url, options);
 		} catch (error) {
-			// If we get a 401, dispatch a custom event to trigger auth dialog
 			if (error instanceof HttpError && error.status === 401) {
 				this.logger.warn("401 Unauthorized - dispatching auth required event");
 				window.dispatchEvent(new CustomEvent("auth-required"));
@@ -353,30 +340,52 @@ class API extends HttpClient {
 		}
 	}
 
-	async getStats(opts?: {
-		errorsSinceHours?: number;
-	}): Promise<StatsWithAccounts> {
-		const startTime = Date.now();
-		const hours = opts?.errorsSinceHours;
-		const url =
-			typeof hours === "number" && Number.isFinite(hours) && hours > 0
-				? `/api/stats?errorsSinceHours=${hours}`
-				: "/api/stats";
+	/**
+	 * Startup and sign-in check. Asks the cheapest route that still needs a
+	 * dashboard key, so the answer says whether the router is up and accepts
+	 * the key. GET /api/stats would answer the same question only after
+	 * scanning lifetime request history.
+	 */
+	async checkDashboardAccess(): Promise<void> {
+		await this.get("/api/config/strategy");
+	}
 
-		this.logger.debug(`→ GET ${url}`);
+	async getRecentErrors(errorsSinceHours: number): Promise<RecentErrorGroup[]> {
+		const response = await this.get<{ recentErrors: RecentErrorGroup[] }>(
+			`/api/stats/recent-errors?errorsSinceHours=${errorsSinceHours}`,
+		);
+		return response.recentErrors;
+	}
 
+	/**
+	 * The router's health verdict, or null when /health gave none.
+	 *
+	 * Uses fetch directly: /health answers 503 for every verdict except ok,
+	 * and this.get throws (and retries) on any non-2xx, which would discard
+	 * exactly the bodies that matter.
+	 */
+	async getHealth(): Promise<HealthVerdict | null> {
 		try {
-			const response = await this.get<StatsWithAccounts>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
+			const response = await fetch("/health", {
+				headers: { Accept: "application/json" },
+				signal: AbortSignal.timeout(API_TIMEOUT),
 			});
-			throw error;
+			return parseHealthVerdict(await response.json());
+		} catch {
+			return null;
+		}
+	}
+
+	/** The origin the dashboard is served on over Tailscale, or null. Keyless, like getHealth. */
+	async getTailscaleDashboardOrigin(): Promise<string | null> {
+		try {
+			const response = await fetch("/health", {
+				headers: { Accept: "application/json" },
+				signal: AbortSignal.timeout(API_TIMEOUT),
+			});
+			return parseTailscaleDashboardOrigin(await response.json());
+		} catch {
+			return null;
 		}
 	}
 
@@ -399,6 +408,34 @@ class API extends HttpClient {
 			});
 			throw error;
 		}
+	}
+
+	async getResetAdvisories(): Promise<ResetAdvisoriesResponse> {
+		return this.get<ResetAdvisoriesResponse>("/api/reset-advisories");
+	}
+
+	async getBankedResets(): Promise<BankedResetsSummary> {
+		return this.get<BankedResetsSummary>("/api/banked-resets");
+	}
+
+	/**
+	 * Sends one banked-reset redemption and returns whatever came back. Uses
+	 * fetch directly: this.post throws and retries on any non-2xx, and a 409's
+	 * reason and open request id are what the dialog shows. Nothing here
+	 * retries; only the operator's click sends.
+	 */
+	async redeemReset(
+		accountId: string,
+		requestId: string,
+	): Promise<RedeemResetAnswer> {
+		return sendRedeemReset(accountId, requestId, {
+			fetch: (input, init) => fetch(input, init),
+			apiKey: this.getApiKey(),
+			onUnauthorized: () => {
+				this.logger.warn("401 Unauthorized - dispatching auth required event");
+				window.dispatchEvent(new CustomEvent("auth-required"));
+			},
+		});
 	}
 
 	async initAddAccount(data: {
@@ -937,26 +974,6 @@ class API extends HttpClient {
 		}
 	}
 
-	async resetStats(): Promise<void> {
-		const startTime = Date.now();
-		const url = "/api/stats/reset";
-
-		this.logger.debug(`→ POST ${url}`);
-
-		try {
-			await this.post(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
-	}
-
 	async getLogHistory(): Promise<LogEntry[]> {
 		const startTime = Date.now();
 		const url = "/api/logs/history";
@@ -978,7 +995,9 @@ class API extends HttpClient {
 		}
 	}
 
-	async createEventSource(audience: "logs" | "requests"): Promise<EventSource> {
+	async createEventSource(
+		audience: "logs" | "requests" | "alerts",
+	): Promise<EventSource> {
 		// The native EventSource API cannot set custom headers, so instead of
 		// passing the durable API key via query string (which risks leaking
 		// it via browser history, Referer headers, or access logs), a
@@ -986,7 +1005,11 @@ class API extends HttpClient {
 		// authenticated POST request, then passed in the EventSource URL
 		// (#216, #379).
 		const apiKey = this.getApiKey();
-		let url = `/api/${audience}/stream`;
+		let url = {
+			logs: "/api/logs/stream",
+			requests: "/api/requests/stream",
+			alerts: "/api/alerts/stream",
+		}[audience];
 		if (apiKey) {
 			const { token } = await this.post<{ token: string }>(`${url}/token`);
 			url = `${url}?stream_token=${encodeURIComponent(token)}`;
@@ -1008,29 +1031,6 @@ class API extends HttpClient {
 			}
 		});
 		return eventSource;
-	}
-
-	async getRequestsDetail(
-		limit: number = API_LIMITS.requestsDetail,
-	): Promise<RequestPayload[]> {
-		const startTime = Date.now();
-		const url = `/api/requests/detail?limit=${limit}`;
-
-		this.logger.debug(`→ GET ${url}`);
-
-		try {
-			const response = await this.get<RequestPayload[]>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
 	}
 
 	async getRequestPayload(id: string): Promise<RequestPayload> {
@@ -1148,7 +1148,6 @@ class API extends HttpClient {
 				},
 			);
 
-			// Log additional context for 401 errors
 			if (error instanceof HttpError && error.status === 401) {
 				this.logger.error(`Authentication failed for analytics request`, {
 					url,
@@ -1160,43 +1159,6 @@ class API extends HttpClient {
 
 			throw error;
 		}
-	}
-
-	async getCacheInsights(
-		range = "24h",
-		threshold?: number,
-	): Promise<CacheInsightsResponse> {
-		const params = new URLSearchParams({ range });
-
-		if (threshold !== undefined) {
-			params.append("threshold", String(threshold));
-		}
-
-		return this.get<CacheInsightsResponse>(
-			`/api/insights/cache?${params.toString()}`,
-		);
-	}
-
-	async getAnomalyInsights(
-		range = "24h",
-		options?: {
-			zScoreThreshold?: number;
-			maxEventsPerDetector?: number;
-		},
-	): Promise<AnomalyInsightsResponse> {
-		const params = new URLSearchParams({ range });
-		if (options?.zScoreThreshold !== undefined) {
-			params.append("zScoreThreshold", String(options.zScoreThreshold));
-		}
-		if (options?.maxEventsPerDetector !== undefined) {
-			params.append(
-				"maxEventsPerDetector",
-				String(options.maxEventsPerDetector),
-			);
-		}
-		return this.get<AnomalyInsightsResponse>(
-			`/api/insights/anomalies?${params.toString()}`,
-		);
 	}
 
 	async getUsageHistory(
@@ -1234,49 +1196,6 @@ class API extends HttpClient {
 		return this.get<UsageWindowsResponse>(
 			`/api/usage-windows?${params.toString()}`,
 		);
-	}
-
-	async getContextInsights(range = "24h"): Promise<ContextInsightsResponse> {
-		const params = new URLSearchParams({ range });
-
-		return this.get<ContextInsightsResponse>(
-			`/api/insights/context?${params.toString()}`,
-		);
-	}
-
-	// Batch analytics requests for improved performance
-	async getBatchAnalytics(
-		requests: Array<{
-			range?: string;
-			filters?: {
-				accounts?: string[];
-				models?: string[];
-				status?: "all" | "success" | "error";
-			};
-			mode?: "normal" | "cumulative";
-			modelBreakdown?: boolean;
-		}>,
-	): Promise<AnalyticsResponse[]> {
-		const startTime = Date.now();
-		const url = "/api/analytics/batch";
-
-		this.logger.debug(`→ POST ${url}`, { requestCount: requests.length });
-
-		try {
-			const response = await this.post<AnalyticsResponse[]>(url, { requests });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`, {
-				responseCount: response.length,
-			});
-			return response;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
 	}
 
 	async pauseAccount(accountId: string): Promise<void> {
@@ -1471,34 +1390,6 @@ class API extends HttpClient {
 		}
 	}
 
-	async updateAccountAutoRefresh(
-		accountId: string,
-		enabled: boolean,
-	): Promise<void> {
-		const startTime = Date.now();
-		const url = `/api/accounts/${accountId}/auto-refresh`;
-
-		this.logger.debug(`→ POST ${url}`, { enabled });
-
-		try {
-			await this.post(url, {
-				enabled: enabled ? 1 : 0,
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
-	}
-
 	async updateAccountBillingType(
 		accountId: string,
 		billingType: "plan" | "api" | "auto",
@@ -1572,6 +1463,93 @@ class API extends HttpClient {
 		}
 	}
 
+	async updateAccountCodexAutoRedeem(
+		accountId: string,
+		enabled: boolean,
+		waitForRefill = false,
+		onDemand = false,
+	): Promise<void> {
+		const url = `/api/accounts/${accountId}/codex-auto-redeem`;
+		this.logger.debug(`→ POST ${url}`, { enabled });
+		try {
+			await this.post(url, {
+				enabled: enabled ? 1 : 0,
+				...(enabled && waitForRefill ? { waitForRefill: 1 } : {}),
+				...(enabled && onDemand ? { onDemand: 1 } : {}),
+			});
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
+	async setAccountPublicValue(
+		accountId: string,
+		enabled: boolean,
+		label?: string,
+		plan?: string | null,
+	): Promise<{
+		publicValueEnabled: boolean;
+		publicValueLabel: string | null;
+		publicValuePlan: string | null;
+	}> {
+		const url = `/api/accounts/${accountId}/public-value`;
+		this.logger.debug(`→ POST ${url}`, { enabled });
+		try {
+			const body: { enabled: boolean; label?: string; plan?: string | null } = {
+				enabled,
+			};
+			if (label !== undefined) body.label = label;
+			if (plan !== undefined) body.plan = plan;
+			return await this.post<{
+				success: boolean;
+				publicValueEnabled: boolean;
+				publicValueLabel: string | null;
+				publicValuePlan: string | null;
+			}>(url, body);
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
+	/** Sets the account's renewal date (`YYYY-MM-DD`), or clears it with null. */
+	async setAccountRenewal(
+		accountId: string,
+		date: string | null,
+		interval?: "monthly" | "yearly",
+	): Promise<{ renewalDate: string | null; renewalInterval: string | null }> {
+		const url = `/api/accounts/${accountId}/renewal`;
+		this.logger.debug(`→ POST ${url}`, { date, interval });
+		try {
+			const body: { date: string | null; interval?: string } = { date };
+			if (interval !== undefined) body.interval = interval;
+			return await this.post<{
+				success: boolean;
+				renewalDate: string | null;
+				renewalInterval: string | null;
+			}>(url, body);
+		} catch (error) {
+			this.logger.error(`✗ POST ${url} - ERROR`, {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			if (error instanceof HttpError) {
+				throw new Error(error.message, { cause: error });
+			}
+			throw error;
+		}
+	}
+
 	async updateAccountCustomEndpoint(
 		accountId: string,
 		customEndpoint: string | null,
@@ -1634,34 +1612,6 @@ class API extends HttpClient {
 		}
 	}
 
-	async updateAccountModelFallbacks(
-		accountId: string,
-		modelFallbacks: { [key: string]: string },
-	): Promise<void> {
-		const startTime = Date.now();
-		const url = `/api/accounts/${accountId}/model-fallbacks`;
-
-		this.logger.debug(`→ POST ${url}`, { modelFallbacks });
-
-		try {
-			await this.post(url, {
-				modelFallbacks,
-			});
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
-	}
-
 	async getStrategy(): Promise<{
 		strategy: string;
 		strategySource: "env" | "file" | "default";
@@ -1679,27 +1629,6 @@ class API extends HttpClient {
 			const duration = Date.now() - startTime;
 			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
 			return data;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
-	}
-
-	async listStrategies(): Promise<string[]> {
-		const startTime = Date.now();
-		const url = "/api/strategies";
-
-		this.logger.debug(`→ GET ${url}`);
-
-		try {
-			const response = await this.get<string[]>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return response;
 		} catch (error) {
 			const duration = Date.now() - startTime;
 			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
@@ -1872,50 +1801,6 @@ class API extends HttpClient {
 		} catch (error) {
 			const duration = Date.now() - startTime;
 			this.logger.error(`✗ PATCH ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			if (error instanceof HttpError) {
-				throw new Error(error.message, { cause: error });
-			}
-			throw error;
-		}
-	}
-
-	async getDefaultAgentModel(): Promise<string> {
-		const startTime = Date.now();
-		const url = "/api/config/model";
-
-		this.logger.debug(`→ GET ${url}`);
-
-		try {
-			const data = await this.get<{ model: string }>(url);
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← GET ${url} - 200 (${duration}ms)`);
-			return data.model;
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ GET ${url} - ERROR (${duration}ms)`, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-			});
-			throw error;
-		}
-	}
-
-	async setDefaultAgentModel(model: string): Promise<void> {
-		const startTime = Date.now();
-		const url = "/api/config/model";
-
-		this.logger.debug(`→ POST ${url}`, { model });
-
-		try {
-			await this.post(url, { model });
-			const duration = Date.now() - startTime;
-			this.logger.debug(`← POST ${url} - 200 (${duration}ms)`);
-		} catch (error) {
-			const duration = Date.now() - startTime;
-			this.logger.error(`✗ POST ${url} - ERROR (${duration}ms)`, {
 				error: error instanceof Error ? error.message : String(error),
 				stack: error instanceof Error ? error.stack : undefined,
 			});
@@ -2247,7 +2132,6 @@ class API extends HttpClient {
 		}
 	}
 
-	// Helper method for token health API calls to reduce code duplication
 	private async tokenHealthRequest<T>(
 		url: string,
 		_description: string,
@@ -2277,11 +2161,6 @@ class API extends HttpClient {
 			url,
 			"token health",
 		);
-	}
-
-	async getReauthNeeded(): Promise<ReauthNeededResponse> {
-		const url = "/api/token-health/reauth-needed";
-		return this.tokenHealthRequest<ReauthNeededResponse>(url, "reauth needed");
 	}
 
 	async getAccountTokenHealth(
@@ -2367,17 +2246,6 @@ class API extends HttpClient {
 				exhaustion_policy: f.exhaustion_policy ?? "legacy",
 			})),
 		};
-	}
-
-	async assignFamily(params: {
-		family: string;
-		comboId: string | null;
-		enabled: boolean;
-	}): Promise<void> {
-		await this.put(`/api/families/${params.family}`, {
-			combo_id: params.comboId,
-			enabled: params.enabled,
-		});
 	}
 
 	async updateFamilyPolicy(params: {
@@ -2867,23 +2735,56 @@ class API extends HttpClient {
 		}
 	}
 
-	async getAlerts(limit = 100): Promise<{
-		alerts: import("@better-ccflare/types").AlertEvent[];
-		unacknowledgedCount: number;
-	}> {
-		const res = await this.get<{
-			alerts: import("@better-ccflare/types").AlertEvent[];
-			unacknowledgedCount: number;
-		}>(`/api/insights/alerts?limit=${Math.min(Math.max(1, limit), 500)}`);
-		return res;
+	async getAlerts(
+		limit = 100,
+	): Promise<import("@hov-router/types").AlertsListResponse> {
+		return this.get<import("@hov-router/types").AlertsListResponse>(
+			`/api/alerts?limit=${Math.min(Math.max(1, limit), 500)}`,
+		);
+	}
+
+	async getAlertsConfig(): Promise<
+		import("@hov-router/types").AlertsConfigPayload
+	> {
+		return this.get<import("@hov-router/types").AlertsConfigPayload>(
+			"/api/alerts/config",
+		);
+	}
+
+	async updateAlertsConfig(
+		patch: Partial<import("@hov-router/types").AlertsConfigPayload>,
+	): Promise<import("@hov-router/types").AlertsConfigPayload> {
+		return this.post<import("@hov-router/types").AlertsConfigPayload>(
+			"/api/alerts",
+			patch,
+		);
+	}
+
+	async testAlertWebhook(): Promise<
+		import("@hov-router/types").AlertTestWebhookResponse
+	> {
+		return this.post<import("@hov-router/types").AlertTestWebhookResponse>(
+			"/api/alerts/test",
+		);
 	}
 
 	async acknowledgeAlert(id: string): Promise<void> {
-		await this.post(`/api/insights/alerts/${encodeURIComponent(id)}`);
+		await this.post(`/api/alerts/${encodeURIComponent(id)}`);
 	}
 
 	async acknowledgeAllAlerts(): Promise<void> {
-		await this.post("/api/insights/alerts/acknowledge-all");
+		await this.post("/api/alerts/acknowledge-all");
+	}
+
+	async snoozeAlert(
+		id: string,
+		options: { durationMinutes?: number; until?: number | null },
+	): Promise<void> {
+		await this.post(`/api/alerts/${encodeURIComponent(id)}/snooze`, options);
+	}
+
+	async resolveAlert(id: string): Promise<void> {
+		await this.post(`/api/alerts/${encodeURIComponent(id)}/resolve`);
 	}
 }
 

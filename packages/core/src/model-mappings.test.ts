@@ -13,17 +13,18 @@ import {
 	getModelShortName,
 	getStrictClaudeModelFamily,
 	hasForcedToolChoice,
+	isAnthropicSubscriptionLogin,
 	isFamilyAliasModel,
 	isFirstPartyAnthropicAccount,
 	isValidClaudeModel,
 	isWellFormedConcreteClaudeModelId,
 	LATEST_FABLE_MODEL,
+	LATEST_HAIKU_MODEL,
 	LATEST_MODEL_BY_FAMILY,
 	LATEST_OPUS_MODEL,
 	LATEST_SONNET_MODEL,
 	MAX_MODEL_MAPPING_CANDIDATES,
 	mapModelName,
-	parseCustomEndpointData,
 	parseModelMappings,
 	resolveCompatibleEndpoint,
 	resolveFamilyAliasModel,
@@ -31,8 +32,8 @@ import {
 	supportsForcedToolChoice,
 	ValidationError,
 	validatePriority,
-} from "@better-ccflare/core";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/core";
+import type { Account } from "@hov-router/types";
 import { validateModelMappings } from "./validation";
 
 const candidateModels = (count: number) =>
@@ -48,18 +49,47 @@ describe("Fable 5.1 registry metadata", () => {
 		expect(getModelShortName(CLAUDE_MODEL_IDS.FABLE_5_1)).toBe(
 			"claude-fable-5.1",
 		);
-		expect(BUNDLED_MODELS_AS_OF).toBe("2026-09-29");
+	});
+});
+
+describe("Fable 5.2 registry metadata", () => {
+	test("registers Fable 5.2 while preserving the explicit Fable 5.1 and 5 pins", () => {
+		expect(CLAUDE_MODEL_IDS.FABLE_5_2).toBe("claude-fable-5-2");
+		expect(CLAUDE_MODEL_IDS.FABLE_5_1).toBe("claude-fable-5-1");
+		expect(CLAUDE_MODEL_IDS.FABLE_5).toBe("claude-fable-5");
+		expect(getModelDisplayName(CLAUDE_MODEL_IDS.FABLE_5_2)).toBe(
+			"Claude Fable 5.2",
+		);
+		expect(getModelShortName(CLAUDE_MODEL_IDS.FABLE_5_2)).toBe(
+			"claude-fable-5.2",
+		);
+		expect(BUNDLED_MODELS_AS_OF).toBe("2026-11-09");
 	});
 
 	test("advances bare Fable aliases without rewriting concrete legacy pins", () => {
-		expect(LATEST_FABLE_MODEL).toBe(CLAUDE_MODEL_IDS.FABLE_5_1);
-		expect(LATEST_MODEL_BY_FAMILY.fable).toBe(CLAUDE_MODEL_IDS.FABLE_5_1);
+		expect(LATEST_FABLE_MODEL).toBe(CLAUDE_MODEL_IDS.FABLE_5_2);
+		expect(LATEST_MODEL_BY_FAMILY.fable).toBe(CLAUDE_MODEL_IDS.FABLE_5_2);
 		expect(resolveFamilyAliasModel("fable", "fable")).toBe(
+			CLAUDE_MODEL_IDS.FABLE_5_2,
+		);
+		expect(resolveFamilyAliasModel(CLAUDE_MODEL_IDS.FABLE_5_1, "fable")).toBe(
 			CLAUDE_MODEL_IDS.FABLE_5_1,
 		);
 		expect(resolveFamilyAliasModel(CLAUDE_MODEL_IDS.FABLE_5, "fable")).toBe(
 			CLAUDE_MODEL_IDS.FABLE_5,
 		);
+	});
+
+	test("records that Fable 5.2 rejects forced tool choice", () => {
+		expect(supportsForcedToolChoice(CLAUDE_MODEL_IDS.FABLE_5_2)).toBe(false);
+	});
+
+	test("classifies Fable 5.2 into the fable family for routing", () => {
+		expect(getModelFamily(CLAUDE_MODEL_IDS.FABLE_5_2)).toBe("fable");
+		expect(getStrictClaudeModelFamily(CLAUDE_MODEL_IDS.FABLE_5_2)).toBe(
+			"fable",
+		);
+		expect(isValidClaudeModel(CLAUDE_MODEL_IDS.FABLE_5_2)).toBe(true);
 	});
 });
 
@@ -121,6 +151,7 @@ describe("Sonnet 5.5 registry metadata", () => {
 			CLAUDE_MODEL_IDS.SONNET_5_5,
 			CLAUDE_MODEL_IDS.OPUS_5_5,
 			CLAUDE_MODEL_IDS.FABLE_5_1,
+			CLAUDE_MODEL_IDS.FABLE_5_2,
 		]) {
 			expect(supportsForcedToolChoice(modelId)).toBe(false);
 		}
@@ -161,6 +192,50 @@ describe("Sonnet 5.5 registry metadata", () => {
 	});
 });
 
+describe("Haiku 5.5 registry metadata", () => {
+	test("registers Haiku 5.5 while preserving the explicit Haiku 4.5 legacy pin", () => {
+		expect(CLAUDE_MODEL_IDS.HAIKU_5_5).toBe("claude-haiku-5-5");
+		expect(CLAUDE_MODEL_IDS.HAIKU_4_5).toBe("claude-haiku-4-5-20251001");
+		expect(getModelDisplayName(CLAUDE_MODEL_IDS.HAIKU_5_5)).toBe(
+			"Claude Haiku 5.5",
+		);
+		expect(getModelShortName(CLAUDE_MODEL_IDS.HAIKU_5_5)).toBe(
+			"claude-haiku-5.5",
+		);
+	});
+
+	test("advances bare Haiku aliases without rewriting concrete legacy pins", () => {
+		expect(LATEST_HAIKU_MODEL).toBe(CLAUDE_MODEL_IDS.HAIKU_5_5);
+		expect(LATEST_MODEL_BY_FAMILY.haiku).toBe(CLAUDE_MODEL_IDS.HAIKU_5_5);
+		expect(resolveFamilyAliasModel("haiku", "haiku")).toBe(
+			CLAUDE_MODEL_IDS.HAIKU_5_5,
+		);
+		expect(resolveFamilyAliasModel(CLAUDE_MODEL_IDS.HAIKU_4_5, "haiku")).toBe(
+			CLAUDE_MODEL_IDS.HAIKU_4_5,
+		);
+	});
+
+	test("accepts forced tool choice while the other 5.5-generation models still reject it", () => {
+		expect(supportsForcedToolChoice(CLAUDE_MODEL_IDS.HAIKU_5_5)).toBe(true);
+		for (const modelId of [
+			CLAUDE_MODEL_IDS.SONNET_5_5,
+			CLAUDE_MODEL_IDS.OPUS_5_5,
+			CLAUDE_MODEL_IDS.FABLE_5_1,
+			CLAUDE_MODEL_IDS.FABLE_5_2,
+		]) {
+			expect(supportsForcedToolChoice(modelId)).toBe(false);
+		}
+	});
+
+	test("classifies Haiku 5.5 into the haiku family for routing", () => {
+		expect(getModelFamily(CLAUDE_MODEL_IDS.HAIKU_5_5)).toBe("haiku");
+		expect(getStrictClaudeModelFamily(CLAUDE_MODEL_IDS.HAIKU_5_5)).toBe(
+			"haiku",
+		);
+		expect(isValidClaudeModel(CLAUDE_MODEL_IDS.HAIKU_5_5)).toBe(true);
+	});
+});
+
 describe("Model Mapping", () => {
 	test("account-owned mappings exclude environment mappings while preserving effective fallback order", () => {
 		const previous = process.env.OPENAI_COMPATIBLE_MODEL_MAPPINGS;
@@ -175,17 +250,15 @@ describe("Model Mapping", () => {
 				id: "account-owned-mappings",
 				name: "account-owned-mappings",
 				model_mappings: JSON.stringify({
-					opus: ["account-opus", "account-opus-backup"],
-					haiku: "account-haiku",
-				}),
-				custom_endpoint: JSON.stringify({
-					modelMappings: { haiku: "legacy-haiku" },
-				}),
-				model_fallbacks: JSON.stringify({
-					opus: "account-opus-fallback",
+					opus: [
+						"account-opus",
+						"account-opus-backup",
+						"account-opus-fallback",
+					],
 					sonnet: "account-sonnet-fallback",
-					haiku: "account-haiku-fallback",
+					haiku: ["legacy-haiku", "account-haiku-fallback"],
 				}),
+				custom_endpoint: null,
 			} as Account;
 			const ownedMappings = {
 				opus: ["account-opus", "account-opus-backup", "account-opus-fallback"],
@@ -196,13 +269,11 @@ describe("Model Mapping", () => {
 			expect(getModelMappings(account)).toEqual({
 				...ownedMappings,
 				fable: "env-only",
-				sonnet: ["env-sonnet", "account-sonnet-fallback"],
 			});
 			expect(
 				getAccountOwnedModelMappings({
 					...account,
 					model_mappings: null,
-					model_fallbacks: null,
 					custom_endpoint: null,
 				}),
 			).toEqual({});
@@ -224,7 +295,6 @@ describe("Model Mapping", () => {
 				"claude-opus-special": "physical-exact",
 				opus: ["physical-family", "physical-fallback"],
 			}),
-			model_fallbacks: null,
 			custom_endpoint: null,
 		} as Account;
 
@@ -262,26 +332,6 @@ describe("Model Mapping", () => {
 	test("parseModelMappings handles null/empty", () => {
 		expect(parseModelMappings(null)).toBeNull();
 		expect(parseModelMappings("")).toBeNull();
-	});
-
-	test("parseCustomEndpointData preserves its string-only public runtime contract", () => {
-		expect(
-			parseCustomEndpointData(
-				JSON.stringify({
-					endpoint: "https://example.invalid",
-					modelMappings: {
-						sonnet: ["physical-primary", "physical-fallback"],
-						opus: "physical-opus",
-					},
-				}),
-			),
-		).toEqual({
-			endpoint: "https://example.invalid",
-			modelMappings: {
-				sonnet: "physical-primary",
-				opus: "physical-opus",
-			},
-		});
 	});
 
 	test("validateModelMappings accepts exactly 16 candidates", () => {
@@ -327,7 +377,6 @@ describe("Model Mapping", () => {
 				id: "runtime-defense",
 				name: "runtime-defense",
 				model_mappings: null,
-				model_fallbacks: null,
 				custom_endpoint: JSON.stringify({
 					endpoint: "https://example.invalid",
 					modelMappings: { opus: candidateModels(17) },
@@ -342,54 +391,6 @@ describe("Model Mapping", () => {
 			} else {
 				process.env.OPENAI_COMPATIBLE_MODEL_MAPPINGS = previous;
 			}
-		}
-	});
-
-	test("retains bounded custom-endpoint candidates for internal routing", () => {
-		const account = {
-			id: "legacy-candidates",
-			name: "legacy-candidates",
-			model_mappings: null,
-			model_fallbacks: null,
-			custom_endpoint: JSON.stringify({
-				endpoint: "https://example.invalid",
-				modelMappings: {
-					sonnet: ["physical-primary", "physical-fallback"],
-				},
-			}),
-		} as Account;
-
-		expect(getModelList("claude-sonnet-4-5", account)).toEqual([
-			"physical-primary",
-			"physical-fallback",
-		]);
-	});
-
-	test("does not append deprecated model_fallbacks beyond the candidate limit", () => {
-		const account = {
-			id: "bounded-fallback",
-			name: "bounded-fallback",
-			model_mappings: JSON.stringify({ sonnet: candidateModels(16) }),
-			model_fallbacks: JSON.stringify({ sonnet: "overflow-fallback" }),
-			custom_endpoint: null,
-		} as Account;
-
-		expect(getModelList("claude-sonnet-4-5", account)).toEqual(
-			candidateModels(16),
-		);
-	});
-
-	test("ignores persisted model_fallbacks values that are arrays or non-strings", () => {
-		for (const invalidFallback of [["fallback"], 42]) {
-			const account = {
-				id: "invalid-fallback",
-				name: "invalid-fallback",
-				model_mappings: JSON.stringify({ sonnet: "primary" }),
-				model_fallbacks: JSON.stringify({ sonnet: invalidFallback }),
-				custom_endpoint: null,
-			} as Account;
-
-			expect(getModelList("claude-sonnet-4-5", account)).toEqual(["primary"]);
 		}
 	});
 
@@ -414,7 +415,6 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Test direct pattern matching with realistic mappings
 		const result1 = mapModelName("claude-sonnet-4-5-20250929", mockAccount); // Current
 		const result2 = mapModelName("claude-haiku-4-5-20251001", mockAccount); // Current
 		const result3 = mapModelName("claude-opus-4-1-20250805", mockAccount); // Current
@@ -436,7 +436,6 @@ describe("Model Mapping", () => {
 	});
 
 	test("real database mappings work correctly", () => {
-		// Test with real mappings from the database
 		const openrouterMappings =
 			'{"opus":"z-ai/glm-4.5-air:free","sonnet":"z-ai/glm-4.5-air:free","haiku":"z-ai/glm-4.5-air:free"}';
 
@@ -456,26 +455,23 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Test real client model names
 		const sonnetRequest = "claude-sonnet-4-5-20250929";
 		const haikuRequest = "claude-haiku-4-5-20251001";
 		const opusRequest = "claude-opus-4-1-20250805";
 
-		// These should be mapped using the direct pattern matching logic
 		const sonnetMapped = mapModelName(sonnetRequest, mockAccount);
 		const haikuMapped = mapModelName(haikuRequest, mockAccount);
 		const opusMapped = mapModelName(opusRequest, mockAccount);
 
-		expect(sonnetMapped).toBe("z-ai/glm-4.5-air:free"); // matches "sonnet"
-		expect(haikuMapped).toBe("z-ai/glm-4.5-air:free"); // matches "haiku"
-		expect(opusMapped).toBe("z-ai/glm-4.5-air:free"); // matches "opus"
+		expect(sonnetMapped).toBe("z-ai/glm-4.5-air:free");
+		expect(haikuMapped).toBe("z-ai/glm-4.5-air:free");
+		expect(opusMapped).toBe("z-ai/glm-4.5-air:free");
 
-		// Test future model versions work
 		const futureSonnet = mapModelName(
 			"claude-sonnet-5-0-20251201",
 			mockAccount,
 		);
-		expect(futureSonnet).toBe("z-ai/glm-4.5-air:free"); // still matches "sonnet"
+		expect(futureSonnet).toBe("z-ai/glm-4.5-air:free");
 	});
 
 	test("mapModelName passes through original model when no mappings configured", () => {
@@ -491,11 +487,10 @@ describe("Model Mapping", () => {
 			request_count: 0,
 			total_requests: 0,
 			priority: 10,
-			model_mappings: null, // No custom mappings
+			model_mappings: null,
 			custom_endpoint: null,
 		};
 
-		// Should return the original model name unchanged
 		const result1 = mapModelName("claude-sonnet-4-5-20250929", mockAccount);
 		const result2 = mapModelName("claude-haiku-4-5-20251001", mockAccount);
 		const result3 = mapModelName("claude-opus-4-1-20250805", mockAccount);
@@ -526,7 +521,6 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Should match using case-insensitive pattern matching
 		const sonnetResult = mapModelName(
 			"claude-sonnet-4-5-20250929",
 			mockAccount,
@@ -534,7 +528,6 @@ describe("Model Mapping", () => {
 		const haikuResult = mapModelName("claude-haiku-4-5-20251001", mockAccount);
 		const opusResult = mapModelName("claude-opus-4-1-20250805", mockAccount);
 
-		// Should match the lowercase mappings due to case-insensitive pattern matching
 		expect(sonnetResult).toBe("lowercase-gpt-4");
 		expect(haikuResult).toBe("lowercase-gpt-3.5");
 		expect(opusResult).toBe("lowercase-gpt-4-turbo");
@@ -561,7 +554,6 @@ describe("Model Mapping", () => {
 			custom_endpoint: null,
 		};
 
-		// Sonnet should be mapped
 		expect(mapModelName("claude-sonnet-4-5", mockAccount)).toBe(
 			"claude-sonnet-4-6",
 		);
@@ -571,7 +563,6 @@ describe("Model Mapping", () => {
 			"claude-haiku-4-5",
 		);
 
-		// Opus has no mapping — must also pass through unchanged
 		expect(mapModelName("claude-opus-4-5", mockAccount)).toBe(
 			"claude-opus-4-5",
 		);
@@ -665,7 +656,6 @@ describe("Model Validation Utilities", () => {
 		} as Account;
 
 		expect(mapModelName("claude-fable-5", mockAccount)).toBe("my-fable-model");
-		// Unmapped families pass through unchanged
 		expect(mapModelName("claude-opus-4-6", mockAccount)).toBe(
 			"claude-opus-4-6",
 		);
@@ -1039,7 +1029,6 @@ describe("Vercel AI Gateway catch-all recipe (U4)", () => {
 		name: "vercel-gateway",
 		provider: "openai-compatible",
 		model_mappings: JSON.stringify(vercelMappings),
-		model_fallbacks: null,
 		custom_endpoint: JSON.stringify({
 			endpoint: "https://ai-gateway.vercel.sh/v1",
 		}),
@@ -1079,7 +1068,6 @@ describe("Vercel AI Gateway catch-all recipe (U4)", () => {
 			name: "unmapped",
 			provider: "openai-compatible",
 			model_mappings: null,
-			model_fallbacks: null,
 			custom_endpoint: null,
 		} as Account;
 
@@ -1094,6 +1082,42 @@ describe("Vercel AI Gateway catch-all recipe (U4)", () => {
 		expect(getEndpointUrl(vercelAccount)).toBe(
 			"https://ai-gateway.vercel.sh/v1",
 		);
+	});
+});
+
+describe("isAnthropicSubscriptionLogin", () => {
+	const login = (
+		provider: string,
+		refresh_token: string | null,
+		api_key: string | null,
+	) =>
+		isAnthropicSubscriptionLogin({
+			provider,
+			refresh_token,
+			api_key,
+		} as Account);
+
+	test("an OAuth login with a refresh token", () => {
+		expect(login("anthropic", "rt", null)).toBe(true);
+	});
+	test("an OAuth row whose refresh token was cleared fails closed as a login", () => {
+		expect(login("anthropic", null, null)).toBe(true);
+		expect(login("anthropic", "", null)).toBe(true);
+		expect(login("anthropic", null, "   ")).toBe(true);
+	});
+	test("any stored refresh token wins over a stored API key", () => {
+		expect(login("anthropic", "rt", "sk-x")).toBe(true);
+		// The previous rule excluded every non-null refresh token, empty or not;
+		// this predicate only ever widens what it excludes.
+		expect(login("anthropic", "", "sk-x")).toBe(true);
+	});
+	test("a pure API-key (console) account is not a login", () => {
+		expect(login("anthropic", null, "sk-x")).toBe(false);
+	});
+	test("other providers are never Anthropic logins", () => {
+		expect(login("codex", "rt", null)).toBe(false);
+		expect(login("anthropic-compatible", null, null)).toBe(false);
+		expect(login("claude-console-api", null, null)).toBe(false);
 	});
 });
 

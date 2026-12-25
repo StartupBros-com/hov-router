@@ -11,19 +11,16 @@ export class AgentPreferenceRepository extends BaseRepository<AgentPreference> {
 	 * Get model preference for a specific agent
 	 */
 	async getPreference(agentId: string): Promise<{ model: string } | null> {
-		return this.get<{ model: string }>(
+		return this.getMain<{ model: string }>(
 			`SELECT model FROM agent_preferences WHERE agent_id = ?`,
 			[agentId],
 		);
 	}
 
-	/**
-	 * Get all agent preferences
-	 */
 	async getAllPreferences(): Promise<
 		Array<{ agent_id: string; model: string }>
 	> {
-		return this.query<{ agent_id: string; model: string }>(
+		return this.queryMain<{ agent_id: string; model: string }>(
 			`SELECT agent_id, model FROM agent_preferences`,
 		);
 	}
@@ -39,9 +36,6 @@ export class AgentPreferenceRepository extends BaseRepository<AgentPreference> {
 		);
 	}
 
-	/**
-	 * Delete preference for an agent
-	 */
 	async deletePreference(agentId: string): Promise<boolean> {
 		const changes = await this.runWithChanges(
 			`DELETE FROM agent_preferences WHERE agent_id = ?`,

@@ -1,4 +1,4 @@
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import { DeepseekProvider } from "../provider";
 
 describe("DeepseekProvider", () => {
@@ -88,7 +88,7 @@ describe("DeepseekProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("access-token-123");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("content-type")).toBe("application/json");
 		});
 
@@ -101,7 +101,7 @@ describe("DeepseekProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("api-key-456");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("content-type")).toBe("application/json");
 		});
 
@@ -114,7 +114,7 @@ describe("DeepseekProvider", () => {
 			);
 
 			expect(preparedHeaders.get("x-api-key")).toBe("access-token-123");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 		});
 
 		it("should remove hop-by-hop headers and set x-api-key", () => {
@@ -130,7 +130,7 @@ describe("DeepseekProvider", () => {
 			const preparedHeaders = provider.prepareHeaders(headers, "new-token");
 
 			expect(preparedHeaders.get("x-api-key")).toBe("new-token");
-			expect(preparedHeaders.get("authorization")).toBeNull(); // Should be removed
+			expect(preparedHeaders.get("authorization")).toBeNull();
 			expect(preparedHeaders.get("host")).toBeNull();
 			expect(preparedHeaders.get("accept-encoding")).toBeNull();
 			expect(preparedHeaders.get("content-encoding")).toBeNull();
@@ -232,10 +232,10 @@ describe("DeepseekProvider", () => {
 			expect(processedResponse.headers.get("content-type")).toBe(
 				"application/json",
 			);
-			expect(processedResponse.headers.get("connection")).toBe("keep-alive"); // Should remain
-			expect(processedResponse.headers.get("content-encoding")).toBeNull(); // Should be removed
-			expect(processedResponse.headers.get("transfer-encoding")).toBeNull(); // Should be removed
-			expect(processedResponse.headers.get("content-length")).toBeNull(); // Should be removed
+			expect(processedResponse.headers.get("connection")).toBe("keep-alive");
+			expect(processedResponse.headers.get("content-encoding")).toBeNull();
+			expect(processedResponse.headers.get("transfer-encoding")).toBeNull();
+			expect(processedResponse.headers.get("content-length")).toBeNull();
 		});
 	});
 
@@ -244,7 +244,7 @@ describe("DeepseekProvider", () => {
 			// No model_mappings configured — DeepSeek's own Anthropic-compatible
 			// endpoint auto-remaps claude-opus*->deepseek-v4-pro and
 			// claude-haiku*/claude-sonnet*->deepseek-v4-flash server-side, so
-			// better-ccflare must NOT rewrite the model name in this default case.
+			// hov-router must NOT rewrite the model name in this default case.
 			const accountWithoutMapping: Account = {
 				...mockAccount,
 				model_mappings: null,
@@ -317,59 +317,6 @@ describe("DeepseekProvider", () => {
 				const transformedBody = await transformedRequest.json();
 				expect(transformedBody.model).toBe(expected);
 			}
-		});
-	});
-
-	describe("extractUsageInfo", () => {
-		it("should extract usage from non-streaming JSON response", async () => {
-			const mockUsageData = {
-				model: "deepseek-v4-flash",
-				usage: {
-					input_tokens: 100,
-					output_tokens: 50,
-					cache_creation_input_tokens: 10,
-					cache_read_input_tokens: 5,
-				},
-			};
-
-			const response = new Response(JSON.stringify(mockUsageData), {
-				headers: { "content-type": "application/json" },
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-
-			expect(usage).toEqual({
-				model: "deepseek-v4-flash",
-				promptTokens: 115, // 100 + 10 + 5
-				completionTokens: 50,
-				totalTokens: 165,
-				inputTokens: 100,
-				cacheReadInputTokens: 5,
-				cacheCreationInputTokens: 10,
-				outputTokens: 50,
-				costUsd: expect.any(Number),
-			});
-		});
-
-		it("should return null for response without usage info", async () => {
-			const response = new Response(
-				JSON.stringify({ model: "deepseek-v4-flash" }),
-				{
-					headers: { "content-type": "application/json" },
-				},
-			);
-
-			const usage = await provider.extractUsageInfo(response);
-			expect(usage).toBeNull();
-		});
-
-		it("should handle non-JSON responses gracefully", async () => {
-			const response = new Response("invalid json", {
-				headers: { "content-type": "text/plain" },
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-			expect(usage).toBeNull();
 		});
 	});
 });

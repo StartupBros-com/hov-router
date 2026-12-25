@@ -1,9 +1,8 @@
-import { probeBackoffRank } from "@better-ccflare/core";
 import type {
 	Account,
 	RequestMeta,
 	RoutingCandidateMetadata,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 const PRESSURE_RANK = {
 	cold: 0,
@@ -133,16 +132,6 @@ export function commitStrategyCandidateOrder(
 	return candidates.map((candidate) => candidate.account);
 }
 
-/** Remove accounts that the request planner has found hard-ineligible. */
-export function filterHardExcludedAccounts(
-	accounts: Account[],
-	meta?: RequestMeta,
-): Account[] {
-	const excluded = meta?.hardExcludedAccountIds;
-	if (!excluded || excluded.size === 0) return accounts;
-	return accounts.filter((account) => !excluded.has(account.id));
-}
-
 /**
  * Compare the immutable outer routing class shared by all strategies.
  *
@@ -176,6 +165,27 @@ export function compareRoutingMetadata(
 	return rankB - rankA;
 }
 
+/** Whether usage can decide a pressure comparison rather than defaulting in class. */
+export function hasDecidedPressureComparison(
+	candidate: StrategyCandidate,
+	best: StrategyCandidate,
+	meta?: RequestMeta,
+): boolean {
+	const candidatePressure =
+		candidate.routing.quotaPressure ??
+		meta?.quotaPressureByAccountId?.get(candidate.account.id);
+	const bestPressure =
+		best.routing.quotaPressure ??
+		meta?.quotaPressureByAccountId?.get(best.account.id);
+	return Boolean(
+		candidatePressure &&
+			bestPressure &&
+			candidatePressure.comparisonKey !== null &&
+			bestPressure.comparisonKey !== null &&
+			candidatePressure.comparisonKey === bestPressure.comparisonKey,
+	);
+}
+
 /** Compare exact route candidates without collapsing duplicate accounts. */
 export function compareStrategyCandidates(
 	a: StrategyCandidate,
@@ -190,69 +200,16 @@ export function compareStrategyCandidates(
 		return a.routing.tier - b.routing.tier;
 	}
 
+	if (!hasDecidedPressureComparison(a, b, meta)) return 0;
 	const pressureA =
 		a.routing.quotaPressure ??
 		meta?.quotaPressureByAccountId?.get(a.account.id);
 	const pressureB =
 		b.routing.quotaPressure ??
 		meta?.quotaPressureByAccountId?.get(b.account.id);
-	if (
-		!pressureA ||
-		!pressureB ||
-		pressureA.comparisonKey === null ||
-		pressureB.comparisonKey === null ||
-		pressureA.comparisonKey !== pressureB.comparisonKey
-	) {
-		return 0;
-	}
-
-	return PRESSURE_RANK[pressureB.band] - PRESSURE_RANK[pressureA.band];
-}
-
-/**
- * Preserve the descendant fallback ladder before applying SessionStrategy's
- * probe-backoff penalty within one rung. A penalty can reorder accounts but
- * must never grant a fallback route eligibility ahead of the requested route.
- */
-export function compareSessionStrategyCandidates(
-	a: StrategyCandidate,
-	b: StrategyCandidate,
-	meta?: RequestMeta,
-): number {
-	const fallbackOrder =
-		routeFallbackRank(a.routing) - routeFallbackRank(b.routing);
-	if (fallbackOrder !== 0) return fallbackOrder;
-	const probePreference =
-		probeBackoffRank(a.account.id) - probeBackoffRank(b.account.id);
-	if (probePreference !== 0) return probePreference;
-	return compareStrategyCandidates(a, b, meta);
-}
-
-/**
- * Whether a sticky owner remains in the best account's priority/pressure
- * class. Incomparable or missing pressure deliberately falls back to legacy
- * same-priority stickiness rather than manufacturing an ordering.
- */
-export function isSameRoutingClass(
-	account: Account,
-	best: Account,
-	meta?: RequestMeta,
-): boolean {
-	if (account.priority !== best.priority) return false;
-
-	const accountPressure = meta?.quotaPressureByAccountId?.get(account.id);
-	const bestPressure = meta?.quotaPressureByAccountId?.get(best.id);
-	if (
-		!accountPressure ||
-		!bestPressure ||
-		accountPressure.comparisonKey === null ||
-		bestPressure.comparisonKey === null ||
-		accountPressure.comparisonKey !== bestPressure.comparisonKey
-	) {
-		return true;
-	}
-
-	return accountPressure.band === bestPressure.band;
+	return pressureA && pressureB
+		? PRESSURE_RANK[pressureB.band] - PRESSURE_RANK[pressureA.band]
+		: 0;
 }
 
 /** Route tier and fallback rung, independent of account quota pressure. */
@@ -273,6 +230,7 @@ export function isSameStrategyCandidateClass(
 	meta?: RequestMeta,
 ): boolean {
 	if (!isSameStrategyCandidateRouteClass(candidate, best)) return false;
+	if (!hasDecidedPressureComparison(candidate, best, meta)) return true;
 
 	const candidatePressure =
 		candidate.routing.quotaPressure ??
@@ -280,15 +238,5 @@ export function isSameStrategyCandidateClass(
 	const bestPressure =
 		best.routing.quotaPressure ??
 		meta?.quotaPressureByAccountId?.get(best.account.id);
-	if (
-		!candidatePressure ||
-		!bestPressure ||
-		candidatePressure.comparisonKey === null ||
-		bestPressure.comparisonKey === null ||
-		candidatePressure.comparisonKey !== bestPressure.comparisonKey
-	) {
-		return true;
-	}
-
-	return candidatePressure.band === bestPressure.band;
+	return candidatePressure?.band === bestPressure?.band;
 }

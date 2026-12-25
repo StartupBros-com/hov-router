@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import {
-	compareQuotaPressure,
 	createUsageThrottledResponse,
 	evaluateAutoCapacity,
 	evaluateHardCapacity,
@@ -370,7 +369,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -394,6 +392,34 @@ describe("getUsageThrottleUntil", () => {
 
 		expect(throttleUntil).not.toBeNull();
 		expect(throttleUntil).toBeGreaterThan(now);
+	});
+
+	it("still throttles a weekly-only Codex payload whose five_hour is null", () => {
+		const now = Date.UTC(2026, 3, 28, 12, 0, 0);
+		const resetAt = new Date(now + 2 * 24 * 60 * 60 * 1000).toISOString();
+
+		const throttleUntil = getUsageThrottleUntil(
+			{
+				five_hour: null,
+				seven_day: { utilization: 100, resets_at: resetAt },
+			},
+			{ fiveHourEnabled: true, weeklyEnabled: true },
+			now,
+		);
+
+		expect(throttleUntil).not.toBeNull();
+		expect(throttleUntil).toBeGreaterThan(now);
+	});
+
+	it("does not throttle on a null window alone", () => {
+		const now = Date.UTC(2026, 3, 28, 12, 0, 0);
+		expect(
+			getUsageThrottleUntil(
+				{ five_hour: null, seven_day: null },
+				{ fiveHourEnabled: true, weeklyEnabled: true },
+				now,
+			),
+		).toBeNull();
 	});
 
 	it("does not throttle when usage is below the pacing line", () => {
@@ -1062,43 +1088,6 @@ describe("model-relevant weekly quota pressure", () => {
 				baseOptions,
 			),
 		).toBeNull();
-	});
-
-	it("compares only matching provider, billing class, and weekly window kind", () => {
-		const critical = pressureAt(4);
-		const urgent = pressureAt(2);
-		expect(compareQuotaPressure(critical, urgent)).toBe(1);
-		expect(compareQuotaPressure(urgent, critical)).toBe(-1);
-		expect(compareQuotaPressure(critical, pressureAt(5))).toBe(0);
-
-		const data = {
-			limits: [
-				{
-					kind: "weekly_all",
-					percent: 96,
-					resets_at: new Date(NOW + 60 * 60 * 1000).toISOString(),
-					scope: null,
-				},
-			],
-		} as never;
-		const otherWindow = getWeeklyQuotaPressure(data, baseOptions);
-		const otherProvider = getWeeklyQuotaPressure(data, {
-			...baseOptions,
-			provider: "anthropic",
-		});
-		const otherBilling = getWeeklyQuotaPressure(data, {
-			...baseOptions,
-			billingClass: "pro",
-		});
-		const unknownBilling = getWeeklyQuotaPressure(data, {
-			...baseOptions,
-			billingClass: null,
-		});
-
-		expect(compareQuotaPressure(critical, otherWindow)).toBeNull();
-		expect(compareQuotaPressure(otherWindow, otherProvider)).toBeNull();
-		expect(compareQuotaPressure(otherWindow, otherBilling)).toBeNull();
-		expect(compareQuotaPressure(unknownBilling, unknownBilling)).toBeNull();
 	});
 });
 

@@ -1,5 +1,5 @@
-import { BUFFER_SIZES, SseFrameBuffer } from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+import { BUFFER_SIZES, SseFrameBuffer } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
 	type AnthropicServerToolEncoder,
 	type AnthropicServerToolJsonCompletion,
@@ -15,7 +15,6 @@ import {
 import type {
 	ProviderAttemptPlan,
 	ProviderAttemptPlanContext,
-	ProviderUsageInfo,
 	RateLimitInfo,
 } from "../../types";
 import {
@@ -192,9 +191,6 @@ const NO_DATA_RETRY = Object.freeze({
 	mode: "none" as const,
 	maxAttempts: 0 as const,
 });
-const EXECUTING_OR_AMBIGUOUS = Object.freeze({
-	decision: "executing_or_ambiguous" as const,
-});
 
 export interface CodexHostedSearchPlanDelegates {
 	readonly prepareHeaders: (
@@ -219,12 +215,6 @@ export interface CodexHostedSearchPlanDelegates {
 	) => Promise<number | undefined>;
 	readonly isStreamingResponse?: (response: Response) => boolean;
 	readonly extractTierInfo?: (response: Response) => Promise<number | null>;
-	readonly extractUsageInfo?: (
-		response: Response,
-	) => Promise<ProviderUsageInfo | null>;
-	readonly parseUsage?: (
-		response: Response,
-	) => Promise<ProviderUsageInfo | null>;
 }
 
 export interface ProcessCodexHostedSearchResponseOptions {
@@ -797,7 +787,7 @@ async function transformHostedRequest(
 	const projectedHeaders = new Headers(request.headers);
 	projectedHeaders.delete("content-length");
 	projectedHeaders.set(
-		"x-better-ccflare-final-model",
+		"x-hov-router-final-model",
 		context.physicalModel ?? CODEX_SERVER_TOOL_MODEL,
 	);
 	const ordinary = await delegates.transformOrdinaryRequest(
@@ -878,7 +868,6 @@ export function createCodexHostedSearchAttemptPlan(
 		inputReplayMode: Object.freeze([...context.inputReplayMode]),
 		outputReplayMode: Object.freeze([...context.outputReplayMode]),
 		dataRetryPolicy: NO_DATA_RETRY,
-		classifyNoExecution: async () => EXECUTING_OR_AMBIGUOUS,
 		cacheReplayModelStrategy: "transformed-body",
 		prepareHeaders: delegates.prepareHeaders,
 		transformRequestBody: (request) =>
@@ -902,10 +891,6 @@ export function createCodexHostedSearchAttemptPlan(
 		...(delegates.extractTierInfo
 			? { extractTierInfo: delegates.extractTierInfo }
 			: {}),
-		...(delegates.extractUsageInfo
-			? { extractUsageInfo: delegates.extractUsageInfo }
-			: {}),
-		...(delegates.parseUsage ? { parseUsage: delegates.parseUsage } : {}),
 	};
 	return Object.freeze(plan);
 }

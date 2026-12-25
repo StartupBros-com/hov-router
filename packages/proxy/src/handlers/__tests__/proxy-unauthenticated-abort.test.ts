@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { CodexProvider } from "@better-ccflare/providers";
-import type { RequestMeta } from "@better-ccflare/types";
+import { CodexProvider } from "@hov-router/providers";
+import type { RequestMeta } from "@hov-router/types";
 import { ANTHROPIC_DRAIN_DEADLINE_MS } from "../../anthropic-terminal-recovery";
+import * as usageCollectorModule from "../../usage-collector";
 import { proxyUnauthenticated } from "../proxy-operations";
 import type { ProxyContext } from "../proxy-types";
 import {
@@ -23,15 +24,15 @@ function fetchSignal(
 
 describe("proxyUnauthenticated abort lifecycle", () => {
 	it("pairs a Codex model URL with its headers when identity changes between preparation steps", async () => {
-		const previous = process.env.CCFLARE_CODEX_CLIENT_VERSION;
+		const previous = process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
 		const provider = new CodexProvider();
 		const buildUrl = provider.buildUrl;
 		let outgoing: Request | undefined;
 		try {
-			process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.171.0";
+			process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.171.0";
 			provider.buildUrl = function (...args) {
 				const url = buildUrl.apply(this, args);
-				process.env.CCFLARE_CODEX_CLIENT_VERSION = "0.172.0";
+				process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = "0.172.0";
 				return url;
 			};
 			globalThis.fetch = (async (input, init) => {
@@ -69,8 +70,8 @@ describe("proxyUnauthenticated abort lifecycle", () => {
 			expect(outgoing?.headers.get("Version")).toBe("0.171.0");
 		} finally {
 			if (previous === undefined)
-				delete process.env.CCFLARE_CODEX_CLIENT_VERSION;
-			else process.env.CCFLARE_CODEX_CLIENT_VERSION = previous;
+				delete process.env.HOV_ROUTER_CODEX_CLIENT_VERSION;
+			else process.env.HOV_ROUTER_CODEX_CLIENT_VERSION = previous;
 		}
 	});
 	afterEach(() => {
@@ -268,13 +269,18 @@ describe("proxyUnauthenticated abort lifecycle", () => {
 			},
 		) as unknown as typeof globalThis.fetch;
 
+		const collectorSpy = spyOn(
+			usageCollectorModule,
+			"getUsageCollector",
+		).mockReturnValue({
+			handleStart: mock(() => undefined),
+			handleChunk: mock(() => undefined),
+			handleEnd: mock(() => Promise.resolve()),
+		} as unknown as usageCollectorModule.UsageCollector);
+
 		try {
 			const req = new Request("https://proxy.test/v1/messages", {
 				method: "POST",
-				headers: {
-					"x-better-ccflare-auto-refresh": "true",
-					"x-better-ccflare-internal-probe-secret": "test-secret",
-				},
 			});
 			const requestMeta: RequestMeta = {
 				id: "unauthenticated-drain-abort",
@@ -296,7 +302,6 @@ describe("proxyUnauthenticated abort lifecycle", () => {
 				refreshInFlight: new Map(),
 				asyncWriter: {},
 				config: { getStorePayloads: () => false },
-				internalProbeSecret: "test-secret",
 			} as unknown as ProxyContext;
 
 			const response = await proxyUnauthenticated(
@@ -316,6 +321,7 @@ describe("proxyUnauthenticated abort lifecycle", () => {
 
 			expect(upstreamSignal?.aborted).toBe(true);
 		} finally {
+			collectorSpy.mockRestore();
 			timeoutSpy.mockRestore();
 		}
 	});

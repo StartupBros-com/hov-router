@@ -1,18 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Account } from "@better-ccflare/types";
+import { beforeEach, describe, expect, it } from "bun:test";
+import type { Account } from "@hov-router/types";
 import { AnthropicProvider } from "../provider";
-
-const SKILL_MARKER = "Base directory for this skill: ";
-
-/** Build marker-bearing text of exactly `totalLength` characters. */
-function makeSkillText(dir: string, totalLength: number): string {
-	const header = `${SKILL_MARKER}${dir}\n`;
-	const body = "x".repeat(Math.max(0, totalLength - header.length));
-	return header + body;
-}
 
 describe("AnthropicProvider", () => {
 	let provider: AnthropicProvider;
@@ -46,7 +34,6 @@ describe("AnthropicProvider", () => {
 			auto_pause_on_overage_enabled: false,
 			model_mappings: null,
 			cross_region_mode: null,
-			model_fallbacks: null,
 			billing_type: null,
 		};
 	});
@@ -163,129 +150,6 @@ describe("AnthropicProvider", () => {
 		});
 	});
 
-	describe("extractUsageInfo", () => {
-		it("extracts usage from non-streaming JSON response", async () => {
-			const body = JSON.stringify({
-				model: "claude-opus-4-5",
-				usage: {
-					input_tokens: 100,
-					output_tokens: 50,
-					cache_creation_input_tokens: 10,
-					cache_read_input_tokens: 5,
-				},
-			});
-			const response = new Response(body, {
-				headers: { "content-type": "application/json" },
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-
-			expect(usage).not.toBeNull();
-			expect(usage?.model).toBe("claude-opus-4-5");
-			expect(usage?.inputTokens).toBe(100);
-			expect(usage?.outputTokens).toBe(50);
-			expect(usage?.cacheCreationInputTokens).toBe(10);
-			expect(usage?.cacheReadInputTokens).toBe(5);
-			// promptTokens = input + cache_creation + cache_read
-			expect(usage?.promptTokens).toBe(115);
-			expect(usage?.completionTokens).toBe(50);
-			expect(usage?.totalTokens).toBe(165);
-		});
-
-		it("extracts billing cost from anthropic-billing-cost header", async () => {
-			const body = JSON.stringify({
-				model: "claude-opus-4-5",
-				usage: { input_tokens: 10, output_tokens: 5 },
-			});
-			const response = new Response(body, {
-				headers: {
-					"content-type": "application/json",
-					"anthropic-billing-cost": "0.0025",
-				},
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-
-			expect(usage?.costUsd).toBeCloseTo(0.0025);
-		});
-
-		it("returns null when usage field is absent in JSON response", async () => {
-			const body = JSON.stringify({
-				model: "claude-opus-4-5",
-				type: "message",
-			});
-			const response = new Response(body, {
-				headers: { "content-type": "application/json" },
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-
-			expect(usage).toBeNull();
-		});
-
-		it("returns null for non-JSON body", async () => {
-			const response = new Response("not json at all", {
-				headers: { "content-type": "application/json" },
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-
-			expect(usage).toBeNull();
-		});
-
-		it("extracts usage from streaming SSE with message_start event", async () => {
-			const messageStartData = JSON.stringify({
-				type: "message_start",
-				message: {
-					model: "claude-opus-4-5",
-					usage: {
-						input_tokens: 20,
-						output_tokens: 0,
-						cache_creation_input_tokens: 0,
-						cache_read_input_tokens: 0,
-					},
-				},
-			});
-			const sseBody = [
-				"event: message_start",
-				`data: ${messageStartData}`,
-				"",
-				"event: content_block_start",
-				'data: {"type":"content_block_start","index":0}',
-				"",
-			].join("\n");
-
-			const response = new Response(sseBody, {
-				headers: { "content-type": "text/event-stream" },
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-
-			expect(usage).not.toBeNull();
-			expect(usage?.model).toBe("claude-opus-4-5");
-			expect(usage?.inputTokens).toBe(20);
-			expect(usage?.outputTokens).toBe(0);
-			expect(usage?.promptTokens).toBe(20);
-			expect(usage?.totalTokens).toBe(20);
-		});
-
-		it("returns null for streaming response without message_start", async () => {
-			const sseBody = [
-				"event: content_block_delta",
-				'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}',
-				"",
-			].join("\n");
-
-			const response = new Response(sseBody, {
-				headers: { "content-type": "text/event-stream" },
-			});
-
-			const usage = await provider.extractUsageInfo(response);
-
-			expect(usage).toBeNull();
-		});
-	});
-
 	describe("transformRequestBody", () => {
 		function makeRequest(model: string): Request {
 			return new Request("https://api.anthropic.com/v1/messages", {
@@ -358,59 +222,6 @@ describe("AnthropicProvider", () => {
 			);
 			const opusBody = await opusResult.json();
 			expect(opusBody.model).toBe("mapped-opus");
-		});
-	});
-
-	describe("skill elision (defense-in-depth)", () => {
-		let tmpDir: string;
-		const originalConfigPath = process.env.BETTER_CCFLARE_CONFIG_PATH;
-		const originalBlocked = process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-
-		beforeEach(() => {
-			tmpDir = mkdtempSync(
-				join(tmpdir(), "better-ccflare-skill-elision-anthropic-"),
-			);
-			process.env.BETTER_CCFLARE_CONFIG_PATH = join(tmpDir, "config.json");
-		});
-
-		afterEach(() => {
-			rmSync(tmpDir, { recursive: true, force: true });
-			if (originalConfigPath === undefined) {
-				delete process.env.BETTER_CCFLARE_CONFIG_PATH;
-			} else {
-				process.env.BETTER_CCFLARE_CONFIG_PATH = originalConfigPath;
-			}
-			if (originalBlocked === undefined) {
-				delete process.env.CCFLARE_SKILL_ELISION_BLOCKED;
-			} else {
-				process.env.CCFLARE_SKILL_ELISION_BLOCKED = originalBlocked;
-			}
-		});
-
-		it("never elides a skill bundle even when the skill is in the blocklist", async () => {
-			process.env.CCFLARE_SKILL_ELISION_BLOCKED = "ce-plan";
-			const bundleText = makeSkillText("ce-plan", 12_000);
-			const request = new Request("https://api.anthropic.com/v1/messages", {
-				method: "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({
-					model: "claude-sonnet-4-5-20250929",
-					max_tokens: 100,
-					messages: [
-						{
-							role: "user",
-							content: [{ type: "text", text: bundleText }],
-						},
-					],
-				}),
-			});
-
-			const result = await provider.transformRequestBody(request, mockAccount);
-			const body = (await result.json()) as {
-				messages: Array<{ content: Array<{ type: string; text: string }> }>;
-			};
-
-			expect(body.messages[0].content[0].text).toBe(bundleText);
 		});
 	});
 });

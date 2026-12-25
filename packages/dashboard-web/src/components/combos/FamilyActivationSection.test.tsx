@@ -1,12 +1,9 @@
 import { describe, expect, it, mock } from "bun:test";
-import {
-	getModelDisplayName,
-	LATEST_MODEL_BY_FAMILY,
-} from "@better-ccflare/core";
+import { getModelDisplayName, LATEST_MODEL_BY_FAMILY } from "@hov-router/core";
 import type {
 	ComboFamilyAssignment,
 	ComboRoutingPreviewResult,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { queryKeys } from "../../lib/query-keys";
@@ -18,7 +15,6 @@ import {
 	getManagedModelOptions,
 	previewMatchesPendingConversion,
 	resolveAuthoritativeManagedModel,
-	runManualFamilyRollback,
 	runSerializedFamilyPolicyUpdate,
 } from "./FamilyActivationSection";
 
@@ -139,13 +135,7 @@ describe("FamilyActivationSection managed policy controls", () => {
 		);
 	});
 
-	it("rolls back with a mode-only partial policy update", async () => {
-		const update = mock(async () => assignment({ membership_mode: "manual" }));
-
-		await runManualFamilyRollback("opus", update);
-
-		expect(update).toHaveBeenCalledTimes(1);
-		expect(update).toHaveBeenCalledWith(buildManualFamilyPolicyUpdate("opus"));
+	it("builds a mode-only partial policy update for rollback", () => {
 		expect(buildManualFamilyPolicyUpdate("opus")).toEqual({
 			family: "opus",
 			membershipMode: "manual",
@@ -205,20 +195,16 @@ describe("FamilyActivationSection managed policy controls", () => {
 	});
 
 	it("keeps the selector authoritative when a different draft model is canceled or rolled back", () => {
-		const liveOptions = [
-			{ id: "claude-opus-4-8", displayName: "Opus 4.8" },
-			{ id: "claude-opus-preview", displayName: "Opus preview" },
-		];
 		const authoritative = assignment({ managed_model: "claude-opus-4-8" });
 
 		// A preview selection is deliberately not an input to this projection.
-		expect(resolveAuthoritativeManagedModel(authoritative, liveOptions)).toBe(
+		expect(resolveAuthoritativeManagedModel(authoritative, "opus")).toBe(
 			"claude-opus-4-8",
 		);
 		expect(
 			resolveAuthoritativeManagedModel(
 				{ ...authoritative, membership_mode: "manual" },
-				liveOptions,
+				"opus",
 			),
 		).toBe("claude-opus-4-8");
 	});

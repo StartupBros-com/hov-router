@@ -2,7 +2,7 @@
  * Multi-instance guard — startup-time detection that warns the operator
  * when more than one live process shares this database.
  *
- * Background: ccflare is designed for single-instance ownership of its
+ * Background: The router is designed for single-instance ownership of its
  * database. A second instance pointing at the same DB will share durable
  * state (accounts, requests, oauth_sessions) but NOT seven categories of
  * in-process coordination state that diverge silently across instances:
@@ -12,7 +12,8 @@
  *      (`RECENT_PICK_PENALTY` / `RECENT_PICK_WINDOW_MS`).
  *   3. UsageCache — utilisation view Maps; routing decisions diverge.
  *   4. CacheBodyStore — keepalive replay cache.
- *   5. AutoRefreshScheduler — refresh mutex & failure counters. A second
+ *   5. OAuth token refresh — the request-time single-flight
+ *      (`refreshInFlight`) and pending-rotation registry. A second
  *      instance refreshes the same OAuth token concurrently — a race
  *      against the provider, not just a duplicate request.
  *   6. Rate-limit single-flight recovery probe lease map (`probeLeases`).
@@ -29,16 +30,16 @@
  *   - Detection at startup scans for other rows whose `last_heartbeat` is
  *     within the expiry window.
  *   - Default behaviour is WARN (log + continue). The operator may opt
- *     into hard-failure with the BETTER_CCFLARE_MULTI_INSTANCE=refuse env
- *     var, matching ccflare's existing pattern of opt-in strictness.
+ *     into hard-failure with the HOV_ROUTER_MULTI_INSTANCE=refuse env
+ *     var, matching the router's existing pattern of opt-in strictness.
  *
- * Schema: the `instance_heartbeats` table is added in both
- * `migrations.ts` (SQLite) and `migrations-pg.ts` (PostgreSQL).
+ * Schema: the `instance_heartbeats` table is added in `migrations.ts`.
  */
 
 import { randomUUID } from "node:crypto";
 import { hostname as osHostname } from "node:os";
-import { Logger } from "@better-ccflare/logger";
+import { errorKind, isStorageFullError } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import type { BunSqlAdapter } from "./adapters/bun-sql-adapter";
 
 const log = new Logger("multi-instance-guard");
@@ -57,6 +58,14 @@ export const HEARTBEAT_INTERVAL_MS = 5_000;
  */
 export const HEARTBEAT_EXPIRY_MS = 30_000;
 
+/**
+ * A run of failing heartbeat ticks is logged the first time each kind of
+ * error appears in it and then once per this many ticks: every 10 minutes at
+ * HEARTBEAT_INTERVAL_MS, instead of a line every 5 s for as long as the disk
+ * stays full.
+ */
+const HEARTBEAT_FAILURE_REPORT_EVERY = 120;
+
 export interface HeartbeatRecord {
 	instance_id: string;
 	hostname: string;
@@ -64,7 +73,7 @@ export interface HeartbeatRecord {
 	started_at: number;
 	last_heartbeat: number;
 	node_version: string;
-	db_dialect: "sqlite" | "postgres";
+	db_dialect: "sqlite";
 }
 
 /** Result of a startup scan: peers with a fresh heartbeat, plus the
@@ -82,7 +91,7 @@ export interface MultiInstanceScanResult {
  *  - "warn" (default): log a warning and continue startup.
  *  - "refuse": throw MultiInstanceRefusedError to abort startup.
  *
- * Driven by the env var BETTER_CCFLARE_MULTI_INSTANCE.
+ * Driven by the env var HOV_ROUTER_MULTI_INSTANCE.
  */
 export type MultiInstanceMode = "warn" | "refuse";
 
@@ -90,8 +99,8 @@ export class MultiInstanceRefusedError extends Error {
 	readonly peers: HeartbeatRecord[];
 	constructor(peers: HeartbeatRecord[]) {
 		super(
-			`ccflare startup refused: ${peers.length} other live instance(s) ` +
-				`share this database (set BETTER_CCFLARE_MULTI_INSTANCE=warn to override)`,
+			`HoV Router startup refused: ${peers.length} other live instance(s) ` +
+				`share this database (set HOV_ROUTER_MULTI_INSTANCE=warn to override)`,
 		);
 		this.name = "MultiInstanceRefusedError";
 		this.peers = peers;
@@ -103,14 +112,14 @@ export class MultiInstanceRefusedError extends Error {
  * upgrade does not break existing deployments.
  */
 export function readMultiInstanceMode(): MultiInstanceMode {
-	const raw = (process.env.BETTER_CCFLARE_MULTI_INSTANCE ?? "warn")
+	const raw = (process.env.HOV_ROUTER_MULTI_INSTANCE ?? "warn")
 		.trim()
 		.toLowerCase();
 	if (raw === "refuse") return "refuse";
 	if (raw === "warn" || raw === "") return "warn";
 	// Unknown values: be loud but don't refuse.
 	log.warn(
-		`Unknown BETTER_CCFLARE_MULTI_INSTANCE value "${raw}"; defaulting to "warn"`,
+		`Unknown HOV_ROUTER_MULTI_INSTANCE value "${raw}"; defaulting to "warn"`,
 	);
 	return "warn";
 }
@@ -147,11 +156,8 @@ export async function writeHeartbeat(
 	adapter: BunSqlAdapter,
 	now: number = Date.now(),
 ): Promise<void> {
-	const dialect = adapter.isSQLite ? "sqlite" : "postgres";
-	if (adapter.isSQLite) {
-		const db = adapter.getSQLiteDb();
-		db.run(
-			`INSERT INTO instance_heartbeats (
+	const dialect = "sqlite";
+	const sql = `INSERT INTO instance_heartbeats (
 				instance_id, hostname, pid, started_at, last_heartbeat,
 				node_version, db_dialect
 			) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -160,40 +166,19 @@ export async function writeHeartbeat(
 				hostname = excluded.hostname,
 				pid = excluded.pid,
 				node_version = excluded.node_version,
-				db_dialect = excluded.db_dialect`,
-			[
-				THIS_INSTANCE_ID,
-				THIS_HOSTNAME,
-				THIS_PID,
-				now,
-				now,
-				THIS_NODE_VERSION,
-				dialect,
-			],
-		);
-	} else {
-		await adapter.run(
-			`INSERT INTO instance_heartbeats (
-				instance_id, hostname, pid, started_at, last_heartbeat,
-				node_version, db_dialect
-			) VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (instance_id) DO UPDATE SET
-				last_heartbeat = EXCLUDED.last_heartbeat,
-				hostname = EXCLUDED.hostname,
-				pid = EXCLUDED.pid,
-				node_version = EXCLUDED.node_version,
-				db_dialect = EXCLUDED.db_dialect`,
-			[
-				THIS_INSTANCE_ID,
-				THIS_HOSTNAME,
-				THIS_PID,
-				now,
-				now,
-				THIS_NODE_VERSION,
-				dialect,
-			],
-		);
-	}
+				db_dialect = excluded.db_dialect`;
+	const params = [
+		THIS_INSTANCE_ID,
+		THIS_HOSTNAME,
+		THIS_PID,
+		now,
+		now,
+		THIS_NODE_VERSION,
+		dialect,
+	];
+	// The main connection is query_only while the writer thread owns writes.
+	if (adapter.writerAttached()) await adapter.run(sql, params);
+	else adapter.getSQLiteDb().run(sql, params);
 }
 
 /**
@@ -207,17 +192,12 @@ export async function scanHeartbeats(
 	expiryMs: number = HEARTBEAT_EXPIRY_MS,
 ): Promise<MultiInstanceScanResult> {
 	const cutoffFresh = now - expiryMs;
-	const rows = adapter.isSQLite
-		? (adapter
-				.getSQLiteDb()
-				.query<HeartbeatRecord, [string]>(
-					"SELECT instance_id, hostname, pid, started_at, last_heartbeat, node_version, db_dialect FROM instance_heartbeats WHERE instance_id != ? ORDER BY last_heartbeat DESC",
-				)
-				.all(THIS_INSTANCE_ID) as HeartbeatRecord[])
-		: ((await adapter.query<HeartbeatRecord>(
-				"SELECT instance_id, hostname, pid, started_at, last_heartbeat, node_version, db_dialect FROM instance_heartbeats WHERE instance_id != ? ORDER BY last_heartbeat DESC",
-				[THIS_INSTANCE_ID],
-			)) as HeartbeatRecord[]);
+	const rows = adapter
+		.getSQLiteDb()
+		.query<HeartbeatRecord, [string]>(
+			"SELECT instance_id, hostname, pid, started_at, last_heartbeat, node_version, db_dialect FROM instance_heartbeats WHERE instance_id != ? ORDER BY last_heartbeat DESC",
+		)
+		.all(THIS_INSTANCE_ID) as HeartbeatRecord[];
 
 	const peers: HeartbeatRecord[] = [];
 	const expired: HeartbeatRecord[] = [];
@@ -232,23 +212,36 @@ export async function scanHeartbeats(
  * Delete this instance's heartbeat row. Called on graceful shutdown.
  * Idempotent; safe to call multiple times.
  */
-export async function clearHeartbeat(adapter: BunSqlAdapter): Promise<void> {
-	if (adapter.isSQLite) {
-		adapter
-			.getSQLiteDb()
-			.run("DELETE FROM instance_heartbeats WHERE instance_id = ?", [
-				THIS_INSTANCE_ID,
-			]);
-	} else {
+export async function clearHeartbeat(
+	adapter: BunSqlAdapter,
+	nonblocking = false,
+): Promise<void> {
+	if (adapter.writerAttached()) {
+		// The writer thread waits out the lock, never the serving thread, so the
+		// caller's settlement timeout bounds this without a nonblocking DELETE.
 		await adapter.run("DELETE FROM instance_heartbeats WHERE instance_id = ?", [
 			THIS_INSTANCE_ID,
 		]);
+	} else {
+		const db = adapter.getSQLiteDb();
+		// A Promise timeout cannot interrupt SQLite's synchronous busy handler.
+		// Only the retirement DELETE is nonblocking; serving requests retain their timeout.
+		const previous = nonblocking
+			? db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout
+			: undefined;
+		try {
+			if (nonblocking) db.run("PRAGMA busy_timeout = 0");
+			db.run("DELETE FROM instance_heartbeats WHERE instance_id = ?", [
+				THIS_INSTANCE_ID,
+			]);
+		} finally {
+			if (previous !== undefined) db.run(`PRAGMA busy_timeout = ${previous}`);
+		}
 	}
 }
 
 /**
- * Retry `clearHeartbeat` on transient failures (SQLITE_BUSY, brief PG
- * connection errors, etc). Without this, a transient DELETE failure in
+ * Retry `clearHeartbeat` on transient failures (SQLITE_BUSY, etc). Without this, a transient DELETE failure in
  * the refuse-path cleanup of runStartupGuard leaves the just-written
  * heartbeat row in place. A fast restart then sees that orphan as a
  * peer (the new process has a fresh THIS_INSTANCE_ID, so it does not
@@ -320,13 +313,24 @@ export async function runStartupGuard(
 	const mode = options.mode ?? readMultiInstanceMode();
 	const writeLog = options.log ?? ((msg) => log.warn(msg));
 
-	// Purge rows from crashed predecessors so the table does not grow.
-	await purgeStaleHeartbeats(adapter, now, expiryMs);
+	try {
+		// Purge rows from crashed predecessors so the table does not grow.
+		await purgeStaleHeartbeats(adapter, now, expiryMs);
 
-	// Insert (or refresh) this instance's row.
-	await writeHeartbeat(adapter, now);
+		await writeHeartbeat(adapter, now);
+	} catch (error) {
+		// A start must not need a disk write (#827). In warn mode a heartbeat
+		// that cannot be stored costs detection only: a second instance started
+		// before the heartbeat loop gets a write through will not see this
+		// one. Refuse mode promises that it would, so it stays fatal there, as
+		// does every failure that is not a full disk.
+		if (mode !== "warn" || !isStorageFullError(error)) throw error;
+		writeLog(
+			`Multi-instance guard: storage is full, so this instance's heartbeat was not recorded (${(error as Error).message}). ` +
+				"Starting anyway. Another instance started on this database will not be warned about this one until space is freed and the heartbeat loop records it.",
+		);
+	}
 
-	// Scan for peers.
 	const result = await scanHeartbeats(adapter, now, expiryMs);
 
 	if (result.peers.length > 0) {
@@ -340,7 +344,7 @@ export async function runStartupGuard(
 			// runStartupGuard returns), so the row would otherwise linger.
 			//
 			// Use the retry helper because a single transient DELETE failure
-			// (SQLITE_BUSY, brief PG connection blip) otherwise leaves the
+			// (SQLITE_BUSY) otherwise leaves the
 			// just-written row in place. The new process on retry gets a
 			// fresh THIS_INSTANCE_ID, so it does not exclude its own previous
 			// orphan and refuses startup again. Addresses Greptile "Failed
@@ -379,13 +383,13 @@ export function formatGuardMessage(peers: HeartbeatRecord[]): string {
 		.join("\n");
 
 	return [
-		`Multi-instance guard: ${peers.length} other live ccflare process(es) share this database.`,
+		`Multi-instance guard: ${peers.length} other live HoV Router process(es) share this database.`,
 		`The database holds durable state, but each instance keeps the following in-process and they DIVERGE silently:`,
 		`  1. SessionAffinityStrategy — sticky client→account map`,
 		`  2. LeastUsedStrategy / SessionDrainSoonestStrategy — recency-penalty Map`,
 		`  3. UsageCache — utilisation view Maps (routing decisions diverge)`,
 		`  4. CacheBodyStore — keepalive replay cache`,
-		`  5. AutoRefreshScheduler — refresh mutex & failure counters (token-refresh race)`,
+		`  5. OAuth token refresh — request-time single-flight (refreshInFlight) & pending-rotation registry (token-refresh race)`,
 		`  6. Rate-limit single-flight recovery probe lease map (probeLeases)`,
 		`  7. SessionGovernor — session-volume circuit breaker`,
 		``,
@@ -393,7 +397,7 @@ export function formatGuardMessage(peers: HeartbeatRecord[]): string {
 		peerLines,
 		``,
 		`To silence: ensure only one instance owns this database.`,
-		`To hard-fail instead of warn: set BETTER_CCFLARE_MULTI_INSTANCE=refuse.`,
+		`To hard-fail instead of warn: set HOV_ROUTER_MULTI_INSTANCE=refuse.`,
 		`See tombii/better-ccflare#351 for the full analysis.`,
 	].join("\n");
 }
@@ -413,10 +417,26 @@ export function startHeartbeatLoop(
 		intervalMs?: number;
 		now?: () => number;
 		settlementTimeoutMs?: number;
+		/**
+		 * True once the owner has begun closing. A tick that starts then would
+		 * miss the draining writer and busy-retry on the main connection, which
+		 * close has set to busy_timeout=0, holding stop() past its bound.
+		 */
+		isClosing?: () => boolean;
+		log?: (msg: string) => void;
 	} = {},
 ): () => Promise<void> {
 	const intervalMs = options.intervalMs ?? HEARTBEAT_INTERVAL_MS;
 	const now = options.now ?? Date.now;
+	const writeLog = options.log ?? ((msg) => log.warn(msg));
+	// Ticks that have failed in a row. A full disk fails every tick for as
+	// long as it stays full, so a streak is reported when it starts, every
+	// HEARTBEAT_FAILURE_REPORT_EVERY ticks after that, and when it ends.
+	let failedTicks = 0;
+	// The kinds of error the current streak has reported. A different failure
+	// arriving mid-streak (a damaged database while the disk is full) is said
+	// at once, and two kinds taking turns are each said once.
+	const reportedKinds = new Set<string>();
 
 	const settlementTimeoutMs =
 		typeof options.settlementTimeoutMs === "number" &&
@@ -427,11 +447,28 @@ export function startHeartbeatLoop(
 	let inFlight: Promise<void> | null = null;
 	let stopPromise: Promise<void> | null = null;
 	const timer = setInterval(() => {
-		if (stopped || inFlight) return;
+		if (stopped || inFlight || options.isClosing?.()) return;
 		// Keep one tracked mutation. A slow retry must not multiply timer jobs.
 		inFlight = writeHeartbeat(adapter, now())
+			.then(() => {
+				if (failedTicks > 0) {
+					writeLog(
+						`heartbeat recorded again after ${failedTicks} failed tick(s)`,
+					);
+				}
+				failedTicks = 0;
+				reportedKinds.clear();
+			})
 			.catch((err) => {
-				log.warn(`heartbeat tick failed: ${(err as Error).message}`);
+				failedTicks++;
+				const kind = errorKind(err);
+				const isNewKind = !reportedKinds.has(kind);
+				reportedKinds.add(kind);
+				if (isNewKind || failedTicks % HEARTBEAT_FAILURE_REPORT_EVERY === 1) {
+					writeLog(
+						`heartbeat tick failed (${failedTicks} in a row): ${(err as Error).message}`,
+					);
+				}
 			})
 			.finally(() => {
 				inFlight = null;
@@ -469,12 +506,15 @@ export function startHeartbeatLoop(
 			}
 		};
 		stopPromise = (async () => {
-			if (inFlight) await settle(inFlight);
+			// The writer thread commits in posting order, so a DELETE posted now
+			// lands after an in-flight tick. Waiting for the tick first would skip
+			// the DELETE whenever the write queue outlasts the settlement bound.
+			if (inFlight && !adapter.writerAttached()) await settle(inFlight);
 			// The row cannot be resurrected by a still-owned heartbeat after deletion.
 			// A pending cleanup also holds adapter close; an ordinary settled failure
 			// is best-effort and the stale row expires naturally.
 			await settle(
-				clearHeartbeat(adapter).catch((err) => {
+				clearHeartbeat(adapter, true).catch((err) => {
 					log.warn(`heartbeat cleanup failed: ${(err as Error).message}`);
 				}),
 			);

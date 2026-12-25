@@ -7,13 +7,13 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import type { Account, RequestMeta } from "@hov-router/types";
 import type { ProxyContext } from "../proxy-types";
 
 // Source worktrees intentionally exclude generated database worker bundles.
 // This focused proxy harness supplies dbOps directly and never constructs these
 // classes, so keep the unit test independent from generated build artifacts.
-const { usageCache } = await import("@better-ccflare/providers");
+const { usageCache } = await import("@hov-router/providers");
 const { AnthropicProvider } = await import(
 	"../../../../providers/src/providers/anthropic/provider"
 );
@@ -54,7 +54,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -106,7 +105,7 @@ function makeProxyContextWithAsyncExec(): ProxyContext {
 			updateAccountRateLimitMeta: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -324,8 +323,8 @@ describe("proxyWithAccount — out_of_credits (issue #261)", () => {
 			body: bodyBuffer,
 			headers: {
 				"Content-Type": "application/json",
-				"x-better-ccflare-keepalive": "true",
-				"x-better-ccflare-internal-probe-secret": "test-secret",
+				"x-hov-router-keepalive": "true",
+				"x-hov-router-internal-probe-secret": "test-secret",
 			},
 		});
 
@@ -366,7 +365,7 @@ describe("proxyWithAccount — out_of_credits (issue #261)", () => {
 			body: bodyBuffer,
 			headers: {
 				"Content-Type": "application/json",
-				"x-better-ccflare-keepalive": "false",
+				"x-hov-router-keepalive": "false",
 			},
 		});
 
@@ -1679,7 +1678,7 @@ describe("proxyWithAccount — scoped same-account model continuation", () => {
 			body: bodyBuffer,
 			headers: {
 				"content-type": "application/json",
-				"x-better-ccflare-keepalive": "true",
+				"x-hov-router-keepalive": "true",
 			},
 		});
 
@@ -1846,19 +1845,19 @@ describe("proxyWithAccount — scoped failures returned by a 529 retry", () => {
 		originalFetch = globalThis.fetch;
 		realDateNow = Date.now;
 		Date.now = () => INCIDENT_NOW;
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
 		Date.now = realDateNow;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 		usageCache.delete("acc-anthropic-1");
 	});
 

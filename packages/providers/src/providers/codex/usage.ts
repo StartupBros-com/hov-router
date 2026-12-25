@@ -27,17 +27,6 @@ export interface NormalizedCodexCacheWriteUsage {
 }
 
 /**
- * Normalize OpenAI Responses cache-write usage to Anthropic's legacy cache
- * creation field. Current Responses payloads use `cache_write_tokens`; older
- * endpoints and fixtures used `cache_creation_input_tokens`.
- */
-export function normalizeCodexCacheWriteTokens(
-	inputTokenDetails: unknown,
-): number {
-	return normalizeCodexCacheWriteUsage(inputTokenDetails).tokens;
-}
-
-/**
  * Preserve the difference between an explicit zero and an absent cache-write
  * field. Anthropic compatibility still needs a numeric zero, while cache
  * diagnostics must not mislabel missing telemetry as a measured zero.
@@ -267,8 +256,12 @@ export function parseCodexUsageHeaders(
 		return null;
 	}
 
+	// Absent is null, never zeroed: a window upstream did not report is not a
+	// window at zero percent. The key stays present (not omitted) because
+	// usage-throttling.ts gates on `"five_hour" in data && "seven_day" in data`
+	// and reads this object raw out of usageCache.
 	return {
-		five_hour: fiveHour ?? { utilization: defaultUtilization, resets_at: null },
-		seven_day: sevenDay ?? { utilization: defaultUtilization, resets_at: null },
+		five_hour: fiveHour ?? null,
+		seven_day: sevenDay ?? null,
 	};
 }

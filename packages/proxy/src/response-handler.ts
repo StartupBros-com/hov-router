@@ -5,13 +5,14 @@ import {
 	requestEvents,
 	SseFrameBuffer,
 	TIME_CONSTANTS,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import {
 	sanitizeRequestHeaders,
 	withSanitizedProxyHeaders,
-} from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
-import { usageCache } from "@better-ccflare/providers";
+} from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
+import { usageCache } from "@hov-router/providers";
+import { readGenerationStart } from "@hov-router/providers/stream-evidence";
 import {
 	type Account,
 	type AgentAttributionSource,
@@ -20,20 +21,28 @@ import {
 	type RateLimitReason,
 	type RequestMeta,
 	type RouteProvenance,
-} from "@better-ccflare/types";
-import { sanitizeQualityDecision } from "@better-ccflare/types/request";
+} from "@hov-router/types";
+import { sanitizeQualityDecision } from "@hov-router/types/request";
 import type { AnthropicDegradedResponseLifecycle } from "./anthropic-degraded-response-lifecycle";
-import { createAnthropicSemanticLivenessStream } from "./anthropic-semantic-liveness";
+import {
+	type AnthropicSemanticLivenessOptions,
+	createAnthropicSemanticLivenessStream,
+} from "./anthropic-semantic-liveness";
 import {
 	getAnthropicStreamRuntimeConfig,
 	isDownstreamAnthropicMessagesSse,
 } from "./anthropic-semantic-preflight";
-import { AnthropicStreamOutcomeTracker } from "./anthropic-stream-outcome";
+import { createUnifiedAnthropicSseStream } from "./anthropic-sse-pipeline";
 import {
+	type AnthropicStreamOutcome,
+	AnthropicStreamOutcomeTracker,
+} from "./anthropic-stream-outcome";
+import {
+	type AnthropicTerminalRecoveryOptions,
 	type AnthropicTerminalState,
 	createAnthropicTerminalRecoveryStream,
 } from "./anthropic-terminal-recovery";
-import { isInternalProbe, type ProxyContext } from "./handlers";
+import { isInternalProbe, type ProxyContext } from "./handlers/proxy-types";
 import { applyRateLimitCooldown } from "./handlers/rate-limit-cooldown";
 import {
 	boundedAccountHoldReset,
@@ -54,7 +63,10 @@ import {
 	sessionIdForObservation,
 } from "./session-account-observer";
 import { combineChunks, teeStream } from "./stream-tee";
-import { extractUpstreamErrorTelemetry } from "./upstream-error-observability";
+import {
+	describeUpstreamFailure,
+	extractUpstreamErrorTelemetry,
+} from "./upstream-error-observability";
 import { getUsageCollector } from "./usage-collector";
 import {
 	type EndMessage,
@@ -126,7 +138,7 @@ function fireAndForgetEnd(
 // instead of silently disabling the cooldown.
 function getMidStreamRateLimitCooldownMs(): number {
 	return (
-		Number(process.env.CCFLARE_DEFAULT_COOLDOWN_NO_RESET_MS) ||
+		Number(process.env.HOV_ROUTER_DEFAULT_COOLDOWN_NO_RESET_MS) ||
 		TIME_CONSTANTS.DEFAULT_RATE_LIMIT_NO_RESET_COOLDOWN_MS
 	);
 }
@@ -226,14 +238,14 @@ export function handleAnthropicSseRateLimit(
 		: "upstream_429_with_reset";
 	// SSE error frames don't carry reset headers — HTTP headers were already
 	// sent before the error occurred — so any resetTime we could compute here
-	// for a 529 would be a value ccflare invents, never an upstream
+	// for a 529 would be a value the router invents, never an upstream
 	// instruction. Omit it entirely and let the cooldown core apply its own
 	// fixed short overload cooldown (computeOverloadCooldownMs, see
 	// applyRateLimitCooldown's upstream_529_overloaded_no_reset handling).
 	// A genuine rate_limit_error still honors the original HTTP 200 headers
 	// exactly as before — they can positively describe a real quota window.
 	// The header below never names its window and carries the per-model weekly
-	// reset on a model-scoped 429, and the fallback is a value ccflare invents.
+	// reset on a model-scoped 429, and the fallback is a value the router invents.
 	// Neither is attributable, so only the classifier's proven account window may
 	// size a durable hold — bounded by the header, which may shorten it but never
 	// stretch it (#160).
@@ -263,11 +275,10 @@ export function handleAnthropicSseRateLimit(
 // 4MB so afterburn can see full conversation history for friction analysis.
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 
-const MODEL_REWRITE_HEADER = "x-better-ccflare-model-rewrite";
-const ROUTE_FALLBACK_HEADER = "x-better-ccflare-route-fallback";
-const ROUTED_MODEL_HEADER = "x-better-ccflare-routed-model";
-const CACHE_FLIGHT_RECORDER_HEADER =
-	"x-better-ccflare-cache-flight-recorder-id";
+const MODEL_REWRITE_HEADER = "x-hov-router-model-rewrite";
+const ROUTE_FALLBACK_HEADER = "x-hov-router-route-fallback";
+const ROUTED_MODEL_HEADER = "x-hov-router-routed-model";
+const CACHE_FLIGHT_RECORDER_HEADER = "x-hov-router-cache-flight-recorder-id";
 
 /**
  * Builds a Headers copy with the model-rewrite header set when an
@@ -726,10 +737,6 @@ function createOpenRouterModelNormalizationStream(
 }
 
 export interface ResponseHandlerOptions {
-	/** Transport completion, not HTTP status; never changes usage accounting. */
-	qualityCompletion?: (
-		outcome: import("@better-ccflare/database").QualitySettlement,
-	) => void;
 	requestId: string;
 	method: string;
 	path: string;
@@ -858,8 +865,8 @@ export async function forwardToClient(
 	// stale association instead of recording one (KTD-5). Headers.get is
 	// case-insensitive and the header is not stripped from the live request.
 	//
-	// Skip synthetic internal traffic (cache-keepalive replays, auto-refresh
-	// probes) via the shared chokepoint, so a keepalive replay's account never
+	// Skip synthetic internal traffic (cache-keepalive replays) via the shared
+	// chokepoint, so a keepalive replay's account never
 	// overwrites the active session's badge (see sessionIdForObservation).
 	const servedSessionId = sessionIdForObservation(requestHeaders);
 	if (servedSessionId) {
@@ -886,13 +893,13 @@ export async function forwardToClient(
 
 	// Always strip compression headers *before* we do anything else
 	const response = withSanitizedProxyHeaders(responseRaw);
-	// Not stripping x-better-ccflare-codex-response-format: for /v1/responses
+	// Not stripping x-hov-router-codex-response-format: for /v1/responses
 	// traffic this goes to handler.ts (not the real client), which reads it
 	// and strips it itself.
 	const isCodexResponsesPassthrough = response.headers.has(
-		"x-better-ccflare-codex-response-format",
+		"x-hov-router-codex-response-format",
 	);
-	response.headers.delete("x-better-ccflare-request-path");
+	response.headers.delete("x-hov-router-request-path");
 
 	// Prepare objects once for serialisation - sanitize headers before storing
 	const sanitizedReq = sanitizeRequestHeaders(requestHeaders);
@@ -906,15 +913,6 @@ export async function forwardToClient(
 	// Filter out:
 	//   - count_tokens requests on providers that synthesize or proxy advisory
 	//     token counts; these aren't billable user traffic.
-	//   - synthetic auto-refresh probes (issue #199, bug 2). Logging these
-	//     pollutes the user-visible 503/200 metrics on the dashboard with
-	//     internal scheduler activity. Header set by AutoRefreshScheduler
-	//     mirrors the existing keepalive pattern.
-	const isAutoRefreshProbe = isInternalProbe(
-		requestHeaders,
-		ctx,
-		"auto-refresh",
-	);
 	const isSyntheticCountTokens =
 		path === "/v1/messages/count_tokens" &&
 		(ctx.provider.name === "openai-compatible" ||
@@ -924,7 +922,6 @@ export async function forwardToClient(
 		: null;
 	let shouldProcessRequest =
 		!isSyntheticCountTokens &&
-		!isAutoRefreshProbe &&
 		(!lifecycleCoordinator || lifecycleCoordinator.state === "unclaimed");
 
 	// Send START message immediately if not filtered
@@ -949,6 +946,7 @@ export async function forwardToClient(
 				nativeCache: isNativeCacheHealthRoute(
 					ctx.provider.name,
 					isOfficialXaiEndpoint(account),
+					path,
 				),
 				internal: isInternalProbe(requestHeaders, ctx),
 			},
@@ -977,9 +975,6 @@ export async function forwardToClient(
 			isStream,
 			providerName: ctx.provider.name,
 			accountBillingType: account?.billing_type ?? null,
-			accountAutoPauseOnOverageEnabled: account?.auto_pause_on_overage_enabled
-				? 1
-				: 0,
 			accountName: account?.name ?? null,
 			agentUsed: agentUsed || null,
 			clientSessionId: clientSessionId ?? null,
@@ -1072,6 +1067,9 @@ export async function forwardToClient(
 	 *  STREAMING RESPONSES — wrap body with teeStream for inline analytics
 	 *********************************************************************/
 	if (isStream && response.body) {
+		// The gate or translator keys its generation-start reading (#643) on
+		// this exact stream; the wrappers below replace it.
+		const generationStartBody = response.body;
 		// Mid-stream rate-limit detection for issue #114 Fix 1.2. Only
 		// create a sniffer when we know which account to mark — anonymous
 		// or unauthenticated requests can't be failed over.
@@ -1089,9 +1087,9 @@ export async function forwardToClient(
 			? getAnthropicStreamRuntimeConfig()
 			: null;
 		let anthropicCleanTerminalSuccessSeen = false;
-		const semanticallyBoundedBody =
+		const livenessOptions: AnthropicSemanticLivenessOptions | null =
 			isDownstreamAnthropicMessagesStream && anthropicStreamConfig
-				? createAnthropicSemanticLivenessStream(response.body, {
+				? {
 						semanticTimeoutMs: anthropicStreamConfig.semanticTimeoutMs,
 						meaningfulProgressTimeoutMs:
 							anthropicStreamConfig.postCommitMeaningfulProgressTimeoutMs,
@@ -1162,8 +1160,8 @@ export async function forwardToClient(
 								errorType: error instanceof Error ? error.name : typeof error,
 							});
 						},
-					})
-				: response.body;
+					}
+				: null;
 		// Anthropic-Messages-shaped SSE response detection for the
 		// terminal-recovery wrapper (missing message_stop synthesis) and the
 		// outcome tracker below. Deliberately broader than
@@ -1191,57 +1189,46 @@ export async function forwardToClient(
 				.includes("text/event-stream") ??
 				false);
 		let streamTerminalState: AnthropicTerminalState | null = null;
-		const terminalRecoveredBody = isAnthropicMessagesSseResponse
-			? createAnthropicTerminalRecoveryStream(semanticallyBoundedBody, {
-					drainAbort,
+		const terminalRecoveryOptions: AnthropicTerminalRecoveryOptions = {
+			drainAbort,
+			gracePeriodMs: anthropicStreamConfig?.terminalGraceMs,
+			onRecovery(reason) {
+				log.warn("anthropic_terminal_message_stop_recovered", {
+					requestId,
+					accountId: account?.id ?? null,
+					provider: ctx.provider.name,
+					reason,
 					gracePeriodMs: anthropicStreamConfig?.terminalGraceMs,
-					onRecovery(reason) {
-						log.warn("anthropic_terminal_message_stop_recovered", {
-							requestId,
-							accountId: account?.id ?? null,
-							provider: ctx.provider.name,
-							reason,
-							gracePeriodMs: anthropicStreamConfig?.terminalGraceMs,
-						});
-					},
-					onCancelError(error, reason) {
-						log.warn("anthropic_terminal_upstream_cancel_failed", {
-							requestId,
-							accountId: account?.id ?? null,
-							provider: ctx.provider.name,
-							reason,
-							errorType: error instanceof Error ? error.name : typeof error,
-						});
-					},
-					onTerminalState(state) {
-						streamTerminalState = state;
-						if (state === "truncated") {
-							log.warn("anthropic_stream_truncated_mid_content", {
-								requestId,
-								accountId: account?.id ?? null,
-								provider: ctx.provider.name,
-								statusCode: response.status,
-							});
-						} else if (state === "error") {
-							log.warn("anthropic_stream_in_band_error", {
-								requestId,
-								accountId: account?.id ?? null,
-								provider: ctx.provider.name,
-								statusCode: response.status,
-							});
-						}
-					},
-				})
-			: semanticallyBoundedBody;
-		// Observe the recovered stream so a safely synthesized message_stop is
-		// terminal evidence just like the real upstream event it replaces.
-		// Gated on the same broadened isAnthropicMessagesSseResponse as the
-		// terminal-recovery wrapper above, so success/error derivation below
-		// (which is authoritative over streamTerminalState) covers exactly
-		// the same set of requests the wrapper can synthesize/classify for.
-		const anthropicOutcomeTracker = isAnthropicMessagesSseResponse
-			? new AnthropicStreamOutcomeTracker()
-			: null;
+				});
+			},
+			onCancelError(error, reason) {
+				log.warn("anthropic_terminal_upstream_cancel_failed", {
+					requestId,
+					accountId: account?.id ?? null,
+					provider: ctx.provider.name,
+					reason,
+					errorType: error instanceof Error ? error.name : typeof error,
+				});
+			},
+			onTerminalState(state) {
+				streamTerminalState = state;
+				if (state === "truncated") {
+					log.warn("anthropic_stream_truncated_mid_content", {
+						requestId,
+						accountId: account?.id ?? null,
+						provider: ctx.provider.name,
+						statusCode: response.status,
+					});
+				} else if (state === "error") {
+					log.warn("anthropic_stream_in_band_error", {
+						requestId,
+						accountId: account?.id ?? null,
+						provider: ctx.provider.name,
+						statusCode: response.status,
+					});
+				}
+			},
+		};
 		const normalizedAttemptedModel = attemptedModel?.trim() ?? "";
 		const shouldNormalizeOpenRouterModel =
 			ctx.provider.name === "openrouter" &&
@@ -1255,21 +1242,8 @@ export async function forwardToClient(
 				false) &&
 			normalizedAttemptedModel.length > 0 &&
 			normalizedAttemptedModel.toLowerCase() !== "unknown";
-		// Normalize after terminal recovery so outcome tracking, the client, and
-		// the usage collector consume the same bytes.
-		const responseBody = shouldNormalizeOpenRouterModel
-			? createOpenRouterModelNormalizationStream(
-					terminalRecoveredBody,
-					normalizedAttemptedModel,
-				)
-			: terminalRecoveredBody;
 
-		const onChunk = (value: Uint8Array): void => {
-			anthropicOutcomeTracker?.push(value);
-			if (shouldProcessRequest) {
-				getUsageCollector().handleChunk(requestId, value);
-			}
-
+		const feedRateLimitSniffer = (value: Uint8Array): void => {
 			// Mid-stream rate-limit detection. The sniffer
 			// fires exactly once; after that feed() is a no-op.
 			if (account && rateLimitSniffer?.feed(value)) {
@@ -1289,7 +1263,7 @@ export async function forwardToClient(
 					// applied in proxy-operations.ts (3 sites) and
 					// response-processor.ts — closing the gap flagged on merged
 					// upstream PR #196 (greptile-apps).
-					const isKeepalive = isInternalProbe(requestHeaders, ctx, "keepalive");
+					const isKeepalive = isInternalProbe(requestHeaders, ctx);
 					if (isKeepalive) {
 						log.warn(
 							`Keepalive replay for ${account.name} hit mid-stream rate-limit — skipping cooldown (synthetic burst, not a real per-account rate limit)`,
@@ -1315,27 +1289,10 @@ export async function forwardToClient(
 				| { kind: "close" }
 				| { kind: "error"; error: Error }
 				| { kind: "cancel" },
+			anthropicOutcome: AnthropicStreamOutcome | undefined,
 		): void => {
 			if (streamTerminalHandled) return;
 			streamTerminalHandled = true;
-
-			const anthropicOutcome = anthropicOutcomeTracker?.finish();
-			options.qualityCompletion?.({
-				kind:
-					termination.kind === "cancel"
-						? "cancelled"
-						: termination.kind === "error"
-							? "failed"
-							: response.ok &&
-									(isDownstreamAnthropicMessagesStream
-										? anthropicCleanTerminalSuccessSeen
-										: streamTerminalState === "complete") &&
-									anthropicOutcome?.status === "completed" &&
-									anthropicOutcome.parseState === "clean" &&
-									!anthropicOutcome.truncatedTailSeen
-								? "validated-success"
-								: "truncated",
-			});
 			if (anthropicDegradedLifecycle) {
 				if (response.status === 529) {
 					anthropicDegradedLifecycle.settle(
@@ -1419,6 +1376,8 @@ export async function forwardToClient(
 					// purely additive observability for the new DB column.
 					streamTerminalState: streamTerminalState ?? null,
 				};
+				const generationStart = readGenerationStart(generationStartBody);
+				if (generationStart) endMsg.generationStart = generationStart;
 				// Fire-and-forget: handleEnd is async for DB writes but we don't block streaming
 				fireAndForgetEnd(endMsg, lifecycleCoordinator);
 			}
@@ -1458,37 +1417,120 @@ export async function forwardToClient(
 			}
 		};
 
-		const onClose = (): void => {
-			finishStream({ kind: "close" });
-		};
+		let passthroughBody: ReadableStream<Uint8Array>;
+		if (isAnthropicMessagesSseResponse && !shouldNormalizeOpenRouterModel) {
+			const usageCollector = shouldProcessRequest ? getUsageCollector() : null;
+			const fastDeltaUsageHandler =
+				usageCollector &&
+				typeof usageCollector.createFastAnthropicDeltaHandler === "function"
+					? usageCollector.createFastAnthropicDeltaHandler(requestId)
+					: null;
+			const emptyParsedFrames: readonly [] = [];
+			// Single-pass unified Anthropic SSE pipeline: collapses liveness,
+			// terminal recovery, outcome tracking, usage collection, and
+			// rate-limit sniffing onto one ReadableStream, one SseFrameBuffer,
+			// and one JSON.parse per frame (and adopts preflight's reader), with
+			// a strict zero-alloc fast path for plain ASCII content_block_delta chunks.
+			passthroughBody = createUnifiedAnthropicSseStream(response.body, {
+				liveness: livenessOptions,
+				terminalRecovery: terminalRecoveryOptions,
+				onFastMeaningfulDeltaChunk(value) {
+					if (fastDeltaUsageHandler) {
+						fastDeltaUsageHandler(value);
+					} else if (usageCollector) {
+						usageCollector.handleChunk(requestId, value, emptyParsedFrames);
+					}
+					if (account && rateLimitSniffer) {
+						if (rateLimitSniffer.isActive) {
+							feedRateLimitSniffer(value);
+						} else {
+							rateLimitSniffer.noteCleanLineTerminatedChunk?.();
+						}
+					}
+				},
+				onParsedChunk(value, parsedFrames) {
+					if (usageCollector) {
+						usageCollector.handleChunk(requestId, value, parsedFrames);
+					}
+					feedRateLimitSniffer(value);
+				},
+				onRawChunkFallback(value) {
+					if (usageCollector) {
+						usageCollector.handleChunk(requestId, value);
+					}
+					feedRateLimitSniffer(value);
+				},
+				onTailLinesFallback(tailText) {
+					if (
+						usageCollector &&
+						typeof usageCollector.handleAnthropicTailLines === "function"
+					) {
+						usageCollector.handleAnthropicTailLines(requestId, tailText);
+					}
+				},
+				onClose(outcome) {
+					finishStream({ kind: "close" }, outcome);
+				},
+				onError(err, outcome) {
+					finishStream({ kind: "error", error: err }, outcome);
+				},
+				onCancel(_reason, outcome) {
+					finishStream({ kind: "cancel" }, outcome);
+				},
+			});
+		} else {
+			const semanticallyBoundedBody = livenessOptions
+				? createAnthropicSemanticLivenessStream(response.body, livenessOptions)
+				: response.body;
+			const terminalRecoveredBody = isAnthropicMessagesSseResponse
+				? createAnthropicTerminalRecoveryStream(
+						semanticallyBoundedBody,
+						terminalRecoveryOptions,
+					)
+				: semanticallyBoundedBody;
+			// Observe the recovered stream so a safely synthesized message_stop is
+			// terminal evidence just like the real upstream event it replaces.
+			const anthropicOutcomeTracker = isAnthropicMessagesSseResponse
+				? new AnthropicStreamOutcomeTracker()
+				: null;
+			// Normalize after terminal recovery so outcome tracking, the client, and
+			// the usage collector consume the same bytes.
+			const responseBody = shouldNormalizeOpenRouterModel
+				? createOpenRouterModelNormalizationStream(
+						terminalRecoveredBody,
+						normalizedAttemptedModel,
+					)
+				: terminalRecoveredBody;
 
-		const onError = (err: Error): void => {
-			finishStream({ kind: "error", error: err });
-		};
+			const onChunk = (value: Uint8Array): void => {
+				anthropicOutcomeTracker?.push(value);
+				if (shouldProcessRequest) {
+					getUsageCollector().handleChunk(requestId, value);
+				}
+				feedRateLimitSniffer(value);
+			};
 
-		const onCancel = (_reason: unknown): void => {
-			// stream-tee.ts's teeStream() invokes this onCancel callback
-			// synchronously BEFORE it propagates the cancel to the wrapped
-			// stream via reader.cancel(reason) (see its cancel() handler).
-			// createAnthropicTerminalRecoveryStream's own cancel() handler
-			// — which sets streamTerminalState to "client_cancelled" via
-			// fireTerminalState()/onTerminalState — only runs as part of
-			// that later reader.cancel() call. Reading streamTerminalState
-			// synchronously here would always observe it as still null.
-			// Defer to the next microtask: by then the synchronous portion
-			// of the underlying stream's cancel() handler (which runs
-			// synchronously within reader.cancel(), before any microtask
-			// can execute) has already set streamTerminalState.
-			queueMicrotask(() => finishStream({ kind: "cancel" }));
-		};
-
-		const passthroughBody = teeStream(responseBody, {
-			collect: false,
-			onChunk,
-			onClose,
-			onError,
-			onCancel,
-		});
+			passthroughBody = teeStream(responseBody, {
+				collect: false,
+				onChunk,
+				onClose: () => {
+					finishStream({ kind: "close" }, anthropicOutcomeTracker?.finish());
+				},
+				onError: (err: Error) => {
+					finishStream(
+						{ kind: "error", error: err },
+						anthropicOutcomeTracker?.finish(),
+					);
+				},
+				onCancel: () => {
+					// Defer one microtask so underlying terminal-recovery cancel()
+					// sets streamTerminalState before finishStream reads it.
+					queueMicrotask(() =>
+						finishStream({ kind: "cancel" }, anthropicOutcomeTracker?.finish()),
+					);
+				},
+			});
+		}
 
 		const clientResponse = new Response(passthroughBody, {
 			status: response.status,
@@ -1509,7 +1551,6 @@ export async function forwardToClient(
 	 *  NON-STREAMING RESPONSES — read body in background, send END once
 	 *********************************************************************/
 	if (!response.body) {
-		options.qualityCompletion?.({ kind: "failed" });
 		if (shouldProcessRequest) {
 			logNonStreamingUpstream403(
 				requestId,
@@ -1533,7 +1574,16 @@ export async function forwardToClient(
 					requestId,
 					...(terminalError ? {} : { responseBody: null }),
 					success,
-					...(!success && terminalError ? { error: terminalError } : {}),
+					// A forwarded upstream failure records its status as the cause
+					// (#756); payload storage is off in production, so without it
+					// the row says nothing about why it failed.
+					...(!success
+						? {
+								error:
+									terminalError ??
+									describeUpstreamFailure(null, response.status),
+							}
+						: {}),
 				},
 				lifecycleCoordinator,
 			);
@@ -1570,10 +1620,6 @@ export async function forwardToClient(
 	}
 
 	const MAX_NON_STREAM_BODY_BYTES = 256 * 1024; // 256KB cap for stored body
-	// A separate, enforced validation budget, never a delivery limit. Oversized
-	// nonstream responses pass through in full but cannot certify a durable home.
-	// Streaming responses retain their existing incremental terminal observer.
-	const MAX_QUALITY_VALIDATION_BYTES = 8 * 1024 * 1024;
 
 	// A non-streaming body can terminate with EOF, an upstream read error, or
 	// downstream cancellation. Observe each response at most once so a
@@ -1592,36 +1638,12 @@ export async function forwardToClient(
 	};
 
 	const passthroughBody = teeStream(response.body, {
-		maxBytes: options.qualityCompletion
-			? MAX_QUALITY_VALIDATION_BYTES
-			: MAX_NON_STREAM_BODY_BYTES,
-		onClose(buffered, truncated) {
-			const validationBuf = combineChunks(buffered);
-			const cappedBuf = validationBuf.subarray(0, MAX_NON_STREAM_BODY_BYTES);
-			if (options.qualityCompletion) {
-				let valid = false;
-				try {
-					// Never parse a capped prefix, even if that prefix is valid JSON.
-					const message = truncated
-						? null
-						: JSON.parse(validationBuf.toString("utf-8"));
-					valid =
-						response.ok &&
-						message !== null &&
-						message.type === "message" &&
-						message.role === "assistant" &&
-						typeof message.id === "string" &&
-						Array.isArray(message.content) &&
-						["end_turn", "tool_use", "max_tokens", "stop_sequence"].includes(
-							message.stop_reason,
-						);
-				} catch {
-					/* Invalid/truncated JSON is not terminal success. */
-				}
-				options.qualityCompletion({
-					kind: valid ? "validated-success" : "failed",
-				});
-			}
+		maxBytes: MAX_NON_STREAM_BODY_BYTES,
+		onClose(buffered) {
+			const cappedBuf = combineChunks(buffered).subarray(
+				0,
+				MAX_NON_STREAM_BODY_BYTES,
+			);
 			if (shouldProcessRequest) {
 				observeNonStreaming403(cappedBuf);
 			}
@@ -1665,7 +1687,13 @@ export async function forwardToClient(
 										: null,
 							}),
 					success,
-					...(!success && terminalError ? { error: terminalError } : {}),
+					...(!success
+						? {
+								error:
+									terminalError ??
+									describeUpstreamFailure(cappedBuf, response.status),
+							}
+						: {}),
 				},
 				lifecycleCoordinator,
 			);
@@ -1673,7 +1701,6 @@ export async function forwardToClient(
 		onError(err) {
 			if (shouldProcessRequest) observeNonStreaming403(null);
 			anthropicDegradedLifecycle?.settle("failed");
-			options.qualityCompletion?.({ kind: "failed" });
 			if (!shouldProcessRequest) return;
 			fireAndForgetEnd(
 				{
@@ -1688,7 +1715,6 @@ export async function forwardToClient(
 		onCancel() {
 			if (shouldProcessRequest) observeNonStreaming403(null);
 			anthropicDegradedLifecycle?.settle("cancelled");
-			options.qualityCompletion?.({ kind: "cancelled" });
 			if (!shouldProcessRequest) return;
 			fireAndForgetEnd(
 				{

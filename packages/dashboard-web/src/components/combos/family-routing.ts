@@ -4,7 +4,7 @@ import {
 	isFamilyAliasModel,
 	LATEST_MODEL_BY_FAMILY,
 	resolveFamilyAliasModel,
-} from "@better-ccflare/core";
+} from "@hov-router/core";
 import type {
 	Combo,
 	ComboEnrollmentRule,
@@ -19,8 +19,7 @@ import type {
 	ComboSlot,
 	EffectiveComboMemberView,
 	EffectiveComboRoutingView,
-} from "@better-ccflare/types";
-import { useModelOptions } from "../../hooks/queries";
+} from "@hov-router/types";
 import {
 	routingAvailabilityLabel,
 	routingReasonLabel,
@@ -189,13 +188,6 @@ export function familyModelOptions(
 		seen.add(id);
 		return true;
 	});
-}
-
-/** Family-filtered choices backed by the shared live-catalog hook. */
-export function useFamilyModelOptions(
-	family: ComboFamily,
-): FamilyRoutingModelOption[] {
-	return familyModelOptions(family, useModelOptions());
 }
 
 /** Result of resolving whether a stored policy model value is a bare family alias. */

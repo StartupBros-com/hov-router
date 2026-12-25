@@ -1,11 +1,16 @@
-import { DEFAULT_AGENT_MODEL } from "@better-ccflare/core";
-import type {
-	Agent,
-	AgentTool,
-	AgentUpdatePayload,
-} from "@better-ccflare/types";
-import { ALL_TOOLS } from "@better-ccflare/types";
-import { Cpu, Edit3, FileText, Palette, Save, Shield, X } from "lucide-react";
+import { DEFAULT_AGENT_MODEL } from "@hov-router/core";
+import type { Agent, AgentTool, AgentUpdatePayload } from "@hov-router/types";
+import { ALL_TOOLS } from "@hov-router/types";
+import {
+	Check,
+	Cpu,
+	Edit3,
+	FileText,
+	Palette,
+	Save,
+	Shield,
+	X,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { TOOL_PRESETS } from "../../constants";
 import {
@@ -26,6 +31,7 @@ import {
 import { Label } from "../ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import { AgentModelPreferenceSelect } from "./AgentModelPreferenceSelect";
+import { AGENT_COLOR_CLASSES, AGENT_COLOR_NAMES } from "./agent-colors";
 import { ModelSelect } from "./ModelSelect";
 
 interface AgentEditDialogProps {
@@ -36,7 +42,6 @@ interface AgentEditDialogProps {
 
 type ToolPresetMode = keyof typeof TOOL_PRESETS;
 
-// Helper function to get all combinations of array elements
 function getCombinations<T>(arr: T[], size: number): T[][] {
 	if (size === 0) return [[]];
 	if (size > arr.length) return [];
@@ -60,18 +65,66 @@ function getCombinations<T>(arr: T[], size: number): T[][] {
 	return result;
 }
 
-const COLORS = [
-	{ name: "gray", class: "bg-gray-500" },
-	{ name: "blue", class: "bg-blue-500" },
-	{ name: "green", class: "bg-green-500" },
-	{ name: "yellow", class: "bg-yellow-500" },
-	{ name: "orange", class: "bg-orange-500" },
-	{ name: "red", class: "bg-red-500" },
-	{ name: "purple", class: "bg-purple-500" },
-	{ name: "pink", class: "bg-pink-500" },
-	{ name: "indigo", class: "bg-indigo-500" },
-	{ name: "cyan", class: "bg-cyan-500" },
-];
+/** Decorative tick for a toggle button; the button's aria-pressed carries the state. */
+function ToolTick({ checked }: { checked: boolean }) {
+	return (
+		<span
+			aria-hidden="true"
+			className={cn(
+				"mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border",
+				checked
+					? "border-primary bg-primary text-primary-foreground"
+					: "border-border",
+			)}
+		>
+			{checked && <Check className="h-3 w-3" />}
+		</span>
+	);
+}
+
+/** The theme colour picker: a named toggle button for each palette colour. */
+export function AgentColorSwatches({
+	color,
+	onColorChange,
+}: {
+	color: string;
+	onColorChange: (color: string) => void;
+}) {
+	return (
+		<div className="grid grid-cols-5 gap-3">
+			{AGENT_COLOR_NAMES.map((name) => {
+				const selected = color === name;
+				return (
+					<button
+						key={name}
+						type="button"
+						aria-label={name.charAt(0).toUpperCase() + name.slice(1)}
+						aria-pressed={selected}
+						onClick={() => onColorChange(name)}
+						className={cn(
+							"relative h-12 min-w-11 rounded-lg border-2 transition-all",
+							"hover:scale-105 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2",
+							selected ? "border-primary shadow-lg" : "border-transparent",
+						)}
+					>
+						<div
+							className={cn(
+								"h-full w-full rounded-md",
+								AGENT_COLOR_CLASSES[name].swatch,
+								"opacity-90",
+							)}
+						/>
+						{selected && (
+							<div className="absolute inset-0 flex items-center justify-center">
+								<div className="h-3 w-3 rounded-full bg-white shadow-sm" />
+							</div>
+						)}
+					</button>
+				);
+			})}
+		</div>
+	);
+}
 
 const TOOL_MODE_INFO = {
 	all: {
@@ -119,7 +172,6 @@ export function AgentEditDialog({
 			: (agent.frontmatterModel ?? AGENT_DEFAULT_MODEL_SENTINEL);
 	const [modelValue, setModelValue] = useState(initialModelValue);
 
-	// Initialize selected modes based on current tools
 	const [selectedModes, setSelectedModes] = useState<Set<ToolPresetMode>>(
 		() => {
 			if (!agent.tools || agent.tools.length === 0) {
@@ -129,7 +181,6 @@ export function AgentEditDialog({
 			const toolsSet = new Set(agent.tools);
 			const matchingModes = new Set<ToolPresetMode>();
 
-			// First, try to find exact matches with single presets
 			for (const [mode, presetTools] of Object.entries(TOOL_PRESETS)) {
 				if (mode === "all") continue;
 				const presetSet = new Set(presetTools);
@@ -141,7 +192,6 @@ export function AgentEditDialog({
 				}
 			}
 
-			// If we found exact single preset matches, return them
 			if (matchingModes.size > 0) {
 				return matchingModes;
 			}
@@ -151,7 +201,6 @@ export function AgentEditDialog({
 				(m) => m !== "all",
 			) as ToolPresetMode[];
 
-			// Try all combinations of presets to find exact matches
 			for (let i = 1; i <= presetModes.length; i++) {
 				const combinations = getCombinations(presetModes, i);
 				for (const combo of combinations) {
@@ -159,7 +208,6 @@ export function AgentEditDialog({
 					for (const mode of combo) {
 						for (const tool of TOOL_PRESETS[mode]) comboTools.add(tool);
 					}
-					// Check if this combination exactly matches our tools
 					if (
 						comboTools.size === toolsSet.size &&
 						[...toolsSet].every((tool) => comboTools.has(tool))
@@ -191,7 +239,6 @@ export function AgentEditDialog({
 		return false;
 	});
 
-	// Compute effective tools based on selected modes
 	const effectiveTools = useMemo(() => {
 		if (isCustomMode) {
 			return customTools;
@@ -214,7 +261,6 @@ export function AgentEditDialog({
 		const newModes = new Set(selectedModes);
 
 		if (mode === "all") {
-			// If selecting "all", clear other selections
 			if (newModes.has("all")) {
 				newModes.delete("all");
 			} else {
@@ -222,19 +268,16 @@ export function AgentEditDialog({
 				newModes.add("all");
 			}
 		} else {
-			// Toggle the mode
 			if (newModes.has(mode)) {
 				newModes.delete(mode);
 			} else {
 				newModes.add(mode);
-				// Remove "all" if selecting specific modes
 				newModes.delete("all");
 			}
 		}
 
 		setSelectedModes(newModes);
 
-		// Calculate the tools from the new preset selection
 		const newToolSet = new Set<AgentTool>();
 		for (const m of newModes) {
 			if (m !== "all") {
@@ -242,7 +285,6 @@ export function AgentEditDialog({
 			}
 		}
 
-		// Check if custom tools match the new preset selection
 		const customToolSet = new Set(customTools);
 		const hasExtraTools = [...customToolSet].some(
 			(tool) => !newToolSet.has(tool),
@@ -253,10 +295,8 @@ export function AgentEditDialog({
 
 		// Only stay in custom mode if we have extra tools that aren't in the presets
 		if (isCustomMode && hasExtraTools && newModes.size > 0) {
-			// Stay in custom mode but update the selection
 			setIsCustomMode(true);
 		} else {
-			// Switch to preset mode
 			setIsCustomMode(false);
 			setCustomTools(Array.from(newToolSet));
 		}
@@ -268,10 +308,8 @@ export function AgentEditDialog({
 			setCustomTools(effectiveTools);
 			setIsCustomMode(true);
 		} else {
-			// Exiting custom mode - try to find matching presets
 			const toolSet = new Set(customTools);
 
-			// Try to find matching preset combinations
 			const presetModes = Object.keys(TOOL_PRESETS).filter(
 				(m) => m !== "all",
 			) as ToolPresetMode[];
@@ -283,12 +321,10 @@ export function AgentEditDialog({
 					for (const mode of combo) {
 						for (const tool of TOOL_PRESETS[mode]) comboTools.add(tool);
 					}
-					// Check if this combination exactly matches our tools
 					if (
 						comboTools.size === toolSet.size &&
 						[...toolSet].every((tool) => comboTools.has(tool))
 					) {
-						// Found a matching preset combination
 						setSelectedModes(new Set(combo));
 						setIsCustomMode(false);
 						return;
@@ -296,7 +332,6 @@ export function AgentEditDialog({
 				}
 			}
 
-			// If no exact match found, just exit custom mode with empty selection
 			setSelectedModes(new Set());
 			setIsCustomMode(false);
 		}
@@ -362,10 +397,8 @@ export function AgentEditDialog({
 
 		setCustomTools(newTools);
 
-		// Check if the new tool selection matches any preset combination
 		const newToolSet = new Set(newTools);
 
-		// Try to find matching preset combinations
 		const presetModes = Object.keys(TOOL_PRESETS).filter(
 			(m) => m !== "all",
 		) as ToolPresetMode[];
@@ -377,12 +410,10 @@ export function AgentEditDialog({
 				for (const mode of combo) {
 					for (const tool of TOOL_PRESETS[mode]) comboTools.add(tool);
 				}
-				// Check if this combination exactly matches our tools
 				if (
 					comboTools.size === newToolSet.size &&
 					[...newToolSet].every((tool) => comboTools.has(tool))
 				) {
-					// Found a matching preset combination
 					setSelectedModes(new Set(combo));
 					setIsCustomMode(false);
 					return;
@@ -390,7 +421,6 @@ export function AgentEditDialog({
 			}
 		}
 
-		// No matching preset combination found, stay in custom mode
 		setIsCustomMode(true);
 	};
 
@@ -422,20 +452,20 @@ export function AgentEditDialog({
 				</DialogHeader>
 
 				<Tabs defaultValue="general" className="flex-1 overflow-y-auto">
-					<TabsList className="grid w-full grid-cols-4">
-						<TabsTrigger value="general" className="gap-2">
+					<TabsList className="grid h-auto w-full grid-cols-4">
+						<TabsTrigger value="general" className="min-h-11 gap-2">
 							<FileText className="h-4 w-4" />
 							General
 						</TabsTrigger>
-						<TabsTrigger value="description" className="gap-2">
+						<TabsTrigger value="description" className="min-h-11 gap-2">
 							<Edit3 className="h-4 w-4" />
 							Description
 						</TabsTrigger>
-						<TabsTrigger value="tools" className="gap-2">
+						<TabsTrigger value="tools" className="min-h-11 gap-2">
 							<Shield className="h-4 w-4" />
 							Tools
 						</TabsTrigger>
-						<TabsTrigger value="prompt" className="gap-2">
+						<TabsTrigger value="prompt" className="min-h-11 gap-2">
 							<Cpu className="h-4 w-4" />
 							Prompt
 						</TabsTrigger>
@@ -452,6 +482,8 @@ export function AgentEditDialog({
 									value={modelValue}
 									onValueChange={setModelValue}
 									placeholder="Select a model"
+									triggerClassName="h-11"
+									ariaLabel="Default Model (agent file)"
 									defaultItem={{
 										label: "Inherit (session model)",
 										badgeLabel: "Inherited",
@@ -469,7 +501,10 @@ export function AgentEditDialog({
 								<Label className="text-base font-medium">
 									Model Preference (proxy override)
 								</Label>
-								<AgentModelPreferenceSelect agent={agent} />
+								<AgentModelPreferenceSelect
+									agent={agent}
+									triggerClassName="h-11"
+								/>
 								<p className="text-xs text-muted-foreground">
 									Proxy override — applies immediately, stored in the database,
 									never written to the agent file.
@@ -482,35 +517,7 @@ export function AgentEditDialog({
 									<Palette className="h-4 w-4" />
 									Theme Color
 								</Label>
-								<div className="grid grid-cols-5 gap-3">
-									{COLORS.map(({ name, class: colorClass }) => (
-										<button
-											key={name}
-											type="button"
-											onClick={() => setColor(name)}
-											className={cn(
-												"relative h-12 rounded-lg border-2 transition-all",
-												"hover:scale-105 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2",
-												color === name
-													? "border-primary shadow-lg"
-													: "border-transparent",
-											)}
-										>
-											<div
-												className={cn(
-													"h-full w-full rounded-md",
-													colorClass,
-													"opacity-90",
-												)}
-											/>
-											{color === name && (
-												<div className="absolute inset-0 flex items-center justify-center">
-													<div className="h-3 w-3 rounded-full bg-white shadow-sm" />
-												</div>
-											)}
-										</button>
-									))}
-								</div>
+								<AgentColorSwatches color={color} onColorChange={setColor} />
 							</div>
 						</TabsContent>
 
@@ -568,6 +575,7 @@ export function AgentEditDialog({
 													type="button"
 													onClick={() => handleModeToggle(mode)}
 													disabled={isCustomMode}
+													aria-pressed={isSelected && !isCustomMode}
 													className={cn(
 														"relative flex items-start gap-4 rounded-lg border p-4 text-left transition-all",
 														"hover:bg-accent/50",
@@ -577,13 +585,7 @@ export function AgentEditDialog({
 														isCustomMode && "opacity-50 cursor-not-allowed",
 													)}
 												>
-													<input
-														type="checkbox"
-														checked={isSelected && !isCustomMode}
-														onChange={() => {}}
-														className="mt-0.5 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-														disabled={isCustomMode}
-													/>
+													<ToolTick checked={isSelected && !isCustomMode} />
 													<div className="text-2xl">{info.icon}</div>
 													<div className="flex-1 space-y-1">
 														<div className="font-medium">{info.label}</div>
@@ -607,6 +609,7 @@ export function AgentEditDialog({
 									<button
 										type="button"
 										onClick={handleCustomModeToggle}
+										aria-pressed={isCustomMode}
 										className={cn(
 											"relative flex items-start gap-4 rounded-lg border p-4 text-left transition-all w-full",
 											"hover:bg-accent/50",
@@ -615,12 +618,7 @@ export function AgentEditDialog({
 												: "border-border",
 										)}
 									>
-										<input
-											type="checkbox"
-											checked={isCustomMode}
-											onChange={() => {}}
-											className="mt-0.5 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-										/>
+										<ToolTick checked={isCustomMode} />
 										<div className="text-2xl">⚙️</div>
 										<div className="flex-1 space-y-1">
 											<div className="font-medium">Custom Selection</div>
@@ -641,7 +639,7 @@ export function AgentEditDialog({
 													<Button
 														type="button"
 														variant="ghost"
-														size="sm"
+														size="touch-sm"
 														onClick={() => setCustomTools(ALL_TOOLS)}
 													>
 														Select All
@@ -649,7 +647,7 @@ export function AgentEditDialog({
 													<Button
 														type="button"
 														variant="ghost"
-														size="sm"
+														size="touch-sm"
 														onClick={() => setCustomTools([])}
 													>
 														Clear
@@ -660,13 +658,13 @@ export function AgentEditDialog({
 												{ALL_TOOLS.map((tool) => (
 													<label
 														key={tool}
-														className="flex items-center gap-3 p-2 rounded-md hover:bg-accent cursor-pointer"
+														className="flex min-h-11 items-center gap-3 p-2 rounded-md hover:bg-accent hover:text-accent-foreground cursor-pointer"
 													>
 														<input
 															type="checkbox"
 															checked={customTools.includes(tool)}
 															onChange={() => handleToolToggle(tool)}
-															className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+															className="h-4 w-4 rounded border-border text-primary focus:ring-primary"
 														/>
 														<span className="text-sm">{tool}</span>
 													</label>
@@ -700,17 +698,28 @@ export function AgentEditDialog({
 					</div>
 				</Tabs>
 
+				{updateAgent.isError && (
+					<p role="alert" className="text-sm text-destructive">
+						Could not save this agent. Your changes are still here; try again.
+					</p>
+				)}
+
 				<DialogFooter className="border-t pt-6">
 					<Button
 						variant="outline"
+						size="touch"
 						onClick={() => onOpenChange(false)}
 						disabled={updateAgent.isPending}
 					>
-						<X className="h-4 w-4 mr-2" />
+						<X />
 						Cancel
 					</Button>
-					<Button onClick={handleSave} disabled={updateAgent.isPending}>
-						<Save className="h-4 w-4 mr-2" />
+					<Button
+						size="touch"
+						onClick={handleSave}
+						disabled={updateAgent.isPending}
+					>
+						<Save />
 						{updateAgent.isPending ? "Saving..." : "Save Changes"}
 					</Button>
 				</DialogFooter>

@@ -68,36 +68,29 @@ jobs:
 		expect(exposesSecretsToPullRequestCode(unsafeFixture)).toBe(true);
 	});
 
-	test("disables persisted checkout credentials for the surviving review", async () => {
-		const workflow = await Bun.file(
-			join(workflowsDir, "claude-code-review.yml"),
-		).text();
-
-		expect(workflow).toContain("uses: actions/checkout@v5");
-		expect(workflow).toContain("persist-credentials: false");
-	});
-
-	test("routes only canonical main pushes and dispatches to trusted ARC", async () => {
+	test("runs the foundation gate on GitHub-hosted runners only", async () => {
 		const workflow = Bun.YAML.parse(
 			await Bun.file(join(workflowsDir, "managed-routing-postgres.yml")).text(),
 		) as { jobs: Record<string, { "runs-on": unknown }> };
 
-		// Configuration contract, not proof of the server-side runner-group restriction.
-		expect(workflow.jobs["managed-routing-foundation"]["runs-on"]).toBe(
-			"${{ github.repository == 'StartupBros-com/better-ccflare' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'linux-x64-bccf-main' || 'ubuntu-latest' }}",
+		// The self-hosted main-branch lane (linux-x64-bccf-main) was retired with
+		// the move out of StartupBros-com; no job here may route to LAN hardware.
+		// The image is pinned to the production host's Ubuntu release so the suite
+		// runs production's bash and coreutils. ubuntu-latest moved to 26.04 on
+		// 2026-11-17 (bash 5.3, uutils date; #880). Move the pin with production.
+		expect(Object.values(workflow.jobs).map((job) => job["runs-on"])).toEqual(
+			["tests", "checks", "gate"].map(() => "ubuntu-24.04"),
 		);
 	});
 
-	test("preserves the managed-routing PostgreSQL gate and exact Bun pin", async () => {
+	test("preserves the managed-routing foundation gate and exact Bun pin", async () => {
 		const workflow = await Bun.file(
 			join(workflowsDir, "managed-routing-postgres.yml"),
 		).text();
 
 		expect(workflow).toContain("managed-routing-foundation:");
-		expect(workflow).toContain("image: postgres:16");
-		expect(workflow).toContain(
-			"DATABASE_URL: postgresql://postgres:postgres@localhost:5432/better_ccflare_test",
-		);
+		expect(workflow).not.toContain("services:");
+		expect(workflow).not.toContain("image: postgres");
 		expect(workflow).toContain("bun-version-file: .bun-version");
 		expect(workflow).toContain(
 			`run: test "$(bun --version)" = "$(tr -d '[:space:]' < .bun-version)"`,

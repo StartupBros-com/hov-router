@@ -1,10 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import type { AnthropicUsageData, UsageLimit } from "@better-ccflare/types";
+import type { AnthropicUsageData, UsageLimit } from "@hov-router/types";
 import {
 	collectAnthropicLimitRows,
 	collectAnthropicUsageRows,
 	describeBindingConstraint,
 	displayLabel,
+	formatRateLimitStatus,
 	formatWindowName,
 	isUsageWindow,
 	isWeeklyWindow,
@@ -346,7 +347,7 @@ describe("collectAnthropicLimitRows — scoped identity (Greptile P2)", () => {
 			s("Fable 1"),
 		]);
 		const windows = rows.map((r) => r.window);
-		expect(new Set(windows).size).toBe(3); // all distinct, no collision
+		expect(new Set(windows).size).toBe(3);
 		expect(windows[0]).toBe("seven_day_fable");
 	});
 
@@ -450,5 +451,28 @@ describe("describeBindingConstraint", () => {
 			"five_hour",
 		);
 		expect(display?.resetAtMs).toBeNull();
+	});
+});
+
+describe("formatRateLimitStatus", () => {
+	it("humanizes the enum and converts minutes to a duration", () => {
+		expect(formatRateLimitStatus("usage_exhausted (2757m)")).toBe(
+			"Usage exhausted, resets in 45h 57m",
+		);
+		expect(formatRateLimitStatus("allowed (1433m)")).toBe(
+			"Allowed, resets in 23h 53m",
+		);
+		expect(formatRateLimitStatus("Rate limited (3m)")).toBe(
+			"Rate limited, resets in 3m",
+		);
+	});
+
+	it("keeps warnings distinct without promising available provider capacity", () => {
+		expect(formatRateLimitStatus("allowed")).toBe("Allowed");
+		expect(formatRateLimitStatus("allowed_warning")).toBe(
+			"Allowed with warning",
+		);
+		expect(formatRateLimitStatus("OK")).toBe("OK");
+		expect(formatRateLimitStatus("usage_exhausted")).toBe("Usage exhausted");
 	});
 });

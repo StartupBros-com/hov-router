@@ -1,29 +1,109 @@
 import { afterAll, expect, it, mock, spyOn } from "bun:test";
-import "@better-ccflare/core";
+import "@hov-router/core";
 import {
 	AsyncDbWriter,
-	CacheHealthRepository,
+	type BunSqlAdapter,
 	DatabaseOperations,
-} from "@better-ccflare/database";
-import type { Account, RequestResponse } from "@better-ccflare/types";
+} from "@hov-router/database";
+import type { Account, RequestResponse } from "@hov-router/types";
 import type { ProxyContext } from "../handlers";
 import type { StartMessage } from "../worker-messages";
 
 // Isolate the pricing catalogue, not the protocol/accounting path: these
 // fixtures must never fetch models.dev or contact an inference provider.
-const actualCore = await import("@better-ccflare/core");
-mock.module("@better-ccflare/core", () => ({
+const actualCore = await import("@hov-router/core");
+mock.module("@hov-router/core", () => ({
 	...actualCore,
 	isModelPriced: async () => false,
 	estimateCostUSD: async () => 0,
 }));
-afterAll(() => mock.module("@better-ccflare/core", () => actualCore));
+afterAll(() => mock.module("@hov-router/core", () => actualCore));
 const usageCollectorModule = await import("../usage-collector");
 const { UsageCollector } = usageCollectorModule;
 const { forwardToClient } = await import("../response-handler");
 
+interface CacheAccountingSummary {
+	scope: { model: string; accountGeneration: number };
+	eligible: number;
+	measured: number;
+	missing: number;
+	failed: number;
+	internal: number;
+	inputTokens: number;
+	cacheReadTokens: number;
+}
+
+/**
+ * Summarize persisted server-owned cache-accounting columns directly from the
+ * `requests` table (replaces the retired CacheHealthRepository in tests).
+ */
+async function summarizePersistedCacheAccounting(
+	adapter: BunSqlAdapter,
+): Promise<CacheAccountingSummary[]> {
+	const rows = await adapter.queryMain<{
+		account_generation: number | null;
+		model: string | null;
+		routed_model: string | null;
+		success: number;
+		internal_origin: number | null;
+		cache_health_native: number | null;
+		input_tokens: number | null;
+		prompt_tokens: number | null;
+		cache_read_input_tokens: number | null;
+		cache_creation_input_tokens: number | null;
+	}>(
+		`SELECT account_generation, model, routed_model, success,
+			internal_origin, cache_health_native, input_tokens, prompt_tokens,
+			cache_read_input_tokens, cache_creation_input_tokens
+		FROM requests`,
+	);
+	const grouped = new Map<string, CacheAccountingSummary>();
+	for (const row of rows) {
+		const effectiveModel =
+			row.model && row.model.trim().length > 0
+				? row.model.trim()
+				: (row.routed_model?.trim() ?? "");
+		const accountGeneration = row.account_generation ?? 0;
+		const key = `${accountGeneration}:${effectiveModel}`;
+		let summary = grouped.get(key);
+		if (!summary) {
+			summary = {
+				scope: { model: effectiveModel, accountGeneration },
+				eligible: 0,
+				measured: 0,
+				missing: 0,
+				failed: 0,
+				internal: 0,
+				inputTokens: 0,
+				cacheReadTokens: 0,
+			};
+			grouped.set(key, summary);
+		}
+		if (row.internal_origin === 1) {
+			summary.internal += 1;
+			continue;
+		}
+		if (row.success !== 1) {
+			summary.failed += 1;
+			continue;
+		}
+		summary.eligible += 1;
+		const hasUsage =
+			row.input_tokens !== null && row.cache_read_input_tokens !== null;
+		if (hasUsage) {
+			summary.measured += 1;
+			summary.inputTokens += row.input_tokens ?? 0;
+			summary.cacheReadTokens += row.cache_read_input_tokens ?? 0;
+		} else {
+			summary.missing += 1;
+		}
+	}
+	return [...grouped.values()];
+}
+
 it("persists server-owned accounting even when a successful completion has no usage", async () => {
-	// This fixture must always use its own SQLite database, even in a PG job.
+	// This fixture must always use its own SQLite database, even with an
+	// ambient DATABASE_URL.
 	const ambientUrl = process.env.DATABASE_URL;
 	let db: DatabaseOperations;
 	try {
@@ -60,7 +140,6 @@ it("persists server-owned accounting even when a successful completion has no us
 			isStream: false,
 			providerName: "codex",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: "Cache A",
 			agentUsed: null,
 			originalModel: null,
@@ -104,10 +183,7 @@ it("persists server-owned accounting even when a successful completion has no us
 		});
 		await collector.drain();
 		await adapter.run("UPDATE requests SET timestamp = 1800000000000");
-		const rows = await new CacheHealthRepository(adapter).fetchBuckets(
-			1_800_000_000_000,
-			1_800_000_600_000,
-		);
+		const rows = await summarizePersistedCacheAccounting(adapter);
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({
 			scope: { model: "physical", accountGeneration: 1 },
@@ -176,7 +252,7 @@ async function forwardAccountingFixture(options: {
 			"content-type": options.stream ? "text/event-stream" : "application/json",
 		});
 		if (options.stream && options.native !== false) {
-			headers.set("x-better-ccflare-codex-response-format", "responses-api");
+			headers.set("x-hov-router-codex-response-format", "responses-api");
 		}
 		const bytes = new TextEncoder().encode(options.body);
 		let offset = 0;
@@ -246,15 +322,12 @@ async function forwardAccountingFixture(options: {
 		}
 		const summary = await summarized;
 		await collector.drain();
-		const row = await adapter.get<PersistedAccounting>(
+		const row = await adapter.getMain<PersistedAccounting>(
 			"SELECT model, routed_model, success, stream_terminal_state, input_tokens, prompt_tokens, cache_read_input_tokens, output_tokens FROM requests WHERE id = 'cache-forwarded'",
 		);
 		expect(row).not.toBeNull();
 		await adapter.run("UPDATE requests SET timestamp = 1800000000000");
-		const buckets = await new CacheHealthRepository(adapter).fetchBuckets(
-			1_800_000_000_000,
-			1_800_000_600_000,
-		);
+		const buckets = await summarizePersistedCacheAccounting(adapter);
 		expect(reportCandidateFailure).not.toHaveBeenCalled();
 		expect(reportCandidateSuccess).not.toHaveBeenCalled();
 		return { row: row!, summary, buckets };
@@ -495,7 +568,7 @@ it("does not let a client format header reclassify a transformed Anthropic strea
 		stream: true,
 		native: false,
 		requestHeaders: new Headers({
-			"x-better-ccflare-codex-response-format": "responses-api",
+			"x-hov-router-codex-response-format": "responses-api",
 		}),
 	});
 	expect(row).toMatchObject({ success: 1, stream_terminal_state: "complete" });

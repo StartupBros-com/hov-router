@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { getProvider } from "@better-ccflare/providers";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import { getProvider } from "@hov-router/providers";
+import type { Account, RequestMeta } from "@hov-router/types";
 import { proxyWithAccount } from "../proxy-operations";
 import type { ProxyContext } from "../proxy-types";
 
@@ -51,7 +51,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -113,7 +112,7 @@ function makeProxyContext(stubProvider?: unknown): ProxyContext {
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -175,20 +174,20 @@ describe("proxyWithAccount — Zai in-stream 1305 overload detection", () => {
 	let originalFetch: typeof globalThis.fetch;
 	const savedEnv: Record<string, string | undefined> = {};
 	const ENV_KEYS = [
-		"CCFLARE_OVERLOAD_RETRY_ENABLED",
-		"CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS",
-		"CCFLARE_OVERLOAD_RETRY_BASE_MS",
-		"CCFLARE_OVERLOAD_RETRY_MAX_MS",
+		"HOV_ROUTER_OVERLOAD_RETRY_ENABLED",
+		"HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS",
+		"HOV_ROUTER_OVERLOAD_RETRY_BASE_MS",
+		"HOV_ROUTER_OVERLOAD_RETRY_MAX_MS",
 	];
 
 	beforeEach(() => {
 		expect(getProvider("zai")).toBeDefined();
 		originalFetch = globalThis.fetch;
 		for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
-		process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = "true";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = "true";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
 	});
 
 	afterEach(() => {
@@ -221,7 +220,7 @@ describe("proxyWithAccount — Zai in-stream 1305 overload detection", () => {
 	});
 
 	it("converts to a synthetic 429 after exhausting 1305 retries and fails over (no next account)", async () => {
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
 		let fetchCount = 0;
 		const result = await run(
 			makeAccount(),
@@ -261,7 +260,7 @@ describe("proxyWithAccount — Zai in-stream 1305 overload detection", () => {
 			},
 			makeProxyContext(),
 			makeRequestMeta({
-				headers: new Headers({ "x-better-ccflare-keepalive": "true" }),
+				headers: new Headers({ "x-hov-router-keepalive": "true" }),
 			}),
 		);
 		// The unrecognized 1305 stream passes straight through untouched: a

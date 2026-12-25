@@ -2,9 +2,12 @@ import {
 	BedrockClient,
 	ListInferenceProfilesCommand,
 } from "@aws-sdk/client-bedrock";
-import { Logger } from "@better-ccflare/logger";
-import type { Account } from "@better-ccflare/types";
-import { createBedrockCredentialChain, parseBedrockConfig } from "./index";
+import { Logger } from "@hov-router/logger";
+import type { Account } from "@hov-router/types";
+import {
+	createBedrockCredentialChain,
+	parseBedrockConfig,
+} from "./credentials";
 import type { CrossRegionMode } from "./model-transformer";
 
 const log = new Logger("BedrockInferenceProfileCache");
@@ -412,10 +415,8 @@ export async function canUseInferenceProfile(
 			return true;
 		}
 
-		// Extract model short name for matching
 		const shortName = extractModelShortName(modelId);
 
-		// Find matching profile
 		const profile = profiles.find((p) => p.modelId === shortName);
 
 		if (!profile) {

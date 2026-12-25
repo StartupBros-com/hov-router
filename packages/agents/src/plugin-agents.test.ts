@@ -130,24 +130,23 @@ describe("parsePluginManifest", () => {
 
 describe("AgentRegistry plugin agent discovery", () => {
 	let tmpDir: string;
-	const originalEnv = process.env.BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS;
+	const originalEnv = process.env.HOV_ROUTER_DISCOVER_PLUGIN_AGENTS;
 
 	beforeEach(() => {
 		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bcf-agents-test-"));
-		delete process.env.BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS;
+		delete process.env.HOV_ROUTER_DISCOVER_PLUGIN_AGENTS;
 	});
 
 	afterEach(() => {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 		if (originalEnv !== undefined) {
-			process.env.BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS = originalEnv;
+			process.env.HOV_ROUTER_DISCOVER_PLUGIN_AGENTS = originalEnv;
 		} else {
-			delete process.env.BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS;
+			delete process.env.HOV_ROUTER_DISCOVER_PLUGIN_AGENTS;
 		}
 	});
 
 	it("does NOT load plugin agents when env var is not set", async () => {
-		// env var not set — plugin agents should not be discovered
 		const registry = new AgentRegistry();
 		const agents = await registry.getAgents();
 		const pluginAgents = agents.filter((a) => a.source === "plugin");
@@ -155,21 +154,19 @@ describe("AgentRegistry plugin agent discovery", () => {
 	});
 
 	it("loads plugin agents when env var is set to 'true' and manifest is valid", async () => {
-		process.env.BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS = "true";
+		process.env.HOV_ROUTER_DISCOVER_PLUGIN_AGENTS = "true";
 
 		// Create plugin install under tmpDir (which is under os.tmpdir() — an allowed path)
 		const installPath = path.join(tmpDir, "plugin-install");
 		const agentsDir = path.join(installPath, "agents");
 		fs.mkdirSync(agentsDir, { recursive: true });
 
-		// Write a valid agent .md file
 		const agentFilePath = path.join(agentsDir, "my-agent.md");
 		fs.writeFileSync(
 			agentFilePath,
 			"---\nname: My Plugin Agent\ndescription: A test plugin agent\ncolor: blue\n---\n\nYou are my plugin agent.",
 		);
 
-		// Write a manifest pointing to our tmpDir install
 		const manifestPath = path.join(tmpDir, "installed_plugins.json");
 		fs.writeFileSync(
 			manifestPath,
@@ -215,11 +212,9 @@ describe("AgentRegistry plugin agent discovery", () => {
 			realPath = filePath;
 		}
 
-		// First time: not in set
 		expect(seenRealPaths.has(realPath)).toBe(false);
 		seenRealPaths.add(realPath);
 
-		// Second time: already in set (would be skipped)
 		expect(seenRealPaths.has(realPath)).toBe(true);
 	});
 
@@ -228,7 +223,7 @@ describe("AgentRegistry plugin agent discovery", () => {
 		// workspace agents, so a workspace named "myplugin" with agent "my-agent"
 		// would silently swallow plugin "myplugin" agent "my-agent" because both
 		// produced the key "myplugin:my-agent". Plugin dedup now uses its own set.
-		process.env.BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS = "true";
+		process.env.HOV_ROUTER_DISCOVER_PLUGIN_AGENTS = "true";
 
 		const installPath = path.join(tmpDir, "plugin-install");
 		const agentsDir = path.join(installPath, "agents");
@@ -258,7 +253,7 @@ describe("AgentRegistry plugin agent discovery", () => {
 	});
 
 	it("updateAgent rejects plugin-managed agents to prevent overwriting plugin source files", async () => {
-		process.env.BETTER_CCFLARE_DISCOVER_PLUGIN_AGENTS = "true";
+		process.env.HOV_ROUTER_DISCOVER_PLUGIN_AGENTS = "true";
 
 		const installPath = path.join(tmpDir, "plugin-install");
 		const agentsDir = path.join(installPath, "agents");

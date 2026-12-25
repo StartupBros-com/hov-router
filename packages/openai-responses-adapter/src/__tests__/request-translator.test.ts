@@ -1,12 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
 	CLAUDE_MODEL_IDS,
 	LATEST_HAIKU_MODEL,
 	LATEST_OPUS_MODEL,
 	LATEST_SONNET_MODEL,
-} from "@better-ccflare/core";
-import { logBus } from "@better-ccflare/logger";
-import type { LogEvent } from "@better-ccflare/types";
+	registerLatestModelResolver,
+} from "@hov-router/core";
+import { logBus } from "@hov-router/logger";
+import type { LogEvent } from "@hov-router/types";
 import {
 	MAX_RESPONSES_CONTENT_PARTS,
 	MAX_RESPONSES_INPUT_ITEMS,
@@ -27,6 +28,15 @@ function captureWarnings(fn: () => void): LogEvent[] {
 	}
 	return captured;
 }
+
+/**
+ * A request carrying tool history must also define tools, or the translator
+ * rewrites that history as text. Fixtures that assert the tool_use and
+ * tool_result blocks themselves carry this.
+ */
+const HISTORY_TOOLS: ResponsesRequest["tools"] = [
+	{ type: "function", name: "lookup", parameters: {} },
+];
 
 describe("translateRequestToAnthropic", () => {
 	test("simple user message → single messages entry", () => {
@@ -76,6 +86,7 @@ describe("translateRequestToAnthropic", () => {
 	test("function_call item appended to assistant message", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "message",
@@ -105,6 +116,7 @@ describe("translateRequestToAnthropic", () => {
 	test("function_call_output → new user message with tool_result", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call_output",
@@ -124,6 +136,7 @@ describe("translateRequestToAnthropic", () => {
 	test("mixed conversation: user, assistant+function_call, function_call_output, user", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "message",
@@ -499,6 +512,7 @@ describe("translateRequestToAnthropic", () => {
 	test("function_call with invalid JSON arguments falls back to {}", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call",
@@ -525,6 +539,7 @@ describe("translateRequestToAnthropic", () => {
 		// back to `{}` on the parse failure) even after the field-name fix.
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "custom_tool_call",
@@ -546,6 +561,7 @@ describe("translateRequestToAnthropic", () => {
 	test("custom_tool_call_output → user message with tool_result", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "custom_tool_call_output",
@@ -559,6 +575,81 @@ describe("translateRequestToAnthropic", () => {
 			type: "tool_result",
 			tool_use_id: "call_custom",
 			content: "custom result",
+		});
+	});
+
+	describe("tool output given as content parts (#324)", () => {
+		const outputOf = (
+			type: "custom_tool_call_output" | "function_call_output",
+			output: unknown,
+			tools: ResponsesRequest["tools"] = HISTORY_TOOLS,
+		) => {
+			const req = {
+				model: "gpt-6-astra",
+				tools,
+				input: [
+					{
+						type: "custom_tool_call",
+						call_id: "c1",
+						name: "exec",
+						input: "cat f",
+					},
+					{ type, call_id: "c1", output },
+				],
+			} as unknown as ResponsesRequest;
+			return translateRequestToAnthropic(req).messages;
+		};
+
+		test("Codex Lite's input_text parts become the tool result's text", () => {
+			const messages = outputOf("custom_tool_call_output", [
+				{ type: "input_text", text: "Exit code: 0" },
+				{ type: "input_text", text: "tok-123" },
+			]);
+			expect(messages[1].content[0]).toEqual({
+				type: "tool_result",
+				tool_use_id: "c1",
+				content: "Exit code: 0\ntok-123",
+			});
+		});
+
+		test("function_call_output parts are joined the same way", () => {
+			const messages = outputOf("function_call_output", [
+				{ type: "input_text", text: "a" },
+				{ type: "output_text", text: "b" },
+			]);
+			expect(messages[1].content[0]).toMatchObject({ content: "a\nb" });
+		});
+
+		test("the result text survives when the request declares no tools", () => {
+			// Lite declares its tools in an additional_tools input item, so the
+			// translator sees no top-level tools and flattens history to text.
+			const messages = outputOf(
+				"custom_tool_call_output",
+				[{ type: "input_text", text: "tok-123" }],
+				[],
+			);
+			expect(JSON.stringify(messages[1])).toContain("tok-123");
+			expect(messages[1].content.every((b) => b.type === "text")).toBe(true);
+		});
+
+		test("images, unknown parts and malformed parts never pass through raw", () => {
+			const messages = outputOf("custom_tool_call_output", [
+				{ type: "input_image", image_url: "data:image/png;base64,AAAA" },
+				{ type: "input_file", file_id: "f1" },
+				{ type: "input_text", text: "" },
+				{ type: "input_text", text: 7 },
+				null,
+				"loose",
+			]);
+			expect(messages[1].content[0]).toMatchObject({
+				content:
+					"[image content omitted]\n[input_file content omitted]\n[input_text content omitted]",
+			});
+		});
+
+		test("a non-string, non-array output becomes an empty result", () => {
+			const messages = outputOf("custom_tool_call_output", { text: "x" });
+			expect(messages[1].content[0]).toMatchObject({ content: "" });
 		});
 	});
 
@@ -643,6 +734,19 @@ describe("translateRequestToAnthropic", () => {
 		});
 	});
 
+	describe("gpt-5 model mapping follows the latest-model resolver", () => {
+		afterEach(() => registerLatestModelResolver(null));
+
+		test("each family maps to the resolver's model", () => {
+			registerLatestModelResolver((family) => `claude-${family}-9-9`);
+			const model = (name: string) =>
+				translateRequestToAnthropic({ model: name, input: [] }).model;
+			expect(model("gpt-5.5-pro")).toBe("claude-opus-9-9");
+			expect(model("gpt-5.4-mini")).toBe("claude-haiku-9-9");
+			expect(model("gpt-5.5")).toBe("claude-sonnet-9-9");
+		});
+	});
+
 	test("gpt-5 model mapping — *-pro maps to opus family alias", () => {
 		for (const model of ["gpt-5.5-pro", "gpt-5.4-pro", "GPT-5.5-PRO"]) {
 			expect(translateRequestToAnthropic({ model, input: [] }).model).toBe(
@@ -697,6 +801,7 @@ describe("translateRequestToAnthropic", () => {
 		};
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "message",
@@ -751,6 +856,7 @@ describe("translateRequestToAnthropic", () => {
 	test("local_shell_call_output with call_id → tool_result tool_use_id === call_id", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "local_shell_call_output",
@@ -771,6 +877,7 @@ describe("translateRequestToAnthropic", () => {
 	test("local_shell_call_output with only id (no call_id) → tool_result tool_use_id === id", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "local_shell_call_output",
@@ -878,6 +985,7 @@ describe("translateRequestToAnthropic", () => {
 	test("reasoning after an assistant tool_use is dropped, not merged in as a thinking or extra tool_use block", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				// Establishes a trailing assistant message so the planted-negative
 				// assertions below run against real content — a bare reasoning item
@@ -1045,6 +1153,7 @@ describe("translateRequestToAnthropic", () => {
 	test("local_shell_call missing its action still emits a tool_use with an empty-object input", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "local_shell_call",
@@ -1064,6 +1173,7 @@ describe("translateRequestToAnthropic", () => {
 	test("local_shell_call with a non-object action coerces input to an empty object", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "local_shell_call",
@@ -1252,6 +1362,7 @@ describe("translateRequestToAnthropic", () => {
 	test("local_shell_call with a non-string call_id falls back to the string id", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "local_shell_call",
@@ -1314,27 +1425,134 @@ describe("translateRequestToAnthropic", () => {
 		]);
 	});
 
-	test("system and developer messages after conversation content are rejected instead of hoisted", () => {
-		for (const conversationRole of ["user", "assistant"] as const) {
-			for (const instructionRole of ["system", "developer"] as const) {
-				const req: ResponsesRequest = {
-					model: "claude-3-5-sonnet-20241022",
-					input: [
+	describe("late system/developer messages are carried forward as wrapped user text", () => {
+		const wrapped = (role: string, text: string) => ({
+			type: "text",
+			text: `<${role}-instructions>\n${text}\n</${role}-instructions>`,
+		});
+		const run = (input: unknown[]) =>
+			translateRequestToAnthropic({
+				model: "claude-3-5-sonnet-20241022",
+				input,
+				tools: [
+					{
+						type: "function",
+						name: "shell",
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			} as unknown as ResponsesRequest & { input: ResponseItem[] });
+
+		test("after a user message, merged into that user turn in order", () => {
+			for (const role of ["system", "developer"] as const) {
+				const result = run([
+					{ type: "message", role: "user", content: "first" },
+					{ type: "message", role, content: "late policy" },
+					{ type: "message", role: "user", content: "second" },
+				]);
+				expect(result.system).toBeUndefined();
+				expect(result.messages).toEqual([
+					{
+						role: "user",
+						content: [
+							{ type: "text", text: "first" },
+							wrapped(role, "late policy"),
+							{ type: "text", text: "second" },
+						],
+					},
+				]);
+			}
+		});
+
+		test("after an assistant text reply, becomes its own user turn", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "hi" },
+				{ type: "message", role: "assistant", content: "hello" },
+				{ type: "message", role: "developer", content: "late policy" },
+			]);
+			expect(result.messages).toEqual([
+				{ role: "user", content: [{ type: "text", text: "hi" }] },
+				{ role: "assistant", content: [{ type: "text", text: "hello" }] },
+				{ role: "user", content: [wrapped("developer", "late policy")] },
+			]);
+		});
+
+		test("between a function_call and its output, the tool_result stays first", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "go" },
+				{
+					type: "function_call",
+					call_id: "call_1",
+					name: "shell",
+					arguments: "{}",
+				},
+				{ type: "message", role: "developer", content: "late policy" },
+				{ type: "function_call_output", call_id: "call_1", output: "done" },
+			]);
+			expect(result.messages).toHaveLength(3);
+			expect(result.messages[1]?.role).toBe("assistant");
+			expect(result.messages[2]).toEqual({
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "call_1", content: "done" },
+					wrapped("developer", "late policy"),
+				],
+			});
+		});
+
+		test("between parallel calls, every result precedes the instruction", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "go" },
+				{ type: "function_call", call_id: "a", name: "shell", arguments: "{}" },
+				{ type: "message", role: "developer", content: "late policy" },
+				{ type: "function_call", call_id: "b", name: "shell", arguments: "{}" },
+				{ type: "function_call_output", call_id: "a", output: "ra" },
+				{ type: "function_call_output", call_id: "b", output: "rb" },
+			]);
+			expect(result.messages).toHaveLength(3);
+			const last = result.messages[2];
+			expect(last?.role).toBe("user");
+			expect(last?.content.map((block) => block.type)).toEqual([
+				"tool_result",
+				"tool_result",
+				"text",
+			]);
+		});
+
+		test("between a local_shell_call and its output, the pair stays intact", () => {
+			const result = run([
+				{ type: "message", role: "user", content: "go" },
+				{
+					type: "local_shell_call",
+					call_id: "sh_1",
+					action: { type: "exec", command: ["ls"] },
+				},
+				{ type: "message", role: "system", content: "late policy" },
+				{ type: "local_shell_call_output", call_id: "sh_1", output: "ok" },
+			]);
+			expect(result.messages[2]).toEqual({
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "sh_1", content: "ok" },
+					wrapped("system", "late policy"),
+				],
+			});
+		});
+
+		test("late instruction with non-text content still fails closed", () => {
+			for (const role of ["system", "developer"] as const) {
+				expect(() =>
+					run([
+						{ type: "message", role: "user", content: "conversation" },
 						{
 							type: "message",
-							role: conversationRole,
-							content: "conversation content",
+							role,
+							content: [{ type: "input_file", file_id: "file_policy" }],
 						},
-						{ type: "message", role: instructionRole, content: "late policy" },
-						{ type: "message", role: "user", content: "next user" },
-					],
-				};
-
-				expect(() => translateRequestToAnthropic(req)).toThrow(
-					`${instructionRole} message must appear before conversation content`,
-				);
+					]),
+				).toThrow(`${role} message content must be text-only`);
 			}
-		}
+		});
 	});
 
 	test("developer message with string content → merged into system, no messages entry", () => {
@@ -1401,27 +1619,6 @@ describe("translateRequestToAnthropic", () => {
 					`${role} message content must be text-only`,
 				);
 			}
-		}
-	});
-
-	test("late system and developer instructions are rejected before invalid content can be filtered", () => {
-		for (const role of ["system", "developer"] as const) {
-			const req: ResponsesRequest = {
-				model: "claude-3-5-sonnet-20241022",
-				input: [
-					{ type: "message", role: "user", content: "conversation" },
-					{
-						type: "message",
-						role,
-						// biome-ignore lint/suspicious/noExplicitAny: exercising an unsupported Responses input part
-						content: [{ type: "input_file", file_id: "file_policy" }] as any,
-					},
-				],
-			};
-
-			expect(() => translateRequestToAnthropic(req)).toThrow(
-				`${role} message must appear before conversation content`,
-			);
 		}
 	});
 
@@ -1535,6 +1732,7 @@ describe("translateRequestToAnthropic", () => {
 	test("function_call with a grammar-invalid call_id emits a sanitized tool_use id", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call",
@@ -1556,6 +1754,7 @@ describe("translateRequestToAnthropic", () => {
 	test("function_call/function_call_output pairing survives id sanitization — both sides map to the same emitted id", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call",
@@ -1586,6 +1785,7 @@ describe("translateRequestToAnthropic", () => {
 	test("function_call with an already-grammar-valid call_id is emitted unchanged", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call",
@@ -1624,6 +1824,7 @@ describe("translateRequestToAnthropic", () => {
 		expect(new Set(collidingInput.map((i) => i.call_id)).size).toBe(count);
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: collidingInput,
 		};
 		const result = translateRequestToAnthropic(req);
@@ -2014,6 +2215,7 @@ describe("translateRequestToAnthropic", () => {
 	test("keeps only the first call and result for a repeated original function call_id", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call",
@@ -2055,6 +2257,7 @@ describe("translateRequestToAnthropic", () => {
 	test("deduplicates original IDs across function, custom, and local-shell call variants", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call",
@@ -2089,6 +2292,7 @@ describe("translateRequestToAnthropic", () => {
 	test("keeps one sanitized pair when an invalid original ID is repeated", () => {
 		const req: ResponsesRequest = {
 			model: "claude-3-5-sonnet-20241022",
+			tools: HISTORY_TOOLS,
 			input: [
 				{
 					type: "function_call",

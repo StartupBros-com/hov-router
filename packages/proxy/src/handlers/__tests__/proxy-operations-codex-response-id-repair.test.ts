@@ -44,18 +44,15 @@
 // for correlating the attempt id across two independent calls, not a
 // bypass of anything the guard depends on.
 import { describe, expect, it, mock, spyOn } from "bun:test";
-import { getProvider } from "@better-ccflare/providers";
+import { getProvider } from "@hov-router/providers";
 import {
 	CODEX_DEFAULT_ENDPOINT,
 	type CodexProvider,
-} from "@better-ccflare/providers/codex";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+} from "@hov-router/providers/codex";
+import type { Account, RequestMeta } from "@hov-router/types";
 import type { ProxyContext } from "../proxy-types";
 
 const usageCollectorModule = await import("../../usage-collector");
-const { codexWebSocketTransport } = await import(
-	"../../codex-websocket-transport"
-);
 const { RoutingAttemptLedger } = await import("../routing-attempt-ledger");
 const { proxyWithAccount } = await import("../proxy-operations");
 
@@ -94,7 +91,6 @@ function makeCodexAccount(): Account {
 		custom_endpoint: null,
 		model_mappings: JSON.stringify({ sonnet: physicalModel }),
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -121,7 +117,7 @@ function makeProxyContext(): ProxyContext {
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -176,10 +172,10 @@ function completedResponse(params: {
 		status: 200,
 		headers: {
 			"content-type": "text/event-stream",
-			"x-better-ccflare-request-id": requestId,
-			"x-better-ccflare-attempt-id": attemptId,
-			"x-better-ccflare-final-model": physicalModel,
-			"x-better-ccflare-request-stream": "true",
+			"x-hov-router-request-id": requestId,
+			"x-hov-router-attempt-id": attemptId,
+			"x-hov-router-final-model": physicalModel,
+			"x-hov-router-request-stream": "true",
 		},
 	});
 }
@@ -193,12 +189,12 @@ function nativeResponseIdRequestFor(params: {
 	const { requestId, attemptId, messages } = params;
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
-		"x-better-ccflare-request-id": requestId,
-		"x-better-ccflare-attempt-id": attemptId,
-		"x-better-ccflare-attempt-ordinal": "1",
-		"x-better-ccflare-attempt-cause": "initial",
-		"x-better-ccflare-final-model": physicalModel,
-		"x-better-ccflare-native-responses": "1",
+		"x-hov-router-request-id": requestId,
+		"x-hov-router-attempt-id": attemptId,
+		"x-hov-router-attempt-ordinal": "1",
+		"x-hov-router-attempt-cause": "initial",
+		"x-hov-router-final-model": physicalModel,
+		"x-hov-router-native-responses": "1",
 	};
 	const body: Record<string, unknown> = {
 		model: "claude-sonnet-4-5",
@@ -207,7 +203,7 @@ function nativeResponseIdRequestFor(params: {
 		system: "keep the same turn",
 		metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
 		messages,
-		__better_ccflare_codex_passthrough: {
+		__hov_router_codex_passthrough: {
 			continuation_strategy: "previous_response_id",
 		},
 	};
@@ -322,10 +318,6 @@ describe("proxyWithAccount Codex rejected-id repair -- no buffered replay body",
 		);
 		const originalFetch = globalThis.fetch;
 		const outboundRequests: Request[] = [];
-		const websocketAttempt = spyOn(
-			codexWebSocketTransport,
-			"tryRequest",
-		).mockResolvedValue(null);
 		const usageCollector = spyOn(
 			usageCollectorModule,
 			"getUsageCollector",
@@ -390,7 +382,6 @@ describe("proxyWithAccount Codex rejected-id repair -- no buffered replay body",
 			// not re-entered a second time, and no extra attempt-budget slot is
 			// consumed.
 			expect(outboundRequests).toHaveLength(1);
-			expect(websocketAttempt).toHaveBeenCalledTimes(1);
 			expect(ledger.physicalAttemptCount).toBe(1);
 			expect(ledger.attemptedCount).toBe(1);
 			// The one physical send that did happen genuinely carried no body --
@@ -423,7 +414,6 @@ describe("proxyWithAccount Codex rejected-id repair -- no buffered replay body",
 			});
 		} finally {
 			globalThis.fetch = originalFetch;
-			websocketAttempt.mockRestore();
 			usageCollector.mockRestore();
 			randomUUIDSpy.mockRestore();
 		}

@@ -1,10 +1,10 @@
-# better-ccflare Deployment Documentation
+# HoV Router Deployment Documentation
 
 ## Overview
 
-better-ccflare is a load balancer proxy for Claude API accounts that can be deployed in various configurations, from simple local development to production-grade distributed systems. This document covers all deployment options, from single-instance setups to scalable architectures.
+HoV Router (formerly hov-router) is a load balancer proxy for Claude API accounts that can be deployed in various configurations, from simple local development to production-grade distributed systems. This document covers all deployment options, from single-instance setups to scalable architectures.
 
-> **Important**: better-ccflare provides a powerful CLI interface and web dashboard for monitoring and management. The main executable `better-ccflare` provides all functionality through command-line flags.
+> **Important**: HoV Router provides a powerful CLI interface and web dashboard for monitoring and management. The primary command is `hov-router` (older command names such as `hov-router` also work); the executable provides all functionality through command-line flags.
 
 ## Table of Contents
 
@@ -15,12 +15,11 @@ better-ccflare is a load balancer proxy for Claude API accounts that can be depl
    - [Bun Binary Compilation](#bun-binary-compilation)
    - [Process Management](#process-management)
 4. [Docker Deployment](#docker-deployment)
-5. [Cloudflare Pages (Dashboard Only)](#cloudflare-pages-dashboard-only)
-6. [Reverse Proxy Setup](#reverse-proxy-setup)
-7. [Monitoring and Logging](#monitoring-and-logging)
-8. [Performance Tuning](#performance-tuning)
-9. [Scaling Considerations](#scaling-considerations)
-10. [Environment Variables Reference](#environment-variables-reference)
+5. [Reverse Proxy Setup](#reverse-proxy-setup)
+6. [Monitoring and Logging](#monitoring-and-logging)
+7. [Performance Tuning](#performance-tuning)
+8. [Scaling Considerations](#scaling-considerations)
+9. [Environment Variables Reference](#environment-variables-reference)
 
 ## Deployment Options Overview
 
@@ -37,18 +36,14 @@ graph TB
     
     subgraph "Frontend Options"
         EMBEDDED[Embedded Dashboard<br/>Served by server]
-        CF_PAGES[Cloudflare Pages<br/>Static hosting]
-        NGINX_STATIC[Nginx Static<br/>Separate frontend]
     end
     
     DEV --> EMBEDDED
     BINARY --> EMBEDDED
-    BINARY --> CF_PAGES
     DOCKER --> EMBEDDED
     PM2 --> EMBEDDED
     SYSTEMD --> EMBEDDED
-    K8S --> CF_PAGES
-    K8S --> NGINX_STATIC
+    K8S --> EMBEDDED
 ```
 
 ## Local Development Setup
@@ -64,8 +59,8 @@ graph TB
 
 ```bash
 # Clone the repository
-git clone https://github.com/snipeship/better-ccflare.git
-cd better-ccflare
+git clone https://github.com/StartupBros-com/hov-router.git
+cd hov-router
 
 # Install dependencies
 bun install
@@ -73,8 +68,8 @@ bun install
 # Build the project (dashboard and CLI)
 bun run build
 
-# Start better-ccflare (Server + Dashboard)
-bun run better-ccflare
+# Start HoV Router (Server + Dashboard)
+bun run hov-router
 
 # Or use CLI commands:
 bun run cli --serve
@@ -83,7 +78,7 @@ bun run cli --serve
 bun run dev:server
 
 # In another terminal, add Claude accounts
-bun run cli --add-account myaccount --mode max --priority 0
+bun run cli --add-account myaccount --mode claude-oauth --priority 0
 ```
 
 ### Development Configuration
@@ -91,12 +86,12 @@ bun run cli --add-account myaccount --mode max --priority 0
 ```bash
 # Environment variables for development
 export PORT=8080
-export LB_STRATEGY=session  # session (default), least-used, session-affinity, or session-drain-soonest (opt-in)
+export LB_STRATEGY=session  # Default; see docs/load-balancing.md for supported alternatives
 export LOG_LEVEL=DEBUG
 export LOG_FORMAT=pretty  # Options: pretty, json
 
 # Start with custom config
-bun run better-ccflare
+bun run hov-router
 ```
 
 ## Production Deployment
@@ -117,37 +112,37 @@ bun run better-ccflare
 
 ### Bun Binary Compilation
 
-Compile better-ccflare into a single executable for easy deployment:
+Compile HoV Router into a single executable for easy deployment:
 
 ```bash
 # Build all components (dashboard and CLI)
 bun run build
 
-# Build the main better-ccflare binary (includes CLI and server)
+# Build the main HoV Router binary (includes CLI and server)
 cd apps/cli
-bun build src/main.ts --compile --outfile dist/better-ccflare --target=bun
+bun build src/main.ts --compile --outfile dist/hov-router --target=bun
 
 # Copy binary to deployment location
-cp apps/cli/dist/better-ccflare /opt/better-ccflare/
+cp apps/cli/dist/hov-router /opt/hov-router/
 # Make it executable
-chmod +x /opt/better-ccflare/better-ccflare
+chmod +x /opt/hov-router/hov-router
 ```
 
 #### Binary Deployment Structure
 
 ```
-/opt/better-ccflare/
-├── better-ccflare             # Main binary (CLI + Server)
+/opt/hov-router/
+├── hov-router             # Main binary (CLI + Server)
 ├── config/
 │   └── config.json     # Configuration (optional)
 └── data/
-    ├── better-ccflare.db      # SQLite database
+    ├── hov-router.db      # SQLite database
     └── logs/           # Log files (if configured)
 ```
 
 **Note**: The configuration and database are automatically created in platform-specific directories:
-- **Linux/macOS**: `~/.config/better-ccflare/`
-- **Windows**: `%LOCALAPPDATA%\better-ccflare\` or `%APPDATA%\better-ccflare\`
+- **Linux/macOS**: `~/.config/hov-router/`
+- **Windows**: `%LOCALAPPDATA%\hov-router\` or `%APPDATA%\hov-router\`
 
 ### Process Management
 
@@ -161,8 +156,8 @@ npm install -g pm2
 cat > ecosystem.config.js << 'EOF'
 module.exports = {
   apps: [{
-    name: 'better-ccflare',
-    script: '/opt/better-ccflare/better-ccflare',
+    name: 'hov-router',
+    script: '/opt/hov-router/hov-router',
     args: '--serve',
     instances: 1,
     exec_mode: 'fork',
@@ -177,9 +172,9 @@ module.exports = {
       RETRY_DELAY_MS: 1000,
       RETRY_BACKOFF: 2
     },
-    error_file: '/opt/better-ccflare/data/logs/error.log',
-    out_file: '/opt/better-ccflare/data/logs/out.log',
-    log_file: '/opt/better-ccflare/data/logs/combined.log',
+    error_file: '/opt/hov-router/data/logs/error.log',
+    out_file: '/opt/hov-router/data/logs/out.log',
+    log_file: '/opt/hov-router/data/logs/combined.log',
     time: true,
     autorestart: true,
     max_restarts: 10,
@@ -201,9 +196,9 @@ Create a systemd service file:
 
 ```bash
 # Create service file
-sudo cat > /etc/systemd/system/better-ccflare.service << 'EOF'
+sudo cat > /etc/systemd/system/hov-router.service << 'EOF'
 [Unit]
-Description=better-ccflare Load Balancer
+Description=HoV Router Load Balancer
 After=network.target
 
 StartLimitIntervalSec=300
@@ -211,13 +206,13 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-User=better-ccflare
-Group=better-ccflare
-WorkingDirectory=/opt/better-ccflare
-ExecStart=/opt/better-ccflare/better-ccflare --serve
+User=hov-router
+Group=hov-router
+WorkingDirectory=/opt/hov-router
+ExecStart=/opt/hov-router/hov-router --serve
 Restart=on-failure
 RestartSec=5
-RestartPreventExitStatus=143
+RestartPreventExitStatus=143 78
 
 # Environment
 Environment="PORT=8080"
@@ -235,7 +230,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/better-ccflare/data
+ReadWritePaths=/opt/hov-router/data
 
 # Resource limits
 LimitNOFILE=65536
@@ -245,7 +240,7 @@ LimitNPROC=4096
 WantedBy=multi-user.target
 EOF
 
-When this unit is backed by `scripts/run-ccflare-stack.sh`, unexpected child
+When this unit is backed by `scripts/run-hov-router.sh`, unexpected child
 failures use the runner's bounded aggregate cleanup setting
 `RUNNER_FAILURE_STOP_BUDGET_MS` (30,000 ms by default; hard maximum 120,000 ms).
 It is failure-only: an operator `TERM`/`INT` still receives the full guard
@@ -254,214 +249,50 @@ budget below the unit's `StartLimitIntervalSec` window and verify the runner's
 startup log reports both budgets after changing the environment.
 
 # Create user and directories
-sudo useradd -r -s /bin/false better-ccflare
-sudo mkdir -p /opt/better-ccflare/{config,data/logs}
-sudo chown -R better-ccflare:better-ccflare /opt/better-ccflare
+sudo useradd -r -s /bin/false hov-router
+sudo mkdir -p /opt/hov-router/{config,data/logs}
+sudo chown -R hov-router:hov-router /opt/hov-router
 
 # Enable and start service
 sudo systemctl daemon-reload
-sudo systemctl enable better-ccflare
-sudo systemctl start better-ccflare
+sudo systemctl enable hov-router
+sudo systemctl start hov-router
 ```
 
 ## Docker Deployment
 
-> **Important**: Docker files are not included in the repository. The configurations below are examples/templates that you can use as a starting point for creating your own Docker deployment.
-
-### Example Dockerfile
-
-```dockerfile
-# Multi-stage build for optimal size
-FROM oven/bun:1 AS builder
-
-WORKDIR /app
-
-# Copy package files
-COPY package.json bun.lockb ./
-COPY apps/ ./apps/
-COPY packages/ ./packages/
-COPY tsconfig.json ./
-
-# Install dependencies and build
-RUN bun install --frozen-lockfile
-RUN bun run build
-RUN cd apps/server && bun build src/server.ts --compile --outfile dist/better-ccflare-server
-RUN cd apps/cli && bun build src/cli.ts --compile --outfile dist/better-ccflare-cli
-
-# Runtime stage
-FROM debian:bookworm-slim
-
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create user
-RUN useradd -r -s /bin/false better-ccflare
-
-# Copy binary and dashboard
-COPY --from=builder /app/apps/cli/dist/better-ccflare /usr/local/bin/better-ccflare
-COPY --from=builder /app/packages/dashboard-web/dist /opt/better-ccflare/dashboard
-
-# Set permissions
-RUN chmod +x /usr/local/bin/better-ccflare
-
-# Create data directories
-RUN mkdir -p /data /config && chown -R better-ccflare:better-ccflare /data /config
-
-USER better-ccflare
-
-# Environment
-ENV PORT=8080
-ENV better-ccflare_CONFIG_PATH=/config/better-ccflare.json
-
-EXPOSE 8080
-
-VOLUME ["/data", "/config"]
-
-HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD ["/usr/local/bin/better-ccflare-server", "health"] || exit 1
-
-ENTRYPOINT ["/usr/local/bin/better-ccflare", "--serve"]
-```
-
-### Example Docker Compose
-
-```yaml
-version: '3.8'
-
-services:
-  better-ccflare:
-    build: .
-    container_name: better-ccflare
-    restart: unless-stopped
-    ports:
-      - "8080:8080"
-    environment:
-      - PORT=8080
-      - LB_STRATEGY=session
-      - LOG_LEVEL=INFO
-      - LOG_FORMAT=json
-      - CLIENT_ID=9d1c250a-e61b-44d9-88ed-5944d1962f5e
-      - SESSION_DURATION_MS=18000000
-      - RETRY_ATTEMPTS=3
-      - RETRY_DELAY_MS=1000
-      - RETRY_BACKOFF=2
-    volumes:
-      - ./data:/data
-      - ./config:/config
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
-    networks:
-      - better-ccflare-net
-
-  # Optional: Reverse proxy
-  nginx:
-    image: nginx:alpine
-    container_name: better-ccflare-nginx
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./nginx/ssl:/etc/nginx/ssl:ro
-    depends_on:
-      - better-ccflare
-    networks:
-      - better-ccflare-net
-
-networks:
-  better-ccflare-net:
-    driver: bridge
-```
-
-### Building and Running
+The repository ships a `Dockerfile` and `docker-compose.yml` that build HoV Router from source. No prebuilt image is published.
 
 ```bash
-# Build the Docker image
-docker build -t better-ccflare:latest .
-
-# Run with Docker
-docker run -d \
-  --name better-ccflare \
-  -p 8080:8080 \
-  -v $(pwd)/data:/data \
-  -v $(pwd)/config:/config \
-  -e LB_STRATEGY=session \
-  better-ccflare:latest
-
-# Or use Docker Compose
-docker-compose up -d
+docker compose up -d --build
 ```
 
-## Cloudflare Pages (Dashboard Only)
-
-Deploy the dashboard as a static site on Cloudflare Pages while running the API server elsewhere:
-
-### Build Configuration
-
-```bash
-# Build script for Cloudflare Pages
-cd packages/dashboard-web
-bun install
-bun run build
-
-# Output directory: packages/dashboard-web/dist
-```
-
-### Cloudflare Pages Configuration
-
-1. Connect your GitHub repository
-2. Set build configuration:
-   - Build command: `cd packages/dashboard-web && bun install && bun run build`
-   - Build output directory: `packages/dashboard-web/dist`
-   - Root directory: `/`
-
-### Environment Variables
-
-```bash
-# Set in Cloudflare Pages dashboard
-VITE_API_URL=https://api.your-domain.com
-```
-
-### Dashboard API Configuration
-
-Update the dashboard to use external API:
-
-```typescript
-// packages/dashboard-web/src/lib/api-client.ts
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
-```
+See [Run HoV Router in Docker](docker.md) for plain `docker run`, the data volume and backups, environment variables, health and provenance, and upgrades.
 
 ## Reverse Proxy Setup
 
 ### Nginx Configuration
 
 ```nginx
-# /etc/nginx/sites-available/better-ccflare
-upstream better-ccflare_backend {
+# /etc/nginx/sites-available/hov-router
+upstream hov-router_backend {
     server 127.0.0.1:8080 max_fails=3 fail_timeout=30s;
     keepalive 32;
 }
 
 server {
     listen 80;
-    server_name better-ccflare.yourdomain.com;
+    server_name hov-router.yourdomain.com;
     return 301 https://$server_name$request_uri;
 }
 
 server {
     listen 443 ssl http2;
-    server_name better-ccflare.yourdomain.com;
+    server_name hov-router.yourdomain.com;
 
     # SSL configuration
-    ssl_certificate /etc/letsencrypt/live/better-ccflare.yourdomain.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/better-ccflare.yourdomain.com/privkey.pem;
+    ssl_certificate /etc/letsencrypt/live/hov-router.yourdomain.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/hov-router.yourdomain.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_ciphers HIGH:!aNULL:!MD5;
     ssl_prefer_server_ciphers on;
@@ -488,12 +319,12 @@ server {
 
     # Main proxy
     location / {
-        proxy_pass http://better-ccflare_backend;
+        proxy_pass http://hov-router_backend;
     }
 
     # API endpoints
     location /v1/ {
-        proxy_pass http://better-ccflare_backend;
+        proxy_pass http://hov-router_backend;
         
         # Increase limits for AI requests
         client_max_body_size 100M;
@@ -501,18 +332,18 @@ server {
         proxy_request_buffering off;
     }
 
-    # WebSocket support for real-time updates
-    location /ws {
-        proxy_pass http://better-ccflare_backend;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 86400;
+    # Dashboard live updates use Server-Sent Events. Without this block nginx
+    # buffers them, so events and the 20-second keepalives arrive late.
+    # The $ anchor leaves the /stream/token POSTs under location /.
+    location ~ ^/api/(requests|logs|alerts)/stream$ {
+        proxy_pass http://hov-router_backend;
+        proxy_buffering off;
+        proxy_cache off;
     }
 
     # Static assets caching
     location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot)$ {
-        proxy_pass http://better-ccflare_backend;
+        proxy_pass http://hov-router_backend;
         expires 1y;
         add_header Cache-Control "public, immutable";
     }
@@ -522,7 +353,7 @@ server {
 ### Caddy Configuration
 
 ```caddyfile
-better-ccflare.yourdomain.com {
+hov-router.yourdomain.com {
     # Automatic HTTPS
     tls your-email@example.com
 
@@ -580,10 +411,10 @@ better-ccflare.yourdomain.com {
 ```mermaid
 graph TB
     subgraph "Logging Architecture"
-        APP[better-ccflare Server]
+        APP[HoV Router Server]
         
         subgraph "Log Outputs"
-            FILE[File Logs<br/>/var/log/better-ccflare/]
+            FILE[File Logs<br/>/var/log/hov-router/]
             STDOUT[Container Stdout]
             SYSLOG[Syslog]
         end
@@ -613,41 +444,6 @@ graph TB
     CLOUDWATCH --> GRAFANA
 ```
 
-### Prometheus Metrics (Future Enhancement)
-
-> **Note**: Prometheus metrics support is planned but not yet implemented. The following is an example of how metrics could be integrated:
-
-```typescript
-// Example: packages/http-api/src/metrics.ts
-import { register, Counter, Histogram, Gauge } from 'prom-client';
-
-export const metrics = {
-  requestsTotal: new Counter({
-    name: 'better-ccflare_requests_total',
-    help: 'Total number of requests',
-    labelNames: ['method', 'status', 'account']
-  }),
-  
-  requestDuration: new Histogram({
-    name: 'better-ccflare_request_duration_seconds',
-    help: 'Request duration in seconds',
-    labelNames: ['method', 'status'],
-    buckets: [0.1, 0.5, 1, 2, 5, 10]
-  }),
-  
-  activeAccounts: new Gauge({
-    name: 'better-ccflare_active_accounts',
-    help: 'Number of active accounts',
-    labelNames: ['priority']
-  }),
-  
-  rateLimitedAccounts: new Gauge({
-    name: 'better-ccflare_rate_limited_accounts',
-    help: 'Number of rate limited accounts'
-  })
-};
-```
-
 ### Monitoring Stack
 
 ```yaml
@@ -655,17 +451,6 @@ export const metrics = {
 version: '3.8'
 
 services:
-  prometheus:
-    image: prom/prometheus:latest
-    volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml
-      - prometheus_data:/prometheus
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-    ports:
-      - "9090:9090"
-
   grafana:
     image: grafana/grafana:latest
     environment:
@@ -691,11 +476,10 @@ services:
     volumes:
       - ./promtail-config.yaml:/etc/promtail/config.yml
       - /var/log:/var/log:ro
-      - /opt/better-ccflare/data/logs:/app/logs:ro
+      - /opt/hov-router/data/logs:/app/logs:ro
     command: -config.file=/etc/promtail/config.yml
 
 volumes:
-  prometheus_data:
   grafana_data:
   loki_data:
 ```
@@ -706,8 +490,8 @@ volumes:
 
 ```bash
 # Increase file descriptor limits
-echo "better-ccflare soft nofile 65536" >> /etc/security/limits.conf
-echo "better-ccflare hard nofile 65536" >> /etc/security/limits.conf
+echo "hov-router soft nofile 65536" >> /etc/security/limits.conf
+echo "hov-router hard nofile 65536" >> /etc/security/limits.conf
 
 # TCP tuning for high throughput
 cat >> /etc/sysctl.conf << EOF
@@ -733,7 +517,7 @@ sysctl -p
 ### Application Tuning
 
 ```json
-// ~/.config/better-ccflare/config.json (or platform-specific location)
+// ~/.config/hov-router/config.json (or platform-specific location)
 {
   "lb_strategy": "session",
   "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
@@ -775,14 +559,14 @@ graph TB
     end
     
     subgraph "Application Instances"
-        APP1[better-ccflare-1<br/>Port 8081]
-        APP2[better-ccflare-2<br/>Port 8082]
-        APP3[better-ccflare-N<br/>Port 808N]
+        APP1[hov-router-1<br/>Port 8081]
+        APP2[hov-router-2<br/>Port 8082]
+        APP3[hov-router-N<br/>Port 808N]
     end
     
     subgraph "Shared Data Layer"
         REDIS[(Redis<br/>Session Store)]
-        PG[(PostgreSQL<br/>Main Database)]
+        DB[(Per-instance<br/>SQLite database)]
         S3[S3-Compatible<br/>Object Storage]
     end
     
@@ -795,29 +579,29 @@ graph TB
     LB --> APP3
     
     APP1 --> REDIS
-    APP1 --> PG
+    APP1 --> DB
     APP1 --> S3
     APP1 --> CONSUL
     
     APP2 --> REDIS
-    APP2 --> PG
+    APP2 --> DB
     APP2 --> S3
     APP2 --> CONSUL
     
     APP3 --> REDIS
-    APP3 --> PG
+    APP3 --> DB
     APP3 --> S3
     APP3 --> CONSUL
 ```
 
 ### Database Considerations
 
-better-ccflare uses SQLite by default, which is suitable for single-instance deployments. For Kubernetes deployments where the pod's local disk isn't durable across restarts, set `DATABASE_URL` to use PostgreSQL instead (see [PostgreSQL Support for Kubernetes Deployments](#postgresql-support-for-kubernetes-deployments) above). This does not permit running multiple replicas — see [Multi-Instance Deployment](#multi-instance-deployment-single-instance-per-database) below.
+HoV Router stores its data in SQLite, which suits single-instance deployments. On Kubernetes, keep the database file on a persistent volume so it survives a restart or reschedule (see [Kubernetes Deployment](#kubernetes-deployment)). This does not permit running multiple replicas — see [Multi-Instance Deployment](#multi-instance-deployment-single-instance-per-database) below. PostgreSQL is not supported; see [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed).
 
-#### SQLite Optimization (Default)
+#### SQLite Optimization
 
 ```sql
--- These optimizations are automatically applied by better-ccflare
+-- These optimizations are automatically applied by HoV Router
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA cache_size = -20000;  -- 20MB cache
@@ -825,61 +609,51 @@ PRAGMA temp_store = MEMORY;
 PRAGMA mmap_size = 268435456;
 ```
 
-### PostgreSQL Support for Kubernetes Deployments
-
-SQLite is unsuitable for Kubernetes deployments because a pod's local disk is not guaranteed to survive a restart or reschedule. better-ccflare has first-class PostgreSQL support via `Bun.SQL` — set the `DATABASE_URL` environment variable and the schema is created automatically on startup. Note this solves *durability*, not *concurrency*: better-ccflare is still [single-instance-per-database](#multi-instance-deployment-single-instance-per-database), so this is for a single pod (`replicas: 1`), not a multi-pod fleet sharing one database.
-
-```bash
-# Create a PostgreSQL database
-psql -U postgres -c "CREATE DATABASE ccflare;"
-psql -U postgres -c "CREATE USER ccflare_user WITH PASSWORD 'secret';"
-psql -U postgres -c "GRANT ALL PRIVILEGES ON DATABASE ccflare TO ccflare_user;"
-
-# Set DATABASE_URL — that's all that's needed
-export DATABASE_URL=postgresql://ccflare_user:secret@postgres-host:5432/ccflare
-```
-
-The full schema (`accounts`, `requests`, `request_payloads`, `oauth_sessions`, `agent_preferences`, `api_keys`, `model_translations`, `strategies`) is created with `CREATE TABLE IF NOT EXISTS` on first start. Column migrations use `information_schema` checks and are applied automatically on every startup.
-
 ### Kubernetes Deployment
 
-> **Important**: better-ccflare is [single-instance-per-database](#multi-instance-deployment-single-instance-per-database) — run exactly **one** replica per `DATABASE_URL`. Use PostgreSQL (not SQLite) so the pod's state survives a restart or reschedule, but do not scale this deployment horizontally; two pods sharing one database will silently diverge (as of [PR #376](https://github.com/tombii/better-ccflare/pull/376), the startup guard will warn — but not refuse by default — when this happens). To scale, run separate `DATABASE_URL`-per-deployment stacks with disjoint account sets (see [Multi-Instance Deployment](#multi-instance-deployment-single-instance-per-database)).
+> **Important**: HoV Router is [single-instance-per-database](#multi-instance-deployment-single-instance-per-database) — run exactly **one** replica per database. Put the SQLite file on a persistent volume so the pod's state survives a restart or reschedule, and do not scale this deployment horizontally. To scale, run separate deployments, each with its own database and a disjoint account set (see [Multi-Instance Deployment](#multi-instance-deployment-single-instance-per-database)).
 
 ```yaml
-# better-ccflare-deployment.yaml
+# hov-router-deployment.yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: better-ccflare
+  name: hov-router
   labels:
-    app: better-ccflare
+    app: hov-router
 spec:
-  replicas: 1 # single-instance-per-database — do not scale this without a separate DATABASE_URL
+  replicas: 1 # single-instance-per-database — do not scale this without a separate database
+  strategy:
+    type: Recreate # stop the old pod before starting its replacement
   selector:
     matchLabels:
-      app: better-ccflare
+      app: hov-router
   template:
     metadata:
       labels:
-        app: better-ccflare
+        app: hov-router
     spec:
+      securityContext:
+        fsGroup: 1000 # the image runs as UID 1000; make the mounted volume writable to it
       containers:
-      - name: better-ccflare
-        image: your-registry/better-ccflare:latest
+      - name: hov-router
+        image: your-registry/hov-router:latest
         ports:
         - containerPort: 8080
         env:
-        - name: DATABASE_URL
-          valueFrom:
-            secretKeyRef:
-              name: better-ccflare-secrets
-              key: database-url
+        - name: HOV_ROUTER_HOST
+          value: "0.0.0.0" # the Service and the probes reach the pod IP, not loopback
+        - name: HOV_ROUTER_DB_PATH
+          value: "/data/hov-router.db"
         - name: LB_STRATEGY
           value: "session"
         - name: LOG_LEVEL
           value: "INFO"
         - name: LOG_FORMAT
           value: "json"
+        volumeMounts:
+        - name: data
+          mountPath: /data
         resources:
           requests:
             memory: "512Mi"
@@ -899,32 +673,42 @@ spec:
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 5
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: hov-router-data
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hov-router-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: better-ccflare
+  name: hov-router
 spec:
   selector:
-    app: better-ccflare
+    app: hov-router
   ports:
   - port: 80
     targetPort: 8080
   type: LoadBalancer
----
-# Store the PostgreSQL connection string as a Secret
-apiVersion: v1
-kind: Secret
-metadata:
-  name: better-ccflare-secrets
-type: Opaque
-stringData:
-  database-url: "postgresql://ccflare_user:secret@postgres-svc:5432/ccflare"
 ```
+
+Two settings in this manifest matter for the volume:
+
+- **`strategy: Recreate`.** The default rolling update starts the replacement pod before stopping the old one. With a `ReadWriteOnce` volume, a replacement scheduled on another node cannot mount it, so the rollout stalls. If both pods do get the volume, two instances share one database, which this deployment must never do. `Recreate` stops the old pod first.
+- **`fsGroup: 1000`.** The image runs as the non-root `hov-router` user (UID 1000). A fresh volume is usually owned by root, and the mount hides the image's own `/data`, so without `fsGroup` the app cannot create its database or config. If your storage driver ignores `fsGroup`, make the volume writable by UID 1000 some other way, such as an init container that runs `chown`.
 
 ### High Availability Checklist
 
-- [ ] Database replication configured
+- [ ] Database file on a persistent volume, with backups
 - [ ] Redis sentinel or cluster mode enabled
 - [ ] Load balancer health checks configured
 - [ ] Automatic failover tested
@@ -937,7 +721,7 @@ stringData:
 
 ## Multi-Instance Deployment: Single-Instance-per-Database
 
-> **Operator rule (read first):** better-ccflare is **single-instance-per-database**. Run exactly one process per database. Running two or more instances against the same database is unsupported and will silently diverge.
+> **Operator rule (read first):** HoV Router is **single-instance-per-database**. Run exactly one process per database. Running two or more instances against the same database is unsupported and will silently diverge.
 
 This is the most important sentence in the deployment guide. The rest of this section explains why, what diverges, and what the operator should do instead.
 
@@ -953,7 +737,7 @@ In operator terms, the seven categories of in-process coordination state are:
 - **Account recency penalty.** Recently-used accounts are penalised to spread load. Two instances independently keep this recency map, so they can both pick the same "fresh" account, or both penalise the same account.
 - **In-memory usage cache.** Used to make rate-limit decisions. Two instances have two views of the same account's recent usage. Each instance may decide the account has headroom when the other has seen it exhausted.
 - **Keepalive body replay cache.** Cached upstream responses can be replayed by one instance and missed by another, leading to duplicate upstream requests or missed replay-style fast paths.
-- **OAuth refresh scheduler.** A second instance refreshes the same OAuth token concurrently. This is a **race against the upstream provider**, not just a duplicate request — concurrent refreshes can invalidate the token the other instance is about to use.
+- **OAuth token refresh.** Each instance keeps its own single-flight refresh lock and pending-rotation registry, so a second instance refreshes the same OAuth token concurrently. This is a **race against the upstream provider**, not just a duplicate request — concurrent refreshes can invalidate the token the other instance is about to use.
 - **Rate-limit recovery probe lease map.** A single-flight probe map prevents two probes from running at once on the same account. Two instances each run their own probe map, so the recovery probe can run twice in parallel.
 - **Session-volume circuit breaker.** A circuit breaker that opens on session overage fires per-instance. Sessions can be ended earlier or later than expected depending on which instance handles them.
 
@@ -964,7 +748,7 @@ There is no error. Each instance sees the same database and the same set of acco
 ### What to do instead
 
 - **Run one instance per database.** This is the standard, supported, and only safe configuration.
-- **For zero-downtime deploys, use a cold handoff (rolling restart), not blue/green.** Because the rule above forbids two live instances against one database, true blue/green — run both and cut over — is not achievable here. The supported pattern is: stop instance A, wait for it to exit, then start instance B. There is a brief unavailability window while instance B starts and becomes ready (typically a few seconds for process startup). Eliminating that window entirely would require either a second database or an external coordination layer (leader election or advisory lock) — the project provides neither.
+- **For zero-downtime deploys, use a cold handoff (rolling restart), not blue/green.** Because the rule above forbids two live instances against one database, true blue/green — run both and cut over — is not achievable here. The supported pattern is: stop instance A, wait for it to exit, then start instance B. New connections are refused from the moment A starts draining until B listens: A's drain, which lasts as long as its slowest open stream up to its shutdown grace, plus a few seconds of startup. The managed deploy bounds that drain ([full-restart deploys](#full-restart-deploys)). Eliminating that window entirely would require either a second database or an external coordination layer (leader election or advisory lock) — the project provides neither. The managed stack's [backend-only deployment](#retained-ingress-backend-transactions) shortens the window without breaking this rule. Its quiesced old process stays connected to the database only to finish requests it had already accepted. It holds no listener, runs no schedulers and refreshes no tokens, while exactly one process admits new work.
 - **For horizontal scaling, scale the accounts, not the instances — and only with one database per instance.** Each instance must own its own database holding its own disjoint account subset, and the client (or upstream load balancer) routes to the instance owning the account it needs. This partitioning is an operator-maintained convention: the product does not enforce it. If two instances share one database, every instance loads the full account set and selects server-side, so the partition is imaginary and all seven divergence categories above remain reachable.
 
 ## Security Considerations
@@ -999,7 +783,7 @@ There is no error. Each instance sees the same database and the same set of acco
 
 ### Health Check Endpoint
 
-better-ccflare provides a health check endpoint for monitoring:
+HoV Router provides a health check endpoint for monitoring:
 
 ```bash
 # Check health status
@@ -1072,19 +856,20 @@ healthcheck:
 | `/api/stats/reset` | POST | Reset usage statistics |
 | `/api/requests` | GET | Request history with pagination |
 | `/api/accounts` | GET | List all accounts |
-| `/api/accounts/:name` | GET | Get specific account details |
-| `/api/accounts/:name` | PATCH | Update account (pause/unpause) |
-| `/api/accounts/:name` | DELETE | Remove account |
+| `/api/accounts/:id/pause` | POST | Pause an account |
+| `/api/accounts/:id/resume` | POST | Resume a paused account |
+| `/api/accounts/:id` | DELETE | Remove an account |
 | `/api/config` | GET | Get current configuration |
-| `/api/config` | PATCH | Update configuration |
+| `/api/config/<setting>` | POST | Update one setting, for example `/api/config/strategy` |
 
 ### Analytics API
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/analytics/usage` | GET | Usage analytics with filtering |
-| `/api/analytics/costs` | GET | Cost breakdown by model/account |
-| `/api/analytics/requests/:id` | GET | Request details with payload |
+| `/api/analytics` | GET | Analytics data, filterable by time range, account, model and status |
+| `/api/requests/detail` | GET | Recent requests with their payloads |
+
+[api-http.md](api-http.md) is the full endpoint reference.
 
 ### Real-time API
 
@@ -1107,32 +892,32 @@ healthcheck:
    ```bash
    # Find the actual database location
    # Linux/macOS:
-   sqlite3 ~/.config/better-ccflare/better-ccflare.db "PRAGMA journal_mode=WAL;"
+   sqlite3 ~/.config/hov-router/hov-router.db "PRAGMA journal_mode=WAL;"
    
    # Windows:
-   sqlite3 %LOCALAPPDATA%\better-ccflare\better-ccflare.db "PRAGMA journal_mode=WAL;"
+   sqlite3 %LOCALAPPDATA%\hov-router\hov-router.db "PRAGMA journal_mode=WAL;"
    ```
 
 2. **High Memory Usage**
    ```bash
    # Check for memory leaks
-   node --inspect=0.0.0.0:9229 /opt/better-ccflare/better-ccflare-server
+   node --inspect=0.0.0.0:9229 /opt/hov-router/hov-router-server
    ```
 
 3. **Connection Refused**
    ```bash
    # Check if service is running
-   systemctl status better-ccflare
+   systemctl status hov-router
    # Check logs
-   journalctl -u better-ccflare -f
+   journalctl -u hov-router -f
    ```
 
 4. **Rate Limit Issues**
    ```bash
    # Check account status
-   better-ccflare --list
+   hov-router --list
    # Reset statistics
-   better-ccflare --reset-stats
+   hov-router --reset-stats
    ```
 
 ## Maintenance
@@ -1140,19 +925,19 @@ healthcheck:
 ### Regular Tasks
 
 ```bash
-# Daily: Check recent logs
-better-ccflare --logs 100 | grep ERROR
+# Daily: Check recent errors (systemd install; use your unit's name)
+journalctl -u hov-router --since "24 hours ago" | grep ERROR
 
 # Weekly: Database maintenance
 # Linux/macOS:
-sqlite3 ~/.config/better-ccflare/better-ccflare.db "VACUUM;"
-sqlite3 ~/.config/better-ccflare/better-ccflare.db "ANALYZE;"
+sqlite3 ~/.config/hov-router/hov-router.db "VACUUM;"
+sqlite3 ~/.config/hov-router/hov-router.db "ANALYZE;"
 
 # Monthly: Clean old request history
-better-ccflare --clear-history
+hov-router --clear-history
 
 # Quarterly: Update dependencies (if running from source)
-cd /path/to/better-ccflare
+cd /path/to/hov-router
 bun update
 ```
 
@@ -1162,28 +947,43 @@ bun update
 #!/bin/bash
 # backup.sh - Run daily via cron
 
-BACKUP_DIR="/backup/better-ccflare/$(date +%Y%m%d)"
+# The database and config file hold plaintext credentials. Without this,
+# VACUUM INTO, mkdir and tar create world-readable files under a typical umask.
+umask 077
+
+BACKUP_DIR="/backup/hov-router/$(date +%Y%m%d)"
 mkdir -p "$BACKUP_DIR"
 
 # Determine config directory based on OS
 if [[ "$OSTYPE" == "darwin"* ]] || [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    CONFIG_DIR="$HOME/.config/better-ccflare"
+    CONFIG_DIR="$HOME/.config/hov-router"
 elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]]; then
-    CONFIG_DIR="$LOCALAPPDATA/better-ccflare"
+    CONFIG_DIR="$LOCALAPPDATA/hov-router"
 else
-    CONFIG_DIR="$HOME/.config/better-ccflare"  # Default fallback
+    CONFIG_DIR="$HOME/.config/hov-router"  # Default fallback
 fi
 
-# Backup database and config
-sqlite3 "$CONFIG_DIR/better-ccflare.db" ".backup $BACKUP_DIR/better-ccflare.db"
-cp "$CONFIG_DIR/config.json" "$BACKUP_DIR/" 2>/dev/null || true
+# Back up the database with VACUUM INTO, not the sqlite3 `.backup` command.
+# The server writes continuously, and SQLite restarts an online `.backup`
+# whenever another connection writes to the source, so on a busy database it
+# may never finish. VACUUM INTO writes one consistent snapshot in a single
+# read transaction, including changes still in the -wal file. Its target must
+# not already exist, and an interrupted run can leave a partial file, so write
+# to a temporary name and rename only on success.
+SNAPSHOT="$BACKUP_DIR/hov-router.db"
+if ! sqlite3 "$CONFIG_DIR/hov-router.db" ".timeout 30000" "VACUUM INTO '$SNAPSHOT.partial'"; then
+    rm -f "$SNAPSHOT.partial"
+    exit 1
+fi
+mv "$SNAPSHOT.partial" "$SNAPSHOT"
+cp "$CONFIG_DIR/hov-router.json" "$BACKUP_DIR/" 2>/dev/null || true
 
 # Compress
 tar -czf "$BACKUP_DIR.tar.gz" "$BACKUP_DIR"
 rm -rf "$BACKUP_DIR"
 
 # Keep only last 30 days
-find /backup/better-ccflare -name "*.tar.gz" -mtime +30 -delete
+find /backup/hov-router -name "*.tar.gz" -mtime +30 -delete
 ```
 
 ## Environment Variables Reference
@@ -1196,7 +996,7 @@ find /backup/better-ccflare -name "*.tar.gz" -mtime +30 -delete
 | `LB_STRATEGY` | session | Load balancing strategy: `session`, `least-used`, `session-affinity`, or opt-in `session-drain-soonest`. Session-based strategies preserve OAuth stickiness; `least-used` spreads requests by utilization. |
 | `LOG_LEVEL` | INFO | Logging level: `DEBUG`, `INFO`, `WARN`, `ERROR` |
 | `LOG_FORMAT` | pretty | Log format: `pretty` (human-readable) or `json` (structured) |
-| `better-ccflare_DEBUG` | 0 | Enable debug mode (1/0) - enables console output |
+| `HOV_ROUTER_DEBUG` | 0 | Enable debug mode (1/0) - enables console output |
 
 ### Advanced Configuration
 
@@ -1207,13 +1007,13 @@ find /backup/better-ccflare -name "*.tar.gz" -mtime +30 -delete
 | `RETRY_ATTEMPTS` | 3 | Number of retry attempts for failed requests |
 | `RETRY_DELAY_MS` | 1000 | Initial delay between retries in milliseconds |
 | `RETRY_BACKOFF` | 2 | Backoff multiplier for exponential retry delays |
-| `better-ccflare_CONFIG_PATH` | Platform-specific | Path to configuration file |
-| `better-ccflare_DB_PATH` | Platform-specific | Path to SQLite database file (ignored when `DATABASE_URL` is set) |
-| `DATABASE_URL` | - | PostgreSQL connection string. When set, PostgreSQL is used instead of SQLite. Recommended for single-pod Kubernetes deployments (durable state across restarts). Each better-ccflare instance requires its own database — see [Multi-Instance Deployment](#multi-instance-deployment-single-instance-per-database). Example: `postgresql://user:pass@host:5432/db` |
+| `HOV_ROUTER_CONFIG_PATH` | Platform-specific | Path to configuration file |
+| `HOV_ROUTER_DB_PATH` | Platform-specific | Path to SQLite database file |
+| `DATABASE_URL` | - | Not used. A value starting with `postgres://` or `postgresql://` is refused at startup; see [PostgreSQL support removed](hov-router-migration.md#postgresql-support-removed). |
 
 ### Configuration File
 
-better-ccflare also supports a JSON configuration file that takes precedence over environment variables:
+HoV Router also supports a JSON configuration file that takes precedence over environment variables:
 
 ```json
 {
@@ -1228,12 +1028,12 @@ better-ccflare also supports a JSON configuration file that takes precedence ove
 ```
 
 The configuration file is located at:
-- **Linux/macOS**: `~/.config/better-ccflare/config.json`
-- **Windows**: `%APPDATA%\better-ccflare\config.json`
+- **Linux/macOS**: `~/.config/hov-router/config.json`
+- **Windows**: `%APPDATA%\hov-router\config.json`
 
 ## Conclusion
 
-better-ccflare is designed to be flexible and scalable, supporting everything from simple local deployments to complex distributed architectures. Choose the deployment option that best fits your needs and scale as your requirements grow.
+HoV Router is designed to be flexible and scalable, supporting everything from simple local deployments to complex distributed architectures. Choose the deployment option that best fits your needs and scale as your requirements grow.
 
 ### Key Features Summary
 
@@ -1249,20 +1049,20 @@ better-ccflare is designed to be flexible and scalable, supporting everything fr
 - [Configuration Guide](./configuration.md)
 - [Load Balancing Strategies](./load-balancing.md)
 - [API Reference](./api-http.md)
-- [GitHub Repository](https://github.com/snipeship/better-ccflare)
+- [GitHub Repository](https://github.com/StartupBros-com/hov-router)
 
 ## Web Dashboard
 
-better-ccflare includes a powerful web-based dashboard for monitoring and management.
+HoV Router includes a powerful web-based dashboard for monitoring and management.
 
 ### Accessing the Dashboard
 
 ```bash
-# Start better-ccflare server with embedded dashboard
-better-ccflare --serve
+# Start HoV Router server with embedded dashboard
+hov-router --serve
 
 # Or from source:
-bun run better-ccflare
+bun run hov-router
 
 # Dashboard will be available at:
 # http://localhost:8080 (or your configured port)
@@ -1288,23 +1088,103 @@ bun run better-ccflare
 
 ### Remote API Connection
 
-The better-ccflare CLI can connect to a remote API server for distributed deployments:
+The HoV Router CLI can connect to a remote API server for distributed deployments:
 
 ```bash
 # Set API URL for remote connection
-export BETTER_CCFLARE_API_URL=https://better-ccflare.example.com
-better-ccflare --list  # Will query the remote server
+export HOV_ROUTER_API_URL=https://hov-router.example.com
+hov-router --list  # Will query the remote server
 ```
 
 For support and updates, check the project repository and documentation.
 
+### Full-restart deploys
+
+A deploy that changes the owner/scheduler closure, runner, shared protocol/timing contract, schema, listener topology or incompatible managed pin requires a full restart. Mixed backend/worker changes also require a full restart. Compatible worker-only changes use the transaction below. First installation of the managed split requires an approved full restart. `systemctl restart` stops the unit before it starts it, and the stopping guard closes its listener and then waits for its open streams. Every new connection is refused until the old guard has exited and the new one listens.
+
+Left alone, the guard waits up to `GUARD_SHUTDOWN_GRACE_MS` (600 s), so one long stream keeps the listener closed for 10 minutes. Claude Code retries a refused connection for about 9 minutes and then ends the turn: a 10-minute refusal on 2026-12-01 ended 6 turns. So `scripts/deploy-hov-router.sh` gives the running guard `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS` (300 by default, 0 to 3600) from the moment its port stops listening, and then sends SIGKILL to that one process:
+- It reads the guard's PID, script and port from its health just before the restart, and signals only a process whose PID, start time and script still match. A guard it cannot verify, or whose port is not listening or cannot be checked, keeps the full grace.
+- The clock starts when the port stops listening, which is when refusals begin and only after the runner has asked the guard to stop, so even a grace of 0 never cuts a guard that is still serving.
+- It logs the number of connections still open on the port before the cut.
+- The runner sees its guard exit, stops the backend (allowed up to 80 s by default) and the tunnel, and the new stack starts.
+
+New connections are then refused for the grace plus that stop and startup. After the guard's forced close on 2026-12-01 the stack took a request again about 2 s later. Streams still open at the cut end mid-response, and Claude Code ends those turns ("Connection lost mid-response"); a request that has received no response yet is retried. The default trades the two losses. Over 48 hours of production request history, at moments with 15 or more streams in flight (21 on average), a stop would have cut:
+
+| Grace | Streams cut, mean | 90th percentile | Moments with none cut |
+|---|---|---|---|
+| 60 s | 4.95 | 9 | 2% |
+| 120 s | 2.28 | 5 | 17% |
+| 180 s | 1.16 | 3 | 42% |
+| 300 s | 0.35 | 1 | 73% |
+| 420 s | 0.13 | 1 | 89% |
+
+300 s keeps the refusal, measured that way, about 4 minutes inside Claude Code's retry budget, leaving room for a slow start and for clients that retry for less time, while cutting no stream at most busy moments. Set `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS=600` for a deploy that should keep the full drain.
+
+Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the runner's memory recycles keep the full grace. Measured on a scratch guard with default settings and one stream held open: its port refused connections from 0.5 s after SIGTERM for the whole 600 s, and then the guard cut the stream and exited. The backend's stop and the new stack's start come on top of that. A router run without the guard, as in [systemd.md](systemd.md), waits only `HOV_ROUTER_SHUTDOWN_DRAIN_MS` (60 s): in the same test it refused connections for 61 s and reset the held request. Compatible worker replacement avoids this terminal lifecycle by retaining the listener owner. Full-service restart still closes ingress; [#1101](https://github.com/StartupBros-com/hov-router/issues/1101) remains open for its original full-restart acceptance.
+
 ### Retained-ingress backend transactions
 
-The managed Linux stack has two different lifecycle operations. A terminal service shutdown closes the public listener and drains existing requests. A compatible backend-only deployment keeps that listener and its Node guard running, fences new backend dispatch, and queues a bounded number of unread requests while replacing the single Bun database/routing owner. It preserves admission, not continuous dispatch or completion. Queue expiry and forced old-stream retirement remain possible and are reported separately.
+The managed Linux stack distinguishes terminal shutdown, backend replacement and compatible worker replacement. A terminal service shutdown closes the public listener and drains existing requests. A compatible backend-only deployment keeps that listener and its Node guard running, fences new backend dispatch, and queues a bounded number of unread requests while replacing the single Bun database/routing owner. It preserves admission, not continuous dispatch or completion. Queue expiry and forced old-stream retirement remain possible and are reported separately.
 
-The official deployment script selects backend-only handoff only when the running runner, guard, recovery policy, timing module and transaction module have exactly the same bytes as the candidate artifacts, and the SQLite/PostgreSQL migration-source digest is unchanged. Lifecycle changes and schema changes take the existing full-stack bootstrap path. The first deployment introducing this protocol therefore still requires a measured full restart. No database-sharing blue/green instance is started.
+When the running backend's `/health` advertises `handoff: {"protocol": "quiesce-v1", "pid": <its pid>}`, the deployment overlaps the old backend instead of draining it first:
 
-The runner records a private, fsynced intent with a transaction ID, old generation and PID/start identity, exact prior pin hash, immutable candidate binary hash/source, candidate nonce and compatibility digest. It authenticates a permissioned local control command, records draining, fences dispatch, then reaps the old PID/start before starting the candidate. Guard verification checks the executable, listener ownership, source, nonce, generation, readiness and timing contract. The candidate remains fenced until the exact systemd pin and committed phase are durable. Attach rotates the per-generation credential before releasing queued requests. Health reports the retained ingress source separately from `backendSourceSha`.
+1. The guard fences the old generation, which holds new admission and starts that generation's retire timer (`GUARD_SHUTDOWN_GRACE_MS`, 600 s by default). Fencing also discards pooled upstream connections, so no keep-alive socket to the old backend can carry later traffic.
+2. The runner sends `SIGUSR2`. The old backend stops its schedulers and usage polls, stops refreshing OAuth tokens (it may still adopt fresher tokens from the database), deletes its heartbeat row, and releases the backend port without cutting in-flight responses.
+3. The transaction records `quiescing`, then `old_quiesced` only once nothing listens on the port over IPv4 or IPv6. The candidate then boots on the same port and is verified, committed and attached as below, so queued and new requests wait for the candidate's boot rather than for old streams.
+4. After attach, a background reaper waits for the guard to retire the old generation, when its last request ends or the retire timer aborts it. The reaper then stops the old process by PID and start time. `/_guard/health` shows the pending retirement as `lifecycle.retiring` (generation and dispatched count) and the result as `lifecycle.lastRetireOutcome`.
+
+A retiring request that would need a guard retry after the fence gets a 503 instead, because the port now belongs to the replacement. A backend that does not advertise the capability (Bun exits on an unhandled `SIGUSR2`), or that still listens after `RUNNER_QUIESCE_PORT_TIMEOUT_MS` (default 10000, range 100-120000), takes the drain path described below. A deployment that arrives while the previous handoff's backend is still retiring waits for it first, for up to the retire timer plus the backend stop allowance. Run one deployment at a time: if `lifecycle.retiring` is not `null`, that wait plus a drain fallback can outlast the deployment script's 800-second verification window.
+
+The deployment script and `--check` use one classifier, `scripts/hov-router-deploy-classify.mjs`. Missing or conflicting live ownership or actual pin evidence holds deployment without stopping processes. Proven owner, runner, schema, listener or shared protocol changes require a full restart. Unchanged executable inputs require no runtime change; backend inputs alone use the backend transaction; compatible worker inputs alone use a durable worker transaction. Mixed changes require a full restart, and so does a change to `scripts/deploy-hov-router.sh` or its library, which write the unit. Docs, tests, workflows under `.github/` and Markdown files are not executable inputs. Any other file, such as a Dockerfile, can at worst change the binary, so it counts as a backend input. Each file is compared with the commit its user was built from: the ingress, the selected worker or the backend. The first installation of managed workers requires the full-stack bootstrap path. No database-sharing blue/green instance is started.
+
+Worker transactions retain the exact backend binary path, hash and source SHA: a newly compiled binary embeds the deployment SHA even when backend inputs have not changed. Immutable owner and worker dependency closures and their source identities are reported separately in `managedWorkers`. Candidate readiness binds its process/start identity, backend generation and nonce, signing context, protocol, configuration and transaction. Production sockets reach the candidate only after the actual pin and transaction-matched durable receipt agree. The previous worker remains rollback-ready through verification; rollback requires its original process and artifact proof plus the exact previous pin. If that worker has exited, rollback reports failure and holds. After release, selected-worker death restarts the verified committed bundle without replaying its requests. Owner death instead triggers terminal family/backend cleanup and pin-reconciled cold startup.
+
+### Compatible worker classification and recovery
+
+Run `scripts/deploy-hov-router.sh --check` before choosing a deployment path. Its actual output prefixes are:
+
+```text
+restart: backend-only (the running guard and runner stay up)
+restart: compatible worker transaction: <reason>
+restart: full restart: <reason>
+restart: no runtime change: <reason>
+restart: unknown: <reason>
+```
+
+Unknown means hold until ownership/pin evidence is resolved. Backend-only retains the owner and selected worker; worker-only retains the owner, runner and exact backend. No runtime change needs neither transaction. Imported owner/worker dependencies and backend build inputs participate in classification; a module the guard imports must be in the owner or worker list, and a test fails when one is missing.
+
+The stable owner holds public TCP, private HTTP and authenticated control sockets and one admission scheduler. It transfers fresh paused connections to the selected worker. A retiring worker finishes accepted requests under the same active, reader, byte, recovery-wait and queue bounds and fairness. Promotion preserves original deadlines and never replays physically dispatched work. Another worker promotion waits for retirement; backend replacement can operate across both workers.
+
+In `/_guard/health`, inspect `managedWorkers.owner`, `managedWorkers.selected`, `managedWorkers.retiring` and `managedWorkers.backend` separately. Worker and backend `sourceId` can differ; the backend's `/health` field `git_sha` still names its actual compiled source. The deployment target does not relabel retained components. The owner closure stays immutable until full restart, and a later backend-only pin preserves the selected worker.
+
+The exact candidate pin and transaction-matched durable receipt precede worker selection. A pin write alone does not authorize the candidate; a matching receipt and pin survive a lost selection acknowledgement. Before verification completes, live rollback requires the exact previous pin and verified original worker; loss of that process fails and holds. Cold recovery can select verified previous bytes according to the durable decision. Ambiguous receipt, pin or artifact evidence holds. Selected-worker death restarts its committed bundle without replacing the backend or replaying interrupted requests. Owner death instead requires terminal worker-family/backend cleanup before reconciled cold startup.
+
+The existing standing deployment permission covers backend-only handoff. A compatible worker verdict does not itself authorize deployment. Bootstrap and full restart require the operator's go.
+
+**Bootstrap rollback.** Restoring the previous systemd pin alone can leave the old runner looking at the candidate's `handoff/bootstrap.json`. Before changing either file, the deploy saves the prior receipt (or records that it was absent) alongside the pin backup. On failure, it checks both files against the saved state, restores the receipt and pin, then restarts if a restart was already attempted. The two restores are separate writes: if the deployer dies between them, the legacy runner can refuse startup with `transaction_ambiguous`. Preserve the backup and its snapshot for operator recovery; restarting again does not repair a mismatched pair.
+
+Pruning keeps one pin backup: the one this deploy took, which holds the pin it replaced and is the only backup a rollback restores. Older backups go with their `.bootstrap.json` snapshots, and a snapshot whose backup is already gone is removed, since nothing can restore from it ([#1111](https://github.com/StartupBros-com/hov-router/issues/1111)). A snapshot never counts as a backup. Binaries, guard folders and runner folders follow the same rule. Pruning keeps this deploy's own and whatever the live pin or the kept backup names, then removes the rest. A backend-only or worker deploy writes the guard, worker and runner it keeps running into its pin, so those stay. To go back further than one build, revert on `main` and deploy. `--no-prune` skips pruning entirely.
+
+Build assets first and run local proof files separately:
+
+```bash
+bun run build:dashboard
+bun run build:cli
+bun test --timeout 15000 scripts/__tests__/hov-router-worker-deployment.test.ts
+bun test --timeout 15000 scripts/__tests__/hov-router-deploy-worker-shell.test.ts
+bun test --timeout 120000 scripts/__tests__/hov-router-managed-cutover.test.ts
+bun test --timeout 120000 scripts/__tests__/hov-router-zero-account.test.ts
+```
+
+The long fixture checks fresh connections and new-worker backend responses while old public/private streams run beyond 60 seconds. Negative controls reject sparse/delayed-connect evidence, withheld responses and the old drain order. The real-Router suite rebuilds at HEAD, checks build identity and uses an isolated zero-account database. These tests do not establish production acceptance or measure queue delay separately.
+
+**Production rollout (2026-12-02).** Managed workers were installed at `18186bfc`. The guard, backend and selected worker reported that revision, and the bootstrap receipt matched the installed pin and binary. During that full restart, the observer recorded 113 refusals in 156 health probes and a 57-second gap between successful probes. The probes did not measure the first client acceptance or individual stream cuts. [The full-restart target of at most 10 seconds remains open (#1101).](https://github.com/StartupBros-com/hov-router/issues/1101#issuecomment-7361726193)
+
+The first genuine **compatible worker-only upgrade** has not yet been observed in production. At the next such upgrade, verify that the new worker serves a backend response while an old stream continues beyond 60 seconds, with no gap over 10 seconds between successful fresh connections on either the public or private listener. Do not trigger a production change just for this check. A passing worker-only upgrade does not prove full-restart availability.
+
+The classifier observes the managed pin, recorded process identities, installed artifacts and source/build inputs. It does **not** prove that other systemd drop-ins or environment files are unchanged. A deployment accompanied by such changes still requires the full restart mandated by the repository deployment policy, even if `--check` reports a compatible class. Scratch transaction tests are not production rollout or availability acceptance.
+
+The runner records a private, fsynced intent with a transaction ID, old generation and PID/start identity, exact prior pin hash, immutable candidate binary hash/source, candidate nonce and compatibility digest. It authenticates a permissioned local control command, replies once that intent is durable, and starts the handoff only after the deploy acknowledges the reply. A prepared intent that no deploy acknowledges goes back to the intent it replaced, so a deploy that stopped waiting cannot leave a handoff that nothing will commit. On the drain path it records draining, fences dispatch, then reaps the old PID/start before starting the candidate. While draining, the guard still sends dashboard reads (GET or HEAD outside `/v1/`, excluding paths ending in `/stream`) to the old backend; they join its generation, so the drain waits for them. Guard verification checks the executable, listener ownership, source, nonce, generation, readiness and timing contract. The candidate remains fenced until the exact systemd pin and committed phase are durable. Attach rotates the per-generation credential before releasing queued requests. Health reports the retained ingress source separately from `backendSourceSha`.
 
 An incompatible manifest, stale command, ambiguous owner, changed pin, or unfinished transaction holds dispatch. Pre-commit failure may restore the prior compatible binary only after the candidate has been reaped and the prior pin still matches exactly. A restart reconciles the durable intent before any new database owner starts; unresolved phases require explicit operator recovery. Inspect the private `handoff/intent.json` beside the managed configuration before taking recovery action. Do not remove that journal or guess a rollback across schema changes.
 
@@ -1312,7 +1192,7 @@ An incompatible manifest, stale command, ambiguous owner, changed pin, or unfini
 
 The guard owns first-header acceptance before queueing or reading an upload. The new accepted cap is **1,470,000 ms**: 1,440,000 ms of work plus a 30,000 ms cleanup reserve. This is an intentional new finite limit after response commitment; healthy periodic chunks no longer permit an indefinitely long response. Existing 600,000 ms response-start, 120,000 ms idle, and user-agent-selected backend semantic/rescue budgets remain independent and may terminate earlier.
 
-A caller may narrow the cap with `x-better-ccflare-timeout-ms`; it cannot expand the policy or provide trusted absolute timing. For a narrower cap, cleanup reserve is `min(30000, floor(cap/5))`. Managed timing uses the Linux boot-time clock from `/proc/uptime` with declared 10 ms precision and boot identity. It includes suspend time. Bun and Node `process.hrtime` do not share an origin in the tested Bun version and are deliberately not serialized as a common clock. Wall-clock changes cannot renew the budget. This shared-clock protocol is Linux-only; standalone ingress keeps its local lifecycle.
+A caller may narrow the cap with `x-hov-router-timeout-ms`; it cannot expand the policy or provide trusted absolute timing. For a narrower cap, cleanup reserve is `min(30000, floor(cap/5))`. Managed timing uses the Linux boot-time clock from `/proc/uptime` with declared 10 ms precision and boot identity. It includes suspend time. Bun and Node `process.hrtime` do not share an origin in the tested Bun version and are deliberately not serialized as a common clock. Wall-clock changes cannot renew the budget. This shared-clock protocol is Linux-only; standalone ingress keeps its local lifecycle.
 
 The bounded HMAC envelope binds original acceptance/deadlines, boot, ingress nonce, backend nonce/source/generation, request/attempt, method and path. Managed ingress rejects missing, malformed, mismatched or replayed envelopes before authentication, body admission or provider work. Pending requests retain their original acceptance when a new generation attaches. The backend publishes `accepted_request_deadline` to the native first-terminal arbiter before owned cancellation; a cancellation that remains unsettled at the original cleanup ceiling adds `cleanup_timeout` evidence without replacing that primary cause.
 

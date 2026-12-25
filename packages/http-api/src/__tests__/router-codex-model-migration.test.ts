@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import type { Config } from "@better-ccflare/config";
-import { DatabaseOperations } from "@better-ccflare/database";
-import { parseModelRouteProfiles } from "@better-ccflare/proxy";
+import type { Config } from "@hov-router/config";
+import { DatabaseOperations } from "@hov-router/database";
+import { parseModelRouteProfiles } from "@hov-router/proxy";
 import { APIRouter } from "../router";
 import type { APIContext } from "../types";
 
@@ -33,12 +33,37 @@ describe("APIRouter — Codex model migration routes", () => {
 			} as unknown as Config,
 			dbOps,
 			alertService: {
-				listAlerts: async () => [],
-				getUnacknowledgedCount: async () => 0,
-				acknowledgeAlert: async () => true,
-				acknowledgeAll: async () => {},
+				list: async () => ({
+					incidents: [],
+					counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+					rules: [],
+					webhook: {
+						configured: false,
+						kind: "none" as const,
+						lastError: null,
+					},
+				}),
+				acknowledge: async () => true,
+				acknowledgeAll: async () => 0,
+				snooze: async () => true,
+				resolve: async () => true,
+				getConfig: () => ({
+					webhookUrl: "",
+					ruleOverrides: {},
+					dailySpendUsd: 0,
+					tokensPerHour: 0,
+					requestTokens: 0,
+				}),
+				updateConfig: async () => ({
+					webhookUrl: "",
+					ruleOverrides: {},
+					dailySpendUsd: 0,
+					tokensPerHour: 0,
+					requestTokens: 0,
+				}),
+				testWebhook: async () => ({ ok: true, kind: "none" as const }),
 			},
-			// What the server passes after validating CCFLARE_MODEL_ROUTE_PROFILES_JSON.
+			// What the server passes after validating HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON.
 			modelRouteProfiles: parseModelRouteProfiles(
 				JSON.stringify([
 					{
@@ -99,7 +124,7 @@ describe("APIRouter — Codex model migration routes", () => {
 			(
 				await dbOps
 					.getAdapter()
-					.get<{ model_mappings: string | null }>(
+					.getMain<{ model_mappings: string | null }>(
 						"SELECT model_mappings FROM accounts WHERE id = ?",
 						["codex-alpha"],
 					)

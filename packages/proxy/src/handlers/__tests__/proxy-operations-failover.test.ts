@@ -5,16 +5,22 @@ import {
 	expect,
 	it,
 	mock,
+	setSystemTime,
 	spyOn,
 } from "bun:test";
-import type { CacheFlightCohortSealReceipt } from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+import {
+	type AuthFailureEvt,
+	authFailureEvents,
+	type CacheFlightCohortSealReceipt,
+	upstreamKeyState,
+} from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import type {
 	Provider,
 	ProviderAttemptPlan,
 	ProviderAttemptPlanContext,
 	ProviderServerToolCapabilityContext,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 import type {
 	Account,
 	RequestMeta,
@@ -23,7 +29,7 @@ import type {
 	ServerToolCapabilityTuple,
 	ServerToolReplayAtom,
 	ServerToolRequirements,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import { ServerToolCandidateCapabilityError } from "../../server-tool-routing-errors";
 import type { StartMessage } from "../../worker-messages";
 import type { ProxyContext } from "../proxy-types";
@@ -81,7 +87,7 @@ mock.module("../discard-body-cancel", () => ({
 }));
 
 const { buildServerToolCapabilityProofKey, getProvider } = await import(
-	"@better-ccflare/providers"
+	"@hov-router/providers"
 );
 const {
 	boundResponseBodyForClassification,
@@ -93,6 +99,9 @@ const {
 	PhysicalAttemptBudgetExceededError,
 	RoutingAttemptLedger,
 } = await import("../routing-attempt-ledger");
+const { configurePendingRotationPersistence } = await import(
+	"../pending-rotation-registry"
+);
 const { bindRequestPrivateServerToolReplay } = await import(
 	"../../server-tool-replay-runtime"
 );
@@ -139,7 +148,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: "https://openrouter.ai/api/v1",
 		model_mappings: JSON.stringify({ sonnet: "qwen/qwen3.6-plus:free" }),
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -205,7 +213,7 @@ function makeProxyContext(): ProxyContext {
 			updateAccountUsage: mock(() => Promise.resolve()),
 			getAdapter: mock(() => ({
 				run: mock(() => Promise.resolve()),
-				get: mock(() => Promise.resolve(null)),
+				getMain: mock(() => Promise.resolve(null)),
 			})),
 		} as never,
 		runtime: { port: 8080, clientId: "test" } as never,
@@ -378,9 +386,6 @@ function makeAttemptPlanningProvider(
 				inputReplayMode: context.inputReplayMode,
 				outputReplayMode: context.outputReplayMode,
 				dataRetryPolicy: { mode: "reuse-same-plan", maxAttempts: 3 },
-				classifyNoExecution: async () => ({
-					decision: "executing_or_ambiguous",
-				}),
 				cacheReplayModelStrategy: "transformed-body",
 				prepareHeaders(headers, accessToken, apiKey) {
 					options.onPlanHook?.("prepareHeaders", this);
@@ -410,10 +415,6 @@ function makeAttemptPlanningProvider(
 							.get("content-type")
 							?.includes("text/event-stream") ?? false
 					);
-				},
-				async extractUsageInfo() {
-					options.onPlanHook?.("extractUsageInfo", this);
-					return null;
 				},
 			};
 			return candidate;
@@ -618,19 +619,20 @@ describe("proxyWithAccount — immutable provider attempt plans", () => {
 
 	beforeEach(() => {
 		originalFetch = globalThis.fetch;
-		originalOverloadEnabled = process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
-		originalOverloadAttempts = process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS;
-		originalOverloadBaseMs = process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS;
-		originalOverloadMaxMs = process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS;
+		originalOverloadEnabled = process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
+		originalOverloadAttempts =
+			process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS;
+		originalOverloadBaseMs = process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS;
+		originalOverloadMaxMs = process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS;
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
 		for (const [key, value] of [
-			["CCFLARE_OVERLOAD_RETRY_ENABLED", originalOverloadEnabled],
-			["CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS", originalOverloadAttempts],
-			["CCFLARE_OVERLOAD_RETRY_BASE_MS", originalOverloadBaseMs],
-			["CCFLARE_OVERLOAD_RETRY_MAX_MS", originalOverloadMaxMs],
+			["HOV_ROUTER_OVERLOAD_RETRY_ENABLED", originalOverloadEnabled],
+			["HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS", originalOverloadAttempts],
+			["HOV_ROUTER_OVERLOAD_RETRY_BASE_MS", originalOverloadBaseMs],
+			["HOV_ROUTER_OVERLOAD_RETRY_MAX_MS", originalOverloadMaxMs],
 		] as const) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
@@ -898,10 +900,10 @@ describe("proxyWithAccount — immutable provider attempt plans", () => {
 	});
 
 	it("captures one ordinary legacy plan for in-place retry and response finalization", async () => {
-		process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = "true";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = "true";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
 		let planningCount = 0;
 		let sourceProviderHookCalls = 0;
 		const hookPlans: Array<{ hook: string; plan: ProviderAttemptPlan }> = [];
@@ -922,10 +924,6 @@ describe("proxyWithAccount — immutable provider attempt plans", () => {
 				provider.parseRateLimit = () => {
 					sourceProviderHookCalls++;
 					return { isRateLimited: false };
-				};
-				provider.extractUsageInfo = async () => {
-					sourceProviderHookCalls++;
-					return null;
 				};
 				return jsonResponse({ error: { type: "overloaded_error" } }, 529);
 			}
@@ -1961,7 +1959,7 @@ describe("proxyWithAccount — 429 failover", () => {
 		const result = await proxyWithAccount(
 			req,
 			new URL("https://proxy.local/v1/messages"),
-			makeAccount(), // no model_fallbacks
+			makeAccount(), // single candidate
 			makeRequestMeta(),
 			bodyBuffer,
 			() => undefined,
@@ -2020,8 +2018,11 @@ describe("proxyWithAccount — 429 failover", () => {
 				req,
 				new URL("https://proxy.local/v1/messages"),
 				makeAccount({
-					model_fallbacks: JSON.stringify({
-						sonnet: "bytedance-seed/dola-seed-2.0-pro:free",
+					model_mappings: JSON.stringify({
+						sonnet: [
+							"qwen/qwen3.6-plus:free",
+							"bytedance-seed/dola-seed-2.0-pro:free",
+						],
 					}),
 				}),
 				makeRequestMeta(),
@@ -2062,8 +2063,11 @@ describe("proxyWithAccount — 429 failover", () => {
 			req,
 			new URL("https://proxy.local/v1/messages"),
 			makeAccount({
-				model_fallbacks: JSON.stringify({
-					sonnet: "bytedance-seed/dola-seed-2.0-pro:free",
+				model_mappings: JSON.stringify({
+					sonnet: [
+						"qwen/qwen3.6-plus:free",
+						"bytedance-seed/dola-seed-2.0-pro:free",
+					],
 				}),
 			}),
 			makeRequestMeta(),
@@ -2295,7 +2299,7 @@ describe("proxyWithAccount — rate limit audit trail (issue #178)", () => {
 		await proxyWithAccount(
 			req,
 			new URL("https://proxy.local/v1/messages"),
-			makeAccount(), // no model_fallbacks
+			makeAccount(), // single candidate
 			makeRequestMeta(),
 			bodyBuffer,
 			() => undefined,
@@ -2554,30 +2558,15 @@ describe("proxyWithAccount — in-memory cooldown mutation (issue #178 fix)", ()
 	});
 });
 
-describe("getModelList — model_fallbacks merge", () => {
-	it("merges model_fallbacks into the model list", async () => {
-		const { getModelList } = await import("@better-ccflare/core");
-		const account = makeAccount({
-			model_mappings: JSON.stringify({ sonnet: "qwen/qwen3.6-plus:free" }),
-			model_fallbacks: JSON.stringify({
-				sonnet: "bytedance-seed/dola-seed-2.0-pro:free",
-			}),
-		});
-		const list = getModelList("claude-sonnet-4-5", account);
-		expect(list).toEqual([
-			"qwen/qwen3.6-plus:free",
-			"bytedance-seed/dola-seed-2.0-pro:free",
-		]);
-	});
-
+describe("getModelList ordered candidates", () => {
 	it("returns single-element list when no fallbacks", async () => {
-		const { getModelList } = await import("@better-ccflare/core");
+		const { getModelList } = await import("@hov-router/core");
 		const list = getModelList("claude-sonnet-4-5", makeAccount());
 		expect(list).toEqual(["qwen/qwen3.6-plus:free"]);
 	});
 
 	it("returns array directly when model_mappings value is an array", async () => {
-		const { getModelList } = await import("@better-ccflare/core");
+		const { getModelList } = await import("@hov-router/core");
 		const account = makeAccount({
 			model_mappings: JSON.stringify({
 				sonnet: ["qwen/qwen3.6-plus:free", "meta-llama/llama-3.3-70b:free"],
@@ -2715,7 +2704,7 @@ describe("proxyWithAccount — 529 failover", () => {
 		// mock.module("../discard-body-cancel", ...) call above) so counts
 		// below reflect only this test's request.
 		discardedResponses.length = 0;
-		// CCFLARE_OVERLOAD_RETRY_ENABLED defaults to true (core/src/constants.ts),
+		// HOV_ROUTER_OVERLOAD_RETRY_ENABLED defaults to true (core/src/constants.ts),
 		// so the 529 in-place retry loop also runs here and discards its own
 		// superseded `response` via a *different* call site (proxy-operations.ts
 		// line ~4817) before this test's target call site (the
@@ -2806,18 +2795,18 @@ describe("proxyWithAccount — 529 in-place retry", () => {
 	beforeEach(() => {
 		originalFetch = globalThis.fetch;
 		// Zero-delay backoff so tests don't sleep
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS;
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS;
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS;
 	});
 
 	function make529NoResetCtx() {
@@ -2850,7 +2839,7 @@ describe("proxyWithAccount — 529 in-place retry", () => {
 			});
 		});
 
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
 		const ctx = make529NoResetCtx();
 		const bodyBuffer = makeRequestBody();
 		const attemptLedger = new RoutingAttemptLedger();
@@ -2900,7 +2889,7 @@ describe("proxyWithAccount — 529 in-place retry", () => {
 				}),
 		);
 
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
 		const ctx = make529NoResetCtx();
 		const bodyBuffer = makeRequestBody();
 		const result = await proxyWithAccount(
@@ -2922,7 +2911,7 @@ describe("proxyWithAccount — 529 in-place retry", () => {
 		expect(result).toBeNull();
 	});
 
-	it("skips in-place retry when CCFLARE_OVERLOAD_RETRY_ENABLED=false", async () => {
+	it("skips in-place retry when HOV_ROUTER_OVERLOAD_RETRY_ENABLED=false", async () => {
 		let callCount = 0;
 		globalThis.fetch = mock(async () => {
 			callCount++;
@@ -2932,7 +2921,7 @@ describe("proxyWithAccount — 529 in-place retry", () => {
 			});
 		});
 
-		process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = "false";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = "false";
 		const ctx = make529NoResetCtx();
 		const bodyBuffer = makeRequestBody();
 		await proxyWithAccount(
@@ -2964,7 +2953,7 @@ describe("proxyWithAccount — 529 in-place retry", () => {
 			});
 		});
 
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
 		const ctx = make529NoResetCtx();
 		const bodyBuffer = makeRequestBody();
 		const keepaliveReq = new Request("https://proxy.local/v1/messages", {
@@ -2972,8 +2961,8 @@ describe("proxyWithAccount — 529 in-place retry", () => {
 			body: bodyBuffer,
 			headers: {
 				"Content-Type": "application/json",
-				"x-better-ccflare-keepalive": "true",
-				"x-better-ccflare-internal-probe-secret": "test-secret",
+				"x-hov-router-keepalive": "true",
+				"x-hov-router-internal-probe-secret": "test-secret",
 			},
 		});
 		await proxyWithAccount(
@@ -3012,19 +3001,19 @@ describe("proxyWithAccount — non-codex 529 in-place retry releases superseded 
 			cancelReasons.push(String(reason));
 			return originalStreamCancel.call(this, reason);
 		};
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
 		ReadableStream.prototype.cancel = originalStreamCancel;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	it("cancels both superseded 529 response bodies for a non-codex (anthropic) account, and still forwards the eventual success to the client", async () => {
@@ -3089,18 +3078,18 @@ describe("proxyWithAccount: Codex 529 in-place retry drains discarded streaming 
 		originalFetch = globalThis.fetch;
 		// Zero-delay backoff so tests don't sleep, matching the generic
 		// "529 in-place retry" describe block above.
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "3";
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	/**
@@ -3306,12 +3295,12 @@ describe("proxyWithAccount: Codex 529 rate-limited failover does not hang on aba
 		// Retries disabled so the 529 falls straight through to
 		// processProxyResponse -> rate_limited_failover instead of the
 		// in-place retry loop, keeping the repro minimal and deterministic.
-		process.env.CCFLARE_OVERLOAD_RETRY_ENABLED = "false";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED = "false";
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	/**
@@ -3424,9 +3413,9 @@ describe("proxyWithAccount: Codex 529 rate-limited failover does not hang on aba
 		const outcome = await Promise.race([resultPromise, timeoutPromise]);
 
 		// Before the fix: discardUnusedResponse awaits an unboundable
-		// body.cancel() on a tee branch whose siblings (the parseRateLimit
-		// and extractUsageInfo clones) were abandoned without ever being
-		// read or cancelled, so this races the 2s timeout and loses.
+		// body.cancel() on a tee branch whose siblings (body clones taken
+		// for side reads) were abandoned without ever being read or
+		// cancelled, so this races the 2s timeout and loses.
 		expect(outcome).not.toBe(TIMEOUT);
 		expect(outcome).toBeNull();
 
@@ -3450,20 +3439,20 @@ describe("proxyWithAccount: Codex 529 in-place retry drain is bounded by a timeo
 
 	beforeEach(() => {
 		originalFetch = globalThis.fetch;
-		process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS = "0";
-		process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
-		process.env.CCFLARE_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS = "50";
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS = "0";
+		process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS = "2";
+		process.env.HOV_ROUTER_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS = "50";
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	afterEach(() => {
 		globalThis.fetch = originalFetch;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_BASE_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_MAX_ATTEMPTS;
-		delete process.env.CCFLARE_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS;
-		delete process.env.CCFLARE_OVERLOAD_RETRY_ENABLED;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_BASE_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_MAX_ATTEMPTS;
+		delete process.env.HOV_ROUTER_IN_PLACE_RETRY_DRAIN_TIMEOUT_MS;
+		delete process.env.HOV_ROUTER_OVERLOAD_RETRY_ENABLED;
 	});
 
 	/**
@@ -3703,6 +3692,144 @@ describe("proxyWithAccount — 401 failover", () => {
 		expect(pauseAccountIfActive).not.toHaveBeenCalled();
 	});
 
+	describe("a provider that keeps rejecting an account's API key (#1335)", () => {
+		const events: AuthFailureEvt[] = [];
+		const record = (event: AuthFailureEvt) => events.push(event);
+		beforeEach(() => {
+			events.length = 0;
+			authFailureEvents.on("event", record);
+		});
+		afterEach(() => {
+			authFailureEvents.off("event", record);
+			setSystemTime();
+		});
+
+		/** Send one request, 30 seconds after the last, that the provider answers with this status. */
+		async function answer(
+			status: number,
+			account: Partial<Account>,
+			headers: Record<string, string> = {},
+			secondsBetween = 30,
+		) {
+			setSystemTime(Date.now() + secondsBetween * 1000);
+			globalThis.fetch = mock(async () =>
+				status === 200
+					? jsonResponse({
+							id: "chatcmpl-1",
+							object: "chat.completion",
+							model: "m",
+							choices: [
+								{
+									index: 0,
+									message: { role: "assistant", content: "ok" },
+									finish_reason: "stop",
+								},
+							],
+						})
+					: jsonResponse({ error: { type: "authentication_error" } }, status),
+			);
+			const bodyBuffer = makeRequestBody();
+			const pauseAccountIfActive = mock(async () => true);
+			const ctx = makeProxyContext();
+			Object.assign(ctx.dbOps as object, { pauseAccountIfActive });
+			await proxyWithAccount(
+				new Request("https://proxy.local/v1/messages", {
+					method: "POST",
+					body: bodyBuffer,
+					headers: { "Content-Type": "application/json", ...headers },
+				}),
+				new URL("https://proxy.local/v1/messages"),
+				makeAccount(account),
+				makeRequestMeta(),
+				bodyBuffer,
+				() => undefined,
+				0,
+				ctx,
+			).catch((error) => {
+				if (!String(error).includes("UsageCollector not initialized"))
+					throw error;
+			});
+			expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+			expect(pauseAccountIfActive).not.toHaveBeenCalled();
+		}
+
+		it("reports three 401s over a minute once, and a served request starts the count again", async () => {
+			const account = { id: "key-streak", name: "key-streak" };
+			for (const status of [401, 401, 200, 401, 401]) {
+				await answer(status, account);
+			}
+			expect(events).toHaveLength(0);
+			expect(upstreamKeyState("key-streak")).toBe("unknown");
+
+			await answer(401, account);
+			await answer(401, account);
+			expect(events).toEqual([
+				{
+					accountId: "key-streak",
+					accountName: "key-streak",
+					provider: "openai-compatible",
+					reason: "api_key_rejected",
+				},
+			]);
+			expect(upstreamKeyState("key-streak")).toBe("rejected");
+
+			await answer(200, account);
+			expect(upstreamKeyState("key-streak")).toBe("accepted");
+		});
+
+		it("says nothing about a burst, or a key the provider takes on other requests", async () => {
+			const burst = { id: "key-burst", name: "key-burst" };
+			for (let i = 0; i < 6; i++) await answer(401, burst, {}, 5);
+			const scoped = { id: "key-scoped", name: "key-scoped" };
+			for (let i = 0; i < 5; i++) {
+				await answer(401, scoped);
+				await answer(401, scoped);
+				await answer(200, scoped);
+			}
+			expect(events).toHaveLength(0);
+			// A minute after the first rejection the burst has become an outage.
+			await answer(401, burst, {}, 60);
+			expect(events.map((event) => event.accountId)).toEqual(["key-burst"]);
+		});
+
+		it.each([
+			402, 403, 429,
+		])("takes a %i as proof that the key works, so its own alert can show", async (status) => {
+			const account = { id: `key-${status}`, name: `key-${status}` };
+			for (let i = 0; i < 3; i++) await answer(401, account);
+			// Neither says whether the key was read.
+			await answer(400, account);
+			await answer(500, account);
+			expect(upstreamKeyState(account.id)).toBe("rejected");
+			await answer(status, account);
+			expect(upstreamKeyState(account.id)).toBe("accepted");
+		});
+
+		it("ignores internal probes and accounts without an API key", async () => {
+			for (let i = 0; i < 4; i++) {
+				await answer(
+					401,
+					{ id: "key-probed", name: "key-probed" },
+					{
+						"x-hov-router-keepalive": "true",
+						"x-hov-router-internal-probe-secret": "test-secret",
+					},
+				);
+				await answer(401, {
+					id: "no-key",
+					name: "no-key",
+					provider: "anthropic",
+					api_key: null,
+					access_token: "token",
+					expires_at: Date.now() + 60 * 60 * 1000,
+				});
+			}
+			expect(events).toHaveLength(0);
+			expect(upstreamKeyState("key-probed")).toBe("unknown");
+			expect(upstreamKeyState("no-key")).toBe("unknown");
+		});
+	});
+
 	it("vetoes a stale-token retry at attempt 33 without quarantining the account", async () => {
 		const provider = makeAttemptPlanningProvider();
 		const ctx = makeProxyContext();
@@ -3769,6 +3896,222 @@ describe("proxyWithAccount — 401 failover", () => {
 		expect(ctx.dbOps.markAccountRateLimited).not.toHaveBeenCalled();
 		expect(account.paused).toBe(false);
 		expect(account.rate_limited_until).toBeNull();
+	});
+
+	it("fails over without pausing or flagging the account when the stale-token refresh is refused for lack of disk space", async () => {
+		// #827: a 401 on a rotating OAuth account asks for a refresh. With no
+		// slot and no space to make one the refresh is refused before the
+		// provider is called. That says nothing about the account, so the request
+		// must move on and leave the account exactly as it was.
+		let refreshCalls = 0;
+		const provider = makeAttemptPlanningProvider({
+			onRefresh: () => {
+				refreshCalls += 1;
+			},
+		});
+		const ctx = makeProxyContext();
+		ctx.provider = provider;
+		const pauseAccountIfActive = mock(async () => true);
+		const flagRequiresReauthIfTokenMatches = mock(async () => true);
+		const updateAccountTokensIfRefreshTokenMatches = mock(async () => true);
+		const account = makeAccount({
+			id: "full-disk-stale-token-account",
+			provider: "claude-oauth",
+			api_key: null,
+			access_token: "stale-access-token",
+			expires_at: Date.now() + 60 * 60 * 1000,
+			refresh_token: "refresh-token",
+		});
+		Object.assign(ctx.dbOps as object, {
+			getAccount: mock(async () => account),
+			pauseAccountIfActive,
+			flagRequiresReauthIfTokenMatches,
+			updateAccountTokensIfRefreshTokenMatches,
+		});
+		const reserve = mock(async (_accountId: string) => {
+			throw Object.assign(new Error("ENOSPC: no space left on device, write"), {
+				code: "ENOSPC",
+			});
+		});
+		configurePendingRotationPersistence({
+			save: async () => {},
+			load: async () => [],
+			remove: async () => {},
+			reserve,
+		});
+		const requestedUrls: string[] = [];
+		globalThis.fetch = mock(async (input: string | URL | Request) => {
+			requestedUrls.push(
+				typeof input === "string"
+					? input
+					: input instanceof URL
+						? input.href
+						: input.url,
+			);
+			return jsonResponse(
+				{
+					error: {
+						type: "authentication_error",
+						message: "stale access token",
+					},
+				},
+				401,
+			);
+		}) as unknown as typeof fetch;
+		const ledger = new RoutingAttemptLedger();
+		const bodyBuffer = makeRequestBody();
+
+		try {
+			const result = await proxyWithAccount(
+				makeRequest(bodyBuffer),
+				new URL("https://proxy.local/v1/messages"),
+				account,
+				makeRequestMeta(),
+				bodyBuffer,
+				() => undefined,
+				0,
+				ctx,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+				undefined,
+				ledger,
+			);
+
+			// Failover: another candidate gets the request.
+			expect(result).toBeNull();
+		} finally {
+			configurePendingRotationPersistence(null);
+		}
+
+		// The refusal came from the reservation, and nothing went to a token
+		// endpoint: the one request sent was the upstream call that got the 401.
+		expect(reserve).toHaveBeenCalledTimes(1);
+		expect(reserve).toHaveBeenCalledWith("full-disk-stale-token-account");
+		expect(refreshCalls).toBe(0);
+		expect(requestedUrls).toEqual(["https://legacy.invalid/v1/messages"]);
+		expect(updateAccountTokensIfRefreshTokenMatches).not.toHaveBeenCalled();
+		// The account is untouched: no pause, no re-login flag, same credentials.
+		expect(pauseAccountIfActive).not.toHaveBeenCalled();
+		expect(flagRequiresReauthIfTokenMatches).not.toHaveBeenCalled();
+		expect(ctx.dbOps.markAccountRateLimited).not.toHaveBeenCalled();
+		expect(ledger.hasAuthFailures).toBe(false);
+		expect(ledger.authFailureCount).toBe(0);
+		expect(account.paused).toBe(false);
+		expect(account.requires_reauth).toBe(false);
+		expect(account.rate_limited_until).toBeNull();
+		expect(account.access_token).toBe("stale-access-token");
+		expect(account.refresh_token).toBe("refresh-token");
+		expect(ctx.refreshInFlight.size).toBe(0);
+	});
+
+	it("skips the account without sending anything when its expired token cannot be refreshed for lack of disk space", async () => {
+		// #827: the usual way to meet the refusal. The access token has expired,
+		// so the request asks for a refresh before anything is sent upstream.
+		let refreshCalls = 0;
+		const provider = makeAttemptPlanningProvider({
+			onRefresh: () => {
+				refreshCalls += 1;
+			},
+		});
+		const ctx = makeProxyContext();
+		ctx.provider = provider;
+		const pauseAccountIfActive = mock(async () => true);
+		const flagRequiresReauthIfTokenMatches = mock(async () => true);
+		const updateAccountTokensIfRefreshTokenMatches = mock(async () => true);
+		const expiredAt = Date.now() - 60 * 1000;
+		const account = makeAccount({
+			id: "full-disk-expired-token-account",
+			provider: "claude-oauth",
+			api_key: null,
+			access_token: "expired-access-token",
+			expires_at: expiredAt,
+			refresh_token: "refresh-token",
+		});
+		Object.assign(ctx.dbOps as object, {
+			getAccount: mock(async () => account),
+			pauseAccountIfActive,
+			flagRequiresReauthIfTokenMatches,
+			updateAccountTokensIfRefreshTokenMatches,
+		});
+		const reserve = mock(async (_accountId: string) => {
+			throw Object.assign(new Error("ENOSPC: no space left on device, write"), {
+				code: "ENOSPC",
+			});
+		});
+		configurePendingRotationPersistence({
+			save: async () => {},
+			load: async () => [],
+			remove: async () => {},
+			reserve,
+		});
+		const upstream = mock(async () => jsonResponse({ ok: true }, 200));
+		globalThis.fetch = upstream as unknown as typeof fetch;
+		const ledger = new RoutingAttemptLedger();
+		// An earlier account in the same request was sent upstream and its
+		// outcome is still open, as it is after a 401 that failed over.
+		ledger.recordPhysicalAttempt({
+			accountId: "earlier-account",
+			provider: "claude-oauth",
+		});
+		const bodyBuffer = makeRequestBody();
+
+		try {
+			const result = await proxyWithAccount(
+				makeRequest(bodyBuffer),
+				new URL("https://proxy.local/v1/messages"),
+				account,
+				makeRequestMeta(),
+				bodyBuffer,
+				() => undefined,
+				0,
+				ctx,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				false,
+				undefined,
+				ledger,
+			);
+
+			// Failover: another candidate gets the request.
+			expect(result).toBeNull();
+		} finally {
+			configurePendingRotationPersistence(null);
+		}
+
+		// Nothing left the process: no token request and no upstream request
+		// with the expired token.
+		expect(reserve).toHaveBeenCalledTimes(1);
+		expect(reserve).toHaveBeenCalledWith("full-disk-expired-token-account");
+		expect(refreshCalls).toBe(0);
+		expect(upstream).not.toHaveBeenCalled();
+		expect(updateAccountTokensIfRefreshTokenMatches).not.toHaveBeenCalled();
+		// The account is untouched: no pause, no re-login flag, same credentials.
+		expect(pauseAccountIfActive).not.toHaveBeenCalled();
+		expect(flagRequiresReauthIfTokenMatches).not.toHaveBeenCalled();
+		expect(ctx.dbOps.markAccountRateLimited).not.toHaveBeenCalled();
+		expect(ledger.hasAuthFailures).toBe(false);
+		expect(ledger.authFailureCount).toBe(0);
+		expect(account.paused).toBe(false);
+		expect(account.requires_reauth).toBe(false);
+		expect(account.rate_limited_until).toBeNull();
+		expect(account.access_token).toBe("expired-access-token");
+		expect(account.expires_at).toBe(expiredAt);
+		expect(account.refresh_token).toBe("refresh-token");
+		expect(ctx.refreshInFlight.size).toBe(0);
+		// This account was never sent anywhere, so the request's attempt record
+		// gains nothing, and the earlier attempt is not marked as a transport
+		// failure it did not have.
+		expect(ledger.lastPhysicalObservation).toMatchObject({
+			ordinal: 1,
+			accountId: "earlier-account",
+			outcome: "pending",
+			cause: null,
+		});
 	});
 
 	it("does not failover on successful 200 response", async () => {

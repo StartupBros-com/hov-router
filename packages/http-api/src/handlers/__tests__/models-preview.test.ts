@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { generateApiKey } from "@better-ccflare/cli-commands";
-import type { Config } from "@better-ccflare/config";
-import { DatabaseOperations } from "@better-ccflare/database";
+import { generateApiKey } from "@hov-router/cli-commands";
+import type { Config } from "@hov-router/config";
+import { DatabaseOperations } from "@hov-router/database";
 import { APIRouter } from "../../router";
 import type { APIContext } from "../../types";
 import { createModelsPreviewHandler } from "../models";
@@ -30,10 +30,31 @@ function contextFor(dbOps: DatabaseOperations): APIContext {
 			getUsageThrottlingWeeklyEnabled: () => false,
 		} as unknown as Config,
 		alertService: {
-			listAlerts: async () => [],
-			getUnacknowledgedCount: async () => 0,
-			acknowledgeAlert: async () => true,
-			acknowledgeAll: async () => {},
+			list: async () => ({
+				incidents: [],
+				counts: { attention: 0, active: 0, advisories: 0, resolved: 0 },
+				rules: [],
+				webhook: { configured: false, kind: "none" as const, lastError: null },
+			}),
+			acknowledge: async () => true,
+			acknowledgeAll: async () => 0,
+			snooze: async () => true,
+			resolve: async () => true,
+			getConfig: () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			updateConfig: async () => ({
+				webhookUrl: "",
+				ruleOverrides: {},
+				dailySpendUsd: 0,
+				tokensPerHour: 0,
+				requestTokens: 0,
+			}),
+			testWebhook: async () => ({ ok: true, kind: "none" as const }),
 		},
 	} as unknown as APIContext;
 }
@@ -82,7 +103,7 @@ describe("POST /api/models/preview", () => {
 		expect(
 			await dbOps
 				.getAdapter()
-				.get<{ count: number }>("SELECT COUNT(*) AS count FROM accounts"),
+				.getMain<{ count: number }>("SELECT COUNT(*) AS count FROM accounts"),
 		).toEqual({ count: 0 });
 	});
 

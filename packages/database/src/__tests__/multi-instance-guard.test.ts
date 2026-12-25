@@ -8,13 +8,12 @@
  *
  * Plus: refuse-mode throws MultiInstanceRefusedError, the operator-facing
  * message names the seven divergence categories, and the schema is present
- * in both SQLite and PostgreSQL migrations.
+ * in the SQLite migrations.
  */
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { BunSqlAdapter } from "../adapters/bun-sql-adapter";
 import { ensureSchema } from "../migrations";
-import { ensureSchemaPg } from "../migrations-pg";
 import {
 	clearHeartbeat,
 	clearHeartbeatWithRetry,
@@ -91,7 +90,6 @@ describe("multi-instance-guard (SQLite)", () => {
 			],
 		);
 
-		// Capture any warning emission.
 		const warnings: string[] = [];
 		const result = await runStartupGuard(adapter, {
 			now,
@@ -108,7 +106,6 @@ describe("multi-instance-guard (SQLite)", () => {
 		// forever from crashed predecessors.
 		expect(result.expired.length).toBe(0);
 
-		// No warning should have been emitted.
 		expect(warnings.length).toBe(0);
 
 		// And the stale row was purged so the table doesn't grow forever.
@@ -134,7 +131,6 @@ describe("multi-instance-guard (SQLite)", () => {
 		expect(result.expired.length).toBe(0);
 		expect(warnings.length).toBe(0);
 
-		// Our row was written.
 		const rows = adapter
 			.getSQLiteDb()
 			.query<{ instance_id: string; hostname: string }, []>(
@@ -168,7 +164,6 @@ describe("multi-instance-guard (SQLite)", () => {
 	});
 
 	it("NEGATIVE 4: refuse mode clears own heartbeat before throwing so a retry does not false-positive", async () => {
-		// Simulate a peer that is already running.
 		const now = Date.now();
 		adapter.getSQLiteDb().run(
 			`INSERT INTO instance_heartbeats
@@ -186,7 +181,6 @@ describe("multi-instance-guard (SQLite)", () => {
 			],
 		);
 
-		// Refuse: should throw.
 		await expect(
 			runStartupGuard(adapter, { now, mode: "refuse" }),
 		).rejects.toThrow(MultiInstanceRefusedError);
@@ -208,7 +202,6 @@ describe("multi-instance-guard (SQLite)", () => {
 	});
 
 	it("NEGATIVE 5: refuse-mode cleanup survives a transient DELETE failure (regression: Greptile 'phantom heartbeat' on PR #376)", async () => {
-		// Setup: a peer is already running.
 		const now = Date.now();
 		adapter.getSQLiteDb().run(
 			`INSERT INTO instance_heartbeats
@@ -291,7 +284,6 @@ describe("multi-instance-guard (SQLite)", () => {
 
 	it("clearHeartbeatWithRetry: succeeds immediately when no failure occurs", async () => {
 		await writeHeartbeat(adapter);
-		// Should resolve without retrying.
 		await clearHeartbeatWithRetry(adapter);
 		const rows = adapter
 			.getSQLiteDb()
@@ -315,7 +307,6 @@ describe("multi-instance-guard (SQLite)", () => {
 				sql.includes("DELETE FROM instance_heartbeats")
 			) {
 				attempts++;
-				// Fail the first two attempts; succeed on the third.
 				if (attempts <= 2) {
 					const e = new Error(
 						`simulated transient DELETE failure #${attempts}`,
@@ -413,7 +404,7 @@ describe("multi-instance-guard (SQLite)", () => {
 		// The warning names the divergence categories so the operator
 		// understands the consequence.
 		expect(warnings[0]).toContain("SessionAffinityStrategy");
-		expect(warnings[0]).toContain("AutoRefreshScheduler");
+		expect(warnings[0]).toContain("refreshInFlight");
 		expect(warnings[0]).toContain("#351");
 	});
 
@@ -435,9 +426,13 @@ describe("multi-instance-guard (SQLite)", () => {
 		expect(msg).toContain("SessionDrainSoonestStrategy");
 		expect(msg).toContain("UsageCache");
 		expect(msg).toContain("CacheBodyStore");
-		expect(msg).toContain("AutoRefreshScheduler");
+		expect(msg).toContain("OAuth token refresh");
+		expect(msg).toContain("refreshInFlight");
 		expect(msg).toContain("probeLeases");
 		expect(msg).toContain("SessionGovernor");
+		// The auto-refresh scheduler was removed; item 5 names the
+		// request-time refresh state that still diverges.
+		expect(msg).not.toContain("AutoRefreshScheduler");
 	});
 
 	it("writeHeartbeat is upsert: same instance_id refreshes the row", async () => {
@@ -514,21 +509,21 @@ describe("multi-instance-guard (SQLite)", () => {
 	});
 
 	it("readMultiInstanceMode defaults to warn and respects refuse", () => {
-		const prev = process.env.BETTER_CCFLARE_MULTI_INSTANCE;
+		const prev = process.env.HOV_ROUTER_MULTI_INSTANCE;
 		try {
-			delete process.env.BETTER_CCFLARE_MULTI_INSTANCE;
+			delete process.env.HOV_ROUTER_MULTI_INSTANCE;
 			expect(readMultiInstanceMode()).toBe("warn");
-			process.env.BETTER_CCFLARE_MULTI_INSTANCE = "refuse";
+			process.env.HOV_ROUTER_MULTI_INSTANCE = "refuse";
 			expect(readMultiInstanceMode()).toBe("refuse");
-			process.env.BETTER_CCFLARE_MULTI_INSTANCE = "WARN";
+			process.env.HOV_ROUTER_MULTI_INSTANCE = "WARN";
 			expect(readMultiInstanceMode()).toBe("warn");
-			process.env.BETTER_CCFLARE_MULTI_INSTANCE = "unknown";
-			expect(readMultiInstanceMode()).toBe("warn"); // unknown -> warn
+			process.env.HOV_ROUTER_MULTI_INSTANCE = "unknown";
+			expect(readMultiInstanceMode()).toBe("warn");
 		} finally {
 			if (prev === undefined) {
-				delete process.env.BETTER_CCFLARE_MULTI_INSTANCE;
+				delete process.env.HOV_ROUTER_MULTI_INSTANCE;
 			} else {
-				process.env.BETTER_CCFLARE_MULTI_INSTANCE = prev;
+				process.env.HOV_ROUTER_MULTI_INSTANCE = prev;
 			}
 		}
 	});
@@ -563,108 +558,4 @@ describe("multi-instance-guard — schema shape", () => {
 			expect(cols).toContain(col);
 		}
 	});
-
-	it("PG ensureSchemaPg includes the instance_heartbeats CREATE TABLE", () => {
-		// We don't need a live PG database for this — confirm the SQL
-		// text is shipped in migrations-pg.ts. The live-PostgreSQL
-		// test below exercises the actual DDL when DATABASE_URL is set.
-		const fs = require("node:fs") as typeof import("node:fs");
-		const path = require("node:path") as typeof import("node:path");
-		const src = fs.readFileSync(
-			path.join(import.meta.dir, "..", "migrations-pg.ts"),
-			"utf8",
-		);
-		expect(src).toContain("CREATE TABLE IF NOT EXISTS instance_heartbeats");
-		expect(src).toContain(
-			"CREATE INDEX IF NOT EXISTS idx_instance_heartbeats_last_heartbeat",
-		);
-		// All seven columns must be present in the PG schema text.
-		for (const col of [
-			"instance_id",
-			"hostname",
-			"pid",
-			"started_at",
-			"last_heartbeat",
-			"node_version",
-			"db_dialect",
-		]) {
-			expect(src).toContain(`\t\t\t${col} `);
-		}
-	});
 });
-
-// Live PostgreSQL test — same three negative controls, gated on DATABASE_URL.
-// Matches the pattern in migrations-pg.test.ts: skipIf(!databaseUrl).
-const databaseUrl = process.env.DATABASE_URL;
-const livePgAvailable = Boolean(databaseUrl?.startsWith("postgres"));
-
-describe.skipIf(!livePgAvailable)(
-	"multi-instance-guard (PostgreSQL, live, requires DATABASE_URL)",
-	() => {
-		let adapter: BunSqlAdapter;
-		beforeEach(async () => {
-			const sql = new (await import("bun")).SQL(databaseUrl!);
-			adapter = new BunSqlAdapter(sql, false);
-			await ensureSchemaPg(adapter);
-			// Clean any rows left by a previous run.
-			await adapter.run("DELETE FROM instance_heartbeats");
-		});
-		afterEach(async () => {
-			await adapter.run("DELETE FROM instance_heartbeats");
-			await adapter.close();
-		});
-
-		it("NEGATIVE 1 (PG): detects a second instance", async () => {
-			const now = Date.now();
-			await adapter.run(
-				`INSERT INTO instance_heartbeats
-					(instance_id, hostname, pid, started_at, last_heartbeat,
-					 node_version, db_dialect)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				[
-					"pg-peer-aaaa",
-					"pg-host",
-					4321,
-					now - 5_000,
-					now - 1_000,
-					"v20.0.0",
-					"postgres",
-				],
-			);
-			const result = await scanHeartbeats(adapter, now);
-			expect(result.peers.length).toBe(1);
-			expect(result.peers[0].instance_id).toBe("pg-peer-aaaa");
-		});
-
-		it("NEGATIVE 2 (PG): stale predecessor does NOT block startup", async () => {
-			const now = Date.now();
-			const stale = now - HEARTBEAT_EXPIRY_MS - 5_000;
-			await adapter.run(
-				`INSERT INTO instance_heartbeats
-					(instance_id, hostname, pid, started_at, last_heartbeat,
-					 node_version, db_dialect)
-				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				["pg-crashed", "old", 1234, stale - 60_000, stale, "v18", "postgres"],
-			);
-			const warnings: string[] = [];
-			const result = await runStartupGuard(adapter, {
-				now,
-				mode: "warn",
-				log: (msg) => warnings.push(msg),
-			});
-			expect(result.peers.length).toBe(0);
-			expect(result.expired.length).toBe(1);
-			expect(warnings.length).toBe(0);
-		});
-
-		it("NEGATIVE 3 (PG): single-instance startup is silent", async () => {
-			const warnings: string[] = [];
-			const result = await runStartupGuard(adapter, {
-				mode: "warn",
-				log: (msg) => warnings.push(msg),
-			});
-			expect(result.peers.length).toBe(0);
-			expect(warnings.length).toBe(0);
-		});
-	},
-);

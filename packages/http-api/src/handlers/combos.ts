@@ -1,19 +1,18 @@
-import { providerAcceptsClientModel } from "@better-ccflare/core";
-import type { ComboResolverDependencies } from "@better-ccflare/core/managed-routing";
+import type { ComboResolverDependencies } from "@hov-router/core/managed-routing";
 import {
 	getAllowedModelsMessage,
 	getModelFamily,
 	isFamilyAliasModel,
 	resolveEffectiveComboMembership,
 	resolveFamilyAliasModel,
-} from "@better-ccflare/core/managed-routing";
-import type { DatabaseOperations } from "@better-ccflare/database";
+} from "@hov-router/core/managed-routing";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	BadRequest,
 	Conflict,
 	NotFound,
 	UnprocessableEntity,
-} from "@better-ccflare/errors";
+} from "@hov-router/errors";
 import type {
 	AccountRoutingOpportunityView,
 	AccountRoutingOverview,
@@ -30,11 +29,11 @@ import type {
 	EffectiveComboRoutingView,
 	FamilyAliasPolicyApplyInput,
 	FamilyAliasPolicySelection,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	COMBO_SLOT_PRIORITY_MAX,
 	isComboSlotPriority,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	applyRoutingProposal,
 	assertNativeQuotaPolicyShape,
@@ -50,23 +49,6 @@ import {
 	toEffectiveRoutingView,
 } from "../services/account-routing-operations";
 import { errorResponse } from "../utils/http-error";
-
-/**
- * A slot without a model (passthrough) only makes sense on a provider whose
- * upstream natively accepts Claude model ids: the model the client asked for
- * arrives intact and is understood on the other side.
- *
- * On any other provider, passthrough would hand a Claude name to an upstream
- * that does not know it, and translation would fall to the embedded default
- * map — the path that produced `400 gpt-5.3-codex ... ChatGPT account`.
- *
- * The list moved to core so that "force account model", which needs the same
- * answer when deciding whether an account can serve a Claude id untranslated,
- * cannot drift from it.
- */
-function _allowsClientModel(provider: string | null | undefined): boolean {
-	return providerAcceptsClientModel(provider);
-}
 
 /**
  * GET /api/combos — List all combos with slot counts (lightweight)

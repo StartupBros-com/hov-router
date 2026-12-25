@@ -1,15 +1,30 @@
 import { describe, expect, it, mock } from "bun:test";
+import { ExternalUsageRepository } from "../../../packages/database/src/repositories/external-usage.repository";
+import { ExternalCodexScanner } from "../../../packages/http-api/src/services/external-codex-scanner";
+import { isAnchoredWeeklyWindow } from "../../../packages/http-api/src/services/usage-window-ledger";
+import { startExternalCodexScheduler } from "../../../packages/proxy/src/external-codex-scheduler";
 
 // Server unit tests exercise exported pure lifecycle helpers without booting a
 // database. The production database barrel imports generated worker modules,
 // which intentionally do not exist until the build step runs.
-mock.module("@better-ccflare/database", () => ({
+mock.module("@hov-router/database", () => ({
 	AsyncDbWriter: class {},
+	ExternalUsageRepository,
 	DatabaseFactory: {},
 	initPayloadEncryption: async () => {},
 }));
 
 class MockHttpApiService {}
+class MockIncidentService {
+	setProbes() {}
+	watchPricingCatalog() {}
+	start() {}
+	stop() {}
+	notifyUsageSnapshot() {}
+	async handleMemberNoticeDeliveryFailed() {}
+	async handleMemberNoticeDelivered() {}
+	async evaluateClosedWindowPricing() {}
+}
 // startServer() calls this on the ledger it constructs; keep the stand-in
 // complete so booting startServer against this mock cannot throw.
 class MockUsageWindowLedger {
@@ -23,28 +38,51 @@ class MockUsageWindowLedger {
 		};
 	}
 }
+class MockCodexResetCreditObserver {
+	async observeSnapshot() {}
+	async observeUsageData() {}
+}
 const restorePendingRotations = mock(async () => 0);
 
-mock.module("@better-ccflare/http-api", () => ({
-	AlertService: MockHttpApiService,
+mock.module("@hov-router/http-api", () => ({
+	ExternalCodexScanner,
+	IncidentService: MockIncidentService,
 	APIRouter: MockHttpApiService,
 	AuthService: MockHttpApiService,
+	CodexResetCreditObserver: MockCodexResetCreditObserver,
 	UsageWindowLedger: MockUsageWindowLedger,
+	apiNotFoundResponse: () => new Response(null, { status: 404 }),
 	classifyAuthPath: () => null,
+	collectRoutingReviewItems: async () => [],
+	createCodexPollFollowUp: () => ({ observeSnapshot: async () => {} }),
+	createForwardedHostReader: () => () => null,
+	createTailscaleDashboardVerifier: () => () => null,
+	isAnchoredWeeklyWindow,
+	isApiNamespace: () => false,
+	memberNoticeStartupWarning: () => null,
+	runMemberNoticePass: async () => {},
+	startMemberNoticeScheduler: () => async () => {},
 	createServerDeviceSetupCoordinator: () => ({
 		tick: async () => {},
 		dispose: () => {},
 		drain: async () => {},
 	}),
 }));
-mock.module("@better-ccflare/openai-responses-adapter", () => ({
+mock.module("@hov-router/openai-responses-adapter", () => ({
 	handleResponsesRequest: async () => new Response(),
 }));
-mock.module("@better-ccflare/providers", () => ({
+mock.module("@hov-router/providers", () => ({
 	CODEX_DEFAULT_ENDPOINT: "https://example.invalid",
 	CODEX_PING_MODEL: "test-model",
+	consumeCodexResetCredit: async () => ({ kind: "network" }),
+	fetchCodexResetCredits: async () => ({
+		ok: false,
+		reason: "network",
+		status: null,
+	}),
 	fetchCodexUsageData: async () => null,
 	fetchCodexUsageOnDemand: async () => null,
+	extractChatGptAccountId: () => null,
 	extractWeeklyResetTime: () => null,
 	getOAuthProvider: () => ({ getOAuthConfig: () => ({ clientId: "test" }) }),
 	getProvider: () => null,
@@ -55,24 +93,24 @@ mock.module("@better-ccflare/providers", () => ({
 	setProviderModelDefaultOverrides: () => {},
 	usageCache: { clear: () => {} },
 }));
-mock.module("@better-ccflare/providers/bedrock", () => ({
+mock.module("@hov-router/providers/bedrock", () => ({
 	canUseInferenceProfileDynamic: async () => false,
 	parseBedrockConfig: () => null,
 	translateModelName: (model: string) => model,
 }));
-mock.module("@better-ccflare/proxy", () => {
+mock.module("@hov-router/proxy", () => {
 	class Scheduler {
 		stop() {}
 	}
 	return {
 		AnthropicDegradedModeCoordinator: class {},
-		AutoRefreshScheduler: Scheduler,
 		CacheAffinityOrderer: class {},
 		CacheKeepaliveScheduler: Scheduler,
 		CohortSealService: class {
 			dispose() {}
 		},
 		clearAccountRefreshCache: () => {},
+		codexTokenNamesAccount: () => false,
 		configurePendingRotationPersistence: () => {},
 		createAnthropicDegradedDetailedEventSink: () => undefined,
 		createAnthropicDegradedRuntimeHealth: () => ({}),
@@ -82,7 +120,7 @@ mock.module("@better-ccflare/proxy", () => {
 			writerAdmission: { enabled: false as const },
 		}),
 		createGuardCorrelationVerifier: () => undefined,
-		createPendingRotationWal: () => ({}),
+		createPendingRotationStore: () => ({}),
 		createServerToolReplayRuntime: async () => ({
 			status: "disabled" as const,
 		}),
@@ -102,22 +140,41 @@ mock.module("@better-ccflare/proxy", () => {
 		lowestTierCodexModel: () => null,
 		markAccountTokensFresh: () => {},
 		ModelRouteSessionRegistry: class {},
-		QualityRouteService: class {},
 		parseModelRouteProfiles: () => [],
+		markBackendRetiring: () => {},
 		recordCodexUsageSnapshot: async () => {},
 		refreshModelCatalog: async () => ({ success: true }),
-		registerAutoRefreshTrackingClearer: () => {},
+		refreshTokenAfterRejectedRedemption: async () => false,
+		reservePendingRotationSlots: async () => ({
+			reserved: 0,
+			storageFull: 0,
+			failed: 0,
+		}),
+		registerAccountRemovalTrackingClearer: () => {},
+		registerCodexResetRedeemer: () => {},
 		registerCodexUsageRefresher: () => {},
 		registerPollingRestarter: () => {},
 		registerRefreshClearer: () => {},
+		restoreModelRouteBindings: async () => {},
 		restorePendingRotations,
 		startGlobalTokenHealthChecks: () => {},
+		startExternalCodexScheduler,
 		startIntegrityScheduler: () => () => {},
+		startZaiPeakHoursPause: () => () => {},
 		stopGlobalTokenHealthChecks: () => {},
-		unregisterAutoRefreshTrackingClearer: () => {},
+		unregisterAccountRemovalTrackingClearer: () => {},
+		unregisterCodexResetRedeemer: () => {},
 		unregisterCodexUsageRefresher: () => {},
 		unregisterPollingRestarter: () => {},
 		unregisterRefreshClearer: () => {},
+		upstreamTransportTracker: {
+			snapshot: () => ({
+				windowMs: 300_000,
+				unreachableAfter: 5,
+				unreachable: [],
+				providers: {},
+			}),
+		},
 	};
 });
 

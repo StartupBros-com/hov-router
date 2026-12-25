@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
-import type { Account, RequestMeta } from "@better-ccflare/types";
+import type { Account, RequestMeta } from "@hov-router/types";
 import type { ProxyContext } from "../proxy-types";
 
-const { usageCache } = await import("@better-ccflare/providers");
+const { usageCache } = await import("@hov-router/providers");
 const { selectAccountsForRequest } = await import("../account-selector");
 
 const originalFetch = globalThis.fetch;
@@ -35,7 +35,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		...overrides,
 	};
 }
@@ -141,7 +140,7 @@ describe("selectAccountsForRequest — Codex credit drain", () => {
 		});
 		await ownedPoll(account.id, CREDITS);
 		const result = await selectAccountsForRequest(
-			makeMeta({ "x-better-ccflare-account-id": account.id }),
+			makeMeta({ "x-hov-router-account-id": account.id }),
 			makeCtx([account]),
 			MODEL,
 		);
@@ -153,27 +152,28 @@ describe("selectAccountsForRequest — Codex credit drain", () => {
 		await ownedPoll(account.id, CREDITS);
 		await expect(
 			selectAccountsForRequest(
-				makeMeta({ "x-better-ccflare-account-id": account.id }),
+				makeMeta({ "x-hov-router-account-id": account.id }),
 				makeCtx([account]),
 				MODEL,
 			),
 		).rejects.toMatchObject({ accountId: account.id });
 	});
 
-	it("keeps an auto-refresh probe off the drain override", async () => {
+	it("gives a request carrying the auto-refresh marker the drain override like any client request", async () => {
 		const account = makeAccount({
 			id: "drain-auto-refresh",
 			codex_credit_drain_enabled: true,
 		});
 		await ownedPoll(account.id, CREDITS);
-		const meta = makeMeta({ "x-better-ccflare-account-id": account.id });
-		meta.trustedInternalAutoRefresh = true;
-		await expect(
-			selectAccountsForRequest(meta, makeCtx([account]), MODEL),
-		).rejects.toMatchObject({
-			accountId: account.id,
-			reason: "account_capacity_exhausted",
-		});
+		const result = await selectAccountsForRequest(
+			makeMeta({
+				"x-hov-router-account-id": account.id,
+				"x-hov-router-auto-refresh": "true",
+			}),
+			makeCtx([account]),
+			MODEL,
+		);
+		expect(result).toEqual([account]);
 	});
 
 	it("keeps a keepalive probe off the drain override", async () => {
@@ -184,7 +184,7 @@ describe("selectAccountsForRequest — Codex credit drain", () => {
 		await ownedPoll(account.id, CREDITS);
 		await expect(
 			selectAccountsForRequest(
-				makeMeta({ "x-better-ccflare-account-id": account.id }),
+				makeMeta({ "x-hov-router-account-id": account.id }),
 				makeCtx([account]),
 				MODEL,
 				{ syntheticProbe: true },

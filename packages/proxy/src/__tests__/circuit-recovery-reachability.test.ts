@@ -11,7 +11,7 @@
  * either. The breaker as written had no path to `closed` at all.
  *
  * Fix A adds the missing request-path success call in `response-processor.ts`
- * (gated on `response.ok`, `!isKeepalive`, and `!isInternalProbe(..., "auto-refresh")`),
+ * (gated on `response.ok` and `!isKeepalive`),
  * AND adds `forceClose` for the active-clear path so the two events are no
  * longer conflated. This file pins both behaviours end-to-end so a future
  * "simplification" that removes the success call cannot regress silently.
@@ -30,7 +30,7 @@ import {
 	mock,
 	spyOn,
 } from "bun:test";
-import type { Account } from "@better-ccflare/types";
+import type { Account } from "@hov-router/types";
 import {
 	CIRCUIT_BREAKER_ENV,
 	CircuitBreaker,
@@ -93,7 +93,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -242,7 +241,7 @@ describe("circuit-recovery keepalive asymmetry (PR #349 fix A test ii)", () => {
 		// header (the function refuses to recognise the marker without the
 		// shared secret — see proxy-types.ts:54-68).
 		const secret = "test-internal-probe-secret";
-		process.env.CCFLARE_INTERNAL_PROBE_SECRET = secret;
+		process.env.HOV_ROUTER_INTERNAL_PROBE_SECRET = secret;
 
 		const cb = getDefaultCircuitBreaker();
 		const key = circuitKeyFor(account);
@@ -271,8 +270,8 @@ describe("circuit-recovery keepalive asymmetry (PR #349 fix A test ii)", () => {
 			).internalProbeSecret = secret;
 
 			const request = makeRequest({
-				"x-better-ccflare-internal-probe-secret": secret,
-				"x-better-ccflare-keepalive": "true",
+				"x-hov-router-internal-probe-secret": secret,
+				"x-hov-router-keepalive": "true",
 			});
 
 			const response = await handleProxy(
@@ -290,7 +289,7 @@ describe("circuit-recovery keepalive asymmetry (PR #349 fix A test ii)", () => {
 		} finally {
 			globalThis.fetch = realFetch;
 			collectorSpy.mockRestore();
-			delete process.env.CCFLARE_INTERNAL_PROBE_SECRET;
+			delete process.env.HOV_ROUTER_INTERNAL_PROBE_SECRET;
 		}
 	});
 });

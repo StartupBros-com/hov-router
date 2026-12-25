@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { sanitizeRequestHeaders } from "@better-ccflare/http-common";
-import type { RequestMeta, RouteProvenance } from "@better-ccflare/types";
-import { sanitizeQualityDecision } from "@better-ccflare/types/request";
+import { sanitizeRequestHeaders } from "@hov-router/http-common";
+import type {
+	RequestMeta,
+	RouteProvenance,
+	RoutingAffinityLaneRecord,
+} from "@hov-router/types";
+import { sanitizeQualityDecision } from "@hov-router/types/request";
 import type { RoutingAttemptLedger } from "./handlers/routing-attempt-ledger";
 import { captureRoutingDecision } from "./handlers/routing-selection-diagnostics";
+import { type RouterTrace, routerTraces } from "./router-otlp";
+import { getWebSearchHelperRoutingSummary } from "./websearch-helper-policy";
 import {
 	type EndMessage,
 	isModelRewrite,
@@ -48,6 +54,7 @@ interface RequestLifecycleStartOptions {
  * behind promises so a losing terminal can never race back in or affect delivery.
  */
 export class RequestLifecycleCoordinator {
+	constructor(private readonly requestMeta?: RequestMeta) {}
 	state: RequestLifecycleState = "unclaimed";
 
 	private collector: RoutingTerminalCollector | null = null;
@@ -58,8 +65,11 @@ export class RequestLifecycleCoordinator {
 	private observation?: {
 		ledger: RoutingAttemptLedger;
 		wireStatus(nativeStatus: number): number;
+		recordAffinityLane?: () => RoutingAffinityLaneRecord | null;
 	};
 	private nativeStatus = 200;
+	private trace?: RouterTrace;
+	private expectStreamTerminal = false;
 
 	observeRoutingDecision(requestMeta: RequestMeta, terminalKind: string): void {
 		if (this.state !== "finalized")
@@ -75,8 +85,9 @@ export class RequestLifecycleCoordinator {
 	bindRoutingObservation(
 		ledger: RoutingAttemptLedger,
 		wireStatus: (nativeStatus: number) => number,
+		recordAffinityLane?: () => RoutingAffinityLaneRecord | null,
 	): void {
-		this.observation ??= { ledger, wireStatus };
+		this.observation ??= { ledger, wireStatus, recordAffinityLane };
 	}
 
 	deferFinalization(): void {
@@ -87,6 +98,15 @@ export class RequestLifecycleCoordinator {
 		if (this.state !== "unclaimed") return false;
 		this.state = "started";
 		this.nativeStatus = options.message.responseStatus;
+		if (this.requestMeta) this.trace = routerTraces.get(this.requestMeta);
+		if (this.trace) {
+			this.trace.lifecycleStarted = true;
+			const mime = options.message.responseHeaders?.["content-type"];
+			this.expectStreamTerminal =
+				options.message.isStream ||
+				mime?.split(";", 1)[0].trim().toLowerCase() === "text/event-stream";
+			if (this.expectStreamTerminal) this.trace.markStream();
+		}
 		if (options.message.responseStatus < 400)
 			this.observation?.ledger.observeOutputOrigin(options.message.accountId);
 		this.collector = options.collector;
@@ -125,9 +145,19 @@ export class RequestLifecycleCoordinator {
 	private commitFinalization(message: EndMessage): Promise<void> {
 		if (this.state !== "started") return this.completion;
 		this.state = "finalized";
+		let wireStatus = this.nativeStatus;
 		try {
 			if (this.observation) {
+				let affinityLane: RoutingAffinityLaneRecord | null = null;
+				try {
+					affinityLane = this.observation.recordAffinityLane?.() ?? null;
+				} catch (error) {
+					reportRecorderFailure(this.onError, error);
+				}
+				wireStatus = this.observation.wireStatus(this.nativeStatus);
 				const routingAttemptSummary = this.observation.ledger.terminalSummary({
+					affinityLane,
+					trace: this.trace?.identity,
 					success:
 						message.success &&
 						message.streamTerminalState !== "client_cancelled",
@@ -136,7 +166,10 @@ export class RequestLifecycleCoordinator {
 							? "client_cancelled"
 							: message.error,
 					nativeStatus: this.nativeStatus,
-					wireStatus: this.observation.wireStatus(this.nativeStatus),
+					wireStatus,
+					webSearchHelper: this.requestMeta
+						? getWebSearchHelperRoutingSummary(this.requestMeta)
+						: null,
 				});
 				if (routingAttemptSummary)
 					message = {
@@ -154,6 +187,29 @@ export class RequestLifecycleCoordinator {
 			reportRecorderFailure(this.onError, error);
 		}
 
+		if (this.trace) {
+			const state = message.streamTerminalState;
+			if (
+				state === "client_cancelled" ||
+				message.error === "downstream_cancelled"
+			) {
+				this.trace.end("client_cancelled", wireStatus);
+			} else if (
+				!message.success ||
+				wireStatus >= 400 ||
+				state === "error" ||
+				state === "truncated"
+			) {
+				this.trace.end("error", wireStatus);
+			} else if (
+				state === "recovered" ||
+				(this.expectStreamTerminal && state !== "complete")
+			) {
+				this.trace.end("unknown", wireStatus);
+			} else {
+				this.trace.end("completed", wireStatus);
+			}
+		}
 		const collector = this.collector;
 		this.completion = Promise.resolve()
 			.then(() => collector?.handleEnd(message))
@@ -177,7 +233,7 @@ export function getRequestLifecycleCoordinator(
 ): RequestLifecycleCoordinator {
 	let coordinator = requestLifecycles.get(requestMeta);
 	if (!coordinator) {
-		coordinator = new RequestLifecycleCoordinator();
+		coordinator = new RequestLifecycleCoordinator(requestMeta);
 		requestLifecycles.set(requestMeta, coordinator);
 	}
 	return coordinator;
@@ -196,7 +252,8 @@ function reportRecorderFailure(
 
 /**
  * Complete the normal request-history lifecycle for a locally generated
- * routing terminal that has no serving account.
+ * routing terminal that has no serving account. Pre-forward caller cancellation
+ * retains the last observed attempt's account, without claiming a serving winner.
  *
  * This intentionally records the native terminal response before any outer
  * transport adapter (notably Anthropic pre-commit rescue) can translate a
@@ -251,7 +308,10 @@ export function recordRoutingTerminalRequest(
 					type: "start",
 					messageId: randomUUID(),
 					requestId: requestMeta.id,
-					accountId: null,
+					accountId:
+						options.terminalKind === "client_cancelled"
+							? (attemptedIdentity?.accountId ?? null)
+							: null,
 					method: requestMeta.method,
 					path: requestMeta.path,
 					timestamp: requestMeta.timestamp,
@@ -279,7 +339,6 @@ export function recordRoutingTerminalRequest(
 							.includes("text/event-stream") === true,
 					providerName: attemptedIdentity?.provider ?? options.providerName,
 					accountBillingType: null,
-					accountAutoPauseOnOverageEnabled: 0,
 					accountName: null,
 					agentUsed: requestMeta.agentUsed ?? null,
 					originalModel: modelRewritten
@@ -289,9 +348,9 @@ export function recordRoutingTerminalRequest(
 						? (requestMeta.appliedModel as string)
 						: null,
 					comboName: requestMeta.comboName ?? null,
-					// No serving account/attempt exists on this locally generated
-					// terminal path (see file doc comment), so there is never a
-					// combo-slot override to attribute here.
+					// No serving winner exists on this locally generated terminal
+					// path, so do not infer a successful combo-slot override from
+					// an earlier attempted account.
 					comboModelOverrideFrom: null,
 					comboModelOverrideTo: null,
 					apiKeyId: options.apiKeyId ?? null,
@@ -310,6 +369,9 @@ export function recordRoutingTerminalRequest(
 			requestId: requestMeta.id,
 			success: false,
 			error: options.terminalKind,
+			...(options.terminalKind === "client_cancelled"
+				? { streamTerminalState: "client_cancelled" as const }
+				: {}),
 		});
 	} catch (error) {
 		reportRecorderFailure(options.onError, error);

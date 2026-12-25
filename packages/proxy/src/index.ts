@@ -1,14 +1,14 @@
-// Re-export provider-related types and functions from @better-ccflare/providers
+// Re-export provider-related types and functions from @hov-router/providers
 export type {
 	Provider,
 	RateLimitInfo,
 	TokenRefreshResult,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 export {
 	getProvider,
 	listProviders,
 	registerProvider,
-} from "@better-ccflare/providers";
+} from "@hov-router/providers";
 export {
 	type AnthropicDegradedAdmissionDecision,
 	type AnthropicDegradedCohortFacts,
@@ -50,9 +50,8 @@ export {
 	createAnthropicDegradedRuntimeHealth,
 	trackDegradedResponseTerminal,
 } from "./anthropic-degraded-runtime";
-export { AutoRefreshScheduler } from "./auto-refresh-scheduler";
+export { registerAnthropicLatestModelResolver } from "./anthropic-latest-model";
 export { CacheAffinityOrderer } from "./cache-affinity-orderer";
-export { handleCacheDiagnosisRequest } from "./cache-diagnosis";
 export {
 	COHORT_SEAL_CONTRACT_VERSION,
 	COHORT_SEAL_PROFILE_CONFIG_KEYS,
@@ -75,14 +74,9 @@ export {
 	type CachePacingObservation,
 	type CachePacingRouteStats,
 	type CachePacingTarget,
-	CODEX_CACHE_PACING_SETTLE_MS_ENV,
-	CODEX_PACING_BYPASS_PERCENT_ENV,
 	getCachePacingRouteStats,
 	getCachePacingStats,
-	isCodexPacingBypassCandidate,
 	readCachePacingMs,
-	readCodexCachePacingSettleMs,
-	readCodexPacingBypassPercent,
 } from "./cache-pacing";
 export {
 	CircuitBreaker,
@@ -105,32 +99,34 @@ export {
 	CATALOG_REFRESH_INTERVAL_MS,
 	clearCodexModelCacheForAccount,
 	clearCodexModelCacheForTests,
-	getCodexAutoCatalogEvidence,
 	getCodexCatalogRoleTarget,
 	getCodexModels,
 	getKnownCodexModels,
 	getKnownOrSharedCodexModels,
 	initCodexModelCatalogRefresh,
 	lowestTierCodexModel,
-	validateCodexAutoCatalogCredentials,
 } from "./codex-model-catalog";
 export {
 	recordCodexUsageSnapshot,
 	resetCodexUsageHistoryThrottle,
 } from "./codex-usage-history";
-export { readCodexWebSocketPercent } from "./codex-websocket-contract";
 export {
 	type DegradedOwnerDirectiveInput,
 	type DegradedOwnerEvidenceInput,
 	DegradedOwnerOverlay,
 	type DegradedOwnerOverlayOptions,
 } from "./degraded-owner-overlay";
+export { startExternalCodexScheduler } from "./external-codex-scheduler";
 export {
+	type CodexResetNotSentReason,
+	type CodexResetRedeemDispatch,
+	type CodexResetRedeemer,
 	type CodexUsageRefreshOutcome,
 	checkAllAccountsHealth,
 	checkRefreshTokenHealth,
 	clearAccountRefreshCache,
-	clearAutoRefreshTrackingForAccount,
+	clearAccountRemovalTrackingForAccount,
+	codexTokenNamesAccount,
 	createGuardCorrelationVerifier,
 	createUsageThrottledResponse,
 	formatTokenHealthReport,
@@ -140,33 +136,40 @@ export {
 	getUsageThrottleStatus,
 	getUsageThrottleUntil,
 	getValidAccessToken,
+	hasCodexResetRedeemer,
 	isRefreshTokenLikelyExpired,
 	markAccountTokensFresh,
+	type PendingRotationSlotReservations,
+	redeemCodexResetCreditForAccount,
 	refreshCodexUsageForAccount,
-	registerAutoRefreshTrackingClearer,
+	refreshTokenAfterRejectedRedemption,
+	registerAccountRemovalTrackingClearer,
+	registerCodexResetRedeemer,
 	registerCodexUsageRefresher,
 	registerPollingRestarter,
 	registerRefreshClearer,
+	reservePendingRotationSlots,
 	restartUsagePollingForAccount,
 	startGlobalTokenHealthChecks,
 	stopGlobalTokenHealthChecks,
 	type TokenHealthReport,
 	type TokenHealthStatus,
-	unregisterAutoRefreshTrackingClearer,
+	unregisterAccountRemovalTrackingClearer,
+	unregisterCodexResetRedeemer,
 	unregisterCodexUsageRefresher,
 	unregisterPollingRestarter,
 	unregisterRefreshClearer,
 } from "./handlers";
+export { markBackendRetiring } from "./handlers/backend-retirement";
 export {
 	clearPendingRotationForDeletedAccount,
 	configurePendingRotationPersistence,
 	restorePendingRotations,
 } from "./handlers/pending-rotation-registry";
-export { createPendingRotationWal } from "./handlers/pending-rotation-wal";
 export {
-	evaluateQualityRouteAdmission,
-	type QualityRouteAdmissionInput,
-} from "./handlers/quality-route-admission";
+	createPendingRotationStore,
+	type PendingRotationStore,
+} from "./handlers/pending-rotation-store";
 export {
 	clearRoutingObservations,
 	getRoutingObservations,
@@ -181,21 +184,36 @@ export {
 	startIntegrityScheduler,
 } from "./integrity-scheduler";
 export {
-	type AutoResolvedCredentials,
-	clearNativeAutoCatalogEvidence,
 	fetchLiveModels,
 	getModelCatalog,
-	getNativeAutoCatalogEvidence,
 	initModelCatalogRefresh,
 	type ModelCatalog,
 	type ModelCatalogEntry,
 	type ModelCatalogRefreshResult,
 	refreshModelCatalog,
-	validateNativeAutoCatalogCredentials,
 } from "./model-catalog";
 export {
+	ROUTE_BINDING_RESTORE_BUDGET_MS,
+	type RouteBindingHistoryReader,
+	type RouteBindingRestoreOutcome,
+	restoreModelRouteBindings,
+} from "./model-route-binding-restore";
+export {
+	MAX_STORED_ROUTE_PROFILES_BYTES,
+	ModelRouteProfileController,
+	type ModelRouteProfileStore,
+	ModelRouteProfilesConflictError,
+	ModelRouteProfilesInvalidError,
+	ModelRouteProfilesUnavailableError,
+	type StartModelRouteProfilesOptions,
+	type StoredModelRouteProfiles,
+} from "./model-route-profile-controller";
+export {
+	apiKeyRouteCallerIdentity,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	MODEL_ROUTE_PROFILES_ENV,
+	type ModelRouteBindingRecord,
+	type ModelRouteBindingRestoreSession,
 	type ModelRouteEffort,
 	type ModelRouteProfile,
 	type ModelRouteResolution,
@@ -203,8 +221,18 @@ export {
 	type ModelRouteSelection,
 	ModelRouteSessionRegistry,
 	type ModelRouteSessionRegistryOptions,
+	modelRouteProfileModelIds,
 	parseModelRouteProfiles,
 } from "./model-route-profiles";
+export {
+	activeModelRouteProfiles,
+	defaultModelRouteProfilesLastGoodPath,
+	type LoadedModelRouteProfiles,
+	loadModelRouteProfiles,
+	MODEL_ROUTE_PROFILES_FILE_ENV,
+	type ModelRouteProfilesStatus,
+	setActiveModelRouteProfiles,
+} from "./model-route-profiles-source";
 export type {
 	OpenAICompatibleModelDiscoveryErrorKind,
 	OpenAICompatibleModelEntry,
@@ -227,10 +255,6 @@ export {
 	initProxy,
 	type ProxyContext,
 } from "./proxy";
-export {
-	QualityRouteService,
-	type QualityRouteStatus,
-} from "./quality-route-service";
 export {
 	forwardToClient,
 	type ResponseHandlerOptions,
@@ -257,6 +281,12 @@ export {
 	type SessionAccountObservation,
 } from "./session-account-observer";
 export type { ProxyRequest, ProxyResponse } from "./types";
+export {
+	UPSTREAM_TRANSPORT_WINDOW_MS,
+	UPSTREAM_UNREACHABLE_AFTER,
+	UpstreamTransportTracker,
+	upstreamTransportTracker,
+} from "./upstream-transport-health";
 export type { UsageCollectorHealth } from "./usage-collector";
 export type {
 	ChunkMessage,
@@ -265,3 +295,4 @@ export type {
 	StartMessage,
 	WorkerMessage,
 } from "./worker-messages";
+export { startZaiPeakHoursPause } from "./zai-peak-hours-pause";

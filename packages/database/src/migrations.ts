@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Logger } from "@better-ccflare/logger";
-import { CACHE_HEALTH_STATE_SCHEMA } from "./cache-health-schema";
+import { Logger } from "@hov-router/logger";
+import { restrictDbFile } from "./file-modes";
+import { foldLegacyModelMappings } from "./legacy-model-mapping-fold";
 import { addPerformanceIndexes } from "./performance-indexes";
 import { ROUTING_ATTEMPT_REASON_SQL } from "./routing-attempt-taxonomy";
 
@@ -16,7 +17,7 @@ const INTEGER_RE = /^\d+$/;
  * Each backup is a full copy of the DB (multi-GB in practice), so without a
  * cap they accumulate quickly when rapid restarts trigger repeat migrations.
  *
- * Override with `BETTER_CCFLARE_MIGRATION_BACKUP_KEEP`. 0 disables pruning
+ * Override with `HOV_ROUTER_MIGRATION_BACKUP_KEEP`. 0 disables pruning
  * entirely — operators who manage retention externally (e.g. via a separate
  * cron + S3 sync) can opt out without losing the pre-migration safety net.
  *
@@ -25,11 +26,11 @@ const INTEGER_RE = /^\d+$/;
  * a partial parse — `Number.parseInt` is too forgiving for that.
  */
 function getBackupRetention(): number {
-	const raw = process.env.BETTER_CCFLARE_MIGRATION_BACKUP_KEEP;
+	const raw = process.env.HOV_ROUTER_MIGRATION_BACKUP_KEEP;
 	if (raw === undefined || raw === "") return DEFAULT_BACKUP_RETENTION;
 	if (!INTEGER_RE.test(raw)) {
 		log.warn(
-			`BETTER_CCFLARE_MIGRATION_BACKUP_KEEP="${raw}" is not a non-negative integer — using default ${DEFAULT_BACKUP_RETENTION}`,
+			`HOV_ROUTER_MIGRATION_BACKUP_KEEP="${raw}" is not a non-negative integer — using default ${DEFAULT_BACKUP_RETENTION}`,
 		);
 		return DEFAULT_BACKUP_RETENTION;
 	}
@@ -270,7 +271,6 @@ function ensureRoutingPolicyRevisionSchema(db: Database): void {
 		"priority",
 		"billing_type",
 		"model_mappings",
-		"model_fallbacks",
 		"custom_endpoint",
 		"api_key",
 		"refresh_token",
@@ -306,9 +306,9 @@ function ensureRoutingPolicyRevisionSchema(db: Database): void {
 			!= ${legacyMirroredCredentialShape("NEW")}`,
 		);
 	}
-	db.run("DROP TRIGGER IF EXISTS trg_routing_revision_accounts_update");
-	if (accountRevisionColumns.length > 0) {
-		db.run(`
+	const desiredSql =
+		accountRevisionColumns.length > 0
+			? `
 			CREATE TRIGGER trg_routing_revision_accounts_update
 			AFTER UPDATE OF ${accountRevisionColumns.join(", ")}
 			ON accounts
@@ -318,7 +318,19 @@ function ensureRoutingPolicyRevisionSchema(db: Database): void {
 				SET revision = revision + 1
 				WHERE scope = 'global';
 			END
-		`);
+		`.trim()
+			: null;
+	const existing =
+		db
+			.query<{ sql: string }, []>(
+				"SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_routing_revision_accounts_update'",
+			)
+			.get()
+			?.sql?.trim() ?? null;
+	if (existing !== desiredSql) {
+		if (existing !== null)
+			db.run("DROP TRIGGER trg_routing_revision_accounts_update");
+		if (desiredSql !== null) db.run(desiredSql);
 	}
 }
 
@@ -371,6 +383,178 @@ function ensureServerToolReplayIssuanceSchema(db: Database): void {
 				CHECK (issuance_count >= 0 AND issuance_count <= 2147483648)
 		)
 	`);
+}
+
+function ensureCodexResetCreditsSchema(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS codex_reset_credit_state (
+			account_id TEXT PRIMARY KEY,
+			available_count INTEGER,
+			applicable_available_count INTEGER,
+			counts_present INTEGER NOT NULL DEFAULT 0,
+			counts_observed_at INTEGER,
+			refill_wait_until INTEGER,
+			refill_wait_poll_at INTEGER,
+			listed_available_count INTEGER,
+			listed_applicable_count INTEGER,
+			last_list_success_at INTEGER,
+			last_list_attempt_at INTEGER,
+			list_failing_since INTEGER,
+			baseline_at INTEGER,
+			chatgpt_account_hash TEXT,
+			updated_at INTEGER NOT NULL,
+			FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+		)
+	`);
+	db.run(`
+		CREATE TABLE IF NOT EXISTS codex_reset_credits (
+			account_id TEXT NOT NULL,
+			credit_id TEXT NOT NULL,
+			reset_type TEXT,
+			status TEXT NOT NULL,
+			granted_at INTEGER,
+			expires_at INTEGER,
+			title TEXT,
+			description TEXT,
+			first_seen_at INTEGER NOT NULL,
+			last_seen_at INTEGER NOT NULL,
+			is_baseline INTEGER NOT NULL DEFAULT 0,
+			wave_id TEXT,
+			vanished_at INTEGER,
+			vanish_reason TEXT,
+			PRIMARY KEY (account_id, credit_id)
+		)
+	`);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_codex_reset_credits_account_status
+		 ON codex_reset_credits(account_id, status)`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_codex_reset_credits_wave
+		 ON codex_reset_credits(wave_id)`,
+	);
+}
+
+/**
+ * One row per redemption request id. No foreign key: the row is the only
+ * record that a credit may have been spent, so it outlives its account.
+ * The partial unique index allows one open request per account.
+ * `chatgpt_account_hash` names the ChatGPT account the request was confirmed
+ * for; a retry is sent only while the token still names that account.
+ * `origin` says whether a person asked for the request or the account's
+ * automatic-use switch did. `capacity_seen_at` is when a usage poll fetched
+ * after the request's latest attempt first showed the weekly window below
+ * its limit; until then no automatic request may open on the account or on
+ * any account that signs in to the same ChatGPT account.
+ */
+function ensureCodexResetRedemptionsSchema(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS codex_reset_redemptions (
+			request_id TEXT PRIMARY KEY,
+			account_id TEXT NOT NULL,
+			credit_id TEXT,
+			chatgpt_account_hash TEXT,
+			state TEXT NOT NULL CHECK (state IN (
+				'pending', 'unknown', 'retryable', 'done', 'refused', 'abandoned'
+			)),
+			code TEXT,
+			windows_reset INTEGER,
+			http_status INTEGER,
+			available_before INTEGER,
+			available_after INTEGER,
+			requested_at INTEGER NOT NULL,
+			attempted_at INTEGER NOT NULL,
+			completed_at INTEGER,
+			attempts INTEGER NOT NULL DEFAULT 1,
+			origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual', 'auto')),
+			capacity_seen_at INTEGER
+		)
+	`);
+	db.run(
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_codex_reset_redemptions_open_account
+		 ON codex_reset_redemptions(account_id)
+		 WHERE state IN ('pending', 'unknown', 'retryable')`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_codex_reset_redemptions_account_credit
+		 ON codex_reset_redemptions(account_id, credit_id)`,
+	);
+}
+
+/**
+ * One row per member notice, keyed by its deterministic notice key so a
+ * claim can win only once. No account column: notice text never names one.
+ */
+function ensureMemberNoticesSchema(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS member_notices (
+			notice_key TEXT PRIMARY KEY,
+			kind TEXT NOT NULL CHECK (kind IN ('grant', 'reminder', 'early_reset')),
+			provider TEXT NOT NULL,
+			content TEXT NOT NULL,
+			claimed_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL,
+			next_attempt_at INTEGER NOT NULL,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			lease_owner TEXT,
+			lease_expires_at INTEGER,
+			delivered_at INTEGER,
+			gave_up_at INTEGER,
+			last_status TEXT
+		)
+	`);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_member_notices_due
+		 ON member_notices(delivered_at, next_attempt_at)`,
+	);
+}
+
+function ensureIncidentsSchema(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS incidents (
+			id TEXT PRIMARY KEY,
+			fingerprint TEXT NOT NULL,
+			rule_id TEXT NOT NULL,
+			category TEXT NOT NULL,
+			tier TEXT NOT NULL CHECK (tier IN ('page', 'advisory')),
+			severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+			status TEXT NOT NULL CHECK (status IN ('pending', 'open', 'resolved')),
+			title TEXT NOT NULL,
+			summary TEXT NOT NULL,
+			blast_radius TEXT,
+			action_label TEXT,
+			action_href TEXT,
+			account_id TEXT,
+			account_name TEXT,
+			provider TEXT,
+			model TEXT,
+			evidence_json TEXT NOT NULL DEFAULT '{}',
+			occurrences INTEGER NOT NULL DEFAULT 1,
+			flap_count INTEGER NOT NULL DEFAULT 0,
+			first_seen_at INTEGER NOT NULL,
+			opened_at INTEGER,
+			last_seen_at INTEGER NOT NULL,
+			resolved_at INTEGER,
+			acknowledged_at INTEGER,
+			snoozed_until INTEGER,
+			notified_at INTEGER,
+			resolved_notified_at INTEGER,
+			discord_message_id TEXT,
+			delivery_error TEXT
+		)
+	`);
+	db.run(
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_fingerprint ON incidents(fingerprint) WHERE status IN ('pending', 'open')`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_status_tier ON incidents(status, tier, last_seen_at DESC)`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_resolved_at ON incidents(resolved_at DESC) WHERE status = 'resolved'`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_incidents_fingerprint_resolved ON incidents(fingerprint, resolved_at DESC) WHERE status = 'resolved'`,
+	);
 }
 
 function ensureRoutingAttemptsSchema(db: Database): void {
@@ -455,7 +639,16 @@ export function ensureSchema(db: Database): void {
 			rate_limit_reset INTEGER,
 			rate_limit_reset_at INTEGER,
 			consecutive_rate_limits INTEGER NOT NULL DEFAULT 0,
-			requires_reauth INTEGER DEFAULT 0
+			requires_reauth INTEGER DEFAULT 0,
+			extra_usage_holds TEXT,
+			overage_billed_at INTEGER,
+			overage_billed_family TEXT,
+			codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
+			codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
+			codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
+			renewal_date TEXT,
+			renewal_interval TEXT,
+			subscription_active_until INTEGER
 		)
 	`);
 
@@ -510,16 +703,11 @@ export function ensureSchema(db: Database): void {
 	`);
 
 	ensureRoutingAttemptsSchema(db);
-	db.run(CACHE_HEALTH_STATE_SCHEMA);
+	ensureIncidentsSchema(db);
 
 	// Create indexes for faster queries
 	db.run(
 		`CREATE INDEX IF NOT EXISTS idx_requests_timestamp ON requests(timestamp DESC)`,
-	);
-
-	// Index for JOIN performance with accounts table
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_requests_account_used ON requests(account_used)`,
 	);
 
 	// Composite index for the main requests query (timestamp DESC with account_used for JOIN)
@@ -528,36 +716,10 @@ export function ensureSchema(db: Database): void {
 	);
 
 	// Per-account time-range queries (usage-window aggregation, account analytics).
-	// Mirrors idx_requests_account_timestamp in migrations-pg.ts — PG gained it in
-	// runMigrationsPg long ago; SQLite was missing the equivalent until the
-	// usage-windows live-value endpoint made the gap load-bearing (#252).
+	// Added when the usage-windows live-value endpoint made the missing
+	// index load-bearing (#252).
 	db.run(
 		`CREATE INDEX IF NOT EXISTS idx_requests_account_timestamp ON requests(account_used, timestamp DESC)`,
-	);
-
-	// Create alerts table for threshold and anomaly alert history
-	db.run(`
-		CREATE TABLE IF NOT EXISTS alerts (
-			id TEXT PRIMARY KEY,
-			timestamp INTEGER NOT NULL,
-			type TEXT NOT NULL,
-			severity TEXT NOT NULL,
-			title TEXT NOT NULL,
-			message TEXT NOT NULL,
-			value REAL,
-			threshold REAL,
-			account TEXT,
-			model TEXT,
-			project TEXT,
-			request_id TEXT,
-			acknowledged INTEGER NOT NULL DEFAULT 0
-		)
-	`);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_alerts_timestamp ON alerts(timestamp DESC)`,
-	);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_alerts_acknowledged ON alerts(acknowledged)`,
 	);
 
 	// Create request_payloads table for storing full request/response data
@@ -571,7 +733,7 @@ export function ensureSchema(db: Database): void {
 	`);
 
 	// Index for efficient age-based payload cleanup — only if column exists
-	// (may not exist if table was inherited from a legacy ccflare database)
+	// (may not exist if table was inherited from a snipeship/ccflare database)
 	const payloadCols = (
 		db.prepare("PRAGMA table_info(request_payloads)").all() as Array<{
 			name: string;
@@ -645,6 +807,9 @@ export function ensureSchema(db: Database): void {
 	);
 	ensureQualityRouteSchema(db);
 	ensureServerToolReplayIssuanceSchema(db);
+	ensureCodexResetCreditsSchema(db);
+	ensureCodexResetRedemptionsSchema(db);
+	ensureMemberNoticesSchema(db);
 
 	// Create agent_preferences table for storing user-defined agent settings
 	db.run(`
@@ -827,6 +992,20 @@ export function ensureSchema(db: Database): void {
 		)
 	`);
 
+	// Route lanes (route profiles), edited live through the API (#971). One
+	// global row holds the JSON array exactly as written, because the parser
+	// validates the set as a whole; writes compare-and-swap on revision.
+	// runMigrations calls ensureSchema, so existing databases get it too.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS route_profile_config (
+			scope TEXT PRIMARY KEY CHECK (scope = 'global'),
+			profiles_json TEXT NOT NULL,
+			revision INTEGER NOT NULL CHECK (revision >= 1),
+			updated_at INTEGER NOT NULL,
+			source TEXT NOT NULL
+		)
+	`);
+
 	// Create usage_snapshots table: time series of per-account usage-window
 	// utilization (0–100) captured on each /oauth/usage poll. append_order is a
 	// durable, database-generated key for same-timestamp writes; unlike rowid it
@@ -842,11 +1021,9 @@ export function ensureSchema(db: Database): void {
 			active INTEGER NOT NULL DEFAULT 1
 		)
 	`);
-	db.run(
-		`CREATE INDEX IF NOT EXISTS idx_usage_snapshots_acct_win_time ON usage_snapshots(account_id, window_key, timestamp DESC)`,
-	);
 	// Existing databases do not gain append_order until runMigrations() rebuilds
-	// the table below, so avoid creating an index that references it here.
+	// the table, which creates this index there; avoid referencing the column
+	// here before it exists.
 	if (tableHasColumn(db, "usage_snapshots", "append_order")) {
 		db.run(
 			`CREATE INDEX IF NOT EXISTS idx_usage_snapshots_acct_win_time_append_order ON usage_snapshots(account_id, window_key, timestamp DESC, append_order DESC)`,
@@ -883,7 +1060,9 @@ export function ensureSchema(db: Database): void {
 			request_count INTEGER,
 			model_breakdown TEXT,
 			unpriced_tokens INTEGER,
-			projection_version TEXT
+			projection_version TEXT,
+			points_used REAL,
+			counter_resets INTEGER
 		)
 	`);
 	// Idempotent backfill anchor: (account_id, window_key, resets_at)
@@ -967,6 +1146,171 @@ export function ensureSchema(db: Database): void {
 	db.run(
 		`CREATE INDEX IF NOT EXISTS idx_instance_heartbeats_last_heartbeat ON instance_heartbeats(last_heartbeat)`,
 	);
+	// attribution_basis needs no ALTER: external_usage_events has never shipped to a database.
+	db.run(`CREATE TABLE IF NOT EXISTS external_usage_events (id TEXT PRIMARY KEY,
+ account_id TEXT,
+ attribution_basis TEXT CHECK (attribution_basis IN ('exact', 'near', 'vote', 'cloud', 'conflict')),
+ source_kind TEXT NOT NULL CHECK (source_kind IN ('rollout', 'cloud')),
+ event_ts INTEGER NOT NULL,
+ timestamp TEXT NOT NULL,
+ model TEXT NOT NULL,
+ input_tokens INTEGER NOT NULL,
+ cache_read_input_tokens INTEGER NOT NULL,
+ output_tokens INTEGER NOT NULL,
+ reasoning_output_tokens INTEGER NOT NULL,
+ total_tokens INTEGER NOT NULL,
+ is_fallback_model INTEGER NOT NULL,
+ rate_limit_resets_at INTEGER,
+ plan_type TEXT,
+ limit_id TEXT,
+ credits_has_credits INTEGER,
+ credits_balance TEXT,
+ primary_used_percent REAL,
+ session_id TEXT NOT NULL,
+ ingested_at INTEGER NOT NULL)`);
+	db.run(
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_external_usage_dedupe ON external_usage_events(timestamp, model, input_tokens, cache_read_input_tokens, output_tokens, reasoning_output_tokens, total_tokens)`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_external_usage_account_time ON external_usage_events(account_id, event_ts)`,
+	);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_external_usage_source_session ON external_usage_events(source_kind, session_id)`,
+	);
+	db.run(
+		`CREATE TABLE IF NOT EXISTS external_usage_scan_lease (id TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL)`,
+	);
+	db.run(`CREATE TABLE IF NOT EXISTS external_usage_sources (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL,
+ session_id TEXT, parent_id TEXT, session_timestamp TEXT, last_scanned_at INTEGER NOT NULL)`);
+	db.run(`CREATE TABLE IF NOT EXISTS external_usage_pending_windows (
+ window_id TEXT PRIMARY KEY, revision TEXT NOT NULL
+ )`);
+	db.run(`CREATE TABLE IF NOT EXISTS external_usage_event_sources (
+ path TEXT NOT NULL,event_id TEXT NOT NULL,generation TEXT NOT NULL,PRIMARY KEY(path,event_id)
+ )`);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_external_usage_source_event ON external_usage_event_sources(event_id)`,
+	);
+}
+
+/**
+ * Release 7.0.0 retires two old places for model mappings: a `modelMappings`
+ * key inside custom_endpoint JSON and the model_fallbacks column. Fold both
+ * into model_mappings the way the router merged them at request time, then
+ * drop the column. A no-op once nothing is left to fold.
+ */
+function migrateLegacyAccountModelMappings(db: Database): void {
+	const hasFallbackColumn = tableHasColumn(db, "accounts", "model_fallbacks");
+	const rows = db
+		.query<
+			{
+				id: string;
+				name: string;
+				provider: string | null;
+				model_mappings: string | null;
+				custom_endpoint: string | null;
+				model_fallbacks: string | null;
+			},
+			[]
+		>(
+			`SELECT id, name, provider, model_mappings, custom_endpoint,
+			        ${hasFallbackColumn ? "model_fallbacks" : "NULL AS model_fallbacks"}
+			 FROM accounts
+			 WHERE custom_endpoint IS NOT NULL
+			 ${hasFallbackColumn ? "OR length(trim(COALESCE(model_fallbacks, ''))) > 0" : ""}`,
+		)
+		.all();
+
+	// idx_accounts_unique_name_provider_endpoint covers custom_endpoint, so a
+	// rewritten value must not match another account's tuple. A partner that
+	// held the same custom_endpoint before the fold is an exact duplicate from a
+	// database older than the index; the duplicate collapse merges the two.
+	const originalEndpoint = new Map(
+		rows.map((row) => [row.id, row.custom_endpoint]),
+	);
+	// Exact duplicates share one marker so they stay identical for the collapse.
+	const duplicateKey = (row: (typeof rows)[number]) =>
+		JSON.stringify([row.name, row.provider, row.custom_endpoint]);
+	const markerId = new Map<string, string>();
+	for (const row of rows) {
+		const key = duplicateKey(row);
+		const current = markerId.get(key);
+		if (current === undefined || row.id < current) markerId.set(key, row.id);
+	}
+	const endpointPartners = db.query<
+		{ id: string },
+		[string, string, string | null, string]
+	>(
+		`SELECT id FROM accounts
+		 WHERE id != ?1 AND name = ?2 AND provider = ?3
+		   AND COALESCE(custom_endpoint, '') = ?4`,
+	);
+	const update = db.prepare<unknown, [string | null, string | null, string]>(
+		"UPDATE accounts SET model_mappings = ?1, custom_endpoint = ?2 WHERE id = ?3",
+	);
+
+	// Every endpoint is selected because the old reader decoded the JSON, so a
+	// key written as `modelMappings` counted; a text match would miss it.
+	// The fold leaves a row with no legacy key unchanged, and it is not written.
+	let folded = 0;
+	for (const row of rows) {
+		const result = foldLegacyModelMappings(row);
+		let customEndpoint = result.custom_endpoint;
+		const collides =
+			customEndpoint !== row.custom_endpoint &&
+			endpointPartners
+				.all(row.id, row.name, row.provider, customEndpoint ?? "")
+				.some(
+					(partner) =>
+						!originalEndpoint.has(partner.id) ||
+						originalEndpoint.get(partner.id) !== row.custom_endpoint,
+				);
+		if (collides) {
+			// Removing the key alone would give this row another account's tuple.
+			// Its id keeps it distinct, and with modelMappings gone a later start
+			// does not fold it again over edits.
+			customEndpoint = JSON.stringify({
+				...JSON.parse(customEndpoint ?? "{}"),
+				foldedLegacyMappingsFor: markerId.get(duplicateKey(row)) ?? row.id,
+			});
+			result.warnings.push(
+				"replaced modelMappings in custom_endpoint with foldedLegacyMappingsFor, because removing it alone would match another account; nothing reads that key",
+			);
+		}
+		for (const warning of result.warnings) {
+			log.warn(`Account ${row.name}: ${warning}`);
+		}
+		if (
+			result.model_mappings === row.model_mappings &&
+			customEndpoint === row.custom_endpoint
+		) {
+			continue;
+		}
+		update.run(result.model_mappings, customEndpoint, row.id);
+		folded++;
+	}
+	if (folded > 0) {
+		log.info(
+			`Moved legacy model mappings into model_mappings on ${folded} account(s)`,
+		);
+	}
+
+	if (!hasFallbackColumn) return;
+	db.run(
+		"UPDATE accounts SET model_fallbacks = NULL WHERE model_fallbacks IS NOT NULL",
+	);
+	try {
+		// The routing-revision trigger names the column, so it goes first and is
+		// reinstalled from the current column list below.
+		db.run("DROP TRIGGER IF EXISTS trg_routing_revision_accounts_update");
+		db.run("ALTER TABLE accounts DROP COLUMN model_fallbacks");
+		log.info("Dropped the retired model_fallbacks column from accounts");
+	} catch (error) {
+		log.warn(
+			`Could not drop the retired model_fallbacks column; it stays empty and nothing reads it: ${(error as Error).message}`,
+		);
+	}
+	ensureRoutingPolicyRevisionSchema(db);
 }
 
 /**
@@ -982,7 +1326,7 @@ export function ensureSchema(db: Database): void {
  *      intuition that the newer row represents the operator's "current"
  *      intent for that account name).
  *   4. Lexicographically smallest logical account `id` (final tiebreak,
- *      stable across SQLite and PostgreSQL when all three timestamps tie).
+ *      stable when all three timestamps tie).
  *
  * For each tuple group the non-survivor rows are deleted only after their
  * state has been merged into the survivor and every dependent row
@@ -1180,15 +1524,33 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 		   auto_pause_on_overage_enabled = ${agg("MAX", "auto_pause_on_overage_enabled")},
 		   peak_hours_pause_enabled = ${agg("MAX", "peak_hours_pause_enabled")},
 		   codex_credit_drain_enabled = ${agg("MAX", "codex_credit_drain_enabled")},
+		   codex_auto_redeem_enabled = ${agg("MAX", "codex_auto_redeem_enabled")},
+		   -- public_value_* (including public_value_plan) is deliberately NOT
+		   -- merged: published state is never inherited from a deleted duplicate
+		   -- (fail closed). The survivor keeps only its own values.
 		   rate_limit_remaining = (SELECT MIN(rate_limit_remaining) FROM accounts
 		                           ${groupScope} AND rate_limit_remaining IS NOT NULL),
 		   rate_limit_status = COALESCE(rate_limit_status, ${freshest("rate_limit_status")}),
 		   pause_reason = COALESCE(pause_reason, ${freshest("pause_reason")}),
 		   rate_limited_reason = COALESCE(rate_limited_reason, ${freshest("rate_limited_reason")}),
 		   model_mappings = COALESCE(model_mappings, ${freshest("model_mappings")}),
-		   model_fallbacks = COALESCE(model_fallbacks, ${freshest("model_fallbacks")}),
 		   cross_region_mode = COALESCE(cross_region_mode, ${freshest("cross_region_mode")}),
-		   billing_type = COALESCE(billing_type, ${freshest("billing_type")})
+		   billing_type = COALESCE(billing_type, ${freshest("billing_type")}),
+		   -- renewal_date and renewal_interval travel as a pair: a survivor
+		   -- without a date takes both from the freshest row that has one, so a
+		   -- date is never combined with another row's interval. SET expressions
+		   -- read the pre-update row, so both see the survivor's own date.
+		   renewal_date = COALESCE(renewal_date, ${freshest("renewal_date")}),
+		   renewal_interval = CASE WHEN renewal_date IS NULL
+		     THEN (SELECT renewal_interval FROM accounts ${groupScope}
+		             AND renewal_date IS NOT NULL
+		             ORDER BY COALESCE(refresh_token_issued_at, 0) DESC, created_at DESC, id ASC
+		             LIMIT 1)
+		     ELSE renewal_interval END,
+		   -- The latest period end any duplicate's sign-in reported; NULL stays
+		   -- NULL (MAX ignores NULLs), never 0.
+		   subscription_active_until = (SELECT MAX(subscription_active_until)
+		                                FROM accounts ${groupScope})
 		 WHERE id = $survivor_id`,
 	);
 
@@ -1266,6 +1628,8 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 		model_breakdown: string | null;
 		unpriced_tokens: number | null;
 		projection_version: string | null;
+		points_used: number | null;
+		counter_resets: number | null;
 	};
 
 	const settledCompleteness = (row: UsageWindowMergeRow): number =>
@@ -1293,7 +1657,8 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 				        closed_at, grant_type, peak_utilization, first_100_at,
 				        value_usd, input_tokens, cache_read_input_tokens,
 				        cache_creation_input_tokens, output_tokens, request_count,
-				        model_breakdown, unpriced_tokens, projection_version
+				        model_breakdown, unpriced_tokens, projection_version,
+				        points_used, counter_resets
 				 FROM usage_windows WHERE account_id IN (${placeholders})
 				 ORDER BY window_key ASC, resets_at ASC, id ASC`,
 			)
@@ -1323,6 +1688,16 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 				)[0];
 			const source = settledSource ?? keeper;
 			const duplicates = group.filter((window) => window.id !== keeper.id);
+			let cycleSource = keeper;
+			for (const window of group) {
+				if (
+					window.points_used !== null &&
+					(cycleSource.points_used === null ||
+						window.points_used > cycleSource.points_used)
+				) {
+					cycleSource = window;
+				}
+			}
 			const startedAt = Math.min(...group.map((window) => window.started_at));
 			const peakUtilization = Math.max(
 				...group.map((window) => window.peak_utilization),
@@ -1346,7 +1721,7 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 				   input_tokens = ?, cache_read_input_tokens = ?,
 				   cache_creation_input_tokens = ?, output_tokens = ?,
 				   request_count = ?, model_breakdown = ?, unpriced_tokens = ?,
-				   projection_version = ?
+				   projection_version = ?, points_used = ?, counter_resets = ?
 				 WHERE id = ?`,
 			).run(
 				survivorId,
@@ -1364,6 +1739,8 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 				source.model_breakdown,
 				source.unpriced_tokens,
 				source.projection_version,
+				cycleSource.points_used,
+				cycleSource.counter_resets,
 				keeper.id,
 			);
 			repointed++;
@@ -1524,6 +1901,55 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 				)
 				.run(survivor.survivor_id, ...discardedIds);
 
+			// codex_reset_credits has no FK, so a missed repoint would leave rows
+			// pointing at a deleted id. Its PRIMARY KEY (account_id, credit_id)
+			// can collide when duplicates saw the same credit, so drop discarded
+			// rows another row in the merged set already covers (survivor first,
+			// else the lowest account id), then repoint the rest.
+			db.prepare(
+				`DELETE FROM codex_reset_credits
+				 WHERE account_id IN (${placeholders})
+				   AND EXISTS (
+				     SELECT 1 FROM codex_reset_credits AS keeper
+				     WHERE keeper.credit_id = codex_reset_credits.credit_id
+				       AND keeper.account_id <> codex_reset_credits.account_id
+				       AND (
+				         keeper.account_id = ?
+				         OR (keeper.account_id IN (${placeholders})
+				             AND keeper.account_id < codex_reset_credits.account_id)
+				       )
+				   )`,
+			).run(...discardedIds, survivor.survivor_id, ...discardedIds);
+			db.prepare(
+				`UPDATE codex_reset_credits SET account_id = ? WHERE account_id IN (${placeholders})`,
+			).run(survivor.survivor_id, ...discardedIds);
+
+			// codex_reset_redemptions has no FK either. Its partial unique
+			// index allows one open request per account, so two merged
+			// accounts with open requests would collide. Keep one (survivor
+			// first, else the lowest account id) and close the others as
+			// abandoned rather than deleting them: a row is the only record
+			// that a credit may have been spent. Then repoint the rest.
+			db.prepare(
+				`UPDATE codex_reset_redemptions
+				 SET state = 'abandoned', completed_at = ?
+				 WHERE account_id IN (${placeholders})
+				   AND state IN ('pending', 'unknown', 'retryable')
+				   AND EXISTS (
+				     SELECT 1 FROM codex_reset_redemptions AS keeper
+				     WHERE keeper.state IN ('pending', 'unknown', 'retryable')
+				       AND keeper.account_id <> codex_reset_redemptions.account_id
+				       AND (
+				         keeper.account_id = ?
+				         OR (keeper.account_id IN (${placeholders})
+				             AND keeper.account_id < codex_reset_redemptions.account_id)
+				       )
+				   )`,
+			).run(Date.now(), ...discardedIds, survivor.survivor_id, ...discardedIds);
+			db.prepare(
+				`UPDATE codex_reset_redemptions SET account_id = ? WHERE account_id IN (${placeholders})`,
+			).run(survivor.survivor_id, ...discardedIds);
+
 			const deleted = db
 				.prepare(`DELETE FROM accounts WHERE id IN (${placeholders})`)
 				.run(...discardedIds).changes;
@@ -1567,11 +1993,137 @@ function collapseAccountDuplicatesPreservingState(db: Database): void {
 	}
 }
 
+/**
+ * Case-insensitive uniqueness of published labels, enforced by the database.
+ * Idempotent; called after every accounts-table rebuild path. If duplicate
+ * published labels already exist the index cannot be built, so fail closed:
+ * unpublish every row in each duplicate group (never inherit or merge), then
+ * retry once.
+ */
+export function ensurePublicValueLabelUniqueIndex(db: Database): void {
+	const create = () =>
+		db
+			.prepare(
+				`CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_public_value_label_unique
+				 ON accounts(lower(public_value_label)) WHERE public_value_enabled = 1`,
+			)
+			.run();
+	try {
+		create();
+		return;
+	} catch (error) {
+		if (!/UNIQUE constraint|constraint failed/i.test((error as Error).message))
+			throw error;
+	}
+	const unpublished = db
+		.prepare(
+			`UPDATE accounts SET public_value_enabled = 0
+			 WHERE public_value_enabled = 1 AND lower(public_value_label) IN (
+			   SELECT lower(public_value_label) FROM accounts
+			   WHERE public_value_enabled = 1
+			   GROUP BY lower(public_value_label) HAVING COUNT(*) > 1
+			 )`,
+		)
+		.run().changes;
+	log.warn(
+		`Unpublished ${unpublished} accounts sharing a published public-value label`,
+	);
+	create();
+}
+
+/**
+ * Indexes that earlier releases created and no query needs. Some a wider
+ * index makes redundant: the wider one starts with the same columns (and, for
+ * the partial api-key index, carries the same WHERE clause), so it serves
+ * every lookup the narrow one did. Others no query uses: EXPLAIN QUERY PLAN
+ * over every query in the repository that reads `requests` (76 statements),
+ * against production's schema and sqlite_stat1, chose none of them outside a
+ * dev script (#762). Each one costs a write on every insert and disk for
+ * every row.
+ * Dropping an index loses no data and is undone by recreating it, so it does
+ * not set `willMutate` and takes no pre-migration backup.
+ */
+const REDUNDANT_INDEXES = [
+	// Covered by idx_requests_account_timestamp (account_used, timestamp DESC).
+	"idx_requests_account_used",
+	// Covered by idx_requests_api_key_timestamp (api_key_id, timestamp DESC),
+	// with the same WHERE api_key_id IS NOT NULL.
+	"idx_requests_api_key",
+	// Covered by idx_usage_snapshots_acct_win_time_append_order
+	// (account_id, window_key, timestamp DESC, append_order DESC).
+	"idx_usage_snapshots_acct_win_time",
+	// Unused: no query filters or sorts on cost_usd first.
+	"idx_requests_cost_model",
+	// Unused: the model-performance p95 query reads a MATERIALIZED window
+	// (handlers/analytics.ts); only the dev script analyze-performance.ts chose it.
+	"idx_requests_response_time",
+	// Unused: no query filters on total_tokens > 0, and time ranges already
+	// have idx_requests_timestamp (timestamp DESC).
+	"idx_requests_tokens",
+	// Unused since #722: its only user was the planner tie in #710, which
+	// COALESCE(billing_type, '') = 'plan' removed by moving that query onto
+	// idx_requests_account_timestamp.
+	"idx_requests_billing_type_timestamp",
+] as const;
+
+function dropRedundantIndexes(db: Database): void {
+	for (const name of REDUNDANT_INDEXES) {
+		const existed = db
+			.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?")
+			.get(name);
+		if (!existed) continue;
+		db.run(`DROP INDEX ${name}`);
+		log.info(`Dropped redundant index ${name}`);
+	}
+}
+
+/**
+ * Automatic use of banked resets (#1114) added `origin` and
+ * `capacity_seen_at`. Rows written before it were all manual, and each
+ * closed one counts as already followed by room, so an older redemption never
+ * holds the switch back on its first use. An open row stays unmarked: it
+ * holds the switch back while open, and once it closes, a later poll must
+ * show room.
+ */
+function migrateCodexResetRedemptionsAutomaticUse(db: Database): void {
+	if (!tableHasColumn(db, "codex_reset_redemptions", "origin")) {
+		db.run(
+			`ALTER TABLE codex_reset_redemptions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual', 'auto'))`,
+		);
+	}
+	if (!tableHasColumn(db, "codex_reset_redemptions", "capacity_seen_at")) {
+		db.run(
+			`ALTER TABLE codex_reset_redemptions ADD COLUMN capacity_seen_at INTEGER`,
+		);
+		db.run(
+			`UPDATE codex_reset_redemptions
+			 SET capacity_seen_at = COALESCE(completed_at, attempted_at)
+			 WHERE capacity_seen_at IS NULL
+			   AND state NOT IN ('pending', 'unknown', 'retryable')`,
+		);
+	}
+}
+
 export function runMigrations(db: Database, dbPath?: string): void {
 	ensureQualityRouteSchema(db);
 	// Ensure base schema exists first (outside transaction as it creates tables)
 	ensureSchema(db);
-	db.run(CACHE_HEALTH_STATE_SCHEMA);
+	if (!tableHasColumn(db, "codex_reset_credit_state", "refill_wait_until")) {
+		db.run(
+			"ALTER TABLE codex_reset_credit_state ADD COLUMN refill_wait_until INTEGER",
+		);
+	}
+	if (!tableHasColumn(db, "codex_reset_credit_state", "refill_wait_poll_at")) {
+		db.run(
+			"ALTER TABLE codex_reset_credit_state ADD COLUMN refill_wait_poll_at INTEGER",
+		);
+	}
+
+	migrateCodexResetRedemptionsAutomaticUse(db);
+	ensureIncidentsSchema(db);
+	// Incidents replaced both tables (#1202). `alerts` holds the operator's history, so
+	// it stays, unread. cache_health_state only ever held current cooldowns.
+	db.run("DROP TABLE IF EXISTS cache_health_state");
 	for (const [column, type] of [
 		["account_generation", "BIGINT"],
 		["cache_health_native", "INTEGER"],
@@ -1583,6 +2135,17 @@ export function runMigrations(db: Database, dbPath?: string): void {
 	]) {
 		if (!tableHasColumn(db, "requests", column)) {
 			db.run(`ALTER TABLE requests ADD COLUMN ${column} ${type}`);
+		}
+	}
+	// Limit points a window consumed and counter resets inside it. NULL means
+	// unknown (never 0): rows are filled at close or by the startup measurement
+	// pass, and rows older than the retained snapshots stay NULL.
+	for (const [column, type] of [
+		["points_used", "REAL"],
+		["counter_resets", "INTEGER"],
+	]) {
+		if (!tableHasColumn(db, "usage_windows", column)) {
+			db.run(`ALTER TABLE usage_windows ADD COLUMN ${column} ${type}`);
 		}
 	}
 	// Repair an interrupted additive routing-attempt migration independently.
@@ -1781,6 +2344,11 @@ export function runMigrations(db: Database, dbPath?: string): void {
 							if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
 						}
 						db.exec(`VACUUM INTO '${escapedTempPath}'`);
+						// VACUUM INTO creates the copy at the umask default; it does
+						// not inherit the source database's mode, and the copy holds
+						// every plaintext credential the source does. Before the
+						// rename, because rename keeps the mode it finds.
+						restrictDbFile(tempBackupPath);
 						fs.renameSync(tempBackupPath, backupPath);
 						log.info(`Database backup created at: ${backupPath}`);
 						pruneOldBackups(absoluteSourcePath);
@@ -1842,10 +2410,6 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			db.prepare("DROP TABLE usage_snapshots").run();
 			db.prepare(
 				"ALTER TABLE usage_snapshots_new RENAME TO usage_snapshots",
-			).run();
-			db.prepare(
-				`CREATE INDEX IF NOT EXISTS idx_usage_snapshots_acct_win_time
-				 ON usage_snapshots(account_id, window_key, timestamp DESC)`,
 			).run();
 			db.prepare(
 				`CREATE INDEX IF NOT EXISTS idx_usage_snapshots_acct_win_time_append_order
@@ -2105,11 +2669,10 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Added cross_region_mode column to accounts table");
 		}
 
-		// Add model_fallbacks column for automatic model fallback on unavailable models
-		if (!initialAccountsColumnNames.includes("model_fallbacks")) {
-			db.prepare("ALTER TABLE accounts ADD COLUMN model_fallbacks TEXT").run();
-			log.info("Added model_fallbacks column to accounts table");
-		}
+		// Release 7.0.0 retires custom_endpoint modelMappings and model_fallbacks.
+		// Runs after the custom_endpoint and model_mappings columns exist and
+		// before the table rebuilds below, which no longer copy model_fallbacks.
+		migrateLegacyAccountModelMappings(db);
 
 		// Add billing_type column for per-account billing classification
 		if (!initialAccountsColumnNames.includes("billing_type")) {
@@ -2154,9 +2717,102 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Added codex_credit_drain_enabled column to accounts table");
 		}
 
+		if (
+			!initialAccountsColumnNames.includes("codex_auto_redeem_wait_for_refill")
+		) {
+			db.run(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0",
+			);
+		}
+
+		if (!initialAccountsColumnNames.includes("codex_auto_redeem_on_demand")) {
+			db.run(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0",
+			);
+		}
+
+		// Add codex_auto_redeem_enabled column: per-account opt-in to have the
+		// router use one banked reset by itself once the account's weekly
+		// window is full (issue #1114). Default 0 = only a person spends one.
+		if (!initialAccountsColumnNames.includes("codex_auto_redeem_enabled")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0",
+			).run();
+			log.info("Added codex_auto_redeem_enabled column to accounts table");
+		}
+
+		// Public subscription value feed roster (issue #536): per-account opt-in
+		// publication plus a server-generated opaque public id. Default 0 = not
+		// published; label and id stay NULL until set.
+		if (!initialAccountsColumnNames.includes("public_value_enabled")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN public_value_enabled INTEGER NOT NULL DEFAULT 0",
+			).run();
+			log.info("Added public_value_enabled column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("public_value_label")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN public_value_label TEXT",
+			).run();
+			log.info("Added public_value_label column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("public_value_id")) {
+			db.prepare("ALTER TABLE accounts ADD COLUMN public_value_id TEXT").run();
+			log.info("Added public_value_id column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("public_value_plan")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN public_value_plan TEXT",
+			).run();
+			log.info("Added public_value_plan column to accounts table");
+		}
+
+		// Subscription renewal (issue #1274), display-only. renewal_date
+		// ('YYYY-MM-DD') and renewal_interval ('monthly' | 'yearly') are set by
+		// the operator; subscription_active_until (epoch ms) is the period end a
+		// ChatGPT sign-in token reported. All stay NULL until known.
+		if (!initialAccountsColumnNames.includes("renewal_date")) {
+			db.prepare("ALTER TABLE accounts ADD COLUMN renewal_date TEXT").run();
+			log.info("Added renewal_date column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("renewal_interval")) {
+			db.prepare("ALTER TABLE accounts ADD COLUMN renewal_interval TEXT").run();
+			log.info("Added renewal_interval column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("subscription_active_until")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN subscription_active_until INTEGER",
+			).run();
+			log.info("Added subscription_active_until column to accounts table");
+		}
+
+		// Extra-usage holds on Claude logins. extra_usage_holds is JSON: the time
+		// of the usage reading that last changed it plus one entry per spent limit
+		// held. overage_billed_at / overage_billed_family describe the billed
+		// response behind an 'overage' pause; a pause from before these columns
+		// keeps a NULL time, so no reading ever ends it. No backfill.
+		if (!initialAccountsColumnNames.includes("extra_usage_holds")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN extra_usage_holds TEXT",
+			).run();
+			log.info("Added extra_usage_holds column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("overage_billed_at")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN overage_billed_at INTEGER",
+			).run();
+			log.info("Added overage_billed_at column to accounts table");
+		}
+		if (!initialAccountsColumnNames.includes("overage_billed_family")) {
+			db.prepare(
+				"ALTER TABLE accounts ADD COLUMN overage_billed_family TEXT",
+			).run();
+			log.info("Added overage_billed_family column to accounts table");
+		}
+
 		// Add pause_reason column to track why an account is paused (issue #139)
 		// Possible values: null (not paused), 'manual' (user paused via CLI/API),
-		// 'failure_threshold' (auto-refresh failures), 'overage' (billing overage)
+		// 'overage' (billing overage)
 		if (!initialAccountsColumnNames.includes("pause_reason")) {
 			db.prepare("ALTER TABLE accounts ADD COLUMN pause_reason TEXT").run();
 			log.info("Added pause_reason column to accounts table");
@@ -2171,6 +2827,12 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			log.info("Backfilled pause_reason for existing paused accounts");
 		}
 
+		// Only auto-refresh before 4.0.0 wrote this reason, and nothing lifts such a
+		// pause on its own, so it is a manual pause in all but name.
+		db.prepare(
+			"UPDATE accounts SET pause_reason = 'manual' WHERE pause_reason = 'failure_threshold'",
+		).run();
+
 		if (!initialAccountsColumnNames.includes("requires_reauth")) {
 			db.prepare(
 				"ALTER TABLE accounts ADD COLUMN requires_reauth INTEGER DEFAULT 0",
@@ -2183,6 +2845,22 @@ export function runMigrations(db: Database, dbPath?: string): void {
 				"ALTER TABLE accounts ADD COLUMN rate_limited_reason TEXT",
 			).run();
 			log.info("Added rate_limited_reason column to accounts table");
+		}
+
+		// Release 7.0.0 retires upstream_429_no_reset_default_5h, last written by
+		// 3.5.x builds. The probe-cooldown reason is classified the same way: a
+		// circuit failure and an account-wide cooldown.
+		const legacyFiveHourReasons = db
+			.prepare(
+				`UPDATE accounts
+				 SET rate_limited_reason = 'upstream_429_no_reset_probe_cooldown'
+				 WHERE rate_limited_reason = 'upstream_429_no_reset_default_5h'`,
+			)
+			.run().changes;
+		if (legacyFiveHourReasons > 0) {
+			log.info(
+				`Renamed the retired 5h rate-limit reason on ${legacyFiveHourReasons} account(s)`,
+			);
 		}
 
 		if (!initialAccountsColumnNames.includes("rate_limited_at")) {
@@ -2232,11 +2910,23 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					auto_refresh_enabled INTEGER DEFAULT 0,
 					model_mappings TEXT,
 					cross_region_mode TEXT DEFAULT 'geographic',
-					model_fallbacks TEXT,
 					auto_pause_on_overage_enabled INTEGER DEFAULT 0,
 					pause_reason TEXT,
 					requires_reauth INTEGER DEFAULT 0,
-					codex_credit_drain_enabled INTEGER NOT NULL DEFAULT 0
+					codex_credit_drain_enabled INTEGER NOT NULL DEFAULT 0,
+					public_value_enabled INTEGER NOT NULL DEFAULT 0,
+					public_value_label TEXT,
+					public_value_id TEXT,
+					public_value_plan TEXT,
+					extra_usage_holds TEXT,
+					overage_billed_at INTEGER,
+					overage_billed_family TEXT,
+					codex_auto_redeem_enabled INTEGER NOT NULL DEFAULT 0,
+					codex_auto_redeem_wait_for_refill INTEGER NOT NULL DEFAULT 0,
+					codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0,
+					renewal_date TEXT,
+					renewal_interval TEXT,
+					subscription_active_until INTEGER
 				)
 			`).run();
 
@@ -2251,9 +2941,15 @@ export function runMigrations(db: Database, dbPath?: string): void {
 					rate_limited_until, session_start, session_request_count,
 					paused, rate_limit_reset, rate_limit_reset_at, rate_limit_status, rate_limit_remaining,
 					auto_fallback_enabled, custom_endpoint, auto_refresh_enabled,
-					model_mappings, cross_region_mode, model_fallbacks,
+					model_mappings, cross_region_mode,
 					auto_pause_on_overage_enabled, pause_reason, requires_reauth,
-					codex_credit_drain_enabled
+					codex_credit_drain_enabled,
+					public_value_enabled, public_value_label, public_value_id,
+					public_value_plan,
+					extra_usage_holds, overage_billed_at, overage_billed_family,
+					codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
+					codex_auto_redeem_on_demand,
+					renewal_date, renewal_interval, subscription_active_until
 				FROM accounts
 			`).run();
 
@@ -2582,7 +3278,6 @@ export function runMigrations(db: Database, dbPath?: string): void {
 		// their ADD COLUMN guards read the pre-migration column names, so a
 		// column dropped here stays missing until the next boot.
 		if (finalAccountsColumnNames.includes("account_tier")) {
-			// SQLite doesn't support DROP COLUMN directly, so we need to recreate the table
 			db.prepare(`
 			CREATE TABLE accounts_new AS
 			SELECT id, name, provider, api_key, refresh_token, access_token, expires_at,
@@ -2590,10 +3285,25 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			       rate_limited_until, session_start, session_request_count, paused,
 			       rate_limit_reset, rate_limit_reset_at, rate_limit_status, rate_limit_remaining,
 			       auto_fallback_enabled, custom_endpoint, auto_refresh_enabled, model_mappings,
-			       cross_region_mode, model_fallbacks, billing_type, auto_pause_on_overage_enabled,
-			       pause_reason, requires_reauth, codex_credit_drain_enabled
+			       cross_region_mode, billing_type, auto_pause_on_overage_enabled,
+			       pause_reason, requires_reauth, codex_credit_drain_enabled,
+			       public_value_enabled, public_value_label, public_value_id,
+			       public_value_plan,
+			       renewal_date, renewal_interval, subscription_active_until,
+			       extra_usage_holds, overage_billed_at, overage_billed_family,
+			       codex_auto_redeem_enabled, codex_auto_redeem_wait_for_refill,
+			       codex_auto_redeem_on_demand AS saved_on_demand
 			FROM accounts
 		`).run();
+
+			// CREATE TABLE AS SELECT copies values but not defaults or NOT NULL.
+			db.run(
+				"ALTER TABLE accounts_new ADD COLUMN codex_auto_redeem_on_demand INTEGER NOT NULL DEFAULT 0",
+			);
+			db.run(
+				"UPDATE accounts_new SET codex_auto_redeem_on_demand = 1 WHERE saved_on_demand = 1",
+			);
+			db.run("ALTER TABLE accounts_new DROP COLUMN saved_on_demand");
 
 			db.prepare(`DROP TABLE accounts`).run();
 			db.prepare(`ALTER TABLE accounts_new RENAME TO accounts`).run();
@@ -2660,24 +3370,6 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			).run();
 
 			log.info("Removed tier column from oauth_sessions table");
-		}
-
-		// Update existing "max" mode values to "claude-oauth" in oauth_sessions table
-		try {
-			const updateCount = db
-				.prepare(
-					`UPDATE oauth_sessions SET mode = 'claude-oauth' WHERE mode = 'max'`,
-				)
-				.run().changes;
-			if (updateCount > 0) {
-				log.info(
-					`Updated ${updateCount} oauth_sessions records from 'max' to 'claude-oauth'`,
-				);
-			}
-		} catch (error) {
-			log.warn(
-				`Error updating oauth_sessions mode values: ${(error as Error).message}`,
-			);
 		}
 
 		// Migrate existing Claude console accounts from 'anthropic' to 'claude-console-api' provider
@@ -2846,6 +3538,25 @@ export function runMigrations(db: Database, dbPath?: string): void {
 				`Updated ${updateCount} accounts from 'muse-spark' to 'meta' provider`,
 			);
 		}
+
+		// Must follow every accounts-table rebuild above (they drop and recreate
+		// the table with a fixed index list), so it runs on every startup.
+		ensurePublicValueLabelUniqueIndex(db);
+
+		// Accelerate session-level lookups and deletes on external_usage_events
+		// (WHERE source_kind = ? AND session_id = ?).
+		if (tableHasColumn(db, "external_usage_events", "session_id")) {
+			db.prepare(
+				`CREATE INDEX IF NOT EXISTS idx_external_usage_source_session
+				 ON external_usage_events(source_kind, session_id)`,
+			).run();
+		}
+
+		// Last, so every covering index already exists: ensureSchema creates
+		// idx_requests_account_timestamp, addPerformanceIndexes creates
+		// idx_requests_api_key_timestamp, and ensureSchema or the usage_snapshots
+		// rebuild above creates the append_order index.
+		dropRedundantIndexes(db);
 	});
 
 	// Execute the migration transaction

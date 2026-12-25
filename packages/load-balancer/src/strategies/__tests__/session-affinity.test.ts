@@ -1,15 +1,17 @@
 import { beforeEach, describe, expect, it, spyOn } from "bun:test";
 import {
+	affinityLaneDigest,
 	RoutingTransitionRecorder,
 	SessionAffinityStrategy,
-} from "@better-ccflare/load-balancer";
-import { Logger, logBus } from "@better-ccflare/logger";
+} from "@hov-router/load-balancer";
+import { Logger, logBus } from "@hov-router/logger";
 import type {
 	Account,
 	LogEvent,
 	RequestMeta,
+	RoutingCandidateMetadata,
 	StrategyStore,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 
 function makeAccount(overrides: Partial<Account> = {}): Account {
 	return {
@@ -41,7 +43,6 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 		custom_endpoint: null,
 		model_mappings: null,
 		cross_region_mode: null,
-		model_fallbacks: null,
 		billing_type: null,
 		pause_reason: null,
 		refresh_token_issued_at: null,
@@ -94,25 +95,364 @@ describe("SessionAffinityStrategy", () => {
 		strategy.initialize(store);
 	});
 
+	describe("affinity restore session", () => {
+		const START = 1_800_000_000_000;
+		let now: number;
+		let restoring: SessionAffinityStrategy;
+		const record = (
+			session: string,
+			assignedAt: number,
+			candidateId = "account:restored",
+		) => ({
+			digest: affinityLaneDigest(`client:${session}`),
+			observedAt: START,
+			owner: {
+				candidateId,
+				accountId: "restored",
+				assignedAt,
+				installedBelowBestConfiguredTier: false,
+			},
+		});
+		const outcome = {
+			state: "restored" as const,
+			recordsRead: 1,
+			pinsRestored: 1,
+			durationMs: 12,
+			abandonReason: null,
+		};
+		beforeEach(() => {
+			now = START;
+			restoring = new SessionAffinityStrategy(
+				60_000,
+				3,
+				5_000,
+				undefined,
+				() => now,
+			);
+			restoring.initialize(store);
+		});
+
+		it("starts open without restore health, closes once, and finish is first-call-wins", async () => {
+			expect(restoring.affinityRestoreGate()).toBeNull();
+			expect(restoring.getRoutingHealth().affinityRestore).toBeUndefined();
+			const session = restoring.beginAffinityRestore();
+			expect(session?.ttlMs).toBe(60_000);
+			expect(restoring.beginAffinityRestore()).toBeNull();
+			const gate = restoring.affinityRestoreGate();
+			expect(gate).toBeInstanceOf(Promise);
+			let opened = false;
+			gate?.then(() => {
+				opened = true;
+			});
+			await Promise.resolve();
+			expect(opened).toBe(false);
+			expect(restoring.getRoutingHealth().affinityRestore).toEqual({
+				state: "pending",
+				recordsRead: 0,
+				pinsRestored: 0,
+				durationMs: null,
+				abandonReason: null,
+			});
+			expect(session?.install([record("session", START - 1)])).toBe(1);
+			session?.finish(outcome);
+			await gate;
+			expect(opened).toBe(true);
+			expect(restoring.affinityRestoreGate()).toBeNull();
+			session?.finish({
+				...outcome,
+				state: "abandoned",
+				abandonReason: "read_failed",
+			});
+			expect(session?.install([record("late", START)])).toBe(0);
+			expect(restoring.getRoutingHealth().affinityRestore).toEqual(outcome);
+			const snapshot = restoring.getRoutingHealth().affinityRestore;
+			if (snapshot) snapshot.recordsRead = 99;
+			expect(restoring.getRoutingHealth().affinityRestore?.recordsRead).toBe(1);
+		});
+
+		it("binds installation to the original instance while a hot replacement stays open", () => {
+			const session = restoring.beginAffinityRestore();
+			const replacement = new SessionAffinityStrategy();
+			expect(session?.install([record("session", START)])).toBe(1);
+			session?.finish(outcome);
+			expect(restoring.affinityEntries).toBe(1);
+			expect(replacement.affinityEntries).toBe(0);
+			expect(replacement.affinityRestoreGate()).toBeNull();
+			expect(replacement.getRoutingHealth().affinityRestore).toBeUndefined();
+		});
+
+		it("never replaces a live entry for the same digest", async () => {
+			await restoring.select([makeAccount({ id: "live" })], metaFor("same"));
+			const before = restoring.exportAffinityLaneRecord(metaFor("same"));
+			const session = restoring.beginAffinityRestore();
+			expect(session?.install([record("same", START)])).toBe(0);
+			expect(restoring.exportAffinityLaneRecord(metaFor("same"))).toEqual(
+				before,
+			);
+			session?.finish({ ...outcome, pinsRestored: 0 });
+		});
+
+		it("fills only free capacity newest first, excluding expired entries from the live count", async () => {
+			now = START - 60_000;
+			await restoring.select([makeAccount()], metaFor("expired"));
+			now = START - 1_000;
+			await restoring.select([makeAccount()], metaFor("live"));
+			now = START;
+			const session = restoring.beginAffinityRestore();
+			expect(
+				session?.install([
+					record("old", START - 30_000),
+					record("newest", START - 1),
+					record("middle", START - 10_000),
+				]),
+			).toBe(2);
+			expect(restoring.affinityEntries).toBe(3);
+			expect(
+				restoring.exportAffinityLaneRecord(metaFor("old"))?.owner,
+			).toBeNull();
+			expect(
+				restoring.exportAffinityLaneRecord(metaFor("newest"))?.owner
+					?.assignedAt,
+			).toBe(START - 1);
+			expect(
+				restoring.exportAffinityLaneRecord(metaFor("middle"))?.owner
+					?.assignedAt,
+			).toBe(START - 10_000);
+			expect(
+				restoring.exportAffinityLaneRecord(metaFor("live"))?.owner?.candidateId,
+			).toBe("account:a");
+			session?.finish({ ...outcome, pinsRestored: 2 });
+		});
+
+		it("clamps future selection, upgrade and hold times but keeps future suppression", () => {
+			const input = record("future", START + 100);
+			const future = {
+				...input,
+				observedAt: START + 200,
+				owner: {
+					...input.owner,
+					upgradedAt: START + 90,
+					pressureHoldSince: START + 80,
+					suppressUpgradesUntil: START + 5_000,
+				},
+			};
+			const session = restoring.beginAffinityRestore();
+			expect(session?.install([future])).toBe(1);
+			expect(restoring.exportAffinityLaneRecord(metaFor("future"))).toEqual({
+				digest: future.digest,
+				observedAt: START,
+				owner: {
+					candidateId: "account:restored",
+					accountId: "restored",
+					assignedAt: START,
+					installedBelowBestConfiguredTier: false,
+					upgradedAt: START,
+					pressureHoldSince: START,
+					suppressUpgradesUntil: START + 5_000,
+				},
+			});
+			expect(future.owner.assignedAt).toBe(START + 100);
+			session?.finish(outcome);
+		});
+
+		it("install leaves recency, route circuits and transition counters untouched", async () => {
+			const before = restoring.getRoutingHealth();
+			const session = restoring.beginAffinityRestore();
+			expect(session?.install([record("restored", START, "account:a")])).toBe(
+				1,
+			);
+			expect(restoring.getRoutingHealth().transitions).toEqual(
+				before.transitions,
+			);
+			expect(restoring.routeSuppressionEntries).toBe(0);
+			expect(restoring.routeSuppressionGcSweeps).toBe(0);
+			session?.finish(outcome);
+			// An install must not mark a recent pick and penalize a on this fresh lane.
+			expect(
+				(
+					await restoring.select(
+						[makeAccount(), makeAccount({ id: "b" })],
+						metaFor("fresh"),
+					)
+				)[0].id,
+			).toBe("a");
+		});
+	});
+
+	it("exports owner selections, upgrades, suppression and fallback without refreshing the lane", async () => {
+		let now = 1_793_346_681_000;
+		const clocked = new SessionAffinityStrategy(
+			60_000,
+			undefined,
+			5_000,
+			undefined,
+			() => now,
+		);
+		clocked.initialize(store);
+		const m = () => metaFor("export-client");
+		const low = makeAccount({ id: "low", priority: 10 });
+		const high = makeAccount({ id: "high", priority: 0 });
+		const down = { ...high, rate_limited_until: now + 1_000_000 };
+		await clocked.select([low, down], m());
+		expect(clocked.exportAffinityLaneRecord(m())).toMatchObject({
+			observedAt: now,
+			owner: {
+				candidateId: "account:low",
+				accountId: "low",
+				assignedAt: now,
+				installedBelowBestConfiguredTier: true,
+			},
+		});
+		now += 1_000;
+		await clocked.select([low, high], m());
+		expect(clocked.exportAffinityLaneRecord(m())?.owner).toEqual({
+			candidateId: "account:high",
+			accountId: "high",
+			assignedAt: now,
+			upgradedAt: now,
+			installedBelowBestConfiguredTier: false,
+		});
+		now += 1;
+		await clocked.select([low, down], m());
+		expect(clocked.exportAffinityLaneRecord(m())?.owner).toEqual({
+			candidateId: "account:low",
+			accountId: "low",
+			assignedAt: now,
+			suppressUpgradesUntil: 1_793_346_687_000,
+			installedBelowBestConfiguredTier: true,
+		});
+		now += 5_000;
+		await clocked.select([low, high], m());
+		now += 5_001;
+		await clocked.select([low, down], m());
+		const health = clocked.getRoutingHealth();
+		const exported = clocked.exportAffinityLaneRecord(m());
+		expect(exported?.owner).toMatchObject({
+			candidateId: "account:high",
+			accountId: "high",
+			fallbackCandidateId: "account:low",
+		});
+		expect(clocked.getRoutingHealth()).toEqual(health);
+		// Export is an observation, so even repeated reads cannot extend the TTL.
+		now += 59_999;
+		expect(clocked.exportAffinityLaneRecord(m())?.owner).not.toBeNull();
+		now += 1;
+		expect(clocked.exportAffinityLaneRecord(m())).toEqual({
+			digest: exported?.digest,
+			observedAt: now,
+			owner: null,
+		});
+	});
+
+	it("exports unselected lanes as tombstones and anonymous requests as no record", () => {
+		const now = 1_793_346_681_000;
+		const clocked = new SessionAffinityStrategy(
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			() => now,
+		);
+		expect(clocked.exportAffinityLaneRecord(metaFor())).toBeNull();
+		expect(clocked.exportAffinityLaneRecord(metaFor("never-selected"))).toEqual(
+			{
+				digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+				observedAt: now,
+				owner: null,
+			},
+		);
+	});
+
+	it("hashes domain-tagged lane and client keys to fixed lowercase SHA-256 digests", async () => {
+		const { affinityLaneDigest } = await import("../affinity-lane-digest");
+		expect(affinityLaneDigest("lane:restart-session")).toBe(
+			"f2f1b2bdda428bdf47d63f9cadca8f207d5c5815866a8e02a9aa6ed690857892",
+		);
+		expect(affinityLaneDigest("client:restart-session")).toBe(
+			"9c63bd37b795a1531fe1e2f95906898b44bf979dd73c91c1bd7b1b62fb8403a6",
+		);
+	});
+
+	it("uses the same content-free lane digest for pins and circuits in two strategy instances", async () => {
+		const expectedLane =
+			"f2f1b2bdda428bdf47d63f9cadca8f207d5c5815866a8e02a9aa6ed690857892";
+		const expectedClient =
+			"9c63bd37b795a1531fe1e2f95906898b44bf979dd73c91c1bd7b1b62fb8403a6";
+		const second = new SessionAffinityStrategy();
+		second.initialize(new MockStore());
+		for (const instance of [strategy, second]) {
+			const laneMeta = {
+				...metaFor("restart-session"),
+				affinityLaneKey: "restart-session",
+			};
+			await instance.select([makeAccount()], laneMeta);
+			await instance.select([makeAccount()], metaFor("restart-session"));
+			instance.reportCandidateFailure(laneMeta, {
+				candidateId: "account:a",
+				reason: "test-failure",
+				suppressForMs: 1000,
+			});
+			const tables = instance as unknown as {
+				affinity: Map<string, unknown>;
+				routeFailureStates: Map<string, { affinityKey: string }>;
+			};
+			expect([...tables.affinity.keys()]).toEqual([
+				expectedLane,
+				expectedClient,
+			]);
+			expect([...tables.routeFailureStates.keys()]).toEqual([
+				`["${expectedLane}","account:a"]`,
+			]);
+			expect([...tables.routeFailureStates.values()][0]?.affinityKey).toBe(
+				expectedLane,
+			);
+			for (const key of tables.affinity.keys()) {
+				expect(key).toMatch(/^[a-f0-9]{64}$/);
+				expect(key).not.toContain("restart-session");
+			}
+		}
+	});
+
+	it("keeps literal repeated-account candidate ids in two strategy instances", async () => {
+		for (const instance of [strategy, new SessionAffinityStrategy()]) {
+			instance.initialize(new MockStore());
+			const account = makeAccount({ id: "fixed-account" });
+			const meta = metaFor("fixed-session");
+			await instance.select([account, account], meta);
+			expect(
+				meta.routingCandidates?.map(({ candidateId }) => candidateId),
+			).toEqual(["account:fixed-account", "account:fixed-account#1"]);
+		}
+	});
+
 	describe("success-conditioned descendant homes", () => {
 		const descendantMeta = (
 			lane: string,
-			candidates: Array<{ id: string; priority?: number }>,
+			candidates: Array<{
+				id: string;
+				priority?: number;
+				rung?: RoutingCandidateMetadata["routeFallbackRung"];
+			}>,
 		): RequestMeta =>
 			({
 				...metaFor(`client-${lane}`),
 				affinityLaneKey: lane,
 				routeLineage: { kind: "descendant", childHomeKey: `opaque-${lane}` },
-				routingCandidates: candidates.map(({ id, priority = 0 }, ordinal) => ({
-					candidateId: `candidate:${id}`,
-					accountId: id,
-					tier: priority,
-					ordinal,
-					comboSlotId: null,
-					modelOverride: "claude-sonnet-5",
-					quotaPressure: null,
-					routeFallbackRung: "profile_requested_model",
-				})),
+				routingCandidates: candidates.map(
+					(
+						{ id, priority = 0, rung = "profile_requested_model" },
+						ordinal,
+					) => ({
+						candidateId: `candidate:${id}`,
+						accountId: id,
+						tier: priority,
+						ordinal,
+						comboSlotId: null,
+						modelOverride: "claude-sonnet-5",
+						quotaPressure: null,
+						routeFallbackRung: rung,
+					}),
+				),
 			}) as RequestMeta;
 
 		it("defers a new descendant home until the winning candidate commits", async () => {
@@ -130,28 +470,48 @@ describe("SessionAffinityStrategy", () => {
 			expect(strategy.affinityEntries).toBe(1);
 		});
 
-		it("retains a healthy descendant home despite a recovered better rung", async () => {
+		it.each([
+			"profile_requested_model",
+			"profile_root_model",
+			"global_requested_model",
+		] as const)("retains a healthy %s home when a preferred requested-model candidate recovers", async (rung) => {
 			const home = makeAccount({ id: "descendant-home", priority: 20 });
 			const recovered = makeAccount({
 				id: "descendant-recovered",
 				priority: 0,
 			});
+			const candidates = [
+				{ id: recovered.id, priority: 0 },
+				{ id: home.id, priority: 20, rung },
+			];
+			const fresh = descendantMeta("descendant-fresh", candidates);
+			expect((await strategy.select([home, recovered], fresh))[0]?.id).toBe(
+				recovered.id,
+			);
+
 			const initial = descendantMeta("descendant-retain", [
-				{ id: home.id, priority: 20 },
+				{ id: home.id, priority: 20, rung },
 			]);
 			await strategy.select([home], initial);
-			strategy.commitDescendantAffinityOwner(initial, {
-				candidateId: `candidate:${home.id}`,
-				accountId: home.id,
-			});
+			expect(
+				strategy.commitDescendantAffinityOwner(initial, {
+					candidateId: `candidate:${home.id}`,
+					accountId: home.id,
+				}),
+			).toBe("initial_commit");
 
-			const next = descendantMeta("descendant-retain", [
-				{ id: recovered.id, priority: 0 },
-				{ id: home.id, priority: 20 },
-			]);
-			expect((await strategy.select([recovered, home], next))[0]?.id).toBe(
-				home.id,
-			);
+			const next = descendantMeta("descendant-retain", candidates);
+			expect(
+				(await strategy.select([recovered, home], next)).map(
+					(account) => account.id,
+				),
+			).toEqual([home.id, recovered.id]);
+			expect(
+				next.routingCandidates?.map((candidate) => candidate.candidateId),
+			).toEqual([`candidate:${home.id}`, `candidate:${recovered.id}`]);
+			expect(
+				next.routingCandidates?.map((candidate) => candidate.routeFallbackRung),
+			).toEqual([rung, "profile_requested_model"]);
 			expect(next.routeHomeAction).toBe("retained");
 		});
 
@@ -227,6 +587,322 @@ describe("SessionAffinityStrategy", () => {
 			expect(strategy.snapshotAffinityOwner(secondMeta)?.accountId).toBe(
 				second.id,
 			);
+		});
+	});
+
+	describe("descendant child-home contract", () => {
+		const TTL = 1_000;
+		const descendantMeta = (
+			lane: string,
+			candidates: Array<{ id: string; priority?: number }>,
+		): RequestMeta =>
+			({
+				...metaFor(`client-${lane}`),
+				affinityLaneKey: lane,
+				routeLineage: { kind: "descendant", childHomeKey: `opaque-${lane}` },
+				routingCandidates: candidates.map(({ id, priority = 0 }, ordinal) => ({
+					candidateId: `candidate:${id}`,
+					accountId: id,
+					tier: priority,
+					ordinal,
+					comboSlotId: null,
+					modelOverride: "claude-sonnet-5",
+					quotaPressure: null,
+					routeFallbackRung: "profile_requested_model",
+				})),
+			}) as RequestMeta;
+		const owner = (id: string) => ({
+			candidateId: `candidate:${id}`,
+			accountId: id,
+		});
+		const clocked = (clock: { now: number }) => {
+			const s = new SessionAffinityStrategy(
+				TTL,
+				undefined,
+				undefined,
+				undefined,
+				() => clock.now,
+			);
+			s.initialize(store);
+			return s;
+		};
+		const commitHome = async (
+			s: SessionAffinityStrategy,
+			lane: string,
+			home: Account,
+		) => {
+			const meta = descendantMeta(lane, [{ id: home.id }]);
+			await s.select([home], meta);
+			expect(s.commitDescendantAffinityOwner(meta, owner(home.id))).toBe(
+				"initial_commit",
+			);
+		};
+
+		describe("re-pin reasons", () => {
+			const expectRepin = async (
+				s: SessionAffinityStrategy,
+				meta: RequestMeta,
+				accounts: Account[],
+				reason: string,
+				oldId: string,
+				newId: string,
+			) => {
+				const ranked = await s.select(accounts, meta);
+				expect(ranked[0]?.id).toBe(newId);
+				expect(meta.routeRepinReason).toBe(reason);
+				expect(meta.routeHomeReplacementAllowed).toBe(true);
+				expect(meta.routeHomeExpectedCandidateId).toBe(`candidate:${oldId}`);
+				expect(s.commitDescendantAffinityOwner(meta, owner(newId))).toBe(
+					"repinned",
+				);
+				expect(s.snapshotAffinityOwner(meta)).toEqual(owner(newId));
+			};
+
+			it("assigns route_circuit_open when the owner's route circuit is open", async () => {
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				const lane = "repin-circuit";
+				await commitHome(strategy, lane, home);
+				const both = [{ id: home.id }, { id: other.id }];
+				strategy.reportCandidateFailure(descendantMeta(lane, both), {
+					candidateId: "candidate:acct-home",
+					reason: "overloaded",
+					suppressForMs: 60_000,
+				});
+				await expectRepin(
+					strategy,
+					descendantMeta(lane, both),
+					[home, other],
+					"route_circuit_open",
+					home.id,
+					other.id,
+				);
+			});
+
+			it("assigns hard_exclusion when the owner account is hard-excluded", async () => {
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				const lane = "repin-hard";
+				await commitHome(strategy, lane, home);
+				const meta = descendantMeta(lane, [{ id: home.id }, { id: other.id }]);
+				meta.hardExcludedAccountIds = new Set([home.id]);
+				await expectRepin(
+					strategy,
+					meta,
+					[home, other],
+					"hard_exclusion",
+					home.id,
+					other.id,
+				);
+			});
+
+			it("assigns account_unavailable when the configured owner is paused", async () => {
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				const lane = "repin-unavailable";
+				await commitHome(strategy, lane, home);
+				const paused = makeAccount({ id: "acct-home", paused: true });
+				await expectRepin(
+					strategy,
+					descendantMeta(lane, [{ id: home.id }, { id: other.id }]),
+					[paused, other],
+					"account_unavailable",
+					home.id,
+					other.id,
+				);
+			});
+
+			it("assigns structural_removal when the owner candidate is no longer configured", async () => {
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				const lane = "repin-removed";
+				await commitHome(strategy, lane, home);
+				await expectRepin(
+					strategy,
+					descendantMeta(lane, [{ id: other.id }]),
+					[other],
+					"structural_removal",
+					home.id,
+					other.id,
+				);
+			});
+
+			it("leaves routeRepinReason null for a retained healthy home", async () => {
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				const lane = "repin-none";
+				await commitHome(strategy, lane, home);
+				const meta = descendantMeta(lane, [{ id: other.id }, { id: home.id }]);
+				const ranked = await strategy.select([other, home], meta);
+				expect(ranked[0]?.id).toBe(home.id);
+				expect(meta.routeRepinReason).toBeNull();
+				expect(meta.routeHomeAction).toBe("retained");
+				expect(meta.routeHomeReplacementAllowed).toBe(false);
+				expect(meta.routeHomeExpectedCandidateId).toBe("candidate:acct-home");
+			});
+		});
+
+		describe("TTL", () => {
+			it("expires a home after the TTL so the next commit is initial_commit", async () => {
+				const clock = { now: 10_000 };
+				const s = clocked(clock);
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				await commitHome(s, "ttl-expire", home);
+				clock.now += TTL;
+				const meta = descendantMeta("ttl-expire", [{ id: other.id }]);
+				await s.select([other], meta);
+				expect(meta.routeHomeExpectedCandidateId).toBeNull();
+				expect(meta.routeHomeAction).toBe("none");
+				expect(meta.routeRepinReason).toBeNull();
+				expect(s.commitDescendantAffinityOwner(meta, owner(other.id))).toBe(
+					"initial_commit",
+				);
+			});
+
+			it("slides the TTL on each retained turn", async () => {
+				const clock = { now: 10_000 };
+				const s = clocked(clock);
+				const home = makeAccount({ id: "acct-home" });
+				await commitHome(s, "ttl-slide", home);
+				const start = clock.now;
+				for (let turn = 0; turn < 3; turn++) {
+					clock.now += 600;
+					const meta = descendantMeta("ttl-slide", [{ id: home.id }]);
+					const ranked = await s.select([home], meta);
+					expect(ranked[0]?.id).toBe(home.id);
+					expect(meta.routeHomeAction).toBe("retained");
+					expect(meta.routeHomeExpectedCandidateId).toBe("candidate:acct-home");
+				}
+				expect(clock.now - start).toBeGreaterThan(TTL);
+				expect(s.affinityEntries).toBe(1);
+			});
+
+			it("treats a commit on an expired entry with a null expectation as initial_commit", async () => {
+				const clock = { now: 10_000 };
+				const s = clocked(clock);
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				await commitHome(s, "ttl-commit", home);
+				clock.now += TTL;
+				const meta = descendantMeta("ttl-commit", [{ id: other.id }]);
+				meta.routeHomeExpectedCandidateId = null;
+				expect(s.commitDescendantAffinityOwner(meta, owner(other.id))).toBe(
+					"initial_commit",
+				);
+				expect(meta.routeHomeAction).toBe("initial_commit");
+				expect(s.snapshotAffinityOwner(meta)).toEqual(owner(other.id));
+			});
+		});
+
+		describe("compare-and-set edges", () => {
+			it("returns retained when committing the existing candidate and account", async () => {
+				const home = makeAccount({ id: "acct-home" });
+				await commitHome(strategy, "cas-same", home);
+				const meta = descendantMeta("cas-same", [{ id: home.id }]);
+				meta.routeHomeExpectedCandidateId = "candidate:acct-home";
+				expect(
+					strategy.commitDescendantAffinityOwner(meta, owner(home.id)),
+				).toBe("retained");
+				expect(meta.routeHomeAction).toBe("retained");
+				expect(strategy.affinityEntries).toBe(1);
+			});
+
+			it("refuses replacement when the expected candidate mismatches the existing home", async () => {
+				const home = makeAccount({ id: "acct-home" });
+				const other = makeAccount({ id: "acct-other" });
+				await commitHome(strategy, "cas-mismatch", home);
+				const meta = descendantMeta("cas-mismatch", [{ id: other.id }]);
+				meta.routeHomeReplacementAllowed = true;
+				meta.routeHomeExpectedCandidateId = "candidate:acct-stale";
+				expect(
+					strategy.commitDescendantAffinityOwner(meta, owner(other.id)),
+				).toBe("none");
+				expect(meta.routeHomeAction).toBe("none");
+				expect(strategy.snapshotAffinityOwner(meta)).toEqual(owner(home.id));
+			});
+
+			it("refuses a stale non-null expectation when no entry exists", async () => {
+				const other = makeAccount({ id: "acct-other" });
+				const meta = descendantMeta("cas-stale", [{ id: other.id }]);
+				meta.routeHomeExpectedCandidateId = "candidate:acct-ghost";
+				expect(
+					strategy.commitDescendantAffinityOwner(meta, owner(other.id)),
+				).toBe("none");
+				expect(strategy.affinityEntries).toBe(0);
+
+				const clock = { now: 10_000 };
+				const s = clocked(clock);
+				const home = makeAccount({ id: "acct-home" });
+				await commitHome(s, "cas-expired", home);
+				clock.now += TTL;
+				const expiredMeta = descendantMeta("cas-expired", [{ id: other.id }]);
+				expiredMeta.routeHomeReplacementAllowed = true;
+				expiredMeta.routeHomeExpectedCandidateId = "candidate:acct-home";
+				expect(
+					s.commitDescendantAffinityOwner(expiredMeta, owner(other.id)),
+				).toBe("none");
+				expect(s.affinityEntries).toBe(0);
+			});
+
+			it("returns none for a hard-excluded owner or an empty candidateId or accountId", async () => {
+				const other = makeAccount({ id: "acct-other" });
+				const excluded = descendantMeta("cas-invalid", [{ id: other.id }]);
+				excluded.routeHomeExpectedCandidateId = null;
+				excluded.hardExcludedAccountIds = new Set([other.id]);
+				expect(
+					strategy.commitDescendantAffinityOwner(excluded, owner(other.id)),
+				).toBe("none");
+				expect(excluded.routeHomeAction).toBe("none");
+
+				const emptyCandidate = descendantMeta("cas-invalid", [
+					{ id: other.id },
+				]);
+				emptyCandidate.routeHomeExpectedCandidateId = null;
+				expect(
+					strategy.commitDescendantAffinityOwner(emptyCandidate, {
+						candidateId: "",
+						accountId: other.id,
+					}),
+				).toBe("none");
+
+				const emptyAccount = descendantMeta("cas-invalid", [{ id: other.id }]);
+				emptyAccount.routeHomeExpectedCandidateId = null;
+				expect(
+					strategy.commitDescendantAffinityOwner(emptyAccount, {
+						candidateId: "candidate:acct-other",
+						accountId: "",
+					}),
+				).toBe("none");
+				expect(strategy.affinityEntries).toBe(0);
+			});
+		});
+
+		describe("priority edits", () => {
+			it("retains an available home when its own priority gets worse then better", async () => {
+				const lane = "priority-edit";
+				const homeInitial = makeAccount({ id: "acct-home", priority: 10 });
+				const other = makeAccount({ id: "acct-other", priority: 5 });
+				const initial = descendantMeta(lane, [
+					{ id: homeInitial.id, priority: 10 },
+				]);
+				await strategy.select([homeInitial], initial);
+				strategy.commitDescendantAffinityOwner(initial, owner(homeInitial.id));
+
+				for (const priority of [50, 0]) {
+					const home = makeAccount({ id: "acct-home", priority });
+					const meta = descendantMeta(lane, [
+						{ id: other.id, priority: 5 },
+						{ id: home.id, priority },
+					]);
+					const ranked = await strategy.select([other, home], meta);
+					expect(ranked[0]?.id).toBe("acct-home");
+					expect(meta.routeHomeAction).toBe("retained");
+					expect(meta.routeRepinReason).toBeNull();
+					expect(meta.routeHomeReplacementAllowed).toBe(false);
+					expect(strategy.snapshotAffinityOwner(meta)).toEqual(owner(home.id));
+				}
+			});
 		});
 	});
 
@@ -3079,7 +3755,7 @@ describe("SessionAffinityStrategy", () => {
 		];
 		const convoMeta = {
 			...metaFor(null),
-			cacheAffinityKey: "ccflare-xai-convo-1",
+			cacheAffinityKey: "hov-router-xai-convo-1",
 			xaiCacheNativeActive: true,
 			xaiCacheEligibleAccountIds: new Set(["a", "b"]),
 		} as RequestMeta;
@@ -3087,7 +3763,7 @@ describe("SessionAffinityStrategy", () => {
 		const second = (
 			await strategy.select(accounts, {
 				...metaFor(null),
-				cacheAffinityKey: "ccflare-xai-convo-1",
+				cacheAffinityKey: "hov-router-xai-convo-1",
 				xaiCacheNativeActive: true,
 				xaiCacheEligibleAccountIds: new Set(["a", "b"]),
 			} as RequestMeta)

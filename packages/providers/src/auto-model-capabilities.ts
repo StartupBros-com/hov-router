@@ -2,11 +2,8 @@ import { createHash } from "node:crypto";
 import {
 	REASONING_EFFORT_VALUES,
 	type ReasoningEffort,
-} from "@better-ccflare/openai-formats";
-import type {
-	QualityApprovedLine,
-	QualityProvider,
-} from "@better-ccflare/types";
+} from "@hov-router/openai-formats";
+import type { QualityProvider } from "@hov-router/types";
 
 type EvidenceValue =
 	| null
@@ -36,180 +33,15 @@ export interface AutoModelCapabilities {
 	readonly revision: string;
 }
 
-/** Exact supported identities, oldest to newest. This is not lane policy or
- * entitlement: the compiled U1 policy still owns assignments/enrollment. No
- * prefix matcher, catalog priority or upgrade-to-an-unfamiliar-name adds an ID.
- * Sources: approved native model facts and observed Codex catalog identities.
- * New identities require reviewed support evidence before joining this adapter.
- */
-const SUPPORTED_IDENTITIES: Readonly<
-	Record<
-		QualityApprovedLine,
-		{ provider: QualityProvider; models: readonly string[] }
-	>
-> = {
-	"claude-fable": { provider: "anthropic", models: ["claude-fable-5-1"] },
-	"gpt-astra": { provider: "codex", models: ["gpt-6-astra"] },
-	"claude-opus": { provider: "anthropic", models: ["claude-opus-5-5"] },
-	"gpt-sol": { provider: "codex", models: ["gpt-5.6-sol", "gpt-6.1-sol"] },
-	"claude-sonnet": { provider: "anthropic", models: ["claude-sonnet-5-5"] },
-	"claude-haiku": {
-		provider: "anthropic",
-		models: ["claude-haiku-4-5-20251001", "claude-haiku-4-5"],
-	},
-};
-
-export interface AutoCatalogModel {
-	readonly id: string;
-	readonly capabilities?: AutoModelCapabilities;
-}
-/** Auto validity is deliberately no longer than one ordinary refresh interval:
- * Codex refreshes every 15 minutes; native defaults to 168 hours. Native callers
- * may shorten this to their configured interval. Scheduler jitter, retry backoff,
- * stale-alert grace periods and disabled refresh never extend this evidence.
- * These are evidence lifetimes, not model capacity or legacy cache TTLs.
- */
-export const AUTO_CATALOG_MAX_AGE_MS = Object.freeze({
-	codex: 15 * 60_000,
-	anthropic: 168 * 60 * 60_000,
-});
-
-export interface AutoCatalogEvidence {
-	/** Source acquisition time and exclusive expiry, in epoch milliseconds. */
-	readonly fetchedAt: number;
-	readonly expiresAt: number;
-	readonly accountId: string;
-	readonly provider: QualityProvider;
-	readonly source: "provider-catalog";
-	readonly revision: string;
-	readonly models: readonly AutoCatalogModel[];
-}
-export interface AutoModelTargetEvidence {
-	readonly accountId: string;
-	readonly provider: QualityProvider;
-	readonly line: QualityApprovedLine;
-	readonly physicalModel: string;
-	readonly catalogRevision: string;
-	readonly capabilityRevision: string | null;
-	readonly evidenceRef: string;
-	readonly capabilities: AutoModelCapabilities | null;
-}
-
-/** Recheck even retained snapshots: neither reading nor failed refresh renews
- * acquisition time. This establishes freshness only, NOT credential-epoch fit.
- */
-export function isAutoCatalogEvidenceCurrent(
-	evidence: Pick<
-		AutoCatalogEvidence,
-		"provider" | "fetchedAt" | "expiresAt"
-	> | null,
-): boolean {
-	if (!evidence) return false;
-	const now = Date.now();
-	return (
-		Number.isSafeInteger(now) &&
-		Number.isSafeInteger(evidence.fetchedAt) &&
-		Number.isSafeInteger(evidence.expiresAt) &&
-		evidence.fetchedAt >= 0 &&
-		evidence.fetchedAt <= now &&
-		evidence.expiresAt > now &&
-		evidence.expiresAt - evidence.fetchedAt <=
-			AUTO_CATALOG_MAX_AGE_MS[evidence.provider]
-	);
-}
-
-/** Pure snapshot constructor. Only an owned listing is evidence of availability.
- * Capacity/tool admission is deliberately separate: a target with null facts is
- * still unknown, never admitted by this adapter. Shared/global disk catalogs must
- * not be passed off as live/cached own listings by callers.
- */
-export function createAutoCatalogEvidence(input: {
-	fetchedAt: number;
-	expiresAt: number;
-	accountId: string;
-	provider: QualityProvider;
-	source: "live" | "cached" | "shared" | "fallback";
-	borrowedFrom?: string;
-	models: readonly AutoCatalogModel[];
-}): AutoCatalogEvidence | null {
-	if (
-		!isAutoCatalogEvidenceCurrent(input) ||
-		!input.accountId ||
-		input.borrowedFrom ||
-		(input.source !== "live" && input.source !== "cached")
-	)
-		return null;
-	const seen = new Set<string>();
-	const models: AutoCatalogModel[] = [];
-	for (const model of input.models) {
-		if (!model.id || seen.has(model.id)) return null;
-		seen.add(model.id);
-		models.push(
-			Object.freeze({
-				id: model.id,
-				...(model.capabilities
-					? {
-							capabilities: evidenceValue(
-								model.capabilities,
-							) as unknown as AutoModelCapabilities,
-						}
-					: {}),
-			}),
-		);
-	}
-	models.sort((a, b) => a.id.localeCompare(b.id));
-	return Object.freeze({
-		fetchedAt: input.fetchedAt,
-		expiresAt: input.expiresAt,
-		accountId: input.accountId,
-		provider: input.provider,
-		source: "provider-catalog",
-		models: Object.freeze(models),
-		revision: `quality-catalog-v1:${revision([input.accountId, input.provider, models])}`,
-	});
-}
-
-/** Materialize an exact healthy home independently from the newest supported
- * target. This never changes a home, grants a lane, or dispatches a request.
- */
-export function resolveAutoModelTargets(
-	catalog: AutoCatalogEvidence | null,
-	line: QualityApprovedLine,
-	storedModel?: string,
-): Readonly<{
-	current: AutoModelTargetEvidence | null;
-	stored: AutoModelTargetEvidence | null;
-}> {
-	const support = SUPPORTED_IDENTITIES[line];
-	if (
-		!catalog ||
-		!isAutoCatalogEvidenceCurrent(catalog) ||
-		support.provider !== catalog.provider
-	)
-		return Object.freeze({ current: null, stored: null });
-	const target = (id: string | undefined): AutoModelTargetEvidence | null => {
-		if (!id || !support.models.includes(id)) return null;
-		const model = catalog.models.find((entry) => entry.id === id);
-		if (!model) return null;
-		return Object.freeze({
-			accountId: catalog.accountId,
-			provider: catalog.provider,
-			line,
-			physicalModel: id,
-			catalogRevision: catalog.revision,
-			capabilityRevision: model.capabilities?.revision ?? null,
-			evidenceRef: `${catalog.revision}/${id}/${model.capabilities?.revision ?? "unknown"}`,
-			capabilities: model.capabilities ?? null,
-		});
-	};
-	const currentId = [...support.models]
-		.reverse()
-		.find((id) => catalog.models.some((model) => model.id === id));
-	return Object.freeze({
-		current: target(currentId),
-		stored: target(storedModel),
-	});
-}
+/** Reviewed native text-input facts, not a routing policy. Codex capabilities
+ * come from its catalog; model-family selection lives in core/codex-model-lines. */
+const NATIVE_TEXT_BASELINE_MODELS: ReadonlySet<string> = new Set([
+	"claude-fable-5-1",
+	"claude-opus-5-5",
+	"claude-sonnet-5-5",
+	"claude-haiku-4-5-20251001",
+	"claude-haiku-4-5",
+]);
 
 export function positiveSafeCapacity(value: unknown): number | null {
 	return typeof value === "number" && Number.isSafeInteger(value) && value > 0
@@ -263,14 +95,7 @@ export function normalizeAutoModelCapabilities(
 	if (provider === "anthropic") {
 		// Reviewed exact IDs share the documented text baseline; never infer by prefix.
 		// https://platform.claude.com/docs/en/about-claude/models/overview.md
-		if (
-			Object.values(SUPPORTED_IDENTITIES).some(
-				(support) =>
-					support.provider === provider &&
-					typeof raw.id === "string" &&
-					support.models.includes(raw.id),
-			)
-		)
+		if (typeof raw.id === "string" && NATIVE_TEXT_BASELINE_MODELS.has(raw.id))
 			inputModalities.add("text");
 		if (
 			nativeCapabilities &&

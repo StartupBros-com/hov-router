@@ -2,11 +2,6 @@ import type { ComboFamily } from "./combo";
 
 export type RateLimitReason =
 	| "upstream_429_with_reset"
-	/** @deprecated written by ccflare ≤ v3.5.x when no-reset 429s used a 5h ban.
-	 *  v3.5.2+ emits `upstream_429_no_reset_probe_cooldown` for the same path
-	 *  with a configurable shorter default. Existing DB rows keep the old
-	 *  value for history. */
-	| "upstream_429_no_reset_default_5h"
 	| "upstream_429_no_reset_probe_cooldown"
 	| "upstream_402_payment_required"
 	| "model_fallback_429"
@@ -43,14 +38,18 @@ export type RateLimitReason =
 	 *  rotation. */
 	| "windowless_429"
 	/** Anthropic 403 `permission_error` — the account's ORGANIZATION forbids the
-	 *  request (OAuth disabled org-wide, Claude Code subscription access turned
-	 *  off by an admin). Nothing about the account's own quota is wrong, but it
-	 *  cannot serve any request until an admin changes a setting upstream, so it
-	 *  is benched like an exhausted window and the request fails over. Unlike
-	 *  `out_of_credits` / `extra_usage_exhausted` this is account-wide, not
-	 *  scoped to a model or surface, so it DOES count as a circuit failure.
-	 *  Not time-bounded: the bench will expire and the single-flight recovery
-	 *  probe will rediscover the 403 until the org setting actually changes. */
+	 *  request: a failed subscription payment, OAuth disabled org-wide, or Claude
+	 *  Code subscription access turned off by an admin. Nothing about the
+	 *  account's own quota is wrong, but it cannot serve any request until the
+	 *  organization is fixed upstream (the payment made or the setting
+	 *  restored), so it is benched like an exhausted window and the request
+	 *  fails over. Unlike `out_of_credits` / `extra_usage_exhausted` this is
+	 *  account-wide, not scoped to a model or surface, so it DOES count as a
+	 *  circuit failure. Not time-bounded: the bench will expire and the
+	 *  single-flight recovery probe will rediscover the 403 until the
+	 *  organization is fixed. On 2026-11-16 a failed payment produced
+	 *  `oauth_not_allowed_for_organization`; after renewal the account served
+	 *  again with no router action. */
 	| "org_permission_denied";
 
 // Usage data types for Anthropic accounts
@@ -199,6 +198,104 @@ export type FullUsageData =
 	| XaiUsageData
 	| MinimaxUsageData;
 
+/**
+ * One spent plan limit the router keeps a Claude login off for, taken from a
+ * usage reading while the login's extra-usage switch is on. A `family` hold
+ * covers one model family; an `account` hold (5-hour or weekly) covers every
+ * model. It applies while the clock is before `resetsAtMs`.
+ */
+export interface ExtraUsageHold {
+	windowKey: string;
+	scope: "account" | "family";
+	modelFamily: string | null;
+	resetsAtMs: number;
+	startedAt: number;
+}
+
+/**
+ * The holds from usage readings stored on one login, with the time of the
+ * reading that last changed them. A reading older than `readingAt` never
+ * replaces them.
+ */
+export interface ExtraUsageHoldState {
+	readingAt: number;
+	holds: ExtraUsageHold[];
+}
+
+function isExtraUsageHold(value: unknown): value is ExtraUsageHold {
+	if (!value || typeof value !== "object") return false;
+	const hold = value as Record<string, unknown>;
+	return (
+		typeof hold.windowKey === "string" &&
+		(hold.scope === "account" || hold.scope === "family") &&
+		(hold.modelFamily === null || typeof hold.modelFamily === "string") &&
+		typeof hold.resetsAtMs === "number" &&
+		Number.isFinite(hold.resetsAtMs) &&
+		typeof hold.startedAt === "number" &&
+		Number.isFinite(hold.startedAt)
+	);
+}
+
+/** Parse the stored `extra_usage_holds` value; anything malformed reads as no holds. */
+export function parseExtraUsageHoldState(
+	raw: string | null | undefined,
+): ExtraUsageHoldState | null {
+	if (!raw) return null;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object") return null;
+	const state = parsed as Record<string, unknown>;
+	if (
+		typeof state.readingAt !== "number" ||
+		!Number.isFinite(state.readingAt) ||
+		!Array.isArray(state.holds)
+	) {
+		return null;
+	}
+	return {
+		readingAt: state.readingAt,
+		holds: state.holds.filter(isExtraUsageHold),
+	};
+}
+
+/**
+ * A Claude login's extra-usage setting at Anthropic, read from its cached
+ * usage reading. `unknown` covers no reading, an out-of-date one, and a state
+ * the router cannot place as on or off.
+ */
+export interface AccountExtraUsage {
+	state: "on" | "off" | "unknown";
+	/** When the cached reading was taken; null when none is cached. */
+	readingAt: number | null;
+}
+
+/** A hold from a response billed to extra usage. */
+export interface AccountExtraUsageBilledHold {
+	/** When the billed response arrived; null for a pause from before holds were recorded. */
+	billedAt: number | null;
+	/** The model family of the billed response; null when not recorded. */
+	family: string | null;
+}
+
+/**
+ * What applying a usage reading to holds, and checking holds just before a
+ * send, read from one account row, fresh by id.
+ */
+export interface ExtraUsageHoldInputs {
+	provider: string;
+	createdAt: number;
+	switchOn: boolean;
+	holds: ExtraUsageHoldState | null;
+	paused: boolean;
+	pauseReason: string | null;
+	overageBilledAt: number | null;
+	overageBilledFamily: string | null;
+}
+
 // Database row types that match the actual database schema
 export interface AccountRow {
 	id: string;
@@ -228,14 +325,26 @@ export interface AccountRow {
 	auto_pause_on_overage_enabled?: boolean | number | null;
 	peak_hours_pause_enabled?: boolean | number | null;
 	codex_credit_drain_enabled?: boolean | number | null;
+	codex_auto_redeem_enabled?: boolean | number | null;
+	codex_auto_redeem_wait_for_refill?: boolean | number | null;
+	codex_auto_redeem_on_demand?: boolean | number | null;
+	public_value_enabled?: boolean | number | null;
+	public_value_label?: string | null;
+	public_value_id?: string | null;
+	public_value_plan?: string | null;
+	renewal_date?: string | null;
+	renewal_interval?: string | null;
+	subscription_active_until?: number | null;
 	custom_endpoint?: string | null;
 	model_mappings?: string | null; // JSON string for OpenAI-compatible providers
 	cross_region_mode?: string | null; // Bedrock cross-region inference mode
-	model_fallbacks?: string | null; // JSON string for model family fallback mappings
 	billing_type?: string | null; // Per-account billing override
-	pause_reason?: string | null; // null=not paused, 'manual'=user paused, 'failure_threshold'=auto-refresh failures, 'overage'=billing overage
+	pause_reason?: string | null; // null=not paused, 'manual'=user paused, 'overage'=billing overage
 	refresh_token_issued_at?: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
 	consecutive_rate_limits?: number | null;
+	extra_usage_holds?: string | null; // JSON ExtraUsageHoldState
+	overage_billed_at?: number | null;
+	overage_billed_family?: string | null;
 }
 
 // Domain model - used throughout the application
@@ -271,14 +380,54 @@ export interface Account {
 	 * Account fixtures need no edit. toAccount always sets it.
 	 */
 	codex_credit_drain_enabled?: boolean;
+	/**
+	 * Codex only (#1114): use one banked reset by itself once the weekly
+	 * window is full. Optional like the drain flag: absent = off.
+	 */
+	codex_auto_redeem_enabled?: boolean;
+	codex_auto_redeem_wait_for_refill?: boolean;
+	codex_auto_redeem_on_demand?: boolean;
+	/**
+	 * Public subscription value feed (#536). Optional like the drain flag so
+	 * existing fixtures need no edit: absent = not published. toAccount always
+	 * sets them. The id is server-generated and only ever leaves the process
+	 * through the public feed, never through the admin account payloads.
+	 */
+	public_value_enabled?: boolean;
+	public_value_label?: string | null;
+	public_value_id?: string | null;
+	/** Catalog key of the plan shown on the public feed (null = none). */
+	public_value_plan?: string | null;
+	/**
+	 * Subscription renewal (#1274), display-only. `renewal_date` is a
+	 * `YYYY-MM-DD` renewal the operator entered and `renewal_interval` is
+	 * `monthly` or `yearly`; `subscription_active_until` (epoch ms) is the paid
+	 * period end a ChatGPT sign-in token reported. `resolveAccountRenewal` in
+	 * @hov-router/core turns them into the next renewal date.
+	 */
+	renewal_date?: string | null;
+	renewal_interval?: string | null;
+	subscription_active_until?: number | null;
 	custom_endpoint: string | null;
 	model_mappings: string | null; // JSON string for OpenAI-compatible providers
 	cross_region_mode: string | null; // Bedrock cross-region inference mode
-	model_fallbacks: string | null; // JSON string for model family fallback mappings
 	billing_type: string | null;
-	pause_reason: string | null; // null=not paused, 'manual'=user paused, 'failure_threshold'=auto-refresh failures, 'overage'=billing overage
+	pause_reason: string | null; // null=not paused, 'manual'=user paused, 'overage'=billing overage
 	refresh_token_issued_at: number | null; // Timestamp when the current refresh token was issued (updated on each token refresh)
 	consecutive_rate_limits: number;
+	/**
+	 * Holds from usage readings while the extra-usage switch is on. Optional
+	 * like the drain flag so existing fixtures need no edit: absent = none.
+	 * toAccount always sets it.
+	 */
+	extra_usage_holds?: ExtraUsageHoldState | null;
+	/**
+	 * When a billed response started the current `overage` pause, and the
+	 * billed model's family (null when unknown or mixed). Read only while
+	 * that pause is set; a pause from before these columns has no time.
+	 */
+	overage_billed_at?: number | null;
+	overage_billed_family?: string | null;
 }
 
 // Session statistics for 5-hour token window
@@ -315,6 +464,157 @@ export interface AccountBindingConstraint {
 	readonly modelFamily: string | null;
 }
 
+/**
+ * Banked rate-limit resets on one Codex account, as last observed.
+ *
+ * `tracked` is false for a custom-endpoint account, which never reports
+ * resets. A stale account keeps its last values; it never reads as zero.
+ * Times are epoch milliseconds.
+ */
+export interface BankedResets {
+	tracked: boolean;
+	availableCount: number | null;
+	applicableCount: number | null;
+	soonestExpiresAt: number | null;
+	/** True when an available reset has no expiry. */
+	doesNotExpire: boolean;
+	/** True when a reset could be redeemed against the current limit. */
+	appliesNow: boolean;
+	stale: boolean;
+	observedAt: number | null;
+	/**
+	 * The latest request the account's automatic-use switch made (#1114), or
+	 * null when it never made one. The account list always sets it.
+	 */
+	lastAutomaticUse?: BankedResetsAutomaticUse | null;
+	/** Deadline of the last poll's active wait, not a scheduled spend. */
+	automaticWaitUntil?: number;
+}
+
+/** One request made by an account's automatic-use switch (#1114). */
+export interface BankedResetsAutomaticUse {
+	requestId: string;
+	/** `pending`, `unknown` and `retryable` mean the request is still open. */
+	state: CodexResetRedemptionState;
+	outcome: RedeemResetOutcome;
+	requestedAt: number;
+	completedAt: number | null;
+	/** Sends so far; the switch stops resending after three. */
+	attempts: number;
+}
+
+export interface BankedResetsAppliesNowEntry {
+	accountId: string;
+	accountName: string;
+	applicableCount: number;
+	stale: boolean;
+}
+
+/**
+ * Fleet view of banked resets. `totalAvailable` counts each ChatGPT
+ * account once, however many router accounts share it.
+ */
+export interface BankedResetsSummary {
+	totalAvailable: number;
+	/** False until any tracked login has reported a valid count. Older servers omit this. */
+	hasKnownBalance?: boolean;
+	soonestExpiresAt: number | null;
+	appliesNow: BankedResetsAppliesNowEntry[];
+	anyStale: boolean;
+	trackedAccounts: number;
+}
+
+/**
+ * Where one redemption request stands. `pending`, `unknown` and `retryable`
+ * are open: the account takes no other request id until the open one closes.
+ * `abandoned` closes a request that must never be sent: an account merge
+ * found two open requests, or the account now signs in to a different
+ * ChatGPT account than the request was confirmed for.
+ */
+export type CodexResetRedemptionState =
+	| "pending"
+	| "unknown"
+	| "retryable"
+	| "done"
+	| "refused"
+	| "abandoned";
+
+/** What the result sentence says happened (R12). */
+export type RedeemResetOutcome =
+	| "reset"
+	| "already_redeemed"
+	| "nothing_to_reset"
+	| "no_credit"
+	/** OpenAI's answer was lost or unclear; retrying with the same id is safe. */
+	| "unclear"
+	/** OpenAI asked for a retry (401 or 429); nothing is known to be spent. */
+	| "retry"
+	/** OpenAI refused the router's request; use `/usage` in the Codex CLI. */
+	| "refused"
+	/** Closed by an account merge; the outcome is unknown. */
+	| "abandoned"
+	/**
+	 * Closed without sending: the account now signs in to a different
+	 * ChatGPT account than the request was confirmed for.
+	 */
+	| "account_changed";
+
+/**
+ * Whether a credit was spent, judged from the available count before the
+ * request and after the refresh that follows it (KTD11). `not_confirmed`
+ * means no fresh count arrived, or OpenAI reported a reset the count does
+ * not show yet.
+ */
+export type RedeemResetSpend = "spent" | "not_spent" | "not_confirmed";
+
+/** 200 body of `POST /api/accounts/:id/redeem-reset`. */
+export interface RedeemResetResponse {
+	requestId: string;
+	accountId: string;
+	state: CodexResetRedemptionState;
+	outcome: RedeemResetOutcome;
+	/** Windows OpenAI reported resetting, when it answered 200. */
+	windowsReset: number | null;
+	/** Present once the request reached `done`; null otherwise. */
+	spend: RedeemResetSpend | null;
+	availableBefore: number | null;
+	availableAfter: number | null;
+	requestedAt: number;
+	completedAt: number | null;
+}
+
+/** `reason` on every non-200 body of the redeem endpoint. */
+export type RedeemResetErrorReason =
+	/** 409: this request id is being sent right now. */
+	| "in_progress"
+	/** 409: another request id is open on this account; adopt `openRequestId`. */
+	| "open_request"
+	/** 409: a fresh count shows no banked reset held on this account (R8). */
+	| "none_held"
+	/** 409: the counts are too old to rely on. */
+	| "counts_stale"
+	/** 409: this request id was used for a different account. */
+	| "request_conflict"
+	/** 503: no request reached OpenAI; retry with the same id. */
+	| "not_sent"
+	/** 415: the body was not sent as application/json. */
+	| "unsupported_media_type"
+	/** 400: the body has no valid UUID v4 `requestId`. */
+	| "invalid_request"
+	/** 400: only Codex subscription accounts hold banked resets. */
+	| "not_codex"
+	/** 404 */
+	| "account_not_found";
+
+export interface RedeemResetErrorBody {
+	error: string;
+	reason: RedeemResetErrorReason;
+	/** Set with `open_request`. */
+	openRequestId?: string;
+	/** Set with `in_progress` and `not_sent`. */
+	requestId?: string;
+}
+
 // API response type - what clients receive
 export interface AccountResponse {
 	id: string;
@@ -342,9 +642,33 @@ export interface AccountResponse {
 	sessionInfo: string;
 	priority: number;
 	autoFallbackEnabled: boolean;
-	autoRefreshEnabled: boolean;
 	autoPauseOnOverageEnabled?: boolean;
+	/** Claude logins only: the extra-usage setting at Anthropic. */
+	extraUsage?: AccountExtraUsage;
+	/**
+	 * Claude logins only: holds from usage readings that stop routing while
+	 * the switch is on, listing only those whose reset is still ahead.
+	 */
+	extraUsageHolds?: ExtraUsageHold[];
+	/** Claude logins only: the hold from a billed response, while the switch is on. */
+	extraUsageBilledHold?: AccountExtraUsageBilledHold | null;
 	codexCreditDrainEnabled?: boolean;
+	/** Codex only: use one banked reset by itself once the weekly window is full (#1114). */
+	codexAutoRedeemEnabled?: boolean;
+	codexAutoRedeemWaitForRefill?: boolean;
+	codexAutoRedeemOnDemand?: boolean;
+	/** Published on the public subscription value feed (#536). */
+	publicValueEnabled?: boolean;
+	/** Public label; kept while unpublished so a re-publish reuses it. */
+	publicValueLabel?: string | null;
+	/** Catalog key of the account's public plan; kept while unpublished. */
+	publicValuePlan?: string | null;
+	/** Operator-entered renewal date, `YYYY-MM-DD` (#1274). */
+	renewalDate?: string | null;
+	/** `monthly` or `yearly`; null means monthly. */
+	renewalInterval?: string | null;
+	/** Paid period end (epoch ms) from the last ChatGPT sign-in token. */
+	subscriptionActiveUntil?: number | null;
 	/** Enabled AND drain currently in effect (fresh credit evidence). */
 	codexCreditDrainActive?: boolean;
 	/**
@@ -352,6 +676,8 @@ export interface AccountResponse {
 	 * spent, i.e. requests are being served from purchased credits now.
 	 */
 	codexCreditDrainServing?: boolean;
+	/** Codex accounts only: banked rate-limit resets as last observed. */
+	bankedResets?: BankedResets;
 	peakHoursPauseEnabled?: boolean;
 	customEndpoint: string | null;
 	modelMappings: { [key: string]: string | string[] } | null; // Parsed model mappings (arrays = cycling models)
@@ -365,13 +691,29 @@ export interface AccountResponse {
 	bindingConstraint?: AccountBindingConstraint | null;
 	usageData: FullUsageData | null; // Full usage data for Anthropic accounts
 	usageRateLimitedUntil: number | null; // Timestamp (ms) until usage API 429 clears; null if not rate-limited
+	/**
+	 * When the account's latest usage check was refused by Anthropic for its
+	 * organization (#941); null once a check returns usage again. Optional
+	 * because older servers omit it.
+	 */
+	usageOrgRefusedAt?: number | null;
 	usageThrottledUntil: number | null; // Timestamp (ms) until proactive usage throttling clears; null if not throttled
 	usageThrottledWindows: string[]; // Exact usage windows currently being throttled
 	hasRefreshToken: boolean; // Indicates if the account has a refresh token (OAuth account)
 	crossRegionMode?: string | null; // Cross-region inference mode for Bedrock accounts
-	modelFallbacks?: { [key: string]: string } | null;
 	billingType?: string | null;
 	sessionStats: SessionStats | null;
+	/**
+	 * When `sessionStats` was read (epoch ms). Earlier than the response when
+	 * the current read was slow and the last read for this session was served.
+	 * Null when nothing was read. Optional because older servers omit it.
+	 */
+	sessionStatsAsOf?: number | null;
+	/**
+	 * True when the account is in a session but its totals could not be read in
+	 * time; `sessionStats` is then null, which does not mean zero requests.
+	 */
+	sessionStatsUnavailable?: boolean;
 	isPrimary: boolean; // True if this is the account the load balancer would pick next
 }
 
@@ -396,7 +738,6 @@ export interface AccountDisplay {
 	access_token?: string | null;
 	priority: number;
 	autoFallbackEnabled: boolean;
-	autoRefreshEnabled: boolean;
 }
 
 // CLI list item type
@@ -437,35 +778,18 @@ export interface AccountListItem {
 		| "meta";
 	priority: number;
 	autoFallbackEnabled: boolean;
-	autoRefreshEnabled: boolean;
 	customEndpoint?: string | null;
 	crossRegionMode?: string | null; // Bedrock cross-region inference mode
-}
-
-// Account creation types
-export interface AddAccountOptions {
-	name: string;
-	mode?:
-		| "claude-oauth"
-		| "console"
-		| "zai"
-		| "minimax"
-		| "deepseek"
-		| "anthropic-compatible"
-		| "openai-compatible"
-		| "bedrock"
-		| "openrouter"
-		| "xai"
-		| "meta";
-	priority?: number;
-	customEndpoint?: string;
+	renewalDate?: string | null;
+	renewalInterval?: string | null;
+	subscriptionActiveUntil?: number | null;
 }
 
 export interface AccountDeleteRequest {
 	confirm: string;
 }
 
-// Helper coercions for database rows (handles both SQLite integers and PostgreSQL booleans/bigints)
+// Helper coercions for database rows (SQLite integers, booleans and numeric strings)
 function toNum(v: unknown): number {
 	return Number(v) || 0;
 }
@@ -506,14 +830,26 @@ export function toAccount(row: AccountRow): Account {
 		auto_pause_on_overage_enabled: !!row.auto_pause_on_overage_enabled,
 		peak_hours_pause_enabled: !!row.peak_hours_pause_enabled,
 		codex_credit_drain_enabled: !!row.codex_credit_drain_enabled,
+		codex_auto_redeem_enabled: !!row.codex_auto_redeem_enabled,
+		codex_auto_redeem_wait_for_refill: !!row.codex_auto_redeem_wait_for_refill,
+		codex_auto_redeem_on_demand: !!row.codex_auto_redeem_on_demand,
+		public_value_enabled: !!row.public_value_enabled,
+		public_value_label: row.public_value_label ?? null,
+		public_value_id: row.public_value_id ?? null,
+		public_value_plan: row.public_value_plan ?? null,
+		renewal_date: row.renewal_date ?? null,
+		renewal_interval: row.renewal_interval ?? null,
+		subscription_active_until: toNumOrNull(row.subscription_active_until),
 		custom_endpoint: row.custom_endpoint || null,
 		model_mappings: row.model_mappings || null,
 		cross_region_mode: row.cross_region_mode || null,
-		model_fallbacks: row.model_fallbacks || null,
 		billing_type: row.billing_type || null,
 		pause_reason: row.pause_reason || null,
 		refresh_token_issued_at: toNumOrNull(row.refresh_token_issued_at),
 		consecutive_rate_limits: toNum(row.consecutive_rate_limits),
+		extra_usage_holds: parseExtraUsageHoldState(row.extra_usage_holds),
+		overage_billed_at: toNumOrNull(row.overage_billed_at),
+		overage_billed_family: row.overage_billed_family ?? null,
 	};
 }
 
@@ -541,27 +877,6 @@ export function toAccountResponse(account: Account): AccountResponse {
 		} catch {
 			// If parsing fails, ignore model mappings
 			modelMappings = null;
-		}
-	} else if (account.custom_endpoint) {
-		// Also try parsing from custom_endpoint for backwards compatibility
-		try {
-			const parsed = JSON.parse(account.custom_endpoint);
-			if (parsed.modelMappings) {
-				modelMappings = parsed.modelMappings;
-			}
-		} catch {
-			// If parsing fails, ignore model mappings
-			modelMappings = null;
-		}
-	}
-
-	// Parse model fallbacks for all providers
-	let modelFallbacks: { [key: string]: string } | null = null;
-	if (account.model_fallbacks) {
-		try {
-			modelFallbacks = JSON.parse(account.model_fallbacks);
-		} catch {
-			modelFallbacks = null;
 		}
 	}
 
@@ -595,59 +910,32 @@ export function toAccountResponse(account: Account): AccountResponse {
 		sessionInfo,
 		priority: account.priority,
 		autoFallbackEnabled: account.auto_fallback_enabled,
-		autoRefreshEnabled: account.auto_refresh_enabled,
 		autoPauseOnOverageEnabled: account.auto_pause_on_overage_enabled,
 		peakHoursPauseEnabled: account.peak_hours_pause_enabled,
 		codexCreditDrainEnabled: !!account.codex_credit_drain_enabled,
+		codexAutoRedeemEnabled: !!account.codex_auto_redeem_enabled,
+		codexAutoRedeemWaitForRefill: !!account.codex_auto_redeem_wait_for_refill,
+		codexAutoRedeemOnDemand: !!account.codex_auto_redeem_on_demand,
+		publicValueEnabled: !!account.public_value_enabled,
+		publicValueLabel: account.public_value_label ?? null,
+		publicValuePlan: account.public_value_plan ?? null,
+		renewalDate: account.renewal_date ?? null,
+		renewalInterval: account.renewal_interval ?? null,
+		subscriptionActiveUntil: account.subscription_active_until ?? null,
 		customEndpoint: account.custom_endpoint,
 		modelMappings,
 		usageUtilization: null, // Will be filled in by API handler from cache
 		usageWindow: null, // Will be filled in by API handler from cache
 		usageData: null, // Will be filled in by API handler from cache
 		usageRateLimitedUntil: null, // Will be filled in by API handler from cache
+		usageOrgRefusedAt: null, // Will be filled in by API handler from cache
 		usageThrottledUntil: null,
 		usageThrottledWindows: [],
 		hasRefreshToken: !!account.refresh_token, // OAuth accounts have refresh tokens
 		crossRegionMode: account.cross_region_mode,
-		modelFallbacks,
 		billingType: account.billing_type,
 		sessionStats: null,
 		isPrimary: false,
-	};
-}
-
-export function toAccountDisplay(account: Account): AccountDisplay {
-	const tokenStatus = account.access_token ? "valid" : "expired";
-	const isRateLimited =
-		account.rate_limited_until && account.rate_limited_until > Date.now();
-	const rateLimitStatus =
-		isRateLimited && account.rate_limited_until
-			? `Rate limited until ${new Date(account.rate_limited_until).toLocaleString()}`
-			: "OK";
-
-	const sessionInfo = account.session_start
-		? `Session: ${account.session_request_count} requests`
-		: "No active session";
-
-	return {
-		id: account.id,
-		name: account.name,
-		provider: account.provider,
-		created: new Date(account.created_at),
-		lastUsed: account.last_used ? new Date(account.last_used) : null,
-		requestCount: account.request_count,
-		totalRequests: account.total_requests,
-		tokenStatus,
-		rateLimitStatus,
-		sessionInfo,
-		paused: account.paused,
-		rate_limited_until: account.rate_limited_until,
-		session_start: account.session_start,
-		session_request_count: account.session_request_count,
-		access_token: account.access_token,
-		priority: account.priority,
-		autoFallbackEnabled: account.auto_fallback_enabled,
-		autoRefreshEnabled: account.auto_refresh_enabled,
 	};
 }
 

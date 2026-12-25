@@ -1,5 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import {
+	ROUTER_REPOSITORIES,
+	routerRepositoryOrigins,
+} from "../../packages/core/src/router-repository";
 
 const projectRoot = join(import.meta.dir, "../..");
 const FULL_LOWERCASE_SHA = /^[0-9a-f]{40}$/;
@@ -11,7 +15,32 @@ const TOMBI_REPOSITORY_URLS = new Set([
 	"ssh://git@github.com/tombii/better-ccflare.git",
 ]);
 
-export type ReleaseBuildContext = "github-release-binary" | "npm-package";
+const STARTUPBROS_REPOSITORY_URLS = new Set([
+	"https://github.com/StartupBros-com/better-ccflare",
+	"https://github.com/StartupBros-com/better-ccflare.git",
+	"git@github.com:StartupBros-com/better-ccflare.git",
+	"ssh://git@github.com/StartupBros-com/better-ccflare.git",
+	// Clones made before the 2026-10-21 rename keep this origin URL.
+	"https://github.com/StartupBros/wstack-router",
+	"https://github.com/StartupBros/wstack-router.git",
+	"git@github.com:StartupBros/wstack-router.git",
+	"ssh://git@github.com/StartupBros/wstack-router.git",
+	...ROUTER_REPOSITORIES.flatMap(routerRepositoryOrigins),
+]);
+
+// Published before the rename, these releases embed the wstack-era tokens, so a
+// rebuild of one reproduces its published provenance.
+const WSTACK_TOKEN_RELEASES: ReadonlySet<string> = new Set([
+	"3.6.2",
+	"3.7.0",
+	"3.7.1",
+]);
+
+export type ReleaseBuildContext =
+	| "github-release-binary"
+	| "npm-package"
+	| "hov-router-binary"
+	| "hov-router-package";
 
 export interface ReleaseBuildEvidence {
 	readonly version: string;
@@ -23,22 +52,72 @@ function define(name: string, value: string): string[] {
 	return ["--define", `${name}=${JSON.stringify(value)}`];
 }
 
-function distributionFor(context: ReleaseBuildContext): {
-	token: string;
-	artifactMode: string;
-	updateChannel: string;
-} {
-	return context === "github-release-binary"
-		? {
-				token: "v1:tombii-github-release-binary",
-				artifactMode: "binary",
-				updateChannel: "github-releases",
-			}
-		: {
-				token: "v1:tombii-npm-package",
-				artifactMode: "package",
-				updateChannel: "npm",
-			};
+const RELEASE_CONTEXTS = {
+	"github-release-binary": {
+		token: "v1:tombii-github-release-binary",
+		producer: "tombii",
+		artifactMode: "binary",
+		updateChannel: "github-releases",
+		origins: TOMBI_REPOSITORY_URLS,
+	},
+	"npm-package": {
+		token: "v1:tombii-npm-package",
+		producer: "tombii",
+		artifactMode: "package",
+		updateChannel: "npm",
+		origins: TOMBI_REPOSITORY_URLS,
+	},
+	"hov-router-binary": {
+		token: "v1:startupbros-hov-router-binary",
+		wstackToken: "v1:startupbros-wstack-router-binary",
+		producer: "startupbros",
+		artifactMode: "binary",
+		updateChannel: null,
+		origins: STARTUPBROS_REPOSITORY_URLS,
+	},
+	"hov-router-package": {
+		token: "v1:startupbros-hov-router-package",
+		wstackToken: "v1:startupbros-wstack-router-package",
+		producer: "startupbros",
+		artifactMode: "package",
+		updateChannel: null,
+		origins: STARTUPBROS_REPOSITORY_URLS,
+	},
+} as const satisfies Record<
+	ReleaseBuildContext,
+	{
+		token: string;
+		wstackToken?: string;
+		producer: string;
+		artifactMode: string;
+		updateChannel: string | null;
+		origins: ReadonlySet<string>;
+	}
+>;
+
+export function parseReleaseBuildContext(
+	context: string | undefined,
+): ReleaseBuildContext | null {
+	return context !== undefined && Object.hasOwn(RELEASE_CONTEXTS, context)
+		? (context as ReleaseBuildContext)
+		: null;
+}
+
+function distributionFor(context: ReleaseBuildContext) {
+	return RELEASE_CONTEXTS[context];
+}
+
+/** The distribution token a build of this release version embeds. */
+export function releaseDistributionToken(
+	context: ReleaseBuildContext,
+	version: string,
+): string {
+	const distribution: { token: string; wstackToken?: string } =
+		distributionFor(context);
+	return distribution.wstackToken !== undefined &&
+		WSTACK_TOKEN_RELEASES.has(version)
+		? distribution.wstackToken
+		: distribution.token;
 }
 
 function validEvidence(
@@ -64,32 +143,44 @@ export function releaseBuildDefines(
 	if (!validEvidence(evidence) || context === null) return [];
 	const distribution = distributionFor(context);
 	return [
-		...define("__BETTER_CCFLARE_GIT_SHA__", evidence.sourceSha),
-		...define("__CCFLARE_BUILD_PROVENANCE_VERSION__", evidence.version),
-		...define("__CCFLARE_BUILD_PROVENANCE_DISTRIBUTION__", distribution.token),
-		...define("__CCFLARE_BUILD_PROVENANCE_PRODUCER__", "tombii"),
+		...define("__HOV_ROUTER_GIT_SHA__", evidence.sourceSha),
+		...define("__HOV_ROUTER_BUILD_PROVENANCE_VERSION__", evidence.version),
 		...define(
-			"__CCFLARE_BUILD_PROVENANCE_ARTIFACT_MODE__",
+			"__HOV_ROUTER_BUILD_PROVENANCE_DISTRIBUTION__",
+			releaseDistributionToken(context, evidence.version),
+		),
+		...define(
+			"__HOV_ROUTER_BUILD_PROVENANCE_PRODUCER__",
+			distribution.producer,
+		),
+		...define(
+			"__HOV_ROUTER_BUILD_PROVENANCE_ARTIFACT_MODE__",
 			distribution.artifactMode,
 		),
-		...define(
-			"__CCFLARE_BUILD_PROVENANCE_UPDATE_CHANNEL__",
-			distribution.updateChannel,
-		),
-		...define("__CCFLARE_BUILD_PROVENANCE_GIT_SHA__", evidence.sourceSha),
-		...define("__CCFLARE_BUILD_PROVENANCE_GIT_REF__", evidence.sourceRef),
-		...define("__CCFLARE_BUILD_PROVENANCE_SOURCE_SHA__", evidence.sourceSha),
-		...define("__CCFLARE_BUILD_PROVENANCE_SOURCE_REF__", evidence.sourceRef),
+		...(distribution.updateChannel === null
+			? []
+			: define(
+					"__HOV_ROUTER_BUILD_PROVENANCE_UPDATE_CHANNEL__",
+					distribution.updateChannel,
+				)),
+		...define("__HOV_ROUTER_BUILD_PROVENANCE_GIT_SHA__", evidence.sourceSha),
+		...define("__HOV_ROUTER_BUILD_PROVENANCE_GIT_REF__", evidence.sourceRef),
+		...define("__HOV_ROUTER_BUILD_PROVENANCE_SOURCE_SHA__", evidence.sourceSha),
+		...define("__HOV_ROUTER_BUILD_PROVENANCE_SOURCE_REF__", evidence.sourceRef),
 	];
 }
 
 function git(args: string[]): string | null {
 	try {
-		return execFileSync("git", args, {
+		const output = execFileSync("git", args, {
 			cwd: projectRoot,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
+		});
+		// NUL termination preserves whitespace in the configured origin exactly.
+		return args[0] === "config"
+			? output.replace(/\0$/, "")
+			: output.replace(/\r?\n$/, "");
 	} catch {
 		return null;
 	}
@@ -97,8 +188,9 @@ function git(args: string[]): string | null {
 
 /**
  * A release marker alone is insufficient: only an explicit producer context,
- * the tombii origin, a clean worktree, a plain version, and an exact HEAD/tag
- * equality can emit actionable provenance. Git-ignored generated workers and
+ * the context's exact origin, a clean worktree, a plain version, and an exact
+ * HEAD/tag equality can emit provenance. The historical function name is kept
+ * for existing callers; branded contexts never emit an update channel. Git-ignored generated workers and
  * build outputs remain outside the cleanliness check.
  */
 export function readTombiiTaggedBuildEvidence(
@@ -106,14 +198,11 @@ export function readTombiiTaggedBuildEvidence(
 	context: string | undefined,
 	runGit: (args: string[]) => string | null = git,
 ): ReleaseBuildEvidence | null {
+	const releaseContext = parseReleaseBuildContext(context);
+	if (!RELEASE_VERSION.test(version) || releaseContext === null) return null;
 	if (
-		!RELEASE_VERSION.test(version) ||
-		(context !== "github-release-binary" && context !== "npm-package")
-	)
-		return null;
-	if (
-		!TOMBI_REPOSITORY_URLS.has(
-			runGit(["config", "--get", "remote.origin.url"]) ?? "",
+		!distributionFor(releaseContext).origins.has(
+			runGit(["config", "--null", "--get", "remote.origin.url"]) ?? "",
 		)
 	)
 		return null;
@@ -130,18 +219,16 @@ async function main(): Promise<void> {
 	const packageJson = (await Bun.file("./package.json").json()) as {
 		version?: unknown;
 	};
-	const suffix = process.env.CCFLARE_BUILD_SUFFIX;
+	const suffix = process.env.HOV_ROUTER_BUILD_SUFFIX;
 	const version =
 		typeof packageJson.version === "string" && !suffix
 			? packageJson.version
 			: "";
-	const context = process.env.CCFLARE_BUILD_PRODUCER;
+	const context = process.env.HOV_ROUTER_BUILD_PRODUCER;
 	const evidence = readTombiiTaggedBuildEvidence(version, context);
 	const defines = releaseBuildDefines(
 		evidence,
-		context === "github-release-binary" || context === "npm-package"
-			? context
-			: null,
+		parseReleaseBuildContext(context),
 	);
 	if (defines.length > 0) process.stdout.write(defines.join(" "));
 }

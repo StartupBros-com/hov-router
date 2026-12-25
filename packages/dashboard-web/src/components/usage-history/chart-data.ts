@@ -1,5 +1,5 @@
 // packages/dashboard-web/src/components/usage-history/chart-data.ts
-import type { UsageHistoryWindowSeries } from "@better-ccflare/types";
+import type { UsageHistoryWindowSeries } from "@hov-router/types";
 
 export interface ChartRow {
 	t: number;
@@ -132,7 +132,9 @@ export function formatPredictionAnnotation(
 	if (prediction.state === "stable") {
 		return `${window}: stable — no exhaustion predicted${atReset}`;
 	}
-	// Only "rising" remains.
+	// Every label below says "rising". A state added to the union fails to compile
+	// here instead of being shown as rising.
+	prediction.state satisfies "rising";
 	if (prediction.lowConfidence) {
 		return `${window}: rising — low confidence (need >5 min of data)`;
 	}

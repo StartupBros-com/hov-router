@@ -1,15 +1,18 @@
-import { isFirstPartyAnthropicAccount } from "@better-ccflare/core";
+import {
+	isAnthropicSubscriptionLogin,
+	isFirstPartyAnthropicAccount,
+} from "@hov-router/core";
 import type {
 	Account,
 	RateLimitReason,
 	RouteCircuitRecoveryHint,
 	RoutingSelectionDiagnostics,
-} from "@better-ccflare/types";
+} from "@hov-router/types";
 import {
 	RECOVERY_SCOPE_HEADER,
 	RECOVERY_STATUS_EXHAUSTED,
 	RECOVERY_STATUS_HEADER,
-} from "@better-ccflare/types/routing-recovery";
+} from "@hov-router/types/routing-recovery";
 import { sanitizeAnthropicRetryAfterSeconds } from "../anthropic-degraded-mode";
 import type { RoutingCapacityContext } from "./account-selector";
 import type { NativeQuotaTerminalPresentation } from "./native-quota-policy";
@@ -267,7 +270,6 @@ interface AutomaticRecovery {
 // or removal fails typecheck here instead of silently drifting out of sync.
 const GLOBAL_COOLDOWN_REASONS = new Set<RateLimitReason>([
 	"upstream_429_with_reset",
-	"upstream_429_no_reset_default_5h",
 	"upstream_429_no_reset_probe_cooldown",
 	"all_models_exhausted_429",
 	"upstream_529_overloaded_with_reset",
@@ -343,10 +345,13 @@ function finiteCandidateRecovery(
 	now: number,
 ): number | null {
 	if (candidate.exclusions.length === 0) return null;
+	// A usage reading and an extra-usage hold both end at a known reset.
 	if (
 		candidate.exclusions.some(
 			(blocker) =>
-				blocker.scope === "account" && blocker.source !== "usage_snapshot",
+				blocker.scope === "account" &&
+				blocker.source !== "usage_snapshot" &&
+				blocker.source !== "extra_usage_hold",
 		)
 	) {
 		return null;
@@ -652,7 +657,7 @@ function createRouteUnavailableResponse(options: {
 				clampFiniteRoutingRecoveryRetryAfterSeconds(effectiveRetryAt, now),
 			),
 		);
-		headers.set("x-better-ccflare-route-status", "circuit-open");
+		headers.set("x-hov-router-route-status", "circuit-open");
 		// Every candidate on this lane is circuit-open with a positively known
 		// reopen time, so this terminal is finitely recoverable and the guard may
 		// hold the request instead of failing it once. Emitting Retry-After alone
@@ -973,7 +978,7 @@ export function filterRequestCompatibleAccounts(
 ): Account[] {
 	const excluded =
 		headers
-			.get("x-better-ccflare-exclude-providers")
+			.get("x-hov-router-exclude-providers")
 			?.split(",")
 			.map((provider) => provider.trim())
 			.filter(Boolean) ?? [];
@@ -984,9 +989,7 @@ export function filterRequestCompatibleAccounts(
 	return candidates.filter((account) =>
 		excluded.every((provider) => {
 			if (provider === "anthropic-oauth") {
-				return !(
-					account.provider === "anthropic" && account.refresh_token != null
-				);
+				return !isAnthropicSubscriptionLogin(account);
 			}
 			return account.provider !== provider;
 		}),

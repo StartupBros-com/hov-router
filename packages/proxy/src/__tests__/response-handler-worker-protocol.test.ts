@@ -3,8 +3,8 @@ import {
 	BUFFER_SIZES,
 	type CacheFlightCohortSealReceipt,
 	requestEvents,
-} from "@better-ccflare/core";
-import type { Account } from "@better-ccflare/types";
+} from "@hov-router/core";
+import type { Account } from "@hov-router/types";
 import { ANTHROPIC_SEMANTIC_LIVENESS_ERROR_FRAME } from "../anthropic-semantic-liveness";
 import {
 	ANTHROPIC_PRE_COMMIT_TIMEOUT_ENV,
@@ -48,7 +48,6 @@ describe("forwardToClient usage-collector protocol", () => {
 			}),
 		};
 
-		// Spy on getUsageCollector to return our mock
 		const spy = spyOn(
 			usageCollectorModule,
 			"getUsageCollector",
@@ -106,7 +105,6 @@ describe("forwardToClient usage-collector protocol", () => {
 			custom_endpoint: null,
 			model_mappings: null,
 			cross_region_mode: null,
-			model_fallbacks: null,
 			billing_type: null,
 			pause_reason: null,
 			refresh_token_issued_at: null,
@@ -156,7 +154,7 @@ describe("forwardToClient usage-collector protocol", () => {
 				const ctx = createCtx(false);
 				ctx.provider.name = "xai";
 				ctx.internalProbeSecret = "fixture-process-secret";
-				const headers = new Headers({ "x-better-ccflare-keepalive": "true" });
+				const headers = new Headers({ "x-hov-router-keepalive": "true" });
 				if (authenticated)
 					headers.set(INTERNAL_PROBE_SECRET_HEADER, ctx.internalProbeSecret);
 				const response = await forwardToClient(
@@ -320,9 +318,9 @@ describe("forwardToClient usage-collector protocol", () => {
 			ctx,
 		);
 
-		expect(
-			response.headers.get("x-better-ccflare-cache-flight-recorder-id"),
-		).toBe("cfr_0123456789abcdef0123456789abcdef");
+		expect(response.headers.get("x-hov-router-cache-flight-recorder-id")).toBe(
+			"cfr_0123456789abcdef0123456789abcdef",
+		);
 		expect(starts[0]).toMatchObject({
 			cacheFlightRecorderConversationId: "cfr_0123456789abcdef0123456789abcdef",
 			cacheFlightRecorderEligible: true,
@@ -352,7 +350,7 @@ describe("forwardToClient usage-collector protocol", () => {
 		);
 
 		expect(
-			response.headers.get("x-better-ccflare-cache-flight-recorder-id"),
+			response.headers.get("x-hov-router-cache-flight-recorder-id"),
 		).toBeNull();
 		expect(starts[0].cacheFlightRecorderConversationId).toBeUndefined();
 	});
@@ -442,6 +440,58 @@ describe("forwardToClient usage-collector protocol", () => {
 		expect(serializedReceipt).not.toContain("raw-serving-account-final");
 		expect(serializedReceipt).not.toContain("grok-4-final-attempt");
 		expect(serializedReceipt).not.toContain("raw-route-candidate-final");
+	});
+
+	it("marks /v1/messages/count_tokens as nativeCache: false on anthropic while keeping /v1/messages true", async () => {
+		const { starts } = createMockCollector();
+		const ctx = createCtx(false);
+		ctx.provider.name = "anthropic";
+		const account: Account = {
+			...makeXaiAccount(),
+			provider: "anthropic",
+			custom_endpoint: null,
+		};
+
+		await forwardToClient(
+			{
+				requestId: "req-anthropic-count-tokens",
+				method: "POST",
+				path: "/v1/messages/count_tokens",
+				account,
+				requestHeaders: new Headers(),
+				requestBody: null,
+				response: new Response(JSON.stringify({ input_tokens: 42 }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+				timestamp: Date.now(),
+				retryAttempt: 0,
+				failoverAttempts: 0,
+			},
+			ctx,
+		);
+		await forwardToClient(
+			{
+				requestId: "req-anthropic-messages",
+				method: "POST",
+				path: "/v1/messages",
+				account,
+				requestHeaders: new Headers(),
+				requestBody: null,
+				response: new Response(JSON.stringify({ id: "msg_1" }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+				timestamp: Date.now(),
+				retryAttempt: 0,
+				failoverAttempts: 0,
+			},
+			ctx,
+		);
+
+		expect(starts).toHaveLength(2);
+		expect(starts[0]?.accounting?.nativeCache).toBe(false);
+		expect(starts[1]?.accounting?.nativeCache).toBe(true);
 	});
 
 	it("omits the receipt and does not call the seal service for request-ineligible xAI metadata", async () => {
@@ -1857,7 +1907,6 @@ describe("forwardToClient usage-collector protocol", () => {
 			isStream: false,
 			providerName: "anthropic",
 			accountBillingType: null,
-			accountAutoPauseOnOverageEnabled: null,
 			accountName: null,
 			agentUsed: null,
 			comboName: null,
@@ -1912,7 +1961,6 @@ describe("forwardToClient passive model-catalog capture", () => {
 			custom_endpoint: null,
 			model_mappings: null,
 			cross_region_mode: null,
-			model_fallbacks: null,
 			billing_type: null,
 			pause_reason: null,
 			refresh_token_issued_at: null,
@@ -2222,7 +2270,7 @@ describe("forwardToClient session-account recording", () => {
 		// observed account.
 		await forward(acct("acc-B"), {
 			"x-claude-code-session-id": sid,
-			"x-better-ccflare-keepalive": "true",
+			"x-hov-router-keepalive": "true",
 		});
 		expect(getServedAccount(sid)).toBe("acc-A");
 		clearSession(sid);

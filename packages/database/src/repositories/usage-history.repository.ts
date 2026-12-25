@@ -1,9 +1,6 @@
-import type {
-	CanonicalUsageWindow,
-	PredictionPoint,
-	UsageSnapshotRow,
-} from "@better-ccflare/types";
+import type { CanonicalUsageWindow, UsageSnapshotRow } from "@hov-router/types";
 import { getCleanupBatchSize } from "../adapters/bun-sql-adapter";
+import { type CleanupPacer, deleteInBatches } from "../cleanup-pacing";
 import { BaseRepository } from "./base.repository";
 
 interface SnapshotDbRow {
@@ -103,8 +100,7 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 		expectedCreatedAt?: number,
 	): Promise<void> {
 		// Build one value tuple per window, then insert them all in a SINGLE
-		// statement. A multi-row INSERT is atomic (all-or-nothing) on both SQLite
-		// and Postgres, so a failure can no longer leave a partial snapshot the
+		// statement. A multi-row INSERT is atomic (all-or-nothing) on SQLite, so a failure can no longer leave a partial snapshot the
 		// way the previous await-in-loop of per-window inserts could.
 		const params: unknown[] = [];
 		const count = windows.length;
@@ -131,8 +127,7 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 			return;
 		}
 
-		// A CTE makes the generation guard one statement across SQLite and
-		// PostgreSQL. Either every canonical window is inserted for the exact
+		// A CTE makes the generation guard one statement. Either every canonical window is inserted for the exact
 		// account row, or the SELECT produces zero rows after a same-ID replacement.
 		params.push(accountId, expectedCreatedAt);
 		await this.run(
@@ -147,6 +142,52 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 			)`,
 			params,
 		);
+	}
+
+	/**
+	 * Utilization readings of one window, oldest first: the active rows of
+	 * `accountId`/`windowKey` whose resets_at lies within `clusterToleranceMs`
+	 * of `resetsAt` (so a reading of the next window at the close poll is
+	 * excluded), taken between `fromMs` and `toMs` inclusive.
+	 */
+	async getWindowReadings(
+		accountId: string,
+		windowKey: string,
+		resetsAt: number,
+		fromMs: number,
+		toMs: number,
+		clusterToleranceMs: number,
+	): Promise<number[]> {
+		const rows = await this.queryOffThread<{ utilization: number }>(
+			`SELECT utilization FROM usage_snapshots
+			 WHERE account_id = ? AND window_key = ?
+			   AND COALESCE(active, 1) = 1
+			   AND resets_at IS NOT NULL
+			   AND ABS(resets_at - ?) <= ?
+			   AND timestamp >= ? AND timestamp <= ?
+			 ORDER BY timestamp ASC, append_order ASC`,
+			[accountId, windowKey, resetsAt, clusterToleranceMs, fromMs, toMs],
+			"bulk",
+		);
+		return rows.map((row) => Number(row.utilization));
+	}
+
+	/**
+	 * Timestamp of the oldest retained snapshot of `accountId`/`windowKey`, or
+	 * null when there is none. Retention deletes oldest first, so a window that
+	 * started before this has lost readings (or began before observation).
+	 */
+	async getOldestSnapshotTimestamp(
+		accountId: string,
+		windowKey: string,
+	): Promise<number | null> {
+		const row = await this.getOffThread<{ oldest: number | null }>(
+			`SELECT MIN(timestamp) AS oldest FROM usage_snapshots
+			 WHERE account_id = ? AND window_key = ?`,
+			[accountId, windowKey],
+			"bulk",
+		);
+		return row?.oldest == null ? null : Number(row.oldest);
 	}
 
 	async getSeries(opts: GetSeriesOptions): Promise<UsageSnapshotRow[]> {
@@ -168,16 +209,12 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 			opts.bucketMs != null && opts.bucketMs > 0
 				? Math.round(opts.bucketMs)
 				: null;
-		// Integer division truncates identically on SQLite and Postgres, so
-		// the bucketed variant runs unchanged on both adapters.
 		// The bucket expression is computed ONCE in a subquery and grouped by
-		// its alias: repeating `timestamp / ?` in SELECT and GROUP BY binds
-		// DISTINCT parameters after placeholder conversion ($1 vs $n), and
-		// PostgreSQL does not recognize those as the same grouping expression
-		// — every bucketed query would raise an ungrouped-column error
-		// (pro-gate finding).
+		// its alias rather than repeating `timestamp / ?` in SELECT and GROUP BY.
+		// Runs on the bulk off-thread reader so multi-day range scans never stall
+		// live proxy streams on the main event loop.
 		const rows = bucketMs
-			? await this.query<SnapshotDbRow>(
+			? await this.queryOffThread<SnapshotDbRow>(
 					`SELECT account_id, bucket * ? AS timestamp, window_key,
 					        AVG(utilization) AS utilization, MAX(resets_at) AS resets_at
 					 FROM (
@@ -188,13 +225,15 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 					 GROUP BY account_id, window_key, bucket
 					 ORDER BY timestamp ASC`,
 					[bucketMs, bucketMs, ...whereParams],
+					"bulk",
 				)
-			: await this.query<SnapshotDbRow>(
+			: await this.queryOffThread<SnapshotDbRow>(
 					`SELECT account_id, timestamp, window_key, utilization, resets_at
 					 FROM usage_snapshots
 					 WHERE ${clauses.join(" AND ")}
 					 ORDER BY timestamp ASC, append_order ASC`,
 					whereParams,
+					"bulk",
 				);
 		return rows.map((r) => ({
 			accountId: r.account_id,
@@ -229,7 +268,7 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 		windowKey: string,
 		sinceMs = 0,
 	): Promise<RawUsageSnapshot[]> {
-		const rows = await this.query<SnapshotDbRow>(
+		const rows = await this.queryMain<SnapshotDbRow>(
 			`SELECT account_id, timestamp, window_key, utilization, resets_at
 			 FROM usage_snapshots
 			 WHERE account_id = ? AND window_key = ? AND timestamp >= ?
@@ -277,16 +316,11 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 			params.push(value);
 			return `?${nextParamIndex++}`;
 		};
-		const requestedAccountsSql = this.adapter.isSQLite
-			? "SELECT DISTINCT CAST(value AS TEXT) AS account_id FROM json_each(?1)"
-			: "SELECT DISTINCT account_id FROM jsonb_array_elements_text(CAST(?1 AS jsonb)) AS requested(account_id)";
-		// Pin text ordering to raw UTF-8 bytes. SQLite's default BINARY collation
-		// happens to provide that today, but PostgreSQL inherits the database's
-		// locale unless `C` is explicit; equal-recency series could therefore
-		// select different strict prefixes on the two adapters.
-		const bytewiseCollationSql = this.adapter.isSQLite
-			? "COLLATE BINARY"
-			: 'COLLATE "C"';
+		const requestedAccountsSql =
+			"SELECT DISTINCT CAST(value AS TEXT) AS account_id FROM json_each(?1)";
+		// Pin text ordering to raw UTF-8 bytes explicitly, so equal-recency
+		// series select the same strict prefix whatever the default collation.
+		const bytewiseCollationSql = "COLLATE BINARY";
 		const filterClauses = ["COALESCE(snapshots.active, 1) = 1"];
 		const requestedWindowPlaceholder = requestedWindow
 			? bindParam(requestedWindow)
@@ -323,19 +357,19 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 		const requestedWindowOrderSql = requestedWindowPlaceholder
 			? `CASE WHEN window_key = CAST(${requestedWindowPlaceholder} AS TEXT) THEN 0 ELSE 1 END ASC,`
 			: "";
-		const commonCtes = `WITH requested_accounts(account_id) AS (
-				${requestedAccountsSql}
-			),
-			series_stats AS (
-				SELECT snapshots.account_id, snapshots.window_key,
-				       ${seriesPointStats}
-				FROM usage_snapshots snapshots
-				JOIN requested_accounts requested
-				  ON requested.account_id = snapshots.account_id
-				${filteredWhere}
-				GROUP BY snapshots.account_id, snapshots.window_key
-			),
-			ordered_series AS (
+		// When querying all windows over a bounded time window (`since` set,
+		// no specific `windowKey`), joining directly on `snapshots.account_id`
+		// steers SQLite onto `idx_usage_snapshots_acct_win_time_append_order`
+		// with no `window_key` constraint, scanning every historical row for
+		// each account across all months. Breaking that leading-column match
+		// via `snapshots.account_id || ''` lets SQLite range-scan
+		// `idx_usage_snapshots_ts` (`timestamp >= ?`) instead, cutting 24h
+		// fleet queries from full multi-month history scans to the target range.
+		const snapshotJoinCondition =
+			!requestedWindowPlaceholder && opts.since != null
+				? "requested.account_id = snapshots.account_id || ''"
+				: "requested.account_id = snapshots.account_id";
+		const rankingCtes = `ordered_series AS (
 				SELECT account_id, window_key, point_count, last_ts,
 				       ROW_NUMBER() OVER (
 				         ORDER BY ${requestedWindowOrderSql}
@@ -367,44 +401,66 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 				  (SELECT COUNT(DISTINCT account_id) FROM selected_series) AS selected_account_count
 			)`;
 
-		// Selection happens before the final row-producing SELECT. The adapter
-		// therefore receives only the strict prefix admitted by the fleet point
-		// budget instead of materializing every candidate series and discarding
-		// the tail in JavaScript. A JSON array keeps the bind count constant as
-		// the requested fleet grows; positional placeholders safely reuse the
-		// same values in every CTE on both adapters.
+		// Selection happens before the final row-producing SELECT. In bucketed
+		// mode, `bucketed_all AS MATERIALIZED` scans `usage_snapshots` once and
+		// feeds both `series_stats` and the final budgeted output instead of
+		// scanning the table twice. A JSON array keeps the bind count constant
+		// as the requested fleet grows.
 		const fleetSql = bucketMs
-			? `${commonCtes},
-				selected_bucket_rows AS (
-					SELECT snapshots.account_id,
-					       ${bucketExpression} AS bucket,
-					       snapshots.window_key,
-					       snapshots.utilization,
-					       snapshots.resets_at
-					FROM usage_snapshots snapshots
-					JOIN selected_series selected
-					  ON selected.account_id = snapshots.account_id
-					 AND selected.window_key = snapshots.window_key
-					${filteredWhere}
-				)
+			? `WITH requested_accounts(account_id) AS (
+				${requestedAccountsSql}
+			),
+			bucketed_all AS MATERIALIZED (
+				SELECT snapshots.account_id,
+				       snapshots.window_key,
+				       ${bucketExpression} AS bucket,
+				       AVG(snapshots.utilization) AS utilization,
+				       MAX(snapshots.resets_at) AS resets_at
+				FROM usage_snapshots snapshots
+				JOIN requested_accounts requested
+				  ON ${snapshotJoinCondition}
+				${filteredWhere}
+				GROUP BY snapshots.account_id, snapshots.window_key, ${bucketExpression}
+			),
+			series_stats AS MATERIALIZED (
+				SELECT account_id,
+				       window_key,
+				       COUNT(*) AS point_count,
+				       MAX(bucket) AS last_ts
+				FROM bucketed_all
+				GROUP BY account_id, window_key
+			),
+			${rankingCtes}
 				SELECT bucketed.account_id,
 				       bucketed.bucket * CAST(${bucketPlaceholder} AS BIGINT) AS timestamp,
 				       bucketed.window_key,
-				       AVG(bucketed.utilization) AS utilization,
-				       MAX(bucketed.resets_at) AS resets_at,
+				       bucketed.utilization,
+				       bucketed.resets_at,
 				       summary.total_series_count,
 				       summary.total_account_count,
 				       summary.selected_series_count,
 				       summary.selected_account_count
-				FROM selected_bucket_rows bucketed
+				FROM bucketed_all bucketed
+				JOIN selected_series selected
+				  ON selected.account_id = bucketed.account_id
+				 AND selected.window_key = bucketed.window_key
 				CROSS JOIN fleet_summary summary
-				GROUP BY bucketed.account_id, bucketed.window_key, bucketed.bucket,
-				         summary.total_series_count, summary.total_account_count,
-				         summary.selected_series_count, summary.selected_account_count
 				ORDER BY bucketed.account_id ${bytewiseCollationSql} ASC,
 				         bucketed.window_key ${bytewiseCollationSql} ASC,
 				         timestamp ASC`
-			: `${commonCtes}
+			: `WITH requested_accounts(account_id) AS (
+				${requestedAccountsSql}
+			),
+			series_stats AS MATERIALIZED (
+				SELECT snapshots.account_id, snapshots.window_key,
+				       ${seriesPointStats}
+				FROM usage_snapshots snapshots
+				JOIN requested_accounts requested
+				  ON ${snapshotJoinCondition}
+				${filteredWhere}
+				GROUP BY snapshots.account_id, snapshots.window_key
+			),
+			${rankingCtes}
 				SELECT snapshots.account_id,
 				       snapshots.timestamp,
 				       snapshots.window_key,
@@ -424,7 +480,11 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 				         snapshots.window_key ${bytewiseCollationSql} ASC,
 				         snapshots.timestamp ASC,
 				         snapshots.append_order ASC`;
-		const dbRows = await this.query<FleetSnapshotDbRow>(fleetSql, params);
+		const dbRows = await this.queryOffThread<FleetSnapshotDbRow>(
+			fleetSql,
+			params,
+			"bulk",
+		);
 		const rows = dbRows.map((r) => ({
 			accountId: r.account_id,
 			timestamp: Number(r.timestamp),
@@ -456,12 +516,19 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 	 * arrives piggybacked on real traffic — Codex has no polling endpoint, so
 	 * after a restart this table is the only place its weekly percentage
 	 * survives (see getCachedOrPersistedCodexUsage in the accounts handler).
+	 * Claude logins read it too while their usage cache is empty.
+	 *
+	 * It stays on the main connection on purpose. The accounts list falls back
+	 * to it when the interactive reader is busy or failing, so moving it onto
+	 * that reader takes the fallback down with the reader
+	 * (packages/http-api/src/handlers/__tests__/off-thread-reads.test.ts;
+	 * tried and closed in #903).
 	 */
 	async getLatestSnapshot(
 		accountId: string,
 		windowKey: string,
 	): Promise<UsageSnapshotRow | null> {
-		const rows = await this.query<SnapshotDbRow>(
+		const rows = await this.queryMain<SnapshotDbRow>(
 			`SELECT account_id, timestamp, window_key, utilization, resets_at, active
 			 FROM usage_snapshots
 			 WHERE account_id = ? AND window_key = ?
@@ -480,46 +547,33 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 		};
 	}
 
-	async deleteOlderThan(cutoffTs: number): Promise<number> {
+	async deleteOlderThan(
+		cutoffTs: number,
+		pacer?: CleanupPacer,
+	): Promise<number> {
 		// Batched like RequestRepository.deleteOlderThan/deletePayloadsOlderThan —
-		// an unbounded DELETE here can exceed the PG statement_timeout once the
+		// an unbounded DELETE here can run too long once the
 		// table is large, which previously caused retention cleanup to fail
 		// forever and let usage_snapshots grow unbounded (#384).
 		//
 		// usage_snapshots' natural key (account_id, timestamp, window_key) isn't
 		// unique. Selecting that key with LIMIT would bound distinct values, not
 		// rows: duplicates could make one nominal batch delete unbounded rows.
-		// append_order is the durable database-generated surrogate key shared by
-		// SQLite and PostgreSQL, so it bounds the physical delete without relying
-		// on SQLite rowid or PostgreSQL ctid storage locations. The timestamp index
-		// makes the inner selection efficient on both dialects.
-		// Batch size is configurable via BETTER_CCFLARE_DB_CLEANUP_BATCH_SIZE
+		// append_order is the durable database-generated surrogate key, so it
+		// bounds the physical delete without relying on SQLite rowid storage
+		// locations. The timestamp index makes the inner selection efficient.
+		// Batch size is configurable via HOV_ROUTER_DB_CLEANUP_BATCH_SIZE
 		// (default 200) — lower it if rows are large and batches are timing
-		// out against statement_timeout (#412).
+		// out (#412).
 		const BATCH_SIZE = getCleanupBatchSize();
 		const appendOrderSql = `DELETE FROM usage_snapshots WHERE append_order IN (
 			SELECT append_order FROM usage_snapshots WHERE timestamp < ? LIMIT ?
 		)`;
-		let total = 0;
-		let deleted: number;
-		do {
-			deleted = await this.runWithChanges(appendOrderSql, [
-				cutoffTs,
-				BATCH_SIZE,
-			]);
-			total += deleted;
-		} while (deleted === BATCH_SIZE);
-		return total;
+		return deleteInBatches(
+			"usage_snapshots",
+			BATCH_SIZE,
+			() => this.runWithChanges(appendOrderSql, [cutoffTs, BATCH_SIZE]),
+			pacer,
+		);
 	}
-}
-
-/** Convenience: map snapshot rows to prediction/chart points. */
-export function toPredictionPoints(
-	rows: UsageSnapshotRow[],
-): PredictionPoint[] {
-	return rows.map((r) => ({
-		t: r.timestamp,
-		utilization: r.utilization,
-		resetsAt: r.resetsAt,
-	}));
 }

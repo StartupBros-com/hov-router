@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { Logger } from "@better-ccflare/logger";
+import { Logger } from "@hov-router/logger";
 
 const log = new Logger("PerformanceIndexes");
 
@@ -52,31 +52,9 @@ export function addPerformanceIndexes(db: Database): void {
 	`);
 	log.info("Added index: idx_requests_account_timestamp");
 
-	// 6. Additional indexes based on observed query patterns
-
-	// Index for cost analysis queries
-	db.run(`
-		CREATE INDEX IF NOT EXISTS idx_requests_cost_model 
-		ON requests(cost_usd, model, timestamp DESC) 
-		WHERE cost_usd > 0 AND model IS NOT NULL
-	`);
-	log.info("Added index: idx_requests_cost_model");
-
-	// Index for response time analysis (for p95 calculations)
-	db.run(`
-		CREATE INDEX IF NOT EXISTS idx_requests_response_time 
-		ON requests(model, response_time_ms) 
-		WHERE response_time_ms IS NOT NULL AND model IS NOT NULL
-	`);
-	log.info("Added index: idx_requests_response_time");
-
-	// Index for token usage analysis
-	db.run(`
-		CREATE INDEX IF NOT EXISTS idx_requests_tokens 
-		ON requests(timestamp DESC, total_tokens) 
-		WHERE total_tokens > 0
-	`);
-	log.info("Added index: idx_requests_tokens");
+	// 6. Additional indexes based on observed query patterns. The cost, response
+	// time and token indexes once created here are gone: no live query used
+	// them, and runMigrations drops them from older databases (#762).
 
 	// Index for account name lookups (used in analytics joins)
 	db.run(`
@@ -121,14 +99,6 @@ export function addPerformanceIndexes(db: Database): void {
 		ON oauth_sessions(account_name, expires_at)
 	`);
 	log.info("Added index: idx_oauth_sessions_account_name");
-
-	// Index for API key filtering
-	db.run(`
-		CREATE INDEX IF NOT EXISTS idx_requests_api_key
-		ON requests(api_key_id)
-		WHERE api_key_id IS NOT NULL
-	`);
-	log.info("Added index: idx_requests_api_key");
 
 	// Composite index for API key analytics (filtering + time-based queries)
 	db.run(`
@@ -204,15 +174,87 @@ export function addPerformanceIndexes(db: Database): void {
 		"Added index: idx_requests_analytics_covering (covering index for analytics aggregate queries)",
 	);
 
-	// 11. Index for billing_type time-range queries used in analytics cost breakdown
-	db.run(`
-		CREATE INDEX IF NOT EXISTS idx_requests_billing_type_timestamp
-		ON requests(billing_type, timestamp DESC)
-		WHERE billing_type IS NOT NULL
-	`);
-	log.info("Added index: idx_requests_billing_type_timestamp");
+	const valuation = ensureAccountValuationIndex(
+		db,
+		STARTUP_INDEX_BUILD_MAX_ROWS,
+	);
+	if (valuation === "deferred") {
+		log.warn(
+			`${ACCOUNT_VALUATION_INDEX} not built: requests is past the ${STARTUP_INDEX_BUILD_MAX_ROWS}-row startup limit. ` +
+				"Window valuation reads table rows until `hov-router --build-indexes` builds it (docs/cli.md).",
+		);
+	}
 
 	log.info("Performance indexes added successfully");
+}
+
+/**
+ * Covering index for RequestRepository.aggregateTokensByModel (#959). Both of
+ * its requests statements read only these columns, so SQLite answers them
+ * without reading table rows, which average about 3.5 KB in production.
+ */
+export const ACCOUNT_VALUATION_INDEX = "idx_requests_account_valuation";
+const ACCOUNT_VALUATION_INDEX_SQL = `CREATE INDEX IF NOT EXISTS ${ACCOUNT_VALUATION_INDEX}
+	ON requests(account_used, timestamp DESC, path, billing_type, model,
+	            input_tokens, cache_read_input_tokens, cache_creation_input_tokens,
+	            output_tokens, advisor_usage)`;
+
+/**
+ * Startup creates the valuation index only on a table of at most this many
+ * rows. CREATE INDEX reads the whole table while holding the write lock, and
+ * startup runs it before the backend answers /health. The runner restarts a
+ * backend that is not ready in 60 s (RUNNER_HEALTH_MAX_ATTEMPTS), which rolls
+ * the build back, so a large table would never finish. On a 251,019-row copy
+ * of production on 2026-11-29, nine of ten cold builds took 0.6 to 2.6 s and
+ * one took 11.4 s, at most 45 µs per row, which puts this limit under 5 s.
+ */
+export const STARTUP_INDEX_BUILD_MAX_ROWS = 100_000;
+
+/**
+ * At least the row count. Each subquery reads one end of the rowid b-tree; a
+ * single SELECT of both MAX and MIN would scan an index instead.
+ */
+export const REQUEST_ROW_SPAN_SQL =
+	"SELECT (SELECT MAX(rowid) FROM requests) - (SELECT MIN(rowid) FROM requests) + 1 AS span";
+
+export type IndexBuildOutcome = "present" | "built" | "deferred";
+
+function valuationIndexExists(db: Database): boolean {
+	const row = db
+		.query<{ n: number }, [string]>(
+			"SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'index' AND name = ?",
+		)
+		.get(ACCOUNT_VALUATION_INDEX);
+	return (row?.n ?? 0) > 0;
+}
+
+export function ensureAccountValuationIndex(
+	db: Database,
+	maxRows: number,
+): IndexBuildOutcome {
+	if (valuationIndexExists(db)) return "present";
+	const span =
+		db.query<{ span: number | null }, []>(REQUEST_ROW_SPAN_SQL).get()?.span ??
+		0;
+	if (span > maxRows) return "deferred";
+	db.run(ACCOUNT_VALUATION_INDEX_SQL);
+	return "built";
+}
+
+export interface DeferredIndexBuild {
+	outcome: IndexBuildOutcome;
+	/** Time in CREATE INDEX, which holds the write lock throughout. */
+	buildMs: number;
+}
+
+/**
+ * Builds the indexes startup leaves for a large table, whatever its size.
+ * Killing the process during the build rolls it back.
+ */
+export function buildDeferredIndexes(db: Database): DeferredIndexBuild {
+	const start = performance.now();
+	const outcome = ensureAccountValuationIndex(db, Number.POSITIVE_INFINITY);
+	return { outcome, buildMs: performance.now() - start };
 }
 
 /**
@@ -221,7 +263,6 @@ export function addPerformanceIndexes(db: Database): void {
 export function analyzeIndexUsage(db: Database): void {
 	log.info("\nAnalyzing index usage...");
 
-	// Get all indexes
 	const indexes = db
 		.prepare(
 			`SELECT name, tbl_name, sql 

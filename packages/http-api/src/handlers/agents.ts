@@ -1,14 +1,14 @@
-import { agentRegistry } from "@better-ccflare/agents";
-import { validateString } from "@better-ccflare/core";
-import type { DatabaseOperations } from "@better-ccflare/database";
+import { agentRegistry } from "@hov-router/agents";
+import { validateString } from "@hov-router/core";
+import type { DatabaseOperations } from "@hov-router/database";
 import {
 	BadRequest,
 	errorResponse,
 	HttpError,
 	jsonResponse,
-} from "@better-ccflare/http-common";
-import { Logger } from "@better-ccflare/logger";
-import type { AgentModelSource, APIContext } from "@better-ccflare/types";
+} from "@hov-router/http-common";
+import { Logger } from "@hov-router/logger";
+import type { AgentModelSource, APIContext } from "@hov-router/types";
 import {
 	allowedModelErrorMessage,
 	isAllowedModel,
@@ -81,7 +81,6 @@ export function createAgentsListHandler(dbOps: DatabaseOperations) {
 				(a) => a.source === "plugin",
 			);
 
-			// Get workspaces
 			const workspaces = agentRegistry.getWorkspaces();
 
 			return jsonResponse({
@@ -117,8 +116,7 @@ export function createAgentPreferenceUpdateHandler(
 				throw BadRequest(`Invalid model. ${allowedModelErrorMessage()}`);
 			}
 
-			// Update preference
-			dbOps.setAgentPreference(agentId, model);
+			await dbOps.setAgentPreference(agentId, model);
 
 			const warning = await getLiveCatalogWarning(modelCatalog, model);
 
@@ -156,32 +154,6 @@ export function createAgentPreferenceDeleteHandler(dbOps: DatabaseOperations) {
 	};
 }
 
-export function createWorkspacesListHandler() {
-	return async (): Promise<Response> => {
-		try {
-			const workspaces = agentRegistry.getWorkspaces();
-
-			// Add agent count for each workspace
-			const agents = await agentRegistry.getAgents();
-			const workspacesWithStats = workspaces.map((workspace) => {
-				const agentCount = agents.filter(
-					(a) => a.source === "workspace" && a.workspace === workspace.path,
-				).length;
-
-				return {
-					...workspace,
-					agentCount,
-				};
-			});
-
-			return jsonResponse({ workspaces: workspacesWithStats });
-		} catch (error) {
-			log.error("Error fetching workspaces:", error);
-			return jsonResponse({ error: "Failed to fetch workspaces" }, 500);
-		}
-	};
-}
-
 export function createBulkAgentPreferenceUpdateHandler(
 	dbOps: DatabaseOperations,
 	modelCatalog?: APIContext["modelCatalog"],
@@ -209,7 +181,6 @@ export function createBulkAgentPreferenceUpdateHandler(
 				);
 			}
 
-			// Get all agents from the registry
 			const agents = await agentRegistry.getAgents();
 			const agentIds = agents.map((agent) => agent.id);
 
@@ -217,8 +188,7 @@ export function createBulkAgentPreferenceUpdateHandler(
 				return jsonResponse({ message: "No agents found to update" });
 			}
 
-			// Update all agent preferences in bulk
-			dbOps.setBulkAgentPreferences(agentIds, modelValidation);
+			await dbOps.setBulkAgentPreferences(agentIds, modelValidation);
 
 			log.info(
 				`Updated ${agentIds.length} agent preferences to model: ${modelValidation}`,

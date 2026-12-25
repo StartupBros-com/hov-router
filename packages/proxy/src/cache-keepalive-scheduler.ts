@@ -1,12 +1,12 @@
 import https from "node:https";
-import type { Config } from "@better-ccflare/config";
-import { registerHeartbeat } from "@better-ccflare/core";
-import { Logger } from "@better-ccflare/logger";
+import type { Config } from "@hov-router/config";
+import { registerHeartbeat } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import { type CachedRequestEntry, cacheBodyStore } from "./cache-body-store";
 import { resolveKeepaliveTtlMinutes } from "./cache-keepalive-policy";
 import { CACHE_REPLAY_MODEL_HEADER } from "./cache-transport-staging";
 import { INTERNAL_PROBE_SECRET_HEADER } from "./handlers";
-import { stampInternalAutoRefreshAuth } from "./internal-probe-auth";
+import { stampInternalSchedulerAuth } from "./internal-probe-auth";
 import type { ProxyContext } from "./proxy";
 
 const log = new Logger("CacheKeepaliveScheduler");
@@ -299,19 +299,19 @@ export class CacheKeepaliveScheduler {
 			const replayHeaders = new Headers(cached.headers);
 			replayHeaders.set("content-type", "application/json");
 			// Inject routing headers fresh — these were stripped from the snapshot
-			replayHeaders.set("x-better-ccflare-account-id", accountId);
-			replayHeaders.set("x-better-ccflare-bypass-session", "true");
+			replayHeaders.set("x-hov-router-account-id", accountId);
+			replayHeaders.set("x-hov-router-bypass-session", "true");
 
 			// Tag as keepalive for dual purpose:
 			//  1. Visibility: request logger can identify synthetic requests
 			//  2. Loop prevention: proxy skips staging to avoid infinite replay cycle
-			replayHeaders.set("x-better-ccflare-keepalive", "true");
+			replayHeaders.set("x-hov-router-keepalive", "true");
 			if (cached.resolvedModel) {
 				replayHeaders.set(CACHE_REPLAY_MODEL_HEADER, cached.resolvedModel);
 			}
 			// The model directive is privileged: authenticate this localhost hop so
 			// proxy ingress can distinguish it from a caller-forged header.
-			stampInternalAutoRefreshAuth(replayHeaders);
+			stampInternalSchedulerAuth(replayHeaders);
 			// Lets response-processor.ts recognize this synthetic keepalive burst
 			// and skip rate-limit-cooldown application on a benign per-IP 429.
 			replayHeaders.set(
