@@ -134,7 +134,10 @@ import {
 	writeCodexResponseTrace,
 	writeCodexTrace,
 } from "./trace";
-import { normalizeCodexResponseInputUsage, codexAccountWindowsHaveRoom } from "./usage";
+import {
+	codexAccountWindowsHaveRoom,
+	normalizeCodexResponseInputUsage,
+} from "./usage";
 
 const log = new Logger("CodexProvider");
 
