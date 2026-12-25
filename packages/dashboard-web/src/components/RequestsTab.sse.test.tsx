@@ -295,5 +295,18 @@ describe("RequestsTab date range", () => {
 		setTo("2026-11-01T00:00");
 
 		expect(rowIds()).toEqual(["first", "old"]);
+
+		const from = find(render(), (element) => element.props.id === "date-from");
+		(from?.props.onChange as (e: unknown) => void)({
+			target: { value: "2026-10-01T00:00" },
+		});
+		expect(
+			find(
+				render(),
+				(element) =>
+					element.props.title ===
+					"No matches in the newest 50 requests of this range",
+			),
+		).toBeDefined();
 	});
 });

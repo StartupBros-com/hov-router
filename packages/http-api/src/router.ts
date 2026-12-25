@@ -491,7 +491,7 @@ export class APIRouter {
 					integer: true,
 				}) || 50;
 			const bound = (name: "from" | "to") =>
-				validateNumber(url.searchParams.get(name), name, {
+				validateNumber(url.searchParams.get(name) || undefined, name, {
 					min: 0,
 					integer: true,
 				});

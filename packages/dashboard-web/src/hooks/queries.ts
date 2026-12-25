@@ -1339,18 +1339,24 @@ export const useDeleteCombo = () => {
 	});
 };
 
+export const getUpdateComboMutationOptions = (queryClient: QueryClient) => ({
+	mutationFn: (params: {
+		id: string;
+		name?: string;
+		description?: string;
+		enabled?: boolean;
+	}) => api.updateCombo(params.id, params),
+	onSuccess: async (_data: unknown, { id }: { id: string }) => {
+		await Promise.all([
+			invalidateManagedRouting(queryClient, ROUTING_CONFIGURATION_INVALIDATION),
+			queryClient.invalidateQueries({ queryKey: ["combo", id] }),
+		]);
+	},
+});
+
 export const useUpdateCombo = () => {
 	const queryClient = useQueryClient();
-	return useMutation({
-		mutationFn: (params: {
-			id: string;
-			name?: string;
-			description?: string;
-			enabled?: boolean;
-		}) => api.updateCombo(params.id, params),
-		onSuccess: () =>
-			invalidateManagedRouting(queryClient, ROUTING_CONFIGURATION_INVALIDATION),
-	});
+	return useMutation(getUpdateComboMutationOptions(queryClient));
 };
 
 export const useGetCombo = (id: string | null) => {

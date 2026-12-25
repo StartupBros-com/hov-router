@@ -94,6 +94,18 @@ describe("payload encryption", () => {
 		);
 	});
 
+	it("uses a valid key that has surrounding whitespace", async () => {
+		process.env.PAYLOAD_ENCRYPTION_KEY = ` ${VALID_HEX_KEY}\n`;
+		const mod = await loadFreshModule();
+		expect(await mod.encryptPayload('{"x":1}')).toStartWith("enc:");
+	});
+
+	it("treats a whitespace-only key as unset", async () => {
+		process.env.PAYLOAD_ENCRYPTION_KEY = " \n";
+		const mod = await loadFreshModule();
+		expect(await mod.encryptPayload('{"x":1}')).toBe('{"x":1}');
+	});
+
 	it("rejects a key with non-hex characters", async () => {
 		// Same length as a valid key, but contains non-hex chars.
 		process.env.PAYLOAD_ENCRYPTION_KEY =

@@ -1593,7 +1593,10 @@ export default async function startServer(options?: {
 
 	// Initialize payload encryption (no-op if PAYLOAD_ENCRYPTION_KEY is unset).
 	// This must run before any database operations that read/write payloads.
-	if (!(await initPayloadEncryption()) && process.env.PAYLOAD_ENCRYPTION_KEY) {
+	if (
+		!(await initPayloadEncryption()) &&
+		process.env.PAYLOAD_ENCRYPTION_KEY?.trim()
+	) {
 		console.error(
 			"PAYLOAD_ENCRYPTION_KEY is set but is not 64 hex characters. Fix it (openssl rand -hex 32) or unset it to store payloads in plaintext.",
 		);

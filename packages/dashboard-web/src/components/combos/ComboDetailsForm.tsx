@@ -7,23 +7,40 @@ import { Label } from "../ui/label";
 
 /** Name and description of a saved combo. Mount it keyed by the combo id. */
 export function ComboDetailsForm({ combo }: { combo: Combo }) {
-	const [name, setName] = useState(combo.name);
-	const [description, setDescription] = useState(combo.description ?? "");
+	// null means untouched, so the field follows the saved value.
+	const [nameDraft, setName] = useState<string | null>(null);
+	const [descriptionDraft, setDescription] = useState<string | null>(null);
 	const updateCombo = useUpdateCombo();
 
-	const unchanged =
-		name.trim() === combo.name && description === (combo.description ?? "");
+	const name = nameDraft ?? combo.name;
+	const description = descriptionDraft ?? combo.description ?? "";
+	const changes: { name?: string; description?: string } = {};
+	if (nameDraft !== null && nameDraft.trim() !== combo.name) {
+		changes.name = nameDraft.trim();
+	}
+	if (
+		descriptionDraft !== null &&
+		descriptionDraft.trim() !== (combo.description ?? "").trim()
+	) {
+		changes.description = descriptionDraft.trim();
+	}
+	const unchanged = Object.keys(changes).length === 0;
 
 	return (
 		<form
 			className="space-y-3"
 			onSubmit={(event) => {
 				event.preventDefault();
-				updateCombo.mutate({
-					id: combo.id,
-					name: name.trim(),
-					description: description.trim(),
-				});
+				updateCombo.mutate(
+					{ id: combo.id, ...changes },
+					{
+						// Keep whatever was typed while the save was in flight.
+						onSuccess: () => {
+							setName((now) => (now === nameDraft ? null : now));
+							setDescription((now) => (now === descriptionDraft ? null : now));
+						},
+					},
+				);
 			}}
 		>
 			<div className="space-y-2">

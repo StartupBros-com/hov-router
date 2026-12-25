@@ -74,6 +74,10 @@ describe("GET /api/requests date range", () => {
 		expect(await ids("from=59000")).toEqual(["req-60", "req-59"]);
 	});
 
+	it("treats an empty bound as absent", async () => {
+		expect(await ids("from=&to=")).toHaveLength(50);
+	});
+
 	it("returns the newest rows without bounds", async () => {
 		const all = await ids("limit=50");
 		expect(all).toHaveLength(50);

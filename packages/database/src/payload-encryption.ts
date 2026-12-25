@@ -43,7 +43,7 @@ export function initPayloadEncryption(): Promise<boolean> {
 }
 
 async function doInit(): Promise<boolean> {
-	const keyHex = process.env.PAYLOAD_ENCRYPTION_KEY;
+	const keyHex = process.env.PAYLOAD_ENCRYPTION_KEY?.trim();
 	if (!keyHex) {
 		log.info("PAYLOAD_ENCRYPTION_KEY not set — payloads stored in plaintext");
 		return false;
@@ -98,7 +98,7 @@ async function doInit(): Promise<boolean> {
 export async function encryptPayload(plaintext: string): Promise<string> {
 	await initPayloadEncryption();
 	if (!encryptionKey) {
-		if (process.env.PAYLOAD_ENCRYPTION_KEY) {
+		if (process.env.PAYLOAD_ENCRYPTION_KEY?.trim()) {
 			throw new Error(
 				"PAYLOAD_ENCRYPTION_KEY is set but unusable; refusing to store plaintext",
 			);

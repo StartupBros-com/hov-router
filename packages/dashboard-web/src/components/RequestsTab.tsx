@@ -688,7 +688,13 @@ export function RequestsTab() {
 					) : data?.requests.length === 0 ? (
 						<EmptyState title="No requests found" />
 					) : filteredRequests.length === 0 ? (
-						<EmptyState title="No requests match the selected filters" />
+						<EmptyState
+							title={
+								dateBounds.toMs === null
+									? "No requests match the selected filters"
+									: `No matches in the newest ${API_LIMITS.requestsDetail} requests of this range`
+							}
+						/>
 					) : (
 						<div className="space-y-2">
 							{filteredRequests.map((request) => {
