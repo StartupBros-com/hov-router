@@ -520,6 +520,10 @@ export async function handleResponsesRequest(
 		codexPassthrough.parallel_tool_calls = body.parallel_tool_calls;
 	if (body.store !== undefined) codexPassthrough.store = body.store;
 	if (body.text !== undefined) codexPassthrough.text = body.text;
+	// The 4096 the translation fills in is for admission only: the proxy sends
+	// the upstream its own limit, or none.
+	if (body.max_output_tokens == null)
+		codexPassthrough.output_limit_unset = true;
 	// Explicit opt-in selects response-id continuation for this lane. Other
 	// values leave the strategy unset and preserve full-history requests.
 	if (

@@ -219,6 +219,7 @@ import {
 	processProxyResponse,
 	type RateLimitObservation,
 } from "./response-processor";
+import { withResponsesOutputLimit } from "./responses-output-limit";
 import { isRetryable429 } from "./retryable-429";
 import type { DeterministicFailureCapabilityKey } from "./routing-attempt-ledger";
 import {
@@ -3671,8 +3672,14 @@ export async function proxyWithAccount(
 			assertAttemptPlanCapabilityIsCurrent(plan);
 			// Every send passes here, so this one call keeps Gemini's packed
 			// tool_use ids (#1132) away from every other upstream.
+			const source = await withoutForeignToolUseIdSignatures(
+				request,
+				plan.targetUrl,
+			);
 			const transformed = await plan.transformRequestBody(
-				await withoutForeignToolUseIdSignatures(request, plan.targetUrl),
+				isResponsesAdapterRequest(req.headers, ctx)
+					? await withResponsesOutputLimit(source, plan.providerName)
+					: source,
 			);
 			if (
 				!physicalModel ||

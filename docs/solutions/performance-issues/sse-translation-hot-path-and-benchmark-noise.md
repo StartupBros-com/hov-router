@@ -99,7 +99,7 @@ both are load-bearing:
 
 | | OpenAI Responses adapter | Codex provider |
 |---|---|---|
-| prefix | `event: ` / `data: ` (trailing space) | `event:` / `data:` (no space) |
+| prefix | `event:` / `data:`, value trimmed | `event:` / `data:` |
 | duplicate lines | **last** match wins | **first** match wins (`.find()`) |
 
 Merging them would silently change how one of the two providers reads frames.
