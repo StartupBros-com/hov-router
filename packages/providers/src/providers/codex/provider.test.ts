@@ -213,11 +213,11 @@ describe("Codex verified client identity", () => {
 
 describe("CodexProvider release identity", () => {
 	it("uses the exact upstream version and overwrites stale client identity", () => {
-		expect(CODEX_VERSION).toBe("0.156.0");
+		expect(CODEX_VERSION).toBe("0.180.0");
 
 		const provider = new CodexProvider();
 		expect(provider.buildUrl("/v1/models", "")).toBe(
-			"https://chatgpt.com/backend-api/codex/models?client_version=0.156.0",
+			"https://chatgpt.com/backend-api/codex/models?client_version=0.180.0",
 		);
 
 		const headers = provider.prepareHeaders(
@@ -228,9 +228,9 @@ describe("CodexProvider release identity", () => {
 			}),
 			"test-token",
 		);
-		expect(headers.get("Version")).toBe("0.156.0");
+		expect(headers.get("Version")).toBe("0.180.0");
 		expect(headers.get("User-Agent")).toBe(
-			"codex-cli/0.156.0 (Windows 10.0.26100; x64)",
+			"codex-cli/0.180.0 (Windows 10.0.26100; x64)",
 		);
 		expect(headers.get("originator")).toBe("codex_cli_rs");
 	});
