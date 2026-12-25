@@ -200,6 +200,57 @@ interface AccountAddFormProps {
 	onError: (error: string) => void;
 }
 
+const EMPTY_ACCOUNT = {
+	name: "",
+	mode: "claude-oauth" as
+		| "claude-oauth"
+		| "console"
+		| "zai"
+		| "minimax"
+		| "deepseek"
+		| "meta"
+		| "anthropic-compatible"
+		| "openai-compatible"
+		| "nanogpt"
+		| "vertex-ai"
+		| "bedrock"
+		| "kilo"
+		| "openrouter"
+		| "alibaba-coding-plan"
+		| "codex"
+		| "qwen"
+		| "ollama"
+		| "ollama-cloud",
+	priority: 0,
+	apiKey: "",
+	customEndpoint: "",
+	projectId: "",
+	region: "global",
+	profile: "",
+	awsRegion: "",
+	crossRegionMode: "geographic" as "geographic" | "global" | "regional",
+	customBedrockModel: "",
+	fableModel: "",
+	opusModel: "",
+	sonnetModel: "",
+	haikuModel: "",
+};
+
+const MODEL_FIELD_LABELS = {
+	fableModel: "Fable Model",
+	opusModel: "Opus Model",
+	sonnetModel: "Sonnet Model",
+	haikuModel: "Haiku Model",
+} as const;
+
+type AccountTextField =
+	| "name"
+	| "apiKey"
+	| "customEndpoint"
+	| "projectId"
+	| "customBedrockModel"
+	| keyof AccountModelMappingFields;
+
 export function AccountAddForm({
 	onAddAccount,
 	onCompleteAccount,
@@ -225,41 +276,7 @@ export function AccountAddForm({
 	const [authStep, setAuthStep] = useState<"form" | "code">("form");
 	const [authCode, setAuthCode] = useState("");
 	const [sessionId, setSessionId] = useState("");
-	const [newAccount, setNewAccount] = useState({
-		name: "",
-		mode: "claude-oauth" as
-			| "claude-oauth"
-			| "console"
-			| "zai"
-			| "minimax"
-			| "deepseek"
-			| "meta"
-			| "anthropic-compatible"
-			| "openai-compatible"
-			| "nanogpt"
-			| "vertex-ai"
-			| "bedrock"
-			| "kilo"
-			| "openrouter"
-			| "alibaba-coding-plan"
-			| "codex"
-			| "qwen"
-			| "ollama"
-			| "ollama-cloud",
-		priority: 0,
-		apiKey: "",
-		customEndpoint: "",
-		projectId: "",
-		region: "global",
-		profile: "",
-		awsRegion: "",
-		crossRegionMode: "geographic" as "geographic" | "global" | "regional",
-		customBedrockModel: "",
-		fableModel: "",
-		opusModel: "",
-		sonnetModel: "",
-		haikuModel: "",
-	});
+	const [newAccount, setNewAccount] = useState(EMPTY_ACCOUNT);
 	const currentRoutingDraft = buildAccountSetupRoutingDraft({
 		mode: newAccount.mode as AccountSetupMode,
 		priority: newAccount.priority,
@@ -736,6 +753,9 @@ export function AccountAddForm({
 				customEndpoint: newAccount.customEndpoint.trim(),
 			}),
 		};
+		const mappings = buildAccountModelMappings(newAccount);
+		const modelMappings =
+			Object.keys(mappings).length > 0 ? mappings : undefined;
 
 		if (newAccount.mode === "vertex-ai") {
 			if (!newAccount.projectId) {
@@ -785,18 +805,11 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for z.ai accounts");
 				return;
 			}
-			// Build model mappings from form fields
-			const zaiModelMappings = buildAccountModelMappings(newAccount);
 			// For z.ai accounts, we don't need OAuth flow
 			const identity = await onAddZaiAccount({
 				...accountParams,
 				apiKey: newAccount.apiKey,
-				...(newAccount.customEndpoint && {
-					customEndpoint: newAccount.customEndpoint.trim(),
-				}),
-				...(Object.keys(zaiModelMappings).length > 0 && {
-					modelMappings: zaiModelMappings,
-				}),
+				...(modelMappings && { modelMappings }),
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -822,13 +835,11 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for DeepSeek accounts");
 				return;
 			}
-			const modelMappings = buildAccountModelMappings(newAccount);
 			const identity = await onAddDeepseekAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -839,14 +850,12 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for Meta Model API accounts");
 				return;
 			}
-			const modelMappings = buildAccountModelMappings(newAccount);
 			const identity = await onAddMetaAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
 				customEndpoint: newAccount.customEndpoint || undefined,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -857,15 +866,13 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for NanoGPT accounts");
 				return;
 			}
-			const modelMappings = buildAccountModelMappings(newAccount);
 			// For NanoGPT accounts, we don't need OAuth flow
 			const identity = await onAddNanoGPTAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
 				customEndpoint: newAccount.customEndpoint || undefined,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -876,15 +883,11 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for Kilo Gateway accounts");
 				return;
 			}
-			const kiloModelMappings = buildAccountModelMappings(newAccount);
 			const identity = await onAddKiloAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
-				modelMappings:
-					Object.keys(kiloModelMappings).length > 0
-						? kiloModelMappings
-						: undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -897,13 +900,11 @@ export function AccountAddForm({
 				);
 				return;
 			}
-			const modelMappings = buildAccountModelMappings(newAccount);
 			const identity = await onAddAlibabaCodingPlanAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -914,13 +915,11 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for OpenRouter accounts");
 				return;
 			}
-			const modelMappings = buildAccountModelMappings(newAccount);
 			const identity = await onAddOpenRouterAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -933,16 +932,13 @@ export function AccountAddForm({
 				);
 				return;
 			}
-			const modelMappings = buildAccountModelMappings(newAccount);
-
 			// For Anthropic-compatible accounts, we don't need OAuth flow and use default tier
 			const identity = await onAddAnthropicCompatibleAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
 				customEndpoint: newAccount.customEndpoint || undefined,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -962,16 +958,13 @@ export function AccountAddForm({
 				return;
 			}
 
-			const modelMappings = buildAccountModelMappings(newAccount);
-
 			// For OpenAI-compatible accounts, we don't need OAuth flow
 			const identity = await onAddOpenAIAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
 				customEndpoint: newAccount.customEndpoint.trim(),
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 
 			await completeCreatedAccount(identity);
@@ -979,14 +972,11 @@ export function AccountAddForm({
 		}
 
 		if (newAccount.mode === "ollama") {
-			const modelMappings = buildAccountModelMappings(newAccount);
-
 			const identity = await onAddOllamaAccount({
 				name: newAccount.name,
 				priority: newAccount.priority,
 				customEndpoint: newAccount.customEndpoint || undefined,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -997,14 +987,11 @@ export function AccountAddForm({
 				abortDirectCreation("API key is required for Ollama Cloud");
 				return;
 			}
-			const modelMappings = buildAccountModelMappings(newAccount);
-
 			const identity = await onAddOllamaCloudAccount({
 				name: newAccount.name,
 				apiKey: newAccount.apiKey,
 				priority: newAccount.priority,
-				modelMappings:
-					Object.keys(modelMappings).length > 0 ? modelMappings : undefined,
+				modelMappings,
 			});
 			await completeCreatedAccount(identity);
 			return;
@@ -1076,23 +1063,7 @@ export function AccountAddForm({
 		setRoutingPreviews([]);
 		setRoutingSelections([]);
 		invalidateModelPreview();
-		setNewAccount({
-			name: "",
-			mode: "claude-oauth",
-			priority: 0,
-			apiKey: "",
-			customEndpoint: "",
-			projectId: "",
-			region: "global",
-			profile: "",
-			awsRegion: "",
-			crossRegionMode: "geographic",
-			customBedrockModel: "",
-			fableModel: "",
-			opusModel: "",
-			sonnetModel: "",
-			haikuModel: "",
-		});
+		setNewAccount({ ...EMPTY_ACCOUNT });
 		onSuccess(identity);
 	};
 
@@ -1116,25 +1087,66 @@ export function AccountAddForm({
 		setRoutingPreviews([]);
 		setRoutingSelections([]);
 		invalidateModelPreview();
-		setNewAccount({
-			name: "",
-			mode: "claude-oauth",
-			priority: 0,
-			apiKey: "",
-			customEndpoint: "",
-			projectId: "",
-			region: "global",
-			profile: "",
-			awsRegion: "",
-			crossRegionMode: "geographic",
-			customBedrockModel: "",
-			fableModel: "",
-			opusModel: "",
-			sonnetModel: "",
-			haikuModel: "",
-		});
+		setNewAccount({ ...EMPTY_ACCOUNT });
 		onCancel();
 	};
+
+	const setField =
+		(field: AccountTextField) => (event: React.ChangeEvent<HTMLInputElement>) =>
+			setNewAccount({ ...newAccount, [field]: event.target.value });
+
+	const apiKeyField = (provider: string, hint?: string) => (
+		<div className="space-y-2">
+			<Label htmlFor="apiKey">{`${provider} API Key`}</Label>
+			<Input
+				id="apiKey"
+				type="password"
+				value={newAccount.apiKey}
+				onChange={setField("apiKey")}
+				placeholder={`Enter your ${provider} API key`}
+			/>
+			{hint && <p className="text-xs text-muted-foreground">{hint}</p>}
+		</div>
+	);
+
+	const endpointField = (label: string, placeholder: string, hint?: string) => (
+		<div className="space-y-2">
+			<Label htmlFor="customEndpoint">{label}</Label>
+			<Input
+				id="customEndpoint"
+				type="url"
+				value={newAccount.customEndpoint}
+				onChange={setField("customEndpoint")}
+				placeholder={placeholder}
+			/>
+			{hint && <p className="text-xs text-muted-foreground">{hint}</p>}
+		</div>
+	);
+
+	const modelMappingFields = (
+		fields: Array<
+			[field: keyof AccountModelMappingFields, id: string, placeholder: string]
+		>,
+		list?: string,
+	) => (
+		<div className="space-y-2 pl-4">
+			{fields.map(([field, id, placeholder]) => (
+				<div key={field}>
+					<Label htmlFor={id} className="text-sm">
+						{MODEL_FIELD_LABELS[field]}
+					</Label>
+					<Input
+						id={id}
+						list={list}
+						value={newAccount[field]}
+						onChange={setField(field)}
+						placeholder={placeholder}
+						className="mt-1"
+					/>
+				</div>
+			))}
+		</div>
+	);
 
 	return (
 		<div className="space-y-4 mb-6 p-4 border rounded-lg">
@@ -1156,12 +1168,7 @@ export function AccountAddForm({
 							<Input
 								id="name"
 								value={newAccount.name}
-								onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-									setNewAccount({
-										...newAccount,
-										name: (e.target as HTMLInputElement).value,
-									})
-								}
+								onChange={setField("name")}
 								placeholder="e.g., work-account or user@example.com"
 							/>
 						</div>
@@ -1169,24 +1176,7 @@ export function AccountAddForm({
 							<Label htmlFor="mode">Mode</Label>
 							<Select
 								value={newAccount.mode}
-								onValueChange={(
-									value:
-										| "claude-oauth"
-										| "console"
-										| "zai"
-										| "minimax"
-										| "deepseek"
-										| "meta"
-										| "anthropic-compatible"
-										| "openai-compatible"
-										| "bedrock"
-										| "kilo"
-										| "openrouter"
-										| "codex"
-										| "qwen"
-										| "ollama"
-										| "ollama-cloud",
-								) => {
+								onValueChange={(value: typeof newAccount.mode) => {
 									invalidateModelPreview();
 									setNewAccount({ ...newAccount, mode: value });
 								}}
@@ -1373,12 +1363,7 @@ export function AccountAddForm({
 									<Input
 										id="projectId"
 										value={newAccount.projectId}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												projectId: (e.target as HTMLInputElement).value,
-											})
-										}
+										onChange={setField("projectId")}
 										placeholder="your-project-id"
 									/>
 									<p className="text-xs text-muted-foreground">
@@ -1537,13 +1522,7 @@ export function AccountAddForm({
 											<Input
 												id="customBedrockModel"
 												value={newAccount.customBedrockModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														customBedrockModel: (e.target as HTMLInputElement)
-															.value,
-													})
-												}
+												onChange={setField("customBedrockModel")}
 												placeholder="e.g., anthropic.claude-opus-4-6-v1:0"
 											/>
 											<p className="text-xs text-muted-foreground">
@@ -1566,21 +1545,7 @@ export function AccountAddForm({
 						)}
 						{newAccount.mode === "zai" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">z.ai API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your z.ai API key"
-									/>
-								</div>
+								{apiKeyField("z.ai")}
 								<div className="space-y-2">
 									<Label className="text-sm font-medium">
 										Model Mappings (Optional)
@@ -1589,130 +1554,23 @@ export function AccountAddForm({
 										Map Anthropic model names to z.ai-specific models. Leave
 										empty to use Claude models directly.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="zaiFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="zaiFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g. glm-4.5-flash"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g. glm-4.5-flash"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g. glm-4.5-flash"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g. glm-4.5-air"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										["fableModel", "zaiFableModel", "e.g. glm-4.5-flash"],
+										["opusModel", "opusModel", "e.g. glm-4.5-flash"],
+										["sonnetModel", "sonnetModel", "e.g. glm-4.5-flash"],
+										["haikuModel", "haikuModel", "e.g. glm-4.5-air"],
+									])}
 								</div>
 							</>
 						)}
-						{newAccount.mode === "minimax" && (
-							<div className="space-y-2">
-								<Label htmlFor="apiKey">Minimax API Key</Label>
-								<Input
-									id="apiKey"
-									type="password"
-									value={newAccount.apiKey}
-									onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-										setNewAccount({
-											...newAccount,
-											apiKey: (e.target as HTMLInputElement).value,
-										})
-									}
-									placeholder="Enter your Minimax API key"
-								/>
-							</div>
-						)}
+						{newAccount.mode === "minimax" && apiKeyField("Minimax")}
 						{newAccount.mode === "nanogpt" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">NanoGPT API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your NanoGPT API key"
-									/>
-								</div>
-								<div className="space-y-2">
-									<Label htmlFor="customEndpoint">
-										Custom Endpoint (Optional)
-									</Label>
-									<Input
-										id="customEndpoint"
-										type="url"
-										value={newAccount.customEndpoint}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												customEndpoint: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="https://nano-gpt.com/api (default)"
-									/>
-								</div>
+								{apiKeyField("NanoGPT")}
+								{endpointField(
+									"Custom Endpoint (Optional)",
+									"https://nano-gpt.com/api (default)",
+								)}
 								<div className="space-y-2">
 									<Label className="text-sm font-medium">
 										Model Mappings (Optional)
@@ -1721,99 +1579,25 @@ export function AccountAddForm({
 										Map Anthropic model names to NanoGPT-specific models. Leave
 										empty to use defaults.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="nanogptFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="nanogptFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="nanogpt-ultra (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="nanogpt-ultra (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="nanogpt-pro (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="nanogpt-lite (default)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										[
+											"fableModel",
+											"nanogptFableModel",
+											"nanogpt-ultra (default)",
+										],
+										["opusModel", "opusModel", "nanogpt-ultra (default)"],
+										["sonnetModel", "sonnetModel", "nanogpt-pro (default)"],
+										["haikuModel", "haikuModel", "nanogpt-lite (default)"],
+									])}
 								</div>
 							</>
 						)}
 						{newAccount.mode === "kilo" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">Kilo API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your Kilo API key"
-									/>
-									<p className="text-xs text-muted-foreground">
-										Endpoint: https://api.kilo.ai/api/gateway
-									</p>
-								</div>
+								{apiKeyField(
+									"Kilo",
+									"Endpoint: https://api.kilo.ai/api/gateway",
+								)}
 								<div className="space-y-2">
 									<Label className="text-sm font-medium">
 										Model Mappings (Optional)
@@ -1822,99 +1606,37 @@ export function AccountAddForm({
 										Map Anthropic model names to Kilo-specific models. Leave
 										empty to use defaults.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="kiloFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="kiloFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-fable (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="kiloOpusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="kiloOpusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-opus-4-6 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="kiloSonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="kiloSonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-sonnet-4-6 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="kiloHaikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="kiloHaikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-haiku-4-5 (default)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										[
+											"fableModel",
+											"kiloFableModel",
+											"e.g., anthropic/claude-fable (default)",
+										],
+										[
+											"opusModel",
+											"kiloOpusModel",
+											"e.g., anthropic/claude-opus-4-6 (default)",
+										],
+										[
+											"sonnetModel",
+											"kiloSonnetModel",
+											"e.g., anthropic/claude-sonnet-4-6 (default)",
+										],
+										[
+											"haikuModel",
+											"kiloHaikuModel",
+											"e.g., anthropic/claude-haiku-4-5 (default)",
+										],
+									])}
 								</div>
 							</>
 						)}
 						{newAccount.mode === "openrouter" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">OpenRouter API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your OpenRouter API key"
-									/>
-									<p className="text-xs text-muted-foreground">
-										Endpoint: https://openrouter.ai/api/v1
-									</p>
-								</div>
+								{apiKeyField(
+									"OpenRouter",
+									"Endpoint: https://openrouter.ai/api/v1",
+								)}
 								<div className="space-y-2">
 									<Label className="text-sm font-medium">
 										Model Mappings (Optional)
@@ -1923,99 +1645,37 @@ export function AccountAddForm({
 										Map Anthropic model names to OpenRouter-specific models.
 										Leave empty to pass model names through unchanged.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="openRouterFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="openRouterFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-fable"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-opus-4-5"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-sonnet-4-5"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., anthropic/claude-haiku-4-5"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										[
+											"fableModel",
+											"openRouterFableModel",
+											"e.g., anthropic/claude-fable",
+										],
+										[
+											"opusModel",
+											"opusModel",
+											"e.g., anthropic/claude-opus-4-5",
+										],
+										[
+											"sonnetModel",
+											"sonnetModel",
+											"e.g., anthropic/claude-sonnet-4-5",
+										],
+										[
+											"haikuModel",
+											"haikuModel",
+											"e.g., anthropic/claude-haiku-4-5",
+										],
+									])}
 								</div>
 							</>
 						)}
 						{newAccount.mode === "alibaba-coding-plan" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">Alibaba Coding Plan API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your Alibaba Coding Plan API key"
-									/>
-									<p className="text-xs text-muted-foreground">
-										Endpoint: https://bailian-singapore-cs.alibabacloud.com
-									</p>
-								</div>
+								{apiKeyField(
+									"Alibaba Coding Plan",
+									"Endpoint: https://bailian-singapore-cs.alibabacloud.com",
+								)}
 								<div className="space-y-2">
 									<Label className="text-sm font-medium">
 										Model Mappings (Optional)
@@ -2024,212 +1684,72 @@ export function AccountAddForm({
 										Map Anthropic model names to Alibaba-specific models. Leave
 										empty to use defaults.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="alibabaFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="alibabaFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., qwen-max (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="alibabaOpusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="alibabaOpusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., qwen-max (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="alibabaSonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="alibabaSonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., qwen-plus (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="alibabaHaikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="alibabaHaikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="e.g., qwen-turbo (default)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										[
+											"fableModel",
+											"alibabaFableModel",
+											"e.g., qwen-max (default)",
+										],
+										[
+											"opusModel",
+											"alibabaOpusModel",
+											"e.g., qwen-max (default)",
+										],
+										[
+											"sonnetModel",
+											"alibabaSonnetModel",
+											"e.g., qwen-plus (default)",
+										],
+										[
+											"haikuModel",
+											"alibabaHaikuModel",
+											"e.g., qwen-turbo (default)",
+										],
+									])}
 								</div>
 							</>
 						)}
 						{newAccount.mode === "anthropic-compatible" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">Anthropic-Compatible API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your Anthropic-Compatible API key"
-									/>
-								</div>
-								<div className="space-y-2">
-									<Label htmlFor="customEndpoint">
-										Custom Endpoint URL (Optional)
-									</Label>
-									<Input
-										id="customEndpoint"
-										type="url"
-										value={newAccount.customEndpoint}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												customEndpoint: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="https://api.anthropic-compatible.com"
-									/>
-								</div>
+								{apiKeyField("Anthropic-Compatible")}
+								{endpointField(
+									"Custom Endpoint URL (Optional)",
+									"https://api.anthropic-compatible.com",
+								)}
 								<div className="space-y-2">
 									<Label>Model Mappings (Optional)</Label>
 									<p className="text-xs text-muted-foreground mb-2">
 										Map Anthropic model names to provider-specific models. Leave
 										empty to use defaults.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label
-												htmlFor="anthropicCompatibleFableModel"
-												className="text-sm"
-											>
-												Fable Model
-											</Label>
-											<Input
-												id="anthropicCompatibleFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="claude-fable (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="claude-3-opus-20240229 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="claude-3-sonnet-20240229 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="claude-3-haiku-20240307 (default)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										[
+											"fableModel",
+											"anthropicCompatibleFableModel",
+											"claude-fable (default)",
+										],
+										[
+											"opusModel",
+											"opusModel",
+											"claude-3-opus-20240229 (default)",
+										],
+										[
+											"sonnetModel",
+											"sonnetModel",
+											"claude-3-sonnet-20240229 (default)",
+										],
+										[
+											"haikuModel",
+											"haikuModel",
+											"claude-3-haiku-20240307 (default)",
+										],
+									])}
 								</div>
 							</>
 						)}
 						{newAccount.mode === "deepseek" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">DeepSeek API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: event.currentTarget.value,
-											})
-										}
-										placeholder="Enter your DeepSeek API key"
-									/>
-								</div>
+								{apiKeyField("DeepSeek")}
 								<p className="text-xs text-muted-foreground">
 									Uses the fixed endpoint https://api.deepseek.com/anthropic.
 								</p>
@@ -2247,14 +1767,7 @@ export function AccountAddForm({
 												<Input
 													id={`deepseek-${family}`}
 													value={newAccount[`${family}Model`]}
-													onChange={(
-														event: React.ChangeEvent<HTMLInputElement>,
-													) =>
-														setNewAccount({
-															...newAccount,
-															[`${family}Model`]: event.currentTarget.value,
-														})
-													}
+													onChange={setField(`${family}Model`)}
 												/>
 											</div>
 										),
@@ -2265,114 +1778,27 @@ export function AccountAddForm({
 
 						{newAccount.mode === "meta" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">Meta Model API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your Meta Model API key"
-									/>
-								</div>
-								<div className="space-y-2">
-									<Label htmlFor="customEndpoint">
-										Custom Endpoint URL (Optional)
-									</Label>
-									<Input
-										id="customEndpoint"
-										type="url"
-										value={newAccount.customEndpoint}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												customEndpoint: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="https://api.meta.ai"
-									/>
-								</div>
+								{apiKeyField("Meta Model")}
+								{endpointField(
+									"Custom Endpoint URL (Optional)",
+									"https://api.meta.ai",
+								)}
 								<div className="space-y-2">
 									<Label>Model Mappings (Optional)</Label>
 									<p className="text-xs text-muted-foreground mb-2">
 										Map Anthropic model names to Meta models. Leave empty to
 										default to muse-spark-1.2.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="metaFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="metaFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="muse-spark-1.2 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="muse-spark-1.2 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="muse-spark-1.2 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="muse-spark-1.2 (default)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										[
+											"fableModel",
+											"metaFableModel",
+											"muse-spark-1.2 (default)",
+										],
+										["opusModel", "opusModel", "muse-spark-1.2 (default)"],
+										["sonnetModel", "sonnetModel", "muse-spark-1.2 (default)"],
+										["haikuModel", "haikuModel", "muse-spark-1.2 (default)"],
+									])}
 								</div>
 							</>
 						)}
@@ -2462,308 +1888,77 @@ export function AccountAddForm({
 										Map Anthropic model names to provider-specific models. Leave
 										empty to use defaults.
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												list="openai-compatible-model-options"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="openai/gpt-5 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="openAiFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="openAiFableModel"
-												list="openai-compatible-model-options"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="openai/gpt-5 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												list="openai-compatible-model-options"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="openai/gpt-5 (default)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												list="openai-compatible-model-options"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="openai/gpt-5-mini (default)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields(
+										[
+											["opusModel", "opusModel", "openai/gpt-5 (default)"],
+											[
+												"fableModel",
+												"openAiFableModel",
+												"openai/gpt-5 (default)",
+											],
+											["sonnetModel", "sonnetModel", "openai/gpt-5 (default)"],
+											[
+												"haikuModel",
+												"haikuModel",
+												"openai/gpt-5-mini (default)",
+											],
+										],
+										"openai-compatible-model-options",
+									)}
 								</div>
 							</>
 						)}
 						{newAccount.mode === "ollama" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="customEndpoint">
-										Ollama Endpoint URL (Optional)
-									</Label>
-									<Input
-										id="customEndpoint"
-										type="url"
-										value={newAccount.customEndpoint}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												customEndpoint: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="http://localhost:11434"
-									/>
-									<p className="text-xs text-muted-foreground">
-										Leave empty to use default http://localhost:11434. Requires
-										Ollama v0.14.0+.
-									</p>
-								</div>
+								{endpointField(
+									"Ollama Endpoint URL (Optional)",
+									"http://localhost:11434",
+									"Leave empty to use default http://localhost:11434. Requires Ollama v0.14.0+.",
+								)}
 								<div className="space-y-2">
 									<Label>Model Mappings (Optional)</Label>
 									<p className="text-xs text-muted-foreground mb-2">
 										Map Anthropic model names to Ollama model names (e.g.
 										qwen3-coder, llama3.3).
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="qwen3-coder (example)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="ollamaFableModel" className="text-sm">
-												Fable Model
-											</Label>
-											<Input
-												id="ollamaFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="qwen3-coder (example)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="qwen3-coder (example)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="llama3.3 (example)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										["opusModel", "opusModel", "qwen3-coder (example)"],
+										["fableModel", "ollamaFableModel", "qwen3-coder (example)"],
+										["sonnetModel", "sonnetModel", "qwen3-coder (example)"],
+										["haikuModel", "haikuModel", "llama3.3 (example)"],
+									])}
 								</div>
 							</>
 						)}
 						{newAccount.mode === "ollama-cloud" && (
 							<>
-								<div className="space-y-2">
-									<Label htmlFor="apiKey">Ollama Cloud API Key</Label>
-									<Input
-										id="apiKey"
-										type="password"
-										value={newAccount.apiKey}
-										onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-											setNewAccount({
-												...newAccount,
-												apiKey: (e.target as HTMLInputElement).value,
-											})
-										}
-										placeholder="Enter your Ollama Cloud API key"
-									/>
-								</div>
+								{apiKeyField("Ollama Cloud")}
 								<div className="space-y-2">
 									<Label>Model Mappings (Optional)</Label>
 									<p className="text-xs text-muted-foreground mb-2">
 										Map Anthropic model names to Ollama model names (e.g.
 										qwen3-coder, llama3.3).
 									</p>
-									<div className="space-y-2 pl-4">
-										<div>
-											<Label htmlFor="opusModel" className="text-sm">
-												Opus Model
-											</Label>
-											<Input
-												id="opusModel"
-												value={newAccount.opusModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														opusModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="qwen3-coder (example)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label
-												htmlFor="ollamaCloudFableModel"
-												className="text-sm"
-											>
-												Fable Model
-											</Label>
-											<Input
-												id="ollamaCloudFableModel"
-												value={newAccount.fableModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														fableModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="qwen3-coder (example)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="sonnetModel" className="text-sm">
-												Sonnet Model
-											</Label>
-											<Input
-												id="sonnetModel"
-												value={newAccount.sonnetModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														sonnetModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="qwen3-coder (example)"
-												className="mt-1"
-											/>
-										</div>
-										<div>
-											<Label htmlFor="haikuModel" className="text-sm">
-												Haiku Model
-											</Label>
-											<Input
-												id="haikuModel"
-												value={newAccount.haikuModel}
-												onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-													setNewAccount({
-														...newAccount,
-														haikuModel: (e.target as HTMLInputElement).value,
-													})
-												}
-												placeholder="llama3.3 (example)"
-												className="mt-1"
-											/>
-										</div>
-									</div>
+									{modelMappingFields([
+										["opusModel", "opusModel", "qwen3-coder (example)"],
+										[
+											"fableModel",
+											"ollamaCloudFableModel",
+											"qwen3-coder (example)",
+										],
+										["sonnetModel", "sonnetModel", "qwen3-coder (example)"],
+										["haikuModel", "haikuModel", "llama3.3 (example)"],
+									])}
 								</div>
 							</>
 						)}
 						{(newAccount.mode === "claude-oauth" ||
-							newAccount.mode === "console") && (
-							<div className="space-y-2">
-								<Label htmlFor="customEndpoint">
-									Custom Endpoint URL (Optional)
-								</Label>
-								<Input
-									id="customEndpoint"
-									type="url"
-									value={newAccount.customEndpoint}
-									onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-										setNewAccount({
-											...newAccount,
-											customEndpoint: (e.target as HTMLInputElement).value,
-										})
-									}
-									placeholder="https://api.anthropic.com"
-								/>
-								<p className="text-xs text-muted-foreground">
-									Leave empty to use default Anthropic endpoint. Must be a valid
-									URL.
-								</p>
-							</div>
-						)}
+							newAccount.mode === "console") &&
+							endpointField(
+								"Custom Endpoint URL (Optional)",
+								"https://api.anthropic.com",
+								"Leave empty to use default Anthropic endpoint. Must be a valid URL.",
+							)}
 						<div className="space-y-2">
 							<Label htmlFor="priority">Priority</Label>
 							<Select
