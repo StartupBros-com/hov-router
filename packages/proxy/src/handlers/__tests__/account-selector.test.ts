@@ -52,9 +52,10 @@ const { getCodexCatalogLineTarget, getCodexCatalogRoleTarget } = await import(
 const {
 	FORCE_ROUTE_RETRY_HORIZON_MS,
 	ForceRouteUnavailableError,
-	forceRouteCapacityReopensAt,
+	capacityProviderReset,
 	deriveAffinityLaneKey,
 	isRestartStableAffinityLane,
+	providerResetOptions,
 	getClientVisibleServerToolAccountId,
 	getCapacityDeferredModelRoutes,
 	getNativeConstraintRemovedAccountIds,
@@ -5045,29 +5046,24 @@ describe("selectAccountsForRequest — model-lane hard capacity", () => {
 			evidenceExpiresAt: now + 60_000,
 		});
 		const far = now + FORCE_ROUTE_RETRY_HORIZON_MS + 1;
+		const reopensAt = (blockers: Parameters<typeof capacityProviderReset>[0]) =>
+			providerResetOptions(capacityProviderReset(blockers, now), now)
+				.reopensAt ?? null;
 
 		// Every blocker must clear, so the latest provider reset is the lower bound.
 		expect(
-			forceRouteCapacityReopensAt(
-				[
-					blocker("usage_snapshot", now + 60_000),
-					blocker("extra_usage_hold", far),
-				],
-				now,
-			),
+			reopensAt([
+				blocker("usage_snapshot", now + 60_000),
+				blocker("extra_usage_hold", far),
+			]),
 		).toBe(far);
 		// A local reactive cooldown never makes the route final, however long.
+		expect(reopensAt([blocker("reactive_marker", far * 2)])).toBeNull();
+		expect(reopensAt([blocker("usage_snapshot", null)])).toBeNull();
 		expect(
-			forceRouteCapacityReopensAt([blocker("reactive_marker", far * 2)], now),
-		).toBeNull();
-		expect(
-			forceRouteCapacityReopensAt([blocker("usage_snapshot", null)], now),
-		).toBeNull();
-		expect(
-			forceRouteCapacityReopensAt(
-				[blocker("usage_snapshot", now + FORCE_ROUTE_RETRY_HORIZON_MS)],
-				now,
-			),
+			reopensAt([
+				blocker("usage_snapshot", now + FORCE_ROUTE_RETRY_HORIZON_MS),
+			]),
 		).toBeNull();
 	});
 

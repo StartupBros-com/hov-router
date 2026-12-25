@@ -316,6 +316,9 @@ function forceRouteUnavailableResponse(
 				message,
 				...(routeProfile ? {} : { account_id: error.accountId }),
 				reason: error.reason,
+				...(error.resetsAt === null
+					? {}
+					: { resets_at: Math.ceil(error.resetsAt / 1000) }),
 			},
 		}),
 		{ status: 503, headers },

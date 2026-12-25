@@ -948,6 +948,8 @@ export class ForceRouteUnavailableError extends Error {
 	readonly retryable: boolean;
 	/** Earliest time a capacity-closed forced account can serve again, if known. */
 	readonly reopensAt: number | null;
+	/** The provider-stated reset, however near; `reopensAt` is set only past the retry horizon. */
+	readonly resetsAt: number | null;
 
 	constructor(
 		accountId: string,
@@ -955,6 +957,7 @@ export class ForceRouteUnavailableError extends Error {
 		options: {
 			readonly retryable?: boolean;
 			readonly reopensAt?: number | null;
+			readonly resetsAt?: number | null;
 		} = {},
 	) {
 		super(`Force-routed account unavailable: ${reason}`);
@@ -964,6 +967,7 @@ export class ForceRouteUnavailableError extends Error {
 		this.retryable =
 			options.retryable ?? !CONFIGURATION_FORCE_ROUTE_REASONS.has(reason);
 		this.reopensAt = options.reopensAt ?? null;
+		this.resetsAt = options.resetsAt ?? null;
 	}
 }
 
@@ -976,13 +980,12 @@ export class ForceRouteUnavailableError extends Error {
 export const FORCE_ROUTE_RETRY_HORIZON_MS = 6 * 60 * 60 * 1000;
 
 /**
- * When a provider-reported reset keeps a capacity-excluded forced account
- * closed past the retry horizon, the earliest time it can serve again;
- * otherwise null. The account reopens only after every blocker clears, so the
- * latest reported reset is a lower bound. Reactive markers are local cooldown
- * guesses, not provider resets, and never make a route final.
+ * The provider-reported reset of a capacity-excluded account, or null. The
+ * account reopens only after every blocker clears, so the latest reported
+ * reset is a lower bound. Reactive markers are local cooldown guesses, not
+ * provider resets.
  */
-export function forceRouteCapacityReopensAt(
+export function capacityProviderReset(
 	blockers: readonly RoutingCapacityBlocker[],
 	now: number,
 ): number | null {
@@ -990,18 +993,30 @@ export function forceRouteCapacityReopensAt(
 	for (const blocker of blockers) {
 		if (blocker.source === "reactive_marker") continue;
 		const reset = blocker.resetAtMs;
-		if (reset === null || !Number.isFinite(reset)) continue;
+		if (reset === null || !Number.isFinite(reset) || reset <= now) continue;
 		if (latest === null || reset > latest) latest = reset;
 	}
-	return latest !== null && latest - now > FORCE_ROUTE_RETRY_HORIZON_MS
-		? latest
-		: null;
+	return latest;
+}
+
+/**
+ * What a refusal says about a provider reset: when it is, and, once it is past
+ * the retry horizon, that retrying cannot reach it (#934, #1166).
+ */
+export function providerResetOptions(
+	resetsAt: number | null,
+	now: number,
+): { retryable?: false; reopensAt?: number; resetsAt?: number } {
+	if (resetsAt === null) return {};
+	return resetsAt - now > FORCE_ROUTE_RETRY_HORIZON_MS
+		? { retryable: false, reopensAt: resetsAt, resetsAt }
+		: { resetsAt };
 }
 
 /**
  * Bench reasons whose `rate_limited_until` is the Router's own cooldown guess
  * rather than a reset the provider stated. Like reactive markers in
- * `forceRouteCapacityReopensAt`, they never make a route final.
+ * `capacityProviderReset`, they never make a route final.
  */
 const LOCAL_COOLDOWN_BENCH_REASONS: ReadonlySet<RateLimitReason> = new Set([
 	"upstream_429_no_reset_probe_cooldown",
@@ -1010,23 +1025,49 @@ const LOCAL_COOLDOWN_BENCH_REASONS: ReadonlySet<RateLimitReason> = new Set([
 ]);
 
 /**
- * When a forced account is benched until a provider-stated reset past the
- * retry horizon, that reset; otherwise null. The same rule as
- * `forceRouteCapacityReopensAt` (#934), for the bench that `isAccountAvailable`
- * refuses before capacity is evaluated (#1166). The Router's own cooldowns
- * ramp to minutes (`RATE_LIMIT_BACKOFF_MAX_MS`), so in practice only a
- * provider reset reaches the horizon; the reason check keeps a long local
- * override from being reported as a reset.
+ * The provider-stated reset an account is benched until, or null. The Router's
+ * own cooldowns ramp to minutes (`RATE_LIMIT_BACKOFF_MAX_MS`); the reason check
+ * keeps one from being reported as a reset.
  */
-export function forceRouteBenchReopensAt(
+function benchProviderReset(
 	account: Pick<Account, "rate_limited_until" | "rate_limited_reason">,
 	now: number,
 ): number | null {
 	const until = account.rate_limited_until;
-	if (until == null || !Number.isFinite(until)) return null;
+	if (until == null || !Number.isFinite(until) || until <= now) return null;
 	const reason = account.rate_limited_reason ?? null;
-	if (reason === null || LOCAL_COOLDOWN_BENCH_REASONS.has(reason)) return null;
-	return until - now > FORCE_ROUTE_RETRY_HORIZON_MS ? until : null;
+	return reason === null || LOCAL_COOLDOWN_BENCH_REASONS.has(reason)
+		? null
+		: until;
+}
+
+/**
+ * When a route's whole pool is closed until provider-stated resets, the
+ * earliest of them; otherwise null. One account that could return without a
+ * stated reset (a local cooldown, or a pause that ends by itself) leaves the
+ * reopening unknown. An account only an operator can bring back does not count.
+ */
+function poolProviderReset(
+	meta: RequestMeta,
+	accounts: readonly Account[],
+	now: number,
+): number | null {
+	const excluded = getRoutingCapacityContext(meta)?.exclusions ?? [];
+	let earliest: number | null = null;
+	for (const account of accounts) {
+		if (needsOperatorToResume(account)) continue;
+		if (account.paused) return null;
+		const reset = isAccountAvailable(account, now)
+			? capacityProviderReset(
+					excluded.find((entry) => entry.accountId === account.id)
+						?.exclusions ?? [],
+					now,
+				)
+			: benchProviderReset(account, now);
+		if (reset === null) return null;
+		if (earliest === null || reset < earliest) earliest = reset;
+	}
+	return earliest;
 }
 
 // Module-level WeakMap to store combo slot info per RequestMeta
@@ -3075,8 +3116,11 @@ function capabilityRouteUnavailable(
 	meta: RequestMeta,
 	matchingAccounts: readonly Account[],
 	poolAccounts?: readonly Account[],
+	/** `poolProviderReset` of the whole pool, when the caller weighed all of it. */
+	resetsAt: number | null = null,
 ): ForceRouteUnavailableError {
 	const accountId = meta.routeProfileId?.trim() || "capability-route";
+	const resetOptions = providerResetOptions(resetsAt, Date.now());
 	if (matchingAccounts.length === 0) {
 		if (
 			poolAccounts !== undefined &&
@@ -3104,11 +3148,13 @@ function capabilityRouteUnavailable(
 		return new ForceRouteUnavailableError(
 			accountId,
 			"account_capacity_exhausted",
+			resetOptions,
 		);
 	}
 	return new ForceRouteUnavailableError(
 		accountId,
 		"rate_limited_or_unavailable",
+		resetOptions,
 	);
 }
 
@@ -3861,15 +3907,19 @@ async function selectAccountsForRequestInternal(
 				if (!available) {
 					// A bench until a far provider reset cannot clear while the client
 					// retries, so tell it to stop and when to return.
-					const reopensAt = forcedAccount.paused
-						? null
-						: forceRouteBenchReopensAt(forcedAccount, Date.now());
+					const now = Date.now();
 					throw new ForceRouteUnavailableError(
 						forcedAccountId,
 						forcedAccount.paused ? "paused" : "rate_limited_or_unavailable",
-						reopensAt === null
-							? { retryable: !needsOperatorToResume(forcedAccount) }
-							: { retryable: false, reopensAt },
+						{
+							retryable: !needsOperatorToResume(forcedAccount),
+							...(forcedAccount.paused
+								? {}
+								: providerResetOptions(
+										benchProviderReset(forcedAccount, now),
+										now,
+									)),
+						},
 					);
 				}
 
@@ -3913,16 +3963,15 @@ async function selectAccountsForRequestInternal(
 						);
 						// A usage reset days away (a spent weekly window) cannot clear
 						// while the client retries, so tell it to stop and when to return.
-						const reopensAt = forceRouteCapacityReopensAt(
-							evaluation.blockers,
-							now,
-						);
 						throw new ForceRouteUnavailableError(
 							forcedAccountId,
 							accountWide
 								? "account_capacity_exhausted"
 								: "model_capacity_exhausted",
-							reopensAt === null ? {} : { retryable: false, reopensAt },
+							providerResetOptions(
+								capacityProviderReset(evaluation.blockers, now),
+								now,
+							),
 						);
 					}
 					meta.hardExcludedAccountIds = null;
@@ -4205,7 +4254,12 @@ async function selectAccountsForRequestInternal(
 				return selectGlobalHelperFallback();
 			}
 			refuseIfNativeRemoved();
-			throw capabilityRouteUnavailable(meta, matchingAccounts);
+			throw capabilityRouteUnavailable(
+				meta,
+				matchingAccounts,
+				undefined,
+				poolProviderReset(meta, matchingAccounts, Date.now()),
+			);
 		}
 		return available;
 	}

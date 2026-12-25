@@ -316,6 +316,118 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 		]);
 	});
 
+	describe("when every Codex account of the pool has spent its usage", () => {
+		const HOUR = 3_600_000;
+		const spendWeek = (accountId: string, hoursUntilReset: number) => {
+			const resetAt = new Date(
+				Math.floor(Date.now() / 1000) * 1000 + hoursUntilReset * HOUR,
+			);
+			usageCache.set(accountId, {
+				five_hour: { utilization: 0, resets_at: null },
+				seven_day: { utilization: 100, resets_at: resetAt.toISOString() },
+			} as never);
+			return resetAt;
+		};
+		const refuse = async (accounts: Account[]) => {
+			const requests = installUpstream();
+			const { response, body } = await proxyModel(
+				makeCtx({ accounts }),
+				CLAUDE_SONNET_5,
+				"gpt-6-astra",
+				{ status: 503 },
+			);
+			expect(requests).toHaveLength(0);
+			return {
+				shouldRetry: response.headers.get("x-should-retry"),
+				error: JSON.parse(body).error as Record<string, unknown>,
+			};
+		};
+
+		it("dates the refusal by the account that reopens first", async () => {
+			spendWeek("codex-1", 72);
+			const first = spendWeek("codex-2", 40);
+
+			const { shouldRetry, error } = await refuse([
+				makeCodexAccount(),
+				makeCodexAccount({ id: "codex-2" }),
+			]);
+
+			expect(shouldRetry).toBe("false");
+			expect(error).toMatchObject({
+				type: "force_route_unavailable",
+				reason: "account_capacity_exhausted",
+				resets_at: first.getTime() / 1000,
+			});
+			expect(error.message).toContain(first.toISOString());
+		});
+
+		it("counts an account benched until a provider reset", async () => {
+			spendWeek("codex-1", 72);
+			const until = Math.floor(Date.now() / 1000) * 1000 + 30 * HOUR;
+
+			const { shouldRetry, error } = await refuse([
+				makeCodexAccount(),
+				makeCodexAccount({
+					id: "codex-2",
+					rate_limited_until: until,
+					rate_limited_reason: "upstream_429_with_reset",
+				}),
+			]);
+
+			expect(shouldRetry).toBe("false");
+			expect(error.resets_at).toBe(until / 1000);
+		});
+
+		it("keeps a near reset worth retrying, and still names it", async () => {
+			const reset = spendWeek("codex-1", 2);
+
+			const { shouldRetry, error } = await refuse([makeCodexAccount()]);
+
+			expect(shouldRetry).toBeNull();
+			expect(error.resets_at).toBe(reset.getTime() / 1000);
+		});
+
+		it.each([
+			[
+				"is on a cooldown the Router guessed",
+				{
+					rate_limited_until: Date.now() + 10 * 60_000,
+					rate_limited_reason: "upstream_529_overloaded_no_reset",
+				},
+			],
+			[
+				"is in a pause that ends by itself",
+				{ paused: true, pause_reason: "overage" },
+			],
+		] as const)("gives no reset time while an account %s", async (_label, state) => {
+			spendWeek("codex-1", 72);
+
+			const { shouldRetry, error } = await refuse([
+				makeCodexAccount(),
+				makeCodexAccount({ id: "codex-2", ...state }),
+			]);
+
+			expect(shouldRetry).toBeNull();
+			expect(error).not.toHaveProperty("resets_at");
+		});
+
+		it("ignores an account that only an operator can bring back", async () => {
+			const reset = spendWeek("codex-1", 72);
+
+			const { shouldRetry, error } = await refuse([
+				makeCodexAccount(),
+				makeCodexAccount({
+					id: "codex-2",
+					paused: true,
+					pause_reason: "manual",
+				}),
+			]);
+
+			expect(shouldRetry).toBe("false");
+			expect(error.resets_at).toBe(reset.getTime() / 1000);
+		});
+	});
+
 	it.each([
 		"fallback",
 		"five-hour",
