@@ -16,6 +16,7 @@ import { DeviceSetupJobCoordinator } from "./components/accounts/DeviceSetupJobC
 import { AlertsTab } from "./components/alerts/AlertsTab";
 import { CombosTab } from "./components/combos/CombosTab";
 import { DebugPanel } from "./components/DebugPanel";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { LogsTab } from "./components/LogsTab";
 import { Navigation } from "./components/navigation";
 import { OverviewTab } from "./components/OverviewTab";
@@ -328,25 +329,30 @@ export function App() {
 							{/* Pages mount only once auth is settled; until then, keep the current page's header in place. */}
 							{!isCheckingAuth && isAuthenticated ? (
 								<div className="animate-in fade-in-0 duration-200">
-									<Routes>
-										{ROUTES.map((route) => (
+									{/* A page that throws keeps the navigation; leaving it clears the error. */}
+									<ErrorBoundary key={location.pathname}>
+										<Routes>
+											{ROUTES.map((route) => (
+												<Route
+													key={route.path}
+													path={route.path}
+													element={route.element}
+												/>
+											))}
 											<Route
-												key={route.path}
-												path={route.path}
-												element={route.element}
+												path="/api-keys"
+												element={<Navigate to="/keys" replace />}
 											/>
-										))}
-										<Route
-											path="/api-keys"
-											element={<Navigate to="/keys" replace />}
-										/>
-										{/* The Insights page was removed in 7.0.0; its alert list lives on Alerts. */}
-										<Route
-											path="/insights"
-											element={<Navigate to={PAGE_META.alerts.path} replace />}
-										/>
-										<Route path="*" element={<Navigate to="/" replace />} />
-									</Routes>
+											{/* The Insights page was removed in 7.0.0; its alert list lives on Alerts. */}
+											<Route
+												path="/insights"
+												element={
+													<Navigate to={PAGE_META.alerts.path} replace />
+												}
+											/>
+											<Route path="*" element={<Navigate to="/" replace />} />
+										</Routes>
+									</ErrorBoundary>
 								</div>
 							) : (
 								<PageHeader

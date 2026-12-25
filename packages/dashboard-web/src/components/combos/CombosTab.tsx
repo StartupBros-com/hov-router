@@ -16,6 +16,7 @@ import { EmptyState, ErrorState, LoadingState } from "../ui/state";
 import { ComboCard, type ComboFamilyRoutingCardState } from "./ComboCard";
 import { ComboDialog } from "./ComboDialog";
 import { CombosIntroCard } from "./CombosIntroCard";
+import { DeleteComboDialog } from "./DeleteComboDialog";
 import { FamilyActivationSection } from "./FamilyActivationSection";
 import {
 	type FamilyRoutingProjection,
@@ -68,6 +69,10 @@ export function CombosTab() {
 	const [editDialogComboId, setEditDialogComboId] = useState<string | null>(
 		null,
 	);
+	const [comboToDelete, setComboToDelete] = useState<{
+		id: string;
+		name: string;
+	} | null>(null);
 	const combosQuery = useCombos();
 	const { formatError } = useApiError();
 	const familiesQuery = useFamilies();
@@ -143,7 +148,7 @@ export function CombosTab() {
 										routingProjections,
 									)}
 									onEdit={() => setEditDialogComboId(combo.id)}
-									onDelete={() => deleteCombo.mutate(combo.id)}
+									onDelete={() => setComboToDelete(combo)}
 									onToggleEnabled={(enabled) =>
 										updateCombo.mutate({ id: combo.id, enabled })
 									}
@@ -152,6 +157,17 @@ export function CombosTab() {
 						</div>
 					)}
 				</div>
+
+				{comboToDelete && (
+					<DeleteComboDialog
+						comboName={comboToDelete.name}
+						onCancel={() => setComboToDelete(null)}
+						onConfirm={() => {
+							deleteCombo.mutate(comboToDelete.id);
+							setComboToDelete(null);
+						}}
+					/>
+				)}
 
 				<ComboDialog
 					isOpen={isCreateDialogOpen}

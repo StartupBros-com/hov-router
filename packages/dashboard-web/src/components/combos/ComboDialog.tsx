@@ -13,6 +13,7 @@ import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { ErrorState, LoadingState } from "../ui/state";
 import { SwitchRow } from "../ui/switch-row";
+import { ComboDetailsForm } from "./ComboDetailsForm";
 import { ComboSlotBuilder } from "./ComboSlotBuilder";
 
 interface ComboDialogProps {
@@ -70,7 +71,7 @@ export function ComboDialog({ isOpen, onClose, comboId }: ComboDialogProps) {
 					</DialogTitle>
 					<DialogDescription>
 						{isEditMode
-							? "Edit persisted Manual slots and inspect authoritative managed membership for every assigned family"
+							? "Rename the combo, edit persisted Manual slots and inspect authoritative managed membership for every assigned family"
 							: "Define a new fallback chain for model families"}
 					</DialogDescription>
 				</DialogHeader>
@@ -87,7 +88,12 @@ export function ComboDialog({ isOpen, onClose, comboId }: ComboDialogProps) {
 								onRetry={() => void comboQuery.refetch()}
 							/>
 						)}
-						{combo && <ComboSlotBuilder combo={combo} />}
+						{combo && (
+							<>
+								<ComboDetailsForm key={combo.id} combo={combo} />
+								<ComboSlotBuilder combo={combo} />
+							</>
+						)}
 					</div>
 				) : (
 					<div className="space-y-4 py-2">
