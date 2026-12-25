@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
+import { registerListPriceResolver } from "@hov-router/core";
 import { DatabaseOperations } from "@hov-router/database";
 import { BunSqlAdapter } from "../../../../database/src/adapters/bun-sql-adapter";
 import { runMigrations } from "../../../../database/src/migrations";
@@ -249,3 +250,67 @@ test("oldest request facade returns null for empty storage and the global minimu
 	expect(await oldest()).toBe(100);
 	sql.close();
 });
+
+const EVENT_SQL = `INSERT INTO external_usage_events(id,account_id,source_kind,event_ts,timestamp,model,input_tokens,cache_read_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,is_fallback_model,session_id,ingested_at) VALUES (?,'a','cloud',1000,?,?,100,0,0,0,100,0,'s',0)`;
+
+for (const [name, lateModel, expected] of [
+	[
+		"keeps the stored figure of a model whose tokens did not change",
+		"unknown",
+		{ rewritten: 1, skippedRetention: 0, failed: 0 },
+	],
+	[
+		"leaves a window alone when a priced model grew and cannot be priced now",
+		"gpt-99-nova",
+		{ rewritten: 0, skippedRetention: 0, failed: 1 },
+	],
+] as const) {
+	test(`re-aggregation ${name}`, async () => {
+		const sql = new Database(":memory:");
+		runMigrations(sql);
+		const adapter = new BunSqlAdapter(sql);
+		const windows = new UsageWindowsRepository(adapter);
+		const requests = new RequestRepository(adapter);
+		const facade = {
+			closeUsageWindow: windows.closeWindow.bind(windows),
+			listUsageWindows: windows.listWindows.bind(windows),
+			aggregateTokensByModel: requests.aggregateTokensByModel.bind(requests),
+			getUsageWindowsRepository: () => windows,
+			getOldestRequestTimestamp: async () => 0,
+		} as unknown as DatabaseOperations;
+		sql.run(
+			"INSERT INTO requests(id,timestamp,method,path,account_used,model,input_tokens,billing_type) VALUES ('proxy',0,'POST','/v1/messages','a','gpt-99-nova',1000000,'plan')",
+		);
+		const ledger = new UsageWindowLedger(facade);
+		const w = await windows.openWindow({
+			accountId: "a",
+			windowKey: "seven_day",
+			startedAt: 0,
+			resetsAt: 2000,
+			grantType: "natural",
+		});
+		registerListPriceResolver((model) =>
+			model === "gpt-99-nova"
+				? { sinceMs: 0, inputPerM: 3, cacheReadPerM: 0.3, outputPerM: 9 }
+				: null,
+		);
+		try {
+			await ledger.closeAndValue(w, 2000);
+		} finally {
+			registerListPriceResolver(null);
+		}
+		const before = (await windows.listWindows())[0];
+		expect(before.valueUsd).toBe(3);
+		sql.run(EVENT_SQL, ["e", "one", lateModel]);
+		expect(
+			await ledger.reaggregateClosedWindows([
+				{ accountId: "a", eventTs: 1000 },
+			]),
+		).toEqual(expected);
+		const after = (await windows.listWindows())[0];
+		expect(after.valueUsd).toBe(3);
+		if (expected.failed) expect(after).toEqual(before);
+		else expect(after.unpricedTokens).toBe(100);
+		sql.close();
+	});
+}

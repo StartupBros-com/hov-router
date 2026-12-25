@@ -3,6 +3,7 @@ import {
 	measureLimitCycles,
 	VALUE_PRICING_VERSION,
 	type WindowTokenAggregate,
+	warmPricingCatalog,
 } from "@hov-router/core";
 import type { DatabaseOperations, UsageWindow } from "@hov-router/database";
 import { Logger } from "@hov-router/logger";
@@ -15,7 +16,10 @@ export interface ClosedWindowPricingAlertSink {
 	): Promise<void>;
 }
 
-import { valueWindowAggregates } from "./usage-window-valuation";
+import {
+	revalueWindowAggregates,
+	valueWindowAggregates,
+} from "./usage-window-valuation";
 
 const log = new Logger("UsageWindowLedger");
 
@@ -56,7 +60,7 @@ const BREAKDOWN_TOKEN_FIELDS = [
  * reproduces the original summation order. A breakdown stored before the
  * long-context split exists carries no `longContext`; the aggregate then has
  * none either, and a model with long-context rates (today Haiku 5.5)
- * re-prices as unpriced rather than at the base tier (see
+ * cannot be newly priced, rather than pricing at the base tier (see
  * `revalueStaleClosedWindows` for why that is permanent). */
 function aggregatesFromBreakdown(
 	breakdown: Record<string, unknown>,
@@ -239,7 +243,12 @@ export class UsageWindowLedger {
 							window.startedAt,
 							end,
 						);
-						const value = valueWindowAggregates(aggregates, window.startedAt);
+						const { valuation: value, outgrown } = revalueWindowAggregates(
+							aggregates,
+							window.startedAt,
+							window.modelBreakdown,
+							window.projectionVersion === VALUE_PRICING_VERSION,
+						);
 						// The global oldest request proves nothing about this account's own rows. The
 						// close counted its proxy requests over this same range, so fewer retained now
 						// (or an unknown stored count) means the proxy half can no longer be rebuilt.
@@ -249,6 +258,12 @@ export class UsageWindowLedger {
 						) {
 							await skipRetentionUnsafe();
 							continue;
+						}
+						// Left pending, so a later scan retries once a price is back.
+						if (outgrown.length > 0) {
+							throw new Error(
+								`no current price for ${outgrown.join(", ")}, whose tokens changed`,
+							);
 						}
 						if (
 							await repo.reaggregateClosedWindow(
@@ -414,6 +429,19 @@ export class UsageWindowLedger {
 	}
 
 	/**
+	 * The startup re-valuation: one pass at once, for hand-table corrections,
+	 * and one after the pricing catalogue's first load, so a release newer than
+	 * the cache on disk is priced without a second restart.
+	 */
+	async revalueAtStartup(
+		catalogueLoad: () => Promise<void> = warmPricingCatalog,
+	): Promise<void> {
+		await this.revalueStaleClosedWindows();
+		await catalogueLoad();
+		await this.revalueStaleClosedWindows();
+	}
+
+	/**
 	 * Re-prices closed windows stamped with a projection_version other than
 	 * the current VALUE_PRICING_VERSION, and current ones whose unpriced tokens
 	 * can now be priced (a catalogue price that arrived after the close), from
@@ -434,14 +462,17 @@ export class UsageWindowLedger {
 	 * only the oldest siblings carry the new version, and their median can
 	 * differ from the full re-priced set's.
 	 *
+	 * A stored per-model figure survives when this pass could not reproduce it
+	 * (`keepStoredPrices`): a model that can no longer be priced, or one the
+	 * hand table does not list.
+	 *
 	 * A breakdown stored before the long-context split exists carries no
-	 * `longContext`; a model with long-context rates (today Haiku 5.5) then
-	 * re-prices as unpriced (`valueUsd: null`, tokens in `unpriced_tokens`)
-	 * rather than at the base tier. Nothing re-derives a closed window from
-	 * the requests table — this pass only re-prices the stored breakdown, and
-	 * `--rebuild-windows` replays snapshots from the open window forward and
-	 * never re-closes a closed row — so such a window stays unpriced (issue
-	 * #520).
+	 * `longContext`; an unpriced model with long-context rates (today Haiku
+	 * 5.5) then stays unpriced rather than being priced at the base tier.
+	 * Nothing re-derives a closed window from the requests table — this pass
+	 * only re-prices the stored breakdown, and `--rebuild-windows` replays
+	 * snapshots from the open window forward and never re-closes a closed row —
+	 * so such a model stays unpriced (issue #520).
 	 */
 	revalueStaleClosedWindows(): Promise<RevalueSummary> {
 		const pass = this.revalueStaleClosedWindowsNow();
@@ -482,9 +513,15 @@ export class UsageWindowLedger {
 					summary.skipped++;
 					continue;
 				}
-				const valuation = valueWindowAggregates(aggregates, window.startedAt);
+				const sameVersion = window.projectionVersion === VALUE_PRICING_VERSION;
+				const { valuation } = revalueWindowAggregates(
+					aggregates,
+					window.startedAt,
+					window.modelBreakdown,
+					sameVersion,
+				);
 				if (
-					window.projectionVersion === VALUE_PRICING_VERSION &&
+					sameVersion &&
 					valuation.unpricedTokens >= (window.unpricedTokens ?? 0)
 				) {
 					// Still unpriced and already current: not part of this pass.

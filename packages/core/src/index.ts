@@ -229,6 +229,7 @@ export {
 	getVersionSync,
 } from "./version";
 export {
+	keepStoredPrices,
 	type LongContextTokenSubset,
 	type ModelValueBreakdownEntry,
 	valueWindowAggregates,

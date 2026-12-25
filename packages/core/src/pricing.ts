@@ -804,16 +804,11 @@ class PriceCatalogue {
 		return false;
 	}
 
+	/** Read only after a failed fetch, so any age beats the bundled table. */
 	private async loadFromCache(): Promise<ApiResponse | null> {
 		try {
-			const cachePath = this.getCachePath();
-			const stats = await fs.stat(cachePath);
-			const age = Date.now() - stats.mtime.getTime();
-
-			if (age < this.getCacheDurationMs()) {
-				const content = await fs.readFile(cachePath, "utf-8");
-				return JSON.parse(content);
-			}
+			const content = await fs.readFile(this.getCachePath(), "utf-8");
+			return JSON.parse(content);
 		} catch {
 			// Cache miss or error - that's ok
 		}

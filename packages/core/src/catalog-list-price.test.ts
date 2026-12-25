@@ -48,6 +48,9 @@ const CATALOGUE: ApiResponse = {
 		"claude-fable-9-9": { ...RATES, tiers: [tier(200_000)] },
 		"claude-sonnet-9-9": { ...RATES, tiers: [tier(32_000)] },
 		"claude-mythos-9-9": { input: 4, output: 20 },
+		"claude-opus-9-0": { input: 0, output: 0, cache_read: 0 },
+		"claude-opus-9-1": { ...RATES, output: 0 },
+		"claude-opus-9-2": { ...RATES, tiers: {} as never },
 	}),
 };
 
@@ -110,6 +113,15 @@ describe("catalogListPrice", () => {
 			selectListPriceEra("claude-fable-9-9", AT)?.longContext,
 		).toBeUndefined();
 		expect(selectListPriceEra("claude-sonnet-9-9", AT)).toBeNull();
+	});
+
+	it("needs input and output rates above zero", () => {
+		expect(selectListPriceEra("claude-opus-9-0", AT)).toBeNull();
+		expect(selectListPriceEra("claude-opus-9-1", AT)).toBeNull();
+	});
+
+	it("ignores tiers that are not a list", () => {
+		expect(selectListPriceEra("claude-opus-9-2", AT)?.inputPerM).toBe(4);
 	});
 
 	it("needs a cache-read rate", () => {

@@ -1049,7 +1049,16 @@ export class IncidentReconciler {
 			 WHERE rule_id = 'catalog.unpriced_window' AND status IN ('pending', 'open')`,
 		);
 		for (const row of unpricedRows) {
-			if (row.model && selectListPriceEra(row.model, nowMs)) {
+			if (!row.model || !selectListPriceEra(row.model, nowMs)) continue;
+			const stillUnpriced = await this.db.queryMain(
+				`SELECT 1 FROM usage_windows w, json_each(w.model_breakdown) m
+				 WHERE w.closed_at IS NOT NULL AND w.unpriced_tokens > 0
+				   AND json_valid(w.model_breakdown) AND m.key = ?
+				   AND json_extract(m.value, '$.valueUsd') IS NULL
+				 LIMIT 1`,
+				[row.model],
+			);
+			if (stillUnpriced.length === 0) {
 				await this.engine.resolveByFingerprint(row.fingerprint, nowMs);
 			}
 		}

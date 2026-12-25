@@ -23,11 +23,13 @@
  * is valued at once; a hand entry always wins.
  * Given a model, a timestamp, and a token breakdown, `priceTokensAtListPrice`
  * returns what that usage would have cost at the list price in effect at
- * that instant — constant forever after, regardless of what the live
- * catalogue later reports.
+ * that instant. For a hand entry that is constant forever after, regardless of
+ * what the live catalogue later reports. Catalogue rates carry no dates, so a
+ * closed window priced from them stays constant through the figure stored on
+ * it instead (see `keepStoredPrices`).
  *
- * No fetch and no Date.now() here. The caller always supplies `atMs` (typically a window's `started_at`/`closed_at` or a
- * request's `timestamp`).
+ * No fetch and no Date.now() here. The caller always supplies `atMs`
+ * (typically a window's `started_at`/`closed_at` or a request's `timestamp`).
  */
 
 import { CLAUDE_MODEL_IDS, ROUTE_ONLY_CLAUDE_MODEL_IDS } from "./models";
@@ -556,6 +558,16 @@ export function registerListPriceResolver(
 	listPriceResolver = next;
 }
 
+/** Operator decision for cloud exports lacking a physical model (2026-10-18). */
+function pricedAs(model: string): string {
+	return model === "codex-cloud-unattributed" ? "gpt-6-astra" : model;
+}
+
+/** Whether the hand table, not the resolver, prices `model`. */
+export function hasHandListPrice(model: string): boolean {
+	return Boolean(LIST_PRICE_ERAS[pricedAs(model)]?.length);
+}
+
 function erasFor(model: string): readonly ListPriceEra[] {
 	const eras = LIST_PRICE_ERAS[model];
 	if (eras?.length) return eras;
@@ -630,10 +642,7 @@ export function priceTokensAtListPrice(
 	tokens: TokenBreakdown,
 	longContextTokens?: TokenBreakdown,
 ): number | null {
-	// Operator decision for cloud exports lacking a physical model (2026-10-18).
-	const pricedModel =
-		model === "codex-cloud-unattributed" ? "gpt-6-astra" : model;
-	const era = selectEra(erasFor(pricedModel), atMs);
+	const era = selectEra(erasFor(pricedAs(model)), atMs);
 	if (!era) return null;
 
 	const longRates = era.longContext;

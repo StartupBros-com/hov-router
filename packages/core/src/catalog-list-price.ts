@@ -26,7 +26,9 @@ function rates(cost: unknown): LongContextListPrice | null {
 		string,
 		unknown
 	>;
+	// A 0/0 entry is a placeholder, and would be stored as a $0 price for good.
 	if (!isRate(input) || !isRate(output) || !isRate(cache_read)) return null;
+	if (input === 0 || output === 0) return null;
 	return {
 		inputPerM: input,
 		outputPerM: output,
@@ -47,7 +49,7 @@ export function catalogListPrice(model: string): ListPriceEra | null {
 	// Stored breakdowns split at one threshold only. A higher tier is left at
 	// base rates (a lower bound); a lower one cannot be told apart, so the
 	// model stays unpriced.
-	for (const tier of cost?.tiers ?? []) {
+	for (const tier of Array.isArray(cost?.tiers) ? cost.tiers : []) {
 		const size = tier?.tier?.size;
 		if (size < LONG_CONTEXT_PROMPT_TOKENS) return null;
 		if (size === LONG_CONTEXT_PROMPT_TOKENS) {

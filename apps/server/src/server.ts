@@ -1874,9 +1874,10 @@ export default async function startServer(options?: {
 
 	// Re-price closed windows stamped with an older VALUE_PRICING_VERSION. Done
 	// here, at construction, because the ledger has no init lifecycle and this
-	// runs exactly once per process. Not awaited so startup isn't blocked; the
+	// runs exactly once per process. Its second pass follows the pricing
+	// catalogue's first load. Not awaited so startup isn't blocked; the
 	// ledger's own guards make it safe against concurrent poll writes.
-	usageWindowLedger.revalueStaleClosedWindows().catch((err) => {
+	usageWindowLedger.revalueAtStartup().catch((err) => {
 		log.warn(`Usage window re-valuation failed: ${err}`);
 	});
 

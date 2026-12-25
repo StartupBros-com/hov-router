@@ -999,16 +999,22 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		expect(after.unpricedTokens).toBe(0);
 	});
 
-	it("pro-gate r1 P1: revaluing a breakdown stored before the split prices a tiered model as unpriced, not at the base tier", async () => {
+	// A model with a tier is never newly priced at base rates without the
+	// split; a figure already stored outlives that refusal.
+	it.each([
+		["leaves an unpriced tiered model unpriced", null, 0, 160_000],
+		["keeps a tiered model's stored figure", 0.02, 0.02, 0],
+	] as const)("revaluing a breakdown stored before the split %s", async (_name, stored, expected, unpriced) => {
 		const w = await seedClosed({
 			resetsAt: STARTED_AT + 7 * DAY_MS,
 			breakdown: {
 				[HAIKU]: {
-					...entry({ input: 150_000, output: 10_000 }, 0.02),
+					...entry({ input: 150_000, output: 10_000 }, stored),
 					requestCount: 1,
 				},
 			},
-			valueUsd: 0.02,
+			valueUsd: stored ?? 0,
+			unpricedTokens: stored === null ? 160_000 : 0,
 			version: "old-version",
 		});
 		const summary = await new UsageWindowLedger(
@@ -1016,13 +1022,13 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		).revalueStaleClosedWindows();
 		expect(summary).toMatchObject({ stamped: 1, skipped: 0 });
 		const after = await reload(w.id);
-		expect(after.valueUsd).toBe(0);
-		expect(after.unpricedTokens).toBe(160_000);
+		expect(after.valueUsd).toBe(expected);
+		expect(after.unpricedTokens).toBe(unpriced);
 		const breakdown = after.modelBreakdown as Record<
 			string,
 			{ valueUsd: number | null }
 		>;
-		expect(breakdown[HAIKU].valueUsd).toBeNull();
+		expect(breakdown[HAIKU].valueUsd).toBe(stored);
 	});
 
 	it("pro-gate r1 P1: revaluation rejects a malformed longContext as a malformed breakdown", async () => {
@@ -1554,6 +1560,100 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 			valueChanged: 0,
 		});
 		expect(await reload(w.id)).toEqual(after);
+	});
+
+	const OPUS_NEW = "claude-opus-9-9";
+	const SONNET_NEW = "claude-sonnet-9-9";
+	/** A catalogue that knows only `models`, at 2.0 in / 10 out per 1M. */
+	function catalogueKnows(...models: string[]) {
+		registerListPriceResolver((model) =>
+			models.includes(model)
+				? { sinceMs: 0, inputPerM: 2, cacheReadPerM: 0.1, outputPerM: 10 }
+				: null,
+		);
+	}
+	/** 500k in and 50k out at `catalogueKnows` rates. */
+	const NEW_VALUE = 1.5;
+
+	it.each([
+		["a retry at the current version", VALUE_PRICING_VERSION],
+		["a version bump", "old-version"],
+	])("keeps a stored catalogue price through %s", async (_name, version) => {
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: {
+				[OPUS_NEW]: entry(lunaTokens, 5),
+				[SONNET_NEW]: entry(lunaTokens, null),
+			},
+			valueUsd: 5,
+			unpricedTokens: 550_000,
+			version,
+		});
+		// Opus has left the catalogue; Sonnet has arrived.
+		catalogueKnows(SONNET_NEW);
+		try {
+			await new UsageWindowLedger(dbOps).revalueStaleClosedWindows();
+		} finally {
+			registerListPriceResolver(null);
+		}
+		const after = await reload(w.id);
+		expect(after.valueUsd).toBeCloseTo(5 + NEW_VALUE, 9);
+		expect(after.unpricedTokens).toBe(0);
+		expect(after.projectionVersion).toBe(VALUE_PRICING_VERSION);
+	});
+
+	it("does not move a catalogue price to the catalogue's new rates", async () => {
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: { [OPUS_NEW]: entry(lunaTokens, 5) },
+			valueUsd: 5,
+			version: "old-version",
+		});
+		catalogueKnows(OPUS_NEW);
+		try {
+			await new UsageWindowLedger(dbOps).revalueStaleClosedWindows();
+		} finally {
+			registerListPriceResolver(null);
+		}
+		expect((await reload(w.id)).valueUsd).toBe(5);
+	});
+
+	it("never replaces a stored hand price with no price", async () => {
+		const w = await seedClosed({
+			startedAt: Date.parse("2026-05-01T00:00:00Z"), // before every era
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: { [TERRA]: entry(terraTokens, 9.99) },
+			valueUsd: 9.99,
+			version: "old-version",
+		});
+		await new UsageWindowLedger(dbOps).revalueStaleClosedWindows();
+		const after = await reload(w.id);
+		expect(after.valueUsd).toBe(9.99);
+		expect(after.unpricedTokens).toBe(0);
+	});
+
+	it("retries at startup once the catalogue has loaded", async () => {
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: { [OPUS_NEW]: entry(lunaTokens, null) },
+			valueUsd: 0,
+			unpricedTokens: 550_000,
+			version: "old-version",
+		});
+		let loaded = false;
+		registerListPriceResolver(() =>
+			loaded
+				? { sinceMs: 0, inputPerM: 2, cacheReadPerM: 0.1, outputPerM: 10 }
+				: null,
+		);
+		try {
+			await new UsageWindowLedger(dbOps).revalueAtStartup(async () => {
+				loaded = true;
+			});
+		} finally {
+			registerListPriceResolver(null);
+		}
+		expect((await reload(w.id)).valueUsd).toBeCloseTo(NEW_VALUE, 9);
 	});
 
 	it("retries unpriced tokens at the current version once a price exists", async () => {

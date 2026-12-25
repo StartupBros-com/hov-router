@@ -9,7 +9,7 @@
  * live ledger (packages/http-api/src/services/usage-window-ledger.ts) and
  * the later backfill CLI.
  */
-import { priceTokensAtListPrice } from "./value-pricing";
+import { hasHandListPrice, priceTokensAtListPrice } from "./value-pricing";
 
 /** The subset of one model's window totals contributed by requests whose
  * prompt (input + cache read + cache creation) exceeded
@@ -195,5 +195,67 @@ export function valueWindowAggregates(
 		requestCount,
 		unpricedTokens,
 		modelBreakdown,
+	};
+}
+
+const PRICED_TOKEN_FIELDS = [
+	"inputTokens",
+	"cacheReadInputTokens",
+	"cacheCreationInputTokens",
+	"outputTokens",
+] as const;
+
+/**
+ * Re-valuing a closed window must not move figures the hand table cannot
+ * vouch for. A stored per-model price is kept when the model can no longer be
+ * priced, and, for unchanged tokens, when `sameVersion` or when the model has
+ * no hand entry: catalogue rates carry no dates, so only the figure stored at
+ * the time holds history constant.
+ *
+ * `outgrown` names the models whose tokens changed and that cannot be priced:
+ * their stored figure no longer covers the tokens, so the caller must not
+ * persist the result as a re-aggregation.
+ */
+export function keepStoredPrices(
+	fresh: WindowValuation,
+	stored: Record<string, unknown> | null,
+	{
+		sameVersion,
+		resolveModel,
+	}: { sameVersion: boolean; resolveModel: (model: string) => string },
+): { valuation: WindowValuation; outgrown: string[] } {
+	const modelBreakdown: Record<string, ModelValueBreakdownEntry> = {};
+	const outgrown: string[] = [];
+	let valueUsd = 0;
+	let unpricedTokens = 0;
+	let kept = false;
+	for (const [model, entry] of Object.entries(fresh.modelBreakdown)) {
+		const old = stored?.[model] as ModelValueBreakdownEntry | undefined;
+		let price = entry.valueUsd;
+		if (typeof old?.valueUsd === "number") {
+			const unchanged = PRICED_TOKEN_FIELDS.every(
+				(field) => old[field] === entry[field],
+			);
+			if (
+				price === null ||
+				(unchanged && (sameVersion || !hasHandListPrice(resolveModel(model))))
+			) {
+				if (!unchanged) outgrown.push(model);
+				price = old.valueUsd;
+				kept = true;
+			}
+		}
+		modelBreakdown[model] = { ...entry, valueUsd: price };
+		if (price === null) {
+			for (const field of PRICED_TOKEN_FIELDS) unpricedTokens += entry[field];
+		} else {
+			valueUsd += price;
+		}
+	}
+	return {
+		valuation: kept
+			? { ...fresh, valueUsd, unpricedTokens, modelBreakdown }
+			: fresh,
+		outgrown,
 	};
 }
