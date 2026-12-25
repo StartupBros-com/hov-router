@@ -1024,11 +1024,7 @@ const LOCAL_COOLDOWN_BENCH_REASONS: ReadonlySet<RateLimitReason> = new Set([
 	"windowless_429",
 ]);
 
-/**
- * The provider-stated reset an account is benched until, or null. The Router's
- * own cooldowns ramp to minutes (`RATE_LIMIT_BACKOFF_MAX_MS`); the reason check
- * keeps one from being reported as a reset.
- */
+/** When a bench ends, unless its length is the Router's own guess. */
 function benchProviderReset(
 	account: Pick<Account, "rate_limited_until" | "rate_limited_reason">,
 	now: number,
@@ -1042,7 +1038,20 @@ function benchProviderReset(
 }
 
 /**
- * When a route's whole pool is closed until provider-stated resets, the
+ * When a benched account's usage returns, or null. Only a 429 that stated its
+ * reset says so: other benches are backoffs, or refusals such as an unpaid 402.
+ */
+function benchUsageReset(
+	account: Pick<Account, "rate_limited_until" | "rate_limited_reason">,
+	now: number,
+): number | null {
+	return account.rate_limited_reason === "upstream_429_with_reset"
+		? benchProviderReset(account, now)
+		: null;
+}
+
+/**
+ * When a route's whole pool is closed until provider-stated usage resets, the
  * earliest of them; otherwise null. One account that could return without a
  * stated reset (a local cooldown, or a pause that ends by itself) leaves the
  * reopening unknown. An account only an operator can bring back does not count.
@@ -1057,17 +1066,37 @@ function poolProviderReset(
 	for (const account of accounts) {
 		if (needsOperatorToResume(account)) continue;
 		if (account.paused) return null;
-		const reset = isAccountAvailable(account, now)
-			? capacityProviderReset(
-					excluded.find((entry) => entry.accountId === account.id)
-						?.exclusions ?? [],
-					now,
-				)
-			: benchProviderReset(account, now);
-		if (reset === null) return null;
-		if (earliest === null || reset < earliest) earliest = reset;
+		// A subagent can try one account on several models; the first to clear
+		// brings the account back.
+		const resets = isAccountAvailable(account, now)
+			? excluded
+					.filter((entry) => entry.accountId === account.id)
+					.map((entry) => capacityProviderReset(entry.exclusions, now))
+			: [benchUsageReset(account, now)];
+		if (resets.length === 0) return null;
+		for (const reset of resets) {
+			if (reset === null) return null;
+			if (earliest === null || reset < earliest) earliest = reset;
+		}
 	}
 	return earliest;
+}
+
+/**
+ * Codex accounts a route that goes by each account's own model list cannot
+ * place yet, because that list has not been read. One of them may still serve.
+ */
+function unreadCatalogAccounts(
+	meta: RequestMeta,
+	accounts: readonly Account[],
+): Account[] {
+	return meta.routeProfileSelection === "implicit-codex" ||
+		followsOwnCatalog(meta.routeProfilePhysicalModelPolicy)
+		? accounts.filter(
+				(account) =>
+					account.provider === "codex" && !getKnownCodexModels(account.id),
+			)
+		: [];
 }
 
 // Module-level WeakMap to store combo slot info per RequestMeta
@@ -3317,6 +3346,28 @@ async function selectCapabilityDescendantAccounts(
 		),
 		false,
 	);
+	const poolUnavailable = () =>
+		capabilityRouteUnavailable(
+			meta,
+			rootPool,
+			undefined,
+			poolProviderReset(
+				meta,
+				[
+					...rootPool,
+					...globalPool,
+					...unreadCatalogAccounts(
+						meta,
+						allAccounts.filter(
+							(account) =>
+								isAccountEligibleForRouteIntent(account, meta, ctx) &&
+								!isProviderExcludedForRequest(account, excludedProviders),
+						),
+					),
+				],
+				Date.now(),
+			),
+		);
 	const specifications = [
 		...rootPool.map((account) => ({
 			account,
@@ -3416,7 +3467,7 @@ async function selectCapabilityDescendantAccounts(
 	});
 	if (candidateAccounts.length === 0) {
 		refuseIfNativeRemoved();
-		throw capabilityRouteUnavailable(meta, rootPool);
+		throw poolUnavailable();
 	}
 	const eligibleCandidateIds = new Set(
 		meta.routingCandidates.map((candidate) => candidate.candidateId),
@@ -3441,7 +3492,7 @@ async function selectCapabilityDescendantAccounts(
 	finalizeSelectionDiagnostics(meta, finalAccounts.length);
 	if (finalAccounts.length === 0) {
 		refuseIfNativeRemoved();
-		throw capabilityRouteUnavailable(meta, rootPool);
+		throw poolUnavailable();
 	}
 	return finalAccounts;
 }
@@ -3919,6 +3970,7 @@ async function selectAccountsForRequestInternal(
 										benchProviderReset(forcedAccount, now),
 										now,
 									)),
+							resetsAt: benchUsageReset(forcedAccount, now),
 						},
 					);
 				}
@@ -4258,7 +4310,21 @@ async function selectAccountsForRequestInternal(
 				meta,
 				matchingAccounts,
 				undefined,
-				poolProviderReset(meta, matchingAccounts, Date.now()),
+				poolProviderReset(
+					meta,
+					[
+						...matchingAccounts,
+						...unreadCatalogAccounts(
+							meta,
+							allAccounts.filter(
+								(account) =>
+									isAccountEligibleForRouteIntent(account, meta, ctx) &&
+									!isProviderExcludedForRequest(account, excludedProviders),
+							),
+						),
+					],
+					Date.now(),
+				),
 			);
 		}
 		return available;

@@ -396,6 +396,20 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 				},
 			],
 			[
+				"is backing off from one model",
+				{
+					rate_limited_until: Date.now() + 5 * 60_000,
+					rate_limited_reason: "model_fallback_429",
+				},
+			],
+			[
+				"is benched for a refused payment",
+				{
+					rate_limited_until: Date.now() + 60 * 60_000,
+					rate_limited_reason: "upstream_402_payment_required",
+				},
+			],
+			[
 				"is in a pause that ends by itself",
 				{ paused: true, pause_reason: "overage" },
 			],
@@ -409,6 +423,39 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 
 			expect(shouldRetry).toBeNull();
 			expect(error).not.toHaveProperty("resets_at");
+		});
+
+		it("gives no reset time while an account's own model list is unread", async () => {
+			spendWeek("codex-1", 72);
+			const requests = installUpstream();
+			const upstream = globalThis.fetch;
+			globalThis.fetch = mock(
+				async (input: RequestInfo | URL, init?: RequestInit) =>
+					String(input instanceof Request ? input.url : input).includes(
+						"/models",
+					)
+						? new Response("{}", { status: 500 })
+						: upstream(input, init),
+			) as unknown as typeof fetch;
+
+			const { response, body } = await proxyModel(
+				makeCtx({
+					accounts: [
+						makeCodexAccount(),
+						makeCodexAccount({
+							id: "codex-2",
+							model_mappings: JSON.stringify({ sonnet: "gpt-5.6-sol" }),
+						}),
+					],
+				}),
+				CLAUDE_SONNET_5,
+				"gpt-6-astra",
+				{ status: 503 },
+			);
+
+			expect(requests).toHaveLength(0);
+			expect(response.headers.get("x-should-retry")).toBeNull();
+			expect(JSON.parse(body).error).not.toHaveProperty("resets_at");
 		});
 
 		it("ignores an account that only an operator can bring back", async () => {

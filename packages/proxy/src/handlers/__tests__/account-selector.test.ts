@@ -1088,14 +1088,24 @@ describe("selectAccountsForRequest — x-hov-router-account-id header", () => {
 	// cannot clear while the client retries, the rule the capacity branch below
 	// already applies (#934, #1166). A nearer reset stays retryable, and the
 	// Router's own cooldown guesses never make a route final.
-	for (const [label, hoursAway, reason, retryable] of [
-		["a reset two days away", 48, "upstream_429_with_reset", false],
-		["a reset two hours away", 2, "upstream_429_with_reset", true],
+	// Only a usage limit is reported as one: a refused payment has a retry time
+	// too, but no usage comes back then.
+	for (const [label, hoursAway, reason, retryable, usageReturns] of [
+		["a reset two days away", 48, "upstream_429_with_reset", false, true],
+		["a reset two hours away", 2, "upstream_429_with_reset", true, true],
+		[
+			"a payment retry two days away",
+			48,
+			"upstream_402_payment_required",
+			false,
+			false,
+		],
 		[
 			"a local cooldown two days long",
 			48,
 			"upstream_429_no_reset_probe_cooldown",
 			true,
+			false,
 		],
 	] as const) {
 		it(`refuses a forced route benched until ${label} with retryable ${retryable}`, async () => {
@@ -1116,6 +1126,7 @@ describe("selectAccountsForRequest — x-hov-router-account-id header", () => {
 				reason: "rate_limited_or_unavailable",
 				retryable,
 				reopensAt: retryable ? null : until,
+				resetsAt: usageReturns ? until : null,
 			});
 		});
 	}
@@ -2809,6 +2820,51 @@ describe("selectAccountsForRequest — capability descendant candidate compilati
 			model_mappings: JSON.stringify({ [REQUESTED]: "other-physical" }),
 		});
 	}
+
+	it("tells a subagent when a pool benched on a stated usage limit returns", async () => {
+		const resetsAt = Date.now() + 30 * 3_600_000;
+		const pool = ["acct-1", "acct-2"].map((id, index) => ({
+			...poolAccount(id, { [REQUESTED]: "gpt-y", [ROOT_MODEL]: "gpt-x" }),
+			rate_limited_until: resetsAt + index * 3_600_000,
+			rate_limited_reason: "upstream_429_with_reset" as const,
+		}));
+
+		await expect(
+			selectAccountsForRequest(
+				descendantMeta(),
+				makeCtx({ accounts: pool }),
+				REQUESTED,
+			),
+		).rejects.toMatchObject({
+			name: "ForceRouteUnavailableError",
+			reason: "rate_limited_or_unavailable",
+			retryable: false,
+			reopensAt: resetsAt,
+			resetsAt,
+		});
+	});
+
+	it("keeps a subagent retrying while one account's return is unknown", async () => {
+		const pool = [
+			"upstream_429_with_reset" as const,
+			"model_fallback_429" as const,
+		].map((reason, index) => ({
+			...poolAccount(`acct-${index}`, {
+				[REQUESTED]: "gpt-y",
+				[ROOT_MODEL]: "gpt-x",
+			}),
+			rate_limited_until: Date.now() + 30 * 3_600_000,
+			rate_limited_reason: reason,
+		}));
+
+		await expect(
+			selectAccountsForRequest(
+				descendantMeta(),
+				makeCtx({ accounts: pool }),
+				REQUESTED,
+			),
+		).rejects.toMatchObject({ retryable: true, resetsAt: null });
+	});
 
 	// These mocks return accounts without updating meta.routingCandidates, so
 	// alignCapabilityCandidates falls back to matching by account id. That keeps
