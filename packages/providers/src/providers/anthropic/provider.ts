@@ -175,7 +175,9 @@ export const verificationHoldUrls = new Map<string, string>();
  * A 403 `permission_error` with `error_code: verification_required`: Anthropic
  * holds the account until its owner verifies at `remediation_url`. The token
  * stays valid, but the account cannot serve. Returns null for any other
- * response, and a null url unless the body offers an https link.
+ * response, and a null url unless the body offers an https link on one of
+ * Anthropic's own sites with no userinfo: a custom endpoint writes this body,
+ * and the dashboard makes the link clickable.
  */
 export async function readAnthropicVerificationHold(
 	response: Response,
@@ -193,7 +195,12 @@ export async function readAnthropicVerificationHold(
 		}
 		const offered = error.details.remediation_url;
 		const url = typeof offered === "string" ? URL.parse(offered) : null;
-		return { url: url?.protocol === "https:" ? url.href : null };
+		const trusted =
+			url?.protocol === "https:" &&
+			!url.username &&
+			!url.password &&
+			/(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/.test(url.hostname);
+		return { url: trusted ? url.href : null };
 	} catch {
 		return null;
 	}

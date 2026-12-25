@@ -170,12 +170,31 @@ describe("readAnthropicVerificationHold", () => {
 		);
 	const code = "verification_required";
 
-	it("reads the hold and keeps only an https remediation link", async () => {
+	it("reads the hold and keeps only an https link to Anthropic's own sites", async () => {
 		const url = "https://portal.anthropic.com/verify?org=x";
 		expect(await hold({ error_code: code, remediation_url: url })).toEqual({
 			url,
 		});
-		for (const bad of ["javascript:alert(1)", "http://a.test/", "x\ny", 42]) {
+		for (const good of [
+			"https://claude.ai/verify",
+			"https://claude.com/verify",
+			"https://console.anthropic.com/verify",
+		]) {
+			expect(await hold({ error_code: code, remediation_url: good })).toEqual({
+				url: good,
+			});
+		}
+		for (const bad of [
+			"javascript:alert(1)",
+			"http://claude.ai/",
+			"x\ny",
+			42,
+			"https://claude.ai.evil.example/",
+			"https://evilclaude.ai/",
+			"https://claude.ai@evil.example/x",
+			"https://user@claude.ai/x",
+			"https://:secret@claude.ai/x",
+		]) {
 			expect(await hold({ error_code: code, remediation_url: bad })).toEqual({
 				url: null,
 			});

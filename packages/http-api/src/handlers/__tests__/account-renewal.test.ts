@@ -198,12 +198,21 @@ describe("GET /api/accounts verification link", () => {
 		};
 		try {
 			expect(await listed()).toBeNull();
-			await db
-				.getAdapter()
-				.run(
-					"UPDATE accounts SET rate_limited_reason = 'account_verification_required'",
-				);
+			const set = (until: number | null, at: number | null) =>
+				db
+					.getAdapter()
+					.run(
+						"UPDATE accounts SET rate_limited_reason = 'account_verification_required', rate_limited_until = ?, rate_limited_at = ?",
+						[until, at],
+					);
+			// Benched, then lapsed: both still read as held.
+			await set(Date.now() + 60_000, Date.now());
 			expect(await listed()).toBe(url);
+			await set(null, Date.now());
+			expect(await listed()).toBe(url);
+			// A later served request cleared rate_limited_at; the reason stays.
+			await set(null, null);
+			expect(await listed()).toBeNull();
 		} finally {
 			verificationHoldUrls.clear();
 		}

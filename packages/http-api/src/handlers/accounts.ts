@@ -1153,8 +1153,12 @@ export function createAccountsListHandler(
 					usageData: fullUsageData, // Full usage data for UI
 					usageRateLimitedUntil: usageCache.getRateLimitedUntil(account.id),
 					usageOrgRefusedAt: usageCache.getOrgRefusedAt(account.id),
+					// Held as account-status reads it: benched now, or lapsed with no
+					// served request since to clear rate_limited_at.
 					verificationUrl:
-						account.rate_limited_reason === "account_verification_required"
+						account.rate_limited_reason === "account_verification_required" &&
+						(account.rate_limited_at != null ||
+							Number(account.rate_limited_until) > now)
 							? (verificationHoldUrls.get(account.id) ?? null)
 							: null,
 					usageThrottledUntil,
