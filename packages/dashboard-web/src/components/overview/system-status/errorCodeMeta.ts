@@ -35,7 +35,7 @@ const KNOWN_ERROR_META: Record<
 	upstream_402_payment_required: {
 		title: "Account payment required",
 		description:
-			"The upstream provider returned 402 for this account. The proxy applies a bounded probe cooldown and fails over without disabling the account.",
+			"The upstream provider returned 402 for this account, or Anthropic returned 400 'credit balance is too low' for its API key. The proxy applies a bounded probe cooldown and fails over without disabling the account.",
 		suggestion:
 			"Restore this account's billing or credits; other eligible accounts remain available for traffic.",
 		severity: "error",
@@ -121,6 +121,16 @@ const KNOWN_ERROR_META: Record<
 			"Add Grok Build credits or raise the account's spending limit at " +
 			"console.x.ai/team/billing. The account stays in rotation and " +
 			"recovers automatically on the next successful request.",
+		severity: "error",
+	},
+	account_verification_required: {
+		title: "Account verification required",
+		description:
+			"Anthropic returned 403 verification_required: it holds this account " +
+			"until its owner verifies it. The account is benched and the request " +
+			"fails over to another account.",
+		suggestion:
+			"Complete the verification on claude.ai, then clear the account's cooldown.",
 		severity: "error",
 	},
 	org_permission_denied: {

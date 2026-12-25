@@ -214,6 +214,7 @@ describe("translateAnthropicStreamToResponses", () => {
 		const response = completed.response as Record<string, unknown>;
 		expect(response.usage).toEqual({
 			input_tokens: 7,
+			input_tokens_details: { cached_tokens: 0 },
 			output_tokens: 3,
 			total_tokens: 10,
 		});
@@ -1717,5 +1718,233 @@ describe("translateAnthropicStreamToResponses frame shape parsing", () => {
 			(e) => e.event === "response.output_text.done",
 		);
 		expect((textDone?.data as Record<string, unknown>).text).toBe(multiline);
+	});
+});
+
+describe("translateAnthropicStreamToResponses usage and terminal status", () => {
+	const textBlock = [
+		sseEvent("content_block_start", {
+			index: 0,
+			content_block: { type: "text", text: "" },
+		}),
+		sseEvent("content_block_delta", {
+			index: 0,
+			delta: { type: "text_delta", text: "partial" },
+		}),
+		sseEvent("content_block_stop", { index: 0 }),
+	];
+	const start = (usage: Record<string, number>) =>
+		sseEvent("message_start", { message: { id: "msg_1", usage } });
+	const delta = (stopReason: string, usage: Record<string, number> = {}) =>
+		sseEvent("message_delta", {
+			delta: { stop_reason: stopReason },
+			usage,
+		});
+	const stop = sseEvent("message_stop", {});
+
+	async function translate(events: string[]) {
+		return collectSseEvents(
+			translateAnthropicStreamToResponses(
+				makeAnthropicStream(events),
+				"resp_t",
+				"gpt-5.6-sol",
+			),
+		);
+	}
+
+	const terminals = (events: Array<{ event: string; data: unknown }>) =>
+		events
+			.filter((e) =>
+				[
+					"response.completed",
+					"response.incomplete",
+					"response.failed",
+				].includes(e.event),
+			)
+			.map((e) => ({
+				event: e.event,
+				response: (e.data as { response: Record<string, unknown> }).response,
+			}));
+
+	test("takes input and cache usage from message_delta", async () => {
+		const [terminal] = terminals(
+			await translate([
+				start({ input_tokens: 0, output_tokens: 0 }),
+				...textBlock,
+				delta("end_turn", {
+					input_tokens: 100,
+					output_tokens: 7,
+					cache_read_input_tokens: 900,
+					cache_creation_input_tokens: 50,
+				}),
+				stop,
+			]),
+		);
+		expect(terminal.response.usage).toEqual({
+			input_tokens: 1050,
+			input_tokens_details: { cached_tokens: 900 },
+			output_tokens: 7,
+			total_tokens: 1057,
+		});
+	});
+
+	test("keeps message_start usage when message_delta omits it", async () => {
+		const [terminal] = terminals(
+			await translate([
+				start({ input_tokens: 10, cache_read_input_tokens: 30 }),
+				...textBlock,
+				delta("end_turn", { output_tokens: 5 }),
+				stop,
+			]),
+		);
+		expect(terminal.response.usage).toEqual({
+			input_tokens: 40,
+			input_tokens_details: { cached_tokens: 30 },
+			output_tokens: 5,
+			total_tokens: 45,
+		});
+	});
+
+	test("stop_reason max_tokens ends as response.incomplete", async () => {
+		const result = terminals(
+			await translate([
+				start({ input_tokens: 1 }),
+				...textBlock,
+				delta("max_tokens"),
+				stop,
+			]),
+		);
+		expect(result.map((t) => t.event)).toEqual(["response.incomplete"]);
+		expect(result[0].response.status).toBe("incomplete");
+		expect(result[0].response.incomplete_details).toEqual({
+			reason: "max_output_tokens",
+		});
+		expect(result[0].response.output).toHaveLength(1);
+	});
+
+	// Codex CLI resends a content_filter turn several times and then fails it.
+	test("a refusal with no text completes with one sentence saying so", async () => {
+		const events = await translate([start({}), delta("refusal"), stop]);
+		const result = terminals(events);
+		expect(result.map((t) => t.event)).toEqual(["response.completed"]);
+		const done = events.filter((e) => e.event === "response.output_item.done");
+		expect(done).toHaveLength(1);
+		const item = {
+			type: "message",
+			role: "assistant",
+			content: [{ type: "output_text", text: "The model declined to answer." }],
+		};
+		expect((done[0].data as { item: unknown }).item).toMatchObject(item);
+		expect(result[0].response.output).toMatchObject([item]);
+	});
+
+	test("a refusal that has text is left as it is", async () => {
+		const result = terminals(
+			await translate([start({}), ...textBlock, delta("refusal"), stop]),
+		);
+		expect(result.map((t) => t.event)).toEqual(["response.completed"]);
+		expect(result[0].response.output).toHaveLength(1);
+		expect(JSON.stringify(result[0].response.output)).not.toContain("declined");
+	});
+
+	test("tool_use stays completed", async () => {
+		const result = terminals(
+			await translate([start({}), delta("tool_use"), stop]),
+		);
+		expect(result.map((t) => t.event)).toEqual(["response.completed"]);
+	});
+
+	test("a stop_reason without message_stop still completes", async () => {
+		const result = terminals(
+			await translate([start({}), ...textBlock, delta("end_turn")]),
+		);
+		expect(result.map((t) => t.event)).toEqual(["response.completed"]);
+	});
+
+	test.each([
+		["text then EOF", [start({}), ...textBlock]],
+		["an empty body", []],
+	])("%s with no terminal signal fails", async (_name, events) => {
+		const result = terminals(await translate(events));
+		expect(result.map((t) => t.event)).toEqual(["response.failed"]);
+		expect(result[0].response.error).toEqual({
+			code: "server_error",
+			message: "Upstream stream ended before a completion signal.",
+		});
+	});
+
+	test("an error event keeps the upstream code", async () => {
+		const [terminal] = terminals(
+			await translate([
+				start({}),
+				sseEvent("error", {
+					error: {
+						type: "invalid_request_error",
+						code: "context_length_exceeded",
+						message: "too long",
+					},
+				}),
+			]),
+		);
+		expect(terminal.response.error).toEqual({
+			code: "context_length_exceeded",
+			message: "too long",
+		});
+	});
+});
+
+describe("translateAnthropicStreamToResponses tool calls without arguments", () => {
+	async function toolArguments(partials: string[]) {
+		const events = await collectSseEvents(
+			translateAnthropicStreamToResponses(
+				makeAnthropicStream([
+					sseEvent("message_start", { message: { id: "msg_1" } }),
+					sseEvent("content_block_start", {
+						index: 0,
+						content_block: { type: "tool_use", id: "call_1", name: "now" },
+					}),
+					...partials.map((partial_json) =>
+						sseEvent("content_block_delta", {
+							index: 0,
+							delta: { type: "input_json_delta", partial_json },
+						}),
+					),
+					sseEvent("content_block_stop", { index: 0 }),
+					sseEvent("message_stop", {}),
+				]),
+				"resp_t",
+				"gpt-5.6-sol",
+			),
+		);
+		const data = (name: string) =>
+			events
+				.filter((e) => e.event === name)
+				.map((e) => e.data as Record<string, unknown>);
+		return {
+			deltas: data("response.function_call_arguments.delta")
+				.map((d) => d.delta)
+				.join(""),
+			done: data("response.function_call_arguments.done")[0].arguments,
+			item: (data("response.output_item.done")[0].item as { arguments: string })
+				.arguments,
+		};
+	}
+
+	test("an empty argument stream becomes an empty object", async () => {
+		expect(await toolArguments([""])).toEqual({
+			deltas: "{}",
+			done: "{}",
+			item: "{}",
+		});
+	});
+
+	// The OpenAI-format transform sends no delta at all for arguments that
+	// were cut off, so that call must not turn into a runnable one.
+	test("a call that sent no argument delta stays empty", async () => {
+		expect(await toolArguments([])).toEqual({
+			deltas: "",
+			done: "",
+			item: "",
+		});
 	});
 });

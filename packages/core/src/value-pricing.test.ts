@@ -156,8 +156,8 @@ describe("priceTokensAtListPrice long-context tier", () => {
 });
 
 describe("priceTokensAtListPrice", () => {
-	it("advances VALUE_PRICING_VERSION for the Mythos 5.2 era", () => {
-		expect(VALUE_PRICING_VERSION).toBe("2026-11-22.1");
+	it("advances VALUE_PRICING_VERSION for catalogue-priced releases", () => {
+		expect(VALUE_PRICING_VERSION).toBe("2026-12-25.1");
 	});
 
 	it.each([

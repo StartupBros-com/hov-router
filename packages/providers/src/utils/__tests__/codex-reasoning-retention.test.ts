@@ -29,6 +29,30 @@ describe("isProxyMintedCodexReasoningBlock", () => {
 });
 
 describe("stripCodexReasoningRetention", () => {
+	it("removes encrypted items from a carried Codex CLI history", () => {
+		const user = { type: "message", role: "user", content: [] };
+		const body = {
+			messages: [{ role: "user", content: "hi" }],
+			__hov_router_codex_passthrough: {
+				model: "gpt-6-astra",
+				input: [
+					user,
+					{ type: "reasoning", id: "rs_1", encrypted_content: "cipher" },
+					{ type: "compaction", encrypted_content: "cipher" },
+				],
+			},
+		};
+
+		expect(stripCodexReasoningRetention(body)).toEqual({
+			body: {
+				messages: body.messages,
+				__hov_router_codex_passthrough: { model: "gpt-6-astra", input: [user] },
+			},
+			strippedCount: 2,
+		});
+		expect(body.__hov_router_codex_passthrough.input).toHaveLength(3);
+	});
+
 	it("returns the original body and zero when no proxy-minted block is present", () => {
 		const body = {
 			messages: [
@@ -187,5 +211,29 @@ describe("stripCodexReasoningRetention", () => {
 			{ role: "user", content: "turn 1" },
 			{ role: "user", content: "turn 2" },
 		]);
+	});
+
+	it("takes the seal off a Codex CLI tool call instead of dropping the call", () => {
+		const call = { type: "function_call", call_id: "c1", name: "ls" };
+		const output = { type: "function_call_output", call_id: "c1", output: "a" };
+		const body = {
+			messages: [],
+			__hov_router_codex_passthrough: {
+				input: [
+					{ type: "reasoning", summary: [], encrypted_content: "cipher" },
+					{ ...call, encrypted_content: "cipher" },
+					output,
+					{ type: "compaction", encrypted_content: "cipher" },
+				],
+			},
+		};
+
+		const result = stripCodexReasoningRetention(body);
+
+		expect(result.body.__hov_router_codex_passthrough.input).toEqual([
+			call,
+			output,
+		]);
+		expect(result.strippedCount).toBe(3);
 	});
 });

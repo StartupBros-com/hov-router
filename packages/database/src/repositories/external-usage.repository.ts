@@ -51,24 +51,32 @@ interface Unresolved {
 	event_ts: number;
 	rate_limit_resets_at: number | null;
 }
-/** Attribution never guesses when multiple accounts share the reset signal. */
+/**
+ * `windows` must be in `resets_at` order: a binary search finds the ones within
+ * two seconds of the reset, so no other window is read. Attribution never
+ * guesses when multiple accounts share the reset signal.
+ */
 function resolveAccount(
 	reset: number | null,
 	windows: Candidate[],
 ): { accountId: string; basis: "exact" | "near" } | null {
 	if (reset === null) return null;
-	const exact = new Set(
-		windows
-			.filter((w) => Number(w.resets_at) / 1000 === reset)
-			.map((w) => w.account_id),
-	);
+	const resetOf = (index: number) => Number(windows[index].resets_at) / 1000;
+	let low = 0;
+	let high = windows.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (reset - resetOf(middle) > 2) low = middle + 1;
+		else high = middle;
+	}
+	const exact = new Set<string>();
+	const near = new Set<string>();
+	for (let i = low; i < windows.length && resetOf(i) - reset <= 2; i++) {
+		near.add(windows[i].account_id);
+		if (resetOf(i) === reset) exact.add(windows[i].account_id);
+	}
 	if (exact.size === 1) return { accountId: [...exact][0], basis: "exact" };
 	if (exact.size > 1) return null;
-	const near = new Set(
-		windows
-			.filter((w) => Math.abs(Number(w.resets_at) / 1000 - reset) <= 2)
-			.map((w) => w.account_id),
-	);
 	return near.size === 1 ? { accountId: [...near][0], basis: "near" } : null;
 }
 export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> {
@@ -215,7 +223,7 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 		// busy disk (#991). Each mutation batch below commits on its own, so the
 		// reader sees the windows the main connection has written.
 		const windows = await this.queryOffThread<Candidate>(
-			`SELECT w.account_id,w.resets_at,w.started_at FROM usage_windows w JOIN accounts a ON a.id=w.account_id WHERE a.provider='codex' AND w.window_key='seven_day'`,
+			`SELECT w.account_id,w.resets_at,w.started_at FROM usage_windows w JOIN accounts a ON a.id=w.account_id WHERE a.provider='codex' AND w.window_key='seven_day' ORDER BY w.resets_at`,
 			[],
 			"bulk",
 		);
@@ -407,19 +415,20 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 					const sessions = [...new Set(pending.map((row) => row.session_id))];
 					for (let offset = 0; offset < sessions.length; offset += 200) {
 						const batch = sessions.slice(offset, offset + 200);
+						// The reader counts the votes, so this thread resolves each distinct
+						// (session, reset) pair once. A row without a reset has no vote.
 						const evidence = await this.queryOffThread<{
 							session_id: string;
-							rate_limit_resets_at: number | null;
+							rate_limit_resets_at: number;
+							votes: number;
 						}>(
-							`SELECT session_id,rate_limit_resets_at FROM external_usage_events WHERE source_kind='rollout' AND session_id IN (${batch.map(() => "?").join(",")})`,
+							`SELECT session_id,rate_limit_resets_at,COUNT(*) AS votes FROM external_usage_events WHERE source_kind='rollout' AND session_id IN (${batch.map(() => "?").join(",")}) AND rate_limit_resets_at IS NOT NULL GROUP BY rate_limit_resets_at,session_id`,
 							batch,
 							"bulk",
 						);
 						for (const row of evidence) {
 							const direct = resolveAccount(
-								row.rate_limit_resets_at === null
-									? null
-									: Number(row.rate_limit_resets_at),
+								Number(row.rate_limit_resets_at),
 								windows,
 							);
 							if (!direct) continue;
@@ -430,7 +439,7 @@ export class ExternalUsageRepository extends BaseRepository<ExternalUsageEvent> 
 							}
 							tally.set(
 								direct.accountId,
-								(tally.get(direct.accountId) ?? 0) + 1,
+								(tally.get(direct.accountId) ?? 0) + Number(row.votes),
 							);
 						}
 					}

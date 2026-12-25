@@ -20,6 +20,7 @@ export interface ResponsesRequest {
 	top_p?: number;
 	/** Anthropic API priority-tier selector ("auto" | "standard_only"); forwarded verbatim. */
 	service_tier?: string;
+	text?: unknown;
 	/** Codex CLI's stable conversation identity for prompt-cache routing. */
 	prompt_cache_key?: string;
 	/** Optional Claude-compatible session envelope accepted by proxy clients. */
@@ -241,7 +242,8 @@ export interface ResponsesResponse {
 	object: "response";
 	created_at: number;
 	model: string;
-	status: "completed" | "failed" | "cancelled";
+	status: "completed" | "incomplete" | "failed" | "cancelled";
+	incomplete_details?: ResponsesIncompleteDetails;
 	output: OutputItem[];
 	usage?: ResponsesUsage;
 	error?: ResponsesError;
@@ -278,8 +280,14 @@ export interface OutputFunctionCallItem {
 	status: "completed";
 }
 
+export interface ResponsesIncompleteDetails {
+	reason: "max_output_tokens";
+}
+
 export interface ResponsesUsage {
+	/** Inclusive prompt total: uncached, cache reads and cache writes. */
 	input_tokens: number;
+	input_tokens_details: { cached_tokens: number };
 	output_tokens: number;
 	total_tokens: number;
 }
@@ -341,7 +349,7 @@ export interface AnthropicToolUseContent {
 export interface AnthropicToolResultContent {
 	type: "tool_result";
 	tool_use_id: string;
-	content: string | AnthropicTextContent[];
+	content: string | (AnthropicTextContent | AnthropicImageContent)[];
 }
 
 export interface AnthropicTool {

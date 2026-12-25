@@ -22,14 +22,17 @@ import {
 } from "@hov-router/cli-commands/runner";
 import { Config } from "@hov-router/config";
 import {
+	catalogListPrice,
 	getGitSha,
 	getVersionSync,
 	installOutboundProxy,
 	isFamilyAliasModel,
 	levenshteinDistance,
 	NETWORK,
+	registerListPriceResolver,
 	resolveFamilyAliasModel,
 	shutdown,
+	warmPricingCatalog,
 } from "@hov-router/core";
 import { COMMAND_NAME, PRODUCT_NAME } from "@hov-router/core/product-identity";
 import { container, SERVICE_KEYS } from "@hov-router/core-di";
@@ -1647,6 +1650,9 @@ async function main() {
 	const dbOps = DatabaseFactory.getInstance();
 	container.registerInstance(SERVICE_KEYS.Database, dbOps);
 
+	// --scan-external-codex and --rebuild-windows write window values too.
+	registerListPriceResolver(catalogListPrice);
+
 	// Handle non-interactive commands
 
 	if (parsed.scanExternalCodex) {
@@ -1654,6 +1660,8 @@ async function main() {
 		const { ExternalCodexScanner, UsageWindowLedger } = await import(
 			"@hov-router/http-api"
 		);
+		// Catalogue prices answer only once the catalogue has loaded.
+		await warmPricingCatalog();
 		const repository = new ExternalUsageRepository(dbOps.getAdapter());
 		const ledger = new UsageWindowLedger(dbOps);
 		const scanner = new ExternalCodexScanner(repository, (affected) =>
@@ -2110,6 +2118,7 @@ async function main() {
 		const { formatRebuildWindowsReport, rebuildWindows } = await import(
 			"@hov-router/cli-commands/rebuild-windows"
 		);
+		await warmPricingCatalog();
 		const result = await rebuildWindows(dbOps, {
 			sinceMs: parsed.rebuildWindowsSince ?? undefined,
 			dryRun: parsed.rebuildWindowsDryRun,

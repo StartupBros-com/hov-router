@@ -584,6 +584,36 @@ export function hasDeferredCustomTool(body: unknown): boolean {
 	});
 }
 
+/**
+ * What one image may add to the estimate, in bytes: 5,000 tokens at two bytes
+ * each, above what a provider charges for a full-size screenshot.
+ */
+const IMAGE_ALLOWANCE_BYTES = 10_000;
+
+/**
+ * Base64 bytes beyond each image's allowance, in message content and in tool
+ * results. Providers charge an image by its dimensions, so a 1 MB screenshot
+ * counted as text would refuse a session that has plenty of room left.
+ */
+function uncountedImageBytes(blocks: unknown): number {
+	if (!Array.isArray(blocks)) return 0;
+	let bytes = 0;
+	for (const block of blocks) {
+		if (!block || typeof block !== "object") continue;
+		const { type, source, content } = block as {
+			type?: unknown;
+			source?: { data?: unknown } | null;
+			content?: unknown;
+		};
+		if (type === "image" && typeof source?.data === "string") {
+			bytes += Math.max(0, source.data.length - IMAGE_ALLOWANCE_BYTES);
+		} else {
+			bytes += uncountedImageBytes(content);
+		}
+	}
+	return bytes;
+}
+
 export function estimateAnthropicAdmissionTokens(
 	body: unknown,
 	precomputedByteLength?: number,
@@ -604,6 +634,19 @@ export function estimateAnthropicAdmissionTokens(
 		}
 		byteLength = Buffer.byteLength(serialized, "utf8");
 	}
+	// A Codex CLI request carries its history twice, native and translated. Only
+	// the translation counts: every other route sends that one, and Codex CLI
+	// keeps to Codex's context window by itself, while the bytes of the native
+	// copy's encrypted reasoning would refuse a session that still fits.
+	const nativeInput = (
+		body as { __hov_router_codex_passthrough?: { input?: unknown } } | null
+	)?.__hov_router_codex_passthrough?.input;
+	if (nativeInput !== undefined) {
+		byteLength -= Buffer.byteLength(JSON.stringify(nativeInput), "utf8");
+	}
+	byteLength -= uncountedImageBytes(
+		(body as { messages?: unknown } | null)?.messages,
+	);
 	// Admission is safety-critical, unlike the advisory count endpoint. Counting
 	// the complete JSON envelope captures roles, block types, schemas, and framing.
 	// The bytes/2 floor is deliberately conservative for Unicode and code-heavy

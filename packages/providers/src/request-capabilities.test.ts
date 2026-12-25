@@ -607,6 +607,57 @@ describe("estimateAnthropicRequestTokens", () => {
 });
 
 describe("estimateAnthropicAdmissionTokens", () => {
+	it("does not count the native copy of a Codex CLI history", () => {
+		const estimate = (carrier: Record<string, unknown>) =>
+			estimateAnthropicAdmissionTokens({
+				model: "claude-sonnet",
+				messages: [{ role: "user", content: "hello" }],
+				__hov_router_codex_passthrough: carrier,
+			}).tokens;
+
+		// The carrier's own key and separator are all that is left of the copy.
+		expect(
+			estimate({
+				model: "gpt-6-astra",
+				input: [{ type: "reasoning", encrypted_content: "x".repeat(10_000) }],
+			}) - estimate({ model: "gpt-6-astra" }),
+		).toBeLessThan(10);
+	});
+
+	it("counts an image by a fixed allowance, not by its base64 length", () => {
+		const image = (length: number) => ({
+			type: "image",
+			source: {
+				type: "base64",
+				media_type: "image/png",
+				data: "A".repeat(length),
+			},
+		});
+		const estimate = (length: number) =>
+			estimateAnthropicAdmissionTokens({
+				model: "claude-sonnet",
+				messages: [
+					{ role: "user", content: [image(length)] },
+					{
+						role: "user",
+						content: [
+							{
+								type: "tool_result",
+								tool_use_id: "toolu_1",
+								content: [image(length)],
+							},
+						],
+					},
+				],
+			}).tokens;
+
+		expect(estimate(1_400_000)).toBe(estimate(100_000));
+		// Never less than the two images could really cost.
+		expect(estimate(1_400_000)).toBeGreaterThan(9_000);
+		// A small image still counts as its own bytes.
+		expect(estimate(100)).toBeLessThan(500);
+	});
+
 	it("counts the full request envelope, including roles and block framing", () => {
 		const contentOnly = "hello";
 		const request = {

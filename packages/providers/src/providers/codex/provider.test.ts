@@ -213,11 +213,11 @@ describe("Codex verified client identity", () => {
 
 describe("CodexProvider release identity", () => {
 	it("uses the exact upstream version and overwrites stale client identity", () => {
-		expect(CODEX_VERSION).toBe("0.156.0");
+		expect(CODEX_VERSION).toBe("0.180.0");
 
 		const provider = new CodexProvider();
 		expect(provider.buildUrl("/v1/models", "")).toBe(
-			"https://chatgpt.com/backend-api/codex/models?client_version=0.156.0",
+			"https://chatgpt.com/backend-api/codex/models?client_version=0.180.0",
 		);
 
 		const headers = provider.prepareHeaders(
@@ -228,9 +228,9 @@ describe("CodexProvider release identity", () => {
 			}),
 			"test-token",
 		);
-		expect(headers.get("Version")).toBe("0.156.0");
+		expect(headers.get("Version")).toBe("0.180.0");
 		expect(headers.get("User-Agent")).toBe(
-			"codex-cli/0.156.0 (Windows 10.0.26100; x64)",
+			"codex-cli/0.180.0 (Windows 10.0.26100; x64)",
 		);
 		expect(headers.get("originator")).toBe("codex_cli_rs");
 	});
@@ -7316,14 +7316,38 @@ describe("CodexProvider SSE frame bounds", () => {
 	});
 });
 
+it("leaves Claude Code's billing line out of the instructions", async () => {
+	const transformed = await new CodexProvider().transformRequestBody(
+		new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				model: "claude-opus-5-6",
+				max_tokens: 10,
+				system: [
+					{
+						type: "text",
+						text: "x-anthropic-billing-header: cc_version=2.1.358.32e; cc_entrypoint=cli;",
+					},
+					// A client that leaves the text out must not break the request.
+					{ type: "text" },
+					{ type: "text", text: "You are a helper." },
+				],
+				messages: [{ role: "user", content: "hi" }],
+			}),
+		}),
+	);
+	expect((await transformed.json()).instructions).toBe("You are a helper.");
+});
+
 describe("CodexProvider upstream error code classification", () => {
-	const errorForCode = async (code: string) => {
+	const errorForCode = async (code: string, type?: string) => {
 		const provider = new CodexProvider();
+		const error = { code, message: `Codex reported ${code}` };
 		const upstreamBody = sseBody([
 			...eventLine("error", {
 				type: "error",
-				code,
-				message: `Codex reported ${code}`,
+				...(type ? { error: { ...error, type } } : error),
 			}),
 		]);
 
@@ -7348,6 +7372,133 @@ describe("CodexProvider upstream error code classification", () => {
 		expect(status).toBe(429);
 	});
 
+	it("maps usage_limit_reached to rate_limit_error", async () => {
+		const { status, body } = await errorForCode("usage_limit_reached");
+		expect(body.error.type).toBe("rate_limit_error");
+		expect(status).toBe(429);
+	});
+
+	it("reads usage_limit_reached from error.type on a streaming response.failed", async () => {
+		const provider = new CodexProvider();
+		const response = new Response(
+			sseBody(
+				eventLine("response.failed", {
+					response: {
+						status: "failed",
+						error: {
+							type: "usage_limit_reached",
+							message: "The usage limit has been reached",
+						},
+					},
+				}),
+			),
+			{ status: 200, headers: { "content-type": "text/event-stream" } },
+		);
+
+		const body = await (await provider.processResponse(response, null)).text();
+
+		expect(body).toContain("event: error");
+		expect(body).toContain('"type":"rate_limit_error"');
+	});
+
+	const usageLimit = (
+		error: Record<string, unknown>,
+		stream: boolean,
+		headers: Record<string, string> = {},
+	) =>
+		new CodexProvider().processResponse(
+			new Response(
+				sseBody(
+					eventLine("response.failed", {
+						response: {
+							status: "failed",
+							error: {
+								type: "usage_limit_reached",
+								message: "The usage limit has been reached",
+								...error,
+							},
+						},
+					}),
+				),
+				{
+					status: 200,
+					headers: {
+						"content-type": "text/event-stream",
+						"x-hov-router-request-stream": String(stream),
+						...headers,
+					},
+				},
+			),
+			null,
+		);
+
+	it("carries a usage limit's reset time in the streamed error frame", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+
+		const absolute = await (
+			await usageLimit({ resets_at: resetsAt }, true)
+		).text();
+		const relative = await (
+			await usageLimit({ resets_in_seconds: 3600 }, true)
+		).text();
+
+		expect(absolute).toContain(`"resets_at":${resetsAt},"type"`);
+		const stated = Number(relative.match(/"resets_at":(\d+)/)?.[1]);
+		expect(stated).toBeGreaterThanOrEqual(resetsAt);
+		expect(stated).toBeLessThan(resetsAt + 60);
+	});
+
+	it("gives a collected usage-limit 429 the reset a transport 429 would have", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+
+		const response = await usageLimit({ resets_at: resetsAt }, false);
+
+		expect(new CodexProvider().parseRateLimit(response)).toMatchObject({
+			isRateLimited: true,
+			resetTime: resetsAt * 1000,
+		});
+	});
+
+	it("adds no reset header while both account windows have room", async () => {
+		const response = await usageLimit(
+			{ resets_at: Math.floor(Date.now() / 1000) + 3600 },
+			false,
+			{
+				"x-codex-primary-used-percent": "12",
+				"x-codex-primary-window-minutes": "300",
+				"x-codex-secondary-used-percent": "20",
+				"x-codex-secondary-window-minutes": "10080",
+			},
+		);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get("x-ratelimit-reset")).toBeNull();
+	});
+
+	it("carries no reset for another rate-limit error", async () => {
+		const resets_at = Math.floor(Date.now() / 1000) + 3600;
+
+		for (const error of [
+			{ type: undefined, code: "rate_limit_exceeded" },
+			{ type: "rate_limit_error" },
+		]) {
+			const body = await (
+				await usageLimit({ ...error, resets_at }, true)
+			).text();
+			expect(body).toContain('"type":"rate_limit_error"');
+			expect(body).not.toContain('"resets_at"');
+		}
+	});
+
+	it("ignores an implausible usage-limit reset", async () => {
+		const nineDaysOut = Math.floor(Date.now() / 1000) + 9 * 24 * 60 * 60;
+
+		for (const resets_at of [1, nineDaysOut, nineDaysOut * 1000]) {
+			const body = await (await usageLimit({ resets_at }, true)).text();
+			expect(body).not.toContain('"resets_at"');
+		}
+	});
+
 	it("maps server_is_overloaded to overloaded_error", async () => {
 		const { status, body } = await errorForCode("server_is_overloaded");
 		expect(body.error.type).toBe("overloaded_error");
@@ -7364,6 +7515,25 @@ describe("CodexProvider upstream error code classification", () => {
 		const { status, body } = await errorForCode("cyber_policy");
 		expect(body.error.type).toBe("invalid_request_error");
 		expect(status).toBe(400);
+	});
+
+	it.each([
+		"invalid_prompt",
+		"bio_policy",
+		"misalignment_policy_violation",
+	])("maps %s to invalid_request_error, so clients do not retry it", async (code) => {
+		const { status, body } = await errorForCode(code);
+		expect(body.error.type).toBe("invalid_request_error");
+		expect(status).toBe(400);
+	});
+
+	it.each([
+		"tool_rate_limit_exceeded",
+		"turn_rate_limit_exceeded",
+	])("does not report %s as a limit on the account", async (code) => {
+		const { status, body } = await errorForCode(code, "rate_limit_error");
+		expect(body.error.type).toBe("api_error");
+		expect(status).toBe(502);
 	});
 
 	it("maps usage_not_included to permission_error", async () => {

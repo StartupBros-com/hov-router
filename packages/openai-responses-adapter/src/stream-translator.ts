@@ -4,6 +4,12 @@ import {
 	StreamResourceLimitError,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
+import {
+	REFUSAL_TEXT,
+	toResponsesStatus,
+	toResponsesUsage,
+} from "./response-translator";
+import type { AnthropicUsage } from "./types";
 
 const log = new Logger("openai-responses-adapter");
 
@@ -17,10 +23,17 @@ interface State {
 	textByBlock: Map<number, { text: string }>;
 	toolByBlock: Map<
 		number,
-		{ callId: string; name: string; argsBuf: string; bytes: number }
+		{
+			callId: string;
+			name: string;
+			argsBuf: string;
+			bytes: number;
+			sawDelta: boolean;
+		}
 	>;
-	inputTokens: number;
-	outputTokens: number;
+	usage: AnthropicUsage;
+	stopReason: string | null;
+	sawText: boolean;
 	doneSent: boolean;
 	outputItems: Array<Record<string, unknown>>;
 	streamError: { type: string; message: string } | null;
@@ -76,30 +89,61 @@ function emitSse(
 	);
 }
 
+/**
+ * message_delta may repeat or first report any count (translated providers put
+ * zero input in message_start), so only a count that is present overwrites.
+ */
+function mergeUsage(state: State, usage: unknown): void {
+	if (!usage || typeof usage !== "object") return;
+	for (const key of [
+		"input_tokens",
+		"output_tokens",
+		"cache_read_input_tokens",
+		"cache_creation_input_tokens",
+	] as const) {
+		const value = (usage as Record<string, unknown>)[key];
+		if (typeof value === "number" && Number.isFinite(value)) {
+			state.usage[key] = value;
+		}
+	}
+}
+
 function emitDone(
 	controller: TransformStreamDefaultController,
 	state: State,
 ): void {
 	if (state.doneSent) return;
+	if (state.stopReason === "refusal" && !state.sawText) {
+		// Framed as one more upstream text block; no real block has index -1.
+		const index = -1;
+		for (const [type, data] of [
+			["content_block_start", { index, content_block: { type: "text" } }],
+			[
+				"content_block_delta",
+				{ index, delta: { type: "text_delta", text: REFUSAL_TEXT } },
+			],
+			["content_block_stop", { index }],
+		] as const) {
+			processEvent(type, data, controller, state);
+		}
+	}
 	state.doneSent = true;
 
+	const terminal = toResponsesStatus(state.stopReason);
+	const eventType = `response.${terminal.status}`;
 	emitSse(
 		controller,
-		"response.completed",
+		eventType,
 		{
-			type: "response.completed",
+			type: eventType,
 			response: {
 				id: state.responseId,
 				object: "response",
 				created_at: Math.floor(Date.now() / 1000),
 				model: state.model,
-				status: "completed",
+				...terminal,
 				output: state.outputItems,
-				usage: {
-					input_tokens: state.inputTokens,
-					output_tokens: state.outputTokens,
-					total_tokens: state.inputTokens + state.outputTokens,
-				},
+				usage: toResponsesUsage(state.usage),
 			},
 		},
 		state,
@@ -124,10 +168,7 @@ function processEvent(
 	}
 	if (eventType === "message_start") {
 		const message = data.message as Record<string, unknown> | undefined;
-		const usage = message?.usage as Record<string, number> | undefined;
-		if (usage) {
-			state.inputTokens = usage.input_tokens ?? 0;
-		}
+		mergeUsage(state, message?.usage);
 
 		if (!state.hasSentCreated) {
 			state.hasSentCreated = true;
@@ -206,6 +247,7 @@ function processEvent(
 				name: contentBlock.name as string,
 				argsBuf: "",
 				bytes: 0,
+				sawDelta: false,
 			});
 			emitSse(
 				controller,
@@ -256,6 +298,7 @@ function processEvent(
 					);
 				}
 				block.text += text;
+				if (text) state.sawText = true;
 
 				emitSse(
 					controller,
@@ -274,6 +317,7 @@ function processEvent(
 			const partial = (delta.partial_json as string) ?? "";
 			const tool = state.toolByBlock.get(blockIndex);
 			if (tool) {
+				tool.sawDelta = true;
 				const partialBytes = encoder.encode(partial).length;
 				tool.bytes += partialBytes;
 				// Per-call cap: guards a single runaway tool call.
@@ -378,6 +422,23 @@ function processEvent(
 		} else if (state.toolByBlock.has(blockIndex)) {
 			// biome-ignore lint/style/noNonNullAssertion: guarded by the has() check above — TS can't narrow Map.get() from a prior has() call.
 			const tool = state.toolByBlock.get(blockIndex)!;
+			// A tool without input streams as one empty delta, and "" is not
+			// JSON. A call with no delta at all was cut off and stays unrunnable.
+			if (tool.sawDelta && tool.argsBuf === "") {
+				tool.argsBuf = "{}";
+				emitSse(
+					controller,
+					"response.function_call_arguments.delta",
+					{
+						type: "response.function_call_arguments.delta",
+						item_id: `${state.responseId}_fc_${outputIdx}`,
+						output_index: outputIdx,
+						call_id: tool.callId,
+						delta: "{}",
+					},
+					state,
+				);
+			}
 			emitSse(
 				controller,
 				"response.function_call_arguments.done",
@@ -419,9 +480,10 @@ function processEvent(
 	}
 
 	if (eventType === "message_delta") {
-		const usage = data.usage as Record<string, number> | undefined;
-		if (usage) {
-			state.outputTokens = usage.output_tokens ?? 0;
+		mergeUsage(state, data.usage);
+		const delta = data.delta as Record<string, unknown> | undefined;
+		if (typeof delta?.stop_reason === "string") {
+			state.stopReason = delta.stop_reason;
 		}
 		return;
 	}
@@ -436,6 +498,7 @@ function processEvent(
 		const errType = (err?.type as string) ?? "api_error";
 		const errMsg =
 			(err?.message as string) ?? "An error occurred during streaming";
+		const code = typeof err?.code === "string" && err.code ? err.code : errType;
 		state.streamError = { type: errType, message: errMsg };
 		state.doneSent = true;
 		emitSse(
@@ -449,13 +512,9 @@ function processEvent(
 					created_at: Math.floor(Date.now() / 1000),
 					model: state.model,
 					status: "failed",
-					error: { code: errType, message: errMsg },
+					error: { code, message: errMsg },
 					output: state.outputItems,
-					usage: {
-						input_tokens: state.inputTokens,
-						output_tokens: state.outputTokens,
-						total_tokens: state.inputTokens + state.outputTokens,
-					},
+					usage: toResponsesUsage(state.usage),
 				},
 			},
 			state,
@@ -507,9 +566,8 @@ export interface SseFrameFields {
  *
  * Deliberately NOT the same parser as the Codex provider's
  * `findCodexSseFrameLines` (packages/providers/src/providers/codex/provider.ts),
- * and the two must not be unified: that one matches the prefixes WITHOUT a
- * trailing space (`data:` as well as `data: `) and takes the FIRST matching
- * line rather than the last. Each mirrors what its own upstream emits, and each
+ * and the two must not be unified: that one takes the FIRST matching line
+ * rather than the last. Each mirrors what its own upstream emits, and each
  * is pinned by its own differential test suite. See
  * docs/solutions/sse-translation-hot-path-and-benchmark-noise.md.
  *
@@ -530,22 +588,22 @@ export function parseSseFrameFields(rawEvent: string): SseFrameFields {
 	) {
 		const firstLine = rawEvent.slice(0, firstNewline);
 		const secondLine = rawEvent.slice(firstNewline + 1);
-		if (firstLine.startsWith("event: ")) {
-			eventType = firstLine.slice(7).trim();
-		} else if (firstLine.startsWith("data: ")) {
-			dataStr = firstLine.slice(6).trim();
+		if (firstLine.startsWith("event:")) {
+			eventType = firstLine.slice(6).trim();
+		} else if (firstLine.startsWith("data:")) {
+			dataStr = firstLine.slice(5).trim();
 		}
-		if (secondLine.startsWith("event: ")) {
-			eventType = secondLine.slice(7).trim();
-		} else if (secondLine.startsWith("data: ")) {
-			dataStr = secondLine.slice(6).trim();
+		if (secondLine.startsWith("event:")) {
+			eventType = secondLine.slice(6).trim();
+		} else if (secondLine.startsWith("data:")) {
+			dataStr = secondLine.slice(5).trim();
 		}
 	} else {
 		for (const line of rawEvent.split(/\r?\n/)) {
-			if (line.startsWith("event: ")) {
-				eventType = line.slice(7).trim();
-			} else if (line.startsWith("data: ")) {
-				dataStr = line.slice(6).trim();
+			if (line.startsWith("event:")) {
+				eventType = line.slice(6).trim();
+			} else if (line.startsWith("data:")) {
+				dataStr = line.slice(5).trim();
 			}
 		}
 	}
@@ -612,8 +670,9 @@ export function translateAnthropicStreamToResponses(
 		blockIndexToOutput: new Map(),
 		textByBlock: new Map(),
 		toolByBlock: new Map(),
-		inputTokens: 0,
-		outputTokens: 0,
+		usage: { input_tokens: 0, output_tokens: 0 },
+		stopReason: null,
+		sawText: false,
 		doneSent: false,
 		outputItems: [],
 		streamError: null,
@@ -671,8 +730,23 @@ export function translateAnthropicStreamToResponses(
 					if (remaining.trim()) {
 						processSseFrame(remaining, controller, state);
 					}
-					// Ensure done event is always emitted
-					emitDone(controller, state);
+					// A stop_reason is enough for an upstream that omits
+					// message_stop. With neither, the answer was cut off.
+					if (state.stopReason !== null) {
+						emitDone(controller, state);
+					} else {
+						processEvent(
+							"error",
+							{
+								error: {
+									type: "server_error",
+									message: "Upstream stream ended before a completion signal.",
+								},
+							},
+							controller,
+							state,
+						);
+					}
 				} catch (err) {
 					if (err instanceof StreamResourceLimitError) {
 						handleLimitError(err, controller);

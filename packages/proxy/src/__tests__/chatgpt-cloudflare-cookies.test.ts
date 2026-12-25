@@ -208,6 +208,69 @@ describe("ChatGptCloudflareCookieJar", () => {
 });
 
 describe("isAllowedChatGptHost", () => {
+	describe("load-balancer cookies", () => {
+		const url = "https://chatgpt.com/backend-api/codex/responses";
+		const session = (account: string, id: string) =>
+			new Headers({ "chatgpt-account-id": account, "session-id": id });
+		const sent = (jar: ChatGptCloudflareCookieJar, headers: Headers) => {
+			jar.applyCookieHeader(url, headers);
+			return cookieParts(headers);
+		};
+
+		it("go back only to the login and session they were set for", () => {
+			const jar = new ChatGptCloudflareCookieJar();
+			jar.captureFromResponse(
+				url,
+				makeSetCookieResponse([
+					"__oailb=backend-1; Path=/; Secure",
+					"__cflb=west; Path=/; Secure",
+					"_cfuvid=visitor; Path=/; Secure",
+				]),
+				session("acct-1", "s1"),
+			);
+
+			expect(sent(jar, session("acct-1", "s1"))).toEqual([
+				"__cflb=west",
+				"__oailb=backend-1",
+				"_cfuvid=visitor",
+			]);
+			expect(sent(jar, session("acct-1", "s2"))).toEqual(["_cfuvid=visitor"]);
+			expect(sent(jar, session("acct-2", "s1"))).toEqual(["_cfuvid=visitor"]);
+		});
+
+		it("end with the lifetime the server gave them", () => {
+			let now = 1_000_000;
+			const jar = new ChatGptCloudflareCookieJar(() => now);
+			jar.captureFromResponse(
+				url,
+				makeSetCookieResponse(["__oailb=backend-1; Max-Age=60; Path=/"]),
+				session("acct-1", "s1"),
+			);
+
+			now += 59_000;
+			expect(sent(jar, session("acct-1", "s1"))).toEqual(["__oailb=backend-1"]);
+			now += 2_000;
+			expect(sent(jar, session("acct-1", "s1"))).toEqual([]);
+		});
+
+		it("are kept for a limited number of sessions", () => {
+			const jar = new ChatGptCloudflareCookieJar();
+			const start = (i: number) =>
+				jar.captureFromResponse(
+					url,
+					makeSetCookieResponse([`__oailb=b${i}; Path=/`]),
+					session("acct-1", `s${i}`),
+				);
+			for (let i = 0; i < 2_000; i++) start(i);
+			// Still in use, though the server set its cookie first.
+			sent(jar, session("acct-1", "s0"));
+			start(2_000);
+			expect(sent(jar, session("acct-1", "s0"))).toEqual(["__oailb=b0"]);
+			expect(sent(jar, session("acct-1", "s1"))).toEqual([]);
+			expect(sent(jar, session("acct-1", "s2000"))).toEqual(["__oailb=b2000"]);
+		});
+	});
+
 	it("allows chatgpt.com and its recognized subdomains/aliases", () => {
 		for (const host of [
 			"chatgpt.com",

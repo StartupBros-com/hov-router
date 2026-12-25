@@ -17,15 +17,19 @@
  *
  * This module is the deliberate, reviewable alternative: a small,
  * hand-maintained table of dated price eras, edited only by a human PR
- * (with a `// source:` comment per entry), never by a background fetch.
+ * (with a `// source:` comment per entry), never by a background fetch. A
+ * model with no entry is priced by the registered `ListPriceResolver` (the
+ * first-party catalogue section, see ./catalog-list-price), so a new release
+ * is valued at once; a hand entry always wins.
  * Given a model, a timestamp, and a token breakdown, `priceTokensAtListPrice`
  * returns what that usage would have cost at the list price in effect at
- * that instant — constant forever after, regardless of what the live
- * catalogue later reports.
+ * that instant. For a hand entry that is constant forever after, regardless of
+ * what the live catalogue later reports. Catalogue rates carry no dates, so a
+ * closed window priced from them stays constant through the figure stored on
+ * it instead (see `keepStoredPrices`).
  *
- * Pure and deterministic: no fetch, no Date.now(). The caller always
- * supplies `atMs` (typically a window's `started_at`/`closed_at` or a
- * request's `timestamp`).
+ * No fetch and no Date.now() here. The caller always supplies `atMs`
+ * (typically a window's `started_at`/`closed_at` or a request's `timestamp`).
  */
 
 import { CLAUDE_MODEL_IDS, ROUTE_ONLY_CLAUDE_MODEL_IDS } from "./models";
@@ -39,7 +43,7 @@ import type { TokenBreakdown } from "./pricing";
  * (UsageWindowLedger.revalueStaleClosedWindows), so history follows the
  * current rates instead of keeping the price it was closed at.
  */
-export const VALUE_PRICING_VERSION = "2026-11-22.1";
+export const VALUE_PRICING_VERSION = "2026-12-25.1";
 
 /**
  * Prompt-token threshold (input + cache read + cache creation, per request)
@@ -108,7 +112,7 @@ export interface ListPriceEra {
  * leaves that model's tokens unpriced in every window that opened before the
  * launch and ran past it. value-pricing.test.ts enforces this.
  */
-const INITIAL_ERA_FLOOR_MS = Date.parse("2026-06-01T00:00:00Z");
+export const INITIAL_ERA_FLOOR_MS = Date.parse("2026-06-01T00:00:00Z");
 
 /**
  * Per-model list-price eras, sorted ascending by `sinceMs`. Exported as a
@@ -540,6 +544,38 @@ export const LIST_PRICE_ERAS: Record<string, ListPriceEra[]> = {
 };
 
 /**
+ * A source of rates for a model `LIST_PRICE_ERAS` lacks, registered once at
+ * startup. Returns `null` when it has no answer.
+ */
+export type ListPriceResolver = (model: string) => ListPriceEra | null;
+
+let listPriceResolver: ListPriceResolver | null = null;
+
+/** Install (or, with `null`, remove) the process-wide resolver. */
+export function registerListPriceResolver(
+	next: ListPriceResolver | null,
+): void {
+	listPriceResolver = next;
+}
+
+/** Operator decision for cloud exports lacking a physical model (2026-10-18). */
+function pricedAs(model: string): string {
+	return model === "codex-cloud-unattributed" ? "gpt-6-astra" : model;
+}
+
+/** Whether the hand table, not the resolver, prices `model`. */
+export function hasHandListPrice(model: string): boolean {
+	return Boolean(LIST_PRICE_ERAS[pricedAs(model)]?.length);
+}
+
+function erasFor(model: string): readonly ListPriceEra[] {
+	const eras = LIST_PRICE_ERAS[model];
+	if (eras?.length) return eras;
+	const resolved = listPriceResolver?.(model);
+	return resolved ? [resolved] : [];
+}
+
+/**
  * Select the applicable era: the last entry in `eras` with
  * `sinceMs <= atMs`. Does not assume `eras` is sorted (defensive — the
  * exported table is documented and maintained sorted ascending, but a
@@ -561,16 +597,14 @@ function selectEra(
 
 /**
  * The list-price era in effect for `model` at `atMs`, or `null` when the
- * model has no era table or `atMs` precedes every era. Same selection as
+ * model has no era or `atMs` precedes every era. Same selection as
  * `priceTokensAtListPrice`, without its cloud-export alias.
  */
 export function selectListPriceEra(
 	model: string,
 	atMs: number,
 ): ListPriceEra | null {
-	const eras = LIST_PRICE_ERAS[model];
-	if (!eras || eras.length === 0) return null;
-	return selectEra(eras, atMs);
+	return selectEra(erasFor(model), atMs);
 }
 
 /**
@@ -585,7 +619,7 @@ export function selectListPriceEra(
  * priced at the long-context rates and the remainder at the base rates.
  *
  * Returns `null` — never `0` — when:
- * - the model has no era table at all (unknown model), or
+ * - the model has neither a hand entry nor a resolved price, or
  * - `atMs` precedes every era's `sinceMs` (unknown era for a known model), or
  * - cache-creation tokens are positive but the rate that applies to them
  *   (base for the base portion, `longContext` for the long portion) is
@@ -608,13 +642,7 @@ export function priceTokensAtListPrice(
 	tokens: TokenBreakdown,
 	longContextTokens?: TokenBreakdown,
 ): number | null {
-	// Operator decision for cloud exports lacking a physical model (2026-10-18).
-	const pricedModel =
-		model === "codex-cloud-unattributed" ? "gpt-6-astra" : model;
-	const eras = LIST_PRICE_ERAS[pricedModel];
-	if (!eras || eras.length === 0) return null;
-
-	const era = selectEra(eras, atMs);
+	const era = selectEra(erasFor(pricedAs(model)), atMs);
 	if (!era) return null;
 
 	const longRates = era.longContext;

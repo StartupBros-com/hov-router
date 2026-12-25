@@ -537,6 +537,18 @@ function notifyCatalogLoaded(
 	}
 }
 
+function withBundledRates(data: ApiResponse): ApiResponse {
+	const result = { ...data };
+	for (const [provider, bundled] of Object.entries(BUNDLED_PRICING)) {
+		const models = { ...data[provider]?.models };
+		for (const [id, model] of Object.entries(bundled.models ?? {})) {
+			models[id] = { ...models[id], ...model };
+		}
+		result[provider] = { ...data[provider], models };
+	}
+	return result;
+}
+
 class PriceCatalogue {
 	private static instance: PriceCatalogue;
 	private priceData: ApiResponse | null = null;
@@ -810,16 +822,21 @@ class PriceCatalogue {
 		return false;
 	}
 
+	/**
+	 * Read only after a failed fetch. A cache past its lifetime may hold
+	 * superseded rates, so there the bundled table wins for every model it
+	 * lists, and the cache supplies the rest.
+	 */
 	private async loadFromCache(): Promise<ApiResponse | null> {
 		try {
 			const cachePath = this.getCachePath();
 			const stats = await fs.stat(cachePath);
-			const age = Date.now() - stats.mtime.getTime();
-
-			if (age < this.getCacheDurationMs()) {
-				const content = await fs.readFile(cachePath, "utf-8");
-				return JSON.parse(content);
-			}
+			const data: ApiResponse = JSON.parse(
+				await fs.readFile(cachePath, "utf-8"),
+			);
+			const fresh =
+				Date.now() - stats.mtime.getTime() < this.getCacheDurationMs();
+			return fresh ? data : withBundledRates(data);
 		} catch {
 			// Cache miss or error - that's ok
 		}

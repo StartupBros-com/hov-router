@@ -138,6 +138,9 @@ const ORG_PERMISSION_DENIED_ERROR_CODE = "oauth_not_allowed_for_organization";
  * pass-through behavior instead of benching the account on an unproven
  * cause. Only a body with no error_code, or the one known code, benches.
  *
+ * A body with no error_code benches only on the Messages endpoints: elsewhere
+ * it may refuse that endpoint alone, which every account would hit in turn.
+ *
  * Narrow by construction in two more ways:
  *   - A non-JSON 403 (edge/WAF block page) does NOT match. Such a block
  *     usually rejects every account identically, and benching the pool one
@@ -149,6 +152,7 @@ const ORG_PERMISSION_DENIED_ERROR_CODE = "oauth_not_allowed_for_organization";
  */
 export async function isAnthropicOrgPermissionDenied(
 	response: Response,
+	pathname = "/v1/messages",
 ): Promise<boolean> {
 	if (response.status !== 403) return false;
 	try {
@@ -157,8 +161,73 @@ export async function isAnthropicOrgPermissionDenied(
 		const json = await response.clone().json();
 		if (json?.error?.type !== "permission_error") return false;
 		const errorCode = json?.error?.details?.error_code;
+		if (errorCode === ORG_PERMISSION_DENIED_ERROR_CODE) return true;
 		return (
-			errorCode === undefined || errorCode === ORG_PERMISSION_DENIED_ERROR_CODE
+			errorCode === undefined &&
+			(pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens")
+		);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The full remediation link of each held account, for the dashboard. It may
+ * carry a one-time token, so it stays in memory: never logged, stored or sent.
+ */
+export const verificationHoldUrls = new Map<string, string>();
+
+/**
+ * A 403 `permission_error` with `error_code: verification_required`: Anthropic
+ * holds the account until its owner verifies at `remediation_url`. The token
+ * stays valid, but the account cannot serve. Returns null for any other
+ * response, and a null url unless the body offers an https link on one of
+ * Anthropic's own sites with no userinfo: a custom endpoint writes this body,
+ * and the dashboard makes the link clickable.
+ */
+export async function readAnthropicVerificationHold(
+	response: Response,
+): Promise<{ url: string | null } | null> {
+	if (response.status !== 403) return null;
+	try {
+		const contentType = response.headers.get("content-type");
+		if (!contentType?.includes("application/json")) return null;
+		const error = (await response.clone().json())?.error;
+		if (
+			error?.type !== "permission_error" ||
+			error.details?.error_code !== "verification_required"
+		) {
+			return null;
+		}
+		const offered = error.details.remediation_url;
+		const url = typeof offered === "string" ? URL.parse(offered) : null;
+		const trusted =
+			url?.protocol === "https:" &&
+			!url.username &&
+			!url.password &&
+			/(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/.test(url.hostname);
+		return { url: trusted ? url.href : null };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * An API key with no prepaid credit left gets a 400, not a 402. Matched on the
+ * opening sentence so that no ordinary validation error fails over.
+ */
+export async function isAnthropicCreditBalanceTooLow(
+	response: Response,
+): Promise<boolean> {
+	if (response.status !== 400) return false;
+	try {
+		const contentType = response.headers.get("content-type");
+		if (!contentType?.includes("application/json")) return false;
+		const error = (await response.clone().json())?.error;
+		return (
+			error?.type === "invalid_request_error" &&
+			typeof error.message === "string" &&
+			error.message.startsWith("Your credit balance is too low")
 		);
 	} catch {
 		return false;
@@ -205,9 +274,10 @@ export class AnthropicProvider extends BaseProvider {
 		};
 	}
 
-	canHandle(_path: string): boolean {
-		// Handle all paths for now since this is Anthropic-specific
-		return true;
+	canHandle(path: string): boolean {
+		// Everything but Codex CLI's web search (/v1/alpha/search): a Claude login
+		// takes Claude Code traffic only.
+		return !path.startsWith("/v1/alpha/");
 	}
 
 	async refreshToken(
