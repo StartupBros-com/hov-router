@@ -12,7 +12,13 @@ export interface TokenHealthStatus {
 	hasRefreshToken: boolean;
 	refreshTokenAge?: number;
 	refreshTokenAgeDays?: number;
-	status: "healthy" | "warning" | "critical" | "expired" | "no-refresh-token";
+	status:
+		| "healthy"
+		| "warning"
+		| "critical"
+		| "expired"
+		| "no-refresh-token"
+		| "expiry-unknown";
 	message: string;
 	daysUntilExpiration?: number;
 	requiresReauth: boolean;
@@ -27,6 +33,7 @@ export interface TokenHealthReport {
 		critical: number;
 		expired: number;
 		noRefreshToken: number;
+		expiryUnknown: number;
 		requiresReauth: number;
 	};
 	timestamp: number;
@@ -57,12 +64,29 @@ export function checkRefreshTokenHealth(account: Account): TokenHealthStatus {
 		};
 	}
 
-	// For OAuth accounts, check refresh token age
+	// A Claude login ends a fixed time after sign-in, however often the token
+	// rotates, so neither the rotation time nor the account's age says when.
+	const isClaude = provider === "anthropic";
+	const signInExpiresAt = account.refresh_token_expires_at;
+	if (isClaude && !signInExpiresAt) {
+		return {
+			accountId,
+			accountName,
+			provider,
+			hasRefreshToken: true,
+			status: "expiry-unknown",
+			message:
+				"Sign-in expiry unknown - it is recorded at the next re-authentication",
+			requiresReauth: false,
+		};
+	}
+
+	// For other OAuth accounts, check refresh token age
 	// Prefer refresh_token_issued_at (updated on each token refresh) over created_at
 	// (which is the account creation date and never changes after initial setup)
 	const tokenIssuedAt = account.refresh_token_issued_at ?? account.created_at;
 
-	if (!tokenIssuedAt) {
+	if (!isClaude && !tokenIssuedAt) {
 		return {
 			accountId,
 			accountName,
@@ -75,11 +99,15 @@ export function checkRefreshTokenHealth(account: Account): TokenHealthStatus {
 		};
 	}
 
-	const refreshTokenAge = now - tokenIssuedAt;
-	const refreshTokenAgeDays = Math.floor(
-		refreshTokenAge / (24 * 60 * 60 * 1000),
-	);
-	const estimatedExpirationDate = tokenIssuedAt + REFRESH_TOKEN_MAX_AGE_MS;
+	const refreshTokenAge = isClaude ? undefined : now - tokenIssuedAt;
+	const refreshTokenAgeDays =
+		refreshTokenAge === undefined
+			? undefined
+			: Math.floor(refreshTokenAge / (24 * 60 * 60 * 1000));
+	const estimatedExpirationDate =
+		isClaude && signInExpiresAt
+			? signInExpiresAt
+			: tokenIssuedAt + REFRESH_TOKEN_MAX_AGE_MS;
 	const daysUntilExpiration = Math.ceil(
 		(estimatedExpirationDate - now) / (24 * 60 * 60 * 1000),
 	);
@@ -101,7 +129,7 @@ export function checkRefreshTokenHealth(account: Account): TokenHealthStatus {
 		status = "warning";
 		message = `Refresh token expires in ${daysUntilExpiration} days - re-authentication recommended soon`;
 		requiresReauth = false;
-	} else if (refreshTokenAgeDays > 60) {
+	} else if (refreshTokenAgeDays !== undefined && refreshTokenAgeDays > 60) {
 		status = "warning";
 		message = `Refresh token is ${refreshTokenAgeDays} days old - monitor for expiration`;
 		requiresReauth = false;
@@ -140,6 +168,9 @@ export function checkAllAccountsHealth(accounts: Account[]): TokenHealthReport {
 		expired: accountHealthStatuses.filter((a) => a.status === "expired").length,
 		noRefreshToken: accountHealthStatuses.filter(
 			(a) => a.status === "no-refresh-token",
+		).length,
+		expiryUnknown: accountHealthStatuses.filter(
+			(a) => a.status === "expiry-unknown",
 		).length,
 		requiresReauth: accountHealthStatuses.filter((a) => a.requiresReauth)
 			.length,
@@ -220,6 +251,7 @@ export function formatTokenHealthReport(report: TokenHealthReport): string {
 	lines.push(`  🚨 Critical: ${report.summary.critical}`);
 	lines.push(`  💀 Expired: ${report.summary.expired}`);
 	lines.push(`  🔑 No refresh token: ${report.summary.noRefreshToken}`);
+	lines.push(`  ❓ Expiry unknown: ${report.summary.expiryUnknown}`);
 	lines.push(`  🔄 Need re-auth: ${report.summary.requiresReauth}`);
 	lines.push("");
 
@@ -279,6 +311,8 @@ function getStatusIcon(status: TokenHealthStatus["status"]): string {
 			return "💀";
 		case "no-refresh-token":
 			return "🔑";
+		case "expiry-unknown":
+			return "❓";
 		default:
 			return "❓";
 	}

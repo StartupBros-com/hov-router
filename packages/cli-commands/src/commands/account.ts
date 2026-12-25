@@ -2692,6 +2692,7 @@ export async function reauthenticateAccount(
 				access_token = ?,
 				expires_at = ?,
 				refresh_token_issued_at = ?,
+				refresh_token_expires_at = ?,
 				requires_reauth = 0
 			WHERE id = ?`,
 			[
@@ -2699,6 +2700,7 @@ export async function reauthenticateAccount(
 				tokens.accessToken,
 				tokens.expiresAt,
 				Date.now(),
+				tokens.refreshTokenExpiresAt ?? null,
 				account.id,
 			],
 		);

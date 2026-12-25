@@ -348,3 +348,47 @@ describe("AnthropicOAuthProvider - Claude OAuth Fixes", () => {
 		});
 	});
 });
+
+describe("AnthropicOAuthProvider - sign-in expiry", () => {
+	const DAY_MS = 24 * 60 * 60 * 1000;
+
+	async function exchange(extra: Record<string, unknown>) {
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			Response.json({
+				refresh_token: "rt",
+				access_token: "at",
+				expires_in: 3600,
+				...extra,
+			})) as unknown as typeof fetch;
+		try {
+			const provider = new AnthropicOAuthProvider();
+			const config = provider.getOAuthConfig("claude-oauth");
+			const before = Date.now();
+			const result = await provider.exchangeCode("code#state", "v", config);
+			return { result, before, after: Date.now() };
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+
+	it("uses refresh_token_expires_in when the response states it", async () => {
+		const { result, before, after } = await exchange({
+			refresh_token_expires_in: 1000,
+		});
+		expect(result.refreshTokenExpiresAt).toBeGreaterThanOrEqual(
+			before + 1_000_000,
+		);
+		expect(result.refreshTokenExpiresAt).toBeLessThanOrEqual(after + 1_000_000);
+	});
+
+	it("assumes 30 days from sign-in when the response does not", async () => {
+		const { result, before, after } = await exchange({});
+		expect(result.refreshTokenExpiresAt).toBeGreaterThanOrEqual(
+			before + 30 * DAY_MS,
+		);
+		expect(result.refreshTokenExpiresAt).toBeLessThanOrEqual(
+			after + 30 * DAY_MS,
+		);
+	});
+});

@@ -48,6 +48,7 @@ const mockAccounts = [
 		refresh_token: "expiring-soon-token",
 		created_at: Date.now() - 95 * 24 * 60 * 60 * 1000, // 95 days ago
 		refresh_token_issued_at: null, // No refresh_token_issued_at — falls back to created_at (past 90 day max, will be expired)
+		refresh_token_expires_at: Date.now() - 5 * 24 * 60 * 60 * 1000, // sign-in ended
 		expires_at: Date.now() - 2 * 24 * 60 * 60 * 1000, // 2 days ago (expired)
 		paused: false,
 		api_key: null,

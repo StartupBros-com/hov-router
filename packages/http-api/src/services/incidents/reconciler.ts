@@ -120,6 +120,7 @@ interface AccountReconcileRow {
 	rate_limited_at: number | null;
 	rate_limit_status: string | null;
 	codex_credit_drain_enabled: number | null;
+	refresh_token_expires_at: number | null;
 }
 
 interface TelemetryCoverageRow {
@@ -129,6 +130,7 @@ interface TelemetryCoverageRow {
 	measured: number;
 }
 
+const LOGIN_EXPIRING_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const TELEMETRY_GAP_WINDOW_MS = 30 * 60_000;
 const TELEMETRY_GAP_RECONCILE_INTERVAL_MS = 5 * 60_000;
 const TELEMETRY_BASELINE_WINDOW_MS = 24 * 60 * 60_000;
@@ -509,7 +511,8 @@ export class IncidentReconciler {
 		const rows = await this.db.queryMain<AccountReconcileRow>(
 			`SELECT id, name, provider, created_at, paused, pause_reason,
 			        requires_reauth, rate_limited_until, rate_limited_reason,
-			        rate_limited_at, rate_limit_status, codex_credit_drain_enabled
+			        rate_limited_at, rate_limit_status, codex_credit_drain_enabled,
+			        refresh_token_expires_at
 			 FROM accounts`,
 		);
 
@@ -710,6 +713,10 @@ export class IncidentReconciler {
 		const authSignals: IncidentSignal[] = [];
 		const orgRefusedSignals: IncidentSignal[] = [];
 		const paymentSignals: IncidentSignal[] = [];
+		const expiringSignals: IncidentSignal[] = [];
+		// A login that died is reported by account.auth_required; its expiry
+		// warning stays open rather than announcing itself resolved.
+		const deferredExpiringResolves = new Set<string>();
 
 		for (const row of rows) {
 			const status = statusByAccountId.get(row.id);
@@ -728,6 +735,25 @@ export class IncidentReconciler {
 			// Blast-radius severity: losing one of N accounts is warning; losing the
 			// last serving account in the pool escalates to critical.
 			const severity = poolInfo.routable === 0 ? "critical" : "warning";
+
+			const expiresAt = Number(row.refresh_token_expires_at);
+			if (status.reauth) {
+				deferredExpiringResolves.add(`account.login_expiring:${row.id}`);
+			} else if (
+				row.provider === "anthropic" &&
+				expiresAt > 0 &&
+				expiresAt - nowMs <= LOGIN_EXPIRING_WINDOW_MS
+			) {
+				expiringSignals.push({
+					ruleId: "account.login_expiring",
+					fingerprint: `account.login_expiring:${row.id}`,
+					summary: `The Claude login for ${row.name} ends around ${new Date(expiresAt).toISOString().slice(0, 10)}. Re-authenticate it before then, or it drops out of the pool.`,
+					accountId: row.id,
+					accountName: row.name,
+					provider: row.provider,
+					evidence: { expiresAt },
+				});
+			}
 
 			if (status.reauth) {
 				const reasonDetail =
@@ -804,6 +830,12 @@ export class IncidentReconciler {
 			"account.auth_required",
 			authSignals,
 			nowMs,
+		);
+		await this.engine.reconcileRule(
+			"account.login_expiring",
+			expiringSignals,
+			nowMs,
+			deferredExpiringResolves,
 		);
 		await this.engine.reconcileRule(
 			"account.org_refused",

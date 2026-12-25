@@ -45,6 +45,8 @@ const testOauthConfig: OAuthProviderConfig = {
 	scopes: ["openid"],
 };
 
+const SIGN_IN_EXPIRY = Date.UTC(2027, 0, 13);
+
 const testFlowData = {
 	sessionId: "00000000-0000-0000-0000-000000000001",
 	authUrl: "",
@@ -67,6 +69,7 @@ const mockExchangeCode = mock(
 		accessToken: "new-access-token",
 		refreshToken: "new-refresh-token",
 		expiresAt: Date.now() + 3_600_000,
+		refreshTokenExpiresAt: SIGN_IN_EXPIRY,
 	}),
 );
 
@@ -140,12 +143,14 @@ describe("OAuthFlow.completeReauth", () => {
 		expect(sql).toMatch(/access_token/i);
 		expect(sql).toMatch(/expires_at/i);
 		expect(sql).toMatch(/requires_reauth\s*=\s*0/i);
-		// Params: [refreshToken, accessToken, expiresAt, refreshTokenIssuedAt, accountId]
+		expect(sql).toMatch(/refresh_token_expires_at\s*=\s*\?/i);
+		// Params: [refreshToken, accessToken, expiresAt, refreshTokenIssuedAt, refreshTokenExpiresAt, accountId]
 		expect(params[0]).toBe("new-refresh-token");
 		expect(params[1]).toBe("new-access-token");
 		expect(typeof params[2]).toBe("number");
 		expect(typeof params[3]).toBe("number");
-		expect(params[4]).toBe(accountId);
+		expect(params[4]).toBe(SIGN_IN_EXPIRY);
+		expect(params[5]).toBe(accountId);
 	});
 
 	it("should UPDATE api_key for console mode (no refreshToken)", async () => {
@@ -304,5 +309,27 @@ describe("OAuthFlow.complete duplicate account (real SQLite UNIQUE error)", () =
 		} finally {
 			await realDb.close();
 		}
+	});
+});
+
+describe("OAuthFlow.complete", () => {
+	it("stores the sign-in expiry on the new account", async () => {
+		const runSpy = mock(async () => ({ changes: 1 }));
+		mockExchangeCode.mockImplementation(async () => ({
+			accessToken: "a",
+			refreshToken: "r",
+			expiresAt: Date.now() + 3_600_000,
+			refreshTokenExpiresAt: SIGN_IN_EXPIRY,
+		}));
+		const flow = new OAuthFlow(makeDbOps(runSpy), makeConfig());
+
+		await flow.complete(
+			{ sessionId: "s1", code: "c", name: "max-primary" },
+			testFlowData,
+		);
+
+		const [sql, params] = runSpy.mock.calls[0];
+		expect(sql).toContain("refresh_token_expires_at");
+		expect(params).toContain(SIGN_IN_EXPIRY);
 	});
 });

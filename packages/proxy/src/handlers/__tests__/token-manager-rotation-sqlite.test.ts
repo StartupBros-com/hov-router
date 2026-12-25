@@ -214,3 +214,33 @@ describe("a second rotation made before the first reached a real account row", (
 		await nothingLeftWaiting();
 	});
 });
+
+describe("a Claude rotation and the sign-in expiry", () => {
+	it("changes the stored expiry only when the response states one", async () => {
+		await db
+			.getAdapter()
+			.run(
+				"UPDATE accounts SET provider = 'anthropic', refresh_token_expires_at = 5",
+			);
+		let stated: number | undefined;
+		global.fetch = mock(async () =>
+			Response.json({
+				access_token: "access",
+				refresh_token: "rotated",
+				expires_in: 60,
+				refresh_token_expires_in: stated,
+			}),
+		) as unknown as typeof fetch;
+		const ctx = makeContext();
+
+		await getValidAccessToken(await accountForRequest(), ctx as never);
+		expect((await accountForRequest()).refresh_token_expires_at).toBe(5);
+
+		stated = 1000;
+		const before = Date.now();
+		await getValidAccessToken(await accountForRequest(), ctx as never);
+		expect(
+			(await accountForRequest()).refresh_token_expires_at,
+		).toBeGreaterThanOrEqual(before + 1_000_000);
+	});
+});

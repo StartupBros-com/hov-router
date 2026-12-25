@@ -25,7 +25,8 @@ export type TokenStatus =
 	| "no-refresh-token"
 	| "loading"
 	| "error"
-	| "unknown";
+	| "unknown"
+	| "expiry-unknown";
 
 export function OAuthTokenStatus({
 	accountName,
@@ -104,6 +105,8 @@ export function OAuthTokenStatusView({
 			case "critical":
 			case "expired":
 				return `OAuth token expired - ${message} - To re-authenticate, ${reauthInstruction(provider ?? "", accountName, { hasRefreshToken, audience: "dashboard" })}`;
+			case "expiry-unknown":
+				return message;
 			default:
 				return "OAuth token status unknown";
 		}
