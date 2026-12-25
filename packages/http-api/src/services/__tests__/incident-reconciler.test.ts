@@ -933,3 +933,35 @@ describe("account verification hold", () => {
 		expect(open[0].summary).toContain("verification_required");
 	});
 });
+
+describe("catalog.unpriced_window reconciliation", () => {
+	it("stays open while a closed window still holds the model unpriced", async () => {
+		const h = createReconcilerHarness();
+		const now = Date.parse("2026-12-25T00:00:00Z");
+		const model = "claude-opus-5-5";
+		await h.db.run(
+			`INSERT INTO usage_windows
+				(id, account_id, window_key, started_at, resets_at, closed_at,
+				 unpriced_tokens, model_breakdown, grant_type)
+			 VALUES ('w', 'a', 'seven_day', 0, 1, 1, 10, ?, 'natural')`,
+			[JSON.stringify({ [model]: { valueUsd: null, inputTokens: 10 } })],
+		);
+		await h.engine.observe(
+			{
+				ruleId: "catalog.unpriced_window",
+				fingerprint: `catalog.unpriced_window:${model}`,
+				severity: "warning",
+				title: "Unpriced tokens",
+				summary: "unpriced",
+				model,
+			},
+			now,
+		);
+		await h.reconciler.reconcileShippedCatalogFixes(now);
+		expect((await h.engine.list(50, now)).counts.advisories).toBe(1);
+
+		await h.db.run("UPDATE usage_windows SET unpriced_tokens = 0");
+		await h.reconciler.reconcileShippedCatalogFixes(now);
+		expect((await h.engine.list(50, now)).counts.advisories).toBe(0);
+	});
+});

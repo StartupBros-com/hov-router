@@ -20,6 +20,7 @@ export interface ResponsesRequest {
 	top_p?: number;
 	/** Anthropic API priority-tier selector ("auto" | "standard_only"); forwarded verbatim. */
 	service_tier?: string;
+	text?: unknown;
 	/** Codex CLI's stable conversation identity for prompt-cache routing. */
 	prompt_cache_key?: string;
 	/** Optional Claude-compatible session envelope accepted by proxy clients. */
@@ -341,7 +342,7 @@ export interface AnthropicToolUseContent {
 export interface AnthropicToolResultContent {
 	type: "tool_result";
 	tool_use_id: string;
-	content: string | AnthropicTextContent[];
+	content: string | (AnthropicTextContent | AnthropicImageContent)[];
 }
 
 export interface AnthropicTool {

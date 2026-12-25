@@ -159,17 +159,26 @@ export function isValidModelId(modelId: string): modelId is ClaudeModelId {
 }
 
 // Models that answer a forced tool_choice ({type: "any"} or {type: "tool"})
-// with a 400; `auto` and `none` still work. Source:
+// with a 400; `auto` and `none` still work. A version rule, so a new release
+// needs no edit: each family rejects it from the version below onwards. Source:
 // https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use
-const FORCED_TOOL_CHOICE_UNSUPPORTED: ReadonlySet<string> = new Set([
-	CLAUDE_MODEL_IDS.OPUS_5_5,
-	CLAUDE_MODEL_IDS.SONNET_5_5,
-	CLAUDE_MODEL_IDS.FABLE_5_1,
-	CLAUDE_MODEL_IDS.FABLE_5_2,
+const FIRST_WITHOUT_FORCED_TOOL_CHOICE: ReadonlyMap<
+	string,
+	readonly [major: number, minor: number]
+> = new Map([
+	["opus", [5, 5]],
+	["sonnet", [5, 5]],
+	["fable", [5, 1]],
+	["mythos", [5, 1]],
 ]);
 
 export function supportsForcedToolChoice(modelId: string): boolean {
-	return !FORCED_TOOL_CHOICE_UNSUPPORTED.has(modelId);
+	// The minor is at most two digits, so a `-YYYYMMDD` suffix is not read as one.
+	const [, family = "", major, minor = "0"] =
+		/^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(modelId) ?? [];
+	const first = FIRST_WITHOUT_FORCED_TOOL_CHOICE.get(family);
+	if (!first) return true;
+	return (Number(major) - first[0] || Number(minor) - first[1]) < 0;
 }
 
 // True iff the request body carries a forced tool_choice ({type: "any"} or

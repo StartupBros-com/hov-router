@@ -425,11 +425,11 @@ describe("getCodexModels", () => {
 
 		expect(requests).toHaveLength(1);
 		expect(requests[0].url).toBe(
-			"https://chatgpt.com/backend-api/codex/models?client_version=0.156.0",
+			"https://chatgpt.com/backend-api/codex/models?client_version=0.180.0",
 		);
-		expect(requests[0].headers.get("User-Agent")).toBe("codex_cli_rs/0.156.0");
+		expect(requests[0].headers.get("User-Agent")).toBe("codex_cli_rs/0.180.0");
 		expect(requests[0].headers.get("originator")).toBe("codex_cli_rs");
-		expect(inferenceHeaders.get("Version")).toBe("0.156.0");
+		expect(inferenceHeaders.get("Version")).toBe("0.180.0");
 		expect(new URL(requests[0].url).searchParams.get("client_version")).toBe(
 			inferenceHeaders.get("Version"),
 		);

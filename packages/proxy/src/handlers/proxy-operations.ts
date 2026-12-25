@@ -5512,7 +5512,7 @@ export async function proxyWithAccount(
 
 			if (strippedBodyBuffer && strippedBodyBuffer !== currentReplayBody) {
 				log.info(
-					`Codex rejected retained encrypted reasoning for account ${account.name}, retrying with proxy-minted reasoning blocks removed`,
+					`Codex rejected retained encrypted reasoning for account ${account.name}, retrying without the encrypted items of its history`,
 				);
 				await replaySameAccountWithBody(strippedBodyBuffer, "reasoning_retry");
 			} else {

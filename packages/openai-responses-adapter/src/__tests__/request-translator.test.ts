@@ -632,9 +632,56 @@ describe("translateRequestToAnthropic", () => {
 			expect(messages[1].content.every((b) => b.type === "text")).toBe(true);
 		});
 
-		test("images, unknown parts and malformed parts never pass through raw", () => {
-			const messages = outputOf("custom_tool_call_output", [
+		test("an image in a tool result reaches the model", () => {
+			const image = {
+				type: "image",
+				source: { type: "base64", media_type: "image/png", data: "AAAA" },
+			};
+			const output = [
+				{ type: "input_text", text: "Saved" },
+				{ type: "input_text", text: "shot.png" },
 				{ type: "input_image", image_url: "data:image/png;base64,AAAA" },
+				{ type: "input_image", image_url: "https://example.com/a.png" },
+			];
+			expect(
+				outputOf("function_call_output", output)[1].content[0],
+			).toMatchObject({
+				content: [
+					{ type: "text", text: "Saved\nshot.png" },
+					image,
+					{
+						type: "image",
+						source: { type: "url", url: "https://example.com/a.png" },
+					},
+				],
+			});
+			// The same with history flattened to text: the image stays an image.
+			expect(
+				outputOf("custom_tool_call_output", output, [])[1].content,
+			).toContainEqual(image);
+		});
+
+		// The history repeats on every turn, so an image the upstream refuses would
+		// end the session, not only this request.
+		test.each([
+			["SVG", "data:image/svg+xml;base64,PHN2Zy8+"],
+			["plain-text SVG", "data:image/svg+xml;utf8,<svg/>"],
+			["file path", "file:///tmp/a.png"],
+			["http address", "http://example.com/a.png"],
+			["over 5 MB", `data:image/png;base64,${"A".repeat(5_242_884)}`],
+		])("an image no provider accepts becomes a placeholder: %s", (_, image_url) => {
+			const output = [
+				{ type: "input_text", text: "Saved" },
+				{ type: "input_image", image_url },
+			];
+			expect(
+				outputOf("function_call_output", output)[1].content[0],
+			).toMatchObject({ content: "Saved\n[image content omitted]" });
+		});
+
+		test("unknown and malformed parts never pass through raw", () => {
+			const messages = outputOf("custom_tool_call_output", [
+				{ type: "input_image" },
 				{ type: "input_file", file_id: "f1" },
 				{ type: "input_text", text: "" },
 				{ type: "input_text", text: 7 },
