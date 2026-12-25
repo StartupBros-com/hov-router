@@ -494,10 +494,6 @@ export async function handleResponsesRequest(
 		codexPassthrough.parallel_tool_calls = body.parallel_tool_calls;
 	if (body.store !== undefined) codexPassthrough.store = body.store;
 	if (body.text !== undefined) codexPassthrough.text = body.text;
-	if (body.service_tier !== undefined)
-		codexPassthrough.service_tier = body.service_tier;
-	if (body.instructions !== undefined)
-		codexPassthrough.instructions = body.instructions;
 	// Explicit opt-in selects response-id continuation for this lane. Other
 	// values leave the strategy unset and preserve full-history requests.
 	if (
@@ -513,15 +509,23 @@ export async function handleResponsesRequest(
 	if (additionalToolsItems.length > 0) {
 		codexPassthrough.additional_tools = additionalToolsItems;
 	}
-	// A client that declares more than function tools gets Codex's own frames
-	// back (see hasCustomTools in the Codex provider), so its history is already
-	// what Codex takes. The translation drops its reasoning and tells its tool
-	// calls as prose; it stays beside this copy for every other provider.
+	// Codex CLI gets Codex's own frames back (see hasCustomTools in the Codex
+	// provider), so its history is already what Codex takes. The translation
+	// drops its reasoning and tells its tool calls as prose; it stays beside this
+	// copy for every other provider. Codex CLI is known by its additional_tools
+	// item, or in older versions by instructions and a tool that is no function.
+	// Other clients may rely on what the translation adds: default instructions,
+	// and system messages folded into them.
 	if (
-		additionalToolsItems.length > 0 ||
-		body.tools?.some((tool) => tool.type !== "function")
+		Array.isArray(body.input) &&
+		(additionalToolsItems.length > 0 ||
+			(body.instructions &&
+				body.tools?.some((tool) => tool.type !== "function"))) &&
+		!body.input.some((item) => (item as { role?: unknown }).role === "system")
 	) {
 		codexPassthrough.input = body.input;
+		codexPassthrough.instructions = body.instructions;
+		codexPassthrough.service_tier = body.service_tier;
 	}
 	if (Object.keys(codexPassthrough).length > 0) {
 		(
@@ -544,6 +548,9 @@ export async function handleResponsesRequest(
 			)
 				throw error;
 			// Both copies do not fit: a translated history beats a refusal.
+			log.warn(
+				"Codex CLI history sent translated, without its reasoning: both copies exceed the request body limit",
+			);
 			delete codexPassthrough.input;
 			syntheticBody = serializeBoundedJson(anthropicBody, requestBodyLimit);
 		}

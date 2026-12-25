@@ -306,19 +306,46 @@ describe("handleResponsesRequest", () => {
 				(
 					await carrierFor({
 						input: [user],
+						instructions: "You are Codex.",
 						tools: [{ type: "custom", name: "exec" }],
 					})
 				).input,
 			).toEqual([user]);
 		});
 
-		test("does not carry the input of a client that gets translated frames", async () => {
+		// Codex takes these shapes only from the translation, which supplies
+		// instructions and folds system messages into them.
+		test.each([
+			[
+				"gets translated frames",
+				{
+					input: [user],
+					instructions: "Be brief.",
+					tools: [{ type: "function", name: "lookup", parameters: {} }],
+				},
+			],
+			[
+				"sends no instructions",
+				{ input: [user], tools: [{ type: "web_search" }] },
+			],
+			[
+				"sends a system message",
+				{
+					input: [{ ...user, role: "system" }, user],
+					instructions: "Be brief.",
+					tools: [{ type: "web_search" }],
+				},
+			],
+		])("leaves a client that %s on the translated history", async (_, body) => {
 			const carrier = await carrierFor({
-				input: [user],
-				tools: [{ type: "function", name: "lookup", parameters: {} }],
+				...body,
+				service_tier: "auto",
+				text: { verbosity: "low" },
 			});
 
 			expect(carrier).not.toHaveProperty("input");
+			expect(carrier).not.toHaveProperty("service_tier");
+			expect(carrier.text).toEqual({ verbosity: "low" });
 		});
 
 		test("falls back to the translated history when both copies do not fit", async () => {
@@ -343,9 +370,9 @@ describe("handleResponsesRequest", () => {
 				instructions: "Be brief.",
 			};
 
-			expect(await carrierFor({ input: [user], ...controls })).toMatchObject(
-				controls,
-			);
+			expect(
+				await carrierFor({ input: [additionalTools, user], ...controls }),
+			).toMatchObject(controls);
 		});
 	});
 

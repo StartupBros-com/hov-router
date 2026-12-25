@@ -1138,8 +1138,8 @@ const ROUTER_MINTED_ITEM_ID = /^resp_[0-9a-f]+_(?:msg|fc)_\d+$/;
 
 /**
  * A Codex CLI history as the backend takes it from the client directly, minus
- * what this route cannot replay: ids the router made up, reasoning while
- * retention is off, and effort updates meant for another model.
+ * what this route cannot replay: ids the router made up or signed, reasoning
+ * while retention is off, and effort updates meant for another model.
  */
 function nativeCodexHistory(
 	items: readonly unknown[],
@@ -1149,12 +1149,14 @@ function nativeCodexHistory(
 	for (const item of items as CodexNativeItem[]) {
 		if (item.type === "reasoning" && !getCodexReasoningRetention()) continue;
 		if (item.type === "configuration_update" && !sameModel) continue;
+		const forwarded = { ...item };
 		if (typeof item.id === "string" && ROUTER_MINTED_ITEM_ID.test(item.id)) {
-			const { id: _minted, ...rest } = item;
-			history.push(rest);
-		} else {
-			history.push(item);
+			delete forwarded.id;
 		}
+		if (typeof item.call_id === "string") {
+			forwarded.call_id = decodeToolUseId(item.call_id).id;
+		}
+		history.push(forwarded);
 	}
 	return history;
 }
@@ -4248,6 +4250,10 @@ export class CodexProvider extends BaseProvider {
 		const passthroughReasoning = passthrough?.reasoning as
 			| AnthropicRequest["reasoning"]
 			| undefined;
+		const nativeInput =
+			nativeResponses && Array.isArray(passthrough?.input)
+				? passthrough.input
+				: undefined;
 		// Codex ships effort levels before this router knows them, and its CLI
 		// offers only what the model's catalog lists.
 		const clientOnlyEffort =
@@ -4296,7 +4302,9 @@ export class CodexProvider extends BaseProvider {
 				? { include: ["reasoning.encrypted_content"] }
 				: {}),
 			reasoning: {
-				...(nativeResponses && sameModel ? passthroughReasoning : {}),
+				...(nativeInput && sameModel && typeof passthroughReasoning === "object"
+					? passthroughReasoning
+					: {}),
 				effort:
 					clientOnlyEffort ??
 					reasoningResolution.effort ??
@@ -4386,21 +4394,17 @@ export class CodexProvider extends BaseProvider {
 			}
 		}
 
-		if (
-			nativeResponses &&
-			sameModel &&
-			typeof passthrough?.service_tier === "string"
-		) {
-			codexRequest.service_tier = passthrough.service_tier;
-		}
-		if (nativeResponses && Array.isArray(passthrough?.input)) {
+		if (nativeInput) {
 			// Last, so the conversation identity and cache key above still come from
 			// the translated history and match earlier turns.
-			codexRequest.input = nativeCodexHistory(passthrough.input, sameModel);
-			if (typeof passthrough.instructions === "string") {
+			codexRequest.input = nativeCodexHistory(nativeInput, sameModel);
+			if (typeof passthrough?.instructions === "string") {
 				codexRequest.instructions = passthrough.instructions;
 			} else {
 				delete codexRequest.instructions;
+			}
+			if (sameModel && typeof passthrough?.service_tier === "string") {
+				codexRequest.service_tier = passthrough.service_tier;
 			}
 		}
 

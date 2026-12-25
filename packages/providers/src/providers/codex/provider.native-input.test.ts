@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { encodeToolUseId } from "@hov-router/openai-formats";
 import { CODEX_NATIVE_RESPONSES_HEADER, CodexProvider } from "./provider";
 
 const RETENTION_ENV = "HOV_ROUTER_CODEX_REASONING_RETENTION";
@@ -132,6 +133,25 @@ describe("Codex CLI history on a Codex account", () => {
 		expect(body.input).toEqual([additionalTools, withoutId, native]);
 	});
 
+	it("gives a tool call the provider's own id back", async () => {
+		// A Gemini route packs its thought signature into the call id.
+		const call_id = encodeToolUseId("call_9", "S".repeat(900));
+		const call = { type: "custom_tool_call", name: "exec", input: "ls" };
+		const output = { type: "custom_tool_call_output", output: "a.txt" };
+
+		const body = await send({
+			input: [
+				{ ...call, call_id },
+				{ ...output, call_id },
+			],
+		});
+
+		expect(body.input).toEqual([
+			{ ...call, call_id: "call_9" },
+			{ ...output, call_id: "call_9" },
+		]);
+	});
+
 	it("leaves reasoning out when retention is off", async () => {
 		process.env[RETENTION_ENV] = "false";
 
@@ -167,6 +187,22 @@ describe("Codex CLI history on a Codex account", () => {
 			service_tier: "priority",
 			reasoning: { effort: "high", summary: "auto", context: "all_turns" },
 		});
+	});
+
+	it("sends only effort for a client on the translated history", async () => {
+		const body = await send({
+			service_tier: "auto",
+			reasoning: { effort: "high", summary: "auto" },
+		});
+
+		expect(body.reasoning).toEqual({ effort: "high" });
+		expect(body).not.toHaveProperty("service_tier");
+	});
+
+	it("ignores a reasoning setting that is not an object", async () => {
+		const body = await send({ input: history, reasoning: "high" });
+
+		expect(Object.keys(body.reasoning as object)).toEqual(["effort"]);
 	});
 
 	it("forwards an effort level only the client knows", async () => {

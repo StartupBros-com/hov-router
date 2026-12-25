@@ -14,7 +14,7 @@ export function isProxyMintedCodexReasoningBlock(block: unknown): boolean {
 
 /**
  * Remove Codex reasoning from an Anthropic Messages request: the proxy-minted
- * blocks, and the reasoning items of a Codex CLI history carried beside them.
+ * blocks, and the encrypted items of a Codex CLI history carried beside them.
  * The input is never mutated; when nothing is removed, the original body object
  * is returned by identity.
  */
@@ -28,7 +28,9 @@ export function stripCodexReasoningRetention<T>(body: T): {
 		: undefined;
 	if (!isJsonRecord(carrier) || !Array.isArray(carrier.input)) return stripped;
 	const input = carrier.input.filter(
-		(item) => !isJsonRecord(item) || item.type !== "reasoning",
+		(item) =>
+			!isJsonRecord(item) ||
+			(item.type !== "reasoning" && !("encrypted_content" in item)),
 	);
 	const removed = carrier.input.length - input.length;
 	if (removed === 0) return stripped;

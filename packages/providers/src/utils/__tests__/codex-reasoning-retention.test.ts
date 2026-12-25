@@ -29,7 +29,7 @@ describe("isProxyMintedCodexReasoningBlock", () => {
 });
 
 describe("stripCodexReasoningRetention", () => {
-	it("removes encrypted reasoning from a carried Codex CLI history", () => {
+	it("removes encrypted items from a carried Codex CLI history", () => {
 		const user = { type: "message", role: "user", content: [] };
 		const body = {
 			messages: [{ role: "user", content: "hi" }],
@@ -38,6 +38,7 @@ describe("stripCodexReasoningRetention", () => {
 				input: [
 					user,
 					{ type: "reasoning", id: "rs_1", encrypted_content: "cipher" },
+					{ type: "compaction", encrypted_content: "cipher" },
 				],
 			},
 		};
@@ -47,9 +48,9 @@ describe("stripCodexReasoningRetention", () => {
 				messages: body.messages,
 				__hov_router_codex_passthrough: { model: "gpt-6-astra", input: [user] },
 			},
-			strippedCount: 1,
+			strippedCount: 2,
 		});
-		expect(body.__hov_router_codex_passthrough.input).toHaveLength(2);
+		expect(body.__hov_router_codex_passthrough.input).toHaveLength(3);
 	});
 
 	it("returns the original body and zero when no proxy-minted block is present", () => {
