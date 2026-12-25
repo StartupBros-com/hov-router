@@ -296,6 +296,8 @@ export class VertexAIProvider extends BaseAnthropicCompatibleProvider {
 
 			// Remove model from body (Vertex AI requires it in URL, not body)
 			delete reasoningFiltered.model;
+			// Private to the Codex provider.
+			delete reasoningFiltered.__hov_router_codex_passthrough;
 
 			// Add Vertex-specific version field (must be in body, not header)
 			reasoningFiltered.anthropic_version = "vertex-2023-10-16";
