@@ -268,9 +268,10 @@ export class AnthropicProvider extends BaseProvider {
 		};
 	}
 
-	canHandle(_path: string): boolean {
-		// Handle all paths for now since this is Anthropic-specific
-		return true;
+	canHandle(path: string): boolean {
+		// Everything but Codex CLI's web search (/v1/alpha/search): a Claude login
+		// takes Claude Code traffic only.
+		return !path.startsWith("/v1/alpha/");
 	}
 
 	async refreshToken(

@@ -213,7 +213,11 @@ export async function makeProxyRequest(
 			endAttempt?.(response);
 			phase = "answered";
 			if (upstreamLabel) upstreamTransportTracker.recordResponse(upstreamLabel);
-			chatGptCloudflareCookieJar.captureFromResponse(targetUrl, response);
+			chatGptCloudflareCookieJar.captureFromResponse(
+				targetUrl,
+				response,
+				mutableHeaders,
+			);
 			registerResponseDrainTransport(response, responseDrainController);
 			return response;
 		}
@@ -243,7 +247,11 @@ export async function makeProxyRequest(
 		endAttempt?.(response);
 		phase = "answered";
 		if (upstreamLabel) upstreamTransportTracker.recordResponse(upstreamLabel);
-		chatGptCloudflareCookieJar.captureFromResponse(target, response);
+		chatGptCloudflareCookieJar.captureFromResponse(
+			target,
+			response,
+			mutableHeaders,
+		);
 		registerResponseDrainTransport(response, responseDrainController);
 		return response;
 	} catch (error) {

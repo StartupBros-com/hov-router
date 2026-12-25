@@ -89,6 +89,12 @@ describe("AnthropicProvider", () => {
 		});
 	});
 
+	it("refuses Codex CLI's web search path, which is not Claude Code traffic", () => {
+		const provider = new AnthropicProvider();
+		expect(provider.canHandle("/v1/alpha/search")).toBe(false);
+		expect(provider.canHandle("/v1/messages")).toBe(true);
+	});
+
 	describe("processResponse", () => {
 		it("preserves body and status", async () => {
 			const body = JSON.stringify({ type: "message", content: "hello" });
