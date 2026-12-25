@@ -1093,6 +1093,7 @@ Get recent request summary.
 
 **Query Parameters:**
 - `limit` - Number of requests to return (default: 50)
+- `from`, `to` - Optional bounds in epoch milliseconds, both inclusive
 
 **Response:**
 ```json
