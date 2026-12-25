@@ -9,20 +9,11 @@ interface ModelSeries {
 }
 
 let captured: ModelSeries | undefined;
-const EmptyChart = () => null;
-mock.module("../charts", () => ({
-	BaseAreaChart: EmptyChart,
-	BaseBarChart: EmptyChart,
-	BaseLineChart: EmptyChart,
-	ModelPerformanceChart: EmptyChart,
+mock.module("../charts/MultiModelChart", () => ({
 	MultiModelChart: (props: ModelSeries) => {
 		captured = props;
 		return null;
 	},
-	RequestVolumeChart: EmptyChart,
-	ResponseTimeChart: EmptyChart,
-	TokenSpeedChart: EmptyChart,
-	TokenUsageChart: EmptyChart,
 }));
 
 const { MainMetricsChart, PerformanceIndicatorsChart } = await import(
