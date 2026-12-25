@@ -1,7 +1,7 @@
 ---
 title: Survey the whole fork network for ports, then check that each confirmed fix applies to this deployment
 date: 2026-10-31
-last_updated: 2026-11-16
+last_updated: 2026-12-25
 category: workflow-issues
 module: upstream-integration
 problem_type: workflow_issue
@@ -123,6 +123,25 @@ port. Each one killed a candidate in this survey:
 
 Write each verdict into the issue with a condition for reopening it. Then the decision
 stays put without a process artifact to maintain.
+
+### 6. Look past the fork network, and check claims with the real client
+
+The 2026-12-25 pass read the forks and 21 other routers. The forks gave mostly dashboard and
+pricing fixes. The routers that share our problem, pooling Claude and ChatGPT logins for
+Claude Code and Codex CLI, gave most of the rest, because their commits record what the
+providers and clients do that no documentation says.
+
+- **Search GitHub again on every pass**, by topic and by push date. The first list reused an
+  earlier comparison and missed yetone/magpie, three months old and the best single source.
+- **Pick by subject line, then read the diff.** Large gateways gave nothing this way.
+- **Run the client before porting a claim about it.** Point the installed `claude` or `codex`
+  at a small local server that answers with canned replies and logs the request. No provider
+  is contacted, and it takes a minute. It killed two ports: Claude Code 2.1.358 accepts tool
+  call ids with other characters, and it repeats a mid-session effort change at the top level,
+  where Router reads it. It also proved one: Codex CLI repeated a refused request 30 times on
+  a 503, and stopped after one on `usage_limit_reached`.
+- **Read the client's source for the exact rule.** Codex clears the seal on a tool call and
+  keeps the call. Our first port dropped the call.
 
 ## Why This Matters
 

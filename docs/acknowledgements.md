@@ -36,6 +36,16 @@ Inspired by [snipeship/ccflare](https://github.com/snipeship/ccflare) - thanks f
 - [@tombii](https://github.com/tombii) — maintainer of better-ccflare, the upstream of this fork; rejecting a non-string `model` on `/v1/responses` with a 400 instead of a 500, ported into HoV Router (`aefe8c793a87`, `d6c4cec844d0`, `88e23b752bb6`, `3dbadbd544e6`); revoking the integrity-check worker's Blob URL after each run (`4f0e4f334ab9`); selecting only the aggregated columns in the analytics totals query (`d627d92cb9b9`); and resolving the server runtime config through `getRuntime` (`e8a1ad14d9af`, `7823780b21aa`)
 - [@omcdowell](https://github.com/omcdowell) — ran the SQLite integrity-check worker on a memory-bounded connection, ported into HoV Router from tombii/better-ccflare (`87bcae416095`)
 
+**Other routers whose work we followed.** HoV Router rewrote these fixes and findings for its own code; none of it was copied. Each pull request names the commits it followed.
+- [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI): images and documents on translated routes, usage and cut-off replies for Responses clients, tool schemas, API keys without credit
+- [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex): Codex CLI history and controls, images in tool results, usage and error codes for Responses clients, context-overflow wording
+- [yetone/magpie](https://github.com/yetone/magpie): ChatGPT's load-balancer cookies, sealed Codex history, Claude Code message threads and its billing line
+- [KarpelesLab/teamclaude](https://github.com/KarpelesLab/teamclaude): Claude accounts waiting for verification, login lifetime from sign-in, unspaced event streams
+- [Soju06/codex-lb](https://github.com/Soju06/codex-lb) and [ndycode/codex-multi-auth](https://github.com/ndycode/codex-multi-auth): encrypted reasoning, effort levels, and usage limits reported inside a stream
+- [decolua/9router](https://github.com/decolua/9router), [christiandoxa/prodex](https://github.com/christiandoxa/prodex) and [musistudio/claude-code-router](https://github.com/musistudio/claude-code-router): the Codex client version, remote compaction, empty tool arguments, and images for OpenAI-format models
+- [pleaseai/shunt](https://github.com/pleaseai/shunt) and [zyycn/codex-proxy-rs](https://github.com/zyycn/codex-proxy-rs): Codex policy refusals, limits on a single tool or turn, and the web search path
+- [Wei-Shaw/sub2api](https://github.com/Wei-Shaw/sub2api) and [cheaper-inference/OmniRoute](https://github.com/cheaper-inference/OmniRoute): one-hour cache write prices, plain-text provider errors, and warning before a Claude login ends
+
 ## Upstream Sponsors
 
 Credit retained from upstream; this does not claim signing or sponsorship for this fork's builds.
