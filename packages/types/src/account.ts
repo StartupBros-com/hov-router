@@ -293,6 +293,8 @@ export interface ExtraUsageHoldInputs {
 	createdAt: number;
 	switchOn: boolean;
 	holds: ExtraUsageHoldState | null;
+	/** The stored text `holds` was read from, to detect a concurrent write. */
+	storedHolds: string | null;
 	paused: boolean;
 	pauseReason: string | null;
 	overageBilledAt: number | null;

@@ -327,3 +327,162 @@ describe("the stored switch, not a copy taken at selection, gates the hold", () 
 		}
 	});
 });
+
+describe("a response whose headers report a full window holds the login", () => {
+	const RESET_S = Math.floor(Date.now() / 1000) + 3600;
+	const full = (
+		window: "5h" | "7d",
+		utilization: string,
+		reset: number = RESET_S,
+	) => ({
+		[`anthropic-ratelimit-unified-${window}-utilization`]: utilization,
+		[`anthropic-ratelimit-unified-${window}-reset`]: String(reset),
+	});
+
+	/** Record one reply on a fresh database; returns the holds it stored. */
+	async function holdsAfter(headers: Record<string, string>, switchOn = 1) {
+		return (await inputsAfter(headers, switchOn))?.holds?.holds ?? [];
+	}
+
+	async function inputsAfter(
+		headers: Record<string, string>,
+		switchOn = 1,
+		setup?: (db: DatabaseOperations) => Promise<unknown>,
+	) {
+		const realDb = new DatabaseOperations(":memory:", { cacheSize: -2048 });
+		const realWriter = new AsyncDbWriter();
+		const realCollector = new UsageCollector(
+			realDb,
+			realWriter,
+			() => false,
+			() => {},
+		);
+		try {
+			await realDb
+				.getAdapter()
+				.run(
+					"INSERT INTO accounts (id, name, provider, created_at, auto_pause_on_overage_enabled) VALUES (?, 'claude', 'anthropic', 1, ?)",
+					[ACCOUNT_ID, switchOn],
+				);
+			await setup?.(realDb);
+			realCollector.handleStart({
+				type: "start",
+				messageId: "message-full-window",
+				requestId: "request-full-window",
+				accountId: ACCOUNT_ID,
+				method: "POST",
+				path: "/v1/messages",
+				timestamp: Date.now(),
+				requestHeaders: {},
+				requestBody: null,
+				project: null,
+				responseStatus: 200,
+				responseHeaders: { "content-type": "application/json", ...headers },
+				isStream: false,
+				accountBillingType: null,
+				accountName: "claude",
+				agentUsed: null,
+				comboName: null,
+				apiKeyId: null,
+				apiKeyName: null,
+				retryAttempt: 0,
+				failoverAttempts: 0,
+				providerName: "anthropic",
+				accounting: {
+					accountGeneration: 1,
+					provider: "anthropic",
+					model: "claude-opus-5-5",
+					nativeCache: true,
+					internal: false,
+				},
+			} as StartMessage);
+			await realCollector.handleEnd({
+				type: "end",
+				requestId: "request-full-window",
+				success: true,
+				responseBody: REPLY,
+			});
+			await realCollector.drain();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			return await realDb.getExtraUsageHoldInputs(ACCOUNT_ID);
+		} finally {
+			realCollector.dispose();
+			await realWriter.dispose();
+			await realDb.close();
+		}
+	}
+
+	it.each([
+		["5h", "1.0", "five_hour"],
+		["7d", "1.01", "seven_day"],
+	] as const)("holds on a full %s window", async (window, value, windowKey) => {
+		expect(await holdsAfter(full(window, value))).toMatchObject([
+			{ windowKey, scope: "account", resetsAtMs: RESET_S * 1000 },
+		]);
+	});
+
+	it.each([
+		["below full", full("5h", "0.99")],
+		["no reset", { "anthropic-ratelimit-unified-5h-utilization": "1.0" }],
+		["a past reset", full("5h", "1.0", 1_000_000)],
+		["a 5h reset too far out", full("5h", "1.0", RESET_S + 5 * 3600)],
+		["a 7d reset too far out", full("7d", "1.0", RESET_S + 8 * 86400)],
+		["a reset in milliseconds", full("5h", "1.0", RESET_S * 1000)],
+	])("writes no hold with %s", async (_case, headers) => {
+		expect(await holdsAfter(headers)).toEqual([]);
+	});
+
+	it("leaves a billed-to-extra-usage pause for a usage poll to lift", async () => {
+		const inputs = await inputsAfter(full("5h", "1.0"), 1, (db) =>
+			db
+				.getAdapter()
+				.run(
+					"UPDATE accounts SET paused = 1, pause_reason = 'overage', overage_billed_at = ?, overage_billed_family = 'fable' WHERE id = ?",
+					[Date.now() - 1000, ACCOUNT_ID],
+				),
+		);
+
+		expect(inputs).toMatchObject({ paused: true, pauseReason: "overage" });
+		expect(inputs?.holds?.holds).toMatchObject([{ windowKey: "five_hour" }]);
+	});
+
+	it("keeps both holds when two readings are written at once", async () => {
+		const db = new DatabaseOperations(":memory:", { cacheSize: -2048 });
+		try {
+			await db
+				.getAdapter()
+				.run(
+					"INSERT INTO accounts (id, name, provider, created_at, auto_pause_on_overage_enabled) VALUES (?, 'claude', 'anthropic', 1, 1)",
+					[ACCOUNT_ID],
+				);
+			const now = Date.now();
+			const reading = (windowKey: "five_hour" | "seven_day") => [
+				{
+					windowKey,
+					utilization: 100,
+					resetsAtMs: now + 3_600_000,
+					scope: "account" as const,
+					modelFamily: null,
+					active: true,
+				},
+			];
+
+			await Promise.all([
+				db.applyReadingToExtraUsageHolds(ACCOUNT_ID, reading("five_hour"), now),
+				db.applyReadingToExtraUsageHolds(ACCOUNT_ID, reading("seven_day"), now),
+			]);
+
+			const inputs = await db.getExtraUsageHoldInputs(ACCOUNT_ID);
+			expect(inputs?.holds?.holds.map((hold) => hold.windowKey)).toEqual([
+				"five_hour",
+				"seven_day",
+			]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it("writes no hold with the switch off", async () => {
+		expect(await holdsAfter(full("5h", "1.0"), 0)).toEqual([]);
+	});
+});
