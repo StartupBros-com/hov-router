@@ -503,7 +503,7 @@ async function stopRunner(
 				throw error;
 			}
 		});
-	const end = Date.now() + 1500;
+	const end = Date.now() + 5_000; // like the wait above: 1.5 s ran out on busy runners
 	while (alive().length && Date.now() < end) await Bun.sleep(10);
 	expect(
 		alive(),
