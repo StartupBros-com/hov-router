@@ -39,7 +39,7 @@ Inspired by [snipeship/ccflare](https://github.com/snipeship/ccflare) - thanks f
 **Other routers whose work we followed.** HoV Router rewrote these fixes and findings for its own code; none of it was copied. Each pull request names the commits it followed.
 - [router-for-me/CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI): images and documents on translated routes, usage and cut-off replies for Responses clients, tool schemas, API keys without credit
 - [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex): Codex CLI history and controls, images in tool results, usage and error codes for Responses clients, context-overflow wording
-- [yetone/magpie](https://github.com/yetone/magpie): ChatGPT's load-balancer cookies, sealed Codex history, Claude Code message threads and its billing line
+- [yetone/magpie](https://github.com/yetone/magpie): ChatGPT's load-balancer cookies, sealed Codex history, Claude Code message threads and its billing line, and logins whose organization is disabled
 - [KarpelesLab/teamclaude](https://github.com/KarpelesLab/teamclaude): Claude accounts waiting for verification, login lifetime from sign-in, unspaced event streams
 - [Soju06/codex-lb](https://github.com/Soju06/codex-lb) and [ndycode/codex-multi-auth](https://github.com/ndycode/codex-multi-auth): encrypted reasoning, effort levels, and usage limits reported inside a stream
 - [decolua/9router](https://github.com/decolua/9router), [christiandoxa/prodex](https://github.com/christiandoxa/prodex) and [musistudio/claude-code-router](https://github.com/musistudio/claude-code-router): the Codex client version, remote compaction, empty tool arguments, and images for OpenAI-format models

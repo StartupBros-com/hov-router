@@ -143,6 +143,21 @@ providers and clients do that no documentation says.
 - **Read the client's source for the exact rule.** Codex clears the seal on a tool call and
   keeps the call. Our first port dropped the call.
 
+### 7. Left out on 2026-12-25, and what would change that
+
+Real differences that did not pass the four checks. Each names what would reopen it.
+
+| Left out | Seen in | Reopen when |
+|---|---|---|
+| `stop_sequences` on Codex, which Claude Code's auto-mode permission check uses | pleaseai/shunt `ce10e21` | sessions here use auto mode on a Codex route |
+| Custom, namespace and Responses Lite tools of Codex CLI on non-Codex accounts | lidge-jun/opencodex `d9e0c057` | Codex CLI is routed to such an account |
+| `/v1/responses/compact` as its own endpoint | lidge-jun/opencodex `8808155b` | a client calls it |
+| Fast and priority tier prices for Codex | caidaoli/ccLoad `617eb039` | a client here sets `service_tier` |
+| Folding a tool schema whose root is `anyOf` or `oneOf` for Grok | yetone/magpie `c8ac18a2c` | xAI refuses one here |
+| Reading banked Claude limit resets (`?cedar_ember=1`) | errhythm/ccswap `3708bbc` | the operator wants it: the request must name itself Claude Code |
+| A quota floor per account, and usage-limit headers for Claude Code when the pool is spent | ndycode/codex-multi-auth `ef7e814`, KarpelesLab/teamclaude `e6a4fdf` | the current holds and 503 text prove too little |
+| Local web search, masking keys in payloads, pinning OpenRouter backends | better-ccflare forks | someone asks for the feature |
+
 ## Why This Matters
 
 Four of the items the survey proposed died at step 5, and each would have shipped code that
