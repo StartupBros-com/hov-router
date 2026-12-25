@@ -604,6 +604,14 @@ export function estimateAnthropicAdmissionTokens(
 		}
 		byteLength = Buffer.byteLength(serialized, "utf8");
 	}
+	// A Codex CLI request carries its history twice, native and translated, and
+	// every route sends one of them.
+	const nativeInput = (
+		body as { __hov_router_codex_passthrough?: { input?: unknown } } | null
+	)?.__hov_router_codex_passthrough?.input;
+	if (nativeInput !== undefined) {
+		byteLength -= Buffer.byteLength(JSON.stringify(nativeInput), "utf8");
+	}
 	// Admission is safety-critical, unlike the advisory count endpoint. Counting
 	// the complete JSON envelope captures roles, block types, schemas, and framing.
 	// The bytes/2 floor is deliberately conservative for Unicode and code-heavy

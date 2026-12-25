@@ -13,13 +13,30 @@ export function isProxyMintedCodexReasoningBlock(block: unknown): boolean {
 }
 
 /**
- * Remove proxy-minted Codex reasoning from an Anthropic Messages request. The
- * input is never mutated; when nothing is removed, the original body object is
- * returned by identity.
+ * Remove Codex reasoning from an Anthropic Messages request: the proxy-minted
+ * blocks, and the reasoning items of a Codex CLI history carried beside them.
+ * The input is never mutated; when nothing is removed, the original body object
+ * is returned by identity.
  */
 export function stripCodexReasoningRetention<T>(body: T): {
 	body: T;
 	strippedCount: number;
 } {
-	return stripAssistantBlocks(body, isProxyMintedCodexReasoningBlock);
+	const stripped = stripAssistantBlocks(body, isProxyMintedCodexReasoningBlock);
+	const carrier = isJsonRecord(stripped.body)
+		? stripped.body.__hov_router_codex_passthrough
+		: undefined;
+	if (!isJsonRecord(carrier) || !Array.isArray(carrier.input)) return stripped;
+	const input = carrier.input.filter(
+		(item) => !isJsonRecord(item) || item.type !== "reasoning",
+	);
+	const removed = carrier.input.length - input.length;
+	if (removed === 0) return stripped;
+	return {
+		body: {
+			...stripped.body,
+			__hov_router_codex_passthrough: { ...carrier, input },
+		},
+		strippedCount: stripped.strippedCount + removed,
+	};
 }

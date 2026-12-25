@@ -493,6 +493,11 @@ export async function handleResponsesRequest(
 	if (body.parallel_tool_calls !== undefined)
 		codexPassthrough.parallel_tool_calls = body.parallel_tool_calls;
 	if (body.store !== undefined) codexPassthrough.store = body.store;
+	if (body.text !== undefined) codexPassthrough.text = body.text;
+	if (body.service_tier !== undefined)
+		codexPassthrough.service_tier = body.service_tier;
+	if (body.instructions !== undefined)
+		codexPassthrough.instructions = body.instructions;
 	// Explicit opt-in selects response-id continuation for this lane. Other
 	// values leave the strategy unset and preserve full-history requests.
 	if (
@@ -508,6 +513,16 @@ export async function handleResponsesRequest(
 	if (additionalToolsItems.length > 0) {
 		codexPassthrough.additional_tools = additionalToolsItems;
 	}
+	// A client that declares more than function tools gets Codex's own frames
+	// back (see hasCustomTools in the Codex provider), so its history is already
+	// what Codex takes. The translation drops its reasoning and tells its tool
+	// calls as prose; it stays beside this copy for every other provider.
+	if (
+		additionalToolsItems.length > 0 ||
+		body.tools?.some((tool) => tool.type !== "function")
+	) {
+		codexPassthrough.input = body.input;
+	}
 	if (Object.keys(codexPassthrough).length > 0) {
 		(
 			anthropicBody as typeof anthropicBody & {
@@ -520,7 +535,18 @@ export async function handleResponsesRequest(
 	// The shared serializer proves the serialized body fits before materializing it.
 	let syntheticBody: string;
 	try {
-		syntheticBody = serializeBoundedJson(anthropicBody, requestBodyLimit);
+		try {
+			syntheticBody = serializeBoundedJson(anthropicBody, requestBodyLimit);
+		} catch (error) {
+			if (
+				!(error instanceof BoundedJsonTooLargeError) ||
+				codexPassthrough.input === undefined
+			)
+				throw error;
+			// Both copies do not fit: a translated history beats a refusal.
+			delete codexPassthrough.input;
+			syntheticBody = serializeBoundedJson(anthropicBody, requestBodyLimit);
+		}
 	} catch (error) {
 		if (error instanceof BoundedJsonTooLargeError) {
 			return openAiRequestError(413, "Request body too large");

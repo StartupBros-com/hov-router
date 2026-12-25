@@ -28,6 +28,7 @@ import { Logger } from "@hov-router/logger";
 import {
 	type AnthropicReasoningEffortSource,
 	decodeToolUseId,
+	REASONING_EFFORT_VALUES,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
 	sanitizeSchemaForOpenAI,
@@ -545,6 +546,9 @@ interface CodexAdditionalToolsItem {
 	[key: string]: unknown;
 }
 
+/** An item of a Codex CLI history, forwarded as the client wrote it. */
+type CodexNativeItem = Record<string, unknown>;
+
 interface CodexRequest {
 	model: string;
 	input: (
@@ -553,11 +557,13 @@ interface CodexRequest {
 		| CodexFunctionCallOutputItem
 		| CodexReasoningItem
 		| CodexAdditionalToolsItem
+		| CodexNativeItem
 	)[];
 	stream: boolean;
 	store: boolean;
 	include?: string[];
-	reasoning?: { effort: ReasoningEffort };
+	reasoning?: { effort: ReasoningEffort; [key: string]: unknown };
+	service_tier?: string;
 	instructions?: string;
 	prompt_cache_key?: string;
 	tools?: CodexTool[];
@@ -1126,6 +1132,32 @@ export const CODEX_CONTINUATION_HEADER = "x-hov-router-codex-continuation";
  * raw client header. Deleted before any outbound transport.
  */
 export const CODEX_NATIVE_RESPONSES_HEADER = "x-hov-router-native-responses";
+
+/** Item ids the Responses adapter writes on translated routes; Codex never issued them. */
+const ROUTER_MINTED_ITEM_ID = /^resp_[0-9a-f]+_(?:msg|fc)_\d+$/;
+
+/**
+ * A Codex CLI history as the backend takes it from the client directly, minus
+ * what this route cannot replay: ids the router made up, reasoning while
+ * retention is off, and effort updates meant for another model.
+ */
+function nativeCodexHistory(
+	items: readonly unknown[],
+	sameModel: boolean,
+): CodexNativeItem[] {
+	const history: CodexNativeItem[] = [];
+	for (const item of items as CodexNativeItem[]) {
+		if (item.type === "reasoning" && !getCodexReasoningRetention()) continue;
+		if (item.type === "configuration_update" && !sameModel) continue;
+		if (typeof item.id === "string" && ROUTER_MINTED_ITEM_ID.test(item.id)) {
+			const { id: _minted, ...rest } = item;
+			history.push(rest);
+		} else {
+			history.push(item);
+		}
+	}
+	return history;
+}
 /**
  * Internal-only caller-identity digest, stamped by proxy-operations.ts from
  * the already-authenticated API key id for *this* physical request. Never
@@ -2785,6 +2817,8 @@ export class CodexProvider extends BaseProvider {
 			const finalModel = request.headers.get("x-hov-router-final-model");
 			const isAttributedAgent =
 				request.headers.get("x-hov-router-attributed-agent") === "true";
+			const nativeResponses =
+				request.headers.get(CODEX_NATIVE_RESPONSES_HEADER) === "1";
 			if (requestId) {
 				this.requestToolSchemasById.set(requestId, {
 					tools: this.buildToolSchemaMap(body.tools),
@@ -2816,6 +2850,7 @@ export class CodexProvider extends BaseProvider {
 				logicalModelFamily,
 				passthrough,
 				options.reasoningSnapshot,
+				nativeResponses,
 			);
 			if (isSubscriptionEndpoint) {
 				// ChatGPT's subscription Responses endpoint rejects this API-only field.
@@ -2835,8 +2870,6 @@ export class CodexProvider extends BaseProvider {
 					(item) => (item as { type?: string }).type === "additional_tools",
 				);
 			this.sweepCodexResponseIdState();
-			const nativeResponses =
-				request.headers.get(CODEX_NATIVE_RESPONSES_HEADER) === "1";
 			const continuationOptIn =
 				passthrough?.continuation_strategy === "previous_response_id";
 			const messagesContinuationModels =
@@ -4052,6 +4085,7 @@ export class CodexProvider extends BaseProvider {
 		logicalModelFamily?: string | null,
 		passthrough?: Record<string, unknown>,
 		reasoningSnapshot?: ReturnType<typeof captureCodexModelReasoningSnapshot>,
+		nativeResponses = false,
 	): CodexConversionResult {
 		const { model: mappedModel, isExplicitMapping } = this.mapModel(
 			body.model,
@@ -4208,9 +4242,23 @@ export class CodexProvider extends BaseProvider {
 			}));
 		}
 
+		// The client chose these controls for the model it named. A route can map
+		// that to another model, which may not take them.
+		const sameModel = passthrough?.model === physicalModel;
 		const passthroughReasoning = passthrough?.reasoning as
 			| AnthropicRequest["reasoning"]
 			| undefined;
+		// Codex ships effort levels before this router knows them, and its CLI
+		// offers only what the model's catalog lists.
+		const clientOnlyEffort =
+			nativeResponses &&
+			sameModel &&
+			typeof passthroughReasoning?.effort === "string" &&
+			!(REASONING_EFFORT_VALUES as readonly string[]).includes(
+				passthroughReasoning.effort,
+			)
+				? (passthroughReasoning.effort as ReasoningEffort)
+				: undefined;
 		const reasoningMetadata = (
 			reasoningSnapshot !== undefined
 				? reasoningSnapshot
@@ -4219,7 +4267,7 @@ export class CodexProvider extends BaseProvider {
 					: null
 		)?.get(physicalModel);
 		const reasoningResolution = resolveAnthropicReasoningEffort(
-			passthroughReasoning
+			passthroughReasoning && !clientOnlyEffort
 				? { ...body, reasoning: passthroughReasoning }
 				: body,
 			{
@@ -4248,7 +4296,9 @@ export class CodexProvider extends BaseProvider {
 				? { include: ["reasoning.encrypted_content"] }
 				: {}),
 			reasoning: {
+				...(nativeResponses && sameModel ? passthroughReasoning : {}),
 				effort:
+					clientOnlyEffort ??
 					reasoningResolution.effort ??
 					selectCodexDefaultReasoningEffort(
 						physicalModel,
@@ -4336,7 +4386,30 @@ export class CodexProvider extends BaseProvider {
 			}
 		}
 
-		const passthroughText = passthrough?.text;
+		if (
+			nativeResponses &&
+			sameModel &&
+			typeof passthrough?.service_tier === "string"
+		) {
+			codexRequest.service_tier = passthrough.service_tier;
+		}
+		if (nativeResponses && Array.isArray(passthrough?.input)) {
+			// Last, so the conversation identity and cache key above still come from
+			// the translated history and match earlier turns.
+			codexRequest.input = nativeCodexHistory(passthrough.input, sameModel);
+			if (typeof passthrough.instructions === "string") {
+				codexRequest.instructions = passthrough.instructions;
+			} else {
+				delete codexRequest.instructions;
+			}
+		}
+
+		let passthroughText = passthrough?.text;
+		if (nativeResponses && !sameModel) {
+			const format = (passthroughText as { format?: unknown } | undefined)
+				?.format;
+			passthroughText = format === undefined ? undefined : { format };
+		}
 		if (
 			passthroughText &&
 			typeof passthroughText === "object" &&

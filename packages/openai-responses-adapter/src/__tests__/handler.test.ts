@@ -251,6 +251,104 @@ describe("handleResponsesRequest", () => {
 		});
 	});
 
+	describe("Codex CLI history and controls", () => {
+		const carrierFor = async (
+			body: Record<string, unknown>,
+			options?: { requestBodyLimit?: number },
+		) => {
+			let forwarded: Record<string, unknown> = {};
+			const response = await handleResponsesRequest(
+				new Request("http://localhost/v1/responses", {
+					method: "POST",
+					body: JSON.stringify({ model: "gpt-6-astra", ...body }),
+					headers: { "Content-Type": "application/json" },
+				}),
+				new URL("http://localhost/v1/responses"),
+				async (request) => {
+					forwarded = (await request.json()) as Record<string, unknown>;
+					return new Response(ANTHROPIC_MESSAGE_BODY, {
+						headers: { "Content-Type": "application/json" },
+					});
+				},
+				{},
+				undefined,
+				undefined,
+				options,
+			);
+			expect(response.status).toBe(200);
+			return forwarded.__hov_router_codex_passthrough as Record<
+				string,
+				unknown
+			>;
+		};
+		const user = {
+			type: "message",
+			role: "user",
+			content: [{ type: "input_text", text: "Hi" }],
+		};
+		const additionalTools = {
+			type: "additional_tools",
+			role: "developer",
+			tools: [{ type: "custom", name: "exec" }],
+		};
+		const reasoning = {
+			type: "reasoning",
+			id: "rs_1",
+			summary: [],
+			encrypted_content: "cipher",
+		};
+
+		test("carries the input untouched when the client gets Codex's own frames back", async () => {
+			const input = [additionalTools, user, reasoning];
+
+			expect((await carrierFor({ input })).input).toEqual(input);
+			expect(
+				(
+					await carrierFor({
+						input: [user],
+						tools: [{ type: "custom", name: "exec" }],
+					})
+				).input,
+			).toEqual([user]);
+		});
+
+		test("does not carry the input of a client that gets translated frames", async () => {
+			const carrier = await carrierFor({
+				input: [user],
+				tools: [{ type: "function", name: "lookup", parameters: {} }],
+			});
+
+			expect(carrier).not.toHaveProperty("input");
+		});
+
+		test("falls back to the translated history when both copies do not fit", async () => {
+			const long = {
+				...user,
+				content: [{ type: "input_text", text: "x".repeat(3000) }],
+			};
+
+			const carrier = await carrierFor(
+				{ input: [additionalTools, long] },
+				{ requestBodyLimit: 5000 },
+			);
+
+			expect(carrier).not.toHaveProperty("input");
+			expect(carrier.additional_tools).toEqual([additionalTools]);
+		});
+
+		test("carries text, service tier and instructions", async () => {
+			const controls = {
+				text: { verbosity: "medium" },
+				service_tier: "priority",
+				instructions: "Be brief.",
+			};
+
+			expect(await carrierFor({ input: [user], ...controls })).toMatchObject(
+				controls,
+			);
+		});
+	});
+
 	test("carries the KTD6 response-id continuation opt-in into the private Codex passthrough carrier when the exact header value is present", async () => {
 		let forwardedBody: Record<string, unknown> | null = null;
 		const mockHandleProxy: HandleProxyFn = async (request) => {
