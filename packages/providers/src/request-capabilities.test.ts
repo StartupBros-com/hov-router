@@ -607,6 +607,23 @@ describe("estimateAnthropicRequestTokens", () => {
 });
 
 describe("estimateAnthropicAdmissionTokens", () => {
+	it("does not count the native copy of a Codex CLI history", () => {
+		const estimate = (carrier: Record<string, unknown>) =>
+			estimateAnthropicAdmissionTokens({
+				model: "claude-sonnet",
+				messages: [{ role: "user", content: "hello" }],
+				__hov_router_codex_passthrough: carrier,
+			}).tokens;
+
+		// The carrier's own key and separator are all that is left of the copy.
+		expect(
+			estimate({
+				model: "gpt-6-astra",
+				input: [{ type: "reasoning", encrypted_content: "x".repeat(10_000) }],
+			}) - estimate({ model: "gpt-6-astra" }),
+		).toBeLessThan(10);
+	});
+
 	it("counts the full request envelope, including roles and block framing", () => {
 		const contentOnly = "hello";
 		const request = {
