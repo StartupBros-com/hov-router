@@ -2381,6 +2381,27 @@ export function createCountTokensUnsupportedResponse(
 }
 
 /**
+ * A turn in a Claude Code message thread carries only what came after the last
+ * reply; Anthropic holds the rest, so any other provider would answer without
+ * the history, system prompt and tools. This is Anthropic's own refusal for a
+ * thread it cannot serve, on which Claude Code sends the turn again in full.
+ */
+function createThreadUnsupportedResponse(): Response {
+	return Response.json(
+		{
+			type: "error",
+			error: {
+				type: "invalid_request_error",
+				message:
+					"Message threads are not supported by this provider. Send the full conversation.",
+				details: { error_code: "thread_unsupported_request" },
+			},
+		},
+		{ status: 400 },
+	);
+}
+
+/**
  * Handles proxy request without authentication
  * @param req - The incoming request
  * @param url - The parsed URL
@@ -3050,6 +3071,13 @@ export async function proxyWithAccount(
 				},
 				{ status: 404 },
 			);
+		}
+		if (
+			account.provider !== "anthropic" &&
+			account.provider !== "claude-console-api" &&
+			(effectiveBodyContext.getParsedJson()?.thread ?? null) !== null
+		) {
+			return createThreadUnsupportedResponse();
 		}
 		const requestedModelBeforeAdmission = effectiveBodyContext.getModel();
 		const cacheReplayPhysicalModel = req.headers.get(CACHE_REPLAY_MODEL_HEADER);

@@ -7316,14 +7316,36 @@ describe("CodexProvider SSE frame bounds", () => {
 	});
 });
 
+it("leaves Claude Code's billing line out of the instructions", async () => {
+	const transformed = await new CodexProvider().transformRequestBody(
+		new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				model: "claude-opus-5-6",
+				max_tokens: 10,
+				system: [
+					{
+						type: "text",
+						text: "x-anthropic-billing-header: cc_version=2.1.358.32e; cc_entrypoint=cli;",
+					},
+					{ type: "text", text: "You are a helper." },
+				],
+				messages: [{ role: "user", content: "hi" }],
+			}),
+		}),
+	);
+	expect((await transformed.json()).instructions).toBe("You are a helper.");
+});
+
 describe("CodexProvider upstream error code classification", () => {
-	const errorForCode = async (code: string) => {
+	const errorForCode = async (code: string, type?: string) => {
 		const provider = new CodexProvider();
+		const error = { code, message: `Codex reported ${code}` };
 		const upstreamBody = sseBody([
 			...eventLine("error", {
 				type: "error",
-				code,
-				message: `Codex reported ${code}`,
+				...(type ? { error: { ...error, type } } : error),
 			}),
 		]);
 
@@ -7364,6 +7386,24 @@ describe("CodexProvider upstream error code classification", () => {
 		const { status, body } = await errorForCode("cyber_policy");
 		expect(body.error.type).toBe("invalid_request_error");
 		expect(status).toBe(400);
+	});
+
+	it.each([
+		"invalid_prompt",
+		"bio_policy",
+	])("maps %s to invalid_request_error, so clients do not retry it", async (code) => {
+		const { status, body } = await errorForCode(code);
+		expect(body.error.type).toBe("invalid_request_error");
+		expect(status).toBe(400);
+	});
+
+	it.each([
+		"tool_rate_limit_exceeded",
+		"turn_rate_limit_exceeded",
+	])("does not report %s as a limit on the account", async (code) => {
+		const { status, body } = await errorForCode(code, "rate_limit_error");
+		expect(body.error.type).toBe("api_error");
+		expect(status).toBe(502);
 	});
 
 	it("maps usage_not_included to permission_error", async () => {

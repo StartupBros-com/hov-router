@@ -9,6 +9,7 @@ import {
 	getOAuthErrorCode,
 	getOAuthErrorCodeLabel,
 	getRequestBodyMetadata,
+	isClaudeCodeBillingLine,
 	isForceAccountModelEnabled,
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	mapModelName,
@@ -368,6 +369,12 @@ const CODEX_ERROR_TYPE_BY_CODE: Record<string, string> = {
 	server_error: "api_error",
 	context_length_exceeded: "invalid_request_error",
 	cyber_policy: "invalid_request_error",
+	bio_policy: "invalid_request_error",
+	invalid_prompt: "invalid_request_error",
+	// Limits on one tool or one turn. The account itself still has room, so
+	// they must not read as a rate limit, which would bench it.
+	tool_rate_limit_exceeded: "api_error",
+	turn_rate_limit_exceeded: "api_error",
 	usage_not_included: "permission_error",
 };
 
@@ -3443,7 +3450,7 @@ export class CodexProvider extends BaseProvider {
 		if (typeof system === "string") return system;
 		// Array of content blocks
 		return system
-			.filter((b) => b.type === "text")
+			.filter((b) => b.type === "text" && !isClaudeCodeBillingLine(b.text))
 			.map((b) => b.text)
 			.join("\n\n");
 	}
