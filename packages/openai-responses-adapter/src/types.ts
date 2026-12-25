@@ -241,7 +241,8 @@ export interface ResponsesResponse {
 	object: "response";
 	created_at: number;
 	model: string;
-	status: "completed" | "failed" | "cancelled";
+	status: "completed" | "incomplete" | "failed" | "cancelled";
+	incomplete_details?: ResponsesIncompleteDetails;
 	output: OutputItem[];
 	usage?: ResponsesUsage;
 	error?: ResponsesError;
@@ -278,8 +279,14 @@ export interface OutputFunctionCallItem {
 	status: "completed";
 }
 
+export interface ResponsesIncompleteDetails {
+	reason: "max_output_tokens" | "content_filter";
+}
+
 export interface ResponsesUsage {
+	/** Inclusive prompt total: uncached, cache reads and cache writes. */
 	input_tokens: number;
+	input_tokens_details: { cached_tokens: number };
 	output_tokens: number;
 	total_tokens: number;
 }

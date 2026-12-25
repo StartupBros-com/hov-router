@@ -4,6 +4,8 @@ import {
 	StreamResourceLimitError,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
+import { toResponsesStatus, toResponsesUsage } from "./response-translator";
+import type { AnthropicUsage } from "./types";
 
 const log = new Logger("openai-responses-adapter");
 
@@ -19,8 +21,8 @@ interface State {
 		number,
 		{ callId: string; name: string; argsBuf: string; bytes: number }
 	>;
-	inputTokens: number;
-	outputTokens: number;
+	usage: AnthropicUsage;
+	stopReason: string | null;
 	doneSent: boolean;
 	outputItems: Array<Record<string, unknown>>;
 	streamError: { type: string; message: string } | null;
@@ -76,6 +78,25 @@ function emitSse(
 	);
 }
 
+/**
+ * message_delta may repeat or first report any count (translated providers put
+ * zero input in message_start), so only a count that is present overwrites.
+ */
+function mergeUsage(state: State, usage: unknown): void {
+	if (!usage || typeof usage !== "object") return;
+	for (const key of [
+		"input_tokens",
+		"output_tokens",
+		"cache_read_input_tokens",
+		"cache_creation_input_tokens",
+	] as const) {
+		const value = (usage as Record<string, unknown>)[key];
+		if (typeof value === "number" && Number.isFinite(value)) {
+			state.usage[key] = value;
+		}
+	}
+}
+
 function emitDone(
 	controller: TransformStreamDefaultController,
 	state: State,
@@ -83,23 +104,21 @@ function emitDone(
 	if (state.doneSent) return;
 	state.doneSent = true;
 
+	const terminal = toResponsesStatus(state.stopReason);
+	const eventType = `response.${terminal.status}`;
 	emitSse(
 		controller,
-		"response.completed",
+		eventType,
 		{
-			type: "response.completed",
+			type: eventType,
 			response: {
 				id: state.responseId,
 				object: "response",
 				created_at: Math.floor(Date.now() / 1000),
 				model: state.model,
-				status: "completed",
+				...terminal,
 				output: state.outputItems,
-				usage: {
-					input_tokens: state.inputTokens,
-					output_tokens: state.outputTokens,
-					total_tokens: state.inputTokens + state.outputTokens,
-				},
+				usage: toResponsesUsage(state.usage),
 			},
 		},
 		state,
@@ -124,10 +143,7 @@ function processEvent(
 	}
 	if (eventType === "message_start") {
 		const message = data.message as Record<string, unknown> | undefined;
-		const usage = message?.usage as Record<string, number> | undefined;
-		if (usage) {
-			state.inputTokens = usage.input_tokens ?? 0;
-		}
+		mergeUsage(state, message?.usage);
 
 		if (!state.hasSentCreated) {
 			state.hasSentCreated = true;
@@ -419,9 +435,10 @@ function processEvent(
 	}
 
 	if (eventType === "message_delta") {
-		const usage = data.usage as Record<string, number> | undefined;
-		if (usage) {
-			state.outputTokens = usage.output_tokens ?? 0;
+		mergeUsage(state, data.usage);
+		const delta = data.delta as Record<string, unknown> | undefined;
+		if (typeof delta?.stop_reason === "string") {
+			state.stopReason = delta.stop_reason;
 		}
 		return;
 	}
@@ -436,6 +453,7 @@ function processEvent(
 		const errType = (err?.type as string) ?? "api_error";
 		const errMsg =
 			(err?.message as string) ?? "An error occurred during streaming";
+		const code = typeof err?.code === "string" && err.code ? err.code : errType;
 		state.streamError = { type: errType, message: errMsg };
 		state.doneSent = true;
 		emitSse(
@@ -449,13 +467,9 @@ function processEvent(
 					created_at: Math.floor(Date.now() / 1000),
 					model: state.model,
 					status: "failed",
-					error: { code: errType, message: errMsg },
+					error: { code, message: errMsg },
 					output: state.outputItems,
-					usage: {
-						input_tokens: state.inputTokens,
-						output_tokens: state.outputTokens,
-						total_tokens: state.inputTokens + state.outputTokens,
-					},
+					usage: toResponsesUsage(state.usage),
 				},
 			},
 			state,
@@ -612,8 +626,8 @@ export function translateAnthropicStreamToResponses(
 		blockIndexToOutput: new Map(),
 		textByBlock: new Map(),
 		toolByBlock: new Map(),
-		inputTokens: 0,
-		outputTokens: 0,
+		usage: { input_tokens: 0, output_tokens: 0 },
+		stopReason: null,
 		doneSent: false,
 		outputItems: [],
 		streamError: null,
@@ -671,8 +685,23 @@ export function translateAnthropicStreamToResponses(
 					if (remaining.trim()) {
 						processSseFrame(remaining, controller, state);
 					}
-					// Ensure done event is always emitted
-					emitDone(controller, state);
+					// A stop_reason is enough for an upstream that omits
+					// message_stop. With neither, the answer was cut off.
+					if (state.stopReason !== null) {
+						emitDone(controller, state);
+					} else {
+						processEvent(
+							"error",
+							{
+								error: {
+									type: "server_error",
+									message: "Upstream stream ended before a completion signal.",
+								},
+							},
+							controller,
+							state,
+						);
+					}
 				} catch (err) {
 					if (err instanceof StreamResourceLimitError) {
 						handleLimitError(err, controller);

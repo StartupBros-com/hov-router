@@ -844,7 +844,9 @@ export function translateRequestToAnthropic(
 			translatedTools.length === 0
 				? flattenToolHistory(mergedMessages)
 				: mergedMessages,
-		max_tokens: req.max_output_tokens ?? 4096,
+		// Codex CLI sends no max_output_tokens, so this caps all of its turns,
+		// and it does not retry a turn that ends at the cap.
+		max_tokens: req.max_output_tokens ?? 32_000,
 	};
 
 	// Merge message-role instruction blocks and req.instructions into system prompt.

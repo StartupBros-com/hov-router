@@ -1,9 +1,42 @@
 import type {
 	AnthropicResponse,
+	AnthropicUsage,
 	OutputFunctionCallItem,
 	OutputMessageItem,
+	ResponsesIncompleteDetails,
 	ResponsesResponse,
+	ResponsesUsage,
 } from "./types";
+
+/** Anthropic counts cache reads and writes outside input_tokens. */
+export function toResponsesUsage(usage: AnthropicUsage): ResponsesUsage {
+	const cached = usage.cache_read_input_tokens ?? 0;
+	const input =
+		usage.input_tokens + cached + (usage.cache_creation_input_tokens ?? 0);
+	return {
+		input_tokens: input,
+		input_tokens_details: { cached_tokens: cached },
+		output_tokens: usage.output_tokens,
+		total_tokens: input + usage.output_tokens,
+	};
+}
+
+export function toResponsesStatus(
+	stopReason: string | null,
+):
+	| { status: "completed" }
+	| { status: "incomplete"; incomplete_details: ResponsesIncompleteDetails } {
+	if (stopReason === "max_tokens" || stopReason === "refusal") {
+		return {
+			status: "incomplete",
+			incomplete_details: {
+				reason:
+					stopReason === "refusal" ? "content_filter" : "max_output_tokens",
+			},
+		};
+	}
+	return { status: "completed" };
+}
 
 export function translateAnthropicResponseToResponses(
 	resp: AnthropicResponse,
@@ -43,12 +76,8 @@ export function translateAnthropicResponseToResponses(
 		object: "response",
 		created_at: Math.floor(Date.now() / 1000),
 		model,
-		status: "completed",
+		...toResponsesStatus(resp.stop_reason),
 		output,
-		usage: {
-			input_tokens: resp.usage.input_tokens,
-			output_tokens: resp.usage.output_tokens,
-			total_tokens: resp.usage.input_tokens + resp.usage.output_tokens,
-		},
+		usage: toResponsesUsage(resp.usage),
 	};
 }

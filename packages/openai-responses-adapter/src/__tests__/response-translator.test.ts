@@ -218,3 +218,39 @@ describe("translateAnthropicResponseToResponses", () => {
 		}
 	});
 });
+
+describe("translateAnthropicResponseToResponses usage and terminal status", () => {
+	test("counts cache reads and writes as input", () => {
+		const result = translateAnthropicResponseToResponses(
+			makeBaseResponse({
+				usage: {
+					input_tokens: 100,
+					output_tokens: 7,
+					cache_read_input_tokens: 900,
+					cache_creation_input_tokens: 50,
+				},
+			}),
+			"resp_u",
+			"gpt-5.6-sol",
+		);
+		expect(result.usage).toEqual({
+			input_tokens: 1050,
+			input_tokens_details: { cached_tokens: 900 },
+			output_tokens: 7,
+			total_tokens: 1057,
+		});
+	});
+
+	test.each([
+		["max_tokens", "max_output_tokens"],
+		["refusal", "content_filter"],
+	])("stop_reason %s is incomplete", (stopReason, reason) => {
+		const result = translateAnthropicResponseToResponses(
+			makeBaseResponse({ stop_reason: stopReason }),
+			"resp_i",
+			"gpt-5.6-sol",
+		);
+		expect(result.status).toBe("incomplete");
+		expect(result.incomplete_details).toEqual({ reason });
+	});
+});
