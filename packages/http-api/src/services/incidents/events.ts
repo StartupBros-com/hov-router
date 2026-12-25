@@ -393,7 +393,7 @@ export class IncidentEventBridge {
 			 FROM accounts WHERE id = ?`,
 			[event.accountId],
 		);
-		if (!row || row.provider !== "codex") return;
+		if (row?.provider !== "codex") return;
 		const account = row as unknown as Account;
 		const offered = new Set(event.models);
 		const globalOverrides = getProviderModelDefaultOverrides().codex;

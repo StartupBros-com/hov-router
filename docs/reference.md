@@ -899,7 +899,7 @@ Verify with a small native Claude Code request (interactive or bounded, tool-fre
 
 ### Codex CLI as a Client
 
-HoV Router supports [Codex CLI](https://github.com/openai/codex) as a client. Codex speaks the OpenAI Responses API; HoV Router intercepts requests to `/v1/responses` and `/v1/responses/compact` and translates them to Anthropic `POST /v1/messages` internally, routing through your configured account pool.
+HoV Router supports [Codex CLI](https://github.com/openai/codex) as a client. Codex speaks the OpenAI Responses API; HoV Router intercepts requests to `/v1/responses` and `/v1/responses/compact` and translates them to Anthropic `POST /v1/messages` internally, routing through your configured account pool. On a Codex account the client's own history is sent as it is, so Codex CLI keeps its reasoning, its tool calls and its remote compaction; other providers get the translation.
 
 Configure Codex CLI to point at HoV Router in `~/.codex/config.toml`:
 

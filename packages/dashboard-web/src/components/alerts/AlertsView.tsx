@@ -541,6 +541,25 @@ export const AlertsView = React.memo(() => {
 	const busy =
 		ack.isPending || ackAll.isPending || snooze.isPending || resolve.isPending;
 
+	const incidentList = (incidents: typeof activeIncidents) => (
+		<ul className="space-y-3">
+			{incidents.map((incident) => (
+				<li key={incident.id}>
+					<IncidentCard
+						incident={incident}
+						now={now}
+						busy={busy}
+						onAck={(id) => void ack.mutateAsync(id)}
+						onSnooze={(id, durationMinutes) =>
+							void snooze.mutateAsync({ id, durationMinutes })
+						}
+						onResolve={(id) => void resolve.mutateAsync(id)}
+					/>
+				</li>
+			))}
+		</ul>
+	);
+
 	return (
 		<div className="space-y-4">
 			<div className="flex flex-wrap items-center justify-between gap-2">
@@ -615,22 +634,7 @@ export const AlertsView = React.memo(() => {
 							description="Only actionable faults appear here and page Discord. Resolved items automatically move to History."
 						/>
 					) : (
-						<ul className="space-y-3">
-							{activeIncidents.map((incident) => (
-								<li key={incident.id}>
-									<IncidentCard
-										incident={incident}
-										now={now}
-										busy={busy}
-										onAck={(id) => void ack.mutateAsync(id)}
-										onSnooze={(id, durationMinutes) =>
-											void snooze.mutateAsync({ id, durationMinutes })
-										}
-										onResolve={(id) => void resolve.mutateAsync(id)}
-									/>
-								</li>
-							))}
-						</ul>
+						incidentList(activeIncidents)
 					)}
 				</TabsContent>
 
@@ -641,22 +645,7 @@ export const AlertsView = React.memo(() => {
 							description="Maintenance items like newly released models, list-price mismatches, and Combos reviews appear here without paging Discord."
 						/>
 					) : (
-						<ul className="space-y-3">
-							{advisoryIncidents.map((incident) => (
-								<li key={incident.id}>
-									<IncidentCard
-										incident={incident}
-										now={now}
-										busy={busy}
-										onAck={(id) => void ack.mutateAsync(id)}
-										onSnooze={(id, durationMinutes) =>
-											void snooze.mutateAsync({ id, durationMinutes })
-										}
-										onResolve={(id) => void resolve.mutateAsync(id)}
-									/>
-								</li>
-							))}
-						</ul>
+						incidentList(advisoryIncidents)
 					)}
 				</TabsContent>
 
@@ -688,22 +677,7 @@ export const AlertsView = React.memo(() => {
 					{filteredHistory.length === 0 ? (
 						<EmptyState title="No resolved incidents yet." />
 					) : (
-						<ul className="space-y-3">
-							{filteredHistory.map((incident) => (
-								<li key={incident.id}>
-									<IncidentCard
-										incident={incident}
-										now={now}
-										busy={busy}
-										onAck={(id) => void ack.mutateAsync(id)}
-										onSnooze={(id, durationMinutes) =>
-											void snooze.mutateAsync({ id, durationMinutes })
-										}
-										onResolve={(id) => void resolve.mutateAsync(id)}
-									/>
-								</li>
-							))}
-						</ul>
+						incidentList(filteredHistory)
 					)}
 				</TabsContent>
 

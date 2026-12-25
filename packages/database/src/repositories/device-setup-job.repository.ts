@@ -618,8 +618,7 @@ export class DeviceSetupJobRepository extends BaseRepository<DeviceSetupJob> {
 		}
 		const job = await this.findById(id);
 		if (
-			!job ||
-			job.status !== "reconciling" ||
+			job?.status !== "reconciling" ||
 			job.leaseToken !== leaseToken ||
 			job.leaseExpiresAt === null ||
 			job.leaseExpiresAt <= now ||
@@ -680,8 +679,7 @@ export class DeviceSetupJobRepository extends BaseRepository<DeviceSetupJob> {
 		}
 		const job = await this.findById(id);
 		if (
-			!job ||
-			job.status !== "reconciling" ||
+			job?.status !== "reconciling" ||
 			job.leaseToken !== leaseToken ||
 			job.leaseExpiresAt === null ||
 			job.leaseExpiresAt <= now ||

@@ -140,13 +140,9 @@ export function createQwenDeviceFlowInitHandler(
 	};
 }
 
-/**
- * Create a Qwen device flow status handler.
- * Returns { status, error? } for the given sessionId.
- */
-export function createQwenDeviceFlowStatusHandler() {
+function createDeviceFlowStatusHandler(sessions: typeof qwenSessions) {
 	return (sessionId: string): Response => {
-		const session = qwenSessions.get(sessionId);
+		const session = sessions.get(sessionId);
 		if (!session) {
 			return errorResponse(NotFound("Session not found or expired"));
 		}
@@ -162,6 +158,14 @@ export function createQwenDeviceFlowStatusHandler() {
 			...(session.accountId ? { accountId: session.accountId } : {}),
 		});
 	};
+}
+
+/**
+ * Create a Qwen device flow status handler.
+ * Returns { status, error? } for the given sessionId.
+ */
+export function createQwenDeviceFlowStatusHandler() {
+	return createDeviceFlowStatusHandler(qwenSessions);
 }
 
 /**
@@ -486,23 +490,7 @@ export function createCodexReauthHandler(dbOps: DatabaseOperations) {
  * Returns { status, error? } for the given sessionId.
  */
 export function createCodexDeviceFlowStatusHandler() {
-	return (sessionId: string): Response => {
-		const session = codexSessions.get(sessionId);
-		if (!session) {
-			return errorResponse(NotFound("Session not found or expired"));
-		}
-		if (session.status === "error") {
-			return jsonResponse({
-				status: "error",
-				error: session.error,
-				...(session.accountId ? { accountId: session.accountId } : {}),
-			});
-		}
-		return jsonResponse({
-			status: session.status,
-			...(session.accountId ? { accountId: session.accountId } : {}),
-		});
-	};
+	return createDeviceFlowStatusHandler(codexSessions);
 }
 
 /**

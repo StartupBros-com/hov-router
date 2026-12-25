@@ -591,14 +591,13 @@ function rewriteUnknownOpenRouterModelFrame(
 	const payload = parseJsonWithOffsets(
 		sse.data.map(({ value }) => value).join("\n"),
 	);
-	if (!payload || payload.kind !== "object") {
+	if (payload?.kind !== "object") {
 		return { inspected: true, replacement: null, invalidUtf8: false };
 	}
 	const type = uniqueProperty(payload, "type");
 	const message = uniqueProperty(payload, "message");
 	if (
-		!type ||
-		type.kind !== "string" ||
+		type?.kind !== "string" ||
 		type.value !== "message_start" ||
 		!message ||
 		message.kind !== "object"
@@ -606,7 +605,7 @@ function rewriteUnknownOpenRouterModelFrame(
 		return { inspected: true, replacement: null, invalidUtf8: false };
 	}
 	const model = uniqueProperty(message, "model");
-	if (!model || model.kind !== "string" || model.value !== "unknown") {
+	if (model?.kind !== "string" || model.value !== "unknown") {
 		return { inspected: true, replacement: null, invalidUtf8: false };
 	}
 	let logicalStart = 0;

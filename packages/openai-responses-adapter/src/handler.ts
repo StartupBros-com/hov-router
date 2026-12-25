@@ -45,6 +45,32 @@ const RESPONSES_ADAPTER_SECRET_HEADER = "x-hov-router-responses-adapter-secret";
 const CODEX_CONTINUATION_HEADER = "x-hov-router-codex-continuation";
 const CODEX_CONTINUATION_STRATEGY_PREVIOUS_RESPONSE_ID = "previous_response_id";
 
+/**
+ * Codex CLI's own retries of a 503 end within about three minutes, so a reset
+ * nearer than this can still be reached by retrying.
+ */
+const USAGE_LIMIT_MIN_WAIT_SECONDS = 180;
+
+/**
+ * The reset time (unix seconds) of a route the router refused because every
+ * account's usage is spent, or null. `proxy.ts` marks that refusal with the
+ * header and states `resets_at` only for provider-reported resets.
+ */
+function spentRouteResetsAt(
+	response: Response,
+	error: Record<string, unknown> | undefined,
+): number | null {
+	const resetsAt = error?.resets_at;
+	return response.status === 503 &&
+		response.headers.get("x-hov-router-force-route") === "unavailable" &&
+		error?.type === "force_route_unavailable" &&
+		typeof resetsAt === "number" &&
+		Number.isSafeInteger(resetsAt) &&
+		resetsAt - Date.now() / 1000 > USAGE_LIMIT_MIN_WAIT_SECONDS
+		? resetsAt
+		: null;
+}
+
 const TERMINAL_RESPONSE_EVENT_TYPES = new Set([
 	"response.completed",
 	"response.incomplete",
@@ -493,6 +519,7 @@ export async function handleResponsesRequest(
 	if (body.parallel_tool_calls !== undefined)
 		codexPassthrough.parallel_tool_calls = body.parallel_tool_calls;
 	if (body.store !== undefined) codexPassthrough.store = body.store;
+	if (body.text !== undefined) codexPassthrough.text = body.text;
 	// Explicit opt-in selects response-id continuation for this lane. Other
 	// values leave the strategy unset and preserve full-history requests.
 	if (
@@ -508,6 +535,24 @@ export async function handleResponsesRequest(
 	if (additionalToolsItems.length > 0) {
 		codexPassthrough.additional_tools = additionalToolsItems;
 	}
+	// Codex CLI gets Codex's own frames back (see hasCustomTools in the Codex
+	// provider), so its history is already what Codex takes. The translation
+	// drops its reasoning and tells its tool calls as prose; it stays beside this
+	// copy for every other provider. Codex CLI is known by its additional_tools
+	// item, or in older versions by instructions and a tool that is no function.
+	// Other clients may rely on what the translation adds: default instructions,
+	// and system messages folded into them.
+	if (
+		Array.isArray(body.input) &&
+		(additionalToolsItems.length > 0 ||
+			(body.instructions &&
+				body.tools?.some((tool) => tool.type !== "function"))) &&
+		!body.input.some((item) => (item as { role?: unknown }).role === "system")
+	) {
+		codexPassthrough.input = body.input;
+		codexPassthrough.instructions = body.instructions;
+		codexPassthrough.service_tier = body.service_tier;
+	}
 	if (Object.keys(codexPassthrough).length > 0) {
 		(
 			anthropicBody as typeof anthropicBody & {
@@ -520,7 +565,21 @@ export async function handleResponsesRequest(
 	// The shared serializer proves the serialized body fits before materializing it.
 	let syntheticBody: string;
 	try {
-		syntheticBody = serializeBoundedJson(anthropicBody, requestBodyLimit);
+		try {
+			syntheticBody = serializeBoundedJson(anthropicBody, requestBodyLimit);
+		} catch (error) {
+			if (
+				!(error instanceof BoundedJsonTooLargeError) ||
+				codexPassthrough.input === undefined
+			)
+				throw error;
+			// Both copies do not fit: a translated history beats a refusal.
+			log.warn(
+				"Codex CLI history sent translated, without its reasoning: both copies exceed the request body limit",
+			);
+			delete codexPassthrough.input;
+			syntheticBody = serializeBoundedJson(anthropicBody, requestBodyLimit);
+		}
 	} catch (error) {
 		if (error instanceof BoundedJsonTooLargeError) {
 			return openAiRequestError(413, "Request body too large");
@@ -669,6 +728,22 @@ export async function handleResponsesRequest(
 					code: "api_error",
 				},
 			};
+		}
+		// Codex CLI retries a 503 thirty times per turn. A 429 of this type makes
+		// it end the turn at once and show when usage returns.
+		const resetsAt = spentRouteResetsAt(anthropicResp, anthropicError?.error);
+		if (resetsAt !== null) {
+			return Response.json(
+				{
+					error: {
+						type: "usage_limit_reached",
+						code: "usage_limit_reached",
+						message: errorBody.error.message,
+						resets_at: resetsAt,
+					},
+				},
+				{ status: 429 },
+			);
 		}
 		const responseHeaders = new Headers({
 			"content-type": "application/json",
