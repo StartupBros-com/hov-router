@@ -272,7 +272,7 @@ const BUNDLED_PRICING: ApiResponse = {
 					input: 10,
 					output: 50,
 					cache_read: 0.25,
-					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					// The published 5-minute write rate. estimateCostUSD prices one-hour writes separately.
 					cache_write: 12.5,
 					// Source: https://platform.claude.com/docs/en/about-claude/pricing
 				},
@@ -284,7 +284,7 @@ const BUNDLED_PRICING: ApiResponse = {
 					input: 8,
 					output: 40,
 					cache_read: 0.2,
-					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					// The published 5-minute write rate. estimateCostUSD prices one-hour writes separately.
 					cache_write: 10,
 					// Source: https://platform.claude.com/docs/en/about-claude/pricing
 				},
@@ -299,7 +299,7 @@ const BUNDLED_PRICING: ApiResponse = {
 					input: 8,
 					output: 40,
 					cache_read: 0.2,
-					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					// The published 5-minute write rate. estimateCostUSD prices one-hour writes separately.
 					cache_write: 10,
 					// Source: https://platform.claude.com/docs/en/about-claude/pricing
 				},
@@ -1680,7 +1680,8 @@ export async function estimateCostUSD(
 			// The catalogue lists the 5-minute write rate only. Anthropic prices
 			// a one-hour write at twice the input rate:
 			// https://platform.claude.com/docs/en/about-claude/pricing#prompt-caching
-			const oneHour = modelId.startsWith("claude-")
+			// Anywhere in the id, for vendor-prefixed ids (`anthropic/claude-…`).
+			const oneHour = modelId.includes("claude-")
 				? Math.min(
 						tokens.cacheCreation1hInputTokens ?? 0,
 						tokens.cacheCreationInputTokens,

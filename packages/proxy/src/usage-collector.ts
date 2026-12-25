@@ -94,6 +94,8 @@ interface RequestState {
 		cacheCreationInputTokens?: number;
 		/** Unset until a payload reports the TTL split. */
 		cacheCreation1hInputTokens?: number;
+		/** usagePayloadSeq of the payload that reported it. */
+		cacheCreation1hSeq?: number;
 		outputTokens?: number;
 		outputTokensComputed?: number;
 		totalTokens?: number;
@@ -526,7 +528,20 @@ function oneHourCacheWriteTokens(usage: unknown): number | undefined {
  */
 function captureOneHourCacheWrites(usage: unknown, state: RequestState): void {
 	const tokens = oneHourCacheWriteTokens(usage);
-	if (tokens !== undefined) state.usage.cacheCreation1hInputTokens = tokens;
+	if (tokens === undefined) return;
+	state.usage.cacheCreation1hInputTokens = tokens;
+	state.usage.cacheCreation1hSeq = state.usagePayloadSeq;
+}
+
+/**
+ * Forget a split that describes a model other than the one the counters are
+ * now priced at: everything reported before `seq`, inclusive.
+ */
+function dropOneHourCacheWritesUpTo(seq: number, state: RequestState): void {
+	const splitSeq = state.usage.cacheCreation1hSeq;
+	if (splitSeq === undefined || splitSeq > seq) return;
+	state.usage.cacheCreation1hInputTokens = undefined;
+	state.usage.cacheCreation1hSeq = undefined;
 }
 
 function captureUsageIterations(usage: unknown, state: RequestState): void {
@@ -1829,7 +1844,21 @@ export class UsageCollector {
 			state.fallbackBlockSeen !== true &&
 			state.usage.fallbackIterationModel
 		) {
+			if (
+				state.usage.model !== state.usage.fallbackIterationModel &&
+				state.usage.iterationsSeq !== undefined
+			) {
+				dropOneHourCacheWritesUpTo(state.usage.iterationsSeq - 1, state);
+			}
 			state.usage.model = state.usage.fallbackIterationModel;
+		}
+		// A usage payload after a fallback block means the counters are the new
+		// model's. Without one they stay with their owner, split included.
+		if (
+			state.fallbackModelRewriteSeq !== undefined &&
+			(state.usagePayloadSeq ?? 0) > state.fallbackModelRewriteSeq
+		) {
+			dropOneHourCacheWritesUpTo(state.fallbackModelRewriteSeq, state);
 		}
 
 		// Calculate total tokens and cost

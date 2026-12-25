@@ -1520,6 +1520,26 @@ describe("estimateCostUSD one-hour cache writes and missing cache rates", () => 
 		anthropic: { models: { [id]: { id, name: id, cost } } },
 	});
 
+	it("applies the one-hour rate to vendor-prefixed Claude ids", async () => {
+		for (const id of [
+			"anthropic/claude-opus-9-9",
+			"us.anthropic.claude-opus-9-9",
+		]) {
+			resetNanoGPTPricingCacheForTest();
+			await withDiskCache(
+				catalogue(id, { input: 4, output: 20, cache_write: 5 }),
+				async () => {
+					expect(
+						await estimateCostUSD(id, {
+							cacheCreationInputTokens: 1_000_000,
+							cacheCreation1hInputTokens: 1_000_000,
+						}),
+					).toBeCloseTo(8, 9);
+				},
+			);
+		}
+	});
+
 	it("keeps the catalogue write rate for a model that is not Claude", async () => {
 		await withDiskCache(
 			catalogue("glm-test", { input: 4, output: 20, cache_write: 5 }),

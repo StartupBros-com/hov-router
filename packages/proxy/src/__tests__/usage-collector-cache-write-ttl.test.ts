@@ -172,6 +172,81 @@ describe("one-hour cache writes", () => {
 		expect(none.cost_usd).toBeCloseTo(5.02, 9);
 	});
 
+	const start = (model: string) => ({
+		type: "message_start",
+		message: {
+			model,
+			usage: {
+				input_tokens: 0,
+				cache_creation_input_tokens: 1_000_000,
+				cache_creation: split(1_000_000, 0),
+				output_tokens: 1,
+			},
+		},
+	});
+	const fallbackBlock = {
+		type: "content_block_start",
+		content_block: {
+			type: "fallback",
+			from: { model: "claude-opus-5" },
+			to: { model: MODEL },
+		},
+	};
+	const delta = (usage: Record<string, unknown>) => ({
+		type: "message_delta",
+		usage: {
+			cache_creation_input_tokens: 1_000_000,
+			output_tokens: 1_000,
+			...usage,
+		},
+	});
+
+	it("drops the first model's split once a fallback model's usage arrives", async () => {
+		const row = await persist({
+			events: [start("claude-opus-5"), fallbackBlock, delta({})],
+		});
+		expect(row.cache_creation_1h_input_tokens).toBeNull();
+		expect(row.cost_usd).toBeCloseTo(5.02, 9);
+	});
+
+	it("keeps a split the fallback model reports itself", async () => {
+		const row = await persist({
+			events: [
+				start("claude-opus-5"),
+				fallbackBlock,
+				delta({ cache_creation: split(1_000_000, 0) }),
+			],
+		});
+		expect(row.cache_creation_1h_input_tokens).toBe(1_000_000);
+		expect(row.cost_usd).toBeCloseTo(8.02, 9);
+	});
+
+	it("keeps the split with the counters' owner when no later usage arrives", async () => {
+		const row = await persist({
+			events: [start("claude-opus-5"), fallbackBlock, { type: "ping" }],
+		});
+		expect(row.cache_creation_1h_input_tokens).toBe(1_000_000);
+	});
+
+	it("drops an earlier split when only iterations name the fallback model", async () => {
+		const row = await persist({
+			events: [
+				start("claude-opus-5"),
+				delta({
+					iterations: [
+						{
+							type: "fallback_message",
+							model: MODEL,
+							output_tokens: 1_000,
+							cache_creation_input_tokens: 1_000_000,
+						},
+					],
+				}),
+			],
+		});
+		expect(row.cache_creation_1h_input_tokens).toBeNull();
+	});
+
 	it("never counts more one-hour tokens than cache writes", async () => {
 		const row = await persist({
 			json: {
