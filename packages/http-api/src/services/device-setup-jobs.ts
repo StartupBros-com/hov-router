@@ -1024,7 +1024,7 @@ class DurableDeviceSetupCoordinator implements DeviceSetupCoordinator {
 				return;
 			}
 			job = await this.repository.findById(jobId);
-			if (!job || job.status !== "reconciling") return;
+			if (job?.status !== "reconciling") return;
 		}
 
 		if (job.routingCursor !== job.routingSelections.length) return;

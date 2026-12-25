@@ -40,8 +40,7 @@ export function validateNativeQuotaRouteShape(input: {
 		const account = accounts.get(member.account_id);
 		const family = getStrictClaudeModelFamily(member.logical_model);
 		if (
-			!account ||
-			account.provider !== "anthropic" ||
+			account?.provider !== "anthropic" ||
 			account.api_key?.trim() ||
 			!(account.refresh_token?.trim() || account.access_token?.trim()) ||
 			(account.billing_type != null &&

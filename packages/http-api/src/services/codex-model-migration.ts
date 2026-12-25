@@ -444,7 +444,7 @@ export async function applyCodexModelMigration(
 
 	for (const [accountId, selections] of groups) {
 		const account = byId.get(accountId);
-		if (!account || account.provider !== "codex") {
+		if (account?.provider !== "codex") {
 			for (const selection of selections) {
 				rejected.push({
 					accountId,

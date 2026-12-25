@@ -1856,7 +1856,7 @@ export class CodexProvider extends BaseProvider {
 	): boolean {
 		if (!attemptId) return false;
 		const owner = this.continuationOwnerByAttempt.get(attemptId);
-		if (!owner || owner.owner !== "response-id") return false;
+		if (owner?.owner !== "response-id") return false;
 		const pending = this.pendingResponseIdByAttempt.get(attemptId);
 		if (!pending?.continued) return false;
 		const lane = pending.lane;

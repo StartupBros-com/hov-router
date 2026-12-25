@@ -229,7 +229,7 @@ export class RoutingAttemptLedger {
 			(a) => a.ordinal === this.physicalAttempts,
 		);
 		const previous = this.latestObservation;
-		if (!previous || previous.outcome !== "pending") return;
+		if (previous?.outcome !== "pending") return;
 		this.latestObservation = Object.freeze({
 			...previous,
 			outcome,
@@ -265,7 +265,7 @@ export class RoutingAttemptLedger {
 	/** Observational snapshot only, frozen before cancellation or later rescue. */
 	observePhysicalStream(evidence: RoutingStreamEvidence): void {
 		const previous = this.latestObservation;
-		if (!previous || previous.outcome !== "pending") return;
+		if (previous?.outcome !== "pending") return;
 		const sanitized = sanitizeRoutingStreamEvidence(evidence);
 		const streamEvidence = sanitized
 			? Object.freeze({
@@ -294,7 +294,7 @@ export class RoutingAttemptLedger {
 
 	observePhysicalResponse(status: number): void {
 		const previous = this.latestObservation;
-		if (!previous || previous.outcome !== "pending") return;
+		if (previous?.outcome !== "pending") return;
 		this.latestObservation = Object.freeze({
 			...previous,
 			nativeStatus: status,
