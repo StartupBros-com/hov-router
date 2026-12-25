@@ -64,7 +64,21 @@ function truncateBase64(body: unknown): {
 }
 
 export function createRequestsSummaryHandler(db: BunSqlAdapter) {
-	return async (limit: number = 50): Promise<Response> => {
+	return async (
+		limit: number = 50,
+		{ from, to }: { from?: number; to?: number } = {},
+	): Promise<Response> => {
+		const conditions: string[] = [];
+		const bounds: number[] = [];
+		if (from !== undefined) {
+			conditions.push("r.timestamp >= ?");
+			bounds.push(from);
+		}
+		if (to !== undefined) {
+			conditions.push("r.timestamp <= ?");
+			bounds.push(to);
+		}
+		const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 		// On the interactive reader: under disk pressure this page read took up to
 		// 5.7 s on the main thread, stalling every stream for that long (#1013).
 		const requests = await db.queryOffThread<{
@@ -115,10 +129,11 @@ export function createRequestsSummaryHandler(db: BunSqlAdapter) {
 			SELECT r.*, a.name as account_name
 			FROM requests r
 			LEFT JOIN accounts a ON r.account_used = a.id
+			${where}
 			ORDER BY r.timestamp DESC
 			LIMIT ?
 		`,
-			[limit],
+			[...bounds, limit],
 			"interactive",
 		);
 

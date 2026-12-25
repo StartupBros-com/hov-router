@@ -1321,9 +1321,16 @@ describe("startServer() wiring guards", () => {
 			/const\s+(\w+)\s*=\s*new\s+UsageWindowLedger\s*\(/,
 		)?.[1];
 		expect(ledgerVar).toBeDefined();
-		expect(body).toMatch(
-			new RegExp(`${ledgerVar}\\.revalueStaleClosedWindows\\s*\\(`),
+		expect(body).toMatch(new RegExp(`${ledgerVar}\\.revalueAtStartup\\s*\\(`));
+	});
+
+	it("prices releases without a hand entry before it re-prices windows", () => {
+		const body = readStartServerBody();
+		const registeredAt = body.indexOf(
+			"registerListPriceResolver(catalogListPrice)",
 		);
+		expect(registeredAt).toBeGreaterThan(-1);
+		expect(registeredAt).toBeLessThan(body.indexOf("revalueAtStartup("));
 	});
 
 	it("passes accounts, usageCache, and the configured poll interval to bootstrapMinimaxUsagePolling", () => {

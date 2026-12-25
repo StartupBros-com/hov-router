@@ -7,7 +7,7 @@
  *
  * - `findCatalogNewModels`: a recently released first-party model (by the
  *   catalogue's own `release_date`) that is missing from CLAUDE_MODEL_IDS,
- *   from LIST_PRICE_ERAS, or unrecognized by its Codex family's naming rule.
+ *   without a list price, or unrecognized by its Codex family's naming rule.
  * - `findEraRateMismatches`: a list-price era whose rates disagree with the
  *   model's own first-party catalogue section.
  *
@@ -126,7 +126,7 @@ export function findCatalogNewModels(
 			if (section === "anthropic" && !registered.has(modelId)) {
 				add({ ...base, gap: "registry" });
 			}
-			if (!LIST_PRICE_ERAS[modelId]?.length) {
+			if (!selectListPriceEra(modelId, options.nowMs)) {
 				add({ ...base, gap: "era" });
 			}
 			const line = autoLineNameForModel(modelId);
