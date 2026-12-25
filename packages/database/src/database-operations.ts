@@ -1361,7 +1361,7 @@ OAuth tokens will need to be re-authenticated.
 		expectedCreatedAt?: number,
 	): Promise<void> {
 		const inputs = await this.accounts.getExtraUsageHoldInputs(accountId);
-		if (!inputs || inputs.provider !== "anthropic" || !inputs.switchOn) return;
+		if (inputs?.provider !== "anthropic" || !inputs.switchOn) return;
 		if (
 			expectedCreatedAt !== undefined &&
 			inputs.createdAt !== expectedCreatedAt

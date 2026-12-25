@@ -78,6 +78,34 @@ function sleepSync(ms: number): void {
 	}
 }
 
+/** Log one failed attempt; rethrow when it must not be retried, else return the delay. */
+function retryDelayOrThrow(
+	error: unknown,
+	attempt: number,
+	config: Required<DatabaseRetryConfig>,
+	operationName: string,
+): number {
+	if (!isRetryableError(error)) {
+		logger.debug(`${operationName} failed with non-retryable error:`, error);
+		throw error;
+	}
+
+	if (attempt === config.attempts - 1) {
+		logger.error(
+			`${operationName} failed after ${config.attempts} attempts:`,
+			error,
+		);
+		throw error;
+	}
+
+	const delay = calculateDelay(attempt, config);
+	logger.warn(
+		`${operationName} failed (attempt ${attempt + 1}/${config.attempts}), retrying in ${delay.toFixed(0)}ms:`,
+		error instanceof Error ? error.message : String(error),
+	);
+	return delay;
+}
+
 function executeWithRetrySync<T>(
 	operation: () => T,
 	config: Required<DatabaseRetryConfig>,
@@ -97,29 +125,7 @@ function executeWithRetrySync<T>(
 		} catch (error) {
 			lastError = error;
 
-			if (!isRetryableError(error)) {
-				logger.debug(
-					`${operationName} failed with non-retryable error:`,
-					error,
-				);
-				throw error;
-			}
-
-			if (attempt === config.attempts - 1) {
-				logger.error(
-					`${operationName} failed after ${config.attempts} attempts:`,
-					error,
-				);
-				throw error;
-			}
-
-			const delay = calculateDelay(attempt, config);
-			logger.warn(
-				`${operationName} failed (attempt ${attempt + 1}/${config.attempts}), retrying in ${delay.toFixed(0)}ms:`,
-				error instanceof Error ? error.message : String(error),
-			);
-
-			sleepSync(delay);
+			sleepSync(retryDelayOrThrow(error, attempt, config, operationName));
 		}
 	}
 
@@ -149,29 +155,7 @@ async function executeWithRetryAsync<T>(
 		} catch (error) {
 			lastError = error;
 
-			if (!isRetryableError(error)) {
-				logger.debug(
-					`${operationName} failed with non-retryable error:`,
-					error,
-				);
-				throw error;
-			}
-
-			if (attempt === config.attempts - 1) {
-				logger.error(
-					`${operationName} failed after ${config.attempts} attempts:`,
-					error,
-				);
-				throw error;
-			}
-
-			const delay = calculateDelay(attempt, config);
-			logger.warn(
-				`${operationName} failed (attempt ${attempt + 1}/${config.attempts}), retrying in ${delay.toFixed(0)}ms:`,
-				error instanceof Error ? error.message : String(error),
-			);
-
-			await sleep(delay);
+			await sleep(retryDelayOrThrow(error, attempt, config, operationName));
 		}
 	}
 

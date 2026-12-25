@@ -13,10 +13,6 @@ const script = join(import.meta.dir, "../check-squash-commit-parse.ts");
 const t795 = "fix(codex): pause an account whose token refresh OpenAI refuses";
 const t792 =
 	"refactor: drop the startup warning for retired Codex settings after 5.0.0";
-// The text GitHub's 72-column rewrap moved to a line start in #795's squash commit.
-const line103 =
-	"`Boolean(getOAuthErrorCode(error))`, which is false for a typed";
-
 describe("squashMessage", () => {
 	test("reproduces GitHub's squash commits for #795 and #792 byte for byte", () => {
 		expect(squashMessage(t795, 795, fixture("pr795-body.txt"))).toBe(
@@ -43,19 +39,17 @@ describe("squashMessage", () => {
 });
 
 describe("checkSquashCommit", () => {
-	test("#795's original description fails, naming the line release-please cannot read", () => {
+	test("release-please now reads #795's original description", () => {
+		// 17.13 retries after sanitizing parentheses in the body.
 		const check = checkSquashCommit({
 			number: 795,
 			title: t795,
 			body: fixture("pr795-body.txt"),
 		});
-		expect(check.ok).toBe(false);
+		expect(check.ok).toBe(true);
 		expect(check.overrideActive).toBe(false);
-		expect(check.entries).toEqual([]);
-		expect(check.errors).toEqual([
-			"Error: unexpected token '(' at 103:27, valid tokens [)]",
-		]);
-		expect(check.located).toEqual([{ line: 103, column: 27, text: line103 }]);
+		expect(check.entries).toEqual([`${t795} (#795)`]);
+		expect(check.errors).toEqual([]);
 	});
 
 	test("the same description with its override block passes", () => {
@@ -162,8 +156,8 @@ describe("Renovate descriptions", () => {
 	const title = "chore(deps): Update dependency postcss to v8.5.23 [SECURITY]";
 	const body = fixture("renovate-security-body.txt");
 
-	test("a quoted advisory fails the check on its own", () => {
-		expect(checkSquashCommit({ number: 9, title, body }).ok).toBe(false);
+	test("release-please now reads a quoted advisory on its own", () => {
+		expect(checkSquashCommit({ number: 9, title, body }).ok).toBe(true);
 	});
 
 	test("renovate.json's prHeader has release-please read the pull request title instead", () => {
@@ -265,8 +259,9 @@ describe("command line", () => {
 		]);
 	});
 
-	test("fails #795's original description with one annotation naming the line and the repairs", () => {
-		const result = run(pullRequest(t795, fixture("pr795-body.txt")));
+	test("fails an unreadable description with one annotation naming the line and the repairs", () => {
+		const line = "fix(api(v2)): repair y";
+		const result = run(pullRequest("feat: add x", `Summary.\n\n${line}`));
 		expect(result.code).toBe(1);
 		expect(processedCommands(result.stdout)).toEqual([
 			"error",
@@ -275,11 +270,11 @@ describe("command line", () => {
 		]);
 		const [annotation] = annotationOf(result.stdout);
 		expect(annotation).toStartWith("::error title=");
-		expect(annotation).toContain("Line 103, column 27");
-		expect(annotation).toContain(JSON.stringify(line103));
+		expect(annotation).toContain("Line 5, column 8");
+		expect(annotation).toContain(JSON.stringify(line));
 		expect(annotation).toContain("BEGIN_COMMIT_OVERRIDE");
 		expect(annotation).toContain("Editing the description re-runs this check");
-		expect(result.stdout).toContain(` 103 | ${line103}`);
+		expect(result.stdout).toContain(` 5 | ${line}`);
 	});
 
 	test("the runner processes no workflow command written in the title or description", () => {

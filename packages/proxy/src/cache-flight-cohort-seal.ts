@@ -339,7 +339,7 @@ export class CohortSealService {
 		profile: CohortSealServiceProfileV1,
 		account: CohortSealFinalServingAccount | null,
 	): boolean {
-		if (!account || account.provider !== "xai") return false;
+		if (account?.provider !== "xai") return false;
 		return (
 			profile.nativeCacheState === "enabled" &&
 			profile.recorderState === "enabled" &&

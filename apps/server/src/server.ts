@@ -2394,7 +2394,7 @@ export default async function startServer(options?: {
 		dbOps,
 		async (accountId) => {
 			const account = await dbOps.getAccount(accountId);
-			if (!account || account.provider !== "codex") {
+			if (account?.provider !== "codex") {
 				throw new Error("not a Codex account");
 			}
 			if (

@@ -135,7 +135,7 @@ export function sanitizeRoutingDecision(value: unknown): {
 	if (encoded.length > MAX_ROUTING_DECISION_CHARS)
 		return { decision: null, gap: "oversize" };
 	const s = record(value);
-	if (!s || s.version !== 1) return { decision: null, gap: "invalid" };
+	if (s?.version !== 1) return { decision: null, gap: "invalid" };
 	const c = record(s.constraints) ?? {};
 	const selection = record(s.selection);
 	let invalid = false;
