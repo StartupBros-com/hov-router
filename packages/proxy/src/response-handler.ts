@@ -11,7 +11,7 @@ import {
 	withSanitizedProxyHeaders,
 } from "@hov-router/http-common";
 import { Logger } from "@hov-router/logger";
-import { usageCache } from "@hov-router/providers";
+import { usageCache, codexAccountWindowsHaveRoom } from "@hov-router/providers";
 import { readGenerationStart } from "@hov-router/providers/stream-evidence";
 import {
 	type Account,
@@ -254,9 +254,12 @@ export function handleAnthropicSseRateLimit(
 		decision?.accountWindowResetAt ?? null,
 		getAnthropicRateLimitResetAt(response, now),
 	);
-	// A Codex usage limit states its own reset in the error itself.
+	// A Codex usage limit states its own reset in the error itself. It is the
+	// account's only if the response does not show both account windows open.
 	const statedReset =
-		account.provider === "codex" && errorResetsAt !== undefined
+		account.provider === "codex" &&
+		errorResetsAt !== undefined &&
+		!codexAccountWindowsHaveRoom(response.headers)
 			? errorResetsAt * 1000
 			: null;
 	applyRateLimitCooldown(

@@ -58,6 +58,7 @@ export {
 	isCodexSubscriptionEndpoint,
 	mapWhamUsageResponse,
 	nonNegativeIntegerOrNull,
+	codexAccountWindowsHaveRoom,
 	parseCodexUsageHeaders,
 	resetCodexUsageEndpointForTest,
 	resolveCodexClientIdentity,

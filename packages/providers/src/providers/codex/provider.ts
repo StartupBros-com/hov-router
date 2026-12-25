@@ -134,7 +134,7 @@ import {
 	writeCodexResponseTrace,
 	writeCodexTrace,
 } from "./trace";
-import { normalizeCodexResponseInputUsage } from "./usage";
+import { normalizeCodexResponseInputUsage, codexAccountWindowsHaveRoom } from "./usage";
 
 const log = new Logger("CodexProvider");
 
@@ -4617,7 +4617,10 @@ export class CodexProvider extends BaseProvider {
 			const resetsAt = (
 				errorPayload.error as { resets_at?: number } | undefined
 			)?.resets_at;
-			if (resetsAt !== undefined) {
+			if (
+				resetsAt !== undefined &&
+				!codexAccountWindowsHaveRoom(response.headers)
+			) {
 				headers.set("x-ratelimit-reset", String(resetsAt));
 			}
 			return new Response(JSON.stringify(errorPayload), {
@@ -5436,7 +5439,10 @@ export class CodexProvider extends BaseProvider {
 			type: "error",
 			error: {
 				// Ahead of `type`: the stream sniffer reads no further than that.
-				...(type === "rate_limit_error" && error?.resetsAt !== undefined
+				// Only a usage limit's reset is one to bench an account on.
+				...((code === "usage_limit_reached" ||
+					rawType === "usage_limit_reached") &&
+				error?.resetsAt !== undefined
 					? { resets_at: error.resetsAt }
 					: {}),
 				type,

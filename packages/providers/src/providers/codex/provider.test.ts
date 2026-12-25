@@ -7377,7 +7377,11 @@ describe("CodexProvider upstream error code classification", () => {
 		expect(body).toContain('"type":"rate_limit_error"');
 	});
 
-	const usageLimit = (error: Record<string, unknown>, stream: boolean) =>
+	const usageLimit = (
+		error: Record<string, unknown>,
+		stream: boolean,
+		headers: Record<string, string> = {},
+	) =>
 		new CodexProvider().processResponse(
 			new Response(
 				sseBody(
@@ -7397,6 +7401,7 @@ describe("CodexProvider upstream error code classification", () => {
 					headers: {
 						"content-type": "text/event-stream",
 						"x-hov-router-request-stream": String(stream),
+						...headers,
 					},
 				},
 			),
@@ -7428,6 +7433,37 @@ describe("CodexProvider upstream error code classification", () => {
 			isRateLimited: true,
 			resetTime: resetsAt * 1000,
 		});
+	});
+
+	it("adds no reset header while both account windows have room", async () => {
+		const response = await usageLimit(
+			{ resets_at: Math.floor(Date.now() / 1000) + 3600 },
+			false,
+			{
+				"x-codex-primary-used-percent": "12",
+				"x-codex-primary-window-minutes": "300",
+				"x-codex-secondary-used-percent": "20",
+				"x-codex-secondary-window-minutes": "10080",
+			},
+		);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get("x-ratelimit-reset")).toBeNull();
+	});
+
+	it("carries no reset for another rate-limit error", async () => {
+		const resets_at = Math.floor(Date.now() / 1000) + 3600;
+
+		for (const error of [
+			{ type: undefined, code: "rate_limit_exceeded" },
+			{ type: "rate_limit_error" },
+		]) {
+			const body = await (
+				await usageLimit({ ...error, resets_at }, true)
+			).text();
+			expect(body).toContain('"type":"rate_limit_error"');
+			expect(body).not.toContain('"resets_at"');
+		}
 	});
 
 	it("ignores an implausible usage-limit reset", async () => {

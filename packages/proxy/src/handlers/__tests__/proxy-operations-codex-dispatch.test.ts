@@ -1177,9 +1177,12 @@ describe("proxyWithAccount: Codex usage limit reported inside a 200 stream", () 
 		mock.restore();
 	});
 
-	it("benches the account until the stated reset", async () => {
+	/** The deadline persisted after one stream that hits a stated usage limit. */
+	async function benchedUntil(
+		resetsAt: number,
+		headers: Record<string, string> = {},
+	): Promise<number | undefined> {
 		installUsageCollector();
-		const resetsAt = Math.floor(Date.now() / 1000) + 1800;
 		globalThis.fetch = mock(
 			async () =>
 				new Response(
@@ -1194,7 +1197,10 @@ describe("proxyWithAccount: Codex usage limit reported inside a 200 stream", () 
 							},
 						},
 					})}\n\n`,
-					{ status: 200, headers: { "content-type": "text/event-stream" } },
+					{
+						status: 200,
+						headers: { "content-type": "text/event-stream", ...headers },
+					},
 				),
 		);
 		const ctx = makeProxyContext();
@@ -1217,9 +1223,37 @@ describe("proxyWithAccount: Codex usage limit reported inside a 200 stream", () 
 			ctx,
 		);
 
-		expect(
-			(ctx.dbOps.markAccountRateLimited as ReturnType<typeof mock>).mock
-				.calls[0]?.[1],
-		).toBe(resetsAt * 1000);
+		return (ctx.dbOps.markAccountRateLimited as ReturnType<typeof mock>).mock
+			.calls[0]?.[1] as number | undefined;
+	}
+
+	const windows = (fiveHour: number, sevenDay: number) => ({
+		"x-codex-primary-used-percent": String(fiveHour),
+		"x-codex-primary-window-minutes": "300",
+		"x-codex-secondary-used-percent": String(sevenDay),
+		"x-codex-secondary-window-minutes": "10080",
+	});
+
+	it("benches the account until the stated reset", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 1800;
+
+		expect(await benchedUntil(resetsAt)).toBe(resetsAt * 1000);
+	});
+
+	it("benches until the stated reset when an account window is spent", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 1800;
+
+		expect(await benchedUntil(resetsAt, windows(100, 20))).toBe(
+			resetsAt * 1000,
+		);
+	});
+
+	it("keeps the short ramp when both account windows have room", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 12 * 3600;
+
+		const until = await benchedUntil(resetsAt, windows(12, 20));
+
+		expect(until).toBeDefined();
+		expect(until as number).toBeLessThan(Date.now() + 10 * 60 * 1000);
 	});
 });
