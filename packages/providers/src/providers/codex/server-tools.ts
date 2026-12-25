@@ -1,4 +1,7 @@
-import { sanitizeSchemaForOpenAI } from "@hov-router/openai-formats";
+import {
+	sanitizeSchemaForOpenAI,
+	stripCodexUnsupportedKeywords,
+} from "@hov-router/openai-formats";
 import type {
 	ServerToolCapabilityDecision,
 	ServerToolCapabilityProof,
@@ -515,7 +518,9 @@ function snapshotClientFunction(tool: UnknownRecord): {
 	}
 	const schemaSnapshot = snapshotJsonData(inputSchema.value);
 	if (!isRecord(schemaSnapshot)) throw rejected();
-	const sanitized = sanitizeSchemaForOpenAI(schemaSnapshot);
+	const sanitized = stripCodexUnsupportedKeywords(
+		sanitizeSchemaForOpenAI(schemaSnapshot),
+	);
 	if (!isRecord(sanitized)) throw rejected();
 	return {
 		source: {

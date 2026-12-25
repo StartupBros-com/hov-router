@@ -59,6 +59,50 @@ export function sanitizeSchemaForOpenAI(schema: unknown): unknown {
 	return result;
 }
 
+const UNICODE_PROPERTY_PATTERN = /(?<!\\)(?:\\\\)*\\[pP]\{/;
+
+/** Keywords whose keys are names chosen by the schema author, not keywords. */
+const SCHEMA_NAME_MAPS = new Set([
+	"properties",
+	"patternProperties",
+	"$defs",
+	"definitions",
+	"dependentSchemas",
+]);
+
+/**
+ * Drop what the Codex backend rejects in a tool schema on top of the OpenAI
+ * subset: `uniqueItems`, and patterns using `\p{...}` Unicode properties.
+ */
+export function stripCodexUnsupportedKeywords(schema: unknown): unknown {
+	if (Array.isArray(schema)) return schema.map(stripCodexUnsupportedKeywords);
+	if (!isPlainRecord(schema)) return schema;
+
+	const entries: [string, unknown][] = [];
+	for (const [key, value] of Object.entries(schema)) {
+		if (key === "uniqueItems") continue;
+		if (
+			key === "pattern" &&
+			typeof value === "string" &&
+			UNICODE_PROPERTY_PATTERN.test(value)
+		) {
+			continue;
+		}
+		entries.push([
+			key,
+			SCHEMA_NAME_MAPS.has(key) && isPlainRecord(value)
+				? Object.fromEntries(
+						Object.entries(value).map(([name, child]) => [
+							name,
+							stripCodexUnsupportedKeywords(child),
+						]),
+					)
+				: stripCodexUnsupportedKeywords(value),
+		]);
+	}
+	return Object.fromEntries(entries);
+}
+
 const VALID_JSON_SCHEMA_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_STRICT_SCHEMA_DEPTH = 32;
 

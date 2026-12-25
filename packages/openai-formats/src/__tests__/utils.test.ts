@@ -4,6 +4,7 @@ import {
 	mapOpenAIFinishReason,
 	repairTruncatedToolJson,
 	sanitizeSchemaForOpenAI,
+	stripCodexUnsupportedKeywords,
 } from "../utils";
 
 // ── repairTruncatedToolJson ───────────────────────────────────────────────────
@@ -201,6 +202,47 @@ describe("convertAnthropicPathToOpenAI", () => {
 		expect(convertAnthropicPathToOpenAI("/v1/models")).toBe("/v1/models");
 		expect(convertAnthropicPathToOpenAI("/v1/embeddings")).toBe(
 			"/v1/embeddings",
+		);
+	});
+});
+
+describe("stripCodexUnsupportedKeywords", () => {
+	it("drops unicode property patterns and uniqueItems at any depth", () => {
+		expect(
+			stripCodexUnsupportedKeywords({
+				type: "object",
+				properties: {
+					names: {
+						type: "array",
+						uniqueItems: true,
+						items: { type: "string", pattern: "^\\p{L}+$" },
+					},
+					blocked: {
+						anyOf: [{ type: "string", pattern: "[^\\P{Script=Greek}]" }],
+					},
+				},
+			}),
+		).toEqual({
+			type: "object",
+			properties: {
+				names: { type: "array", items: { type: "string" } },
+				blocked: { anyOf: [{ type: "string" }] },
+			},
+		});
+	});
+
+	it("keeps properties named like the keywords, and ordinary patterns", () => {
+		const schema = {
+			type: "object",
+			properties: {
+				uniqueItems: { type: "boolean" },
+				pattern: { type: "string", pattern: "^\\\\p{x}$" },
+			},
+			$defs: { uniqueItems: { type: "string", pattern: "^p{2}$" } },
+			required: ["uniqueItems"],
+		};
+		expect(JSON.stringify(stripCodexUnsupportedKeywords(schema))).toBe(
+			JSON.stringify(schema),
 		);
 	});
 });

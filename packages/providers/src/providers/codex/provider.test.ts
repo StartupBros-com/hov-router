@@ -670,6 +670,40 @@ describe("CodexProvider request conversion", () => {
 		expect(provider.canHandle("/v1/complete")).toBeFalse();
 	});
 
+	it("drops tool schema keywords the Codex backend rejects", async () => {
+		const request = new Request("https://example.com/v1/messages", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				model: "claude-sonnet-5",
+				messages: [{ role: "user", content: "hi" }],
+				tools: [
+					{
+						name: "tag",
+						input_schema: {
+							type: "object",
+							properties: {
+								tags: {
+									type: "array",
+									uniqueItems: true,
+									items: { type: "string", pattern: "^\\p{L}+$" },
+								},
+							},
+						},
+					},
+				],
+			}),
+		});
+
+		const transformed = await new CodexProvider().transformRequestBody(request);
+		const body = await transformed.json();
+
+		expect(body.tools[0].parameters).toEqual({
+			type: "object",
+			properties: { tags: { type: "array", items: { type: "string" } } },
+		});
+	});
+
 	it("forwards Claude reasoning effort to Codex reasoning.effort", async () => {
 		const provider = new CodexProvider();
 		const request = new Request("https://example.com/v1/messages", {
