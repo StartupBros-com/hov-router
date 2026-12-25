@@ -48,6 +48,7 @@ import {
 	SelectValue,
 } from "../ui/select";
 import { Switch } from "../ui/switch";
+import { buildModelTimeSeries } from "./model-time-series";
 
 interface ChartData {
 	time: string;
@@ -88,90 +89,22 @@ export function MainMetricsChart({
 }: MainMetricsChartProps) {
 	const processedMultiModelData =
 		rawTimeSeries && modelBreakdown && viewMode !== "cumulative"
-			? (() => {
-					// Group by timestamp and pivot models
-					const grouped: Record<
-						string,
-						{ time: string; [model: string]: string | number }
-					> = {};
-					const models = new Set<string>();
-
-					// First pass: collect all time points and models
-					const timePoints = new Set<string>();
-					const timeToTimestamp = new Map<string, number>();
-
-					rawTimeSeries.forEach((point) => {
-						if (point.model) {
-							models.add(point.model);
-							const time =
-								timeRange === "30d"
-									? new Date(point.ts).toLocaleDateString()
-									: new Date(point.ts).toLocaleTimeString([], {
-											hour: "2-digit",
-											minute: "2-digit",
-										});
-							timePoints.add(time);
-							timeToTimestamp.set(time, point.ts);
-						}
-					});
-
-					const sortedTimes = Array.from(timePoints).sort((a, b) => {
-						const tsA = timeToTimestamp.get(a) || 0;
-						const tsB = timeToTimestamp.get(b) || 0;
-						return tsA - tsB;
-					});
-
-					const modelArrays = Array.from(models).sort();
-
-					sortedTimes.forEach((time) => {
-						grouped[time] = { time };
-
-						modelArrays.forEach((model) => {
-							// Default to 0 for missing data points
-							grouped[time][model] = 0;
-						});
-					});
-
-					rawTimeSeries.forEach((point) => {
-						if (point.model) {
-							const time =
-								timeRange === "30d"
-									? new Date(point.ts).toLocaleDateString()
-									: new Date(point.ts).toLocaleTimeString([], {
-											hour: "2-digit",
-											minute: "2-digit",
-										});
-
-							let value = 0;
-							switch (selectedMetric) {
-								case "requests":
-									value = point.requests;
-									break;
-								case "tokens":
-									value = point.tokens;
-									break;
-								case "cost":
-									value = point.costUsd;
-									break;
-								case "responseTime":
-									value = point.avgResponseTime;
-									break;
-								case "tokensPerSecond":
-									value = point.avgTokensPerSecond || 0;
-									break;
-							}
-
-							grouped[time][point.model] = value;
-						}
-					});
-
-					const finalData = sortedTimes.map((time) => grouped[time]);
-
-					return {
-						data: finalData,
-						models: modelArrays,
-					};
-				})()
+			? buildModelTimeSeries(rawTimeSeries, timeRange, (point) => {
+					switch (selectedMetric) {
+						case "requests":
+							return point.requests;
+						case "tokens":
+							return point.tokens;
+						case "cost":
+							return point.costUsd;
+						case "responseTime":
+							return point.avgResponseTime;
+						case "tokensPerSecond":
+							return point.avgTokensPerSecond || 0;
+						default:
+							return 0;
+					}
+				})
 			: null;
 
 	return (
@@ -421,72 +354,9 @@ export function PerformanceIndicatorsChart({
 
 	const processedMultiModelData =
 		rawTimeSeries && modelBreakdown
-			? (() => {
-					// Group by timestamp and pivot models
-					const grouped: Record<
-						string,
-						{ time: string; [model: string]: string | number }
-					> = {};
-					const models = new Set<string>();
-					const timeToTimestamp = new Map<string, number>();
-
-					rawTimeSeries.forEach((point) => {
-						if (point.model) {
-							models.add(point.model);
-							const time =
-								timeRange === "30d"
-									? new Date(point.ts).toLocaleDateString()
-									: new Date(point.ts).toLocaleTimeString([], {
-											hour: "2-digit",
-											minute: "2-digit",
-										});
-							timeToTimestamp.set(time, point.ts);
-						}
-					});
-
-					const sortedTimes = Array.from(new Set(timeToTimestamp.keys())).sort(
-						(a, b) => {
-							const tsA = timeToTimestamp.get(a) || 0;
-							const tsB = timeToTimestamp.get(b) || 0;
-							return tsA - tsB;
-						},
-					);
-
-					const modelArrays = Array.from(models).sort();
-
-					sortedTimes.forEach((time) => {
-						grouped[time] = { time };
-						modelArrays.forEach((model) => {
-							grouped[time][model] = 0;
-						});
-					});
-
-					rawTimeSeries.forEach((point) => {
-						if (point.model) {
-							const time =
-								timeRange === "30d"
-									? new Date(point.ts).toLocaleDateString()
-									: new Date(point.ts).toLocaleTimeString([], {
-											hour: "2-digit",
-											minute: "2-digit",
-										});
-
-							const value =
-								currentMetric === "errorRate"
-									? point.errorRate
-									: point.cacheHitRate;
-
-							grouped[time][point.model] = value;
-						}
-					});
-
-					const finalData = sortedTimes.map((time) => grouped[time]);
-
-					return {
-						data: finalData,
-						models: modelArrays,
-					};
-				})()
+			? buildModelTimeSeries(rawTimeSeries, timeRange, (point) =>
+					currentMetric === "errorRate" ? point.errorRate : point.cacheHitRate,
+				)
 			: null;
 
 	return (
