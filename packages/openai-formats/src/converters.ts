@@ -27,6 +27,7 @@ import {
 	mapOpenAIFinishReason,
 	markContextOverflow,
 	sanitizeSchemaForOpenAI,
+	stringErrorObject,
 	translateAnthropicOutputFormat,
 } from "./utils";
 
@@ -417,14 +418,7 @@ export function convertOpenAIResponseToAnthropic(
 	if (openaiData.error) {
 		const error =
 			typeof openaiData.error === "string"
-				? {
-						message: openaiData.error,
-						code: openaiData.code,
-						type:
-							openaiData.code === "invalid-argument"
-								? "invalid_request_error"
-								: undefined,
-					}
+				? stringErrorObject(openaiData.error, openaiData.code)
 				: openaiData.error;
 		const code = safeUpstreamErrorCode(error.code);
 		return {

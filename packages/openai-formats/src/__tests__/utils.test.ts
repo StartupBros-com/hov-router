@@ -231,6 +231,20 @@ describe("stripCodexUnsupportedKeywords", () => {
 		});
 	});
 
+	it("leaves data values as they are", () => {
+		const data = { uniqueItems: true, pattern: "\\p{L}" };
+		const schema = {
+			type: "object",
+			default: data,
+			const: data,
+			enum: [data],
+			examples: [data],
+			dependentRequired: { pattern: ["uniqueItems"] },
+			properties: { default: { type: "array", default: data } },
+		};
+		expect(stripCodexUnsupportedKeywords(schema)).toEqual(schema);
+	});
+
 	it("keeps properties named like the keywords, and ordinary patterns", () => {
 		const schema = {
 			type: "object",

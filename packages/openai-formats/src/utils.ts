@@ -1,3 +1,5 @@
+import { isInputTooLong } from "./context-overflow";
+
 /**
  * Attempt to repair truncated tool-call JSON that was cut off mid-stream.
  * Mirrors the recovery logic in qwen-code's StreamingToolCallParser.
@@ -61,6 +63,15 @@ export function sanitizeSchemaForOpenAI(schema: unknown): unknown {
 
 const UNICODE_PROPERTY_PATTERN = /(?<!\\)(?:\\\\)*\\[pP]\{/;
 
+/** Keywords whose values are data, so nothing inside them is a keyword. */
+const SCHEMA_DATA_KEYWORDS = new Set([
+	"default",
+	"const",
+	"enum",
+	"examples",
+	"dependentRequired",
+]);
+
 /** Keywords whose keys are names chosen by the schema author, not keywords. */
 const SCHEMA_NAME_MAPS = new Set([
 	"properties",
@@ -86,6 +97,10 @@ export function stripCodexUnsupportedKeywords(schema: unknown): unknown {
 			typeof value === "string" &&
 			UNICODE_PROPERTY_PATTERN.test(value)
 		) {
+			continue;
+		}
+		if (SCHEMA_DATA_KEYWORDS.has(key)) {
+			entries.push([key, value]);
 			continue;
 		}
 		entries.push([
@@ -317,9 +332,6 @@ export function convertAnthropicPathToOpenAI(anthropicPath: string): string {
 	return anthropicPath;
 }
 
-const CONTEXT_OVERFLOW =
-	/maximum context length|context_length_exceeded|ContextWindowExceeded|input_too_large|prompt is too long/i;
-
 /**
  * Claude Code compacts and retries only when the error says the prompt is too
  * long, so an upstream's own overflow wording would end the turn instead.
@@ -329,11 +341,21 @@ export function markContextOverflow(
 	message: string,
 	code: string | undefined,
 ): { type: string; message: string } {
-	if (code !== "context_length_exceeded" && !CONTEXT_OVERFLOW.test(message)) {
-		return { type, message };
-	}
+	if (!isInputTooLong(message, code)) return { type, message };
 	return {
 		type: "invalid_request_error",
 		message: `Prompt is too long. Upstream reported: ${message}`,
+	};
+}
+
+/**
+ * The object form of an `error` that some upstreams send as a string, with
+ * `code` beside it.
+ */
+export function stringErrorObject(message: string, code: unknown) {
+	return {
+		message,
+		code,
+		type: code === "invalid-argument" ? "invalid_request_error" : undefined,
 	};
 }
