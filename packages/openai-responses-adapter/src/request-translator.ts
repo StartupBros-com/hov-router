@@ -269,12 +269,17 @@ function translateContentItem(c: {
 	return { ok: false, reason: `unknown content type "${c.type}"` };
 }
 
+// Anthropic's limit for one image, counted on the base64 text.
+const MAX_IMAGE_BASE64_LENGTH = 5 * 1024 * 1024;
+
 // The image forms every translated provider takes. A tool output stays in the
 // history for good, so one image outside them would fail each later turn too.
 function isAcceptedImage({ source }: AnthropicImageContent): boolean {
-	return source.type === "base64"
-		? /^image\/(?:png|jpeg|gif|webp)$/.test(source.media_type ?? "")
-		: /^https:/i.test(source.url);
+	if (source.type === "url") return /^https:/i.test(source.url);
+	return (
+		/^image\/(?:png|jpeg|gif|webp)$/.test(source.media_type ?? "") &&
+		source.data.length <= MAX_IMAGE_BASE64_LENGTH
+	);
 }
 
 // A tool output arrives as a string or as content parts. Text parts are joined

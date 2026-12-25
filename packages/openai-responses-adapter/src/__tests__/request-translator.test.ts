@@ -664,11 +664,12 @@ describe("translateRequestToAnthropic", () => {
 		// The history repeats on every turn, so an image the upstream refuses would
 		// end the session, not only this request.
 		test.each([
-			"data:image/svg+xml;base64,PHN2Zy8+",
-			"data:image/svg+xml;utf8,<svg/>",
-			"file:///tmp/a.png",
-			"http://example.com/a.png",
-		])("an image no provider accepts becomes a placeholder: %s", (image_url) => {
+			["SVG", "data:image/svg+xml;base64,PHN2Zy8+"],
+			["plain-text SVG", "data:image/svg+xml;utf8,<svg/>"],
+			["file path", "file:///tmp/a.png"],
+			["http address", "http://example.com/a.png"],
+			["over 5 MB", `data:image/png;base64,${"A".repeat(5_242_884)}`],
+		])("an image no provider accepts becomes a placeholder: %s", (_, image_url) => {
 			const output = [
 				{ type: "input_text", text: "Saved" },
 				{ type: "input_image", image_url },
