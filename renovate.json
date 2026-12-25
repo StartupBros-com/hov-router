@@ -4,7 +4,7 @@
     "The fleet's Renovate run (StartupBros-com/home-infrastructure, renovate-config.js) sets the schedule, PR limits, release-age floors and automerge. Since .github/dependabot.yml was deleted, that run also pins and updates the GitHub Actions. This file adds only what this repository needs."
   ],
   "constraints": {
-    "bun": "1.4.2"
+    "bun": "1.5.0"
   },
   "prHeader": "BEGIN_COMMIT_OVERRIDE\n{{{prTitle}}}\nEND_COMMIT_OVERRIDE",
   "packageRules": [

@@ -6,7 +6,7 @@
 # Single platform: whatever the Docker host builds natively (amd64 or arm64).
 
 # Keep in step with .bun-version (production runs the same Bun release).
-ARG BUN_VERSION=1.4.2
+ARG BUN_VERSION=1.5.0
 
 # ---- builder: compile the dashboard and the single-file binary ----
 FROM oven/bun:${BUN_VERSION}-debian AS builder
