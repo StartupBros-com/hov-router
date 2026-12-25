@@ -109,7 +109,7 @@ export const ORG_PERMISSION_DENIED_REASON = "org_permission_denied";
 const ORG_PERMISSION_DENIED_ERROR_CODE = "oauth_not_allowed_for_organization";
 
 /**
- * Returns true iff the response is a 403 carrying Anthropic's
+ * Returns true iff the response is a 403 (or, last, a 400) carrying Anthropic's
  * `error.type: "permission_error"`, narrowed to the org-block condition this
  * predicate exists to detect (see below) rather than every possible cause of
  * a `permission_error` 403.
@@ -138,6 +138,9 @@ const ORG_PERMISSION_DENIED_ERROR_CODE = "oauth_not_allowed_for_organization";
  * pass-through behavior instead of benching the account on an unproven
  * cause. Only a body with no error_code, or the one known code, benches.
  *
+ * A disabled organization answers 400 `invalid_request_error` instead, with
+ * nothing but its opening sentence to tell it from a validation error.
+ *
  * A body with no error_code benches only on the Messages endpoints: elsewhere
  * it may refuse that endpoint alone, which every account would hit in turn.
  *
@@ -154,11 +157,18 @@ export async function isAnthropicOrgPermissionDenied(
 	response: Response,
 	pathname = "/v1/messages",
 ): Promise<boolean> {
-	if (response.status !== 403) return false;
+	if (response.status !== 403 && response.status !== 400) return false;
 	try {
 		const contentType = response.headers.get("content-type");
 		if (!contentType?.includes("application/json")) return false;
 		const json = await response.clone().json();
+		if (response.status === 400) {
+			return (
+				json?.error?.type === "invalid_request_error" &&
+				typeof json.error.message === "string" &&
+				json.error.message.startsWith("This organization has been disabled")
+			);
+		}
 		if (json?.error?.type !== "permission_error") return false;
 		const errorCode = json?.error?.details?.error_code;
 		if (errorCode === ORG_PERMISSION_DENIED_ERROR_CODE) return true;
