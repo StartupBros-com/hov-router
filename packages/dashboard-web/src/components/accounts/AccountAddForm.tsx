@@ -251,6 +251,81 @@ type AccountTextField =
 	| "customBedrockModel"
 	| keyof AccountModelMappingFields;
 
+function DeviceAuthStatus({
+	provider,
+	step,
+	userCode,
+	url,
+	error,
+	onRetry,
+}: {
+	provider: string;
+	step: "idle" | "pending" | "complete" | "error";
+	userCode: string;
+	url: string;
+	error: string;
+	onRetry: () => void;
+}) {
+	return (
+		<div className="space-y-3" role="status" aria-live="polite">
+			{step === "idle" && (
+				<div className="bg-(--info-soft) p-3 rounded-lg">
+					<p className="text-sm text-(--info) font-medium mb-1">
+						Device Code Authentication
+					</p>
+					<p className="text-xs text-(--info)">
+						{`Click the button below to start ${provider} authentication. A browser tab will open for you to authorize.`}
+					</p>
+				</div>
+			)}
+			{step === "pending" && (
+				<div className="bg-(--info-soft) p-3 rounded-lg space-y-2">
+					<p className="text-sm text-(--info) font-medium">
+						Waiting for authorization...
+					</p>
+					<p className="text-xs text-(--info)">
+						Enter this code in the browser tab:
+					</p>
+					<p className="text-xs text-(--info)">
+						This setup continues on the server if you navigate away.
+					</p>
+					<div className="flex items-center gap-2">
+						<code className="text-lg font-mono font-bold tracking-widest bg-(--info-soft) text-(--info) px-3 py-1 rounded">
+							{userCode}
+						</code>
+						<a
+							href={url}
+							target="_blank"
+							rel="noreferrer"
+							className="text-xs text-(--info) underline"
+						>
+							Open browser
+						</a>
+					</div>
+				</div>
+			)}
+			{step === "complete" && (
+				<div className="bg-(--success-soft) p-3 rounded-lg">
+					<p className="text-sm text-(--success) font-medium">
+						Authorization complete. Account added.
+					</p>
+				</div>
+			)}
+			{step === "error" && (
+				<div className="bg-(--danger-soft) p-3 rounded-lg space-y-2">
+					<p className="text-sm text-(--danger) font-medium">
+						Authentication failed
+					</p>
+					<p className="text-xs text-(--danger)">{error}</p>
+					<Button variant="outline" size="sm" onClick={onRetry}>
+						Try again
+					</Button>
+				</div>
+			)}
+		</div>
+	);
+}
+
 export function AccountAddForm({
 	onAddAccount,
 	onCompleteAccount,
@@ -1225,136 +1300,30 @@ export function AccountAddForm({
 							</Select>
 						</div>
 						{newAccount.mode === "codex" && (
-							<div className="space-y-3" role="status" aria-live="polite">
-								{codexStep === "idle" && (
-									<div className="bg-(--info-soft) p-3 rounded-lg">
-										<p className="text-sm text-(--info) font-medium mb-1">
-											Device Code Authentication
-										</p>
-										<p className="text-xs text-(--info)">
-											Click the button below to start Codex authentication. A
-											browser tab will open for you to authorize.
-										</p>
-									</div>
-								)}
-								{codexStep === "pending" && (
-									<div className="bg-(--info-soft) p-3 rounded-lg space-y-2">
-										<p className="text-sm text-(--info) font-medium">
-											Waiting for authorization...
-										</p>
-										<p className="text-xs text-(--info)">
-											Enter this code in the browser tab:
-										</p>
-										<p className="text-xs text-(--info)">
-											This setup continues on the server if you navigate away.
-										</p>
-										<div className="flex items-center gap-2">
-											<code className="text-lg font-mono font-bold tracking-widest bg-(--info-soft) text-(--info) px-3 py-1 rounded">
-												{codexUserCode}
-											</code>
-											<a
-												href={codexVerificationUrl}
-												target="_blank"
-												rel="noreferrer"
-												className="text-xs text-(--info) underline"
-											>
-												Open browser
-											</a>
-										</div>
-									</div>
-								)}
-								{codexStep === "complete" && (
-									<div className="bg-(--success-soft) p-3 rounded-lg">
-										<p className="text-sm text-(--success) font-medium">
-											Authorization complete. Account added.
-										</p>
-									</div>
-								)}
-								{codexStep === "error" && (
-									<div className="bg-(--danger-soft) p-3 rounded-lg space-y-2">
-										<p className="text-sm text-(--danger) font-medium">
-											Authentication failed
-										</p>
-										<p className="text-xs text-(--danger)">{codexError}</p>
-										<Button
-											variant="outline"
-											size="sm"
-											onClick={() => {
-												setCodexStep("idle");
-												setCodexError("");
-											}}
-										>
-											Try again
-										</Button>
-									</div>
-								)}
-							</div>
+							<DeviceAuthStatus
+								provider="Codex"
+								step={codexStep}
+								userCode={codexUserCode}
+								url={codexVerificationUrl}
+								error={codexError}
+								onRetry={() => {
+									setCodexStep("idle");
+									setCodexError("");
+								}}
+							/>
 						)}
 						{newAccount.mode === "qwen" && (
-							<div className="space-y-3" role="status" aria-live="polite">
-								{qwenStep === "idle" && (
-									<div className="bg-(--info-soft) p-3 rounded-lg">
-										<p className="text-sm text-(--info) font-medium mb-1">
-											Device Code Authentication
-										</p>
-										<p className="text-xs text-(--info)">
-											Click the button below to start Qwen authentication. A
-											browser tab will open for you to authorize.
-										</p>
-									</div>
-								)}
-								{qwenStep === "pending" && (
-									<div className="bg-(--info-soft) p-3 rounded-lg space-y-2">
-										<p className="text-sm text-(--info) font-medium">
-											Waiting for authorization...
-										</p>
-										<p className="text-xs text-(--info)">
-											Enter this code in the browser tab:
-										</p>
-										<p className="text-xs text-(--info)">
-											This setup continues on the server if you navigate away.
-										</p>
-										<div className="flex items-center gap-2">
-											<code className="text-lg font-mono font-bold tracking-widest bg-(--info-soft) text-(--info) px-3 py-1 rounded">
-												{qwenUserCode}
-											</code>
-											<a
-												href={qwenAuthUrl}
-												target="_blank"
-												rel="noreferrer"
-												className="text-xs text-(--info) underline"
-											>
-												Open browser
-											</a>
-										</div>
-									</div>
-								)}
-								{qwenStep === "complete" && (
-									<div className="bg-(--success-soft) p-3 rounded-lg">
-										<p className="text-sm text-(--success) font-medium">
-											Authorization complete. Account added.
-										</p>
-									</div>
-								)}
-								{qwenStep === "error" && (
-									<div className="bg-(--danger-soft) p-3 rounded-lg space-y-2">
-										<p className="text-sm text-(--danger) font-medium">
-											Authentication failed
-										</p>
-										<p className="text-xs text-(--danger)">{qwenError}</p>
-										<Button
-											variant="outline"
-											size="sm"
-											onClick={() => {
-												setQwenStep("idle");
-												setQwenError("");
-											}}
-										>
-											Try again
-										</Button>
-									</div>
-								)}
-							</div>
+							<DeviceAuthStatus
+								provider="Qwen"
+								step={qwenStep}
+								userCode={qwenUserCode}
+								url={qwenAuthUrl}
+								error={qwenError}
+								onRetry={() => {
+									setQwenStep("idle");
+									setQwenError("");
+								}}
+							/>
 						)}
 						{newAccount.mode === "vertex-ai" && (
 							<>
