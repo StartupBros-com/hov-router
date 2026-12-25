@@ -1,7 +1,7 @@
 ---
 title: Survey the whole fork network for ports, then check that each confirmed fix applies to this deployment
 date: 2026-10-31
-last_updated: 2026-11-16
+last_updated: 2026-12-25
 category: workflow-issues
 module: upstream-integration
 problem_type: workflow_issue
@@ -123,6 +123,40 @@ port. Each one killed a candidate in this survey:
 
 Write each verdict into the issue with a condition for reopening it. Then the decision
 stays put without a process artifact to maintain.
+
+### 6. Look past the fork network, and check claims with the real client
+
+The 2026-12-25 pass read the forks and 21 other routers. The forks gave mostly dashboard and
+pricing fixes. The routers that share our problem, pooling Claude and ChatGPT logins for
+Claude Code and Codex CLI, gave most of the rest, because their commits record what the
+providers and clients do that no documentation says.
+
+- **Search GitHub again on every pass**, by topic and by push date. The first list reused an
+  earlier comparison and missed yetone/magpie, three months old and the best single source.
+- **Pick by subject line, then read the diff.** Large gateways gave nothing this way.
+- **Run the client before porting a claim about it.** Point the installed `claude` or `codex`
+  at a small local server that answers with canned replies and logs the request. No provider
+  is contacted, and it takes a minute. It killed two ports: Claude Code 2.1.358 accepts tool
+  call ids with other characters, and it repeats a mid-session effort change at the top level,
+  where Router reads it. It also proved one: Codex CLI repeated a refused request 30 times on
+  a 503, and stopped after one on `usage_limit_reached`.
+- **Read the client's source for the exact rule.** Codex clears the seal on a tool call and
+  keeps the call. Our first port dropped the call.
+
+### 7. Left out on 2026-12-25, and what would change that
+
+Real differences that did not pass the four checks. Each names what would reopen it.
+
+| Left out | Seen in | Reopen when |
+|---|---|---|
+| `stop_sequences` on Codex, which Claude Code's auto-mode permission check uses | pleaseai/shunt `ce10e21` | sessions here use auto mode on a Codex route |
+| Custom, namespace and Responses Lite tools of Codex CLI on non-Codex accounts | lidge-jun/opencodex `d9e0c057` | Codex CLI is routed to such an account |
+| `/v1/responses/compact` as its own endpoint | lidge-jun/opencodex `8808155b` | a client calls it |
+| Fast and priority tier prices for Codex | caidaoli/ccLoad `617eb039` | a client here sets `service_tier` |
+| Folding a tool schema whose root is `anyOf` or `oneOf` for Grok | yetone/magpie `c8ac18a2c` | xAI refuses one here |
+| Reading banked Claude limit resets (`?cedar_ember=1`) | errhythm/ccswap `3708bbc` | the operator wants it: the request must name itself Claude Code |
+| A quota floor per account, and usage-limit headers for Claude Code when the pool is spent | ndycode/codex-multi-auth `ef7e814`, KarpelesLab/teamclaude `e6a4fdf` | the current holds and 503 text prove too little |
+| Local web search, masking keys in payloads, pinning OpenRouter backends | better-ccflare forks | someone asks for the feature |
 
 ## Why This Matters
 
