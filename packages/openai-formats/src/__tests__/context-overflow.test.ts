@@ -40,6 +40,7 @@ describe("isInputTooLong", () => {
 		"max_tokens is too large: 32000. This model's maximum context length is 8192 tokens and your request has 100 input tokens (32000 > 8192 - 100).",
 		"'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 8192 tokens.",
 		"This model's maximum context length is 8192 tokens. However, you requested 32000 output tokens and your prompt contains at least 100 input tokens.",
+		"This model's maximum context length is 32768 tokens. However, you requested 50000 tokens (18000 in the messages, 32000 in the completion).",
 		"The requested output exceeds the maximum number of tokens allowed (8192).",
 		"Rate limit reached: too many tokens per minute",
 	])("is false for %s", (message) => {
