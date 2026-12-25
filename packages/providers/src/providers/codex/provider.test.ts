@@ -7348,6 +7348,35 @@ describe("CodexProvider upstream error code classification", () => {
 		expect(status).toBe(429);
 	});
 
+	it("maps usage_limit_reached to rate_limit_error", async () => {
+		const { status, body } = await errorForCode("usage_limit_reached");
+		expect(body.error.type).toBe("rate_limit_error");
+		expect(status).toBe(429);
+	});
+
+	it("reads usage_limit_reached from error.type on a streaming response.failed", async () => {
+		const provider = new CodexProvider();
+		const response = new Response(
+			sseBody(
+				eventLine("response.failed", {
+					response: {
+						status: "failed",
+						error: {
+							type: "usage_limit_reached",
+							message: "The usage limit has been reached",
+						},
+					},
+				}),
+			),
+			{ status: 200, headers: { "content-type": "text/event-stream" } },
+		);
+
+		const body = await (await provider.processResponse(response, null)).text();
+
+		expect(body).toContain("event: error");
+		expect(body).toContain('"type":"rate_limit_error"');
+	});
+
 	it("maps server_is_overloaded to overloaded_error", async () => {
 		const { status, body } = await errorForCode("server_is_overloaded");
 		expect(body.error.type).toBe("overloaded_error");

@@ -233,7 +233,7 @@ Supported routing choices do not change credential-use permissions. Follow the [
 
 `session-drain-soonest` does not rank by weekly reset alone. A fresh assignment or failover considers:
 
-1. **Fallback rung**, then **tier**: structural route class remains authoritative.
+1. **Fallback rung**, then **tier**: structural route class remains authoritative. Inside one rung and tier, a Codex account with [credit drain](routing-architecture.md#per-account-codex-credit-drain) on and a spent window sorts after accounts with plan quota.
 2. **Weekly pace band**: the required burn rate `(100 - weekly utilization %) / hours until reset`, from fresh usage telemetry. A model-scoped weekly window is used when the request's model family has one; otherwise the all-model weekly window. Bands are `critical` (≥ 4 %/h), `urgent` (≥ 2), `hot` (≥ 1), `warm` (≥ 0.5), `steady` (≥ 0.25), otherwise `cold`. Higher bands sort first, but only comparable provider, billing, window, and model-family cohorts are compared.
 3. **Earliest known future all-model weekly reset**, within comparable candidates.
 4. Account priority and utilization/recency tiebreakers.

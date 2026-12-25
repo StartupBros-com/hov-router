@@ -31,7 +31,10 @@ export interface StrategyStore {
 	 * Reset session for an account
 	 * Updates session_start and session_request_count
 	 */
-	resetAccountSession(accountId: string, timestamp: number): void;
+	resetAccountSession(
+		accountId: string,
+		timestamp: number,
+	): void | Promise<void>;
 
 	/**
 	 * Get all accounts (optional method for strategies that need full account list)

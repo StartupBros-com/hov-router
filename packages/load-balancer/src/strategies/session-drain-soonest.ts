@@ -1,4 +1,5 @@
 import { TIME_CONSTANTS } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
 	type Account,
 	PROVIDER_NAMES,
@@ -6,6 +7,7 @@ import {
 	requiresSessionDurationTracking,
 	type StrategyStore,
 } from "@hov-router/types";
+import { resetAccountSessionSafely } from "./reset-account-session";
 import {
 	compareStrategyCandidates,
 	isSameStrategyCandidateRouteClass,
@@ -46,6 +48,7 @@ export type SessionDrainSoonestMode = "sticky" | "strict";
 
 export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 	private drainStore: StrategyStore | null = null;
+	private readonly drainLog = new Logger("SessionDrainSoonestStrategy");
 
 	constructor(
 		private readonly sessionDurationMs: number = TIME_CONSTANTS.ANTHROPIC_SESSION_DURATION_DEFAULT,
@@ -149,7 +152,14 @@ export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 			codexWindowHasReset(account, now);
 		if (!fixedDurationExpired && !providerWindowReset) return;
 
-		this.drainStore?.resetAccountSession(account.id, now);
+		if (this.drainStore) {
+			resetAccountSessionSafely(
+				this.drainStore,
+				account.id,
+				now,
+				this.drainLog,
+			);
+		}
 		account.session_start = now;
 		account.session_request_count = 0;
 	}
@@ -246,7 +256,22 @@ export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 			}
 		}
 
+		// A spent window under credit drain means the next request is billed to
+		// purchased credits, so plan quota elsewhere goes first. This orders fresh
+		// assignments only; sticky owners never pass through here.
+		const spendsCredits = (account: Account): boolean =>
+			account.provider === PROVIDER_NAMES.CODEX &&
+			account.codex_credit_drain_enabled === true &&
+			(utilizationByAccount.get(accountKey(account)) ?? 0) >= 100;
+
 		return [...candidates].sort((a, b) => {
+			// Ahead of quota pressure, which a spent 5h window can still rank high;
+			// route rung and numeric priority stay authoritative.
+			if (isSameStrategyCandidateRouteClass(a, b)) {
+				const creditsA = spendsCredits(a.account);
+				if (creditsA !== spendsCredits(b.account)) return creditsA ? 1 : -1;
+			}
+
 			// Exact route/profile/combo classes remain authoritative. Strict drain
 			// changes strategy stickiness, not the candidate set or outer policy.
 			const structuralOrder = compareStrategyCandidates(a, b, meta);

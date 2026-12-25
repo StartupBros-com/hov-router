@@ -362,6 +362,7 @@ export function resolveCodexRequestModel(
 const CODEX_ERROR_TYPE_BY_CODE: Record<string, string> = {
 	rate_limit_exceeded: "rate_limit_error",
 	insufficient_quota: "rate_limit_error",
+	usage_limit_reached: "rate_limit_error",
 	server_is_overloaded: "overloaded_error",
 	slow_down: "overloaded_error",
 	server_error: "api_error",
@@ -5288,7 +5289,11 @@ export class CodexProvider extends BaseProvider {
 			: undefined;
 		if (mappedFromCode) {
 			type = mappedFromCode;
-		} else if (status === "rate_limited") {
+		} else if (
+			status === "rate_limited" ||
+			// The HTTP 429 body names this in `type`, not `code`.
+			rawType === "usage_limit_reached"
+		) {
 			type = "rate_limit_error";
 		} else if (
 			rawType === "invalid_request_error" ||

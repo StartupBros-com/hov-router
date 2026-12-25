@@ -1397,3 +1397,111 @@ describe("SessionDrainSoonestStrategy", () => {
 		});
 	});
 });
+
+describe("SessionDrainSoonestStrategy - paid Codex credits", () => {
+	let store: MockStore;
+	let strategy: SessionDrainSoonestStrategy;
+
+	const codex = (id: string, overrides: Partial<Account> = {}) =>
+		makeAccount({
+			id,
+			name: id,
+			provider: "codex",
+			codex_credit_drain_enabled: true,
+			...overrides,
+		});
+	const ids = (accounts: Account[]) => accounts.map((account) => account.id);
+
+	beforeEach(() => {
+		store = new MockStore();
+		strategy = new SessionDrainSoonestStrategy();
+		strategy.initialize(store);
+		// "spent" resets first, so weekly-reset ordering alone would pick it.
+		store.weeklyResets.set("spent", Date.now() + 60 * 60 * 1000);
+		store.weeklyResets.set("headroom", Date.now() + 5 * 60 * 60 * 1000);
+		store.utilization.set("spent", 100);
+		store.utilization.set("headroom", 40);
+	});
+
+	it("ranks an account serving from credits behind one with plan quota", async () => {
+		const ordered = await strategy.select(
+			[codex("spent"), codex("headroom")],
+			meta("fresh"),
+		);
+
+		expect(ids(ordered)).toEqual(["headroom", "spent"]);
+	});
+
+	it("ranks it behind even when its quota pressure band is higher", async () => {
+		const request = meta("pressure");
+		const pressure = (band: "cold" | "critical") => ({
+			band,
+			comparisonKey: "codex:plan",
+		});
+		request.quotaPressureByAccountId = new Map([
+			["spent", pressure("critical")],
+			["headroom", pressure("cold")],
+		]) as RequestMeta["quotaPressureByAccountId"];
+
+		const ordered = await strategy.select(
+			[codex("spent"), codex("headroom")],
+			request,
+		);
+
+		expect(ids(ordered)).toEqual(["headroom", "spent"]);
+	});
+
+	it("keeps numeric priority authoritative", async () => {
+		const ordered = await strategy.select(
+			[codex("spent"), codex("headroom", { priority: 10 })],
+			meta("priority"),
+		);
+
+		expect(ids(ordered)).toEqual(["spent", "headroom"]);
+	});
+
+	it("leaves the order alone when credit drain is off", async () => {
+		const off = { codex_credit_drain_enabled: false };
+		const ordered = await strategy.select(
+			[codex("headroom", off), codex("spent", off)],
+			meta("off"),
+		);
+
+		expect(ids(ordered)).toEqual(["spent", "headroom"]);
+	});
+
+	it("leaves the order alone when every account is spent", async () => {
+		store.utilization.set("headroom", 100);
+
+		const ordered = await strategy.select(
+			[codex("headroom"), codex("spent")],
+			meta("all-spent"),
+		);
+
+		expect(ids(ordered)).toEqual(["spent", "headroom"]);
+	});
+
+	it("does not move a sticky owner that spends its window", async () => {
+		store.utilization.set("spent", 90);
+		const accounts = [codex("spent"), codex("headroom")];
+		expect(ids(await strategy.select(accounts, meta("owner")))[0]).toBe(
+			"spent",
+		);
+
+		store.utilization.set("spent", 100);
+
+		expect(ids(await strategy.select(accounts, meta("owner")))[0]).toBe(
+			"spent",
+		);
+	});
+
+	it("survives a rejected session-reset write", async () => {
+		store.resetAccountSession = () =>
+			Promise.reject(new Error("write outcome unknown"));
+
+		const ordered = await strategy.select([codex("headroom")], meta("reject"));
+		await Bun.sleep(0);
+
+		expect(ids(ordered)).toEqual(["headroom"]);
+	});
+});

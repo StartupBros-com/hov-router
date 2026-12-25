@@ -5740,7 +5740,10 @@ export async function proxyWithAccount(
 			// Passed un-cloned on purpose: the predicate clones internally and
 			// never consumes its argument, so wrapping it in another clone here
 			// would strand a tee branch for every non-matching 403 (issue #356).
-			if (!(await isAnthropicOrgPermissionDenied(failureResponse))) return null;
+			if (
+				!(await isAnthropicOrgPermissionDenied(failureResponse, url.pathname))
+			)
+				return null;
 			const reason = "org_permission_denied";
 			const cooldownBefore = captureCooldownState(account);
 			// No reset hint exists for this condition (unlike a 402/429 with a
