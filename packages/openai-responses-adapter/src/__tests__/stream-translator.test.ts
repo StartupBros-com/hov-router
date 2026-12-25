@@ -1868,3 +1868,59 @@ describe("translateAnthropicStreamToResponses usage and terminal status", () => 
 		});
 	});
 });
+
+describe("translateAnthropicStreamToResponses tool calls without arguments", () => {
+	async function toolArguments(partials: string[]) {
+		const events = await collectSseEvents(
+			translateAnthropicStreamToResponses(
+				makeAnthropicStream([
+					sseEvent("message_start", { message: { id: "msg_1" } }),
+					sseEvent("content_block_start", {
+						index: 0,
+						content_block: { type: "tool_use", id: "call_1", name: "now" },
+					}),
+					...partials.map((partial_json) =>
+						sseEvent("content_block_delta", {
+							index: 0,
+							delta: { type: "input_json_delta", partial_json },
+						}),
+					),
+					sseEvent("content_block_stop", { index: 0 }),
+					sseEvent("message_stop", {}),
+				]),
+				"resp_t",
+				"gpt-5.6-sol",
+			),
+		);
+		const data = (name: string) =>
+			events
+				.filter((e) => e.event === name)
+				.map((e) => e.data as Record<string, unknown>);
+		return {
+			deltas: data("response.function_call_arguments.delta")
+				.map((d) => d.delta)
+				.join(""),
+			done: data("response.function_call_arguments.done")[0].arguments,
+			item: (data("response.output_item.done")[0].item as { arguments: string })
+				.arguments,
+		};
+	}
+
+	test("an empty argument stream becomes an empty object", async () => {
+		expect(await toolArguments([""])).toEqual({
+			deltas: "{}",
+			done: "{}",
+			item: "{}",
+		});
+	});
+
+	// The OpenAI-format transform sends no delta at all for arguments that
+	// were cut off, so that call must not turn into a runnable one.
+	test("a call that sent no argument delta stays empty", async () => {
+		expect(await toolArguments([])).toEqual({
+			deltas: "",
+			done: "",
+			item: "",
+		});
+	});
+});

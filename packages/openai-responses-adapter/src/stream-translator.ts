@@ -19,7 +19,13 @@ interface State {
 	textByBlock: Map<number, { text: string }>;
 	toolByBlock: Map<
 		number,
-		{ callId: string; name: string; argsBuf: string; bytes: number }
+		{
+			callId: string;
+			name: string;
+			argsBuf: string;
+			bytes: number;
+			sawDelta: boolean;
+		}
 	>;
 	usage: AnthropicUsage;
 	stopReason: string | null;
@@ -222,6 +228,7 @@ function processEvent(
 				name: contentBlock.name as string,
 				argsBuf: "",
 				bytes: 0,
+				sawDelta: false,
 			});
 			emitSse(
 				controller,
@@ -290,6 +297,7 @@ function processEvent(
 			const partial = (delta.partial_json as string) ?? "";
 			const tool = state.toolByBlock.get(blockIndex);
 			if (tool) {
+				tool.sawDelta = true;
 				const partialBytes = encoder.encode(partial).length;
 				tool.bytes += partialBytes;
 				// Per-call cap: guards a single runaway tool call.
@@ -394,6 +402,23 @@ function processEvent(
 		} else if (state.toolByBlock.has(blockIndex)) {
 			// biome-ignore lint/style/noNonNullAssertion: guarded by the has() check above — TS can't narrow Map.get() from a prior has() call.
 			const tool = state.toolByBlock.get(blockIndex)!;
+			// A tool without input streams as one empty delta, and "" is not
+			// JSON. A call with no delta at all was cut off and stays unrunnable.
+			if (tool.sawDelta && tool.argsBuf === "") {
+				tool.argsBuf = "{}";
+				emitSse(
+					controller,
+					"response.function_call_arguments.delta",
+					{
+						type: "response.function_call_arguments.delta",
+						item_id: `${state.responseId}_fc_${outputIdx}`,
+						output_index: outputIdx,
+						call_id: tool.callId,
+						delta: "{}",
+					},
+					state,
+				);
+			}
 			emitSse(
 				controller,
 				"response.function_call_arguments.done",
@@ -521,9 +546,8 @@ export interface SseFrameFields {
  *
  * Deliberately NOT the same parser as the Codex provider's
  * `findCodexSseFrameLines` (packages/providers/src/providers/codex/provider.ts),
- * and the two must not be unified: that one matches the prefixes WITHOUT a
- * trailing space (`data:` as well as `data: `) and takes the FIRST matching
- * line rather than the last. Each mirrors what its own upstream emits, and each
+ * and the two must not be unified: that one takes the FIRST matching line
+ * rather than the last. Each mirrors what its own upstream emits, and each
  * is pinned by its own differential test suite. See
  * docs/solutions/sse-translation-hot-path-and-benchmark-noise.md.
  *
@@ -544,22 +568,22 @@ export function parseSseFrameFields(rawEvent: string): SseFrameFields {
 	) {
 		const firstLine = rawEvent.slice(0, firstNewline);
 		const secondLine = rawEvent.slice(firstNewline + 1);
-		if (firstLine.startsWith("event: ")) {
-			eventType = firstLine.slice(7).trim();
-		} else if (firstLine.startsWith("data: ")) {
-			dataStr = firstLine.slice(6).trim();
+		if (firstLine.startsWith("event:")) {
+			eventType = firstLine.slice(6).trim();
+		} else if (firstLine.startsWith("data:")) {
+			dataStr = firstLine.slice(5).trim();
 		}
-		if (secondLine.startsWith("event: ")) {
-			eventType = secondLine.slice(7).trim();
-		} else if (secondLine.startsWith("data: ")) {
-			dataStr = secondLine.slice(6).trim();
+		if (secondLine.startsWith("event:")) {
+			eventType = secondLine.slice(6).trim();
+		} else if (secondLine.startsWith("data:")) {
+			dataStr = secondLine.slice(5).trim();
 		}
 	} else {
 		for (const line of rawEvent.split(/\r?\n/)) {
-			if (line.startsWith("event: ")) {
-				eventType = line.slice(7).trim();
-			} else if (line.startsWith("data: ")) {
-				dataStr = line.slice(6).trim();
+			if (line.startsWith("event:")) {
+				eventType = line.slice(6).trim();
+			} else if (line.startsWith("data:")) {
+				dataStr = line.slice(5).trim();
 			}
 		}
 	}

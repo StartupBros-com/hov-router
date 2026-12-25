@@ -13,8 +13,8 @@ import { parseSseFrameFields } from "../stream-translator";
  * what prove the widening did not change how a frame is read.
  *
  * The Codex provider has a sibling suite (`sse-frame-lines.test.ts`) doing the
- * same job for a parser with deliberately DIFFERENT semantics: no trailing
- * space on the prefixes, and first-match-wins instead of last. Keep both green.
+ * same job for a parser with deliberately DIFFERENT semantics:
+ * first-match-wins instead of last. Keep both green.
  */
 function referenceParse(rawEvent: string): {
 	eventType: string;
@@ -23,10 +23,10 @@ function referenceParse(rawEvent: string): {
 	let eventType = "";
 	let dataStr = "";
 	for (const line of rawEvent.split(/\r?\n/)) {
-		if (line.startsWith("event: ")) {
-			eventType = line.slice(7).trim();
-		} else if (line.startsWith("data: ")) {
-			dataStr = line.slice(6).trim();
+		if (line.startsWith("event:")) {
+			eventType = line.slice(6).trim();
+		} else if (line.startsWith("data:")) {
+			dataStr = line.slice(5).trim();
 		}
 	}
 	return { eventType, dataStr };
@@ -46,13 +46,16 @@ describe("parseSseFrameFields", () => {
 		});
 	});
 
-	test("requires the trailing space in the prefix", () => {
-		// Unlike the Codex parser, a space-less `data:{...}` is NOT a data line
-		// here. This asymmetry is deliberate; see the module comment.
-		expect(parseSseFrameFields('event:delta\ndata:{"a":1}')).toEqual({
-			eventType: "",
-			dataStr: "",
-		});
+	test("reads fields with no space after the colon", () => {
+		for (const frame of [
+			'event:delta\ndata:{"a":1}',
+			'event:delta\r\ndata:{"a":1}',
+		]) {
+			expect(parseSseFrameFields(frame)).toEqual({
+				eventType: "delta",
+				dataStr: '{"a":1}',
+			});
+		}
 	});
 
 	test("accepts either line order", () => {
