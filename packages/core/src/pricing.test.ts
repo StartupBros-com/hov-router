@@ -103,6 +103,123 @@ const mockAccountRepository = {
 	hasAccountsForProvider: vi.fn(),
 };
 
+describe("estimateCostUSD one-hour cache writes and missing cache rates", () => {
+	const MODEL = "claude-opus-5-5"; // input 4, 5-minute write 5
+	let offline: string | undefined;
+	beforeEach(() => {
+		offline = process.env.CF_PRICING_OFFLINE;
+		process.env.CF_PRICING_OFFLINE = "1";
+		resetNanoGPTPricingCacheForTest();
+	});
+	afterEach(() => {
+		if (offline === undefined) delete process.env.CF_PRICING_OFFLINE;
+		else process.env.CF_PRICING_OFFLINE = offline;
+		resetNanoGPTPricingCacheForTest();
+	});
+
+	it("prices the one-hour subset at twice the input rate", async () => {
+		await withDiskCache(null, async () => {
+			const writes = { cacheCreationInputTokens: 1_000_000 };
+			expect(await estimateCostUSD(MODEL, writes)).toBeCloseTo(5, 9);
+			expect(
+				await estimateCostUSD(MODEL, {
+					...writes,
+					cacheCreation1hInputTokens: 1_000_000,
+				}),
+			).toBeCloseTo(8, 9);
+			expect(
+				await estimateCostUSD(MODEL, {
+					...writes,
+					cacheCreation1hInputTokens: 250_000,
+				}),
+			).toBeCloseTo(0.75 * 5 + 0.25 * 8, 9);
+			expect(
+				await estimateCostUSD(MODEL, {
+					...writes,
+					cacheCreation1hInputTokens: 2_000_000,
+				}),
+			).toBeCloseTo(8, 9);
+		});
+	});
+
+	it("doubles the long-context input rate for a long prompt", async () => {
+		await withDiskCache(null, async () => {
+			// Haiku 5.5 over 100k: input 0.5, so a one-hour write is 1.
+			expect(
+				await estimateCostUSD("claude-haiku-5-5", {
+					cacheCreationInputTokens: 1_000_000,
+					cacheCreation1hInputTokens: 1_000_000,
+				}),
+			).toBeCloseTo(1, 9);
+		});
+	});
+
+	const catalogue = (id: string, cost: Record<string, number>) => ({
+		anthropic: { models: { [id]: { id, name: id, cost } } },
+	});
+
+	it("applies the one-hour rate to vendor-prefixed Claude ids", async () => {
+		for (const id of [
+			"anthropic/claude-opus-9-9",
+			"us.anthropic.claude-opus-9-9",
+		]) {
+			resetNanoGPTPricingCacheForTest();
+			await withDiskCache(
+				catalogue(id, { input: 4, output: 20, cache_write: 5 }),
+				async () => {
+					expect(
+						await estimateCostUSD(id, {
+							cacheCreationInputTokens: 1_000_000,
+							cacheCreation1hInputTokens: 1_000_000,
+						}),
+					).toBeCloseTo(8, 9);
+				},
+			);
+		}
+	});
+
+	it("keeps the catalogue write rate for a model that is not Claude", async () => {
+		await withDiskCache(
+			catalogue("glm-test", { input: 4, output: 20, cache_write: 5 }),
+			async () => {
+				expect(
+					await estimateCostUSD("glm-test", {
+						cacheCreationInputTokens: 1_000_000,
+						cacheCreation1hInputTokens: 1_000_000,
+					}),
+				).toBeCloseTo(5, 9);
+			},
+		);
+	});
+
+	it("prices a missing cache rate at the input rate instead of $0", async () => {
+		await withDiskCache(
+			catalogue("glm-test", { input: 4, output: 20 }),
+			async () => {
+				expect(
+					await estimateCostUSD("glm-test", {
+						inputTokens: 1_000_000,
+						outputTokens: 1_000_000,
+						cacheReadInputTokens: 1_000_000,
+						cacheCreationInputTokens: 1_000_000,
+					}),
+				).toBeCloseTo(4 + 20 + 4 + 4, 9);
+			},
+		);
+	});
+
+	it("still returns 0 without an output rate", async () => {
+		await withDiskCache(catalogue("glm-test", { input: 4 }), async () => {
+			expect(
+				await estimateCostUSD("glm-test", {
+					inputTokens: 10,
+					outputTokens: 10,
+				}),
+			).toBe(0);
+		});
+	});
+});
+
 describe("models.dev pricing", () => {
 	let originalFetch: typeof global.fetch;
 	let originalOffline: string | undefined;
@@ -1462,122 +1579,5 @@ describe("long-context tier pricing", () => {
 		expect(c1).toBeCloseTo(c2, 12);
 		expect(c2).toBeCloseTo(c3, 12);
 		expect(nanogptAttempts).toBe(1);
-	});
-});
-
-describe("estimateCostUSD one-hour cache writes and missing cache rates", () => {
-	const MODEL = "claude-opus-5-5"; // input 4, 5-minute write 5
-	let offline: string | undefined;
-	beforeEach(() => {
-		offline = process.env.CF_PRICING_OFFLINE;
-		process.env.CF_PRICING_OFFLINE = "1";
-		resetNanoGPTPricingCacheForTest();
-	});
-	afterEach(() => {
-		if (offline === undefined) delete process.env.CF_PRICING_OFFLINE;
-		else process.env.CF_PRICING_OFFLINE = offline;
-		resetNanoGPTPricingCacheForTest();
-	});
-
-	it("prices the one-hour subset at twice the input rate", async () => {
-		await withDiskCache(null, async () => {
-			const writes = { cacheCreationInputTokens: 1_000_000 };
-			expect(await estimateCostUSD(MODEL, writes)).toBeCloseTo(5, 9);
-			expect(
-				await estimateCostUSD(MODEL, {
-					...writes,
-					cacheCreation1hInputTokens: 1_000_000,
-				}),
-			).toBeCloseTo(8, 9);
-			expect(
-				await estimateCostUSD(MODEL, {
-					...writes,
-					cacheCreation1hInputTokens: 250_000,
-				}),
-			).toBeCloseTo(0.75 * 5 + 0.25 * 8, 9);
-			expect(
-				await estimateCostUSD(MODEL, {
-					...writes,
-					cacheCreation1hInputTokens: 2_000_000,
-				}),
-			).toBeCloseTo(8, 9);
-		});
-	});
-
-	it("doubles the long-context input rate for a long prompt", async () => {
-		await withDiskCache(null, async () => {
-			// Haiku 5.5 over 100k: input 0.5, so a one-hour write is 1.
-			expect(
-				await estimateCostUSD("claude-haiku-5-5", {
-					cacheCreationInputTokens: 1_000_000,
-					cacheCreation1hInputTokens: 1_000_000,
-				}),
-			).toBeCloseTo(1, 9);
-		});
-	});
-
-	const catalogue = (id: string, cost: Record<string, number>) => ({
-		anthropic: { models: { [id]: { id, name: id, cost } } },
-	});
-
-	it("applies the one-hour rate to vendor-prefixed Claude ids", async () => {
-		for (const id of [
-			"anthropic/claude-opus-9-9",
-			"us.anthropic.claude-opus-9-9",
-		]) {
-			resetNanoGPTPricingCacheForTest();
-			await withDiskCache(
-				catalogue(id, { input: 4, output: 20, cache_write: 5 }),
-				async () => {
-					expect(
-						await estimateCostUSD(id, {
-							cacheCreationInputTokens: 1_000_000,
-							cacheCreation1hInputTokens: 1_000_000,
-						}),
-					).toBeCloseTo(8, 9);
-				},
-			);
-		}
-	});
-
-	it("keeps the catalogue write rate for a model that is not Claude", async () => {
-		await withDiskCache(
-			catalogue("glm-test", { input: 4, output: 20, cache_write: 5 }),
-			async () => {
-				expect(
-					await estimateCostUSD("glm-test", {
-						cacheCreationInputTokens: 1_000_000,
-						cacheCreation1hInputTokens: 1_000_000,
-					}),
-				).toBeCloseTo(5, 9);
-			},
-		);
-	});
-
-	it("prices a missing cache rate at the input rate instead of $0", async () => {
-		await withDiskCache(
-			catalogue("glm-test", { input: 4, output: 20 }),
-			async () => {
-				expect(
-					await estimateCostUSD("glm-test", {
-						inputTokens: 1_000_000,
-						outputTokens: 1_000_000,
-						cacheReadInputTokens: 1_000_000,
-						cacheCreationInputTokens: 1_000_000,
-					}),
-				).toBeCloseTo(4 + 20 + 4 + 4, 9);
-			},
-		);
-	});
-
-	it("still returns 0 without an output rate", async () => {
-		await withDiskCache(catalogue("glm-test", { input: 4 }), async () => {
-			expect(
-				await estimateCostUSD("glm-test", {
-					inputTokens: 10,
-					outputTokens: 10,
-				}),
-			).toBe(0);
-		});
 	});
 });
