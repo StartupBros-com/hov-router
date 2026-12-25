@@ -11,12 +11,14 @@ import { resolveAnthropicReasoningEffort } from "./reasoning";
 import type {
 	AnthropicContent,
 	AnthropicContentBlock,
+	AnthropicImageContent,
 	AnthropicRequest,
 	AnthropicResponse,
 	AnthropicTextContent,
 	AnthropicThinkingContent,
 	AnthropicToolResult,
 	AnthropicToolUse,
+	OpenAIContentPart,
 	OpenAIMessage,
 	OpenAIRequest,
 	OpenAIResponse,
@@ -74,6 +76,74 @@ export function safeParseJSON(jsonString: string): unknown {
 	}
 }
 
+const DOCUMENT_NOT_SENT =
+	"[document not sent: this route cannot read PDF or document attachments]";
+const IMAGE_SOURCE_NOT_SENT = "[image not sent: unsupported image source]";
+const IMAGE_REJECTED =
+	"[image not sent: the upstream rejected this request with images]";
+
+/** What a translated route can send of an Anthropic `document` block. */
+export function documentBlockText(block: unknown): string {
+	const source = (block as { source?: { type?: unknown; data?: unknown } })
+		.source;
+	return source?.type === "text" && typeof source.data === "string"
+		? source.data
+		: DOCUMENT_NOT_SENT;
+}
+
+function toOpenAIImagePart(block: unknown): OpenAIContentPart {
+	const source = (block as Partial<AnthropicImageContent>).source;
+	let url: string | undefined;
+	if (
+		source?.type === "base64" &&
+		source.data &&
+		source.media_type?.startsWith("image/")
+	) {
+		url = `data:${source.media_type};base64,${source.data}`;
+	} else if (
+		source?.type === "url" &&
+		/^(https?:\/\/|data:image\/)/.test(source.url ?? "")
+	) {
+		url = source.url;
+	}
+	return url
+		? { type: "image_url", image_url: { url } }
+		: { type: "text", text: IMAGE_SOURCE_NOT_SENT };
+}
+
+/**
+ * Join an array left with nothing but text: some servers take only a string.
+ * Parts that carry a cache marker stay parts.
+ */
+function joinTextOnly(
+	parts: OpenAIContentPart[],
+): string | OpenAIContentPart[] {
+	return parts.every((part) => part.type === "text" && !part.cache_control)
+		? parts.map((part) => part.text).join("")
+		: parts;
+}
+
+/**
+ * Replace every image part with a note, for an upstream that rejected them.
+ * Returns whether the request had any.
+ */
+export function omitImagesFromOpenAIRequest(body: OpenAIRequest): boolean {
+	let omitted = false;
+	for (const msg of Array.isArray(body.messages) ? body.messages : []) {
+		if (!Array.isArray(msg.content)) continue;
+		if (!msg.content.some((part) => part.type === "image_url")) continue;
+		omitted = true;
+		msg.content = joinTextOnly(
+			msg.content.map((part) =>
+				part.type === "image_url"
+					? { type: "text", text: IMAGE_REJECTED }
+					: part,
+			),
+		);
+	}
+	return omitted;
+}
+
 /**
  * Strip cache_control from all system message content blocks and user/assistant
  * message content blocks in an already-converted OpenAI request body.
@@ -85,7 +155,7 @@ export function stripCacheControlFromOpenAIRequest(body: OpenAIRequest): void {
 		if (Array.isArray(msg.content)) {
 			for (const part of msg.content) {
 				if (typeof part === "object" && part !== null) {
-					delete (part as Record<string, unknown>).cache_control;
+					delete part.cache_control;
 				}
 			}
 		}
@@ -244,11 +314,31 @@ export function convertAnthropicRequestToOpenAI(
 					(item): item is AnthropicToolUse => item.type === "tool_use",
 				);
 
+				// A document travels as text: its own, or a note that it was dropped.
+				const toTextBlock = (
+					part: AnthropicContentBlock,
+				): AnthropicTextContent | undefined => {
+					if (part.type === "text") return part;
+					const block = part as { type: string; cache_control?: never };
+					return block.type === "document"
+						? {
+								type: "text",
+								text: documentBlockText(block),
+								cache_control: block.cache_control,
+							}
+						: undefined;
+				};
+
 				// Extract text content, preserving cache_control if present
-				const textBlocks = message.content.filter(
-					(part): part is AnthropicTextContent => part.type === "text",
+				const textBlocks = message.content.flatMap(
+					(part) => toTextBlock(part) ?? [],
 				);
 				const hasCacheControl = textBlocks.some((part) => part.cache_control);
+				const hasImage =
+					message.role === "user" &&
+					message.content.some(
+						(part) => (part as { type: string }).type === "image",
+					);
 
 				// Extract thinking blocks — needed for DeepSeek/reasoning providers
 				// that require reasoning_content to be passed back in conversation history
@@ -256,17 +346,25 @@ export function convertAnthropicRequestToOpenAI(
 					(part): part is AnthropicThinkingContent => part.type === "thinking",
 				);
 
+				const toTextPart = (part: AnthropicTextContent) => {
+					const block: OpenAIContentPart = { type: "text", text: part.text };
+					if (part.cache_control) block.cache_control = part.cache_control;
+					return block;
+				};
+
 				let content: OpenAIMessage["content"];
-				if (hasCacheControl) {
-					content = textBlocks.map((part) => {
-						const block: {
-							type: string;
-							text: string;
-							cache_control?: { type: string };
-						} = { type: "text", text: part.text };
-						if (part.cache_control) block.cache_control = part.cache_control;
-						return block;
-					});
+				if (hasImage) {
+					content = joinTextOnly(
+						message.content.flatMap((part) => {
+							if ((part as { type: string }).type === "image") {
+								return toOpenAIImagePart(part);
+							}
+							const text = toTextBlock(part);
+							return text ? toTextPart(text) : [];
+						}),
+					);
+				} else if (hasCacheControl) {
+					content = textBlocks.map(toTextPart);
 				} else {
 					content = textBlocks.map((part) => part.text).join("") || null;
 				}
@@ -325,35 +423,58 @@ export function convertAnthropicRequestToOpenAI(
 				const toolResults = message.content.filter(
 					(item): item is AnthropicToolResult => item.type === "tool_result",
 				);
+				// Tool messages carry no images, so they follow in the user turn,
+				// after every tool message, which must stay next to the calls.
+				const resultImages: OpenAIContentPart[] = [];
 				for (const toolResult of toolResults) {
+					const callId = decodeToolUseId(toolResult.tool_use_id).id;
 					let toolContent: string;
 					if (typeof toolResult.content === "string") {
 						toolContent = toolResult.content;
 					} else if (Array.isArray(toolResult.content)) {
-						// Array content: serialize non-image items; drop images (not supported in OpenAI tool messages)
 						const parts: string[] = [];
+						const images: OpenAIContentPart[] = [];
 						for (const block of toolResult.content as AnthropicContent[]) {
 							if (block.type === "text") {
 								parts.push(block.text);
 							} else if (block.type === "image") {
-								// OpenAI tool messages don't support image content — drop with placeholder
+								const image = toOpenAIImagePart(block);
+								if (image.image_url) images.push(image);
 								parts.push(
-									"[image content not supported in OpenAI tool results]",
+									image.text ?? "[image attached in the next message]",
 								);
+							} else if ((block as { type: string }).type === "document") {
+								parts.push(documentBlockText(block));
 							} else {
 								// Other structured blocks (tool_use, tool_result, etc.) — serialize as JSON
 								parts.push(JSON.stringify(block));
 							}
 						}
 						toolContent = parts.join("\n");
+						if (images.length > 0) {
+							resultImages.push(
+								{ type: "text", text: `Image from tool result ${callId}` },
+								...images,
+							);
+						}
 					} else {
 						toolContent = "";
 					}
 					messages.push({
 						role: "tool",
 						content: toolContent,
-						tool_call_id: decodeToolUseId(toolResult.tool_use_id).id,
+						tool_call_id: callId,
 					});
+				}
+
+				if (resultImages.length > 0) {
+					const own = openaiMessage.content;
+					openaiMessage.content = [
+						...resultImages,
+						...(typeof own === "string"
+							? [{ type: "text", text: own }]
+							: (own ?? [])),
+					];
 				}
 
 				if (
