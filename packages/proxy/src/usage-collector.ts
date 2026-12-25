@@ -60,6 +60,7 @@ interface UsageIteration {
 	output_tokens: number | undefined;
 	cache_read_input_tokens: number | undefined;
 	cache_creation_input_tokens: number | undefined;
+	cache_creation_1h_input_tokens: number | undefined;
 }
 
 interface NativeResponsesState {
@@ -92,6 +93,10 @@ interface RequestState {
 		cacheReadInputTokens?: number;
 		cacheReadInputTokensPresent?: boolean;
 		cacheCreationInputTokens?: number;
+		/** Unset until a payload reports the TTL split. */
+		cacheCreation1hInputTokens?: number;
+		/** usagePayloadSeq of the payload that reported it. */
+		cacheCreation1hSeq?: number;
 		outputTokens?: number;
 		outputTokensComputed?: number;
 		totalTokens?: number;
@@ -132,6 +137,7 @@ interface RequestState {
 				output: number;
 				cacheRead: number;
 				cacheCreation: number;
+				cacheCreation1h: number;
 				count: number;
 			}
 		>;
@@ -508,6 +514,37 @@ function parseBilledCostUsd(header: string | undefined): number | undefined {
 	return cost === 0 ? 0 : cost;
 }
 
+/** The one-hour part of a usage object's cache writes, when it says. */
+function oneHourCacheWriteTokens(usage: unknown): number | undefined {
+	const split = (usage as { cache_creation?: unknown }).cache_creation;
+	if (!split || typeof split !== "object") return undefined;
+	return normalizeTokenCount(
+		(split as Record<string, unknown>).ephemeral_1h_input_tokens,
+	);
+}
+
+/**
+ * Keep the last split a payload reported: a later one that carries only the
+ * total (a `message_delta`) says nothing about it.
+ */
+function captureOneHourCacheWrites(usage: unknown, state: RequestState): void {
+	const tokens = oneHourCacheWriteTokens(usage);
+	if (tokens === undefined) return;
+	state.usage.cacheCreation1hInputTokens = tokens;
+	state.usage.cacheCreation1hSeq = state.usagePayloadSeq;
+}
+
+/**
+ * Forget a split that describes a model other than the one the counters are
+ * now priced at: everything reported before `seq`, inclusive.
+ */
+function dropOneHourCacheWritesUpTo(seq: number, state: RequestState): void {
+	const splitSeq = state.usage.cacheCreation1hSeq;
+	if (splitSeq === undefined || splitSeq > seq) return;
+	state.usage.cacheCreation1hInputTokens = undefined;
+	state.usage.cacheCreation1hSeq = undefined;
+}
+
 function captureUsageIterations(usage: unknown, state: RequestState): void {
 	if (!usage || typeof usage !== "object") return;
 	const rawIterations = (usage as Record<string, unknown>).iterations;
@@ -541,6 +578,7 @@ function captureUsageIterations(usage: unknown, state: RequestState): void {
 			output: number;
 			cacheRead: number;
 			cacheCreation: number;
+			cacheCreation1h: number;
 			count: number;
 		}
 	>();
@@ -616,6 +654,7 @@ function captureUsageIterations(usage: unknown, state: RequestState): void {
 					cache_creation_input_tokens: normalizeTokenCount(
 						raw.cache_creation_input_tokens,
 					),
+					cache_creation_1h_input_tokens: oneHourCacheWriteTokens(raw),
 				});
 			}
 			continue;
@@ -649,6 +688,7 @@ function captureUsageIterations(usage: unknown, state: RequestState): void {
 						output: 0,
 						cacheRead: 0,
 						cacheCreation: 0,
+						cacheCreation1h: 0,
 						count: 0,
 					};
 					billingAggregate.set(key, bucket);
@@ -661,6 +701,11 @@ function captureUsageIterations(usage: unknown, state: RequestState): void {
 					normalizeTokenCount(raw.cache_read_input_tokens) ?? 0;
 				bucket.cacheCreation +=
 					normalizeTokenCount(raw.cache_creation_input_tokens) ?? 0;
+				// Clamped per entry, so one bad split cannot spill onto another.
+				bucket.cacheCreation1h += Math.min(
+					oneHourCacheWriteTokens(raw) ?? 0,
+					normalizeTokenCount(raw.cache_creation_input_tokens) ?? 0,
+				);
 				bucket.count += 1;
 			}
 		}
@@ -675,6 +720,7 @@ function captureUsageIterations(usage: unknown, state: RequestState): void {
 			cache_creation_input_tokens: normalizeTokenCount(
 				raw.cache_creation_input_tokens,
 			),
+			cache_creation_1h_input_tokens: oneHourCacheWriteTokens(raw),
 		});
 	}
 
@@ -817,6 +863,7 @@ function extractUsageFromJson(
 	if (usageObj.cache_creation_input_tokens !== undefined) {
 		state.usage.cacheCreationInputTokens = usageObj.cache_creation_input_tokens;
 	}
+	captureOneHourCacheWrites(usageObj, state);
 	state.usage.outputTokens = usageObj.output_tokens ?? 0;
 
 	// Calculate total tokens
@@ -939,6 +986,7 @@ function extractUsageFromParsedData(
 				state.usage.cacheCreationInputTokens =
 					usage.cache_creation_input_tokens;
 			}
+			captureOneHourCacheWrites(usage, state);
 			state.usage.outputTokens = usage.output_tokens || 0;
 		}
 		if (parsed.message?.model) {
@@ -1028,6 +1076,7 @@ function extractUsageFromParsedData(
 				state.usage.cacheCreationInputTokens =
 					parsed.usage.cache_creation_input_tokens;
 			}
+			captureOneHourCacheWrites(parsed.usage, state);
 			return; // No further processing needed
 		}
 		// Even if no usage info, we still set the timestamp for duration calculation
@@ -1823,7 +1872,21 @@ export class UsageCollector {
 			state.fallbackBlockSeen !== true &&
 			state.usage.fallbackIterationModel
 		) {
+			if (
+				state.usage.model !== state.usage.fallbackIterationModel &&
+				state.usage.iterationsSeq !== undefined
+			) {
+				dropOneHourCacheWritesUpTo(state.usage.iterationsSeq - 1, state);
+			}
 			state.usage.model = state.usage.fallbackIterationModel;
+		}
+		// A usage payload after a fallback block means the counters are the new
+		// model's. Without one they stay with their owner, split included.
+		if (
+			state.fallbackModelRewriteSeq !== undefined &&
+			(state.usagePayloadSeq ?? 0) > state.fallbackModelRewriteSeq
+		) {
+			dropOneHourCacheWritesUpTo(state.fallbackModelRewriteSeq, state);
 		}
 
 		// Calculate total tokens and cost
@@ -1975,6 +2038,12 @@ export class UsageCollector {
 		// or a price. Existing streaming/provider compatibility defaults stay intact.
 		const modelOnlyJson =
 			!startMessage.isStream && state.usagePayloadSeq === undefined;
+		if (state.usage.cacheCreation1hInputTokens !== undefined) {
+			state.usage.cacheCreation1hInputTokens = Math.min(
+				state.usage.cacheCreation1hInputTokens,
+				state.usage.cacheCreationInputTokens ?? 0,
+			);
+		}
 		if (state.usage.model && !modelOnlyJson) {
 			const model = state.usage.model;
 			// Use provider's authoritative count if available, fallback to computed
@@ -2015,6 +2084,8 @@ export class UsageCollector {
 									cacheReadInputTokens: iteration.cache_read_input_tokens,
 									cacheCreationInputTokens:
 										iteration.cache_creation_input_tokens,
+									cacheCreation1hInputTokens:
+										iteration.cache_creation_1h_input_tokens,
 								}),
 							),
 						);
@@ -2042,6 +2113,8 @@ export class UsageCollector {
 										outputTokens: tokens.output,
 										cacheReadInputTokens: tokens.cacheRead,
 										cacheCreationInputTokens: tokens.cacheCreation,
+										cacheCreation1hInputTokens:
+											tokens.cacheCreation1h || undefined,
 									},
 								),
 							),
@@ -2089,6 +2162,8 @@ export class UsageCollector {
 							outputTokens: finalOutputTokens,
 							cacheReadInputTokens: state.usage.cacheReadInputTokens,
 							cacheCreationInputTokens: state.usage.cacheCreationInputTokens,
+							cacheCreation1hInputTokens:
+								state.usage.cacheCreation1hInputTokens,
 						});
 					},
 				);
@@ -2121,6 +2196,8 @@ export class UsageCollector {
 								outputTokens: iteration.output_tokens,
 								cacheReadInputTokens: iteration.cache_read_input_tokens,
 								cacheCreationInputTokens: iteration.cache_creation_input_tokens,
+								cacheCreation1hInputTokens:
+									iteration.cache_creation_1h_input_tokens,
 							});
 						}
 						sumComputed = true;
@@ -2514,6 +2591,8 @@ export class UsageCollector {
 								outputTokens: state.usage.outputTokens,
 								cacheReadInputTokens: state.usage.cacheReadInputTokens,
 								cacheCreationInputTokens: state.usage.cacheCreationInputTokens,
+								cacheCreation1hInputTokens:
+									state.usage.cacheCreation1hInputTokens,
 								tokensPerSecond: state.usage.tokensPerSecond,
 								...(advisorUsage ? { advisorUsage } : {}),
 							}
