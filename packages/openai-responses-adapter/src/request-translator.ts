@@ -269,6 +269,14 @@ function translateContentItem(c: {
 	return { ok: false, reason: `unknown content type "${c.type}"` };
 }
 
+// The image forms every translated provider takes. A tool output stays in the
+// history for good, so one image outside them would fail each later turn too.
+function isAcceptedImage({ source }: AnthropicImageContent): boolean {
+	return source.type === "base64"
+		? /^image\/(?:png|jpeg|gif|webp)$/.test(source.media_type ?? "")
+		: /^https:/i.test(source.url);
+}
+
 // A tool output arrives as a string or as content parts. Text parts are joined
 // into one string, which is the form every downstream path keeps: copied as
 // parts, an `input_text` part is not an Anthropic block, so the Codex provider
@@ -295,9 +303,11 @@ function translateToolOutput(
 			if (p.text !== "") texts.push(p.text);
 		} else if (p.type === "input_image") {
 			const image = translateContentItem(part);
-			if (image.ok && image.block.type === "image") images.push(image.block);
-			else if (image.ok && image.block.type === "text")
-				texts.push(image.block.text);
+			if (!image.ok) continue;
+			if (image.block.type === "text") texts.push(image.block.text);
+			else if (image.block.type === "image" && isAcceptedImage(image.block))
+				images.push(image.block);
+			else texts.push("[image content omitted]");
 		} else {
 			texts.push(
 				`[${typeof p.type === "string" ? p.type : "unknown"} content omitted]`,

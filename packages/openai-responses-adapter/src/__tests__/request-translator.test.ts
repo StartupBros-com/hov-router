@@ -661,6 +661,23 @@ describe("translateRequestToAnthropic", () => {
 			).toContainEqual(image);
 		});
 
+		// The history repeats on every turn, so an image the upstream refuses would
+		// end the session, not only this request.
+		test.each([
+			"data:image/svg+xml;base64,PHN2Zy8+",
+			"data:image/svg+xml;utf8,<svg/>",
+			"file:///tmp/a.png",
+			"http://example.com/a.png",
+		])("an image no provider accepts becomes a placeholder: %s", (image_url) => {
+			const output = [
+				{ type: "input_text", text: "Saved" },
+				{ type: "input_image", image_url },
+			];
+			expect(
+				outputOf("function_call_output", output)[1].content[0],
+			).toMatchObject({ content: "Saved\n[image content omitted]" });
+		});
+
 		test("unknown and malformed parts never pass through raw", () => {
 			const messages = outputOf("custom_tool_call_output", [
 				{ type: "input_image" },
