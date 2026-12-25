@@ -51,6 +51,10 @@ export function revalueWindowAggregates(
 	return keepStoredPrices(
 		valueWindowAggregates(aggregates, atMs, profiles),
 		stored,
-		{ sameVersion, resolveModel: (model) => pricedModelId(model, profiles) },
+		{
+			atMs,
+			sameVersion,
+			resolveModel: (model) => pricedModelId(model, profiles),
+		},
 	);
 }

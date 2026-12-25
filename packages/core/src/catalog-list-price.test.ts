@@ -5,7 +5,7 @@ import { getRouterCacheDir } from "./cache-dir";
 import { findCatalogNewModels } from "./catalog-diff";
 import { catalogListPrice } from "./catalog-list-price";
 import type { ApiResponse, ModelCost } from "./pricing";
-import { resetNanoGPTPricingCacheForTest } from "./pricing";
+import { resetNanoGPTPricingCacheForTest, warmPricingCatalog } from "./pricing";
 import {
 	priceTokensAtListPrice,
 	registerListPriceResolver,
@@ -61,16 +61,26 @@ const MILLION = {
 	cacheCreationInputTokens: 1_000_000,
 };
 
-beforeAll(() => {
+let ambientOffline: string | undefined;
+
+beforeAll(async () => {
+	ambientOffline = process.env.CF_PRICING_OFFLINE;
+	process.env.CF_PRICING_OFFLINE = "1";
 	resetNanoGPTPricingCacheForTest();
 	mkdirSync(getRouterCacheDir(), { recursive: true });
 	writeFileSync(DISK_CACHE_PATH, JSON.stringify(CATALOGUE));
 	registerListPriceResolver(catalogListPrice);
+	// The disk cache alone answers nothing: it may hold a superseded price.
+	expect(catalogListPrice("claude-opus-9-9")).toBeNull();
+	await warmPricingCatalog();
 });
 
 afterAll(() => {
 	registerListPriceResolver(null);
 	rmSync(DISK_CACHE_PATH, { force: true });
+	resetNanoGPTPricingCacheForTest();
+	if (ambientOffline === undefined) delete process.env.CF_PRICING_OFFLINE;
+	else process.env.CF_PRICING_OFFLINE = ambientOffline;
 });
 
 describe("catalogListPrice", () => {

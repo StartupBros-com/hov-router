@@ -1632,6 +1632,37 @@ describe("UsageWindowLedger.revalueStaleClosedWindows", () => {
 		expect(after.unpricedTokens).toBe(0);
 	});
 
+	it("does not overwrite a breakdown replaced while it was pricing", async () => {
+		const w = await seedClosed({
+			resetsAt: STARTED_AT + 7 * DAY_MS,
+			breakdown: { [TERRA]: entry(terraTokens, 9.99) },
+			valueUsd: 9.99,
+			version: "old-version",
+		});
+		const replaced = JSON.stringify({ [LUNA]: entry(lunaTokens, 1) });
+		const realRevalue = dbOps.revalueClosedUsageWindow.bind(dbOps);
+		const revalueSpy = spyOn(
+			dbOps,
+			"revalueClosedUsageWindow",
+		).mockImplementation(async (id, input, expected) => {
+			await dbOps
+				.getAdapter()
+				.run("UPDATE usage_windows SET model_breakdown = ? WHERE id = ?", [
+					replaced,
+					id,
+				]);
+			return realRevalue(id, input, expected);
+		});
+		try {
+			expect(
+				await new UsageWindowLedger(dbOps).revalueStaleClosedWindows(),
+			).toMatchObject({ stamped: 0, skipped: 1 });
+		} finally {
+			revalueSpy.mockRestore();
+		}
+		expect(JSON.stringify((await reload(w.id)).modelBreakdown)).toBe(replaced);
+	});
+
 	it("retries at startup once the catalogue has loaded", async () => {
 		const w = await seedClosed({
 			resetsAt: STARTED_AT + 7 * DAY_MS,

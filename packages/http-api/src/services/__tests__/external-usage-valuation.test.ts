@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { registerListPriceResolver } from "@hov-router/core";
 import { DatabaseOperations } from "@hov-router/database";
+import { Logger } from "@hov-router/logger";
 import { BunSqlAdapter } from "../../../../database/src/adapters/bun-sql-adapter";
 import { runMigrations } from "../../../../database/src/migrations";
 import { RequestRepository } from "../../../../database/src/repositories/request.repository";
@@ -253,16 +254,24 @@ test("oldest request facade returns null for empty storage and the global minimu
 
 const EVENT_SQL = `INSERT INTO external_usage_events(id,account_id,source_kind,event_ts,timestamp,model,input_tokens,cache_read_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,is_fallback_model,session_id,ingested_at) VALUES (?,'a','cloud',1000,?,?,100,0,0,0,100,0,'s',0)`;
 
-for (const [name, lateModel, expected] of [
+for (const [name, lateModel, expected, todaysRate] of [
 	[
 		"keeps the stored figure of a model whose tokens did not change",
 		"unknown",
 		{ rewritten: 1, skippedRetention: 0, failed: 0 },
+		undefined,
+	],
+	[
+		"prices only the added tokens at today's catalogue rate",
+		"gpt-99-nova",
+		{ rewritten: 1, skippedRetention: 0, failed: 0 },
+		1,
 	],
 	[
 		"leaves a window alone when a priced model grew and cannot be priced now",
 		"gpt-99-nova",
 		{ rewritten: 0, skippedRetention: 0, failed: 1 },
+		undefined,
 	],
 ] as const) {
 	test(`re-aggregation ${name}`, async () => {
@@ -302,15 +311,32 @@ for (const [name, lateModel, expected] of [
 		const before = (await windows.listWindows())[0];
 		expect(before.valueUsd).toBe(3);
 		sql.run(EVENT_SQL, ["e", "one", lateModel]);
-		expect(
-			await ledger.reaggregateClosedWindows([
-				{ accountId: "a", eventTs: 1000 },
-			]),
-		).toEqual(expected);
+		const warn = spyOn(Logger.prototype, "warn");
+		if (todaysRate !== undefined) {
+			registerListPriceResolver(() => ({
+				sinceMs: 0,
+				inputPerM: todaysRate,
+				cacheReadPerM: todaysRate,
+				outputPerM: todaysRate,
+			}));
+		}
+		const rescan = () =>
+			ledger.reaggregateClosedWindows([{ accountId: "a", eventTs: 1000 }]);
+		try {
+			expect(await rescan()).toEqual(expected);
+			// A window left pending is warned about once, not on every scan.
+			if (expected.failed) {
+				expect(await rescan()).toEqual(expected);
+				expect(warn).toHaveBeenCalledTimes(1);
+			}
+		} finally {
+			warn.mockRestore();
+			registerListPriceResolver(null);
+		}
 		const after = (await windows.listWindows())[0];
-		expect(after.valueUsd).toBe(3);
+		expect(after.valueUsd).toBeCloseTo(todaysRate ? 3.0001 : 3, 9);
 		if (expected.failed) expect(after).toEqual(before);
-		else expect(after.unpricedTokens).toBe(100);
+		else expect(after.unpricedTokens).toBe(todaysRate ? 0 : 100);
 		sql.close();
 	});
 }

@@ -1473,6 +1473,40 @@ describe("long-context tier pricing", () => {
 });
 
 describe("getPricing with a stale disk cache", () => {
+	it("does not override a bundled rate with it", async () => {
+		const offline = process.env.CF_PRICING_OFFLINE;
+		process.env.CF_PRICING_OFFLINE = "1";
+		resetNanoGPTPricingCacheForTest();
+		try {
+			await withDiskCache(
+				{
+					anthropic: {
+						models: {
+							"claude-sonnet-5-5": {
+								id: "claude-sonnet-5-5",
+								name: "claude-sonnet-5-5",
+								cost: { input: 2, output: 10, cache_read: 0.3 },
+							},
+						},
+					},
+				},
+				async () => {
+					const old = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+					await utimes(DISK_CACHE_PATH, old, old);
+					expect(
+						await estimateCostUSD("claude-sonnet-5-5", {
+							cacheReadInputTokens: 1_000_000,
+						}),
+					).toBeCloseTo(0.1, 9);
+				},
+			);
+		} finally {
+			if (offline === undefined) delete process.env.CF_PRICING_OFFLINE;
+			else process.env.CF_PRICING_OFFLINE = offline;
+			resetNanoGPTPricingCacheForTest();
+		}
+	});
+
 	it("keeps it when models.dev cannot be fetched", async () => {
 		const offline = process.env.CF_PRICING_OFFLINE;
 		process.env.CF_PRICING_OFFLINE = "1";

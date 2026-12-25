@@ -205,12 +205,38 @@ const PRICED_TOKEN_FIELDS = [
 	"outputTokens",
 ] as const;
 
+type TokenCounts = Record<(typeof PRICED_TOKEN_FIELDS)[number], number>;
+
+/** The tokens `entry` holds beyond `old`, or null when any class shrank. */
+function addedTokens(
+	old: ModelValueBreakdownEntry,
+	entry: ModelValueBreakdownEntry,
+) {
+	const minus = (to: TokenCounts, from: TokenCounts) => ({
+		inputTokens: to.inputTokens - from.inputTokens,
+		cacheReadInputTokens: to.cacheReadInputTokens - from.cacheReadInputTokens,
+		cacheCreationInputTokens:
+			to.cacheCreationInputTokens - from.cacheCreationInputTokens,
+		outputTokens: to.outputTokens - from.outputTokens,
+	});
+	const total = minus(entry, old);
+	const long =
+		old.longContext && entry.longContext
+			? minus(entry.longContext, old.longContext)
+			: undefined;
+	const counts = [total, ...(long ? [long] : [])].flatMap(Object.values);
+	if (counts.some((count) => count < 0)) return null;
+	return { total, long, none: PRICED_TOKEN_FIELDS.every((f) => !total[f]) };
+}
+
 /**
  * Re-valuing a closed window must not move figures the hand table cannot
- * vouch for. A stored per-model price is kept when the model can no longer be
- * priced, and, for unchanged tokens, when `sameVersion` or when the model has
- * no hand entry: catalogue rates carry no dates, so only the figure stored at
- * the time holds history constant.
+ * vouch for. A stored per-model price is never replaced by "no price". For a
+ * model with a hand entry, `sameVersion` also keeps it while its tokens are
+ * unchanged. A model without one keeps it for the tokens it covered, and only
+ * the added tokens are priced at today's rate: catalogue rates carry no dates,
+ * so only the figure stored at the time holds history constant. When any token
+ * class shrank, the whole model is priced again.
  *
  * `outgrown` names the models whose tokens changed and that cannot be priced:
  * their stored figure no longer covers the tokens, so the caller must not
@@ -220,9 +246,14 @@ export function keepStoredPrices(
 	fresh: WindowValuation,
 	stored: Record<string, unknown> | null,
 	{
+		atMs,
 		sameVersion,
 		resolveModel,
-	}: { sameVersion: boolean; resolveModel: (model: string) => string },
+	}: {
+		atMs: number;
+		sameVersion: boolean;
+		resolveModel: (model: string) => string;
+	},
 ): { valuation: WindowValuation; outgrown: string[] } {
 	const modelBreakdown: Record<string, ModelValueBreakdownEntry> = {};
 	const outgrown: string[] = [];
@@ -233,18 +264,27 @@ export function keepStoredPrices(
 		const old = stored?.[model] as ModelValueBreakdownEntry | undefined;
 		let price = entry.valueUsd;
 		if (typeof old?.valueUsd === "number") {
+			const pricedAs = resolveModel(model);
+			const hand = hasHandListPrice(pricedAs);
 			const unchanged = PRICED_TOKEN_FIELDS.every(
 				(field) => old[field] === entry[field],
 			);
-			if (
-				price === null ||
-				(unchanged && (sameVersion || !hasHandListPrice(resolveModel(model))))
-			) {
+			const added = hand ? null : addedTokens(old, entry);
+			if (added && !added.none) {
+				const extra = priceTokensAtListPrice(
+					pricedAs,
+					atMs,
+					added.total,
+					added.long,
+				);
+				if (extra === null) outgrown.push(model);
+				price = old.valueUsd + (extra ?? 0);
+			} else if (price === null || added || (unchanged && sameVersion)) {
 				if (!unchanged) outgrown.push(model);
 				price = old.valueUsd;
-				kept = true;
 			}
 		}
+		kept ||= price !== entry.valueUsd;
 		modelBreakdown[model] = { ...entry, valueUsd: price };
 		if (price === null) {
 			for (const field of PRICED_TOKEN_FIELDS) unpricedTokens += entry[field];

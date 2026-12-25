@@ -4,11 +4,13 @@
  * release is valued without a hand edit.
  *
  * Only the model's first-party section is read: resellers list the same ids at
- * their own rates.
+ * their own rates. Nothing is priced before the catalogue's first load attempt
+ * finishes: the cache on disk may hold a superseded price, and the ledger
+ * stores what it is told for good.
  */
 
 import { catalogSectionForModel } from "./catalog-diff";
-import { getPricingCatalogSnapshotSync } from "./pricing";
+import { getLoadedPricingCatalog } from "./pricing";
 import {
 	INITIAL_ERA_FLOOR_MS,
 	type ListPriceEra,
@@ -40,8 +42,7 @@ function rates(cost: unknown): LongContextListPrice | null {
 export function catalogListPrice(model: string): ListPriceEra | null {
 	const section = catalogSectionForModel(model);
 	if (!section) return null;
-	const cost =
-		getPricingCatalogSnapshotSync().data[section]?.models?.[model]?.cost;
+	const cost = getLoadedPricingCatalog()?.data[section]?.models?.[model]?.cost;
 	const base = rates(cost);
 	if (!base) return null;
 

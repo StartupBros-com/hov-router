@@ -1535,13 +1535,9 @@ OAuth tokens will need to be re-authenticated.
 	async revalueClosedUsageWindow(
 		id: string,
 		input: RevalueWindowInput,
-		expectedProjectionVersion: string | null,
+		expected: Pick<UsageWindow, "projectionVersion" | "modelBreakdown">,
 	): Promise<boolean> {
-		return this.usageWindows.revalueClosedWindow(
-			id,
-			input,
-			expectedProjectionVersion,
-		);
+		return this.usageWindows.revalueClosedWindow(id, input, expected);
 	}
 
 	async listUsageWindows(

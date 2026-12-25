@@ -172,6 +172,8 @@ export function isAnchoredWeeklyWindow(
  * closeAndValue failure.
  */
 export class UsageWindowLedger {
+	/** Windows already reported as waiting for a price: scans repeat. */
+	private readonly warnedOutgrownWindows = new Set<string>();
 	/** Settles (never rejects) when the latest re-valuation pass ends; a
 	 * close's value-drop evaluation waits on it so the sibling median never
 	 * mixes re-priced and not-yet-re-priced windows. */
@@ -261,9 +263,14 @@ export class UsageWindowLedger {
 						}
 						// Left pending, so a later scan retries once a price is back.
 						if (outgrown.length > 0) {
-							throw new Error(
-								`no current price for ${outgrown.join(", ")}, whose tokens changed`,
-							);
+							summary.failed++;
+							if (!this.warnedOutgrownWindows.has(window.id)) {
+								this.warnedOutgrownWindows.add(window.id);
+								log.warn(
+									`External usage rebuild waiting for window ${window.id}, account ${accountId}: no current price for ${outgrown.join(", ")}, whose tokens changed`,
+								);
+							}
+							continue;
 						}
 						if (
 							await repo.reaggregateClosedWindow(
@@ -550,7 +557,7 @@ export class UsageWindowLedger {
 						unpricedTokens: valuation.unpricedTokens,
 						projectionVersion: VALUE_PRICING_VERSION,
 					},
-					window.projectionVersion,
+					window,
 				);
 				if (!applied) {
 					log.warn(

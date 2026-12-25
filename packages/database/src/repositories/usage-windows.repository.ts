@@ -500,14 +500,15 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 
 	/**
 	 * Rewrites the valuation of one CLOSED window, only while its stored
-	 * projection_version still equals `expectedProjectionVersion` (what the
+	 * projection_version and model_breakdown still equal `expected` (what the
 	 * caller read; null matches a NULL column). Returns false when the guard
-	 * or the closed check fails, so a concurrent re-stamp is never overwritten.
+	 * or the closed check fails, so a concurrent re-stamp or re-aggregation,
+	 * which can keep the version, is never overwritten.
 	 */
 	async revalueClosedWindow(
 		id: string,
 		input: RevalueWindowInput,
-		expectedProjectionVersion: string | null,
+		expected: Pick<UsageWindow, "projectionVersion" | "modelBreakdown">,
 	): Promise<boolean> {
 		requireNonEmpty(id, "id");
 		const changes = await this.runWithChanges(
@@ -515,14 +516,18 @@ export class UsageWindowsRepository extends BaseRepository<UsageWindow> {
 			 SET value_usd = ?, model_breakdown = ?, unpriced_tokens = ?,
 			     projection_version = ?
 			 WHERE id = ? AND closed_at IS NOT NULL
-			   AND projection_version IS NOT DISTINCT FROM ?`,
+			   AND projection_version IS NOT DISTINCT FROM ?
+			   AND model_breakdown IS NOT DISTINCT FROM ?`,
 			[
 				input.valueUsd,
 				JSON.stringify(input.modelBreakdown),
 				input.unpricedTokens,
 				input.projectionVersion,
 				id,
-				expectedProjectionVersion,
+				expected.projectionVersion,
+				expected.modelBreakdown === null
+					? null
+					: JSON.stringify(expected.modelBreakdown),
 			],
 		);
 		return changes === 1;
