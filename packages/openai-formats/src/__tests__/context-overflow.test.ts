@@ -11,6 +11,10 @@ describe("isInputTooLong", () => {
 		"This model's maximum context length is 8192 tokens. However, you requested 100 output tokens and your prompt contains at least 8193 input tokens.",
 		"This model's maximum prompt length is 131072 but the request contains 200000 tokens.",
 		"Your input exceeds the context window of this model.",
+		"This model's maximum context length is 131072 tokens. However, you requested 140000 tokens (108000 in the messages, 32000 in the completion).",
+		"The input token count (1060000) exceeds the maximum number of tokens allowed (1048576).",
+		"request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it",
+		"Please reduce the length of the messages or completion.",
 	])("is true for %s", (message) => {
 		expect(isInputTooLong(message)).toBe(true);
 	});
@@ -19,7 +23,7 @@ describe("isInputTooLong", () => {
 		expect(isInputTooLong("Too big", "context_length_exceeded")).toBe(true);
 	});
 
-	it("is false when the code is set but the input fits", () => {
+	it("is false when the code is set but the input is small", () => {
 		expect(
 			isInputTooLong(
 				"max_tokens is too large: 32000. Your request has 100 input tokens",
@@ -36,6 +40,7 @@ describe("isInputTooLong", () => {
 		"max_tokens is too large: 32000. This model's maximum context length is 8192 tokens and your request has 100 input tokens (32000 > 8192 - 100).",
 		"'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 8192 tokens.",
 		"This model's maximum context length is 8192 tokens. However, you requested 32000 output tokens and your prompt contains at least 100 input tokens.",
+		"The requested output exceeds the maximum number of tokens allowed (8192).",
 		"Rate limit reached: too many tokens per minute",
 	])("is false for %s", (message) => {
 		expect(isInputTooLong(message)).toBe(false);
