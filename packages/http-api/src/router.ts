@@ -490,7 +490,15 @@ export class APIRouter {
 					max: 1000,
 					integer: true,
 				}) || 50;
-			return requestsSummaryHandler(limit);
+			const bound = (name: "from" | "to") =>
+				validateNumber(url.searchParams.get(name), name, {
+					min: 0,
+					integer: true,
+				});
+			return requestsSummaryHandler(limit, {
+				from: bound("from"),
+				to: bound("to"),
+			});
 		});
 		this.handlers.set("GET:/api/requests/detail", (_req, url) => {
 			const limitParam = url.searchParams.get("limit");

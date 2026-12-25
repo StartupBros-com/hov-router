@@ -83,6 +83,17 @@ describe("payload encryption", () => {
 		expect(mod.isEncryptionEnabled()).toBe(false);
 	});
 
+	it.each([
+		"tooshort",
+		"z".repeat(64),
+	])("refuses to encrypt, rather than store plaintext, with the key %s", async (key) => {
+		process.env.PAYLOAD_ENCRYPTION_KEY = key;
+		const mod = await loadFreshModule();
+		await expect(mod.encryptPayload('{"x":1}')).rejects.toThrow(
+			"PAYLOAD_ENCRYPTION_KEY",
+		);
+	});
+
 	it("rejects a key with non-hex characters", async () => {
 		// Same length as a valid key, but contains non-hex chars.
 		process.env.PAYLOAD_ENCRYPTION_KEY =

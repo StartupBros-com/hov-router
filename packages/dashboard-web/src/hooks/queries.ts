@@ -27,6 +27,7 @@ import {
 } from "../api";
 import { ALERTS_LIST_LIMIT } from "../lib/alert-attention";
 import { queryKeys } from "../lib/query-keys";
+import type { RequestDateBounds } from "../lib/request-date-range";
 import {
 	fetchRouteLanes,
 	isStaleRouteLanesError,
@@ -819,6 +820,29 @@ export const useRequests = (limit: number, _refetchInterval?: number) => {
 		staleTime: Infinity, // Consider data fresh until manually refetched
 		gcTime: 10 * 60 * 1000, // Keep in cache for 10 minutes
 		refetchInterval: false, // Override global polling; SSE/reconnect owns updates.
+	});
+};
+
+/**
+ * The newest requests inside a date range that ends before now, which the live
+ * newest-`limit` list may not reach. Idle without an upper bound: a range open
+ * to the present is a slice of the live list.
+ */
+export const useRequestsInRange = (
+	limit: number,
+	{ fromMs, toMs }: RequestDateBounds,
+) => {
+	return useQuery({
+		queryKey: queryKeys.requestsInRange(limit, fromMs, toMs ?? 0),
+		queryFn: async (): Promise<RequestSnapshot> => {
+			const summaries = await api.getRequestsSummary(limit, { fromMs, toMs });
+			return {
+				requests: summaries.map(summaryToPlaceholder),
+				detailsMap: new Map(summaries.map((s) => [s.id, s])),
+			};
+		},
+		enabled: toMs !== null,
+		refetchInterval: false,
 	});
 };
 
