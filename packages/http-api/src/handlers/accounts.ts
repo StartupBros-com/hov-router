@@ -146,6 +146,7 @@ const RATE_LIMIT_REASONS = new Set<RateLimitReason>([
 	// accounts.rate_limited_reason, and without this entry it was silently
 	// nulled here, hiding the bench reason from the accounts API/dashboard.
 	"org_permission_denied",
+	"account_verification_required",
 	// Native xAI capacity signal (R5-R10): XaiProvider.parseRateLimit classifies
 	// an upstream 402 (Grok Build credits exhausted) with this typed reason
 	// instead of relabeling it as a generic 429.

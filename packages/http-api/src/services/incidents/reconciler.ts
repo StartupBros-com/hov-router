@@ -768,11 +768,16 @@ export class IncidentReconciler {
 					},
 				});
 			} else if (status.reason === "refused") {
+				const held =
+					row.rate_limited_reason === "account_verification_required";
 				orgRefusedSignals.push({
 					ruleId: "account.org_refused",
 					fingerprint: `account.org_refused:${row.id}`,
 					severity,
-					summary: `Anthropic is refusing account ${row.name}'s organization (403 permission_error). Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
+					title: held ? "Anthropic requires account verification" : undefined,
+					summary: held
+						? `Anthropic is holding account ${row.name} until it is verified (403 verification_required). Complete the verification on claude.ai, then clear the cooldown; the router fails over meanwhile.`
+						: `Anthropic is refusing account ${row.name}'s organization (403 permission_error). Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
 					blastRadius,
 					accountId: row.id,
 					accountName: row.name,
@@ -787,7 +792,7 @@ export class IncidentReconciler {
 					ruleId: "account.payment_required",
 					fingerprint: `account.payment_required:${row.id}`,
 					severity,
-					summary: `Provider returned HTTP 402 Payment Required for ${row.name} (${row.provider}). Check billing or credit balance, then clear the cooldown to resume routing.`,
+					summary: `Provider requires payment for ${row.name} (${row.provider}). Check billing or credit balance, then clear the cooldown to resume routing.`,
 					blastRadius,
 					accountId: row.id,
 					accountName: row.name,

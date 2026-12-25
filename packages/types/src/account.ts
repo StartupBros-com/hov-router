@@ -50,7 +50,10 @@ export type RateLimitReason =
 	 *  organization is fixed. On 2026-11-16 a failed payment produced
 	 *  `oauth_not_allowed_for_organization`; after renewal the account served
 	 *  again with no router action. */
-	| "org_permission_denied";
+	| "org_permission_denied"
+	/** Anthropic 403 `verification_required`: the account is held until its owner
+	 *  verifies. Account-wide, benched like `org_permission_denied`. */
+	| "account_verification_required";
 
 // Usage data types for Anthropic accounts
 export interface UsageWindowData {

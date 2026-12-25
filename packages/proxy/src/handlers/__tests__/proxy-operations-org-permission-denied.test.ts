@@ -412,3 +412,89 @@ describe("proxyWithAccount — org_permission_denied (403 permission_error)", ()
 		expect(fetchCount).toBe(1);
 	});
 });
+
+describe("proxyWithAccount — account holds that fail over", () => {
+	let originalFetch: typeof globalThis.fetch;
+	let collectorSpy: ReturnType<typeof stubUsageCollector>;
+
+	beforeEach(() => {
+		originalFetch = globalThis.fetch;
+		collectorSpy = stubUsageCollector();
+	});
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		collectorSpy.mockRestore();
+		usageCache.clear();
+		resetRateLimitProbeGatesForTests();
+		resetDefaultCircuitBreaker();
+	});
+
+	const upstream = (status: number, error: unknown) => {
+		globalThis.fetch = mock(async () =>
+			Response.json({ type: "error", error }, { status }),
+		) as unknown as typeof fetch;
+	};
+	const creditBalance = {
+		type: "invalid_request_error",
+		message: "Your credit balance is too low to access the Anthropic API.",
+	};
+	const consoleAccount = () =>
+		makeAccount({
+			provider: "claude-console-api",
+			api_key: "sk-ant-test",
+			refresh_token: "",
+			access_token: null,
+			expires_at: null,
+		});
+
+	it("benches a verification hold under its own reason and fails over", async () => {
+		upstream(403, {
+			type: "permission_error",
+			message: "Your account can't receive replies from Claude right now.",
+			details: {
+				error_code: "verification_required",
+				remediation_url: "https://portal.anthropic.com/verify",
+			},
+		});
+		const events: OrgPermissionDeniedEvt[] = [];
+		const listener = (event: OrgPermissionDeniedEvt) => events.push(event);
+		orgPermissionDeniedEvents.on("event", listener);
+		try {
+			const ctx = makeCtx();
+			const account = makeAccount();
+			const body = makeRequestBody();
+
+			expect(await runProxy(account, ctx, makeRequest(body), body)).toBeNull();
+
+			expect(markCalls(ctx)).toHaveLength(1);
+			expect(markCalls(ctx)[0][2]).toBe("account_verification_required");
+			expect(routingAttemptCalls(ctx)).toHaveLength(1);
+			// Its alert comes from the stored reason, not the organization event.
+			expect(events).toHaveLength(0);
+		} finally {
+			orgPermissionDeniedEvents.off("event", listener);
+		}
+	});
+
+	it("gives an API key's exhausted credit balance the 402 treatment", async () => {
+		upstream(400, creditBalance);
+		const ctx = makeCtx();
+		const account = consoleAccount();
+		const body = makeRequestBody();
+
+		expect(await runProxy(account, ctx, makeRequest(body), body)).toBeNull();
+		expect(markCalls(ctx)[0][2]).toBe("upstream_402_payment_required");
+	});
+
+	it("forwards the same 400 for a subscription login", async () => {
+		upstream(400, creditBalance);
+		const ctx = makeCtx();
+		const body = makeRequestBody();
+
+		const result = await runProxy(makeAccount(), ctx, makeRequest(body), body);
+
+		expect(result?.status).toBe(400);
+		expect(markCalls(ctx)).toHaveLength(0);
+	});
+});

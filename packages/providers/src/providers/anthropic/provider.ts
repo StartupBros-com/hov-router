@@ -165,6 +165,56 @@ export async function isAnthropicOrgPermissionDenied(
 	}
 }
 
+/**
+ * A 403 `permission_error` with `error_code: verification_required`: Anthropic
+ * holds the account until its owner verifies at `remediation_url`. The token
+ * stays valid, but the account cannot serve. Returns null for any other
+ * response, and a null url unless the body offers an https link.
+ */
+export async function readAnthropicVerificationHold(
+	response: Response,
+): Promise<{ url: string | null } | null> {
+	if (response.status !== 403) return null;
+	try {
+		const contentType = response.headers.get("content-type");
+		if (!contentType?.includes("application/json")) return null;
+		const error = (await response.clone().json())?.error;
+		if (
+			error?.type !== "permission_error" ||
+			error.details?.error_code !== "verification_required"
+		) {
+			return null;
+		}
+		const offered = error.details.remediation_url;
+		const url = typeof offered === "string" ? URL.parse(offered) : null;
+		return { url: url?.protocol === "https:" ? url.href : null };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * An API key with no prepaid credit left gets a 400, not a 402. Matched on the
+ * opening sentence so that no ordinary validation error fails over.
+ */
+export async function isAnthropicCreditBalanceTooLow(
+	response: Response,
+): Promise<boolean> {
+	if (response.status !== 400) return false;
+	try {
+		const contentType = response.headers.get("content-type");
+		if (!contentType?.includes("application/json")) return false;
+		const error = (await response.clone().json())?.error;
+		return (
+			error?.type === "invalid_request_error" &&
+			typeof error.message === "string" &&
+			error.message.startsWith("Your credit balance is too low")
+		);
+	} catch {
+		return false;
+	}
+}
+
 const log = new Logger("AnthropicProvider");
 
 export class AnthropicProvider extends BaseProvider {
