@@ -885,7 +885,7 @@ async function assertNoExtraUsageHold(
 			overageBilledFamily: null,
 		};
 	}
-	if (!stored || stored.provider !== "anthropic" || !stored.switchOn) return;
+	if (stored?.provider !== "anthropic" || !stored.switchOn) return;
 	const billedHold = stored.paused && stored.pauseReason === "overage";
 	const holds = coveringExtraUsageHolds(
 		{
@@ -7922,7 +7922,7 @@ export async function proxyWithAccount(
 								account.id,
 								latestPhysicalAnthropicCohortKey,
 							);
-							if (!suppression || suppression.action !== "suppress") {
+							if (suppression?.action !== "suppress") {
 								// biome-ignore lint/nursery/useErrorCause: This is a separate admission-state invariant failure, not a wrapper for the caught stream error.
 								throw new Error(
 									"Committed Anthropic semantic overload was not terminally suppressed",

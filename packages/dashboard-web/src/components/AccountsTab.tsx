@@ -38,10 +38,9 @@ import {
 	AnthropicReauthDialog,
 	BankedResetsSummary,
 	CodexAutoRedeemDialog,
-	CodexReauthDialog,
 	DeleteConfirmationDialog,
+	DeviceReauthDialog,
 	PublicValueDialog,
-	QwenReauthDialog,
 	RenameAccountDialog,
 	UseResetDialog,
 } from "./accounts";
@@ -1187,7 +1186,8 @@ export function AccountsTab() {
 					onUpdateModelMappings={handleUpdateModelMappings}
 				/>
 			)}
-			<QwenReauthDialog
+			<DeviceReauthDialog
+				provider="Qwen"
 				isOpen={qwenReauthDialog.isOpen}
 				account={qwenReauthDialog.account}
 				onClose={() => setQwenReauthDialog({ isOpen: false, account: null })}
@@ -1209,7 +1209,8 @@ export function AccountsTab() {
 					)
 				}
 			/>
-			<CodexReauthDialog
+			<DeviceReauthDialog
+				provider="Codex"
 				isOpen={codexReauthDialog.isOpen}
 				account={codexReauthDialog.account}
 				onClose={() => setCodexReauthDialog({ isOpen: false, account: null })}

@@ -595,6 +595,79 @@ describe("handleResponsesRequest", () => {
 		});
 	});
 
+	describe("a route whose accounts have spent their usage", () => {
+		const refuse = async (
+			error: Record<string, unknown>,
+			headers: Record<string, string> = {
+				"x-hov-router-force-route": "unavailable",
+			},
+		) => {
+			const response = await handleResponsesRequest(
+				new Request("http://localhost/v1/responses", {
+					method: "POST",
+					body: JSON.stringify({ model: "gpt-6-astra", input: "Hi" }),
+					headers: { "Content-Type": "application/json" },
+				}),
+				new URL("http://localhost/v1/responses"),
+				async () =>
+					new Response(
+						JSON.stringify({
+							error: {
+								type: "force_route_unavailable",
+								reason: "account_capacity_exhausted",
+								message: "Its usage limit resets later",
+								...error,
+							},
+						}),
+						{ status: 503, headers },
+					),
+				{},
+			);
+			return {
+				status: response.status,
+				error: ((await response.json()) as { error: Record<string, unknown> })
+					.error,
+			};
+		};
+		const inOneDay = () => Math.floor(Date.now() / 1000) + 86_400;
+
+		// Codex CLI ends the turn and shows the reset time only for this exact
+		// answer; it sends the same request 30 times against a 503.
+		test("is answered as the usage limit Codex CLI recognises", async () => {
+			const resetsAt = inOneDay();
+			const { status, error } = await refuse({ resets_at: resetsAt });
+
+			expect(status).toBe(429);
+			expect(error).toMatchObject({
+				type: "usage_limit_reached",
+				code: "usage_limit_reached",
+				resets_at: resetsAt,
+				message: "Its usage limit resets later",
+			});
+		});
+
+		test("stays a 503 when no account states a reset", async () => {
+			const { status, error } = await refuse({});
+
+			expect(status).toBe(503);
+			expect(error.type).toBe("force_route_unavailable");
+		});
+
+		test("stays a 503 when the client's own retries can reach the reset", async () => {
+			const { status } = await refuse({
+				resets_at: Math.floor(Date.now() / 1000) + 60,
+			});
+
+			expect(status).toBe(503);
+		});
+
+		test("does not take the shape from a response the router did not mark", async () => {
+			const { status } = await refuse({ resets_at: inOneDay() }, {});
+
+			expect(status).toBe(503);
+		});
+	});
+
 	test("preserves stable routing error codes and only finite pool recovery headers", async () => {
 		const request = () =>
 			new Request("http://localhost/v1/responses", {
