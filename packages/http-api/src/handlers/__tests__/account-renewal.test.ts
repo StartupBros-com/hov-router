@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Config } from "@hov-router/config";
 import { DatabaseOperations } from "@hov-router/database";
+import { verificationHoldUrls } from "@hov-router/providers";
 import { APIRouter } from "../../router";
 import type { APIContext } from "../../types";
 import { createAccountRenewalHandler } from "../account-renewal";
@@ -181,5 +182,39 @@ describe("renewal route", () => {
 			}),
 		);
 		expect(response?.status).toBe(401);
+	});
+});
+
+describe("GET /api/accounts verification link", () => {
+	it("carries the held account's link, and only while it is held", async () => {
+		const url = "https://portal.anthropic.com/verify?token=t";
+		verificationHoldUrls.set(ACCOUNT_ID, url);
+		const listed = async () => {
+			const list = await createAccountsListHandler(db, config)();
+			const [account] = (await list.json()) as Array<{
+				verificationUrl: string | null;
+			}>;
+			return account.verificationUrl;
+		};
+		try {
+			expect(await listed()).toBeNull();
+			const set = (until: number | null, at: number | null) =>
+				db
+					.getAdapter()
+					.run(
+						"UPDATE accounts SET rate_limited_reason = 'account_verification_required', rate_limited_until = ?, rate_limited_at = ?",
+						[until, at],
+					);
+			// Benched, then lapsed: both still read as held.
+			await set(Date.now() + 60_000, Date.now());
+			expect(await listed()).toBe(url);
+			await set(null, Date.now());
+			expect(await listed()).toBe(url);
+			// A later served request cleared rate_limited_at; the reason stays.
+			await set(null, null);
+			expect(await listed()).toBeNull();
+		} finally {
+			verificationHoldUrls.clear();
+		}
 	});
 });

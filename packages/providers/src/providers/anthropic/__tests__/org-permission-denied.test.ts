@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import {
+	isAnthropicCreditBalanceTooLow,
 	isAnthropicOrgPermissionDenied,
 	ORG_PERMISSION_DENIED_REASON,
+	readAnthropicVerificationHold,
 } from "../provider";
 
 /**
@@ -155,5 +157,79 @@ describe("isAnthropicOrgPermissionDenied", () => {
 		});
 
 		expect(await isAnthropicOrgPermissionDenied(response)).toBe(false);
+	});
+});
+
+describe("readAnthropicVerificationHold", () => {
+	const hold = (details: unknown, status = 403) =>
+		readAnthropicVerificationHold(
+			Response.json(
+				{ type: "error", error: { type: "permission_error", details } },
+				{ status },
+			),
+		);
+	const code = "verification_required";
+
+	it("reads the hold and keeps only an https link to Anthropic's own sites", async () => {
+		const url = "https://portal.anthropic.com/verify?org=x";
+		expect(await hold({ error_code: code, remediation_url: url })).toEqual({
+			url,
+		});
+		for (const good of [
+			"https://claude.ai/verify",
+			"https://claude.com/verify",
+			"https://console.anthropic.com/verify",
+		]) {
+			expect(await hold({ error_code: code, remediation_url: good })).toEqual({
+				url: good,
+			});
+		}
+		for (const bad of [
+			"javascript:alert(1)",
+			"http://claude.ai/",
+			"x\ny",
+			42,
+			"https://claude.ai.evil.example/",
+			"https://evilclaude.ai/",
+			"https://claude.ai@evil.example/x",
+			"https://user@claude.ai/x",
+			"https://:secret@claude.ai/x",
+		]) {
+			expect(await hold({ error_code: code, remediation_url: bad })).toEqual({
+				url: null,
+			});
+		}
+	});
+
+	it("matches nothing else", async () => {
+		expect(await hold({ error_code: "something_else" })).toBeNull();
+		expect(await hold(undefined)).toBeNull();
+		expect(await hold({ error_code: code }, 401)).toBeNull();
+		expect(
+			await readAnthropicVerificationHold(
+				new Response("blocked", { status: 403 }),
+			),
+		).toBeNull();
+	});
+});
+
+describe("isAnthropicCreditBalanceTooLow", () => {
+	const matches = (
+		message: string,
+		type = "invalid_request_error",
+		status = 400,
+	) =>
+		isAnthropicCreditBalanceTooLow(
+			Response.json({ type: "error", error: { type, message } }, { status }),
+		);
+	const message =
+		"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+
+	it("matches only the 400 invalid_request_error that starts with the sentence", async () => {
+		expect(await matches(message)).toBe(true);
+		expect(await matches(`messages.0: "${message}"`)).toBe(false);
+		expect(await matches(message, "permission_error")).toBe(false);
+		expect(await matches(message, "invalid_request_error", 403)).toBe(false);
+		expect(await matches("max_tokens is too low")).toBe(false);
 	});
 });

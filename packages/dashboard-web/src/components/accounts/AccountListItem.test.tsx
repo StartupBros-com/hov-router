@@ -649,6 +649,26 @@ describe("account scan layout", () => {
 		expect(visible).not.toContain("No local block");
 		expect(visible).toContain("Usage unavailable");
 	});
+	it("asks for verification, not for clearing a possibly stale cooldown", () => {
+		const url = "https://portal.anthropic.com/verify?token=t#f";
+		const html = renderToStaticMarkup(
+			<AccountListItem
+				account={makeAccount({
+					paused: false,
+					rateLimitedUntil: Date.now() + 60000,
+					rateLimitedReason: "account_verification_required",
+					verificationUrl: url,
+					usageUtilization: 20,
+				})}
+				{...requiredHandlers}
+			/>,
+		);
+		const visible = withoutDetailsContent(html);
+		expect(visible).toContain("Anthropic refused");
+		expect(visible).not.toContain("Possible stale cooldown");
+		expect(visible).toContain(`href="${url}"`);
+		expect(visible).toContain("Verify account");
+	});
 	it("explains an Anthropic org refusal and hides Clear cooldown", () => {
 		const html = renderToStaticMarkup(
 			<AccountListItem

@@ -49,6 +49,7 @@ import {
 	type UsageData,
 	type UsageSnapshot,
 	usageCache,
+	verificationHoldUrls,
 } from "@hov-router/providers";
 import {
 	clearAccountRefreshCache,
@@ -147,6 +148,7 @@ const RATE_LIMIT_REASONS = new Set<RateLimitReason>([
 	// accounts.rate_limited_reason, and without this entry it was silently
 	// nulled here, hiding the bench reason from the accounts API/dashboard.
 	"org_permission_denied",
+	"account_verification_required",
 	// Native xAI capacity signal (R5-R10): XaiProvider.parseRateLimit classifies
 	// an upstream 402 (Grok Build credits exhausted) with this typed reason
 	// instead of relabeling it as a generic 429.
@@ -1190,6 +1192,14 @@ export function createAccountsListHandler(
 					usageData: fullUsageData, // Full usage data for UI
 					usageRateLimitedUntil: usageCache.getRateLimitedUntil(account.id),
 					usageOrgRefusedAt: usageCache.getOrgRefusedAt(account.id),
+					// Held as account-status reads it: benched now, or lapsed with no
+					// served request since to clear rate_limited_at.
+					verificationUrl:
+						account.rate_limited_reason === "account_verification_required" &&
+						(account.rate_limited_at != null ||
+							Number(account.rate_limited_until) > now)
+							? (verificationHoldUrls.get(account.id) ?? null)
+							: null,
 					usageThrottledUntil,
 					usageThrottledWindows,
 					hasRefreshToken:

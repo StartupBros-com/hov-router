@@ -595,3 +595,21 @@ test("the presenter passes an API account's poll through", () => {
 	expect(p.status.label).toBe("Near weekly limit");
 	expect(p.status.weeklyLimitNotice).toEqual({ percent: 96, window: "Weekly" });
 });
+
+test("a verification hold needs attention after the bench lapses, and can be cleared", () => {
+	const now = 1_800_000_000_000;
+	const input = {
+		provider: "anthropic",
+		rateLimitedReason: "account_verification_required",
+		rateLimitedAt: now - 120_000,
+	};
+	for (const rateLimitedUntil of [now + 1000, null]) {
+		const status = classifyAccountStatus({ ...input, rateLimitedUntil }, now);
+		expect(status.reason).toBe("refused");
+		expect(status.hint).toContain("verif");
+		expect(status.clearCooldown).toBe(true);
+	}
+	expect(
+		classifyAccountStatus({ ...input, rateLimitedAt: null }, now).reason,
+	).toBe("normal");
+});
