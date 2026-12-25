@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Config } from "@hov-router/config";
 import { DatabaseOperations } from "@hov-router/database";
+import { verificationHoldUrls } from "@hov-router/providers";
 import { APIRouter } from "../../router";
 import type { APIContext } from "../../types";
 import { createAccountRenewalHandler } from "../account-renewal";
@@ -181,5 +182,30 @@ describe("renewal route", () => {
 			}),
 		);
 		expect(response?.status).toBe(401);
+	});
+});
+
+describe("GET /api/accounts verification link", () => {
+	it("carries the held account's link, and only while it is held", async () => {
+		const url = "https://portal.anthropic.com/verify?token=t";
+		verificationHoldUrls.set(ACCOUNT_ID, url);
+		const listed = async () => {
+			const list = await createAccountsListHandler(db, config)();
+			const [account] = (await list.json()) as Array<{
+				verificationUrl: string | null;
+			}>;
+			return account.verificationUrl;
+		};
+		try {
+			expect(await listed()).toBeNull();
+			await db
+				.getAdapter()
+				.run(
+					"UPDATE accounts SET rate_limited_reason = 'account_verification_required'",
+				);
+			expect(await listed()).toBe(url);
+		} finally {
+			verificationHoldUrls.clear();
+		}
 	});
 });

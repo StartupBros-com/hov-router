@@ -166,6 +166,12 @@ export async function isAnthropicOrgPermissionDenied(
 }
 
 /**
+ * The full remediation link of each held account, for the dashboard. It may
+ * carry a one-time token, so it stays in memory: never logged, stored or sent.
+ */
+export const verificationHoldUrls = new Map<string, string>();
+
+/**
  * A 403 `permission_error` with `error_code: verification_required`: Anthropic
  * holds the account until its owner verifies at `remediation_url`. The token
  * stays valid, but the account cannot serve. Returns null for any other

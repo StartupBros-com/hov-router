@@ -11,7 +11,8 @@ import {
 	type OrgPermissionDeniedEvt,
 	orgPermissionDeniedEvents,
 } from "@hov-router/core";
-import { usageCache } from "@hov-router/providers";
+import { Logger } from "@hov-router/logger";
+import { usageCache, verificationHoldUrls } from "@hov-router/providers";
 import type { Account, RequestMeta } from "@hov-router/types";
 import { resetDefaultCircuitBreaker } from "../../circuit-breaker";
 import * as usageCollectorModule from "../../usage-collector";
@@ -435,6 +436,34 @@ describe("proxyWithAccount — account holds that fail over", () => {
 			Response.json({ type: "error", error }, { status }),
 		) as unknown as typeof fetch;
 	};
+	it("keeps the remediation link's query and fragment out of logs and the ledger", async () => {
+		const url = "https://portal.anthropic.com/verify?token=secret-token#frag";
+		upstream(403, {
+			type: "permission_error",
+			details: { error_code: "verification_required", remediation_url: url },
+		});
+		const warn = spyOn(Logger.prototype, "warn");
+		try {
+			const ctx = makeCtx();
+			const account = makeAccount();
+			const body = makeRequestBody();
+			await runProxy(account, ctx, makeRequest(body), body);
+
+			const logged = JSON.stringify(warn.mock.calls);
+			expect(logged).toContain("https://portal.anthropic.com/verify");
+			expect(logged).not.toContain("secret-token");
+			expect(logged).not.toContain("#frag");
+			expect(JSON.stringify(routingAttemptCalls(ctx))).not.toContain(
+				"secret-token",
+			);
+			// The dashboard reads the whole link from memory.
+			expect(verificationHoldUrls.get(account.id)).toBe(url);
+		} finally {
+			warn.mockRestore();
+			verificationHoldUrls.clear();
+		}
+	});
+
 	const creditBalance = {
 		type: "invalid_request_error",
 		message: "Your credit balance is too low to access the Anthropic API.",

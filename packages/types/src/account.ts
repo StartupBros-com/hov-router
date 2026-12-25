@@ -700,6 +700,8 @@ export interface AccountResponse {
 	 * because older servers omit it.
 	 */
 	usageOrgRefusedAt?: number | null;
+	/** Where to verify a held account; known only until the router restarts. */
+	verificationUrl?: string | null;
 	usageThrottledUntil: number | null; // Timestamp (ms) until proactive usage throttling clears; null if not throttled
 	usageThrottledWindows: string[]; // Exact usage windows currently being throttled
 	hasRefreshToken: boolean; // Indicates if the account has a refresh token (OAuth account)

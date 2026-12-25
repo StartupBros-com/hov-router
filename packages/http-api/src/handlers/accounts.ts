@@ -49,6 +49,7 @@ import {
 	type UsageData,
 	type UsageSnapshot,
 	usageCache,
+	verificationHoldUrls,
 } from "@hov-router/providers";
 import {
 	clearAccountRefreshCache,
@@ -1152,6 +1153,10 @@ export function createAccountsListHandler(
 					usageData: fullUsageData, // Full usage data for UI
 					usageRateLimitedUntil: usageCache.getRateLimitedUntil(account.id),
 					usageOrgRefusedAt: usageCache.getOrgRefusedAt(account.id),
+					verificationUrl:
+						account.rate_limited_reason === "account_verification_required"
+							? (verificationHoldUrls.get(account.id) ?? null)
+							: null,
 					usageThrottledUntil,
 					usageThrottledWindows,
 					hasRefreshToken:

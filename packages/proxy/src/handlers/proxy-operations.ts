@@ -66,6 +66,7 @@ import {
 	stripCodexReasoningRetention,
 	stripUnsignedThinking,
 	usageCache,
+	verificationHoldUrls,
 	withoutForeignToolUseIdSignatures,
 } from "@hov-router/providers";
 import {
@@ -5775,9 +5776,12 @@ export async function proxyWithAccount(
 				availableAt: null,
 			});
 			if (hold) {
+				const link = hold.url ? new URL(hold.url) : null;
+				if (hold.url) verificationHoldUrls.set(account.id, hold.url);
+				else verificationHoldUrls.delete(account.id);
 				log.warn(
 					`Account ${account.name} verification_required (403) — Anthropic holds this account until it is verified` +
-						`${hold.url ? ` at ${hold.url}` : ""}; benching account and failing over to next account`,
+						`${link ? ` at ${link.origin}${link.pathname}` : ""}; benching account and failing over to next account`,
 				);
 			} else {
 				log.warn(
@@ -5815,7 +5819,8 @@ export async function proxyWithAccount(
 					ctx,
 					failureResponse,
 					{
-						consumeOriginalBody: true,
+						// A hold's body carries the remediation link; keep headers only.
+						consumeOriginalBody: !hold,
 					},
 				),
 				scope: "account",
