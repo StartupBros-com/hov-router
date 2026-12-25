@@ -795,7 +795,7 @@ export async function getCodexModels(
 	const invalidationGeneration = invalidationGenerationFor(accountId);
 	const fetchGeneration = ++nextCatalogFetchGeneration;
 	const resolvedAccount = await ctx.dbOps.getAccount(accountId);
-	if (!resolvedAccount || resolvedAccount.provider !== "codex") return null;
+	if (resolvedAccount?.provider !== "codex") return null;
 	const account = { ...resolvedAccount };
 
 	try {
