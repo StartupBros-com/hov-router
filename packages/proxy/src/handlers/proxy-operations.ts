@@ -28,6 +28,7 @@ import {
 } from "@hov-router/http-common";
 import { Logger } from "@hov-router/logger";
 import {
+	isInputTooLong,
 	omitImagesFromOpenAIRequest,
 	stripCacheControlFromOpenAIRequest,
 } from "@hov-router/openai-formats";
@@ -1982,21 +1983,47 @@ async function isCacheControlRejectionError(
 	);
 }
 
+/** Client errors a server may answer an image it cannot take with. */
+const IMAGE_REJECTION_STATUSES = new Set([400, 415, 422]);
+
 /**
- * Whether a 400 may be an upstream refusing image input. Its wording varies,
- * so any 400 counts except a context overflow, which the client must see.
+ * Whether an error may be an upstream refusing image input. The wording of a
+ * client error varies, so any counts except a context overflow, which the
+ * client must see. A server error counts only when it names images.
  */
 async function mayBeImageRejection(
 	response: Response,
 	readJson: ResponseJsonReader = readResponseCloneJson,
 ): Promise<boolean> {
-	if (response.status !== 400) return false;
-	if (!response.headers.get("content-type")?.includes("application/json")) {
-		return true;
+	const serverError = response.status >= 500;
+	if (!serverError && !IMAGE_REJECTION_STATUSES.has(response.status)) {
+		return false;
 	}
-	return !/context_length_exceeded|maximum context length|context window|ContextWindowExceeded|input_too_large|prompt is too long/i.test(
-		JSON.stringify((await readJson(response)) ?? ""),
-	);
+	const contentType = response.headers.get("content-type") ?? "";
+	let message = "";
+	let code: unknown;
+	if (contentType.includes("application/json")) {
+		const json = (await readJson(response)) as {
+			error?: string | { message?: unknown; code?: unknown };
+			message?: unknown;
+			detail?: unknown;
+			code?: unknown;
+		} | null;
+		const error = json?.error;
+		const stated = [
+			typeof error === "string" ? error : error?.message,
+			json?.message,
+			json?.detail,
+		].find((value) => typeof value === "string");
+		message = stated ?? JSON.stringify(json ?? "");
+		code = typeof error === "object" ? error?.code : json?.code;
+	} else if (contentType.includes("text/plain")) {
+		message = await response.clone().text();
+	}
+	if (isInputTooLong(message, typeof code === "string" ? code : undefined)) {
+		return false;
+	}
+	return !serverError || /\b(image|vision)/i.test(message);
 }
 
 /**
@@ -5290,6 +5317,41 @@ export async function proxyWithAccount(
 		let retrySourceRequest = providerRequest;
 		let retryTransformedTemplate = retryRequest;
 
+		// A text-only model rejects a request with images, and history resends
+		// them every turn, so a rejected send is repeated once without them. The
+		// template is replaced too: a later resend must not put them back. Only
+		// an OpenAI-format body can hold the image parts this removes.
+		const resendWithoutImages = async (): Promise<void> => {
+			if (irreversibleSearchDispatchCommitted() || rawResponse.status < 400) {
+				return;
+			}
+			const sent = await retryTransformedTemplate.clone().text();
+			if (!sent.includes('"image_url"')) return;
+			const textOnlyBody = JSON.parse(sent);
+			if (
+				!omitImagesFromOpenAIRequest(textOnlyBody) ||
+				!(await mayBeImageRejection(rawResponse, readAttemptBoundJson))
+			) {
+				return;
+			}
+			log.info(
+				`Upstream rejected a request with images for account=${account.name} model=${currentTransportModel}, retrying without them`,
+			);
+			retryTransformedTemplate = new Request(retryTransformedTemplate.url, {
+				method: retryTransformedTemplate.method,
+				headers: retryTransformedTemplate.headers,
+				body: JSON.stringify(textOnlyBody),
+				signal: req.signal,
+			});
+			cancelDiscardedResponseBody(rawResponse);
+			rawResponse = await executeCacheAwareProviderAttempt(
+				retryTransformedTemplate.clone(),
+				currentReplayBody,
+				currentCacheIdentityHasCacheControl,
+				currentTransportModel,
+			);
+		};
+
 		// Make the request, or unwrap a provider response produced during transform.
 		// Both paths first replace/discard cache staging for this physical attempt.
 		let rawResponse = await executeCacheAwareProviderAttempt(
@@ -5656,43 +5718,7 @@ export async function proxyWithAccount(
 			}
 		}
 
-		// A text-only model rejects a request with images, and history resends
-		// them every turn. Retry this attempt once without them. Only an
-		// OpenAI-format body can hold the image parts this removes.
-		if (
-			!irreversibleSearchDispatchCommitted() &&
-			rawResponse.status === 400 &&
-			retryBodyText.includes('"image_url"')
-		) {
-			const textOnlyBody = JSON.parse(retryBodyText);
-			if (
-				omitImagesFromOpenAIRequest(textOnlyBody) &&
-				(await mayBeImageRejection(rawResponse, readAttemptBoundJson))
-			) {
-				if (
-					cacheControlRejectors.has(
-						cacheControlRejectorKey(account.id, transformedModel),
-					)
-				) {
-					stripCacheControlFromOpenAIRequest(textOnlyBody);
-				}
-				log.info(
-					`Upstream rejected a request with images for account=${account.name} model=${transformedModel}, retrying without them`,
-				);
-				cancelDiscardedResponseBody(rawResponse);
-				rawResponse = await executeCacheAwareProviderAttempt(
-					new Request(transformedRequest.url, {
-						method: transformedRequest.method,
-						headers: transformedRequest.headers,
-						body: JSON.stringify(textOnlyBody),
-						signal: req.signal,
-					}),
-					currentReplayBody,
-					currentCacheIdentityHasCacheControl,
-					currentTransportModel,
-				);
-			}
-		}
+		await resendWithoutImages();
 
 		// Behavior 2 (KTD6/KTD13 rejected-id repair): upstream can reject the
 		// gateway-supplied previous_response_id with a recognized 400/404
@@ -7111,6 +7137,7 @@ export async function proxyWithAccount(
 								continue;
 							throw error;
 						}
+						await resendWithoutImages();
 						rawFailureClassification = await handleRawAttemptFailure(
 							rawResponse,
 							nextModel,

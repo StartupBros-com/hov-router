@@ -247,6 +247,7 @@ describe("proxyWithAccount upstream that rejects images", () => {
 	it.each([
 		"This model's maximum context length is 100 tokens",
 		"litellm.ContextWindowExceededError: too many tokens",
+		"This model's maximum prompt length is 100 but the request contains 200",
 	])("does not retry a context overflow: %s", async (message) => {
 		const { upstreamBodies } = await runProxyCapturingBodies(
 			imageRequest,
@@ -255,6 +256,87 @@ describe("proxyWithAccount upstream that rejects images", () => {
 			makeProxyContext("openai-compatible"),
 		);
 		expect(upstreamBodies).toHaveLength(1);
+	});
+
+	it("sends all-text content as one string on the retry", async () => {
+		const { upstreamBodies } = await runProxyCapturingBodies(
+			imageRequest,
+			[rejection("content must be a string"), completion()],
+			account("acc-strings-only"),
+			makeProxyContext("openai-compatible"),
+		);
+		const messages = upstreamBodies[1].messages as Array<{ content: unknown }>;
+		expect(messages[0].content).toBe(
+			"what is this[image not sent: the upstream rejected this request with images]",
+		);
+	});
+
+	it.each([
+		[415, "Unsupported media type"],
+		[422, "value is not a valid string"],
+		[500, "this model does not support image input"],
+		[503, "vision is not enabled"],
+	])("retries a %i that may be about the images", async (status, message) => {
+		const { upstreamBodies } = await runProxyCapturingBodies(
+			imageRequest,
+			[rejection(message, status), completion()],
+			account(`acc-${status}`),
+			makeProxyContext("openai-compatible"),
+		);
+		expect(upstreamBodies.map(sentImages)).toEqual([true, false]);
+	});
+
+	it.each([
+		[500, "Internal server error"],
+		[401, "no access to image models"],
+	])("does not retry a %i: %s", async (status, message) => {
+		const { upstreamBodies } = await runProxyCapturingBodies(
+			imageRequest,
+			[rejection(message, status)],
+			account(`acc-no-retry-${status}`),
+			makeProxyContext("openai-compatible"),
+		);
+		expect(upstreamBodies.every(sentImages)).toBe(true);
+	});
+
+	it("leaves the images out of a later resend of the same attempt", async () => {
+		const { upstreamBodies } = await runProxyCapturingBodies(
+			imageRequest,
+			[
+				rejection("unknown variant image_url"),
+				rejection("overloaded", 529),
+				completion(),
+			],
+			account("acc-overloaded"),
+			makeProxyContext("openai-compatible"),
+		);
+		expect(upstreamBodies.map(sentImages)).toEqual([true, false, false]);
+	});
+
+	it("retries a fallback model without images too", async () => {
+		const withFallback = account("acc-fallback");
+		withFallback.model_mappings = JSON.stringify({
+			sonnet: ["first-model", "text-only-model"],
+		});
+		const { upstreamBodies } = await runProxyCapturingBodies(
+			imageRequest,
+			[
+				jsonResponse(
+					{ error: { code: "model_not_found", message: "model not found" } },
+					404,
+				),
+				rejection("unknown variant image_url"),
+				completion(),
+			],
+			withFallback,
+			makeProxyContext("openai-compatible"),
+		);
+		expect(upstreamBodies.map((body) => body.model)).toEqual([
+			"first-model",
+			"text-only-model",
+			"text-only-model",
+		]);
+		expect(upstreamBodies.map(sentImages)).toEqual([true, true, false]);
 	});
 
 	it("does not retry a rejected request that carried no image", async () => {

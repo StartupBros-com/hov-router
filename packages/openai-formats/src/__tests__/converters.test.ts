@@ -1389,12 +1389,7 @@ describe("convertAnthropicRequestToOpenAI — images and documents", () => {
 				},
 			]),
 		).toEqual([
-			{
-				role: "user",
-				content: [
-					{ type: "text", text: "[image not sent: unsupported image source]" },
-				],
-			},
+			{ role: "user", content: "[image not sent: unsupported image source]" },
 		]);
 	});
 
@@ -1483,12 +1478,28 @@ describe("convertAnthropicRequestToOpenAI — images and documents", () => {
 			messages: [{ role: "user", content: [png] }],
 		} as unknown as AnthropicRequest);
 		expect(omitImagesFromOpenAIRequest(request)).toBe(true);
-		expect(request.messages[0].content).toEqual([
-			{
-				type: "text",
-				text: "[image not sent: the upstream rejected this request with images]",
-			},
-		]);
+		// Some servers take only a string, so no all-text array is left behind.
+		expect(request.messages[0].content).toBe(
+			"[image not sent: the upstream rejected this request with images]",
+		);
 		expect(omitImagesFromOpenAIRequest(request)).toBe(false);
+	});
+
+	it("keeps the parts of a message that carries a cache marker", () => {
+		const request = convertAnthropicRequestToOpenAI({
+			model: "m",
+			max_tokens: 10,
+			messages: [
+				{
+					role: "user",
+					content: [
+						png,
+						{ type: "text", text: "x", cache_control: { type: "ephemeral" } },
+					],
+				},
+			],
+		} as unknown as AnthropicRequest);
+		omitImagesFromOpenAIRequest(request);
+		expect(request.messages[0].content).toHaveLength(2);
 	});
 });

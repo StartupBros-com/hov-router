@@ -110,6 +110,18 @@ function toOpenAIImagePart(block: unknown): OpenAIContentPart {
 }
 
 /**
+ * Join an array left with nothing but text: some servers take only a string.
+ * Parts that carry a cache marker stay parts.
+ */
+function joinTextOnly(
+	parts: OpenAIContentPart[],
+): string | OpenAIContentPart[] {
+	return parts.every((part) => part.type === "text" && !part.cache_control)
+		? parts.map((part) => part.text).join("")
+		: parts;
+}
+
+/**
  * Replace every image part with a note, for an upstream that rejected them.
  * Returns whether the request had any.
  */
@@ -117,11 +129,15 @@ export function omitImagesFromOpenAIRequest(body: OpenAIRequest): boolean {
 	let omitted = false;
 	for (const msg of Array.isArray(body.messages) ? body.messages : []) {
 		if (!Array.isArray(msg.content)) continue;
-		msg.content = msg.content.map((part) => {
-			if (part.type !== "image_url") return part;
-			omitted = true;
-			return { type: "text", text: IMAGE_REJECTED };
-		});
+		if (!msg.content.some((part) => part.type === "image_url")) continue;
+		omitted = true;
+		msg.content = joinTextOnly(
+			msg.content.map((part) =>
+				part.type === "image_url"
+					? { type: "text", text: IMAGE_REJECTED }
+					: part,
+			),
+		);
 	}
 	return omitted;
 }
@@ -335,13 +351,15 @@ export function convertAnthropicRequestToOpenAI(
 
 				let content: OpenAIMessage["content"];
 				if (hasImage) {
-					content = message.content.flatMap((part) => {
-						if ((part as { type: string }).type === "image") {
-							return toOpenAIImagePart(part);
-						}
-						const text = toTextBlock(part);
-						return text ? toTextPart(text) : [];
-					});
+					content = joinTextOnly(
+						message.content.flatMap((part) => {
+							if ((part as { type: string }).type === "image") {
+								return toOpenAIImagePart(part);
+							}
+							const text = toTextBlock(part);
+							return text ? toTextPart(text) : [];
+						}),
+					);
 				} else if (hasCacheControl) {
 					content = textBlocks.map(toTextPart);
 				} else {
