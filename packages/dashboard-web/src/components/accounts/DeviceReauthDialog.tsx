@@ -11,7 +11,24 @@ import {
 	DialogTitle,
 } from "../ui/dialog";
 
-interface QwenReauthDialogProps {
+const DEVICE_FLOWS = {
+	Codex: {
+		start: async (accountId: string) => {
+			const { verificationUrl, ...rest } = await api.initCodexReauth({
+				accountId,
+			});
+			return { ...rest, authUrl: verificationUrl };
+		},
+		getStatus: (sessionId: string) => api.getCodexAuthStatus(sessionId),
+	},
+	Qwen: {
+		start: (accountId: string) => api.initQwenReauth({ accountId }),
+		getStatus: (sessionId: string) => api.getQwenAuthStatus(sessionId),
+	},
+};
+
+interface DeviceReauthDialogProps {
+	provider: keyof typeof DEVICE_FLOWS;
 	account: Account | null;
 	isOpen: boolean;
 	onClose: () => void;
@@ -20,12 +37,13 @@ interface QwenReauthDialogProps {
 
 type Step = "idle" | "pending" | "complete" | "error";
 
-export function QwenReauthDialog({
+export function DeviceReauthDialog({
+	provider,
 	account,
 	isOpen,
 	onClose,
 	onSuccess,
-}: QwenReauthDialogProps) {
+}: DeviceReauthDialogProps) {
 	const [step, setStep] = useState<Step>("idle");
 	const [authUrl, setAuthUrl] = useState("");
 	const [userCode, setUserCode] = useState("");
@@ -54,7 +72,7 @@ export function QwenReauthDialog({
 		setError("");
 
 		try {
-			const result = await api.initQwenReauth({ accountId: account.id });
+			const result = await DEVICE_FLOWS[provider].start(account.id);
 			sessionIdRef.current = result.sessionId;
 			setAuthUrl(result.authUrl);
 			setUserCode(result.userCode);
@@ -63,7 +81,9 @@ export function QwenReauthDialog({
 
 			pollIntervalRef.current = setInterval(async () => {
 				try {
-					const status = await api.getQwenAuthStatus(sessionIdRef.current);
+					const status = await DEVICE_FLOWS[provider].getStatus(
+						sessionIdRef.current,
+					);
 					if (status.status === "complete") {
 						stopPolling();
 						setStep("complete");
@@ -101,19 +121,18 @@ export function QwenReauthDialog({
 		<Dialog open={isOpen} onOpenChange={(open) => !open && handleClose()}>
 			<DialogContent>
 				<DialogHeader>
-					<DialogTitle>Re-authenticate Qwen Account</DialogTitle>
+					<DialogTitle>{`Re-authenticate ${provider} Account`}</DialogTitle>
 					<DialogDescription>
 						{account?.name
 							? `Re-authenticate "${account.name}". All account metadata (usage stats, priority, settings) will be preserved.`
-							: "Re-authenticate Qwen account."}
+							: `Re-authenticate ${provider} account.`}
 					</DialogDescription>
 				</DialogHeader>
 
 				<div className="py-4">
 					{step === "idle" && (
 						<p className="text-sm text-muted-foreground">
-							Click the button below to start the Qwen device flow. A browser
-							window will open for you to authorize.
+							{`Click the button below to start the ${provider} device flow. A browser window will open for you to authorize.`}
 						</p>
 					)}
 

@@ -78,6 +78,45 @@ export interface CreatedAccountIdentity {
 	readonly provider: string;
 }
 
+/** Validated mappings as stored JSON, or null when none were given. */
+function serializeModelMappings(
+	modelMappings: ModelMapping | null | undefined,
+): string | null {
+	return modelMappings && Object.keys(modelMappings).length > 0
+		? JSON.stringify(validateAndSanitizeModelMappings(modelMappings))
+		: null;
+}
+
+/** Best-effort: ask each local server to reload one account's tokens. */
+async function requestTokenReload(
+	accountId: string,
+	localControlSecret: string,
+): Promise<void> {
+	for (const port of [8080, 8081]) {
+		try {
+			const response = await fetch(
+				`http://localhost:${port}/api/accounts/${accountId}/reload`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"x-hov-router-local-control-secret": localControlSecret,
+					},
+				},
+			);
+			if (response.ok) {
+				console.log(`✓ Token reload successful on port ${port}`);
+			} else {
+				console.log(
+					`✗ Server not responding on port ${port} (${response.status})`,
+				);
+			}
+		} catch {
+			console.log(`✗ No server running on port ${port}`);
+		}
+	}
+}
+
 export function toCreatedAccountIdentity(
 	account: CreatedAccountIdentity,
 ): CreatedAccountIdentity {
@@ -225,11 +264,7 @@ export async function createNanoGPTAccount(
 	if (customEndpoint) {
 		validatedEndpoint = validateEndpointUrl(customEndpoint, "custom endpoint");
 	}
-	let validatedModelMappings = null;
-	if (modelMappings && Object.keys(modelMappings).length > 0) {
-		const validatedMappings = validateAndSanitizeModelMappings(modelMappings);
-		validatedModelMappings = JSON.stringify(validatedMappings);
-	}
+	const validatedModelMappings = serializeModelMappings(modelMappings);
 	await dbOps.getAdapter().run(
 		`INSERT INTO accounts (
 			id, name, provider, api_key, refresh_token, access_token,
@@ -268,11 +303,7 @@ async function createKiloAccount(
 	const now = Date.now();
 	const validatedApiKey = validateApiKey(apiKey, "Kilo API key");
 	const validatedPriority = validatePriority(priority, "priority");
-	let validatedModelMappings = null;
-	if (modelMappings && Object.keys(modelMappings).length > 0) {
-		const validated = validateAndSanitizeModelMappings(modelMappings);
-		validatedModelMappings = JSON.stringify(validated);
-	}
+	const validatedModelMappings = serializeModelMappings(modelMappings);
 	await dbOps.getAdapter().run(
 		`INSERT INTO accounts (
 			id, name, provider, api_key, refresh_token, access_token,
@@ -311,11 +342,7 @@ async function createAlibabaCodingPlanAccount(
 	const now = Date.now();
 	const validatedApiKey = validateApiKey(apiKey, "Alibaba Coding Plan API key");
 	const validatedPriority = validatePriority(priority, "priority");
-	let validatedModelMappings = null;
-	if (modelMappings && Object.keys(modelMappings).length > 0) {
-		const validated = validateAndSanitizeModelMappings(modelMappings);
-		validatedModelMappings = JSON.stringify(validated);
-	}
+	const validatedModelMappings = serializeModelMappings(modelMappings);
 	await dbOps.getAdapter().run(
 		`INSERT INTO accounts (
 			id, name, provider, api_key, refresh_token, access_token,
@@ -358,11 +385,7 @@ async function createOpenRouterAccount(
 	const now = Date.now();
 	const validatedApiKey = validateApiKey(apiKey, "OpenRouter API key");
 	const validatedPriority = validatePriority(priority, "priority");
-	let validatedModelMappings = null;
-	if (modelMappings && Object.keys(modelMappings).length > 0) {
-		const validatedMappings = validateAndSanitizeModelMappings(modelMappings);
-		validatedModelMappings = JSON.stringify(validatedMappings);
-	}
+	const validatedModelMappings = serializeModelMappings(modelMappings);
 	await dbOps.getAdapter().run(
 		`INSERT INTO accounts (
 			id, name, provider, api_key, refresh_token, access_token,
@@ -417,11 +440,7 @@ async function createAnthropicCompatibleAccount(
 		validatedEndpoint = validateEndpointUrl(customEndpoint, "custom endpoint");
 	}
 
-	let validatedModelMappings = null;
-	if (modelMappings && Object.keys(modelMappings).length > 0) {
-		const validatedMappings = validateAndSanitizeModelMappings(modelMappings);
-		validatedModelMappings = JSON.stringify(validatedMappings);
-	}
+	const validatedModelMappings = serializeModelMappings(modelMappings);
 
 	await dbOps.getAdapter().run(
 		`INSERT INTO accounts (
@@ -457,11 +476,7 @@ async function createZaiAccount(
 
 	const validatedApiKey = validateApiKey(apiKey, "z.ai API key");
 	const validatedPriority = validatePriority(priority, "priority");
-	let validatedModelMappings = null;
-	if (modelMappings && Object.keys(modelMappings).length > 0) {
-		const validated = validateAndSanitizeModelMappings(modelMappings);
-		validatedModelMappings = JSON.stringify(validated);
-	}
+	const validatedModelMappings = serializeModelMappings(modelMappings);
 
 	await dbOps.getAdapter().run(
 		`INSERT INTO accounts (
@@ -2409,29 +2424,7 @@ async function reauthenticateQwenAccount(
 	// gate even when API-key auth is enabled.
 	console.log("\nNotifying running servers to reload tokens...");
 	const localControlSecret = config.getLocalControlSecret();
-	for (const port of [8080, 8081]) {
-		try {
-			const response = await fetch(
-				`http://localhost:${port}/api/accounts/${account.id}/reload`,
-				{
-					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						"x-hov-router-local-control-secret": localControlSecret,
-					},
-				},
-			);
-			if (response.ok) {
-				console.log(`✓ Token reload successful on port ${port}`);
-			} else {
-				console.log(
-					`✗ Server not responding on port ${port} (${response.status})`,
-				);
-			}
-		} catch {
-			console.log(`✗ No server running on port ${port}`);
-		}
-	}
+	await requestTokenReload(account.id, localControlSecret);
 
 	return {
 		success: true,
@@ -2752,38 +2745,12 @@ export async function reauthenticateAccount(
 	 * Notify running servers to reload tokens for an account
 	 */
 	async function notifyServersToReload(accountId: string): Promise<void> {
-		const defaultPort = 8080;
-		const testPort = 8081;
-
 		// The local-control-secret (issue #216) lets this notification through
 		// AuthService's HTTP gate even when API-key auth is enabled — the CLI
 		// and the server both resolve it from the same on-disk config file, so
 		// this never involves handling a real API key.
 		const localControlSecret = config.getLocalControlSecret();
 
-		for (const port of [defaultPort, testPort]) {
-			try {
-				const response = await fetch(
-					`http://localhost:${port}/api/accounts/${accountId}/reload`,
-					{
-						method: "POST",
-						headers: {
-							"Content-Type": "application/json",
-							"x-hov-router-local-control-secret": localControlSecret,
-						},
-					},
-				);
-
-				if (response.ok) {
-					console.log(`✓ Token reload successful on port ${port}`);
-				} else {
-					console.log(
-						`✗ Server not responding on port ${port} (${response.status})`,
-					);
-				}
-			} catch (_error) {
-				console.log(`✗ No server running on port ${port}`);
-			}
-		}
+		await requestTokenReload(accountId, localControlSecret);
 	}
 }
