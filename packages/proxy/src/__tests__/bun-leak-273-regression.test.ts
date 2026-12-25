@@ -120,7 +120,7 @@ describe("issue #273 — Group A: helper contract", () => {
 // This is a census, not a ceiling: a new body-replacing retry legitimately adds
 // a site, and the count moves with it in the same commit. What the guard
 // catches is a site DISAPPEARING (a leak) or being added without the drain.
-// 18 helper invocations: one delegation from discardUpstreamBody plus 17
+// 19 helper invocations: one delegation from discardUpstreamBody plus 18
 // owned-response release sites. The count was 22 until the GPT-5.6
 // explicit-cache-breakpoint retry was removed (Refs #730): its site drained
 // the rejected response only before that retry, so with the retry gone the
@@ -128,8 +128,10 @@ describe("issue #273 — Group A: helper contract", () => {
 // 21 to 18 when the four same-account replays (advisor results, thinking
 // signatures, Codex reasoning, clear_thinking edits) were folded into
 // replaySameAccountWithBody: each still drains the rejected response before
-// its replay, now through that helper's single call site. Three are recent
+// its replay, now through that helper's single call site. Four are recent
 // additions:
+//   - Retry without images: a rejected OpenAI-format request that holds images
+//     is drained before it is sent once more without them.
 //   - Advisor-result backstop (#439): when upstream rejects advisor results
 //     another account encrypted, the rejected response is drained before the
 //     same-account retry with every advisor result removed, through the
@@ -154,7 +156,7 @@ describe("issue #273 — Group A: helper contract", () => {
 //     in this file, not a double-drain of one response.
 // This specifically guards outer winner arbitration and request-budget
 // exits from regressing to Bun's ineffective direct body.cancel path.
-const EXPECTED_DRAIN_INVOCATION_COUNT = 18;
+const EXPECTED_DRAIN_INVOCATION_COUNT = 19;
 
 describe("issue #273 — Group B: call-site coverage in proxy-operations.ts", () => {
 	it("proxy-operations.ts has the expected drain-backed helper invocations", () => {
