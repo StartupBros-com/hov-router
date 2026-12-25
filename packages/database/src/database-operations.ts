@@ -1354,7 +1354,7 @@ OAuth tokens will need to be re-authenticated.
 	 * when the holds change or the reading narrows a hold from a billed
 	 * response.
 	 */
-	private async applyReadingToExtraUsageHolds(
+	async applyReadingToExtraUsageHolds(
 		accountId: string,
 		windows: import("@hov-router/types").CanonicalUsageWindow[],
 		readingAt: number,

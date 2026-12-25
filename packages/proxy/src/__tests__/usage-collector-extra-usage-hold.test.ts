@@ -327,3 +327,104 @@ describe("the stored switch, not a copy taken at selection, gates the hold", () 
 		}
 	});
 });
+
+describe("a response whose headers report a full window holds the login", () => {
+	const RESET_S = Math.floor(Date.now() / 1000) + 3600;
+	const full = (
+		window: "5h" | "7d",
+		utilization: string,
+		reset: number = RESET_S,
+	) => ({
+		[`anthropic-ratelimit-unified-${window}-utilization`]: utilization,
+		[`anthropic-ratelimit-unified-${window}-reset`]: String(reset),
+	});
+
+	/** Record one reply on a fresh database; returns the holds it stored. */
+	async function holdsAfter(
+		headers: Record<string, string>,
+		switchOn = 1,
+	): Promise<Array<{ windowKey: string; scope: string; resetsAtMs: number }>> {
+		const realDb = new DatabaseOperations(":memory:", { cacheSize: -2048 });
+		const realWriter = new AsyncDbWriter();
+		const realCollector = new UsageCollector(
+			realDb,
+			realWriter,
+			() => false,
+			() => {},
+		);
+		try {
+			await realDb
+				.getAdapter()
+				.run(
+					"INSERT INTO accounts (id, name, provider, created_at, auto_pause_on_overage_enabled) VALUES (?, 'claude', 'anthropic', 1, ?)",
+					[ACCOUNT_ID, switchOn],
+				);
+			realCollector.handleStart({
+				type: "start",
+				messageId: "message-full-window",
+				requestId: "request-full-window",
+				accountId: ACCOUNT_ID,
+				method: "POST",
+				path: "/v1/messages",
+				timestamp: Date.now(),
+				requestHeaders: {},
+				requestBody: null,
+				project: null,
+				responseStatus: 200,
+				responseHeaders: { "content-type": "application/json", ...headers },
+				isStream: false,
+				accountBillingType: null,
+				accountName: "claude",
+				agentUsed: null,
+				comboName: null,
+				apiKeyId: null,
+				apiKeyName: null,
+				retryAttempt: 0,
+				failoverAttempts: 0,
+				providerName: "anthropic",
+				accounting: {
+					accountGeneration: 1,
+					provider: "anthropic",
+					model: "claude-opus-5-5",
+					nativeCache: true,
+					internal: false,
+				},
+			} as StartMessage);
+			await realCollector.handleEnd({
+				type: "end",
+				requestId: "request-full-window",
+				success: true,
+				responseBody: REPLY,
+			});
+			await realCollector.drain();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const inputs = await realDb.getExtraUsageHoldInputs(ACCOUNT_ID);
+			return inputs?.holds?.holds ?? [];
+		} finally {
+			realCollector.dispose();
+			await realWriter.dispose();
+			await realDb.close();
+		}
+	}
+
+	it.each([
+		["5h", "1.0", "five_hour"],
+		["7d", "1.01", "seven_day"],
+	] as const)("holds on a full %s window", async (window, value, windowKey) => {
+		expect(await holdsAfter(full(window, value))).toMatchObject([
+			{ windowKey, scope: "account", resetsAtMs: RESET_S * 1000 },
+		]);
+	});
+
+	it.each([
+		["below full", full("5h", "0.99")],
+		["no reset", { "anthropic-ratelimit-unified-5h-utilization": "1.0" }],
+		["a past reset", full("5h", "1.0", 1_000_000)],
+	])("writes no hold with %s", async (_case, headers) => {
+		expect(await holdsAfter(headers)).toEqual([]);
+	});
+
+	it("writes no hold with the switch off", async () => {
+		expect(await holdsAfter(full("5h", "1.0"), 0)).toEqual([]);
+	});
+});

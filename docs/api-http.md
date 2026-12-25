@@ -286,7 +286,7 @@ curl http://localhost:8080/api/accounts
 ```
 
 - `extraUsage.state` is the login's extra-usage setting at Anthropic, read from its cached usage reading: `spend.enabled`, or `extra_usage.is_enabled` when the reading has no `spend`. `unknown` means there is no cached reading, the reading is older than 3 minutes, or Anthropic reported off with a `disabled_reason` the router does not map. Do not treat `unknown` as off. `readingAt` is when the cached reading was taken (milliseconds), or `null` when there is none.
-- `extraUsageHolds` lists the holds from usage readings that stop the router sending this login a request Anthropic would bill as extra usage. A hold with `scope` `"account"` comes from a spent `five_hour` or `seven_day` limit and covers every model. A hold with `scope` `"family"` comes from a spent weekly per-model limit and covers the models of `modelFamily`. A hold ends at `resetsAtMs`, and only holds whose reset is still ahead are listed. The list is empty while the switch (`autoPauseOnOverageEnabled`) is off.
+- `extraUsageHolds` lists the holds from usage readings and response headers that stop the router sending this login a request Anthropic would bill as extra usage. A hold with `scope` `"account"` comes from a spent `five_hour` or `seven_day` limit and covers every model. A hold with `scope` `"family"` comes from a spent weekly per-model limit and covers the models of `modelFamily`. A hold ends at `resetsAtMs`, and only holds whose reset is still ahead are listed. The list is empty while the switch (`autoPauseOnOverageEnabled`) is off.
 - `extraUsageBilledHold` is set while the switch is on and the login is paused because a response was billed to extra usage (`pauseReason` `"overage"`); otherwise it is `null`. `billedAt` is when that response arrived and `family` its model family. Both are `null` for a pause from before the router recorded them.
 
 ---
@@ -603,6 +603,7 @@ Turn the extra-usage switch on or off for a Claude login. The route and the `aut
 While the switch is on, the router does not send the login a request for a model a hold covers (`extraUsageHolds` and `extraUsageBilledHold` under [`GET /api/accounts`](#get-apiaccounts)):
 
 - A usage reading that shows a limit spent holds the models that limit covers until its reset.
+- Response headers that report the login's five-hour or weekly limit full hold every model until its reset, without waiting for the next usage reading.
 - A response Anthropic bills to extra usage pauses the login with `pauseReason` `"overage"`.
 
 Turning the switch on also holds the limits that a cached reading no older than 3 minutes already shows spent; an older reading, or none, starts no hold until the next poll. Turning it off clears the holds and ends an `"overage"` pause; a pause for any other reason stays. Posting the value already stored changes nothing.

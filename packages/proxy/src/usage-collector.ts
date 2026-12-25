@@ -4,6 +4,7 @@ import {
 	cacheOutcomeFromTokens,
 	estimateCostUSD,
 	formatXaiCacheCanary,
+	fullWindowsFromHeaders,
 	getModelFamily,
 	isModelPriced,
 	SseFrameBuffer,
@@ -1495,6 +1496,32 @@ export class UsageCollector {
 			state.billingType = msg.accountBillingType;
 		} else {
 			state.billingType = getDefaultBillingType(msg.providerName);
+		}
+
+		// A full window on a response not yet billed to extra usage: hold before
+		// the next request is billed, rather than at the next usage reading.
+		if (
+			overageInUse !== "true" &&
+			msg.accountId &&
+			msg.accountId !== NO_ACCOUNT_ID
+		) {
+			const now = Date.now();
+			const windows = fullWindowsFromHeaders(msg.responseHeaders, now);
+			if (windows.length > 0) {
+				const accountId = msg.accountId;
+				void this.dbOps
+					.applyReadingToExtraUsageHolds(
+						accountId,
+						windows,
+						now,
+						msg.accounting?.accountGeneration ?? undefined,
+					)
+					.catch((err) =>
+						log.warn(
+							`Failed to hold account '${msg.accountName || "unknown"}' (${accountId}) on a full usage window: ${err}`,
+						),
+					);
+			}
 		}
 
 		this.requests.set(msg.requestId, state);

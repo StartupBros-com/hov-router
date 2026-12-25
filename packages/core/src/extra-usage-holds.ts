@@ -28,6 +28,39 @@ function isHoldingWindow(window: CanonicalUsageWindow, now: number): boolean {
 	);
 }
 
+const UNIFIED_HEADER_WINDOWS = [
+	["5h", "five_hour"],
+	["7d", "seven_day"],
+] as const;
+
+/**
+ * The login-wide windows a Claude response's headers report as full. Their
+ * utilization is a fraction and their reset is in epoch seconds. A window
+ * short of full or without a reset ahead is left out, so these can only start
+ * or extend a hold, never end one.
+ */
+export function fullWindowsFromHeaders(
+	headers: Readonly<Record<string, string | undefined>>,
+	now: number,
+): CanonicalUsageWindow[] {
+	return UNIFIED_HEADER_WINDOWS.flatMap(([header, windowKey]) => {
+		const prefix = `anthropic-ratelimit-unified-${header}`;
+		const utilization = Number(headers[`${prefix}-utilization`]);
+		const resetsAtMs = Number(headers[`${prefix}-reset`]) * 1000;
+		if (!(utilization >= 1 && resetsAtMs > now)) return [];
+		return [
+			{
+				windowKey,
+				utilization: utilization * 100,
+				resetsAtMs,
+				scope: "account" as const,
+				modelFamily: null,
+				active: true,
+			},
+		];
+	});
+}
+
 function byWindowKey(a: ExtraUsageHold, b: ExtraUsageHold): number {
 	return a.windowKey < b.windowKey ? -1 : a.windowKey > b.windowKey ? 1 : 0;
 }
