@@ -255,14 +255,18 @@ describe("isAllowedChatGptHost", () => {
 
 		it("are kept for a limited number of sessions", () => {
 			const jar = new ChatGptCloudflareCookieJar();
-			for (let i = 0; i <= 2_000; i++) {
+			const start = (i: number) =>
 				jar.captureFromResponse(
 					url,
 					makeSetCookieResponse([`__oailb=b${i}; Path=/`]),
 					session("acct-1", `s${i}`),
 				);
-			}
-			expect(sent(jar, session("acct-1", "s0"))).toEqual([]);
+			for (let i = 0; i < 2_000; i++) start(i);
+			// Still in use, though the server set its cookie first.
+			sent(jar, session("acct-1", "s0"));
+			start(2_000);
+			expect(sent(jar, session("acct-1", "s0"))).toEqual(["__oailb=b0"]);
+			expect(sent(jar, session("acct-1", "s1"))).toEqual([]);
 			expect(sent(jar, session("acct-1", "s2000"))).toEqual(["__oailb=b2000"]);
 		});
 	});

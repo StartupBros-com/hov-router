@@ -371,6 +371,7 @@ const CODEX_ERROR_TYPE_BY_CODE: Record<string, string> = {
 	cyber_policy: "invalid_request_error",
 	bio_policy: "invalid_request_error",
 	invalid_prompt: "invalid_request_error",
+	misalignment_policy_violation: "invalid_request_error",
 	// Limits on one tool or one turn. The account itself still has room, so
 	// they must not read as a rate limit, which would bench it.
 	tool_rate_limit_exceeded: "api_error",
@@ -3450,7 +3451,12 @@ export class CodexProvider extends BaseProvider {
 		if (typeof system === "string") return system;
 		// Array of content blocks
 		return system
-			.filter((b) => b.type === "text" && !isClaudeCodeBillingLine(b.text))
+			.filter(
+				(b) =>
+					b.type === "text" &&
+					typeof b.text === "string" &&
+					!isClaudeCodeBillingLine(b.text),
+			)
 			.map((b) => b.text)
 			.join("\n\n");
 	}

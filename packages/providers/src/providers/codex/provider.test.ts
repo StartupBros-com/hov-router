@@ -7329,6 +7329,8 @@ it("leaves Claude Code's billing line out of the instructions", async () => {
 						type: "text",
 						text: "x-anthropic-billing-header: cc_version=2.1.358.32e; cc_entrypoint=cli;",
 					},
+					// A client that leaves the text out must not break the request.
+					{ type: "text" },
 					{ type: "text", text: "You are a helper." },
 				],
 				messages: [{ role: "user", content: "hi" }],
@@ -7391,6 +7393,7 @@ describe("CodexProvider upstream error code classification", () => {
 	it.each([
 		"invalid_prompt",
 		"bio_policy",
+		"misalignment_policy_violation",
 	])("maps %s to invalid_request_error, so clients do not retry it", async (code) => {
 		const { status, body } = await errorForCode(code);
 		expect(body.error.type).toBe("invalid_request_error");

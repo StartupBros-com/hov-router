@@ -32,7 +32,7 @@ const ALLOWED_COOKIE_NAMES = new Set([
 // router, they would pin every login and conversation to the same backend.
 const ROUTING_COOKIE_NAMES = new Set(["__cflb", "__oailb"]);
 
-/** Conversations whose routing cookies are kept; the oldest go first. */
+/** Conversations whose routing cookies are kept; the longest unused go first. */
 const MAX_ROUTING_SCOPES = 2_000;
 
 function isAllowedCookieName(name: string): boolean {
@@ -131,9 +131,16 @@ export class ChatGptCloudflareCookieJar {
 		if (!host) return;
 
 		const now = this.now();
+		const scope = routingScope(host, headers);
+		const routing = this.routingCookies.get(scope);
+		if (routing) {
+			// Set again, so the map stays ordered by last use.
+			this.routingCookies.delete(scope);
+			this.routingCookies.set(scope, routing);
+		}
 		const own = [
 			...(this.cookiesByHost.get(host) ?? []),
-			...(this.routingCookies.get(routingScope(host, headers)) ?? []),
+			...(routing ?? []),
 		].filter(([, cookie]) => cookie.expiresAt > now);
 		if (own.length === 0) return;
 
