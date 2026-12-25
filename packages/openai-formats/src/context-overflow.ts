@@ -7,6 +7,8 @@ const OVERFLOW =
 const LIMIT = /maximum (?:context|prompt) length (?:is|of) ([\d,]+)/i;
 const INPUT_COUNT =
 	/([\d,]+) (?:input tokens|(?:tokens )?in the messages)|messages resulted in ([\d,]+)/i;
+const OUTPUT_COUNT =
+	/([\d,]+) (?:output tokens|(?:tokens )?in the completion)/i;
 
 function tokenCount(match: RegExpMatchArray | null): number | undefined {
 	const digits = match?.[1] ?? match?.[2];
@@ -22,10 +24,12 @@ export function isInputTooLong(message: string, code?: string): boolean {
 	if (OUTPUT_CAP_TOO_LARGE.test(message)) return false;
 	const limit = tokenCount(message.match(LIMIT));
 	const input = tokenCount(message.match(INPUT_COUNT));
-	// Room is needed for the answer too, so an input that fills most of the
-	// window is the part to shrink. One under half of it is not the problem.
-	if (limit !== undefined && input !== undefined && input < limit / 2) {
-		return false;
+	const output = tokenCount(message.match(OUTPUT_COUNT)) ?? 0;
+	// An input that fits can still leave too little room for the answer. It is
+	// the part to shrink only if it fills most of the window and the answer
+	// does not; otherwise the client would compact again and again.
+	if (limit !== undefined && input !== undefined && input <= limit) {
+		if (input < limit / 2 || output > limit / 2) return false;
 	}
 	if (code === "context_length_exceeded") return true;
 	return !SCHEMA_ERROR.test(message) && OVERFLOW.test(message);
