@@ -1805,22 +1805,46 @@ describe("translateAnthropicStreamToResponses usage and terminal status", () => 
 		});
 	});
 
-	test.each([
-		["max_tokens", "max_output_tokens"],
-		["refusal", "content_filter"],
-	])("stop_reason %s ends as response.incomplete", async (stopReason, reason) => {
+	test("stop_reason max_tokens ends as response.incomplete", async () => {
 		const result = terminals(
 			await translate([
 				start({ input_tokens: 1 }),
 				...textBlock,
-				delta(stopReason),
+				delta("max_tokens"),
 				stop,
 			]),
 		);
 		expect(result.map((t) => t.event)).toEqual(["response.incomplete"]);
 		expect(result[0].response.status).toBe("incomplete");
-		expect(result[0].response.incomplete_details).toEqual({ reason });
+		expect(result[0].response.incomplete_details).toEqual({
+			reason: "max_output_tokens",
+		});
 		expect(result[0].response.output).toHaveLength(1);
+	});
+
+	// Codex CLI resends a content_filter turn several times and then fails it.
+	test("a refusal with no text completes with one sentence saying so", async () => {
+		const events = await translate([start({}), delta("refusal"), stop]);
+		const result = terminals(events);
+		expect(result.map((t) => t.event)).toEqual(["response.completed"]);
+		const done = events.filter((e) => e.event === "response.output_item.done");
+		expect(done).toHaveLength(1);
+		const item = {
+			type: "message",
+			role: "assistant",
+			content: [{ type: "output_text", text: "The model declined to answer." }],
+		};
+		expect((done[0].data as { item: unknown }).item).toMatchObject(item);
+		expect(result[0].response.output).toMatchObject([item]);
+	});
+
+	test("a refusal that has text is left as it is", async () => {
+		const result = terminals(
+			await translate([start({}), ...textBlock, delta("refusal"), stop]),
+		);
+		expect(result.map((t) => t.event)).toEqual(["response.completed"]);
+		expect(result[0].response.output).toHaveLength(1);
+		expect(JSON.stringify(result[0].response.output)).not.toContain("declined");
 	});
 
 	test("tool_use stays completed", async () => {

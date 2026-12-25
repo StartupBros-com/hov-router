@@ -4,7 +4,11 @@ import {
 	StreamResourceLimitError,
 } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
-import { toResponsesStatus, toResponsesUsage } from "./response-translator";
+import {
+	REFUSAL_TEXT,
+	toResponsesStatus,
+	toResponsesUsage,
+} from "./response-translator";
 import type { AnthropicUsage } from "./types";
 
 const log = new Logger("openai-responses-adapter");
@@ -29,6 +33,7 @@ interface State {
 	>;
 	usage: AnthropicUsage;
 	stopReason: string | null;
+	sawText: boolean;
 	doneSent: boolean;
 	outputItems: Array<Record<string, unknown>>;
 	streamError: { type: string; message: string } | null;
@@ -108,6 +113,20 @@ function emitDone(
 	state: State,
 ): void {
 	if (state.doneSent) return;
+	if (state.stopReason === "refusal" && !state.sawText) {
+		// Framed as one more upstream text block; no real block has index -1.
+		const index = -1;
+		for (const [type, data] of [
+			["content_block_start", { index, content_block: { type: "text" } }],
+			[
+				"content_block_delta",
+				{ index, delta: { type: "text_delta", text: REFUSAL_TEXT } },
+			],
+			["content_block_stop", { index }],
+		] as const) {
+			processEvent(type, data, controller, state);
+		}
+	}
 	state.doneSent = true;
 
 	const terminal = toResponsesStatus(state.stopReason);
@@ -279,6 +298,7 @@ function processEvent(
 					);
 				}
 				block.text += text;
+				if (text) state.sawText = true;
 
 				emitSse(
 					controller,
@@ -652,6 +672,7 @@ export function translateAnthropicStreamToResponses(
 		toolByBlock: new Map(),
 		usage: { input_tokens: 0, output_tokens: 0 },
 		stopReason: null,
+		sawText: false,
 		doneSent: false,
 		outputItems: [],
 		streamError: null,

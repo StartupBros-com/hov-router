@@ -241,16 +241,29 @@ describe("translateAnthropicResponseToResponses usage and terminal status", () =
 		});
 	});
 
-	test.each([
-		["max_tokens", "max_output_tokens"],
-		["refusal", "content_filter"],
-	])("stop_reason %s is incomplete", (stopReason, reason) => {
+	test("stop_reason max_tokens is incomplete", () => {
 		const result = translateAnthropicResponseToResponses(
-			makeBaseResponse({ stop_reason: stopReason }),
+			makeBaseResponse({ stop_reason: "max_tokens" }),
 			"resp_i",
 			"gpt-5.6-sol",
 		);
 		expect(result.status).toBe("incomplete");
-		expect(result.incomplete_details).toEqual({ reason });
+		expect(result.incomplete_details).toEqual({ reason: "max_output_tokens" });
+	});
+
+	test.each([
+		["no", []],
+		["empty", [{ type: "text" as const, text: "" }]],
+	])("a refusal with %s text completes and says so", (_name, content) => {
+		const result = translateAnthropicResponseToResponses(
+			makeBaseResponse({ stop_reason: "refusal", content }),
+			"resp_r",
+			"gpt-5.6-sol",
+		);
+		expect(result.status).toBe("completed");
+		expect(result.output.at(-1)).toMatchObject({
+			type: "message",
+			content: [{ type: "output_text", text: "The model declined to answer." }],
+		});
 	});
 });

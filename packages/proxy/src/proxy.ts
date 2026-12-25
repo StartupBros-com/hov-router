@@ -172,6 +172,7 @@ import {
 	bindObservedRequestId,
 	forwardObservedRequest,
 } from "./handlers/request-observation";
+import { setProfileOutputLimit } from "./handlers/responses-output-limit";
 import {
 	completeRoutingSelectionStage,
 	freezeRoutingDecisionConstraints,
@@ -1897,6 +1898,12 @@ async function handleProxyCoreImpl(
 		});
 		if (admission.status === "reject") {
 			return createBoundedModelRouteAdmissionResponse(admission);
+		}
+		if (isResponsesAdapterRequest(req.headers, ctx)) {
+			const { maxOutputTokens } = modelRouteResolution.profile;
+			finalRequestBodyContext.mutateParsedJson((body) => {
+				setProfileOutputLimit(body, maxOutputTokens);
+			});
 		}
 		// The body context is authoritative for semantic mutation, but transport
 		// receives this saved buffer. Rematerialize after output clamping.

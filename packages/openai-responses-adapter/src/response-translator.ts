@@ -21,18 +21,21 @@ export function toResponsesUsage(usage: AnthropicUsage): ResponsesUsage {
 	};
 }
 
+/**
+ * A refusal is a finished answer: Codex CLI resends a `content_filter` turn
+ * several times and then fails it. A silent one still needs some text.
+ */
+export const REFUSAL_TEXT = "The model declined to answer.";
+
 export function toResponsesStatus(
 	stopReason: string | null,
 ):
 	| { status: "completed" }
 	| { status: "incomplete"; incomplete_details: ResponsesIncompleteDetails } {
-	if (stopReason === "max_tokens" || stopReason === "refusal") {
+	if (stopReason === "max_tokens") {
 		return {
 			status: "incomplete",
-			incomplete_details: {
-				reason:
-					stopReason === "refusal" ? "content_filter" : "max_output_tokens",
-			},
+			incomplete_details: { reason: "max_output_tokens" },
 		};
 	}
 	return { status: "completed" };
@@ -69,6 +72,19 @@ export function translateAnthropicResponseToResponses(
 			output.push(fcItem);
 			outputIdx++;
 		}
+	}
+
+	if (
+		resp.stop_reason === "refusal" &&
+		!resp.content.some((block) => block.type === "text" && block.text)
+	) {
+		output.push({
+			type: "message",
+			id: `${responseId}_msg_${outputIdx}`,
+			role: "assistant",
+			content: [{ type: "output_text", text: REFUSAL_TEXT }],
+			status: "completed",
+		});
 	}
 
 	return {
