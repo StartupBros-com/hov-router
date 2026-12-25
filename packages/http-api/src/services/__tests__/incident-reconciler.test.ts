@@ -911,6 +911,29 @@ describe("IncidentReconciler & IncidentEventBridge (#1202)", () => {
 	});
 });
 
+describe("account verification hold", () => {
+	it("pages the operator about verification, not organization billing", async () => {
+		const now = Date.UTC(2027, 0, 1);
+		const h = createReconcilerHarness();
+		h.rawDb
+			.prepare(
+				`INSERT INTO accounts (id, name, provider, refresh_token, created_at, rate_limited_reason, rate_limited_at, rate_limited_until)
+				 VALUES ('00000000-0000-4000-8000-000000000001', 'max-primary', 'anthropic', 'rt', ?, 'account_verification_required', ?, ?)`,
+			)
+			.run(now, now, now + 60_000);
+		await h.reconciler.reconcileAccountsAndPools(now);
+		// The bench lapsing is not a recovery.
+		await h.reconciler.reconcileAccountsAndPools(now + 120_000);
+
+		const open = (await h.engine.list(50, now + 120_000)).incidents.filter(
+			(i) => i.ruleId === "account.org_refused" && i.status === "open",
+		);
+		expect(open).toHaveLength(1);
+		expect(open[0].title).toBe("Anthropic requires account verification");
+		expect(open[0].summary).toContain("verification_required");
+	});
+});
+
 describe("catalog.unpriced_window reconciliation", () => {
 	it("stays open while a closed window still holds the model unpriced", async () => {
 		const h = createReconcilerHarness();

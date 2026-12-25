@@ -171,6 +171,69 @@ export async function isAnthropicOrgPermissionDenied(
 	}
 }
 
+/**
+ * The full remediation link of each held account, for the dashboard. It may
+ * carry a one-time token, so it stays in memory: never logged, stored or sent.
+ */
+export const verificationHoldUrls = new Map<string, string>();
+
+/**
+ * A 403 `permission_error` with `error_code: verification_required`: Anthropic
+ * holds the account until its owner verifies at `remediation_url`. The token
+ * stays valid, but the account cannot serve. Returns null for any other
+ * response, and a null url unless the body offers an https link on one of
+ * Anthropic's own sites with no userinfo: a custom endpoint writes this body,
+ * and the dashboard makes the link clickable.
+ */
+export async function readAnthropicVerificationHold(
+	response: Response,
+): Promise<{ url: string | null } | null> {
+	if (response.status !== 403) return null;
+	try {
+		const contentType = response.headers.get("content-type");
+		if (!contentType?.includes("application/json")) return null;
+		const error = (await response.clone().json())?.error;
+		if (
+			error?.type !== "permission_error" ||
+			error.details?.error_code !== "verification_required"
+		) {
+			return null;
+		}
+		const offered = error.details.remediation_url;
+		const url = typeof offered === "string" ? URL.parse(offered) : null;
+		const trusted =
+			url?.protocol === "https:" &&
+			!url.username &&
+			!url.password &&
+			/(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/.test(url.hostname);
+		return { url: trusted ? url.href : null };
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * An API key with no prepaid credit left gets a 400, not a 402. Matched on the
+ * opening sentence so that no ordinary validation error fails over.
+ */
+export async function isAnthropicCreditBalanceTooLow(
+	response: Response,
+): Promise<boolean> {
+	if (response.status !== 400) return false;
+	try {
+		const contentType = response.headers.get("content-type");
+		if (!contentType?.includes("application/json")) return false;
+		const error = (await response.clone().json())?.error;
+		return (
+			error?.type === "invalid_request_error" &&
+			typeof error.message === "string" &&
+			error.message.startsWith("Your credit balance is too low")
+		);
+	} catch {
+		return false;
+	}
+}
+
 const log = new Logger("AnthropicProvider");
 
 export class AnthropicProvider extends BaseProvider {
