@@ -46,7 +46,8 @@ export interface RequestDateBounds {
 function minuteStart(value: string): number | null {
 	if (!value) return null;
 	const ms = new Date(value).getTime();
-	return Number.isNaN(ms) ? null : Math.floor(ms / MINUTE_MS) * MINUTE_MS;
+	// A year still being typed ("0002") parses to a negative instant.
+	return ms >= 0 ? Math.floor(ms / MINUTE_MS) * MINUTE_MS : null;
 }
 
 /**

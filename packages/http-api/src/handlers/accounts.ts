@@ -63,6 +63,7 @@ import {
 } from "@hov-router/proxy";
 import {
 	DEFAULT_CAPACITY_SNAPSHOT_FRESHNESS_MS,
+	evaluateHardCapacity,
 	isCodexCreditDrainActive,
 } from "@hov-router/proxy/usage-throttling";
 import type {
@@ -763,31 +764,69 @@ export function createAccountsListHandler(
 		// on a row whose paused/rate-limited fields the same response shows
 		// as blocked. Only the fields peek reads are mapped here; the rest of
 		// the Account interface is unused at peek time.
+		// Routing also excludes spent capacity, which peek does not see.
+		const hasSpentCapacity = (a: (typeof accounts)[number]): boolean => {
+			const provider = a.provider ?? "";
+			if (
+				provider === "anthropic" &&
+				a.auto_pause_on_overage_enabled &&
+				liveExtraUsageHolds(
+					parseExtraUsageHoldState(a.extra_usage_holds),
+					now,
+				).some((hold) => hold.scope === "account")
+			) {
+				return true;
+			}
+			const snapshot = usageCache.getSnapshot(a.id);
+			return (
+				snapshot !== null &&
+				!evaluateHardCapacity(snapshot.data, {
+					requestModel: null,
+					observedAt: snapshot.observedAt,
+					provider,
+					now,
+					creditDrainActive: isCodexCreditDrainActive(
+						{
+							id: a.id,
+							provider,
+							codex_credit_drain_enabled: a.codex_credit_drain_enabled === 1,
+						},
+						now,
+					),
+				}).eligible
+			);
+		};
 		const primaryId = strategy
 			? strategy.peek(
-					accounts.map(
-						(a) =>
-							({
-								id: a.id,
-								provider: a.provider ?? "",
-								paused: !!a.paused,
-								requires_reauth: a.pause_reason === PAUSE_REASON_NEEDS_REAUTH,
-								// pause_reason and rate_limit_reset feed wouldAutoUnpause —
-								// without them peek() can't simulate the auto-unpause that
-								// select() performs on safe-reason paused accounts whose
-								// upstream window has reset.
-								pause_reason: a.pause_reason ?? null,
-								rate_limited_until: a.rate_limited_until
-									? Number(a.rate_limited_until)
-									: null,
-								rate_limit_reset: a.rate_limit_reset
-									? Number(a.rate_limit_reset)
-									: null,
-								session_start: a.session_start ? Number(a.session_start) : null,
-								priority: a.priority,
-								auto_fallback_enabled: !!a.auto_fallback_enabled,
-							}) as Account,
-					),
+					accounts
+						.filter((a) => !hasSpentCapacity(a))
+						.map(
+							(a) =>
+								({
+									id: a.id,
+									provider: a.provider ?? "",
+									paused: !!a.paused,
+									requires_reauth: a.pause_reason === PAUSE_REASON_NEEDS_REAUTH,
+									// pause_reason and rate_limit_reset feed wouldAutoUnpause —
+									// without them peek() can't simulate the auto-unpause that
+									// select() performs on safe-reason paused accounts whose
+									// upstream window has reset.
+									pause_reason: a.pause_reason ?? null,
+									rate_limited_until: a.rate_limited_until
+										? Number(a.rate_limited_until)
+										: null,
+									rate_limit_reset: a.rate_limit_reset
+										? Number(a.rate_limit_reset)
+										: null,
+									session_start: a.session_start
+										? Number(a.session_start)
+										: null,
+									priority: a.priority,
+									auto_fallback_enabled: !!a.auto_fallback_enabled,
+									codex_credit_drain_enabled:
+										a.codex_credit_drain_enabled === 1,
+								}) as Account,
+						),
 				)
 			: null;
 

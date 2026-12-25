@@ -16,6 +16,7 @@ import {
 } from "@hov-router/config/retired-names";
 import {
 	CACHE,
+	catalogListPrice,
 	DEFAULT_STRATEGY,
 	getStreamLifecycleHandle,
 	getVersion,
@@ -28,6 +29,7 @@ import {
 	parseRequestUrl,
 	registerCleanup,
 	registerDisposable,
+	registerListPriceResolver,
 	setForceAccountModel,
 	setPricingLogger,
 	shutdown,
@@ -1593,7 +1595,15 @@ export default async function startServer(options?: {
 
 	// Initialize payload encryption (no-op if PAYLOAD_ENCRYPTION_KEY is unset).
 	// This must run before any database operations that read/write payloads.
-	await initPayloadEncryption();
+	if (
+		!(await initPayloadEncryption()) &&
+		process.env.PAYLOAD_ENCRYPTION_KEY?.trim()
+	) {
+		console.error(
+			"PAYLOAD_ENCRYPTION_KEY is set but is not 64 hex characters. Fix it (openssl rand -hex 32) or unset it to store payloads in plaintext.",
+		);
+		process.exit(78);
+	}
 
 	// Initialize components
 	const config = container.resolve<Config>(SERVICE_KEYS.Config);
@@ -1662,6 +1672,8 @@ export default async function startServer(options?: {
 	// anything parses a route profile or otherwise resolves an alias; the
 	// resolver reads its sources lazily, so it works before they finish loading.
 	registerAnthropicLatestModelResolver();
+	// A release with no LIST_PRICE_ERAS entry is valued from models.dev.
+	registerListPriceResolver(catalogListPrice);
 
 	DatabaseFactory.initialize(undefined, runtime);
 	// A start on a full disk can fail to open the database. The factory then
@@ -1870,9 +1882,10 @@ export default async function startServer(options?: {
 
 	// Re-price closed windows stamped with an older VALUE_PRICING_VERSION. Done
 	// here, at construction, because the ledger has no init lifecycle and this
-	// runs exactly once per process. Not awaited so startup isn't blocked; the
+	// runs exactly once per process. Its second pass follows the pricing
+	// catalogue's first load. Not awaited so startup isn't blocked; the
 	// ledger's own guards make it safe against concurrent poll writes.
-	usageWindowLedger.revalueStaleClosedWindows().catch((err) => {
+	usageWindowLedger.revalueAtStartup().catch((err) => {
 		log.warn(`Usage window re-valuation failed: ${err}`);
 	});
 
