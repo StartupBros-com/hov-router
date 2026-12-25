@@ -166,7 +166,7 @@ class FakeRepository implements DeviceSetupJobRepository {
 
 	async markAccountCommitted(id: string, leaseToken: string, now: number) {
 		const job = this.claimed(id, leaseToken, now);
-		if (!job || job.status !== "awaiting_authorization") return false;
+		if (job?.status !== "awaiting_authorization") return false;
 		job.status = "account_committed";
 		job.updatedAt = now;
 		return true;
@@ -174,7 +174,7 @@ class FakeRepository implements DeviceSetupJobRepository {
 
 	async beginReconciliation(id: string, leaseToken: string, now: number) {
 		const job = this.claimed(id, leaseToken, now);
-		if (!job || job.status !== "account_committed") return false;
+		if (job?.status !== "account_committed") return false;
 		job.status = "reconciling";
 		job.updatedAt = now;
 		return true;
@@ -188,11 +188,7 @@ class FakeRepository implements DeviceSetupJobRepository {
 		now: number,
 	) {
 		const job = this.claimed(id, leaseToken, now);
-		if (
-			!job ||
-			job.status !== "reconciling" ||
-			job.routingCursor !== expectedCursor
-		) {
+		if (job?.status !== "reconciling" || job.routingCursor !== expectedCursor) {
 			return false;
 		}
 		job.routingOutcomes.push(structuredClone(outcome));
@@ -211,8 +207,7 @@ class FakeRepository implements DeviceSetupJobRepository {
 	) {
 		const job = this.claimed(id, leaseToken, now);
 		if (
-			!job ||
-			job.status !== "reconciling" ||
+			job?.status !== "reconciling" ||
 			job.routingCursor !== expectedCursor ||
 			job.routingSelections.length !== expectedCursor
 		) {
@@ -300,7 +295,7 @@ class FakeRepository implements DeviceSetupJobRepository {
 		retentionExpiresAt: number,
 	) {
 		const job = this.claimed(id, leaseToken, now);
-		if (!job || job.status !== "awaiting_authorization") return false;
+		if (job?.status !== "awaiting_authorization") return false;
 		job.status = status;
 		job.errorCode = errorCode;
 		job.errorMessage = `unsafe repository message for ${errorCode}`;

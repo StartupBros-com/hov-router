@@ -25,6 +25,6 @@
 		"@hov-router/config": "workspace:*",
 		"@hov-router/core": "workspace:*",
 		"@hov-router/openai-formats": "workspace:*",
-		"google-auth-library": "^10.9.1"
+		"google-auth-library": "^11.4.1"
 	}
 }

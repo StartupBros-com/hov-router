@@ -824,8 +824,7 @@ export class OffThreadWriter extends OffThreadReader {
 				let count = 1;
 				while (count < MAX_GROUP_COMMIT_SIZE && count < this.queued.length) {
 					const next = this.queued[count];
-					if (!next || next.mode !== "run" || !GROUPABLE_DML_RE.test(next.sql))
-						break;
+					if (next?.mode !== "run" || !GROUPABLE_DML_RE.test(next.sql)) break;
 					count++;
 				}
 				if (count >= 2) {

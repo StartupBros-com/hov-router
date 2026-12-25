@@ -278,8 +278,7 @@ export function extractWeeklyResetTime(
 
 	if (Array.isArray(usage.limits)) {
 		for (const limit of usage.limits) {
-			if (!limit || limit.kind !== "weekly_all" || limit.is_active === false)
-				continue;
+			if (limit?.kind !== "weekly_all" || limit.is_active === false) continue;
 			const limitsReset = parseReset(limit.resets_at);
 			if (limitsReset !== null) candidates.push(limitsReset);
 		}

@@ -349,7 +349,7 @@ export async function getOpenAICompatibleModels(
 	// An account clear/update can occur while the database lookup is pending.
 	// Object identity fences this request from a newer account with the same id.
 	if (stateByAccount.get(accountId) !== state) return null;
-	if (!account || account.provider !== "openai-compatible") {
+	if (account?.provider !== "openai-compatible") {
 		// Do not leave unbounded state behind for nonexistent or incompatible ids.
 		// The identity check prevents a concurrent old lookup from deleting a
 		// replacement state, and a usable cache remains available for its owner.

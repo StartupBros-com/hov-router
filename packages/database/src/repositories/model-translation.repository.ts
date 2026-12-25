@@ -1,3 +1,4 @@
+import { levenshteinDistance } from "@hov-router/core";
 import { BaseRepository } from "./base.repository";
 
 export interface ModelTranslation {
@@ -56,7 +57,7 @@ export class ModelTranslationRepository extends BaseRepository<ModelTranslation>
 			}
 
 			// Simple Levenshtein-like distance for partial matches
-			const distance = this._levenshteinDistance(searchTerm, targetName);
+			const distance = levenshteinDistance(searchTerm, targetName);
 			const maxLength = Math.max(searchTerm.length, targetName.length);
 			const similarity = 1 - distance / maxLength;
 
@@ -73,40 +74,5 @@ export class ModelTranslationRepository extends BaseRepository<ModelTranslation>
 		return results
 			.sort((a, b) => b.similarity - a.similarity)
 			.slice(0, maxResults);
-	}
-
-	/**
-	 * Calculate Levenshtein distance between two strings
-	 * @param a - First string
-	 * @param b - Second string
-	 * @returns Number of edits required to transform a into b
-	 */
-	private _levenshteinDistance(a: string, b: string): number {
-		const matrix: number[][] = [];
-
-		// Initialize matrix
-		for (let i = 0; i <= b.length; i++) {
-			matrix[i] = [i];
-		}
-		for (let j = 0; j <= a.length; j++) {
-			matrix[0][j] = j;
-		}
-
-		// Fill matrix
-		for (let i = 1; i <= b.length; i++) {
-			for (let j = 1; j <= a.length; j++) {
-				if (b.charAt(i - 1) === a.charAt(j - 1)) {
-					matrix[i][j] = matrix[i - 1][j - 1];
-				} else {
-					matrix[i][j] = Math.min(
-						matrix[i - 1][j - 1] + 1, // substitution
-						matrix[i][j - 1] + 1, // insertion
-						matrix[i - 1][j] + 1, // deletion
-					);
-				}
-			}
-		}
-
-		return matrix[b.length][a.length];
 	}
 }
