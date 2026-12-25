@@ -45,6 +45,32 @@ const RESPONSES_ADAPTER_SECRET_HEADER = "x-hov-router-responses-adapter-secret";
 const CODEX_CONTINUATION_HEADER = "x-hov-router-codex-continuation";
 const CODEX_CONTINUATION_STRATEGY_PREVIOUS_RESPONSE_ID = "previous_response_id";
 
+/**
+ * Codex CLI's own retries of a 503 end within about three minutes, so a reset
+ * nearer than this can still be reached by retrying.
+ */
+const USAGE_LIMIT_MIN_WAIT_SECONDS = 180;
+
+/**
+ * The reset time (unix seconds) of a route the router refused because every
+ * account's usage is spent, or null. `proxy.ts` marks that refusal with the
+ * header and states `resets_at` only for provider-reported resets.
+ */
+function spentRouteResetsAt(
+	response: Response,
+	error: Record<string, unknown> | undefined,
+): number | null {
+	const resetsAt = error?.resets_at;
+	return response.status === 503 &&
+		response.headers.get("x-hov-router-force-route") === "unavailable" &&
+		error?.type === "force_route_unavailable" &&
+		typeof resetsAt === "number" &&
+		Number.isSafeInteger(resetsAt) &&
+		resetsAt - Date.now() / 1000 > USAGE_LIMIT_MIN_WAIT_SECONDS
+		? resetsAt
+		: null;
+}
+
 const TERMINAL_RESPONSE_EVENT_TYPES = new Set([
 	"response.completed",
 	"response.incomplete",
@@ -669,6 +695,22 @@ export async function handleResponsesRequest(
 					code: "api_error",
 				},
 			};
+		}
+		// Codex CLI retries a 503 thirty times per turn. A 429 of this type makes
+		// it end the turn at once and show when usage returns.
+		const resetsAt = spentRouteResetsAt(anthropicResp, anthropicError?.error);
+		if (resetsAt !== null) {
+			return Response.json(
+				{
+					error: {
+						type: "usage_limit_reached",
+						code: "usage_limit_reached",
+						message: errorBody.error.message,
+						resets_at: resetsAt,
+					},
+				},
+				{ status: 429 },
+			);
 		}
 		const responseHeaders = new Headers({
 			"content-type": "application/json",
