@@ -607,20 +607,21 @@ describe("estimateAnthropicRequestTokens", () => {
 });
 
 describe("estimateAnthropicAdmissionTokens", () => {
-	it("counts the larger of a Codex CLI history's two copies", () => {
-		const estimate = (translated: number, native: number) =>
+	it("does not count the native copy of a Codex CLI history", () => {
+		const estimate = (carrier: Record<string, unknown>) =>
 			estimateAnthropicAdmissionTokens({
 				model: "claude-sonnet",
-				messages: [{ role: "user", content: "x".repeat(translated) }],
-				__hov_router_codex_passthrough: {
-					input: [{ type: "reasoning", encrypted_content: "x".repeat(native) }],
-				},
+				messages: [{ role: "user", content: "hello" }],
+				__hov_router_codex_passthrough: carrier,
 			}).tokens;
 
-		for (const tokens of [estimate(10_000, 4_000), estimate(4_000, 10_000)]) {
-			expect(tokens).toBeGreaterThan(5_000);
-			expect(tokens).toBeLessThan(5_200);
-		}
+		// The carrier's own key and separator are all that is left of the copy.
+		expect(
+			estimate({
+				model: "gpt-6-astra",
+				input: [{ type: "reasoning", encrypted_content: "x".repeat(10_000) }],
+			}) - estimate({ model: "gpt-6-astra" }),
+		).toBeLessThan(10);
 	});
 
 	it("counts the full request envelope, including roles and block framing", () => {

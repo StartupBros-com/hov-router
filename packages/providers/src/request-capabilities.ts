@@ -604,20 +604,15 @@ export function estimateAnthropicAdmissionTokens(
 		}
 		byteLength = Buffer.byteLength(serialized, "utf8");
 	}
-	// A Codex CLI request carries its history twice, native and translated. A
-	// route sends one of them, so the smaller copy does not count.
-	const twice = body as {
-		system?: unknown;
-		messages?: unknown;
-		__hov_router_codex_passthrough?: { input?: unknown };
-	} | null;
-	const nativeInput = twice?.__hov_router_codex_passthrough?.input;
+	// A Codex CLI request carries its history twice, native and translated. Only
+	// the translation counts: every other route sends that one, and Codex CLI
+	// keeps to Codex's context window by itself, while the bytes of the native
+	// copy's encrypted reasoning would refuse a session that still fits.
+	const nativeInput = (
+		body as { __hov_router_codex_passthrough?: { input?: unknown } } | null
+	)?.__hov_router_codex_passthrough?.input;
 	if (nativeInput !== undefined) {
-		const [native, translated] = [
-			nativeInput,
-			[twice?.system, twice?.messages],
-		].map((copy) => Buffer.byteLength(JSON.stringify(copy), "utf8"));
-		byteLength -= Math.min(native ?? 0, translated ?? 0);
+		byteLength -= Buffer.byteLength(JSON.stringify(nativeInput), "utf8");
 	}
 	// Admission is safety-critical, unlike the advisory count endpoint. Counting
 	// the complete JSON envelope captures roles, block types, schemas, and framing.
