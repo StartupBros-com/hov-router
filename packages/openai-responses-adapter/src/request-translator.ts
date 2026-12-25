@@ -7,10 +7,12 @@ import { Logger } from "@hov-router/logger";
 import { flattenToolHistory, parseBase64DataUrl } from "./inbound-compat";
 import type {
 	AnthropicContent,
+	AnthropicImageContent,
 	AnthropicMessage,
 	AnthropicRequest,
 	AnthropicTool,
 	AnthropicToolChoice,
+	AnthropicToolResultContent,
 	ResponseItem,
 	ResponsesRequest,
 } from "./types";
@@ -267,17 +269,20 @@ function translateContentItem(c: {
 	return { ok: false, reason: `unknown content type "${c.type}"` };
 }
 
-// A tool output arrives as a string or as content parts. Parts are joined into
-// one string, which is the form every downstream path keeps: copied as parts,
-// an `input_text` part is not an Anthropic block, so the Codex provider and
-// flattenToolHistory both dropped it, the model never saw the result, and
+// A tool output arrives as a string or as content parts. Text parts are joined
+// into one string, which is the form every downstream path keeps: copied as
+// parts, an `input_text` part is not an Anthropic block, so the Codex provider
+// and flattenToolHistory both dropped it, the model never saw the result, and
 // Codex CLI's Lite tool loop called the same tool until it was killed (#324).
-// An image part keeps a placeholder, as translateContentItem does for a
-// file_id image; a part of an unknown type is named, never sent as-is.
-function translateToolOutput(output: unknown): string {
+// Images become image blocks beside that text; a part of an unknown type is
+// named, never sent as-is.
+function translateToolOutput(
+	output: unknown,
+): AnthropicToolResultContent["content"] {
 	if (typeof output === "string") return output;
 	if (!Array.isArray(output)) return "";
 	const texts: string[] = [];
+	const images: AnthropicImageContent[] = [];
 	for (const part of output) {
 		if (part === null || typeof part !== "object" || Array.isArray(part)) {
 			continue;
@@ -289,14 +294,19 @@ function translateToolOutput(output: unknown): string {
 		) {
 			if (p.text !== "") texts.push(p.text);
 		} else if (p.type === "input_image") {
-			texts.push("[image content omitted]");
+			const image = translateContentItem(part);
+			if (image.ok && image.block.type === "image") images.push(image.block);
+			else if (image.ok && image.block.type === "text")
+				texts.push(image.block.text);
 		} else {
 			texts.push(
 				`[${typeof p.type === "string" ? p.type : "unknown"} content omitted]`,
 			);
 		}
 	}
-	return texts.join("\n");
+	const text = texts.join("\n");
+	if (images.length === 0) return text;
+	return text === "" ? images : [{ type: "text", text }, ...images];
 }
 
 function translateInstructionContent(

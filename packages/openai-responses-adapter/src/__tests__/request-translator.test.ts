@@ -632,9 +632,38 @@ describe("translateRequestToAnthropic", () => {
 			expect(messages[1].content.every((b) => b.type === "text")).toBe(true);
 		});
 
-		test("images, unknown parts and malformed parts never pass through raw", () => {
-			const messages = outputOf("custom_tool_call_output", [
+		test("an image in a tool result reaches the model", () => {
+			const image = {
+				type: "image",
+				source: { type: "base64", media_type: "image/png", data: "AAAA" },
+			};
+			const output = [
+				{ type: "input_text", text: "Saved" },
+				{ type: "input_text", text: "shot.png" },
 				{ type: "input_image", image_url: "data:image/png;base64,AAAA" },
+				{ type: "input_image", image_url: "https://example.com/a.png" },
+			];
+			expect(
+				outputOf("function_call_output", output)[1].content[0],
+			).toMatchObject({
+				content: [
+					{ type: "text", text: "Saved\nshot.png" },
+					image,
+					{
+						type: "image",
+						source: { type: "url", url: "https://example.com/a.png" },
+					},
+				],
+			});
+			// The same with history flattened to text: the image stays an image.
+			expect(
+				outputOf("custom_tool_call_output", output, [])[1].content,
+			).toContainEqual(image);
+		});
+
+		test("unknown and malformed parts never pass through raw", () => {
+			const messages = outputOf("custom_tool_call_output", [
+				{ type: "input_image" },
 				{ type: "input_file", file_id: "f1" },
 				{ type: "input_text", text: "" },
 				{ type: "input_text", text: 7 },
