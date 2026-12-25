@@ -114,6 +114,8 @@ export interface AnthropicSseFrameClassification {
 	/** Sanitized nested machine identifiers; arbitrary values are discarded. */
 	errorCode?: string;
 	errorParameter?: string;
+	/** Epoch seconds the error says its limit lifts at. */
+	errorResetsAt?: number;
 	transientErrorType?: AnthropicTransientSseErrorType;
 	/** Allowlisted unsupported field identifier; arbitrary error text is discarded. */
 	unsupportedParameter?: string;
@@ -511,6 +513,9 @@ export function parseAndClassifyAnthropicSseFrame(
 							...(errorType ? { errorType } : {}),
 							...(errorCode ? { errorCode } : {}),
 							...(errorParameter ? { errorParameter } : {}),
+							...(Number.isSafeInteger(nestedError.resets_at)
+								? { errorResetsAt: nestedError.resets_at as number }
+								: {}),
 							...(transientErrorType ? { transientErrorType } : {}),
 							...(unsupportedParameter ? { unsupportedParameter } : {}),
 							...(contextOverflow ? { contextOverflow: true as const } : {}),

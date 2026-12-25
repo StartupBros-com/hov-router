@@ -48,6 +48,8 @@
  *   disabled org-wide, Claude Code subscription access turned off).
  *   Account-wide and not quota-related, but the account cannot serve
  *   anything, so it is benched and DOES trip the breaker.
+ * - `account_verification_required` — 403 `verification_required`: held until
+ *   the owner verifies. Benched and trips the breaker like the one above.
  */
 import type { RateLimitReason } from "./account";
 
@@ -65,6 +67,7 @@ export const RATE_LIMIT_REASONS: readonly RateLimitReason[] = [
 	"xai_capacity_402",
 	"windowless_429",
 	"org_permission_denied",
+	"account_verification_required",
 ] as const;
 
 export function isRateLimitReason(value: string): value is RateLimitReason {

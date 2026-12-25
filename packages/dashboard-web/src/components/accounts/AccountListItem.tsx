@@ -445,6 +445,7 @@ export function AccountListItem({
 	const staleLockDetected =
 		showForceReset &&
 		status.reason !== "payment" &&
+		status.reason !== "refused" &&
 		typeof account.usageUtilization === "number" &&
 		account.usageUtilization < 100;
 	const codexUsageExtras = getCodexUsageExtras(account);
@@ -830,6 +831,16 @@ export function AccountListItem({
 				)}
 				{status.hint && (
 					<span className="text-xs text-muted-foreground">{status.hint}</span>
+				)}
+				{status.reason === "refused" && account.verificationUrl && (
+					<a
+						className="text-xs text-primary-text underline"
+						href={account.verificationUrl}
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						Verify account
+					</a>
 				)}
 				{atLimitLabels.length > 0 && (
 					<span className="text-xs text-muted-foreground">

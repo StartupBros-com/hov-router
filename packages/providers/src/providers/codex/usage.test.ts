@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	codexAccountWindowsHaveRoom,
 	normalizeCodexCacheWriteUsage,
 	normalizeCodexResponseInputUsage,
 } from "./usage";
@@ -100,5 +101,37 @@ describe("normalizeCodexResponseInputUsage", () => {
 
 		expect(usage.cacheCreationInputTokens).toBe(0);
 		expect(usage.cacheCreationMeasurementAvailable).toBe(false);
+	});
+});
+
+describe("codexAccountWindowsHaveRoom", () => {
+	const room = (primary?: string, secondary?: string) =>
+		codexAccountWindowsHaveRoom(
+			new Headers({
+				...(primary !== undefined && {
+					"x-codex-primary-used-percent": primary,
+					"x-codex-primary-window-minutes": "10080",
+				}),
+				...(secondary !== undefined && {
+					"x-codex-secondary-used-percent": secondary,
+					"x-codex-secondary-window-minutes": "300",
+				}),
+			}),
+		);
+
+	test("judges the windows a plan has, which can be one", () => {
+		expect(room("12")).toBe(true);
+		expect(room("100")).toBe(false);
+		expect(room("12", "20")).toBe(true);
+		expect(room("12", "100")).toBe(false);
+	});
+
+	test("sees no room when no window or no percentage is reported", () => {
+		expect(room()).toBe(false);
+		expect(
+			codexAccountWindowsHaveRoom(
+				new Headers({ "x-codex-primary-window-minutes": "10080" }),
+			),
+		).toBe(false);
 	});
 });

@@ -17,6 +17,17 @@ export const CLAUDE_CODE_COMPACT_SUMMARY_PREFIX =
 	"Your task is to create a detailed summary of the conversation" as const;
 
 const BILLING_LINE_PREFIX = `${ANTHROPIC_BILLING_HEADER}:`;
+
+/**
+ * Whether a system prompt block is Claude Code's billing line. Its version
+ * suffix comes from the first user message, so in a prompt sent to another
+ * vendor it gives every conversation and subagent a different first line, and
+ * none of them can share a cached prefix.
+ */
+export function isClaudeCodeBillingLine(text: string): boolean {
+	return text.toLowerCase().startsWith(BILLING_LINE_PREFIX);
+}
+
 const INTERRUPT_RE = /^\[Request interrupted by user[^\]]*\]$/;
 // `system-reminder` is not listed: reminder blocks are stripped from the text before this test, and a text that still
 // opens with the tag after that is kept, since typed text can begin with a mention of it.

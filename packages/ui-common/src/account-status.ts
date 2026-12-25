@@ -164,7 +164,14 @@ export function classifyAccountStatus(input: AccountStatusInput, now: number) {
 	const usageRefused =
 		typeof input.usageOrgRefusedAt === "number" &&
 		Number.isFinite(input.usageOrgRefusedAt);
-	const refused = orgBench || (usageRefused && !cooldown);
+	// A verification hold ends only when the owner verifies. No usage check
+	// reports it, so like a 402 it still counts after its bench lapses.
+	const verificationHold =
+		input.rateLimitedReason === "account_verification_required" &&
+		(cooldown ||
+			(typeof input.rateLimitedAt === "number" &&
+				Number.isFinite(input.rateLimitedAt)));
+	const refused = verificationHold || orgBench || (usageRefused && !cooldown);
 	// A 402 (#1025): the provider wants billing or credits, and every retry
 	// fails until the operator fixes it. The expiry sweep lifts the bench after
 	// about a minute but keeps the reason and rate_limited_at, so a lapsed bench
@@ -289,17 +296,19 @@ export function classifyAccountStatus(input: AccountStatusInput, now: number) {
 		// A lapsed 402 has no bench left, but clearing its saved state is how the
 		// operator says billing is fixed.
 		clearCooldown:
-			(clearableHard || cooldown || reason === "payment") &&
+			(clearableHard || cooldown || reason === "payment" || verificationHold) &&
 			!input.paused &&
-			reason !== "refused",
+			(reason !== "refused" || verificationHold),
 		canResume: !reauth,
 		routerRetryAt: cooldown ? input.rateLimitedUntil : null,
 		/** One visible line naming what the operator can do, when one applies. */
 		hint:
-			reason === "refused"
-				? "Anthropic is refusing this account's organization. Check billing and Claude Code access on claude.ai; the router keeps retrying."
-				: reason === "payment"
-					? "The provider asked for payment on this account's last request. Check its billing or credits, then clear the cooldown to retry it now."
-					: null,
+			reason === "refused" && verificationHold
+				? "Anthropic is holding this account until it is verified. Complete the verification on claude.ai, then clear the cooldown."
+				: reason === "refused"
+					? "Anthropic is refusing this account's organization. Check billing and Claude Code access on claude.ai; the router keeps retrying."
+					: reason === "payment"
+						? "The provider asked for payment on this account's last request. Check its billing or credits, then clear the cooldown to retry it now."
+						: null,
 	};
 }

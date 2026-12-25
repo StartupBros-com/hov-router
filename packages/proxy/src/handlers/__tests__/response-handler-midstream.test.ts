@@ -941,3 +941,23 @@ describe("forwardToClient — mid-stream keepalive exemption", () => {
 		}
 	});
 });
+
+describe("mid-stream Codex usage limit", () => {
+	it("benches the account until the reset the error frame states", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 1800;
+		const { ctx, calls } = makeCtxWithReason();
+		(ctx.provider as { name: string }).name = "codex";
+
+		await forwardAndConsumeMidStream(
+			makeAccount({ id: "acct-codex-limit", provider: "codex" }),
+			ctx,
+			new Response(
+				`event: error\ndata: {"type":"error","error":{"resets_at":${resetsAt},"type":"rate_limit_error","message":"limit"}}\n\n`,
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			),
+			"claude-sonnet-4-5",
+		);
+
+		expect(calls.markRateLimited[0]?.resetTime).toBe(resetsAt * 1000);
+	});
+});

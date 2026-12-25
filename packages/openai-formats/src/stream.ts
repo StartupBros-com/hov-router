@@ -2,7 +2,11 @@ import { Logger } from "@hov-router/logger";
 import { encodeToolUseId, readThoughtSignature } from "./gemini";
 import type { TransformStreamContext } from "./types";
 import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
-import { mapOpenAIFinishReason } from "./utils";
+import {
+	mapOpenAIFinishReason,
+	markContextOverflow,
+	stringErrorObject,
+} from "./utils";
 
 const log = new Logger("openai-formats");
 
@@ -518,8 +522,10 @@ function emitStreamError(
 	const payload = {
 		type: "error",
 		error: {
+			// The type decides whether a mid-stream error fails over, so only the
+			// wording changes here.
 			type,
-			message,
+			message: markContextOverflow(type, message, code).message,
 			...(code ? { code } : {}),
 		},
 	};
@@ -795,8 +801,12 @@ export function transformStreamingResponse(
 			// OpenAI-compatible providers can send an error object inside an
 			// nominally successful SSE transport. Surface it as an Anthropic
 			// terminal error instead of manufacturing a normal completion.
-			if (data.error !== null && typeof data.error === "object") {
-				emitStreamError(controller, encoder, context, data.error);
+			const error =
+				typeof data.error === "string" && data.error
+					? stringErrorObject(data.error, data.code)
+					: data.error;
+			if (error !== null && typeof error === "object") {
+				emitStreamError(controller, encoder, context, error);
 				stopKeepalive();
 				return;
 			}

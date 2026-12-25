@@ -2204,3 +2204,42 @@ describe("Responses request body admission", () => {
 		});
 	});
 });
+
+describe("handleResponsesRequest output limit", () => {
+	async function forwarded(extra: Record<string, unknown>) {
+		let body: Record<string, unknown> = {};
+		const request = new Request("http://localhost/v1/responses", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ model: "gpt-6-astra", input: "hi", ...extra }),
+		});
+		await handleResponsesRequest(
+			request,
+			new URL(request.url),
+			async (synthetic) => {
+				body = (await synthetic.json()) as Record<string, unknown>;
+				return new Response(ANTHROPIC_MESSAGE_BODY, {
+					headers: { "content-type": "application/json" },
+				});
+			},
+			{},
+		);
+		return body;
+	}
+
+	it("says when the client named no limit", async () => {
+		const body = await forwarded({});
+		expect(body.max_tokens).toBe(4096);
+		expect(body.__hov_router_codex_passthrough).toMatchObject({
+			output_limit_unset: true,
+		});
+	});
+
+	it("says nothing when the client named one", async () => {
+		const body = await forwarded({ max_output_tokens: 100 });
+		expect(body.max_tokens).toBe(100);
+		expect(body.__hov_router_codex_passthrough).not.toHaveProperty(
+			"output_limit_unset",
+		);
+	});
+});

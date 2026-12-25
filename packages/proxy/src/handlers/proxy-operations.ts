@@ -46,6 +46,7 @@ import {
 	estimateAnthropicAdmissionTokens,
 	getProviderPathCapability,
 	hasDeferredCustomTool,
+	isAnthropicCreditBalanceTooLow,
 	isAnthropicExtraUsageExhausted,
 	isAnthropicOrgPermissionDenied,
 	isAnthropicOutOfCredits,
@@ -56,6 +57,7 @@ import {
 	materializeProviderAttemptPlan,
 	materializeProviderServerToolCapabilityDecision,
 	materializeProviderServerToolCapabilityTuple,
+	readAnthropicVerificationHold,
 	readRequestJson,
 	resolveCodexEndpoint,
 	resolveCodexRequestModel,
@@ -64,6 +66,7 @@ import {
 	stripCodexReasoningRetention,
 	stripUnsignedThinking,
 	usageCache,
+	verificationHoldUrls,
 	withoutForeignToolUseIdSignatures,
 } from "@hov-router/providers";
 import {
@@ -212,6 +215,7 @@ import {
 	processProxyResponse,
 	type RateLimitObservation,
 } from "./response-processor";
+import { withResponsesOutputLimit } from "./responses-output-limit";
 import { isRetryable429 } from "./retryable-429";
 import type { DeterministicFailureCapabilityKey } from "./routing-attempt-ledger";
 import {
@@ -879,6 +883,7 @@ async function assertNoExtraUsageHold(
 			createdAt: account.created_at,
 			switchOn: account.auto_pause_on_overage_enabled,
 			holds: account.extra_usage_holds ?? null,
+			storedHolds: null,
 			paused: account.paused,
 			pauseReason: account.pause_reason ?? null,
 			overageBilledAt: null,
@@ -2381,6 +2386,27 @@ export function createCountTokensUnsupportedResponse(
 }
 
 /**
+ * A turn in a Claude Code message thread carries only what came after the last
+ * reply; Anthropic holds the rest, so any other provider would answer without
+ * the history, system prompt and tools. This is Anthropic's own refusal for a
+ * thread it cannot serve, on which Claude Code sends the turn again in full.
+ */
+function createThreadUnsupportedResponse(): Response {
+	return Response.json(
+		{
+			type: "error",
+			error: {
+				type: "invalid_request_error",
+				message:
+					"Message threads are not supported by this provider. Send the full conversation.",
+				details: { error_code: "thread_unsupported_request" },
+			},
+		},
+		{ status: 400 },
+	);
+}
+
+/**
  * Handles proxy request without authentication
  * @param req - The incoming request
  * @param url - The parsed URL
@@ -3051,6 +3077,13 @@ export async function proxyWithAccount(
 				{ status: 404 },
 			);
 		}
+		if (
+			account.provider !== "anthropic" &&
+			account.provider !== "claude-console-api" &&
+			(effectiveBodyContext.getParsedJson()?.thread ?? null) !== null
+		) {
+			return createThreadUnsupportedResponse();
+		}
 		const requestedModelBeforeAdmission = effectiveBodyContext.getModel();
 		const cacheReplayPhysicalModel = req.headers.get(CACHE_REPLAY_MODEL_HEADER);
 		const requestedConfiguredModelMapping = requestedModelBeforeAdmission
@@ -3592,8 +3625,14 @@ export async function proxyWithAccount(
 			assertAttemptPlanCapabilityIsCurrent(plan);
 			// Every send passes here, so this one call keeps Gemini's packed
 			// tool_use ids (#1132) away from every other upstream.
+			const source = await withoutForeignToolUseIdSignatures(
+				request,
+				plan.targetUrl,
+			);
 			const transformed = await plan.transformRequestBody(
-				await withoutForeignToolUseIdSignatures(request, plan.targetUrl),
+				isResponsesAdapterRequest(req.headers, ctx)
+					? await withResponsesOutputLimit(source, plan.providerName)
+					: source,
 			);
 			if (
 				!physicalModel ||
@@ -5740,7 +5779,15 @@ export async function proxyWithAccount(
 			// Passed un-cloned on purpose: the predicate clones internally and
 			// never consumes its argument, so wrapping it in another clone here
 			// would strand a tee branch for every non-matching 403 (issue #356).
-			if (!(await isAnthropicOrgPermissionDenied(failureResponse))) return null;
+			const hold = await readAnthropicVerificationHold(failureResponse);
+			if (
+				!hold &&
+				!(await isAnthropicOrgPermissionDenied(failureResponse, url.pathname))
+			) {
+				return null;
+			}
+			// The routing ledger keeps the org reason for both: its reason column
+			// is CHECK-constrained, and a new value rebuilds the table.
 			const reason = "org_permission_denied";
 			const cooldownBefore = captureCooldownState(account);
 			// No reset hint exists for this condition (unlike a 402/429 with a
@@ -5750,7 +5797,11 @@ export async function proxyWithAccount(
 			// handlePaymentRequired402 below: failover selection reads fresh
 			// account state from the DB, and a fast follow-up request must not
 			// race ahead of this write.
-			await applyRateLimitCooldownAwaitingPersist(account, { reason }, ctx);
+			await applyRateLimitCooldownAwaitingPersist(
+				account,
+				{ reason: hold ? "account_verification_required" : reason },
+				ctx,
+			);
 			const accountBenched = appliedCooldown(account, cooldownBefore);
 			const routeSuppressed = routingAttemptLedger !== undefined;
 			routingAttemptLedger?.blockAccount(account.id);
@@ -5763,26 +5814,36 @@ export async function proxyWithAccount(
 				reason,
 				availableAt: null,
 			});
-			log.warn(
-				`Account ${account.name} org_permission_denied (403${attemptedModel ? `, model=${attemptedModel}` : ""}) — ` +
-					"organization forbids OAuth/Claude Code access for this account; " +
-					"benching account and failing over to next account",
-			);
-			// Every refusal is announced; the alert service turns the first of an
-			// episode into one operator ping (#877).
-			try {
-				orgPermissionDeniedEvents.emit("event", {
-					accountId: account.id,
-					accountName: account.name,
-					provider: account.provider,
-					timestamp: Date.now(),
-				});
-			} catch (eventErr) {
-				// Alerting is best-effort and must never undo the bench or failover.
-				log.error(
-					`Failed to publish org refusal event for ${account.name}:`,
-					eventErr,
+			if (hold) {
+				const link = hold.url ? new URL(hold.url) : null;
+				if (hold.url) verificationHoldUrls.set(account.id, hold.url);
+				else verificationHoldUrls.delete(account.id);
+				log.warn(
+					`Account ${account.name} verification_required (403) — Anthropic holds this account until it is verified` +
+						`${link ? ` at ${link.origin}${link.pathname}` : ""}; benching account and failing over to next account`,
 				);
+			} else {
+				log.warn(
+					`Account ${account.name} org_permission_denied (403${attemptedModel ? `, model=${attemptedModel}` : ""}) — ` +
+						"organization forbids OAuth/Claude Code access for this account; " +
+						"benching account and failing over to next account",
+				);
+				// Every refusal is announced; the alert service turns the first of an
+				// episode into one operator ping (#877).
+				try {
+					orgPermissionDeniedEvents.emit("event", {
+						accountId: account.id,
+						accountName: account.name,
+						provider: account.provider,
+						timestamp: Date.now(),
+					});
+				} catch (eventErr) {
+					// Alerting is best-effort and must never undo the bench or failover.
+					log.error(
+						`Failed to publish org refusal event for ${account.name}:`,
+						eventErr,
+					);
+				}
 			}
 			recordRoutingAttempt({
 				parentRequestId: requestMeta.id,
@@ -5797,7 +5858,8 @@ export async function proxyWithAccount(
 					ctx,
 					failureResponse,
 					{
-						consumeOriginalBody: true,
+						// A hold's body carries the remediation link; keep headers only.
+						consumeOriginalBody: !hold,
 					},
 				),
 				scope: "account",
@@ -5832,7 +5894,12 @@ export async function proxyWithAccount(
 			failureResponse: Response,
 			attemptedModel = currentTransportModel || effectiveBodyContext.getModel(),
 		): Promise<RawAttemptFailureClassification | null> => {
-			if (failureResponse.status !== 402) return null;
+			// An API key that is out of credit answers 400 instead of 402.
+			const outOfCredit =
+				isClaudeProvider &&
+				!!account.api_key &&
+				(await isAnthropicCreditBalanceTooLow(failureResponse));
+			if (failureResponse.status !== 402 && !outOfCredit) return null;
 			// Native xAI capacity signal (R5-R10): XaiProvider.parseRateLimit
 			// classifies a 402 as "xai_capacity_402" (more specific than this
 			// generic account-wide billing reason), and that classification path
@@ -5862,7 +5929,7 @@ export async function proxyWithAccount(
 			routingAttemptLedger?.blockAccount(account.id);
 			recordRequestRateLimitOutcome(req, {
 				accountId: account.id,
-				status: 402,
+				status: failureResponse.status,
 				scope: "account",
 				family: attemptedModel ? getModelFamily(attemptedModel) : null,
 				attemptedModel,
@@ -5870,7 +5937,7 @@ export async function proxyWithAccount(
 				availableAt: null,
 			});
 			log.warn(
-				`Account ${account.name} returned payment required (402${attemptedModel ? `, model=${attemptedModel}` : ""}) — ` +
+				`Account ${account.name} returned payment required (${failureResponse.status}${attemptedModel ? `, model=${attemptedModel}` : ""}) — ` +
 					"applying bounded account probe cooldown and failing over without model fallback",
 			);
 			recordRoutingAttempt({
@@ -5880,7 +5947,7 @@ export async function proxyWithAccount(
 				accountId: account.id,
 				attemptedModel: attemptedModel,
 				modelFamily: attemptedModel ? getModelFamily(attemptedModel) : null,
-				statusCode: 402,
+				statusCode: failureResponse.status,
 				reason,
 				upstreamEvidence: await captureSanitizedUpstreamEvidence(
 					ctx,
@@ -7947,6 +8014,7 @@ export async function proxyWithAccount(
 						requestMeta.id,
 						attemptProxyContext(),
 						req.headers.get("anthropic-beta"),
+						error.errorResetsAt,
 					);
 				}
 				if (candidateId && routeCircuitPenalized) {

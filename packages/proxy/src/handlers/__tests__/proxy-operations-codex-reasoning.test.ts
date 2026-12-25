@@ -925,3 +925,27 @@ it("retries a Codex CLI history without its rejected reasoning, keeping the rest
 	]);
 	expect((response as Response).status).toBe(200);
 });
+
+it("refuses a Claude Code thread turn, which leaves out the history Codex would need", async () => {
+	const { response, outboundBodies } = await runCodexRecoveryScenario(
+		"message-thread-refusal",
+		() => codexSuccessResponse(),
+		encodeBody({
+			model: "claude-sonnet-4-5",
+			max_tokens: 16,
+			stream: true,
+			thread: { type: "continue", previous_message_id: "msg_1" },
+			messages: [{ role: "user", content: "and now?" }],
+		}),
+	);
+
+	expect(outboundBodies).toEqual([]);
+	expect((response as Response).status).toBe(400);
+	expect(await (response as Response).json()).toMatchObject({
+		type: "error",
+		error: {
+			type: "invalid_request_error",
+			details: { error_code: "thread_unsupported_request" },
+		},
+	});
+});

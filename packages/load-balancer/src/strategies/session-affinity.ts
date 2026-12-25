@@ -950,6 +950,15 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 		return util + recencyPenalty;
 	}
 
+	/** Order the accounts behind a sticky owner; never decides who the owner is. */
+	protected rankFailoverCandidates(
+		candidates: StrategyCandidate[],
+		now: number,
+		meta?: RequestMeta,
+	): StrategyCandidate[] {
+		return this.rankByLeastUsed(candidates, now, meta);
+	}
+
 	/**
 	 * Rank candidates for a fresh assignment or account-level failover.
 	 * The base implementation is intentionally the existing least-used order;
@@ -1162,7 +1171,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 					mapping.assignedAt = now;
 					mapping.fallbackCandidateId = null;
 					meta.routeHomeAction = "retained";
-					const others = this.rankByLeastUsed(
+					const others = this.rankFailoverCandidates(
 						otherwiseAvailable.filter(
 							(candidate) =>
 								candidate.routing.candidateId !== mapping.candidateId,
@@ -1341,7 +1350,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 
 				if (availableOwner && ownerCircuit === undefined) {
 					mapping.fallbackCandidateId = null;
-					const others = this.rankByLeastUsed(
+					const others = this.rankFailoverCandidates(
 						closedCandidates.filter(
 							(candidate) =>
 								candidate.routing.candidateId !==
@@ -1407,7 +1416,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 						candidate.routing.candidateId,
 					) !== undefined,
 			);
-			const rankedClosedCandidates = this.rankByLeastUsed(
+			const rankedClosedCandidates = this.rankFailoverCandidates(
 				closedCandidates,
 				now,
 				meta,
@@ -1565,7 +1574,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 						} else if (hasDecidedPressureComparison(mapped, best, meta)) {
 							mapping.pressureHoldSince = null;
 						}
-						const others = this.rankByLeastUsed(
+						const others = this.rankFailoverCandidates(
 							available.filter(
 								(candidate) =>
 									candidate.routing.candidateId !== mapped.routing.candidateId,
@@ -1595,7 +1604,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 						// recovery.
 						mapping.assignedAt = now;
 						mapping.fallbackCandidateId = null;
-						const others = this.rankByLeastUsed(
+						const others = this.rankFailoverCandidates(
 							available.filter(
 								(candidate) =>
 									candidate.routing.candidateId !== mapped.routing.candidateId,
@@ -1632,7 +1641,7 @@ export class SessionAffinityStrategy implements LoadBalancingStrategy {
 						this.routingTransitions.recordAtHomeProtection();
 						mapping.assignedAt = now;
 						mapping.fallbackCandidateId = null;
-						const others = this.rankByLeastUsed(
+						const others = this.rankFailoverCandidates(
 							available.filter(
 								(candidate) =>
 									candidate.routing.candidateId !== mapped.routing.candidateId,
