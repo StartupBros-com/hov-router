@@ -7377,6 +7377,68 @@ describe("CodexProvider upstream error code classification", () => {
 		expect(body).toContain('"type":"rate_limit_error"');
 	});
 
+	const usageLimit = (error: Record<string, unknown>, stream: boolean) =>
+		new CodexProvider().processResponse(
+			new Response(
+				sseBody(
+					eventLine("response.failed", {
+						response: {
+							status: "failed",
+							error: {
+								type: "usage_limit_reached",
+								message: "The usage limit has been reached",
+								...error,
+							},
+						},
+					}),
+				),
+				{
+					status: 200,
+					headers: {
+						"content-type": "text/event-stream",
+						"x-hov-router-request-stream": String(stream),
+					},
+				},
+			),
+			null,
+		);
+
+	it("carries a usage limit's reset time in the streamed error frame", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+
+		const absolute = await (
+			await usageLimit({ resets_at: resetsAt }, true)
+		).text();
+		const relative = await (
+			await usageLimit({ resets_in_seconds: 3600 }, true)
+		).text();
+
+		expect(absolute).toContain(`"resets_at":${resetsAt},"type"`);
+		const stated = Number(relative.match(/"resets_at":(\d+)/)?.[1]);
+		expect(stated).toBeGreaterThanOrEqual(resetsAt);
+		expect(stated).toBeLessThan(resetsAt + 60);
+	});
+
+	it("gives a collected usage-limit 429 the reset a transport 429 would have", async () => {
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+
+		const response = await usageLimit({ resets_at: resetsAt }, false);
+
+		expect(new CodexProvider().parseRateLimit(response)).toMatchObject({
+			isRateLimited: true,
+			resetTime: resetsAt * 1000,
+		});
+	});
+
+	it("ignores an implausible usage-limit reset", async () => {
+		const nineDaysOut = Math.floor(Date.now() / 1000) + 9 * 24 * 60 * 60;
+
+		for (const resets_at of [1, nineDaysOut, nineDaysOut * 1000]) {
+			const body = await (await usageLimit({ resets_at }, true)).text();
+			expect(body).not.toContain('"resets_at"');
+		}
+	});
+
 	it("maps server_is_overloaded to overloaded_error", async () => {
 		const { status, body } = await errorForCode("server_is_overloaded");
 		expect(body.error.type).toBe("overloaded_error");

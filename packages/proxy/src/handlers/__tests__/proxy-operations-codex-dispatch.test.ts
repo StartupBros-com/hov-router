@@ -1164,3 +1164,62 @@ describe("proxyWithAccount: verified Codex 429 recovery provenance", () => {
 		).toBeNull();
 	});
 });
+
+describe("proxyWithAccount: Codex usage limit reported inside a 200 stream", () => {
+	let originalFetch: typeof globalThis.fetch;
+
+	beforeEach(() => {
+		originalFetch = globalThis.fetch;
+	});
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+		mock.restore();
+	});
+
+	it("benches the account until the stated reset", async () => {
+		installUsageCollector();
+		const resetsAt = Math.floor(Date.now() / 1000) + 1800;
+		globalThis.fetch = mock(
+			async () =>
+				new Response(
+					`event: response.failed\ndata: ${JSON.stringify({
+						type: "response.failed",
+						response: {
+							status: "failed",
+							error: {
+								type: "usage_limit_reached",
+								message: "The usage limit has been reached",
+								resets_at: resetsAt,
+							},
+						},
+					})}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const ctx = makeProxyContext();
+		ctx.asyncWriter = {
+			enqueue: mock((job: () => void | Promise<void>) => {
+				void job();
+			}),
+		} as never;
+		const body = makeRequestBody();
+
+		await runProxy(
+			makeRequest(body),
+			body,
+			makePolicy(5_000),
+			"codex-instream-limit",
+			makeCodexAccount(),
+			{},
+			undefined,
+			undefined,
+			ctx,
+		);
+
+		expect(
+			(ctx.dbOps.markAccountRateLimited as ReturnType<typeof mock>).mock
+				.calls[0]?.[1],
+		).toBe(resetsAt * 1000);
+	});
+});

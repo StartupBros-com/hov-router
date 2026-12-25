@@ -161,6 +161,7 @@ export function handleAnthropicSseRateLimit(
 	requestId: string,
 	ctx: ProxyContext,
 	betaSignature: string | null = null,
+	errorResetsAt?: number,
 ): void {
 	// Hoisted out of the branch below: the cooldown call at the end of this
 	// function needs the verdict to know whether any reset it has is attributable
@@ -253,18 +254,26 @@ export function handleAnthropicSseRateLimit(
 		decision?.accountWindowResetAt ?? null,
 		getAnthropicRateLimitResetAt(response, now),
 	);
+	// A Codex usage limit states its own reset in the error itself.
+	const statedReset =
+		account.provider === "codex" && errorResetsAt !== undefined
+			? errorResetsAt * 1000
+			: null;
 	applyRateLimitCooldown(
 		account,
 		isOverload
 			? { reason: midStreamReason }
 			: {
 					resetTime:
+						statedReset ??
 						attributedReset ??
 						getAnthropicRateLimitResetAt(response, now) ??
 						now + getMidStreamRateLimitCooldownMs(),
 					reason: midStreamReason,
 					resetTimeScope:
-						attributedReset !== null ? "confirmed" : "unattributed",
+						(statedReset ?? attributedReset) !== null
+							? "confirmed"
+							: "unattributed",
 				},
 		ctx,
 	);
@@ -1277,6 +1286,7 @@ export async function forwardToClient(
 							requestId,
 							ctx,
 							requestHeaders.get("anthropic-beta"),
+							rateLimitSniffer.errorResetsAt,
 						);
 					}
 				}

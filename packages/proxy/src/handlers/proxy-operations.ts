@@ -7950,6 +7950,7 @@ export async function proxyWithAccount(
 						requestMeta.id,
 						attemptProxyContext(),
 						req.headers.get("anthropic-beta"),
+						error.errorResetsAt,
 					);
 				}
 				if (candidateId && routeCircuitPenalized) {

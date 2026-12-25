@@ -46,6 +46,22 @@ const ANTHROPIC_PRESSURE_HOLD_CAP_MS = 30 * 60 * 1000;
  */
 export type SessionDrainSoonestMode = "sticky" | "strict";
 
+/**
+ * A spent window under credit drain means the next request is billed to
+ * purchased credits, so plan quota elsewhere goes first. This orders
+ * candidates only; it never moves a sticky owner.
+ */
+function spendsCredits(
+	account: Account,
+	utilization: number | null | undefined,
+): boolean {
+	return (
+		account.provider === PROVIDER_NAMES.CODEX &&
+		account.codex_credit_drain_enabled === true &&
+		(utilization ?? 0) >= 100
+	);
+}
+
 export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 	private drainStore: StrategyStore | null = null;
 	private readonly drainLog = new Logger("SessionDrainSoonestStrategy");
@@ -218,6 +234,30 @@ export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 		);
 	}
 
+	protected override rankFailoverCandidates(
+		candidates: StrategyCandidate[],
+		now: number,
+		meta?: RequestMeta,
+	): StrategyCandidate[] {
+		const credits = (candidate: StrategyCandidate): number =>
+			Number(
+				spendsCredits(
+					candidate.account,
+					this.drainStore?.getAccountUtilization?.(
+						candidate.account.id,
+						candidate.account.provider,
+					),
+				),
+			);
+		return super
+			.rankFailoverCandidates(candidates, now, meta)
+			.sort((a, b) =>
+				isSameStrategyCandidateRouteClass(a, b)
+					? credits(a) - credits(b)
+					: compareStrategyCandidates(a, b, meta),
+			);
+	}
+
 	protected override rankFreshCandidates(
 		candidates: StrategyCandidate[],
 		now: number,
@@ -256,20 +296,19 @@ export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 			}
 		}
 
-		// A spent window under credit drain means the next request is billed to
-		// purchased credits, so plan quota elsewhere goes first. This orders fresh
-		// assignments only; sticky owners never pass through here.
-		const spendsCredits = (account: Account): boolean =>
-			account.provider === PROVIDER_NAMES.CODEX &&
-			account.codex_credit_drain_enabled === true &&
-			(utilizationByAccount.get(accountKey(account)) ?? 0) >= 100;
-
 		return [...candidates].sort((a, b) => {
 			// Ahead of quota pressure, which a spent 5h window can still rank high;
 			// route rung and numeric priority stay authoritative.
 			if (isSameStrategyCandidateRouteClass(a, b)) {
-				const creditsA = spendsCredits(a.account);
-				if (creditsA !== spendsCredits(b.account)) return creditsA ? 1 : -1;
+				const creditsA = spendsCredits(
+					a.account,
+					utilizationByAccount.get(accountKey(a.account)),
+				);
+				const creditsB = spendsCredits(
+					b.account,
+					utilizationByAccount.get(accountKey(b.account)),
+				);
+				if (creditsA !== creditsB) return creditsA ? 1 : -1;
 			}
 
 			// Exact route/profile/combo classes remain authoritative. Strict drain

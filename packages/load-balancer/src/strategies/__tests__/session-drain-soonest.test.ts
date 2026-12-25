@@ -1481,6 +1481,25 @@ describe("SessionDrainSoonestStrategy - paid Codex credits", () => {
 		expect(ids(ordered)).toEqual(["spent", "headroom"]);
 	});
 
+	it("fails a sticky owner over to plan quota before paid credits", async () => {
+		store.utilization.set("owner", 40);
+		const accounts = [codex("owner"), codex("spent"), codex("headroom")];
+		await strategy.select([accounts[0] as Account], meta("failover"));
+		const request = meta("failover");
+		const pressure = (band: "cold" | "critical") => ({
+			band,
+			comparisonKey: "codex:plan",
+		});
+		request.quotaPressureByAccountId = new Map([
+			["spent", pressure("critical")],
+			["headroom", pressure("cold")],
+		]) as RequestMeta["quotaPressureByAccountId"];
+
+		const ordered = await strategy.select(accounts, request);
+
+		expect(ids(ordered)).toEqual(["owner", "headroom", "spent"]);
+	});
+
 	it("does not move a sticky owner that spends its window", async () => {
 		store.utilization.set("spent", 90);
 		const accounts = [codex("spent"), codex("headroom")];
