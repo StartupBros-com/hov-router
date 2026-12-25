@@ -58,6 +58,8 @@ export interface OpenAIRequest {
 	model: string;
 	messages: OpenAIMessage[];
 	max_tokens?: number;
+	/** The name OpenAI's current models require in place of `max_tokens`. */
+	max_completion_tokens?: number;
 	temperature?: number;
 	top_p?: number;
 	stop?: string | string[];
@@ -273,11 +275,15 @@ export interface OpenAIResponse {
 		finish_reason?: string;
 	}>;
 	usage?: OpenAIUsage;
-	error?: {
-		message?: string;
-		type?: string;
-		code?: string;
-	};
+	/** Some upstreams send the reason as a string, with `code` beside it. */
+	error?:
+		| string
+		| {
+				message?: string;
+				type?: string;
+				code?: string;
+		  };
+	code?: string;
 }
 
 export interface AnthropicResponse {

@@ -1,3 +1,5 @@
+import { isInputTooLong } from "./context-overflow";
+
 /**
  * Attempt to repair truncated tool-call JSON that was cut off mid-stream.
  * Mirrors the recovery logic in qwen-code's StreamingToolCallParser.
@@ -57,6 +59,63 @@ export function sanitizeSchemaForOpenAI(schema: unknown): unknown {
 		result[key] = sanitizeSchemaForOpenAI(obj[key]);
 	}
 	return result;
+}
+
+const UNICODE_PROPERTY_PATTERN = /(?<!\\)(?:\\\\)*\\[pP]\{/;
+
+/** Keywords whose values are data, so nothing inside them is a keyword. */
+const SCHEMA_DATA_KEYWORDS = new Set([
+	"default",
+	"const",
+	"enum",
+	"examples",
+	"dependentRequired",
+]);
+
+/** Keywords whose keys are names chosen by the schema author, not keywords. */
+const SCHEMA_NAME_MAPS = new Set([
+	"properties",
+	"patternProperties",
+	"$defs",
+	"definitions",
+	"dependentSchemas",
+]);
+
+/**
+ * Drop what the Codex backend rejects in a tool schema on top of the OpenAI
+ * subset: `uniqueItems`, and patterns using `\p{...}` Unicode properties.
+ */
+export function stripCodexUnsupportedKeywords(schema: unknown): unknown {
+	if (Array.isArray(schema)) return schema.map(stripCodexUnsupportedKeywords);
+	if (!isPlainRecord(schema)) return schema;
+
+	const entries: [string, unknown][] = [];
+	for (const [key, value] of Object.entries(schema)) {
+		if (key === "uniqueItems") continue;
+		if (
+			key === "pattern" &&
+			typeof value === "string" &&
+			UNICODE_PROPERTY_PATTERN.test(value)
+		) {
+			continue;
+		}
+		if (SCHEMA_DATA_KEYWORDS.has(key)) {
+			entries.push([key, value]);
+			continue;
+		}
+		entries.push([
+			key,
+			SCHEMA_NAME_MAPS.has(key) && isPlainRecord(value)
+				? Object.fromEntries(
+						Object.entries(value).map(([name, child]) => [
+							name,
+							stripCodexUnsupportedKeywords(child),
+						]),
+					)
+				: stripCodexUnsupportedKeywords(value),
+		]);
+	}
+	return Object.fromEntries(entries);
 }
 
 const VALID_JSON_SCHEMA_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -271,4 +330,32 @@ export function convertAnthropicPathToOpenAI(anthropicPath: string): string {
 	// For other paths, keep them as-is for now
 	// This could be expanded based on needs
 	return anthropicPath;
+}
+
+/**
+ * Claude Code compacts and retries only when the error says the prompt is too
+ * long, so an upstream's own overflow wording would end the turn instead.
+ */
+export function markContextOverflow(
+	type: string,
+	message: string,
+	code: string | undefined,
+): { type: string; message: string } {
+	if (!isInputTooLong(message, code)) return { type, message };
+	return {
+		type: "invalid_request_error",
+		message: `Prompt is too long. Upstream reported: ${message}`,
+	};
+}
+
+/**
+ * The object form of an `error` that some upstreams send as a string, with
+ * `code` beside it.
+ */
+export function stringErrorObject(message: string, code: unknown) {
+	return {
+		message,
+		code,
+		type: code === "invalid-argument" ? "invalid_request_error" : undefined,
+	};
 }
