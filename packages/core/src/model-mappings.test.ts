@@ -164,6 +164,29 @@ describe("Sonnet 5.5 registry metadata", () => {
 		}
 	});
 
+	test("applies the forced tool choice rule to releases it has never heard of", () => {
+		for (const modelId of [
+			"claude-opus-5-6",
+			"claude-sonnet-5-6",
+			"claude-opus-5-6-20261221",
+			"claude-opus-6",
+			"claude-fable-6",
+			"claude-mythos-5-1",
+			"claude-mythos-5-2",
+		]) {
+			expect(supportsForcedToolChoice(modelId)).toBe(false);
+		}
+		for (const modelId of [
+			"claude-opus-4-20250514",
+			"claude-sonnet-4-5-20250929",
+			"claude-fable-5",
+			"claude-haiku-6",
+			"gpt-6-sol",
+		]) {
+			expect(supportsForcedToolChoice(modelId)).toBe(true);
+		}
+	});
+
 	test("hasForcedToolChoice is true only for tool_choice any/tool objects", () => {
 		expect(hasForcedToolChoice({ tool_choice: { type: "any" } })).toBe(true);
 		expect(

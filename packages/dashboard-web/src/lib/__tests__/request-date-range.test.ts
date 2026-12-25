@@ -163,3 +163,15 @@ describe("appliedDateRangeLabel", () => {
 		expect(appliedDateRangeLabel("not a date", "", opts)).toBe("any time");
 	});
 });
+
+describe("a year still being typed", () => {
+	it.each([
+		"0002-11-01T10:00",
+		"0202-11-01T10:00",
+	])("leaves the side open for %s", (value) => {
+		expect(requestDateBounds(value, value)).toEqual({
+			fromMs: null,
+			toMs: null,
+		});
+	});
+});

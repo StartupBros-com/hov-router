@@ -31,6 +31,8 @@ export const queryKeys = {
 	alertsConfig: () => [...queryKeys.all, "alerts", "config"] as const,
 	requests: (limit?: number) =>
 		[...queryKeys.all, "requests", { limit }] as const,
+	requestsInRange: (limit: number, fromMs: number | null, toMs: number) =>
+		[...queryKeys.all, "requests", { limit, fromMs, toMs }] as const,
 	logs: () => [...queryKeys.all, "logs"] as const,
 	logHistory: () => [...queryKeys.all, "logs", "history"] as const,
 	combos: () => [...queryKeys.all, "combos"] as const,
