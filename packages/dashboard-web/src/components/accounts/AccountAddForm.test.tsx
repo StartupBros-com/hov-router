@@ -194,6 +194,7 @@ describe("AccountAddForm provider contracts", () => {
 		expect(source).toMatch(
 			/modelMappingFields\([^;]*?"openai-compatible-model-options",\s*\)/,
 		);
+		expect(source).toContain("list={list}");
 		expect(source).toContain('id="openai-compatible-model-options"');
 		expect(source).toContain("previewModels.map");
 		expect(source).not.toContain(".focus(");
