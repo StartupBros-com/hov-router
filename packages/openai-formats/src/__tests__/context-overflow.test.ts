@@ -46,4 +46,10 @@ describe("isInputTooLong", () => {
 	])("is false for %s", (message) => {
 		expect(isInputTooLong(message)).toBe(false);
 	});
+
+	it("stays fast on a long run of digits and commas", () => {
+		const start = performance.now();
+		isInputTooLong("9,".repeat(100_000));
+		expect(performance.now() - start).toBeLessThan(1_000);
+	});
 });

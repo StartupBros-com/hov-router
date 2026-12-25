@@ -3,12 +3,12 @@ const OUTPUT_CAP_TOO_LARGE =
 const SCHEMA_ERROR =
 	/invalid (?:schema|tool|function)|invalid_function_parameters/i;
 const OVERFLOW =
-	/^(?:[\w.]*(?:error|exception): )*prompt is too long|maximum (?:context|prompt) length (?:is|of) [\d,]+|maximum context length exceeded|exceed(?:s|ed)? (?:the |this )?(?:model's )?(?:maximum )?context (?:length|window)|context_length_exceeded|ContextWindowExceeded|input_too_large|input token count\b[^.:]{0,20} exceeds the maximum|exceeds the available context size|reduce the length of (?:the|your) (?:messages|prompt|input)/i;
-const LIMIT = /maximum (?:context|prompt) length (?:is|of) ([\d,]+)/i;
+	/^(?:[\w.]*(?:error|exception): )*prompt is too long|maximum (?:context|prompt) length (?:is|of) \d|maximum context length exceeded|exceed(?:s|ed)? (?:the |this )?(?:model's )?(?:maximum )?context (?:length|window)|context_length_exceeded|ContextWindowExceeded|input_too_large|input token count\b[^.:]{0,20} exceeds the maximum|exceeds the available context size|reduce the length of (?:the|your) (?:messages|prompt|input)/i;
+const LIMIT = /maximum (?:context|prompt) length (?:is|of) (\d[\d,]{0,11})/i;
 const INPUT_COUNT =
-	/([\d,]+) (?:input tokens|(?:tokens )?in the messages)|messages resulted in ([\d,]+)/i;
+	/\b(\d[\d,]{0,11}) (?:input tokens|(?:tokens )?in the messages)|messages resulted in (\d[\d,]{0,11})/i;
 const OUTPUT_COUNT =
-	/([\d,]+) (?:output tokens|(?:tokens )?in the completion)/i;
+	/\b(\d[\d,]{0,11}) (?:output tokens|(?:tokens )?in the completion)/i;
 
 function tokenCount(match: RegExpMatchArray | null): number | undefined {
 	const digits = match?.[1] ?? match?.[2];
