@@ -319,6 +319,13 @@ export class OpenAICompatibleProvider extends BaseProvider {
 
 			if (gemini) this.applyGeminiReasoningEffort(openaiBody);
 
+			// OpenAI's own current models refuse `max_tokens`; other
+			// compatible servers may only know that name.
+			if (endpoint && new URL(endpoint).hostname === "api.openai.com") {
+				openaiBody.max_completion_tokens = openaiBody.max_tokens;
+				delete openaiBody.max_tokens;
+			}
+
 			const newHeaders = new Headers(request.headers);
 			newHeaders.set("content-type", "application/json");
 			newHeaders.delete("content-length");

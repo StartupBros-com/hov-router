@@ -27,7 +27,9 @@ import type {
 import { normalizeOpenAIInputUsage, resolveOpenAIOutputTokens } from "./usage";
 import {
 	mapOpenAIFinishReason,
+	markContextOverflow,
 	sanitizeSchemaForOpenAI,
+	stringErrorObject,
 	translateAnthropicOutputFormat,
 } from "./utils";
 
@@ -535,12 +537,19 @@ export function convertOpenAIResponseToAnthropic(
 
 	// Handle error responses
 	if (openaiData.error) {
-		const code = safeUpstreamErrorCode(openaiData.error.code);
+		const error =
+			typeof openaiData.error === "string"
+				? stringErrorObject(openaiData.error, openaiData.code)
+				: openaiData.error;
+		const code = safeUpstreamErrorCode(error.code);
 		return {
 			type: "error",
 			error: {
-				type: safeUpstreamErrorType(openaiData.error.type),
-				message: safeUpstreamErrorMessage(openaiData.error.message),
+				...markContextOverflow(
+					safeUpstreamErrorType(error.type),
+					safeUpstreamErrorMessage(error.message),
+					code,
+				),
 				...(code ? { code } : {}),
 			},
 		};

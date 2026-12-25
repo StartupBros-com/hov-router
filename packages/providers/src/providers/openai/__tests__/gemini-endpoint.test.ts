@@ -201,3 +201,21 @@ describe("Gemini OpenAI-compatible endpoint", () => {
 		expect(out.usage.output_tokens).toBe(125);
 	});
 });
+
+describe("api.openai.com output cap field", () => {
+	it("sends max_completion_tokens instead of max_tokens", async () => {
+		const body = await transform("https://api.openai.com/v1");
+		expect(body.max_completion_tokens).toBe(100);
+		expect(body).not.toHaveProperty("max_tokens");
+	});
+
+	it.each([
+		GEMINI,
+		"https://gateway.example.com/v1",
+		"https://api.openai.com.example.com/v1",
+	])("keeps max_tokens for %s", async (endpoint) => {
+		const body = await transform(endpoint);
+		expect(body.max_tokens).toBe(100);
+		expect(body).not.toHaveProperty("max_completion_tokens");
+	});
+});
