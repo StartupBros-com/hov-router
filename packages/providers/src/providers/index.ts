@@ -51,6 +51,7 @@ export {
 	chatGptAccountHashOf,
 	classifyCodexModelFamily,
 	classifyCodexResetConsume,
+	codexAccountWindowsHaveRoom,
 	consumeCodexResetCredit,
 	extractChatGptAccountId,
 	fetchCodexResetCredits,

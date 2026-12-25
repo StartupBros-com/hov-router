@@ -436,6 +436,22 @@ describe("convertAnthropicRequestToOpenAI — system message", () => {
 		expect(Array.isArray(sys?.content)).toBe(true);
 	});
 
+	it("leaves out Claude Code's billing line, which differs per conversation", () => {
+		const billing = {
+			type: "text",
+			text: "x-anthropic-billing-header: cc_version=2.1.358.32e; cc_entrypoint=cli;",
+		};
+		const prompt = { type: "text", text: "You are a helper." };
+		const systemOf = (system: (typeof billing)[]) =>
+			convertAnthropicRequestToOpenAI(anthropicRequest({ system })).messages[0];
+
+		expect(systemOf([billing, prompt])).toEqual({
+			role: "system",
+			content: [prompt],
+		});
+		expect(systemOf([billing])?.role).toBe("user");
+	});
+
 	it("preserves cache_control on array system blocks", () => {
 		const result = convertAnthropicRequestToOpenAI(
 			anthropicRequest({

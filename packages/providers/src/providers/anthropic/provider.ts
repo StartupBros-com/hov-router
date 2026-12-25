@@ -138,6 +138,9 @@ const ORG_PERMISSION_DENIED_ERROR_CODE = "oauth_not_allowed_for_organization";
  * pass-through behavior instead of benching the account on an unproven
  * cause. Only a body with no error_code, or the one known code, benches.
  *
+ * A body with no error_code benches only on the Messages endpoints: elsewhere
+ * it may refuse that endpoint alone, which every account would hit in turn.
+ *
  * Narrow by construction in two more ways:
  *   - A non-JSON 403 (edge/WAF block page) does NOT match. Such a block
  *     usually rejects every account identically, and benching the pool one
@@ -149,6 +152,7 @@ const ORG_PERMISSION_DENIED_ERROR_CODE = "oauth_not_allowed_for_organization";
  */
 export async function isAnthropicOrgPermissionDenied(
 	response: Response,
+	pathname = "/v1/messages",
 ): Promise<boolean> {
 	if (response.status !== 403) return false;
 	try {
@@ -157,8 +161,10 @@ export async function isAnthropicOrgPermissionDenied(
 		const json = await response.clone().json();
 		if (json?.error?.type !== "permission_error") return false;
 		const errorCode = json?.error?.details?.error_code;
+		if (errorCode === ORG_PERMISSION_DENIED_ERROR_CODE) return true;
 		return (
-			errorCode === undefined || errorCode === ORG_PERMISSION_DENIED_ERROR_CODE
+			errorCode === undefined &&
+			(pathname === "/v1/messages" || pathname === "/v1/messages/count_tokens")
 		);
 	} catch {
 		return false;
@@ -268,9 +274,10 @@ export class AnthropicProvider extends BaseProvider {
 		};
 	}
 
-	canHandle(_path: string): boolean {
-		// Handle all paths for now since this is Anthropic-specific
-		return true;
+	canHandle(path: string): boolean {
+		// Everything but Codex CLI's web search (/v1/alpha/search): a Claude login
+		// takes Claude Code traffic only.
+		return !path.startsWith("/v1/alpha/");
 	}
 
 	async refreshToken(

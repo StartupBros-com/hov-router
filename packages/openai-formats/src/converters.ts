@@ -1,4 +1,4 @@
-import { mapModelName } from "@hov-router/core";
+import { isClaudeCodeBillingLine, mapModelName } from "@hov-router/core";
 import { Logger } from "@hov-router/logger";
 import type { Account } from "@hov-router/types";
 import {
@@ -272,35 +272,36 @@ export function convertAnthropicRequestToOpenAI(
 	// Handle system message (Anthropic has it as top-level, OpenAI has it in messages array)
 	const messages: OpenAIMessage[] = [];
 	if (anthropicData.system) {
-		messages.push({
-			role: "system",
-			content:
-				typeof anthropicData.system === "string"
-					? anthropicData.system
-					: anthropicData.system
-							.filter(
-								(
-									b,
-								): b is {
-									type: string;
-									text: string;
-									cache_control?: { type: string };
-								} => b.type === "text" && typeof b.text === "string",
-							)
-							.map((b) => {
-								// Preserve cache_control for prompt caching.
-								// DashScope (Qwen) uses this for ephemeral cache.
-								// Other OpenAI-compatible providers that don't
-								// support it should safely ignore the unknown field.
-								const part: {
-									type: string;
-									text: string;
-									cache_control?: { type: string };
-								} = { type: "text", text: b.text };
-								if (b.cache_control) part.cache_control = b.cache_control;
-								return part;
-							}),
-		});
+		const content =
+			typeof anthropicData.system === "string"
+				? anthropicData.system
+				: anthropicData.system
+						.filter(
+							(
+								b,
+							): b is {
+								type: string;
+								text: string;
+								cache_control?: { type: string };
+							} =>
+								b.type === "text" &&
+								typeof b.text === "string" &&
+								!isClaudeCodeBillingLine(b.text),
+						)
+						.map((b) => {
+							// Preserve cache_control for prompt caching.
+							// DashScope (Qwen) uses this for ephemeral cache.
+							// Other OpenAI-compatible providers that don't
+							// support it should safely ignore the unknown field.
+							const part: {
+								type: string;
+								text: string;
+								cache_control?: { type: string };
+							} = { type: "text", text: b.text };
+							if (b.cache_control) part.cache_control = b.cache_control;
+							return part;
+						});
+		if (content.length > 0) messages.push({ role: "system", content });
 	}
 
 	// Add user/assistant messages

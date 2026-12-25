@@ -1,4 +1,5 @@
 import { TIME_CONSTANTS } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import {
 	type Account,
 	PROVIDER_NAMES,
@@ -6,6 +7,7 @@ import {
 	requiresSessionDurationTracking,
 	type StrategyStore,
 } from "@hov-router/types";
+import { resetAccountSessionSafely } from "./reset-account-session";
 import {
 	compareStrategyCandidates,
 	isSameStrategyCandidateRouteClass,
@@ -44,8 +46,25 @@ const ANTHROPIC_PRESSURE_HOLD_CAP_MS = 30 * 60 * 1000;
  */
 export type SessionDrainSoonestMode = "sticky" | "strict";
 
+/**
+ * A spent window under credit drain means the next request is billed to
+ * purchased credits, so plan quota elsewhere goes first. This orders
+ * candidates only; it never moves a sticky owner.
+ */
+function spendsCredits(
+	account: Account,
+	utilization: number | null | undefined,
+): boolean {
+	return (
+		account.provider === PROVIDER_NAMES.CODEX &&
+		account.codex_credit_drain_enabled === true &&
+		(utilization ?? 0) >= 100
+	);
+}
+
 export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 	private drainStore: StrategyStore | null = null;
+	private readonly drainLog = new Logger("SessionDrainSoonestStrategy");
 
 	constructor(
 		private readonly sessionDurationMs: number = TIME_CONSTANTS.ANTHROPIC_SESSION_DURATION_DEFAULT,
@@ -149,7 +168,14 @@ export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 			codexWindowHasReset(account, now);
 		if (!fixedDurationExpired && !providerWindowReset) return;
 
-		this.drainStore?.resetAccountSession(account.id, now);
+		if (this.drainStore) {
+			resetAccountSessionSafely(
+				this.drainStore,
+				account.id,
+				now,
+				this.drainLog,
+			);
+		}
 		account.session_start = now;
 		account.session_request_count = 0;
 	}
@@ -208,6 +234,30 @@ export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 		);
 	}
 
+	protected override rankFailoverCandidates(
+		candidates: StrategyCandidate[],
+		now: number,
+		meta?: RequestMeta,
+	): StrategyCandidate[] {
+		const credits = (candidate: StrategyCandidate): number =>
+			Number(
+				spendsCredits(
+					candidate.account,
+					this.drainStore?.getAccountUtilization?.(
+						candidate.account.id,
+						candidate.account.provider,
+					),
+				),
+			);
+		return super
+			.rankFailoverCandidates(candidates, now, meta)
+			.sort((a, b) =>
+				isSameStrategyCandidateRouteClass(a, b)
+					? credits(a) - credits(b)
+					: compareStrategyCandidates(a, b, meta),
+			);
+	}
+
 	protected override rankFreshCandidates(
 		candidates: StrategyCandidate[],
 		now: number,
@@ -247,6 +297,20 @@ export class SessionDrainSoonestStrategy extends SessionAffinityStrategy {
 		}
 
 		return [...candidates].sort((a, b) => {
+			// Ahead of quota pressure, which a spent 5h window can still rank high;
+			// route rung and numeric priority stay authoritative.
+			if (isSameStrategyCandidateRouteClass(a, b)) {
+				const creditsA = spendsCredits(
+					a.account,
+					utilizationByAccount.get(accountKey(a.account)),
+				);
+				const creditsB = spendsCredits(
+					b.account,
+					utilizationByAccount.get(accountKey(b.account)),
+				);
+				if (creditsA !== creditsB) return creditsA ? 1 : -1;
+			}
+
 			// Exact route/profile/combo classes remain authoritative. Strict drain
 			// changes strategy stickiness, not the candidate set or outer policy.
 			const structuralOrder = compareStrategyCandidates(a, b, meta);

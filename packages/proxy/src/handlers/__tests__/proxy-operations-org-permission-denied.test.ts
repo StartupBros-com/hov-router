@@ -185,10 +185,11 @@ async function runProxy(
 	req: Request,
 	body: ArrayBuffer,
 	requestMeta: RequestMeta = makeRequestMeta(),
+	path = "/v1/messages",
 ) {
 	return proxyWithAccount(
 		req,
-		new URL("https://proxy.local/v1/messages"),
+		new URL(`https://proxy.local${path}`),
 		account,
 		requestMeta,
 		body,
@@ -411,6 +412,60 @@ describe("proxyWithAccount — org_permission_denied (403 permission_error)", ()
 
 		expect(result).toBeNull();
 		expect(fetchCount).toBe(1);
+	});
+
+	const codeless403 = () =>
+		new Response(
+			JSON.stringify({
+				type: "error",
+				error: { type: "permission_error", message: "Not allowed." },
+			}),
+			{ status: 403, headers: { "content-type": "application/json" } },
+		);
+
+	async function runOnPath(path: string, response: () => Response) {
+		globalThis.fetch = mock(async () => response());
+		const ctx = makeCtx();
+		const account = makeAccount();
+		const body = makeRequestBody();
+		const result = await runProxy(
+			account,
+			ctx,
+			makeRequest(body),
+			body,
+			makeRequestMeta({ path }),
+			path,
+		);
+		return { result, ctx };
+	}
+
+	it("passes a code-less 403 through, without benching, off the messages endpoints", async () => {
+		const { result, ctx } = await runOnPath(
+			"/v1/messages/batches",
+			codeless403,
+		);
+
+		expect(result?.status).toBe(403);
+		expect(markCalls(ctx)).toHaveLength(0);
+	});
+
+	it("benches on a code-less 403 from count_tokens", async () => {
+		const { result, ctx } = await runOnPath(
+			"/v1/messages/count_tokens",
+			codeless403,
+		);
+
+		expect(result).toBeNull();
+		expect(markCalls(ctx)).toHaveLength(1);
+	});
+
+	it("benches on the organization error code on any path", async () => {
+		const { result, ctx } = await runOnPath("/v1/messages/batches", () =>
+			orgPermissionDenied403(),
+		);
+
+		expect(result).toBeNull();
+		expect(markCalls(ctx)).toHaveLength(1);
 	});
 });
 

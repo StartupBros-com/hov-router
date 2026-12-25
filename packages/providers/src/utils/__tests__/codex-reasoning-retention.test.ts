@@ -212,4 +212,28 @@ describe("stripCodexReasoningRetention", () => {
 			{ role: "user", content: "turn 2" },
 		]);
 	});
+
+	it("takes the seal off a Codex CLI tool call instead of dropping the call", () => {
+		const call = { type: "function_call", call_id: "c1", name: "ls" };
+		const output = { type: "function_call_output", call_id: "c1", output: "a" };
+		const body = {
+			messages: [],
+			__hov_router_codex_passthrough: {
+				input: [
+					{ type: "reasoning", summary: [], encrypted_content: "cipher" },
+					{ ...call, encrypted_content: "cipher" },
+					output,
+					{ type: "compaction", encrypted_content: "cipher" },
+				],
+			},
+		};
+
+		const result = stripCodexReasoningRetention(body);
+
+		expect(result.body.__hov_router_codex_passthrough.input).toEqual([
+			call,
+			output,
+		]);
+		expect(result.strippedCount).toBe(3);
+	});
 });

@@ -9,6 +9,7 @@ import {
 	getOAuthErrorCode,
 	getOAuthErrorCodeLabel,
 	getRequestBodyMetadata,
+	isClaudeCodeBillingLine,
 	isForceAccountModelEnabled,
 	MAX_OAUTH_ERROR_INPUT_LENGTH,
 	mapModelName,
@@ -136,7 +137,10 @@ import {
 	writeCodexResponseTrace,
 	writeCodexTrace,
 } from "./trace";
-import { normalizeCodexResponseInputUsage } from "./usage";
+import {
+	codexAccountWindowsHaveRoom,
+	normalizeCodexResponseInputUsage,
+} from "./usage";
 
 const log = new Logger("CodexProvider");
 
@@ -365,11 +369,19 @@ export function resolveCodexRequestModel(
 const CODEX_ERROR_TYPE_BY_CODE: Record<string, string> = {
 	rate_limit_exceeded: "rate_limit_error",
 	insufficient_quota: "rate_limit_error",
+	usage_limit_reached: "rate_limit_error",
 	server_is_overloaded: "overloaded_error",
 	slow_down: "overloaded_error",
 	server_error: "api_error",
 	context_length_exceeded: "invalid_request_error",
 	cyber_policy: "invalid_request_error",
+	bio_policy: "invalid_request_error",
+	invalid_prompt: "invalid_request_error",
+	misalignment_policy_violation: "invalid_request_error",
+	// Limits on one tool or one turn. The account itself still has room, so
+	// they must not read as a rate limit, which would bench it.
+	tool_rate_limit_exceeded: "api_error",
+	turn_rate_limit_exceeded: "api_error",
 	usage_not_included: "permission_error",
 };
 
@@ -380,6 +392,27 @@ const CODEX_ERROR_TYPE_BY_CODE: Record<string, string> = {
 // body mapping remains the source of truth (especially for HTTP 200).
 const CODEX_DEFINITIVE_TRANSPORT_STATUSES = new Set([401, 403, 429, 529]);
 const CODEX_MAPPED_ERROR_STATUSES = new Set([400, 401, 403, 429, 502, 529]);
+
+/** The furthest recovery time an upstream may state and be believed. */
+const MAX_VERIFIED_RECOVERY_MS = 8 * 24 * 60 * 60 * 1000;
+
+function statedResetSeconds(
+	error: Record<string, unknown>,
+): number | undefined {
+	const now = Math.floor(Date.now() / 1000);
+	const { resets_at: at, resets_in_seconds: delta } = error;
+	const seconds =
+		typeof at === "number"
+			? at
+			: typeof delta === "number" && delta > 0
+				? now + delta
+				: Number.NaN;
+	return Number.isSafeInteger(seconds) &&
+		seconds > now &&
+		seconds <= now + MAX_VERIFIED_RECOVERY_MS / 1000
+		? seconds
+		: undefined;
+}
 
 function shouldPreserveCodexTransportStatus(
 	transportStatus: number,
@@ -953,6 +986,8 @@ interface StreamState {
 		message: string;
 		code?: string;
 		status?: string;
+		/** Epoch seconds a usage limit says it lifts at. */
+		resetsAt?: number;
 	};
 	// Newly emitted tool calls from this response only (not historical replay).
 	traceNewToolCalls: ToolCallSummary[];
@@ -3267,7 +3302,7 @@ export class CodexProvider extends BaseProvider {
 
 	parseRateLimit(response: Response): RateLimitInfo {
 		const now = Date.now();
-		const maxVerifiedRecoveryTime = now + 8 * 24 * 60 * 60 * 1000;
+		const maxVerifiedRecoveryTime = now + MAX_VERIFIED_RECOVERY_MS;
 		const isPlausibleRecoveryTime = (candidate: number): boolean =>
 			Number.isSafeInteger(candidate) &&
 			candidate > now &&
@@ -3445,7 +3480,12 @@ export class CodexProvider extends BaseProvider {
 		if (typeof system === "string") return system;
 		// Array of content blocks
 		return system
-			.filter((b) => b.type === "text")
+			.filter(
+				(b) =>
+					b.type === "text" &&
+					typeof b.text === "string" &&
+					!isClaudeCodeBillingLine(b.text),
+			)
 			.map((b) => b.text)
 			.join("\n\n");
 	}
@@ -4483,7 +4523,7 @@ export class CodexProvider extends BaseProvider {
 			.getReader();
 		let messageStartPayload: Record<string, unknown> | null = null;
 		let messageDeltaPayload: Record<string, unknown> | null = null;
-		let errorPayload: Record<string, unknown> | null = null;
+		let errorPayload = null as Record<string, unknown> | null;
 		const content: Array<Record<string, unknown>> = [];
 		const textByIndex = new Map<number, string>();
 		const redactedThinkingByIndex = new Map<
@@ -4602,6 +4642,16 @@ export class CodexProvider extends BaseProvider {
 			const statusText = preserveTransportStatus
 				? response.statusText || bodyStatus.statusText
 				: bodyStatus.statusText;
+			// parseRateLimit reads headers, so restate the body's reset as one.
+			const resetsAt = (
+				errorPayload.error as { resets_at?: number } | undefined
+			)?.resets_at;
+			if (
+				resetsAt !== undefined &&
+				!codexAccountWindowsHaveRoom(response.headers)
+			) {
+				headers.set("x-ratelimit-reset", String(resetsAt));
+			}
 			return new Response(JSON.stringify(errorPayload), {
 				status,
 				statusText,
@@ -5351,6 +5401,7 @@ export class CodexProvider extends BaseProvider {
 		const typeCandidate = rawType && rawType !== "error" ? rawType : rawCode;
 		const codeCandidate = error.code ?? data.code;
 		const statusCandidate = response?.status ?? data.status;
+		const resetsAt = statedResetSeconds(error);
 
 		return {
 			type: typeCandidate || "api_error",
@@ -5362,12 +5413,19 @@ export class CodexProvider extends BaseProvider {
 			...(typeof statusCandidate === "string"
 				? { status: statusCandidate }
 				: {}),
+			...(resetsAt === undefined ? {} : { resetsAt }),
 		};
 	}
 
 	private toAnthropicErrorPayload(error: StreamState["upstreamError"]): {
 		type: "error";
-		error: { type: string; message: string; code?: string; status?: string };
+		error: {
+			resets_at?: number;
+			type: string;
+			message: string;
+			code?: string;
+			status?: string;
+		};
 	} {
 		const code = error?.code;
 		const status = error?.status === "rate_limited" ? error.status : undefined;
@@ -5378,7 +5436,11 @@ export class CodexProvider extends BaseProvider {
 			: undefined;
 		if (mappedFromCode) {
 			type = mappedFromCode;
-		} else if (status === "rate_limited") {
+		} else if (
+			status === "rate_limited" ||
+			// The HTTP 429 body names this in `type`, not `code`.
+			rawType === "usage_limit_reached"
+		) {
 			type = "rate_limit_error";
 		} else if (
 			rawType === "invalid_request_error" ||
@@ -5405,6 +5467,13 @@ export class CodexProvider extends BaseProvider {
 		return {
 			type: "error",
 			error: {
+				// Ahead of `type`: the stream sniffer reads no further than that.
+				// Only a usage limit's reset is one to bench an account on.
+				...((code === "usage_limit_reached" ||
+					rawType === "usage_limit_reached") &&
+				error?.resetsAt !== undefined
+					? { resets_at: error.resetsAt }
+					: {}),
 				type,
 				message,
 				...(code ? { code } : {}),
