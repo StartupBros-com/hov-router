@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
 	convertAnthropicRequestToOpenAI,
 	convertOpenAIResponseToAnthropic,
+	omitImagesFromOpenAIRequest,
 	safeParseJSON,
 } from "../converters";
 import type {
@@ -868,7 +869,7 @@ describe("convertAnthropicRequestToOpenAI — multi-content tool results", () =>
 		expect(toolMsg?.content).toBe("First line.\nSecond line.");
 	});
 
-	it("replaces image blocks with placeholder text", () => {
+	it("points a tool message at its relayed image", () => {
 		const result = convertAnthropicRequestToOpenAI(
 			anthropicRequest({
 				messages: [
@@ -897,9 +898,7 @@ describe("convertAnthropicRequestToOpenAI — multi-content tool results", () =>
 		);
 		const toolMsg = result.messages.find((m) => m.role === "tool");
 		expect(toolMsg?.content).toContain("Here is the image:");
-		expect(toolMsg?.content).toContain(
-			"[image content not supported in OpenAI tool results]",
-		);
+		expect(toolMsg?.content).toContain("[image attached in the next message]");
 	});
 
 	it("handles array with only an image block", () => {
@@ -929,9 +928,7 @@ describe("convertAnthropicRequestToOpenAI — multi-content tool results", () =>
 			}),
 		);
 		const toolMsg = result.messages.find((m) => m.role === "tool");
-		expect(toolMsg?.content).toBe(
-			"[image content not supported in OpenAI tool results]",
-		);
+		expect(toolMsg?.content).toBe("[image attached in the next message]");
 		expect(toolMsg?.tool_call_id).toBe("tool_2");
 	});
 });
@@ -1285,5 +1282,213 @@ describe("convertOpenAIResponseToAnthropic — error cases", () => {
 		// Should not throw — safeParseJSON returns {}
 		const toolBlock = result.content?.find((c) => c.type === "tool_use");
 		expect(toolBlock?.type === "tool_use" && toolBlock.input).toEqual({});
+	});
+});
+
+describe("convertAnthropicRequestToOpenAI — images and documents", () => {
+	const png = {
+		type: "image",
+		source: { type: "base64", media_type: "image/png", data: "AAAA" },
+	};
+	const pngPart = {
+		type: "image_url",
+		image_url: { url: "data:image/png;base64,AAAA" },
+	};
+	const pdf = {
+		type: "document",
+		source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" },
+	};
+	const notSent =
+		"[document not sent: this route cannot read PDF or document attachments]";
+	const convert = (messages: unknown[]) =>
+		convertAnthropicRequestToOpenAI({
+			model: "m",
+			max_tokens: 10,
+			messages,
+		} as AnthropicRequest).messages;
+
+	// Prompt caching needs the same bytes for the same history.
+	it("serializes a conversation without images exactly as before", () => {
+		const messages = convert([
+			{ role: "user", content: "hi" },
+			{
+				role: "assistant",
+				content: [
+					{ type: "thinking", thinking: "t" },
+					{ type: "text", text: "a" },
+					{ type: "tool_use", id: "c1", name: "read", input: { p: 1 } },
+					{ type: "tool_use", id: "c2", name: "read", input: {} },
+				],
+			},
+			{
+				role: "user",
+				content: [
+					{ type: "tool_result", tool_use_id: "c1", content: "one" },
+					{
+						type: "tool_result",
+						tool_use_id: "c2",
+						content: [
+							{ type: "text", text: "two" },
+							{ type: "text", text: "three" },
+						],
+					},
+					{ type: "text", text: "x" },
+					{ type: "text", text: "y", cache_control: { type: "ephemeral" } },
+				],
+			},
+		]);
+		expect(JSON.stringify(messages)).toBe(
+			String.raw`[{"role":"user","content":"hi"},{"role":"assistant","content":"a","tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"p\":1}"}},{"id":"c2","type":"function","function":{"name":"read","arguments":"{}"}}],"reasoning_content":"t"},{"role":"tool","content":"one","tool_call_id":"c1"},{"role":"tool","content":"two\nthree","tool_call_id":"c2"},{"role":"user","content":[{"type":"text","text":"x"},{"type":"text","text":"y","cache_control":{"type":"ephemeral"}}]}]`,
+		);
+	});
+
+	it("sends a user message's images in source order", () => {
+		expect(
+			convert([
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "before" },
+						png,
+						{
+							type: "image",
+							source: { type: "url", url: "https://example.com/a.png" },
+						},
+						{ type: "text", text: "after" },
+					],
+				},
+			]),
+		).toEqual([
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "before" },
+					pngPart,
+					{
+						type: "image_url",
+						image_url: { url: "https://example.com/a.png" },
+					},
+					{ type: "text", text: "after" },
+				],
+			},
+		]);
+	});
+
+	it("keeps an image-only turn", () => {
+		expect(convert([{ role: "user", content: [png] }])).toEqual([
+			{ role: "user", content: [pngPart] },
+		]);
+	});
+
+	it("names an image source it cannot send", () => {
+		expect(
+			convert([
+				{
+					role: "user",
+					content: [{ type: "image", source: { type: "file", file_id: "f1" } }],
+				},
+			]),
+		).toEqual([
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "[image not sent: unsupported image source]" },
+				],
+			},
+		]);
+	});
+
+	it("relays tool-result images after all the tool messages", () => {
+		expect(
+			convert([
+				{
+					role: "user",
+					content: [
+						{
+							type: "tool_result",
+							tool_use_id: "c1",
+							content: [{ type: "text", text: "shot" }, png],
+						},
+						{ type: "tool_result", tool_use_id: "c2", content: [png] },
+						{ type: "text", text: "compare" },
+					],
+				},
+			]),
+		).toEqual([
+			{
+				role: "tool",
+				content: "shot\n[image attached in the next message]",
+				tool_call_id: "c1",
+			},
+			{
+				role: "tool",
+				content: "[image attached in the next message]",
+				tool_call_id: "c2",
+			},
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Image from tool result c1" },
+					pngPart,
+					{ type: "text", text: "Image from tool result c2" },
+					pngPart,
+					{ type: "text", text: "compare" },
+				],
+			},
+		]);
+	});
+
+	it("creates the user message when tool results are all there is", () => {
+		const messages = convert([
+			{
+				role: "user",
+				content: [{ type: "tool_result", tool_use_id: "c1", content: [png] }],
+			},
+		]);
+		expect(messages.map((m) => m.role)).toEqual(["tool", "user"]);
+	});
+
+	it("names a dropped document and keeps a text one", () => {
+		expect(
+			convert([
+				{
+					role: "user",
+					content: [
+						pdf,
+						{
+							type: "document",
+							source: { type: "text", data: " the notes" },
+						},
+					],
+				},
+			]),
+		).toEqual([{ role: "user", content: `${notSent} the notes` }]);
+	});
+
+	it("never sends a tool-result document as base64 text", () => {
+		expect(
+			convert([
+				{
+					role: "user",
+					content: [{ type: "tool_result", tool_use_id: "c1", content: [pdf] }],
+				},
+			]),
+		).toEqual([{ role: "tool", content: notSent, tool_call_id: "c1" }]);
+	});
+
+	it("replaces image parts on request and reports whether there were any", () => {
+		const request = convertAnthropicRequestToOpenAI({
+			model: "m",
+			max_tokens: 10,
+			messages: [{ role: "user", content: [png] }],
+		} as unknown as AnthropicRequest);
+		expect(omitImagesFromOpenAIRequest(request)).toBe(true);
+		expect(request.messages[0].content).toEqual([
+			{
+				type: "text",
+				text: "[image not sent: the upstream rejected this request with images]",
+			},
+		]);
+		expect(omitImagesFromOpenAIRequest(request)).toBe(false);
 	});
 });

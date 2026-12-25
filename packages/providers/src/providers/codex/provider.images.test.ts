@@ -227,3 +227,29 @@ describe("Codex transform: images in user messages", () => {
 // Captured from the provider before images were converted.
 const PINNED_TEXT_ONLY_INPUT =
 	'[{"role":"user","content":[{"type":"input_text","text":"look"}]},{"role":"assistant","content":[{"type":"output_text","text":"reading"}]},{"type":"function_call","call_id":"t1","name":"Read","arguments":"{\\"path\\":\\"a\\"}","status":"completed"},{"type":"function_call_output","call_id":"t1","output":"a\\nb","status":"completed"},{"role":"user","content":[{"type":"input_text","text":"thanks"}]},{"type":"function_call_output","call_id":"t1","output":"[tool error] boom","status":"completed"}]';
+
+describe("Codex transform: documents", () => {
+	const pdf = {
+		type: "document",
+		source: { type: "base64", media_type: "application/pdf", data: "JVBERi0x" },
+	};
+	const notes = {
+		type: "document",
+		source: { type: "text", data: "the notes" },
+	};
+	const notSent =
+		"[document not sent: this route cannot read PDF or document attachments]";
+
+	test("names a dropped document in a user turn and keeps a text one", async () => {
+		const input = await transform([{ role: "user", content: [pdf, notes] }]);
+		expect(input[0].content).toEqual([
+			{ type: "input_text", text: notSent },
+			{ type: "input_text", text: "the notes" },
+		]);
+	});
+
+	test("never sends a tool-result document as base64 text", async () => {
+		const input = await transform(withToolResult({ content: [pdf, notes] }));
+		expect(outputOf(input)).toBe(`${notSent}\nthe notes`);
+	});
+});

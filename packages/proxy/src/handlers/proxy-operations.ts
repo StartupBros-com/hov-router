@@ -27,7 +27,10 @@ import {
 	withSanitizedProxyHeaders,
 } from "@hov-router/http-common";
 import { Logger } from "@hov-router/logger";
-import { stripCacheControlFromOpenAIRequest } from "@hov-router/openai-formats";
+import {
+	omitImagesFromOpenAIRequest,
+	stripCacheControlFromOpenAIRequest,
+} from "@hov-router/openai-formats";
 import type {
 	CodexModelContextSnapshot,
 	Provider,
@@ -1976,6 +1979,23 @@ async function isCacheControlRejectionError(
 		message.includes("cache_control") &&
 		(message.includes("Extra inputs are not permitted") ||
 			message.includes("unknown field"))
+	);
+}
+
+/**
+ * Whether a 400 may be an upstream refusing image input. Its wording varies,
+ * so any 400 counts except a context overflow, which the client must see.
+ */
+async function mayBeImageRejection(
+	response: Response,
+	readJson: ResponseJsonReader = readResponseCloneJson,
+): Promise<boolean> {
+	if (response.status !== 400) return false;
+	if (!response.headers.get("content-type")?.includes("application/json")) {
+		return true;
+	}
+	return !/context_length_exceeded|maximum context length|context window|ContextWindowExceeded|input_too_large|prompt is too long/i.test(
+		JSON.stringify((await readJson(response)) ?? ""),
 	);
 }
 
@@ -5633,6 +5653,44 @@ export async function proxyWithAccount(
 			} catch (err) {
 				if (isAttemptControlError(err)) throw err;
 				log.warn("Failed to retry without cache_control:", err);
+			}
+		}
+
+		// A text-only model rejects a request with images, and history resends
+		// them every turn. Retry this attempt once without them. Only an
+		// OpenAI-format body can hold the image parts this removes.
+		if (
+			!irreversibleSearchDispatchCommitted() &&
+			rawResponse.status === 400 &&
+			retryBodyText.includes('"image_url"')
+		) {
+			const textOnlyBody = JSON.parse(retryBodyText);
+			if (
+				omitImagesFromOpenAIRequest(textOnlyBody) &&
+				(await mayBeImageRejection(rawResponse, readAttemptBoundJson))
+			) {
+				if (
+					cacheControlRejectors.has(
+						cacheControlRejectorKey(account.id, transformedModel),
+					)
+				) {
+					stripCacheControlFromOpenAIRequest(textOnlyBody);
+				}
+				log.info(
+					`Upstream rejected a request with images for account=${account.name} model=${transformedModel}, retrying without them`,
+				);
+				cancelDiscardedResponseBody(rawResponse);
+				rawResponse = await executeCacheAwareProviderAttempt(
+					new Request(transformedRequest.url, {
+						method: transformedRequest.method,
+						headers: transformedRequest.headers,
+						body: JSON.stringify(textOnlyBody),
+						signal: req.signal,
+					}),
+					currentReplayBody,
+					currentCacheIdentityHasCacheControl,
+					currentTransportModel,
+				);
 			}
 		}
 
