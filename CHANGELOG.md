@@ -1,5 +1,51 @@
 # Changelog
 
+## [9.2.0](https://github.com/StartupBros-com/hov-router/compare/v9.1.0...v9.2.0) (2026-12-26)
+
+
+### Features
+
+* record the project and the whole session id of every Claude Code request ([#1378](https://github.com/StartupBros-com/hov-router/issues/1378)) ([4561bfe](https://github.com/StartupBros-com/hov-router/commit/4561bfeed57bac218056b15d66a95bd6eac40dd6))
+* **telemetry:** save which trace a request belongs to beside its cost ([#1375](https://github.com/StartupBros-com/hov-router/issues/1375)) ([253d246](https://github.com/StartupBros-com/hov-router/commit/253d24656d005b1c5f11a15dc4e3ea31cd6418dd))
+
+
+### Bug Fixes
+
+* **agy-adapter:** pass the two switches that let hov-guard check agy's commands instead of dcg ([#1372](https://github.com/StartupBros-com/hov-router/issues/1372)) ([f8d4ec4](https://github.com/StartupBros-com/hov-router/commit/f8d4ec4838445d1351eaf33dae9ad00b02a023d1))
+* **agy-adapter:** start again when the self-check was killed, instead of staying down ([#1380](https://github.com/StartupBros-com/hov-router/issues/1380)) ([d920372](https://github.com/StartupBros-com/hov-router/commit/d92037280800228719fb4cb31fb09088b1bdc88b))
+* **codex:** advertise Codex CLI 0.180.0 when no version is configured ([#1391](https://github.com/StartupBros-com/hov-router/issues/1391)) ([f43b3c5](https://github.com/StartupBros-com/hov-router/commit/f43b3c5393e03cdea3ff1e608dd0521c7e3ae530))
+* **codex:** follow what Codex and Claude Code really send ([#1397](https://github.com/StartupBros-com/hov-router/issues/1397)) ([e3bb96f](https://github.com/StartupBros-com/hov-router/commit/e3bb96fff09aa026750d45ffa593f96e7341abfb))
+* **codex:** keep Agent and Task for main conversations ([#1376](https://github.com/StartupBros-com/hov-router/issues/1376)) ([755b7d8](https://github.com/StartupBros-com/hov-router/commit/755b7d86dc715c74fdd01ec9230b44b4a96edab0)), refs [#380](https://github.com/StartupBros-com/hov-router/issues/380)
+* **codex:** send Codex CLI's own history and controls to Codex accounts ([#1390](https://github.com/StartupBros-com/hov-router/issues/1390)) ([84f80ef](https://github.com/StartupBros-com/hov-router/commit/84f80ef0e72f536b0b322a03e38714b3e330c27b))
+* **dashboard:** date filter, Primary badge, combo edits, and a bad payload key stops startup ([#1393](https://github.com/StartupBros-com/hov-router/issues/1393)) ([b0c258f](https://github.com/StartupBros-com/hov-router/commit/b0c258f1a642956e14d7e07da7888f38e7409fba))
+* **deploy:** restart the whole Router only for files the running guard uses ([#1366](https://github.com/StartupBros-com/hov-router/issues/1366)) ([632bf79](https://github.com/StartupBros-com/hov-router/commit/632bf79291b09cf0e9cf9b7f54e312d6209968ca))
+* **openai-formats:** keep upstream error reasons and name a full context ([#1399](https://github.com/StartupBros-com/hov-router/issues/1399)) ([29ead0c](https://github.com/StartupBros-com/hov-router/commit/29ead0c411c0c8288986b88f6b3a98169a0d8026))
+* **pricing:** value new Claude releases from the model catalogue ([#1394](https://github.com/StartupBros-com/hov-router/issues/1394)) ([0ecec6c](https://github.com/StartupBros-com/hov-router/commit/0ecec6ca2075786a508818fc784dd990ccb93370))
+* **profiles:** preserve explicit Codex Responses effort ([#1036](https://github.com/StartupBros-com/hov-router/issues/1036)) ([599fe9f](https://github.com/StartupBros-com/hov-router/commit/599fe9ffb5164b93d90aa0f20bd7806e72643945))
+* **providers:** send images and name dropped documents on translated routes ([#1401](https://github.com/StartupBros-com/hov-router/issues/1401)) ([bf47ff5](https://github.com/StartupBros-com/hov-router/commit/bf47ff51dba0fd386aa373cd6bb4622008318a13))
+* **proxy:** fail over from a Claude account that needs verification or an API key without credit ([#1395](https://github.com/StartupBros-com/hov-router/issues/1395)) ([1dd905e](https://github.com/StartupBros-com/hov-router/commit/1dd905eae6a29b5b2651c9c297909f0a01dccd91))
+* **proxy:** hold a Claude login when response headers report a full window ([#1396](https://github.com/StartupBros-com/hov-router/issues/1396)) ([1b7170f](https://github.com/StartupBros-com/hov-router/commit/1b7170f9f8619c020327ce2c26ebeae7c0d262b9))
+* **proxy:** move on from a Claude login whose organization is disabled ([#1402](https://github.com/StartupBros-com/hov-router/issues/1402)) ([019dc56](https://github.com/StartupBros-com/hov-router/commit/019dc5698ca3427905b39c7badf6f0114ec7f92e))
+* **release:** draft a release even when main moved during its checks ([#1365](https://github.com/StartupBros-com/hov-router/issues/1365)) ([005de3f](https://github.com/StartupBros-com/hov-router/commit/005de3ffe09f4c745cded583b6c887de54e36d89))
+* **responses:** report usage, cut-offs and errors correctly on translated routes ([#1400](https://github.com/StartupBros-com/hov-router/issues/1400)) ([e795710](https://github.com/StartupBros-com/hov-router/commit/e7957101fb68804b5b72e37a4d07f51b31cb5995))
+* **responses:** show the model the images a tool returns on translated routes ([#1392](https://github.com/StartupBros-com/hov-router/issues/1392)) ([111ded6](https://github.com/StartupBros-com/hov-router/commit/111ded6001c7eae7fcb787fa7788ae5b4b36f5b0))
+* **responses:** tell Codex CLI when usage returns instead of retrying a spent pool ([#1389](https://github.com/StartupBros-com/hov-router/issues/1389)) ([6e801e1](https://github.com/StartupBros-com/hov-router/commit/6e801e1278eea54303c70679cbba0c54a3746d44))
+* **routing:** guard five account-selection failure paths ([#1398](https://github.com/StartupBros-com/hov-router/issues/1398)) ([ea4fce2](https://github.com/StartupBros-com/hov-router/commit/ea4fce23da7883f99c5ff3744af64faa68c0765c))
+* **server:** stop refusing requests past 167 a minute ([#1371](https://github.com/StartupBros-com/hov-router/issues/1371)) ([ff1be7c](https://github.com/StartupBros-com/hov-router/commit/ff1be7c362a05a6afa6219dd7761efd2bb00162c))
+
+
+### Improvements
+
+* **dashboard:** share the per-model analytics series pivot ([#485](https://github.com/StartupBros-com/hov-router/issues/485)) ([6241d15](https://github.com/StartupBros-com/hov-router/commit/6241d1525571f6fc589f80f70c19c597ef6de890))
+* **proxy:** stop renaming stream pings for Claude Code ([#1379](https://github.com/StartupBros-com/hov-router/issues/1379)) ([c5abeec](https://github.com/StartupBros-com/hov-router/commit/c5abeec4b99a829b6d7546312efb56d410863c6d))
+* remove the unused skill elision setting ([#1377](https://github.com/StartupBros-com/hov-router/issues/1377)) ([3da5c19](https://github.com/StartupBros-com/hov-router/commit/3da5c192d53264a42b7de7a7d23cfab88e238c3a)), refs [#245](https://github.com/StartupBros-com/hov-router/issues/245)
+
+
+### Performance Improvements
+
+* **ci:** split the test suite over 8 machines ([#1367](https://github.com/StartupBros-com/hov-router/issues/1367)) ([ef37ea9](https://github.com/StartupBros-com/hov-router/commit/ef37ea9d94487ad81a480ce8c0df78499adf4696))
+* **database:** resolve external Codex accounts without scanning every window per row ([#1388](https://github.com/StartupBros-com/hov-router/issues/1388)) ([79af60b](https://github.com/StartupBros-com/hov-router/commit/79af60b08fc63ded9e9531b589c891a5e6236e79))
+
 ## [9.1.0](https://github.com/StartupBros-com/hov-router/compare/v9.0.1...v9.1.0) (2026-12-22)
 
 
