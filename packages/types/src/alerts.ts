@@ -32,6 +32,7 @@ export type IncidentCategory =
 export type IncidentRuleId =
 	// Plane 1: page by default (urgent, actionable, real impact)
 	| "account.auth_required"
+	| "account.login_expiring"
 	| "account.org_refused"
 	| "account.payment_required"
 	| "pool.exhausted"
@@ -61,6 +62,7 @@ export type IncidentRuleId =
 
 export const INCIDENT_RULE_IDS: readonly IncidentRuleId[] = Object.freeze([
 	"account.auth_required",
+	"account.login_expiring",
 	"account.org_refused",
 	"account.payment_required",
 	"pool.exhausted",

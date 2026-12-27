@@ -3,6 +3,7 @@ import { COMMAND_NAME } from "@hov-router/core/product-identity";
 import type { Account } from "@hov-router/types";
 import {
 	checkAllAccountsHealth,
+	checkRefreshTokenHealth,
 	formatTokenHealthReport,
 	getOAuthErrorMessage,
 } from "../token-health-monitor";
@@ -82,7 +83,9 @@ describe("getOAuthErrorMessage", () => {
 
 	it("offers the dashboard and the CLI for an aged Anthropic account", () => {
 		const message = getOAuthErrorMessage(
-			makeAccount("max-1", "anthropic", 89),
+			makeAccount("max-1", "anthropic", 89, {
+				refresh_token_expires_at: Date.now() - DAY_MS,
+			}),
 			"upstream said no",
 		);
 
@@ -114,7 +117,9 @@ describe("formatTokenHealthReport", () => {
 		const report = formatTokenHealthReport(
 			checkAllAccountsHealth([
 				makeAccount("codex-old", "codex", 120),
-				makeAccount("max-1", "anthropic", 120),
+				makeAccount("max-1", "anthropic", 120, {
+					refresh_token_expires_at: Date.now() - 90 * DAY_MS,
+				}),
 			]),
 		);
 
@@ -124,5 +129,36 @@ describe("formatTokenHealthReport", () => {
 			`  max-1: ${DASHBOARD}, or run \`${COMMAND_NAME} --reauthenticate max-1\``,
 		);
 		expect(report).not.toContain("--reauthenticate codex-old");
+	});
+});
+
+describe("Claude sign-in expiry", () => {
+	const signedIn = (daysAgo: number, expiresInDays: number | null) =>
+		makeAccount("max-primary", "anthropic", daysAgo, {
+			refresh_token_issued_at: Date.now(),
+			refresh_token_expires_at:
+				expiresInDays === null ? null : Date.now() + expiresInDays * DAY_MS,
+		});
+
+	it("is critical near the sign-in expiry even though the token just rotated", () => {
+		const health = checkRefreshTokenHealth(signedIn(29, 1));
+		expect(health.status).toBe("critical");
+		expect(health.daysUntilExpiration).toBe(1);
+	});
+
+	it("warns within 7 days and reports a passed expiry", () => {
+		expect(checkRefreshTokenHealth(signedIn(25, 5)).status).toBe("warning");
+		expect(checkRefreshTokenHealth(signedIn(32, -2)).status).toBe("expired");
+		expect(checkRefreshTokenHealth(signedIn(1, 29)).status).toBe("healthy");
+	});
+
+	it("says the expiry is unknown when none is stored", () => {
+		const report = checkAllAccountsHealth([signedIn(200, null)]);
+		const [health] = report.accounts;
+		expect(health.status).toBe("expiry-unknown");
+		expect(health.message).toContain("unknown");
+		expect(health.daysUntilExpiration).toBeUndefined();
+		expect(health.requiresReauth).toBe(false);
+		expect(report.summary.expiryUnknown).toBe(1);
 	});
 });

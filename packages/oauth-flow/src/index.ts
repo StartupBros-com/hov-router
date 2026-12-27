@@ -217,12 +217,13 @@ export class OAuthFlow {
 
 		// Handle claude-oauth mode — update OAuth tokens in place
 		await adapter.run(
-			`UPDATE accounts SET refresh_token = ?, access_token = ?, expires_at = ?, refresh_token_issued_at = ?, requires_reauth = 0 WHERE id = ?`,
+			`UPDATE accounts SET refresh_token = ?, access_token = ?, expires_at = ?, refresh_token_issued_at = ?, refresh_token_expires_at = ?, requires_reauth = 0 WHERE id = ?`,
 			[
 				tokens.refreshToken,
 				tokens.accessToken,
 				tokens.expiresAt,
 				Date.now(),
+				tokens.refreshTokenExpiresAt ?? null,
 				id,
 			],
 		);
@@ -305,8 +306,8 @@ export class OAuthFlow {
 				INSERT INTO accounts (
 					id, name, provider, api_key, refresh_token, access_token, expires_at,
 					created_at, request_count, total_requests, priority, custom_endpoint,
-					refresh_token_issued_at
-				) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+					refresh_token_issued_at, refresh_token_expires_at
+				) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
 				`,
 				[
 					id,
@@ -319,6 +320,7 @@ export class OAuthFlow {
 					priority,
 					customEndpoint || null,
 					Date.now(),
+					tokens.refreshTokenExpiresAt ?? null,
 				],
 			);
 		} catch (insertErr) {

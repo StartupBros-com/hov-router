@@ -50,6 +50,20 @@ export const INCIDENT_RULES: Readonly<
 		inhibitedByUpstreamUnreachable: true,
 		defaultAction: { label: "Re-authenticate in Accounts", href: "/accounts" },
 	},
+	"account.login_expiring": {
+		id: "account.login_expiring",
+		category: "account",
+		title: "Claude login is about to end",
+		description:
+			"A Claude account's sign-in ends within 7 days. Token rotation does not extend it; only signing in again does.",
+		defaultTier: "page",
+		defaultSeverity: "warning",
+		holdDownMs: 0,
+		reopenGraceMs: DEFAULT_REOPEN_GRACE_MS,
+		autoResolves: true,
+		inhibitedByUpstreamUnreachable: false,
+		defaultAction: { label: "Re-authenticate in Accounts", href: "/accounts" },
+	},
 	"account.org_refused": {
 		id: "account.org_refused",
 		category: "account",

@@ -76,6 +76,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				billing_type,
 				pause_reason,
 				refresh_token_issued_at,
+				refresh_token_expires_at,
 				COALESCE(consecutive_rate_limits, 0) as consecutive_rate_limits,
 				extra_usage_holds,
 				overage_billed_at,
@@ -118,6 +119,7 @@ export class AccountRepository extends BaseRepository<Account> {
 				billing_type,
 				pause_reason,
 				refresh_token_issued_at,
+				refresh_token_expires_at,
 				COALESCE(consecutive_rate_limits, 0) as consecutive_rate_limits,
 				extra_usage_holds,
 				overage_billed_at,
@@ -666,6 +668,24 @@ export class AccountRepository extends BaseRepository<Account> {
 				expectedCreatedAt,
 				expectedAccessToken,
 			],
+		);
+		return changes > 0;
+	}
+
+	/**
+	 * Store the sign-in expiry a refresh response stated, only while the row
+	 * still holds that refresh's own credentials.
+	 */
+	async setRefreshTokenExpiresAtIfTokenHolds(
+		accountId: string,
+		expectedCreatedAt: number,
+		expectedAccessToken: string,
+		expiresAt: number,
+	): Promise<boolean> {
+		const changes = await this.runWithChanges(
+			`UPDATE accounts SET refresh_token_expires_at = ?
+			 WHERE id = ? AND created_at = ? AND access_token = ?`,
+			[expiresAt, accountId, expectedCreatedAt, expectedAccessToken],
 		);
 		return changes > 0;
 	}

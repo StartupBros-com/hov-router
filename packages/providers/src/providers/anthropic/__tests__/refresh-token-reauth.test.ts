@@ -272,3 +272,32 @@ describe("AnthropicProvider.refreshToken — invalid_grant detection", () => {
 		}
 	});
 });
+
+describe("AnthropicProvider.refreshToken — sign-in expiry", () => {
+	async function refresh(extra: Record<string, unknown>) {
+		const restore = mockFetchOnce({
+			ok: true,
+			status: 200,
+			statusText: "OK",
+			text: async () =>
+				JSON.stringify({ access_token: "at", expires_in: 3600, ...extra }),
+		});
+		try {
+			return await new AnthropicProvider().refreshToken(
+				makeAccount(),
+				"client",
+			);
+		} finally {
+			restore();
+		}
+	}
+
+	it("reports an expiry only when the response states one", async () => {
+		const before = Date.now();
+		const stated = await refresh({ refresh_token_expires_in: 1000 });
+		expect(stated.refreshTokenExpiresAt).toBeGreaterThanOrEqual(
+			before + 1_000_000,
+		);
+		expect((await refresh({})).refreshTokenExpiresAt).toBeNull();
+	});
+});

@@ -1017,6 +1017,25 @@ export async function refreshAccessTokenSafe(
 						)
 					: null;
 
+				// The sign-in expiry, when this response stated one. Warnings only, so
+				// a failed or skipped write leaves the earlier value.
+				if (persistedHere && result.refreshTokenExpiresAt) {
+					try {
+						await ctx.dbOps.setAccountRefreshTokenExpiresAtIfTokenHolds(
+							account.id,
+							account.created_at,
+							result.accessToken,
+							result.refreshTokenExpiresAt,
+						);
+						account.refresh_token_expires_at = result.refreshTokenExpiresAt;
+					} catch (error) {
+						log.warn(
+							`Could not store the sign-in expiry for ${account.name}`,
+							error,
+						);
+					}
+				}
+
 				// Every branch above awaited persistence, outbox or metadata I/O.
 				// Verify once more before exposing a token or mutating this stale
 				// snapshot.

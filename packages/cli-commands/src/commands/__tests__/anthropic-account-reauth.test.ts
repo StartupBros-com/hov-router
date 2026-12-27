@@ -39,6 +39,7 @@ interface AccountState {
 	refresh_token: string;
 	access_token: string | null;
 	expires_at: number | null;
+	refresh_token_expires_at?: number;
 	requires_reauth: number;
 	paused: number;
 	pause_reason: string | null;
@@ -70,6 +71,9 @@ describe("CLI Anthropic account re-authentication", () => {
 					account.refresh_token = params[0] as string;
 					account.access_token = params[1] as string;
 					account.expires_at = params[2] as number;
+					if (sql.includes("refresh_token_expires_at = ?")) {
+						account.refresh_token_expires_at = params[4] as number;
+					}
 					account.requires_reauth = 0;
 					return;
 				}
@@ -191,6 +195,7 @@ describe("CLI Anthropic account re-authentication", () => {
 			expect(account?.api_key).toBeNull();
 			expect(account?.access_token).toBe("access-token-reauth");
 			expect(account?.refresh_token).toBe("refresh-token-reauth");
+			expect(account?.refresh_token_expires_at).toBeGreaterThan(Date.now());
 		} else {
 			expect(account?.api_key).toBe("api-key-reauth");
 			expect(account?.access_token).toBeNull();

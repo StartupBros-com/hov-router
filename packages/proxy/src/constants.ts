@@ -41,6 +41,8 @@ export const TOKEN_REFRESH_BACKOFF_MS = 60_000; // 60 seconds - backoff after re
  * While OAuth providers may support tokens with longer lifespans, this constant
  * provides a safe default assumption for token expiration. Many OAuth providers
  * issue refresh tokens with 30-90 day lifespans, making this a reasonable maximum.
+ *
+ * Claude logins do not use it: their sign-in ends at a stored time.
  */
 export const REFRESH_TOKEN_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 
