@@ -146,6 +146,7 @@ import {
 	isNativeQuotaRouteAllowed,
 	isRestartStableAffinityLane,
 	type NativeRemovalUsageBlockKind,
+	poolProviderReset,
 	setNativeRemovalUsageGate,
 } from "./handlers/account-selector";
 import {
@@ -3095,6 +3096,7 @@ async function handleProxyCoreImpl(
 			source: "selection",
 			accounts: allAccounts,
 			capacityContext: getRoutingCapacityContext(requestMeta),
+			usageResetsAt: poolProviderReset(requestMeta, allAccounts, Date.now()),
 			rateLimitOutcomes: getRequestRateLimitOutcomes(req),
 			upstreamAttempts: 0,
 			routingSelectionDiagnostics,
@@ -5147,6 +5149,7 @@ async function handleProxyCoreImpl(
 		source: "attempts",
 		accounts: terminalAccounts,
 		capacityContext: getRoutingCapacityContext(requestMeta),
+		usageResetsAt: poolProviderReset(requestMeta, terminalAccounts, Date.now()),
 		rateLimitOutcomes: getRequestRateLimitOutcomes(req),
 		upstreamAttempts: actualUpstreamAttempts,
 		authFailureCount: routingAttemptLedger.authFailureCount,

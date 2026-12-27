@@ -69,6 +69,8 @@ export interface RoutingTerminalOptions {
 	readonly routeCircuitRecoveryHint?: RouteCircuitRecoveryHint | null;
 	/** Request-local finite recovery learned after the selection snapshot. */
 	readonly modelRecoveryAt?: number | null;
+	/** `poolProviderReset` of `accounts`: when their usage returns, if stated. */
+	readonly usageResetsAt?: number | null;
 	/**
 	 * A committed hosted server tool can never be replayed by the guard. Omitted
 	 * preserves the legacy ordinary-request contract for non-ledger callers.
@@ -547,6 +549,7 @@ function createPoolExhaustedResponse(options: {
 	accounts: readonly Account[];
 	recoveries: readonly AutomaticRecovery[];
 	now: number;
+	usageResetsAt?: number | null;
 	attemptedRoutes?: number;
 	routingSelectionDiagnostics?: RoutingSelectionDiagnostics | null;
 }): Response {
@@ -554,6 +557,7 @@ function createPoolExhaustedResponse(options: {
 		accounts,
 		recoveries,
 		now,
+		usageResetsAt,
 		attemptedRoutes,
 		routingSelectionDiagnostics,
 	} = options;
@@ -584,6 +588,9 @@ function createPoolExhaustedResponse(options: {
 		next_available_at: new Date(nextAvailableAt).toISOString(),
 		accounts: accountInfos,
 	};
+	if (usageResetsAt != null) {
+		error.resets_at = Math.ceil(usageResetsAt / 1000);
+	}
 	if (attemptedRoutes !== undefined) {
 		error.attempted_routes = attemptedRoutes;
 	}
@@ -870,6 +877,7 @@ export function createRoutingTerminalResponse(
 				accounts: options.accounts,
 				recoveries,
 				now,
+				usageResetsAt: options.usageResetsAt,
 				attemptedRoutes: options.source === "selection" ? 0 : undefined,
 				routingSelectionDiagnostics:
 					options.source === "selection"

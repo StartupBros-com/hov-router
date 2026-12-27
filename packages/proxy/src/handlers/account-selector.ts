@@ -1040,14 +1040,35 @@ function benchProviderReset(
 /**
  * When a benched account's usage returns, or null. Only a 429 that stated its
  * reset says so: other benches are backoffs, or refusals such as an unpaid 402.
+ * A bench ends at the cooldown ceiling (12 hours by default) however far off
+ * the reset is, so a full window in the account's usage data can move it later.
  */
 function benchUsageReset(
-	account: Pick<Account, "rate_limited_until" | "rate_limited_reason">,
+	account: Pick<
+		Account,
+		| "id"
+		| "provider"
+		| "codex_credit_drain_enabled"
+		| "rate_limited_until"
+		| "rate_limited_reason"
+	>,
 	now: number,
 ): number | null {
-	return account.rate_limited_reason === "upstream_429_with_reset"
-		? benchProviderReset(account, now)
-		: null;
+	if (account.rate_limited_reason !== "upstream_429_with_reset") return null;
+	const until = benchProviderReset(account, now);
+	const snapshot = usageCache.getSnapshot(account.id);
+	if (until === null || !snapshot) return until;
+	const fullWindows = evaluateHardCapacity(snapshot.data, {
+		requestModel: null,
+		observedAt: snapshot.observedAt,
+		provider: account.provider,
+		now,
+		creditDrainActive: isCodexCreditDrainActive(account, now),
+	}).exclusions.filter((exclusion) => exclusion.scope === "account");
+	return Math.max(
+		until,
+		capacityProviderReset(fullWindows.map(snapshotBlocker), now) ?? until,
+	);
 }
 
 /**
@@ -1056,7 +1077,7 @@ function benchUsageReset(
  * stated reset (a local cooldown, or a pause that ends by itself) leaves the
  * reopening unknown. An account only an operator can bring back does not count.
  */
-function poolProviderReset(
+export function poolProviderReset(
 	meta: RequestMeta,
 	accounts: readonly Account[],
 	now: number,

@@ -631,6 +631,26 @@ describe("handleResponsesRequest", () => {
 		};
 		const inOneDay = () => Math.floor(Date.now() / 1000) + 86_400;
 
+		// The last account ran out during this request. Codex CLI obeys Retry-After,
+		// so passing on this 503 leaves the turn silent until the hour is up.
+		test("is answered the same way when this request spent the last account", async () => {
+			const resetsAt = inOneDay();
+			const { status, error } = await refuse(
+				{ type: "pool_exhausted", code: "pool_exhausted", resets_at: resetsAt },
+				{
+					"retry-after": "3600",
+					"x-hov-router-pool-status": "exhausted",
+					"x-hov-router-recovery-scope": "pool",
+				},
+			);
+
+			expect(status).toBe(429);
+			expect(error).toMatchObject({
+				type: "usage_limit_reached",
+				resets_at: resetsAt,
+			});
+		});
+
 		// Codex CLI ends the turn and shows the reset time only for this exact
 		// answer; it sends the same request 30 times against a 503.
 		test("is answered as the usage limit Codex CLI recognises", async () => {

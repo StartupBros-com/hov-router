@@ -52,18 +52,25 @@ const CODEX_CONTINUATION_STRATEGY_PREVIOUS_RESPONSE_ID = "previous_response_id";
 const USAGE_LIMIT_MIN_WAIT_SECONDS = 180;
 
 /**
- * The reset time (unix seconds) of a route the router refused because every
- * account's usage is spent, or null. `proxy.ts` marks that refusal with the
- * header and states `resets_at` only for provider-reported resets.
+ * The reset time (unix seconds) of a request the router refused because every
+ * account's usage is spent, or null. The router states `resets_at` only for
+ * provider-reported resets, on a route closed before the request
+ * (`force_route_unavailable`) or one that this request closed
+ * (`pool_exhausted`). Its own headers tell both from an upstream's error.
  */
 function spentRouteResetsAt(
 	response: Response,
 	error: Record<string, unknown> | undefined,
 ): number | null {
 	const resetsAt = error?.resets_at;
+	const routerRefused =
+		(error?.type === "force_route_unavailable" &&
+			response.headers.get("x-hov-router-force-route") === "unavailable") ||
+		(error?.type === "pool_exhausted" &&
+			response.headers.get(RECOVERY_STATUS_HEADER) ===
+				RECOVERY_STATUS_EXHAUSTED);
 	return response.status === 503 &&
-		response.headers.get("x-hov-router-force-route") === "unavailable" &&
-		error?.type === "force_route_unavailable" &&
+		routerRefused &&
 		typeof resetsAt === "number" &&
 		Number.isSafeInteger(resetsAt) &&
 		resetsAt - Date.now() / 1000 > USAGE_LIMIT_MIN_WAIT_SECONDS
