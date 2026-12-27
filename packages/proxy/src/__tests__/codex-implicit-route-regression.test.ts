@@ -391,6 +391,29 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 			expect(error.resets_at).toBe(reset.getTime() / 1000);
 		});
 
+		// With credit drain on, purchased credits serve a full window.
+		it("keeps the bench's own end for an account that runs on credits", async () => {
+			spendWeek("codex-1", 72);
+			const until = Math.floor(Date.now() / 1000) * 1000 + 60_000;
+			const credits = spyOn(
+				usageCache,
+				"getCodexCreditEvidence",
+			).mockReturnValue(true);
+			try {
+				const { error } = await refuse([
+					makeCodexAccount({
+						codex_credit_drain_enabled: true,
+						rate_limited_until: until,
+						rate_limited_reason: "upstream_429_with_reset",
+					}),
+				]);
+
+				expect(error.resets_at).toBe(until / 1000);
+			} finally {
+				credits.mockRestore();
+			}
+		});
+
 		it("keeps a near reset worth retrying, and still names it", async () => {
 			const reset = spendWeek("codex-1", 2);
 

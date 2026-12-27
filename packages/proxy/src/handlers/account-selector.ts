@@ -1046,7 +1046,11 @@ function benchProviderReset(
 function benchUsageReset(
 	account: Pick<
 		Account,
-		"id" | "provider" | "rate_limited_until" | "rate_limited_reason"
+		| "id"
+		| "provider"
+		| "codex_credit_drain_enabled"
+		| "rate_limited_until"
+		| "rate_limited_reason"
 	>,
 	now: number,
 ): number | null {
@@ -1059,6 +1063,7 @@ function benchUsageReset(
 		observedAt: snapshot.observedAt,
 		provider: account.provider,
 		now,
+		creditDrainActive: isCodexCreditDrainActive(account, now),
 	}).exclusions.filter((exclusion) => exclusion.scope === "account");
 	return Math.max(
 		until,
