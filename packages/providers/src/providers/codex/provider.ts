@@ -29,6 +29,7 @@ import { Logger } from "@hov-router/logger";
 import {
 	type AnthropicReasoningEffortSource,
 	decodeToolUseId,
+	documentBlockText,
 	REASONING_EFFORT_VALUES,
 	type ReasoningEffort,
 	resolveAnthropicReasoningEffort,
@@ -3719,6 +3720,10 @@ export class CodexProvider extends BaseProvider {
 				}
 				continue;
 			}
+			if ((block as { type: string }).type === "document") {
+				items.push({ type: "input_text", text: documentBlockText(block) });
+				continue;
+			}
 			let serialized: string;
 			try {
 				serialized = JSON.stringify(block);
@@ -3796,6 +3801,13 @@ export class CodexProvider extends BaseProvider {
 					text: block.text,
 				} as CodexContentItem;
 				pendingText.push(textItem);
+			} else if ((block as { type: string }).type === "document") {
+				// Anthropic never sends an assistant-side document either.
+				if (role === "assistant") continue;
+				pendingText.push({
+					type: "input_text",
+					text: documentBlockText(block),
+				});
 			} else if (block.type === "image") {
 				// Responses has no assistant-side image; Anthropic never sends one.
 				if (role === "assistant") continue;

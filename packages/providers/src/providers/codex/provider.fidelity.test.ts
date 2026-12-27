@@ -581,16 +581,7 @@ describe("Codex transform, bounded structured block serialization", () => {
 	test("oversized structured blocks are omitted with a bounded marker", async () => {
 		const bigData = "A".repeat(200_000);
 		const body = await transform(
-			taskTurn([
-				{
-					type: "document",
-					source: {
-						type: "base64",
-						media_type: "application/pdf",
-						data: bigData,
-					},
-				},
-			]),
+			taskTurn([{ type: "search_result", source: "notes", data: bigData }]),
 		);
 		const out = outputs(body.input)[0]?.output as string;
 		expect(out.length).toBeLessThan(10_000);

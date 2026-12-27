@@ -335,7 +335,7 @@ export class IncidentService {
 					ruleId: "account.org_refused",
 					fingerprint: `account.org_refused:${event.accountId}`,
 					severity: "warning",
-					summary: `Anthropic is refusing account ${event.accountName}'s organization (403 permission_error). Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
+					summary: `Anthropic is refusing account ${event.accountName}'s organization. Check subscription billing and Claude Code OAuth access on claude.ai; the router fails over and auto-recovers once accepted.`,
 					accountId: event.accountId,
 					accountName: event.accountName,
 					provider: "anthropic",

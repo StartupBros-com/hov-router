@@ -525,7 +525,11 @@ describe("OpenAICompatibleProvider", () => {
 			const transformed = await provider.transformRequestBody(request);
 			const body = await transformed.json();
 
-			expect(body.messages[0].content).toBe("Helloworld!");
+			expect(body.messages[0].content).toEqual([
+				{ type: "text", text: "Hello" },
+				{ type: "image_url", image_url: { url: "data:image/png;base64,..." } },
+				{ type: "text", text: "world!" },
+			]);
 		});
 	});
 

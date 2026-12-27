@@ -15,16 +15,16 @@ export interface OpenAIToolCall {
 	extra_content?: OpenAIToolCallExtraContent;
 }
 
+export interface OpenAIContentPart {
+	type: string;
+	text?: string;
+	cache_control?: { type: string };
+	image_url?: { url: string };
+}
+
 export interface OpenAIMessage {
 	role: "system" | "user" | "assistant" | "tool";
-	content:
-		| string
-		| null
-		| Array<{
-				type: string;
-				text?: string;
-				cache_control?: { type: string };
-		  }>;
+	content: string | null | OpenAIContentPart[];
 	tool_calls?: OpenAIToolCall[];
 	tool_call_id?: string;
 	reasoning_content?: string;
