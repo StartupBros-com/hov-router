@@ -156,7 +156,7 @@ Real differences that did not pass the four checks. Each names what would reopen
 | `/v1/responses/compact` as its own endpoint | lidge-jun/opencodex `8808155b` | a client calls it |
 | Fast and priority tier prices for Codex | caidaoli/ccLoad `617eb039` | a client here sets `service_tier` |
 | Folding a tool schema whose root is `anyOf` or `oneOf` for Grok | yetone/magpie `c8ac18a2c` | xAI refuses one here |
-| Reading banked Claude limit resets (`?cedar_ember=1`) | errhythm/ccswap `3708bbc` | the operator wants it: the request must name itself Claude Code |
+| Reading banked Claude limit resets (`?cedar_ember=1`) | errhythm/ccswap `3708bbc` | Anthropic documents it, or banked resets we would have used expire. The operator declined it on 2026-12-27, because Anthropic reports them only to Claude Code |
 | A quota floor per account, and usage-limit headers for Claude Code when the pool is spent | ndycode/codex-multi-auth `ef7e814`, KarpelesLab/teamclaude `e6a4fdf` | the current holds and 503 text prove too little |
 | Local web search, masking keys in payloads, pinning OpenRouter backends | better-ccflare forks | someone asks for the feature |
 | Swapping secrets in a prompt for placeholders and restoring them in the reply | yetone/magpie README | the operator wants it: it touches every request and must keep the prompt cache valid |
