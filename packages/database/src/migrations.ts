@@ -690,6 +690,7 @@ export function ensureSchema(db: Database): void {
  quality_decision TEXT,
  routing_attempt_summary TEXT,
 			unified_ratelimit_headers TEXT,
+			cache_creation_1h_input_tokens INTEGER,
 			client_session_id TEXT,
 			route_profile_id TEXT,
 			requested_route_model TEXT,
@@ -2132,6 +2133,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 		["quality_decision", "TEXT"],
 		["routing_attempt_summary", "TEXT"],
 		["unified_ratelimit_headers", "TEXT"],
+		// NULL means the TTL split is unknown, so no default and no backfill.
+		["cache_creation_1h_input_tokens", "INTEGER"],
 	]) {
 		if (!tableHasColumn(db, "requests", column)) {
 			db.run(`ALTER TABLE requests ADD COLUMN ${column} ${type}`);

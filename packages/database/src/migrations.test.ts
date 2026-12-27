@@ -2267,6 +2267,10 @@ describe("advisor usage column on requests", () => {
 		expect(sqliteColumns(db, "requests")).toContain("advisor_usage");
 		const row = db.query("SELECT advisor_usage FROM requests").get();
 		expect(row).toEqual({ advisor_usage: null });
+		// NULL, not 0: the split of an older row is unknown.
+		expect(
+			db.query("SELECT cache_creation_1h_input_tokens FROM requests").get(),
+		).toEqual({ cache_creation_1h_input_tokens: null });
 	});
 });
 

@@ -14,6 +14,11 @@ export interface TokenBreakdown {
 	outputTokens?: number;
 	cacheReadInputTokens?: number;
 	cacheCreationInputTokens?: number;
+	/**
+	 * The part of `cacheCreationInputTokens` written with a one-hour TTL, never
+	 * an addition to it. Absent when the provider reported no split.
+	 */
+	cacheCreation1hInputTokens?: number;
 }
 
 /**
@@ -267,7 +272,7 @@ const BUNDLED_PRICING: ApiResponse = {
 					input: 10,
 					output: 50,
 					cache_read: 0.25,
-					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					// The published 5-minute write rate. estimateCostUSD prices one-hour writes separately.
 					cache_write: 12.5,
 					// Source: https://platform.claude.com/docs/en/about-claude/pricing
 				},
@@ -279,7 +284,7 @@ const BUNDLED_PRICING: ApiResponse = {
 					input: 8,
 					output: 40,
 					cache_read: 0.2,
-					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					// The published 5-minute write rate. estimateCostUSD prices one-hour writes separately.
 					cache_write: 10,
 					// Source: https://platform.claude.com/docs/en/about-claude/pricing
 				},
@@ -294,7 +299,7 @@ const BUNDLED_PRICING: ApiResponse = {
 					input: 8,
 					output: 40,
 					cache_read: 0.2,
-					// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+					// The published 5-minute write rate. estimateCostUSD prices one-hour writes separately.
 					cache_write: 10,
 					// Source: https://platform.claude.com/docs/en/about-claude/pricing
 				},
@@ -565,6 +570,7 @@ class PriceCatalogue {
 	private remoteFetchPromise: Promise<ApiResponse | null> | null = null;
 	private warnedModels = new Set<string>();
 	private warnedRatesUnknownModels = new Set<string>();
+	private warnedCacheRateModels = new Set<string>();
 	private logger: Logger | null = null;
 
 	private constructor() {}
@@ -1029,6 +1035,15 @@ class PriceCatalogue {
 				);
 			}
 		}
+	}
+
+	warnCacheRateFallbackOnce(modelId: string, kind: string): void {
+		const key = `${modelId} ${kind}`;
+		if (this.warnedCacheRateModels.has(key)) return;
+		this.warnedCacheRateModels.add(key);
+		this.logger?.warn(
+			`Model ${modelId} has no ${kind} price - charged at its input price`,
+		);
 	}
 
 	/**
@@ -1664,16 +1679,39 @@ export async function estimateCostUSD(
 				resolveRatePerToken(modelId, cost, applicableTier, "output");
 		}
 
+		// A model that lists no cache rate still costs something: charge the
+		// input rate rather than dropping the whole request to $0.
+		const cacheRate = (kind: "cache_read" | "cache_write") => {
+			if (applicableTier?.[kind] === undefined && cost[kind] === undefined) {
+				catalogue.warnCacheRateFallbackOnce(modelId, kind);
+				return resolveRatePerToken(modelId, cost, applicableTier, "input");
+			}
+			return resolveRatePerToken(modelId, cost, applicableTier, kind);
+		};
+
 		if (tokens.cacheReadInputTokens) {
-			totalCost +=
-				tokens.cacheReadInputTokens *
-				resolveRatePerToken(modelId, cost, applicableTier, "cache_read");
+			totalCost += tokens.cacheReadInputTokens * cacheRate("cache_read");
 		}
 
 		if (tokens.cacheCreationInputTokens) {
-			totalCost +=
-				tokens.cacheCreationInputTokens *
-				resolveRatePerToken(modelId, cost, applicableTier, "cache_write");
+			// The catalogue lists the 5-minute write rate only. Anthropic prices
+			// a one-hour write at twice the input rate:
+			// https://platform.claude.com/docs/en/about-claude/pricing#prompt-caching
+			// Anywhere in the id, for vendor-prefixed ids (`anthropic/claude-…`).
+			const oneHour = modelId.includes("claude-")
+				? Math.min(
+						tokens.cacheCreation1hInputTokens ?? 0,
+						tokens.cacheCreationInputTokens,
+					)
+				: 0;
+			const rest = tokens.cacheCreationInputTokens - oneHour;
+			if (oneHour) {
+				totalCost +=
+					oneHour *
+					2 *
+					resolveRatePerToken(modelId, cost, applicableTier, "input");
+			}
+			if (rest) totalCost += rest * cacheRate("cache_write");
 		}
 
 		return totalCost;

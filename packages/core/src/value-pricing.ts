@@ -346,7 +346,7 @@ export const LIST_PRICE_ERAS: Record<string, ListPriceEra[]> = {
 			sinceMs: INITIAL_ERA_FLOOR_MS,
 			inputPerM: 0.1,
 			cacheReadPerM: 0.01,
-			// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+			// The published 5-minute write rate. The window ledger charges it for every cache write, one-hour ones included; cost_usd does not.
 			cacheCreationPerM: 0.125,
 			outputPerM: 0.5,
 			// source: https://platform.claude.com/docs/en/about-claude/pricing
@@ -393,7 +393,7 @@ export const LIST_PRICE_ERAS: Record<string, ListPriceEra[]> = {
 			sinceMs: INITIAL_ERA_FLOOR_MS,
 			inputPerM: 2,
 			cacheReadPerM: 0.2,
-			// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+			// The published 5-minute write rate. The window ledger charges it for every cache write, one-hour ones included; cost_usd does not.
 			cacheCreationPerM: 2.5,
 			outputPerM: 10,
 			// $2/$10 is the standard price; the planned $3/$15 increase never took effect, so this corrects the single era rather than adding a dated one.
@@ -407,7 +407,7 @@ export const LIST_PRICE_ERAS: Record<string, ListPriceEra[]> = {
 			// "Cache hits and refreshes on Claude Opus 5.5 and Claude Sonnet 5.5 are priced at 0.05x the base input price" (pricing page footnote 2, checked 2026-11-10).
 			// The era carried the standard 0.1x ($0.20) until VALUE_PRICING_VERSION 2026-11-10.1; the page names no dated change, so this corrects the single era.
 			cacheReadPerM: 0.1,
-			// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+			// The published 5-minute write rate. The window ledger charges it for every cache write, one-hour ones included; cost_usd does not.
 			cacheCreationPerM: 2.5,
 			outputPerM: 10,
 			// source: https://platform.claude.com/docs/en/about-claude/pricing
@@ -508,7 +508,7 @@ export const LIST_PRICE_ERAS: Record<string, ListPriceEra[]> = {
 			sinceMs: INITIAL_ERA_FLOOR_MS,
 			inputPerM: 10,
 			cacheReadPerM: 0.25,
-			// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+			// The published 5-minute write rate. The window ledger charges it for every cache write, one-hour ones included; cost_usd does not.
 			cacheCreationPerM: 12.5,
 			outputPerM: 50,
 			// source: https://platform.claude.com/docs/en/about-claude/pricing
@@ -521,7 +521,7 @@ export const LIST_PRICE_ERAS: Record<string, ListPriceEra[]> = {
 			sinceMs: INITIAL_ERA_FLOOR_MS,
 			inputPerM: 8,
 			cacheReadPerM: 0.2,
-			// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+			// The published 5-minute write rate. The window ledger charges it for every cache write, one-hour ones included; cost_usd does not.
 			cacheCreationPerM: 10,
 			outputPerM: 40,
 			// source: https://platform.claude.com/docs/en/about-claude/pricing
@@ -535,7 +535,7 @@ export const LIST_PRICE_ERAS: Record<string, ListPriceEra[]> = {
 			sinceMs: INITIAL_ERA_FLOOR_MS,
 			inputPerM: 8,
 			cacheReadPerM: 0.2,
-			// Published 5-minute write rate applied to aggregate cache creation until TTL buckets are preserved end-to-end.
+			// The published 5-minute write rate. The window ledger charges it for every cache write, one-hour ones included; cost_usd does not.
 			cacheCreationPerM: 10,
 			outputPerM: 40,
 			// source: https://platform.claude.com/docs/en/about-claude/pricing

@@ -162,6 +162,8 @@ export interface RequestData {
 		inputTokens?: number;
 		cacheReadInputTokens?: number;
 		cacheCreationInputTokens?: number;
+		/** One-hour part of `cacheCreationInputTokens`; absent when unknown. */
+		cacheCreation1hInputTokens?: number;
 		outputTokens?: number;
 		tokensPerSecond?: number;
 		// Advisor-iteration tokens (R14), separate from the executor columns above.
@@ -369,9 +371,9 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				route_profile_id, requested_route_model, routed_provider, routed_model,
 				route_fallback_rung, route_home_action, route_repin_reason, route_candidate_id,
 				account_generation, cache_health_native, internal_origin, quality_decision, routing_attempt_summary,
-				advisor_usage, unified_ratelimit_headers
+				advisor_usage, unified_ratelimit_headers, cache_creation_1h_input_tokens
 			)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (id) DO UPDATE SET
 				timestamp = EXCLUDED.timestamp,
 				method = EXCLUDED.method,
@@ -390,6 +392,7 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				input_tokens = EXCLUDED.input_tokens,
 				cache_read_input_tokens = EXCLUDED.cache_read_input_tokens,
 				cache_creation_input_tokens = EXCLUDED.cache_creation_input_tokens,
+				cache_creation_1h_input_tokens = EXCLUDED.cache_creation_1h_input_tokens,
 				output_tokens = EXCLUDED.output_tokens,
 				output_tokens_per_second = EXCLUDED.output_tokens_per_second,
 				api_key_id = EXCLUDED.api_key_id,
@@ -486,6 +489,7 @@ export class RequestRepository extends BaseRepository<RequestData> {
 				attemptSummary ? JSON.stringify(attemptSummary) : null,
 				usage?.advisorUsage?.length ? JSON.stringify(usage.advisorUsage) : null,
 				data.unifiedRatelimitHeaders || null,
+				usage?.cacheCreation1hInputTokens ?? null,
 			],
 		);
 	}
