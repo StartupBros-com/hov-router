@@ -378,6 +378,19 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 			expect(error.resets_at).toBe(until / 1000);
 		});
 
+		it("names the real reset when the bench stops short of it", async () => {
+			const reset = spendWeek("codex-1", 72);
+
+			const { error } = await refuse([
+				makeCodexAccount({
+					rate_limited_until: Date.now() + 12 * HOUR,
+					rate_limited_reason: "upstream_429_with_reset",
+				}),
+			]);
+
+			expect(error.resets_at).toBe(reset.getTime() / 1000);
+		});
+
 		it("keeps a near reset worth retrying, and still names it", async () => {
 			const reset = spendWeek("codex-1", 2);
 
@@ -466,6 +479,55 @@ describe("issue #324 — Codex CLI physical model implicit route", () => {
 				stated ? "false" : null,
 			);
 			expect("resets_at" in JSON.parse(body).error).toBe(stated);
+		});
+
+		it.each([
+			["alone", undefined, true],
+			[
+				"beside an account on a cooldown the Router guessed",
+				"upstream_529_overloaded_no_reset",
+				false,
+			],
+		] as const)("dates the refusal of the request that spends the last account, %s", async (_label, otherBench, stated) => {
+			const resetAt = Math.floor(Date.now() / 1000) + 10 * 3600;
+			globalThis.fetch = mock(
+				async () =>
+					new Response(
+						JSON.stringify({
+							error: { type: "usage_limit_reached", resets_at: resetAt },
+						}),
+						{
+							status: 429,
+							headers: {
+								"x-codex-primary-used-percent": "100",
+								"x-codex-primary-window-minutes": "10080",
+								"x-codex-primary-reset-at": String(resetAt),
+							},
+						},
+					),
+			) as unknown as typeof fetch;
+			const accounts = [makeCodexAccount()];
+			if (otherBench) {
+				accounts.push(
+					makeCodexAccount({
+						id: "codex-2",
+						rate_limited_until: Date.now() + 10 * 60_000,
+						rate_limited_at: Date.now(),
+						rate_limited_reason: otherBench,
+					}),
+				);
+			}
+
+			const { body } = await proxyModel(
+				makeCtx({ accounts }),
+				CLAUDE_SONNET_5,
+				"gpt-6-astra",
+				{ status: 503 },
+			);
+
+			const error = JSON.parse(body).error;
+			expect(error.type).toBe("pool_exhausted");
+			expect(error.resets_at).toBe(stated ? resetAt : undefined);
 		});
 
 		it("ignores an account that only an operator can bring back", async () => {
