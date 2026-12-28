@@ -167,7 +167,7 @@ The shared Router has no caller restriction, so another machine's Claude Code co
 
 `agy` runs the user hooks in `~/.gemini/config/hooks.json` before each tool call. They fail open: a crash, a timeout or a missing command lets the call through. The adapter therefore refuses to start (exit 78) unless that file
 
-- has a `PreToolUse` hook that runs `dcg` for `run_command`,
+- has a `PreToolUse` hook that runs `dcg` for `run_command`, unless hov-guard checks the commands (below),
 - has a `PreToolUse` hook that runs the agy guard (`agy-guard.sh`, hov-stack) for all tools,
 - and every one of those hook commands resolves: the executable exists and is executable, and the script an interpreter such as `sh` is given exists.
 
@@ -179,7 +179,7 @@ It checks the file and the commands, not agy's behaviour; the hooks' behaviour i
 
 The adapter launches `agy` with `HOV_AGY_ADAPTER=1`, a private `TMPDIR` under the state folder, and a small environment allowlist. `HOV_AGY_BYPASS`, `HOV_GUARD_COMMANDS` and `DCG_BYPASS` pass through when set.
 
-To use hov-stack's hov-guard for `agy`'s commands in place of `dcg`, set both `HOV_GUARD_COMMANDS=on` (the agy guard then checks commands with hov-guard) and `DCG_BYPASS=1` (`dcg` then allows every call) on the service. Never set the second alone: nothing would check the commands. The `dcg` hook has to stay registered, because the check above looks for it.
+To use hov-stack's hov-guard for `agy`'s commands in place of `dcg`, set `HOV_GUARD_COMMANDS=on` on the service: the agy guard then checks commands with hov-guard. The check above then asks for hov-guard's checker, `~/.local/lib/hov-guard/decide`, and for no `dcg` hook. Where `dcg` is still registered, `DCG_BYPASS=1` makes it allow every call. Never set that alone: nothing would check the commands.
 
 **The workspace binds the conversation; it is not a filesystem boundary.** In adapter mode the host guard denies rather than asking. Since [hov-stack #1241](https://github.com/StartupBros-com/hov-stack/pull/1241), the guard permits ordinary writes to sibling worktrees and other repositories. It still protects hook and configuration files and checks commands. A particular write may still be denied by the sandbox or by [ACP permission policy](#permissions-and-agys-own-tools). Checking that the hook commands exist does not verify the installed guard's behavior.
 

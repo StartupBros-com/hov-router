@@ -4,7 +4,9 @@ import {
 	existsSync,
 	readFileSync,
 	realpathSync,
+	statSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { PreconditionError } from "./errors";
 
@@ -58,7 +60,7 @@ const INTERPRETERS = new Set(["sh", "bash", "dash", "zsh", "node", "bun"]);
 function isExecutable(p: string): boolean {
 	try {
 		accessSync(p, constants.X_OK);
-		return true;
+		return statSync(p).isFile();
 	} catch {
 		return false;
 	}
@@ -105,6 +107,18 @@ export function isGuardCommand(command: string): boolean {
 	return script !== undefined && GUARD_NAME.test(basename(script));
 }
 
+type Env = Record<string, string | undefined>;
+
+/**
+ * hov-stack's checker for commands, when this service has the agy guard use it, or null. The guard runs it from the
+ * home folder that agy gets.
+ */
+function hovGuardProgram(env: Env): string | null {
+	return env.HOV_GUARD_COMMANDS === "on"
+		? join(env.HOME ?? homedir(), ".local", "lib", "hov-guard", "decide")
+		: null;
+}
+
 export interface GuardCheckResult {
 	hooksFile: string;
 	commands: string[];
@@ -113,12 +127,14 @@ export interface GuardCheckResult {
 /** Throws a PreconditionError naming every problem found. */
 export function checkGuardPrecondition(
 	hooksFile: string,
-	pathEnv: string = process.env.PATH ?? "",
+	env: Env = process.env,
 ): GuardCheckResult {
+	const pathEnv = env.PATH ?? "";
+	const hovGuard = hovGuardProgram(env);
 	const problems: string[] = [];
 	if (!existsSync(hooksFile))
 		throw new PreconditionError(
-			`agy hooks file ${hooksFile} does not exist; install dcg and the agy guard for agy before starting the adapter`,
+			`agy hooks file ${hooksFile} does not exist; install the agy guard for agy, and dcg or hov-guard, before starting the adapter`,
 		);
 	let json: unknown;
 	try {
@@ -130,18 +146,30 @@ export function checkGuardPrecondition(
 		);
 	}
 	const hooks = collectPreToolUse(json);
-	const dcg = hooks.filter((h) => {
-		const exe = h.command.trim().split(/\s+/)[0] ?? "";
-		return basename(exe) === "dcg" && matcherCovers(h.matcher, "run_command");
-	});
+	// With hov-guard on, the agy guard checks commands, and a dcg hook is neither needed nor looked at.
+	const dcg = hovGuard
+		? []
+		: hooks.filter((h) => {
+				const exe = h.command.trim().split(/\s+/)[0] ?? "";
+				return (
+					basename(exe) === "dcg" && matcherCovers(h.matcher, "run_command")
+				);
+			});
 	const guard = hooks.filter(
 		(h) =>
 			isGuardCommand(h.command) &&
-			matcherCovers(h.matcher, "*") &&
-			matcherCovers(h.matcher, "write_file"),
+			["*", "write_file", "run_command"].every((tool) =>
+				matcherCovers(h.matcher, tool),
+			),
 	);
-	if (dcg.length === 0)
-		problems.push("no PreToolUse hook runs dcg for run_command");
+	if (hovGuard && !isExecutable(hovGuard))
+		problems.push(
+			`HOV_GUARD_COMMANDS is on, and hov-guard's checker ${hovGuard} is not there to run`,
+		);
+	if (!hovGuard && dcg.length === 0)
+		problems.push(
+			"no PreToolUse hook runs dcg for run_command, and HOV_GUARD_COMMANDS=on is not set, which has the agy guard check commands with hov-guard",
+		);
 	if (guard.length === 0)
 		problems.push(
 			"no PreToolUse hook runs the agy guard (agy-guard.sh) for all tools",
@@ -160,10 +188,10 @@ export function checkGuardPrecondition(
 /** Why agy's hooks no longer confine an adapter run, or null while they do. */
 export function guardProblem(
 	hooksFile: string,
-	pathEnv: string = process.env.PATH ?? "",
+	env: Env = process.env,
 ): string | null {
 	try {
-		checkGuardPrecondition(hooksFile, pathEnv);
+		checkGuardPrecondition(hooksFile, env);
 		return null;
 	} catch (e) {
 		if (e instanceof PreconditionError) return e.message;
@@ -209,15 +237,16 @@ function bothForms(p: string): string[] {
 
 /**
  * What an agent tool must not change, in either permission mode: agy's hooks file, the programs and scripts its
- * PreToolUse hooks run, the folder that holds the agy guard script (a script loads its neighbours), and the adapter's
+ * PreToolUse hooks run, hov-guard's checker when it is on, the folder that holds the agy guard script (a script loads its neighbours), and the adapter's
  * state folder apart from the agents' temporary folders. A turn that could rewrite these would be switching off its
  * own confinement. Never throws: with an unreadable hooks file the file itself and the state folder stay protected.
  */
 export function protectedPaths(
 	hooksFile: string,
 	stateDir: string,
-	pathEnv: string = process.env.PATH ?? "",
+	env: Env = process.env,
 ): ProtectedPaths {
+	const pathEnv = env.PATH ?? "";
 	const files = new Set(bothForms(hooksFile));
 	const dirs = new Set(bothForms(stateDir));
 	let hooks: HookCommand[] = [];
@@ -238,6 +267,8 @@ export function protectedPaths(
 		const guard = isGuardCommand(h.command) ? (script ?? exe) : null;
 		if (guard) for (const form of bothForms(guard)) dirs.add(dirname(form));
 	}
+	const hovGuard = hovGuardProgram(env);
+	if (hovGuard) for (const form of bothForms(hovGuard)) files.add(form);
 	return {
 		files: [...files],
 		dirs: [...dirs],

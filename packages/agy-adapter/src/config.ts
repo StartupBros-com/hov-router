@@ -36,7 +36,7 @@ export interface AdapterConfig {
 	mode: string | null;
 	/** Pass --sandbox to agy acp (true by default; disable with --no-sandbox when relying on hooks). */
 	sandbox: boolean;
-	/** Auto-allow ACP permission requests that already passed dcg and agy-guard PreToolUse hooks (false by default). */
+	/** Auto-allow ACP permission requests that already passed agy's guard hooks (guard-check.ts) (false by default). */
 	trustHooks: boolean;
 	/** Transparently recover lost ACP sessions (-32002) via fresh session/new + TMPDIR handoff (true by default). */
 	recoverLostSession: boolean;
@@ -224,8 +224,8 @@ Usage: hov-router agy-adapter [options]
                               GEMINI_HOME moves where agy looks for its files)
   --agy-bin <path>            The agy binary (default: agy on PATH)
   --mode <id>                 ACP session mode (default auto; default, accept-edits, plan are also valid)
-  --no-sandbox                Launch agy acp without --sandbox (rely on dcg and agy-guard hooks instead)
-  --trust-hooks               Auto-allow ACP permission requests that passed dcg and agy-guard hooks (still asks on question, denies denyTools and explicit policy denies)
+  --no-sandbox                Launch agy acp without --sandbox (rely on agy's guard hooks instead)
+  --trust-hooks               Auto-allow ACP permission requests that passed agy's guard hooks (still asks on question, denies denyTools and explicit policy denies)
   --no-recover-lost-session   Fail closed with 409 on ACP -32002 (session not found) instead of transparently opening a fresh session with TMPDIR handoff
   --max-processes <n>         Concurrent agy processes (default 1)
   --max-queue <n>             Waiting requests before an overloaded error (default 4)

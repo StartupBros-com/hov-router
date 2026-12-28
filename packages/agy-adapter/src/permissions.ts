@@ -97,7 +97,7 @@ export interface GuardSurface {
 }
 
 // Kinds whose paths change nothing on disk. A command (execute) names its working folder, and its text is judged by
-// the dcg and agy-guard hooks, so its paths are not matched against the guard's files.
+// the guard hooks (guard-check.ts), so its paths are not matched against the guard's files.
 const PASSIVE_KINDS = new Set([
 	"read",
 	"search",
@@ -173,7 +173,7 @@ export function decide(
 		for (const k of kinds)
 			if (policy[k] === "deny")
 				return { decision: "deny", why: `policy ${k}=deny` };
-		return { decision: "allow", why: "trusted hooks (dcg + agy-guard)" };
+		return { decision: "allow", why: "trusted hooks" };
 	}
 	if (!seen)
 		return {

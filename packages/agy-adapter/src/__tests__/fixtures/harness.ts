@@ -49,6 +49,9 @@ export interface Env {
 	cleanup(): Promise<void>;
 }
 
+// A developer's shell can have hov-guard on, and the adapter reads this environment.
+delete process.env.HOV_GUARD_COMMANDS;
+
 /** A valid hooks file whose commands resolve: a fake dcg and a fake agy-guard.sh in the temp tree. */
 export function writeHooksFile(root: string, file: string): void {
 	const bin = join(root, "bin");
