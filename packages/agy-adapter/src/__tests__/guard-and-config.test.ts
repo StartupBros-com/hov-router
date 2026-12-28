@@ -135,7 +135,9 @@ describe("guard precondition", () => {
 		expect(() => checkGuardPrecondition(file, env)).toThrow(
 			`${checker} is not there to run`,
 		);
-		mkdirSync(join(checker, ".."), { recursive: true });
+		mkdirSync(checker, { recursive: true });
+		expect(() => checkGuardPrecondition(file, env)).toThrow("not there to run");
+		rmSync(checker, { recursive: true });
 		writeFileSync(checker, "#!/bin/sh\n");
 		expect(() => checkGuardPrecondition(file, env)).toThrow("not there to run");
 		chmodSync(checker, 0o755);
@@ -150,7 +152,12 @@ describe("guard precondition", () => {
 			expect(() =>
 				checkGuardPrecondition(file, { ...env, HOV_GUARD_COMMANDS: other }),
 			).toThrow("not found or not executable");
-		// hov-guard is asked by the agy guard, so without that nothing is checked.
+		// hov-guard is asked by the agy guard, so without that for commands nothing is checked.
+		const some = { ...guard.PreToolUse[0], matcher: "write_file|\\*" };
+		hooksWith(file, { g: { PreToolUse: [some] } });
+		expect(() => checkGuardPrecondition(file, env)).toThrow(
+			"no PreToolUse hook runs the agy guard",
+		);
 		hooksWith(file, { dcg: goneDcg });
 		expect(() => checkGuardPrecondition(file, env)).toThrow(
 			"no PreToolUse hook runs the agy guard",

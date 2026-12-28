@@ -4,6 +4,7 @@ import {
 	existsSync,
 	readFileSync,
 	realpathSync,
+	statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -59,7 +60,7 @@ const INTERPRETERS = new Set(["sh", "bash", "dash", "zsh", "node", "bun"]);
 function isExecutable(p: string): boolean {
 	try {
 		accessSync(p, constants.X_OK);
-		return true;
+		return statSync(p).isFile();
 	} catch {
 		return false;
 	}
@@ -157,8 +158,9 @@ export function checkGuardPrecondition(
 	const guard = hooks.filter(
 		(h) =>
 			isGuardCommand(h.command) &&
-			matcherCovers(h.matcher, "*") &&
-			matcherCovers(h.matcher, "write_file"),
+			["*", "write_file", "run_command"].every((tool) =>
+				matcherCovers(h.matcher, tool),
+			),
 	);
 	if (hovGuard && !isExecutable(hovGuard))
 		problems.push(
