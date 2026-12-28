@@ -18,7 +18,11 @@ import {
 	DEFAULT_POLICY,
 } from "../config";
 import { PreconditionError } from "../errors";
-import { checkGuardPrecondition, commandProblem } from "../guard-check";
+import {
+	checkGuardPrecondition,
+	commandProblem,
+	protectedPaths,
+} from "../guard-check";
 import { decide } from "../permissions";
 import { claudeProjectSlug, findTranscript } from "../workspace";
 import { makeEnv, writeHooksFile } from "./fixtures/harness";
@@ -97,6 +101,59 @@ describe("guard precondition", () => {
 		});
 		expect(() => checkGuardPrecondition(file)).toThrow(
 			"no PreToolUse hook runs dcg",
+		);
+	});
+
+	test("with hov-guard on, the agy guard and hov-guard's checker are enough", () => {
+		const root = tmp();
+		const file = join(root, "hooks.json");
+		writeHooksFile(root, file);
+		const guard = {
+			PreToolUse: [
+				{
+					matcher: "*",
+					hooks: [
+						{
+							type: "command",
+							command: `/bin/sh ${join(root, "hooks", "agy", "agy-guard.sh")}`,
+						},
+					],
+				},
+			],
+		};
+		const goneDcg = {
+			PreToolUse: [
+				{
+					matcher: "run_command",
+					hooks: [{ command: join(root, "gone", "dcg") }],
+				},
+			],
+		};
+		const env = { HOME: root, PATH: "", HOV_GUARD_COMMANDS: "on" };
+		const checker = join(root, ".local", "lib", "hov-guard", "decide");
+		hooksWith(file, { g: guard });
+		expect(() => checkGuardPrecondition(file, env)).toThrow(
+			`${checker} is not there to run`,
+		);
+		mkdirSync(join(checker, ".."), { recursive: true });
+		writeFileSync(checker, "#!/bin/sh\n");
+		expect(() => checkGuardPrecondition(file, env)).toThrow("not there to run");
+		chmodSync(checker, 0o755);
+		expect(checkGuardPrecondition(file, env).commands).toHaveLength(1);
+		expect(protectedPaths(file, join(root, "state"), env).files).toContain(
+			checker,
+		);
+		// A dcg hook left behind does not matter then, and does without it.
+		hooksWith(file, { dcg: goneDcg, g: guard });
+		expect(checkGuardPrecondition(file, env).commands).toHaveLength(1);
+		for (const other of ["off", "", undefined])
+			expect(() =>
+				checkGuardPrecondition(file, { ...env, HOV_GUARD_COMMANDS: other }),
+			).toThrow("not found or not executable");
+		// hov-guard is asked by the agy guard, so without that nothing is checked.
+		hooksWith(file, { dcg: goneDcg });
+		expect(() => checkGuardPrecondition(file, env)).toThrow(
+			"no PreToolUse hook runs the agy guard",
 		);
 	});
 
