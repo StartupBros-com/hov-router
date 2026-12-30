@@ -8,6 +8,7 @@ import type {
 } from "@hov-router/database";
 import { Logger } from "@hov-router/logger";
 import type { MemberNoticeState } from "@hov-router/types";
+import { latestEarlyWeeklyReset } from "./early-weekly-reset";
 import { ALERT_WEBHOOK_USER_AGENT } from "./incidents/discord";
 
 export type MemberNoticeDestination =
@@ -73,7 +74,6 @@ export function memberNoticeStartupWarning(config: Config): string | null {
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
-const WEEK_MS = 7 * DAY_MS;
 
 /** A wave is announced once no credit has joined it for this long. */
 const GRANT_QUIET_MS = 30 * MINUTE_MS;
@@ -89,10 +89,16 @@ type ReminderLead = (typeof REMINDER_LEADS)[number]["lead"];
 /** A reminder is claimed only this soon after its lead point, never late. */
 const REMINDER_WINDOW_MS = 6 * HOUR_MS;
 
-/** Rollovers seen at the poll more than this long ago are ignored. */
+/** Early resets that arrived longer ago than this are ignored. */
 const EARLY_OPENED_WITHIN_MS = 60 * MINUTE_MS;
-/** A rollover waits this long so a second account can pair with it. */
+/**
+ * Readings must show the new window for this long. Around a reset the provider
+ * can answer with the old window again (for up to 3 minutes in the readings of
+ * October to December 2026), and a redemption can take a poll to be recorded.
+ */
 const EARLY_SETTLE_MS = 10 * MINUTE_MS;
+/** A redemption this long before the old window's last reading can explain it. */
+const EARLY_REDEMPTION_LAG_MS = HOUR_MS;
 const EARLY_MIN_ACCOUNTS = 2;
 const EARLY_REPEAT_MS = 6 * HOUR_MS;
 const EARLY_NOTICE_TTL_MS = HOUR_MS;
@@ -179,7 +185,7 @@ type NoticeStore = Pick<
 	| "getMemberNoticesRepository"
 	| "getCodexResetCreditsRepository"
 	| "getCodexResetRedemptionsRepository"
-	| "getUsageWindowsRepository"
+	| "getUsageHistoryRepository"
 >;
 
 /**
@@ -252,7 +258,7 @@ export async function detectMemberNotices(
 			continue;
 		}
 		// The key names the provider's previous early-reset notice, not the
-		// rollovers, which change as the hour slides. Passes in two processes
+		// resets, which change as the hour slides. Passes in two processes
 		// that see the same previous notice try the same key, and the unique
 		// key lets only one of them claim it.
 		const after = previous === null ? "none" : utcMinute(previous.claimedAt);
@@ -277,48 +283,50 @@ export async function detectMemberNotices(
 }
 
 /**
- * Member-facing providers where at least two accounts' weekly windows rolled
- * over early with nothing on the account to explain it. A rollover counts
- * once it is 10 minutes old and until it is 60, so two accounts pair only
- * when their rollovers were seen within about 50 minutes of each other.
+ * Member-facing providers where at least two accounts' weekly windows ended
+ * early with nothing on the account to explain it. An early reset counts once
+ * readings have shown it for 10 minutes and until it is 60 minutes old, so two
+ * accounts pair only when it reached them within about 50 minutes.
  */
 async function findEarlyResets(
 	dbOps: NoticeStore,
 	now: number,
 ): Promise<NoticeProvider[]> {
-	// The ledger dates an early row from its reset anchor, at most a week
-	// before the poll that saw it, so this bound misses no recent rollover.
-	const candidates = await dbOps
-		.getUsageWindowsRepository()
-		.listEarlyResetCandidates(now - WEEK_MS - EARLY_OPENED_WITHIN_MS);
+	// Reading back only as far as the repeat guard means a reset counted here
+	// reached the account inside that guard, so one already announced cannot be
+	// announced again when an account's polls resume after a gap.
+	const accounts = await dbOps
+		.getUsageHistoryRepository()
+		.listWeeklyReadings(
+			[...EARLY_RESET_PROVIDERS.keys()],
+			now - EARLY_REPEAT_MS,
+			now,
+		);
 	const credits = dbOps.getCodexResetCreditsRepository();
 	const redemptions = dbOps.getCodexResetRedemptionsRepository();
-	const accountsByProvider = new Map<NoticeProvider, Set<string>>();
-	for (const candidate of candidates) {
-		const provider = EARLY_RESET_PROVIDERS.get(candidate.provider);
-		if (!provider) continue;
-		const openedAt = candidate.previousClosedAt ?? candidate.startedAt;
+	const resetAccounts = new Map<NoticeProvider, number>();
+	for (const { accountId, provider: accountProvider, readings } of accounts) {
+		const provider = EARLY_RESET_PROVIDERS.get(accountProvider);
+		const reset = latestEarlyWeeklyReset(readings);
 		if (
-			openedAt <= now - EARLY_OPENED_WITHIN_MS ||
-			openedAt > now - EARLY_SETTLE_MS
+			!provider ||
+			!reset ||
+			reset.openedAt <= now - EARLY_OPENED_WITHIN_MS ||
+			reset.confirmedAt - reset.openedAt < EARLY_SETTLE_MS
 		) {
 			continue;
 		}
-		// A redemption or a redeemed credit since the previous window began
-		// explains the rollover, however long the account then sat idle.
-		const since = candidate.previousStartedAt ?? candidate.startedAt - WEEK_MS;
+		const since = reset.previousSeenAt - EARLY_REDEMPTION_LAG_MS;
 		if (
-			(await redemptions.hasAttemptSince(candidate.accountId, since)) ||
-			(await credits.hasRedeemedVanishSince(candidate.accountId, since))
+			(await redemptions.hasAttemptSince(accountId, since)) ||
+			(await credits.hasRedeemedVanishSince(accountId, since))
 		) {
 			continue;
 		}
-		const accounts = accountsByProvider.get(provider) ?? new Set<string>();
-		accounts.add(candidate.accountId);
-		accountsByProvider.set(provider, accounts);
+		resetAccounts.set(provider, (resetAccounts.get(provider) ?? 0) + 1);
 	}
-	return [...accountsByProvider]
-		.filter(([, accounts]) => accounts.size >= EARLY_MIN_ACCOUNTS)
+	return [...resetAccounts]
+		.filter(([, count]) => count >= EARLY_MIN_ACCOUNTS)
 		.map(([provider]) => provider);
 }
 

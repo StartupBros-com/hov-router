@@ -128,11 +128,23 @@ const LEDGER_WINDOW_KEY = "seven_day";
  * Sized well above observed jitter (seconds) and well below the smallest
  * real gap between distinct windows (hours), per the 2026-08 audit.
  */
-const CLUSTER_TOLERANCE_MS = 120_000;
+export const CLUSTER_TOLERANCE_MS = 120_000;
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Idle accounts can report 0% with a sliding poll time + 7 days instead of a real anchor. */
+export function isIdleWeeklyReading(reading: {
+	timestamp: number;
+	utilization: number;
+	resetsAt: number;
+}): boolean {
+	return (
+		reading.utilization === 0 &&
+		Math.abs(reading.resetsAt - (reading.timestamp + SEVEN_DAYS_MS)) <=
+			CLUSTER_TOLERANCE_MS
+	);
+}
+
 export function isAnchoredWeeklyWindow(
 	window: CanonicalUsageWindow,
 	timestampMs: number,
@@ -141,11 +153,11 @@ export function isAnchoredWeeklyWindow(
 		window.windowKey === LEDGER_WINDOW_KEY &&
 		window.active &&
 		window.resetsAtMs != null &&
-		!(
-			window.utilization === 0 &&
-			Math.abs(window.resetsAtMs - (timestampMs + SEVEN_DAYS_MS)) <=
-				CLUSTER_TOLERANCE_MS
-		)
+		!isIdleWeeklyReading({
+			timestamp: timestampMs,
+			utilization: window.utilization,
+			resetsAt: window.resetsAtMs,
+		})
 	);
 }
 

@@ -332,7 +332,7 @@ A sourced announcement of a possible future Codex reset, supplied by the operato
 A notice for House of Vibe members about a provider event: a banked-reset grant wave, a wave
 nearing its expiry, or limits that appear to have reset early. The router detects it and sends
 a signed, account-free event to a separate receiver, never to the alert webhook; House of Vibe's
-receiver holds it for review, then posts the member-facing message. The event never names an account or carries
+receiver posts the member-facing message, after an operator's review when it asks for one. The event never names an account or carries
 per-account counts or fleet totals. Operational alerts are the opposite: they go to the
 operator and name accounts.
 

@@ -37,6 +37,20 @@ export interface GetSeriesOptions {
 	bucketMs?: number;
 }
 
+/** One active weekly reading that carries a reset time. */
+export interface WeeklyReading {
+	timestamp: number;
+	utilization: number;
+	resetsAt: number;
+}
+
+export interface AccountWeeklyReadings {
+	accountId: string;
+	provider: string;
+	/** Oldest first. */
+	readings: WeeklyReading[];
+}
+
 export interface GetFleetSeriesOptions {
 	/** Every account to read in one pass. An empty list short-circuits. */
 	accountIds: string[];
@@ -170,6 +184,61 @@ export class UsageHistoryRepository extends BaseRepository<UsageSnapshotRow> {
 			"bulk",
 		);
 		return rows.map((row) => Number(row.utilization));
+	}
+
+	/**
+	 * Active `seven_day` readings taken after `after` and up to `until`, for
+	 * every account of `providers` that has any.
+	 *
+	 * The member-notice pass runs this every minute, so it reads on the bulk
+	 * reader: a scan on the main connection stops the event loop when the disk
+	 * is busy (#991).
+	 */
+	async listWeeklyReadings(
+		providers: readonly string[],
+		after: number,
+		until: number,
+	): Promise<AccountWeeklyReadings[]> {
+		// CROSS JOIN keeps `accounts` outermost, so each account is one range of
+		// the (account_id, window_key, timestamp) index.
+		const rows = await this.queryOffThread<{
+			account_id: string;
+			provider: string;
+			timestamp: number;
+			utilization: number;
+			resets_at: number;
+		}>(
+			`SELECT s.account_id, COALESCE(a.provider, 'anthropic') AS provider,
+			        s.timestamp, s.utilization, s.resets_at
+			 FROM accounts a
+			 CROSS JOIN usage_snapshots s ON s.account_id = a.id
+			 WHERE COALESCE(a.provider, 'anthropic') IN (${providers.map(() => "?").join(", ")})
+			   AND s.window_key = 'seven_day'
+			   AND s.timestamp > ? AND s.timestamp <= ?
+			   AND COALESCE(s.active, 1) = 1
+			   AND s.resets_at IS NOT NULL
+			 ORDER BY s.account_id, s.timestamp, s.append_order`,
+			[...providers, after, until],
+			"bulk",
+		);
+		const accounts: AccountWeeklyReadings[] = [];
+		for (const row of rows) {
+			let account = accounts.at(-1);
+			if (account?.accountId !== row.account_id) {
+				account = {
+					accountId: row.account_id,
+					provider: row.provider,
+					readings: [],
+				};
+				accounts.push(account);
+			}
+			account.readings.push({
+				timestamp: Number(row.timestamp),
+				utilization: Number(row.utilization),
+				resetsAt: Number(row.resets_at),
+			});
+		}
+		return accounts;
 	}
 
 	/**
