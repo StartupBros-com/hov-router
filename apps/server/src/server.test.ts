@@ -1290,26 +1290,11 @@ describe("startServer() wiring guards", () => {
 		);
 	});
 
-	// Without this call a deploy drops every picker session's binding, and the
-	// next subagent request gets 503 unbound_child_profile (#768).
-	it("starts route binding restore once at boot, without awaiting it, before the server listens", () => {
-		const body = readStartServerBody();
-		expect(body).toMatch(
-			/void restoreModelRouteBindings\(\{\s*registry: modelRouteSessionRegistry,\s*reader: dbOps,\s*now: Date\.now,?\s*\}\);/,
-		);
-		expect([...body.matchAll(/restoreModelRouteBindings\s*\(/g)].length).toBe(
-			1,
-		);
-		const restoreAt = body.indexOf("restoreModelRouteBindings(");
-		// After the affinity restore: the bulk reader runs reads one at a time,
-		// and the older restore's budget must not wait behind this read.
-		expect(restoreAt).toBeGreaterThan(body.indexOf("restoreAffinityPins("));
-		expect(restoreAt).toBeGreaterThan(
-			body.indexOf("const modelRouteSessionRegistry ="),
-		);
-		expect(restoreAt).toBeLessThan(body.indexOf("serve(serverConfig)"));
-		expect(body.slice(body.indexOf('config.on("change"'))).not.toContain(
-			"restoreModelRouteBindings(",
+	// Without the store a deploy drops every picker session's route, and the next
+	// subagent request gets 503 unbound_child_profile (#768).
+	it("keeps route bindings in the database", () => {
+		expect(readStartServerBody()).toMatch(
+			/createModelRouteSessionRegistry\(\s*modelRouteProfileController\.getProfiles\(\),\s*runtimeConfig\.sessionDurationMs,\s*dbOps,?\s*\)/,
 		);
 	});
 

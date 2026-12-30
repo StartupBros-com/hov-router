@@ -30,11 +30,9 @@ import {
 import { DegradedOwnerOverlay } from "../degraded-owner-overlay";
 import type { ProxyContext } from "../handlers";
 import {
-	type RouteBindingHistoryReader,
-	restoreModelRouteBindings,
-} from "../model-route-binding-restore";
-import {
+	type ModelRouteBindingStore,
 	ModelRouteSessionRegistry,
+	type ModelRouteStoredBinding,
 	parseModelRouteProfiles,
 } from "../model-route-profiles";
 import {
@@ -2681,31 +2679,33 @@ describe("Claude Code gateway model route profiles", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("holds a picker child until the startup binding restore settles, then routes it to the restored profile", async () => {
-		const registry = makeRegistry();
+	it("holds a picker child until its stored route is read, then sends it there", async () => {
+		let deliver!: (row: ModelRouteStoredBinding) => void;
+		const reads: string[][] = [];
+		const registry = makeRegistry(
+			{},
+			{
+				store: {
+					loadModelRouteBinding: (...key) => {
+						reads.push(key);
+						return new Promise((resolve) => {
+							deliver = resolve;
+						});
+					},
+					saveModelRouteBinding: async () => {},
+				},
+			},
+		);
 		const fallback = makeAccount("normal-route");
 		const harness = makeContext(registry, {
 			accounts: [makeAccount(), fallback],
 			normalAccountId: fallback.id,
 		});
 		const { fetchMock, requests } = installJsonUpstream();
-		type History = Awaited<
-			ReturnType<RouteBindingHistoryReader["listRouteBindingSessions"]>
-		>;
-		let deliver!: (history: History) => void;
-		const reads = [
-			new Promise<History>((resolve) => {
-				deliver = resolve;
-			}),
-		];
-		const reader: RouteBindingHistoryReader = {
-			listRouteBindingSessions: async () => (await reads.shift()) ?? [],
-		};
-		const restoring = restoreModelRouteBindings({ registry, reader });
-		// The same child the previous test refuses as unbound, sent by the
-		// session the replaced process had bound before the deploy.
+		// The same child the previous test refuses as unbound, sent by a session
+		// that chose its route in the process this one replaced.
 		const child = apiRequest("/v1/messages", PROFILE_MODEL, {
-			"x-claude-code-session-id": "restored-session",
+			"x-claude-code-session-id": "stored-session",
 			"x-claude-code-agent-id": "child-after-deploy",
 		});
 		const pending = handleProxy(
@@ -2718,16 +2718,9 @@ describe("Claude Code gateway model route profiles", () => {
 			await new Promise<void>((resolve) => setTimeout(resolve, 0));
 		expect(harness.getAllAccounts).not.toHaveBeenCalled();
 		expect(fetchMock).not.toHaveBeenCalled();
+		expect(reads).toEqual([["key-1", "stored-session"]]);
 
-		deliver([
-			{
-				apiKeyId: "key-1",
-				sessionId: "restored-session",
-				routeProfileId: "pro-primary-sol",
-				lastStartedAt: Date.now() - 60_000,
-			},
-		]);
-		expect((await restoring)?.bindingsRestored).toBe(1);
+		deliver({ routeProfileId: "pro-primary-sol", touchedAt: Date.now() });
 		const response = await pending;
 		expect(response.status).toBe(200);
 		expect(requests).toHaveLength(1);
@@ -3600,7 +3593,10 @@ describe("catalog-role Codex route profiles", () => {
 		return account;
 	}
 
-	function makeRoleRegistry(accountId = ROLE_ACCOUNT_ID) {
+	function makeRoleRegistry(
+		accountId = ROLE_ACCOUNT_ID,
+		store?: ModelRouteBindingStore,
+	) {
 		return new ModelRouteSessionRegistry(
 			parseModelRouteProfiles(
 				JSON.stringify([
@@ -3623,6 +3619,7 @@ describe("catalog-role Codex route profiles", () => {
 					},
 				]),
 			),
+			{ store },
 		);
 	}
 
@@ -4988,24 +4985,16 @@ describe("catalog-role Codex route profiles", () => {
 			],
 		] as const)("serves a restored session's stock-model child on a cold %s role route", async (_shape, profileId, accountIds) => {
 			const accounts = accountIds.map((id) => coldRoleAccount(id));
-			const registry = makeRoleRegistry();
+			const registry = makeRoleRegistry(undefined, {
+				loadModelRouteBinding: async () => ({
+					routeProfileId: profileId,
+					touchedAt: Date.now() - 60_000,
+				}),
+				saveModelRouteBinding: async () => {},
+			});
 			const harness = makeRoleContext(accounts, registry);
 			const upstream = installCodexRoleUpstream();
 			const sessionId = `restored-${profileId}`;
-			const restored = await restoreModelRouteBindings({
-				registry,
-				reader: {
-					listRouteBindingSessions: async () => [
-						{
-							apiKeyId: "key-1",
-							sessionId,
-							routeProfileId: profileId,
-							lastStartedAt: Date.now() - 60_000,
-						},
-					],
-				},
-			});
-			expect(restored?.bindingsRestored).toBe(1);
 			for (const account of accounts) {
 				expect(codexModelCatalogModule.getKnownCodexModels(account.id)).toBe(
 					null,
@@ -5434,11 +5423,28 @@ describe("adapter route side requests (#1178)", () => {
 			},
 		},
 		{ kind: "a tool-less helper call", body: {} },
-	])("keeps the session's route across $kind on a stock model", async ({
+	])("keeps the session's route across $kind on a stock model, and through a restart", async ({
 		body,
 	}) => {
-		const { harness, registry, requests } = setup(makeRegistry());
+		let row: ModelRouteStoredBinding | null = null;
+		const store = {
+			loadModelRouteBinding: async () => row,
+			saveModelRouteBinding: async (
+				_apiKeyId: string,
+				_sessionId: string,
+				binding: ModelRouteStoredBinding,
+			) => {
+				row = binding;
+			},
+		};
+		const { harness, registry, requests } = setup(makeRegistry({}, { store }));
 		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-side" };
+		// What a process that starts now would give this session's subagents.
+		const afterRestart = async () => {
+			const next = makeRegistry({}, { store });
+			await next.loadBinding({ callerIdentity: CALLER, sessionId: "s-side" });
+			return bound(next, "s-side");
+		};
 		const call = (model: string, extra: Record<string, unknown>) =>
 			send(harness, apiRequest("/v1/messages", model, session, extra));
 
@@ -5446,9 +5452,11 @@ describe("adapter route side requests (#1178)", () => {
 		expect(await call(LOGICAL_MODEL, body)).toBe(200);
 		expect(requests.at(-1)?.url).toContain("/normal-route/");
 		expect(bound(registry, "s-side")).toBe("pro-primary-sol");
+		expect(await afterRestart()).toBe("pro-primary-sol");
 
 		expect(await call(LOGICAL_MODEL, { tools: [TOOL] })).toBe(200);
 		expect(bound(registry, "s-side")).toBeUndefined();
+		expect(await afterRestart()).toBeUndefined();
 	});
 
 	it("checks the actual compact envelope before dispatch, never clipping the final prompt", async () => {

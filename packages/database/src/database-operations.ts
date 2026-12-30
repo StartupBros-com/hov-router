@@ -93,6 +93,10 @@ import { CodexResetRedemptionsRepository } from "./repositories/codex-reset-rede
 import { ComboRepository } from "./repositories/combo.repository";
 import { DeviceSetupJobRepository } from "./repositories/device-setup-job.repository";
 import { MemberNoticesRepository } from "./repositories/member-notices.repository";
+import {
+	ModelRouteBindingRepository,
+	type StoredModelRouteBinding,
+} from "./repositories/model-route-binding.repository";
 import { OAuthRepository } from "./repositories/oauth.repository";
 import {
 	type RequestData,
@@ -481,6 +485,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 	private apiKeys: ApiKeyRepository;
 	private combo: ComboRepository;
 	private routeProfileConfig: RouteProfileConfigRepository;
+	private modelRouteBindings: ModelRouteBindingRepository;
 	private deviceSetupJobs: DeviceSetupJobRepository;
 	private serverToolReplayIssuance: ServerToolReplayIssuanceRepository;
 	private codexResetCredits: CodexResetCreditsRepository;
@@ -642,6 +647,7 @@ export class DatabaseOperations implements StrategyStore, Disposable {
 		this.apiKeys = new ApiKeyRepository(this.adapter);
 		this.combo = new ComboRepository(this.adapter);
 		this.routeProfileConfig = new RouteProfileConfigRepository(this.adapter);
+		this.modelRouteBindings = new ModelRouteBindingRepository(this.adapter);
 		this.deviceSetupJobs = new DeviceSetupJobRepository(this.adapter);
 		this.serverToolReplayIssuance = new ServerToolReplayIssuanceRepository(
 			this.adapter,
@@ -1891,13 +1897,6 @@ OAuth tokens will need to be re-authenticated.
 		return this.requests.listAffinityLaneSummaries(fromMs, untilMs);
 	}
 
-	listRouteBindingSessions(
-		fromMs: number,
-		untilMs: number,
-	): ReturnType<RequestRepository["listRouteBindingSessions"]> {
-		return this.requests.listRouteBindingSessions(fromMs, untilMs);
-	}
-
 	async saveRequest(
 		id: string,
 		method: string,
@@ -2169,6 +2168,7 @@ OAuth tokens will need to be re-authenticated.
 					requestCutoff,
 					pacer,
 				);
+				await this.modelRouteBindings.deleteUntouchedSince(requestCutoff);
 			}
 			return {
 				removedRequests,
@@ -3105,5 +3105,21 @@ OAuth tokens will need to be re-authenticated.
 		input: SaveRouteProfileConfigInput,
 	): Promise<number | null> {
 		return this.routeProfileConfig.save(input);
+	}
+
+	// The proxy's ModelRouteSessionRegistry uses these as its store (#1135).
+	loadModelRouteBinding(
+		apiKeyId: string,
+		sessionId: string,
+	): Promise<StoredModelRouteBinding | null> {
+		return this.modelRouteBindings.read(apiKeyId, sessionId);
+	}
+
+	saveModelRouteBinding(
+		apiKeyId: string,
+		sessionId: string,
+		binding: StoredModelRouteBinding,
+	): Promise<void> {
+		return this.modelRouteBindings.save(apiKeyId, sessionId, binding);
 	}
 }

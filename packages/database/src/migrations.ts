@@ -98,6 +98,14 @@ function cacheFlightRecorderTurnColumns(db: Database): string[] {
 	).map((column) => column.name);
 }
 
+function tableExists(db: Database, table: string): boolean {
+	return (
+		db
+			.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+			.get(table) !== null
+	);
+}
+
 function tableHasColumn(db: Database, table: string, column: string): boolean {
 	return (
 		db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
@@ -2106,6 +2114,72 @@ function migrateCodexResetRedemptionsAutomaticUse(db: Database): void {
 	}
 }
 
+/** How far back the first fill looks: enough for any session at work now. */
+const ROUTE_BINDING_SEED_MS = 30 * 60 * 1000;
+
+/**
+ * The route each Claude Code session chose (#1135). A null profile records a
+ * switch back to a native model, so an older write cannot restore the route.
+ *
+ * Created here and not in ensureSchema, which runs first: the new table is
+ * filled once from recent requests, in the same transaction, so sessions
+ * already on a route keep it through the upgrade. The newest routed request
+ * decides: a later native one may be Claude Code's own compaction or title call,
+ * and after a real switch the session's next main-thread turn clears the route.
+ */
+function createModelRouteBindings(db: Database): void {
+	if (tableExists(db, "model_route_bindings")) return;
+	db.run(`
+		CREATE TABLE model_route_bindings (
+			api_key_id TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			route_profile_id TEXT,
+			touched_at INTEGER NOT NULL,
+			PRIMARY KEY (api_key_id, session_id)
+		) WITHOUT ROWID
+	`);
+	const rows = db
+		.query<
+			{
+				api_key_id: string;
+				client_session_id: string;
+				route_profile_id: string;
+				last_started: number;
+			},
+			[number]
+		>(
+			// SQLite returns the bare route_profile_id from the row holding MAX(...).
+			// COALESCE keeps the planner on the timestamp range instead of the
+			// partial api-key index over all of history.
+			`SELECT api_key_id, client_session_id, route_profile_id,
+				MAX(timestamp - COALESCE(response_time_ms, 0)) AS last_started
+			FROM requests
+			WHERE timestamp >= ?
+			  AND COALESCE(api_key_id, '') <> ''
+			  AND client_session_id IS NOT NULL
+			  AND route_profile_id IS NOT NULL
+			  AND account_used IS NOT NULL
+			  AND path = '/v1/messages'
+			  AND COALESCE(internal_origin, 0) = 0
+			GROUP BY api_key_id, client_session_id`,
+		)
+		.all(Date.now() - ROUTE_BINDING_SEED_MS);
+	const insert = db.prepare(
+		"INSERT OR IGNORE INTO model_route_bindings (api_key_id, session_id, route_profile_id, touched_at) VALUES (?, ?, ?, ?)",
+	);
+	for (const row of rows) {
+		// Matched as text: older rows hold this JSON cut off at 200 characters.
+		const sessionId = /"session_id":"([^"]+)"/.exec(row.client_session_id)?.[1];
+		if (!sessionId) continue;
+		insert.run(
+			row.api_key_id,
+			sessionId,
+			row.route_profile_id,
+			row.last_started,
+		);
+	}
+}
+
 export function runMigrations(db: Database, dbPath?: string): void {
 	ensureQualityRouteSchema(db);
 	// Ensure base schema exists first (outside transaction as it creates tables)
@@ -3566,6 +3640,8 @@ export function runMigrations(db: Database, dbPath?: string): void {
 				 ON external_usage_events(source_kind, session_id)`,
 			).run();
 		}
+
+		createModelRouteBindings(db);
 
 		// Last, so every covering index already exists: ensureSchema creates
 		// idx_requests_account_timestamp, addPerformanceIndexes creates

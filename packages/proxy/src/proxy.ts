@@ -1255,11 +1255,14 @@ async function handleProxyCoreImpl(
 	const requestModel = requestBodyContext.getModel();
 	const normalizedRequestModel = requestModel?.trim() ?? null;
 	const modelRouteRegistry = ctx.modelRouteSessionRegistry;
-	// After a process replacement, wait for bindings restored from request
-	// history before any route resolution reads them (bounded by the restore
-	// budget; null once settled).
-	const bindingRestoreGate = modelRouteRegistry?.bindingRestoreGate() ?? null;
-	if (bindingRestoreGate !== null) await bindingRestoreGate;
+	// The first request a new process sees from a session waits for the route the
+	// last process stored, before any route resolution reads it (bounded).
+	const bindingLoad =
+		modelRouteRegistry?.loadBinding({
+			callerIdentity: routeCallerIdentity(req, apiKeyId),
+			sessionId: req.headers.get("x-claude-code-session-id"),
+		}) ?? null;
+	if (bindingLoad !== null) await bindingLoad;
 	const isSubagent = isClaudeCodeSubagent(req.headers);
 	requestMeta.routeLineage = deriveClaudeCodeRouteLineage(req.headers, {
 		callerIdentity: routeCallerIdentity(req, apiKeyId),
