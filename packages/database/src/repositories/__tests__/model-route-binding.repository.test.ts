@@ -11,7 +11,7 @@ describe("ModelRouteBindingRepository (#1135)", () => {
 
 	beforeEach(() => {
 		db = new Database(":memory:");
-		ensureSchema(db);
+		runMigrations(db);
 		repo = new ModelRouteBindingRepository(new BunSqlAdapter(db));
 	});
 
@@ -123,6 +123,8 @@ describe("seeding model_route_bindings from request history", () => {
 			expect(rows()).toEqual([]);
 
 			db.run("DROP TABLE model_route_bindings");
+			// The order DatabaseOperations opens a database in.
+			ensureSchema(db);
 			runMigrations(db);
 			expect(rows()).toEqual([
 				{ session_id: "cut", route_profile_id: "sol", touched_at: minutes(2) },

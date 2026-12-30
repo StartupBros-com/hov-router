@@ -1016,18 +1016,6 @@ export function ensureSchema(db: Database): void {
 		)
 	`);
 
-	// The route each Claude Code session chose (#1135). A null profile records a
-	// switch back to a native model, so an older write cannot restore the route.
-	db.run(`
-		CREATE TABLE IF NOT EXISTS model_route_bindings (
-			api_key_id TEXT NOT NULL,
-			session_id TEXT NOT NULL,
-			route_profile_id TEXT,
-			touched_at INTEGER NOT NULL,
-			PRIMARY KEY (api_key_id, session_id)
-		) WITHOUT ROWID
-	`);
-
 	// Create usage_snapshots table: time series of per-account usage-window
 	// utilization (0–100) captured on each /oauth/usage poll. append_order is a
 	// durable, database-generated key for same-timestamp writes; unlike rowid it
@@ -2126,14 +2114,29 @@ function migrateCodexResetRedemptionsAutomaticUse(db: Database): void {
 	}
 }
 
-/** How far back `seedModelRouteBindings` looks: enough for any session at work now. */
+/** How far back the first fill looks: enough for any session at work now. */
 const ROUTE_BINDING_SEED_MS = 30 * 60 * 1000;
 
 /**
- * Fill the new table once from recent requests, so sessions already on a route
- * keep it through the upgrade. Each session's newest-started request decides.
+ * The route each Claude Code session chose (#1135). A null profile records a
+ * switch back to a native model, so an older write cannot restore the route.
+ *
+ * Created here and not in ensureSchema, which runs first: the new table is
+ * filled once from recent requests, in the same transaction, so sessions
+ * already on a route keep it through the upgrade. Each session's newest-started
+ * request decides.
  */
-function seedModelRouteBindings(db: Database): void {
+function createModelRouteBindings(db: Database): void {
+	if (tableExists(db, "model_route_bindings")) return;
+	db.run(`
+		CREATE TABLE model_route_bindings (
+			api_key_id TEXT NOT NULL,
+			session_id TEXT NOT NULL,
+			route_profile_id TEXT,
+			touched_at INTEGER NOT NULL,
+			PRIMARY KEY (api_key_id, session_id)
+		) WITHOUT ROWID
+	`);
 	const rows = db
 		.query<
 			{
@@ -2176,7 +2179,6 @@ function seedModelRouteBindings(db: Database): void {
 }
 
 export function runMigrations(db: Database, dbPath?: string): void {
-	const seedRouteBindings = !tableExists(db, "model_route_bindings");
 	ensureQualityRouteSchema(db);
 	// Ensure base schema exists first (outside transaction as it creates tables)
 	ensureSchema(db);
@@ -3637,7 +3639,7 @@ export function runMigrations(db: Database, dbPath?: string): void {
 			).run();
 		}
 
-		if (seedRouteBindings) seedModelRouteBindings(db);
+		createModelRouteBindings(db);
 
 		// Last, so every covering index already exists: ensureSchema creates
 		// idx_requests_account_timestamp, addPerformanceIndexes creates
