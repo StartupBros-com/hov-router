@@ -2194,6 +2194,68 @@ describe("Claude Code gateway model route profiles", () => {
 		expect(harness.strategySelect).toHaveBeenCalledTimes(0);
 	});
 
+	// Claude Code sends token counts between a subagent's turns with a stock model
+	// and no subagent marker, so they look like root requests (#1135).
+	it("keeps the session binding across a stock-model token count", async () => {
+		const fallback = makeAccount("normal-route");
+		const harness = makeContext(makeRegistry(), {
+			accounts: [makeAccount(), fallback],
+			normalAccountId: fallback.id,
+		});
+		const { requests } = installJsonUpstream();
+		const session = { "x-claude-code-session-id": "count-keeps-session" };
+
+		for (const request of [
+			apiRequest("/v1/messages", PROFILE_MODEL, session),
+			apiRequest("/v1/messages/count_tokens", CHILD_MODEL, session),
+			apiRequest("/v1/messages", CHILD_MODEL, {
+				...session,
+				"x-claude-code-agent-id": "child-after-count",
+			}),
+		]) {
+			expect(
+				(await handleProxy(request, new URL(request.url), harness.ctx, "key-1"))
+					.status,
+			).toBe(200);
+		}
+
+		expect(requests.map((request) => request.url)).toEqual([
+			`https://upstream.test/${ROUTE_ACCOUNT_ID}/v1/messages`,
+			"https://upstream.test/normal-route/v1/messages/count_tokens",
+			`https://upstream.test/${ROUTE_ACCOUNT_ID}/v1/messages`,
+		]);
+	});
+
+	it("lets a root turn bind its session while token counts are in flight", async () => {
+		const fallback = makeAccount("normal-route");
+		const harness = makeContext(makeRegistry(), {
+			accounts: [makeAccount(), fallback],
+			normalAccountId: fallback.id,
+		});
+		const { requests } = installJsonUpstream();
+		const session = { "x-claude-code-session-id": "count-beside-root" };
+		const send = (request: Request) =>
+			handleProxy(request, new URL(request.url), harness.ctx, "key-1");
+
+		const responses = await Promise.all([
+			send(apiRequest("/v1/messages", PROFILE_MODEL, session)),
+			send(apiRequest("/v1/messages/count_tokens", CHILD_MODEL, session)),
+			send(apiRequest("/v1/messages/count_tokens", CHILD_MODEL, session)),
+		]);
+		expect(responses.map((response) => response.status)).toEqual([
+			200, 200, 200,
+		]);
+
+		const child = apiRequest("/v1/messages", CHILD_MODEL, {
+			...session,
+			"x-claude-code-agent-id": "child-beside-count",
+		});
+		expect((await send(child)).status).toBe(200);
+		expect(requests.at(-1)?.url).toBe(
+			`https://upstream.test/${ROUTE_ACCOUNT_ID}/v1/messages`,
+		);
+	});
+
 	it("normalizes inherited same-profile picker ids without applying root defaults", async () => {
 		const fallback = makeAccount("normal-route");
 		const harness = makeContext(makeRegistry(), {

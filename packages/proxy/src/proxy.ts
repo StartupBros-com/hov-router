@@ -357,12 +357,14 @@ function routeCallerIdentity(
 	return null;
 }
 
+/**
+ * Whether a request may choose or clear its session's route. Only a turn can:
+ * Claude Code sends token counts between a subagent's turns with a stock model
+ * and no subagent marker, which reads as a root switching to a native model
+ * (#1135).
+ */
 function isModelRouteIntentRequest(req: Request, url: URL): boolean {
-	return (
-		req.method === "POST" &&
-		(url.pathname === "/v1/messages" ||
-			url.pathname === "/v1/messages/count_tokens")
-	);
+	return req.method === "POST" && url.pathname === "/v1/messages";
 }
 
 /**
