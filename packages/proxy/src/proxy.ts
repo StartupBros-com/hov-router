@@ -1496,6 +1496,29 @@ async function handleProxyCoreImpl(
 		(isServerToolHelper &&
 			!configuredOriginalPicker &&
 			!configuredEffectivePicker);
+	// Claude Code also sends its own calls beside the main thread with a stock
+	// model: background compaction, titles, recaps and tool-less helpers. They
+	// take native routing, but only a main-thread turn switches the session to a
+	// native model, so they withdraw their reservation and leave its route (#1135).
+	if (
+		rootIntentGeneration !== null &&
+		!originalReservedPicker &&
+		!finalRequestBodyContext.hasParseFailed &&
+		extractClaudeVersion(req.headers.get("user-agent")) !== null &&
+		classifyClaudeCodeRequest(
+			finalRequestBodyContext.getParsedJson(),
+			req.headers,
+		) !== "main_turn"
+	) {
+		modelRouteRegistry?.cancelRootIntent(
+			{
+				callerIdentity: routeCallerIdentity(req, apiKeyId),
+				sessionId: req.headers.get("x-claude-code-session-id"),
+				isSubagent,
+			},
+			rootIntentGeneration,
+		);
+	}
 	// A stale picker selected directly in /model is not a native clear. Children,
 	// however, are classified entirely by their post-interception effective model.
 	if (!isSubagent && originalReservedPicker && !configuredOriginalPicker) {

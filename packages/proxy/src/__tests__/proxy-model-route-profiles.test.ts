@@ -5403,6 +5403,54 @@ describe("adapter route side requests (#1178)", () => {
 		expect(requests[3]?.url).toContain(`/${SECOND_ROUTE_ACCOUNT_ID}/`);
 	});
 
+	// Claude Code compacts in the background with a stock model while the main
+	// thread stays on its route, so only a main-thread turn may clear it (#1135).
+	it.each([
+		{
+			kind: "a background compaction",
+			body: {
+				tools: [TOOL],
+				messages: [
+					{
+						role: "user",
+						content:
+							"Your task is to create a detailed summary of the conversation.",
+					},
+				],
+			},
+		},
+		{
+			kind: "a session title",
+			body: {
+				output_config: {
+					format: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							properties: { title: { type: "string" } },
+						},
+					},
+				},
+			},
+		},
+		{ kind: "a tool-less helper call", body: {} },
+	])("keeps the session's route across $kind on a stock model", async ({
+		body,
+	}) => {
+		const { harness, registry, requests } = setup(makeRegistry());
+		const session = { ...CLAUDE_CODE, "x-claude-code-session-id": "s-side" };
+		const call = (model: string, extra: Record<string, unknown>) =>
+			send(harness, apiRequest("/v1/messages", model, session, extra));
+
+		expect(await call(PROFILE_MODEL, { tools: [TOOL] })).toBe(200);
+		expect(await call(LOGICAL_MODEL, body)).toBe(200);
+		expect(requests.at(-1)?.url).toContain("/normal-route/");
+		expect(bound(registry, "s-side")).toBe("pro-primary-sol");
+
+		expect(await call(LOGICAL_MODEL, { tools: [TOOL] })).toBe(200);
+		expect(bound(registry, "s-side")).toBeUndefined();
+	});
+
 	it("checks the actual compact envelope before dispatch, never clipping the final prompt", async () => {
 		const { harness, requests } = setup(
 			makeRegistry({ sideRequests: { compactModel: "sonnet" } }),
