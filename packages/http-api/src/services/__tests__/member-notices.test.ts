@@ -426,12 +426,12 @@ describe("early reset notices", () => {
 		expect(await detectMemberNotices(dbOps, T + 17 * MINUTE)).toHaveLength(1);
 
 		await seedEarlyReset("acct-codex-1", { openedAt: T + HOUR });
-		await seedEarlyReset("acct-codex-2", { openedAt: T + 2 * HOUR });
-		// The first Codex rollover is over an hour old by the time the second
-		// one has settled.
-		expect(
-			await detectMemberNotices(dbOps, T + 2 * HOUR + 12 * MINUTE),
-		).toEqual([]);
+		await seedEarlyReset("acct-codex-2", { openedAt: T + HOUR + 50 * MINUTE });
+		// The first Codex rollover is just over an hour old by the time the
+		// second one has settled.
+		expect(await detectMemberNotices(dbOps, T + 2 * HOUR + 2 * MINUTE)).toEqual(
+			[],
+		);
 	});
 
 	it("ignores a low reading that goes back to the old window, and dates the reset from the drop that holds", async () => {
@@ -450,6 +450,61 @@ describe("early reset notices", () => {
 			);
 		}
 		expect(await detectMemberNotices(dbOps, T + 42 * MINUTE)).toHaveLength(1);
+	});
+
+	it("keeps a reset's date when a used account briefly reads as unused again", async () => {
+		const used = { utilization: 1, resetsAt: T + 7 * DAY };
+		for (const account of ["acct-codex-1", "acct-codex-2"]) {
+			await seedEarlyReset(account, {
+				openedAt: T,
+				usedAt: T,
+				lasting: 5 * MINUTE,
+			});
+			await seedReading(account, T + 6 * MINUTE, 0, T + 6 * MINUTE + 7 * DAY);
+			await seedReadings(account, T + 7 * MINUTE, T + HOUR, used);
+		}
+		expect(await detectMemberNotices(dbOps, T + 12 * MINUTE)).toHaveLength(1);
+	});
+
+	it("does not count an account that starts showing another subscription's window", async () => {
+		for (const account of ["acct-codex-1", "acct-codex-2"]) {
+			await seedReadings(account, T - 10 * MINUTE, T, {
+				utilization: 80,
+				resetsAt: T + 2 * DAY,
+			});
+			// The other subscription's window began three days ago.
+			await seedReadings(account, T, T + HOUR, {
+				utilization: 30,
+				resetsAt: T + 4 * DAY,
+			});
+		}
+		expect(await detectMemberNotices(dbOps, T + 15 * MINUTE)).toEqual([]);
+	});
+
+	it("does not count an unused window longer than a week, whose reset time slides", async () => {
+		// The five minutes without a poll move the reset time past the tolerance.
+		for (const account of ["acct-codex-1", "acct-codex-2"]) {
+			for (const start of [T - 10 * MINUTE, T]) {
+				for (let at = start; at < start + 5 * MINUTE; at += POLL) {
+					await seedReading(account, at, 0, at + 30 * DAY);
+				}
+			}
+			for (let at = T + 6 * MINUTE; at < T + HOUR; at += POLL) {
+				await seedReading(account, at, 0, at + 30 * DAY);
+			}
+		}
+		expect(await detectMemberNotices(dbOps, T + 15 * MINUTE)).toEqual([]);
+	});
+
+	it("does not take the first use of an idle account after a gap in polling for a reset", async () => {
+		for (const account of ["acct-codex-1", "acct-codex-2"]) {
+			await seedReadings(account, T - HOUR, T - 30 * MINUTE, "unused");
+			await seedReadings(account, T, T + HOUR, {
+				utilization: 1,
+				resetsAt: T + 7 * DAY,
+			});
+		}
+		expect(await detectMemberNotices(dbOps, T + 15 * MINUTE)).toEqual([]);
 	});
 
 	it("does not count a drop that no later reading confirms", async () => {
@@ -515,6 +570,40 @@ describe("early reset notices", () => {
 		expect(await detectMemberNotices(dbOps, T + 20 * MINUTE)).toEqual([]);
 	});
 
+	it.each([
+		"redeemed_elsewhere",
+		"redeemed_by_router",
+	])("claims nothing when each account's only evidence is a credit marked %s", async (vanishReason) => {
+		for (const account of ["acct-codex-1", "acct-codex-2"]) {
+			await seedCredit(account, `credit-${account}`, {
+				firstSeenAt: GRANT + MINUTE,
+				isBaseline: true,
+				vanishedAt: T + MINUTE,
+				vanishReason,
+			});
+			await seedEarlyReset(account, { openedAt: T });
+		}
+		expect(await detectMemberNotices(dbOps, T + 15 * MINUTE)).toEqual([]);
+	});
+
+	it("explains a drop by a redemption up to an hour before the old window's last reading", async () => {
+		// Polling paused for three hours before the drop was seen.
+		const lastSeen = T - 3 * HOUR;
+		for (const account of ["acct-codex-1", "acct-codex-2"]) {
+			await seedReading(account, lastSeen, 80, T + 3 * DAY);
+			await seedReadings(account, T, T + HOUR, "unused");
+			await seedRedemption(account, "done", lastSeen - 30 * MINUTE);
+		}
+		expect(await detectMemberNotices(dbOps, T + 15 * MINUTE)).toEqual([]);
+
+		await dbOps
+			.getAdapter()
+			.run(`UPDATE codex_reset_redemptions SET attempted_at = ?`, [
+				lastSeen - 2 * HOUR,
+			]);
+		expect(await detectMemberNotices(dbOps, T + 15 * MINUTE)).toHaveLength(1);
+	});
+
 	it("counts a refused redemption as no explanation and an abandoned one as an explanation", async () => {
 		await seedRedemption("acct-codex-1", "refused", T - MINUTE);
 		await seedRedemption("acct-codex-2", "abandoned", T - MINUTE);
@@ -567,10 +656,10 @@ describe("early reset notices", () => {
 		await seedEarlyReset("acct-claude-2", { openedAt: T + 5 * MINUTE });
 		expect(await detectMemberNotices(dbOps, T + 20 * MINUTE)).toHaveLength(1);
 
-		await seedEarlyReset("acct-claude-3", { openedAt: T + 3 * HOUR });
-		await seedEarlyReset("acct-claude-4", { openedAt: T + 3 * HOUR });
+		await seedEarlyReset("acct-claude-3", { openedAt: T + 5.5 * HOUR });
+		await seedEarlyReset("acct-claude-4", { openedAt: T + 5.5 * HOUR });
 		expect(
-			await detectMemberNotices(dbOps, T + 3 * HOUR + 15 * MINUTE),
+			await detectMemberNotices(dbOps, T + 5.5 * HOUR + 15 * MINUTE),
 		).toEqual([]);
 	});
 
