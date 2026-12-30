@@ -33,7 +33,7 @@ export class ModelRouteBindingRepository extends BaseRepository<StoredModelRoute
 	}
 
 	/**
-	 * The newest choice wins, whichever write lands last: during a deploy the old
+	 * The write stamped newest wins, whichever lands last: during a deploy the old
 	 * process can still be writing while the new one serves the same session.
 	 */
 	async save(

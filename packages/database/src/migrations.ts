@@ -2123,8 +2123,9 @@ const ROUTE_BINDING_SEED_MS = 30 * 60 * 1000;
  *
  * Created here and not in ensureSchema, which runs first: the new table is
  * filled once from recent requests, in the same transaction, so sessions
- * already on a route keep it through the upgrade. Each session's newest-started
- * request decides.
+ * already on a route keep it through the upgrade. The newest routed request
+ * decides: a later native one may be Claude Code's own compaction or title call,
+ * and after a real switch the session's next main-thread turn clears the route.
  */
 function createModelRouteBindings(db: Database): void {
 	if (tableExists(db, "model_route_bindings")) return;
@@ -2142,7 +2143,7 @@ function createModelRouteBindings(db: Database): void {
 			{
 				api_key_id: string;
 				client_session_id: string;
-				route_profile_id: string | null;
+				route_profile_id: string;
 				last_started: number;
 			},
 			[number]
@@ -2156,6 +2157,7 @@ function createModelRouteBindings(db: Database): void {
 			WHERE timestamp >= ?
 			  AND COALESCE(api_key_id, '') <> ''
 			  AND client_session_id IS NOT NULL
+			  AND route_profile_id IS NOT NULL
 			  AND account_used IS NOT NULL
 			  AND path = '/v1/messages'
 			  AND COALESCE(internal_origin, 0) = 0
@@ -2168,7 +2170,7 @@ function createModelRouteBindings(db: Database): void {
 	for (const row of rows) {
 		// Matched as text: older rows hold this JSON cut off at 200 characters.
 		const sessionId = /"session_id":"([^"]+)"/.exec(row.client_session_id)?.[1];
-		if (!sessionId || !row.route_profile_id) continue;
+		if (!sessionId) continue;
 		insert.run(
 			row.api_key_id,
 			sessionId,
