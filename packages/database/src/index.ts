@@ -140,7 +140,10 @@ export {
 // Re-export repository types
 export type { StatsRepository } from "./repositories/stats.repository";
 export type {
-	EarlyResetCandidate,
+	AccountWeeklyReadings,
+	WeeklyReading,
+} from "./repositories/usage-history.repository";
+export type {
 	UsageWindow,
 	UsageWindowGrantType,
 } from "./repositories/usage-windows.repository";

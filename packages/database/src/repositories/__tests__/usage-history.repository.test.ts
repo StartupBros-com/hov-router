@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { normalizeProviderUsageWindows } from "@hov-router/core";
 import { BunSqlAdapter } from "../../adapters/bun-sql-adapter";
 import { DatabaseOperations } from "../../database-operations";
@@ -961,6 +961,109 @@ describe("DatabaseOperations usage-history facade", () => {
 			expect(rows.map((r) => r.timestamp)).toEqual([5000]);
 		} finally {
 			await dbOps.dispose();
+		}
+	});
+});
+
+describe("listWeeklyReadings", () => {
+	it("groups active weekly readings by account, oldest first, reading on the bulk reader (#991)", async () => {
+		const db = makeDb();
+		const adapter = new BunSqlAdapter(db);
+		const repo = new UsageHistoryRepository(adapter);
+		for (const [id, provider] of [
+			["codex-a", "codex"],
+			["codex-b", "codex"],
+			["legacy", null],
+			["grok", "xai"],
+		]) {
+			db.run(
+				"INSERT INTO accounts (id, name, provider, created_at) VALUES (?, ?, ?, 0)",
+				[id, id, provider] as never,
+			);
+		}
+		const insert = (
+			account: string,
+			timestamp: number,
+			utilization: number,
+			resetsAt: number | null = 9_000,
+			windowKey = "seven_day",
+			active = 1,
+		) =>
+			db.run(
+				"INSERT INTO usage_snapshots (account_id, timestamp, window_key, utilization, resets_at, active) VALUES (?, ?, ?, ?, ?, ?)",
+				[account, timestamp, windowKey, utilization, resetsAt, active] as never,
+			);
+		insert("codex-b", 300, 5);
+		insert("codex-a", 200, 2);
+		insert("codex-a", 101, 1);
+		insert("codex-a", 200, 3);
+		insert("legacy", 150, 7);
+		// Left out: both edges, other windows, inactive rows, no reset time, a
+		// provider nobody asked for, and an account that no longer exists.
+		insert("codex-a", 100, 90);
+		insert("codex-a", 301, 90);
+		insert("codex-a", 150, 90, 9_000, "five_hour");
+		insert("codex-a", 150, 90, 9_000, "seven_day", 0);
+		insert("codex-a", 150, 90, null);
+		insert("grok", 150, 90);
+		insert("deleted", 150, 90);
+
+		const bulkSql: string[] = [];
+		adapter.setOffThreadReader({
+			all: async <R>(sql: string, params: unknown[] = []) => {
+				bulkSql.push(sql);
+				return db.query(sql).all(...(params as never[])) as R[];
+			},
+			get: async () => {
+				throw new Error("unexpected get");
+			},
+		});
+		adapter.setOffThreadReader(
+			{
+				all: async () => {
+					throw new Error("interactive reader used");
+				},
+				get: async () => {
+					throw new Error("interactive reader used");
+				},
+			},
+			"interactive",
+		);
+		const main = spyOn(adapter, "queryMain");
+		try {
+			expect(
+				await repo.listWeeklyReadings(["codex", "anthropic"], 100, 300),
+			).toEqual([
+				{
+					accountId: "codex-a",
+					provider: "codex",
+					readings: [
+						{ timestamp: 101, utilization: 1, resetsAt: 9_000 },
+						{ timestamp: 200, utilization: 2, resetsAt: 9_000 },
+						{ timestamp: 200, utilization: 3, resetsAt: 9_000 },
+					],
+				},
+				{
+					accountId: "codex-b",
+					provider: "codex",
+					readings: [{ timestamp: 300, utilization: 5, resetsAt: 9_000 }],
+				},
+				{
+					accountId: "legacy",
+					provider: "anthropic",
+					readings: [{ timestamp: 150, utilization: 7, resetsAt: 9_000 }],
+				},
+			]);
+			expect(bulkSql).toHaveLength(1);
+			expect(main).not.toHaveBeenCalled();
+			const plan = db
+				.query(`EXPLAIN QUERY PLAN ${bulkSql[0]}`)
+				.all("codex", "anthropic", 100, 300) as Array<{ detail: string }>;
+			expect(plan.map((step) => step.detail).join("\n")).toContain(
+				"idx_usage_snapshots_acct_win_time_append_order (account_id=? AND window_key=? AND timestamp>? AND timestamp<?)",
+			);
+		} finally {
+			db.close();
 		}
 	});
 });

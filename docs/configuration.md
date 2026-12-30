@@ -1007,7 +1007,7 @@ Environment values override each setting, including an empty string to clear it.
 
 ### Member notices
 
-Member notices are reset events for HoV members: new banked resets, a wave of banked resets about to expire, and weekly limits that appear to have reset early. The router detects them and sends each one, signed, to a receiver you run. House of Vibe's receiver stores the event, holds it for an operator's review, and then posts the member message with the vendor's help link. The router never posts to Discord itself. An event names only its kind, the provider (`codex` or `claude`), when it was detected, the wave's expiry and the lead time. It never names an account, an email, a count or an address.
+Member notices are reset events for HoV members: new banked resets, a wave of banked resets about to expire, and weekly limits that appear to have reset early. The router detects them and sends each one, signed, to a receiver you run. House of Vibe's receiver stores the event and posts the member message with the vendor's help link. It can hold an event for an operator's review first; most early resets post without one. The router never posts to Discord itself. An event names only its kind, the provider (`codex` or `claude`), when it was detected, the wave's expiry and the lead time. It never names an account, an email, a count or an address.
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
@@ -1029,7 +1029,7 @@ A background pass runs every minute, starting 30 seconds after startup. It does 
 |--------|-----------|--------------|
 | New banked resets | A wave of Codex banked resets appeared, it holds at least one credit that arrived after the router's first read of that account, and no new credit has joined it for 30 minutes. A wave whose newest credit was first seen more than 24 hours ago is never announced | Once per wave |
 | Expiry reminder | 3 days and 1 day before the earliest expiry in a wave. Each reminder is sent only in the 6 hours after its time arrives, never later | Once per wave and lead time |
-| Early weekly reset | At least two accounts of one provider group (Codex, or Claude across Anthropic API and Claude OAuth accounts) show a weekly window that opened early between 10 and 60 minutes ago. An account's early reset is ignored when a router redemption on it (in any state but refused) or a credit recorded as redeemed happened after the weekly window that ended early began | Once per provider group per 6 hours, also across several router processes sharing one database |
+| Early weekly reset | Weekly usage readings of at least two accounts of one provider group (Codex, or Claude across Anthropic API and Claude OAuth accounts) show that the window ended before its reset time. Each account's drop is dated by its first reading of the new window, whether or not the account has been used since. It counts once later readings have shown the new window for 10 minutes, and until the drop is 60 minutes old. A drop is ignored when a router redemption on the account (in any state but refused) or a credit recorded as redeemed is newer than one hour before the last reading of the old window | Once per provider group per 6 hours, also across several router processes sharing one database |
 
 Each event is a JSON object with these fields, in this order:
 
@@ -1049,12 +1049,13 @@ Each notice is sent once. A pass leases a due notice for 60 seconds, so two pass
 
 The early-reset notice is an inference from usage polls, not a provider announcement, and it misses some resets:
 
-- An account with no usage poll in the window has no window record, so idle accounts are not counted.
+- An account whose previous window had not begun, because nobody had used it, shows no change when a reset arrives and is not counted.
+- An account with no reading of its previous window in the 6 hours before the pass is not counted, because its drop cannot be dated.
 - Only weekly windows are read; a reset of only the 5-hour window is not detected.
-- A genuine early reset in the same weekly window as a redemption on that account is treated as the redemption.
-- Two accounts pair only when both early opens fall in the same 50-minute span (10 to 60 minutes before a pass).
+- A drop in usage that leaves the reset time where it was is not counted. Redeeming a banked Claude reset looks like that, so an early Claude reset that keeps the reset time is missed too.
+- Two accounts pair only when the reset reached them within about 50 minutes (10 to 60 minutes before a pass).
 
-Replaying production usage windows from 2026-08-24 to 2026-10-28 through these rules gives 21 early-reset notices (20 Codex, 1 Claude), about two a week.
+Replaying the production weekly readings from 2026-10-01 to 2026-12-30 through these rules gives 21 early-reset notices, all Codex, about two a week. Each matches a reset that reached all three Codex accounts, and 20 of them come 10 to 13 minutes after it reached the second account. The other took 21 minutes, because polling paused.
 
 ## Database Configuration
 
