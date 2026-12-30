@@ -1055,6 +1055,8 @@ The early-reset notice is an inference from usage polls, not a provider announce
 - A drop in usage that leaves the reset time where it was is not counted. Redeeming a banked Claude reset looks like that, so an early Claude reset that keeps the reset time is missed too.
 - Two accounts pair only when the reset reached them within about 50 minutes (10 to 60 minutes before a pass).
 
+It can also be wrong: two accounts signed in to other, unused subscriptions within that time look like a reset.
+
 Replaying the production weekly readings from 2026-10-01 to 2026-12-30 through these rules gives 21 early-reset notices, all Codex, about two a week. Each matches a reset that reached all three Codex accounts, and 20 of them come 10 to 13 minutes after it reached the second account. The other took 21 minutes, because polling paused.
 
 ## Database Configuration

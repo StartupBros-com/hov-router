@@ -466,16 +466,43 @@ describe("early reset notices", () => {
 		expect(await detectMemberNotices(dbOps, T + 12 * MINUTE)).toHaveLength(1);
 	});
 
+	it("counts a new window that began while readings still showed the old one", async () => {
+		// Claude rounds a window's start down to the hour, here 59 minutes
+		// before the old window's last reading.
+		for (const account of ["acct-claude-1", "acct-claude-2"]) {
+			await seedReadings(account, T - 10 * MINUTE, T, {
+				utilization: 80,
+				resetsAt: T + 3 * DAY,
+			});
+			await seedReadings(account, T, T + HOUR, {
+				utilization: 1,
+				resetsAt: T - HOUR + 7 * DAY,
+			});
+		}
+		expect(await detectMemberNotices(dbOps, T + 12 * MINUTE)).toHaveLength(1);
+	});
+
+	it("cancels every drop when readings go back to the first window", async () => {
+		const old = { utilization: 80, resetsAt: T + 3 * DAY };
+		for (const account of ["acct-codex-1", "acct-codex-2"]) {
+			await seedReadings(account, T - 10 * MINUTE, T, old);
+			await seedReading(account, T, 1, T + 7 * DAY);
+			await seedReading(account, T + 3 * MINUTE, 0, T + 3 * MINUTE + 7 * DAY);
+			await seedReadings(account, T + 5 * MINUTE, T + HOUR, old);
+		}
+		expect(await detectMemberNotices(dbOps, T + 20 * MINUTE)).toEqual([]);
+	});
+
 	it("does not count an account that starts showing another subscription's window", async () => {
 		for (const account of ["acct-codex-1", "acct-codex-2"]) {
 			await seedReadings(account, T - 10 * MINUTE, T, {
 				utilization: 80,
 				resetsAt: T + 2 * DAY,
 			});
-			// The other subscription's window began three days ago.
+			// The other subscription's window began three hours ago.
 			await seedReadings(account, T, T + HOUR, {
 				utilization: 30,
-				resetsAt: T + 4 * DAY,
+				resetsAt: T - 3 * HOUR + 7 * DAY,
 			});
 		}
 		expect(await detectMemberNotices(dbOps, T + 15 * MINUTE)).toEqual([]);

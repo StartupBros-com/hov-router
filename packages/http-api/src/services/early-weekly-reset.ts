@@ -86,9 +86,9 @@ function dropFrom(newest: Drop | null, reading: WeeklyReading): Drop | null {
 
 /**
  * `next` shows a window that began about when `current`'s was last seen, and
- * `current`'s still had time to run. A window that began long before (the
- * account signed in to another subscription) or that runs for more than a week
- * is not a reset of this one.
+ * `current`'s still had time to run. A window that began more than two hours
+ * before that (the account signed in to another subscription in use) or that
+ * runs for more than a week is not a reset of this one.
  */
 function endedEarly(current: WeeklyReading, next: WeeklyReading): boolean {
 	const startedAt = next.resetsAt - WEEK_MS;
