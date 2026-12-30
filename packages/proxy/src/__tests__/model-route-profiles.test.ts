@@ -7,10 +7,13 @@ import {
 	LATEST_SONNET_MODEL,
 } from "@hov-router/core";
 import {
+	apiKeyRouteCallerIdentity,
 	clipPickerText,
 	describeModelRouteProfileFlow,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
+	type ModelRouteBindingStore,
 	ModelRouteSessionRegistry,
+	type ModelRouteStoredBinding,
 	modelRouteProfileModelIds,
 	parseModelRouteProfiles,
 	resolveSideRequestModel,
@@ -2461,198 +2464,233 @@ describe("describeModelRouteProfileFlow", () => {
 	});
 });
 
-describe("ModelRouteSessionRegistry binding restore", () => {
-	const child = (sessionId: string, requestModel: string) => ({
-		callerIdentity: "caller",
-		requestModel,
+describe("ModelRouteSessionRegistry stored bindings (#1135)", () => {
+	const caller = apiKeyRouteCallerIdentity("key-1");
+	const STOCK = "claude-sonnet-4-5";
+	const at = (sessionId: string, callerIdentity = caller) => ({
+		callerIdentity,
 		sessionId,
+	});
+	const root = (requestModel: string, sessionId = "session") => ({
+		...at(sessionId),
+		requestModel,
+		isSubagent: false,
+	});
+	const child = (requestModel = STOCK, sessionId = "session") => ({
+		...root(requestModel, sessionId),
 		isSubagent: true,
 	});
-	const record = (
-		sessionId: string,
-		routeProfileId: string,
-		lastStartedAt: number,
-	) => ({ callerIdentity: "caller", sessionId, routeProfileId, lastStartedAt });
-
-	it("restores a bound session so picker and stock children keep its route", () => {
-		const configured = profile();
-		const clock = makeClock(10_000);
-		const registry = new ModelRouteSessionRegistry([configured], {
-			now: clock.now,
-		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-
-		expect(restore.install([record("session", configured.id, 9_000)])).toBe(1);
-		restore.finish();
-
-		expect(
-			resolveRequest(registry, child("session", configured.publicModelId)),
-		).toEqual({ kind: "route", source: "inherited", profile: configured });
-		expect(
-			resolveRequest(registry, child("session", "claude-sonnet-4-5")),
-		).toEqual({ kind: "route", source: "inherited", profile: configured });
-	});
-
-	it("restores nothing for implicit Codex or unknown profile ids", () => {
-		const configured = profile();
-		const registry = new ModelRouteSessionRegistry([configured], {
-			now: makeClock(10_000).now,
-		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-
-		expect(
-			restore.install([
-				record("implicit", "implicit-codex:acct", 9_000),
-				record("unknown", "retired-route", 9_000),
-			]),
-		).toBe(0);
-		restore.finish();
-
-		expect(registry.size).toBe(0);
-		expect(
-			resolveRequest(registry, child("unknown", configured.publicModelId)),
-		).toEqual({ kind: "unavailable", reason: "unbound_child_profile" });
-		expect(
-			resolveRequest(registry, child("implicit", "claude-sonnet-4-5")),
-		).toEqual({ kind: "native" });
-	});
-
-	it("keeps the original activity time so a restored binding expires on schedule", () => {
-		const configured = profile();
-		const clock = makeClock(10_000);
-		const registry = new ModelRouteSessionRegistry([configured], {
-			ttlMs: 1_000,
-			now: clock.now,
-		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-
-		expect(
-			restore.install([
-				record("expired", configured.id, 9_000),
-				record("live", configured.id, 9_001),
-			]),
-		).toBe(1);
-		restore.finish();
-
-		expect(
-			resolveRequest(registry, child("expired", "claude-sonnet-4-5")),
-		).toEqual({ kind: "native" });
-		expect(
-			registry.resolve(child("live", "claude-sonnet-4-5"), null, {
-				touchInheritedBinding: false,
-			}),
-		).toMatchObject({ kind: "route", source: "inherited" });
-		clock.advance(1);
-		expect(
-			resolveRequest(registry, child("live", "claude-sonnet-4-5")),
-		).toEqual({ kind: "native" });
-	});
-
-	it("installs nothing once the restore has finished", () => {
-		const configured = profile();
-		const registry = new ModelRouteSessionRegistry([configured], {
-			now: makeClock(10_000).now,
-		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-		restore.finish();
-
-		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
-		expect(
-			resolveRequest(registry, child("session", configured.publicModelId)),
-		).toEqual({ kind: "unavailable", reason: "unbound_child_profile" });
-	});
-
-	it("never replaces a binding that live traffic already committed", () => {
-		const configured = profile();
-		const alternate = alternateProfile();
-		const registry = new ModelRouteSessionRegistry([configured, alternate], {
-			now: makeClock(10_000).now,
-		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-		resolveAndCommit(registry, {
-			callerIdentity: "caller",
-			requestModel: alternate.publicModelId,
-			sessionId: "session",
-			isSubagent: false,
-		});
-
-		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
-		restore.finish();
-		expect(
-			resolveRequest(registry, child("session", "claude-sonnet-4-5")),
-		).toEqual({ kind: "route", source: "inherited", profile: alternate });
-	});
-
-	it("never rebinds a session that switched to a native route during the restore", () => {
-		const configured = profile();
-		const registry = new ModelRouteSessionRegistry([configured], {
-			now: makeClock(10_000).now,
-		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-		restore.openGate();
-		const root = {
-			callerIdentity: "caller",
-			requestModel: "claude-sonnet-4-5",
-			sessionId: "session",
-			isSubagent: false,
+	/** The table: newest `touchedAt` wins, as ModelRouteBindingRepository writes it. */
+	function makeStore() {
+		const rows = new Map<string, ModelRouteStoredBinding>();
+		const reads: string[] = [];
+		const writes: ModelRouteStoredBinding[] = [];
+		const store: ModelRouteBindingStore = {
+			loadModelRouteBinding: async (apiKeyId, sessionId) => {
+				reads.push(`${apiKeyId}/${sessionId}`);
+				return rows.get(`${apiKeyId}/${sessionId}`) ?? null;
+			},
+			saveModelRouteBinding: async (apiKeyId, sessionId, binding) => {
+				writes.push(binding);
+				const key = `${apiKeyId}/${sessionId}`;
+				const held = rows.get(key);
+				if (!held || binding.touchedAt >= held.touchedAt)
+					rows.set(key, binding);
+			},
 		};
-		const intent = registry.beginRootIntent(root);
-		registry.commitNative(
-			root,
-			registry.resolve(root, null, { rootIntentGeneration: intent }),
-			intent,
+		return { store, rows, reads, writes };
+	}
+	const chooseNative = (registry: ModelRouteSessionRegistry) => {
+		const input = root(STOCK);
+		const intent = registry.beginRootIntent(input);
+		registry.commitNative(input, registry.resolve(input, intent), intent);
+	};
+
+	it("gives a new process the route the last one chose", async () => {
+		const configured = profile();
+		const { store, reads } = makeStore();
+		const clock = makeClock(10_000);
+		const options = { store, now: clock.now };
+		resolveAndCommit(
+			new ModelRouteSessionRegistry([configured], options),
+			root(configured.publicModelId),
 		);
 
-		expect(restore.install([record("session", configured.id, 9_000)])).toBe(0);
-		restore.finish();
-		expect(registry.size).toBe(0);
+		const next = new ModelRouteSessionRegistry([configured], options);
+		await next.loadBinding(at("session"));
+		for (const model of [STOCK, configured.publicModelId])
+			expect(resolveRequest(next, child(model))).toEqual({
+				kind: "route",
+				source: "inherited",
+				profile: configured,
+			});
+		// Read once per process, not once per request.
+		expect(next.loadBinding(at("session"))).toBeNull();
+		expect(reads).toEqual(["key-1/session"]);
 	});
 
-	it("keeps the newest sessions within the entry cap, in recency order", () => {
+	it("keeps a switch back to a native model through a restart", async () => {
 		const configured = profile();
+		const { store, rows } = makeStore();
 		const clock = makeClock(10_000);
-		const registry = new ModelRouteSessionRegistry([configured], {
-			maxEntries: 2,
-			now: clock.now,
+		const options = { store, now: clock.now };
+		const first = new ModelRouteSessionRegistry([configured], options);
+		await first.loadBinding(at("session"));
+		resolveAndCommit(first, root(configured.publicModelId));
+		clock.advance(1);
+		chooseNative(first);
+		expect(rows.get("key-1/session")).toEqual({
+			routeProfileId: null,
+			touchedAt: 10_001,
 		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
 
-		// History arrives newest first, one slice at a time.
-		expect(restore.install([record("newest", configured.id, 9_300)])).toBe(1);
-		expect(
-			restore.install([
-				record("oldest", configured.id, 9_100),
-				record("middle", configured.id, 9_200),
-			]),
-		).toBe(1);
-		restore.finish();
-		expect(
-			resolveRequest(registry, child("oldest", "claude-sonnet-4-5")),
-		).toEqual({ kind: "native" });
-
-		// A new live binding evicts the least recently active restored session.
-		resolveAndCommit(registry, {
-			callerIdentity: "caller",
-			requestModel: configured.publicModelId,
-			sessionId: "fresh",
-			isSubagent: false,
-		});
-		expect(
-			resolveRequest(registry, child("middle", "claude-sonnet-4-5")),
-		).toEqual({ kind: "native" });
-		expect(
-			resolveRequest(registry, child("newest", "claude-sonnet-4-5")),
-		).toMatchObject({ kind: "route", source: "inherited" });
+		const next = new ModelRouteSessionRegistry([configured], options);
+		await next.loadBinding(at("session"));
+		expect(resolveRequest(next, child())).toEqual({ kind: "native" });
 	});
 
-	it("restores a session recorded under a former id to the renamed profile", () => {
+	it("writes nothing for a session that never leaves native models", async () => {
+		const { store, writes } = makeStore();
+		const registry = new ModelRouteSessionRegistry([profile()], { store });
+		await registry.loadBinding(at("session"));
+		chooseNative(registry);
+		chooseNative(registry);
+		expect(writes).toEqual([]);
+	});
+
+	it("re-stores a route in use every sixtieth of the TTL, so it expires on schedule", async () => {
+		const configured = profile();
+		const { store, writes } = makeStore();
+		const clock = makeClock(10_000);
+		const options = { store, now: clock.now, ttlMs: 60_000 };
+		const registry = new ModelRouteSessionRegistry([configured], options);
+		resolveAndCommit(registry, root(configured.publicModelId));
+		clock.advance(999);
+		resolveRequest(registry, child());
+		expect(writes).toHaveLength(1);
+		clock.advance(1);
+		resolveRequest(registry, child());
+		expect(writes.map((write) => write.touchedAt)).toEqual([10_000, 11_000]);
+
+		const load = async () => {
+			const next = new ModelRouteSessionRegistry([configured], options);
+			await next.loadBinding(at("session"));
+			return resolveRequest(next, child()).kind;
+		};
+		clock.advance(59_999);
+		expect(await load()).toBe("route");
+		// That read refreshed the route, so its TTL starts again from there.
+		clock.advance(60_000);
+		expect(await load()).toBe("native");
+	});
+
+	it("never lets a slow read undo what live traffic chose meanwhile", async () => {
+		const configured = profile();
+		const alternate = alternateProfile();
+		for (const choose of ["native", "alternate"] as const) {
+			let deliver!: (row: ModelRouteStoredBinding) => void;
+			const registry = new ModelRouteSessionRegistry([configured, alternate], {
+				loadBudgetMs: 1,
+				store: {
+					loadModelRouteBinding: () =>
+						new Promise((resolve) => {
+							deliver = resolve;
+						}),
+					saveModelRouteBinding: async () => {},
+				},
+			});
+			// The budget lets the request go on before the row arrives.
+			await registry.loadBinding(at("session"));
+			if (choose === "native") chooseNative(registry);
+			else resolveAndCommit(registry, root(alternate.publicModelId));
+			deliver({ routeProfileId: configured.id, touchedAt: Date.now() });
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(resolveRequest(registry, child())).toEqual(
+				choose === "native"
+					? { kind: "native" }
+					: { kind: "route", source: "inherited", profile: alternate },
+			);
+		}
+	});
+
+	it("still installs a row that arrives after the budget", async () => {
+		const configured = profile();
+		let deliver!: (row: ModelRouteStoredBinding) => void;
+		const registry = new ModelRouteSessionRegistry([configured], {
+			loadBudgetMs: 1,
+			store: {
+				loadModelRouteBinding: () =>
+					new Promise((resolve) => {
+						deliver = resolve;
+					}),
+				saveModelRouteBinding: async () => {},
+			},
+		});
+		await registry.loadBinding(at("session"));
+		expect(resolveRequest(registry, child())).toEqual({ kind: "native" });
+		deliver({ routeProfileId: configured.id, touchedAt: Date.now() });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(resolveRequest(registry, child()).kind).toBe("route");
+	});
+
+	it("shares one read between concurrent requests and retries a failed one", async () => {
+		const configured = profile();
+		let calls = 0;
+		const registry = new ModelRouteSessionRegistry([configured], {
+			store: {
+				loadModelRouteBinding: async () => {
+					calls += 1;
+					if (calls === 1) throw new Error("disk I/O error");
+					return { routeProfileId: configured.id, touchedAt: Date.now() };
+				},
+				saveModelRouteBinding: async () => {},
+			},
+		});
+		await Promise.all([
+			registry.loadBinding(at("session")),
+			registry.loadBinding(at("session")),
+		]);
+		expect(calls).toBe(1);
+		expect(resolveRequest(registry, child())).toEqual({ kind: "native" });
+		await registry.loadBinding(at("session"));
+		expect(resolveRequest(registry, child()).kind).toBe("route");
+	});
+
+	it("writes a choice again after its write failed", async () => {
+		const configured = profile();
+		const saved: Array<string | null> = [];
+		const registry = new ModelRouteSessionRegistry([configured], {
+			store: {
+				loadModelRouteBinding: async () => null,
+				saveModelRouteBinding: async (_key, _session, binding) => {
+					saved.push(binding.routeProfileId);
+					if (saved.length === 1) throw new Error("database is locked");
+				},
+			},
+		});
+		resolveAndCommit(registry, root(configured.publicModelId));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		resolveRequest(registry, child());
+		resolveRequest(registry, child());
+		expect(saved).toEqual([configured.id, configured.id]);
+	});
+
+	it("neither reads nor writes for a caller without an API key, or with no profiles", () => {
+		const configured = profile();
+		const { store, reads, writes } = makeStore();
+		const registry = new ModelRouteSessionRegistry([configured], { store });
+		expect(registry.loadBinding(at("session", "digest"))).toBeNull();
+		resolveAndCommit(registry, {
+			...root(configured.publicModelId),
+			callerIdentity: "digest",
+		});
+		expect(
+			new ModelRouteSessionRegistry([], { store }).loadBinding(at("session")),
+		).toBeNull();
+		expect({ reads, writes }).toEqual({ reads: [], writes: [] });
+	});
+
+	it("follows a renamed profile and leaves a deleted one unbound", async () => {
 		const [renamed] = parseModelRouteProfiles(
 			JSON.stringify([
 				{
@@ -2665,50 +2703,21 @@ describe("ModelRouteSessionRegistry binding restore", () => {
 			]),
 		);
 		if (!renamed) throw new Error("Expected the aliased route to parse");
-		const registry = new ModelRouteSessionRegistry([renamed], {
-			now: makeClock(10_000).now,
+		const { store, rows } = makeStore();
+		const touchedAt = Date.now();
+		rows.set("key-1/old-name", { routeProfileId: "glm-5-3-flash", touchedAt });
+		rows.set("key-1/deleted", { routeProfileId: "retired", touchedAt });
+		const registry = new ModelRouteSessionRegistry([renamed], { store });
+		await registry.loadBinding(at("old-name"));
+		await registry.loadBinding(at("deleted"));
+		expect(resolveRequest(registry, child(STOCK, "old-name"))).toEqual({
+			kind: "route",
+			source: "inherited",
+			profile: renamed,
 		});
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-
-		expect(restore.install([record("session", "glm-5-3-flash", 9_000)])).toBe(
-			1,
-		);
-		restore.finish();
 		expect(
-			resolveRequest(registry, child("session", "claude-sonnet-4-5")),
-		).toEqual({ kind: "route", source: "inherited", profile: renamed });
-	});
-
-	it("exposes a gate that opens when the restore finishes", async () => {
-		const configured = profile();
-		const registry = new ModelRouteSessionRegistry([configured]);
-		expect(registry.bindingRestoreGate()).toBeNull();
-
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-		const gate = registry.bindingRestoreGate();
-		expect(gate).toBeInstanceOf(Promise);
-		expect(registry.beginBindingRestore()).toBeNull();
-
-		let opened = false;
-		void gate?.then(() => {
-			opened = true;
-		});
-		await Promise.resolve();
-		expect(opened).toBe(false);
-
-		restore.finish();
-		restore.finish();
-		await gate;
-		expect(opened).toBe(true);
-		expect(registry.bindingRestoreGate()).toBeNull();
-	});
-
-	it("starts no restore when no route profiles are configured", () => {
-		const registry = new ModelRouteSessionRegistry([]);
-		expect(registry.beginBindingRestore()).toBeNull();
-		expect(registry.bindingRestoreGate()).toBeNull();
+			resolveRequest(registry, child(renamed.publicModelId, "deleted")),
+		).toEqual({ kind: "unavailable", reason: "unbound_child_profile" });
 	});
 });
 
@@ -3064,42 +3073,6 @@ describe("ModelRouteSessionRegistry.setProfiles (#971)", () => {
 
 		expect(registry.size).toBe(0);
 		expect(child(registry)).toEqual({ kind: "native" });
-	});
-
-	it("restores a binding to the lane as it is now, and skips a deleted lane", () => {
-		const [opus, mythos] = lanes(
-			lane(),
-			lane({ id: "cvp-mythos", logicalModel: "mythos" }),
-		);
-		if (!opus || !mythos) throw new Error("Expected lanes");
-		const registry = new ModelRouteSessionRegistry([opus, mythos]);
-		const restore = registry.beginBindingRestore();
-		if (!restore) throw new Error("Expected a restore session");
-		const [edited] = lanes(lane({ accountId: ACCOUNT_B }));
-		if (!edited) throw new Error("Expected edited lane");
-		registry.setProfiles([edited]);
-		expect(
-			restore.install([
-				{
-					callerIdentity: "api-key:one",
-					sessionId: "session-a",
-					routeProfileId: "cvp-opus",
-					lastStartedAt: Date.now(),
-				},
-				{
-					callerIdentity: "api-key:one",
-					sessionId: "session-b",
-					routeProfileId: "cvp-mythos",
-					lastStartedAt: Date.now(),
-				},
-			]),
-		).toBe(1);
-		restore.finish();
-		expect(child(registry)).toEqual({
-			kind: "route",
-			source: "inherited",
-			profile: edited,
-		});
 	});
 
 	it("matches a profile captured before a swap by id, not by object", () => {

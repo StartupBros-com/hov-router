@@ -1,6 +1,7 @@
 import type { Config, RuntimeConfig } from "@hov-router/config";
 import { TIME_CONSTANTS } from "@hov-router/core";
 import {
+	type ModelRouteBindingStore,
 	type ModelRouteProfile,
 	ModelRouteSessionRegistry,
 } from "@hov-router/proxy";
@@ -41,12 +42,14 @@ export function modelRouteSessionTtlMs(sessionDurationMs: number): number {
 		: TIME_CONSTANTS.ANTHROPIC_SESSION_DURATION_DEFAULT;
 }
 
-/** The server's model route session registry, with a TTL it accepts. */
+/** The server's model route session registry, with a TTL it accepts, kept in `store`. */
 export function createModelRouteSessionRegistry(
 	profiles: readonly ModelRouteProfile[],
 	sessionDurationMs: number,
+	store?: ModelRouteBindingStore,
 ): ModelRouteSessionRegistry {
 	return new ModelRouteSessionRegistry(profiles, {
 		ttlMs: modelRouteSessionTtlMs(sessionDurationMs),
+		store,
 	});
 }

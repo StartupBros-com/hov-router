@@ -193,12 +193,6 @@ export {
 	refreshModelCatalog,
 } from "./model-catalog";
 export {
-	ROUTE_BINDING_RESTORE_BUDGET_MS,
-	type RouteBindingHistoryReader,
-	type RouteBindingRestoreOutcome,
-	restoreModelRouteBindings,
-} from "./model-route-binding-restore";
-export {
 	MAX_STORED_ROUTE_PROFILES_BYTES,
 	ModelRouteProfileController,
 	type ModelRouteProfileStore,
@@ -212,8 +206,7 @@ export {
 	apiKeyRouteCallerIdentity,
 	MODEL_ROUTE_PROFILE_MODEL_PREFIX,
 	MODEL_ROUTE_PROFILES_ENV,
-	type ModelRouteBindingRecord,
-	type ModelRouteBindingRestoreSession,
+	type ModelRouteBindingStore,
 	type ModelRouteEffort,
 	type ModelRouteProfile,
 	type ModelRouteResolution,

@@ -155,7 +155,6 @@ mock.module("@hov-router/proxy", () => {
 		registerCodexUsageRefresher: () => {},
 		registerPollingRestarter: () => {},
 		registerRefreshClearer: () => {},
-		restoreModelRouteBindings: async () => {},
 		restorePendingRotations,
 		startGlobalTokenHealthChecks: () => {},
 		startExternalCodexScheduler,

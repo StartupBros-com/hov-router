@@ -4,10 +4,13 @@ import {
 	isRouteOnlyClaudeModelId,
 	resolveRouteProfileModelAlias,
 } from "@hov-router/core";
+import { Logger } from "@hov-router/logger";
 import type {
 	QualityApprovedLine,
 	RoutePhysicalModelPolicy,
 } from "@hov-router/types";
+
+const log = new Logger("ModelRouteProfiles");
 
 export const MODEL_ROUTE_PROFILES_ENV =
 	"HOV_ROUTER_MODEL_ROUTE_PROFILES_JSON" as const;
@@ -956,51 +959,67 @@ export type ModelRouteResolution =
 	  }
 	| { readonly kind: "native" };
 
-/** One session's newest committed request, as the request history recorded it. */
-export interface ModelRouteBindingRecord {
-	/** The same stable caller identity the proxy derives for live requests. */
-	readonly callerIdentity: string;
-	readonly sessionId: string;
-	/** Profile id the newest committed request was served under. */
-	readonly routeProfileId: string;
-	/** Start time of that request, which is when its binding was last touched. */
-	readonly lastStartedAt: number;
+/** The route a session last chose; null is a recorded switch to a native model. */
+export interface ModelRouteStoredBinding {
+	readonly routeProfileId: string | null;
+	readonly touchedAt: number;
 }
 
-/**
- * A boot-time restore of session bindings. Requests wait on
- * `bindingRestoreGate()` until `openGate()` or `finish()`. `install()` skips a
- * session that live traffic has bound or cleared, and does nothing once finished.
- */
-export interface ModelRouteBindingRestoreSession {
-	readonly ttlMs: number;
-	install(records: readonly ModelRouteBindingRecord[]): number;
-	openGate(): void;
-	finish(): void;
+/** Where bindings outlive the process. A newer `touchedAt` always wins. */
+export interface ModelRouteBindingStore {
+	loadModelRouteBinding(
+		apiKeyId: string,
+		sessionId: string,
+	): Promise<ModelRouteStoredBinding | null>;
+	saveModelRouteBinding(
+		apiKeyId: string,
+		sessionId: string,
+		binding: ModelRouteStoredBinding,
+	): Promise<void>;
 }
 
 export interface ModelRouteSessionRegistryOptions {
 	readonly ttlMs?: number;
 	readonly maxEntries?: number;
 	readonly now?: () => number;
+	/** Keeps bindings across processes. Without it they last as long as this one. */
+	readonly store?: ModelRouteBindingStore;
+	/** The longest a session's first request waits for its stored route. */
+	readonly loadBudgetMs?: number;
+}
+
+const API_KEY_CALLER_PREFIX = "api-key-id:";
+const DEFAULT_LOAD_BUDGET_MS = 3000;
+/** A route in use is re-stored this often per TTL: every five minutes at the default. */
+const SAVES_PER_TTL = 60;
+
+/** Where a binding key is stored, or null when its caller identity ends with the process. */
+function storeTarget(
+	key: string,
+): { apiKeyId: string; sessionId: string } | null {
+	const [caller, sessionId] = JSON.parse(key) as [string, string];
+	return caller.startsWith(API_KEY_CALLER_PREFIX)
+		? { apiKeyId: caller.slice(API_KEY_CALLER_PREFIX.length), sessionId }
+		: null;
 }
 
 /**
  * The caller identity the proxy derives for a request authenticated by an API
- * key. Startup restore keys recorded history with this same function, so a
- * restored binding matches the live requests that follow.
+ * key. Only these bindings are stored: any other identity is a digest that
+ * changes with every process.
  */
 export function apiKeyRouteCallerIdentity(
 	apiKeyId: string | null | undefined,
 ): string | null {
 	const id = apiKeyId?.trim();
-	return id ? `api-key-id:${id}` : null;
+	return id ? `${API_KEY_CALLER_PREFIX}${id}` : null;
 }
 
 /**
  * Bounded process-local bindings for one Claude Code session tree. Route
  * choices are scoped by a stable authenticated caller identity so spoofing a
- * session header cannot change another caller's account route.
+ * session header cannot change another caller's account route. With a store, a
+ * choice is written as it is made and read back by the next process.
  */
 export class ModelRouteSessionRegistry {
 	// Replaced together by setProfiles when lanes are edited live (#971).
@@ -1014,9 +1033,18 @@ export class ModelRouteSessionRegistry {
 	private readonly maxEntries: number;
 	private readonly now: () => number;
 	private lastGeneration = 0;
-	private restoreGate: Promise<void> | null = null;
-	/** Sessions that chose a native route while a restore runs; null otherwise. */
-	private nativeDuringRestore: Set<string> | null = null;
+	private readonly store: ModelRouteBindingStore | undefined;
+	private readonly loadBudgetMs: number;
+	/**
+	 * What the store holds for each session this process has read or decided. A
+	 * session listed here is never read again, so a late read cannot undo a live
+	 * choice. An undefined profile means a write failed; the next one retries.
+	 */
+	private readonly stored = new Map<
+		string,
+		{ routeProfileId: string | null | undefined; touchedAt: number }
+	>();
+	private readonly loads = new Map<string, Promise<void>>();
 
 	constructor(
 		profiles: readonly ModelRouteProfile[],
@@ -1025,6 +1053,8 @@ export class ModelRouteSessionRegistry {
 		this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
 		this.maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
 		this.now = options.now ?? Date.now;
+		this.store = options.store;
+		this.loadBudgetMs = options.loadBudgetMs ?? DEFAULT_LOAD_BUDGET_MS;
 		if (!Number.isFinite(this.ttlMs) || this.ttlMs <= 0) {
 			throw new Error("Model route session TTL must be a positive number");
 		}
@@ -1138,76 +1168,92 @@ export class ModelRouteSessionRegistry {
 		}));
 	}
 
-	/** Pending until a boot-time binding restore lets routing go on; null otherwise. */
-	bindingRestoreGate(): Promise<void> | null {
-		return this.restoreGate;
-	}
-
 	/**
-	 * Start restoring bindings that a previous process held. Returns null when
-	 * no profiles are configured or a restore is already pending.
+	 * Read the route an earlier process stored for this session, once. Await the
+	 * result before resolving a route: it settles when the row is in, or after
+	 * the budget, and is null when there is nothing to wait for. A failed read is
+	 * retried by the session's next request.
 	 */
-	beginBindingRestore(): ModelRouteBindingRestoreSession | null {
-		if (!this.hasProfiles || this.nativeDuringRestore !== null) return null;
-		let resolveGate: () => void = () => {};
-		let finished = false;
-		this.nativeDuringRestore = new Set();
-		this.restoreGate = new Promise<void>((resolve) => {
-			resolveGate = resolve;
-		});
-		const openGate = () => {
-			this.restoreGate = null;
-			resolveGate();
-		};
-		return {
-			ttlMs: this.ttlMs,
-			install: (records) =>
-				finished ? 0 : this.installRestoredBindings(records),
-			openGate,
-			finish: () => {
-				if (finished) return;
-				finished = true;
-				this.nativeDuringRestore = null;
-				openGate();
-			},
-		};
+	loadBinding(input: {
+		readonly callerIdentity: string | null | undefined;
+		readonly sessionId: string | null | undefined;
+	}): Promise<void> | null {
+		const store = this.store;
+		const key = this.bindingKey(input.callerIdentity, input.sessionId);
+		if (!store || !this.hasProfiles || !key || this.stored.has(key))
+			return null;
+		const pending = this.loads.get(key);
+		if (pending) return pending;
+		const target = storeTarget(key);
+		if (!target) return null;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const read = store
+			.loadModelRouteBinding(target.apiKeyId, target.sessionId)
+			.then(
+				(row) => this.installStoredBinding(key, row),
+				(error) => log.warn("Could not read a stored model route", { error }),
+			)
+			.finally(() => {
+				clearTimeout(timer);
+				this.loads.delete(key);
+			});
+		const load = Promise.race([
+			read,
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, this.loadBudgetMs);
+			}),
+		]);
+		this.loads.set(key, load);
+		return load;
 	}
 
-	private installRestoredBindings(
-		records: readonly ModelRouteBindingRecord[],
-	): number {
+	private installStoredBinding(
+		key: string,
+		row: ModelRouteStoredBinding | null,
+	): void {
+		// Live traffic decided while the read ran; never overwrite it.
+		if (this.stored.has(key)) return;
+		this.noteStored(key, row ?? { routeProfileId: null, touchedAt: 0 });
+		if (!row?.routeProfileId || this.sessions.has(key)) return;
+		const profile = this.currentProfile(row.routeProfileId);
 		const now = this.now();
-		const newest = new Map<
-			string,
-			{ profile: ModelRouteProfile; touchedAt: number }
-		>();
-		for (const record of records) {
-			const profile = this.currentProfile(record.routeProfileId);
-			const key = this.bindingKey(record.callerIdentity, record.sessionId);
-			if (!profile || !key || !Number.isFinite(record.lastStartedAt)) continue;
-			// Live traffic decided after this process started; never overwrite it.
-			if (this.sessions.has(key) || this.nativeDuringRestore?.has(key))
-				continue;
-			const touchedAt = Math.min(record.lastStartedAt, now);
-			if (now - touchedAt >= this.ttlMs) continue;
-			const current = newest.get(key);
-			if (!current || touchedAt > current.touchedAt) {
-				newest.set(key, { profile, touchedAt });
-			}
+		const touchedAt = Math.min(row.touchedAt, now);
+		if (!profile || now - touchedAt >= this.ttlMs) return;
+		this.evictOldestIfFull(this.sessions);
+		this.sessions.set(key, { profile, touchedAt });
+	}
+
+	/** Write a session's choice when it changed, or when the stored time is getting old. */
+	private saveBinding(key: string, routeProfileId: string | null): void {
+		if (!this.store) return;
+		const now = this.now();
+		const held = this.stored.get(key);
+		if (
+			held?.routeProfileId === routeProfileId &&
+			(routeProfileId === null ||
+				now - held.touchedAt < this.ttlMs / SAVES_PER_TTL)
+		) {
+			return;
 		}
-		// Map insertion order is the recency that eviction follows. History arrives
-		// newest first, so what comes now goes ahead of everything already here,
-		// oldest first, and only as far as there is room.
-		const older = Array.from(newest)
-			.sort(([, a], [, b]) => b.touchedAt - a.touchedAt)
-			.slice(0, Math.max(0, this.maxEntries - this.sessions.size))
-			.reverse();
-		if (older.length === 0) return 0;
-		const present = Array.from(this.sessions);
-		this.sessions.clear();
-		for (const [key, state] of [...older, ...present])
-			this.sessions.set(key, state);
-		return older.length;
+		const target = storeTarget(key);
+		if (!target) return;
+		const binding = { routeProfileId, touchedAt: now };
+		this.noteStored(key, binding);
+		this.store
+			.saveModelRouteBinding(target.apiKeyId, target.sessionId, binding)
+			.catch((error) => {
+				log.warn("Could not store a model route", { error });
+				if (this.stored.get(key) === binding)
+					this.noteStored(key, { routeProfileId: undefined, touchedAt: now });
+			});
+	}
+
+	private noteStored(
+		key: string,
+		entry: { routeProfileId: string | null | undefined; touchedAt: number },
+	): void {
+		if (!this.stored.delete(key)) this.evictOldestIfFull(this.stored);
+		this.stored.set(key, entry);
 	}
 
 	/**
@@ -1362,7 +1408,7 @@ export class ModelRouteSessionRegistry {
 		if (!bindingKey) return;
 		if (!this.isCurrentRootIntent(bindingKey, generation, this.now())) return;
 		this.sessions.delete(bindingKey);
-		this.nativeDuringRestore?.add(bindingKey);
+		this.saveBinding(bindingKey, null);
 		// A successful choice makes all earlier pending roots stale. This prevents
 		// an older explicit root from restoring a route after a native switch.
 		this.rootIntents.delete(bindingKey);
@@ -1465,6 +1511,7 @@ export class ModelRouteSessionRegistry {
 			key,
 			profile === state.profile ? state : { ...state, profile },
 		);
+		this.saveBinding(key, profile.id);
 	}
 
 	private evictOldestIfFull<T>(map: Map<string, T>): void {
