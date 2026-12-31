@@ -29,6 +29,10 @@ function startFakeProxy(): FakeProxy {
 	return { server, port: server.port ?? 0, requestLines };
 }
 
+/** Bun rejects when a proxy refuses the tunnel, which is all this one does. */
+const refusedTunnel = (request: Promise<Response>) =>
+	expect(request).rejects.toMatchObject({ code: "ERR_PROXY_TUNNEL" });
+
 describe("outbound-proxy", () => {
 	const cleanups: Array<() => void> = [];
 
@@ -45,8 +49,7 @@ describe("outbound-proxy", () => {
 
 		installOutboundProxy(() => `http://127.0.0.1:${proxy.port}`);
 
-		const response = await fetch("https://outbound-proxy-test.invalid/x");
-		expect(response.status).toBe(502);
+		await refusedTunnel(fetch("https://outbound-proxy-test.invalid/x"));
 		expect(proxy.requestLines.length).toBeGreaterThan(0);
 		expect(proxy.requestLines[0]).toStartWith(
 			"CONNECT outbound-proxy-test.invalid:443",
@@ -125,11 +128,12 @@ describe("outbound-proxy", () => {
 
 		installOutboundProxy(() => `http://127.0.0.1:${proxyA.port}`);
 
-		const response = await fetch("https://outbound-proxy-test.invalid/y", {
-			proxy: `http://127.0.0.1:${proxyB.port}`,
-		} satisfies FetchInitWithProxy);
+		await refusedTunnel(
+			fetch("https://outbound-proxy-test.invalid/y", {
+				proxy: `http://127.0.0.1:${proxyB.port}`,
+			} satisfies FetchInitWithProxy),
+		);
 
-		expect(response.status).toBe(502);
 		expect(proxyB.requestLines.length).toBeGreaterThan(0);
 		expect(proxyA.requestLines.length).toBe(0);
 	});

@@ -1427,9 +1427,6 @@ describe("protected Anthropic overload terminal", () => {
 		});
 
 		expect(response).not.toBe(trusted);
-		// One-shot integration transfers the undrained stream rather than cloning
-		// it and abandoning a second tee branch.
-		expect(trusted.bodyUsed).toBe(true);
 		expect(response.status).toBe(529);
 		expect(response.statusText).toBe("Overloaded");
 		expect(response.headers.get("content-type")).toBe(
@@ -1438,6 +1435,9 @@ describe("protected Anthropic overload terminal", () => {
 		expect(response.headers.get("retry-after")).toBe("17");
 		expect(response.headers.get("x-request-id")).toBe("req_01HXYZ");
 		expect(await response.text()).toBe(trustedBody);
+		// One-shot integration transfers the undrained stream rather than cloning
+		// it and abandoning a second tee branch, so reading one used up both.
+		expect(trusted.bodyUsed).toBe(true);
 	});
 
 	it("preserves an intentionally empty trusted 529 body", async () => {
