@@ -56,6 +56,7 @@ import {
 	createServerDeviceSetupCoordinator,
 	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
+	endDashboardStreams,
 	IncidentService,
 	isAnchoredWeeklyWindow,
 	isApiNamespace,
@@ -3543,6 +3544,7 @@ function drainServerResponses(
 	responseDrains.set(server, promise);
 	void (async () => {
 		stopAcceptingResponses(server); // preserve quiesced responses until the drain deadline
+		endDashboardStreams();
 		const deadline = Date.now() + drainMs;
 		const initialPending = server.pendingRequests;
 		if (initialPending > 0) {
@@ -3769,6 +3771,8 @@ function handleBackendQuiesce(): Promise<void> | undefined {
 		try {
 			if (serverInstance) stopAcceptingResponses(serverInstance);
 			outcomes.listener = "released";
+			// They reconnect to the replacement, which has the news from here on.
+			endDashboardStreams();
 		} catch (error) {
 			outcomes.listener = "failed";
 			console.error("Quiesce listener release failed", error);
