@@ -229,7 +229,10 @@ decide_restart() {
 		return 0
 	fi
 	RESTART_REASON="$("${as[@]}" node "$source_root/scripts/hov-router-deploy-classify.mjs" "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL" "$unit")" || RESTART_STATUS=$?
-	if ((RESTART_STATUS == 0)) && [[ "${decided[1]:-}" == replaced ]]; then
+	if ((RESTART_STATUS == 1)) && [[ -z "$RESTART_REASON" ]]; then
+		RESTART_STATUS=2 RESTART_REASON="the classifier gave no reason"
+	fi
+	if ((RESTART_STATUS == 0)) && [[ "${decided[1]:-}" != shared ]]; then
 		RESTART_STATUS=1 RESTART_REASON="the running build cannot share the upgraded database"
 	fi
 	if ((RESTART_STATUS == 1)); then

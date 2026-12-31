@@ -1130,7 +1130,7 @@ A backend-only deploy stays possible when the upgrade only adds new tables, colu
 - a table, index, trigger or column removed, renamed, changed or rebuilt;
 - an index or trigger added to an existing table, since an index can refuse the old build's rows or take minutes to build;
 - a foreign key into an existing table without `ON DELETE CASCADE` or `ON DELETE SET NULL`, since the old build could then no longer delete the row it points at;
-- a statement the running build does not already run at startup that updates, deletes or selects rows in an existing table (the copy is empty, so what a migration would do with the rows it finds cannot be seen);
+- a statement the running build does not already run at startup that updates, deletes or selects rows in an existing table (the copy is empty, so what a migration would do with the rows it finds cannot be seen), or a new write to one that the source spells out but the copy never reached;
 - a check that could not run: `--check` and the refusal say why.
 
 To keep a deploy backend-only, add the column in one release and fill it from application code.

@@ -12,8 +12,9 @@
  * Rather than trust a label, this runs the new build's own migrations on an
  * in-memory copy of the live database's layout, and the live build's beside
  * them to see which statements are new. It reads no rows and writes nothing. The
- * copy is empty, so a new read of an existing table counts as a change too: what
- * a migration does with the rows it finds cannot be seen here.
+ * copy is empty, so what a migration does with the rows it finds is not run here.
+ * A new read of an existing table therefore counts as a change too, and so does a
+ * new write to one that the source spells out but the copy never reached.
  *
  * Exit 0: adds only. Exit 1: needs a full restart. Exit 2: could not tell. Each
  * prints one line saying why.
@@ -81,6 +82,14 @@ export function readLayout(db: Database): Layout {
 	return layout;
 }
 
+/** SQLite ignores case in a table's name. */
+function tableNames(layout: Layout): Set<string> {
+	const names = new Set<string>();
+	for (const { type, name } of layout.values())
+		if (type === "table") names.add(name.toLowerCase());
+	return names;
+}
+
 /** An empty database with the same tables, indexes, triggers and views. */
 export function copyLayout(from: Database): Database {
 	const copy = new Database(":memory:");
@@ -98,6 +107,7 @@ export function compareLayouts(
 ): { breaking: string[]; added: string[] } {
 	const breaking: string[] = [];
 	const added: string[] = [];
+	const tables = tableNames(before);
 	for (const [key, old] of before) {
 		const now = after.get(key);
 		if (!now) {
@@ -124,7 +134,7 @@ export function compareLayouts(
 	for (const [key, now] of after) {
 		// The old build deletes rows without knowing what now points at them.
 		for (const [link, held] of now.holds)
-			if (before.has(`table ${held}`) && !before.get(key)?.holds.has(link))
+			if (tables.has(held.toLowerCase()) && !before.get(key)?.holds.has(link))
 				breaking.push(`lets ${key} block deletes from ${held}`);
 		if (before.has(key)) continue;
 		if (now.type === "table") added.push(key);
@@ -145,18 +155,24 @@ const WRITES = new RegExp(
 );
 const READS = new RegExp(`\\b(?:FROM|JOIN)\\s+${TABLE}`, "gi");
 
-/** Whether a statement could change, or decide from, rows already in `live`. */
-function touchesLiveRows(statement: string, live: Layout): boolean {
-	const known = (table: string) => live.has(`table ${table}`);
+const SPELLED_WRITES = new RegExp(
+	`\\b(?:UPDATE(?:\\s+OR\\s+\\w+)?|(?:INSERT(?:\\s+OR\\s+\\w+)?|REPLACE)\\s+INTO|DELETE\\s+FROM)\\s+${TABLE}[^"'\`;]{0,200}`,
+	"g",
+);
+const oneLine = (sql: string) => sql.replace(/\s+/g, " ").trim();
+
+/** Whether a statement could change, or decide from, rows in the live `tables`. */
+function touchesLiveRows(statement: string, tables: Set<string>): boolean {
+	const known = (table: string) => tables.has(table.toLowerCase());
 	const written = WRITES.exec(statement)?.[1];
 	if (written) return known(written);
 	const read = [...statement.matchAll(READS)].map((match) => match[1] ?? "");
 	return /^SELECT\b/i.test(statement) ? read.some(known) : true;
 }
 
-/** Collects the statements run on `db` that read or write rows. */
-export function recordRowWork(db: Database): Set<string> {
-	const statementsRun = new Set<string>();
+/** Counts the statements run on `db` that read or write rows. */
+function recordRowWork(db: Database): Map<string, number> {
+	const runs = new Map<string, number>();
 	for (const method of ["run", "exec", "query", "prepare"] as const) {
 		const original = db[method].bind(db) as (
 			sql: string,
@@ -169,34 +185,49 @@ export function recordRowWork(db: Database): Set<string> {
 					.split(";");
 				for (const statement of statements)
 					if (!/^\s*CREATE\b/i.test(statement) && TOUCHES_ROWS.test(statement))
-						statementsRun.add(statement.replace(/\s+/g, " ").trim());
+						runs.set(oneLine(statement), (runs.get(oneLine(statement)) ?? 0) + 1);
 				return original(sql, ...rest);
 			},
 		});
 	}
-	return statementsRun;
+	return runs;
 }
 
-type Migrate = (db: Database, path?: string) => void;
+/** A build's migrations: what runs, and the source it comes from. */
+export type Migrations = {
+	run: (db: Database, path?: string) => void;
+	source: string;
+};
 
 /** Upgrade two empty copies of `live`, with its own build and with the new one. */
 export function judgeUpgrade(
 	live: Database,
-	liveMigrations: Migrate,
-	newMigrations: Migrate,
+	running: Migrations,
+	target: Migrations,
 ): { compatible: boolean; reason: string } {
 	const control = copyLayout(live);
 	const usual = recordRowWork(control);
-	liveMigrations(control, "");
+	running.run(control, "");
 	const upgraded = copyLayout(live);
 	const before = readLayout(upgraded);
 	const rowWork = recordRowWork(upgraded);
-	newMigrations(upgraded, "");
-	const statements = [...rowWork];
+	target.run(upgraded, "");
+	const ran = [...rowWork];
 	const { breaking, added } = compareLayouts(before, readLayout(upgraded));
-	for (const statement of statements)
-		if (!usual.has(statement) && touchesLiveRows(statement, before))
+	const tables = tableNames(before);
+	for (const [statement, times] of ran)
+		if (times > (usual.get(statement) ?? 0) && touchesLiveRows(statement, tables))
 			breaking.push(`runs "${statement.slice(0, 80)}"`);
+	const spelled = ({ source }: Migrations) =>
+		new Set([...source.matchAll(SPELLED_WRITES)].map(([sql]) => oneLine(sql)));
+	const known = spelled(running);
+	for (const statement of spelled(target))
+		if (
+			!known.has(statement) &&
+			touchesLiveRows(statement, tables) &&
+			!ran.some(([run]) => run.includes(statement))
+		)
+			breaking.push(`may run "${statement.slice(0, 80)}"`);
 	if (breaking.length > 0)
 		return { compatible: false, reason: `the upgrade ${breaking.join("; ")}` };
 	return {
@@ -228,7 +259,7 @@ export function liveDatabasePath(pid: string, proc = "/proc"): string {
  * The source's own migrations. A snapshot has no node_modules, so its workspace
  * packages are resolved by their manifests and bundled in memory.
  */
-export async function loadMigrations(root: string): Promise<Migrate> {
+export async function loadMigrations(root: string): Promise<Migrations> {
 	const packages = new Map<
 		string,
 		{ directory: string; exports?: Record<string, string> }
@@ -261,13 +292,14 @@ export async function loadMigrations(root: string): Promise<Migrate> {
 	});
 	const [bundle] = built.outputs;
 	if (!built.success || !bundle) throw new Error(String(built.logs[0]));
+	const source = await bundle.text();
 	const url = URL.createObjectURL(
-		new Blob([await bundle.text()], { type: "text/javascript" }),
+		new Blob([source], { type: "text/javascript" }),
 	);
 	const { runMigrations } = await import(url);
 	if (typeof runMigrations !== "function")
 		throw new Error("the source exports no runMigrations");
-	return runMigrations;
+	return { run: runMigrations, source };
 }
 
 async function main(root: string, sha: string, pid: string): Promise<number> {

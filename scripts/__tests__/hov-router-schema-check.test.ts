@@ -10,8 +10,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { runMigrations } from "../../packages/database/src/migrations";
-import { judgeUpgrade, liveDatabasePath } from "../hov-router-schema-check";
+import {
+	judgeUpgrade,
+	liveDatabasePath,
+	loadMigrations,
+} from "../hov-router-schema-check";
 
 const repo = resolve(import.meta.dir, "../..");
 const root = mkdtempSync(join(tmpdir(), "hov-schema-check-test-"));
@@ -27,14 +30,21 @@ const live = () => {
 };
 /** What every start already runs, beside what this upgrade adds. */
 const judge = (...upgrade: string[]) => {
-	const usual = (db: Database) => {
-		db.run("UPDATE accounts SET name = 'x' WHERE name = ''");
-	};
-	return judgeUpgrade(live(), usual, (db) => {
-		usual(db);
-		for (const sql of upgrade) db.run(sql);
-	});
+	const usual = [
+		"UPDATE accounts SET name = 'x' WHERE name = ''",
+		"SELECT id, name FROM accounts",
+	];
+	return judgeUpgrade(live(), build(usual), build([...usual, ...upgrade]));
 };
+/** A build that runs these statements; `unreached` ones wait for a row. */
+const build = (statements: string[], unreached: string[] = []) => ({
+	run: (db: Database) => {
+		for (const sql of statements) db.run(sql);
+	},
+	source: [...statements, ...unreached]
+		.map((sql) => `db.run(\`${sql}\`);`)
+		.join("\n"),
+});
 
 test("an upgrade that only adds keeps the running build", () => {
 	expect(judge()).toEqual({
@@ -99,6 +109,7 @@ test("any other upgrade needs a full restart", () => {
 			'runs "UPDATE "main"."requests" SET at = 0"',
 			'UPDATE "main"."requests" SET at = 0',
 		],
+		['runs "UPDATE Requests SET at = 0"', "UPDATE Requests SET at = 0"],
 		// The empty copy cannot show what a loop over these rows would do.
 		[
 			'runs "SELECT id FROM accounts WHERE name IS NULL"',
@@ -108,10 +119,15 @@ test("any other upgrade needs a full restart", () => {
 			'runs "WITH old AS (SELECT id FROM accounts) SELECT * FROM old"',
 			"WITH old AS (SELECT id FROM accounts) SELECT * FROM old",
 		],
+		// Every start already reads this once; the second read is the new one.
+		[
+			'runs "SELECT id, name FROM accounts"',
+			"SELECT id, name FROM accounts",
+		],
 		// The old build could no longer delete an account with a note.
 		[
-			"lets table notes block deletes from accounts",
-			"CREATE TABLE notes (id TEXT, account TEXT REFERENCES accounts(id))",
+			"lets table notes block deletes from Accounts",
+			"CREATE TABLE notes (id TEXT, account TEXT REFERENCES Accounts(id))",
 		],
 		[
 			"lets table requests block deletes from accounts",
@@ -128,10 +144,27 @@ test("any other upgrade needs a full restart", () => {
 	}
 });
 
-test("this build's own migrations add nothing to a database they made", () => {
+test("a new write counts even where an empty copy never reaches it", () => {
+	const loop = ["SELECT id, name FROM accounts"];
+	const old = build(loop, ["UPDATE accounts SET name = ? WHERE id = ?"]);
+	const judged = (...unreached: string[]) =>
+		judgeUpgrade(live(), old, build(loop, unreached));
+	expect(judged("UPDATE accounts SET name = ? WHERE id = ?").compatible).toBe(
+		true,
+	);
+	expect(judged("INSERT INTO bindings VALUES (?)").compatible).toBe(true);
+	expect(judged("UPDATE accounts SET name = NULL\n\t\tWHERE id = ?")).toEqual({
+		compatible: false,
+		reason: 'the upgrade may run "UPDATE accounts SET name = NULL WHERE id = ?"',
+	});
+	expect(judged("DELETE FROM requests WHERE id = ?").compatible).toBe(false);
+});
+
+test("this build's own migrations add nothing to a database they made", async () => {
+	const own = await loadMigrations(repo);
 	const db = new Database(":memory:");
-	runMigrations(db, "");
-	expect(judgeUpgrade(db, runMigrations, runMigrations)).toEqual({
+	own.run(db, "");
+	expect(judgeUpgrade(db, own, own)).toEqual({
 		compatible: true,
 		reason: "the upgrade changes no table",
 	});

@@ -3788,9 +3788,12 @@ describe("what a deploy may do without being asked", () => {
 	test("a backend swap runs only while both builds can use the database", () => {
 		const backend = { status: 0, reason: "" };
 		expect(output(decide(backend, "shared"))).toEqual(["0 carried", "went on"]);
-		const refused = decide(backend, "replaced");
-		expect(refused.exitCode).toBe(1);
-		expect(output(refused)).toEqual(["1 own"]);
+		// No verdict at all is not a yes.
+		for (const schema of ["replaced", ""] as const) {
+			const refused = decide(backend, schema);
+			expect(refused.exitCode).toBe(1);
+			expect(output(refused)).toEqual(["1 own"]);
+		}
 		for (const status of [3, 4])
 			expect(output(decide({ status, reason: "x" }, "shared"))).toEqual([
 				`${status} carried`,
@@ -3803,10 +3806,11 @@ describe("what a deploy may do without being asked", () => {
 			[2, "pin is ambiguous", "HOLD: pin is ambiguous;"],
 			[70, "", "HOLD: the classifier exited 70;"],
 			[137, "", "HOLD: "],
+			[1, "", "HOLD: the classifier gave no reason;"],
 		] as const) {
 			const held = decide({ status, reason }, "shared", 1);
 			expect(held.exitCode).toBe(70);
-			expect(output(held)).toEqual([`${status} carried`]);
+			expect(output(held)).toEqual([`${status === 1 ? 2 : status} carried`]);
 			expect(capturedOutput(held.stderr, "stderr")).toContain(says);
 		}
 	});
