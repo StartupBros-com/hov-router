@@ -190,6 +190,7 @@ test("a write is compared whole, whatever its quotes and variable names", () => 
 	// Prose about a write is not one.
 	expect(judged(paused, "could not run UPDATE accounts: ${error}")).toBe(true);
 	expect(judged(paused, "Delete failed: ${error}")).toBe(true);
+	expect(judged(paused, "Update ${account.id} failed")).toBe(true);
 });
 
 test("this build's own migrations add nothing to a database they made", async () => {

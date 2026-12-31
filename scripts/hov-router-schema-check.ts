@@ -156,7 +156,8 @@ const WRITES = new RegExp(
 const READS = new RegExp(`\\b(?:FROM|JOIN)\\s+${TABLE}`, "gi");
 
 // A write to a table named only when it runs.
-const WRITES_SOMEWHERE = /\b(?:UPDATE|INTO|DELETE\s+FROM)\s+\S*\$\{/i;
+const WRITES_SOMEWHERE =
+	/\bUPDATE\s+\S*\$\{[^}]*\}\S*\s+SET\b|\b(?:INTO|DELETE\s+FROM)\s+\S*\$\{/i;
 // A whole string literal that opens with a write, up to its own closing quote.
 const WRITE_LITERAL =
 	/(["'`])((?:\s|\\[nt])*(?:UPDATE|INSERT|REPLACE|DELETE|WITH)\b(?:\\[\s\S]|\$\{(?:[^{}]|\{[^{}]*\})*\}|(?!\1|\$\{)[^\\])*)\1/gi;
