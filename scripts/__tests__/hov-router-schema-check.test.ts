@@ -22,6 +22,7 @@ const live = () => {
 	db.run("CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
 	db.run("CREATE TABLE requests (id TEXT, account TEXT, at INTEGER)");
 	db.run("CREATE INDEX idx_requests_at ON requests(at)");
+	db.run("CREATE TABLE keys (id TEXT, account TEXT REFERENCES accounts(id))");
 	return db;
 };
 /** What every start already runs, beside what this upgrade adds. */
@@ -47,11 +48,14 @@ test("an upgrade that only adds keeps the running build", () => {
 			"CREATE TABLE bindings (session TEXT PRIMARY KEY, at INTEGER)",
 			"CREATE INDEX idx_bindings_at ON bindings(at)",
 			"INSERT INTO bindings SELECT id, at FROM requests",
+			"SELECT count(*) FROM bindings",
+			"CREATE TABLE notes (id TEXT, account TEXT REFERENCES accounts(id) ON DELETE CASCADE, binding TEXT REFERENCES bindings(session))",
+			"ALTER TABLE keys ADD COLUMN owner TEXT REFERENCES accounts(id) ON DELETE SET NULL",
 		),
 	).toEqual({
 		compatible: true,
 		reason:
-			"the upgrade only adds column accounts.renewal, column accounts.plan, table bindings",
+			"the upgrade only adds column accounts.renewal, column accounts.plan, column keys.owner, table bindings, table notes",
 	});
 });
 
@@ -86,6 +90,33 @@ test("any other upgrade needs a full restart", () => {
 			"UPDATE requests SET at = 0",
 		],
 		['runs "DELETE FROM requests"', "DELETE FROM requests"],
+		// "main" names the database, not the table.
+		[
+			'runs "UPDATE main.requests SET at = 0"',
+			"UPDATE main.requests SET at = 0",
+		],
+		[
+			'runs "UPDATE "main"."requests" SET at = 0"',
+			'UPDATE "main"."requests" SET at = 0',
+		],
+		// The empty copy cannot show what a loop over these rows would do.
+		[
+			'runs "SELECT id FROM accounts WHERE name IS NULL"',
+			"SELECT id FROM accounts WHERE name IS NULL",
+		],
+		[
+			'runs "WITH old AS (SELECT id FROM accounts) SELECT * FROM old"',
+			"WITH old AS (SELECT id FROM accounts) SELECT * FROM old",
+		],
+		// The old build could no longer delete an account with a note.
+		[
+			"lets table notes block deletes from accounts",
+			"CREATE TABLE notes (id TEXT, account TEXT REFERENCES accounts(id))",
+		],
+		[
+			"lets table requests block deletes from accounts",
+			"ALTER TABLE requests ADD COLUMN owner TEXT REFERENCES accounts(id) ON DELETE RESTRICT",
+		],
 		['runs "VACUUM"', "VACUUM"],
 	] as [string, ...string[]][]) {
 		const verdict = judge(...upgrade);

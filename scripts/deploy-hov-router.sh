@@ -212,15 +212,16 @@ NODE
 # Decide which restart a deploy of HEAD_SHA from source-root needs: --check
 # reports it, a deploy refuses on it before the build and acts on it in step 4.
 # An optional second argument, sudo, reads the handoff state as root. Sets
-# RESTART_STATUS and RESTART_REASON (the classifier's), SCHEMA_DIGEST and
-# SCHEMA_NOTE. Fails only when the source's schema digest cannot be computed.
+# RESTART_STATUS and RESTART_REASON (the classifier's, unless the database rules
+# a backend swap out), SCHEMA_DIGEST and SCHEMA_NOTE. Fails only when the
+# source's schema digest cannot be computed.
 decide_restart() {
 	local source_root="$1" unit=""
 	local -a decided=() as=()
 	[[ -z "${2:-}" ]] || as=("$2")
 	SCHEMA_DIGEST="" SCHEMA_NOTE="" RESTART_REASON="" RESTART_STATUS=0
-	readarray -t decided < <(effective_schema_digest "$source_root" "$HANDOFF_DIR/runtime.json")
-	SCHEMA_DIGEST="${decided[0]:-}" SCHEMA_NOTE="${decided[1]:-}"
+	readarray -t decided < <(judge_schema "$source_root" "$HANDOFF_DIR/runtime.json")
+	SCHEMA_DIGEST="${decided[0]:-}" SCHEMA_NOTE="${decided[2]:-}"
 	[[ -n "$SCHEMA_DIGEST" ]] || return 1
 	if renders_installed_pin "$PIN" "$GUARD_POLICY_ID"; then unit=same-unit; fi
 	if [[ ! -f "$source_root/scripts/hov-router-deploy-classify.mjs" ]]; then
@@ -228,16 +229,28 @@ decide_restart() {
 		return 0
 	fi
 	RESTART_REASON="$("${as[@]}" node "$source_root/scripts/hov-router-deploy-classify.mjs" "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL" "$unit")" || RESTART_STATUS=$?
+	if ((RESTART_STATUS == 0)) && [[ "${decided[1]:-}" == replaced ]]; then
+		RESTART_STATUS=1 RESTART_REASON="the running build cannot share the upgraded database"
+	fi
 	if ((RESTART_STATUS == 1)); then
 		# The new build replaces everything, so it records its own schema.
 		SCHEMA_DIGEST="$(deploy_schema_digest "$source_root")" || return 1
 	fi
 }
 
-# A full restart closes the port on every client, so one runs only when it was
-# asked for by name.
-refuse_unasked_full_restart() {
-	((RESTART_STATUS == 1 && !FULL_RESTART)) || return 0
+# Go on only with a decided restart. An unknown verdict, or a classifier that
+# died, stops nothing. A full restart closes the port on every client, so one runs
+# only when it was asked for by name.
+require_decided_restart() {
+	case "$RESTART_STATUS" in
+		0 | 3 | 4) return 0 ;;
+		1) ;;
+		*)
+			echo "HOLD: ${RESTART_REASON:-the classifier exited $RESTART_STATUS}; no process stop authorized" >&2
+			return 70
+			;;
+	esac
+	((!FULL_RESTART)) || return 0
 	echo "refusing to deploy: this needs a full restart: $RESTART_REASON${SCHEMA_NOTE:+ ($SCHEMA_NOTE)}" >&2
 	echo "It refuses every new connection until the guard has drained and the stack is back. With the operator's go, run it again with --full-restart." >&2
 	return 1
@@ -279,7 +292,7 @@ report_deploy_plan() {
 		1) echo "restart: full restart: $RESTART_REASON" ;;
 		3) echo "restart: compatible worker transaction: $RESTART_REASON" ;;
 		4) echo "restart: no runtime change: $RESTART_REASON" ;;
-		*) echo "restart: unknown: $RESTART_REASON" ;;
+		*) echo "restart: unknown: ${RESTART_REASON:-the classifier exited $RESTART_STATUS}" ;;
 	esac
 }
 
@@ -610,7 +623,7 @@ validate_deploy_owned_systemd_pin "$PIN"
 
 # Refuse here, before minutes of building. Step 4 decides again.
 decide_restart "$REPO_ROOT" sudo || { echo "ERROR: could not compute the schema digest" >&2; exit 1; }
-refuse_unasked_full_restart
+require_decided_restart
 
 # ---------------------------------------------------------------------------
 # 2) Build
@@ -781,9 +794,8 @@ sudo cp --preserve=all "$PIN" "$PIN_BACKUP"
 # compare-and-swap installation below requires to remain current.
 decide_restart "$BUILD_SOURCE_ROOT" sudo || { echo "ERROR: could not compute the schema digest" >&2; exit 1; }
 if [[ -n "$SCHEMA_NOTE" ]]; then echo "==> Schema: $SCHEMA_NOTE"; fi
-if ((RESTART_STATUS == 2)); then echo "HOLD: $RESTART_REASON; no process stop authorized" >&2; exit 70; fi
+require_decided_restart
 if ((RESTART_STATUS == 4)); then echo "==> No runtime change: $RESTART_REASON"; exit 0; fi
-refuse_unasked_full_restart
 if ((RESTART_STATUS == 3)); then WORKER_DEPLOYMENT=1; fi
 if ((WORKER_DEPLOYMENT)); then
 	WORKER_PATH="$GUARD_DIR/hov-router-guard-worker.mjs"
@@ -799,7 +811,7 @@ NODE
 	GUARD_SHA256="$(sha256_file "$GUARD_SCRIPT")"; POLICY_SHA256="$(sha256_file "$GUARD_POLICY")"; RUNNER_SHA256="$(sha256_file "$RUNNER_SCRIPT")"
 	DEST_BIN_SHA256="$(sha256_file "$DEST_BIN")"
 	echo "==> Compatible worker transaction: retaining exact backend $BACKEND_SOURCE_SHA"
-elif ((RESTART_STATUS != 0)); then
+elif ((RESTART_STATUS == 1)); then
 	echo "==> Full restart required: $RESTART_REASON"
 else
 	BACKEND_DEPLOYMENT=1

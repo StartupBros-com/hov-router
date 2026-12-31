@@ -1124,15 +1124,16 @@ Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the 
 
 ### Database changes
 
-During a backend-only deploy two builds share one database: the new one upgrades it as it starts, while the old one finishes its streams, and a rollback starts the old one again. That is safe when the upgrade only adds tables and columns. When `packages/database/src/migrations.ts` differs from the running build's, the deploy and `--check` run `scripts/hov-router-schema-check.ts`, which applies the new migrations to an empty in-memory copy of the live database's layout and compares the two. It opens the live database read-only, reads no rows, and takes about a second. `--check` prints the finding on a `schema:` line.
+During a backend-only deploy two builds share one database: the new one upgrades it as it starts, while the old one finishes its streams, and a rollback starts the old one again. That is safe when the upgrade only adds tables and columns. So every deploy, and `--check`, runs `scripts/hov-router-schema-check.ts`, which applies the new build's migrations to an empty in-memory copy of the live database's layout and compares the two. It opens the live database read-only, reads no rows, and takes about a second. `--check` prints the finding on a `schema:` line.
 
 A backend-only deploy stays possible when the upgrade only adds new tables, columns at the end of existing tables, and rows in the new tables. These need a full restart:
 - a table, index, trigger or column removed, renamed, changed or rebuilt;
 - an index or trigger added to an existing table, since an index can refuse the old build's rows or take minutes to build;
-- a statement the running build does not already run at startup that updates or deletes rows in an existing table;
-- a check that could not run.
+- a foreign key into an existing table without `ON DELETE CASCADE` or `ON DELETE SET NULL`, since the old build could then no longer delete the row it points at;
+- a statement the running build does not already run at startup that updates, deletes or selects rows in an existing table (the copy is empty, so what a migration would do with the rows it finds cannot be seen);
+- a check that could not run: `--check` and the refusal say why.
 
-To keep a deploy backend-only, add the column in one release and fill it from application code. The copy holds no rows, so a migration that decides what to do from the rows it finds is not seen: when you write one, deploy it with `--full-restart`.
+To keep a deploy backend-only, add the column in one release and fill it from application code.
 
 ### Retained-ingress backend transactions
 

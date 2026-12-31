@@ -38,8 +38,8 @@ validate_main_deploy_source() {
 
 # Digest of the migration sources. The runner records the digest its backend was
 # started with, and refuses a backend-only handoff to a different one: two builds
-# would share a database only one of them knows. effective_schema_digest decides
-# when that is safe.
+# would share a database only one of them knows. judge_schema decides when that
+# is safe.
 deploy_schema_digest() {
 	if [[ "$#" -ne 1 || ! -d "$1" ]]; then
 		echo "deploy_schema_digest requires: source-root" >&2
@@ -50,13 +50,15 @@ const fs=require("node:fs"),crypto=require("node:crypto"),root=process.argv[2],h
 NODE
 }
 
-# The schema digest a deploy of source-root carries, then a line saying why when
-# the migration sources changed. An upgrade that only adds tables and columns
-# leaves the database usable by the running build, so it keeps the running digest.
-# Anything else, or a test that could not run, gives the source's own.
-effective_schema_digest() {
+# Whether the running build can share its database with source-root's. Prints the
+# schema digest the deploy carries; then, when a running build is recorded,
+# `shared` or `replaced` and why. A database the upgrade only adds to is shared,
+# and keeps the running digest. A test that could not run counts as replaced.
+# It judges every deploy, not only one that edits migrations.ts: the statements
+# in there are partly built from other files and packages.
+judge_schema() {
 	if [[ "$#" -ne 2 || ! -d "$1" ]]; then
-		echo "effective_schema_digest requires: source-root runtime" >&2
+		echo "judge_schema requires: source-root runtime" >&2
 		return 2
 	fi
 	local target note status=0
@@ -68,15 +70,15 @@ if(/^[0-9a-f]{64}$/.test(r.schemaDigest)&&/^[0-9a-f]{40}$/.test(r.backendSourceS
   for(const value of [r.schemaDigest,r.backendSourceSha,r.oldPid])console.log(value);
 NODE
 	)
-	if [[ "${#live[@]}" -ne 3 || "${live[0]}" == "$target" ]]; then
+	if [[ "${#live[@]}" -ne 3 ]]; then
 		printf '%s\n' "$target"
 		return 0
 	fi
 	note="$(bun "$1/scripts/hov-router-schema-check.ts" "$1" "${live[1]}" "${live[2]}")" || status=$?
 	if ((status == 0)); then
-		printf '%s\n%s\n' "${live[0]}" "$note"
+		printf '%s\nshared\n%s\n' "${live[0]}" "$note"
 	else
-		printf '%s\n%s\n' "$target" "${note:-could not test the upgrade}"
+		printf '%s\nreplaced\n%s\n' "$target" "${note:-could not test the upgrade}"
 	fi
 }
 

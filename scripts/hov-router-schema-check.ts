@@ -11,8 +11,9 @@
  *
  * Rather than trust a label, this runs the new build's own migrations on an
  * in-memory copy of the live database's layout, and the live build's beside
- * them to see which statements are new. It reads no rows and writes nothing. A
- * migration that decides from the rows it finds is therefore not seen.
+ * them to see which statements are new. It reads no rows and writes nothing. The
+ * copy is empty, so a new read of an existing table counts as a change too: what
+ * a migration does with the rows it finds cannot be seen here.
  *
  * Exit 0: adds only. Exit 1: needs a full restart. Exit 2: could not tell. Each
  * prints one line saying why.
@@ -38,9 +39,25 @@ type Entry = {
 	rootpage: number;
 	sql: string | null;
 };
-type Layout = Map<string, Entry & { columns: string[] }>;
+type Layout = Map<
+	string,
+	Entry & { columns: string[]; holds: Map<string, string> }
+>;
 
 const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+/** The tables whose rows cannot be deleted while a row of `table` points at them. */
+function heldTables(db: Database, table: string): Map<string, string> {
+	const held = new Map<string, string>();
+	for (const key of db
+		.query<{ table: string; from: string; on_delete: string }, []>(
+			`PRAGMA foreign_key_list(${quoted(table)})`,
+		)
+		.all())
+		if (key.on_delete !== "CASCADE" && key.on_delete !== "SET NULL")
+			held.set(`${key.from} ${key.table}`, key.table);
+	return held;
+}
 
 export function readLayout(db: Database): Layout {
 	const layout: Layout = new Map();
@@ -59,6 +76,7 @@ export function readLayout(db: Database): Layout {
 							.all()
 							.map((column) => JSON.stringify(column))
 					: [],
+			holds: entry.type === "table" ? heldTables(db, entry.name) : new Map(),
 		});
 	return layout;
 }
@@ -104,6 +122,10 @@ export function compareLayouts(
 			);
 	}
 	for (const [key, now] of after) {
+		// The old build deletes rows without knowing what now points at them.
+		for (const [link, held] of now.holds)
+			if (before.has(`table ${held}`) && !before.get(key)?.holds.has(link))
+				breaking.push(`lets ${key} block deletes from ${held}`);
 		if (before.has(key)) continue;
 		if (now.type === "table") added.push(key);
 		// On a table the old build writes, an index can refuse its rows or take
@@ -114,14 +136,27 @@ export function compareLayouts(
 	return { breaking, added };
 }
 
-const CHANGES_ROWS =
-	/\b(?:UPDATE|INSERT|DELETE\s+FROM|REPLACE\s+INTO|DROP|VACUUM|REINDEX)\b/i;
-const WRITTEN_TABLE =
-	/\b(?:UPDATE(?:\s+OR\s+\w+)?|INTO|DELETE\s+FROM)\s+["`[]?(\w+)/i;
+const TOUCHES_ROWS =
+	/\b(?:SELECT|UPDATE|INSERT|DELETE\s+FROM|REPLACE\s+INTO|DROP|VACUUM|REINDEX)\b/i;
+const TABLE = /(?:["`[]?\w+["`\]]?\s*\.\s*)?["`[]?(\w+)/.source;
+const WRITES = new RegExp(
+	`\\b(?:UPDATE(?:\\s+OR\\s+\\w+)?|INTO|DELETE\\s+FROM)\\s+${TABLE}`,
+	"i",
+);
+const READS = new RegExp(`\\b(?:FROM|JOIN)\\s+${TABLE}`, "gi");
 
-/** Collects the statements run on `db` that could change rows it holds. */
-export function recordWrites(db: Database): Set<string> {
-	const writes = new Set<string>();
+/** Whether a statement could change, or decide from, rows already in `live`. */
+function touchesLiveRows(statement: string, live: Layout): boolean {
+	const known = (table: string) => live.has(`table ${table}`);
+	const written = WRITES.exec(statement)?.[1];
+	if (written) return known(written);
+	const read = [...statement.matchAll(READS)].map((match) => match[1] ?? "");
+	return /^SELECT\b/i.test(statement) ? read.some(known) : true;
+}
+
+/** Collects the statements run on `db` that read or write rows. */
+export function recordRowWork(db: Database): Set<string> {
+	const statementsRun = new Set<string>();
 	for (const method of ["run", "exec", "query", "prepare"] as const) {
 		const original = db[method].bind(db) as (
 			sql: string,
@@ -133,13 +168,13 @@ export function recordWrites(db: Database): Set<string> {
 					.replace(/\bCREATE\s+TRIGGER\b[\s\S]*?\bEND\b/gi, "")
 					.split(";");
 				for (const statement of statements)
-					if (!/^\s*CREATE\b/i.test(statement) && CHANGES_ROWS.test(statement))
-						writes.add(statement.replace(/\s+/g, " ").trim());
+					if (!/^\s*CREATE\b/i.test(statement) && TOUCHES_ROWS.test(statement))
+						statementsRun.add(statement.replace(/\s+/g, " ").trim());
 				return original(sql, ...rest);
 			},
 		});
 	}
-	return writes;
+	return statementsRun;
 }
 
 type Migrate = (db: Database, path?: string) => void;
@@ -151,19 +186,17 @@ export function judgeUpgrade(
 	newMigrations: Migrate,
 ): { compatible: boolean; reason: string } {
 	const control = copyLayout(live);
-	const usual = recordWrites(control);
+	const usual = recordRowWork(control);
 	liveMigrations(control, "");
 	const upgraded = copyLayout(live);
 	const before = readLayout(upgraded);
-	const writes = recordWrites(upgraded);
+	const rowWork = recordRowWork(upgraded);
 	newMigrations(upgraded, "");
+	const statements = [...rowWork];
 	const { breaking, added } = compareLayouts(before, readLayout(upgraded));
-	for (const statement of writes) {
-		if (usual.has(statement)) continue;
-		const table = WRITTEN_TABLE.exec(statement)?.[1];
-		if (table && !before.has(`table ${table}`)) continue;
-		breaking.push(`runs "${statement.slice(0, 80)}"`);
-	}
+	for (const statement of statements)
+		if (!usual.has(statement) && touchesLiveRows(statement, before))
+			breaking.push(`runs "${statement.slice(0, 80)}"`);
 	if (breaking.length > 0)
 		return { compatible: false, reason: `the upgrade ${breaking.join("; ")}` };
 	return {

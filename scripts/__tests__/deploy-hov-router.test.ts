@@ -3339,7 +3339,7 @@ function runEligibility(fixture: HandoffFixture, mode: "user" | "sudo") {
 const runningAsRoot =
 	typeof process.getuid === "function" && process.getuid() === 0;
 
-describe("effective_schema_digest", () => {
+describe("judge_schema", () => {
 	const live = { schemaDigest: "a".repeat(64), backendSourceSha: "b".repeat(40), oldPid: 4242 };
 	/** The digest a deploy carries, with the layout check answering `code`. */
 	function digest(runtime: unknown, code: number, note = "why") {
@@ -3365,7 +3365,7 @@ describe("effective_schema_digest", () => {
 			root,
 			own: run(`deploy_schema_digest ${shellQuote(root)}`),
 			lines: run(
-				`effective_schema_digest ${shellQuote(root)} ${shellQuote(file)}`,
+				`judge_schema ${shellQuote(root)} ${shellQuote(file)}`,
 			)
 				.trimEnd()
 				.split("\n"),
@@ -3377,28 +3377,33 @@ describe("effective_schema_digest", () => {
 
 	test("keeps the running digest only when the check says the upgrade only adds", () => {
 		const adds = digest(live, 0, "only adds");
-		expect(adds.lines).toEqual([live.schemaDigest, "only adds"]);
+		expect(adds.lines).toEqual([live.schemaDigest, "shared", "only adds"]);
 		expect(adds.asked).toBe(
 			`${adds.root}/scripts/hov-router-schema-check.ts ${adds.root} ${live.backendSourceSha} 4242`,
 		);
 		for (const code of [1, 2, 127]) {
 			const other = digest(live, code, "removes table x");
-			expect(other.lines).toEqual([other.own, "removes table x"]);
+			expect(other.lines).toEqual([other.own, "replaced", "removes table x"]);
 		}
 		const crashed = digest(live, 1, "");
-		expect(crashed.lines).toEqual([crashed.own, "could not test the upgrade"]);
+		expect(crashed.lines).toEqual([
+			crashed.own,
+			"replaced",
+			"could not test the upgrade",
+		]);
+		// migrations.ts is unchanged, but something it is built from may not be.
+		const same = digest({ ...live, schemaDigest: adds.own }, 1, "adds index y");
+		expect(same.lines).toEqual([adds.own, "replaced", "adds index y"]);
 	});
 
-	test("asks nothing when the sources match or no running build is recorded", () => {
-		const { own } = digest(live, 0);
+	test("asks nothing when no running build is recorded", () => {
 		for (const runtime of [
-			{ ...live, schemaDigest: own },
 			{},
 			{ ...live, oldPid: "4242" },
 			{ ...live, backendSourceSha: "$(reboot)" },
 		]) {
 			const result = digest(runtime, 0);
-			expect(result).toMatchObject({ lines: [own], asked: null });
+			expect(result).toMatchObject({ lines: [result.own], asked: null });
 		}
 	});
 });
@@ -3732,38 +3737,78 @@ describe("deploy --check report", () => {
 	});
 });
 
-describe("full restart refusal", () => {
-	function refuse(status: number, asked: number, note = "") {
+describe("what a deploy may do without being asked", () => {
+	/** Run the script's own decision with its judges answering as told. */
+	function decide(
+		classifier: { status: number; reason: string },
+		schema: "shared" | "replaced" | "",
+		asked = 0,
+	) {
 		const source = readFileSync(deployScript, "utf8");
-		const start = source.indexOf("refuse_unasked_full_restart() {");
+		const root = tempDir();
+		mkdirSync(join(root, "scripts"));
+		writeFileSync(
+			join(root, "scripts/hov-router-deploy-classify.mjs"),
+			`console.log(${JSON.stringify(classifier.reason)});\n${classifier.status > 128 ? 'process.kill(process.pid, "SIGKILL");setInterval(()=>{},1000);' : `process.exitCode=${classifier.status};`}\n`,
+		);
 		return bash(
 			[
 				"set -Eeuo pipefail",
-				source.slice(start, source.indexOf("\n}\n", start) + 3),
-				`RESTART_STATUS=${status} FULL_RESTART=${asked}`,
-				`RESTART_REASON='owner changed' SCHEMA_NOTE=${shellQuote(note)}`,
-				"refuse_unasked_full_restart",
+				source.slice(
+					source.indexOf("decide_restart() {"),
+					source.indexOf("# --check: report what a deploy of HEAD_SHA would do"),
+				),
+				`judge_schema() { printf '%s\\n' carried ${schema ? `${schema} 'the upgrade note'` : ""}; }`,
+				"deploy_schema_digest() { echo own; }",
+				"renders_installed_pin() { return 1; }",
+				`HANDOFF_DIR=${shellQuote(root)} REPO_ROOT=${shellQuote(root)} HEAD_SHA=x PIN=x GUARD_POLICY_ID=x GUARD_HEALTH_URL=x FULL_RESTART=${asked}`,
+				`decide_restart ${shellQuote(root)}`,
+				'echo "$RESTART_STATUS $SCHEMA_DIGEST"',
+				"require_decided_restart",
 				"echo went on",
 			].join("\n"),
 		);
 	}
+	const output = (result: ReturnType<typeof bash>) =>
+		capturedOutput(result.stdout, "stdout").trim().split("\n");
 
 	test("a full restart runs only when it was asked for by name", () => {
-		const refused = refuse(1, 0, "the upgrade removes table x");
+		const full = { status: 1, reason: "owner changed" };
+		const refused = decide(full, "replaced");
 		expect(refused.exitCode).toBe(1);
-		expect(capturedOutput(refused.stdout, "stdout")).toBe("");
+		expect(output(refused)).toEqual(["1 own"]);
 		const message = capturedOutput(refused.stderr, "stderr");
 		expect(message).toContain(
-			"refusing to deploy: this needs a full restart: owner changed (the upgrade removes table x)",
+			"refusing to deploy: this needs a full restart: owner changed (the upgrade note)",
 		);
 		expect(message).toContain("--full-restart");
-		for (const [status, asked] of [
-			[1, 1],
-			[0, 0],
-			[3, 0],
-			[4, 0],
-		] as const)
-			expect(refuse(status, asked).exitCode).toBe(0);
+		expect(output(decide(full, "shared", 1))).toEqual(["1 own", "went on"]);
+	});
+
+	test("a backend swap runs only while both builds can use the database", () => {
+		const backend = { status: 0, reason: "" };
+		expect(output(decide(backend, "shared"))).toEqual(["0 carried", "went on"]);
+		const refused = decide(backend, "replaced");
+		expect(refused.exitCode).toBe(1);
+		expect(output(refused)).toEqual(["1 own"]);
+		for (const status of [3, 4])
+			expect(output(decide({ status, reason: "x" }, "shared"))).toEqual([
+				`${status} carried`,
+				"went on",
+			]);
+	});
+
+	test("an unknown verdict or a classifier that died stops nothing, even when asked", () => {
+		for (const [status, reason, says] of [
+			[2, "pin is ambiguous", "HOLD: pin is ambiguous;"],
+			[70, "", "HOLD: the classifier exited 70;"],
+			[137, "", "HOLD: "],
+		] as const) {
+			const held = decide({ status, reason }, "shared", 1);
+			expect(held.exitCode).toBe(70);
+			expect(output(held)).toEqual([`${status} carried`]);
+			expect(capturedOutput(held.stderr, "stderr")).toContain(says);
+		}
 	});
 });
 
@@ -4741,7 +4786,7 @@ describe("deployment flow safety contracts", () => {
 		expect(late).toBeGreaterThan(source.indexOf("bun run build\n"));
 		// Both refuse an unasked full restart before the pin or a process changes.
 		const refusals = [
-			...source.matchAll(/^refuse_unasked_full_restart$/gm),
+			...source.matchAll(/^require_decided_restart$/gm),
 		].map((match) => match.index);
 		expect(refusals).toHaveLength(2);
 		expect(refusals[0]).toBeGreaterThan(early);
@@ -4754,7 +4799,6 @@ describe("deployment flow safety contracts", () => {
 		// library (the script still writes and health-checks schemaDigest).
 		expect(source).not.toContain("r.schemaDigest");
 		expect(source).not.toContain("packages/database/src/migrations.ts");
-		expect(source).toContain('if ((RESTART_STATUS == 2)); then echo "HOLD:');
 	});
 
 	test("step 0 only snapshots and re-executes origin/main's copy of the script", () => {

@@ -1,8 +1,10 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runMigrations } from "../../../packages/database/src/migrations";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function canConnect(port: number): Promise<boolean> {
@@ -16,8 +18,47 @@ async function canConnect(port: number): Promise<boolean> {
 	});
 }
 
-test("real SIGUSR2 releases listener while preserving SSE and pre-header upload, then SIGTERM drains", async () => {
+test("real SIGUSR2 releases the listener and ends dashboard feeds, while a model stream and a pre-header upload finish, then SIGTERM drains", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "hov-quiesce-"));
+	// One account, served by a model that says "one", waits, then says "two".
+	let finishModel = () => {};
+	const finished = new Promise<void>((resolve) => {
+		finishModel = resolve;
+	});
+	const chunk = (delta: object, finish_reason: string | null = null) =>
+		new TextEncoder().encode(
+			`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", model: "local", choices: [{ index: 0, delta, finish_reason }] })}\n\n`,
+		);
+	const model = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		idleTimeout: 60,
+		fetch: () =>
+			new Response(
+				new ReadableStream({
+					async start(controller) {
+						controller.enqueue(chunk({ role: "assistant", content: "one" }));
+						await finished;
+						controller.enqueue(chunk({ content: "two" }));
+						controller.enqueue(chunk({}, "stop"));
+						controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+						controller.close();
+					},
+				}),
+				{ headers: { "content-type": "text/event-stream" } },
+			),
+	});
+	const db = new Database(join(dir, "test.db"));
+	runMigrations(db, join(dir, "test.db"));
+	db.run(
+		"INSERT INTO accounts (id, name, provider, api_key, refresh_token, custom_endpoint, model_mappings, created_at) VALUES ('mock', 'mock', 'openai-compatible', 'sk-mock', 'sk-mock', ?, ?, ?)",
+		[
+			`http://127.0.0.1:${model.port}/v1`,
+			JSON.stringify({ sonnet: "local", opus: "local", haiku: "local" }),
+			Date.now(),
+		],
+	);
+	db.close();
 	const reservation = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -41,6 +82,7 @@ test("real SIGUSR2 releases listener while preserving SSE and pre-header upload,
 				XDG_CONFIG_HOME: dir,
 				HOV_ROUTER_DB_PATH: join(dir, "test.db"),
 				HOV_ROUTER_SHUTDOWN_DRAIN_MS: "1000",
+				CF_PRICING_OFFLINE: "1",
 			},
 			stdout: "pipe",
 			stderr: "pipe",
@@ -65,20 +107,51 @@ test("real SIGUSR2 releases listener while preserving SSE and pre-header upload,
 			}
 		}
 		expect(health).toBeDefined();
-		expect(health?.accounts).toBe(0);
+		expect(health?.accounts).toBe(1);
 		expect(health?.handoff).toEqual({ protocol: "quiesce-v1", pid: child.pid });
-		const sse = await fetch(`http://127.0.0.1:${port}/api/logs/stream`);
-		expect(sse.status).toBe(200);
-		if (!sse.body) throw new Error("SSE response has no body");
-		const streamReader = sse.body.getReader();
-		expect((await streamReader.read()).done).toBe(false);
-		let ended = false;
-		const readNext = async () => {
-			while (!(await streamReader.read()).done) {}
-			ended = true;
+		/** Reads a stream to its end in the background, keeping its text. */
+		const follow = async (path: string, init?: RequestInit) => {
+			const response = await fetch(`http://127.0.0.1:${port}${path}`, init);
+			expect(response.status).toBe(200);
+			const reader = response.body?.getReader();
+			if (!reader) throw new Error(`${path} has no body`);
+			const state = { text: "", ended: false, cut: false };
+			const decoder = new TextDecoder();
+			const first = await reader.read();
+			expect(first.done).toBe(false);
+			state.text += decoder.decode(first.value, { stream: true });
+			const done = (async () => {
+				try {
+					for (;;) {
+						const next = await reader.read();
+						if (next.done) break;
+						state.text += decoder.decode(next.value, { stream: true });
+					}
+				} catch {
+					state.cut = true;
+				}
+				state.ended = true;
+			})();
+			return Object.assign(state, { done });
 		};
-		const reading = readNext().catch(() => {
-			ended = true;
+		const feeds = await Promise.all(
+			["/api/requests/stream", "/api/alerts/stream", "/api/logs/stream"].map(
+				(path) => follow(path),
+			),
+		);
+		const answer = await follow("/v1/messages", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				"anthropic-version": "2023-06-01",
+				"x-hov-router-account-id": "mock",
+			},
+			body: JSON.stringify({
+				model: "claude-sonnet-4-5",
+				max_tokens: 64,
+				stream: true,
+				messages: [{ role: "user", content: "hi" }],
+			}),
 		});
 		upload = connect(port, "127.0.0.1");
 		await new Promise<void>((resolve, reject) => {
@@ -102,7 +175,8 @@ test("real SIGUSR2 releases listener while preserving SSE and pre-header upload,
 				throw new Error("listener did not release within 2 seconds");
 			await sleep(20);
 		}
-		expect(ended).toBe(false);
+		await Promise.all(feeds.map((feed) => feed.done));
+		expect(answer.ended).toBe(false);
 		expect(child.exitCode).toBeNull();
 		child.kill("SIGUSR2");
 		replacement = Bun.serve({
@@ -116,15 +190,21 @@ test("real SIGUSR2 releases listener while preserving SSE and pre-header upload,
 			await sleep(10);
 		expect(response).toMatch(/^HTTP\/1\.1 200/);
 		await sleep(100);
-		expect(ended).toBe(false);
+		expect(answer.ended).toBe(false);
+		finishModel();
+		await answer.done;
+		expect(answer.cut).toBe(false);
+		expect(answer.text).toContain("two");
+		expect(answer.text).toContain("message_stop");
 		child.kill("SIGTERM");
 		await sleep(50);
 		child.kill("SIGUSR2");
 		expect(
 			await Promise.race([child.exited, sleep(6000).then(() => "timeout")]),
 		).toBe(0);
-		await reading;
 	} finally {
+		finishModel();
+		model.stop(true);
 		upload?.destroy();
 		replacement?.stop(true);
 		if (child.exitCode === null) child.kill("SIGKILL");

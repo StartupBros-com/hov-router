@@ -3771,6 +3771,8 @@ function handleBackendQuiesce(): Promise<void> | undefined {
 		try {
 			if (serverInstance) stopAcceptingResponses(serverInstance);
 			outcomes.listener = "released";
+			// They reconnect to the replacement, which has the news from here on.
+			endDashboardStreams();
 		} catch (error) {
 			outcomes.listener = "failed";
 			console.error("Quiesce listener release failed", error);
