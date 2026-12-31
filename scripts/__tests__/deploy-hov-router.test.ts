@@ -3339,6 +3339,75 @@ function runEligibility(fixture: HandoffFixture, mode: "user" | "sudo") {
 const runningAsRoot =
 	typeof process.getuid === "function" && process.getuid() === 0;
 
+describe("judge_schema", () => {
+	const live = { schemaDigest: "a".repeat(64), backendSourceSha: "b".repeat(40), oldPid: 4242 };
+	/** The digest a deploy carries, with the layout check answering `code`. */
+	function digest(runtime: unknown, code: number, note = "why") {
+		const root = tempDir();
+		mkdirSync(join(root, "packages/database/src"), { recursive: true });
+		writeFileSync(join(root, "packages/database/src/migrations.ts"), "new\n");
+		const file = join(root, "runtime.json");
+		writeFileSync(file, JSON.stringify(runtime));
+		const bin = tempDir();
+		writeFileSync(
+			join(bin, "bun"),
+			`#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(join(bin, "log"))}\necho ${shellQuote(note)}\nexit ${code}\n`,
+			{ mode: 0o755 },
+		);
+		const run = (command: string) =>
+			capturedOutput(
+				bash(
+					`PATH=${shellQuote(bin)}:"$PATH"; source ${shellQuote(helperScriptForShell)}; ${command}`,
+				).stdout,
+				"stdout",
+			);
+		return {
+			root,
+			own: run(`deploy_schema_digest ${shellQuote(root)}`),
+			lines: run(
+				`judge_schema ${shellQuote(root)} ${shellQuote(file)}`,
+			)
+				.trimEnd()
+				.split("\n"),
+			asked: existsSync(join(bin, "log"))
+				? readFileSync(join(bin, "log"), "utf8").trim()
+				: null,
+		};
+	}
+
+	test("keeps the running digest only when the check says the upgrade only adds", () => {
+		const adds = digest(live, 0, "only adds");
+		expect(adds.lines).toEqual([live.schemaDigest, "shared", "only adds"]);
+		expect(adds.asked).toBe(
+			`${adds.root}/scripts/hov-router-schema-check.ts ${adds.root} ${live.backendSourceSha} 4242`,
+		);
+		for (const code of [1, 2, 127]) {
+			const other = digest(live, code, "removes table x");
+			expect(other.lines).toEqual([other.own, "replaced", "removes table x"]);
+		}
+		const crashed = digest(live, 1, "");
+		expect(crashed.lines).toEqual([
+			crashed.own,
+			"replaced",
+			"could not test the upgrade",
+		]);
+		// migrations.ts is unchanged, but something it is built from may not be.
+		const same = digest({ ...live, schemaDigest: adds.own }, 1, "adds index y");
+		expect(same.lines).toEqual([adds.own, "replaced", "adds index y"]);
+	});
+
+	test("asks nothing when no running build is recorded", () => {
+		for (const runtime of [
+			{},
+			{ ...live, oldPid: "4242" },
+			{ ...live, backendSourceSha: "$(reboot)" },
+		]) {
+			const result = digest(runtime, 0);
+			expect(result).toMatchObject({ lines: [result.own], asked: null });
+		}
+	});
+});
+
 describe("backend_handoff_eligible", () => {
 	const cases: {
 		name: string;
@@ -3541,7 +3610,7 @@ describe("deploy --check report", () => {
 			typeof health === "string" ? health : JSON.stringify(health),
 		);
 		const source = readFileSync(deployScript, "utf8");
-		const start = source.indexOf("report_deploy_plan() {");
+		const start = source.indexOf("decide_restart() {");
 		copyFileSync(
 			join(repoRoot, "scripts/hov-router-deployment-transaction.mjs"),
 			fixture.files.transaction,
@@ -3570,6 +3639,7 @@ describe("deploy --check report", () => {
 				source.slice(start, end),
 				`HEAD_SHA=${shellQuote(headSha)}`,
 				"VERSION=1.2.3",
+				"GUARD_POLICY_ID=pool-exhaustion-finite-recovery-v1",
 				`REPO_ROOT=${shellQuote(fixture.source)}`,
 				`HANDOFF_DIR=${shellQuote(fixture.handoffDir)}`,
 				`HEALTH_URL=${shellQuote(`file://${healthFile}`)}`,
@@ -3664,6 +3734,85 @@ describe("deploy --check report", () => {
 		expect(
 			runReport(fixture, { git_sha: "e784510d" }, undefined, host),
 		).not.toContain("host:");
+	});
+});
+
+describe("what a deploy may do without being asked", () => {
+	/** Run the script's own decision with its judges answering as told. */
+	function decide(
+		classifier: { status: number; reason: string },
+		schema: "shared" | "replaced" | "",
+		asked = 0,
+	) {
+		const source = readFileSync(deployScript, "utf8");
+		const root = tempDir();
+		mkdirSync(join(root, "scripts"));
+		writeFileSync(
+			join(root, "scripts/hov-router-deploy-classify.mjs"),
+			`console.log(${JSON.stringify(classifier.reason)});\n${classifier.status > 128 ? 'process.kill(process.pid, "SIGKILL");setInterval(()=>{},1000);' : `process.exitCode=${classifier.status};`}\n`,
+		);
+		return bash(
+			[
+				"set -Eeuo pipefail",
+				source.slice(
+					source.indexOf("decide_restart() {"),
+					source.indexOf("# --check: report what a deploy of HEAD_SHA would do"),
+				),
+				`judge_schema() { printf '%s\\n' carried ${schema ? `${schema} 'the upgrade note'` : ""}; }`,
+				"deploy_schema_digest() { echo own; }",
+				"renders_installed_pin() { return 1; }",
+				`HANDOFF_DIR=${shellQuote(root)} REPO_ROOT=${shellQuote(root)} HEAD_SHA=x PIN=x GUARD_POLICY_ID=x GUARD_HEALTH_URL=x FULL_RESTART=${asked}`,
+				`decide_restart ${shellQuote(root)}`,
+				'echo "$RESTART_STATUS $SCHEMA_DIGEST"',
+				"require_decided_restart",
+				"echo went on",
+			].join("\n"),
+		);
+	}
+	const output = (result: ReturnType<typeof bash>) =>
+		capturedOutput(result.stdout, "stdout").trim().split("\n");
+
+	test("a full restart runs only when it was asked for by name", () => {
+		const full = { status: 1, reason: "owner changed" };
+		const refused = decide(full, "replaced");
+		expect(refused.exitCode).toBe(1);
+		expect(output(refused)).toEqual(["1 own"]);
+		const message = capturedOutput(refused.stderr, "stderr");
+		expect(message).toContain(
+			"refusing to deploy: this needs a full restart: owner changed (the upgrade note)",
+		);
+		expect(message).toContain("--full-restart");
+		expect(output(decide(full, "shared", 1))).toEqual(["1 own", "went on"]);
+	});
+
+	test("a backend swap runs only while both builds can use the database", () => {
+		const backend = { status: 0, reason: "" };
+		expect(output(decide(backend, "shared"))).toEqual(["0 carried", "went on"]);
+		// No verdict at all is not a yes.
+		for (const schema of ["replaced", ""] as const) {
+			const refused = decide(backend, schema);
+			expect(refused.exitCode).toBe(1);
+			expect(output(refused)).toEqual(["1 own"]);
+		}
+		for (const status of [3, 4])
+			expect(output(decide({ status, reason: "x" }, "shared"))).toEqual([
+				`${status} carried`,
+				"went on",
+			]);
+	});
+
+	test("an unknown verdict or a classifier that died stops nothing, even when asked", () => {
+		for (const [status, reason, says] of [
+			[2, "pin is ambiguous", "HOLD: pin is ambiguous;"],
+			[70, "", "HOLD: the classifier exited 70;"],
+			[137, "", "HOLD: "],
+			[1, "", "HOLD: the classifier gave no reason;"],
+		] as const) {
+			const held = decide({ status, reason }, "shared", 1);
+			expect(held.exitCode).toBe(70);
+			expect(output(held)).toEqual([`${status === 1 ? 2 : status} carried`]);
+			expect(capturedOutput(held.stderr, "stderr")).toContain(says);
+		}
 	});
 });
 
@@ -4624,30 +4773,36 @@ describe("deployment flow safety contracts", () => {
 
 	test("the restart decision has one implementation, shared by the deploy and --check", () => {
 		const source = readFileSync(deployScript, "utf8");
-		expect(source.match(/ "\$HANDOFF_DIR\/runtime\.json" "\$REPO_ROOT"/g)).toHaveLength(2);
+		expect(source.match(/ "\$HANDOFF_DIR\/runtime\.json" "\$REPO_ROOT"/g)).toHaveLength(1);
 		expect(source).not.toContain('deployment-transaction.mjs" classify');
-		expect(source).toContain(
-			'SOURCE_CLASSIFIER="$BUILD_SOURCE_ROOT/scripts/hov-router-deploy-classify.mjs"',
-		);
 		// --check evaluates as the invoking user; the deploy reads the root-owned
-		// handoff state through sudo.
+		// handoff state through sudo, before the build and again in step 4.
+		expect(source.match(/decide_restart "\$/g)).toHaveLength(3);
 		const report = source.slice(
 			source.indexOf("report_deploy_plan() {"),
 			source.indexOf("rollback_on_failure() {"),
 		);
-		expect(report).toContain(
-			'node "$REPO_ROOT/scripts/hov-router-deploy-classify.mjs" "$HANDOFF_DIR/runtime.json"',
-		);
+		expect(report).toContain('decide_restart "$REPO_ROOT"; then');
 		expect(report).not.toContain("sudo");
-		expect(source).toContain(
-			'HANDOFF_REASON="$(sudo node "$SOURCE_CLASSIFIER" "$HANDOFF_DIR/runtime.json"',
+		const early = source.indexOf('decide_restart "$REPO_ROOT" sudo');
+		const late = source.indexOf('decide_restart "$BUILD_SOURCE_ROOT" sudo');
+		expect(early).toBeLessThan(source.indexOf("bun run build\n"));
+		expect(late).toBeGreaterThan(source.indexOf("bun run build\n"));
+		// Both refuse an unasked full restart before the pin or a process changes.
+		const refusals = [
+			...source.matchAll(/^require_decided_restart$/gm),
+		].map((match) => match.index);
+		expect(refusals).toHaveLength(2);
+		expect(refusals[0]).toBeGreaterThan(early);
+		expect(refusals[0]).toBeLessThan(source.indexOf("bun run build\n"));
+		expect(refusals[1]).toBeGreaterThan(late);
+		expect(refusals[1]).toBeLessThan(
+			source.indexOf("\nreplace_systemd_pin_if_snapshot_current \\\n"),
 		);
 		// The runtime.json comparison and the schema formula live only in the
 		// library (the script still writes and health-checks schemaDigest).
 		expect(source).not.toContain("r.schemaDigest");
 		expect(source).not.toContain("packages/database/src/migrations.ts");
-		expect(source.match(/deploy_schema_digest "\$/g)).toHaveLength(2);
-		expect(source).toContain('if ((HANDOFF_STATUS == 2)); then echo "HOLD:');
 	});
 
 	test("step 0 only snapshots and re-executes origin/main's copy of the script", () => {
@@ -5196,6 +5351,63 @@ test("renderer retains a validated narrower accepted cap", () => {
 	expect(readFileSync(output, "utf8")).toContain(
 		"HOV_ROUTER_SERVER_DRAIN_MS=90000",
 	);
+});
+
+test("the scripts are known to write the installed unit only while they do", () => {
+	const root = tempDir();
+	const file = (name: string) => {
+		writeFileSync(join(root, name), `${name}\n`);
+		return join(root, name);
+	};
+	const guard = file("hov-router-guard.mjs");
+	const policy = file("hov-router-guard-policy.mjs");
+	const runner = file("run-hov-router.sh");
+	const base = file("base.conf");
+	const pin = join(root, "pin.conf");
+	const retained = join(root, "retained.conf");
+	const run = (script: string) =>
+		bash(`source ${shellQuote(helperScriptForShell)}; ${script}`).exitCode;
+	writeFileSync(base, "");
+	const render = [
+		base,
+		pin,
+		"/opt/hov-router",
+		runner,
+		guard,
+		"a".repeat(40),
+		"policy-v1",
+		policy,
+		"b".repeat(40),
+		"c".repeat(64),
+	].map(shellQuote);
+	expect(run(`render_systemd_pin ${render.join(" ")}`)).toBe(0);
+	const same = (path = pin, id = "policy-v1") =>
+		run(`renders_installed_pin ${shellQuote(path)} ${id}`);
+	expect(same()).toBe(0);
+	// After a worker deploy the pin names a worker from another commit.
+	writeFileSync(retained, readFileSync(pin));
+	expect(
+		run(
+			`set_pin_worker ${shellQuote(retained)} /opt/worker.mjs ${"d".repeat(40)}`,
+		),
+	).toBe(0);
+	expect(readFileSync(retained, "utf8")).toContain(
+		"Environment=HOV_ROUTER_WORKER_PATH=/opt/worker.mjs\n",
+	);
+	expect(same(retained)).toBe(0);
+	// New scripts that would write something else.
+	expect(same(pin, "policy-v2")).toBe(1);
+	writeFileSync(
+		retained,
+		readFileSync(pin, "utf8").replace(
+			"GUARD_MAX_RECOVERY_WAITS=12",
+			"GUARD_MAX_RECOVERY_WAITS=11",
+		),
+	);
+	expect(same(retained)).toBe(1);
+	writeFileSync(retained, "[Service]\n");
+	expect(same(retained)).toBe(1);
+	expect(same(join(root, "absent.conf"))).not.toBe(0);
 });
 
 test("a rendered pin with the runtime directory passes the checks a deploy runs on it", () => {
