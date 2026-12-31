@@ -157,7 +157,39 @@ test("a new write counts even where an empty copy never reaches it", () => {
 		compatible: false,
 		reason: 'the upgrade may run "UPDATE accounts SET name = NULL WHERE id = ?"',
 	});
-	expect(judged("DELETE FROM requests WHERE id = ?").compatible).toBe(false);
+	const rename = "UPDATE accounts SET name = ? WHERE id = ?";
+	for (const unreached of [
+		["DELETE FROM requests WHERE id = ?"],
+		["update accounts set name = NULL where id = ?"],
+		["WITH old AS (SELECT 1) DELETE FROM accounts"],
+		// Named only when it runs, so it could be any table.
+		["UPDATE ${table} SET at = 0"],
+		// A second loop around a statement the first already has.
+		[rename, rename],
+	])
+		expect(judged(...unreached).compatible).toBe(false);
+});
+
+test("a write is compared whole, whatever its quotes and variable names", () => {
+	const judged = (before: string, after: string) =>
+		judgeUpgrade(live(), build([], [before]), build([], [after])).compatible;
+	const paused = "UPDATE accounts SET name = 'manual'";
+	expect(judged(paused, paused)).toBe(true);
+	expect(judged(paused, `${paused}, plan = NULL`)).toBe(false);
+	const listed = "DELETE FROM accounts WHERE id IN (${marks})";
+	expect(judged(listed, "DELETE FROM accounts WHERE id IN (${others})")).toBe(
+		true,
+	);
+	expect(judged(listed, `${listed} OR name = ''`)).toBe(false);
+	expect(
+		judged(
+			"UPDATE accounts SET ${columns.map((c) => `${c} = 1`).join()}",
+			"UPDATE accounts SET ${columns.map((c) => `${c} = 2`).join()}",
+		),
+	).toBe(false);
+	// Prose about a write is not one.
+	expect(judged(paused, "could not run UPDATE accounts: ${error}")).toBe(true);
+	expect(judged(paused, "Delete failed: ${error}")).toBe(true);
 });
 
 test("this build's own migrations add nothing to a database they made", async () => {

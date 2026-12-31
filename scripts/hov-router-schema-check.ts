@@ -155,11 +155,31 @@ const WRITES = new RegExp(
 );
 const READS = new RegExp(`\\b(?:FROM|JOIN)\\s+${TABLE}`, "gi");
 
-const SPELLED_WRITES = new RegExp(
-	`\\b(?:UPDATE(?:\\s+OR\\s+\\w+)?|(?:INSERT(?:\\s+OR\\s+\\w+)?|REPLACE)\\s+INTO|DELETE\\s+FROM)\\s+${TABLE}[^"'\`;]{0,200}`,
-	"g",
-);
+// A write to a table named only when it runs.
+const WRITES_SOMEWHERE = /\b(?:UPDATE|INTO|DELETE\s+FROM)\s+\S*\$\{/i;
+// A whole string literal that opens with a write, up to its own closing quote.
+const WRITE_LITERAL =
+	/(["'`])((?:\s|\\[nt])*(?:UPDATE|INSERT|REPLACE|DELETE|WITH)\b(?:\\[\s\S]|\$\{(?:[^{}]|\{[^{}]*\})*\}|(?!\1|\$\{)[^\\])*)\1/gi;
 const oneLine = (sql: string) => sql.replace(/\s+/g, " ").trim();
+const addOne = (counts: Map<string, number>, key: string) =>
+	counts.set(key, (counts.get(key) ?? 0) + 1);
+
+/** Counts the writes a build's source spells out, whether or not they run. */
+function spelledWrites({ source }: Migrations): Map<string, number> {
+	const spelled = new Map<string, number>();
+	for (const [, , literal = ""] of source.matchAll(WRITE_LITERAL)) {
+		const statement = oneLine(
+			literal
+				.replace(/\\[nt]/g, " ")
+				.replace(/\\(["'`])/g, "$1")
+				// Renaming a variable changes no statement.
+				.replace(/\$\{\s*[\w$.]+\s*\}/g, "${}"),
+		);
+		if (WRITES.test(statement) || WRITES_SOMEWHERE.test(statement))
+			addOne(spelled, statement);
+	}
+	return spelled;
+}
 
 /** Whether a statement could change, or decide from, rows in the live `tables`. */
 function touchesLiveRows(statement: string, tables: Set<string>): boolean {
@@ -185,7 +205,7 @@ function recordRowWork(db: Database): Map<string, number> {
 					.split(";");
 				for (const statement of statements)
 					if (!/^\s*CREATE\b/i.test(statement) && TOUCHES_ROWS.test(statement))
-						runs.set(oneLine(statement), (runs.get(oneLine(statement)) ?? 0) + 1);
+						addOne(runs, oneLine(statement));
 				return original(sql, ...rest);
 			},
 		});
@@ -218,14 +238,12 @@ export function judgeUpgrade(
 	for (const [statement, times] of ran)
 		if (times > (usual.get(statement) ?? 0) && touchesLiveRows(statement, tables))
 			breaking.push(`runs "${statement.slice(0, 80)}"`);
-	const spelled = ({ source }: Migrations) =>
-		new Set([...source.matchAll(SPELLED_WRITES)].map(([sql]) => oneLine(sql)));
-	const known = spelled(running);
-	for (const statement of spelled(target))
+	const known = spelledWrites(running);
+	for (const [statement, times] of spelledWrites(target))
 		if (
-			!known.has(statement) &&
-			touchesLiveRows(statement, tables) &&
-			!ran.some(([run]) => run.includes(statement))
+			// One the running build builds from parts, and runs, is not new.
+			times > (known.get(statement) ?? (usual.has(statement) ? 1 : 0)) &&
+			(WRITES_SOMEWHERE.test(statement) || touchesLiveRows(statement, tables))
 		)
 			breaking.push(`may run "${statement.slice(0, 80)}"`);
 	if (breaking.length > 0)
