@@ -57,6 +57,7 @@ mock.module("@hov-router/http-api", () => ({
 	createCodexPollFollowUp: () => ({ observeSnapshot: async () => {} }),
 	createForwardedHostReader: () => () => null,
 	createTailscaleDashboardVerifier: () => () => null,
+	endDashboardStreams: () => {},
 	isAnchoredWeeklyWindow,
 	isApiNamespace: () => false,
 	memberNoticeStartupWarning: () => null,
