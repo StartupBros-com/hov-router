@@ -1120,6 +1120,8 @@ New connections are then refused for the grace plus that stop and startup. After
 
 300 s keeps the refusal, measured that way, about 4 minutes inside Claude Code's retry budget, leaving room for a slow start and for clients that retry for less time, while cutting no stream at most busy moments. Set `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS=600` for a deploy that should keep the full drain.
 
+A dashboard's live feeds (`/api/requests/stream`, `/api/alerts/stream`, `/api/logs/stream`) never end by themselves, so the guard ends them as soon as it stops, and whenever its backend or its worker is replaced. Before it did, one open dashboard held the port closed for the whole grace: on 2026-12-31 the last model response ended 73 s into a restart that refused connections for 6 min 3 s. The dashboard reconnects by itself.
+
 Only the deploy cuts. Host shutdowns, a `systemctl restart` run by hand and the runner's memory recycles keep the full grace. Measured on a scratch guard with default settings and one stream held open: its port refused connections from 0.5 s after SIGTERM for the whole 600 s, and then the guard cut the stream and exited. The backend's stop and the new stack's start come on top of that. A router run without the guard, as in [systemd.md](systemd.md), waits only `HOV_ROUTER_SHUTDOWN_DRAIN_MS` (60 s): in the same test it refused connections for 61 s and reset the held request. Compatible worker replacement avoids this terminal lifecycle by retaining the listener owner. Full-service restart still closes ingress; [#1101](https://github.com/StartupBros-com/hov-router/issues/1101) remains open for its original full-restart acceptance.
 
 ### Retained-ingress backend transactions

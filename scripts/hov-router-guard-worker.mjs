@@ -318,6 +318,8 @@ process.on("message", async (message, socket) => {
 				if (releases.length >= 2) releases.shift()?.();
 				releases.push(guard.rotateTransport());
 			}
+			// The backend these feeds read from is being replaced or stopped.
+			if (binding.state !== "serving") guard.endDashboardStreams();
 			peer.reply(message, { epoch: binding.epoch });
 		} else if (message.type === "abort") {
 			contexts.get(message.id)?.abortRecycle();
