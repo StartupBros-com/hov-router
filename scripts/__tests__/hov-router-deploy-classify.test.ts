@@ -62,7 +62,7 @@ type Built = {
 	backend?: string;
 	protocol?: string;
 };
-const kind = (target: string, built: Built = {}) =>
+const kind = (target: string, built: Built = {}, sameUnit = false) =>
 	classifyByUse(
 		root,
 		{
@@ -76,6 +76,7 @@ const kind = (target: string, built: Built = {}) =>
 			},
 		},
 		target,
+		sameUnit,
 	).kind;
 
 test("only a file the running ingress uses forces a full restart", () => {
@@ -94,6 +95,8 @@ test("only a file the running ingress uses forces a full restart", () => {
 		["docs/deployment.md", "none"],
 		[".github/workflows/managed-routing-postgres.yml", "none"],
 		["scripts/__tests__/deploy-hov-router.test.ts", "none"],
+		["scripts/hov-router-deploy-classify.mjs", "none"],
+		["scripts/hov-router-schema-check.ts", "none"],
 		["scripts/hov-router-guard-worker.mjs", "worker"],
 		["scripts/hov-router-guard-admission.mjs", "full"],
 		["scripts/run-hov-router.sh", "full"],
@@ -103,6 +106,30 @@ test("only a file the running ingress uses forces a full restart", () => {
 		const target = commit(installed, { [path]: "new\n" });
 		expect({ path, kind: kind(target) }).toEqual({ path, kind: expected });
 	}
+}, 30000);
+
+test("the scripts that write the unit count only when the unit would differ", () => {
+	const scripts = {
+		"scripts/deploy-hov-router.sh": "new\n",
+		"scripts/deploy-hov-router-lib.sh": "new\n",
+	};
+	const alone = commit(installed, scripts);
+	expect(kind(alone)).toBe("full");
+	expect(kind(alone, {}, true)).toBe("none");
+	expect(
+		kind(
+			commit(installed, { ...scripts, "packages/core/src/version.ts": "2\n" }),
+			{},
+			true,
+		),
+	).toBe("backend");
+	expect(
+		kind(
+			commit(installed, { ...scripts, "scripts/run-hov-router.sh": "new\n" }),
+			{},
+			true,
+		),
+	).toBe("full");
 });
 
 test("a harmless file never hides one that matters", () => {

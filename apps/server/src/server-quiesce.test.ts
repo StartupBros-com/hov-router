@@ -206,3 +206,56 @@ test("idle quiesced backend stays alive until SIGTERM", async () => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 }, 35000);
+
+test("SIGTERM does not wait out the drain for open dashboard feeds", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "hov-dashboard-stop-"));
+	const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
+	const port = reservation.port;
+	reservation.stop(true);
+	if (port === undefined) throw new Error("TCP reservation has no port");
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"run",
+			"apps/server/src/server.ts",
+			"--port",
+			String(port),
+		],
+		{
+			env: {
+				...process.env,
+				HOME: dir,
+				XDG_CONFIG_HOME: dir,
+				HOV_ROUTER_DB_PATH: join(dir, "test.db"),
+				HOV_ROUTER_SHUTDOWN_DRAIN_MS: "20000",
+			},
+			stdout: "ignore",
+			stderr: "ignore",
+		},
+	);
+	try {
+		const base = `http://127.0.0.1:${port}`;
+		const deadline = Date.now() + 25000;
+		while (!(await canConnect(port)) && Date.now() < deadline) await sleep(100);
+		const feeds = await Promise.all(
+			["/api/requests/stream", "/api/alerts/stream", "/api/logs/stream"].map(
+				async (path) => {
+					const response = await fetch(base + path);
+					expect(response.status).toBe(200);
+					const reader = response.body?.getReader();
+					expect((await reader?.read())?.done).toBe(false);
+					return reader;
+				},
+			),
+		);
+		child.kill("SIGTERM");
+		expect(
+			await Promise.race([child.exited, sleep(8000).then(() => "timeout")]),
+		).toBe(0);
+		for (const reader of feeds) await reader?.cancel().catch(() => {});
+	} finally {
+		if (child.exitCode === null) child.kill("SIGKILL");
+		await child.exited;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 45000);

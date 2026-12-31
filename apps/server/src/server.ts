@@ -56,6 +56,7 @@ import {
 	createServerDeviceSetupCoordinator,
 	createTailscaleDashboardVerifier,
 	ExternalCodexScanner,
+	endDashboardStreams,
 	IncidentService,
 	isAnchoredWeeklyWindow,
 	isApiNamespace,
@@ -3543,6 +3544,7 @@ function drainServerResponses(
 	responseDrains.set(server, promise);
 	void (async () => {
 		stopAcceptingResponses(server); // preserve quiesced responses until the drain deadline
+		endDashboardStreams();
 		const deadline = Date.now() + drainMs;
 		const initialPending = server.pendingRequests;
 		if (initialPending > 0) {

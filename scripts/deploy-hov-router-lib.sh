@@ -37,8 +37,9 @@ validate_main_deploy_source() {
 }
 
 # Digest of the migration sources. The runner records the digest its backend was
-# started with; a different digest rules out a backend-only handoff, because only
-# a full restart runs migrations before the guard admits traffic.
+# started with, and refuses a backend-only handoff to a different one: two builds
+# would share a database only one of them knows. effective_schema_digest decides
+# when that is safe.
 deploy_schema_digest() {
 	if [[ "$#" -ne 1 || ! -d "$1" ]]; then
 		echo "deploy_schema_digest requires: source-root" >&2
@@ -47,6 +48,36 @@ deploy_schema_digest() {
 	node - "$1" <<'NODE'
 const fs=require("node:fs"),crypto=require("node:crypto"),root=process.argv[2],h=crypto.createHash("sha256");for(const p of ["packages/database/src/migrations.ts"]){let b;try{b=fs.readFileSync(root+"/"+p);}catch(error){process.stderr.write("schema digest input "+p+" is unreadable in "+root+" ("+(error?.code??"error")+")\n");process.exit(1);}h.update(p+"\0"+b.length+"\0");h.update(b);}process.stdout.write(h.digest("hex"));
 NODE
+}
+
+# The schema digest a deploy of source-root carries, then a line saying why when
+# the migration sources changed. An upgrade that only adds tables and columns
+# leaves the database usable by the running build, so it keeps the running digest.
+# Anything else, or a test that could not run, gives the source's own.
+effective_schema_digest() {
+	if [[ "$#" -ne 2 || ! -d "$1" ]]; then
+		echo "effective_schema_digest requires: source-root runtime" >&2
+		return 2
+	fi
+	local target note status=0
+	local -a live=()
+	target="$(deploy_schema_digest "$1")" || return "$?"
+	readarray -t live < <(node - "$2" 2>/dev/null <<'NODE'
+const r=JSON.parse(require("node:fs").readFileSync(process.argv[2],"utf8"));
+if(/^[0-9a-f]{64}$/.test(r.schemaDigest)&&/^[0-9a-f]{40}$/.test(r.backendSourceSha)&&Number.isSafeInteger(r.oldPid))
+  for(const value of [r.schemaDigest,r.backendSourceSha,r.oldPid])console.log(value);
+NODE
+	)
+	if [[ "${#live[@]}" -ne 3 || "${live[0]}" == "$target" ]]; then
+		printf '%s\n' "$target"
+		return 0
+	fi
+	note="$(bun "$1/scripts/hov-router-schema-check.ts" "$1" "${live[1]}" "${live[2]}")" || status=$?
+	if ((status == 0)); then
+		printf '%s\n%s\n' "${live[0]}" "$note"
+	else
+		printf '%s\n%s\n' "$target" "${note:-could not test the upgrade}"
+	fi
 }
 
 create_verified_source_snapshot() {
@@ -576,6 +607,42 @@ render_systemd_pin() {
 		printf 'ExecStart=%s\n' "$runner"
 		printf '%s\n' "$managed_end"
 	} >"$output"
+}
+
+# Point a rendered pin at a worker built from another commit than its guard.
+set_pin_worker() {
+	node - "$1" "$2" "$3" <<'NODE'
+const fs=require("node:fs"),[p,worker,source]=process.argv.slice(2);let t=fs.readFileSync(p,"utf8");t=t.replace(/^Environment=HOV_ROUTER_WORKER_PATH=.*$/m,"Environment=HOV_ROUTER_WORKER_PATH="+worker).replace(/^Environment=HOV_ROUTER_WORKER_SOURCE_SHA=.*$/m,"Environment=HOV_ROUTER_WORKER_SOURCE_SHA="+source);fs.writeFileSync(p,t);
+NODE
+}
+
+# Whether this copy of the deploy scripts still writes the unit that is
+# installed: render it again from the values the pin names and compare bytes. An
+# edit to the scripts then changes nothing the running guard or runner was given.
+renders_installed_pin() {
+	if [[ "$#" -ne 2 || ! -f "$1" ]]; then
+		echo "renders_installed_pin requires: pin policy-id" >&2
+		return 2
+	fi
+	local rendered status=1
+	local -a now=()
+	readarray -t now < <(node - "$1" 2>/dev/null <<'NODE'
+const text=require("node:fs").readFileSync(process.argv[2],"utf8");
+const one=(pattern)=>{const found=[...text.matchAll(pattern)];if(found.length!==1)throw Error("ambiguous pin");return found[0][1];};
+const env=(key)=>one(new RegExp("^Environment="+key+"=(.+)$","gm"));
+console.log([env("HOV_ROUTER_BIN"),one(/^ExecStart=(.+)$/gm),env("GUARD_SCRIPT"),env("GUARD_SOURCE_ID"),env("HOV_ROUTER_SOURCE_SHA"),env("HOV_ROUTER_SCHEMA_DIGEST"),env("HOV_ROUTER_WORKER_PATH"),env("HOV_ROUTER_WORKER_SOURCE_SHA")].join("\n"));
+NODE
+	)
+	[[ "${#now[@]}" -eq 8 ]] || return 1
+	rendered="$(mktemp)" || return 1
+	if render_systemd_pin "$1" "$rendered" "${now[0]}" "${now[1]}" "${now[2]}" "${now[3]}" "$2" \
+		"$(dirname "${now[2]}")/hov-router-guard-policy.mjs" "${now[4]}" "${now[5]}" 2>/dev/null \
+		&& set_pin_worker "$rendered" "${now[6]}" "${now[7]}" \
+		&& cmp -s "$rendered" "$1"; then
+		status=0
+	fi
+	rm -f "$rendered"
+	return "$status"
 }
 
 replace_systemd_pin_if_snapshot_current() {

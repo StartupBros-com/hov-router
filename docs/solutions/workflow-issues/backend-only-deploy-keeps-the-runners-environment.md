@@ -76,7 +76,8 @@ running process.
 What to do:
 
 1. Run `scripts/deploy-hov-router.sh --check` first (it works from any checkout).
-   `restart: full restart: <reason>` means the deploy itself loads the new environment.
+   `restart: full restart: <reason>` means the deploy itself loads the new environment. With
+   the operator's go, start that deploy with `--full-restart`.
    `restart: backend-only (the running guard and runner stay up)` means it will not.
 2. If it says backend-only, finish the deploy, then run
    `sudo systemctl daemon-reload && sudo systemctl restart hov-router.service`. A full

@@ -16,6 +16,11 @@
 #
 # USAGE
 #   scripts/deploy-hov-router.sh            Build, deploy, restart, verify.
+#                                        Refuses, before the build, when that
+#                                        needs a full restart.
+#   scripts/deploy-hov-router.sh --full-restart  Deploy even then. A full
+#                                        restart closes the port on every
+#                                        client: use it with the operator's go.
 #   scripts/deploy-hov-router.sh --no-prune  Deploy normally, but preserve all old
 #                                        binaries, guards, runners, pin backups
 #                                        and their bootstrap snapshots
@@ -23,9 +28,11 @@
 #                                        Skips only step 8; all gates still run.
 #   scripts/deploy-hov-router.sh --check    Run the source gate, then report what
 #                                        a deploy would do: the target SHA, the
-#                                        live git_sha, and "backend-only",
-#                                        "full restart: <first differing
-#                                        field>" or "unknown: <reason>". Takes
+#                                        live git_sha, what the target's
+#                                        migrations do to the live database's
+#                                        layout, and "backend-only", "full
+#                                        restart: <first differing field>" or
+#                                        "unknown: <reason>". Takes
 #                                        no lock, builds nothing, and never
 #                                        uses sudo or systemd; it creates and
 #                                        removes a temporary worktree. Exits 0
@@ -55,8 +62,9 @@
 #      90-operator-policy.conf.
 #   5. `systemctl daemon-reload && systemctl restart hov-router.service`,
 #      unless the running runner, guard, policy, timing and transaction
-#      modules match the candidate byte for byte and the schema digest is
-#      unchanged: then only the backend is replaced (backend-only handoff).
+#      modules match the candidate byte for byte and the target's migrations
+#      only add tables and columns: then only the backend is replaced
+#      (backend-only handoff).
 #      A full restart gives the running guard HOV_ROUTER_DEPLOY_STOP_GRACE_SECS
 #      (300 by default, 0-3600) to drain once it stops listening, then cuts
 #      that one process, so new connections are refused for about that long
@@ -201,12 +209,44 @@ restoreBootstrapRollback(snapshot,digest);
 NODE
 }
 
+# Decide which restart a deploy of HEAD_SHA from source-root needs: --check
+# reports it, a deploy refuses on it before the build and acts on it in step 4.
+# An optional second argument, sudo, reads the handoff state as root. Sets
+# RESTART_STATUS and RESTART_REASON (the classifier's), SCHEMA_DIGEST and
+# SCHEMA_NOTE. Fails only when the source's schema digest cannot be computed.
+decide_restart() {
+	local source_root="$1" unit=""
+	local -a decided=() as=()
+	[[ -z "${2:-}" ]] || as=("$2")
+	SCHEMA_DIGEST="" SCHEMA_NOTE="" RESTART_REASON="" RESTART_STATUS=0
+	readarray -t decided < <(effective_schema_digest "$source_root" "$HANDOFF_DIR/runtime.json")
+	SCHEMA_DIGEST="${decided[0]:-}" SCHEMA_NOTE="${decided[1]:-}"
+	[[ -n "$SCHEMA_DIGEST" ]] || return 1
+	if renders_installed_pin "$PIN" "$GUARD_POLICY_ID"; then unit=same-unit; fi
+	if [[ ! -f "$source_root/scripts/hov-router-deploy-classify.mjs" ]]; then
+		RESTART_STATUS=2 RESTART_REASON="deployment classifier unavailable"
+		return 0
+	fi
+	RESTART_REASON="$("${as[@]}" node "$source_root/scripts/hov-router-deploy-classify.mjs" "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL" "$unit")" || RESTART_STATUS=$?
+	if ((RESTART_STATUS == 1)); then
+		# The new build replaces everything, so it records its own schema.
+		SCHEMA_DIGEST="$(deploy_schema_digest "$source_root")" || return 1
+	fi
+}
+
+# A full restart closes the port on every client, so one runs only when it was
+# asked for by name.
+refuse_unasked_full_restart() {
+	((RESTART_STATUS == 1 && !FULL_RESTART)) || return 0
+	echo "refusing to deploy: this needs a full restart: $RESTART_REASON${SCHEMA_NOTE:+ ($SCHEMA_NOTE)}" >&2
+	echo "It refuses every new connection until the guard has drained and the stack is back. With the operator's go, run it again with --full-restart." >&2
+	return 1
+}
+
 # --check: report what a deploy of HEAD_SHA would do, without a lock, a build,
-# sudo or systemd. The verdict comes from the same backend_handoff_eligible the
-# deploy calls in step 4, given this snapshot's own copies of the files step 4
-# installs and verifies byte for byte.
+# sudo or systemd.
 report_deploy_plan() {
-	local live_json live_sha schema verdict verdict_status=0
+	local live_json live_sha
 	echo "==> What a deploy would do:"
 	echo "target:  ${HEAD_SHA:0:12} (refs/remotes/origin/main, v$VERSION)"
 	live_json="$(curl -sf --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
@@ -229,18 +269,17 @@ report_deploy_plan() {
 	if legacy_reason="$(legacy_unit_host_reason "$LEGACY_UNIT_FILE" "$PIN" "")"; then
 		echo "host:    a deploy refuses: $legacy_reason; move this host once with scripts/hov-router-cutover.sh"
 	fi
-	if ! schema="$(deploy_schema_digest "$REPO_ROOT")"; then
+	if ! decide_restart "$REPO_ROOT"; then
 		echo "restart: unknown: could not compute the target's schema digest"
 		return 0
 	fi
-	verdict="$(node "$REPO_ROOT/scripts/hov-router-deploy-classify.mjs" "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$schema" "$GUARD_HEALTH_URL")" || verdict_status=$?
-	if [[ ! -f "$REPO_ROOT/scripts/hov-router-deploy-classify.mjs" ]]; then verdict_status=2; verdict="deployment classifier unavailable"; fi
-	case "$verdict_status" in
+	if [[ -n "$SCHEMA_NOTE" ]]; then echo "schema:  $SCHEMA_NOTE"; fi
+	case "$RESTART_STATUS" in
 		0) echo "restart: backend-only (the running guard and runner stay up)" ;;
-		1) echo "restart: full restart: $verdict" ;;
-		3) echo "restart: compatible worker transaction: $verdict" ;;
-		4) echo "restart: no runtime change: $verdict" ;;
-		*) echo "restart: unknown: $verdict" ;;
+		1) echo "restart: full restart: $RESTART_REASON" ;;
+		3) echo "restart: compatible worker transaction: $RESTART_REASON" ;;
+		4) echo "restart: no runtime change: $RESTART_REASON" ;;
+		*) echo "restart: unknown: $RESTART_REASON" ;;
 	esac
 }
 
@@ -359,10 +398,12 @@ NODE
 trap 'rollback_on_failure $?' EXIT
 
 CHECK_ONLY=0
+FULL_RESTART=0
 NO_PRUNE=0
 for arg in "$@"; do
 	case "$arg" in
 		--check) CHECK_ONLY=1 ;;
+		--full-restart) FULL_RESTART=1 ;;
 		--no-prune) NO_PRUNE=1 ;;
 		-h|--help) awk 'NR > 1 { if (!/^#/) exit; print }' "$0"; exit 0 ;;
 		*) echo "Unknown arg: $arg" >&2; exit 2 ;;
@@ -567,6 +608,10 @@ fi
 # snapshot with the live pin so a later edit is rejected rather than discarded.
 validate_deploy_owned_systemd_pin "$PIN"
 
+# Refuse here, before minutes of building. Step 4 decides again.
+decide_restart "$REPO_ROOT" sudo || { echo "ERROR: could not compute the schema digest" >&2; exit 1; }
+refuse_unasked_full_restart
+
 # ---------------------------------------------------------------------------
 # 2) Build
 # ---------------------------------------------------------------------------
@@ -591,7 +636,6 @@ SOURCE_GUARD_POLICY="$BUILD_SOURCE_ROOT/scripts/hov-router-guard-policy.mjs"
 SOURCE_GUARD_TIMING="$BUILD_SOURCE_ROOT/scripts/hov-router-managed-timing.mjs"
 SOURCE_RUNNER="$BUILD_SOURCE_ROOT/scripts/run-hov-router.sh"
 SOURCE_TRANSACTION="$BUILD_SOURCE_ROOT/scripts/hov-router-deployment-transaction.mjs"
-SOURCE_CLASSIFIER="$BUILD_SOURCE_ROOT/scripts/hov-router-deploy-classify.mjs"
 GUARD_MODULES=(
 	hov-router-guard.mjs hov-router-guard-policy.mjs hov-router-managed-timing.mjs
 	hov-router-guard-admission.mjs hov-router-guard-config.mjs hov-router-guard-identity.mjs
@@ -735,12 +779,12 @@ sudo cp --preserve=all "$PIN" "$PIN_BACKUP"
 # Render from the exact backup snapshot, not the mutable live path. This binds
 # the proposed pin to the file revision that rollback will restore and that the
 # compare-and-swap installation below requires to remain current.
-SCHEMA_DIGEST="$(deploy_schema_digest "$BUILD_SOURCE_ROOT")"
-HANDOFF_STATUS=0
-HANDOFF_REASON="$(sudo node "$SOURCE_CLASSIFIER" "$HANDOFF_DIR/runtime.json" "$REPO_ROOT" "$HEAD_SHA" "$SCHEMA_DIGEST" "$GUARD_HEALTH_URL")" || HANDOFF_STATUS=$?
-if ((HANDOFF_STATUS == 2)); then echo "HOLD: $HANDOFF_REASON; no process stop authorized" >&2; exit 70; fi
-if ((HANDOFF_STATUS == 4)); then echo "==> No runtime change: $HANDOFF_REASON"; exit 0; fi
-if ((HANDOFF_STATUS == 3)); then WORKER_DEPLOYMENT=1; fi
+decide_restart "$BUILD_SOURCE_ROOT" sudo || { echo "ERROR: could not compute the schema digest" >&2; exit 1; }
+if [[ -n "$SCHEMA_NOTE" ]]; then echo "==> Schema: $SCHEMA_NOTE"; fi
+if ((RESTART_STATUS == 2)); then echo "HOLD: $RESTART_REASON; no process stop authorized" >&2; exit 70; fi
+if ((RESTART_STATUS == 4)); then echo "==> No runtime change: $RESTART_REASON"; exit 0; fi
+refuse_unasked_full_restart
+if ((RESTART_STATUS == 3)); then WORKER_DEPLOYMENT=1; fi
 if ((WORKER_DEPLOYMENT)); then
 	WORKER_PATH="$GUARD_DIR/hov-router-guard-worker.mjs"
 	WORKER_TRANSACTION_MODULE="$GUARD_DIR/hov-router-deployment-transaction.mjs"
@@ -755,8 +799,8 @@ NODE
 	GUARD_SHA256="$(sha256_file "$GUARD_SCRIPT")"; POLICY_SHA256="$(sha256_file "$GUARD_POLICY")"; RUNNER_SHA256="$(sha256_file "$RUNNER_SCRIPT")"
 	DEST_BIN_SHA256="$(sha256_file "$DEST_BIN")"
 	echo "==> Compatible worker transaction: retaining exact backend $BACKEND_SOURCE_SHA"
-elif ((HANDOFF_STATUS != 0)); then
-	echo "==> Full restart required: $HANDOFF_REASON"
+elif ((RESTART_STATUS != 0)); then
+	echo "==> Full restart required: $RESTART_REASON"
 else
 	BACKEND_DEPLOYMENT=1
 	readarray -t retained_paths < <(node - "$PRIOR_GUARD_HEALTH_JSON" <<'NODE'
@@ -785,9 +829,7 @@ render_systemd_pin \
 	"$BACKEND_SOURCE_SHA" \
 	"$SCHEMA_DIGEST"
 if ((WORKER_DEPLOYMENT || BACKEND_DEPLOYMENT)); then
-	node - "$PIN_RENDERED" "$WORKER_PATH" "$WORKER_SOURCE_SHA" <<'NODE'
-const fs=require("node:fs"),[p,worker,source]=process.argv.slice(2);let t=fs.readFileSync(p,"utf8");t=t.replace(/^Environment=HOV_ROUTER_WORKER_PATH=.*$/m,"Environment=HOV_ROUTER_WORKER_PATH="+worker).replace(/^Environment=HOV_ROUTER_WORKER_SOURCE_SHA=.*$/m,"Environment=HOV_ROUTER_WORKER_SOURCE_SHA="+source);fs.writeFileSync(p,t);
-NODE
+	set_pin_worker "$PIN_RENDERED" "$WORKER_PATH" "$WORKER_SOURCE_SHA"
 fi
 
 if ! CONFIGURED_DEPLOYMENT_TIMING="$(
