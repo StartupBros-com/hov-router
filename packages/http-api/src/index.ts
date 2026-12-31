@@ -6,6 +6,7 @@ export {
 	isApiNamespace,
 } from "./api-namespace";
 export { createCodexPollFollowUp } from "./handlers/redeem-reset";
+export { endDashboardStreams } from "./handlers/sse-keepalive";
 // Export handlers
 export * from "./handlers/storage";
 export { APIRouter, type APIRouterOptions } from "./router";

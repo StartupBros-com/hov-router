@@ -1,6 +1,8 @@
 // Which restart a deploy needs. Same arguments, output and exit codes as
 // `hov-router-deployment-transaction.mjs classify`, which answers first and
-// proves the live processes, the pin and the installed files.
+// proves the live processes, the pin and the installed files. A last argument
+// `same-unit` says the deploy proved that its scripts still write the installed
+// unit (renders_installed_pin).
 //
 // That classifier calls every file it does not know a full restart, so a
 // Dockerfile (#1155), CONCEPTS.md (#1172) or a CI workflow closed the ingress
@@ -18,15 +20,19 @@ import {
 } from "./hov-router-deployment-transaction.mjs";
 
 const inScripts = (name) => `scripts/${name}`;
-// What the guard and the runner load, and the two scripts that write their unit.
+// What the guard and the runner load.
 const INGRESS_FILES = new Set(
-	[
-		...OWNER_MODULES,
-		...WORKER_MODULES,
-		"run-hov-router.sh",
-		"deploy-hov-router.sh",
-		"deploy-hov-router-lib.sh",
-	].map(inScripts),
+	[...OWNER_MODULES, ...WORKER_MODULES, "run-hov-router.sh"].map(inScripts),
+);
+// The scripts that write their unit. They matter only through that unit.
+const UNIT_WRITERS = new Set(
+	["deploy-hov-router.sh", "deploy-hov-router-lib.sh"].map(inScripts),
+);
+// Read by the deploy alone.
+const DEPLOY_ONLY = new Set(
+	["hov-router-deploy-classify.mjs", "hov-router-schema-check.ts"].map(
+		inScripts,
+	),
 );
 // The ones a worker transaction can replace while the ingress keeps running.
 const WORKER_FILES = new Set(
@@ -40,7 +46,7 @@ const NOT_BUILT =
 	/^(docs|\.claude|\.github)\/|(^|\/)__tests__\/|\.md$|^\.release-please-manifest\.json$/;
 
 /** Judge each file against the commit the part that uses it was built from. */
-export function classifyByUse(repo, runtime, target) {
+export function classifyByUse(repo, runtime, target, sameUnit = false) {
 	const { owner, selected } = runtime.managedWorkers;
 	const changedSince = (source) =>
 		execFileSync(
@@ -54,13 +60,20 @@ export function classifyByUse(repo, runtime, target) {
 		ownership: true,
 		changedPaths: [
 			...changedSince(owner.sourceId).filter(
-				(path) => INGRESS_FILES.has(path) && !WORKER_FILES.has(path),
+				(path) =>
+					(INGRESS_FILES.has(path) && !WORKER_FILES.has(path)) ||
+					(UNIT_WRITERS.has(path) && !sameUnit),
 			),
 			...changedSince(selected.sourceId).filter((path) =>
 				WORKER_FILES.has(path),
 			),
 			...changedSince(runtime.backendSourceSha)
-				.filter((path) => !INGRESS_FILES.has(path))
+				.filter(
+					(path) =>
+						!INGRESS_FILES.has(path) &&
+						!UNIT_WRITERS.has(path) &&
+						!DEPLOY_ONLY.has(path),
+				)
 				// Nothing running reads any other file, so at worst it changes the
 				// binary: a file outside apps/ and packages/ counts as one inside.
 				.flatMap((path) => {
@@ -77,7 +90,8 @@ if (
 	process.argv[1] &&
 	realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-	const [runtimePath, repo, target] = process.argv.slice(2);
+	const [runtimePath, repo, target, schema, guardHealth, unit] =
+		process.argv.slice(2);
 	const first = spawnSync(
 		process.execPath,
 		[
@@ -85,7 +99,11 @@ if (
 				new URL("./hov-router-deployment-transaction.mjs", import.meta.url),
 			),
 			"classify",
-			...process.argv.slice(2),
+			runtimePath,
+			repo,
+			target,
+			schema,
+			guardHealth,
 		],
 		{ encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
 	);
@@ -97,6 +115,7 @@ if (
 				repo,
 				JSON.parse(readFileSync(runtimePath, "utf8")),
 				target,
+				unit === "same-unit",
 			);
 			reason = verdict.reason;
 			process.exitCode = { backend: 0, full: 1, worker: 3, none: 4 }[
