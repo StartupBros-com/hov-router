@@ -2315,7 +2315,7 @@ describe("Database Migrations - public_value_* columns", () => {
 			ensureSchema(db);
 			runMigrations(db);
 			db.exec(
-				"ALTER TABLE accounts DROP COLUMN public_value_enabled; ALTER TABLE accounts DROP COLUMN public_value_label; ALTER TABLE accounts DROP COLUMN public_value_id;",
+				"DROP INDEX idx_accounts_public_value_label_unique; ALTER TABLE accounts DROP COLUMN public_value_enabled; ALTER TABLE accounts DROP COLUMN public_value_label; ALTER TABLE accounts DROP COLUMN public_value_id;",
 			);
 			db.prepare(
 				"INSERT INTO accounts (id, name, provider, created_at) VALUES ('old','old','anthropic',1)",

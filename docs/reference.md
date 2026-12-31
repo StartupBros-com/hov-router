@@ -180,7 +180,7 @@ Then `hov-router --version` should print the version step 1 installed. The block
 
 ### Install from source
 
-Requires Git, Node.js (used by the build), and Bun (this checkout pins Bun 1.4.2). These commands use a POSIX shell on Linux/macOS; on Windows use WSL. The public HTTPS clone below does not require a GitHub login.
+Requires Git, Node.js (used by the build), and Bun (this checkout pins Bun 1.4.4). These commands use a POSIX shell on Linux/macOS; on Windows use WSL. The public HTTPS clone below does not require a GitHub login.
 
 ```bash
 git clone https://github.com/StartupBros-com/hov-router.git

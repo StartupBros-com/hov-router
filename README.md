@@ -44,7 +44,7 @@ Router doesn't create more quota or make a paid provider free. If every eligible
 Shared clients need Claude Code and access to the confirmed server, not a Router binary. The limits below concern the **server**, not the client OS.
 
 - **Linux x86_64:** The [latest release](https://github.com/StartupBros-com/hov-router/releases/latest) has a standalone binary with a recorded checksum and signed build provenance. It doesn't need Node.js or Bun to run.
-- **Source builds:** instructions use a POSIX shell on Linux/macOS, or WSL on Windows, with Git, Node.js, and Bun 1.4.2. The source-install acceptance check runs on Linux x86_64; macOS and native Windows installation have not been verified here.
+- **Source builds:** instructions use a POSIX shell on Linux/macOS, or WSL on Windows, with Git, Node.js, and Bun 1.4.4. The source-install acceptance check runs on Linux x86_64; macOS and native Windows installation have not been verified here.
 - **Other distributions:** Router does not publish npm packages, container images, or binaries for other platforms. The upstream better-ccflare packages and downloads are a different distribution.
 
 Use `hov-router`. Release 8.0.0 renamed the storage, settings and headers inherited from better-ccflare; an older install moves them first ([Renamed in 8.0.0](docs/hov-router-migration.md#renamed-in-800)). The repository, renamed `StartupBros/hov-router` on 2026-10-21, moved to [StartupBros-com/hov-router](https://github.com/StartupBros-com/hov-router) on 2026-11-20; it is the same repository, not a new fork.

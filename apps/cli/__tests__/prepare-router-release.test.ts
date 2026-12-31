@@ -134,7 +134,7 @@ function syntheticRelease(mode = "clean", hasPrevious = false) {
 			join(import.meta.dir, "../../../packages/core/src", name),
 			join(core, name),
 		);
-	writeFileSync(join(repo, ".bun-version"), "1.4.2\n");
+	writeFileSync(join(repo, ".bun-version"), `${bunPin}\n`);
 	writeFileSync(join(repo, ".gitignore"), "apps/cli/dist/\n");
 	for (const dir of [repo, cli])
 		writeFileSync(join(dir, "package.json"), '{"version":"1.2.3"}');
