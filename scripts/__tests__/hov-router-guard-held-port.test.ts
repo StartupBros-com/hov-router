@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -7,6 +8,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { type AddressInfo, connect, createServer } from "node:net";
@@ -20,6 +22,7 @@ import { resolveNodeExecutable } from "./node-runtime";
 // refused (#1101). Here a bash process that owns fd 3 and never accepts stands
 // in for systemd, another bash for the runner, and the guard owner is real.
 const NAME = "hov-router-public";
+const PRIVATE = "hov-router-tailscale";
 const nodeBin = resolveNodeExecutable();
 const dir = mkdtempSync(join(tmpdir(), "hov-held-port-"));
 const file = (name: string, text: string) => {
@@ -52,7 +55,7 @@ if (process.env.TEST_STOP_EARLY) {
 );
 const runner = file(
 	"runner.sh",
-	`export LISTEN_PID="\${TEST_LISTEN_PID:-$$}" LISTEN_FDS=1 LISTEN_FDNAMES="$TEST_FD_NAME"
+	`export LISTEN_PID="\${TEST_LISTEN_PID:-$$}" LISTEN_FDS="\${TEST_FDS:-1}" LISTEN_FDNAMES="$TEST_FD_NAME"
 "$TEST_NODE" ${guardScript} & guard=$!
 trap 'kill -TERM "$guard"' TERM
 wait "$guard"; wait "$guard"
@@ -71,12 +74,22 @@ done
 const launcher = file(
 	"launcher.mjs",
 	`import { spawn } from "node:child_process";
+import { renameSync } from "node:fs";
 import { createServer } from "node:net";
 const held = createServer();
+const socket = process.env.HOV_ROUTER_TAILSCALE_SOCKET;
+const fds = [];
+if (socket) {
+	const heldSocket = createServer();
+	await new Promise((resolve) => heldSocket.listen(socket + ".held", resolve));
+	renameSync(socket + ".held", socket);
+	fds.push(heldSocket._handle.fd);
+	setTimeout(() => heldSocket.close(), 1000);
+}
 held.listen({ port: 0, host: "127.0.0.1", backlog: 4096 }, () => {
 	const { port } = held.address();
 	const env = { ...process.env, TEST_PORT: process.env.TEST_PORT ?? String(port) };
-	const child = spawn("bash", [${JSON.stringify(systemd)}], { env, stdio: ["inherit", "inherit", "inherit", held._handle.fd] });
+	const child = spawn("bash", [${JSON.stringify(systemd)}], { env, stdio: ["inherit", "inherit", "inherit", held._handle.fd, ...fds] });
 	held.close();
 	console.log("HELD " + port);
 	child.on("exit", () => process.exit(0));
@@ -129,10 +142,14 @@ function run(script: string, env: Record<string, string> = {}) {
 	};
 }
 // One connection, one request; resolves to the status line, or what went wrong.
-const ask = (port: number) =>
+const ask = (target: number | string) =>
 	new Promise<string>((resolve) => {
 		let answer = "";
-		const socket = connect(port, "127.0.0.1", () =>
+		const where =
+			typeof target === "number"
+				? { port: target, host: "127.0.0.1" }
+				: { path: target };
+		const socket = connect(where, () =>
 			socket.write(
 				"GET /_guard/health HTTP/1.1\r\nhost: guard\r\nconnection: close\r\n\r\n",
 			),
@@ -147,6 +164,18 @@ const ask = (port: number) =>
 		socket.on("close", () => resolve(answer.split("\r\n")[0] || "no answer"));
 	});
 const OK = "HTTP/1.1 200 OK";
+// What a guard with a Tailscale socket needs; the caller here has no Tailscale
+// identity, so any HTTP status means the guard answered.
+const tailscale = () => {
+	const own = mkdtempSync(join(dir, "ts-"));
+	return {
+		HOV_ROUTER_TAILSCALE_SOCKET: join(own, "serve.sock"),
+		HOV_ROUTER_TAILSCALE_ORIGIN: "https://router.example.ts.net",
+		HOV_ROUTER_TAILSCALE_USERS: "someone@example.com",
+		HOV_ROUTER_GUARD_CORRELATION_SECRET: randomBytes(32).toString("base64url"),
+	};
+};
+const ANSWERED = expect.stringMatching(/^HTTP\/1\.1 \d{3} /);
 
 afterEach(() => {
 	for (const child of children.splice(0)) {
@@ -247,6 +276,81 @@ describe("the public listener across a restart of the unit", () => {
 		copy.close();
 		await Bun.sleep(300);
 		expect(await ask(port)).toBe("ECONNREFUSED");
+	}, 30_000);
+
+	test("connections on the Tailscale socket wait for the next guard too", async () => {
+		const env = tailscale();
+		const socket = env.HOV_ROUTER_TAILSCALE_SOCKET;
+		const host = run(launcher, {
+			...env,
+			NOTIFY_SOCKET: "/held/by/the/stand-in",
+			TEST_FDS: "2",
+			TEST_FD_NAME: `${NAME}:${PRIVATE}`,
+		});
+		const port = await host.line("HELD");
+		host.tell("start");
+		await host.line("READY");
+		expect(await ask(socket)).toEqual(ANSWERED);
+		await Bun.sleep(1000); // until the launcher has let go of its own copy
+		host.tell("stop");
+		await host.line("STOPPED");
+		const waiting = [ask(socket), ask(socket), ask(port)];
+		expect(
+			await Promise.race([...waiting, Bun.sleep(300).then(() => "waiting")]),
+		).toBe("waiting");
+		host.tell("start");
+		await host.line("READY", 2);
+		expect(await Promise.all(waiting)).toEqual([ANSWERED, ANSWERED, OK]);
+		expect(notified()).toEqual([]);
+	}, 30_000);
+
+	test("a Tailscale socket handed to systemd stays reachable when its guard ends", async () => {
+		const env = tailscale();
+		const socket = env.HOV_ROUTER_TAILSCALE_SOCKET;
+		const guard = {
+			...env,
+			TEST_PORT: "0",
+			NOTIFY_SOCKET: "/held/by/the/stand-in",
+		};
+		const first = run(guardScript, guard);
+		await first.line("READY");
+		expect(await ask(socket)).toEqual(ANSWERED);
+		expect(statSync(socket).mode & 0o777).toBe(0o600);
+		expect(notified().map((line) => line.split(" socket:")[0])).toEqual([
+			expect.stringContaining(`FDSTOREREMOVE=1 FDNAME=${PRIVATE} `),
+			`--fd=3 --fdname=${PRIVATE}`,
+			expect.stringContaining(`FDSTOREREMOVE=1 FDNAME=${NAME} `),
+			`--fd=3 --fdname=${NAME}`,
+		]);
+		// The path outlives a guard that stops, and one that is killed; with no
+		// copy behind it, the next guard replaces it.
+		for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+			const child = children.at(-1) as ChildProcess;
+			const gone = new Promise((resolve) => child.once("exit", resolve));
+			child.kill(signal);
+			await gone;
+			expect(existsSync(socket)).toBe(true);
+			expect(await ask(socket)).toBe("ECONNREFUSED");
+			await run(guardScript, guard).line("READY");
+			expect(await ask(socket)).toEqual(ANSWERED);
+		}
+	}, 30_000);
+
+	test("without systemd the Tailscale socket goes with its guard, and a live one is left alone", async () => {
+		const env = { ...tailscale(), TEST_PORT: "0" };
+		const socket = env.HOV_ROUTER_TAILSCALE_SOCKET;
+		await run(guardScript, env).line("READY");
+		const first = children.at(-1) as ChildProcess;
+		run(guardScript, env);
+		const second = children.at(-1) as ChildProcess;
+		expect(
+			await new Promise((resolve) => second.once("exit", resolve)),
+		).not.toBe(0);
+		expect(await ask(socket)).toEqual(ANSWERED);
+		const gone = new Promise((resolve) => first.once("exit", resolve));
+		first.kill("SIGTERM");
+		await gone;
+		expect(existsSync(socket)).toBe(false);
 	}, 30_000);
 
 	test("without systemd, or when it refuses, the guard serves as before", async () => {

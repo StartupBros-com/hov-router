@@ -6,6 +6,8 @@ import {
 	chmodSync,
 	lstatSync,
 	readFileSync,
+	renameSync,
+	rmSync,
 } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import net from "node:net";
@@ -37,12 +39,26 @@ import {
 	workerBootstrapSupersedes,
 } from "./hov-router-deployment-transaction.mjs";
 
-// The name systemd keeps the public listener under while the unit restarts.
-const HELD_LISTENER = "hov-router-public";
+// The names systemd keeps the two listeners under while the unit restarts.
+const HELD_PUBLIC = "hov-router-public";
+const HELD_PRIVATE = "hov-router-tailscale";
 // Room for every session and health probe that comes by during a long drain, and
 // fewer than the admission capacity, past which transfer() drops sockets. The
 // kernel caps it at net.core.somaxconn.
 const LISTEN_BACKLOG = 4096;
+
+// Whether something still takes connections on a unix socket. A full queue
+// (EAGAIN) counts; only a refusal shows that no listener is left.
+const accepts = (path) =>
+	new Promise((resolve) => {
+		const probe = net.connect(path, () => {
+			probe.destroy();
+			resolve(true);
+		});
+		probe.once("error", ({ code }) =>
+			resolve(code !== "ECONNREFUSED" && code !== "ENOENT"),
+		);
+	});
 
 // Stable owner imports no versioned request handlers. Worker artifacts may live
 // in another immutable directory; their own relative imports stay with them.
@@ -1075,16 +1091,16 @@ export function createManagedGuard(options = {}) {
 					listener.once("error", onError);
 					listener.listen(...args, onListening);
 				});
-			// systemd can keep a copy of the public listener while the unit restarts
+			// systemd can keep a copy of a listener while the unit restarts
 			// (FileDescriptorStoreMax= in the pin), so new connections wait in its
 			// queue for the next guard instead of being refused (#1101). It gives the
-			// copy to the runner, and the runner's children inherit the descriptor.
-			const heldListener = () => {
+			// copies to the runner, and the runner's children inherit them.
+			const heldListener = (name) => {
 				if (env.LISTEN_PID !== String(process.ppid)) return null;
 				const index = (env.LISTEN_FDNAMES ?? "")
 					.split(":")
 					.slice(0, Number(env.LISTEN_FDS) || 0)
-					.indexOf(HELD_LISTENER);
+					.indexOf(name);
 				return index < 0 ? null : 3 + index;
 			};
 			const notifySystemd = (args, ...fds) =>
@@ -1097,26 +1113,28 @@ export function createManagedGuard(options = {}) {
 					child.once("error", () => resolve(false));
 					child.once("exit", (code) => resolve(code === 0));
 				});
-			const listenPublic = async (port, host) => {
+			// Takes `name` over from the last guard when it is still the listener
+			// wanted, and otherwise opens it here and hands systemd a copy.
+			const listenHeld = async (listener, name, wanted, open) => {
 				if (stopping) throw failure("GUARD_STOPPING");
-				const fd = heldListener();
+				const fd = heldListener(name);
 				if (fd !== null) {
 					try {
-						await bind(server, { fd, backlog: LISTEN_BACKLOG });
-						if (server.address()?.port === port) return "inherited";
-						await new Promise((resolve) => server.close(resolve));
+						await bind(listener, { fd, backlog: LISTEN_BACKLOG });
+						if (wanted()) return "inherited";
+						await new Promise((resolve) => listener.close(resolve));
 					} catch {
-						// Not a listener after all; open the port as on a first start.
+						// Not a listener after all; open one as on a first start.
 					}
 				}
 				// A copy the runner was not given is from a guard that died in this
-				// runner's lifetime. It would keep the port taken, so it goes first.
+				// runner's lifetime. It would keep the address taken, so it goes first.
 				if (env.NOTIFY_SOCKET)
-					await notifySystemd(["FDSTOREREMOVE=1", `FDNAME=${HELD_LISTENER}`]);
+					await notifySystemd(["FDSTOREREMOVE=1", `FDNAME=${name}`]);
 				for (const until = Date.now() + 2000; ; ) {
 					if (stopping) throw failure("GUARD_STOPPING");
 					try {
-						await bind(server, { port, host, backlog: LISTEN_BACKLOG });
+						await open();
 						break;
 					} catch (error) {
 						// systemd closes the copy a moment after it drops it.
@@ -1132,36 +1150,63 @@ export function createManagedGuard(options = {}) {
 				const held =
 					env.NOTIFY_SOCKET &&
 					(await notifySystemd(
-						["--fd=3", `--fdname=${HELD_LISTENER}`],
-						server._handle.fd,
+						["--fd=3", `--fdname=${name}`],
+						listener._handle.fd,
 					));
 				return held ? "held" : "not_held";
 			};
+			let privateAcrossRestarts;
 			if (privateServer) {
 				const parent = lstatSync(dirname(privatePath));
+				const target = () => lstatSync(privatePath, { throwIfNoEntry: false });
+				const isSocket = () => target()?.isSocket() === true;
 				if (
 					!isAbsolute(privatePath) ||
 					Buffer.byteLength(privatePath) > 107 ||
 					!parent.isDirectory() ||
 					parent.uid !== process.geteuid() ||
 					(parent.mode & 0o7777) !== 0o700 ||
-					lstatSync(privatePath, { throwIfNoEntry: false })
+					(target() && !isSocket())
 				)
 					throw new Error(
-						"Tailscale socket requires a private owned 0700 directory and unused path",
+						"Tailscale socket requires a private owned 0700 directory and a path that is unused or a socket",
 					);
-				await bind(privateServer, privatePath);
-				chmodSync(privatePath, 0o600);
+				privateAcrossRestarts = await listenHeld(
+					privateServer,
+					HELD_PRIVATE,
+					isSocket,
+					async () => {
+						if (target() && (await accepts(privatePath)))
+							throw failure("EADDRINUSE");
+						// A listener that closes unlinks the path it was bound to. Bound
+						// beside it and renamed, the path stays for systemd's copy.
+						const path = env.NOTIFY_SOCKET
+							? join(dirname(privatePath), ".new")
+							: privatePath;
+						rmSync(path, { force: true });
+						await bind(privateServer, { path, backlog: LISTEN_BACKLOG });
+						chmodSync(path, 0o600);
+						if (path !== privatePath) renameSync(path, privatePath);
+					},
+				);
 			}
 			if (backend.controlServer) {
 				await bind(backend.controlServer, backend.controlSocketPath);
 				chmodSync(backend.controlSocketPath, 0o600);
 			}
-			const acrossRestarts = await listenPublic(
-				number("listenPort", "GUARD_PORT", 8788),
-				options.listenHost ?? env.GUARD_HOST ?? "127.0.0.1",
+			const port = number("listenPort", "GUARD_PORT", 8788);
+			const host = options.listenHost ?? env.GUARD_HOST ?? "127.0.0.1";
+			const acrossRestarts = await listenHeld(
+				server,
+				HELD_PUBLIC,
+				() => server.address()?.port === port,
+				() => bind(server, { port, host, backlog: LISTEN_BACKLOG }),
 			);
-			log("guard_listening", { ...server.address(), acrossRestarts });
+			log("guard_listening", {
+				...server.address(),
+				acrossRestarts,
+				privateAcrossRestarts,
+			});
 			return server.address();
 		} catch (error) {
 			await shutdown("startup");

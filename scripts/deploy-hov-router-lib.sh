@@ -605,13 +605,15 @@ render_systemd_pin() {
 		# given one uses TMPDIR, as every runner did before.
 		printf 'RuntimeDirectory=%s\n' "$runtime_directory"
 		printf 'RuntimeDirectoryMode=%s\n' "$runtime_directory_mode"
-		# One descriptor: the guard's public listener, which it hands over with
-		# systemd-notify. systemd keeps it while the unit restarts, so new
-		# connections wait for the next guard instead of being refused (#1101),
-		# and drops it on a stop or when a pin without these lines is loaded.
-		# The sender is not the main process, hence all.
+		# Two descriptors: the guard's public and Tailscale listeners, which it
+		# hands over with systemd-notify. systemd keeps them while the unit
+		# restarts, so new connections wait for the next guard instead of being
+		# refused (#1101), and drops them on a stop or when a pin without these
+		# lines is loaded. The sender is not the main process, hence all. The
+		# Tailscale socket's path is in the runtime directory, so that stays too.
+		printf '%s\n' "RuntimeDirectoryPreserve=restart"
 		printf '%s\n' "NotifyAccess=all"
-		printf '%s\n' "FileDescriptorStoreMax=1"
+		printf '%s\n' "FileDescriptorStoreMax=2"
 		printf '%s\n' "ExecStart="
 		printf 'ExecStart=%s\n' "$runner"
 		printf '%s\n' "$managed_end"

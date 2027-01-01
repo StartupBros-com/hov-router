@@ -593,8 +593,9 @@ describe("render_systemd_pin", () => {
 				"RestartPreventExitStatus=143 78",
 				"RuntimeDirectory=hov-router",
 				"RuntimeDirectoryMode=0700",
+				"RuntimeDirectoryPreserve=restart",
 				"NotifyAccess=all",
-				"FileDescriptorStoreMax=1",
+				"FileDescriptorStoreMax=2",
 				"ExecStart=",
 				`ExecStart=${runnerScriptFixture}`,
 				"# END hov-router managed deployment",
@@ -5492,7 +5493,8 @@ test("a rendered pin with the runtime directory passes the checks a deploy runs 
 	expect(rendered).toContain("RuntimeDirectory=hov-router");
 	expect(rendered).toContain("RuntimeDirectoryMode=0700");
 	expect(rendered).toContain("NotifyAccess=all");
-	expect(rendered).toContain("FileDescriptorStoreMax=1");
+	expect(rendered).toContain("FileDescriptorStoreMax=2");
+	expect(rendered).toContain("RuntimeDirectoryPreserve=restart");
 
 	// The structure check every later deploy starts with, and the timing
 	// check this deploy makes before the pin is installed.
