@@ -1110,7 +1110,7 @@ Left alone, the guard waits up to `GUARD_SHUTDOWN_GRACE_MS` (600 s), so one long
 - It logs the number of connections the old guard still has open before the cut. Those waiting for the new guard are not among them.
 - The runner sees its guard exit, stops the backend (allowed up to 80 s by default) and the tunnel, and the new stack starts.
 
-New connections then wait, or are refused, for the grace plus that stop and startup. After the guard's forced close on 2026-12-01 the stack took a request again about 2 s later. Streams still open at the cut end mid-response, and Claude Code ends those turns ("Connection lost mid-response"); a request that has received no response yet is retried. The default trades the two losses. Over 48 hours of production request history, at moments with 15 or more streams in flight (21 on average), a stop would have cut:
+New connections then wait, or are refused, for the grace plus that stop and startup. The cut ends only the guard's own process: its worker keeps the open streams, and the backend gives them up to 60 s more (`HOV_ROUTER_SERVER_DRAIN_MS`) before it closes them. So the longest wait with the defaults is about 6 minutes: 6 min 3 s on 2026-12-31. Streams still open then end mid-response, and Claude Code ends those turns ("Connection lost mid-response"); a request that has received no response yet is retried. The default trades the two losses. Over 48 hours of production request history, at moments with 15 or more streams in flight (21 on average), a stop would have cut:
 
 | Grace | Streams cut, mean | 90th percentile | Moments with none cut |
 |---|---|---|---|
@@ -1120,7 +1120,7 @@ New connections then wait, or are refused, for the grace plus that stop and star
 | 300 s | 0.35 | 1 | 73% |
 | 420 s | 0.13 | 1 | 89% |
 
-300 s keeps the wait, measured that way, about 4 minutes inside Claude Code's retry budget, leaving room for a slow start and for clients that retry for less time, while cutting no stream at most busy moments. Set `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS=600` for a deploy that should keep the full drain.
+300 s keeps the wait about 3 minutes inside Claude Code's retry budget, leaving room for a slow start and for clients that retry for less time, while cutting no stream at most busy moments. Set `HOV_ROUTER_DEPLOY_STOP_GRACE_SECS=600` for a deploy that should keep the full drain.
 
 A dashboard's live feeds (`/api/requests/stream`, `/api/alerts/stream`, `/api/logs/stream`) never end by themselves, so the guard ends them as soon as it stops, and whenever its backend or its worker is replaced. Before it did, one open dashboard held the port closed for the whole grace: on 2026-12-31 the last model response ended 73 s into a restart that refused connections for 6 min 3 s. The dashboard reconnects by itself.
 
@@ -1197,7 +1197,7 @@ The long fixture checks fresh connections and new-worker backend responses while
 
 **Production rollout (2026-12-02).** Managed workers were installed at `18186bfc`. The guard, backend and selected worker reported that revision, and the bootstrap receipt matched the installed pin and binary. During that full restart, the observer recorded 113 refusals in 156 health probes and a 57-second gap between successful probes. The probes did not measure the first client acceptance or individual stream cuts. [The full-restart target of at most 10 seconds remains open (#1101).](https://github.com/StartupBros-com/hov-router/issues/1101#issuecomment-7361726193)
 
-The first genuine **compatible worker-only upgrade** has not yet been observed in production. At the next such upgrade, verify that the new worker serves a backend response while an old stream continues beyond 60 seconds, with no gap over 10 seconds between successful fresh connections on either the public or private listener. Do not trigger a production change just for this check. A passing worker-only upgrade does not prove full-restart availability.
+**First compatible worker-only upgrade (2027-01-01).** `6403d4d0` to `e4ffae52` took 10 s. Of 6,234 fresh connections to the public port over the next 26 minutes none was refused or failed, and the longest gap between two successes was 0.38 s. The old worker kept an open dashboard on the private socket for 21 minutes and then exited by itself; three requests to the new worker on that socket answered in about 2 ms. Two model replies that spanned the swap finished. This does not prove full-restart availability.
 
 The classifier observes the managed pin, recorded process identities, installed artifacts and source/build inputs. It does **not** prove that other systemd drop-ins or environment files are unchanged. A deployment accompanied by such changes still requires the full restart mandated by the repository deployment policy, even if `--check` reports a compatible class. Scratch transaction tests are not production rollout or availability acceptance.
 
