@@ -159,8 +159,9 @@ Tailscale authentication. No old storage-name migration is needed.
 ## Roll back
 
 Restore the private Serve handler's previous backend target and verify its
-health before removing the three environment settings and restarting the
-managed service. Existing API-key clients remain usable through the ordinary
+health before removing the three environment settings. Then stop the managed
+service and start it again: systemd keeps the socket through a `restart`, and a
+stop is what closes it. Existing API-key clients remain usable through the ordinary
 listener. Do not use `tailscale serve reset`, which would remove unrelated
 handlers too. Restoring the old target restores the previous dashboard login
 behavior; it does not disable authentication.
