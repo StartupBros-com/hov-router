@@ -4923,10 +4923,11 @@ describe("deployment flow safety contracts", () => {
 		expect(source).toContain(
 			'remove_verified_source_snapshot "$REPO_ROOT" "$BOOTSTRAP_ROOT"',
 		);
-		// A second TERM or HUP (direct plus forwarded) cannot cut cleanup short.
+		// A second TERM or HUP (direct plus forwarded) cannot cut cleanup short,
+		// nor can a Ctrl-C, which would leave the service stopped halfway through.
 		const rollback = source.slice(source.indexOf("rollback_on_failure() {"));
-		expect(rollback.indexOf("trap '' TERM HUP")).toBeGreaterThan(0);
-		expect(rollback.indexOf("trap '' TERM HUP")).toBeLessThan(
+		expect(rollback.indexOf("trap '' TERM HUP INT\n")).toBeGreaterThan(0);
+		expect(rollback.indexOf("trap '' TERM HUP INT\n")).toBeLessThan(
 			rollback.indexOf("remove_verified_source_snapshot"),
 		);
 	});

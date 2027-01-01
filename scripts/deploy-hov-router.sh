@@ -306,8 +306,9 @@ rollback_on_failure() {
 	local status="$1"
 	trap - EXIT
 	# A TERM or HUP may have started this cleanup; another one (a process-group
-	# signal that step 0 also forwards) must not cut it short.
-	trap '' TERM HUP
+	# signal that step 0 also forwards) must not cut it short. Neither must a
+	# Ctrl-C: between the stop and the restart it would leave the service down.
+	trap '' TERM HUP INT
 	set +e
 
 	# Step 0's worktree. A deploy running from it removes only its own build
