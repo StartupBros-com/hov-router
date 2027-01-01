@@ -2472,9 +2472,7 @@ export function createGuard(options = {}) {
 				backend.disposeContext?.(context);
 				admission.close?.(context.id);
 				checkRecycle();
-				// A client that keeps its connection after the reply would hold the
-				// shutdown until the keep-alive timeout.
-				if (shutdownPromise) setImmediate(closeIdleConnections);
+				if (shutdownPromise) closeWhenSent(req.socket, res);
 			},
 		};
 		contexts.set(context.id, context);
@@ -3634,8 +3632,13 @@ export function createGuard(options = {}) {
 				context.abortRecycle();
 	}
 
-	function closeIdleConnections() {
-		for (const listener of listeners) listener.closeIdleConnections?.();
+	// A client that keeps its connection after its reply would hold a shutdown
+	// until the keep-alive timeout. closeIdleConnections() is no help here: Node
+	// counts a connection as idle while the end of its reply is still unsent.
+	function closeWhenSent(socket, res) {
+		const close = () => socket.end(() => socket.destroy());
+		if (res.writableFinished) close();
+		else res.once("finish", close);
 	}
 
 	let shutdownPromise = null;
@@ -3663,8 +3666,8 @@ export function createGuard(options = {}) {
 				listener.close(() => {
 					if (--remaining === 0) finish("natural", 0);
 				});
+				listener.closeIdleConnections?.();
 			}
-			closeIdleConnections();
 			endDashboardStreams();
 			timer = setTimeout(() => {
 				log("guard_force_close", {
@@ -3689,7 +3692,7 @@ export function createGuard(options = {}) {
 		setRetiring(value) {
 			draining = value;
 			if (!value) return;
-			closeIdleConnections();
+			for (const listener of listeners) listener.closeIdleConnections?.();
 			endDashboardStreams();
 		},
 		endDashboardStreams,
