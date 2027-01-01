@@ -2412,7 +2412,9 @@ exit 1
 				`  restart_with_stop_grace "$GUARD_PID" ${identity} "$PORT_ARG" ${options.graceMs} /proc ${shellQuote(shellPath(restart))}`,
 				")",
 				'echo "restart_status=$?"',
-				'if kill -0 "$GUARD_PID" 2>/dev/null; then echo "guard_alive_after_restart=1"; kill -KILL "$GUARD_PID"; fi',
+				// Not `kill -0`: a killed process still answers it while its last
+				// thread frees the memory.
+				'if process_start_ticks "$GUARD_PID" >/dev/null; then echo "guard_alive_after_restart=1"; kill -KILL "$GUARD_PID"; fi',
 				'wait "$GUARD_PID"',
 				'echo "guard_status=$?"',
 				...(options.bystander
