@@ -2472,7 +2472,8 @@ export function createGuard(options = {}) {
 				backend.disposeContext?.(context);
 				admission.close?.(context.id);
 				checkRecycle();
-				if (shutdownPromise) closeWhenSent(req.socket, res);
+				// Closing under an upload would reset it before the reply is read.
+				if (shutdownPromise && req.complete) closeWhenSent(req.socket, res);
 			},
 		};
 		contexts.set(context.id, context);
