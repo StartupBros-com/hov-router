@@ -1098,6 +1098,7 @@ export function createManagedGuard(options = {}) {
 					child.once("exit", (code) => resolve(code === 0));
 				});
 			const listenPublic = async (port, host) => {
+				if (stopping) throw failure("GUARD_STOPPING");
 				const fd = heldListener();
 				if (fd !== null) {
 					try {
