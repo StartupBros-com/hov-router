@@ -2472,6 +2472,9 @@ export function createGuard(options = {}) {
 				backend.disposeContext?.(context);
 				admission.close?.(context.id);
 				checkRecycle();
+				// A client that keeps its connection after the reply would hold the
+				// shutdown until the keep-alive timeout.
+				if (shutdownPromise) setImmediate(closeIdleConnections);
 			},
 		};
 		contexts.set(context.id, context);
@@ -3631,6 +3634,10 @@ export function createGuard(options = {}) {
 				context.abortRecycle();
 	}
 
+	function closeIdleConnections() {
+		for (const listener of listeners) listener.closeIdleConnections?.();
+	}
+
 	let shutdownPromise = null;
 	function shutdown(signal, { exitProcess = false } = {}) {
 		if (shutdownPromise) return shutdownPromise;
@@ -3656,8 +3663,8 @@ export function createGuard(options = {}) {
 				listener.close(() => {
 					if (--remaining === 0) finish("natural", 0);
 				});
-				listener.closeIdleConnections?.();
 			}
+			closeIdleConnections();
 			endDashboardStreams();
 			timer = setTimeout(() => {
 				log("guard_force_close", {
@@ -3682,7 +3689,7 @@ export function createGuard(options = {}) {
 		setRetiring(value) {
 			draining = value;
 			if (!value) return;
-			for (const listener of listeners) listener.closeIdleConnections?.();
+			closeIdleConnections();
 			endDashboardStreams();
 		},
 		endDashboardStreams,
