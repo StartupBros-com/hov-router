@@ -2472,6 +2472,8 @@ export function createGuard(options = {}) {
 				backend.disposeContext?.(context);
 				admission.close?.(context.id);
 				checkRecycle();
+				// Closing under an upload would reset it before the reply is read.
+				if (shutdownPromise && req.complete) closeWhenSent(req.socket, res);
 			},
 		};
 		contexts.set(context.id, context);
@@ -3629,6 +3631,15 @@ export function createGuard(options = {}) {
 		for (const context of contexts.values())
 			if (context.dashboardStream && context.generation != null)
 				context.abortRecycle();
+	}
+
+	// A client that keeps its connection after its reply would hold a shutdown
+	// until the keep-alive timeout. closeIdleConnections() is no help here: Node
+	// counts a connection as idle while the end of its reply is still unsent.
+	function closeWhenSent(socket, res) {
+		const close = () => socket.end(() => socket.destroy());
+		if (res.writableFinished) close();
+		else res.once("finish", close);
 	}
 
 	let shutdownPromise = null;
