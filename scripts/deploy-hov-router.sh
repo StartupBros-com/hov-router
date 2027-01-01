@@ -141,9 +141,12 @@ GUARD_HEALTH_JSON=""
 poll_stack_health() {
 	PROXY_HEALTH_JSON=""
 	GUARD_HEALTH_JSON=""
-	for _ in $(seq 1 "$HEALTH_WAIT_SECS"); do
-		PROXY_HEALTH_JSON="$(curl -sf "$HEALTH_URL" 2>/dev/null || true)"
-		GUARD_HEALTH_JSON="$(curl -sf "$GUARD_HEALTH_URL" 2>/dev/null || true)"
+	# A held port takes the connection before any guard answers it, so each
+	# look needs its own limit.
+	local deadline=$((SECONDS + HEALTH_WAIT_SECS))
+	while ((SECONDS < deadline)); do
+		PROXY_HEALTH_JSON="$(curl -sf --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
+		GUARD_HEALTH_JSON="$(curl -sf --max-time 5 "$GUARD_HEALTH_URL" 2>/dev/null || true)"
 		if [[ -n "$PROXY_HEALTH_JSON" && -n "$GUARD_HEALTH_JSON" ]]; then
 			return 0
 		fi
@@ -786,8 +789,8 @@ echo "==> Updating systemd pin ($PIN)…"
 # Capture the pre-deploy runtime before arming rollback. A legacy first
 # deployment may not expose complete runtime identity; any later rollback will
 # hard-fail rather than claim an unproven restore.
-PRIOR_PROXY_HEALTH_JSON="$(curl -sf "$HEALTH_URL" 2>/dev/null || true)"
-PRIOR_GUARD_HEALTH_JSON="$(curl -sf "$GUARD_HEALTH_URL" 2>/dev/null || true)"
+PRIOR_PROXY_HEALTH_JSON="$(curl -sf --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
+PRIOR_GUARD_HEALTH_JSON="$(curl -sf --max-time 5 "$GUARD_HEALTH_URL" 2>/dev/null || true)"
 
 PIN_BACKUP="${PIN}.bak-$(date -u +%Y%m%dT%H%M%SZ)-${SHORT}"
 sudo cp --preserve=all "$PIN" "$PIN_BACKUP"

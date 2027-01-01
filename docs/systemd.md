@@ -268,7 +268,9 @@ drop-in sets `RuntimeDirectory=hov-router` and `RuntimeDirectoryMode=0700`,
 so that directory is `/run/hov-router/hov-router-control.*`: `/run` is not on
 the disk, and a runner started while the disk is full can still make it.
 systemd creates `/run/hov-router` for the unit's user before each start and
-removes it at each stop. A runner that is given no runtime directory uses
+removes it at each stop. The drop-in also has systemd keep the guard's public
+listener while the unit restarts; see
+[full-restart deploys](deployment.md#full-restart-deploys). A runner that is given no runtime directory uses
 `TMPDIR` (`/tmp` by default), as every runner did before.
 
 The deploy listener starts once the stack is ready and writes the record a

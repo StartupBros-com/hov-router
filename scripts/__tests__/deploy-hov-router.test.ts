@@ -593,6 +593,8 @@ describe("render_systemd_pin", () => {
 				"RestartPreventExitStatus=143 78",
 				"RuntimeDirectory=hov-router",
 				"RuntimeDirectoryMode=0700",
+				"NotifyAccess=all",
+				"FileDescriptorStoreMax=1",
 				"ExecStart=",
 				`ExecStart=${runnerScriptFixture}`,
 				"# END hov-router managed deployment",
@@ -2225,23 +2227,33 @@ describe("restart_with_stop_grace", () => {
 		// never starts its shutdown at all.
 		writeFileSync(
 			guard,
-			`import { writeFileSync } from "node:fs";
+			`import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 const [mode, exitDelayMs, readyFile] = process.argv.slice(2);
 const held = [];
+const listener = process.env.HOLD_LISTENER;
+const keepOpen = () => listener && spawn("sleep", ["20"], {
+  detached: true,
+  stdio: ["ignore", "ignore", "ignore", server._handle.fd],
+}).unref();
 const server = createServer((socket) => {
   socket.on("error", () => {});
   held.push(socket);
   writeFileSync(readyFile, String(server.address().port));
 });
 server.listen(0, "127.0.0.1", () => {
+  keepOpen();
   const client = connect(server.address().port, "127.0.0.1");
   client.on("error", () => {});
   held.push(client);
 });
 process.on("SIGTERM", () => {
   if (mode === "deaf") return;
+  const { port } = server.address();
   server.close();
+  // Connections nobody accepts yet; they wait for the next guard.
+  if (listener) for (let i = 0; i < 3; i++) connect(port, "127.0.0.1").on("error", () => {});
   if (mode === "stubborn") return;
   setTimeout(() => process.exit(0), Number(exitDelayMs));
 });
@@ -2282,6 +2294,7 @@ exit 1
 		restartWaitPolls?: number;
 		breakSsOnRestart?: boolean;
 		bystander?: boolean;
+		heldListener?: boolean;
 	}) {
 		if (!Bun.which("ss")) throw new Error("ss (iproute2) not found on PATH");
 		const dir = tempDir();
@@ -2308,7 +2321,7 @@ exit 1
 							waitFor(bystanderReady),
 						]
 					: []),
-				`${node} ${guardScript} ${options.mode} ${options.exitDelayMs ?? 0} ${ready} &`,
+				`${options.heldListener ? "HOLD_LISTENER=1 " : ""}${node} ${guardScript} ${options.mode} ${options.exitDelayMs ?? 0} ${ready} &`,
 				"export GUARD_PID=$!",
 				waitFor(ready),
 				`GUARD_PORT="$(cat ${ready})"`,
@@ -2372,6 +2385,20 @@ exit 1
 		expect(stdout).toContain("guard_status=137");
 		expect(stdout).toContain("bystander_alive=1");
 		expect(elapsedMs).toBeLessThan(4_000);
+	});
+
+	test("times the guard's own listener when systemd keeps the port open", () => {
+		const { stdout } = run({
+			mode: "stubborn",
+			graceMs: 300,
+			heldListener: true,
+		});
+		expect(stdout).toContain("stopped listening and is draining");
+		// The three connections waiting for the next guard are not cut, so they
+		// are not counted.
+		expect(stdout).toContain("cutting it with 1 connection(s) open");
+		expect(stdout).toContain("restart_status=0");
+		expect(stdout).toContain("guard_status=137");
 	});
 
 	test("leaves a guard that drains within the grace alone", () => {
@@ -5428,6 +5455,8 @@ test("a rendered pin with the runtime directory passes the checks a deploy runs 
 	const rendered = readFileSync(output, "utf8").split("\n");
 	expect(rendered).toContain("RuntimeDirectory=hov-router");
 	expect(rendered).toContain("RuntimeDirectoryMode=0700");
+	expect(rendered).toContain("NotifyAccess=all");
+	expect(rendered).toContain("FileDescriptorStoreMax=1");
 
 	// The structure check every later deploy starts with, and the timing
 	// check this deploy makes before the pin is installed.

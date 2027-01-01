@@ -605,6 +605,13 @@ render_systemd_pin() {
 		# given one uses TMPDIR, as every runner did before.
 		printf 'RuntimeDirectory=%s\n' "$runtime_directory"
 		printf 'RuntimeDirectoryMode=%s\n' "$runtime_directory_mode"
+		# One descriptor: the guard's public listener, which it hands over with
+		# systemd-notify. systemd keeps it while the unit restarts, so new
+		# connections wait for the next guard instead of being refused (#1101),
+		# and drops it on a stop or when a pin without these lines is loaded.
+		# The sender is not the main process, hence all.
+		printf '%s\n' "NotifyAccess=all"
+		printf '%s\n' "FileDescriptorStoreMax=1"
 		printf '%s\n' "ExecStart="
 		printf 'ExecStart=%s\n' "$runner"
 		printf '%s\n' "$managed_end"
@@ -1813,29 +1820,28 @@ process_start_ticks() {
 	printf '%s\n' "${20}"
 }
 
-# Established TCP connections on a local port, or "an unknown number of".
-count_established_connections() {
+# Connections a process of this user holds on a local port, or "an unknown
+# number of". One that waits in the queue of a listener systemd holds belongs to
+# no process yet; the next guard takes it.
+count_held_connections() {
 	local port="$1" lines
-	if [[ "$port" =~ ^[0-9]+$ ]] && lines="$(ss -Htn state established "( sport = :$port )" 2>/dev/null)"; then
-		if [[ -z "$lines" ]]; then
-			printf '0\n'
-		else
-			printf '%s\n' "$lines" | wc -l | tr -d ' '
-		fi
+	if [[ "$port" =~ ^[0-9]+$ ]] && lines="$(ss -Htnp state established "( sport = :$port )" 2>/dev/null)"; then
+		grep -c 'users:' <<<"$lines" || true
 	else
 		printf 'an unknown number of\n'
 	fi
 }
 
-# Whether anything listens on a local TCP port: 0 when something does, 1 when
-# nothing does, 2 when that is unknown (not a port number, or no working ss).
-# Not listening is a normal answer, so call this only where a nonzero status
-# cannot trip errexit.
-tcp_port_listening() {
-	local port="$1" lines
-	[[ "$port" =~ ^[0-9]+$ ]] || return 2
-	lines="$(ss -Hltn "( sport = :$port )" 2>/dev/null)" || return 2
-	[[ -n "$lines" ]]
+# Whether a process of this user listens on a local TCP port: 0 when it does, 1
+# when it does not, 2 when that is unknown (not a port number, or no working
+# ss). The port alone does not tell: systemd can keep the listener open after
+# the guard has closed its own copy. Not listening is a normal answer, so call
+# this only where a nonzero status cannot trip errexit.
+process_listening() {
+	local pid="$1" port="$2" lines
+	[[ "$pid" =~ ^[0-9]+$ && "$port" =~ ^[0-9]+$ ]] || return 2
+	lines="$(ss -Hltnp "( sport = :$port )" 2>/dev/null)" || return 2
+	[[ "$lines" == *"pid=$pid,"* ]]
 }
 
 # Run a full-restart command, giving the guard that is running now at most
@@ -1843,15 +1849,16 @@ tcp_port_listening() {
 #
 # `systemctl restart` stops the unit before it starts it. The guard's terminal
 # shutdown closes its listener first, then waits up to GUARD_SHUTDOWN_GRACE_MS
-# (600 s) for open streams, and every new connection is refused until the
-# slowest stream ends. Claude Code retries a refused connection for about 9
-# minutes and then ends the turn; the 600 s drain on 2026-12-01 ended 7 turns
-# that way. A stream cut mid-response also ends its turn ("Connection lost
-# mid-response"), so the grace is as long as the retry budget allows with room
-# to spare, not as short as possible.
+# (600 s) for open streams. Until the new guard listens, every new connection
+# waits in the queue of the listener systemd holds, or is refused when systemd
+# holds none (a guard from before #1101, or systemd before 254). Claude Code
+# retries a refused connection for about 9 minutes and then ends the turn; the
+# 600 s drain on 2026-12-01 ended 7 turns that way. A stream cut mid-response
+# also ends its turn ("Connection lost mid-response"), so the grace is as long
+# as the retry budget allows with room to spare, not as short as possible.
 #
-# The clock starts when the guard's port stops listening, which is when the
-# refusals start and is after the runner has asked the guard to stop, so even
+# The clock starts when the guard itself stops listening, which is when the
+# waiting starts and is after the runner has asked the guard to stop, so even
 # a zero grace never kills a guard the runner still expects to be serving.
 # Once grace_ms has passed, the guard is SIGKILLed if its PID, start time and
 # script still match. Only that one process is signalled, after the
@@ -1878,7 +1885,7 @@ restart_with_stop_grace() {
 	fi
 	local guard_start=""
 	if verify_process_start_identity "$guard_pid" "$guard_script" "$proc_root" 2>/dev/null \
-		&& tcp_port_listening "$guard_port"; then
+		&& process_listening "$guard_pid" "$guard_port"; then
 		guard_start="$(process_start_ticks "$guard_pid" "$proc_root")" || guard_start=""
 	fi
 	if [[ -z "$guard_start" ]]; then
@@ -1901,7 +1908,7 @@ restart_with_stop_grace() {
 		[[ "$(process_start_ticks "$guard_pid" "$proc_root" 2>/dev/null)" == "$guard_start" ]] || break
 		if [[ -z "$drain_started_ms" ]]; then
 			listening=0
-			tcp_port_listening "$guard_port" || listening=$?
+			process_listening "$guard_pid" "$guard_port" || listening=$?
 			if ((listening == 1)); then
 				drain_started_ms="$(deploy_epoch_ms)"
 				echo "==> The old guard (pid $guard_pid) stopped listening and is draining."
@@ -1913,7 +1920,7 @@ restart_with_stop_grace() {
 		if [[ -n "$drain_started_ms" ]] && (($(deploy_epoch_ms) - drain_started_ms >= grace_ms)); then
 			if verify_process_start_identity "$guard_pid" "$guard_script" "$proc_root" 2>/dev/null \
 				&& [[ "$(process_start_ticks "$guard_pid" "$proc_root" 2>/dev/null)" == "$guard_start" ]]; then
-				open="$(count_established_connections "$guard_port")"
+				open="$(count_held_connections "$guard_port")"
 				echo "==> The old guard (pid $guard_pid) was still draining ${grace_ms}ms after it stopped listening; cutting it with $open connection(s) open."
 				kill -KILL "$guard_pid" 2>/dev/null \
 					|| echo "WARNING: could not signal the old guard (pid $guard_pid); its drain keeps the full grace." >&2

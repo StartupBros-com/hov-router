@@ -1,4 +1,4 @@
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
 	accessSync,
@@ -36,6 +36,13 @@ import {
 	ownerClosure,
 	workerBootstrapSupersedes,
 } from "./hov-router-deployment-transaction.mjs";
+
+// The name systemd keeps the public listener under while the unit restarts.
+const HELD_LISTENER = "hov-router-public";
+// Room for every session and health probe that comes by during a long drain, and
+// fewer than the admission capacity, past which transfer() drops sockets. The
+// kernel caps it at net.core.somaxconn.
+const LISTEN_BACKLOG = 4096;
 
 // Stable owner imports no versioned request handlers. Worker artifacts may live
 // in another immutable directory; their own relative imports stay with them.
@@ -1063,6 +1070,52 @@ export function createManagedGuard(options = {}) {
 						resolve();
 					});
 				});
+			// systemd can keep a copy of the public listener while the unit restarts
+			// (FileDescriptorStoreMax= in the pin), so new connections wait in its
+			// queue for the next guard instead of being refused (#1101). It gives the
+			// copy to the runner, and the runner's children inherit the descriptor.
+			const heldListener = () => {
+				if (env.LISTEN_PID !== String(process.ppid)) return null;
+				const index = (env.LISTEN_FDNAMES ?? "")
+					.split(":")
+					.slice(0, Number(env.LISTEN_FDS) || 0)
+					.indexOf(HELD_LISTENER);
+				return index < 0 ? null : 3 + index;
+			};
+			const notifySystemd = (args, ...fds) =>
+				new Promise((resolve) => {
+					const child = spawn("systemd-notify", args, {
+						env,
+						stdio: ["ignore", "ignore", "ignore", ...fds],
+						timeout: 5000,
+					});
+					child.once("error", () => resolve(false));
+					child.once("exit", (code) => resolve(code === 0));
+				});
+			const listenPublic = async (port, host) => {
+				const fd = heldListener();
+				if (fd !== null) {
+					try {
+						await bind(server, { fd, backlog: LISTEN_BACKLOG });
+						if (server.address()?.port === port) return "inherited";
+						await new Promise((resolve) => server.close(resolve));
+					} catch {
+						// Not a listener after all; open the port as on a first start.
+					}
+				}
+				// A copy the runner was not given is from a guard that died in this
+				// runner's lifetime. It would keep the port taken, so it goes first.
+				if (env.NOTIFY_SOCKET)
+					await notifySystemd(["FDSTOREREMOVE=1", `FDNAME=${HELD_LISTENER}`]);
+				await bind(server, { port, host, backlog: LISTEN_BACKLOG });
+				const held =
+					env.NOTIFY_SOCKET &&
+					(await notifySystemd(
+						["--fd=3", `--fdname=${HELD_LISTENER}`],
+						server._handle.fd,
+					));
+				return held ? "held" : "not_held";
+			};
 			if (privateServer) {
 				const parent = lstatSync(dirname(privatePath));
 				if (
@@ -1083,11 +1136,11 @@ export function createManagedGuard(options = {}) {
 				await bind(backend.controlServer, backend.controlSocketPath);
 				chmodSync(backend.controlSocketPath, 0o600);
 			}
-			await bind(
-				server,
+			const acrossRestarts = await listenPublic(
 				number("listenPort", "GUARD_PORT", 8788),
 				options.listenHost ?? env.GUARD_HOST ?? "127.0.0.1",
 			);
+			log("guard_listening", { ...server.address(), acrossRestarts });
 			return server.address();
 		} catch (error) {
 			await shutdown("startup");
