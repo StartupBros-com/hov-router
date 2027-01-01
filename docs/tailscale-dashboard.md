@@ -115,8 +115,9 @@ and shutdown lifecycle rather than bypassing it.
    check otherwise reports backend-only: an existing runner cannot inherit new
    environment values.
 2. Verify the ordinary guard `/health` endpoint is healthy and that the private
-   socket exists with the expected ownership and permissions. A pre-existing
-   socket or file at that path is not overwritten. Resolve it deliberately if
+   socket exists with the expected ownership and permissions. A file at
+   that path, or a socket that something still answers on, is not overwritten;
+   a leftover socket that refuses connections is replaced. Resolve it deliberately if
    startup reports it; never delete an unidentified path to make startup pass.
 3. Point only the intended private HTTPS handler at the socket. Tailscale versions
    with Unix-socket Serve support accept:
