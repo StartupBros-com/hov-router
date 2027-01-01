@@ -40,8 +40,14 @@ const guard = createManagedGuard({
 	shutdownGraceMs: 2000,
 	logger() {},
 });
-process.on("SIGTERM", () => guard.shutdown("test").then(() => process.exit(0)));
-console.log("READY " + (await guard.listen()).port);
+if (process.env.TEST_STOP_EARLY) {
+	setTimeout(() => guard.shutdown("test").then(() => console.log("DOWN")), 500);
+	setTimeout(() => process.exit(0), 20_000);
+	guard.listen().catch(() => {});
+} else {
+	process.on("SIGTERM", () => guard.shutdown("test").then(() => process.exit(0)));
+	console.log("READY " + (await guard.listen()).port);
+}
 `,
 );
 const runner = file(
@@ -224,6 +230,23 @@ describe("the public listener across a restart of the unit", () => {
 		copy.close();
 		expect(await host.line("READY")).toBe(port);
 		expect(await ask(port)).toBe(OK);
+	}, 30_000);
+
+	test("a guard told to stop while it waits for the port does not open it", async () => {
+		const copy = createServer();
+		await new Promise<void>((resolve) =>
+			copy.listen(0, "127.0.0.1", () => resolve()),
+		);
+		const { port } = copy.address() as AddressInfo;
+		const host = run(guardScript, {
+			TEST_PORT: String(port),
+			TEST_STOP_EARLY: "1",
+			NOTIFY_SOCKET: "/held/by/the/stand-in",
+		});
+		await host.line("DOWN");
+		copy.close();
+		await Bun.sleep(300);
+		expect(await ask(port)).toBe("ECONNREFUSED");
 	}, 30_000);
 
 	test("without systemd, or when it refuses, the guard serves as before", async () => {

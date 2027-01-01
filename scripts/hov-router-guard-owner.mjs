@@ -1064,11 +1064,16 @@ export function createManagedGuard(options = {}) {
 			});
 			const bind = (listener, ...args) =>
 				new Promise((resolve, reject) => {
-					listener.once("error", reject);
-					listener.listen(...args, () => {
-						listener.off("error", reject);
+					const onListening = () => {
+						listener.off("error", onError);
 						resolve();
-					});
+					};
+					const onError = (error) => {
+						listener.off("listening", onListening);
+						reject(error);
+					};
+					listener.once("error", onError);
+					listener.listen(...args, onListening);
 				});
 			// systemd can keep a copy of the public listener while the unit restarts
 			// (FileDescriptorStoreMax= in the pin), so new connections wait in its
@@ -1108,6 +1113,7 @@ export function createManagedGuard(options = {}) {
 				if (env.NOTIFY_SOCKET)
 					await notifySystemd(["FDSTOREREMOVE=1", `FDNAME=${HELD_LISTENER}`]);
 				for (const until = Date.now() + 2000; ; ) {
+					if (stopping) throw failure("GUARD_STOPPING");
 					try {
 						await bind(server, { port, host, backlog: LISTEN_BACKLOG });
 						break;
