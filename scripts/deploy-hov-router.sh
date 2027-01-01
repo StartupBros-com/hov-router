@@ -385,7 +385,7 @@ NODE
 		fi
 		if [[ "$SERVICE_RESTART_ATTEMPTED" == "0" ]]; then
 			echo "==> Restored prior pin before any service restart; live process was left untouched." >&2
-		elif ! restart_with_deploy_stop_grace sudo systemctl restart hov-router.service \
+		elif ! restart_with_deploy_stop_grace restart_restored_service "$PIN" \
 			|| ! poll_stack_health \
 			|| ! restored_runner_path="$(
 				node -e '

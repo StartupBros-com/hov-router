@@ -2072,6 +2072,38 @@ describe("validate_bun_runtime_version", () => {
 	});
 });
 
+describe("restart under a restored pin", () => {
+	test.each([
+		[
+			"clears what a failed guard left when the old pin does not keep it",
+			"[Service]\n",
+			["stop", "clean --what=runtime", "restart"],
+		],
+		[
+			"leaves held listeners alone when the old pin keeps them",
+			"[Service]\nRuntimeDirectoryPreserve=restart\n",
+			["restart"],
+		],
+	])("%s", (_name, text, expected) => {
+		const pin = join(tempDir(), "pin.conf");
+		writeFileSync(pin, text);
+		const result = bash(
+			[
+				`source ${shellQuote(helperScriptForShell)}`,
+				'sudo() { "$@"; }',
+				// A unit without a runtime directory fails the clean; the restart
+				// still has to happen.
+				'systemctl() { echo "systemctl $*"; [[ "$1" != clean ]]; }',
+				`restart_restored_service ${shellQuote(shellPath(pin))}`,
+			].join("\n"),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout.toString().trim().split("\n")).toEqual(
+			expected.map((verb) => `systemctl ${verb} hov-router.service`),
+		);
+	});
+});
+
 describe("rollback identity proof", () => {
 	test("accepts complete rollback identity and rejects missing identity", () => {
 		const proxy = '{"git_sha":"old"}';
@@ -2548,7 +2580,7 @@ describe("deploy stop grace wiring", () => {
 	test("both full restarts go through the stop grace, and the grace is validated first", () => {
 		const source = readFileSync(deployScript, "utf8");
 		const restarts = source.match(
-			/restart_with_deploy_stop_grace sudo systemctl restart hov-router\.service/g,
+			/restart_with_deploy_stop_grace (?:sudo systemctl restart hov-router\.service|restart_restored_service "\$PIN")/g,
 		);
 		expect(restarts).toHaveLength(2);
 		expect(source).not.toMatch(

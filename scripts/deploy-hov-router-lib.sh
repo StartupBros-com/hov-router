@@ -1935,6 +1935,24 @@ restart_with_stop_grace() {
 	return "$restart_status"
 }
 
+# Restart the service under the pin a rollback has restored and loaded. A unit
+# that was waiting to restart itself has no process left to stop, so systemd
+# keeps its runtime directory, and in it the Tailscale socket of the guard that
+# failed. A guard from before #1101 refuses to start while that socket is there.
+# Its pin does not ask for the directory to be kept, so it is removed first.
+restart_restored_service() {
+	if [[ "$#" -ne 1 ]]; then
+		echo "restart_restored_service requires: pin" >&2
+		return 2
+	fi
+	if ! sudo grep -qx 'RuntimeDirectoryPreserve=restart' "$1"; then
+		sudo systemctl stop hov-router.service
+		sudo systemctl clean --what=runtime hov-router.service \
+			|| echo "==> systemd had no runtime directory to remove." >&2
+	fi
+	sudo systemctl restart hov-router.service
+}
+
 artifact_module_set_matches() {
  [[ "$#" -ge 2 && -d "$1" && ! -L "$1" ]] || return 1
  local dir="$1" entry count
