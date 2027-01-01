@@ -1811,3 +1811,123 @@ for (const managed of [true, false]) {
 		}
 	}, 20000);
 }
+
+// A dashboard's live feed never ends by itself. Left open, one held a stopping
+// guard for its whole grace with the port closed (#1101).
+for (const managed of [true, false]) {
+	test(`${managed ? "managed" : "standalone"} shutdown ends dashboard streams and still finishes a model stream`, async () => {
+		let model;
+		const upstream = http.createServer((req, res) => {
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write("event: connected\n\n");
+			if (req.url === "/v1/messages") model = res;
+		});
+		await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+		const guard = (managed ? createManagedGuard : createGuard)({
+			listenPort: 0,
+			shutdownGraceMs: 5000,
+			upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+			logger() {},
+		});
+		try {
+			const base = `http://127.0.0.1:${(await guard.listen()).port}`;
+			const open = async (path) => {
+				const reader = (await fetch(base + path)).body.getReader();
+				await reader.read();
+				return reader;
+			};
+			const drain = async (reader) => {
+				let text = "";
+				try {
+					for (let next; !(next = await reader.read()).done; )
+						text += new TextDecoder().decode(next.value);
+				} catch {
+					return "cut";
+				}
+				return text;
+			};
+			const feeds = await Promise.all(
+				[
+					"/api/requests/stream",
+					"/api/alerts/stream",
+					"/api/logs/stream?level=info",
+				].map(open),
+			);
+			const answer = await open("/v1/messages");
+			let stopped = false;
+			const stopping = guard.shutdown("test").then((result) => {
+				stopped = true;
+				return result;
+			});
+			// Every feed is gone while the model stream still holds the drain.
+			await Promise.all(feeds.map(drain));
+			expect(stopped).toBe(false);
+			model.end("event: message_stop\ndata: {}\n\n");
+			expect(await drain(answer)).toContain("message_stop");
+			expect((await stopping).outcome).toBe("natural");
+		} finally {
+			model?.end();
+			await guard.shutdown("test");
+			upstream.closeAllConnections();
+			await new Promise((resolve) => upstream.close(resolve));
+		}
+	}, 15000);
+}
+
+test("a backend swap and a worker swap end dashboard streams, so the old side retires at once", async () => {
+	const upstream = http.createServer((_req, res) => {
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.write("event: connected\n\n");
+	});
+	await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+	const guard = createManagedGuard({
+		listenPort: 0,
+		shutdownGraceMs: 5000,
+		upstreamBase: `http://127.0.0.1:${upstream.address().port}`,
+		verifyReplacement: async () => ({ pid: process.pid, startTime: "fixture" }),
+		logger() {},
+	});
+	try {
+		const url = `http://127.0.0.1:${(await guard.listen()).port}/api/requests/stream`;
+		const open = async () => {
+			const reader = (await fetch(url)).body.getReader();
+			await reader.read();
+			return reader;
+		};
+		const ended = async (reader) => {
+			try {
+				while (!(await reader.read()).done) {}
+			} catch {}
+			return true;
+		};
+		const first = await open();
+		expect((await guard.recycle.fence(1)).ok).toBe(true);
+		expect(await ended(first)).toBe(true);
+		// A browser reconnecting during the swap waits for the new backend.
+		const reconnected = open();
+		expect(
+			(
+				await guard.recycle.attach({
+					generation: 2,
+					correlationSecret: Buffer.alloc(32, 12).toString("base64url"),
+				})
+			).ok,
+		).toBe(true);
+		expect((await guard.recycle.retire(1)).outcome).toBe("natural");
+		const second = await reconnected;
+
+		const [before] = guard.state.workers;
+		const next = await guard.prepareWorker();
+		expect(guard.selectWorker(next.id).ok).toBe(true);
+		expect((await guard.releaseRetiring(before.id)).ok).toBe(true);
+		expect(await ended(second)).toBe(true);
+		const deadline = Date.now() + 3000;
+		while (guard.state.workers.length > 1 && Date.now() < deadline)
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(guard.state.workers.map((worker) => worker.id)).toEqual([next.id]);
+	} finally {
+		await guard.shutdown("test");
+		upstream.closeAllConnections();
+		await new Promise((resolve) => upstream.close(resolve));
+	}
+}, 15000);

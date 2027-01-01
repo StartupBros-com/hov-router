@@ -722,6 +722,13 @@ export function isDrainAdmissibleRead(req) {
 	);
 }
 
+// A dashboard's live feed never ends by itself, and the browser reopens it
+// after a cut. Nothing else the guard forwards is both.
+function isDashboardStream(req) {
+	const path = (req.url || "").split("?", 1)[0];
+	return path.startsWith("/api/") && path.endsWith("/stream");
+}
+
 function requiresAnthropicMessageStop(req) {
 	return (req.url || "").split("?", 1)[0] === "/v1/messages";
 }
@@ -2381,6 +2388,7 @@ export function createGuard(options = {}) {
 			id: randomUUID(),
 			generation: null,
 			drainAdmissible: isDrainAdmissibleRead(req),
+			dashboardStream: isDashboardStream(req),
 			queueKey: deriveQueueKey(req.headers, queueKeySalt),
 			abortRecycle() {
 				abortOwner.record("maintenance", "recycle");
@@ -3614,6 +3622,15 @@ export function createGuard(options = {}) {
 		}
 	}
 
+	// Every wait for open requests to finish (a shutdown, a backend swap, a
+	// retiring worker) would otherwise last its whole grace for one open
+	// dashboard. One still waiting for a backend holds nothing, so it stays.
+	function endDashboardStreams() {
+		for (const context of contexts.values())
+			if (context.dashboardStream && context.generation != null)
+				context.abortRecycle();
+	}
+
 	let shutdownPromise = null;
 	function shutdown(signal, { exitProcess = false } = {}) {
 		if (shutdownPromise) return shutdownPromise;
@@ -3641,6 +3658,7 @@ export function createGuard(options = {}) {
 				});
 				listener.closeIdleConnections?.();
 			}
+			endDashboardStreams();
 			timer = setTimeout(() => {
 				log("guard_force_close", {
 					signal,
@@ -3663,9 +3681,11 @@ export function createGuard(options = {}) {
 		rotateTransport: () => upstreamTransport?.rotate(),
 		setRetiring(value) {
 			draining = value;
-			if (value)
-				for (const listener of listeners) listener.closeIdleConnections?.();
+			if (!value) return;
+			for (const listener of listeners) listener.closeIdleConnections?.();
+			endDashboardStreams();
 		},
+		endDashboardStreams,
 		listen,
 		shutdown,
 		recycle: {
