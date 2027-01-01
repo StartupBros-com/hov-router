@@ -9,7 +9,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { connect } from "node:net";
+import { type AddressInfo, connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -207,6 +207,23 @@ describe("the public listener across a restart of the unit", () => {
 		expect(removed).toStartWith(`FDSTOREREMOVE=1 FDNAME=${NAME} `);
 		expect(stored).toStartWith(`--fd=3 --fdname=${NAME} socket:[`);
 		expect(more).toEqual([]);
+	}, 30_000);
+
+	test("the guard waits for systemd to close the copy it was told to drop", async () => {
+		const copy = createServer();
+		await new Promise<void>((resolve) =>
+			copy.listen(0, "127.0.0.1", () => resolve()),
+		);
+		const { port } = copy.address() as AddressInfo;
+		const host = run(guardScript, {
+			TEST_PORT: String(port),
+			NOTIFY_SOCKET: "/held/by/the/stand-in",
+		});
+		while (notified().length === 0) await Bun.sleep(5);
+		await Bun.sleep(300);
+		copy.close();
+		expect(await host.line("READY")).toBe(port);
+		expect(await ask(port)).toBe(OK);
 	}, 30_000);
 
 	test("without systemd, or when it refuses, the guard serves as before", async () => {

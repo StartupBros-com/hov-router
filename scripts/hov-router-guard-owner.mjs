@@ -1107,7 +1107,21 @@ export function createManagedGuard(options = {}) {
 				// runner's lifetime. It would keep the port taken, so it goes first.
 				if (env.NOTIFY_SOCKET)
 					await notifySystemd(["FDSTOREREMOVE=1", `FDNAME=${HELD_LISTENER}`]);
-				await bind(server, { port, host, backlog: LISTEN_BACKLOG });
+				for (const until = Date.now() + 2000; ; ) {
+					try {
+						await bind(server, { port, host, backlog: LISTEN_BACKLOG });
+						break;
+					} catch (error) {
+						// systemd closes the copy a moment after it drops it.
+						if (
+							!env.NOTIFY_SOCKET ||
+							error.code !== "EADDRINUSE" ||
+							Date.now() >= until
+						)
+							throw error;
+						await new Promise((resolve) => setTimeout(resolve, 50));
+					}
+				}
 				const held =
 					env.NOTIFY_SOCKET &&
 					(await notifySystemd(

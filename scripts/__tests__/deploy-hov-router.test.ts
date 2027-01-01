@@ -2216,6 +2216,42 @@ describe("process start identity", () => {
 // command stands in for `systemctl restart`: it sends the guard TERM and waits
 // for it to exit, for at most 4 s, like a unit stop. A guard that ignores TERM
 // therefore holds the "restart" until the grace cuts it (#1101).
+test("the health poll gives up on a port that takes connections and never answers", async () => {
+	// What a deploy meets while systemd holds the port and no guard runs (#1101).
+	const held = spawn(
+		"node",
+		[
+			"-e",
+			`const s = require("node:net").createServer();
+s.listen(0, "127.0.0.1", () => {
+	require("node:fs").writeSync(1, s.address().port + "\\n");
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+	process.exit();
+});`,
+		],
+		{ stdio: ["ignore", "pipe", "inherit"] },
+	);
+	try {
+		const port = await new Promise<string>((resolve) =>
+			held.stdout.once("data", (chunk) => resolve(String(chunk).trim())),
+		);
+		const source = readFileSync(deployScript, "utf8");
+		const start = source.indexOf("poll_stack_health() {");
+		const began = Date.now();
+		const result = bash(
+			[
+				source.slice(start, source.indexOf("\n}\n", start) + 3),
+				`HEALTH_URL=http://127.0.0.1:${port}/health GUARD_HEALTH_URL=http://127.0.0.1:${port}/_guard/health HEALTH_WAIT_SECS=1`,
+				"poll_stack_health || echo gave-up",
+			].join("\n"),
+		);
+		expect(result.stdout.toString()).toBe("gave-up\n");
+		expect(Date.now() - began).toBeLessThan(25_000);
+	} finally {
+		held.kill("SIGKILL");
+	}
+}, 60_000);
+
 describe("restart_with_stop_grace", () => {
 	function writeFixtures(dir: string) {
 		const guard = join(dir, "guard.mjs");
