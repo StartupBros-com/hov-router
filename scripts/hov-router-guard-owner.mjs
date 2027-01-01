@@ -4,10 +4,13 @@ import {
 	accessSync,
 	constants,
 	chmodSync,
+	fstatSync,
 	lstatSync,
 	readFileSync,
+	readlinkSync,
 	renameSync,
 	rmSync,
+	symlinkSync,
 } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import net from "node:net";
@@ -1159,22 +1162,34 @@ export function createManagedGuard(options = {}) {
 			if (privateServer) {
 				const parent = lstatSync(dirname(privatePath));
 				const target = () => lstatSync(privatePath, { throwIfNoEntry: false });
-				const isSocket = () => target()?.isSocket() === true;
 				if (
 					!isAbsolute(privatePath) ||
 					Buffer.byteLength(privatePath) > 107 ||
 					!parent.isDirectory() ||
 					parent.uid !== process.geteuid() ||
 					(parent.mode & 0o7777) !== 0o700 ||
-					(target() && !isSocket())
+					target()?.isSocket() === false
 				)
 					throw new Error(
 						"Tailscale socket requires a private owned 0700 directory and a path that is unused or a socket",
 					);
+				// A listener cannot tell which path leads to it, so a symlink beside
+				// the socket records the pair: an inherited listener is only taken
+				// over when the path still leads to it.
+				const marker = join(dirname(privatePath), ".held");
+				const pair = () =>
+					`${fstatSync(privateServer._handle.fd).ino}-${target()?.ino}`;
+				const leadsHere = () => {
+					try {
+						return readlinkSync(marker) === pair();
+					} catch {
+						return false;
+					}
+				};
 				privateAcrossRestarts = await listenHeld(
 					privateServer,
 					HELD_PRIVATE,
-					isSocket,
+					leadsHere,
 					async () => {
 						if (target() && (await accepts(privatePath)))
 							throw failure("EADDRINUSE");
@@ -1186,9 +1201,15 @@ export function createManagedGuard(options = {}) {
 						rmSync(path, { force: true });
 						await bind(privateServer, { path, backlog: LISTEN_BACKLOG });
 						chmodSync(path, 0o600);
-						if (path !== privatePath) renameSync(path, privatePath);
+						if (path === privatePath) return;
+						renameSync(path, privatePath);
+						rmSync(marker, { force: true });
+						symlinkSync(pair(), marker);
 					},
 				);
+			} else if (heldListener(HELD_PRIVATE) !== null) {
+				// The Tailscale socket was turned off: nothing will serve it again.
+				await notifySystemd(["FDSTOREREMOVE=1", `FDNAME=${HELD_PRIVATE}`]);
 			}
 			if (backend.controlServer) {
 				await bind(backend.controlServer, backend.controlSocketPath);

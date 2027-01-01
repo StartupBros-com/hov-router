@@ -74,16 +74,28 @@ done
 const launcher = file(
 	"launcher.mjs",
 	`import { spawn } from "node:child_process";
-import { renameSync } from "node:fs";
+import { fstatSync, lstatSync, renameSync, symlinkSync } from "node:fs";
 import { createServer } from "node:net";
+import { dirname, join } from "node:path";
 const held = createServer();
 const socket = process.env.HOV_ROUTER_TAILSCALE_SOCKET;
 const fds = [];
 if (socket) {
+	const listenAt = async (server) => {
+		await new Promise((resolve) => server.listen(socket + ".bound", resolve));
+		renameSync(socket + ".bound", socket);
+	};
 	const heldSocket = createServer();
-	await new Promise((resolve) => heldSocket.listen(socket + ".held", resolve));
-	renameSync(socket + ".held", socket);
-	fds.push(heldSocket._handle.fd);
+	await listenAt(heldSocket);
+	const { fd } = heldSocket._handle;
+	// What the guard that opened it left behind.
+	symlinkSync(fstatSync(fd).ino + "-" + lstatSync(socket).ino, join(dirname(socket), ".held"));
+	fds.push(fd);
+	if (process.env.TEST_DEAD_SOCKET) {
+		const dead = createServer();
+		await listenAt(dead);
+		await new Promise((resolve) => dead.close(resolve));
+	}
 	setTimeout(() => heldSocket.close(), 1000);
 }
 held.listen({ port: 0, host: "127.0.0.1", backlog: 4096 }, () => {
@@ -302,6 +314,40 @@ describe("the public listener across a restart of the unit", () => {
 		await host.line("READY", 2);
 		expect(await Promise.all(waiting)).toEqual([ANSWERED, ANSWERED, OK]);
 		expect(notified()).toEqual([]);
+	}, 30_000);
+
+	test("a held Tailscale listener that its path no longer leads to is replaced", async () => {
+		const env = tailscale();
+		const host = run(launcher, {
+			...env,
+			NOTIFY_SOCKET: "/held/by/the/stand-in",
+			TEST_DEAD_SOCKET: "1",
+			TEST_FDS: "2",
+			TEST_FD_NAME: `${NAME}:${PRIVATE}`,
+		});
+		await host.line("HELD");
+		host.tell("start");
+		await host.line("READY");
+		expect(await ask(env.HOV_ROUTER_TAILSCALE_SOCKET)).toEqual(ANSWERED);
+		expect(notified().map((line) => line.split(" socket:")[0])).toEqual([
+			expect.stringContaining(`FDSTOREREMOVE=1 FDNAME=${PRIVATE} `),
+			`--fd=3 --fdname=${PRIVATE}`,
+		]);
+	}, 30_000);
+
+	test("a guard whose Tailscale socket was turned off has systemd drop the old one", async () => {
+		const host = run(launcher, {
+			NOTIFY_SOCKET: "/held/by/the/stand-in",
+			TEST_FDS: "2",
+			TEST_FD_NAME: `${NAME}:${PRIVATE}`,
+		});
+		const port = await host.line("HELD");
+		host.tell("start");
+		await host.line("READY");
+		expect(await ask(port)).toBe(OK);
+		expect(notified()).toEqual([
+			expect.stringContaining(`FDSTOREREMOVE=1 FDNAME=${PRIVATE} `),
+		]);
 	}, 30_000);
 
 	test("a Tailscale socket handed to systemd stays reachable when its guard ends", async () => {
