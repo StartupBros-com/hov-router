@@ -1,5 +1,24 @@
 # Changelog
 
+## [9.3.0](https://github.com/StartupBros-com/hov-router/compare/v9.2.0...v9.3.0) (2027-01-02)
+
+
+### Features
+
+* **agy-adapter:** start without dcg where hov-guard checks agy's commands ([#1417](https://github.com/StartupBros-com/hov-router/issues/1417)) ([df37d71](https://github.com/StartupBros-com/hov-router/commit/df37d710d7c013bc1f9655973ba4d4d6d910d35a))
+* **deploy:** keep the port open through most updates ([#1428](https://github.com/StartupBros-com/hov-router/issues/1428)) ([461e958](https://github.com/StartupBros-com/hov-router/commit/461e958758f972a8c5b04a308f2285536e4fe821)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+
+
+### Bug Fixes
+
+* **alerts:** report an early weekly reset when it arrives, not when an account is next used ([#1421](https://github.com/StartupBros-com/hov-router/issues/1421)) ([2160b9a](https://github.com/StartupBros-com/hov-router/commit/2160b9a75ef37a06628bcbc839d72d73dc068d4b))
+* **deps:** build with Bun 1.4.4 to fix its brotli decoder ([#1429](https://github.com/StartupBros-com/hov-router/issues/1429)) ([e38fd00](https://github.com/StartupBros-com/hov-router/commit/e38fd002f4f06e8d63a9a21bced6f717491561ed)), refs [#1385](https://github.com/StartupBros-com/hov-router/issues/1385)
+* **guard:** close a finished request's connection during a shutdown ([#1431](https://github.com/StartupBros-com/hov-router/issues/1431)) ([88745b3](https://github.com/StartupBros-com/hov-router/commit/88745b3c5fe24cb24cff0ca6ab682a7092c496f3)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+* **guard:** end dashboard feeds on a stop or a swap ([#1430](https://github.com/StartupBros-com/hov-router/issues/1430)) ([e4ffae5](https://github.com/StartupBros-com/hov-router/commit/e4ffae52c8d51e51e072db8c6981d0e49bdd1909)), refs [#1101](https://github.com/StartupBros-com/hov-router/issues/1101)
+* **proxy:** keep a session on its chosen route when Claude Code counts tokens or compacts ([#1423](https://github.com/StartupBros-com/hov-router/issues/1423)) ([1d46411](https://github.com/StartupBros-com/hov-router/commit/1d464119176cf16c30544d7a29d563b58c12d106)), refs [#1135](https://github.com/StartupBros-com/hov-router/issues/1135)
+* **responses:** stop Codex CLI on the request that spends the last account ([#1414](https://github.com/StartupBros-com/hov-router/issues/1414)) ([4ebde3d](https://github.com/StartupBros-com/hov-router/commit/4ebde3d180f819807f94856a4613f98d7dc92b32))
+* **routing:** keep each session's chosen route through any restart ([#1424](https://github.com/StartupBros-com/hov-router/issues/1424)) ([979f46b](https://github.com/StartupBros-com/hov-router/commit/979f46bf733d4baa807ff5975eda3d3dd1ec8930)), refs [#1135](https://github.com/StartupBros-com/hov-router/issues/1135)
+
 ## [9.2.0](https://github.com/StartupBros-com/hov-router/compare/v9.1.0...v9.2.0) (2026-12-27)
 
 
