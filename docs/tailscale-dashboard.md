@@ -115,8 +115,9 @@ and shutdown lifecycle rather than bypassing it.
    check otherwise reports backend-only: an existing runner cannot inherit new
    environment values.
 2. Verify the ordinary guard `/health` endpoint is healthy and that the private
-   socket exists with the expected ownership and permissions. A pre-existing
-   socket or file at that path is not overwritten. Resolve it deliberately if
+   socket exists with the expected ownership and permissions. A file at
+   that path, or a socket that something still answers on, is not overwritten;
+   a leftover socket that refuses connections is replaced. Resolve it deliberately if
    startup reports it; never delete an unidentified path to make startup pass.
 3. Point only the intended private HTTPS handler at the socket. Tailscale versions
    with Unix-socket Serve support accept:
@@ -158,8 +159,9 @@ Tailscale authentication. No old storage-name migration is needed.
 ## Roll back
 
 Restore the private Serve handler's previous backend target and verify its
-health before removing the three environment settings and restarting the
-managed service. Existing API-key clients remain usable through the ordinary
+health before removing the three environment settings. Then stop the managed
+service and start it again: systemd keeps the socket through a `restart`, and a
+stop is what closes it. Existing API-key clients remain usable through the ordinary
 listener. Do not use `tailscale serve reset`, which would remove unrelated
 handlers too. Restoring the old target restores the previous dashboard login
 behavior; it does not disable authentication.

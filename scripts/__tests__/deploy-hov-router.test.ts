@@ -593,6 +593,9 @@ describe("render_systemd_pin", () => {
 				"RestartPreventExitStatus=143 78",
 				"RuntimeDirectory=hov-router",
 				"RuntimeDirectoryMode=0700",
+				"RuntimeDirectoryPreserve=restart",
+				"NotifyAccess=all",
+				"FileDescriptorStoreMax=2",
 				"ExecStart=",
 				`ExecStart=${runnerScriptFixture}`,
 				"# END hov-router managed deployment",
@@ -2069,6 +2072,38 @@ describe("validate_bun_runtime_version", () => {
 	});
 });
 
+describe("restart under a restored pin", () => {
+	test.each([
+		[
+			"clears what a failed guard left when the old pin does not keep it",
+			"[Service]\n",
+			["stop", "clean --what=runtime", "restart"],
+		],
+		[
+			"leaves held listeners alone when the old pin keeps them",
+			"[Service]\nRuntimeDirectoryPreserve=restart\n",
+			["restart"],
+		],
+	])("%s", (_name, text, expected) => {
+		const pin = join(tempDir(), "pin.conf");
+		writeFileSync(pin, text);
+		const result = bash(
+			[
+				`source ${shellQuote(helperScriptForShell)}`,
+				'sudo() { "$@"; }',
+				// A unit without a runtime directory fails the clean; the restart
+				// still has to happen.
+				'systemctl() { echo "systemctl $*"; [[ "$1" != clean ]]; }',
+				`restart_restored_service ${shellQuote(shellPath(pin))}`,
+			].join("\n"),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout.toString().trim().split("\n")).toEqual(
+			expected.map((verb) => `systemctl ${verb} hov-router.service`),
+		);
+	});
+});
+
 describe("rollback identity proof", () => {
 	test("accepts complete rollback identity and rejects missing identity", () => {
 		const proxy = '{"git_sha":"old"}';
@@ -2214,6 +2249,42 @@ describe("process start identity", () => {
 // command stands in for `systemctl restart`: it sends the guard TERM and waits
 // for it to exit, for at most 4 s, like a unit stop. A guard that ignores TERM
 // therefore holds the "restart" until the grace cuts it (#1101).
+test("the health poll gives up on a port that takes connections and never answers", async () => {
+	// What a deploy meets while systemd holds the port and no guard runs (#1101).
+	const held = spawn(
+		"node",
+		[
+			"-e",
+			`const s = require("node:net").createServer();
+s.listen(0, "127.0.0.1", () => {
+	require("node:fs").writeSync(1, s.address().port + "\\n");
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+	process.exit();
+});`,
+		],
+		{ stdio: ["ignore", "pipe", "inherit"] },
+	);
+	try {
+		const port = await new Promise<string>((resolve) =>
+			held.stdout.once("data", (chunk) => resolve(String(chunk).trim())),
+		);
+		const source = readFileSync(deployScript, "utf8");
+		const start = source.indexOf("poll_stack_health() {");
+		const began = Date.now();
+		const result = bash(
+			[
+				source.slice(start, source.indexOf("\n}\n", start) + 3),
+				`HEALTH_URL=http://127.0.0.1:${port}/health GUARD_HEALTH_URL=http://127.0.0.1:${port}/_guard/health HEALTH_WAIT_SECS=1`,
+				"poll_stack_health || echo gave-up",
+			].join("\n"),
+		);
+		expect(result.stdout.toString()).toBe("gave-up\n");
+		expect(Date.now() - began).toBeLessThan(25_000);
+	} finally {
+		held.kill("SIGKILL");
+	}
+}, 60_000);
+
 describe("restart_with_stop_grace", () => {
 	function writeFixtures(dir: string) {
 		const guard = join(dir, "guard.mjs");
@@ -2225,23 +2296,33 @@ describe("restart_with_stop_grace", () => {
 		// never starts its shutdown at all.
 		writeFileSync(
 			guard,
-			`import { writeFileSync } from "node:fs";
+			`import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 const [mode, exitDelayMs, readyFile] = process.argv.slice(2);
 const held = [];
+const listener = process.env.HOLD_LISTENER;
+const keepOpen = () => listener && spawn("sleep", ["20"], {
+  detached: true,
+  stdio: ["ignore", "ignore", "ignore", server._handle.fd],
+}).unref();
 const server = createServer((socket) => {
   socket.on("error", () => {});
   held.push(socket);
   writeFileSync(readyFile, String(server.address().port));
 });
 server.listen(0, "127.0.0.1", () => {
+  keepOpen();
   const client = connect(server.address().port, "127.0.0.1");
   client.on("error", () => {});
   held.push(client);
 });
 process.on("SIGTERM", () => {
   if (mode === "deaf") return;
+  const { port } = server.address();
   server.close();
+  // Connections nobody accepts yet; they wait for the next guard.
+  if (listener) for (let i = 0; i < 3; i++) connect(port, "127.0.0.1").on("error", () => {});
   if (mode === "stubborn") return;
   setTimeout(() => process.exit(0), Number(exitDelayMs));
 });
@@ -2282,6 +2363,7 @@ exit 1
 		restartWaitPolls?: number;
 		breakSsOnRestart?: boolean;
 		bystander?: boolean;
+		heldListener?: boolean;
 	}) {
 		if (!Bun.which("ss")) throw new Error("ss (iproute2) not found on PATH");
 		const dir = tempDir();
@@ -2308,7 +2390,7 @@ exit 1
 							waitFor(bystanderReady),
 						]
 					: []),
-				`${node} ${guardScript} ${options.mode} ${options.exitDelayMs ?? 0} ${ready} &`,
+				`${options.heldListener ? "HOLD_LISTENER=1 " : ""}${node} ${guardScript} ${options.mode} ${options.exitDelayMs ?? 0} ${ready} &`,
 				"export GUARD_PID=$!",
 				waitFor(ready),
 				`GUARD_PORT="$(cat ${ready})"`,
@@ -2330,7 +2412,9 @@ exit 1
 				`  restart_with_stop_grace "$GUARD_PID" ${identity} "$PORT_ARG" ${options.graceMs} /proc ${shellQuote(shellPath(restart))}`,
 				")",
 				'echo "restart_status=$?"',
-				'if kill -0 "$GUARD_PID" 2>/dev/null; then echo "guard_alive_after_restart=1"; kill -KILL "$GUARD_PID"; fi',
+				// Not `kill -0`: a killed process still answers it while its last
+				// thread frees the memory.
+				'if process_start_ticks "$GUARD_PID" >/dev/null; then echo "guard_alive_after_restart=1"; kill -KILL "$GUARD_PID"; fi',
 				'wait "$GUARD_PID"',
 				'echo "guard_status=$?"',
 				...(options.bystander
@@ -2372,6 +2456,20 @@ exit 1
 		expect(stdout).toContain("guard_status=137");
 		expect(stdout).toContain("bystander_alive=1");
 		expect(elapsedMs).toBeLessThan(4_000);
+	});
+
+	test("times the guard's own listener when systemd keeps the port open", () => {
+		const { stdout } = run({
+			mode: "stubborn",
+			graceMs: 300,
+			heldListener: true,
+		});
+		expect(stdout).toContain("stopped listening and is draining");
+		// The three connections waiting for the next guard are not cut, so they
+		// are not counted.
+		expect(stdout).toContain("cutting it with 1 connection(s) open");
+		expect(stdout).toContain("restart_status=0");
+		expect(stdout).toContain("guard_status=137");
 	});
 
 	test("leaves a guard that drains within the grace alone", () => {
@@ -2484,7 +2582,7 @@ describe("deploy stop grace wiring", () => {
 	test("both full restarts go through the stop grace, and the grace is validated first", () => {
 		const source = readFileSync(deployScript, "utf8");
 		const restarts = source.match(
-			/restart_with_deploy_stop_grace sudo systemctl restart hov-router\.service/g,
+			/restart_with_deploy_stop_grace (?:sudo systemctl restart hov-router\.service|restart_restored_service "\$PIN")/g,
 		);
 		expect(restarts).toHaveLength(2);
 		expect(source).not.toMatch(
@@ -4827,10 +4925,11 @@ describe("deployment flow safety contracts", () => {
 		expect(source).toContain(
 			'remove_verified_source_snapshot "$REPO_ROOT" "$BOOTSTRAP_ROOT"',
 		);
-		// A second TERM or HUP (direct plus forwarded) cannot cut cleanup short.
+		// A second TERM or HUP (direct plus forwarded) cannot cut cleanup short,
+		// nor can a Ctrl-C, which would leave the service stopped halfway through.
 		const rollback = source.slice(source.indexOf("rollback_on_failure() {"));
-		expect(rollback.indexOf("trap '' TERM HUP")).toBeGreaterThan(0);
-		expect(rollback.indexOf("trap '' TERM HUP")).toBeLessThan(
+		expect(rollback.indexOf("trap '' TERM HUP INT\n")).toBeGreaterThan(0);
+		expect(rollback.indexOf("trap '' TERM HUP INT\n")).toBeLessThan(
 			rollback.indexOf("remove_verified_source_snapshot"),
 		);
 	});
@@ -5428,6 +5527,9 @@ test("a rendered pin with the runtime directory passes the checks a deploy runs 
 	const rendered = readFileSync(output, "utf8").split("\n");
 	expect(rendered).toContain("RuntimeDirectory=hov-router");
 	expect(rendered).toContain("RuntimeDirectoryMode=0700");
+	expect(rendered).toContain("NotifyAccess=all");
+	expect(rendered).toContain("FileDescriptorStoreMax=2");
+	expect(rendered).toContain("RuntimeDirectoryPreserve=restart");
 
 	// The structure check every later deploy starts with, and the timing
 	// check this deploy makes before the pin is installed.

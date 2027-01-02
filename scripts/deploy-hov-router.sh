@@ -141,9 +141,12 @@ GUARD_HEALTH_JSON=""
 poll_stack_health() {
 	PROXY_HEALTH_JSON=""
 	GUARD_HEALTH_JSON=""
-	for _ in $(seq 1 "$HEALTH_WAIT_SECS"); do
-		PROXY_HEALTH_JSON="$(curl -sf "$HEALTH_URL" 2>/dev/null || true)"
-		GUARD_HEALTH_JSON="$(curl -sf "$GUARD_HEALTH_URL" 2>/dev/null || true)"
+	# A held port takes the connection before any guard answers it, so each
+	# look needs its own limit.
+	local deadline=$((SECONDS + HEALTH_WAIT_SECS))
+	while ((SECONDS < deadline)); do
+		PROXY_HEALTH_JSON="$(curl -sf --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
+		GUARD_HEALTH_JSON="$(curl -sf --max-time 5 "$GUARD_HEALTH_URL" 2>/dev/null || true)"
 		if [[ -n "$PROXY_HEALTH_JSON" && -n "$GUARD_HEALTH_JSON" ]]; then
 			return 0
 		fi
@@ -303,8 +306,9 @@ rollback_on_failure() {
 	local status="$1"
 	trap - EXIT
 	# A TERM or HUP may have started this cleanup; another one (a process-group
-	# signal that step 0 also forwards) must not cut it short.
-	trap '' TERM HUP
+	# signal that step 0 also forwards) must not cut it short. Neither must a
+	# Ctrl-C: between the stop and the restart it would leave the service down.
+	trap '' TERM HUP INT
 	set +e
 
 	# Step 0's worktree. A deploy running from it removes only its own build
@@ -382,7 +386,7 @@ NODE
 		fi
 		if [[ "$SERVICE_RESTART_ATTEMPTED" == "0" ]]; then
 			echo "==> Restored prior pin before any service restart; live process was left untouched." >&2
-		elif ! restart_with_deploy_stop_grace sudo systemctl restart hov-router.service \
+		elif ! restart_with_deploy_stop_grace restart_restored_service "$PIN" \
 			|| ! poll_stack_health \
 			|| ! restored_runner_path="$(
 				node -e '
@@ -786,8 +790,8 @@ echo "==> Updating systemd pin ($PIN)…"
 # Capture the pre-deploy runtime before arming rollback. A legacy first
 # deployment may not expose complete runtime identity; any later rollback will
 # hard-fail rather than claim an unproven restore.
-PRIOR_PROXY_HEALTH_JSON="$(curl -sf "$HEALTH_URL" 2>/dev/null || true)"
-PRIOR_GUARD_HEALTH_JSON="$(curl -sf "$GUARD_HEALTH_URL" 2>/dev/null || true)"
+PRIOR_PROXY_HEALTH_JSON="$(curl -sf --max-time 5 "$HEALTH_URL" 2>/dev/null || true)"
+PRIOR_GUARD_HEALTH_JSON="$(curl -sf --max-time 5 "$GUARD_HEALTH_URL" 2>/dev/null || true)"
 
 PIN_BACKUP="${PIN}.bak-$(date -u +%Y%m%dT%H%M%SZ)-${SHORT}"
 sudo cp --preserve=all "$PIN" "$PIN_BACKUP"
